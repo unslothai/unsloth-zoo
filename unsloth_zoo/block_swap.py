@@ -721,11 +721,11 @@ def _creditable_host_storages(swapped, layers, owner):
     else:
         everything = (q for layer in layers for q in itertools.chain(layer.parameters(), layer.buffers()))
     for q in everything:
-        q = _held(q)
-        if q.device.type == "cpu" and id(q) not in swapped_ids:
-            ptr = q.data.untyped_storage().data_ptr()
-            if ptr in users:
-                users[ptr].add(-1)
+        for t in _tensors(_held(q)):
+            if t.device.type == "cpu" and id(t) not in swapped_ids:
+                ptr = t.data.untyped_storage().data_ptr()
+                if ptr in users:
+                    users[ptr].add(-1)
     return {ptr: n for ptr, n in host_storages.items() if len(users[ptr]) == 1}, users
 
 
@@ -903,6 +903,41 @@ def _held(p):
     return p if local is None else local
 
 
+def _wraps(t):
+    """A tensor around other tensors (torchao FP8 / int8): no bytes of its own, and `.data` is a new wrapper."""
+    return hasattr(type(t), "__tensor_flatten__") and getattr(t, "_local_tensor", None) is None
+
+
+def _tensors(t):
+    """The tensors that own t's bytes: the ones inside a wrapper, else t itself."""
+    if not _wraps(t):
+        return [t]
+    return [inner for name in t.__tensor_flatten__()[0] for inner in _tensors(getattr(t, name))]
+
+
+def _own_bytes(p):
+    """A wrapper's nbytes follows the dtype it stands for: twice the real size for FP8."""
+    return sum(t.nbytes for t in _tensors(p)) if _wraps(p) else p.nbytes
+
+
+def _rewrapped(t, values):
+    """A copy of wrapper `t` around `values`, which are in the order of _tensors(t)."""
+    values = iter(values)
+
+    def build(t):
+        if not _wraps(t):
+            return next(values)
+        names, context = t.__tensor_flatten__()
+        return type(t).__tensor_unflatten__({n: build(getattr(t, n)) for n in names}, context, t.size(), t.stride())
+    return build(t)
+
+
+def _slots_of(index, p):
+    """Where p's bytes are in a block's `params` (several tensors for a wrapper), None if it does not swap p."""
+    found = [index.get(id(t)) for t in _tensors(_held(p))] if p is not None else [None]
+    return None if None in found else found
+
+
 def _as_held(p, value):
     if _held(p) is p:
         return value
@@ -910,20 +945,26 @@ def _as_held(p, value):
 
 
 class _KeepShards:
-    """`.to(device)` gives a DTensor a new local tensor the swap engine does not know, so the old one goes back."""
+    """`.to(device)` gives a DTensor or a wrapper new inner tensors the swap engine does not know: the old ones stay."""
 
     def __init__(self, module, names):
         self.module, self.names = module, names
         module.__dict__["_apply"] = self
 
     def __call__(self, fn, *args, **kwargs):
-        held = {n: _held(p) for n in self.names if (p := self.module._parameters.get(n)) is not None}
-        ids = {id(self.module._parameters[n]) for n in held}
+        params = self.module._parameters
+        wrappers = {n: p for n in self.names if (p := params.get(n)) is not None and _wraps(p)}
+        held = {n: _held(p) for n in self.names if n not in wrappers and (p := params.get(n)) is not None}
+        ids = {id(params[n]) for n in held}
 
         def keep(t):
             return _as_held(t, _held(t)) if id(t) in ids else fn(t)   # dtype and device metadata follow the shard
 
-        out = type(self.module)._apply(self.module, keep, *args, **kwargs)
+        params.update(dict.fromkeys(wrappers))   # out of _apply's sight
+        try:
+            out = type(self.module)._apply(self.module, keep, *args, **kwargs)
+        finally:
+            params.update(wrappers)
         for n, local in held.items():
             p = self.module._parameters[n]
             if _held(p) is not p:
@@ -941,7 +982,7 @@ def _swappable(module):
     for name, p in module.named_parameters(recurse = True):
         if p.requires_grad or "lora_" in name or id(p) in kept:
             continue
-        out.append((name, _held(p)))
+        out += [(name, t) for t in _tensors(_held(p))]
     return out
 
 
@@ -957,6 +998,11 @@ def _own_storage(t):
         return raw.view(t.dtype).view(t.shape)
     except Exception:
         return t
+
+
+def _raw_bytes(t):
+    """torch.equal has no float8 kernel."""
+    return t.contiguous().reshape(-1).view(torch.uint8)
 
 
 def _copy_keeping_mode(dst, src):
@@ -1006,7 +1052,7 @@ class _Block:
                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
-                 "fences", "auto_region", "pkey", "where", "ram_copy")
+                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy")
 
     def __init__(self, layer, streams, device, shared = ()):
         self.params, self.host, self.devices = [], [], []
@@ -1018,8 +1064,11 @@ class _Block:
             self.params.append(p)
             self.devices.append(device if p.data.device.type in ("cpu", "meta") else p.data.device)
         self.index = index
-        self.where = [(m, name, index[id(_held(p))]) for m in layer.modules() for name, p in m._parameters.items()
-                      if p is not None and id(_held(p)) in index]
+        self.where = [(m, name, k) for m in layer.modules() for name, p in m._parameters.items()
+                      for k in _slots_of(index, p) or ()]
+        # {index in params: position in _tensors(the parameter)} of the tensors inside a wrapper.
+        self.wrapped = {k: j for m, name, _ in self.where if _wraps(_held(m._parameters[name]))
+                        for j, k in enumerate(_slots_of(index, m._parameters[name]))}
         refs = [_disk().disk_ref(p) if getattr(p, "_unsloth_disk", None) is not None else None for p in self.params]
         # Small 1-D weights go last in every block so identical layers share one slot signature, spilled or not.
         tail = {k for k, p in enumerate(self.params) if _stays_in_ram(p)}
@@ -1056,6 +1105,26 @@ class _Block:
             if any(r is None and (p.device.type == "meta" or not _stays_in_ram(p)) for p, r in zip(self.params, refs)):
                 raise RuntimeError("Unsloth: offload_layers found a layer only partly spilled to disk.")
             self.set_disk(refs)
+
+    def wrap_on_card(self):
+        """A wrapper made in host RAM says it is on the CPU, and has no setter: make it again around its card."""
+        done = {}
+        for m, name, k in self.where if self.wrapped else ():
+            p = m._parameters[name]
+            if k not in self.wrapped or _held(p).device == self.devices[k]:
+                continue
+            new = done.get(id(p))
+            if new is None:
+                slots = _slots_of(self.index, p)
+                with _no_inference_mode(), torch.no_grad():
+                    whole = _rewrapped(_held(p), [self.empties[i].new_zeros(()).expand(self.sig[i][0]) for i in slots])
+                    new = done[id(p)] = torch.nn.Parameter(_as_held(p, whole), requires_grad = False)
+                    for i, t in zip(slots, _tensors(_held(new))):
+                        t.data = self.params[i].data
+                        del self.index[id(self.params[i])]
+                        self.index[id(t)] = i
+                        self.params[i] = t
+            m._parameters[name] = new
 
     def set_disk(self, refs):
         """Serve this block from the spill file; a None ref is a weight still in memory, written into the region."""
@@ -2021,8 +2090,9 @@ class BlockSwap:
         self.layer_device = next(iter(homes)) if len(homes) == 1 else None
         for layer, b in zip(swapped, self.blocks):
             for name, p in layer.named_parameters():
-                if (p.device.type == "cpu") and (p.requires_grad or "lora_" in name or id(_held(p)) in shared):
-                    p.data = p.data.to(self.device)
+                for t in _tensors(p):
+                    if (t.device.type == "cpu") and (p.requires_grad or "lora_" in name or id(_held(t)) in shared):
+                        t.data = t.data.to(self.device)
             # The block's home, not self.device: _move sends a block on another card its inputs there.
             _place_buffers(layer, torch.device(b.home) if b.home is not None else self.device)
 
@@ -2056,6 +2126,7 @@ class BlockSwap:
                 self._recover_disk_layers()
             # After packing freed the originals, so setup never holds both on the card.
             for b in self.blocks:
+                b.wrap_on_card()
                 for p, d in zip(b.params, b.devices):
                     _place_companions(p, torch.device(d))
             if self._disk_tier is not None and not any(b.disk is not None for b in self.blocks):
@@ -3155,10 +3226,18 @@ class BlockSwap:
         where = getattr(b, "where", None)
         if not where:
             return
+        wrapped = getattr(b, "wrapped", None) or {}
+
+        def held_at(whole, k):
+            if k not in wrapped or whole is None:
+                return _held(whole)
+            inner = _tensors(_held(whole))   # a plain weight in a wrapper's place stays on the card, unswapped
+            return inner[wrapped[k]] if _wraps(_held(whole)) and wrapped[k] < len(inner) else None
+
         for module, name, k in where:
             whole = module._parameters.get(name)
             old = b.params[k]
-            cur = whole if whole is None or whole is old else _held(whole)
+            cur = whole if whole is None or whole is old else held_at(whole, k)
             if cur is None or cur is old:
                 continue
             shape, dt = torch.Size(b.sig[k][0]), b.sig[k][1]
@@ -3193,7 +3272,7 @@ class BlockSwap:
                 elif not b.resident:
                     cur.data = b.empties[k]
             for m, n, j in where:
-                if j == k and _held(m._parameters.get(n)) is old:
+                if j == k and held_at(m._parameters.get(n), k) is old:
                     m._parameters[n] = whole
             del b.index[id(old)]
             b.index[id(cur)] = k
@@ -3669,10 +3748,10 @@ class BlockSwap:
     def _hook_state(self, i, layer):
         self.handles.append(layer._register_state_dict_hook(self._state_dict(i)))
         for m in layer.modules():
-            if any(p is not None and id(_held(p)) in self.blocks[i].index for p in m._parameters.values()):
+            swapped = {n: p for n, p in m._parameters.items() if _slots_of(self.blocks[i].index, p)}
+            if swapped:
                 self.handles.append(m._register_load_state_dict_pre_hook(self._load_state_dict(i), with_module = True))
-            shards = [n for n, p in m._parameters.items()
-                      if p is not None and _held(p) is not p and id(_held(p)) in self.blocks[i].index]
+            shards = [n for n, p in swapped.items() if _held(p) is not p or _wraps(p)]
             if shards:
                 self.handles.append(_KeepShards(m, shards))
 
@@ -3688,10 +3767,12 @@ class BlockSwap:
             use_placeholders = (left is not None or deferred is not None) and host is None
             own, renamed = {}, []
 
-            def host_value(p, idx, packed):
+            def host_value(p, slots, packed):
                 nonlocal host
+                idx, held = slots[0], _held(p)
                 if use_placeholders and deferred is not None:
-                    stand_in = torch.empty(b.sig[idx][0] if _held(p) is p else p.shape, dtype = p.dtype, device = "meta")
+                    stand_in = torch.empty(b.sig[idx][0] if held is p and not _wraps(p) else p.shape,
+                                           dtype = p.dtype, device = "meta")
                     deferred[id(stand_in)] = (stand_in, b, p, packed)
                     return stand_in
                 if use_placeholders:
@@ -3701,30 +3782,34 @@ class BlockSwap:
                 with _no_inference_mode():
                     if host is None:
                         host = b.host_views()
+                    if _wraps(held):
+                        if idx not in own:
+                            own[idx] = _as_held(p, _rewrapped(held, [_own_storage(host[k]) for k in slots]))
+                        return own[idx]
                     if not packed:
                         return _as_held(p, _own_storage(host[idx]))
                     value = own.get(idx)
                     if value is None:
-                        value = own[idx] = _as_held(p, _packed_value(_held(p), _own_storage(host[idx])))
+                        value = own[idx] = _as_held(p, _packed_value(held, _own_storage(host[idx])))
                     return value
 
             for name, p in module.named_parameters(remove_duplicate = False):
-                idx = b.index.get(id(_held(p)))
-                if idx is None:
+                slots = _slots_of(b.index, p)
+                if slots is None:
                     continue
                 if prefix + name in state_dict:
-                    state_dict[prefix + name] = host_value(p, idx, True)
+                    state_dict[prefix + name] = host_value(p, slots, True)
                 else:
-                    renamed.append((_held(p).data, p, idx))
+                    renamed.append((_tensors(_held(p))[0].data, p, slots))
             if not renamed:
                 return
             # A child's state_dict hook may have saved p's data under another key: a placeholder or reused slot view.
             for key, v in list(state_dict.items()):
                 if not key.startswith(prefix) or not isinstance(v, torch.Tensor) or v.is_meta:
                     continue
-                for data, p, idx in renamed:
-                    if _held(v).is_set_to(data):
-                        state_dict[key] = host_value(p, idx, type(v) is type(p))
+                for data, p, slots in renamed:
+                    if _tensors(_held(v))[0].is_set_to(data):
+                        state_dict[key] = host_value(p, slots, type(v) is type(p))
                         break
         return hook
 
@@ -3734,18 +3819,18 @@ class BlockSwap:
             if i >= len(self.blocks):
                 return
             b = self.blocks[i]
-            found = [(prefix + name, p, b.index[id(_held(p))]) for name, p in module._parameters.items()
-                     if p is not None and id(_held(p)) in b.index and prefix + name in state_dict]
+            found = [(prefix + name, p, slots) for name, p in module._parameters.items()
+                     if prefix + name in state_dict and (slots := _slots_of(b.index, p)) is not None]
             if not found:
                 return
             host = b.host if (b.disk is None and not b.compressed() and len(b.host) == len(b.params)) else None
             stored = None
-            for key, p, idx in found:
+            for key, p, slots in found:
                 value = state_dict[key]
                 if not isinstance(value, torch.Tensor):
                     continue
                 whole, p = p, _held(p)
-                shape = torch.Size(b.sig[idx][0])
+                shape = p.shape if _wraps(p) else torch.Size(b.sig[slots[0]][0])
                 if p is not whole and _held(value) is not value:
                     if value.shape != whole.shape:
                         error_msgs.append(f"size mismatch for {key}: copying a param with shape {value.shape} from "
@@ -3763,25 +3848,33 @@ class BlockSwap:
                     state_dict[key] = whole
                     continue
                 errors = len(error_msgs)
-                if value.shape != shape:
+                news = _tensors(value) if _wraps(p) else [value]
+                if value.shape == shape and _wraps(p) and (
+                        type(value) is not type(p)
+                        or [(tuple(t.shape), t.dtype) for t in news] != [b.sig[k][:2] for k in slots]):
+                    error_msgs.append(f"Unsloth: cannot load a {type(value).__name__} into {key}, a {type(p).__name__} "
+                                      "of another layout.")
+                elif value.shape != shape:
                     error_msgs.append(f"size mismatch for {key}: copying a param with shape {value.shape} from "
                                       f"checkpoint, the shape in current model is {shape}.")
-                elif host is not None and host[idx] is not None:
+                elif host is not None and all(host[k] is not None for k in slots):
                     with torch.no_grad():
                         # No fetch may still be reading the host copy, nor writing the slot.
                         for event in (getattr(b, "events", None) or {}).values():
                             event.synchronize()
                         # A swap installed under inference_mode holds inference host copies.
-                        _copy_keeping_mode(host[idx], value)
-                        if getattr(b, "ram_copy", None) is not None:
-                            _copy_keeping_mode(b.ram_copy[1][idx], value)
-                        if b.resident and p.numel() == shape.numel():
-                            _copy_keeping_mode(p.data, value)
+                        for k, new in zip(slots, news):
+                            _copy_keeping_mode(host[k], new)
+                            if getattr(b, "ram_copy", None) is not None:
+                                _copy_keeping_mode(b.ram_copy[1][k], new)
+                            if b.resident and b.params[k].numel() == new.numel():
+                                _copy_keeping_mode(b.params[k].data, new)
                 else:
                     if stored is None:
                         stored = b.host_views()
-                    same = stored[idx]
-                    if not torch.equal(same, value.to(device = same.device, dtype = same.dtype)):
+                    if not all(torch.equal(_raw_bytes(stored[k]), _raw_bytes(new.to(stored[k])))
+                               if _wraps(p) else torch.equal(stored[k], new.to(stored[k]))
+                               for k, new in zip(slots, news)):
                         error_msgs.append(
                             f"Unsloth: offload_layers keeps {key} {'on disk' if b.disk is not None else 'compressed'}"
                             ", so load_state_dict cannot change it. Load these weights before offload_layers is "
@@ -4992,7 +5085,7 @@ def _spill_layer_weights(layer, shared_ids, need_bytes, index = None):
         _disk().spill_params(params, layout, off, need_bytes = need_bytes(off), index = index)
     spilled = {id(p) for p in params}
     with torch.no_grad():
-        for p in layer.parameters():
+        for p in (t for q in layer.parameters() for t in _tensors(q)):
             if id(p) not in spilled and p.device.type not in ("cpu", "meta"):
                 p.data = _copies().to_ram(p.data)
     return off
@@ -5236,7 +5329,7 @@ class _HostLoad:
         self.cpu_to_come = 0
         for j in left:
             named = _counted_named(self.layers[j])
-            loaded = [p for _, p in named if p.device.type != "meta"]
+            loaded = [t for _, p in named for t in _tensors(p) if t.device.type != "meta"]
             owned = self.owned_names.get(j)
             still_meta = [p for n, p in named if p.device.type == "meta" and (owned is None or n in owned)]
             ptrs = [p.untyped_storage().data_ptr() for p in loaded]
@@ -5269,7 +5362,7 @@ class _HostLoad:
             if n not in decl or p.device.type == "meta":
                 continue
             kind, nbytes = decl[n]
-            loaded[kind] = loaded.get(kind, 0) + p.nbytes
+            loaded[kind] = loaded.get(kind, 0) + _own_bytes(p)
             declared[kind] = declared.get(kind, 0) + nbytes
         return {k: loaded[k] / declared[k] for k in loaded if declared[k]}
 
@@ -5308,17 +5401,17 @@ class _HostLoad:
         if i in self.done:
             return
         layer = self.layers[i]
-        params = list(layer.parameters())
+        params = [t for p in layer.parameters() for t in _tensors(p)]
         if not force and any(p.device.type == "meta" for p in params):
             return
         # Counted once per storage: a param another selected layer already moved costs nothing more.
-        counted = {id(p) for p in _counted_params(layer)
-                   if p.device.type == "meta" or p.untyped_storage().data_ptr() not in self.moved_storages}
+        counted = {id(t) for p in _counted_params(layer) for t in _tensors(p)
+                   if t.device.type == "meta" or t.untyped_storage().data_ptr() not in self.moved_storages}
         size = sum(p.nbytes for p in params if p.device.type != "meta" and id(p) in counted)
         # Only params bind() charged to this layer: a shared weight may not be in its declared bytes.
         owned = self.owned_names.get(i)
         owned_size = size if owned is None else sum(
-            p.nbytes for n, p in _counted_named(layer) if n in owned and p.device.type != "meta")
+            _own_bytes(p) for n, p in _counted_named(layer) if n in owned and p.device.type != "meta")
         to_come = self._layers_to_come(owned_size, i)
         copied = sum(p.nbytes for p in params if p.device.type not in ("cpu", "meta") and id(p) in counted)
         on_host = sum(self.done_bytes) + sum(self.embedding_bytes) + \
@@ -5335,9 +5428,10 @@ class _HostLoad:
             if own == "disk":
                 return
         with torch.no_grad():
-            for p in params:
+            for p in layer.parameters():
                 if p.is_floating_point():
                     p.requires_grad_(False)
+            for p in params:
                 if p.device.type not in ("cpu", "meta"):
                     p.data = _copies().to_ram(p.data)
         self.moved_storages.update(p.untyped_storage().data_ptr() for p in params
