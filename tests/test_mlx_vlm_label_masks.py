@@ -804,6 +804,26 @@ def test_vlm_gemma4_images_reach_the_processor_unshrunk():
     assert _resolve_vlm_image_size(None, {"vision_config": {}}, sized) == 448
 
 
+@pytest.mark.parametrize("model_type, size, extra", [
+    ("idefics3", {"longest_edge": 2048}, {"max_image_size": {"longest_edge": 512}}),
+    ("smolvlm", {"longest_edge": 1536}, {"max_image_size": {"longest_edge": 384}}),
+    ("mllama", {"height": 560, "width": 560}, {"max_image_tiles": 4}),
+    ("gemma3", {"height": 896, "width": 896}, {}),
+])
+def test_vlm_images_with_a_fixed_token_count_are_not_shrunk(model_type, size, extra):
+    from types import SimpleNamespace
+
+    from unsloth_zoo.mlx.utils import _resolve_vlm_image_size
+
+    processor = SimpleNamespace(image_processor=SimpleNamespace(size=size, do_resize=True, **extra))
+    config = {"model_type": model_type, "vision_config": {"image_size": 512}}
+    assert _resolve_vlm_image_size(None, config, processor) is None
+    assert _resolve_vlm_image_size(256, config, processor) == 256
+    assert _resolve_vlm_image_size(None, dict(config, model_type="internvl"), processor) == 512
+    processor.image_processor.do_resize = False
+    assert _resolve_vlm_image_size(None, config, processor) == 512
+
+
 def test_vlm_image_size_skips_encoder_tile_size():
     from types import SimpleNamespace
 

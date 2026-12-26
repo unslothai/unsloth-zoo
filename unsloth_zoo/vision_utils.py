@@ -1971,7 +1971,9 @@ pass
 
 
 # Token count is fixed for these models, so a 512 pixel limit would only blur.
-_FIXED_BUDGET_MODEL_TYPES = ("gemma3", "gemma3n", "gemma4", "gemma4_unified", "paligemma")
+_FIXED_BUDGET_MODEL_TYPES = (
+    "gemma3", "gemma3n", "gemma4", "gemma4_unified", "paligemma", "idefics3", "smolvlm", "mllama",
+)
 
 
 def _processor_image_size(image_processor, width, height):
@@ -1987,7 +1989,22 @@ def _processor_image_size(image_processor, width, height):
             return None
         return width, height
     size = getattr(image_processor, "size", None)  # a dict, or transformers 5's SizeDict
-    height, width = (size.get(k) if isinstance(size, Mapping) else getattr(size, k, None) for k in ("height", "width"))
+    size_of = size.get if isinstance(size, Mapping) else lambda k: getattr(size, k, None)
+    longest = size_of("longest_edge")
+    if longest and getattr(image_processor, "max_image_size", None):
+        # Idefics3 / SmolVLM scale the longer side to `longest_edge` and the other to an even number, then cut tiles.
+        aspect = width / height
+        side = int(longest / aspect if width >= height else longest * aspect)
+        side = max(1, side + side % 2)
+        return (longest, side) if width >= height else (side, longest)
+    canvas = getattr(module, "get_optimal_tiled_canvas", None)
+    if canvas is not None:  # Mllama: `size` is one tile, and every image is padded to `max_image_tiles`
+        tiles, tile = image_processor.max_image_tiles, size_of("height")
+        grid = tuple(canvas(height, width, tiles, tile))
+        height, width = module.get_image_size_fit_to_canvas(height, width, *grid, tile)
+        # 1600x801 gets 4 tiles, but only 2 once it is 1120x560: such an image stays whole.
+        return (int(width), int(height)) if tuple(canvas(height, width, tiles, tile)) == grid else None
+    height, width = size_of("height"), size_of("width")
     if height and width and not getattr(image_processor, "do_pan_and_scan", False):
         return int(width), int(height)
     return None

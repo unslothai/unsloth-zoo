@@ -4818,6 +4818,10 @@ def make_vlm_cce_loss_fn(model, assistant_token_id=0, ignore_token_ids=None, los
 
 def _get_vlm_image_size(config, processor):
     """Target size for uniform resizing; None for a processor that sizes images to its own token budget."""
+    from unsloth_zoo.vision_utils import _FIXED_BUDGET_MODEL_TYPES, _processor_image_size
+    if _config_get(config, "model_type") in _FIXED_BUDGET_MODEL_TYPES \
+        and _processor_image_size(getattr(processor, "image_processor", None), 1024, 768) is not None:
+        return None  # as UnslothVisionDataCollator: a smaller image costs the same and only loses detail
     vc = config.get("vision_config") if isinstance(config, dict) else getattr(config, "vision_config", None)
     if vc is not None:
         sz = vc.get("image_size") if isinstance(vc, dict) else getattr(vc, "image_size", None)
