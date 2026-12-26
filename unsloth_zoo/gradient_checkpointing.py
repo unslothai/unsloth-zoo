@@ -911,6 +911,7 @@ class _RecomputeState(threading.local):
     def __init__(self):
         self.active = False
         self.function = None
+        self.as_kept = False   # Unsloth's planner measures this replay as a layer without a checkpoint
 
 
 _GC_RECOMPUTE_TLS = _RecomputeState()
@@ -920,17 +921,25 @@ def in_gradient_checkpoint_recompute() -> bool:
     return getattr(_GC_RECOMPUTE_TLS, "active", False)
 
 
+def measured_as_kept_layer() -> bool:
+    """Unsloth's planner runs this replay as a layer without a checkpoint, to measure what one holds."""
+    return getattr(_GC_RECOMPUTE_TLS, "as_kept", False)
+
+
 @contextmanager
 def _gradient_checkpoint_recompute_marker(function = None):
     previous = getattr(_GC_RECOMPUTE_TLS, "active", False)
     previous_function = getattr(_GC_RECOMPUTE_TLS, "function", None)
+    previous_as_kept = getattr(_GC_RECOMPUTE_TLS, "as_kept", False)
     _GC_RECOMPUTE_TLS.active = True
     _GC_RECOMPUTE_TLS.function = function
+    _GC_RECOMPUTE_TLS.as_kept = False
     try:
         yield
     finally:
         _GC_RECOMPUTE_TLS.active = previous
         _GC_RECOMPUTE_TLS.function = previous_function
+        _GC_RECOMPUTE_TLS.as_kept = previous_as_kept
 
 
 def _module_forward_chain(module):
