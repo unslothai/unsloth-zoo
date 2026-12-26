@@ -6300,26 +6300,31 @@ def _plan_gptq_awq_rewrite(save_directory, filenames, layout):
 pass
 
 
-def _decode_gptq_awq(state, layout, shape, dtype):
-    """scale * (code - zero point), as gptqmodel decodes it: exact in float32 for a 16-bit scale, then rounded once."""
+def _decode_gptq_awq(state, layout, shape, dtype, step = 1024):
+    """scale * (code - zero point), as gptqmodel decodes it: exact in float32 for a 16-bit scale, then rounded once.
+    `step` inputs at a time: decoding a whole layer takes 8x its 16-bit size, beside the loaded model."""
     out_features, in_features = shape
-    bits = layout["bits"]
-    shifts, mask = torch.arange(0, 32, bits, device = state["qweight"].device, dtype = torch.int32), 2 ** bits - 1
-    across = lambda x: ((x.unsqueeze(-1) >> shifts) & mask).flatten(1)  # noqa: E731
-    scales = state["scales"].float()
-    if layout["method"] == "awq":
-        order = torch.tensor(_AWQ_GEMM_ORDER, device = shifts.device)
-        order = (torch.arange(0, out_features, 8, device = shifts.device)[:, None] + order).flatten()
-        codes, zeros = across(state["qweight"])[:, order], across(state["qzeros"])[:, order]
-        group = torch.arange(in_features, device = shifts.device) // layout["group_size"]
+    bits, awq = layout["bits"], layout["method"] == "awq"
+    qweight, scales = state["qweight"], state["scales"].float()
+    shifts, mask = torch.arange(0, 32, bits, device = qweight.device, dtype = torch.int32), 2 ** bits - 1
+    across = lambda x: ((x.unsqueeze(-1) >> shifts) & mask).flatten(1)[:, order]  # noqa: E731
+    order = torch.arange(out_features, device = qweight.device)
+    if awq:
+        order = order // 8 * 8 + torch.tensor(_AWQ_GEMM_ORDER, device = qweight.device).repeat(out_features // 8)
+        group = torch.arange(in_features, device = qweight.device) // layout["group_size"]
     else:
-        codes = ((state["qweight"].unsqueeze(1) >> shifts[None, :, None]) & mask).flatten(0, 1)[:in_features]
-        zeros = across(state["qzeros"])[:, :out_features]
-        # A file whose zero points are all the symmetric midpoint already holds them without the v1 offset of one.
-        if layout["offset"] and not (layout["sym"] and (zeros == 2 ** (bits - 1)).all()):
-            zeros = (zeros + 1) & mask
         group = state["g_idx"].long()
-    return ((codes - zeros[group]).float() * scales[group]).t().to(dtype).contiguous()
+    zeros = across(state["qzeros"])
+    # A file whose zero points are all the symmetric midpoint already holds them without the v1 offset of one.
+    if not awq and layout["offset"] and not (layout["sym"] and (zeros == 2 ** (bits - 1)).all()):
+        zeros = (zeros + 1) & mask
+    per_row = 1 if awq else 32 // bits  # inputs in one row of qweight
+    weight = torch.empty(shape, dtype = dtype, device = qweight.device)
+    for start in range(0, in_features, step):
+        rows, index = qweight[start // per_row : (start + step) // per_row], group[start : start + step]
+        codes = across(rows) if awq else ((rows.unsqueeze(1) >> shifts[None, :, None]) & mask).flatten(0, 1)[: len(index)]
+        weight[:, start : start + step] = ((codes - zeros[index]).float() * scales[index]).t()
+    return weight
 pass
 
 

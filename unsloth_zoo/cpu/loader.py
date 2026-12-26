@@ -4915,11 +4915,11 @@ def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
     release_mapped_tables(save_directory)
     if save_method != "lora":
         _release_rollout_packs(model)  # they would sit beside the export; the next rollout packs again
-    if save_method != "lora" and _quant_method_of(getattr(model, "config", None)) in ("gptq", "awq"):
-        # The GPU route's merge: it decodes the packed weights shard by shard, on any device.
+    # The GPU route's merge decodes the packed weights shard by shard; without an adapter it writes nothing.
+    if save_method != "lora" and hasattr(model, "merge_and_unload") and _quant_method_of(getattr(model, "config", None)) in ("gptq", "awq"):
         from unsloth_zoo.saving_utils import merge_and_overwrite_lora
         merge_and_overwrite_lora(
-            lambda name, *args, **kwargs: name, model, save_directory = save_directory,
+            lambda name, *args, **kwargs: name, model, save_directory = save_directory, token = kwargs.get("token"),
             output_dtype = grid or (torch.float32 if save_method == "merged_float32" else _merged_16bit_dtype(model)),
         )
         return
@@ -5049,7 +5049,7 @@ def _refuse_public_repo_for_private_push(repo_id, token, private):
 
 
 @contextlib.contextmanager
-def _pushes_merged(model, save_method):
+def _pushes_merged(model, save_method, token = None):
     """The model whose push_to_hub uploads the merged weights. They are streamed to disk first, before anything exists
     on the Hub, and its save_pretrained moves them into the upload folder: no merged copy of the model in RAM."""
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
@@ -5059,7 +5059,7 @@ def _pushes_merged(model, save_method):
         yield _merged_copy(model, save_method)[0]
         return
     with tempfile.TemporaryDirectory() as merged:
-        _save_merged(model, merged, save_method)
+        _save_merged(model, merged, save_method, token = token)
 
         def save_pretrained(directory, **kwargs):
             os.makedirs(directory, exist_ok = True)
@@ -5090,7 +5090,7 @@ def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16
     _refuse_public_repo_for_private_push(repo_id, token, private)
     # Branch / PR / message options shared by model and tokenizer push_to_hub on transformers 4.57 and 5.x.
     hub = {k: kwargs[k] for k in ("revision", "create_pr", "commit_message", "commit_description", "tags") if k in kwargs}
-    with _pushes_merged(self, save_method) as model:
+    with _pushes_merged(self, save_method, token) as model:
         info = model.push_to_hub(repo_id, token = token, private = private, **hub)
     pr_revision = getattr(info, "pr_revision", None)
     processor_files = _kept_processor_files(self)
@@ -5183,7 +5183,7 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     # llama-quantize refuses to requantize from q8_0, so k-quants are made from a bf16 GGUF.
     first = "bf16" if len(methods) > 1 or any(m not in direct for m in methods) else methods[0]
     grid = torch.bfloat16 if first == "bf16" and not unrounded else None
-    _save_merged(self, merged_directory, "merged_float32", grid = grid)
+    _save_merged(self, merged_directory, "merged_float32", grid = grid, token = token)
     if tokenizer is not None:
         with _left_padding_side(tokenizer, self):
             tokenizer.save_pretrained(merged_directory)

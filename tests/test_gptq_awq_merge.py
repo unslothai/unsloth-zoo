@@ -80,10 +80,10 @@ VARIANTS = {
 }
 
 
-def _checkpoint(tmp_path, quant, pack, shards = 1, mixed = False, **config):
-    """A tiny Llama with every projection packed: (LoRA model, folder, {key: tensor as a 16-bit file would hold it, float32})."""
+def _checkpoint(tmp_path, quant, pack, shards = 1, mixed = False, family = "llama", **config):
+    """A tiny model with every projection packed: (LoRA model, folder, {key: tensor as a 16-bit file would hold it, float32})."""
     H.set_offline_cpu_env()
-    spec, plain, folder = H.make_spec("llama"), str(tmp_path / "plain"), str(tmp_path / "packed")
+    spec, plain, folder = H.make_spec(family), str(tmp_path / "plain"), str(tmp_path / "packed")
     for key, value in config.items():
         setattr(spec.config, key, value)
     model = H.build_and_save_base(spec, plain, dtype = torch.bfloat16)
@@ -211,6 +211,53 @@ def test_the_cpu_save_takes_the_same_way(tmp_path, monkeypatch, name):
     peft_model.config.quantization_config = quant
     loader.save_pretrained_merged(peft_model, str(tmp_path / "out"), None, dtype = torch.float32)
     _check(peft_model, decoded, str(tmp_path / "out"), torch.float32)
+
+
+def test_the_cpu_save_without_an_adapter_still_writes_the_checkpoint(tmp_path):
+    """The merge writes nothing for a model that is no PeftModel, so the save returned with an empty folder."""
+    from unsloth_zoo.cpu import loader
+    quant, pack = VARIANTS["awq"]
+    peft_model, _, decoded = _checkpoint(tmp_path, quant, pack)
+    model = peft_model.unload()
+    model.config.quantization_config = quant
+    loader.save_pretrained_merged(model, str(tmp_path / "out"), None)
+    assert H.read_safetensors_dir(str(tmp_path / "out")).keys() == decoded.keys()
+
+
+@pytest.mark.parametrize("save", ["save_pretrained_merged", "push_to_hub_merged", "save_pretrained_gguf"])
+def test_the_cpu_saves_read_a_private_base_with_the_users_token(tmp_path, monkeypatch, save):
+    from unsloth_zoo.cpu import loader
+    quant, pack = VARIANTS["awq"]
+    peft_model, _, _ = _checkpoint(tmp_path, quant, pack)
+    peft_model.config.quantization_config = quant
+
+    def merge(*args, token = None, **kwargs):
+        raise InterruptedError(token)
+    monkeypatch.setattr(saving_utils, "merge_and_overwrite_lora", merge)
+    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a: None)
+    with pytest.raises(InterruptedError, match = "^mine$"):
+        getattr(loader, save)(peft_model, str(tmp_path / "out"), None, token = "mine")
+
+
+@pytest.mark.parametrize("name", VARIANTS)
+def test_a_layer_decoded_in_slices(name):
+    quant, pack = VARIANTS[name]
+    packed, decoded = _pack((64, 160), 0, **pack)
+    layout = {"bits": quant.get("bits", 4), **saving_utils._gptq_awq_layout(quant)[0]}
+    if layout.get("group_size", 1) < 1: layout["group_size"] = 160
+    for step in (32, 64, 1024):
+        assert torch.equal(saving_utils._decode_gptq_awq(packed, layout, (64, 160), torch.float32, step), decoded)
+
+
+def test_experts_stored_one_by_one(tmp_path):
+    """Qwen3 MoE GPTQ files hold each expert's qweight; Transformers 5 loads them as one stack."""
+    quant, pack = VARIANTS["gptq_int4_asym"]
+    peft_model, folder, decoded = _checkpoint(tmp_path, quant, pack, 2, family = "qwen3_moe")
+    assert any(".experts.0.gate_proj.weight" in k for k in decoded)
+    _merge(peft_model, folder, str(tmp_path / "out"))
+    save_file(decoded, f"{tmp_path}/plain/model.safetensors", metadata = {"format": "pt"})  # the reference a stacked model is read from
+    H.assert_merge_correct(family = "qwen3_moe", base_tensors = decoded, out_dir = str(tmp_path / "out"), save_dtype = torch.float32,
+                           adapted = H.extract_adapted(peft_model), base_dir = str(tmp_path / "plain"))
 
 
 def test_the_words_match_gptqmodel():
