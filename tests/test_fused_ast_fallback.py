@@ -306,3 +306,54 @@ def test_guarded_scale_must_precede_softcap():
         "        logits = torch.tanh(logits / 3.0) * 3.0\n        if self.logit_scale is not None:",
     )
     assert rewrite_forward_source_spliced(src) == (None, None)
+
+
+def _class(encoder_decoder = False, head = "lm_head"):
+    class _Model:
+        config_class = SimpleNamespace(is_encoder_decoder = encoder_decoder)
+
+    _Model.__init__ = _head_init if head == "lm_head" else _embed_out_init
+    return _Model
+
+
+def _head_init(self, config):
+    self.lm_head = torch.nn.Linear(H, V, bias = False)
+
+
+def _embed_out_init(self, config):
+    self.embed_out = torch.nn.Linear(H, V, bias = False)
+
+
+@pytest.mark.parametrize("src,keep", [(MAMBA, 4), (OPT_455, 0)], ids = ["mamba", "opt"])
+def test_the_last_hidden_state_is_returned_alone_when_asked(src, keep, monkeypatch):
+    new, route, returns_hidden = compiler.fused_lm_head_forward("XForCausalLM", _class(), __name__, src)
+    assert route == "ast" and returns_hidden is True
+    fused, model = _compile(new), _model(None)
+    heads = []
+    model.lm_head.register_forward_hook(lambda m, args, out: heads.append(tuple(out.shape)))
+    hidden, labels = torch.randn(2, 9, H), torch.randint(0, V, (2, 9))
+    kwargs = dict(logits_to_keep = keep) if keep else {}
+    monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "1")
+    for given in (None, labels):
+        loss, got = fused(model, hidden_states = hidden, labels = given, **kwargs)
+        assert loss is None and heads == []
+        assert torch.equal(got, hidden[:, -keep:])
+    monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "0")
+    _, logits = fused(model, hidden_states = hidden, labels = None, **kwargs)
+    assert tuple(logits.shape) == (2, keep or 9, V) and heads == [tuple(logits.shape)]
+
+
+_SOFTCAP = OPT_455.replace(".contiguous()", "\n        logits = torch.tanh(logits / self.cap) * self.cap")
+
+
+@pytest.mark.parametrize("src,cls", [
+    (COHERE_COMPASS, _class()),
+    (PP_FORMULANET, _class()),
+    (FLORENCE2, _class()),
+    (_SOFTCAP, _class()),
+    (OPT_455, _class(encoder_decoder = True)),
+    (OPT_455.replace("self.lm_head(", "self.embed_out("), _class(head = "embed_out")),
+], ids = ["scale", "aligned", "shift_labels", "softcap", "encoder_decoder", "other_head"])
+def test_logits_that_need_more_than_the_head_keep_the_old_way(src, cls):
+    new, _, returns_hidden = compiler.fused_lm_head_forward("XForCausalLM", cls, __name__, src)
+    assert returns_hidden is False and "UNSLOTH_RETURN_HIDDEN_STATES" not in new

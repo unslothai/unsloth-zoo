@@ -62,8 +62,9 @@ def test_inkling_forwards_fuse_with_the_module_softcap(entry):
     assert "self.logit_softcap(logits)" in src
     inlined = inline_softcap_modules(src, cls)
     assert statement in inlined and "self.logit_softcap(logits)" not in inlined
-    new, route, _ = compiler.fused_lm_head_forward(cls.__name__, cls, mod.__name__, src)
+    new, route, returns_hidden = compiler.fused_lm_head_forward(cls.__name__, cls, mod.__name__, src)
     assert route == "ast", route
+    assert returns_hidden and "if os.environ.get('UNSLOTH_RETURN_HIDDEN_STATES', '0') == '1':\n            logits = hidden_states\n" in new
     fused = next(line for line in new.splitlines() if "unsloth_fused_lm_head_loss(" in line)
     assert f"logit_softcapping=self.logit_softcap.{cap}" in fused
     # `vocab_size=logits.shape[-1]` would read logits the fused branch never binds.
