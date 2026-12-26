@@ -18474,6 +18474,16 @@ def markov_tree_drafter(model, original):
     bindings = _resolved_bindings(_MARKOV_TREE_CONTRACT)
     return original if bindings is None else _MarkovTreeDrafter(model, original, bindings)
 
+
+_INKLING2_DSPARK = "mlx_vlm.speculative.drafters.inkling2_dspark.dspark"
+_DRAFT_STEPS_CONTRACT = {_INKLING2_DSPARK: {"Model.draft_block": "50ae59e6348da6fb"}}
+
+
+def drafts_by_step(model) -> bool:
+    """Whether `model.draft_block` returns its sampler's tokens as its block's columns, in call order."""
+    module = _loaded_module(_INKLING2_DSPARK)
+    return module is not None and type(model) is module.Model and _resolved_bindings(_DRAFT_STEPS_CONTRACT) is not None
+
 _DFLASH = "mlx_vlm.speculative.drafters.qwen3_dflash.dflash"
 _PREDRAFT_CONTRACT = {_DFLASH: {"DFlashAttention.__call__": "38d25e361a41e018"}, "mlx_vlm.models.cache": {
     "KVCache.update_and_fetch": "c169611f253ecb9b",

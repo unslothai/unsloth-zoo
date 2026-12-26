@@ -1486,6 +1486,53 @@ def test_dspark_drafts_trees_over_its_markov_lattice_and_keeps_its_replies(qwen_
     assert not isinstance(sparse._draft, inference._MarkovTreeDrafter)
 
 
+def test_an_inkling2_dspark_round_evaluates_only_the_drafts_it_reads(inkling2, tmp_path, monkeypatch):
+    from mlx.utils import tree_map
+    from unsloth_zoo.mlx import speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+    dspark = pytest.importorskip("mlx_vlm.speculative.drafters.inkling2_dspark.dspark", reason = "this mlx-vlm has no Inkling 2 DSpark")
+    (model, ids), lm = inkling2, inkling2[0].language_model
+    mtp = dict(hidden_size = 256, intermediate_size = 128, num_hidden_layers = 2, num_attention_heads = 4, num_key_value_heads = 2,
+               head_dim = 64, markov_rank = 16, max_position_embeddings = 4096, sliding_window_size = 16, rope_theta = 10000.0,
+               rms_norm_eps = 1e-6, target_layer_ids = [1, 3, len(lm.model.layer_indices)], local_layer_ids = [0], block_size = 8,
+               markov_head_type = "rnn_hidden")
+    tiny = dspark.Model(dspark.ModelConfig.from_dict(dict(text_config = {**lm.config.to_dict(), "mtp_config": mtp})))
+    tiny.update(tree_map(lambda a: mx.random.normal(a.shape, key = mx.random.key(a.size)) * 0.5, tiny.parameters()))
+    tiny.set_dtype(mx.bfloat16)
+    drafter, dot = S._built(S.ContextDrafter, tiny, lm), tmp_path / "step.dot"
+    assert drafter._stepwise and drafter.trained_depth == 7
+    lazy = lambda a: (mx.export_to_dot(str(dot), a), "ArgReduce" in dot.read_text())[1]   # its step's argmax has not run
+    native, drafted, seen = S.ContextDrafter.draft, [], dict(extended = 0, unread = 0)
+
+    def draft(self, cache, rows, depth, target):
+        row = rows[0]
+        read, steps = row.requested_depth, row.prefetched_steps if row.prefetched is not None else None
+        out = native(self, cache, rows, depth, target)
+        drafted.append(out.tolist())
+        if steps is not None:
+            seen["extended"] += depth > read
+            seen["unread"] += len(steps) - max(read, depth)
+            assert not any(map(lazy, steps[:depth])) and all(map(lazy, steps[max(read, depth):]))
+        return out
+    monkeypatch.setattr(S.ContextDrafter, "draft", draft)
+    script = lambda: _script(("draft", 2), ("draft", 5), ("draft", 3), ("draft", 3))
+    reply = _run(model, ids[:1], 40, script(), SamplingParams(), drafter = drafter)[0]
+    assert seen["extended"] and seen["unread"]
+    stepwise, drafted[:] = list(drafted), []
+    drafter._stepwise = False
+    whole_reply = _run(model, ids[:1], 40, script(), SamplingParams(), drafter = drafter)[0]
+    assert drafted == stepwise and whole_reply == reply
+
+    # Any other draft method's block is read whole, as it may not be its sampler's tokens.
+    drafter._stepwise, own = True, drafter._draft
+    drafter._draft = lambda *args, **kwargs: own(*args, **kwargs) + 1
+    row, _ = drafter.start(ids[0], _prefill(lm, ids[0], SamplingParams(), drafter = drafter)[2], 7)
+    row.requested_depth = 2
+    drafter.prefetch([row])
+    whole = row.prefetched[:, :3].tolist()
+    assert native(drafter, [], [row], 3, None).tolist() == whole
+
+
 def test_tree_and_chain_rounds_commit_on_the_engines_stream(qwen_4bit, monkeypatch):
     from unsloth_zoo.mlx import inference
     from unsloth_zoo.mlx.generate import SamplingParams
