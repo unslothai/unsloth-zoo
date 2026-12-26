@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   mlx-smoke:
-    name: MLX install + import smoke (Apple Silicon, ${{ matrix.mlx }})
+    name: MLX install + import smoke (Apple Silicon, ${{ matrix.mlx }}, part ${{ matrix.part }})
     if: >-
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
@@ -31,6 +31,8 @@ jobs:
       fail-fast: false
       matrix:
         mlx: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["pinned", "pinned-py310", "latest"]' || '["pinned"]') }}
+        # About 25 min each on the hosted M1. In one job the suite ran into the time limit, which GitHub shows as cancelled.
+        part: [1, 2]
     # `latest` installs unsupported combinations, so it does not gate.
     continue-on-error: ${{ matrix.mlx == 'latest' }}
     steps:
@@ -93,24 +95,31 @@ jobs:
           python -c "import unsloth_zoo.mlx_cce; print('mlx_cce OK')"
 
       - name: tests/test_mlx_torch_shim_smoke.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_torch_shim_smoke.py -v
 
       - name: tests/test_mlx_rng_rewind.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_rng_rewind.py -v -rs
 
       - name: tests/test_mlx_switch_lora.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_switch_lora.py -v -rs
 
       - name: tests/test_mlx_lean_lora.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_lean_lora.py -v -rs
 
       - name: tests/test_mlx_keep_layers.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_keep_layers.py -v -rs
 
       - name: tests/test_mlx_text_only_unread.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_text_only_unread.py -v -rs
 
       - name: tests/test_mlx_compile_reports.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_compile_reports.py -v -rs
 
       - name: tests/test_mlx_cache_limit.py
@@ -120,112 +129,146 @@ jobs:
         run: python -m pytest tests/test_mlx_qwen4_published_pictures.py -v -rs
 
       - name: tests/test_mlx_batch_rows.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_batch_rows.py -v -rs
 
       - name: tests/test_mlx_save_over_source.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_save_over_source.py -v -rs
 
       - name: tests/test_qwen35_vjp_metal.py
+        if: matrix.part == 1
         # On mlx 0.32.1 this exits 139 at shutdown despite passing; the wrapper keeps pytest's code. Revert once fixed.
         run: python tests/_run_then_exit_hard.py tests/test_qwen35_vjp_metal.py -v -rs
 
       - name: tests/test_mlx_training_e2e_metal.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_training_e2e_metal.py -v -rs
 
       - name: tests/test_mlx_runtime_cce_compile.py
+        if: matrix.part == 1
         # No other workflow runs this file's Metal-only cases.
         run: python -m pytest tests/test_mlx_runtime_cce_compile.py -v -rs
 
       - name: tests/test_mlx_gkd_hidden_route.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_gkd_hidden_route.py -v -rs
 
       - name: tests/test_mlx_generate.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_generate.py -v -rs
 
       - name: tests/test_mlx_attention_metal.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_attention_metal.py -v -rs
 
       - name: tests/test_mlx_moe_metal.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_moe_metal.py -v -rs
 
       - name: tests/test_mlx_repack_metal.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_repack_metal.py -v -rs
 
       - name: tests/test_mlx_decode_metal.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_decode_metal.py -v -rs
 
       - name: tests/test_mlx_load_residency_metal.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_load_residency_metal.py -v -rs
 
       - name: tests/test_mlx_speculative_metal.py (qwen4_exp, FP verify rows, sparse drafter)
+        if: matrix.part == 2
         # Deselected cases load bf16 checkpoints this runner cannot hold.
         run: python -m pytest tests/test_mlx_speculative_metal.py -k "qwen4 or fp_verify_rows or nvfp4_verify_rows or one_pass_over_the_kv_prefix or causal_chunk_rows or one_row_sdpa_bits_where_the_vector_kernel_changes or top_candidates_chunks or sparse_drafter_engages or draft_mlp_shares or grouped_draft_head_rescore or sixteen_row_draft or attention_only_tree or attention_tree or glimmer_round or sliding_draft_prompt_capture or drops_unread_features or sized_trees_verify_a_replys" -v -rs
 
       - name: tests/test_mlx_speculative.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_speculative.py -v -rs
 
       - name: tests/test_mlx_nax_metal.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_nax_metal.py -v -rs
 
       - name: tests/test_mlx_generate_metal.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_generate_metal.py -v -rs
 
       - name: tests/test_mlx_gguf_moe_export_metal.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_gguf_moe_export_metal.py -v -rs
 
       - name: tests/test_mlx_cpt_partition_metal.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_cpt_partition_metal.py -v -rs
 
       - name: tests/test_mlx_group_by_length_metal.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_group_by_length_metal.py -v -rs
 
       - name: tests/test_mlx_pr684_full_validation_metal.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_pr684_full_validation_metal.py -v -rs
 
       - name: tests/test_mlx_quantized_optimizer_state.py
+        if: matrix.part == 2
         # Quantizer rounding differs per backend, so mlx-cpu is no substitute.
         run: python -m pytest tests/test_mlx_quantized_optimizer_state.py -v -rs
 
       - name: tests/test_mlx_neftune_quant_map.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_neftune_quant_map.py -v -rs
 
       - name: tests/test_mlx_lora_group_selection.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_lora_group_selection.py -v -rs
 
       - name: tests/test_mlx_resume_adapter_mismatch.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_resume_adapter_mismatch.py -v -rs
 
       - name: tests/test_mlx_shape_guard.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_shape_guard.py -v -rs
 
       - name: tests/test_mlx_vlm_label_masks.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_vlm_label_masks.py -v -rs
 
       - name: tests/test_mlx_vlm_video_batch.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_vlm_video_batch.py -v -rs
 
       - name: tests/test_mlx_vlm_mixed_media_metal.py
+        if: matrix.part == 2
         # Own process: test_mlx_preference.py's torch shim leaves stub-bound mlx helpers behind.
         run: python -m pytest tests/test_mlx_vlm_mixed_media_metal.py -v -rs
 
       - name: tests/test_video_reader_backends.py
+        if: matrix.part == 2
         # mlx-vlm's opencv-python is the decoder Apple Silicon users get.
         run: python -m pytest tests/test_video_reader_backends.py -v -rs
 
       - name: tests/test_mlx_batching_and_decay.py
+        if: matrix.part == 2
         # Linux covers the deselected test; importing unsloth_zoo.compiler here fails in torch's flop_counter.
         run: |
           python -m pytest tests/test_mlx_batching_and_decay.py -v -rs \
             --deselect tests/test_mlx_batching_and_decay.py::test_compiler_review_guards_are_present
 
       - name: tests/test_mlx_quantized_merge_save.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_quantized_merge_save.py -v -rs
 
       - name: tests/test_mlx_quantized_merge_save_metal.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_quantized_merge_save_metal.py -v -rs
 
       - name: tests/test_mlx_decision_metal.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_decision_metal.py -v -rs
 
       - name: tests/test_mlx_qat.py
+        if: matrix.part == 2
         run: python -m pytest tests/test_mlx_qat.py -v -rs

@@ -39,6 +39,15 @@ def test_there_are_lane_steps_to_check() -> None:
     assert len(steps) >= 2, f"only {len(steps)} lane steps found; the detector looks broken"
 
 
+def test_every_mac_test_step_runs_in_one_part() -> None:
+    """A step whose condition names no part of the matrix would be skipped for ever, and the job stays green."""
+    doc = yaml.safe_load((WORKFLOWS / "mlx-ci.yml").read_text(encoding = "utf-8"))
+    job = doc["jobs"]["mlx-smoke"]
+    conditions = {f"matrix.part == {part}" for part in job["strategy"]["matrix"]["part"]}
+    steps = {s["name"]: s.get("if") for s in job["steps"] if "pytest tests/" in s.get("run", "") or "_run_then_exit_hard" in s.get("run", "")}
+    assert set(steps.values()) == conditions, {n: c for n, c in steps.items() if c not in conditions}
+
+
 @pytest.mark.parametrize(
     "workflow,job,name,run",
     _lane_steps(),
