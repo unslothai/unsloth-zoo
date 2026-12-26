@@ -274,9 +274,9 @@ class BatchRowTables:
             mx.reset_peak_memory()  # the trainer sizes its cache by the peak, which had the tables in it
             self.read_s, self.train_s, self.steps = 0.0, 0.0, 0
             size = sum(value.nbytes for _, module, *_ in self.moved for _, value in tree_flatten(module.parameters()))
-            self.report(
-                f"Unsloth: this Mac is short of memory for this run, so {size / 1e9:.2f} GB of its embedding tables are now read "
-                "from disk, a batch's rows at a time. UNSLOTH_MLX_TRAIN_PLE_FROM_DISK=0 keeps them in memory.")
+            why = ("as UNSLOTH_MLX_TRAIN_PLE_FROM_DISK=1 asks." if self.forced else
+                   "because this Mac is short of memory for this run. UNSLOTH_MLX_TRAIN_PLE_FROM_DISK=0 keeps them in memory.")
+            self.report(f"Unsloth: {size / 1e9:.2f} GB of embedding tables are now read from disk, a batch's rows at a time, {why}")
 
     def _watched(self, read, files):
         def call(*args, **kwargs):

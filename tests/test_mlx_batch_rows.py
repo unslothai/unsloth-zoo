@@ -84,7 +84,9 @@ def test_eager_and_compiled_calls_see_the_same_rows(model):
     batches = [mx.array([[1, 5, 5, 4095], [0, 7, 9, 1]]), mx.array([[2, 3, 1000, 4095], [8, 8, 8, 0]])]
     expected, compiled = [model(ids) for ids in batches], _compiled(model, batches)
     mx.eval(expected)
-    with batch_rows.tables_on_disk(model, lambda *_: None) as moved:
+    said = []
+    with batch_rows.tables_on_disk(model, said.append) as moved:
+        assert len(said) == 1 and "FROM_DISK=1 asks" in said[0] and "short of memory" not in said[0]
         assert moved.on_disk() and isinstance(model.table, batch_rows.BatchRowEmbedding)
         step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
         for ids, rows, compiled_rows in zip(batches * 2, expected * 2, compiled * 2):
