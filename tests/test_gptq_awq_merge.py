@@ -175,6 +175,19 @@ def test_layers_with_a_bias_that_peft_holds_twice(tmp_path):
     _check(peft_model, decoded, str(tmp_path / "out"), torch.float32)
 
 
+@pytest.mark.parametrize("spelling", ["{}_features", "{}features"])  # gptqmodel, AutoGPTQ
+def test_live_layers_that_hold_the_packed_words(tmp_path, spelling):
+    peft_model, folder, decoded = _checkpoint(tmp_path, *VARIANTS["gptq_int4"])
+    for _, module in H._iter_lora_modules(peft_model):
+        linear, packed = module.base_layer, torch.nn.Module()
+        packed.register_buffer("qweight", torch.zeros(linear.in_features // 8, linear.out_features, dtype = torch.int32))
+        for side in ("in", "out"):
+            setattr(packed, spelling.format(side), getattr(linear, f"{side}_features"))
+        module.base_layer = module.quant_linear_module = packed
+    _merge(peft_model, folder, str(tmp_path / "out"))
+    _check(peft_model, decoded, str(tmp_path / "out"), torch.float32)
+
+
 def test_the_size_of_a_layer_whose_weight_only_knows_its_shape():
     from types import SimpleNamespace
     layer = SimpleNamespace(in_features = 128, out_features = 64, qweight = torch.zeros(16, 64), weight = SimpleNamespace(shape = (64, 128)))
