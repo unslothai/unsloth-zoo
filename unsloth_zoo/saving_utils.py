@@ -383,8 +383,10 @@ def create_huggingface_repo(
         method     = "",
         extra      = "unsloth",
     )
-    card = ModelCard(content)
-    card.push_to_hub(repo_id, token = token, commit_message = "Unsloth Model Card")
+    from .hub_card import keep_hub_model_card
+    if not keep_hub_model_card(api, repo_id):
+        card = ModelCard(content)
+        card.push_to_hub(repo_id, token = token, commit_message = "Unsloth Model Card")
 
     hf_api = HfApi(token = token)
     return username, repo_id, hf_api

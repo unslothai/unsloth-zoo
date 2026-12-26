@@ -39,6 +39,9 @@ def _setup(monkeypatch, existing_private):
             calls.append(("repo_info", repo_id))
             return SimpleNamespace(private = existing_private)
 
+        def file_exists(self, repo_id, filename, **kw):
+            return False
+
         def update_repo_settings(self, *a, **kw):
             calls.append(("update_repo_settings",))
 
