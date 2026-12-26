@@ -374,6 +374,12 @@ def _extract_gated_residual(hc, prefix, state_dict, quant_state_dict, get_state_
 pass
 
 
+def _is_scaled_fp8_table(table, embedding):
+    scale = getattr(embedding, "weight_scale", None)
+    return table.dtype == getattr(torch, "float8_e4m3fn", None) and isinstance(scale, torch.Tensor) and scale.numel() == 1
+pass
+
+
 def extract_qwen4_exp_layer(layer, prefix, state_dict, quant_state_dict, get_state_dict):
     """Attention, GDN and MoE go through the generic extractors."""
     # All Unsloth Zoo code licensed under LGPLv3
@@ -392,8 +398,8 @@ def extract_qwen4_exp_layer(layer, prefix, state_dict, quant_state_dict, get_sta
         table = getattr(embedding, "weight", None)
         if not isinstance(table, torch.Tensor):
             _refuse(f"cannot find vLLM's PLE n-gram table at {prefix}.ple.")
-        if table.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-            _refuse(f"vLLM stores the PLE n-gram table at {prefix}.ple in {table.dtype}; training needs it in 16-bit.")
+        if table.dtype not in (torch.bfloat16, torch.float16, torch.float32) and not _is_scaled_fp8_table(table, embedding):
+            _refuse(f"vLLM stores the PLE n-gram table at {prefix}.ple in {table.dtype}; training needs it in 16-bit or in FP8 with one scale.")
         if int(getattr(embedding, "tp_size", 1) or 1) != 1:
             _refuse("vLLM shards the PLE n-gram table across tensor-parallel ranks; fast_inference needs it whole.")
         _store(state_dict, quant_state_dict, f"{prefix}.{_QWEN4_EXP_TABLE}", table)
@@ -445,6 +451,34 @@ def _module_and_attr(root, dotted):
 pass
 
 
+def _bind_fp8_tables(new_model, tables, source):
+    """An FP8 checkpoint's n-gram table: the frozen table a normal load uses (it applies the checkpoint's scale and saves
+    the FP8 rows back), reading the rows vLLM already holds. `tables`: {parameter name: vLLM's table}."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    from .empty_model import _resolve_safetensors_index
+    from .frozen_table_store import UnslothFrozenTableEmbedding, bind_frozen_tables
+    from .temporary_patches.qwen4_exp import _NgramIds
+    weight_map = _resolve_safetensors_index(*source) if source is not None else None
+    files = sorted({file for name, file in (weight_map or {}).items() if ".ngram_embedding." in name})
+    if not files: _refuse("cannot find the checkpoint files of the FP8 PLE n-gram table.")
+    modules = {}
+    for key in tables:
+        name = key[:-len(".weight")]
+        parent, attr = _module_and_attr(new_model, name)
+        old = getattr(parent, attr)
+        module = UnslothFrozenTableEmbedding(old.num_embeddings, old.embedding_dim, dtype = old.weight.dtype, table_name = name)
+        module._unsloth_ids_of_tokens = _NgramIds.of(parent)
+        setattr(parent, attr, module)
+        modules[key] = module
+    try:
+        bind_frozen_tables(new_model, files, mode = "disk")
+        for key, module in modules.items():
+            module.frozen_table_store.share_rows(tables[key])
+    except (OSError, RuntimeError, ValueError) as error:
+        _refuse(f"cannot share vLLM's FP8 PLE n-gram table ({error})")
+pass
+
+
 @torch.no_grad()
 def install_qwen4_exp_shared_tensors(new_model, quant_state_dict, config):
     """Run after finalize, which must not move the PLE table (may be pinned host memory) or cast GDN's A_log."""
@@ -455,7 +489,7 @@ def install_qwen4_exp_shared_tensors(new_model, quant_state_dict, config):
         text_prefix, language_model = "model.language_model.", inner.language_model
     else:
         text_prefix, language_model = "model.", inner
-    installed = 0
+    installed, fp8_tables = 0, {}
     for key, value in quant_state_dict.items():
         value = unwrap(value)
         if not isinstance(value, torch.Tensor) or not key.startswith(text_prefix): continue
@@ -473,6 +507,9 @@ def install_qwen4_exp_shared_tensors(new_model, quant_state_dict, config):
             module._buffers[attr] = value
             installed += 1
             continue
+        if is_table and value.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            fp8_tables[key] = value
+            continue
         if is_table:
             rows = int(getattr(module, "num_embeddings", value.shape[0]))
             if value.shape[0] < rows or value.shape[1] != int(getattr(module, "embedding_dim", value.shape[1])):
@@ -480,6 +517,10 @@ def install_qwen4_exp_shared_tensors(new_model, quant_state_dict, config):
             value = value[:rows]
         module._parameters[attr] = torch.nn.Parameter(value, requires_grad = False)
         installed += 1
+
+    if fp8_tables:
+        _bind_fp8_tables(new_model, fp8_tables, getattr(quant_state_dict, "_unsloth_checkpoint_source", None))
+        installed += len(fp8_tables)
 
     shared = {k for k in (_storage_key(unwrap(v)) for v in quant_state_dict.values() if isinstance(unwrap(v), torch.Tensor)) if k}
     roots = [(text_prefix, language_model), ("lm_head.", getattr(new_model, "lm_head", None))]

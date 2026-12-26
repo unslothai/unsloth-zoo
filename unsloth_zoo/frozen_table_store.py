@@ -1071,6 +1071,28 @@ class FrozenTableStore:
             self._pool = None
         self._finalizer()
 
+    def share_rows(self, rows: torch.Tensor):
+        """Read from ``rows``, another holder's copy of this one-plane table (vLLM's), instead of the files. Rows past
+        the table's own (vocab padding) are ignored; the caller keeps ``rows`` unchanged."""
+        (plane,) = self.planes.values()
+        raw = rows.detach().view(torch.uint8)
+        if raw.dim() != 2 or raw.shape[0] < self.num_rows or raw.shape[1] != plane.row_bytes:
+            raise ValueError(f"Unsloth: {tuple(raw.shape)} bytes do not hold frozen table {self.name} "
+                             f"({self.num_rows} rows of {plane.row_bytes} bytes).")
+        at = _fingerprint_index(self.num_rows)
+        ours = torch.empty((at.numel(), plane.row_bytes), dtype=torch.uint8)
+        self._read_mmap(plane, at, ours)
+        if not torch.equal(raw.index_select(0, at.to(raw.device)).cpu(), ours):
+            raise ValueError(f"Unsloth: the rows given for frozen table {self.name} are not the checkpoint's.")
+        raw = raw[:self.num_rows]
+        if raw.device.type != "cpu":
+            self._device_planes = {plane.name: raw}
+            return
+        for shard in plane.shards:
+            if shard.view is not None:
+                shard.view = raw[shard.row_start:shard.row_start + shard.rows]
+        self.mode, self.reader = "ram", "mmap"  # no read ahead from the drive
+
     def __deepcopy__(self, memo):
         return self  # read-only, shared
 
