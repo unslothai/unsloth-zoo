@@ -4594,7 +4594,9 @@ def _known_batch_activations(text, tokens, hidden, flash_attention, seq_len = 0)
         per_token += _POST_NORM_BYTES_PER_TOKEN * hidden
     if seq_len > _STREAM_WIDE_ROW_TOKENS:
         mlp *= streams
-    per_token = max(mlp + per_token * streams, _ACTIVATION_BYTES_PER_TOKEN_HIDDEN * hidden * streams)
+    # NemoChonk: a floor per stream was 1.5x a measured step, so batches that fit were refused.
+    floor = hidden * (1 if kind.startswith("nemochonk") else streams)
+    per_token = max(mlp + per_token * streams, _ACTIVATION_BYTES_PER_TOKEN_HIDDEN * floor)
     if flash_attention:
         per_token += _flash_backward_bytes_per_token(text, hidden)
     if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1":

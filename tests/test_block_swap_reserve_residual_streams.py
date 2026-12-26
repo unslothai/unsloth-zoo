@@ -6,6 +6,7 @@ import types
 import pytest
 
 from unsloth_zoo.block_swap import estimate_training_reserve_bytes, residual_streams, training_step_bytes
+from unsloth_zoo.device_map_planner import _STEP_SURELY_TAKES
 
 
 def _cfg(model_type, **kw):
@@ -51,4 +52,5 @@ def test_nemochonk_reserve_covers_a_measured_step(seq_len, batch, measured):
         num_attention_heads = 16, head_dim = 256, n_routed_experts = 512, num_residual_streams = 3)
     for estimate in (training_step_bytes, estimate_training_reserve_bytes):
         assert estimate(config, seq_len, batch, flash_attention = True) >= measured * 2**30
-    assert training_step_bytes(config, seq_len, batch, flash_attention = True) <= 1.6 * measured * 2**30
+    # A batch is refused below this share of the step estimate, so one that fits must stay above it.
+    assert _STEP_SURELY_TAKES * training_step_bytes(config, seq_len, batch, flash_attention = True) < measured * 2**30
