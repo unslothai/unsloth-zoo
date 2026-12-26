@@ -3385,7 +3385,7 @@ def test_audio_merge_compacts_valid_features_per_row():
 
 
 def test_qualified_families_carry_their_probed_requirements():
-    """gemma4 floor 0.6.2: older mlx-vlm cannot load E2B's KV-shared layers (Blaizzy/mlx-vlm 1301)."""
+    """gemma4 floor 0.6.2: older mlx-vlm cannot load E2B's KV-shared layers (Blaizzy/mlx-vlm#1301)."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
     versions = mlx_utils._AudioVersions
