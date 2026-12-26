@@ -81,7 +81,7 @@ def test_values_entropies_and_gradients_match_float64(monkeypatch, device, chunk
     torch.testing.assert_close(hidden.grad.double(), exact.grad, rtol = 1e-4, atol = 1e-6)
     with torch.no_grad():
         again = fused_linear_logprobs(hidden, weight, targets, **options)
-    assert torch.equal(again, logps)  # an old policy scored without gradients starts at a ratio of exactly 1
+    assert torch.equal(again, logps)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -113,7 +113,6 @@ def test_16_bit_gradients_are_as_close_as_with_the_decoded_matrix(monkeypatch, d
         pytest.skip("no bfloat16 on this card")
     if tiled:
         monkeypatch.setattr(packed_head, "_ROW_TILE_BYTES", 128 * size[1])
-    # The large head is as spread out as a trained one: logits of about 10, not of 100.
     head, hidden, targets = _inputs("cuda", dtype, rows = (4, 64), spread = 2.0 if size[1] == H else 0.7, V = size[0], H = size[1])
     push = torch.randn(targets.shape, generator = torch.Generator().manual_seed(1)).cuda()
     exact = hidden.double().requires_grad_()
@@ -138,7 +137,6 @@ def test_other_operators_decode_the_matrix_once():
     torch.testing.assert_close(torch.nn.functional.linear(hidden, weight), hidden @ head.table.t())
     assert head.decoded_rows == V
     x = hidden.clone().requires_grad_()
-    # An entropy bonus needs the entropy's gradient, which the chunked pass does not build.
     logps, entropy = fused_linear_logprobs(x, weight, targets, return_entropy = True)
     assert entropy.requires_grad and head.decoded_rows == V
     want, want_entropy = _reference(hidden.double(), head.table, targets)

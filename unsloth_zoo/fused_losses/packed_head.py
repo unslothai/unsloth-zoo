@@ -338,7 +338,7 @@ def _chunk_logprob(z, local, m, s, q, t, d, multiply: float, divide: float, soft
     t = torch.where(inside, picked, t)
     if slope is not None:
         d = torch.where(inside, slope.gather(1, at).squeeze(1), d)
-    # The target leaves the sums: near probability 1 the difference to all tokens would be lost to rounding.
+    # Target stays out of the sums: near probability 1 the other tokens' mass would be lost to rounding.
     z = z.scatter(1, at, torch.where(inside, torch.finfo(z.dtype).min, picked).unsqueeze(1))
     new_m = torch.maximum(m, z.amax(1))
     alpha = torch.exp(m - new_m)
@@ -385,7 +385,6 @@ def _logprob_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap
     others = torch.sigmoid(gap) * known
     entropy = None
     if need_entropy:
-        # -sum p log p, with every log p taken against the maximum of its row.
         entropy = others * (torch.log(s) - q / s + torch.nn.functional.softplus(-gap)) - torch.exp(logps) * logps
     if not need_grad:
         return logps, entropy, None
@@ -404,13 +403,11 @@ def _logprob_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap
 
 
 class _PackedHeadLogprobs(torch.autograd.Function):
-    """The gradient of each row needs only that row, so the pass that scores a row also builds it."""
-
     @staticmethod
     def forward(ctx, hidden, head, targets, dtype, args, need_entropy):
         n, H = hidden.shape
         V = int(head.out_features)
-        # float16 would flush small gradients to zero, and a few rows cost nothing in float32.
+        # float16 runs as one tile: a half-precision gradient buffer would flush small values to zero.
         tile = n if dtype == torch.float16 else _row_tile(n, H, dtype, hidden.device)
         grad = None if tile >= n else torch.empty((n, H), dtype = dtype, device = hidden.device)
         logps, entropy = [], []
@@ -436,7 +433,6 @@ class _PackedHeadLogprobs(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_logps, _):
         (grad,) = ctx.saved_tensors
-        # float32 products written as the output's dtype, without a float32 copy of the matrix.
         out = torch.mul(grad, grad_logps.float().unsqueeze(1), out = torch.empty_like(grad, dtype = ctx.dtype))
         return out, None, None, None, None, None
 
@@ -444,7 +440,6 @@ class _PackedHeadLogprobs(torch.autograd.Function):
 @torch.compiler.disable
 def packed_head_logprobs(weight, hidden, targets, dtype, temperature = 1.0, logit_scale_multiply = 0.0,
                          logit_scale_divide = 0.0, logit_softcapping = 0.0, return_entropy = False):
-    """Per-row float32 log probabilities of `targets` and their entropies (no gradient) over a PackedHeadWeight."""
     PACKED_HEAD_LOGPROB_STATS["packed"] += 1
     head = weight.head
     args = (float(logit_scale_multiply or 0.0), float(logit_scale_divide or 0.0), float(logit_softcapping or 0.0),
