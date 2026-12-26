@@ -28,7 +28,7 @@ import torch
 __all__ = ["modelopt_format", "decode_modelopt_weights", "drop_modelopt_quantization_config"]
 
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-_COMPANIONS = (".weight_scale_2", ".weight_scale", ".input_scale", ".output_scale")
+_COMPANIONS = (".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".input_scale", ".output_scale")
 _KV_CACHE_SCALE = re.compile(r"\.[qkv]_scale$")
 _LOCK = threading.RLock()
 _ACTIVE = {"loads": 0, "restore": None}
@@ -38,6 +38,11 @@ def _as_dict(quant):
     if hasattr(quant, "to_dict"):
         quant = quant.to_dict()
     return quant if isinstance(quant, dict) else {}
+
+
+def _is_modelopt(quant):
+    """"modelopt_mixed" is how some MIXED_PRECISION exports spell it (Nemotron-3.5-Super-VL)."""
+    return str(quant.get("quant_method", "")).lower() in ("modelopt", "modelopt_mixed")
 
 
 def _algo(quant):
@@ -57,7 +62,7 @@ def modelopt_format(model_name, config = None, **hub_kwargs):
         for holder in (config, _as_dict(config.get("text_config"))):
             quant = _as_dict(holder.get("quantization_config"))
             if quant:
-                return _algo(quant) if str(quant.get("quant_method", "")).lower() == "modelopt" else None
+                return _algo(quant) if _is_modelopt(quant) else None
         from transformers.utils import cached_file
         path = cached_file(
             model_name, "hf_quant_config.json", _commit_hash = commit, _raise_exceptions_for_missing_entries = False,
@@ -77,7 +82,7 @@ def drop_modelopt_quantization_config(model):
     config = getattr(model, "config", None)
     for holder in (config, getattr(config, "text_config", None)):
         quant = getattr(holder, "quantization_config", None)
-        if quant is not None and str(_as_dict(quant).get("quant_method", "")).lower() == "modelopt":
+        if quant is not None and _is_modelopt(_as_dict(quant)):
             del holder.quantization_config
 
 
@@ -122,7 +127,7 @@ def _has_another_quantizer(path):
     except (OSError, ValueError):
         return False
     quants = [_as_dict(holder.get("quantization_config")) for holder in (config, _as_dict(config.get("text_config")))]
-    return any(quant and str(quant.get("quant_method", "")).lower() != "modelopt" for quant in quants)
+    return any(quant and not _is_modelopt(quant) for quant in quants)
 
 
 class _Checkpoint:
@@ -165,7 +170,11 @@ class _Checkpoint:
 
     def decode(self, key):
         stored, scale, out = self.dtype(key), self.dtype(key + "_scale"), None
-        if stored == "F8_E4M3" and scale is not None:
+        if stored == "F8_E4M3" and self.dtype(key + "_scale_inv") == "U8":
+            # MXFP8: one power of two per 32 weights, stored as its exponent + 127 (255 is NaN, which no weight uses).
+            scale = "U8"
+            out = _decode_fp8(self.read(key), torch.exp2(self.read(key + "_scale_inv").float() - 127))
+        elif stored == "F8_E4M3" and scale is not None:
             out = _decode_fp8(self.read(key), self.read(key + "_scale"))
         elif stored == "U8" and scale == "F8_E4M3" and key + "_scale_2" in self.tensors:
             out = _decode_nvfp4(self.read(key), self.read(key + "_scale"), self.read(key + "_scale_2"))

@@ -1006,6 +1006,9 @@ _GLIBC_TRIM_THRESHOLD, _GLIBC_MMAP_MAX = 128 * 1024, 65536
 _PRELOADED_ALLOCATORS = ("jemalloc", "tcmalloc", "mimalloc", "hoard", "snmalloc")
 _GLIBC_MALLOC_ENV = ("MALLOC_MMAP_MAX_", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_", "MALLOC_TOP_PAD_")
 _HEAP_REUSE_LOCK = threading.Lock()
+# Two threads that answer at once must not wrap the same layer: the second would put the first one's wrapper back at its
+# end, and the layer would stay wrapped, with its unpacked weight in RAM.
+WRAP_LOCK = threading.Lock()
 _ELIGIBLE_LOCK = threading.Lock()
 _HEAP_REUSE_DEPTH = 0
 
@@ -1148,6 +1151,26 @@ def _trim_if_idle():
         if _HEAP_REUSE_DEPTH > 0 or (_ALLOCATOR_FITTED is not None and _ALLOCATOR_FITTED[0]):
             return
         libc.malloc_trim(0)
+
+
+_TRIM_ALLOWED = [True]
+
+
+def allow_heap_trim():
+    """At the start of a rollout or a training step: each may trim once, also when free RAM stays short."""
+    _TRIM_ALLOWED[0] = not kept_beside_steps.as_before
+
+
+def _trim_reused_heap():
+    """Inside a heap reuse scope: whether malloc_trim(0) gave the system memory that nobody uses, but that counts as used."""
+    libc, _ = _heap_reuse_eligible()
+    if libc is None or not _TRIM_ALLOWED[0]:
+        return False
+    with _HEAP_REUSE_LOCK:
+        if _HEAP_REUSE_DEPTH == 0 and not (_ALLOCATOR_FITTED is not None and _ALLOCATOR_FITTED[0]):
+            return False
+        _TRIM_ALLOWED[0] = False
+        return libc.malloc_trim(0) == 1
 
 
 def _schedule_heap_trim():
@@ -1317,7 +1340,8 @@ _PROC_SELF_CGROUP = "/proc/self/cgroup"
 
 
 def _cgroup_memory_headroom():
-    """Min memory.max - memory.current over cgroup v2 and ancestors; None if no finite limit."""
+    """Min memory.max - memory.current over cgroup v2 and ancestors; None if no finite limit. Files read once and not
+    used since (inactive_file, such as the model file) are no use: the kernel drops them before it ends a process."""
     try:
         with open(_PROC_SELF_CGROUP) as f:
             path = next((line.split(":", 2)[2].strip() for line in f if line.startswith("0::")), None)
@@ -1338,7 +1362,12 @@ def _cgroup_memory_headroom():
                 continue
             with open(os.path.join(base, "memory.current")) as f:
                 used = int(f.read())
-            room = max(0, int(limit) - used)
+            try:
+                with open(os.path.join(base, "memory.stat")) as f:
+                    used -= next((int(line.split()[1]) for line in f if line.startswith("inactive_file ")), 0)
+            except OSError:
+                pass
+            room = max(0, int(limit) - max(0, used))
         except (OSError, ValueError):
             continue  # not mounted here (container without a cgroup namespace) or the root, which has no limit
         headroom = room if headroom is None else min(headroom, room)
@@ -1376,6 +1405,200 @@ def available_ram():
     except Exception:
         pass
     return available
+
+
+_COPY_RESERVE_MAX, _TRAINING_RESERVE_MAX, _COPY_RESERVE_MIN, _COPY_RESERVE_SHARE = 2 << 30, 3 << 30, 1 << 30, 0.2
+_COPY_GIVE_BACK = 3 << 29  # 1.5 GB
+_FEW_COPIES = 0.1  # of the wanted bytes
+
+
+def _usable_ram():
+    from unsloth_zoo.memory_budget import host_memory_bytes
+    return host_memory_bytes()[0]
+
+
+def _reserve(most):
+    try:
+        return int(min(most, max(_COPY_RESERVE_MIN, _COPY_RESERVE_SHARE * _usable_ram())))
+    except Exception:
+        return most
+
+
+def copy_ram_reserve():
+    """Bytes that weights kept for rollouts leave free: 1.6 GB on an 8 GB laptop, 2 GB from 10 GB of RAM on. More would
+    cost RAM instead of saving it: the temporary float32 copy that replaces them is twice as large."""
+    return _reserve(_COPY_RESERVE_MAX)
+
+
+def training_ram_reserve():
+    """Bytes that weights kept for training leave free at the peak of a step: 1.6 GB on an 8 GB laptop, at most 3 GB."""
+    return _reserve(_TRAINING_RESERVE_MAX)
+
+
+def room_for_copies(share, held = 0, available = None, temporary = False):
+    """Bytes for second copies of frozen weights; a ``temporary`` one, gone after the rollout, leaves 1 GB free."""
+    available = available_ram() if available is None else available
+    if available is None:
+        return 0
+    world = _local_world_size()  # every training process on this host reads the same free RAM
+    reserve = min(_COPY_RESERVE_MIN, copy_ram_reserve()) if temporary else copy_ram_reserve()
+    return max(0, min(share * (available / world + held) - held, (available - reserve) / world))
+
+
+def room_for(wanted, read):
+    """The room ``read()`` finds; if ``wanted`` bytes do not fit, once more after the unused heap went to the system."""
+    room = read()
+    return read() if room < wanted and _trim_reused_heap() else room
+
+
+def _step_leaves():
+    """Bytes that a training step should leave free at its lowest moment: 0.5 GB with 4 GB of RAM, 1 GB from 10 GB on."""
+    return copy_ram_reserve() // 2
+
+
+class _KeptBesideSteps:
+    """Free RAM before a rollout does not tell what the training after it needs. Where RAM is tight, the lowest free RAM
+    of each training step is noted, without its rollout: a GRPO trainer generates inside of the step. The next rollout
+    keeps as many layers as would have left the training ``_step_leaves()``. In the same way the lowest free RAM of a
+    rollout decides how much the next one may unpack for its own length.
+
+    If hardly any copy fits (``_FEW_COPIES``), all of this costs more than it saves. Until the training ends, copies are
+    then made ``as_before`` it existed: all or none, within their share of the free RAM, and they stay."""
+
+    def __init__(self):
+        self.watcher = None
+        self.reset()
+
+    def reset(self, training = False):
+        self._stop()
+        self.training = training
+        self.low, self.new, self.partial, self.in_step = None, True, False, False
+        self.expected, self.futile = None, False
+        self.rollout_low, self.unpacked, self.depth, self.as_before = None, 0, 0, False
+
+    def _stop(self):
+        watcher, self.watcher = self.watcher, None
+        if watcher is not None:
+            watcher.close()
+        return watcher
+
+    def _watch_if_tight(self, every = 0.05):
+        """Some layers did not fit, or it starts with less than twice the RAM that copies leave free."""
+        if self.as_before:
+            return False
+        available = None if self.partial else available_ram()
+        if self.partial or available is not None and available < 2 * copy_ram_reserve():
+            _trim_reused_heap()  # the rollout's freed copies would count as used in the readings
+            from .kept_weights import _Room
+            self.watcher = _Room(every)
+            self.watcher.watch()
+        return self.watcher is not None
+
+    def start_step(self):
+        self._stop()
+        self.in_step = True
+        self._watch_step()
+
+    def _watch_step(self):
+        if not self._watch_if_tight() and self.new:
+            self.low = None
+
+    def end_step(self):
+        self.in_step, watcher = False, self._stop()
+        if watcher is not None:
+            self.note(watcher.low)
+
+    def start_rollout(self):
+        self.depth += 1
+        if self.depth > 1:  # PEFT's generate calls the model's
+            return
+        self._stop()
+        self.as_before &= self.training
+        if self.in_step:
+            self._watch_if_tight(0.25)  # what a rollout unpacks stays until its end
+        self.new, self.partial = True, False
+
+    def end_rollout(self):
+        self.depth = max(0, self.depth - 1)
+        if self.depth:
+            return
+        watcher = self._stop()
+        self.rollout_low = None if watcher is None else watcher.low
+        if self.in_step:
+            allow_heap_trim()
+            self._watch_step()
+
+    def temporary_room(self, room):
+        """Of the ``room`` for weights unpacked for one rollout, what would have left the last one ``_step_leaves()``."""
+        if self.rollout_low is None:
+            return room
+        return max(0, min(room, self.unpacked + (self.rollout_low - _step_leaves()) / _local_world_size()))
+
+    def note(self, low):  # gradient accumulation: several steps between two rollouts
+        self.low = low if self.new else min(self.low, low)
+        self.new = False
+        if self.expected is not None and low < self.expected:
+            self.futile = True  # something else took the RAM of the dropped copies: dropping more only costs time
+        self.expected = None
+
+    def changed(self, size):
+        """Copies of ``size`` bytes were made, or dropped if negative, since that step: by each local process."""
+        size *= _local_world_size()
+        if self.low is not None:
+            self.low -= size
+        if self.rollout_low is not None:
+            self.rollout_low -= size
+
+    def room(self, room):
+        return room if self.low is None else max(0, min(room, (self.low - _step_leaves()) / _local_world_size()))
+
+    def fitting(self, missing, held, room, partly = True, partly_before = False):
+        """The layers of ``missing``, (layer, bytes), that get a copy beside ``held`` bytes: all or none if not
+        ``partly``. ``room(temporary)`` reads the room for them, with only 1 GB left free if ``temporary``."""
+        wanted = sum(size for _, size in missing)
+
+        def fit(left, partly):
+            found = set()
+            for layer, size in missing if partly or wanted <= left else ():
+                if size <= left:
+                    left -= size
+                    found.add(layer)
+            return found, sum(size for layer, size in missing if layer in found)
+        if not self.as_before:
+            found, made = fit(self.room(room_for(wanted, lambda: room(False))), partly)
+            self.partial |= made < wanted
+            # A single one, the output layer, decides only before the first measured step: it is also dropped first.
+            if held + made < _FEW_COPIES * (held + wanted) and \
+                    (len(missing) > 1 or self.low is None and wanted <= room(True)):
+                self._stop()
+                self.as_before, self.low, self.rollout_low, _TRIM_ALLOWED[0] = True, None, None, False
+        if self.as_before:
+            found, made = fit(room(True), partly and partly_before)
+        self.changed(made)
+        return found
+
+    def shrink(self, modules, drop):
+        """Drops copies, the last layer first, until the last step would have left enough."""
+        if self.low is None or self.futile:
+            return
+        before = self.low
+        for module in reversed(modules):
+            if self.low >= _step_leaves():
+                break
+            self.changed(-drop(module))
+        if self.low > before:
+            self.expected = (before + self.low) / 2
+
+
+kept_beside_steps = _KeptBesideSteps()
+
+
+def ram_is_short():
+    """Free RAM fell since the copies were made: they are given back. Always under the reserve, or copies churn."""
+    if kept_beside_steps.as_before:
+        return False
+    line = min(_COPY_GIVE_BACK, 0.9 * copy_ram_reserve())
+    return room_for(line, lambda: line if (available := available_ram()) is None else available) < line
 
 
 def cpu_capabilities():
