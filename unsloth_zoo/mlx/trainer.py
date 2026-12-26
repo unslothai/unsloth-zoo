@@ -511,6 +511,7 @@ def _mlx_declared_iterable_length(dataset):
 
 from unsloth_zoo.datasets_video_reader import patch_datasets_missing_video_reader
 from .utils import (
+    compile_step,
     live_state,
     _config_get,
     is_mlx_norm_parameter_path,
@@ -6675,8 +6676,9 @@ class MLXTrainer:
                 _compile_setup_error = None
                 _compile_setup_abort = None
                 try:
-                    _compiled_local_grad_step = reads_batch_rows(model, _recomputing(mx.compile(
+                    _compiled_local_grad_step = reads_batch_rows(model, _recomputing(compile_step(
                         _local_grad_step,
+                        model,
                         inputs=_compile_state,
                         outputs=_compile_state,
                     ), _compile_state))
@@ -6737,7 +6739,7 @@ class MLXTrainer:
                     _compile_scope = "ddp_local_grad"
             else:
                 try:
-                    step_fn = reads_batch_rows(model, _recomputing(mx.compile(step_fn, inputs=state, outputs=state), state))
+                    step_fn = reads_batch_rows(model, _recomputing(compile_step(step_fn, model, inputs=state, outputs=state), state))
                 except (ValueError, RuntimeError, TypeError) as e:
                     if not _compile_fallback_allowed():
                         _strict_compile_error(e)
