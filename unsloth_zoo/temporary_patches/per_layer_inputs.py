@@ -14,10 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Gemma 3n and Gemma 4 E2B / E4B: the model takes `per_layer_inputs[:, :, i, :]` in front of layer i. Autograd answers each
-of these reads with a zero tensor of the full size [batch, tokens, layers, width] that holds one layer's gradient, and adds
-them all up: E4B with 42 layers fills and adds 42 such tensors per step. Read as slices of one `unbind`, the gradients are
-stacked once. Same values, bit for bit."""
+"""Gemma 3n and Gemma 4 E2B / E4B read `per_layer_inputs[:, :, i, :]` per layer, and autograd answers each read with a
+full-size zero tensor and adds them all up. As slices of one `unbind` the gradients are stacked once, bit for bit the same."""
 
 import functools
 
@@ -32,7 +30,7 @@ _ALL = slice(None)
 
 
 class _PerLayerInputs:
-    """`tensor`, whose `[:, :, i, :]` is slice i of one unbind. Everything else is asked of the tensor."""
+    """`tensor`, but `[:, :, i, :]` is slice i of one unbind."""
 
     __slots__ = ("tensor", "slices")
 
@@ -40,8 +38,13 @@ class _PerLayerInputs:
         self.tensor, self.slices = tensor, tensor.unbind(2)
 
     def __getitem__(self, key):
-        if isinstance(key, tuple) and len(key) == 4 and type(key[2]) is int and key[:2] == (_ALL, _ALL) and key[3] == _ALL:
-            return self.slices[key[2]]
+        if isinstance(key, tuple) and len(key) == 4 and type(key[1]) is slice and key[0] == _ALL and key[3] == _ALL:
+            if type(key[2]) is int and key[1] == _ALL:
+                return self.slices[key[2]]
+            if key[2] == _ALL:
+                # Transformers >= 5.23 slices the tokens in front of the KV-shared layers, in training down to all of them.
+                tensor = self.tensor[key]
+                return self if tensor.shape == self.tensor.shape else _PerLayerInputs(tensor)
         return self.tensor[key]
 
     def __getattr__(self, name):
@@ -59,7 +62,7 @@ def _read_as_slices(original):
     @functools.wraps(original)
     def project_per_layer_inputs(self, inputs_embeds, per_layer_inputs = None, *args, **kwargs):
         out = original(self, inputs_embeds, per_layer_inputs, *args, **kwargs)
-        # Without per_layer_inputs the caller mixes them in itself (pipeline parallel): it needs the plain tensor.
+        # Without per_layer_inputs the caller (pipeline parallel) mixes them in itself.
         if (
             per_layer_inputs is None or type(out) is not torch.Tensor or out.dim() != 4 or not out.requires_grad
             or torch.compiler.is_compiling()

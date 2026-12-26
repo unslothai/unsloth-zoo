@@ -16,31 +16,15 @@
 
 """Gemma 3n / Gemma 4 E2B, E4B: the gradient of the per-layer inputs is stacked once instead of added up per layer."""
 
-import contextlib
 import importlib
 
 import pytest
 import torch
-from torch.utils._python_dispatch import TorchDispatchMode
 
 pytest.importorskip("transformers")
 from unsloth_zoo.temporary_patches import per_layer_inputs as P
 
 LAYERS, WIDTH, TOKENS = 6, 16, 24
-
-
-class _FullSize(TorchDispatchMode):
-    """Counts the results as large as all layers' inputs together."""
-
-    def __init__(self):
-        super().__init__()
-        self.adds = 0
-
-    def __torch_dispatch__(self, func, types, args = (), kwargs = None):
-        out = func(*args, **(kwargs or {}))
-        if isinstance(out, torch.Tensor) and tuple(out.shape) == (2, TOKENS, LAYERS, WIDTH):
-            self.adds += func.overloadpacket.__name__ in ("add", "add_")
-        return out
 
 
 def _model(family, name):
@@ -52,7 +36,7 @@ def _model(family, name):
     kwargs = dict(
         vocab_size = 64, vocab_size_per_layer_input = 64, hidden_size = 32, hidden_size_per_layer_input = WIDTH,
         intermediate_size = 64, num_hidden_layers = LAYERS, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 16,
-        layer_types = ["sliding_attention", "full_attention"] * (LAYERS // 2), num_kv_shared_layers = 0,
+        layer_types = ["sliding_attention", "full_attention"] * (LAYERS // 2), num_kv_shared_layers = 2,
     )
     if family == "gemma3n":
         kwargs.update(intermediate_size = [64] * LAYERS, activation_sparsity_pattern = [0.0] * LAYERS, laurel_rank = 4)
@@ -70,29 +54,27 @@ def _step(model, checkpointing):
         model.gradient_checkpointing_disable()
     ids = torch.arange(2 * TOKENS).view(2, TOKENS) % 63 + 1
     out = model(input_ids = ids, use_cache = False).last_hidden_state
-    count = _FullSize()
-    # Unsloth's attention takes another path under a dispatch mode, so a non-reentrant replay would not match.
-    with contextlib.nullcontext() if checkpointing == "non-reentrant" else count:
+    with torch.profiler.profile(activities = [torch.profiler.ProfilerActivity.CPU]) as profile:
         out.square().mean().backward()
-    return out.detach(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}, count.adds
+    reads = sum(event.name == "aten::select_backward" for event in profile.events())
+    return out.detach(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}, reads
 
 
 @pytest.mark.parametrize("checkpointing", [None, "reentrant", "non-reentrant"])
 @pytest.mark.parametrize("family, name", [("gemma4", "Gemma4TextModel"), ("gemma3n", "Gemma3nTextModel")])
-def test_same_gradients_without_an_addition_per_layer(family, name, checkpointing, monkeypatch):
+def test_same_gradients_without_a_full_size_tensor_per_layer(family, name, checkpointing, monkeypatch):
     cls, model = _model(family, name)
     P.patch_per_layer_input_gradient()
     patched = cls.__dict__["project_per_layer_inputs"]
     assert patched._unsloth_slices
     _step(model, checkpointing)  # Gemma 3n: the first step differs from all later ones in the last bit, also without this
-    out, grads, adds = _step(model, checkpointing)
+    out, grads, reads = _step(model, checkpointing)
     monkeypatch.setattr(cls, "project_per_layer_inputs", patched.__wrapped__)
-    before, expected, adds_before = _step(model, checkpointing)
+    before, expected, reads_before = _step(model, checkpointing)
     assert torch.equal(out, before)
     assert grads.keys() == expected.keys() and any("per_layer_model_projection" in n for n in grads)
     assert all(torch.equal(grads[n], expected[n]) for n in grads)
-    if checkpointing != "non-reentrant":
-        assert adds_before - adds == LAYERS - 1  # what is left belongs to the norm in front
+    assert reads_before - reads == LAYERS
 
 
 def test_everything_but_the_layer_slices_is_the_tensor():
@@ -104,10 +86,22 @@ def test_everything_but_the_layer_slices_is_the_tensor():
     assert torch.equal(torch.cat([x, x]), torch.cat([tensor, tensor]))
 
 
+def test_a_slice_of_the_tokens_keeps_the_layer_slices():
+    tensor, grads = torch.randn(2, 5, 3, 4, requires_grad = True), []
+    x = P._PerLayerInputs(tensor * 1)
+    assert x[:, slice(0, None), :, :] is x
+    for inputs in (x, tensor * 1):
+        part = inputs[:, slice(-2, None), :, :]
+        assert type(part) is type(inputs) and part.shape == (2, 2, 3, 4)
+        loss = sum((inputs[:, :, i, :].sum() + (part[:, :, i, :] ** 2).sum()) * (i + 1) for i in range(3))
+        grads.append(torch.autograd.grad(loss, tensor)[0])
+    assert torch.equal(*grads)
+
+
 def test_plain_tensor_where_nothing_is_gained():
     project = P._read_as_slices(lambda self, embeds, rows = None: embeds * 1)
     embeds, rows = torch.randn(2, 5, 3, 4), torch.zeros(1)
-    assert type(project(None, embeds, rows)) is torch.Tensor  # no gradient: generation, evaluation
+    assert type(project(None, embeds, rows)) is torch.Tensor
     embeds.requires_grad_(True)
-    assert type(project(None, embeds)) is torch.Tensor  # the caller adds the per-layer rows itself
+    assert type(project(None, embeds)) is torch.Tensor
     assert type(project(None, embeds, rows)) is P._PerLayerInputs
