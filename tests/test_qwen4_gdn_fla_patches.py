@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Dense Qwen4 (modeling_qwen4) gets Triton GDN causal_conv1d (with seq_idx) and vendored FLA repair/l2norm."""
-
 import importlib
 import importlib.machinery
 import inspect
@@ -47,7 +45,6 @@ def _per_document(x, w, b, act, seq_idx):
 
 
 def test_qwen4_registered_and_repaired_across_gdn_and_fla(monkeypatch):
-    # Exercise both modeling_qwen4 and unsloth_compiled_module_qwen4 across all transformers versions.
     def stock_conv(hidden_states, weight, bias = None, activation = None, **kwargs):
         if kwargs.get("seq_idx") is not None:
             raise TypeError("stock torch causal_conv1d fallback rejects seq_idx")
@@ -170,7 +167,6 @@ def test_real_transformers_qwen4_hub_repair_conv_rebind_and_fp16_l2norm(monkeypa
     y16.sum().backward()
     torch.testing.assert_close(y16.float(), torch.tensor([[0.6, 0.8]]), atol = 2e-3, rtol = 2e-3)
 
-    # Verify _repair_kernel_hub_closures repairs pre-imported modeling_qwen4 in place.
     def sentinel_fla(q, k, v, g, beta = None, **kwargs):
         return "sentinel_fla", None
 
