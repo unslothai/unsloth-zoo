@@ -912,7 +912,8 @@ def test_generation_prompt_and_reply_can_open_different_parts():
 
 @pytest.mark.parametrize("last", [False, True])
 @pytest.mark.parametrize("sequential", [False, True])
-def test_text_tool_wrapper_after_assistant_eos(last, sequential):
+@pytest.mark.parametrize("explicit", [False, True])
+def test_text_tool_wrapper_after_assistant_eos(last, sequential, explicit):
     tok = _tokenizer(("<user>", "<bot>", "<end>"))
     tok.eos_token = "<end>"
     tok.chat_template = (
@@ -932,10 +933,11 @@ def test_text_tool_wrapper_after_assistant_eos(last, sequential):
         {"role": "assistant", "content": "Final"},
     ]
     earlier = "Call<end>" + ("Again<end>" if sequential else "")
-    assert _auto_loss(tok, messages, last_response_only = last) == ("" if last else earlier) + "Final<end>"
+    parts = dict(instruction_part = "<user>", response_part = "<bot>") if explicit else {}
+    assert _auto_loss(tok, messages, last_response_only = last, **parts) == ("" if last else earlier) + "Final<end>"
     text = tok.apply_chat_template(messages, tokenize = False).split("Result2")[0] + "Result2"
     ids = tok(text, add_special_tokens = False).input_ids
-    mask = train_on_responses_only(None, tokenizer = tok, return_function = True)
+    mask = train_on_responses_only(None, tokenizer = tok, return_function = True, **parts)
     assert tok.decode([i for i in mask({"input_ids": [ids]})["labels"][0] if i != -100]) == earlier
 
 
