@@ -482,6 +482,34 @@ def test_a_renamed_tensor_is_copied_and_not_loaded(tmp_path, monkeypatch):
     assert mx.array_equal(saved["model.visual.patch.weight"], moved.transpose(0, 4, 1, 2, 3))
 
 
+def test_the_gguf_renames_hold_one_tensor_at_a_time_and_a_few_rows_of_a_large_table(tmp_path, monkeypatch):
+    """They held a whole file, 5.5 GB for Gemma 4 E2B, and could not load its largest table on an 8 GB Mac."""
+    from unsloth_zoo.mlx import utils
+
+    names = [f"language_model.model.layers.{i}.weight" for i in range(8)] + ["language_model.model.embed.weight"]
+    want = {name: mx.random.normal((8192 if "embed" in name else 512, 512), key=mx.random.key(i)).astype(mx.bfloat16)
+            for i, name in enumerate(names)}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), want)
+    (tmp_path / "config.json").write_text("{}")
+    layer, table = want[names[0]].nbytes, want[names[-1]].nbytes
+
+    def sanitize(weights):
+        return {name.replace("model.language_model.", "language_model.model."): value for name, value in weights.items()}
+
+    monkeypatch.setattr(utils, "_SAVED_AT_ONCE", table // 2)
+    monkeypatch.setattr(utils, "_build_mlx_vlm_sanitize_pipelines", lambda *args, **kwargs: [[("model", sanitize)]])
+    monkeypatch.setattr(utils, "_apply_mlx_vlm_sanitizers", lambda pipeline, weights: {
+        name: mx.array(value) for name, value in sanitize(weights).items()})
+    mx.clear_cache()
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    utils._prepare_mlx_gguf_export_directory(tmp_path, norm_offsets={})
+    assert mx.get_peak_memory() - before < 4 * layer
+    saved = mx.load(str(tmp_path / "model.safetensors"))
+    assert all(mx.array_equal(saved[name.replace("language_model.model.", "model.language_model.")], value) for name, value in want.items())
+    assert len(saved) == len(want)
+
+
 def test_a_merged_save_writes_a_tensor_over_2_gb(tmp_path):
     """Its bytes do not fit the int32 of one dimension: gemma-3-27b's embedding in 16-bit is 2.8 GB."""
     from unsloth_zoo.mlx.utils import _save_model_files

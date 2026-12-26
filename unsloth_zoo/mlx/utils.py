@@ -17066,6 +17066,13 @@ def _rewrite_mlx_vlm_tensor_for_gguf(name, tensor, sanitize_steps, norm_offset=1
     if not _has_vlm_gguf_rewrite_candidate(name, tensor):
         return name, tensor, False
 
+    if len(getattr(tensor, "shape", ())) == 2 and tensor.nbytes > _SAVED_AT_ONCE:
+        # Only its name can change. A few rows tell: whole, a table can be over Metal's largest buffer.
+        rows = mx.random.normal((8, tensor.shape[1]), key=mx.random.key(0)).astype(tensor.dtype)
+        new_name, _, changed = _rewrite_mlx_vlm_tensor_for_gguf(name, rows, sanitize_steps, norm_offset)
+        if changed:
+            return new_name, tensor, True
+
     for candidate_name in _vlm_gguf_name_candidates(name):
         for candidate_tensor in _vlm_gguf_tensor_candidates(
             name, tensor, norm_offset
@@ -17411,10 +17418,11 @@ def _prepare_mlx_gguf_export_directory(
     # Left for the MoE pass, which finds them by the model's own names.
     held = (_mlx_experts_to_split(model, files) if sanitize_steps else None) or ()
     for file in files:
-        tensors = mx.load(str(file))
-        updated = {}
+        tensors, unread = mx.load(str(file)), mx.load(str(file))
+        updated, copied = {}, []
         file_rewritten = 0
-        for name, tensor in tensors.items():
+        for name in list(tensors):
+            tensor = tensors.pop(name)
             if name in held or _NGRAM_PARTS in name:
                 updated[name] = tensor
                 continue
@@ -17444,14 +17452,17 @@ def _prepare_mlx_gguf_export_directory(
                 for candidate in _vlm_gguf_layout_candidates(name, original_tensor)
             ):
                 relaid_out.add(new_name)
+            if tensor is original_tensor:
+                tensor = unread[name]  # the comparisons above read the other one
+                copied.append(name)
             updated[new_name] = tensor
             name_map[name] = new_name
             file_rewritten += int(changed)
         if file_rewritten:
             # Beside the source, which is read while this is written.
             tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
-            copies = _copied_tensors(file, [name for name, value in tensors.items() if updated[name_map[name]] is value])
-            tensors.clear()
+            unread.clear()
+            copies = _copied_tensors(file, copied)
             _write_safetensors(tmp_file, updated, {name_map[name]: copy for name, copy in copies.items()})
             os.replace(tmp_file, file)
             rewritten += file_rewritten
