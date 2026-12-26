@@ -393,10 +393,11 @@ QWEN4_VISION = dict(depth=1, hidden_size=32, intermediate_size=64, out_hidden_si
 
 
 @pytest.mark.parametrize("stated_parts", [4, 128])  # one n-gram table per hash head, as in the published 4-bit repo: fewer parts than stated
-def test_qwen4_export_has_the_names_the_converter_reads(tmp_path, stated_parts):
+@pytest.mark.parametrize("text_only", [False, True])
+def test_qwen4_export_has_the_names_the_converter_reads(tmp_path, stated_parts, text_only):
     from mlx_simulation import mlx_is_simulated
     if mlx_is_simulated():
-        pytest.skip("Requires native MLX")
+        pytest.skip(reason="the simulated mlx has no real sanitize to replay")
     qwen4 = pytest.importorskip("mlx_vlm.models.qwen4_moe")
     from unsloth_zoo.mlx import loader, utils
 
@@ -404,14 +405,15 @@ def test_qwen4_export_has_the_names_the_converter_reads(tmp_path, stated_parts):
     loader._ensure_qwen4_mlx_lm_layout("qwen4_moe")
     config = qwen4.ModelConfig(text_config=qwen4.TextConfig(**QWEN4), vision_config=qwen4.VisionConfig(**QWEN4_VISION), model_type="qwen4_moe")
     model = qwen4.Model(config)
+    model._unsloth_text_only_vlm = text_only
     params = {name: mx.random.normal(value.shape) if value.dtype == mx.float32 else value
-              for name, value in tree_flatten(model.parameters())}
+              for name, value in tree_flatten(model.parameters()) if not (text_only and name.startswith("vision_tower."))}
     mx.save_safetensors(str(tmp_path / "model.safetensors"), params)
     model._config = dict(model_type="qwen4_moe", text_config=dict(QWEN4, split_ngram_parts=stated_parts), vision_config=QWEN4_VISION)
     (tmp_path / "config.json").write_text(json.dumps(model._config))
 
     moved = set()
-    utils._prepare_mlx_gguf_export_directory(tmp_path, model=model, norm_offsets={}, relaid_out=moved)
+    utils._prepare_mlx_gguf_export_directory(tmp_path, model=model, replay_sanitizers=utils._is_vlm_model(model), norm_offsets={}, relaid_out=moved)
     utils._prepare_moe_gguf_export_directory(tmp_path, model=model, source_norm_offsets={}, source_layouts=moved)
     exported = mx.load(str(tmp_path / "model.safetensors"))
     assert not [name for name in exported if "switch_mlp" in name or ".shards." in name]
