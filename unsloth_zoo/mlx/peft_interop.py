@@ -203,6 +203,18 @@ def _effective_scale(cfg, module_path, rank):
     return float(alpha) / float(denom)
 
 
+def _matches_module_path(cand, name):
+    """True when ``cand`` equals ``name`` or contains ``name`` on dot-delimited segment boundaries."""
+    if not name:
+        return False
+    return (
+        cand == name
+        or cand.endswith("." + name)
+        or cand.startswith(name + ".")
+        or ("." + name + ".") in cand
+    )
+
+
 def group_peft_lora_pairs(tensors, cfg=None):
     """Split raw PEFT tensors into (pairs, full_state, rejected)."""
     cfg = cfg or {}
@@ -210,11 +222,8 @@ def group_peft_lora_pairs(tensors, cfg=None):
 
     def _m2s_hit(cand):
         for m2s in m2s_paths:
-            if cand.endswith(m2s):
+            if _matches_module_path(cand, m2s):
                 return m2s
-            for j, ch in enumerate(cand):
-                if ch == "." and cand[:j].endswith(m2s):
-                    return m2s
         return None
 
     pairs = {}
@@ -261,7 +270,10 @@ def group_peft_lora_pairs(tensors, cfg=None):
             for _marker in (".modules_to_save", ".original_module"):
                 _idx = fs_path.find(_marker)
                 if _idx > 0 and _m2s_hit(fs_path[:_idx]) is not None:
-                    _rem = fs_path[_idx + len(_marker):].lstrip(".")
+                    _after = fs_path[_idx + len(_marker):]
+                    if _after and not _after.startswith("."):
+                        continue
+                    _rem = _after.lstrip(".")
                     if _rem and "." in _rem:
                         rejected[key] = (
                             "wrapper-internal duplicate of a composite "
@@ -335,13 +347,9 @@ def group_peft_lora_pairs(tensors, cfg=None):
     ]
 
     def _name_credited(name):
-        for cand in _m2s_snapshot_paths:
-            if cand.endswith(name):
-                return True
-            for j, ch in enumerate(cand):
-                if ch == "." and cand[:j].endswith(name):
-                    return True
-        return False
+        return any(
+            _matches_module_path(cand, name) for cand in _m2s_snapshot_paths
+        )
 
     for _name in sorted(m2s_paths):
         if not _name_credited(_name):
