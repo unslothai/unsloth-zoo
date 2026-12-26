@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU full finetuning of bfloat16 weights: the embedding gradient of a token seen many times in a batch is its float32
-sum, rounded once. torch adds it up in bfloat16, which stops growing."""
+"""torch sums a repeated token's embedding gradient in bfloat16, which stops growing."""
 
 import functools
 import io
@@ -31,7 +17,6 @@ IDS = torch.randint(0, 8, (4, 4096), generator = torch.Generator().manual_seed(0
 
 
 class Scaled(torch.nn.Embedding):
-    """Gemma's scaled word embedding."""
 
     def forward(self, input_ids):
         return super().forward(input_ids) * 2
@@ -53,7 +38,7 @@ def _embedding(cls = torch.nn.Embedding, padding_idx = None):
 
 
 def _gradient(module, ids = IDS):
-    """Half of every row's gradient is common to its token, as the updates of a frequent token are."""
+    """Half of each row's gradient is shared per token, as for a frequent token's updates."""
     torch.manual_seed(1)
     grad = (torch.randn(VOCAB, WIDTH)[ids] + torch.randn(*ids.shape, WIDTH)).to(torch.bfloat16) * 1e-3
     module.weight.grad = None

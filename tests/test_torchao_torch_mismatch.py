@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A torchao built for a newer torch must give a readable error from the Unpack guard in temporary_patches/utils.py, not
-a bare Exception naming neither package; the cases pin what the branch must catch, leave alone and never raise on."""
 
 import ast
 from pathlib import Path
@@ -27,7 +11,7 @@ UTILS = (Path(__file__).resolve().parents[1] / "unsloth_zoo"
 
 
 def _load_helpers():
-    """Exec just the two helpers: importing the module would run the guard under test, which raises on a broken install before any assertion runs."""
+    """Importing the module runs the guard under test, which raises on a broken install."""
     tree = ast.parse(UTILS.read_text(encoding="utf-8"))
     wanted = {"_torchao_is_newer_than_torch", "_torchao_torch_mismatch_message"}
     ns: dict = {}
@@ -66,7 +50,7 @@ def test_the_other_torchao_symbols(sym):
 
 
 def test_the_unpack_move_is_left_alone():
-    """It sits beside the Unpack branch; swallowing that hides a different bug."""
+    """Swallowing the Unpack move here would hide a different bug."""
     assert looks_like(
         "cannot import name 'Unpack' from 'transformers.processing_utils'"
     ) is False
@@ -98,7 +82,6 @@ def test_the_message_names_both_versions():
 
 
 def test_the_message_survives_missing_metadata(monkeypatch):
-    """Version lookup is best-effort: it must not raise a second exception."""
     import importlib.metadata as md
     monkeypatch.setattr(md, "version",
                         lambda *_a, **_k: (_ for _ in ()).throw(Exception("no")))
@@ -107,7 +90,6 @@ def test_the_message_survives_missing_metadata(monkeypatch):
 
 
 def test_the_branch_runs_before_the_generic_reraise():
-    """Placed after `raise Exception(e)` it would never be reached."""
     src = UTILS.read_text(encoding="utf-8")
     guard = src.index("_torchao_is_newer_than_torch(e)")
     generic = src.index('elif "Unpack" not in e:')

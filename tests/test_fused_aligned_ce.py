@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Fused CE for position-aligned labels (seq2seq heads); fixtures are verbatim upstream loss regions."""
 
 import inspect
 import os
@@ -37,11 +22,11 @@ from unsloth_zoo.fused_losses.forward_install import _can_fuse_loss, _fuses_mode
 
 @pytest.fixture(autouse = True, scope = "module")
 def _reset_dynamo():
-    # Reset so bias/shift-specialized compiled chunks don't count toward later modules' recompile limit.
+    # Keeps these compiled chunks from counting toward later modules' recompile limit.
     yield
     torch._dynamo.reset()
 
-# transformers 5.18 BartForConditionalGeneration (also Bart, BigBirdPegasus, Blenderbot* 5.4+).
+# transformers 5.18 BartForConditionalGeneration.
 BART = """
     def forward(self, outputs=None, labels=None, **kwargs):
         lm_logits = self.lm_head(outputs[0])
@@ -56,7 +41,7 @@ BART = """
         return masked_lm_loss, lm_logits
 """
 
-# transformers 5.18 MarianMTModel (MBart, Mvp, LED use the same one-line bias with vocab_size).
+# transformers 5.18 MarianMTModel.
 MARIAN = """
     def forward(self, outputs=None, labels=None, **kwargs):
         lm_logits = self.lm_head(outputs[0]) + self.final_logits_bias
@@ -69,7 +54,7 @@ MARIAN = """
         return masked_lm_loss, lm_logits
 """
 
-# transformers 5.18 T5ForConditionalGeneration (MT5, UMT5, LongT5 alike).
+# transformers 5.18 T5ForConditionalGeneration.
 T5 = """
     def forward(self, sequence_output=None, labels=None, **kwargs):
         if self.config.scale_decoder_outputs:
@@ -115,7 +100,7 @@ TROCR = """
         return loss, logits
 """
 
-# transformers 5.x BartForCausalLM (MBart, PLBart, Marian, Pegasus, Blenderbot* wrappers alike).
+# transformers 5.x BartForCausalLM.
 BART_CAUSAL = """
     def forward(self, hidden_states=None, labels=None, logits_to_keep=0, **kwargs):
         # Only compute necessary logits
@@ -144,7 +129,7 @@ MOONSHINE_513 = """
         return loss, logits
 """
 
-# transformers 5.15+ CohereAsrForConditionalGeneration (Canary 5.17+ alike): biased head.
+# transformers 5.15+ CohereAsrForConditionalGeneration: biased head.
 COHERE_ASR = """
     def forward(self, outputs=None, labels=None, **kwargs):
         logits = self.proj_out(outputs.last_hidden_state)
@@ -163,7 +148,7 @@ COHERE_ASR = """
         return loss, logits
 """
 
-# transformers 4.55 .. 5.12.1 MoonshineForConditionalGeneration: stock shifts, so it must stay out.
+# transformers 4.55 .. 5.12.1 Moonshine: stock shifts, so it must stay out.
 MOONSHINE_CAUSAL = """
     def forward(self, outputs=None, labels=None, **kwargs):
         logits = self.proj_out(outputs.last_hidden_state)
@@ -175,7 +160,7 @@ MOONSHINE_CAUSAL = """
         return loss, logits
 """
 
-# name -> (source, input keyword, head, class name used for the compiler admission rule)
+# name -> (source, input keyword, head, class name for compiler admission)
 FIXTURES = {
     "bart": (BART, "outputs", "lm_head", "BartForConditionalGeneration"),
     "marian": (MARIAN, "outputs", "lm_head", "MarianMTModel"),
@@ -258,7 +243,6 @@ def test_rewrite_parses_and_hook_is_unchanged(name):
     new, cap = rewrite_forward_source_spliced(src)
     assert new is not None and cap.head_attr == head and cap.aligned_target
     assert "unsloth_fused_lm_head_loss(" in new
-    # The import hook never takes these shapes.
     assert rewrite_forward_source(textwrap.dedent(src)) == (None, None)
 
 
@@ -281,7 +265,7 @@ def test_fused_matches_original(name, monkeypatch):
     original, fused = _compile(src), _compile(rewrite_forward_source_spliced(src)[0])
     model, labels = _model(), _labels()
     if name != "cohere_asr":
-        del model.loss_function  # Legacy aligned CE does not consult this attribute.
+        del model.loss_function
     ref = _run(original, model, name, labels)
     out = _run(fused, model, name, labels)
     assert out[1] is EMPTY_LOGITS
@@ -302,7 +286,6 @@ def test_fused_matches_original(name, monkeypatch):
 
 @pytest.mark.parametrize("name", ["bart", "t5", "whisper", "cohere_asr"])
 def test_wrong_shift_is_detected(name, monkeypatch):
-    # A causal shift on aligned targets must change the loss, so the parity test above can fail.
     monkeypatch.delenv("UNSLOTH_RETURN_LOGITS", raising = False)
     src = FIXTURES[name][0]
     new = rewrite_forward_source_spliced(src)[0]
@@ -330,7 +313,7 @@ def test_dropped_bias_is_detected(name, monkeypatch):
 
 @pytest.mark.parametrize("name", BIASED)
 def test_bias_promotion_under_bf16_autocast(name, monkeypatch):
-    # Stock adds the fp32 buffer to bf16 logits (-> fp32); folding it into the bf16 matmul differs.
+    # Stock promotes to fp32 with the fp32 bias; folding it into the bf16 matmul differs.
     monkeypatch.delenv("UNSLOTH_RETURN_LOGITS", raising = False)
     src = FIXTURES[name][0]
     original, fused = _compile(src), _compile(rewrite_forward_source_spliced(src)[0])

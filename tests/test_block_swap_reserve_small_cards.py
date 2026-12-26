@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""The training reserve offload_layers = "auto" plans with: 2048 rows of logits, or, where that refuses the load, the
-logits the fused loss really builds plus a margin. No GPU needed."""
 
 import os
 import sys
@@ -65,8 +50,7 @@ def test_logits_are_charged_at_the_chunk_the_fused_loss_builds(monkeypatch):
     assert got < 1.2 * GiB
 
 
-# Memory the allocator reserved over the loaded weights in Gemma-3-4B QLoRA steps (rank 16, 2048 tokens, RTX 3090): batch
-# 1 measured with a 4-bit base, 2 and 4 from runs with an int8 base, less what int8 added at batch 1.
+# Allocator reserve over weights, Gemma-3-4B QLoRA: batch 1 on 4-bit, 2 and 4 derived from int8 runs.
 @pytest.mark.parametrize("batch, reserved", [(1, 0.99), (2, 1.41), (4, 2.14)])
 def test_the_reserve_keeps_a_margin_over_the_measured_step(batch, reserved):
     lora = 29_802_496 * 10  # rank 16 on every language linear: weight, gradient, 8-bit Adam state
@@ -177,8 +161,7 @@ GEMMA3 = {
 QWEN3_8B = _shape("qwen3", 4096, 12288, 32, 128, 151936)
 
 
-# Memory a QLoRA step (rank 16, 2048 tokens, 8-bit Adam) took besides the weights, in GiB: Gemma-3 on RTX 4090, Qwen3-8B
-# on L4 (flash attention backward) and T4.
+# GiB a QLoRA step (rank 16, 2048 tokens, 8-bit Adam) took besides the weights.
 @pytest.mark.parametrize("config, batch, lora, flash, measured", [
     (GEMMA3["1B"], 4, 13.0e6, True, 1.06),
     (GEMMA3["4B"], 1, 29.8e6, True, 0.62), (GEMMA3["4B"], 2, 29.8e6, True, 1.06), (GEMMA3["4B"], 4, 29.8e6, True, 1.94),

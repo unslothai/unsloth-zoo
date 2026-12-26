@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A transport failure on a single-segment id must not read as absent: only the huggingface_hub 1.16+ guard raises a
-bare ValueError with its wording; on 1.0-1.15 a bare ValueError can come off a live socket, and on 0.x a transport
-failure can surface as a ValueError subclass."""
 
 import http.server
 import inspect
@@ -33,11 +16,11 @@ from unsloth_zoo import saving_utils
 
 try:
     from huggingface_hub.errors import HfUriError
-except ImportError:      # huggingface_hub < 1.0 has no hf:// URI parser
+except ImportError:
     HfUriError = None
 
 def _hub_has_single_segment_guard():
-    """Whether the resolver refuses a slashless id before sending a request; feature-detected, since the major version does not answer it (guard first in 1.16.0)."""
+    """The major version does not reveal the guard, which first appears in 1.16.0."""
     try:
         source = inspect.getsource(huggingface_hub.HfFileSystem.resolve_path)
     except Exception:
@@ -48,7 +31,7 @@ def _hub_has_single_segment_guard():
 _HUB_HAS_SINGLE_SEGMENT_GUARD = _hub_has_single_segment_guard()
 
 
-# The exact text 1.24.0 uses, so these tests describe the real rejection.
+# Exact text from huggingface_hub 1.24.0.
 _REJECTION_MESSAGE = (
     "Repository id must be 'namespace/name', got 'gpt2'. "
     "Single-segment ids (e.g. 'gpt2') are no longer supported."
@@ -64,12 +47,10 @@ def _patch_ls(monkeypatch, side_effect):
 
 
 def _requests_json_decode_error():
-    """requests JSONDecodeError on a non-JSON body (0.36.2) is a ValueError and OSError but not FileNotFoundError, so it reaches the ValueError catch."""
     return requests.exceptions.JSONDecodeError("Expecting value", "<html>", 0)
 
 
 def _stdlib_json_decode_error():
-    """What httpx (huggingface_hub 1.x) raises for the same body."""
     return json.JSONDecodeError("Expecting value", "<html>", 0)
 
 
@@ -82,7 +63,6 @@ _SUBCLASS_TRANSPORT_ERRORS = [
 @pytest.mark.parametrize("make_error", _SUBCLASS_TRANSPORT_ERRORS)
 @pytest.mark.parametrize("name", ["gpt2", "bert-base-uncased", "distilgpt2"])
 def test_json_decode_error_on_single_segment_id_raises(monkeypatch, make_error, name):
-    """A proxy mangling the response body is a connectivity failure; on 0.x it lands on a slashless name, so answering False would silently hide it."""
     error = make_error()
     assert isinstance(error, ValueError), "premise: it reaches the ValueError catch"
     _patch_ls(monkeypatch, error)
@@ -106,7 +86,6 @@ def test_json_decode_error_never_answers_false(monkeypatch, make_error):
 def test_determine_base_model_source_propagates_single_segment_transport_error(
     monkeypatch, make_error,
 ):
-    """determine_base_model_source must raise rather than return (None, ...), since merge_and_overwrite_lora turns that into a merge that writes nothing."""
     _patch_ls(monkeypatch, make_error())
     monkeypatch.setattr(saving_utils, "check_local_model_exists", lambda path: None)
     with pytest.raises(RuntimeError):
@@ -115,26 +94,22 @@ def test_determine_base_model_source_propagates_single_segment_transport_error(
 
 @pytest.mark.parametrize("name", ["gpt2", "bert-base-uncased", "distilgpt2"])
 def test_single_segment_rejection_still_reports_absent(monkeypatch, name):
-    """1.16+ rejects these ids before opening a socket, so the check stays False and callers fall through to their local priorities."""
     message = _REJECTION_MESSAGE.replace("gpt2", name)
     _patch_ls(monkeypatch, ValueError(message))
     assert saving_utils.check_hf_model_exists(name) is False
 
 
 def test_single_segment_rejection_is_recognised_by_its_message(monkeypatch):
-    """The message is recognised on 0.x too, so a backported guard would not report a phantom connectivity failure."""
     assert saving_utils._is_single_segment_id_rejection("gpt2", ValueError(_REJECTION_MESSAGE))
 
 
 @pytest.mark.parametrize("name", ["hf://gpt2", "hf://bert-base-uncased"])
 def test_a_single_segment_id_wearing_the_uri_scheme_is_still_absent(monkeypatch, name):
-    """Strip hf:// before counting slashes: hf://gpt2 must not read as a connectivity failure."""
     _patch_ls(monkeypatch, ValueError(_REJECTION_MESSAGE))
     assert saving_utils.check_hf_model_exists(name) is False
 
 
 def test_the_uri_scheme_does_not_smuggle_a_transport_failure_past_the_check(monkeypatch):
-    """Stripping the scheme must not make bare ValueErrors that are not id rejections count as absent; a transport failure must still raise."""
     _patch_ls(monkeypatch, ValueError("Connection reset by peer"))
     with pytest.raises(RuntimeError):
         saving_utils.check_hf_model_exists("hf://gpt2")
@@ -152,13 +127,11 @@ def test_a_revision_suffix_is_still_addressed_as_a_repo(name):
 
 @pytest.mark.parametrize("name", ["./base@old", "/abs/base@old", "~/base@old", "a/b/c@old"])
 def test_a_revision_suffix_does_not_launder_a_filesystem_path(name):
-    """Splitting on `@` must not turn a path into a repo id."""
     assert saving_utils._is_hub_repo_id(name) is False
 
 
 @pytest.mark.parametrize("name", ["gpt2@main", "hf://gpt2@main", "bert-base-uncased@main"])
 def test_a_single_segment_id_keeps_its_revision(name):
-    """A revision on a single-segment id (gpt2@main) must survive the split, which must not require one slash; on 1.16+ its rejection must not read as connectivity."""
     assert saving_utils._is_hub_repo_id(name) is True
 
 
@@ -167,7 +140,6 @@ def test_a_single_segment_id_keeps_its_revision(name):
     "hf://models/openai-community/gpt2@main",
 ])
 def test_an_explicit_typed_model_uri_tracks_what_the_parser_does(name):
-    """Under hf://, models/namespace/name is the typed form but resolves only on some releases, so classification must equal the probed capability, not always strip."""
     supported = saving_utils._hub_addresses_typed_model_uris()
     assert saving_utils._is_hub_repo_id(name) is supported
 
@@ -179,7 +151,7 @@ def test_an_explicit_typed_model_uri_tracks_what_the_parser_does(name):
 ])
 @pytest.mark.parametrize("capability", [False, True])
 def test_a_bare_models_prefix_stays_a_local_path(monkeypatch, name, capability):
-    """A bare models/ prefix stays a local path (what a Trainer writes) under both capability answers; stripping it would send a local base to the Hub."""
+    """Stripping a Trainer's bare models/ prefix would send a local base to the Hub."""
     monkeypatch.setattr(
         saving_utils, "_hub_addresses_typed_model_uris", lambda: capability,
     )
@@ -187,13 +159,12 @@ def test_a_bare_models_prefix_stays_a_local_path(monkeypatch, name, capability):
 
 
 def test_the_capability_probe_asks_about_the_resolver_not_just_the_parser(monkeypatch):
-    """The probe must ask the resolver, not just parse_hf_uri: models/ resolves only from 1.16.0, though parse_hf_uri
-    exists from 1.15, so a parser-only probe would claim support on 1.15."""
+    """models/ resolves only from 1.16.0 but parse_hf_uri exists from 1.15, so probe the resolver."""
     if "models/" in tuple(getattr(huggingface_hub.constants,
                                   "REPO_TYPES_URL_PREFIXES", {}).values()):
         pytest.skip("this release advertises models/ in the prefix table")
 
-    # The parser is injected on every version so the cell discriminates whatever is installed; the real parse_hf_uri would be vacuous on 0.x.
+    # The real parse_hf_uri would make this vacuous on 0.x.
     import types
     stub = types.ModuleType("huggingface_hub.utils._hf_uris")
 
@@ -207,7 +178,6 @@ def test_the_capability_probe_asks_about_the_resolver_not_just_the_parser(monkey
     monkeypatch.setitem(sys.modules, "huggingface_hub.utils._hf_uris", stub)
 
     def resolver_without_the_parser(self, path, revision = None):
-        # References no URI parser: the 1.15 and 0.x shape.
         raise AssertionError("never called")
 
     monkeypatch.setattr(
@@ -219,7 +189,7 @@ def test_the_capability_probe_asks_about_the_resolver_not_just_the_parser(monkey
     )
 
     def resolver_with_the_parser(self, path, revision = None):
-        # The capability probe reads the code object, so parse_hf_uri must be referenced for real; a mention in a comment must not count.
+        # The probe reads the code object, so parse_hf_uri must be really referenced.
         parse_hf_uri  # noqa: F821
         raise AssertionError("never called")
 
@@ -234,7 +204,6 @@ def test_the_capability_probe_asks_about_the_resolver_not_just_the_parser(monkey
     "/models/org/repo", "./models/org/repo", "~/models/org/repo", "models/a/b/c",
 ])
 def test_the_typed_prefix_never_launders_a_path(monkeypatch, name):
-    """Even forced on, models/a/b/c stays a path: parse_hf_uri would read it as repo a/b."""
     monkeypatch.setattr(saving_utils, "_hub_addresses_typed_model_uris", lambda: True)
     assert saving_utils._is_hub_repo_id(name) is False
 
@@ -243,7 +212,6 @@ def test_the_typed_prefix_never_launders_a_path(monkeypatch, name):
     "datasets/stanfordnlp/imdb", "spaces/org/demo", "kernels/org/k",
 ])
 def test_repo_types_that_cannot_be_a_base_model_stay_rejected(monkeypatch, name):
-    """Dataset, Space and kernel ids resolve too but are rejected on purpose: none can be the base model of a LoRA merge."""
     monkeypatch.setattr(saving_utils, "_hub_addresses_typed_model_uris", lambda: True)
     assert saving_utils._is_hub_repo_id(name) is False
 
@@ -254,7 +222,6 @@ def test_repo_types_that_cannot_be_a_base_model_stay_rejected(monkeypatch, name)
     pytest.param("hf://gpt2/",                   "gpt2",                  id = "single-segment"),
 ])
 def test_a_trailing_slash_on_an_hf_uri_is_not_depth(given, expected):
-    """A trailing slash on hf://org/repo/ is not depth: resolve_path normalizes it to repo org/repo with an empty path, so ls addresses the repository."""
     assert saving_utils._as_hub_addressed(given) == expected
     assert saving_utils._is_hub_repo_id(given) is True
 
@@ -265,12 +232,10 @@ def test_a_trailing_slash_on_an_hf_uri_is_not_depth(given, expected):
     "outputs/nested/mymodel/",
 ])
 def test_a_trailing_slash_without_the_scheme_still_reads_as_a_directory(given):
-    """Only hf:// makes a trailing slash a Hub root; bare outputs/mymodel/ stays local."""
     assert saving_utils._is_hub_repo_id(given) is False
 
 
 def test_a_root_uri_is_probed_rather_than_reported_absent(monkeypatch):
-    """The root hf:// URI must be probed: a depth rule on the trailing slash would report an existing repo absent with no Hub round trip to disagree."""
     seen = []
 
     def fake_ls(self, path, detail = True, **kwargs):
@@ -286,7 +251,6 @@ def test_a_root_uri_is_probed_rather_than_reported_absent(monkeypatch):
 
 @pytest.mark.parametrize("save_method", ["merged_4bit", "forced_merged_4bit", "merged_16bit", None])
 def test_an_at_sign_in_a_local_directory_changes_nothing(monkeypatch, tmp_path, save_method):
-    """Local outputs/my@model must behave like a plain one-slash directory, not be sent to the Hub."""
     import huggingface_hub as _hub
 
     def _local_nf4(directory):
@@ -320,21 +284,20 @@ def test_an_at_sign_in_a_local_directory_changes_nothing(monkeypatch, tmp_path, 
 
 @pytest.mark.parametrize("name", ["gpt2@main", "hf://gpt2@main"])
 def test_a_revisioned_single_segment_id_is_absent_not_unreachable(monkeypatch, name):
-    """1.25.1 names the whole gpt2@main in its rejection, so the classifier must strip the revision before counting segments or it reads a transport failure."""
+    """1.25.1 names gpt2@main in its rejection, so strip the revision before counting segments."""
     message = _REJECTION_MESSAGE.replace("gpt2", "gpt2@main", 1)
     _patch_ls(monkeypatch, ValueError(message))
     assert saving_utils.check_hf_model_exists(name) is False
 
 
 def test_rejection_message_on_a_namespaced_name_still_raises(monkeypatch):
-    """namespace/name is addressable on every supported version, so a rejection message naming it is a real failure and must still raise."""
     _patch_ls(monkeypatch, ValueError(_REJECTION_MESSAGE))
     with pytest.raises(RuntimeError):
         saving_utils.check_hf_model_exists("openai-community/gpt2")
 
 
 def test_a_bare_valueerror_with_no_rejection_wording_always_raises(monkeypatch):
-    """Bare ValueError without guard wording must raise: 1.0-1.15 live sockets raise one too."""
+    """huggingface_hub 1.0-1.15 live sockets raise bare ValueError too."""
     _patch_ls(monkeypatch, ValueError("boom"))
     with pytest.raises(RuntimeError) as excinfo:
         saving_utils.check_hf_model_exists("gpt2")
@@ -343,7 +306,7 @@ def test_a_bare_valueerror_with_no_rejection_wording_always_raises(monkeypatch):
 
 
 def test_classification_never_consults_the_installed_version(monkeypatch):
-    """Classify by message alone, not __version__: a version check hid the 1.0-1.15 gap."""
+    """Classify by message, not __version__: a version check hid the 1.0-1.15 gap."""
     _patch_ls(monkeypatch, ValueError(_REJECTION_MESSAGE))
     assert saving_utils.check_hf_model_exists("gpt2") is False
 
@@ -360,14 +323,12 @@ def test_classification_never_consults_the_installed_version(monkeypatch):
 
 @pytest.mark.skipif(HfUriError is None, reason = "huggingface_hub < 1.0 has no HfUriError")
 def test_hf_uri_error_is_still_absent_not_transport(monkeypatch):
-    """HfUriError subclasses ValueError but is an id error matched by type in the absent set, so it never reaches the transport branch."""
     _patch_ls(monkeypatch, HfUriError("hf://gpt2", "Invalid HF URI 'hf://gpt2'"))
     assert saving_utils.check_hf_model_exists("gpt2") is False
 
 
 @pytest.mark.parametrize("name", ["gpt2", "bert-base-uncased", "distilgpt2"])
 def test_listable_single_segment_id_still_returns_true(monkeypatch, name):
-    """A listable single-segment id still returns True: 0.36.2 lists gpt2; the narrowing lives only in the except branch, so no True became False."""
     _patch_ls(monkeypatch, [
         {"name": f"{name}/model.safetensors"},
         {"name": f"{name}/config.json"},
@@ -376,7 +337,6 @@ def test_listable_single_segment_id_still_returns_true(monkeypatch, name):
 
 
 def test_absent_single_segment_id_still_returns_false(monkeypatch):
-    """0.x answers NotImplementedError for a slashless name with no canonical repo behind it; that is still absent, with no exception raised."""
     _patch_ls(monkeypatch, NotImplementedError("Access to repositories lists is not implemented."))
     assert saving_utils.check_hf_model_exists("definitely-not-a-real-model-xyz") is False
 
@@ -388,7 +348,6 @@ def test_offline_mode_on_a_single_segment_id_raises(monkeypatch):
 
 
 class _GarbageHandler(http.server.BaseHTTPRequestHandler):
-    """200 with HTML, which is what a captive portal does to an API call."""
 
     _BODY = b"<html><body>proxy error: not json at all</body></html>"
 
@@ -427,7 +386,6 @@ def garbage_endpoint():
              "so no transport failure can reach that branch on this version",
 )
 def test_real_proxy_failure_on_a_single_segment_id_raises(monkeypatch, garbage_endpoint):
-    """No stubbed exception: a real socket, a real 200 and a body the client cannot parse, as a captive proxy would send."""
     base_fs = saving_utils.HfFileSystem
 
     class _PinnedEndpoint(base_fs):

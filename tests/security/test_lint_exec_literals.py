@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Tests scripts/lint_exec_literals.py (coarse by design): new non-literal exec/eval/compile fails CI; the baseline must not hide new call sites."""
-
 from __future__ import annotations
 
 import importlib.util
@@ -63,7 +61,7 @@ def test_a_written_out_value_is_left_alone(tmp_path, description):
 
 
 def test_a_notebook_cell_is_read_as_python(tmp_path):
-    """The notebooks in this repository are the maintained source, not the .py files."""
+    """The repo's notebooks are the maintained source, not the .py files."""
     sample = tmp_path / "demo.ipynb"
     sample.write_text(json.dumps({
         "cells": [
@@ -78,7 +76,7 @@ def test_a_notebook_cell_is_read_as_python(tmp_path):
 
 
 def test_a_magic_line_does_not_shift_the_reported_line_number(tmp_path):
-    """A `%magic` is blanked rather than dropped, so the number still points at the cell."""
+    """A %magic line is blanked, not dropped, to keep cell line numbers."""
     sample = tmp_path / "demo.ipynb"
     sample.write_text(json.dumps({
         "cells": [{"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [],
@@ -109,7 +107,7 @@ _REMEDIES = {
 
 
 def test_the_baseline_matches_the_tree_it_was_recorded_against():
-    """A stale baseline entry re-permits whatever later lands on that digest; the failure must name the stale entry, not a nameless gate failure."""
+    """A stale baseline entry re-permits whatever later lands on that digest."""
     proc = subprocess.run(
         [sys.executable, str(SCRIPT)], capture_output = True, text = True, cwd = SCRIPT.parents[1]
     )
@@ -133,7 +131,6 @@ def test_the_baseline_matches_the_tree_it_was_recorded_against():
 
 
 def test_the_gate_fails_on_a_call_the_baseline_does_not_have(tmp_path):
-    """The point of the gate: a new site is a build failure, not a note."""
     sample = tmp_path / "new_offender.py"
     sample.write_text('def f(n):\n    exec(f"import {n}")\n')
     proc = subprocess.run(
@@ -145,7 +142,6 @@ def test_the_gate_fails_on_a_call_the_baseline_does_not_have(tmp_path):
 
 
 def test_the_digest_follows_what_is_passed_rather_than_where_it_sits(tmp_path):
-    """Moving a call must not churn the baseline; changing its argument must."""
     module = _module()
     moved = _findings(tmp_path, 'import os\n\n\ndef f(n):\n    exec(f"import {n}")\n', "a.py")
     same = _findings(tmp_path, 'def f(n):\n    exec(f"import {n}")\n', "a.py")
@@ -156,7 +152,6 @@ def test_the_digest_follows_what_is_passed_rather_than_where_it_sits(tmp_path):
 
 
 def test_the_self_test_is_wired_into_ci():
-    """Guards the guard: an unrun gate is not a gate."""
     workflow = (SCRIPT.parents[1] / ".github" / "workflows" / "lint-ci.yml").read_text(
         encoding = "utf-8"
     )
@@ -165,7 +160,6 @@ def test_the_self_test_is_wired_into_ci():
 
 
 def test_the_baseline_targets_still_exist():
-    """A target that resolves to nothing means the gate covers less than it claims."""
     document = json.loads(BASELINE.read_text(encoding = "utf-8"))
     root = SCRIPT.parents[1]
     missing = [t for t in document["targets"] if not (root / t).exists()]
@@ -173,7 +167,6 @@ def test_the_baseline_targets_still_exist():
 
 
 def test_update_keeps_the_justifications_that_are_already_there(tmp_path, monkeypatch):
-    """Rebuilding the list from scratch is how a reviewed entry becomes unreviewed."""
     module = _module()
     sample = tmp_path / "held.py"
     sample.write_text('def f(n):\n    exec(f"import {n}")\n')
@@ -197,7 +190,6 @@ def test_update_keeps_the_justifications_that_are_already_there(tmp_path, monkey
 
 
 def test_an_entry_with_no_justification_fails_the_gate(tmp_path, monkeypatch):
-    """A recorded call that nobody explained is not a reviewed call."""
     module = _module()
     sample = tmp_path / "held.py"
     sample.write_text('def f(n):\n    exec(f"import {n}")\n')
@@ -213,7 +205,6 @@ def test_an_entry_with_no_justification_fails_the_gate(tmp_path, monkeypatch):
 
 
 def test_every_baseline_entry_carries_a_reason():
-    """The committed baseline, not a synthetic one."""
     document = json.loads(BASELINE.read_text(encoding = "utf-8"))
     bare = [e["file"] for e in document["entries"] if not e.get("reason") or e["reason"] == "REVIEW ME"]
     assert not bare, bare

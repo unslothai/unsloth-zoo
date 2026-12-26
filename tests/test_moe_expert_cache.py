@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""UNSLOTH_MOE_EXPERT_CACHE budget logic with a simulated device memory (CPU tensors, mocked mem_get_info).
-
-The budget is fixed after ARM_AFTER_STEPS optimizer steps (note_training_step) from the measured reserved peak:
-capacity - peak - margin - SLACK_BYTES, filled with the stacks decoded most often."""
 import pytest
 import torch
 
@@ -37,7 +20,6 @@ class FakeParam:
 
 @pytest.fixture
 def mem(monkeypatch):
-    """total 40 GiB, the step peak and free memory set by the test; cached bytes are taken from free."""
     state = {"total": 40 * GiB, "peak": 20 * GiB, "free_base": 20 * GiB}
 
     def fake_mem(device):
@@ -56,7 +38,7 @@ def mem(monkeypatch):
 
 
 def stack(gib):
-    # A CPU stand-in whose element count encodes the size; storage is tiny via expand.
+    # expand fakes the size: the element count encodes GiB while storage stays tiny.
     t = torch.zeros(1, dtype = torch.bfloat16).expand(int(gib * GiB // 2))
     return t
 
@@ -67,7 +49,6 @@ def steps(n = None):
 
 
 def run(params, stacks, measured_calls = None):
-    """Measured steps (each param decoded measured_calls[i] times), arming, then one decode of each."""
     for i, (p, w) in enumerate(zip(params, stacks)):
         for _ in range(1 if measured_calls is None else measured_calls[i]):
             ec.expert_cache_offer(p, w)
@@ -96,7 +77,7 @@ def test_kill_switch_beats_the_class_default(mem, monkeypatch):
     assert ec.expert_cache_lookup(p) is None and not ec._SIZES
     monkeypatch.delenv("UNSLOTH_MOE_EXPERT_CACHE")
     assert ec.default_requested(p) and ec._mode(p) == float("inf")
-    assert ec._mode(FakeParam()) is None   # untagged stacks stay off
+    assert ec._mode(FakeParam()) is None
 
 
 def test_class_default_needs_a_large_linux_cuda_card(monkeypatch):
@@ -126,7 +107,7 @@ def test_nothing_cached_while_measuring(mem):
     mem["free_base"] = 40 * GiB
     p = FakeParam()
     w = stack(1)
-    for _ in range(10):                      # many decodes, but no optimizer step yet
+    for _ in range(10):
         ec.expert_cache_offer(p, w)
         assert ec.expert_cache_lookup(p) is None
     steps(ec.ARM_AFTER_STEPS - 1)
@@ -149,14 +130,13 @@ def test_arm_steps_env(mem, monkeypatch):
 
 
 def test_budget_is_capacity_minus_measured_peak_minus_margin_and_slack(mem):
-    # budget = 40 - 20 - max(1, 2) - 1 = 17 GiB: five 3 GiB stacks fit, the sixth and seventh are not planned.
     params = [FakeParam() for _ in range(7)]
     stacks = [stack(3) for _ in params]
-    mem["free_base"] = 40 * GiB    # plenty free right now: only the peak-based budget limits
+    mem["free_base"] = 40 * GiB
     run(params, stacks)
     plan = ec._PLAN[-1]
     assert plan["budget"] == 17 * GiB and len(plan["keys"]) == 5
-    mem["peak"] = 20 * GiB + ec._cached_bytes()      # later peaks include the cache: inside budget, no change
+    mem["peak"] = 20 * GiB + ec._cached_bytes()      # Later peaks include the cache.
     steps(1)
     hits = [ec.expert_cache_lookup(p) is not None for p in params]
     assert hits == [True] * 5 + [False] * 2
@@ -164,18 +144,16 @@ def test_budget_is_capacity_minus_measured_peak_minus_margin_and_slack(mem):
 
 
 def test_peak_of_the_kept_step_is_what_counts(mem):
-    # The second measured step (checkpoint keep planned) peaks higher than the first: the budget uses the later peak.
     p = FakeParam()
     ec.expert_cache_offer(p, stack(3))
     steps(1)
-    mem["peak"] = 36 * GiB     # 40 - 36 - 2 - 1 = 1 GiB: a 3 GiB stack does not fit
+    mem["peak"] = 36 * GiB
     steps(1)
     ec.expert_cache_offer(p, stack(3))
     assert ec.expert_cache_lookup(p) is None and ec._PLAN[-1]["keys"] == frozenset()
 
 
 def test_no_free_memory_means_cache_off(mem):
-    # A 24 GB card after a step: peak 22 of 23.5 GiB -> negative budget, nothing planned or cached.
     mem["total"] = int(23.5 * GiB)
     mem["peak"] = 22 * GiB
     mem["free_base"] = int(1.5 * GiB)
@@ -186,9 +164,8 @@ def test_no_free_memory_means_cache_off(mem):
 
 
 def test_most_decoded_stacks_are_planned_first(mem):
-    # Looped layers decode 3x per step: with room for two 3 GiB stacks, the two looped ones win.
     mem["free_base"] = 40 * GiB
-    mem["peak"] = 30 * GiB      # budget 40 - 30 - 2 - 1 = 7 GiB
+    mem["peak"] = 30 * GiB
     params = [FakeParam() for _ in range(4)]
     run(params, [stack(3) for _ in params], [1, 3, 1, 3])
     assert [ec.expert_cache_lookup(p) is not None for p in params] == [False, True, False, True]
@@ -196,7 +173,7 @@ def test_most_decoded_stacks_are_planned_first(mem):
 
 def test_smaller_stacks_fill_the_rest(mem):
     mem["free_base"] = 40 * GiB
-    mem["peak"] = 30 * GiB      # 7 GiB
+    mem["peak"] = 30 * GiB
     params = [FakeParam() for _ in range(3)]
     run(params, [stack(4), stack(4), stack(2)], [2, 2, 1])
     assert [ec.expert_cache_lookup(p) is not None for p in params] == [True, False, True]
@@ -211,7 +188,6 @@ def test_gib_cap(mem, monkeypatch):
 
 
 def test_new_peak_inside_the_margin_gives_memory_back(mem):
-    # A longer batch after arming peaks with 1 GiB free (margin 2): the oldest stacks covering the shortfall go.
     mem["free_base"] = 40 * GiB
     params = [FakeParam() for _ in range(4)]
     run(params, [stack(2) for _ in params])
@@ -221,9 +197,9 @@ def test_new_peak_inside_the_margin_gives_memory_back(mem):
     steps(1)
     assert ec._cached_bytes() == 6 * GiB and ec.expert_cache_lookup(params[0]) is None
     assert ec._PLAN[-1]["budget"] == budget - 2 * GiB
-    ec.expert_cache_offer(params[0], stack(2))        # dropped from the plan: not admitted again
+    ec.expert_cache_offer(params[0], stack(2))
     assert ec.expert_cache_lookup(params[0]) is None
-    steps(1)                                          # the same peak again: no further eviction
+    steps(1)
     assert ec._cached_bytes() == 6 * GiB
 
 
@@ -231,9 +207,9 @@ def test_readmitted_stack_after_invalidation_still_gives_memory_back(mem):
     mem["free_base"] = 40 * GiB
     params = [FakeParam() for _ in range(4)]
     run(params, [stack(2) for _ in params])
-    params[0].t = torch.empty(8, dtype = torch.uint8)   # storage swapped: the lookup drops the entry
+    params[0].t = torch.empty(8, dtype = torch.uint8)
     assert ec.expert_cache_lookup(params[0]) is None
-    ec.expert_cache_offer(params[0], stack(2))         # still planned: admitted again
+    ec.expert_cache_offer(params[0], stack(2))
     assert ec.expert_cache_lookup(params[0]) is not None and ec._cached_bytes() == 8 * GiB
     for p in params[1:]:
         ec.expert_cache_lookup(p)                     # params[0] is now the least recently used
@@ -247,10 +223,9 @@ def test_eviction_when_free_memory_drops(mem):
     params = [FakeParam() for _ in range(4)]
     run(params, [stack(2) for _ in params])
     assert ec._cached_bytes() == 8 * GiB
-    # A ballast takes memory: free + cached-unused falls to 4.5 GiB minus the cache; margin is 2 GiB (5% of 40).
     mem["free_base"] = int(4.5 * GiB)
-    assert ec.expert_cache_lookup(params[3]) is not None     # most recent one survives
-    assert ec._cached_bytes() == 2 * GiB                     # 3 LRU stacks dropped: free -3.5 -> 2.5 GiB >= 2
+    assert ec.expert_cache_lookup(params[3]) is not None
+    assert ec._cached_bytes() == 2 * GiB
     assert ec.EXPERT_CACHE_STATS["evictions"] == 3
     assert ec.expert_cache_lookup(params[0]) is None
 
@@ -260,7 +235,7 @@ def test_stale_param_is_dropped(mem):
     p = FakeParam()
     run([p], [stack(1)])
     assert ec.expert_cache_lookup(p) is not None
-    p.t = torch.empty(8, dtype = torch.uint8)   # storage swapped (reload / requantize)
+    p.t = torch.empty(8, dtype = torch.uint8)
     assert ec.expert_cache_lookup(p) is None
 
 
@@ -281,8 +256,6 @@ def test_clear_on_oom(mem):
 
 
 def test_inkling2_class_default_reaches_the_decode_gate(monkeypatch):
-    """The bnb 4-bit dispatcher tags a flagged experts module's stacks; the decode gate then opens for them alone
-    (env unset, card allowed); UNSLOTH_MOE_EXPERT_CACHE=0 closes it."""
     from unsloth_zoo.temporary_patches import moe_utils as mu
     from unsloth_zoo.temporary_patches import moe_utils_bnb4bit as mb
     from unsloth_zoo.temporary_patches import inkling2
@@ -311,14 +284,12 @@ def test_inkling2_class_default_reaches_the_decode_gate(monkeypatch):
     assert mu._expert_cache_module() is None
     monkeypatch.setenv("UNSLOTH_MOE_EXPERT_CACHE", "0")
     assert mu._expert_cache_module(flagged.gate_up_proj) is None
-    # The class default never counts as an explicit dequant policy (the fused NF4 auto default stays as it was).
     monkeypatch.delenv("UNSLOTH_MOE_EXPERT_CACHE")
     from unsloth_zoo.temporary_patches import moe_nf4_grouped as nf
     assert not nf._dequant_policy_explicit()
 
 
 def test_a_real_optimizer_step_arms_the_cache(mem):
-    """The global optimizer step post hook registered on the first offer is what counts steps."""
     mem["free_base"] = 40 * GiB
     p = FakeParam()
     w = stack(1)

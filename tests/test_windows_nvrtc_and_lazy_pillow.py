@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Windows NVRTC builtins lookup and a pillow-free import of the vision utilities."""
 
 import os

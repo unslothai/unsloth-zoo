@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""CPU checks of the fused NVFP4 / MXFP8 grouped GEMM auto cutoff: the default rows per expert (architecture, card), the
-env override, and that CPU inputs never take the fused path."""
 
 import types
 

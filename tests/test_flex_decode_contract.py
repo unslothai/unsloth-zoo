@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""unsloth_zoo.flex_attention.decode one-token contract vs float64 references: mask, sinks, softcap."""
 
 import os
 import warnings
@@ -35,7 +20,7 @@ if not D._HAS_SEQ_LENGTHS:
 warnings.filterwarnings("ignore", message = ".*flex_attention.*")
 
 
-# Official gpt-oss attention (openai/gpt-oss gpt_oss/torch/model.py `sdpa`), verbatim apart from the mask dtype.
+# Official gpt-oss attention (openai/gpt-oss gpt_oss/torch/model.py `sdpa`), verbatim except mask dtype.
 def official_gpt_oss_sdpa(Q, K, V, S, sm_scale, sliding_window = 0):
     n_tokens, n_heads, q_mult, d_head = Q.shape
     assert K.shape == (n_tokens, n_heads, d_head)
@@ -89,7 +74,7 @@ def _close(got, want):
 
 
 def effective_mask(block_mask, rows, kv_length):
-    """[rows, kv_length] what flex attends to: a key must sit in a listed block AND pass mask_mod."""
+    """What flex attends to: a key must sit in a listed block AND pass mask_mod."""
     block = block_mask.BLOCK_SIZE[1]
     listed = torch.zeros(rows, kv_length, dtype = torch.bool)
     for b in range(rows):
@@ -147,10 +132,10 @@ def test_sinks_unequal_heads_left_padding_and_an_all_masked_row_match_the_refere
 
 
 def test_softcap_never_leaks_through_masked_keys():
-    # Masked keys get enormous scores: capping them must not make them visible (cap first, then mask).
+    # Masked keys get huge scores: capping before masking must not reveal them.
     d, S_len, cap = 16, 96, 30.0
     _, q, k, v = _qkv(1, 4, 4, S_len, d, seed = 11)
-    k[:, :, :50] = q[:, :, :1] * 1e4  # left padding with dominant scores
+    k[:, :, :50] = q[:, :, :1] * 1e4
     bm = D.decode_block_mask(1, S_len, torch.tensor(S_len - 1), attention_mask = _pads(S_len, 50), device = "cpu")
     out = D.flex_decode_attention(q, k, v, bm, d ** -0.5, softcap = cap)
     scores = (q @ k[..., 50:, :].transpose(-1, -2)) * d ** -0.5
@@ -181,7 +166,7 @@ def test_one_block_mask_refilled_for_300_steps_equals_a_fresh_mask_each_step(win
     for t in range(300):
         fresh = fresh_at(t)
         assert fresh._unsloth_mask_identity == first._unsloth_mask_identity
-        # What CUDA-graph decode does each step: copy the new mask's tensors into the captured mask's buffers.
+        # Mimics CUDA-graph decode: copy new mask tensors into the captured mask's buffers.
         for a, b in zip(fields + closure, (fresh.kv_num_blocks, fresh.kv_indices, *fresh._unsloth_graph_closure[0])):
             a.copy_(b)
         q = rand(rows, 4, 1, d)
@@ -212,13 +197,13 @@ def test_graph_identity_follows_window_and_captured_scalars_and_offsets_are_copi
 
 
 def _suppress_errors(request):
-    # Turned on to prove the guard turns it off; builds without the flag have nothing to suppress.
+    # Set to prove the guard turns it off.
     if hasattr(torch._dynamo.config, "suppress_errors"):
         patch_torch_config(request, torch._dynamo.config, "suppress_errors", True)
 
 
 def test_compiled_flex_runs_on_torch_builds_without_suppress_errors(monkeypatch):
-    # AMD's ROCm torch 2.11 has no such flag: patching it raised, so every compiled call fell back.
+    # AMD's ROCm torch 2.11 lacks suppress_errors; patching it made every compiled call fall back.
     monkeypatch.delattr(torch._dynamo.config, "suppress_errors")
     monkeypatch.setattr(D, "_flex_function", lambda device: (lambda q, *a, **k: (torch.zeros_like(q), torch.zeros(q.shape[:-1])), True))
     monkeypatch.setattr(D, "_FAILED_SHAPES", set())
@@ -230,7 +215,6 @@ def test_compiled_flex_runs_on_torch_builds_without_suppress_errors(monkeypatch)
 
 @pytest.mark.parametrize("compile_fails", [False, True])
 def test_unsloth_attention_serves_the_same_visibility_densely_when_flex_decoding_cannot(compile_fails, monkeypatch, request):
-    # Unsupported shape, or a failing flex compile that must raise once and then be served densely.
     d, S_len, window = 16, 150, (0 if compile_fails else 128)
     _, q, k, v = _qkv(2, 4, 2, S_len, d, seed = 3 if compile_fails else 2)
     mask_2d = _pads(S_len, 0, 30) if compile_fails else _pads(S_len, 40, 0)
@@ -294,7 +278,6 @@ def test_registration_adds_a_custom_key_and_installs_the_device_transfer(monkeyp
         allow_is_causal_skip = False,
     )
     assert not isinstance(mask, flex.BlockMask)
-    # BlockMask.to(device) must rebuild a decode mask for that device.
     monkeypatch.setattr(flex.BlockMask, "to", flex.BlockMask.to)
     assert D.install_block_mask_transfer()
     mask = D.decode_block_mask(1, 16, torch.tensor(3))
@@ -306,7 +289,7 @@ def test_registration_adds_a_custom_key_and_installs_the_device_transfer(monkeyp
 
 
 class _HostTensorSpy(torch.utils._python_dispatch.TorchDispatchMode):
-    """Logs CPU tensor ops; under CUDA graph capture these are pageable H2D copies that raise."""
+    """Under CUDA graph capture, CPU tensor ops are pageable H2D copies that raise."""
 
     def __enter__(self):
         self.hits = []
@@ -322,7 +305,7 @@ class _HostTensorSpy(torch.utils._python_dispatch.TorchDispatchMode):
 
 @pytest.mark.parametrize("window", [0, 128])
 def test_per_step_decode_path_never_touches_host_tensors(window, monkeypatch):
-    # Every non-kernel op of a decode step on the meta device: no op may see a CPU tensor.
+    # Meta device: no non-kernel op of a decode step may see a CPU tensor.
     from types import SimpleNamespace
     dev = torch.device("meta")
     B, Hq, Hkv, d, S_len = 2, 4, 2, 64, 300
@@ -353,7 +336,7 @@ def test_per_step_decode_path_never_touches_host_tensors(window, monkeypatch):
 
 
 def test_padding_layout_is_stable_as_the_mask_grows_and_the_window_rolls():
-    # The padding must keep shape, strides and dtype (graph key) as the 2D mask widens each step.
+    # Shape, strides and dtype are the graph key, so padding must keep them.
     layouts = []
     for step in range(4):
         width = 300 + step
@@ -368,7 +351,6 @@ def test_padding_layout_is_stable_as_the_mask_grows_and_the_window_rolls():
 
 @pytest.mark.parametrize("which", ["sinks", "softcap"])
 def test_reference_fallback_keeps_an_elided_causal_mask_and_attention_dropout(which):
-    # The float32 reference must apply the causal mask SDPA's is_causal implies.
     module = _Attn()
     extra = {"s_aux": torch.full((1,), -1e4)} if which == "sinks" else {"softcap": 30.0}
     q = k = torch.zeros(1, 1, 3, 4)
@@ -381,7 +363,6 @@ def test_reference_fallback_keeps_an_elided_causal_mask_and_attention_dropout(wh
     torch.testing.assert_close(out[0, :, 0, 0], torch.tensor([0.0, 0.5, 1.0]))
     torch.testing.assert_close(out.transpose(1, 2), torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal = True))
 
-    # Training with sinks / softcap keeps attention dropout; eval ignores it.
     torch.manual_seed(0)
     q, k, v = torch.randn(1, 2, 4, 8), torch.randn(1, 2, 4, 8), torch.randn(1, 2, 4, 8)
     extra = {"s_aux": torch.zeros(2)} if which == "sinks" else extra
@@ -401,7 +382,7 @@ def test_reference_fallback_keeps_an_elided_causal_mask_and_attention_dropout(wh
 
 @pytest.mark.parametrize("change", ["batch", "scale"])
 def test_a_new_specialisation_after_a_compiled_call_still_gets_failure_handling(monkeypatch, change, request):
-    # Later specialisations after a success stay guarded, or suppressed errors run eager flex.
+    # Later specialisations need the guard too, or suppressed errors run eager flex.
     calls = []
 
     def compiled_flex(query, key, value, **kwargs):
@@ -436,7 +417,6 @@ def test_block_starts_are_built_once_per_shape():
 
 @pytest.mark.parametrize("which", ["sinks", "softcap"])
 def test_reference_fallback_keeps_finite_additive_mask_penalties(which):
-    # A custom float mask reaches the fallback as given: a finite -1e9 must still hide its key.
     module = torch.nn.Module().eval()
     q = torch.zeros(1, 1, 1, 4)
     k = torch.zeros(1, 1, 2, 4)
@@ -451,7 +431,6 @@ def test_reference_fallback_keeps_finite_additive_mask_penalties(which):
 
 
 def test_dense_fallback_aligns_longer_key_value_to_the_mask(monkeypatch):
-    # Key / value longer than the BlockMask's KV length: the fallback must slice them as the flex path does.
     monkeypatch.setattr(D, "flex_decode_supported", lambda *args: False)
     _, q, k, v = _qkv(2, 4, 2, 8, 16, seed = 5)
     bm = D.decode_block_mask(2, 4, torch.tensor(3), attention_mask = _pads(4, 0, 1), device = "cpu")

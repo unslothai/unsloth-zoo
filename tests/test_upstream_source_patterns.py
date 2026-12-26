@@ -1,17 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-
-"""Drift detectors for unsloth_zoo source-string/regex rewriters: str.replace/re.sub silently no-op when upstream reflows it; failures say DRIFT DETECTED."""
 
 from __future__ import annotations
 
@@ -33,7 +21,6 @@ except Exception:
 
 
 def _skip_if_transformers_5x(reason: str) -> None:
-    """Skip on transformers 5.x (anchor gone): zoo's str.replace/re.sub/hasattr rewriters silently no-op without it; 4.57.6 keeps the drift detector active."""
     if _TX_IS_5X:
         pytest.skip(
             f"transformers {_TX_VERSION}: {reason} (zoo rewriter silently "
@@ -42,7 +29,7 @@ def _skip_if_transformers_5x(reason: str) -> None:
 
 
 def _zoo_site(symbol: str) -> str:
-    """Return the unsloth_zoo/compiler.py:LINE (symbol) site resolved at runtime; hand-typed line pins go stale and send drift reports to unrelated code."""
+    """Resolved at runtime because hand-typed line numbers go stale."""
     import pathlib
 
     import unsloth_zoo.compiler as _compiler
@@ -81,7 +68,7 @@ def _assert_regex_in_source(regex: str, source: str, zoo_site: str,
 
 
 def _get_source_of(dotted: str):
-    """Return inspect.getsource of the dotted leaf; a missing leaf or parent module skips via importorskip rather than reporting drift."""
+    """A missing leaf or parent module skips rather than reporting drift."""
     parts = dotted.split(".")
     import importlib
     obj = None
@@ -110,8 +97,7 @@ def _get_source_of(dotted: str):
 
 
 def test_compiler_gqa_enable_gqa_dropout_pinned_string_self_dropout():
-    """compiler.py:304-307 pins dropout_p=self.dropout if self.training else 0.0 (enable_gqa is inserted after it);
-    transformers >=4.50 uses dropout=self.attention_dropout, so either passes."""
+    """transformers >=4.50 uses dropout=self.attention_dropout, so either spelling passes."""
     pytest.importorskip("transformers")
     candidate_modules = [
         "transformers.models.llama.modeling_llama",
@@ -151,7 +137,7 @@ def test_compiler_gqa_enable_gqa_dropout_pinned_string_self_dropout():
 
 
 def test_compiler_replace_gqa_finder_regex():
-    """Finder targets repeat_kv; transformers >=4.50 inlined it, so it may match 0 times."""
+    """transformers >=4.50 inlined repeat_kv, so the finder may match 0 times."""
     pytest.importorskip("transformers")
     import importlib
     head = re.compile(r"key_states\s*=\s*repeat_kv\(")
@@ -187,8 +173,7 @@ def test_compiler_replace_gqa_finder_regex():
 
 
 def test_compiler_output_attentions_super_forward_regex_targetable():
-    """compiler.py:316-321 re.sub targets an if output_attentions branch with an immediate return super().forward; 4.57
-    dropped that follow-up, so pass while the marker remains for a maintainer to re-anchor."""
+    """4.57 dropped the immediate super().forward return, so pass while the marker remains."""
     _skip_if_transformers_5x(
         "`if output_attentions` branching removed -- transformers 5.x "
         "routes through attention_interface() instead. compiler.py:362 "
@@ -231,8 +216,7 @@ def test_compiler_output_attentions_super_forward_regex_targetable():
 
 
 def test_compiler_self_config_ignore_index_replacement():
-    """compiler.py:1379 replaces self.config.ignore_index with -100 via source.replace; by 4.57 only qwen2_audio still
-    references it, so pass if any upstream model has the string."""
+    """By 4.57 only qwen2_audio still references it, so any one model having the string passes."""
     pytest.importorskip("transformers")
     import importlib
     candidate_modules = [
@@ -270,7 +254,6 @@ def test_compiler_self_config_ignore_index_replacement():
 
 
 def test_compiler_per_layer_projection_inplace_regex():
-    """compiler.py:1404-1407 rewrites Gemma 3N in-place *= to non-inplace; this test pins it."""
     pytest.importorskip("transformers")
     try:
         import transformers.models.gemma3n.modeling_gemma3n as g3n
@@ -289,7 +272,7 @@ def test_compiler_per_layer_projection_inplace_regex():
 
 
 def test_compiler_cross_entropy_lm_head_pattern_present():
-    """cross_entropy_find_1 expects lm_head logits; reads disk as import rewrites cls.forward."""
+    """Reads from disk because import rewrites cls.forward."""
     pytest.importorskip("transformers")
     import importlib
     import pathlib
@@ -330,7 +313,7 @@ def test_compiler_cross_entropy_lm_head_pattern_present():
 
 
 def test_compiler_cross_entropy_find_2_loss_function_signature():
-    """cross_entropy_find_2 pins self.loss_function(...); reads disk as forward gets rewritten."""
+    """Reads from disk because forward gets rewritten."""
     pytest.importorskip("transformers")
     import importlib
     import pathlib
@@ -391,11 +374,7 @@ def forward(self, input_ids = None, labels = None, **loss_kwargs):
 
 
 def test_compiler_cross_entropy_find_3_still_matches_its_own_shape():
-    """cross_entropy_find_3 pins ``shift_logits = logits[..., :-1, :]`` /
-    ``shift_labels = labels[..., 1:]`` in VLM ForConditionalGeneration forwards.
-
-    Against a frozen fixture, so this fails when the *pattern* breaks rather than
-    when upstream stops using the shape."""
+    """Uses a frozen fixture, so it fails when the pattern breaks, not when upstream drops the shape."""
     apply_fused_lm_head = pytest.importorskip(
         "unsloth_zoo.compiler"
     ).apply_fused_lm_head
@@ -411,8 +390,7 @@ def test_compiler_cross_entropy_find_3_still_matches_its_own_shape():
 
 
 def test_the_fused_cross_entropy_rewrite_still_reaches_gemma3():
-    """Gemma3 forward must match a cross_entropy finder; upstream 5.17's self.loss_function(...,
-    **lm_kwargs) was missed by find_2 (loss_kwargs/kwargs only), silently dropping fused CE."""
+    """Upstream 5.17 passes **lm_kwargs to self.loss_function; missing it silently drops fused CE."""
     pytest.importorskip("transformers")
     apply_fused_lm_head = pytest.importorskip(
         "unsloth_zoo.compiler"
@@ -442,7 +420,6 @@ def test_the_fused_cross_entropy_rewrite_still_reaches_gemma3():
             "model trains, using the memory the fused path exists to save.",
         )
     assert new_source != src, "reported applied but returned the source unchanged"
-    # A rewrite that does not parse is worse than one that does not fire.
     ast.parse(textwrap.dedent(new_source))
 
 
@@ -486,10 +463,7 @@ _QWEN2_VL_SIG_NO_ROTARY = [
     "self", "hidden_states", "cu_seqlens", "position_embeddings", "kwargs",
 ]
 
-# (label, call-site spelling, block signature) triples the rewriter handles.
-# The call spelling ALONE does not determine the rewrite: transformers
-# 4.53.0 / 4.54 - 5.9 and 5.10 - 5.14 write the call identically and need
-# different treatment, because 5.10 dropped rotary_pos_emb from the block.
+# The call spelling alone does not determine the rewrite: 5.10 dropped rotary_pos_emb from the block.
 _QWEN2_VL_VARIANTS = (
     ("4.53.0 / 4.54 - 5.9  (rotary re-injected)",
      _QWEN2_VL_NEEDLE_4X, _QWEN2_VL_SIG_ROTARY),
@@ -503,20 +477,7 @@ _QWEN2_VL_VARIANTS = (
 
 
 def test_compiler_custom_gradient_checkpointing_qwen2_vl_blk():
-    """``unsloth_zoo/compiler.py:2779-2848`` pins the Qwen2-VL multiline
-    raw strings ``hidden_states = blk(\\n hidden_states,\\n
-    cu_seqlens=cu_seqlens,\\n [max_seqlen=max_seqlen,\\n]
-    position_embeddings=position_embeddings,\\n **kwargs,\\n )``.
-    A re-indent silently no-ops.
-
-    transformers 4.x and 5.x spell the call differently: 5.x added
-    ``max_seqlen=max_seqlen`` (cu_seqlens/max_seqlen moved into
-    ``get_vision_attention_seqlens``) and dropped ``rotary_pos_emb`` from
-    ``Qwen2VLVisionBlock.forward``. The rewriter carries one entry per
-    spelling; pass if either is still present, fail if neither is.
-
-    The 5.x replacement drops ``max_seqlen`` (see
-    ``test_..._max_seqlen_is_recomputed`` below for why that is lossless)."""
+    """Passes if any 4.x or 5.x call spelling remains; a re-indent silently no-ops the rewrite."""
     pytest.importorskip("transformers")
     try:
         from transformers.models.qwen2_vl.modeling_qwen2_vl import (
@@ -528,8 +489,7 @@ def test_compiler_custom_gradient_checkpointing_qwen2_vl_blk():
     needle_4x = _QWEN2_VL_NEEDLE_4X
     needle_4x_attention_mask = _QWEN2_VL_NEEDLE_4X_ATTENTION_MASK
     needle_5x = _QWEN2_VL_NEEDLE_5X
-    # 4.51.3-4.52.x already call self._gradient_checkpointing_func, so patch_gradient_checkpointing() returns None
-    # early; skip on that check, not the one-line spelling.
+    # 4.51.3-4.52.x already checkpoint, so patch_gradient_checkpointing() returns early; skip on that.
     if "_gradient_checkpointing_func" in src:
         pytest.skip(
             "upstream forward already implements gradient checkpointing "
@@ -547,24 +507,7 @@ def test_compiler_custom_gradient_checkpointing_qwen2_vl_blk():
 
 
 def test_compiler_custom_gradient_checkpointing_qwen2_vl_block_signature():
-    """The rewriter in ``unsloth_zoo/compiler.py:2779-2848`` demotes every
-    ``arg=arg`` keyword to a positional, so the rewritten ``blk(...)`` call
-    only works if ``Qwen2VLVisionBlock.forward`` still takes
-    ``(hidden_states, cu_seqlens, [rotary_pos_emb,] position_embeddings)``
-    in that order. A reorder / rename binds arguments to the wrong
-    parameters instead of no-op'ing, so guard it separately from the
-    call-site string.
-
-    Names and order alone are not enough. Upstream can make
-    ``position_embeddings`` keyword-only without touching either: the name
-    list and its order are unchanged, so a name-only allowlist still passes
-    while the rewritten call keeps passing the tensor positionally and the
-    block raises ``TypeError``. So check ``Parameter.kind`` too - every named
-    parameter has to stay bindable positionally and ``kwargs`` has to stay a
-    real ``**kwargs``. Positional-only is accepted alongside
-    positional-or-keyword because the rewritten call site passes everything
-    positionally; only kinds that cannot take a positional argument
-    (keyword-only, ``*args``) break it."""
+    """The rewrite passes arg=arg positionally, so check parameter order and Parameter.kind, not just names."""
     pytest.importorskip("transformers")
     try:
         from transformers.models.qwen2_vl.modeling_qwen2_vl import (
@@ -575,15 +518,14 @@ def test_compiler_custom_gradient_checkpointing_qwen2_vl_block_signature():
     parameters = inspect.signature(Qwen2VLVisionBlock.forward).parameters
     params = list(parameters)
     accepted = (
-        # transformers 4.51.3 - 4.52.x -- no **kwargs on the block yet
+        # transformers 4.51.3 - 4.52.x, no **kwargs on the block yet
         ["self", "hidden_states", "cu_seqlens", "rotary_pos_emb",
          "position_embeddings"],
         # transformers 4.53.0 / 4.54 - 4.57 / 5.0 - 5.9
         _QWEN2_VL_SIG_ROTARY,
         # 4.53.1-4.53.3 add attention_mask as 5th param; compiler.py targets it; gone by 4.54.
         _QWEN2_VL_SIG_ROTARY_ATTENTION_MASK,
-        # transformers 5.10+ -- rotary_pos_emb dropped; from 5.15 max_seqlen
-        # rides in kwargs
+        # transformers 5.10+ dropped rotary_pos_emb; from 5.15 max_seqlen rides in kwargs
         _QWEN2_VL_SIG_NO_ROTARY,
     )
     if params not in accepted:
@@ -615,15 +557,7 @@ def test_compiler_custom_gradient_checkpointing_qwen2_vl_block_signature():
 
 
 def test_compiler_qwen2_vl_call_site_and_block_signature_are_a_known_pair():
-    """The two guards above accept any known call spelling and any known block
-    signature INDEPENDENTLY, and that is not enough.
-
-    transformers 5.10.0 - 5.14.1 shipped the 4.x call spelling together with the
-    5.x no-rotary block signature. Both guards above pass on those releases,
-    while the rewriter re-injected ``rotary_pos_emb`` and the rewritten forward
-    died with ``TypeError: Qwen2VLVisionBlock.forward() takes from 3 to 4
-    positional arguments but 5 were given``. Only the PAIR is diagnostic, so
-    pin the pair."""
+    """5.10-5.14.1 paired the 4.x call with the no-rotary block, so only the pair is diagnostic."""
     pytest.importorskip("transformers")
     try:
         from transformers.models.qwen2_vl.modeling_qwen2_vl import (
@@ -659,13 +593,11 @@ def test_compiler_qwen2_vl_call_site_and_block_signature_are_a_known_pair():
 
 
 def test_qwen2_vl_variant_table_is_the_pairing_the_rewriter_implements():
-    """Pins the supported (call spelling, signature) pairs so the variant table cannot grow back into an any-spelling, any-signature allowlist."""
+    """Keeps the variant table from becoming an any-spelling, any-signature allowlist."""
     pairs = {(needle, tuple(sig)) for _label, needle, sig in _QWEN2_VL_VARIANTS}
-    # 5.10-5.14 use the 4.x spelling with no rotary in the block; supported because compiler.py skips rotary re-injection when the block dropped it.
+    # Supported because compiler.py skips rotary re-injection when the block dropped it.
     assert (_QWEN2_VL_NEEDLE_4X, tuple(_QWEN2_VL_SIG_NO_ROTARY)) in pairs
-    # Never shipped and never handled: max_seqlen at the call site while the
-    # block still takes rotary_pos_emb. The 5.x entry removes max_seqlen and
-    # nothing re-adds rotary_pos_emb, so the block would lose a positional.
+    # Never shipped or handled: the 5.x entry would leave a rotary block missing a positional.
     assert (_QWEN2_VL_NEEDLE_5X, tuple(_QWEN2_VL_SIG_ROTARY)) not in pairs
 
 
@@ -681,7 +613,6 @@ _QWEN2_VL_ATTN_PATH = (
 
 
 def _qwen2_vl_max_seqlen_recompute_call(forward_src: str):
-    """Return the ast.Call for the max_seqlen = get_max_seqlen(...) recompute in VisionAttention.forward, or None."""
     tree = ast.parse(textwrap.dedent(forward_src))
     for node in ast.walk(tree):
         if not isinstance(node, ast.Assign):
@@ -701,9 +632,7 @@ def _qwen2_vl_max_seqlen_recompute_call(forward_src: str):
 def _qwen2_vl_run_vision_attention(attn, hidden_states, cu_seqlens,
                                    position_embeddings,
                                    max_seqlen = _UNSET):
-    """Runs the real VisionAttention.forward on CPU, rebinding ALL_ATTENTION_FUNCTIONS to a recorder in the forward's
-    globals (no flash-attn or GPU; global registry untouched); passing max_seqlen mimics upstream, omitting it mimics
-    the zoo rewrite; returns (max_length_q, max_length_k, attn_output)."""
+    """Passing max_seqlen mimics upstream; omitting it mimics the zoo rewrite."""
     seen = {}
 
     class _Recorder:
@@ -741,7 +670,6 @@ def _assert_qwen2_vl_max_seqlen_recomputed(attn_cls, forward_src = None):
     if forward_src is None:
         forward_src = inspect.getsource(attn_cls.forward)
 
-    # (1) Pin the call expression itself, not just the presence of the name.
     call = _qwen2_vl_max_seqlen_recompute_call(forward_src)
     if call is None:
         _drift(
@@ -775,7 +703,7 @@ def _assert_qwen2_vl_max_seqlen_recomputed(attn_cls, forward_src = None):
             f"(got kwargs = {precomputed})",
         )
 
-    # Flash attention is the only branch that consumes max_seqlen, so the config requests it; the backend itself is stubbed out.
+    # Only flash attention consumes max_seqlen, so the config requests it; the backend is stubbed.
     config = Qwen2VLVisionConfig(embed_dim = 8, num_heads = 2, hidden_size = 8)
     config._attn_implementation = "flash_attention_2"
     torch.manual_seed(0)
@@ -799,12 +727,10 @@ def _assert_qwen2_vl_max_seqlen_recomputed(attn_cls, forward_src = None):
         torch.sin(angles).expand(seq_length, head_dim).contiguous(),
     )
 
-    # Upstream's own call site: max_seqlen precomputed and forwarded.
     kept = _qwen2_vl_run_vision_attention(
         attn, hidden_states, cu_seqlens, position_embeddings,
         max_seqlen = caller_max_seqlen,
     )
-    # The fallback: keyword absent, value recomputed from cu_seqlens.
     dropped = _qwen2_vl_run_vision_attention(
         attn, hidden_states, cu_seqlens, position_embeddings,
     )
@@ -830,12 +756,10 @@ def _assert_qwen2_vl_max_seqlen_recomputed(attn_cls, forward_src = None):
 
 
 def test_compiler_custom_gradient_checkpointing_qwen2_vl_max_seqlen_is_recomputed():
-    """Pins max_seqlen recompute from cu_seqlens: lost or mis-bound values degrade to recompute, not
-    wrong attention; functools.partial avoids positional/checkpoint rejection."""
     pytest.importorskip("transformers")
     pytest.importorskip("torch")
     try:
-        # Import for existence only: 4.x has neither helper, and the rewriter entry these guard is 5.x-only.
+        # Import for existence only: 4.x has neither helper, and the guarded rewriter entry is 5.x-only.
         from transformers.models.qwen2_vl.modeling_qwen2_vl import (  # noqa: F401
             get_max_seqlen, get_vision_attention_seqlens, VisionAttention,
         )
@@ -846,7 +770,6 @@ def test_compiler_custom_gradient_checkpointing_qwen2_vl_max_seqlen_is_recompute
 
 
 def test_compiler_moe_routing_weights_cast_pattern():
-    """Pins compiler.py's MOE_ROUTING_WEIGHTS_CAST_PATTERN for the bf16 router-logit dtype fix."""
     _skip_if_transformers_5x(
         "MoE forwards refactored -- the explicit "
         "`routing_weights = routing_weights.to(hidden_states.dtype)` "
@@ -884,7 +807,6 @@ def test_compiler_moe_routing_weights_cast_pattern():
 
 
 def test_compiler_peft_lora_forward_pinned_strings():
-    """Pins compiler.py's LoRA forward lines; if peft changes them, fast LoRA never installs."""
     pytest.importorskip("peft")
     try:
         from peft.tuners.lora.layer import Linear as LoraLinear
@@ -905,7 +827,6 @@ def test_compiler_peft_lora_forward_pinned_strings():
 
 
 def test_compiler_peft_lora_base_layer_call_pinned_string():
-    """compiler.py:2615,2631 pins result = self.base_layer(x, *args, **kwargs), the 8-bit base-layer call that is swapped for a dynamo-disabled helper."""
     pytest.importorskip("peft")
     try:
         from peft.tuners.lora.layer import Linear as LoraLinear
@@ -924,10 +845,6 @@ def test_compiler_peft_lora_base_layer_call_pinned_string():
 
 
 def test_compiler_gemma3n_final_logit_softcapping_walrus():
-    """``unsloth_zoo/compiler.py:2815-2825`` pins the walrus form
-    ``if (final_logit_softcapping := self.config.get_text_config()
-    .final_logit_softcapping) is not None:`` in Gemma 3N's
-    ForConditionalGeneration forward."""
     pytest.importorskip("transformers")
     try:
         import transformers.models.gemma3n.modeling_gemma3n as g3n
@@ -947,7 +864,6 @@ def test_compiler_gemma3n_final_logit_softcapping_walrus():
 
 
 def test_compiler_gemma3n_softcapping_divide_multiply_pins():
-    """compiler.py:2820-2825 also pins logits = logits / final_logit_softcapping and logits = logits * final_logit_softcapping."""
     pytest.importorskip("transformers")
     try:
         import transformers.models.gemma3n.modeling_gemma3n as g3n
@@ -966,7 +882,7 @@ def test_compiler_gemma3n_softcapping_divide_multiply_pins():
 
 
 def test_compiler_gemma4_flat_logits_flat_labels_pins():
-    """compiler.py:2831-2842 pins Gemma 4 LM-head shape strings; the rewriter is forward-looking for transformers >= 4.58 and skips when the pattern is absent."""
+    """The rewriter is forward-looking for transformers >= 4.58."""
     pytest.importorskip("transformers")
     g4 = None
     for candidate in (
@@ -997,8 +913,6 @@ def test_compiler_gemma4_flat_logits_flat_labels_pins():
 
 
 def test_compiler_causal_mask_find_regex_pattern():
-    """compiler.py:3469-3473 causal_mask_find regex targets is_causal = True if (.+?_mask) is None and q_len > 1 else
-    False plus scaled_dot_product_attention; passes while dispatcher and is_causal markers exist."""
     pytest.importorskip("transformers")
     import importlib
     candidate_modules = [
@@ -1037,7 +951,6 @@ def test_compiler_causal_mask_find_regex_pattern():
 
 
 def test_compiler_trainer_running_training_logger_regex():
-    """The banner splice relies on re.search matching Trainer's 'Running training' log line."""
     pytest.importorskip("transformers")
     from transformers.trainer import Trainer
     try:
@@ -1055,7 +968,6 @@ def test_compiler_trainer_running_training_logger_regex():
 
 
 def test_compiler_trainer_tpu_spmd_dataloader_pinned_string():
-    """compiler.py:4026-4029 replaces train_dataloader = tpu_spmd_dataloader(train_dataloader) with a RuntimeError TPU stub."""
     pytest.importorskip("transformers")
     from transformers.trainer import Trainer
     try:
@@ -1071,7 +983,7 @@ def test_compiler_trainer_tpu_spmd_dataloader_pinned_string():
 
 
 def test_compiler_trainer_is_torch_tpu_available_pinned_string():
-    """compiler.py:4035-4038 replaces is_torch_tpu_available() with False; transformers renamed it is_torch_xla_available, so pass if either name appears."""
+    """transformers renamed it is_torch_xla_available, so either name passes."""
     _skip_if_transformers_5x(
         "Trainer._inner_training_loop removed both is_torch_tpu_available "
         "and is_torch_xla_available -- transformers 5.x rewrote the inner "
@@ -1098,7 +1010,6 @@ def test_compiler_trainer_is_torch_tpu_available_pinned_string():
 
 
 def test_compiler_trainer_inner_training_loop_rename_pinned_string():
-    """compiler.py:4030-4034 renames _inner_training_loop to _fast_inner_training_loop."""
     pytest.importorskip("transformers")
     from transformers.trainer import Trainer
     try:
@@ -1114,8 +1025,7 @@ def test_compiler_trainer_inner_training_loop_rename_pinned_string():
 
 
 def test_misc_merge_quantization_configs_class_name_compare():
-    """temporary_patches/misc.py:133-136 pins a single-line __class__.__name__ compare of the two quantization configs;
-    reflowed upstream, so pass while both compares exist."""
+    """Upstream reflowed the pinned single-line compare, so pass while both compares exist."""
     pytest.importorskip("transformers")
     try:
         from transformers.quantizers.auto import AutoHfQuantizer
@@ -1146,7 +1056,6 @@ def test_misc_merge_quantization_configs_class_name_compare():
 
 
 def test_misc_mllama_vision_encoder_gradient_checkpointing_probe():
-    """temporary_patches/misc.py:1170-1172 probes MllamaVisionEncoder.forward for gradient_checkpointing; if the encoder class is removed, the patch is unreachable."""
     pytest.importorskip("transformers")
     try:
         from transformers.models.mllama.modeling_mllama import (
@@ -1173,13 +1082,6 @@ def test_misc_mllama_vision_encoder_gradient_checkpointing_probe():
 
 
 def test_unsloth_import_fixes_enable_input_require_grads_modules_loop():
-    """``unsloth/import_fixes.py:609-670``'s
-    ``patch_enable_input_require_grads`` fires only when ``"for module
-    in self.modules()"`` is in
-    ``PreTrainedModel.enable_input_require_grads`` source. Old shape is
-    a one-liner ``self._require_grads_hook = self.get_input_embeddings()
-    .register_forward_hook(make_inputs_require_grads)``. Drift = neither
-    shape recognizable."""
     pytest.importorskip("transformers")
     from transformers import PreTrainedModel
     try:
@@ -1215,7 +1117,6 @@ def test_unsloth_import_fixes_enable_input_require_grads_modules_loop():
 
 
 def test_unsloth_import_fixes_make_inputs_require_grads_inner_fn():
-    """unsloth/import_fixes.py:609-670 replacement references the inner make_inputs_require_grads(module, input, output) def and output.requires_grad_(True)."""
     pytest.importorskip("transformers")
     from transformers import PreTrainedModel
     try:
@@ -1239,7 +1140,6 @@ def test_unsloth_import_fixes_make_inputs_require_grads_inner_fn():
 
 
 def test_compiler_no_update_causal_mask_attribute_probe():
-    """Pins the _update_causal_mask hasattr probe; passes if any probed model still exposes it."""
     _skip_if_transformers_5x(
         "_update_causal_mask removed across all probed model classes -- "
         "mask construction moved into the central masking-utils path. "
@@ -1281,8 +1181,7 @@ def test_compiler_no_update_causal_mask_attribute_probe():
 
 
 def test_compiler_attn_weights_attention_mask_dict_pattern():
-    """compiler.py:4148-4158 rewrites attn_weights = attn_weights + attention_mask (gpt_oss dict-mask v5 shape);
-    upstream may rename it causal_mask, so either name passes."""
+    """Upstream may rename attention_mask to causal_mask, so either name passes."""
     pytest.importorskip("transformers")
     try:
         import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss
@@ -1304,7 +1203,6 @@ def test_compiler_attn_weights_attention_mask_dict_pattern():
 
 
 def test_compiler_gradient_checkpointing_layer_marker_in_full_source():
-    """compiler.py:3841 branches on the literal (GradientCheckpointingLayer) or (ActivationCheckpointingLayer) marker found in full_source."""
     pytest.importorskip("transformers")
     import importlib
     candidate_modules = [
@@ -1336,7 +1234,6 @@ def test_compiler_gradient_checkpointing_layer_marker_in_full_source():
 
 
 def test_compiler_lm_head_self_lm_head_attribute_present():
-    """compiler.py:1727,1736,1748-1758 uses self.lm_head.weight in the fused CE replacement; the test checks that attribute is present."""
     pytest.importorskip("transformers")
     import importlib
     candidate_classes = [
@@ -1375,7 +1272,6 @@ def test_compiler_lm_head_self_lm_head_attribute_present():
 
 
 def test_compiler_loss_function_for_causal_lm_loss_suffix():
-    """compiler.py:1560,1639,1647 keys the fused CE fast path on self.loss_function.__name__.endswith('ForCausalLMLoss')."""
     pytest.importorskip("transformers")
     try:
         from transformers.loss.loss_utils import ForCausalLMLoss
@@ -1399,7 +1295,6 @@ def test_compiler_loss_function_for_causal_lm_loss_suffix():
 
 
 def test_compiler_softmax_higher_precision_finder_regex():
-    """compiler.py:391-397 higher_precision_softmax matches nn.functional.softmax(...) and F.softmax(...) calls."""
     pytest.importorskip("transformers")
     import importlib
     pattern = re.compile(
@@ -1435,7 +1330,7 @@ def test_compiler_softmax_higher_precision_finder_regex():
 
 
 def test_compiler_sqrt_mean_higher_precision_finder_regex():
-    """compiler.py:428-438 higher_precision_sqrt_mean targets torch.mean(X ** 2, dim=-1, keepdim=True) ** 0.5; currently dormant on modern models."""
+    """higher_precision_sqrt_mean is currently dormant on modern models."""
     pytest.importorskip("transformers")
     import importlib
     pattern = re.compile(
@@ -1467,8 +1362,6 @@ def test_compiler_sqrt_mean_higher_precision_finder_regex():
 
 
 def test_compiler_apply_rotary_pos_emb_attention_dtype_fix_target():
-    """``unsloth_zoo/compiler.py:533-535`` (fix_attention_dtype_consistency)
-    matches ``query_states, key_states = apply_rotary_pos_emb(...)``."""
     pytest.importorskip("transformers")
     import importlib
     pattern = re.compile(
@@ -1502,7 +1395,6 @@ def test_compiler_apply_rotary_pos_emb_attention_dtype_fix_target():
 
 
 def test_compiler_residual_stream_finder_regex():
-    """compiler.py:2686-2705 patch_residual_stream matches gated 'if self.<gate>' residual blocks in VLM cross-attention; pins the if self.is_gated head in mllama."""
     pytest.importorskip("transformers")
     try:
         from transformers.models.mllama.modeling_mllama import (

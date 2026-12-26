@@ -1,26 +1,11 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Pins the RMSNorm recompile fix: a bound method's Dynamo cache multiplies over width, rank,
-with_scale, dtype and grad mode; a pure tensor kernel stays in budget with bit-identical outputs."""
 
 import pytest
 import torch
 
 
-# Torch 2.7 renamed the cache keys; config.patch raises on undefined ones, so pick what exists.
+# Torch 2.7 renamed these cache keys, and config.patch raises on undefined ones.
 _HAS_NEW_NAMES = hasattr(torch._dynamo.config, "recompile_limit")
 _LIMIT_KEY = "recompile_limit" if _HAS_NEW_NAMES else "cache_size_limit"
 _FAIL_KEY = ("fail_on_recompile_limit_hit" if _HAS_NEW_NAMES
@@ -35,11 +20,10 @@ _LIMIT_ERROR = next(
 
 
 def _limit_patch(limit):
-    """`config.patch` kwargs for a hard failure at `limit` recompiles."""
     return {
         _LIMIT_KEY: limit,
         _FAIL_KEY: True,
-        # unsloth_zoo sets this (suppress_errors) globally; Dynamo asserts it is never on together with the fail-on-limit flag.
+        # suppress_errors, set globally by unsloth_zoo, must be off with fail-on-limit
         "suppress_errors": False,
     }
 
@@ -55,7 +39,6 @@ if _LIMIT_ERROR is None or not hasattr(torch._dynamo.config, _FAIL_KEY):
         pytest.mark.skip(reason = "this torch exposes no hard recompile-limit failure"),
     ]
 
-# A real model's spread: several widths, rank 3 residual and rank 4 q/k norms, scaled and unscaled, all dtypes; more combinations than the limit below.
 CASES = [
     ((2, 7, 64),      64,   True),
     ((2, 7, 768),     768,  True),
@@ -69,7 +52,6 @@ _FP16_MAX = float(torch.finfo(torch.float16).max)
 
 
 def _old_body(hidden_states, weight, eps, with_scale):
-    """The pre-fix maths, verbatim."""
     x_fp32 = hidden_states.to(torch.float32)
     variance = x_fp32.pow(2).mean(-1, keepdim = True)
     normed = x_fp32 * torch.pow(variance + eps, -0.5)
@@ -79,7 +61,6 @@ def _old_body(hidden_states, weight, eps, with_scale):
 
 
 class _OldNorm(torch.nn.Module):
-    """A bound method reading `self.weight` / `self.with_scale`, i.e. the old form."""
 
     def __init__(self, hidden, with_scale, dtype):
         super().__init__()
@@ -112,7 +93,7 @@ def _new(hidden_states, weight, eps, with_scale):
 
 
 def _new_eager(hidden_states, weight, eps, with_scale):
-    """Eager data flow of the refactor: Inductor reassociates floats, so comparing eager-old to compiled-new would measure the compiler, not this change."""
+    """Eager: Inductor reassociates floats, so compiled would measure the compiler."""
     from unsloth_zoo.temporary_patches.common import (
         flatten_for_elementwise_norm,
         unwrap_norm_weight,
@@ -138,7 +119,6 @@ def test_the_refactor_changes_no_output_bit(dtype, shape, hidden, with_scale):
 
 @pytest.mark.parametrize("with_scale", (True, False))
 def test_gradients_still_reach_the_parameter_through_the_view(with_scale):
-    # A detaching view here would silently stop updating every norm in the model.
     torch.manual_seed(0)
     old_x = torch.randn(2, 7, 768, device = "cuda", dtype = torch.float16, requires_grad = True)
     new_x = old_x.detach().clone().requires_grad_(True)
@@ -166,7 +146,6 @@ def _run_every_case(fn):
 
 
 def test_the_old_bound_method_exhausts_a_realistic_recompile_budget():
-    # Low limit stands in for the real one: the old cache grows with the product of the axes.
     torch._dynamo.reset()
     with torch._dynamo.config.patch(**_limit_patch(8)):
         compiled = {}
@@ -194,7 +173,7 @@ def test_the_kernels_survive_the_same_budget():
 
 
 def test_a_parameter_view_is_not_itself_a_parameter():
-    # Width guard dropped: Parameters are forced static even with dynamic=True; views are not.
+    # Dynamo forces Parameters static even with dynamic=True; views are not.
     from unsloth_zoo.temporary_patches.common import unwrap_norm_weight
 
     weight = torch.nn.Parameter(torch.randn(64))
@@ -218,7 +197,6 @@ def test_flatten_round_trips_every_rank():
 
 
 def test_the_kernels_fall_back_to_eager_instead_of_aborting():
-    """Latch to eager, not abort: patch_function's wrapper does it; a bare decorator skips it."""
     from unsloth_zoo.temporary_patches.gemma4_float32 import (
         _gemma4_rms_norm_scaled, _gemma4_rms_norm_unscaled,
     )
@@ -231,22 +209,18 @@ def test_the_kernels_fall_back_to_eager_instead_of_aborting():
                _gemma3_rms_norm_float32, _gemma3_rms_norm_generic,
                _qwen3_moe_rms_norm)
     for kernel in kernels:
-        # Only the wrapper's own marker _unsloth_fallback_state tells it apart; get_compiler_config is no signal since the wrapper re-exposes it on purpose.
         assert hasattr(kernel, "_unsloth_fallback_state"), (
             f"{kernel.__name__} is a bare compiled function, so cache exhaustion "
             f"under fullgraph raises instead of falling back to eager"
         )
 
-    # Markers hold always; exhaustion needs a fresh interpreter under UNSLOTH_COMPILE_DISABLE.
     from unsloth_zoo.temporary_patches import common
     if common.UNSLOTH_COMPILE_DISABLE:
         pytest.skip("compilation is off, so there is no cache left to exhaust")
 
-    # fail_on_recompile_limit_hit unset (real runs do); limit with fullgraph=True matters; only
-    # dtype and grad mode multiply cache under dynamic=True; reset() keeps latch, so restore it.
+    # reset() keeps the fallback latch, so save and restore it
     saved = {k: dict(k._unsloth_fallback_state) for k in kernels}
-    # Exhaustion no longer latches on its own: the wrapper borrows budget (a limit of 1 becomes 65), so patching
-    # _bump_recompile_limits to return False denies the loan and forces eager or abort.
+    # Deny the budget loan so the kernel must go eager or abort.
     import unsloth_zoo.temporary_patches.utils as _U
     _real_bump = _U._bump_recompile_limits
     _U._bump_recompile_limits = lambda *a, **k: False
@@ -274,7 +248,7 @@ def test_the_kernels_fall_back_to_eager_instead_of_aborting():
 
 
 def test_each_kernel_reports_its_own_fallback_state():
-    """Each kernel must report its own fallback state: eager_fallback_state() keys by label, so a later non-latched entry could overwrite a latched one."""
+    """eager_fallback_state() keys by label, so a later non-latched entry could hide a latched one."""
     from unsloth_zoo.temporary_patches.utils import eager_fallback_state
     from unsloth_zoo.temporary_patches.gemma4_float32 import (
         _gemma4_rms_norm_scaled, _gemma4_rms_norm_unscaled,

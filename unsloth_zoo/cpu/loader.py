@@ -41,7 +41,7 @@ from .runtime import (
     allow_heap_trim, available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported,
     kept_beside_steps, patch_bnb_cpu_dequant_4bit, room_for, room_for_copies,
 )
-from .dense_decode import dense_decode, release_kept_packs
+from .dense_decode import dense_decode, release_answer_weights, release_kept_packs
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .onednn_decode import onednn_decode, release_onednn_decode
 from .bnb_experts import (
@@ -1526,6 +1526,7 @@ class FastCPUModel:
 
         if fast_inference:
             raise NotImplementedError("Unsloth (CPU): fast_inference (vLLM) needs a GPU.")
+        release_answer_weights()  # of every model: the next answer of one makes them again
         # Read before any compiled MoE block traces, so compiled and eager moe_compute_dtype agree.
         from unsloth_zoo.packed_experts import CPU_BF16_NATIVE
         CPU_BF16_NATIVE[0] = bool(cpu_bf16_supported())
@@ -2354,6 +2355,7 @@ class FastCPUModel:
     @staticmethod
     def for_training(model, use_gradient_checkpointing = None):
         model.train()
+        release_answer_weights(model)
         _frozen_bf16_for(model, training = True)
         _set_inference_mode(model, False)
         # None keeps whatever from_pretrained / get_peft_model set up; an explicit value switches it.
@@ -2371,7 +2373,10 @@ class FastCPUModel:
     @staticmethod
     def for_inference(model):
         model.eval()
-        _release_rollout_packs(model)  # eval-mode generate decodes through the model's own weights
+        release_fp16_decode(model)  # eval-mode generate decodes 16-bit models through their own weights
+        release_onednn_decode(model)
+        if cpu_bf16_supported():
+            release_kept_packs(model)  # one row is as fast through plain bf16 weights
         _frozen_bf16_for(model, training = False)
         _set_inference_mode(model, True)
         return model
@@ -4917,6 +4922,14 @@ def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
     release_mapped_tables(save_directory)
     if save_method != "lora":
         _release_rollout_packs(model)  # they would sit beside the export; the next rollout packs again
+    # merge_and_overwrite_lora writes nothing without an adapter.
+    if save_method != "lora" and hasattr(model, "merge_and_unload") and _quant_method_of(getattr(model, "config", None)) in ("gptq", "awq"):
+        from unsloth_zoo.saving_utils import merge_and_overwrite_lora
+        merge_and_overwrite_lora(
+            lambda name, *args, **kwargs: name, model, save_directory = save_directory, token = kwargs.get("token"),
+            output_dtype = grid or (torch.float32 if save_method == "merged_float32" else _merged_16bit_dtype(model)),
+        )
+        return
     if kwargs.get("safe_serialization", True) and _stream_merged_save(
         model, save_directory, save_method, kwargs.get("max_shard_size"), grid = grid,
     ):
@@ -5043,7 +5056,7 @@ def _refuse_public_repo_for_private_push(repo_id, token, private):
 
 
 @contextlib.contextmanager
-def _pushes_merged(model, save_method):
+def _pushes_merged(model, save_method, token = None):
     """The model whose push_to_hub uploads the merged weights. They are streamed to disk first, before anything exists
     on the Hub, and its save_pretrained moves them into the upload folder: no merged copy of the model in RAM."""
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
@@ -5053,7 +5066,7 @@ def _pushes_merged(model, save_method):
         yield _merged_copy(model, save_method)[0]
         return
     with tempfile.TemporaryDirectory() as merged:
-        _save_merged(model, merged, save_method)
+        _save_merged(model, merged, save_method, token = token)
 
         def save_pretrained(directory, **kwargs):
             os.makedirs(directory, exist_ok = True)
@@ -5084,7 +5097,7 @@ def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16
     _refuse_public_repo_for_private_push(repo_id, token, private)
     # Branch / PR / message options shared by model and tokenizer push_to_hub on transformers 4.57 and 5.x.
     hub = {k: kwargs[k] for k in ("revision", "create_pr", "commit_message", "commit_description", "tags") if k in kwargs}
-    with _pushes_merged(self, save_method) as model:
+    with _pushes_merged(self, save_method, token) as model:
         info = model.push_to_hub(repo_id, token = token, private = private, **hub)
     pr_revision = getattr(info, "pr_revision", None)
     processor_files = _kept_processor_files(self)
@@ -5177,7 +5190,7 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     # llama-quantize refuses to requantize from q8_0, so k-quants are made from a bf16 GGUF.
     first = "bf16" if len(methods) > 1 or any(m not in direct for m in methods) else methods[0]
     grid = torch.bfloat16 if first == "bf16" and not unrounded else None
-    _save_merged(self, merged_directory, "merged_float32", grid = grid)
+    _save_merged(self, merged_directory, "merged_float32", grid = grid, token = token)
     if tokenizer is not None:
         with _left_padding_side(tokenizer, self):
             tokenizer.save_pretrained(merged_directory)

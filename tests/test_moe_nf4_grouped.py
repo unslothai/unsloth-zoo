@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""UNSLOTH_MOE_NF4_FUSED: bitwise bnb decode, fp64-oracle accuracy, fullgraph compile, LoRA parity."""
 import os
 
 import pytest
@@ -76,7 +62,6 @@ def _spec(p, kn_layout, dtype):
 
 
 def _oracle(x, w, offsets):
-    """fp64 y and the per-expert loop in x.dtype (the dequant + GEMM reference error)."""
     y64 = torch.zeros(x.shape[0], w.shape[-1], dtype = torch.float64, device = DEVICE)
     yd = torch.zeros(x.shape[0], w.shape[-1], dtype = x.dtype, device = DEVICE)
     lo = 0
@@ -97,12 +82,12 @@ CASES = [
     # (E, K, N, counts, kn_layout, nested, blocksize)
     (7, 64, 96, [5, 0, 9, 0, 0, 3, 17], True, False, 64),
     (7, 64, 96, [5, 0, 9, 0, 0, 3, 17], False, True, 64),
-    (4, 128, 256, [1, 0, 0, 0], True, True, 64),         # one token
+    (4, 128, 256, [1, 0, 0, 0], True, True, 64),
     (4, 128, 256, [40, 33, 0, 70], False, False, 128),
     (5, 70, 97, [3, 8, 0, 21, 2], True, True, 64),       # odd K / N, not tile multiples
     (5, 70, 97, [3, 8, 0, 21, 2], False, False, 64),
     (3, 96, 160, [100, 0, 300], True, True, 128),
-    (3, 96, 160, [0, 0, 0], True, False, 64),            # every expert empty
+    (3, 96, 160, [0, 0, 0], True, False, 64),
     (16, 256, 128, [12] * 16, False, True, 256),
     (2, 128, 192, [300, 260], False, True, 64),          # >= 256 rows per expert: two M sub-tiles
     (2, 128, 192, [300, 260], True, False, 64),
@@ -159,7 +144,7 @@ def test_decode_is_bitwise_bitsandbytes(nested, kn_layout, dtype, lut, monkeypat
 
 
 def test_run_to_run_bitwise(monkeypatch):
-    # Fixed tiles per shape (no timing-picked config): the same inputs give the same bits.
+    # Tiles are fixed per shape, not picked by timing, so equal inputs give equal bits.
     monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTOTUNE", raising = False)
     torch.manual_seed(7)
     E, K, N = 8, 256, 192
@@ -262,13 +247,12 @@ def test_launch_failure_falls_back_per_shape(monkeypatch):
     assert list(nf.FAILED_SHAPES) == [(K, N, 1, K)]
     pre = lambda w: w.transpose(-2, -1)
     monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", MODE)
-    assert nf.maybe_nf4_grouped_mm(x, offsets, p, pre) is None   # that stack now keeps the dequant path
+    assert nf.maybe_nf4_grouped_mm(x, offsets, p, pre) is None
 
 
 @pytest.mark.parametrize("in_op", ["0", "1"])
 def test_auto_switch_boundary(monkeypatch, in_op):
-    # auto: fused at or below the rows-per-expert limit, the dequant path above it: decided in Python (in_op 0,
-    # None returned) or inside the op on the runtime rows (in_op 1, the dequant + grouped GEMM result returned).
+    # auto picks dequant above the row cap, in Python (in_op 0, returns None) or inside the op (in_op 1).
     monkeypatch.setenv("UNSLOTH_MOE_NF4_AUTO_IN_OP", in_op)
     torch.manual_seed(9)
     E, K, N = 8, 128, 192
@@ -335,12 +319,11 @@ def test_auto_branch_fullgraph(monkeypatch):
         (g_ref,) = torch.autograd.grad(_oracle_loss(h2, torch.eye(K, device = DEVICE, dtype = torch.bfloat16), w, offsets), h2)
         assert _err(g, g_ref.double())[1] < 2e-2
     assert sum(counters["graph_break"].values()) == 0
-    # One graph per side of the row guard: the boundary costs exactly one recompile.
+    # The row guard costs exactly one recompile, so there are two graphs.
     assert counters["stats"]["unique_graphs"] == 2
 
 
 def test_auto_in_op_fullgraph_one_graph(monkeypatch):
-    """The in-op choice: no graph break and one graph across the cap (the Python-side choice above needs two)."""
     import torch._dynamo
     from torch._dynamo.utils import counters
 
@@ -456,8 +439,6 @@ def test_other_cuda_device_is_current():
     ref = torch.cat([x[:3] @ w[0], x[3:9] @ w[2]])
     assert _err(y, ref.double())[1] < 1e-3
 
-
-# MoE forward with separated LoRA: fused vs the dequant path.
 
 import unsloth_zoo.temporary_patches.moe_utils as mu
 
