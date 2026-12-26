@@ -104,11 +104,13 @@ def test_a_padded_tail_is_a_document_of_its_own_and_empty_ones_are_dropped():
     documents = fs.packed_documents(torch.tensor([5, 0, 3, 0]), 1, 16, cpu)
     assert documents.cu_seqlens.tolist() == [0, 5, 8, 16]
     assert documents.document.tolist() == [0] * 5 + [1] * 3 + [2] * 8
+    assert fs.packed_documents([5, 3], 1, 16, cpu).cu_seqlens.tolist() == [0, 5, 8, 16]
 
 
 def test_one_length_per_row_is_an_ordinary_batch():
     for lengths in ([8, 5], [4]):
-        assert _flash_sink().packed_documents(torch.tensor(lengths), len(lengths), 8, torch.device("cpu")) is None
+        for given in (torch.tensor(lengths), lengths):
+            assert _flash_sink().packed_documents(given, len(lengths), 8, torch.device("cpu")) is None
 
 
 def test_lengths_that_do_not_fit_the_row_are_refused():

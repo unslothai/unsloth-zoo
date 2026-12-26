@@ -330,6 +330,8 @@ _DOCUMENTS = [None, -1, None, None]
 
 @torch.compiler.disable
 def packed_documents(packed_seq_lengths, bsz, q_len, device):
+    if not isinstance(packed_seq_lengths, torch.Tensor):
+        packed_seq_lengths = torch.tensor(packed_seq_lengths)
     if packed_seq_lengths.numel() <= bsz:
         return None   # one length per row: an ordinary batch, its padding mask counts
     ref, version, key, result = _DOCUMENTS
