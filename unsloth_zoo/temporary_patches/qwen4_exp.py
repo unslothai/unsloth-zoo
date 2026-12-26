@@ -1517,7 +1517,8 @@ def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling, car
                    enable_gqa = key.shape[1] != query.shape[1], **extra)
         QWEN4_QSA_DOC_FLEX_STATS["flex"] += 1
     except Exception as error:
-        if mode == "force" or isinstance(error, torch.OutOfMemoryError) or (
+        from unsloth_zoo.block_swap_layer_major import compile_refused
+        if mode == "force" or isinstance(error, torch.OutOfMemoryError) or compile_refused(error) or (
                 query.is_cuda and torch.cuda.is_current_stream_capturing()):
             raise
         _DOC_FLEX_FAILED[(query.device.type, query.device.index, query.dtype, query.shape[-1])] = repr(error)[:500]
