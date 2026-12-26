@@ -16961,8 +16961,6 @@ def _vlm_gguf_name_candidates(name):
     # from an already-converted MLX checkpoint where measurement is bare.
     if name.startswith("language_model.model."):
         suffix = name[len("language_model.model."):]
-        # Qwen4's n-gram table: the converter reads its parts as shard_0, shard_1, ...
-        add(f"model.language_model.{suffix.replace('.ngram_embedding.shards.', '.ngram_embedding.shard_')}")
         add(f"model.language_model.{suffix}")
     if name.startswith("language_model.lm_head"):
         add(name[len("language_model."):])
@@ -17410,14 +17408,14 @@ def _prepare_mlx_gguf_export_directory(
     rewritten = 0
     name_map = {}
     files = sorted(path.glob("*.safetensors"))
-    # The MoE pass splits these and finds them by the model's own names.
+    # Left for the MoE pass, which finds them by the model's own names.
     held = (_mlx_experts_to_split(model, files) if sanitize_steps else None) or ()
     for file in files:
         tensors = mx.load(str(file))
         updated = {}
         file_rewritten = 0
         for name, tensor in tensors.items():
-            if name in held:
+            if name in held or _NGRAM_PARTS in name:
                 updated[name] = tensor
                 continue
             original_tensor = tensor
@@ -17456,12 +17454,6 @@ def _prepare_mlx_gguf_export_directory(
             mx.save_safetensors(str(tmp_file), updated, metadata={"format": "mlx"})
             os.replace(tmp_file, file)
             rewritten += file_rewritten
-
-    # A repo saved with one table per hash head holds fewer parts than its config says, and the converter counts them.
-    parts = sum(".ngram_embedding.shard_" in name for name in name_map.values())
-    text = config.get("text_config") or config
-    if parts and text.get("split_ngram_parts") not in (None, parts):
-        text["split_ngram_parts"], config_changed = parts, True
 
     index_path = path / "model.safetensors.index.json"
     if rewritten and index_path.exists():
@@ -17622,6 +17614,7 @@ def _mlx_moe_expert_names(name, num_experts, group, leaf_alias, parent=("", ""))
 
 _GGUF_TEXT_TOWER_NAMESPACE = "language_model.model"
 _GGUF_TEXT_TOWER_ON_THE_HUB = (f"{_GGUF_TEXT_TOWER_NAMESPACE}.", "model.language_model.")
+_NGRAM_PARTS, _NGRAM_PARTS_ON_THE_HUB = ".ngram_embedding.shards.", ".ngram_embedding.shard_"
 
 
 def _mlx_moe_dropped_the_gguf_namespace_in_the_tower(name, renamed):
@@ -18816,7 +18809,6 @@ def _mlx_staged_tensor_stubs(files):
 
 
 def _mlx_experts_to_split(model, files):
-    """Stacked experts of a text tower whose Hub names are one per expert (Qwen4), as the sanitizer proves."""
     staged = _mlx_staged_tensor_stubs(files)
     stacked = _mlx_stacked_expert_tensor_names(model, staged)
     return _build_mlx_moe_expert_unstack_plan(
@@ -18831,7 +18823,7 @@ def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
     parents = _mlx_moe_parent_substitutions(
         _build_mlx_moe_rename_plan(model, staged, None, exclude=stacked)[0]
     )
-    # The pass before has already named everything else the Hub's way, so no rename shows where the experts belong.
+    # The pass before named everything else the Hub's way, so no rename marks where experts go.
     parents = [*parents, *({_GGUF_TEXT_TOWER_ON_THE_HUB} - set(parents))]
     # Architectures llama.cpp already maps stacked (Llama 4) have no names to recover.
     split = (
@@ -18846,6 +18838,10 @@ def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
     renames, offsets, layouts = _build_mlx_moe_rename_plan(
         model, staged, split, exclude=consumed
     )
+    for name in staged:
+        if _NGRAM_PARTS in name:
+            renames[name] = renames.get(name, name).replace(_NGRAM_PARTS, _NGRAM_PARTS_ON_THE_HUB).replace(
+                *_GGUF_TEXT_TOWER_ON_THE_HUB)
     # Splitting plus relocating needs the relocation proved first.
     late = _build_mlx_moe_renamed_merge_plan(model, staged, renames)
     # A part enters its merge as the checkpoint holds it, so drop its own rename.
@@ -18966,6 +18962,17 @@ def _prepare_moe_gguf_export_directory(
         index_data["weight_map"] = dict(sorted(weight_map.items()))
         with open(index_path, "w") as f:
             json.dump(index_data, f, indent=4)
+
+    # Some repos hold fewer parts per table than their config says, and the converter counts them.
+    parts = len({name.partition(_NGRAM_PARTS_ON_THE_HUB)[2] for names in name_map.values() for name in names
+                 if _NGRAM_PARTS_ON_THE_HUB in name})
+    config_path = path / "config.json"
+    if parts and config_path.exists():
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        text = config.get("text_config") or config
+        if text.get("split_ngram_parts") not in (None, parts):
+            text["split_ngram_parts"] = parts
+            config_path.write_text(json.dumps(config, indent=4), encoding="utf-8")
 
     return len(name_map)
 
