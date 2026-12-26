@@ -146,7 +146,7 @@ def release_kept_packs(model):
 
 # layer -> (key, dtype, weight, packed ref): the last answer's unpacked bf16 weights, in eval mode.
 _ANSWERS = weakref.WeakKeyDictionary()
-_ANSWERED = weakref.WeakKeyDictionary()  # model -> its float32 answers so far
+_ANSWERED = weakref.WeakKeyDictionary()
 _PACKING_SHARE = 0.1  # of the time of an answer: packing all layers takes about as long as a short answer
 _PAUSE_S = 0.3
 _BACKGROUND = [None, None]
@@ -155,7 +155,6 @@ _ANSWERING = [0]
 
 
 def stop_packing():
-    """Stops background packing; it ends after its current layers."""
     with _BACKGROUND_LOCK:
         thread, stop = _BACKGROUND
         if thread is not None:
@@ -327,7 +326,7 @@ class _packs_in_use:
                     if self.model.training or self._worth_packing(found):
                         self.packs = _kept_packs(found, self.library, self.rows)
                     else:
-                        from .runtime import kept_beside_steps  # packs of changed weights go; they are packed again later
+                        from .runtime import kept_beside_steps
                         kept_beside_steps.changed(-sum(_drop(module) for module, _ in _without_pack(found, self.library)))
                         self.packs = {module: _KEPT[module] for module, _ in found if module in _KEPT}
                     self.room[0] = min(self.room[0], _temporary_room(self.found))
@@ -336,14 +335,13 @@ class _packs_in_use:
         return self.packs.get(module) if dtype == self.dtype else None
 
     def _worth_packing(self, found):
-        """Packs all layers before the answer only if their unpacked weights do not fit: unpacking them for each token costs more."""
+        """Packs before the answer only if the unpacked weights do not fit: unpacking them for each token costs more."""
         if self.library != "fbgemm" or _TRAINING[0]:
             return False
         size = 4 * _numel(_without_pack(found, self.library))
         return (size - self.room[0]) * (self.new_tokens or 32) > 2 * size
 
     def keep_for_the_next_answer(self, dense):
-        """Keeps the answer's unpacked bf16 weights as far as they fit; float32 packs some layers from the third answer on."""
         until = time.perf_counter() + _PACKING_SHARE * (time.perf_counter() - self.start)
         pack = self.library == "fbgemm" and _ANSWERED.get(self.model, 0) > 1
         if self.library == "fbgemm":

@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Answers of a packed GGUF / 4-bit model on CPU: bf16 keeps unpacked weights for later answers; float32 packs some from the third answer on."""
-
 import gc
 import os
 import subprocess
