@@ -583,6 +583,14 @@
       "reason": "Iterates fixed triton module names to read TRITON_MAX_TENSOR_NUMEL."
     },
     {
+      "file": "unsloth_zoo/temporary_patches/per_layer_inputs.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "7a72c11824282b42",
+      "count": 1,
+      "reason": "Imports transformers.models.<family>.modeling_<family> for the two literal families in the loop (gemma4, gemma3n)."
+    },
+    {
       "file": "unsloth_zoo/temporary_patches/vl_video_rope_index.py",
       "rule": "dynamic-import",
       "sink": "import_module",
