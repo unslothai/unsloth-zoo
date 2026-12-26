@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Remote-code MoE experts (Kimi-K3 compressed-tensors MXFP4 w1 / w2 / w3) kept as packed stacks."""
+"""Kimi-K3 compressed-tensors MXFP4 MoE experts kept as packed stacks."""
 
 import os
 import weakref
@@ -68,8 +55,7 @@ def _experts_per_chunk(param, dtype, budget = None):
     return max(1, min(param._original_shape[0], (_chunk_bytes() if budget is None else budget) // per_expert))
 
 
-# Per-GPU fallback [chunk bytes, calls left before full-budget retry, smallest failed chunk bytes];
-# in bytes, not experts, so smaller experts (down_proj is half gate_up) still probe below it.
+# Per GPU: [chunk bytes, calls left before a full-budget retry, smallest failed chunk bytes].
 _CHUNK_BUDGET = {}
 _CHUNK_RETRY_CALLS = 1024
 
@@ -105,7 +91,7 @@ ACTIVE_DEQUANT_STATS = {"calls": 0, "experts_dequantized": 0, "experts_total": 0
 
 
 def _active_experts(counts, rows):
-    """Sync-free: routed ids first, then unrouted padding; at most ``rows`` experts are routed, so ``[:rows]`` holds all."""
+    """Sync-free: routed ids sort first; at most `rows` experts are routed, so `[:rows]` holds them all."""
     E = counts.shape[0]
     unrouted_last = (counts == 0).to(torch.int64) * E + torch.arange(E, device = counts.device)
     experts = torch.argsort(unrouted_last)[:rows]
@@ -182,7 +168,7 @@ def _chunk_budget(device):
 
 
 class _HostEnds:
-    """One layer's host expert ends, reused only for identical ``counts``; held weakly so offload hooks can free it."""
+    """One layer's host expert ends, reused only for identical `counts`; held weakly so offload hooks can free it."""
 
     __slots__ = ("counts", "ends")
 
@@ -210,13 +196,13 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
     E = param._original_shape[0] if ends is None else len(ends)
     rows, cols = _packed_rows_cols(param)
     out_dim = rows if transpose else cols
-    out = None   # allocated on the first multi-chunk write: the single-chunk path returns the GEMM output itself
+    out = None   # allocated on the first multi-chunk write
     device = inputs.device
     adaptive = device.type == "cuda"
     state = _chunk_budget(device) if adaptive else None
     budget = None if state is None else state[0]
     if state is not None and _expert_bytes(param, dtype) >= state[2] and _fused_fallback_ok(inputs, param):
-        # One expert of this size (or less) already failed to allocate: skip straight to the fused kernel.
+        # One expert of this size or less already failed to allocate: skip straight to the fused kernel.
         del out
         return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose)
     if adaptive and ends is None:
@@ -265,7 +251,7 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
                     raise
                 weight = None
             if E == 1:
-                # One expert cannot be split: the fused kernel never builds its 16-bit copy, as on the chunk path.
+                # One expert cannot be split; the fused kernel never builds its 16-bit copy.
                 if not _fused_fallback_ok(inputs, param):
                     raise torch.cuda.OutOfMemoryError(
                         f"Unsloth: one dequantized MXFP4 expert ({_expert_bytes(param, dtype)} bytes) does not fit"
@@ -290,7 +276,7 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
             weight = _dequantize_chunk(param, first, last, dtype, transpose, counts)
             result = _grouped_mm(inputs[row_start:row_end], weight, offsets)
             if out is None:
-                # One window holds every row: its GEMM output is the result, as on the single-chunk path.
+                # One window holds every row, so its GEMM output is the result.
                 return result
             out[row_start:row_end] = result
             del result
@@ -299,8 +285,7 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
                 raise
             weight = None
         if weight is None:
-            # A dequantized chunk (2 GiB default) that does not fit is halved and that size kept for later calls; below
-            # one expert, use the fused kernel, which never builds a 16-bit expert.
+            # Halve a chunk that does not fit and keep that size; below one expert, use the fused kernel.
             failed = step * _expert_bytes(param, dtype)
             if step > 1:
                 step //= 2
@@ -319,8 +304,7 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
 
 
 def _no_host_sync(device):
-    """Inside a CUDA graph capture, or a decode step Unsloth plans to capture (its eager warm-up must take the same
-    kernels for the first replay to validate bitwise)."""
+    """Also true in the eager warm-up of a planned capture: it must take the same kernels to validate bitwise."""
     if _tracing_or_capturing(device):
         return True
     try:
@@ -330,14 +314,12 @@ def _no_host_sync(device):
     return in_graph_decode_step()
 
 
-# Capture-safety verdicts taken outside a capture (a graph decode step's eager warm-up), reused inside it.
+# Capture-safety verdicts taken outside a capture, reused inside it.
 _CAPTURE_SAFE = {}
 
 
 def _grouped_mm_capture_safe(inputs, weight):
-    """Whether the zoo's grouped GEMM reads no offsets on the host for these operands
-    (`moe_utils.grouped_mm_backend_reads_host_offsets`). Inside a real capture nothing is probed: the verdict of the
-    warm-up call of the same shapes, else False (the masked path)."""
+    """Whether the grouped GEMM reads no host offsets; a real capture never probes, it reuses the warm-up verdict."""
     if inputs.device.type != "cuda":
         return False
     key = (inputs.device.index, inputs.dtype, weight.dtype, tuple(inputs.shape), tuple(weight.shape),
@@ -356,8 +338,7 @@ def _grouped_mm_capture_safe(inputs, weight):
 
 
 def _masked_grouped_mm(inputs, weight, ends, first, out):
-    """Experts first.. of `weight` (C, K, N) over every row, each kept on its own rows: offsets stay on the device.
-    `ends` are the absolute expert ends (int32, device); `out` holds the other experts' rows."""
+    """`weight` is (C, K, N) from expert `first`; `ends` are absolute, on device; `out` has other experts' rows."""
     row = torch.arange(inputs.shape[0], device = inputs.device, dtype = torch.int32)[:, None]
     for i in range(weight.shape[0]):
         e = first + i
@@ -368,11 +349,7 @@ def _masked_grouped_mm(inputs, weight, ends, first, out):
 
 
 def _chunked_grouped_mm_on_device(inputs, param, counts, dtype, transpose, step, out_dim):
-    """`_chunked_grouped_mm` without host offsets: each chunk's grouped GEMM runs over every row with the absolute
-    expert ends as offsets (its first expert's group also takes the rows before the chunk, rows after its last
-    end are left out), and only the chunk's own rows are kept. Same chunk memory, more rows multiplied. Outside a
-    real capture (a graph decode step's eager warm-up) a chunk that does not fit is halved and that size kept, as
-    the host path does; the capture then starts from the kept size."""
+    """Each chunk's GEMM runs over every row with absolute ends as offsets; only the chunk's own rows are kept."""
     E = param._original_shape[0]
     M = inputs.shape[0]
     if M == 0:
@@ -419,20 +396,20 @@ def _chunked_grouped_mm_on_device(inputs, param, counts, dtype, transpose, step,
 
 
 def _fused_fallback_ok(inputs, param):
-    # Below sm_80 the verified tile kernel is slow but needs only its output: still better than an OOM.
+    # Below sm_80 the tile kernel is slow but needs only its output: still better than an OOM.
     return (
-        is_mxfp4_expert_param(param) and param.mxfp4_transposed
+        is_mxfp4_expert_param(param)
         and mxfp4_grouped_gemv_available(inputs.device, inputs.dtype)
     )
 
 
 def _fused(inputs, param, transpose = True):
-    if not (inputs.is_cuda and is_mxfp4_expert_param(param) and param.mxfp4_transposed):
+    # `mxfp4_transposed` only names the logical shape: packed rows are the output features either way.
+    if not (inputs.is_cuda and is_mxfp4_expert_param(param)):
         return False
     if mxfp4_gemm_available(inputs.device, inputs.dtype):
         return True
-    # On sm_75 only decode rows take the GEMV, since the tile kernel loses to dequantize + grouped GEMM; under
-    # torch.compile or CUDA graph capture all rows do, as the fallback reads host offsets.
+    # On sm_75 only decode rows take the GEMV, except in compile or capture, where host offsets are unreadable.
     return (
         (_gemv_rows(inputs.shape[0], param.shape[0], transpose) or _tracing_or_capturing(inputs.device))
         and mxfp4_grouped_gemv_available(inputs.device, inputs.dtype)
@@ -442,7 +419,7 @@ def _fused(inputs, param, transpose = True):
 def _tracing_or_capturing(device = None):
     if torch.compiler.is_compiling():
         return True
-    # A capture needs an initialized CUDA context; this also keeps the check free where CUDA never started.
+    # A capture needs an initialized CUDA context.
     if not torch.cuda.is_initialized():
         return False
     if torch.cuda.is_current_stream_capturing():
@@ -490,7 +467,7 @@ class _Mxfp4GroupedLinear(torch.autograd.Function):
 
 
 def mxfp4_grouped_linear(inputs, param, counts, ends = None, host_ends = None):
-    """Grouped ``inputs @ W_e`` over expert-sorted rows; ``ends`` = host cumsum of ``counts`` (None: derived if needed)."""
+    """Grouped `inputs @ W_e` over expert-sorted rows; `ends` is the host cumsum of `counts`, or None."""
     if not is_mxfp4_expert_param(param):
         offsets = torch.cumsum(counts, 0, dtype = torch.int32)
         return _grouped_mm(inputs.contiguous(), param.to(inputs.dtype), offsets)
@@ -506,7 +483,7 @@ def _lora_delta(experts, name, inputs, ends_device):
     lora = take_moe_lora_stash(experts, name)
     if lora is None:
         return None
-    # Rows' dtype, as moe_utils does: upcasting rows to fp32 saved an fp32 copy for backward; masters still get fp32 grads.
+    # Use the rows' dtype: upcasting them to fp32 would save an fp32 copy for backward.
     dtype = inputs.dtype
     first, second, scaling = lora[0].to(dtype), lora[1].to(dtype), lora[2]
     return _apply_lora_grouped_mm(inputs, first, second, ends_device, scaling).to(dtype)
@@ -534,7 +511,7 @@ class _ExpertView:
 
 
 class Mxfp4StackedExperts(nn.Module):
-    """One MoE layer's experts as packed ``gate_up_proj`` / ``down_proj``; forward follows DeepSeek ``moe_infer``."""
+    """One MoE layer's experts as packed stacks; forward follows DeepSeek `moe_infer`."""
 
     _unsloth_mxfp4_stacked_experts = True
     _unsloth_grouped_mm_format = True
@@ -582,14 +559,14 @@ class Mxfp4StackedExperts(nn.Module):
             blocks = self._parameters.pop(f"{name}_blocks")
             scales = self._parameters.pop(f"{name}_scales")
             param = Mxfp4ExpertParam(blocks.data, mxfp4_scales = scales.data, mxfp4_dtype = self.mxfp4_dtype)
-            # finalize_packed runs mid-load: without the flag transformers' init pass would treat the stack as missing.
+            # Without this flag transformers' init pass would treat the stack as missing when finalized mid-load.
             if hasattr(blocks, "_is_hf_initialized"):
                 param._is_hf_initialized = blocks._is_hf_initialized
             self.register_parameter(f"{name}_proj", param)
         return self
 
     def finalize_packed(self):
-        """``finalize`` once all four raw tensors are loaded, else a no-op (expert parallel loading calls it per set tensor)."""
+        """`finalize` once all four raw tensors are loaded, else a no-op; expert parallel loading calls it per tensor."""
         raw = [self._parameters.get(f"{n}_{k}") for n in ("gate_up", "down") for k in ("blocks", "scales")]
         if any(p is None or p.is_meta for p in raw):
             return self
@@ -612,7 +589,7 @@ class Mxfp4StackedExperts(nn.Module):
         counts = torch.zeros(self.num_experts, dtype = torch.int64, device = flat_idx.device)
         counts.scatter_add_(0, flat_idx, torch.ones_like(flat_idx))
         ends_device = torch.cumsum(counts, 0, dtype = torch.int32)
-        # No host offsets: fused GEMM schedules on device; chunked reads them only when experts need several chunks.
+        # Chunked experts read host offsets lazily, only when they need several chunks.
         ends = None
         if (
             os.environ.get("UNSLOTH_MXFP4_EAGER_HOST_ENDS", "0") == "1"
@@ -691,7 +668,7 @@ def dense_expert_modules(experts, device = "cpu"):
 
 
 def stack_packed_experts(per_expert_lists, blocks = True):
-    """Per-projection lists of E (out, n) uint8 -> (E, sum(out), n); ``blocks`` reshapes to (..., in / 32, 16)."""
+    """Per-projection lists of E (out, n) uint8 -> (E, sum(out), n); `blocks` reshapes to (..., in / 32, 16)."""
     stacks = [torch.stack(list(tensors), dim = 0) for tensors in per_expert_lists]
     stacked = stacks[0] if len(stacks) == 1 else torch.cat(stacks, dim = 1)
     if blocks:

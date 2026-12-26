@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Layer-major windows: protocol edge cases (CPU, small toy layers). Each case either refuses / rolls back the window
-leaving the caller's state as it was, or matches standard accumulation bitwise."""
 
 import collections
 import functools
@@ -60,7 +44,6 @@ def _window(layers, fn, n = 2, model = None):
 
 
 def _bitwise_or_refused(layers, fn, n = 2, model = None):
-    """The window either refuses (no gradient left) or matches standard accumulation bitwise."""
     base_losses, base = _standard(layers, fn, n)
     results, why = _window(layers, fn, n, model)
     if results is None:
@@ -92,7 +75,6 @@ class _Lin(torch.nn.Module):
 _REENTRANT = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant = True)
 
 
-# ---------------------------------------------------------------- auxiliary outputs
 def test_a_layer_returning_its_hidden_output_twice_counts_its_gradient_once():
     class Twice(_Lin):
         def _inner(self, x, **kwargs):
@@ -105,7 +87,7 @@ def test_a_layer_returning_its_hidden_output_twice_counts_its_gradient_once():
     def fn(m):
         x = _x(m)
         for layer in layers:
-            x = layer(x)[0]   # the alias is never used
+            x = layer(x)[0]
         loss = x.square().sum()
         loss.backward()
         return loss.detach()
@@ -138,9 +120,7 @@ def test_a_frozen_weight_returned_by_a_layer_stays_frozen():
     assert all(not layer.frozen.requires_grad and layer.frozen.grad is None for layer in layers)
 
 
-# ---------------------------------------------------------------- mappings passed to every layer
 class _Mapper(torch.nn.Module):
-    """Writes its output into `shared`; the last layer reads layer 0's entry the way `read` says."""
     def __init__(self, i, read = None):
         super().__init__()
         self.lin, self.i, self.read = torch.nn.Linear(W, W), i, read
@@ -254,7 +234,6 @@ def test_an_empty_list_a_layer_fills_is_emptied_again_on_the_refusal():
     assert results is None and sink == []
 
 
-# ---------------------------------------------------------------- side inputs
 def test_a_trainable_first_input_with_a_side_input_derived_from_it_refuses_or_matches():
     class Side(_Lin):
         def forward(self, x, side = None):
@@ -267,7 +246,7 @@ def test_a_trainable_first_input_with_a_side_input_derived_from_it_refuses_or_ma
     owner.layers, owner.prompt = layers, prompt
 
     def fn(m):
-        x = prompt   # a learned prompt fed straight in
+        x = prompt
         side = (prompt * 0.5).detach() + prompt * 0.5
         for layer in layers:
             x = layer(x, side = side)
@@ -286,7 +265,6 @@ def test_a_trainable_first_input_with_a_side_input_derived_from_it_refuses_or_ma
         assert prompt.grad is None
 
 
-# ---------------------------------------------------------------- decoder buffers
 def test_an_inference_tensor_buffer_does_not_break_the_window():
     class Buffered(_Lin):
         def __init__(self):
@@ -367,7 +345,6 @@ def test_a_buffer_written_by_the_recompute_refuses_and_is_put_back():
     assert all(p.grad is None for p in layers.parameters())
 
 
-# ---------------------------------------------------------------- generator snapshots
 def test_snapshots_with_other_cuda_devices_are_not_the_same():
     cpu = bytes(torch.get_rng_state().numpy().tobytes())
     state = bytes(16)
@@ -415,7 +392,6 @@ def test_a_failing_final_generator_snapshot_still_ends_the_window():
     assert all(p.grad is None for p in layers.parameters())
 
 
-# ---------------------------------------------------------------- torch.compile guard
 def test_diagnostics_name_only_the_function():
     error = RuntimeError("Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: "
                          "'/home/user/secret/model.py', function name: 'forward', line number: 3\n"

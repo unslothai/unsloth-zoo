@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""float32 export (issue 5186): fp32(base)+scale*(B@A) unrounded; output_dtype None keeps base dtype."""
 
 from __future__ import annotations
 
@@ -68,7 +53,6 @@ def test_bf16_base_float32_merge(tmp_path, output_dtype, max_shard_size):
         if key in adapted:
             ref = H._ref_dense(base[key], adapted[key])
             torch.testing.assert_close(got.double(), ref, atol = 1e-5, rtol = 1e-5)
-            # The bf16 merge would have rounded these away.
             n_lossy += int((got != ref.to(torch.bfloat16).float()).sum())
             n_adapted += 1
         else:
@@ -91,7 +75,7 @@ def test_bf16_base_float32_merge(tmp_path, output_dtype, max_shard_size):
 
 @pytest.mark.parametrize("output_dtype", [torch.float32, None])
 def test_sharded_index_total_size_matches_the_written_shards(tmp_path, output_dtype):
-    """The copied index describes the 16-bit base; a float32 export must record its real size."""
+    """float32 output must record its real total_size, not the 16-bit base's."""
     base_dir, base, peft_model, adapted = _build("llama", str(tmp_path), "40KB")
     out_dir = str(tmp_path / "merged")
     H.run_merge(peft_model, base_dir, out_dir, save_dtype = output_dtype)
@@ -147,7 +131,7 @@ def test_upcast_shard_casts_only_16bit_floats(tmp_path):
 
 
 def test_float32_refuses_before_writing_when_disk_cannot_hold_the_rewrite(tmp_path, monkeypatch):
-    # Widening a shard holds it and its float32 copy at once: final size + one 16-bit shard.
+    # Widening holds a shard and its float32 copy: final size + one 16-bit shard.
     import shutil
     base_dir, base, peft_model, adapted = _build("llama", str(tmp_path))
     shard = sum(os.path.getsize(os.path.join(base_dir, f)) for f in os.listdir(base_dir) if f.endswith(".safetensors"))
@@ -163,14 +147,12 @@ def test_float32_refuses_before_writing_when_disk_cannot_hold_the_rewrite(tmp_pa
 
 def test_float32_peak_counts_every_16bit_tensor_and_the_rewrite():
     from unsloth_zoo.saving_utils import _float32_merge_peak_bytes
-    # Float32 peak: 16-bit tensors widened, plus a resized rewrite's second copy of the largest shard.
     assert _float32_merge_peak_bytes(10, 4) == 28
-    # Streamed to the Hub: the 16-bit copies plus the largest shard's float32 copy and temp.
+    # Hub streaming: 16-bit tensors widened plus the largest shard's float32 copy and temp.
     assert _float32_merge_peak_bytes(10, 4, uploads_as_it_goes = True) == 22
 
 
 def test_index_total_size_keeps_a_cp1252_index_byte_for_byte(tmp_path):
-    """An index the loader reads in the locale encoding is fixed in place, not skipped or re-encoded."""
     from unsloth_zoo.saving_utils import _set_index_total_size
     raw = (
         b'{\n  "metadata": {"total_size": 100},\n'

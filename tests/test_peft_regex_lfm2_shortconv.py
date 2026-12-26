@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""LFM2 / LFM2-MoE ShortConv projections (layers.N.conv.in_proj / out_proj) are LoRA targets, and requested
-target_modules that select nothing are reported instead of silently dropped."""
 import logging
 import re
 from types import SimpleNamespace
@@ -122,7 +107,7 @@ def test_peft_puts_lora_on_shortconv(build):
         assert f"{layer}.conv.in_proj.lora_A.default" in lora
         assert f"{layer}.conv.out_proj.lora_A.default" in lora
     if build is _lfm2_moe:
-        return  # the MoE forward is slow on CPU; the dense model covers the gradient check
+        return  # The MoE forward is slow on CPU.
     ids = torch.randint(0, 128, (1, 8))
     loss = model(input_ids = ids, labels = ids).loss
     loss.backward()
@@ -136,7 +121,7 @@ def test_bogus_target_warns_and_valid_ones_stay(caplog):
         regex = get_peft_regex(model, target_modules = ["q_proj", "in_proj", "not_a_layer"])
     text = caplog.text
     assert "not_a_layer" in text and "lfm2" in text
-    assert "in_proj" not in text  # matched on the fix, so not reported
+    assert "in_proj" not in text
     matched = _matched(model, regex)
     assert _shortconv(0, "in_proj") in matched and "model.layers.1.self_attn.q_proj" in matched
 
@@ -163,7 +148,7 @@ def test_no_warning_when_everything_matches(caplog):
 
 def test_fused_expert_names_do_not_warn(caplog):
     model = _lfm2_moe()
-    # gate_proj / up_proj are mapped onto fused expert parameters by the caller, not Linear modules.
+    # The caller maps gate_proj / up_proj onto fused expert parameters, not Linear modules.
     with caplog.at_level(logging.WARNING, logger = "unsloth_zoo.log"):
         get_peft_regex(model, target_modules = ["q_proj", "gate_proj", "up_proj", "down_proj"])
     assert "target_modules" not in caplog.text
@@ -193,7 +178,6 @@ class _Fake(nn.Module):
 
 
 def test_other_architectures_unchanged():
-    # Same module layout, not an LFM2 model type: the conv block stays out exactly as before.
     model = _Fake(SimpleNamespace(model_type = "llama", _name_or_path = "test/not-lfm2"))
     matched = _matched(model, get_peft_regex(model, target_modules = ["out_proj"]))
     assert matched == {"model.layers.0.self_attn.out_proj", "model.layers.1.self_attn.out_proj"}
@@ -222,7 +206,7 @@ class _NativeMoeLayer(nn.Module):
 
 
 def test_native_expert_linears_do_not_warn(caplog):
-    # Per-expert Linears are skipped by the regex and widened by the caller (Mixtral, Qwen3-MoE on transformers 4.x).
+    # The regex skips per-expert Linears and the caller widens to them.
     model = nn.Module()
     model.model = nn.Module()
     model.model.layers = nn.ModuleList(_NativeMoeLayer(8) for _ in range(2))

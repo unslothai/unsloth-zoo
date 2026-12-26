@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 __all__ = [
     "train_on_responses_only",
@@ -25,6 +12,7 @@ __all__ = [
 
 from typing import Union, Callable, Optional, List, Dict
 import contextlib as _contextlib
+import copy as _copy
 import functools as _functools
 import itertools as _itertools
 import json as _json
@@ -32,26 +20,17 @@ from bisect import bisect_left as _bisect_left
 import torch
 
 def _iterable_batch_size(dataset, default = 1000):
-    """Batch size to re-use when mapping an IterableDataset.
-
-    Only a dataset that has already been mapped carries one: a fresh streaming
-    dataset holds an ArrowExamplesIterable, which has no `batch_size` at all, so
-    reading it raised AttributeError before the first map could run. `default`
-    matches datasets' own `map` default.
-    """
+    """A fresh streaming dataset's _ex_iterable has no batch_size; the default matches datasets' own map default."""
     return getattr(getattr(dataset, "_ex_iterable", None), "batch_size", None) or default
 
 
 def _longest_common_sublist(lists):
-    """Longest common sublist among multiple lists (ties broken arbitrarily,
-    empty list if none)."""
     if not lists: return []
 
     min_len = min(len(lst) for lst in lists)
     if min_len == 0: return []
 
     def has_common_sublist(length):
-        """Return (exists, sublist) for a common sublist of `length`."""
         common = set()
         first = lists[0]
         for i in range(len(first) - length + 1):
@@ -107,15 +86,7 @@ pass
 
 
 def _find_common_token_ids(component, tokenizer, force_match = False):
-    """Find the middle-most repeated token sequence for a chat component.
-
-    Tokenizers may fold surrounding newlines/spaces into one token, so we probe
-    variants (e.g. "\\n### User:\\n\\n") to find the stable common core.
-
-    Returns (core, optional_left, optional_right). When no core can be located in
-    the component's own tokenization the result is ([], [], []) - callers must
-    treat an empty core as "no match" rather than as a matchable span.
-    """
+    """Returns (core, optional_left, optional_right); callers must treat an empty core as "no match"."""
     right_text = ""
     if   component.endswith (" "): right_text = " "
     elif component.endswith("\n"): right_text = "\n"
@@ -157,8 +128,7 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
         substring = all_input_ids[0]
     pass
 
-    # [0] sentinel: substring may not be a sublist, so track the match in where (loop j can be
-    # unbound).
+    # The [0] sentinel means substring may not occur in original.
     original = all_input_ids[0] if force_match else _without_dummy_prefix(tokenizer(component, add_special_tokens = False).input_ids, component, tokenizer)
     where = -1
     for j in range(len(original)):
@@ -166,8 +136,7 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
             where = j
             break
     if where == -1:
-        # A core not located in its own component tokenization is unverified (bare [0] or glued,
-        # e.g. Phi-3 [32010, 0]); it matches every <unk>/<pad>, so report no core.
+        # An unverified core (bare [0] or glued, e.g. Phi-3 [32010, 0]) would match every <unk>/<pad>.
         return [], [], []
     optional_left  = original[:where]
     optional_right = original[where+len(substring):]
@@ -241,8 +210,7 @@ def _response_tokenizer(processor):
 
 
 def get_chat_template_parts(tokenizer, *, _contextual = None):
-    """Auto-detect (instruction_part, response_part) from the tokenizer's chat
-    template, so train_on_responses_only needs no manual markers."""
+    """Auto-detect (instruction_part, response_part) from the tokenizer's chat template."""
     # All Unsloth Zoo code licensed under LGPLv3
     import re
     from collections import Counter
@@ -262,12 +230,10 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
     bos = getattr(tok, "bos_token", "") or ""
     try:    added = set(tok.get_added_vocab().keys())
     except Exception: added = set()
-    # Keep only non-empty string tokens: "" would make strip_shared loop forever
-    # and None would break sorting by len.
+    # An empty string would make strip_shared loop forever, and None would break sorting by len.
     specials = sorted({str(s) for s in (set(getattr(tok, "all_special_tokens", []) or []) | added) if s}, key = len, reverse = True)
 
     def strip_lead(s, *prefixes):
-        # Remove any of the given leading strings, repeatedly
         changed = True
         while changed:
             changed = False
@@ -314,18 +280,12 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
     instr_gap = gap_mode(ends(full, A), starts(full, U))
     resp_gap  = gap_mode(ends(full, U), starts(full, A))
 
-    # Clean assistant header = generation prompt. Diff the tails after the last user
-    # turn; shared leading special-tokens are the turn terminator, so drop them.
-    # A headerless template (e.g. Mistral [INST]) leaves add_generation_prompt a no-op, so the
-    # two renders match and there is no header: force it empty to reach the headerless fallback
-    # (otherwise the shared tail like [/INST] is mistaken for a header and pulls eos into the marker).
+    # If add_generation_prompt is a no-op, force an empty header, or a shared tail like [/INST] is taken as one.
     end_user = convo[:-1]
     tail = lambda s: s[s.rfind(U) + len(U):] if U in s else ""
     _gen_on, _gen_off = render(end_user, True), render(end_user, False)
     asst_header = "" if _gen_on == _gen_off else strip_shared(tail(_gen_on), tail(_gen_off))[0]
-    # The user turn's terminator can be plain text (Apriel "\n<|end|>\n", where <|end|> is not an
-    # added token), which strip_shared keeps, gluing it onto the header. When the generation prompt
-    # only appends to the terminator, the header is exactly what it appends.
+    # A plain-text turn terminator (Apriel "<|end|>") survives strip_shared and would be glued onto the header.
     if asst_header and tail(_gen_off) and tail(_gen_on).startswith(tail(_gen_off)) and \
         tail(_gen_on)[len(tail(_gen_off)):].strip():
         asst_header = tail(_gen_on)[len(tail(_gen_off)):]
@@ -342,25 +302,11 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
         # Header template (Llama/Gemma/Qwen/Phi-4): terminator is the resp_gap prefix
         response_part, instruction_part = asst_header, strip_lead(instr_gap, resp_gap[:-len(asst_header)])
     elif asst_header and asst_header == resp_gap:
-        # Terminator leaked into the gen-diff (Phi-3): strip shared separators, then strip the
-        # assistant turn terminator (eos/bos) off the instruction marker so a non-final assistant
-        # turn's eos stays trainable, matching explicit markers.
+        # Terminator leaked into the gen-diff (Phi-3): strip eos from the instruction marker so it stays trainable.
         response_part, instruction_part = strip_shared(asst_header, instr_gap)
         instruction_part = strip_lead(instruction_part, " ", "\t", eos, bos)
     else:
-        # Headerless template (Mistral [INST]/[/INST]): strip bos/eos separators here.
-        # Strip eos alone, never eos+"\n": a turn-delimiting newline stays as the marker
-        # anchor (e.g. "\n### Human:") instead of being glued to eos and dropped, which
-        # left a bare marker that could match inside message content. strip_lead skips
-        # empty prefixes, so an unset eos never strips a bare "\n".
-        # Leading special tokens shared by both gaps are an end-of-message token closing both
-        # the user and the assistant turn (gpt-oss "<|end|>", Inkling-2 "<|end_message|>"): they
-        # belong to the previous turn, not to either role marker, so drop them. When the
-        # generation prompt exposes the assistant header, it marks where the role marker starts
-        # (gpt-oss "<|start|>assistant"). Otherwise peel shared special tokens one at a time,
-        # stopping at a token that opens the conversation (a role opener such as "<|start|>").
-        # Plain-text shared runs (a bare "\n") are kept as anchors.
-        # The header may also run past the gap (Olmo-3-Think "<|im_start|>assistant\n<think>").
+        # Drop end tokens shared by both gaps, but keep newlines: a bare marker could match inside message content.
         _p = -1
         if asst_header:
             _q = 0
@@ -409,7 +355,7 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
         if not _t: break
         _k += len(_t)
 
-    # Command A Vision splits the terminator with an image: "<|END_TEXT|><|IMG_PATCH|><|END_OF_TURN_TOKEN|>".
+    # Command A Vision puts an image token inside the turn terminator.
     if user_term and response_part.startswith(user_term) and len(user_term) < len(response_part):
         try:
             with_image = render([
@@ -443,7 +389,7 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
             if pos == -1 or (i and "rZ9" not in after) or after.startswith(scaffold):
                 continue
             response_part = header
-            # Keep the prefilled opener in the marker only if every assistant turn opens with it (Qwen3-Thinking drops it from history).
+            # Keep the prefilled opener only if every assistant turn opens with it (Qwen3-Thinking drops it from history).
             if i and scaffold.startswith(opener):
                 try:
                     many = render([{"role": "user", "content": uwrap(U)}, {"role": "assistant", **reasoned}] * 3, False)
@@ -498,7 +444,7 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
             # Inkling v1 renders an empty text message before the call.
             if asst_header and asst_header in _before: _before = _before[_before.rfind(asst_header):]
             if _before and response_part not in _before:
-                # A special token shared with the user marker separates turns only when that marker starts with it (no leading "\n").
+                # A special token shared with the user marker separates turns only when that marker starts with it.
                 _instr = instruction_part.lstrip()
                 _R, _TN, _S = "⁠RESULTPROBE5m⁠", "⁠TOOLNAMEPROBE2x⁠", "⁠SYSTEMPROBE7q⁠"
                 _full = ""
@@ -565,9 +511,7 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
             key = getattr(render_tok, "chat_template", None) or type(render_tok)
             _SHORTENED_MARKERS[(str(key), response_part.strip())] = _orig_response
 
-    # Only strip whitespace from header markers: do NOT strip bos here, since for some
-    # tokenizers bos doubles as the turn opener (e.g. SmolLM2 bos == <|im_start|>) and
-    # stripping it would leave an unanchored marker that matches inside user content.
+    # Do not strip bos here: it can double as the turn opener (SmolLM2 bos == <|im_start|>).
     instruction_part = strip_lead(instruction_part, " ", "\t").rstrip(" \t")
     response_part    = strip_lead(response_part, " ", "\t").rstrip(" \t")
     if not instruction_part or not response_part:
@@ -599,12 +543,7 @@ pass
 
 
 def _model_forward_parameter_names(model):
-    """Every named parameter of `model.forward`, unwrapping PEFT / compile layers.
-
-    A wrapper's own forward hides the real signature, so walk down to the base
-    model. Used to decide what a dataset column must survive for: anything the
-    model is actually fed.
-    """
+    """Named parameters of `model.forward`, walking through wrappers whose own forward hides the signature."""
     import inspect as _inspect
     names = set()
     for _ in range(6):
@@ -630,19 +569,7 @@ def _model_forward_parameter_names(model):
 
 
 def _labels_are_token_level(dataset, sample):
-    """Is a raw split's `labels` column token-level supervision? True / False /
-    None for "cannot tell".
-
-    Judging by the first row's value alone is wrong twice over: a nullable
-    token-level column whose first row is null looks like no column at all, and
-    dropping it makes the masking pass rebuild labels from `input_ids`, silently
-    un-masking exactly what the caller masked. So ask the FEATURE first, then
-    the first NON-null row, then give up.
-
-    Everything here is duck-typed rather than version-gated: `Sequence`, `List`
-    and `LargeList` all expose their element type as `.feature`, a bare `[...]`
-    is the other list spelling, and `Value` / `ClassLabel` are the scalar ones.
-    """
+    """True / False / None (cannot tell). A null first row must not make a token-level column look absent."""
     features = getattr(dataset, "features", None)
     feature = None
     try:
@@ -651,11 +578,11 @@ def _labels_are_token_level(dataset, sample):
     if feature is not None:
         if isinstance(feature, (list, tuple)) or hasattr(feature, "feature"): return True
         if type(feature).__name__ in ("Value", "ClassLabel"): return False
-        return None  # some nested/unknown feature: ambiguous, and the caller keeps
+        return None  # Unknown feature: ambiguous, so the caller keeps the column.
     # No usable features: an in-memory dict-of-lists, or an IterableDataset.
     value = sample.get("labels") if isinstance(sample, dict) else None
     if value is None:
-        # Scan for a non-null row, capped so a streaming or huge split is not walked whole.
+        # Capped so a streaming or huge split is not walked whole.
         try:
             for i, row in enumerate(dataset):
                 if i >= 100: break
@@ -664,7 +591,7 @@ def _labels_are_token_level(dataset, sample):
                 if value is not None: break
         except Exception: value = None
     if value is None: return None
-    # A string/bytes labels value is a class name, never supervision; treat it as a raw column.
+    # A string/bytes labels value is a class name, never supervision.
     if isinstance(value, (str, bytes)): return False
     try:
         len(value)
@@ -674,15 +601,7 @@ def _labels_are_token_level(dataset, sample):
 
 
 def _case_variants(trainer, keys):
-    """`keys` plus the spellings the trainer's own splits actually use.
-
-    `_has_media` matches by lowercasing a column name, but this whitelist held
-    only the lowercase spellings, so `remove_unused_columns` stripped an `Image`
-    or `IMAGE_URL` column before the dispatcher could see it and the batch went
-    to the text collator that cannot encode it. The observed names are read from
-    the splits the trainer holds; the fixed variants below cover a later split
-    that only reaches us after the signature is already cached.
-    """
+    """Fixed case variants cover a later split that arrives after the signature is already cached."""
     found = set(keys)
     for key in keys:
         found.update((key.upper(), key.title(), key[:1].upper() + key[1:]))
@@ -701,15 +620,7 @@ def _case_variants(trainer, keys):
 
 
 def _configured_label_names(trainer):
-    """Every supervision column the trainer itself will look for.
-
-    Trainer resolves `args.label_names` once in `__init__` (defaulting to
-    `find_labels(model)`) and every later derivation reads the RESOLVED
-    `self.label_names`, so a trainer that fills or extends the attribute
-    directly -- TRL's `RewardTrainer` sets it, and a custom `compute_loss`
-    declares its targets there -- must be honoured too, or the keep-lists below
-    drop a column the loss needs.
-    """
+    """Read the resolved `trainer.label_names` too: TRL's RewardTrainer sets it directly, not through args."""
     names = set()
     for source in (getattr(getattr(trainer, "args", None), "label_names", None),
                    getattr(trainer, "label_names", None)):
@@ -719,34 +630,15 @@ def _configured_label_names(trainer):
 
 
 def _keep_media_columns(trainer, keys):
-    """Stop `remove_unused_columns` stripping media before the collator sees it.
-
-    `_signature_columns` is cached lazily off the model's forward signature, so
-    seeding it here is what a later split reads; the trainer only fills it when
-    still None, and extending an existing list is additive.
-    """
+    """Stop `remove_unused_columns` stripping media before the collator sees it."""
     try:
         existing = getattr(trainer, "_signature_columns", None)
         names = sorted(k for k in _case_variants(
             trainer, {k for k in keys if isinstance(k, str)}))
         if existing is None:
-            # Seeding it stops the trainer deriving the signature later, so the
-            # model's own forward parameters go in here: a declared
-            # `position_ids` or a custom `sample_weight` outside a fixed list
-            # would otherwise be removed before collation, silently changing
-            # what the model is trained on.
-            # `label`/`label_ids` are what HF always keeps; without them a seeded
-            # list would drop the columns the loss itself needs. NOT `index`:
-            # Trainer's derivation is `+= list(set(["label", "label_ids"] +
-            # self.label_names))` on 4.57 through 5.14, so keeping `index` would
-            # hand a metadata column to the collator and then to `forward`.
+            # Seeding stops Trainer deriving the signature, so add forward's parameters. Leave out `index`, as HF does.
             declared = _model_forward_parameter_names(getattr(trainer, "model", None))
-            # Trainer's own derivation does `+= list(set(["label", "label_ids"]
-            # + self.label_names))`, so a custom trainer whose supervision is
-            # consumed by `compute_loss` rather than declared by `forward` had
-            # it dropped here and on every later split. It reads the RESOLVED
-            # attribute, so seeding from `args.label_names` alone still lost a
-            # trainer that fills `self.label_names` itself.
+            # Supervision may be consumed by `compute_loss` without being declared by `forward`.
             declared |= _configured_label_names(trainer)
             trainer._signature_columns = sorted(set(names) | declared | {
                 "label", "label_ids", "input_ids", "attention_mask",
@@ -771,11 +663,7 @@ _MEDIA_SUFFIXES = (
 )
 
 def _looks_like_media_value(value, _depth = 0):
-    """A string naming an image/video/audio file, by extension or data URI.
-
-    A plural ambiguous column (`urls`, `paths`, `files`) holds a *list* of
-    those strings per row, so recurse rather than call the row safe.
-    """
+    """True if a string, or any string in a nested list, names a media file by extension or data URI."""
     if isinstance(value, (list, tuple)):
         return _depth < 4 and \
             any(_looks_like_media_value(v, _depth + 1) for v in value)
@@ -807,33 +695,19 @@ def _holds_raw_text(value, _depth = 0):
 
 
 class _MediaAwareCollator:
-    """The text collator, falling back to the caller's own when a batch has media.
-
-    The bypass swaps the trainer-wide collator, and that swap outlives
-    construction: `predict(test_dataset = ...)` and an `evaluate` override both
-    build their dataloader from `trainer.data_collator`, so a multimodal split
-    handed over later reached a collator that cannot process images and either
-    failed or trained the modality away. Keeping the original and choosing per
-    batch is the only thing that can answer for a split nobody has seen yet.
-
-    Module level so a DataLoader worker under `spawn` can pickle it, which a
-    closure or a `type()`-built class cannot.
-    """
+    """Chooses the collator per batch, as later splits may hold media. Module level so `spawn` workers can pickle it."""
     def __init__(self, text, media, media_keys, ambiguous_keys = (),
                  companion_keys = ()):
         self.text = text
         self.media = media
-        # Kept for the media collator, stripped on the text path; lowercased because _keep tests
-        # key.lower(), and a mixed-case dataset_text_field (Body) never matched, so
-        # DataCollatorForSeq2Seq died on its raw string.
+        # Kept for the media collator, stripped on the text path; lowercased because _keep tests key.lower().
         self.companion_keys = frozenset(
             k.lower() if isinstance(k, str) else k for k in companion_keys)
-        # Split: ambiguous keys are judged by value, since folding matches url by name alone.
+        # Ambiguous keys are judged by value, since folding matches url by name alone.
         self.ambiguous_keys = frozenset(ambiguous_keys)
         self.media_keys = frozenset(media_keys) - self.ambiguous_keys
 
-    # Images sit in typed content parts, so no top-level key names them; route on the column
-    # presence to the media collator, since the text collator cannot read conversations.
+    # Images sit in typed content parts, so conversation columns route to the media collator.
     _CONVERSATION_KEYS = frozenset((
         "messages", "conversations", "conversation", "chat",
     ))
@@ -844,8 +718,6 @@ class _MediaAwareCollator:
             for k in keys:
                 if not isinstance(k, str): continue
                 lowered = k.lower()
-                # Ambiguous names (path/url) are judged by value: name alone would send every plain
-                # URL to vision.
                 if lowered in self.ambiguous_keys:
                     if _looks_like_media_value(feature.get(k)): return True
                     continue
@@ -857,9 +729,7 @@ class _MediaAwareCollator:
     def __call__(self, features):
         if self._has_media(features):
             return self.media(features)
-        # Drops media-only columns from text batches (global whitelist keeps them): ambiguous or
-        # companion names by value (raw strings only), media names on sight; media path needs them;
-        # remove_unused_columns=False keeps tensor or number output.
+        # Media-only columns are dropped from text batches; ambiguous or companion names only when they hold raw text.
         maybe = self.ambiguous_keys | self.companion_keys
         def _keep(key, value):
             if not isinstance(key, str): return True
@@ -881,16 +751,7 @@ pass
 
 
 def is_trl_padding_free_collator(collator):
-    """Is this TRL's `DataCollatorForLanguageModeling` in padding-free mode?
-
-    Such a collator flattens the batch, emits `position_ids` and consumes the
-    `labels` column, so replacing it costs padding-free batching and any
-    `torch_call` wrapper installed on the instance.
-
-    Matched by MRO and module prefix rather than by importing TRL: the class is
-    optional at runtime, and an unrelated collator that merely carries a truthy
-    `padding_free` must not qualify.
-    """
+    """Whether this is TRL's padding-free collator, matched by MRO name because TRL is optional at runtime."""
     return bool(getattr(collator, "padding_free", False)) and any(
         cls.__name__ == "DataCollatorForLanguageModeling" and cls.__module__.startswith("trl.")
         for cls in type(collator).__mro__
@@ -901,8 +762,19 @@ pass
 # Formats whose rows hand back the stored integers unchanged; anything else uses the per-row scan.
 _ARROW_LABEL_SCAN_FORMATS = (None, "python", "numpy", "np", "torch", "pt")
 
+def _any_per_row(flags, offsets):
+    import numpy as np
+    rows = np.zeros(len(offsets) - 1, dtype = bool)
+    # reduceat over non-empty rows only: an empty segment would return its start element.
+    nonempty = offsets[1:] != offsets[:-1]
+    if flags.size:
+        rows[nonempty] = np.logical_or.reduceat(flags, offsets[:-1][nonempty])
+    return rows
+pass
+
+
 def _fully_masked_rows_from_arrow(dataset, batch_size = 10_000):
-    """Fully masked `labels` row indices via Arrow; None unless a flat signed-int list column without null tokens."""
+    """Fully masked `labels` row indices via Arrow, or None when the column needs the per-row scan."""
     try:
         import numpy as np
         import pyarrow as pa
@@ -925,11 +797,7 @@ def _fully_masked_rows_from_arrow(dataset, batch_size = 10_000):
             offsets = np.asarray(column.offsets, dtype = np.int64)
             first, last = int(offsets[0]), int(offsets[-1])
             kept = np.asarray(values.slice(first, last - first)) != -100
-            # reduceat over non-empty rows only: an empty segment would return its start element.
-            nonempty = offsets[1:] != offsets[:-1]
-            masked = np.ones(n, dtype = bool)
-            if kept.size:
-                masked[nonempty] = ~np.logical_or.reduceat(kept, offsets[:-1][nonempty] - first)
+            masked = ~_any_per_row(kept, offsets - first)
             if column.null_count:
                 masked &= np.asarray(column.is_valid())
             dropped.extend((np.flatnonzero(masked) + start).tolist())
@@ -941,7 +809,7 @@ pass
 
 
 class _KeepUnlistedRows:
-    # Batched with_indices filter predicate: reads no column; a class so it pickles to num_proc workers.
+    # A class so it pickles to num_proc workers.
     def __init__(self, dropped):
         self.dropped = frozenset(dropped)
 
@@ -952,8 +820,7 @@ pass
 
 
 class _ResponseMasker:
-    """train_on_responses_only(return_function = True): the masking closure plus the arguments it was built
-    from. Pickles as those arguments and rebuilds the closure on load, for spawn DataLoader workers."""
+    """Pickles as its arguments and rebuilds the masking closure on load, for spawn DataLoader workers."""
 
     def __init__(self, function, arguments):
         self.function = function
@@ -974,11 +841,7 @@ pass
 
 @_contextlib.contextmanager
 def rank_zero_first(dataset):
-    """On a multi-rank run, rank 0 runs the body first and the other ranks after it, so their
-    `map` calls load the Arrow cache rank 0 wrote instead of recomputing it (the window TRL's own
-    `_prepare_dataset` runs in). Only for a file-backed split: an in-memory one writes no cache,
-    so waiting would just serialise the ranks. Rank 0 reaches the barrier even when the body
-    raises, so the other ranks run it and raise too instead of hanging at the barrier."""
+    """If file-backed, rank 0 runs first so other ranks load its cache; it reaches the barrier even on error."""
     try:
         import torch.distributed as dist
         active = (
@@ -1004,7 +867,6 @@ pass
 
 
 def rank_zero_first_prepare(prepare):
-    """Wrap a trainer's `_prepare_dataset(dataset, ...)` in `rank_zero_first(dataset)`."""
     if getattr(prepare, "_unsloth_rank_zero_first", False):
         return prepare
 
@@ -1060,7 +922,7 @@ _FORGED_PROBE_TOOLS = [{"type": "function", "function": {
 _FORGED_PROBE_CALL = {"role": "assistant", "content": "", "tool_calls": [{
     "type": "function", "id": "call00001", "function": {"name": "get_time", "arguments": {"zone": "UTC"}},
 }]}
-# Tool turns show which plain added tokens a template puts before a turn (FunctionGemma's "<end_function_call>").
+# Tool turns show which plain added tokens a template puts before a turn.
 _FORGED_PROBE_TOOL_CHATS = (
     [{"role": "user", "content": "Hi there"}, _FORGED_PROBE_CALL, {"role": "user", "content": "And again"},
      {"role": "assistant", "content": "Sure thing"}],
@@ -1071,15 +933,13 @@ _FORGED_PROBE_TOOL_CHATS = (
 )
 
 def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candidates, stop_ids, header_ids = (), role_stops = ()):
-    """Returns (openers, anchor ids, filler id). Only special tokens anchor a turn; Qwen3's "</think>" is plain.
-    A marker's own header tokens (Llama's "<|end_header_id|>", Phi-4's "<|assistant|>") start message text,
-    so they anchor nothing; a plain added token the template itself puts before a turn does."""
+    """Returns (openers, anchor ids, filler id); a marker's own header tokens start message text, so anchor nothing."""
     try:
         anchors = set(special_ids) - (set(header_ids) - set(candidates))
-        # Media delimiters ("<|vision_end|>", "<end_of_image>") sit inside a message, never right before a turn.
+        # Media delimiters sit inside a message, never right before a turn.
         anchors -= {i for i, t in added_tokens.items() if any(
             k in str(getattr(t, "content", "")).lower() for k in ("image", "vision", "video", "audio"))}
-        # Role stops can be plain added tokens (Phi-4-mini "<|tool|>", special=False), so they count as openers too.
+        # Role stops can be plain added tokens (Phi-4-mini "<|tool|>"), so they count as openers too.
         openers = {i for i in candidates if i is not None and (i in special_ids or i in role_stops)}
         render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         if not openers or getattr(render_tok, "chat_template", None) is None: return (), frozenset(), None
@@ -1090,7 +950,7 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
         for chat in _FORGED_PROBE_CHATS + _FORGED_PROBE_TOOL_CHATS:
             kwargs = {} if chat in _FORGED_PROBE_CHATS else {"tools": _FORGED_PROBE_TOOLS}
             text = None
-            # Some processors want structured user (or all) content, as in marker detection.
+            # Some processors want structured user (or all) content.
             for roles in ((), ("user",), ("user", "system", "assistant", "tool")):
                 shaped = [{**m, "content": [{"type": "text", "text": m["content"]}]}
                           if m["role"] in roles and isinstance(m.get("content"), str) and m["content"] else m for m in chat]
@@ -1101,14 +961,14 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
                     continue
             if not isinstance(text, str): continue
             row = list(tokenizer(text, add_special_tokens = False).input_ids)
-            # Reasoning chats only show scaffold: a part opener right after unclosed reasoning is no turn boundary.
+            # A part opener right after unclosed reasoning is no turn boundary.
             (scaffold_rows if any("reasoning_content" in m or "reasoning" in m for m in chat) else rows).append(row)
             rendered += chat in _FORGED_PROBE_CHATS
         def before(row, i):
             k = i - 1
             while k >= 0 and row[k] not in anchors and not tokenizer.decode([row[k]]).strip(): k -= 1
             return k
-        # Content-type scaffold (Inkling "<|content_text|>") anchors nothing unless a template also puts it right before an opener.
+        # Content-type scaffold anchors nothing unless a template also puts it right before an opener.
         def after(row, i):
             k = i + 1
             while k < len(row) and not tokenizer.decode([row[k]]).strip(): k += 1
@@ -1141,27 +1001,14 @@ def train_on_responses_only(
     trainer,
     instruction_part  = None,
     response_part     = None,
-    force_match       = True,  # Match newlines as well!
-    tokenizer         = None,  # Optional
+    force_match       = True,
+    tokenizer         = None,
     return_function   = False,
     num_proc          = None,
-    last_response_only = False, # Train only on the last assistant turn
+    last_response_only = False,
     mask_out_tokens   = None,  # e.g. ["</think>"] - also mask these inside kept responses
 ):
-    """Train only on responses by masking instruction labels to -100.
-
-    With last_response_only=True, only the final assistant turn is unmasked;
-    earlier assistant turns stay at -100 (never written, never copied from
-    old_labels).
-
-    mask_out_tokens re-masks the given token strings to -100 even inside kept
-    response spans - e.g. mask_out_tokens=["</think>"] reproduces the Nemotron
-    Ultra recipe of never training on the thinking closer. Each entry is matched
-    as its tokenized id sequence (a leading-space variant is matched too when it
-    merges into the string, as with SentencePiece/BPE "▁word" pieces). Atomic added tokens such as "</think>"
-    always match exactly; multi-token strings match only where the in-context
-    tokenization equals the standalone one.
-    """
+    """Mask instruction labels to -100; multi-token mask_out_tokens match only if they tokenize the same in context."""
     # All Unsloth Zoo code licensed under LGPLv3
     _auto_parts = False
     contextual = {}
@@ -1188,10 +1035,9 @@ def train_on_responses_only(
 
     if tokenizer is None and trainer is not None:
         tokenizer = trainer.processing_class if hasattr(trainer, "processing_class") else trainer.tokenizer
-    # As given (before auto-detect / the tokenizer's preset parts): what a pickled masker is rebuilt from.
+    # Kept as given, before auto-detection: a pickled masker is rebuilt from these.
     _given_instruction_part, _given_response_part = instruction_part, response_part
-    # Keep the original object (may be a VLM processor) so auto-detect can read a
-    # chat template that lives only on the processor; the matcher uses the inner one.
+    # Keep the original object: a chat template may live only on the VLM processor.
     processor = tokenizer
     tokenizer, native_tokens = _response_tokenizer(processor)
     _internal = (getattr(_validating_parts, "on", False) or getattr(_validating_parts, "override", False)) and \
@@ -1291,9 +1137,7 @@ def train_on_responses_only(
     bos_token_id = getattr(tokenizer, "bos_token_id", None)
     eos_token_id = getattr(tokenizer, "eos_token_id", None)
 
-    # The special tokens every rendered conversation opens with act like a bos: they start a new
-    # packed sample. GLM-4.x opens with "[gMASK]<sop>" (no bos_token, no assistant end token), so
-    # without this the last answer of a row ran into the next sample's system prompt.
+    # Special tokens opening every conversation start a new packed sample, like a bos (GLM-4.x "[gMASK]<sop>").
     sample_start = []
     try:
         _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
@@ -1303,7 +1147,7 @@ def train_on_responses_only(
             _text  = _text[:_text.find(_probe)] if _probe in _text else ""
             for i in (tokenizer(_text, add_special_tokens = False).input_ids if _text else []):
                 if i not in special_ids or not getattr(added_tokens.get(i), "content", "").strip(): break
-                # Stop at the first role marker: only what precedes every role opens a sample.
+                # Only what precedes every role opens a sample.
                 if i in (Q_first, A_first) or (message_start and i == message_start[0]): break
                 sample_start.append(i)
     except Exception:
@@ -1327,13 +1171,12 @@ def train_on_responses_only(
     inner_stop_ids = tuple(boundary_first | {Q_first})
     response_ends = {eos_token_id}
 
-    # Mistral / DeepSeek: the answer after a tool result follows the result closer with no assistant marker.
+    # Mistral / DeepSeek: the answer after a tool result has no assistant marker.
     resume_ids = [token_ids[t] for t in
         ("[/TOOL_RESULTS]", "<｜tool▁outputs▁end｜>", "<｜tool▁output▁end｜>") if t in token_ids]
     resume_stop_ids = frozenset(inner_stop_ids) | {token_ids.get(t) for t in
         ("[TOOL_RESULTS]", "<｜tool▁outputs▁begin｜>", "<｜tool▁output▁begin｜>", "<｜tool▁outputs▁end｜>")}
-    # A response marker inside the answer (response_part="</think>") owns the post-tool answer too, even when
-    # truncation cut it off, so resume only when the marker is the template's own assistant opener.
+    # Resume only when the marker is the template's own assistant opener, not one inside the answer ("</think>").
     if resume_ids and not _auto_parts:
         try:
             _auto_A = get_chat_template_parts(processor)[1].strip()
@@ -1360,11 +1203,9 @@ def train_on_responses_only(
                     joins.append(tokenizer(closing.rstrip() + opening, add_special_tokens = False).input_ids[1:-1])
                 merged = tokenizer(closing + "<", add_special_tokens = False).input_ids[1:]
                 result_wrappers.append((prefix, tail, joins, merged))
-    # Harmony (gpt-oss): the auto-detected marker is the final channel, but a tool call
-    # "<|start|>assistant to=functions.x ... <|call|>" is the model's output too.
+    # Harmony (gpt-oss): the marker is the final channel, but a tool call is the model's output too.
     harmony_call = None
-    # Per-part templates (Inkling, Muse Glimmer) open each message with the response marker: consecutive parts join into one span
-    # only when the turn ends with a special token no inner part ends with (Inkling <|content_model_end_sampling|>, Muse Glimmer <|eot|>).
+    # Per-part templates: parts join only when the turn ends with a special token no inner part ends with.
     part_spans, turn_end_ids = False, {eos_token_id}
     if not native_tokens and (_auto_parts or _detected_parts):
         _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
@@ -1471,7 +1312,7 @@ def train_on_responses_only(
                 for _kw in ({}, {"tools": _schemas}):
                     try: return _render_tok.apply_chat_template(msgs, tokenize = False, **_kw)
                     except Exception: continue
-            # Multi-call templates end call parts mid-turn: call then reply is one turn there; single-call ones must split them.
+            # Multi-call templates end call parts mid-turn; single-call ones must split call and reply.
             _multi = str(_render(_checks[3][0])).count("fnJoin") >= 2
             for _n, (_msgs, _keep, _drop) in enumerate(_checks):
                 if _n < 2 and _multi: _drop = ()
@@ -1501,7 +1342,7 @@ def train_on_responses_only(
             )
         finally:
             _validating_parts.override = _was_override
-        # Clear the parts the caller did not give: a pickled masker re-detects them (presets reject explicit parts).
+        # A pickled masker re-detects parts the caller did not give; presets reject explicit parts.
         if isinstance(_result, _ResponseMasker) and _given_response_part is None:
             _result.arguments.update(instruction_part = None, response_part = None)
         return _result
@@ -1518,8 +1359,7 @@ def train_on_responses_only(
         if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
             harmony_call = (token_ids["<|call|>"], token_ids["<|start|>"], _assistant)
 
-    # Gemma 4 and FunctionGemma render a tool result inside the model's own turn. Generation stops at the
-    # opening marker and the tool writes the rest, so a response span must not train past it.
+    # Gemma 4 and FunctionGemma put tool results inside the model's turn; a response span must not train on them.
     tool_result_ids = [
         (token_ids[opener], token_ids[closer], token_ids.get(turn))
         for opener, closer, turn in (
@@ -1529,12 +1369,11 @@ def train_on_responses_only(
         if opener in token_ids and closer in token_ids
     ]
 
-    # Typed marker text tokenizes to the real special id and would end the reply early. A turn opens
-    # only at row start or after a special token (blanks ok), never after text or inside a closed tool result.
+    # Typed marker text gets the real special id; a turn opens only at row start or after an anchor token.
     candidates = {A_first, Q_first} | ({message_start[0]} if message_start else set()) | role_stop_ids
     think_id = token_ids.get("<think>")
     if reasoning_header and think_id is not None and A_first == token_ids.get("</think>") and A_first in special_ids:
-        # Even a short instruction_part ("user\n") needs the template's role opener to identify assistant turns.
+        # Even a short instruction_part needs the template's role opener to identify assistant turns.
         candidates.add(reasoning_header[0])
     else:
         reasoning_header = []
@@ -1553,7 +1392,7 @@ def train_on_responses_only(
     tool_call_closers = {token_ids[t] for t in ("<tool_call|>", "<end_function_call>") if t in token_ids}
 
     def _tool_close(row, start, opener, closer):
-        # Fast path: the first closer, when nothing between it and the opener can be quoted or structural.
+        # Fast path: take the first closer when nothing between it and the opener can be quoted or structural.
         try: first = row.index(closer, start + 1)
         except ValueError: first = None
         if first is not None:
@@ -1562,9 +1401,7 @@ def train_on_responses_only(
                 _tool_after_brace(row[first - 1]) and \
                 opener not in segment and not any(o in segment for o in forged_openers):
                 return first
-        # The template closes a result right after its "}": the first such closer outside quotes, before
-        # any turn or result opener outside quotes. Quotes left unbalanced (an escape typed in the
-        # result) never get there; then the first closer after a "}" is the result's own.
+        # A result closes right after its "}" outside quotes; if quotes are unbalanced, use the first closer after a "}".
         inside = False
         for i in range(start + 1, len(row)):
             token = row[i]
@@ -1579,7 +1416,6 @@ def train_on_responses_only(
         return None
 
     def _tool_ranges(row):
-        """{opener index: closer index} of real tool results, found one after another."""
         ranges = {}
         for opener, closer in forged_tool_pairs:
             if opener not in row: continue
@@ -1597,7 +1433,7 @@ def train_on_responses_only(
                     row[max(start - len_A_must, 0) : start] != A_must and \
                     (b < 0 or row[max(b + 1 - len_A_must, 0) : b + 1] != A_must): continue
                 while k < n_row and row[k] not in forged_anchor_ids and _forged_is_blank(row[k]): k += 1
-                # A turn right after the opener: the call went unanswered (results start "response:").
+                # A turn right after the opener means the call went unanswered.
                 if k < n_row and row[k] in forged_openers: continue
                 # A real result reads "response:name{...}"; a tag typed in a message does not.
                 try: real = tokenizer.decode(row[k : k + 12]).lstrip().startswith("response:")
@@ -1732,7 +1568,6 @@ def train_on_responses_only(
                 if ids and ids not in mask_out_sequences:
                     mask_out_sequences.append(ids)
     pass
-    # Up to 4 first ids: one C-level list.index scan each per row; past that one set pass is cheaper.
     mask_out_lookup = {}
     for ids in mask_out_sequences:
         mask_out_lookup.setdefault(ids[0], []).append((ids, len(ids), [-100] * len(ids)))
@@ -1745,8 +1580,7 @@ def train_on_responses_only(
         if isinstance(examples, LazyBatch):
             examples = examples.copy()
         result = _mask_documents(examples)
-        # Pretokenized rows can be padded inside a response: attention_mask 0 is never a target,
-        # while an EOS that doubles as PAD keeps mask 1. Applied after packed rows are rejoined.
+        # Pretokenized rows can be padded inside a response: attention_mask 0 is never a target.
         for key in _response_loss_masks:
             masks = examples.get(key) if hasattr(examples, "get") else None
             if masks is None: continue
@@ -1830,16 +1664,10 @@ def train_on_responses_only(
             use_tensors = True
             input_ids_ = input_ids_.tolist()
         elif not isinstance(input_ids_, list) and hasattr(input_ids_, "tolist"):
-            # `with_format("numpy")` hands back an ndarray. Slicing one and
-            # comparing it to the marker list gives an array, and the `if` on
-            # that raised "truth value ... is ambiguous" before a single row was
-            # masked. Not `use_tensors`: numpy is a read-side format that
-            # `datasets` re-applies on the way out, so lists are what to return.
+            # Not `use_tensors`: `datasets` re-applies the numpy format on the way out, so return lists.
             input_ids_ = input_ids_.tolist()
         if "labels" in examples:
-            # Type-check labels the same way input_ids is above: under
-            # datasets.map(batched = True) a "labels" column arrives as a plain
-            # list of lists, which has no .tolist() and raised AttributeError.
+            # Under datasets.map(batched = True) "labels" can arrive as a plain list without .tolist().
             labels_ = examples["labels"]
             if type(labels_) is torch_Tensor or (
                 not isinstance(labels_, list) and hasattr(labels_, "tolist")):
@@ -1944,7 +1772,6 @@ def train_on_responses_only(
                             ((token == Q_first) and \
                              (input_ids[j : (k := j + len_Q_must)] == Q_must)):
 
-                            # Extend over optional tokens, backward then forward
                             for optional_left in Q_left_reversed:
                                 if j < 1: break
                                 if optional_left == input_ids[j-1]: j -= 1
@@ -2029,9 +1856,7 @@ def train_on_responses_only(
                         joined.append((start, end))
                 spans = joined
 
-            # Apply labels (last assistant turn only when last_response_only).
-            # spans[-1:] is [] when no assistant turn was found, so such samples
-            # stay fully masked at -100.
+            # spans[-1:] is [] when no assistant turn was found, so such samples stay fully masked.
             apply_spans = spans[-1:] if last_response_only else spans
             for assistant_k, user_j in apply_spans:
                 if not use_old_labels:
@@ -2039,9 +1864,7 @@ def train_on_responses_only(
                 else:
                     labels[assistant_k : user_j] = old_labels[assistant_k : user_j]
 
-            # A result runs through its closing marker, or up to the next turn when the call was never
-            # answered. The model emits only the first opener: one directly after a result's closer is the
-            # tool's next result (several calls in one turn), so it is masked as well.
+            # An opener directly after a result's closer is the tool's next result, so it is masked as well.
             for opener, closer, turn in tool_result_ids:
                 if opener not in input_ids: continue
                 row = input_ids if is_list else list(input_ids)
@@ -2088,8 +1911,7 @@ def train_on_responses_only(
         return { "labels" : torch.tensor(all_labels, dtype = torch.int64) if use_tensors else all_labels }
     pass
     if return_function:
-        # Picklable: spawn DataLoader workers pickle the collator holding this masker (a local closure
-        # cannot be pickled); the worker rebuilds it from the same arguments.
+        # Picklable: spawn DataLoader workers pickle the collator holding this masker, and a closure cannot be.
         return _ResponseMasker(_train_on_responses_only, dict(
             instruction_part   = _given_instruction_part,
             response_part      = _given_response_part,
@@ -2103,71 +1925,49 @@ def train_on_responses_only(
 
     _num_proc_was_auto = num_proc is None or type(num_proc) is not int
     if _num_proc_was_auto:
-        # Shared policy (affinity, cgroup CPU and memory, datasets' start method); cpu_count + 4 counted the whole host.
+        # Respects affinity and cgroup CPU / memory limits; cpu_count counts the whole host.
         from .dataset_num_proc import get_dataset_num_proc
         num_proc = get_dataset_num_proc(None)
 
-    # Single-process small datasets (workers cost more than they save, and large auto
-    # num_proc caused Windows spawn loops #3211/#3397); keep explicit user values.
+    # Large auto num_proc caused Windows spawn loops (#3211/#3397), so small datasets stay in-process.
     _MIN_ROWS_FOR_MULTIPROC = 5_000
     def _effective_num_proc(dataset):
-        # `1` means "no multiprocessing" to everyone who passes it, but datasets
-        # >= 4.1 pools for any num_proc >= 1, so returning it verbatim built a
-        # Pool(1): one forked child holding a whole tokenizer, on a split over
-        # _MIN_ROWS_FOR_MULTIPROC where the guard below no longer applies. That
-        # left UNSLOTH_DATASET_NUM_PROC=0 -- the remedy the dead-worker message
-        # recommends -- still forking. `None` is in-process on every supported
-        # release, and is what datasets 3.x already did with `1`.
+        # datasets >= 4.1 forks a pool even for num_proc = 1; None is in-process on every supported release.
         if num_proc is None or num_proc == 1: return None
-        if not _num_proc_was_auto: return num_proc  # honor explicit user value
+        if not _num_proc_was_auto: return num_proc
         try:
             if len(dataset) < _MIN_ROWS_FOR_MULTIPROC: return None
         except TypeError:
-            return None  # unknown length (e.g. IterableDataset)
+            return None
         return num_proc
     pass
 
-    # `remove_unused_columns = False` is the user asking for their columns to
-    # survive, and HF's Trainer honours it: a custom `compute_loss` can pop a
-    # `sample_weight` the model itself never declares, so the model-input
-    # keep-lists below would delete the weighting the run depends on.
+    # remove_unused_columns = False: a custom `compute_loss` may need columns the model never declares.
     _keep_every_column = not getattr(
         getattr(trainer, "args", None), "remove_unused_columns", True)
 
-    # transformers 5.0+ VLMs skip dataset prep in SFTTrainer.__init__
-    # (skip_prepare_dataset=True when _is_vlm), so tokenize before masking.
+    # transformers 5.0+ VLMs skip dataset prep in SFTTrainer.__init__, so tokenize before masking.
     def _maybe_tokenize_dataset(dataset):
         if dataset is None:
             return dataset, False
-        # An empty split has no row to peek at and nothing to tokenize.
         sample = next(iter(dataset), None)
         if sample is None or "input_ids" in sample:
             return dataset, False
-        # The already-unwrapped text tokenizer, and the `tokenizer =` override
-        # when the caller gave one: the response markers were tokenized with it,
-        # so encoding here with anything else yields IDs they can never match.
+        # The response markers were tokenized with this tokenizer; any other could yield IDs that never match.
         _tok = tokenizer
         max_length = getattr(trainer.args, "max_length", None) or getattr(trainer.args, "max_seq_length", 2048)
         text_field = getattr(trainer.args, "dataset_text_field", "text")
         def _tokenize_fn(examples):
             texts = examples.get(text_field)
             if texts is None: texts = examples.get("text", [])
-            # `or` boolean-tested the column, which under `with_format("numpy")`
-            # is an ndarray and raises "truth value ... is ambiguous". Presence,
-            # not truthiness, is the question, and the tokenizer wants a list.
+            # Under with_format("numpy") the column is an ndarray, so test presence, not truthiness.
             if not isinstance(texts, list) and hasattr(texts, "tolist"):
                 texts = texts.tolist()
             return _tok(texts, truncation=True, max_length=max_length, padding=False)
         _map_kwargs = {"batched": True, "num_proc": _effective_num_proc(dataset)}
         if isinstance(dataset, IterableDataset):
             _map_kwargs = {"batched": True}
-        # Drop the raw columns we just tokenized. Keeping them would hand the
-        # collator a string column it cannot stack into a tensor. Two exceptions:
-        # `labels`, which is already token-level and which the masking pass below
-        # intersects with, so removing it would un-mask what the caller masked;
-        # and anything `model.forward` declares, such as a per-row `sample_weight`
-        # or a custom auxiliary target, which the tokenizer does not recreate and
-        # which the later model-input keep-list never gets the chance to save.
+        # The collator cannot stack raw string columns; keep `labels` and anything `model.forward` declares.
         _raw_columns = getattr(dataset, "column_names", None) or list(sample.keys())
         # For plain text there are no pre-existing labels or masks to merge from Arrow.
         fuse = type(dataset) is Dataset and _raw_columns == [text_field] and dataset.format["type"] is None
@@ -2176,39 +1976,19 @@ def train_on_responses_only(
             return {**batch, **_train_on_responses_only(batch)}
         if not isinstance(_raw_columns, dict):
             _keep = _model_forward_parameter_names(getattr(trainer, "model", None))
-            # The label names too, as the keep-lists further down already do:
-            # supervision consumed by a custom `compute_loss` is not declared by
-            # `forward`, and `remove_columns` here deletes it for good, so those
-            # later lists never get the chance to save it.
+            # Labels consumed by a custom `compute_loss` are not declared by `forward`, so keep them too.
             _keep |= _configured_label_names(trainer)
-            # `labels` only when it really is token-level. A raw split can carry
-            # a SCALAR `labels` (a class id), and keeping that as supervision
-            # sent an int into `_train_on_responses_only`, which calls
-            # `len(old_labels)` on it: `TypeError: object of type 'int' has no
-            # len()`. A scalar is metadata for the tokenized split and goes with
-            # the other raw columns. This has to DISCARD rather than decline to
-            # add: `_keep` already holds every name `forward` declares, and every
-            # causal LM declares `labels`, so the scalar was kept regardless.
-            # Ambiguity resolves to keeping: a kept scalar raises loudly at the
-            # masking pass, while a dropped sequence corrupts the run in silence.
+            # Discard a scalar `labels` (a class id): `forward` declares the name, and masking calls len() on it.
             if _labels_are_token_level(dataset, sample) is False:
                 _keep = _keep - {"labels"}
             else:
                 _keep = _keep | {"labels"}
-            # The raw text always goes, whatever else asks for it: it was just
-            # turned into `input_ids`, and a `forward` that happens to declare a
-            # `text` parameter would otherwise keep the string column for the
-            # collator to fail on.
+            # The raw text always goes, even when `forward` declares a `text` parameter.
             _keep -= {text_field, "text"}
-            # This strip runs before the keep-list at the end of the function, so
-            # it has to honour the opt-out itself or the column is already gone.
-            # Only the text just tokenized still goes: it is the string the
-            # collator cannot stack, and its tokens replace it.
+            # This strip runs before the final keep-list, so it must honour remove_unused_columns = False itself.
             if _keep_every_column:
                 _keep |= set(_raw_columns) - {text_field, "text"}
-                # Minus the scalar `labels` again: this union re-added every raw
-                # column, so it undid the discard above and sent an int into
-                # `_train_on_responses_only`, which calls `len(old_labels)` on it.
+                # The union above re-adds a scalar `labels`, so discard it again.
                 if _labels_are_token_level(dataset, sample) is False:
                     _keep -= {"labels"}
             _map_kwargs["remove_columns"] = [c for c in _raw_columns if c not in _keep]
@@ -2219,9 +1999,7 @@ def train_on_responses_only(
                 return dataset.map(_tokenize_and_mask if fuse else _tokenize_fn, **_map_kwargs), fuse
     pass
 
-    # Drop samples with all labels -100 (no training signal). Happens when
-    # truncation cuts off the response_part (e.g. long GPT-OSS reasoning
-    # channels), which would give NaN loss from cross_entropy(mean)'s 0/0.
+    # Rows with all labels -100 give NaN loss: cross_entropy(mean) computes 0/0.
     def _has_valid_labels(example):
         labels = example.get("labels")
         if labels is None: return True
@@ -2231,16 +2009,9 @@ def train_on_responses_only(
     pass
 
     def _diagnose_truncation(dataset, dropped, fatal):
-        # When (nearly) the whole dataset is masked away, the usual cause is
-        # truncation: max_length cut off the response marker before masking found
-        # it. Raise when nothing is left to train on, otherwise just warn so the
-        # surviving rows still train (matching the old filter behaviour).
         if getattr(trainer.args, "packing", False): return
         max_length = getattr(trainer.args, "max_length", None) or getattr(trainer.args, "max_seq_length", None)
-        # Truncation evidence is a row sitting at the length cap (max_length cut its
-        # tail, including the response marker). Without a known cap, or for short rows,
-        # a fully masked row is a wrong template / response_part, not truncation, so we
-        # keep the generic error instead of telling users to raise max_length.
+        # Only rows at the length cap show truncation; short masked rows mean a wrong template or response_part.
         if max_length is None: return
         n_sampled = 0; n_trunc = 0
         for i in dropped[:100]:
@@ -2275,9 +2046,7 @@ def train_on_responses_only(
         return ValueError(_no_training_signal_message(dataset_name, how_many))
     pass
 
-    # Streaming rows cannot be counted or filtered, and fix_zero_training_loss
-    # skips them too, so read a bounded prefix instead. Iterating restarts the
-    # stream, so no rows are consumed.
+    # Streaming rows cannot be counted or filtered, so read a bounded prefix; iterating restarts the stream.
     _STREAM_SCAN_ROWS = 16
 
     def _check_streaming_labels(dataset, dataset_name):
@@ -2292,11 +2061,9 @@ def train_on_responses_only(
                 if getattr(labels, "tolist", None): labels = labels.tolist()
                 if any(l != -100 for l in labels): return
         except Exception:
-            return  # unreadable stream: leave it exactly as before
+            return  # unreadable stream: leave it as is
         if rows == 0: return
-        # Only a stream that ENDED inside the prefix is provably all masked. A
-        # longer one may be sorted or filtered so that responses start later, and
-        # refusing it would block a run that trains fine, so only warn.
+        # Only a stream that ended inside the prefix is provably all masked; responses may start later in a longer one.
         if rows <= _STREAM_SCAN_ROWS:
             raise _no_training_signal(dataset_name, "")
         print("Unsloth: Warning: " + _no_training_signal_message(
@@ -2306,16 +2073,12 @@ def train_on_responses_only(
 
     def _filter_fully_masked(dataset, dataset_name="dataset"):
         if isinstance(dataset, IterableDataset):
-            # Cannot filter an IterableDataset efficiently, but a fully masked one
-            # would otherwise train on no signal at all.
             _check_streaming_labels(dataset, dataset_name)
             return dataset
         if "labels" not in dataset.column_names:
             return dataset
-        # filter rewrites the whole Arrow table even when it drops nothing, so scan the
-        # labels column cheaply first; the common case (0 fully masked) returns as-is.
+        # filter rewrites the whole Arrow table even when it drops nothing, so scan the labels column first.
         n_before = len(dataset)
-        # Track only the fully masked rows, so a huge clean corpus builds no per-row list.
         dropped = _fully_masked_rows_from_arrow(dataset)
         if dropped is None:
             dropped = []
@@ -2331,13 +2094,10 @@ def train_on_responses_only(
                 # Datasets with a custom transform may need other columns; fall back.
                 return dataset.filter(_has_valid_labels, num_proc = _effective_num_proc(dataset))
         if not dropped:
-            return dataset  # nothing fully masked
-        # Most rows masked away across the WHOLE dataset usually means truncation.
-        # Only fatal when no rows survive; otherwise warn and keep the valid rows.
+            return dataset
         if len(dropped) / n_before >= 0.9:
             _diagnose_truncation(dataset, dropped, fatal = len(dropped) == n_before)
-        # Everything masked and not from truncation: the markers do not match the
-        # template at all, so fail clearly instead of returning an empty dataset.
+        # Everything masked and not from truncation: the markers do not match the template.
         if len(dropped) == n_before:
             raise _no_training_signal(dataset_name, "")
         # filter (Arrow mask), not select(keep_indices): a keep list is one int per surviving row.
@@ -2361,19 +2121,11 @@ def train_on_responses_only(
         return dataset
     pass
 
-    # Vision/processor collators (e.g. UnslothVisionDataCollator) rebuild labels
-    # from the processor at collate time, so dataset-level masking is ignored and
-    # replacing the collator would break image handling. Enable response masking on
-    # the collator itself and skip the text dataset path.
+    # Vision collators rebuild labels at collate time, so dataset-level masking would be ignored.
     def _is_vision_collator(collator):
         if collator is None: return False
         if any(b.__name__ == "UnslothVisionDataCollator" for b in type(collator).__mro__): return True
-        # A vision collator may hold the processor under .processor or the common .tokenizer field
-        # (e.g. DataCollatorForSeq2Seq(tokenizer=processor)); any multimodal half marks it.
-        # Not `image_processor` alone: a Whisper/audio or video-only processor exposes
-        # `feature_extractor`/`audio_processor`/`video_processor` and nothing else, so it
-        # missed every guard below and went straight to the collator repair, which drops
-        # the modality columns. Same list `_derive_multimodal_columns` asks for outputs.
+        # Not `image_processor` alone: audio or video-only processors expose only their own half.
         _halves = ("image_processor", "video_processor", "feature_extractor",
                    "audio_processor", "qformer_tokenizer")
         for attr in ("processor", "tokenizer"):
@@ -2382,8 +2134,7 @@ def train_on_responses_only(
         return any(hasattr(collator, h) for h in _halves)
     pass
 
-    # Processor outputs beside `input_ids`; a row with any of these needs its collator.
-    # Only the floor: the real set is derived below from the installed processor.
+    # Only the floor: _derive_multimodal_columns adds the installed processor's own names.
     _MULTIMODAL_COLUMNS = frozenset((
         "pixel_values", "pixel_values_videos", "pixel_attention_mask",
         "image_grid_thw", "video_grid_thw", "image_sizes", "image_sizes_videos",
@@ -2391,18 +2142,16 @@ def train_on_responses_only(
         "token_type_ids_images", "input_features", "input_features_mask",
         "audio_values", "audio_attention_mask", "input_audio_embeds",
         "aspect_ratio_ids", "aspect_ratio_mask", "cross_attention_mask",
-        # Processor-specific spellings: phi4_multimodal, pix2struct, kosmos-2.5.
+        # phi4_multimodal, pix2struct, kosmos-2.5
         "image_pixel_values", "audio_input_features", "audio_embed_sizes",
         "high_res_pixel_values", "flattened_patches",
-        # Fuyu keeps its preprocessed images here, beside `input_ids`.
+        # Fuyu
         "image_patches", "image_patches_indices",
-        # Integer side-cars whose dtype reads as plain, so only the name refuses:
-        # Gemma 3 declares `num_crops`, Llama 3.2 Vision `num_tiles`.
+        # Integer side-cars whose dtype looks plain: Gemma 3 `num_crops`, Llama 3.2 Vision `num_tiles`.
         "num_crops", "num_tiles",
     ))
 
-    # Names the text tokenizer owns; a processor half repeating one of these must
-    # not turn every text-only row into a refusal.
+    # Text tokenizer names: a processor half repeating one must not make text-only rows be refused.
     _TEXT_COLUMNS = frozenset((
         "input_ids", "attention_mask", "token_type_ids", "position_ids",
         "labels", "label", "label_ids", "special_tokens_mask",
@@ -2410,29 +2159,21 @@ def train_on_responses_only(
     ))
 
     def _derive_multimodal_columns():
-        """The non-text names this processor actually produces.
-
-        A hand list rots: Fuyu emits `image_patches`/`image_patches_indices` and
-        every new model spells its own. Each processor half declares its outputs
-        in `model_input_names`, so ask them and subtract the text half.
-        """
+        """The non-text names this processor produces, read from each half's `model_input_names`."""
         _halves = ("image_processor", "video_processor", "feature_extractor",
                    "audio_processor", "qformer_tokenizer")
         names = set()
         holders = [getattr(processor, attr, None) for attr in _halves]
-        # The processor's own list merges text and vision (that is the only place
-        # FuyuProcessor names `image_patches_indices`), so take it too.
+        # Only FuyuProcessor's own merged list names `image_patches_indices`, so take the processor's list too.
         if processor is not tokenizer: holders.append(processor)
-        # With the `tokenizer =` override `processor` is the unwrapped text
-        # tokenizer, and the real multimodal processor is only on the collator.
+        # With a `tokenizer =` override, the real multimodal processor is only on the collator.
         _coll = getattr(trainer, "data_collator", None)
         for attr in ("processor", "tokenizer"):
             held = getattr(_coll, attr, None)
             if held is None or held is processor or held is tokenizer: continue
             holders.append(held)
             holders += [getattr(held, a, None) for a in _halves]
-        # `_is_vision_collator` also accepts a half held straight on the collator
-        # (`collator.image_processor`), and that half names its own outputs too.
+        # `_is_vision_collator` also accepts a half held straight on the collator.
         holders += [getattr(_coll, a, None) for a in _halves]
         for holder in holders:
             if holder is None: continue
@@ -2442,14 +2183,7 @@ def train_on_responses_only(
         return frozenset(names - _TEXT_COLUMNS)
     pass
 
-    # A previous call already swapped in the dispatcher, so unwrap it back to
-    # the collator the caller actually built. Nothing below recognises the
-    # wrapper: its attributes forward to the TEXT half, so `_is_vision_collator`
-    # sees a plain text tokenizer and the swap at the end replaces the whole
-    # dispatcher with a bare text collator -- and a later multimodal
-    # `evaluate`/`predict` loses the media fallback. Restoring the original
-    # instead makes a repeated call reproduce the first one. Before
-    # `_derive_multimodal_columns` runs, which reads the collator's processor.
+    # Unwrap a previous call's dispatcher before deriving columns, or a repeated call loses the media fallback.
     if isinstance(getattr(trainer, "data_collator", None), _MediaAwareCollator):
         trainer.data_collator = trainer.data_collator.media
 
@@ -2458,9 +2192,7 @@ def train_on_responses_only(
     except Exception:
         pass
 
-    # Keys and `type` tags a chat turn uses to point at an image/video/audio.
-    # `input_image`/`input_video` are the responses-API spelling of the same
-    # parts, and `mlx/loader.py` already renders them as media.
+    # Keys and `type` tags a chat turn uses to point at media; `input_*` is the responses-API spelling.
     _MEDIA_KEYS = frozenset((
         "image", "images", "image_url", "video", "videos", "video_url",
         "audio", "audios", "audio_url", "input_audio", "pixel_values",
@@ -2468,16 +2200,10 @@ def train_on_responses_only(
         "bytes", "path", "url",
     ))
 
-    # The subset of those keys that is media only half the time: `meta = {"url":
-    # ..., "path": "corpus/shard.jsonl"}` is ordinary provenance on a text corpus,
-    # so refusing on the key name alone refuses a healthy text-only run. Judged by
-    # value instead, exactly like `_AMBIGUOUS_MEDIA_COLUMNS` at the top level.
-    # `bytes` stays a hard reject: raw binary is never text.
+    # Often plain provenance on a text corpus, so judged by value; `bytes` stays a hard reject.
     _AMBIGUOUS_MEDIA_KEYS = frozenset(("path", "url"))
 
-    # Top-level column names that only ever point at media. A pretokenized VLM
-    # set often keeps its media as a plain URL/path string beside `input_ids`,
-    # and a string value alone looks like text, so the name has to say so.
+    # Top-level names that only ever point at media: a URL or path string alone looks like text.
     _MEDIA_COLUMNS = frozenset((
         "image_url", "image_urls", "img_url", "img_urls", "image_link",
         "video_url", "video_urls", "audio_url", "audio_urls",
@@ -2487,54 +2213,29 @@ def train_on_responses_only(
         "video_path", "video_paths", "audio_path", "audio_paths",
         "image_file", "image_files", "video_file", "video_files",
         "audio_file", "audio_files", "image_bytes",
-        # `*_filename` is as common a spelling as `*_path`, and only `image_`
-        # was here: a `video_filename`/`audio_filename` column matched neither
-        # list, so its plain string schema called the split text-only.
         "image_filename", "image_filenames", "video_filename", "video_filenames",
         "audio_filename", "audio_filenames",
-        # Bare names, which `_MEDIA_KEYS` already treats as unambiguous media one
-        # level down. A pretokenized set storing "cat.jpg" in a plain `img` column
-        # looked like text on schema alone, so the value was never examined and the
-        # images were dropped before training.
         "img", "imgs", "image", "images", "video", "videos", "audio", "audios",
-        # `picture`/`photo` name an image as unambiguously as `image` does, and
-        # neither list had them: a pretokenized set keeping "cat.jpg" under
-        # `picture` read as text on schema alone and lost its images.
         "picture", "pictures", "photo", "photos",
-        # `bytes` is already an unambiguous media key one level down, and the
-        # top-level list did not have it: a flattened base64 payload in a
-        # `bytes` column has a string schema, so it read as text and the
-        # replacement collator dropped it.
         "bytes",
     ))
 
-    # A name that only ever points at media points at media nested too: a turn
-    # storing `{"image_path": "cat.jpg"}` is exactly the top-level column moved
-    # one level down, and a nested string is what `_is_plain_text` calls text.
+    # A name that only ever points at media does so nested in a turn too.
     _MEDIA_KEYS = _MEDIA_KEYS | _MEDIA_COLUMNS
 
-    # Names that are media half the time and an ordinary text field the other
-    # half (`path` is a source file, `url` a citation), so refusing on the name
-    # would refuse good text runs. Ask the value instead.
+    # Names that are media or ordinary text (`path`, `url`), so the value decides.
     _AMBIGUOUS_MEDIA_COLUMNS = frozenset((
         "path", "paths", "url", "urls", "uri", "file", "files",
         "file_path", "filepath", "file_name", "filename", "media", "source_url",
     ))
 
-    # Those names are ambiguous nested too: `{"file_path": "images/cat.jpg"}` in a
-    # turn or a `meta` struct is the top-level column moved one level down, and
-    # only `path`/`url` were value-scanned there, so every other spelling was
-    # called text and its media dropped.
     _AMBIGUOUS_MEDIA_KEYS = _AMBIGUOUS_MEDIA_KEYS | _AMBIGUOUS_MEDIA_COLUMNS
 
-    # Keys whose dtype cannot settle the column. `type` joins the ambiguous
-    # media names because the chat-part convention puts the modality in the
-    # value: `{"type": "image", "content": "cat.jpg"}` is all `string`.
+    # `type` is included because chat parts put the modality in the value: {"type": "image", ...}.
     _VALUE_SCAN_KEYS = _AMBIGUOUS_MEDIA_KEYS | frozenset(("type",))
 
 
     def _feature_holds_strings(feature, _depth = 0):
-        """True when this column's values are strings, or lists of them."""
         if feature is None or _depth >= 8: return False
         if isinstance(feature, (list, tuple)):
             return bool(feature) and \
@@ -2546,13 +2247,7 @@ def train_on_responses_only(
     pass
 
     def _string_column_batches(split, name):
-        """The whole column in batches, or None when it must not be scanned.
-
-        Reading a `datasets.Image`/audio column decodes every row (minutes and
-        gigabytes on a real VLM set) to learn what its dtype already says, and
-        `_columns_are_provably_text` refuses such a column anyway, so only ever
-        scan a column the schema calls a string.
-        """
+        """Batches of a string column, else None: reading an Image/audio column would decode every row."""
         features = getattr(split, "features", None)
         if not features: return None                     # an unresolved stream
         try:
@@ -2564,7 +2259,6 @@ def train_on_responses_only(
     pass
 
     def _column_holds_strings(split, name):
-        """Whether the schema says this column's values are strings."""
         features = getattr(split, "features", None)
         if not features: return False
         try:
@@ -2573,25 +2267,17 @@ def train_on_responses_only(
             return False
     pass
 
-    # Ambiguous string columns that could not be read past the sample. Named in
-    # the refusal below, since dropping the column is the fix when it is text.
+    # Ambiguous string columns that could not be fully read; the refusal names them.
     _unscannable_media_columns = set()
 
     def _ambiguous_column_holds_media(split, name, rows):
-        """Whether an ambiguous column points at media, over EVERY row when the
-        split can be scanned: the 16-row sample misses a `cat.jpg` on row 5, and
-        its dtype is `string` either way, so the schema cannot answer for it.
-        Reading one string column is cheap - no image is ever decoded.
-        """
+        """Scans every row when possible: a sample can miss a `cat.jpg`, and the dtype is `string` either way."""
         batches = _string_column_batches(split, name)
         if batches is None:
             # Not strings, so the name alone cannot make the column media.
             if not _column_holds_strings(split, name):
                 return any(_looks_like_media_value(row.get(name)) for row in rows)
-            # Strings this split will not hand over in full (streaming, or a
-            # column a custom transform owns). The sample cannot speak for the
-            # rows it never reads, and guessing "text" drops a media column
-            # silently, so refuse instead.
+            # Strings that cannot be read in full: guessing "text" could silently drop media, so refuse.
             _unscannable_media_columns.add(name)
             return True
         try:
@@ -2604,12 +2290,7 @@ def train_on_responses_only(
     pass
 
     def _column_is_all_strings(split, name):
-        """Whether EVERY row of a text column really holds a string.
-
-        `Value('string')` is nullable, so a `None` past the sample keeps the
-        dtype and would reach the plain tokenizer, crashing the run mid-`map`
-        instead of being refused here.
-        """
+        """`Value('string')` is nullable, and a None past the sample would crash the tokenizer mid-`map`."""
         batches = _string_column_batches(split, name)
         if batches is None: return True                  # the sample decided
         try:
@@ -2617,16 +2298,12 @@ def train_on_responses_only(
                 if not all(isinstance(v, str) for v in batch[name]): return False
             return True
         except Exception:
-            # The scan blew up partway (a custom transform needing the columns
-            # `select_columns` just removed), so only the sampled rows were ever
-            # checked and the rest are unproven. Refuse, exactly as the ambiguous
-            # media scan does, rather than call the failure a proof.
+            # The scan failed partway, so the unsampled rows are unproven: refuse.
             _unscannable_media_columns.add(name)
             return False
     pass
 
     def _has_media_column(names, rows, split = None):
-        """True when a top-level column points at media the text path would drop."""
         names = [n for n in names if isinstance(n, str) and n not in _TEXT_COLUMNS]
         if any(n.lower() in _MEDIA_COLUMNS for n in names): return True
         # An ambiguous name costs a scan, so only reach it if no name settled it.
@@ -2635,20 +2312,9 @@ def train_on_responses_only(
     pass
 
     def _is_plain_text(value, _depth = 0):
-        """True only for text/scalars and nests of them.
-
-        A column name says nothing about its contents: `messages` holds a list of
-        turns whose content can be inline image parts, and dropping that column
-        would drop the images. So anything the text path cannot encode -- a dict
-        naming media, a PIL image, bytes -- is not plain text.
-        """
-        # A `data:` URI names its own media type, so unlike an extensionless
-        # http URL there is nothing to weigh: it is an image/video/audio payload
-        # wherever it turns up, including a column no name list covers.
+        """True only for text/scalars and nests of them; `messages` turns can hold inline image parts."""
         if isinstance(value, str):
-            # Suffix as well as data URI: `attachments = ["cat.jpg"]` is a media
-            # reference the text path cannot encode, and a scan that only weighed
-            # `data:` called the column proven and dropped it.
+            # A string can itself be media: a `data:` URI or a filename such as "cat.jpg".
             return not _looks_like_media_value(value)
         if value is None: return True
         if isinstance(value, (bool, int, float)): return True
@@ -2674,27 +2340,14 @@ def train_on_responses_only(
                        "dataset_text_field", None) or "text"
 
     def _row_is_plain_text(row, schema_proven = frozenset()):
-        # Tokenizer/model columns are numeric by construction; the rest is what
-        # can smuggle in images. A column the schema already proved needs no
-        # second opinion: it judged EVERY row, where re-reading it as a value is
-        # strictly weaker and misreads the tensor/ndarray `with_format("torch")`
-        # and `with_format("numpy")` hand back for an ordinary numeric column.
-        # The configured text field, when it really is a bare string, is prose by
-        # definition and is exempt from the filename-suffix test. Otherwise an
-        # assistant answer that happens to read `cat.jpg` classified the whole
-        # column as a media reference and the text bypass was refused with the
-        # vision-collator error, for a split the tokenizer handles fine. Only a
-        # bare string: a `messages`-style field holding a list of turns can still
-        # carry inline image parts, so that one is scanned as before.
+        # Schema-proven columns were judged on every row; a bare string in the text field is prose, even "cat.jpg".
         field = _configured_text_field()
         return all(_is_plain_text(v) for k, v in row.items()
                    if k not in _TEXT_COLUMNS and k not in schema_proven
                    and not (k == field and isinstance(v, str)))
     pass
 
-    # A one-row peek calls a mixed split text-only: row 0 holds plain `messages`
-    # while a later row hides an inline image. Sample a small fixed number of rows
-    # instead - bounded, so a huge or streaming split stays cheap.
+    # Row 0 can be plain while a later row hides an image; the sample is bounded so huge splits stay cheap.
     _SCAN_ROWS = 16
 
     def _sample_rows(split):
@@ -2711,17 +2364,12 @@ def train_on_responses_only(
         return [split[i] for i in idx]
     pass
 
-    # A sample of any fixed size is guesswork: a 200-row split reads 16 positions,
-    # so an image on row 5 goes unseen and the strip below drops it. Arrow types
-    # are uniform down a column, so the schema answers for EVERY row at once, and
-    # reading it is constant time - where scanning one `datasets.Image` column
-    # exhaustively decodes each image (~1ms/row, ~94s per 100k rows).
+    # Arrow types are uniform down a column, so the schema answers for every row without decoding images.
     _PLAIN_DTYPES = ("string", "large_string", "bool", "null", "int", "uint",
                      "float", "double", "decimal", "date", "time", "duration",
                      "timestamp")
 
     def _leaf_dtype_is_float(feature, _depth = 0):
-        """Does this feature bottom out in a float dtype?"""
         if feature is None or _depth >= 8: return False
         inner = getattr(feature, "feature", None)
         if inner is not None: return _leaf_dtype_is_float(inner, _depth + 1)
@@ -2730,12 +2378,7 @@ def train_on_responses_only(
             ("float", "double", "half", "bfloat"))
 
     def _leaf_dtype_is_narrow_int(feature, _depth = 0):
-        """Does this feature bottom out in a sub-32-bit integer?
-
-        That is a raw buffer, not tokens: int16 PCM, uint8 pixels. Token ids
-        arrive as int32/int64 from every tokenizer, and the columns they land in
-        are exempted by `_TEXT_COLUMNS` before this is ever asked.
-        """
+        """Sub-32-bit integers are raw buffers (int16 PCM, uint8 pixels); token ids arrive as int32/int64."""
         if feature is None or _depth >= 8: return False
         inner = getattr(feature, "feature", None)
         if inner is not None: return _leaf_dtype_is_narrow_int(inner, _depth + 1)
@@ -2743,15 +2386,7 @@ def train_on_responses_only(
         return isinstance(dtype, str) and dtype.startswith(
             ("int8", "int16", "uint8", "uint16"))
 
-    # Column names that hold raw audio samples. 32-bit PCM is as much a waveform
-    # as the 16-bit kind, so width cannot settle it and the name has to: the
-    # wide-int allowance below exists for pretokenized token ids, and these are
-    # not that.
-    # Columns whose NAME says base64 media, whatever the value looks like. A bare
-    # payload carries no `data:` prefix, so the value check cannot see it, and
-    # base64-decoding to sniff magic bytes is neither cheap nor reliable. The
-    # name is the evidence here, the same trade `_RAW_SAMPLE_COLUMNS` makes for
-    # PCM.
+    # Judged by name: bare base64 has no `data:` prefix, and 32-bit PCM has the dtype of token ids.
     _BASE64_MEDIA_COLUMNS = frozenset((
         "image_base64", "img_base64", "image_b64", "img_b64", "image_data",
         "audio_base64", "audio_b64", "video_base64", "video_b64",
@@ -2765,7 +2400,6 @@ def train_on_responses_only(
     ))
 
     def _leaf_dtype_is_numeric(feature, _depth = 0):
-        """Does this feature bottom out in any number at all?"""
         if feature is None or _depth >= 8: return False
         inner = getattr(feature, "feature", None)
         if inner is not None: return _leaf_dtype_is_numeric(inner, _depth + 1)
@@ -2774,16 +2408,12 @@ def train_on_responses_only(
             ("int", "uint", "float", "double", "half", "bfloat"))
 
     def _is_numeric_array_feature(feature):
-        """`Array2D`/`Array3D`/`Array4D`/`Array5D`, by shape rather than name."""
+        """`Array2D` to `Array5D`, detected by shape rather than class name."""
         return (getattr(feature, "shape", None) is not None
                 and isinstance(getattr(feature, "dtype", None), str))
 
     def _feature_is_plain_text(feature, _depth = 0, _seq_depth = 0):
-        """True only when this column type cannot hold media in any row.
-
-        `_seq_depth` counts sequence nesting only, so a struct holding a token
-        column stays at the depth its sequence gives it.
-        """
+        """True only when this type cannot hold media in any row; `_seq_depth` counts sequence nesting only."""
         if feature is None or _depth >= 8: return False
         if isinstance(feature, dict):                       # struct
             for key, value in feature.items():
@@ -2798,42 +2428,24 @@ def train_on_responses_only(
         if isinstance(feature, (list, tuple)):
             return all(_feature_is_plain_text(f, _depth + 1, _seq_depth + 1)
                        for f in feature)
-        # A multi-dimensional numeric block is a tensor, whatever the column is
-        # called: `Array4D(float32)` under `frames` is video, and the leaf dtype
-        # check below called it plain, so the column was marked proven, its
-        # values never read, and the media dropped.
+        # A multi-dimensional numeric block is a tensor (Array4D frames are video), whatever the column name.
         if _is_numeric_array_feature(feature): return False
         inner = getattr(feature, "feature", None)           # Sequence/List/LargeList
         if inner is not None:
-            # Same for a float sequence: `Sequence(float32)` under `speech` is a
-            # waveform, and `Sequence(int16)` under the same name is the same
-            # waveform stored as PCM. Wider integer sequences stay plain -- that
-            # is the shape every pretokenized column has, and refusing them would
-            # refuse the case this bypass exists for.
+            # Float or int16 sequences may be waveforms; wider integer sequences are pretokenized columns and stay plain.
             if _leaf_dtype_is_float(inner): return False
             if _leaf_dtype_is_narrow_int(inner): return False
             return _feature_is_plain_text(inner, _depth + 1, _seq_depth + 1)
-        # Value/ClassLabel name a primitive dtype. Image is "PIL.Image.Image" and
-        # Audio/Video a dict, so anything unrecognised stays unsafe.
+        # Image's dtype is "PIL.Image.Image" and Audio/Video's a dict, so anything unrecognised stays unsafe.
         dtype = getattr(feature, "dtype", None)
         if not isinstance(dtype, str): return False
-        # A sequence OF sequences of integers is a numeric block, not tokens:
-        # `Sequence(Sequence(int64))` under `frames` is quantised video, and the
-        # wide-int allowance above waved it through on its leaf dtype alone,
-        # marking the column proven so its values were never read. A pretokenized
-        # column reaches its integers one sequence down; anything deeper is a
-        # tensor by shape, exactly as `Array2D` is above.
+        # Token ids sit one sequence down; integers nested deeper are a tensor, such as quantised video.
         if _seq_depth >= 2 and dtype.startswith(("int", "uint")): return False
         return dtype.startswith(_PLAIN_DTYPES)
     pass
 
     def _feature_is_bare_string(feature, _depth = 0):
-        """A `Value("string")`/`large_string`, bare or in a list of them.
-
-        `Sequence(Value("string"))` too: `attachments = ["cat.jpg"]` advertises
-        nothing in its dtype, so declaring it proven text skipped the value scan
-        and the column was dropped, training silently without the media.
-        """
+        """A string column, bare or in a list; its dtype cannot reveal media paths such as "cat.jpg"."""
         inner = getattr(feature, "feature", None)
         if inner is not None:
             return _depth < 3 and _feature_is_bare_string(inner, _depth + 1)
@@ -2844,15 +2456,7 @@ def train_on_responses_only(
         return isinstance(dtype, str) and dtype.startswith(("string", "large_string"))
 
     def _feature_needs_a_value_scan(feature, _depth = 0):
-        """Whether the dtypes alone cannot settle this column.
-
-        Two all-string shapes decide at value level. A nested `path`/`url` is
-        `string` for both a media reference and ordinary provenance. So is a
-        `type` tag: `{"type": "image", "content": "cat.jpg"}` is an image part
-        and `{"type": "text", ...}` is not, and calling the schema plain marked
-        the column proven, which skips the tag check in `_row_is_plain_text` and
-        drops the media silently.
-        """
+        """Whether a nested key such as `path`/`url`/`type` needs its values read: media and text share its dtype."""
         if feature is None or _depth >= 8: return False
         if isinstance(feature, dict):
             return any(isinstance(k, str) and (k.lower() in _VALUE_SCAN_KEYS or
@@ -2866,13 +2470,7 @@ def train_on_responses_only(
     pass
 
     def _column_values_are_plain_text(split, name):
-        """Whether EVERY row of a struct the schema could not settle is text.
-
-        The 16-row sample misses a `cat.jpg` on row 5000 and the schema says
-        `string` either way, so read the whole column - the same trade the
-        top-level ambiguous columns already make. Callers gate on
-        `_feature_is_plain_text` first, so no Image/Audio column is ever decoded.
-        """
+        """Reads every row, since a sample can miss media; callers must gate on `_feature_is_plain_text` first."""
         try:
             len(split)                                   # map-style only
             batches = split.select_columns([name]).iter(batch_size = 1000)
@@ -2880,14 +2478,12 @@ def train_on_responses_only(
                 if not all(_is_plain_text(v) for v in batch[name]): return False
             return True
         except Exception:
-            # A stream cannot speak for the rows it never hands over; guessing
-            # "text" would drop a media column silently, so refuse instead.
+            # A stream cannot speak for unread rows; guessing "text" would silently drop a media column.
             _unscannable_media_columns.add(name)
             return False
     pass
 
     def _is_map_style(split):
-        """Can this split be indexed and scanned, or is it a one-pass stream?"""
         try:
             len(split)
             return True
@@ -2896,74 +2492,39 @@ def train_on_responses_only(
     pass
 
     def _columns_are_provably_text(split, names):
-        """`(every column is text, the columns the schema itself proved)`.
-
-        The second half is threaded down to `_row_is_plain_text`, which must not
-        re-judge a column the schema has already settled for every row.
-        """
+        """Returns (every column is text, columns the schema proved, which must not be re-judged by value)."""
         features = getattr(split, "features", None)
         if features:
             proven = set()
             try:
                 for name, feature in features.items():
                     if name in _TEXT_COLUMNS: continue
-                    # Name plus shape, because `_feature_is_plain_text` never sees
-                    # the column name and int32 PCM is indistinguishable from token
-                    # ids by dtype alone.
+                    # The column name is needed too: int32 PCM is indistinguishable from token ids by dtype alone.
                     if str(name).lower() in _BASE64_MEDIA_COLUMNS:
                         return False, proven
                     if str(name).lower() in _RAW_SAMPLE_COLUMNS and \
                         getattr(feature, "feature", None) is not None and \
                         _leaf_dtype_is_numeric(feature): return False, proven
                     if not _feature_is_plain_text(feature): return False, proven
-                    # Bare strings too, not just the structs the schema cannot
-                    # settle. A `data:image/...` URI identifies itself, and an
-                    # unlisted column holding one on row 5000 is invisible to the
-                    # 16 sampled rows that were the only value check a bare
-                    # string got. The scan is a `startswith` per row.
-                    #
-                    # Map-style only, unlike the struct case. A struct advertises
-                    # its own ambiguity with a `path`/`url`/`type` key, so a
-                    # stream that cannot be scanned is right to be refused; a
-                    # bare `string` advertises nothing, and refusing it would
-                    # refuse every streamed text column there is.
+                    # Scan bare strings only when map-style: refusing unscannable ones would refuse every streamed text column.
                     _scan = _feature_needs_a_value_scan(feature) or (
                         _feature_is_bare_string(feature) and _is_map_style(split))
-                    # Never the configured text field, when its schema says bare
-                    # string. Its contents are prose the tokenizer will encode,
-                    # so weighing them for filename suffixes refused a whole
-                    # split over an assistant answer that read `cat.jpg`. The
-                    # caller still proves the column is all strings separately;
-                    # a STRUCTURED text field is not exempt and is scanned here
-                    # as before, because a list of turns can hold image parts.
+                    # A bare-string text field is prose that may mention `cat.jpg`; a structured one can hold image parts.
                     if name == _configured_text_field() and _feature_is_bare_string(feature):
                         _scan = False
                     if _scan and not _column_values_are_plain_text(split, name):
                         return False, proven
-                    # A plain string column is NOT added: `proven` exists so a
-                    # numeric column that `with_format` hands back as a tensor is
-                    # not re-judged by value, and a string stays a string under
-                    # every format. Leaving it out costs nothing -- the sampled
-                    # rows are read either way -- and is what lets a `data:` URI
-                    # in an unlisted column be seen at all.
+                    # Bare strings stay out of `proven` so sampled rows are still checked for `data:` URIs.
                     if not _feature_is_bare_string(feature): proven.add(name)
                 return True, proven
             except Exception:
                 return False, proven
-        # No schema (an unresolved stream): a sample cannot prove what the rows it
-        # never reads hold, so trust only the tokenizer's own columns.
+        # Without a schema, a sample cannot prove unread rows, so trust only the tokenizer's own columns.
         return not (set(names) - _TEXT_COLUMNS), set()
     pass
 
     def _has_custom_transform(split):
-        """Does this split rewrite its rows on the way out?
-
-        `with_format("torch")`/`("numpy")` re-type a column and keep its meaning,
-        which is why the schema is allowed to speak for every row. `with_transform`
-        does not: a `Value("string")` column can be decoded into a PIL image at
-        read time, so the schema describes the storage and not what the collator
-        will see. Drop the proof and let the rows be judged on their values.
-        """
+        """`with_transform` can decode strings into images at read time, so the schema proves nothing."""
         try:
             fmt = getattr(split, "format", None)
             kind = fmt.get("type") if isinstance(fmt, dict) else None
@@ -2973,11 +2534,7 @@ def train_on_responses_only(
     pass
 
     def _split_views(dataset):
-        """`(column names, sampled rows, provably text, schema-proven, split)` per split.
-
-        `iter()` restarts a datasets IterableDataset, so peeking rows does not
-        consume the stream (this is how `_maybe_tokenize_dataset` peeks too).
-        """
+        """Per split: (column names, sampled rows, provably text, schema-proven columns, split)."""
         splits = list(dataset.values()) if isinstance(dataset, dict) else [dataset]
         views = []
         for split in splits:
@@ -2994,14 +2551,7 @@ def train_on_responses_only(
                 if not rows: raise ValueError("Unsloth: cannot read the dataset columns")
                 names = list(rows[0].keys())
             provable, proven = _columns_are_provably_text(split, names)
-            # `provable` too, not just `proven`. Clearing the proof alone still
-            # left the schema saying "no media in storage", and that is only
-            # checked against the 16 sampled rows: a transform that decodes an
-            # image at row 5000 passed both and the column was dropped. The
-            # whole-column scan cannot settle it either, since it reads through
-            # `select_columns`, which a transform needing the other columns
-            # breaks. So refuse, the way an unscannable stream already is -- and
-            # name the columns, which is what makes that refusal actionable.
+            # A transform may decode media in unsampled rows, so clear `provable` too and name the columns in the error.
             if _has_custom_transform(split):
                 provable, proven = False, set()
                 _unscannable_media_columns.update(
@@ -3028,11 +2578,7 @@ def train_on_responses_only(
     pass
 
     def _dataset_is_pretokenized(dataset):
-        """True when rows carry `input_ids` and nothing but plain text beside them,
-        i.e. text tokenized up front where dataset-level masking is correct.
-        Multimodal or unreadable rows return False, keeping the caller's old refusal
-        (the text path swaps in a text collator and would drop the image handling).
-        """
+        """True when rows carry `input_ids` and only plain text; multimodal or unreadable rows return False."""
         if dataset is None:
             return False
         try:
@@ -3044,8 +2590,7 @@ def train_on_responses_only(
             if "input_ids" not in names: return False
             if not names.isdisjoint(_MULTIMODAL_COLUMNS): return False
             if _has_media_column(names, rows, split): return False
-            # Columns look text-only, so check the values too: a `messages` column
-            # can carry inline images that the strip below would throw away.
+            # A `messages` column can carry inline images that the strip below would throw away.
             if not provable: return False
             for row in rows:
                 if not _row_is_plain_text(row, proven): return False
@@ -3053,15 +2598,7 @@ def train_on_responses_only(
     pass
 
     def _split_is_raw_text_only(dataset):
-        """True when a split carries no `input_ids` but a real string column.
-
-        Applies to train and eval alike: proving every row of the text column is
-        a string IS the evidence that the run is text-only, and it does not get
-        stronger by the split's name. `_maybe_tokenize_dataset` below tokenizes
-        such a split with the same text tokenizer. The column has to hold
-        strings, not conversations: a list of turns needs a chat template, and
-        its content can be inline images.
-        """
+        """True when a split has no `input_ids` but a text column of plain strings, not conversations."""
         if dataset is None:
             return False
         text_field = getattr(getattr(trainer, "args", None), "dataset_text_field", None) or "text"
@@ -3086,10 +2623,7 @@ def train_on_responses_only(
         return True
     pass
 
-    # Classified up here rather than beside the swap below, so the packing
-    # refusal can run before either split is tokenized: it is a deterministic
-    # configuration error, and raising it after a full preprocessing pass makes
-    # a large corpus pay for the answer twice and leaves the datasets mutated.
+    # Classified before either split is tokenized, so the packing refusal leaves the datasets unmutated.
     from transformers import DataCollatorForSeq2Seq, DataCollatorWithPadding
     import transformers as _transformers
     _PAD_DELEGATING_COLLATORS = tuple(_cls for _cls in (
@@ -3098,8 +2632,7 @@ def train_on_responses_only(
         getattr(_transformers, "DataCollatorForLanguageModeling", None),
         getattr(_transformers, "DataCollatorForMultipleChoice", None),
     ) if isinstance(_cls, type))
-    # Read defensively: this now runs ahead of the early returns below, and a
-    # trainer without `.args` used to reach one of them.
+    # Read defensively: a trainer may have no `.args`.
     packing_enabled = getattr(getattr(trainer, "args", None), "packing", False)
 
     def _pads_through_a_processor(collator):
@@ -3111,26 +2644,14 @@ def train_on_responses_only(
 
     def _is_known_bypassed_collator(collator):
         if isinstance(collator, _PAD_DELEGATING_COLLATORS): return True
-        # TRL's vision collator rebuilds labels through its processor. Matched by
-        # name so this does not depend on which TRL version is installed.
+        # TRL's vision collator rebuilds labels; matched by name to not depend on the installed TRL version.
         return any(b.__name__ == "DataCollatorForVisionLanguageModeling"
                    for b in type(collator).__mro__)
 
     def _refuse_packing_that_will_not_happen(collator, raw_splits):
-        """Nothing that takes this bypass gets packed.
-
-        A raw split is tokenized row by row, so nothing concatenates the
-        examples. A pretokenized one is no better off: either the rows were
-        never packed, or they were and the plain DataCollatorForSeq2Seq the swap
-        installs drops the `seq_lengths` the packed batch needs to rebuild
-        `position_ids`, silently letting the packed examples attend to each
-        other. That holds for the collators exempted just above, and for a
-        packing subclass of one, because the exemption is about who pads.
-        """
+        """The swapped-in collator drops `seq_lengths`, so packed examples would silently attend to each other."""
         if not packing_enabled: return
-        # Built here, not by the caller: classifying every split costs whole
-        # column scans, and with packing off the return above threw all of it
-        # away. `predict`/`evaluate` reach this guard on each call.
+        # `raw_splits` may be a callable: classifying splits costs whole column scans, so skip it with packing off.
         if callable(raw_splits): raw_splits = raw_splits()
         _how = ("tokenizes each row on its own" if raw_splits else
                 "cannot rebuild the packed batch's `position_ids`")
@@ -3143,11 +2664,7 @@ def train_on_responses_only(
         )
 
     def _refuse_packing_with_a_foreign_collator(collator):
-        """The case with no right answer: `_is_vision_collator` matches one
-        merely holding a processor, and a custom self-packing collator does
-        exactly that. Replacing it discards its packing, its `position_ids` and
-        any block-attention inputs; keeping it risks its `__call__` rebuilding
-        `labels` over the mask. Both are silently wrong, so say so."""
+        """Replacing a custom collator discards its packing; keeping it risks rebuilding `labels` over the mask."""
         if not packing_enabled or _is_known_bypassed_collator(collator): return
         raise ValueError(
             f"Unsloth: `{type(collator).__name__}` holds a processor and does not support "
@@ -3171,34 +2688,21 @@ def train_on_responses_only(
                     "mask_out_tokens would be ignored. Pass it to the collator instead: "
                     "UnslothVisionDataCollator(..., mask_out_tokens = [...])."
                 )
-            return trainer  # collator already masks responses; nothing to do
+            return trainer
         is_unsloth = any(b.__name__ == "UnslothVisionDataCollator" for b in type(data_collator).__mro__)
         if not is_unsloth:
-            # A text-only run on a multimodal model still carries a processor as its
-            # `tokenizer`, so a plain text collator trips `_is_vision_collator`.
-            # Discriminate on the data instead, over every split that gets collated:
-            # the swap below is trainer-wide, so a train-only check would strip a
-            # multimodal eval set of its image handling.
+            # Text-only runs can trip `_is_vision_collator`, so judge the data; the swap also affects eval splits.
             _eval = getattr(trainer, "eval_dataset", None)
             _eval_splits = list(_eval.values()) if isinstance(_eval, dict) else [_eval]
             _train = getattr(trainer, "train_dataset", None)
-            # The train split gets the same allowance as an eval one. Requiring
-            # it to be PRE-tokenized refused the common case: TRL 0.22.2 hands
-            # a plain text SFT on a multimodal checkpoint its own
-            # `DataCollatorForVisionLanguageModeling` and leaves the dataset at
-            # `["text"]`, tokenizing inside the collator. Nothing there is a
-            # vision run, and `_split_is_raw_text_only` proves it over every
-            # row, so refusing lost Gemma3_(4B), Gemma3N_(4B)-Conversational,
-            # Gemma3_(27B)_A100 and Qwen_3_5_27B for a masking pass that is
-            # exactly what the dataset path below does correctly.
+            # Raw text is allowed for train too: TRL 0.22.2 leaves it untokenized under its vision collator.
             def _collatable(d):
                 return _dataset_is_pretokenized(d) or _split_is_raw_text_only(d)
             if not (
                 (_train is None or _collatable(_train))
                 and all(_collatable(d) for d in _eval_splits if d is not None)
             ):
-                # Cannot configure this collator, so refuse rather than silently
-                # return with responses left unmasked.
+                # Cannot configure this collator, so refuse rather than silently leave responses unmasked.
                 _hint = ""
                 if _unscannable_media_columns:
                     _hint = (
@@ -3226,8 +2730,7 @@ def train_on_responses_only(
                 "the dataset level (image handling is untouched)."
             )
         else:
-            # Parts already on the collator's tokenizer: let the nested call read
-            # them, since passing them again hits the "already set" guard.
+            # Parts already on the collator's tokenizer must not be passed again: that hits the "already set" guard.
             coll_proc = getattr(data_collator, "processor", tokenizer)
             coll_tok, _ = _response_tokenizer(coll_proc)
             # The nested call re-reads auto-detected and preset parts; given ones are passed on.
@@ -3246,14 +2749,11 @@ def train_on_responses_only(
             return trainer
     pass
 
-    # The other route to the same replacement: a pad-delegating collator holding
-    # a processor is rebuilt around the text tokenizer below, which packs no more
-    # than the swap above does. Refused here, before either split is mapped, and
-    # after the block above so a collator that masks for itself is left alone.
+    # A pad-delegating collator holding a processor is rebuilt below without packing, so refuse before mapping.
     if _pads_through_a_processor(getattr(trainer, "data_collator", None)):
         _refuse_packing_that_will_not_happen(trainer.data_collator, None)
 
-    # Older TRL collators mask at batch time; the Seq2Seq replacement only pads, so mask before filtering empty rows.
+    # Older TRL collators mask at batch time; the Seq2Seq replacement only pads, so mask before filtering.
     _replacing_trl_masks = (
         not packing_enabled and not is_trl_padding_free_collator(data_collator)
         and hasattr(data_collator, "completion_only_loss")
@@ -3296,9 +2796,7 @@ def train_on_responses_only(
     pass
 
     if hasattr(trainer, "eval_dataset") and trainer.eval_dataset is not None:
-        # Eval datasets could be a dict! DatasetDict subclasses dict, so match on
-        # isinstance: `type(...) is dict` sent it down the single-dataset path,
-        # where column_names is a dict of splits and every per-split step no-ops.
+        # DatasetDict subclasses dict, so use isinstance: `type(...) is dict` would miss it.
         if isinstance(trainer.eval_dataset, dict):
             _new_eval = {}
             for key, value in trainer.eval_dataset.items():
@@ -3321,54 +2819,28 @@ def train_on_responses_only(
             trainer.eval_dataset = _new_eval
     pass
 
-    # Edit data collator to DataCollatorForSeq2Seq. Collators that rebuild labels
-    # from a processor already returned above, so what is left here only pads.
+    # Collators that rebuild labels from a processor already returned above, so what is left here only pads.
     _collator = getattr(trainer, "data_collator", None)
-    # TRL's padding-free collator preserves labels and builds position_ids.
-    # Keep the instance so Unsloth's sequence-length wrapper survives too.
+    # TRL's padding-free collator builds position_ids; keep the instance so Unsloth's wrapper survives.
     _padding_free_collator = is_trl_padding_free_collator(_collator)
-    # A collator holding a processor (DataCollatorForSeq2Seq/WithPadding) pads
-    # through a `.pad` processors do not have, so it dies on the first batch;
-    # rebuild it around the unwrapped text tokenizer. A collator holding no
-    # padding object at all stays untouched (TRL's packing
-    # DataCollatorForLanguageModeling takes a bare pad_token_id).
-    # Holding the object is not proof it is padded through: a custom collator can
-    # keep a processor for its own use and batch (and pack) everything itself, and
-    # replacing that one throws its packing away. So only the classes that provably
-    # delegate to `.pad` are repaired from the attribute; TRL's vision collator
-    # calls its processor instead and is already covered by the bypass flag below.
+    # Processors have no `.pad`, so rebuild only collators that provably pad through one.
     _processor_backed = _pads_through_a_processor(_collator)
-    # That repair is not packing-gated like the swap: it fails either way. The
-    # bypassed-collator case under packing already refused above, before
-    # anything was mapped.
+    # The processor repair is not packing-gated: such a collator fails either way.
     if hasattr(trainer, "data_collator") and (
         _processor_backed or _bypassed_vision_collator
         or (not isinstance(_collator, DataCollatorForSeq2Seq)
             and not packing_enabled and not _padding_free_collator)
     ):
-        # Keep the caller's settings when only swapping the tokenizer on a seq2seq
-        # collator; for any other class this is a replacement, not a swap, and its
-        # same-named attributes need not mean the same thing.
+        # Only a seq2seq collator's same-named attributes are sure to mean the same thing here.
         _same_class = _processor_backed and isinstance(_collator, DataCollatorForSeq2Seq)
-        # These are handed to `tokenizer.pad` with the same meaning by every
-        # pad-delegating collator, not just DataCollatorWithPadding: a
-        # DataCollatorForTokenClassification carrying `padding = "max_length"` is
-        # a separate class, not a subclass, so an isinstance check on that one
-        # class dropped its settings and silently turned the run into a
-        # dynamically padded one. Ask whether the fields are there. Not only on
-        # the processor repair: the plain swap of one built on a real tokenizer
-        # replaces it too.
+        # Check for the fields: DataCollatorForTokenClassification does not subclass DataCollatorWithPadding.
         _padding_class = not _same_class and isinstance(
             _collator, _PAD_DELEGATING_COLLATORS
         ) and any(
             hasattr(_collator, _n)
             for _n in ("padding", "max_length", "pad_to_multiple_of")
         )
-        # TRL's text and vision collators do not pad through `tokenizer.pad`,
-        # but their `pad_to_multiple_of` is the same rounding of the batch width
-        # (what `SFTConfig.pad_to_multiple_of` sets). Only that field: their
-        # other same-named ones, such as the vision collator's truncating
-        # `max_length`, do not mean what DataCollatorForSeq2Seq reads.
+        # From TRL collators keep only `pad_to_multiple_of`; their other fields, e.g. `max_length`, differ in meaning.
         _trl_rounding = not _same_class and not _padding_class and any(
             _cls.__module__.startswith("trl.") and _cls.__name__ in (
                 "DataCollatorForLanguageModeling",
@@ -3376,10 +2848,7 @@ def train_on_responses_only(
             )
             for _cls in type(_collator).__mro__
         )
-        # `label_pad_token_id` means the same thing to DataCollatorForSeq2Seq as
-        # it does to a DataCollatorForTokenClassification, so a caller who chose
-        # a non-default one keeps it; dropping it padded unequal-length batches
-        # with -100 instead and can break a loss that reads the pad value.
+        # Keep a custom `label_pad_token_id`: a loss may read the pad value.
         _names = ("model", "padding", "max_length", "pad_to_multiple_of",
                   "label_pad_token_id", "return_tensors") if _same_class else \
                  ("padding", "max_length", "pad_to_multiple_of",
@@ -3391,11 +2860,7 @@ def train_on_responses_only(
             if (_same_class or _padding_class or _trl_rounding)
             and hasattr(_collator, name)
         }
-        # `padding = "max_length"` with no `max_length` makes `tokenizer.pad`
-        # pad the inputs to `model_max_length`, but DataCollatorForSeq2Seq pads
-        # the labels to the longest row, so the two widths differ. Pin the
-        # tokenizer's real maximum; with no real one (the int(1e30) sentinel)
-        # `tokenizer.pad` would not pad at all, so pad dynamically instead.
+        # Without `max_length`, inputs pad to `model_max_length` but labels only to the longest row.
         if _kept.get("padding") == "max_length" and _kept.get("max_length") is None:
             _model_max = getattr(tokenizer, "model_max_length", None)
             if isinstance(_model_max, int) and 0 < _model_max < int(1e20):
@@ -3403,77 +2868,33 @@ def train_on_responses_only(
             else:
                 _kept["padding"] = True
         _text_collator = DataCollatorForSeq2Seq(tokenizer = tokenizer, **_kept)
-        # Only when a media-capable collator was displaced. Everywhere else the
-        # replacement is the whole point and there is nothing to fall back to.
-        # Only when the displaced collator can actually take a media batch. The
-        # `_processor_backed` repair replaces a collator whose "tokenizer" is a
-        # processor with no `.pad`, and that object is broken for EVERY batch,
-        # not just text: keeping it as the fallback would route a later media
-        # batch straight back into the `processor.pad` AttributeError this
-        # repair exists to remove. The bypass flag is the case where the
-        # displaced collator is a working vision collator.
+        # A processor-backed collator fails on every batch, so it cannot be the media fallback.
         _media_capable = _bypassed_vision_collator and not _processor_backed
-        # The training text column is kept for the MEDIA path -- a raw
-        # `{"text": ..., "image": ...}` row needs its prompt -- and stripped on
-        # the text path with the other companions: the text collator is a
-        # `DataCollatorForSeq2Seq`, which pads through `tokenizer.pad` and never
-        # tokenizes, so a retained string kills the batch ("Unable to create
-        # tensor ... Perhaps your features (`text` ...)"). The keep-list below
-        # is what holds the column alive past `remove_unused_columns` for a
-        # pretokenized split handed to a later `predict`/`evaluate`. Stripped by
-        # VALUE like every other companion, so a tensorizable column that merely
-        # shares the name stays.
+        # Media rows need their prompt text, but the text collator cannot tensorize it and must strip it.
         _text_field = getattr(getattr(trainer, "args", None),
                               "dataset_text_field", None) or "text"
-        # Every media form the initial-split guard recognises, not just the two
-        # sets: a later split storing `image_base64`, a `speech` waveform or an
-        # ambiguous `path` matched nothing and went to the text collator.
         _dispatch_keys = (_MEDIA_COLUMNS | _MULTIMODAL_COLUMNS
                           | _BASE64_MEDIA_COLUMNS | _AMBIGUOUS_MEDIA_COLUMNS
                           | _RAW_SAMPLE_COLUMNS)
         trainer.data_collator = _MediaAwareCollator(
-            # Both sets. `_MEDIA_COLUMNS` names what a user hands in, and a split
-            # that has already been through the processor carries `pixel_values`
-            # / `image_grid_thw` / `input_features` instead: those live only in
-            # `_MULTIMODAL_COLUMNS`, so a processed `predict` batch matched
-            # nothing and went to the text collator that cannot tensorize it.
+            # Processed splits carry `pixel_values` and similar keys, which only `_MULTIMODAL_COLUMNS` names.
             _text_collator, _collator, _dispatch_keys, _AMBIGUOUS_MEDIA_COLUMNS,
             _RAW_TEXT_COMPANION_COLUMNS | {_text_field},
         ) if _media_capable else _text_collator
         if _media_capable:
-            # And the keys have to survive `remove_unused_columns`, which is on
-            # by default. The trainer caches its signature columns from the
-            # model's forward, so a later `evaluate`/`predict` split had its
-            # media stripped BEFORE the collator ever ran and the dispatcher saw
-            # text-only keys: the fallback it advertises could not fire at all.
-            # Conversation keys too, though they are deliberately NOT dispatch
-            # keys: `_has_media` matches them only when the value is a real
-            # message list, and widening the dispatch set would drop that check.
-            # Media in a raw VLM split can live only inside `messages`, so
-            # without them the conversation was stripped before the dispatcher
-            # ever saw it and the batch went to the text collator.
+            # `remove_unused_columns` would strip media, or `messages` holding it, before the collator dispatches.
             _keep_media_columns(
                 trainer,
                 _dispatch_keys
                 | _MediaAwareCollator._CONVERSATION_KEYS
-                # The prompt that goes WITH the media: a raw `{"text": ...,
-                # "image": ...}` row reached the vision collator with its text
-                # already stripped, so it had nothing to tokenize.
+                # The vision collator needs the prompt that goes with the media.
                 | _RAW_TEXT_COMPANION_COLUMNS
                 | {_text_field},
             )
 
-        # `tokenizer.pad(..., return_tensors = "pt")` stacks every key it is
-        # handed, and only pads the few it knows, so any leftover column kills
-        # the first batch: a raw `text`/`messages` cannot be tensorized, a
-        # ragged `prompt_ids` is stacked unpadded, and a scalar `label` is taken
-        # for the labels themselves. The trainer normally strips them, but not
-        # when unused-column removal is off (token-type-id models above turn it
-        # off). So keep only what the model is actually fed.
+        # `tokenizer.pad` stacks every key it is handed, so a leftover raw or ragged column kills the first batch.
         import inspect as _inspect
         def _model_input_columns():
-            # token_type_ids is why unused-column removal is off; the rest are
-            # asked of the processor and the model so this cannot rot.
             names = {"input_ids", "attention_mask", "token_type_ids", "labels"}
             holders = [processor, tokenizer]
             holders += [getattr(processor, attr, None) for attr in
@@ -3484,14 +2905,10 @@ def train_on_responses_only(
                 except Exception: pass
             # Unwrap PEFT/compile wrappers: their own forward hides pixel_values.
             names.update(_model_forward_parameter_names(getattr(trainer, "model", None)))
-            # The label names too, exactly as `_keep_media_columns` does and
-            # as Trainer's own signature derivation does. Supervision consumed
-            # by a custom `compute_loss` is not declared by `forward`, so the
-            # signature kept it while THIS list deleted it from the split.
+            # Labels read by a custom `compute_loss` are not declared by `forward`.
             names.update(_configured_label_names(trainer))
             names.discard("self")
-            # Same reason as the tokenizing strip above: a `forward` declaring
-            # `text` must not keep a raw string column no collator can tensorize.
+            # A `forward` declaring `text` must not keep a raw string column no collator can tensorize.
             names -= {getattr(getattr(trainer, "args", None),
                               "dataset_text_field", None) or "text", "text"}
             return names
@@ -3501,20 +2918,12 @@ def train_on_responses_only(
 
         import numbers as _numbers
         def _is_tensorizable(value, _depth = 0):
-            """Can `tokenizer.pad(..., return_tensors = 'pt')` stack this?
-
-            It tensorizes every key it is handed, so under the opt-out a kept
-            `messages`/`source`/string id fails the first batch before any
-            custom `compute_loss` sees it. Numbers and nests of numbers survive,
-            which is what a per-row `sample_weight` or auxiliary target is.
-            """
+            """Whether `tokenizer.pad(..., return_tensors = 'pt')` can stack this value."""
             if _depth >= 6: return False
             # str before Sequence: it is one, of one-character strings, forever.
             if isinstance(value, (str, bytes, bytearray, dict)) or value is None:
                 return False
-            # Tensors and arrays answer at once, by their own dtype: iterating a
-            # long one element-wise to reach the same answer is pure cost, and
-            # `numbers` misses `np.int64`, which is not an `int` subclass.
+            # Use the dtype: iterating long arrays is slow, and `numbers` misses `np.int64`.
             kind = getattr(getattr(value, "dtype", None), "kind", None)
             if kind is not None: return kind in "biufc"
             if isinstance(value, torch.Tensor): return True
@@ -3524,11 +2933,7 @@ def train_on_responses_only(
             return all(_is_tensorizable(v, _depth + 1) for v in items)
 
         def _untensorizable_columns(dataset):
-            """Named from a sampled row, so a column is judged by what it holds.
-
-            Nothing the model is fed is ever named here, however odd it looks:
-            those columns are the collator's job, not a guess from one row.
-            """
+            """Judges columns by one sampled row; never names a column the model is fed."""
             try: row = next(iter(dataset), None)
             except Exception: return set()
             if not isinstance(row, dict): return set()
@@ -3541,23 +2946,13 @@ def train_on_responses_only(
                 names = getattr(dataset, "column_names", None)
                 if names is None: names = list(next(iter(dataset)).keys())
                 if isinstance(names, dict): return dataset
-                # The opt-out keeps the caller's own columns, but only the ones
-                # `tokenizer.pad(..., return_tensors = "pt")` can actually
-                # stack. It tensorizes every key it is handed, so a surviving
-                # `text`/`messages`/`source` dies on the first batch, before the
-                # custom `compute_loss` the opt-out exists for ever runs. A
-                # numeric `sample_weight` or auxiliary target still comes through.
+                # The opt-out keeps the caller's columns, except those `tokenizer.pad` cannot stack.
                 if _keep_every_column:
                     unusable = _text_columns | _untensorizable_columns(dataset)
                     if _replacing_trl_masks:
                         # tokenizer.pad cannot stack ragged masks.
                         unusable = unusable | {"assistant_masks", "completion_mask"}
-                    # `label` is a reserved collator alias, not an extra column:
-                    # DataCollatorForSeq2Seq reads `"label" if "label" in
-                    # features[0] else "labels"`, so a numeric `label` beside the
-                    # response-only `labels` we just built wins, and the masks are
-                    # thrown away. Only when both are present: a set carrying
-                    # `label` alone is supervising with it.
+                    # DataCollatorForSeq2Seq prefers `label` over `labels`, which would discard the response-only masks.
                     if "labels" in names and "label" in names:
                         unusable = unusable | {"label"}
                     drop = [c for c in names if c in unusable]
@@ -3578,7 +2973,6 @@ def train_on_responses_only(
             trainer.eval_dataset = _drop_raw_columns(_eval_now)
     pass
 
-    # Check if all labels randomnly got masked to nothing - maybe wrong chat template?
     # Eval-only trainers have no train split, and this check calls len() on it.
     from .training_utils import fix_zero_training_loss
     if getattr(trainer, "train_dataset", None) is not None:
@@ -3588,20 +2982,98 @@ pass
 
 
 def _normalize_role_alias(role):
-    """Module level, not a closure: `_standardize_dataset` is sent through
-    `dataset.map(num_proc = ...)` and has to pickle."""
+    """Module level, not a closure: `dataset.map(num_proc = ...)` has to pickle it."""
     # All Unsloth Zoo code licensed under LGPLv3
     return role.strip().lower()
 pass
 
 
-# Only ever used to break a tie no value can break, so unconventional names are unaffected.
 _ROLE_KEY_NAMES = ("role", "from")
 _CONTENT_KEY_NAMES = ("content", "value", "text")
 # Reasoning text that chat templates read next to the content of an assistant turn.
 _REASONING_KEY_NAMES = ("reasoning_content", "reasoning", "thinking")
-# Dataset columns that hold a row's system prompt beside its turns, first present wins (Studio reads the same three).
+# Columns that may hold a row's system prompt, first present wins; Studio reads the same three.
 _SYSTEM_COLUMN_NAMES = ("system", "system_prompt", "system_instruction")
+
+
+# ShareGPT's tool roles. Not `tool`: there the call before it is plain text, which templates may miss.
+_TOOL_ROLE_NAMES = ("function_call", "observation")
+# What OpenAI turns carry beside role and content.
+_TOOL_KEY_NAMES = ("tool_calls", "tool_call_id", "name")
+
+
+def _tool_calls_from_text(text):
+    """ShareGPT's function_call text, one JSON call or a list of them, as OpenAI tool_calls."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    try:
+        calls = _json.loads(text)
+        calls = calls if isinstance(calls, list) else [calls]
+        functions = []
+        for call in calls:
+            arguments = call.get("arguments")
+            if arguments is None:
+                if "parameters" in call: raise ValueError
+                arguments = {}
+            if not isinstance(_json.loads(arguments) if isinstance(arguments, str) else arguments, dict):
+                raise ValueError
+            if not isinstance(arguments, str):
+                # A string: Arrow would give each call the argument names of all others.
+                arguments = _json.dumps(arguments, ensure_ascii = False)
+            if not isinstance(call["name"], str) or not call["name"].strip():
+                raise ValueError
+            functions.append({"name" : call["name"], "arguments" : arguments})
+        if not functions:
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        raise ValueError(
+            f"Unsloth: A `function_call` turn must be JSON with a `name` and `arguments`, but found {text[:200]!r}. "
+            f"Fix these rows or leave them out with `dataset.filter`."
+        ) from None
+    return functions
+pass
+
+
+def _link_tool_turns(convo):
+    """Turns function_call into assistant tool_calls and observation into tool turns, linked by id in order."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    n_calls = 0
+    after_call = False
+    has_call = False
+    for i, turn in enumerate(convo):
+        has_call = has_call or bool(turn.get("tool_calls"))
+        if turn["role"] in ("observation", "tool"):
+            call = "function_call" if turn["role"] == "observation" else "tool_calls"
+            if not (after_call if call == "function_call" else has_call):
+                raise ValueError(
+                    f"Unsloth: A result turn has no `{call}` turn before it: {turn['content'][:200]!r}. "
+                    f"Fix these rows or leave them out with `dataset.filter`."
+                )
+            continue
+        after_call = turn["role"] == "function_call"
+        if not after_call:
+            continue
+        # Nine letters or digits, as Mistral's templates require.
+        calls = [
+            {"id" : f"call{n_calls + j:05d}", "type" : "function", "function" : function}
+            for j, function in enumerate(_tool_calls_from_text(turn["content"]), 1)
+        ]
+        n_calls += len(calls)
+        turn.update(role = "assistant", content = "", tool_calls = calls)
+        results = []
+        for later in convo[i + 1:]:
+            if later["role"] != "observation": break
+            results.append(later)
+        # One result for several calls belongs to no single one.
+        if len(results) == len(calls):
+            for result, call in zip(results, calls): result["tool_call_id"] = call["id"]
+    for turn in convo:
+        if turn["role"] == "observation": turn["role"] = "tool"
+pass
+
+
+def _turns_of(dataset):
+    return (turn for row in dataset.select_columns(["conversations"]) for turn in row["conversations"])
+pass
 
 
 def standardize_data_formats(
@@ -3614,13 +3086,7 @@ def standardize_data_formats(
     num_proc              = None,
     include_system_column = True,
 ):
-    """Standardize ShareGPT and similar formats to user/assistant HF format.
-
-    The alias lists map source role names onto "system"/"user"/"assistant".
-    Text conversations keep reasoning_content / reasoning / thinking strings for the chat template.
-    A system, system_prompt or system_instruction column beside the turns becomes the system turn of each
-    conversation that has none. include_system_column = False leaves it out. The column itself is kept.
-    """
+    """Standardize ShareGPT-style `conversations` to HF role/content turns; alias lists map source role names."""
     import collections
     import itertools
 
@@ -3642,14 +3108,14 @@ def standardize_data_formats(
                 uniques[key].append(value)
     pass
 
-    # Reasoning is null on user turns and may start after the sample: the declared type decides, not the ten rows.
+    # Reasoning may start after the sampled rows, so the declared type decides.
     reasoning_keys = ()
     turn_features  = None
     names = set(str(key).strip().lower() for key in uniques)
-    if not is_vlm and not names.isdisjoint(_ROLE_KEY_NAMES) and not names.isdisjoint(_CONTENT_KEY_NAMES):
+    if not names.isdisjoint(_ROLE_KEY_NAMES) and not names.isdisjoint(_CONTENT_KEY_NAMES):
         turns = (getattr(dataset, "features", None) or {}).get("conversations")
         turn_features = turns[0] if isinstance(turns, list) else getattr(turns, "feature", None)
-        reasoning_keys = _REASONING_KEY_NAMES
+        reasoning_keys = () if is_vlm else _REASONING_KEY_NAMES
         if isinstance(turn_features, dict):
             reasoning_keys = tuple(
                 key for key in reasoning_keys
@@ -3658,6 +3124,23 @@ def standardize_data_formats(
         for key in reasoning_keys:
             if all(value is None or type(value) is str for value in uniques.get(key, ())):
                 uniques.pop(key, None)
+    pass
+
+    # OpenAI turns: a call's content may be null, and the first call may come after the sample.
+    tool_keys = ()
+    has_calls = "role" in uniques and ("tool_calls" in uniques or "tool_calls" in (turn_features or ()))
+    if has_calls:
+        # A column of nulls is plain data.
+        has_calls = any(isinstance(value, list) for value in uniques.get("tool_calls", ()))
+        if not has_calls and not isinstance(dataset, IterableDataset):
+            has_calls = any(isinstance(message.get("tool_calls"), list) for message in _turns_of(dataset))
+    # A stream cannot be searched first, so each later conversation is checked for calls.
+    late_calls = isinstance(dataset, IterableDataset) and "role" in uniques and not has_calls
+    if has_calls:
+        tool_keys = _TOOL_KEY_NAMES
+        for key in tool_keys: uniques.pop(key, None)
+        if any(type(value) is str for value in uniques.get("content", ())):
+            uniques["content"] = [value for value in uniques["content"] if value is not None]
     pass
 
     # Null / numeric per-turn metadata (SlimOrca, OpenHermes-2.5 "weight") is never the role or the text.
@@ -3687,6 +3170,10 @@ def standardize_data_formats(
         _normalize_role_alias(alias)
         for alias in (aliases_for_system + aliases_for_user + aliases_for_assistant)
     )
+    # A caller who gives one of these roles another meaning decides for all of them.
+    tool_roles = ("tool",) if tool_keys else _TOOL_ROLE_NAMES
+    if not all_aliases.isdisjoint(tool_roles): tool_roles = ()
+    all_aliases.update(tool_roles)
 
     # Cardinality ties on small datasets pick content; the alias check then rejects user text.
     alias_keys = [
@@ -3725,7 +3212,7 @@ def standardize_data_formats(
     pass
 
     # Normalizing can merge aliases kept apart (Human, human); refuse, don't silently relabel.
-    aliases_mapping = {}
+    aliases_mapping = {role: role for role in tool_roles}
     for group, role in (
         (aliases_for_system, "system"),
         (aliases_for_user, "user"),
@@ -3742,6 +3229,7 @@ def standardize_data_formats(
                     f"whitespace; give each role aliases that differ by more than that."
                 )
             aliases_mapping[key] = role
+    if late_calls: aliases_mapping.setdefault("tool", "tool")
 
     system_column = None
     if include_system_column:
@@ -3756,7 +3244,15 @@ def standardize_data_formats(
             f"pass `include_system_column = False`."
         )
 
-    # Normalise only on a miss; memo capped at _ALIAS_MEMO_LIMIT so a dataset cannot grow it.
+    # Later rows of a non-iterable dataset cannot add columns to the turns, so look before the first batch fixes them.
+    has_tool_turns = bool(tool_keys) or not roles.isdisjoint(tool_roles)
+    if not has_tool_turns and tool_roles and "tools" in column_names and not isinstance(dataset, IterableDataset):
+        has_tool_turns = any(
+            type(message[role_key]) is str and _normalize_role_alias(message[role_key]) in tool_roles
+            for message in _turns_of(dataset)
+        )
+
+    # The memo is capped so a dataset cannot grow it without bound.
     _ALIAS_MEMO_LIMIT = 64
 
     def _standardize_dataset(examples):
@@ -3765,11 +3261,13 @@ def standardize_data_formats(
         lookup = aliases_mapping.get
         for convo in convos:
             new_convo = []
+            keep_keys = tool_keys
+            if late_calls and any(isinstance(message.get("tool_calls"), list) for message in convo):
+                keep_keys = _TOOL_KEY_NAMES
             for message in convo:
                 raw_role = message[role_key]
                 role = lookup(raw_role)
                 if role is None:
-                    # Rows past the ten-row sample get the same errors as the sampled rows.
                     if type(raw_role) is not str:
                         raise RuntimeError("Unsloth: Cannot standardize non text datasets!")
                     normalized_role = _normalize_role_alias(raw_role)
@@ -3783,15 +3281,26 @@ def standardize_data_formats(
                     pass
                 pass
                 text = message[content_key]
+                if text is None and keep_keys and message.get("tool_calls"): text = ""
                 if type(text) is not str:
                     raise RuntimeError("Unsloth: Cannot standardize non text datasets!")
-                if is_vlm: text = [ {"type" : "text", "text" : text} ]
                 x = {"role" : role, "content" : text}
+                for key in keep_keys:
+                    if message.get(key) is not None: x[key] = message[key]
                 new_convo.append(x)
             pass
+            if any(x["role"] in (*_TOOL_ROLE_NAMES, "tool") for x in new_convo):
+                if not has_tool_turns and not isinstance(dataset, IterableDataset):
+                    # The first batch of 1000 may have fixed the columns without tool_calls.
+                    raise TypeError(
+                        "Unsloth: Tool turns first appear after the sampled rows. Add a `tools` column to the dataset, "
+                        "or move a row with tool turns to the front."
+                    )
+                _link_tool_turns(new_convo)
+            if is_vlm:
+                for x in new_convo: x["content"] = [ {"type" : "text", "text" : x["content"]} ]
             all_convos.append(new_convo)
         pass
-        # A separate pass, so data without reasoning pays nothing per turn.
         for key in reasoning_keys:
             for convo, new_convo in zip(convos, all_convos):
                 for message, x in zip(convo, new_convo):
@@ -3804,7 +3313,7 @@ def standardize_data_formats(
                     continue
                 if any(x["role"] == "system" for x in convo):
                     continue
-                # `to_sharegpt(merged_prompt = "{system}...", remove_unused_columns = False)` already put it here.
+                # to_sharegpt with a merged_prompt may already have put the system text here.
                 first = convo[0]["content"][0]["text"] if is_vlm else convo[0]["content"]
                 if first.lstrip().startswith(system.strip()):
                     continue
@@ -3819,11 +3328,9 @@ def standardize_data_formats(
     }
 
     if not isinstance(dataset, IterableDataset):
-        # One num_proc policy, in dataset_num_proc: datasets uses multiprocess, and falling back to
-        # num_proc=1 under memory pressure is a Pool(1) on datasets >= 4.1, which this exists to
-        # avoid.
+        # get_dataset_num_proc avoids num_proc=1, which is a Pool(1) on datasets >= 4.1.
         from .dataset_num_proc import environment_override, get_dataset_num_proc
-        # Per-row work is tiny, so a pool mostly pickles shards: in-memory defaults stay in process (as Studio's copy does).
+        # Per-row work is tiny, so a pool mostly pickles shards: in-memory defaults stay in process.
         if (
             num_proc is None
             and not getattr(dataset, "cache_files", None)
@@ -3833,10 +3340,16 @@ def standardize_data_formats(
         else:
             dataset_map_kwargs['num_proc'] = get_dataset_num_proc(num_proc)
         dataset_map_kwargs['desc'] = "Unsloth: Standardizing formats"
-        if reasoning_keys and isinstance(turn_features, dict):
-            # Else the first batch fixes the type, and one without reasoning drops it from all later batches.
-            turn = {"role" : Value("string"), "content" : Value("string")}
+        if (reasoning_keys or has_tool_turns) and isinstance(turn_features, dict):
+            # Without explicit features the first batch fixes the type; if it lacks reasoning or calls, later batches lose them.
+            text = Value("string")
+            turn = {"role" : text, "content" : [ {"type" : text, "text" : text} ] if is_vlm else text}
             turn.update((key, turn_features[key]) for key in reasoning_keys)
+            if tool_keys:
+                turn.update((key, turn_features[key]) for key in tool_keys if key in turn_features)
+            elif has_tool_turns:
+                call = {"id" : text, "type" : text, "function" : {"name" : text, "arguments" : text}}
+                turn.update(tool_calls = [call], tool_call_id = text)
             dataset_map_kwargs['features'] = Features({**dataset.features, "conversations" : [turn]})
 
     return dataset.map(
@@ -3912,12 +3425,45 @@ def _batched_columns(dataset):
 pass
 
 
-# Prompt ids that must continue pc_ids after a skipped span; a shorter unmatched tail counts as a merge.
+def _rows_with_target(*masks):
+    import numpy as np
+    import pyarrow as pa
+    offsets = target = None
+    for mask in masks:
+        column = mask.combine_chunks()
+        if not (pa.types.is_list(column.type) or pa.types.is_large_list(column.type)): break
+        values = column.flatten()
+        if column.null_count or values.null_count or not pa.types.is_integer(values.type): break
+        ends = np.asarray(column.offsets, dtype = np.int64)
+        ends = ends - ends[0]
+        if offsets is not None and not np.array_equal(offsets, ends): break
+        kept = np.asarray(values) != 0
+        offsets, target = ends, kept if target is None else target & kept
+    else:
+        return _any_per_row(target, offsets).tolist()
+    return [any(map(all, zip(*row))) for row in zip(*(mask.to_pylist() for mask in masks))]
+pass
+
+
+def _drop_rows_without_target(dataset, mask_columns):
+    """A map-style Dataset losing no rows is returned as-is: a filter's indices mapping slows later maps."""
+    if _batched_columns(dataset):
+        kept = dataset.with_format("arrow").filter(_rows_with_target, batched = True, input_columns = mask_columns)
+        kept = kept.with_format(None, columns = dataset._format_columns, output_all_columns = dataset._output_all_columns)
+    elif len(mask_columns) == 1:
+        column = mask_columns[0]
+        kept = dataset.filter(lambda row: any(row[column]))
+    else:
+        kept = dataset.filter(lambda row: any(map(all, zip(*(row[x] for x in mask_columns)))))
+    return dataset if isinstance(dataset, Dataset) and len(kept) == len(dataset) else kept
+pass
+
+
+# Prompt ids that must continue pc_ids after a skipped span.
 _PROMPT_COMPLETION_ANCHOR = 4
 
 
 def _match_len(a, i, b, j, step = 64):
-    # len of the common run a[i:], b[j:]; chunked slice compares instead of a per-id Python loop.
     n, k = min(len(a) - i, len(b) - j), 0
     while k + step <= n and a[i + k : i + k + step] == b[j + k : j + k + step]: k += step
     while k < n and a[i + k] == b[j + k]: k += 1
@@ -3956,7 +3502,6 @@ def _after_tool_results(row, start, stop, tail, joins, merged):
 
 
 def _find_run(seq, run, start, stop):
-    # First s in [start, stop) with seq[s : s + len(run)] == run, else -1.
     if not run or start >= stop:
         return -1
     first, width = run[0], len(run)
@@ -3973,8 +3518,6 @@ pass
 
 def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_ANCHOR, realign = True):
     # "Answer: " + "two" tokenizes "Answer:", " two": start where they diverge (huggingface/trl#7463).
-    # GPT-OSS drops tool-calling turns' analysis once a final answer follows: skip each deleted prompt span.
-    # realign=False (plain strings, no template): keep the first divergence, as TRL does.
     p = prompt_ids if type(prompt_ids) is list else list(prompt_ids)
     q = pc_ids if type(pc_ids) is list else list(pc_ids)
     n = min(len(p), len(q))
@@ -3989,7 +3532,7 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
         i, j, deleted = d + e, j + e, True
     kind = "deleted" if deleted else "diverge"
     if deleted and i == len(p):
-        # A merged id before a header can match a later turn's end: move there only if it agrees with more of the prompt's tail.
+        # A merged id before a header can match a later turn's end: move only if more of the prompt's tail agrees.
         ends, r = [], _find_run(q, p[-anchor:], j, len(q) - anchor + 1)
         while r >= 0:
             ends.append(r + anchor)
@@ -4003,8 +3546,7 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
                 agree = lambda t: z[len(p) + len(q) - t + 1]
             best = max(ends, key = agree)
             if agree(best) > agree(j): j = best
-    # Short tail = merged token or prompt-only closers (Gemma 4 "<turn|>\n"); long = rewrite (Mistral v0.3 system):
-    # start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
+    # Start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
     tails = []
     if realign and len(p) - i >= anchor:
         r = _find_run(q, p[-anchor:], j, len(q) - anchor + 1)
@@ -4013,14 +3555,12 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
             r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
     if tails:
         p_rev, q_rev = p[::-1], q[::-1]
-        # Ids of the prompt's tail that pc_ids repeats just before tails[r] + anchor.
         if len(tails) <= 16:
             tail_match = lambda r: _match_len(p_rev, anchor, q_rev, len(q) - r)
         else:
-            # Repetitive prompts give O(n) candidates: score all in one linear Z pass, not O(n) each.
             z = _z_function(p_rev + [object()] + q_rev)[len(p) + 1 :]
             tail_match = lambda r: z[len(q) - r - anchor]
-        # A tail match past the prompt's remaining length must beat the best inside one by over anchor ids (echoing answers stay trained).
+        # A match past the prompt's remaining length must win by over anchor ids, so echoing answers stay trained.
         best = max(tails, key = tail_match)
         inside = [r for r in tails if r + anchor <= j + len(p) - i]
         if inside and best not in inside:
@@ -4062,7 +3602,6 @@ pass
 
 
 def _batched_rows(tokenize_row, tokenize_rows):
-    # Any error in the batched pass reruns the batch row by row, so the raised error is main's.
     def tokenize_batch(batch):
         columns = list(batch.keys())
         n = len(batch[columns[0]]) if columns else 0
@@ -4083,14 +3622,12 @@ def _row_tools(example):
     return _json.loads(tools) if isinstance(tools, str) else tools
 
 
-# Faster SFTTrainer prepare_dataset
 _MAP_TO_DISK_DIR = None
 # Windows cannot delete memory-mapped files still alive at atexit; the next run sweeps them.
 _SWEEP_STALE_MAP_DIRS = __import__("os").name == "nt"
 
 
 def _sweep_stale_map_dirs(parent):
-    """Remove `unsloth_dataset_<pid>_*` dirs in `parent` whose process has exited."""
     import os
     import re
     import shutil
@@ -4110,8 +3647,7 @@ def _sweep_stale_map_dirs(parent):
 
 @_contextlib.contextmanager
 def _tokenizer_threads(num_proc):
-    """Lend a tokenizing map() without worker processes (`num_proc` None) the tokenizer's own threads, if unsloth_zoo
-    turned them off at import."""
+    """Lend map() the tokenizer's threads when it has no workers and unsloth_zoo turned them off at import."""
     import os, sys
 
     zoo = sys.modules.get("unsloth_zoo")
@@ -4126,7 +3662,7 @@ def _tokenizer_threads(num_proc):
     if value != "False" or not getattr(zoo, "_TOKENIZER_THREADS_OFF", False):
         yield
         return
-    # Unset, not "true": only then do the tokenizers turn themselves off in a process another thread forks meanwhile.
+    # Unset, not "true": only then do tokenizers disable themselves in a process another thread forks.
     del os.environ["TOKENIZERS_PARALLELISM"]
     try:
         yield
@@ -4135,15 +3671,7 @@ def _tokenizer_threads(num_proc):
 
 
 def _map_to_disk_kwargs(dataset):
-    """`cache_file_name` for tokenizing an in-memory `Dataset` (from_dict / from_list / pandas).
-
-    With no cache file to sit next to, `datasets` builds the mapped table in anonymous RAM and
-    keeps it there for the whole run (about 5 bytes per token, more with labels). A file in a
-    per-process temp dir makes it memory-mapped instead. The name is unique, so nothing is ever
-    reused across runs; the dir is removed at exit. UNSLOTH_DATASET_MAP_TO_DISK=0 turns it off,
-    =1 applies it whatever the size; the default (auto) only above
-    UNSLOTH_DATASET_MAP_TO_DISK_MIN_MB (128) of source data and with 4x that free on disk.
-    """
+    """map() kwargs to memory-map an in-memory dataset's result from a temp file; by default only for large data."""
     global _MAP_TO_DISK_DIR
     import os
 
@@ -4182,7 +3710,46 @@ def _map_to_disk_kwargs(dataset):
         return {}
 
 
-_PACK_CACHE_FORMAT = 2
+_PACK_MAX_WORKERS = 8
+_PACK_MIN_ROWS_FOR_WORKERS = 40_000
+
+
+class _SameRowsWhenPacked(Dataset):
+    def map(self, function = None, *args, num_proc = None, batch_size = 1000, **kwargs):
+        from datasets import concatenate_datasets
+        from datasets.fingerprint import Hasher
+        dataset = _copy.copy(self)
+        dataset.__class__ = Dataset
+        # datasets reuses cached rows whatever worker count made them, so the fingerprint must change.
+        dataset._fingerprint = Hasher.hash((self._fingerprint, "packed alike for any num_proc"))
+        kwargs["batch_size"] = batch_size
+        # Whole 8-batch units let 1, 2, 4 or 8 workers split shared on the same batch edges.
+        shared = _PACK_MAX_WORKERS * (batch_size or 0)
+        shared = len(dataset) // shared * shared if shared > 0 else 0
+        dataset._unsloth_batches_aligned = True  # lets temporary_patches/datasets_same_rows.py pass this dataset's maps
+        if not dataset.cache_files or not shared or shared < min(_PACK_MIN_ROWS_FOR_WORKERS, 1_000 * batch_size):
+            return dataset.map(function, *args, **kwargs)
+        workers = min(num_proc or 1, _PACK_MAX_WORKERS)
+        workers = 1 << (workers.bit_length() - 1)
+        parts = [dataset.select(range(shared))]
+        if shared < len(dataset):
+            parts.append(dataset.select(range(shared, len(dataset))))
+        for part in parts:
+            part._unsloth_batches_aligned = True
+        parts[0] = parts[0].map(function, *args, num_proc = workers if workers > 1 else None, **kwargs)
+        parts[1:] = [part.map(function, *args, **kwargs) for part in parts[1:]]
+        return concatenate_datasets(parts)
+
+
+def same_rows_when_packed(dataset):
+    if type(dataset) is not Dataset:
+        return dataset
+    dataset = _copy.copy(dataset)
+    dataset.__class__ = _SameRowsWhenPacked
+    return dataset
+
+
+_PACK_CACHE_FORMAT = 3
 
 
 def _pack_cache_key(dataset, seq_length, strategy, map_kwargs):
@@ -4194,8 +3761,8 @@ def _pack_cache_key(dataset, seq_length, strategy, map_kwargs):
     table = dataset.data.table if hasattr(dataset.data, "table") else dataset.data
     digest = xxhash.xxh3_128()
     import datasets as _datasets, trl as _trl
-    # num_proc and batch_size set the map batch boundaries that packing fills within.
-    settings = {k: v for k, v in sorted((map_kwargs or {}).items()) if k in ("num_proc", "batch_size")}
+    # batch_size sets the boundaries packing fills within; num_proc never changes the rows.
+    settings = {k: v for k, v in (map_kwargs or {}).items() if k == "batch_size"}
     digest.update(_json.dumps([
         _PACK_CACHE_FORMAT, int(seq_length), str(strategy), settings, table.num_rows,
         [(f.name, str(f.type)) for f in table.schema],
@@ -4237,7 +3804,7 @@ def _pack_cache_lookup(dataset, seq_length, strategy, map_kwargs):
     cache_dir = os.environ.get("UNSLOTH_PACK_CACHE_DIR", "")
     if not cache_dir or not isinstance(dataset, Dataset):
         return None, None
-    # Newer TRL restores the input's format on the pack, which the key does not cover; never cache formatted input.
+    # Newer TRL restores the input's format on the pack, which the key does not cover.
     if (getattr(dataset, "_format_type", None) is not None or getattr(dataset, "_format_kwargs", None)
             or getattr(dataset, "_format_columns", None) is not None):
         return None, None
@@ -4258,7 +3825,7 @@ def _pack_cache_lookup(dataset, seq_length, strategy, map_kwargs):
 
 
 def _pack_cache_store(packed, key):
-    """Publish by atomic rename, so readers never see a partial entry; a racing loser loads the winner's copy."""
+    """Publish by atomic rename, so readers never see a partial entry."""
     import os
     import shutil
     import uuid
@@ -4291,7 +3858,7 @@ def _starts_with_bos(text, bos_token):
 
 
 def _tokenize_one_bos(tokenizer, texts, bos_token, add_special_tokens, **kwargs):
-    """No second BOS on a row already starting with one, decided per row: a dataset-wide flag left two BOS, or none, on mixed rows."""
+    """Add no second BOS to rows that already start with one, decided per row since a dataset may mix both kinds."""
     has_bos = [_starts_with_bos(x, bos_token) for x in ([texts] if isinstance(texts, str) else texts)] \
         if add_special_tokens else []
     if not any(has_bos) or all(has_bos):
@@ -4325,12 +3892,11 @@ def sft_prepare_dataset(
     use_desc = isinstance(dataset, Dataset)
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
-    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos
+    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
     is_vlm = tokenizer is not processing_class
 
-    # Detect whether the model's module needs token_type_ids when training
     import sys as _sys
     _needs_token_type_ids = False
     # Split to avoid compiler substring match on masking_utils names
@@ -4345,7 +3911,6 @@ def sft_prepare_dataset(
                 break
 
     if not _needs_token_type_ids:
-        # Fallback: model not yet available, check processor class MRO
         for _base in type(processing_class).__mro__:
             _base_mod = getattr(_base, '__module__', '')
             if 'transformers.models.' in _base_mod:
@@ -4357,7 +3922,6 @@ def sft_prepare_dataset(
     if _needs_token_type_ids and hasattr(args, 'remove_unused_columns'):
         args.remove_unused_columns = False
 
-    # Get max length
     max_seq_length = getattr(args, "max_length", 0)
     if max_seq_length == 0: max_seq_length = getattr(args, "max_seq_length", 0)
     if max_seq_length == 0: max_seq_length = getattr(self, "max_seq_length", 0)
@@ -4370,7 +3934,7 @@ def sft_prepare_dataset(
     do_prompt_completion = False
     do_messages = False
 
-    # remove_columns gets the row's key order: a list of the set follows PYTHONHASHSEED and misses the datasets cache.
+    # A list of the set would follow PYTHONHASHSEED and miss the datasets cache.
     source_column_names = list(next(iter(dataset)).keys())
     column_names = set(source_column_names)
     used_column_names = ["input_ids"]
@@ -4379,10 +3943,8 @@ def sft_prepare_dataset(
     if _needs_token_type_ids:
         used_column_names.append("token_type_ids")
 
-    # Skip tokenization if already tokenized; just set the data collator
     from transformers import DataCollatorForSeq2Seq, DataCollatorForLanguageModeling
     if "labels" in column_names:
-        # Most likely forgot data collator!
         if is_vlm and not hasattr(tokenizer, "pad"):
             raise RuntimeError(f"Unsloth: {processing_class.__class__} does not have .pad!")
         self.data_collator = DataCollatorForSeq2Seq(tokenizer)
@@ -4398,9 +3960,7 @@ def sft_prepare_dataset(
             self.data_collator = DataCollatorForLanguageModeling(tokenizer, mlm = False)
         do_tokenize = False
     elif "prompt" in column_names and "completion" in column_names:
-        # Prompt/completion dataset (used with completion_only_loss).
-        # TRL's __init__ already set self.data_collator for completion_only_loss
-        # before calling us -- we must NOT overwrite it here.
+        # TRL's __init__ already set self.data_collator for completion_only_loss: do not overwrite it.
         do_prompt_completion = True
         used_column_names.append("completion_mask")
     elif (dataset_text_field not in column_names or getattr(args, "assistant_only_loss", False)) and \
@@ -4408,7 +3968,7 @@ def sft_prepare_dataset(
         isinstance(_first_messages := next(iter(dataset))["messages"], list) and \
         len(_first_messages) != 0 and isinstance(_first_messages[0], dict) and \
         "role" in _first_messages[0]:
-        # Text columns carry no assistant masks, so assistant_only_loss prefers "messages" even if text exists.
+        # Text columns carry no assistant masks, so assistant_only_loss prefers "messages".
         do_messages = True
     elif dataset_text_field not in column_names:
         do_formatting_func = True
@@ -4449,12 +4009,11 @@ def sft_prepare_dataset(
                     )
                 test_text = _first_ex["prompt"]
             else:
-                test_text = None  # chat template handles BOS
+                test_text = None
         elif do_messages:
-            test_text = None  # chat template handles BOS
+            test_text = None
         else:
-            # No [0] on a str: that is the first CHARACTER, so startswith(bos_token)
-            # below could never match. Only unwrap when the field really is a list.
+            # No [0] on a str: that is its first character, so startswith(bos_token) would never match.
             test_text = next(iter(dataset))[dataset_text_field]
             if isinstance(test_text, (list, tuple)):
                 test_text = test_text[0] if len(test_text) != 0 else None
@@ -4465,7 +4024,6 @@ def sft_prepare_dataset(
         if chat_template is None:
             chat_template = ''
 
-        # Literal BOS in the template: add none. Else _tokenize_one_bos drops duplicates per row.
         add_special_tokens = True
         bos_token_1 = getattr(processing_class, 'bos_token', None)
         bos_token_2 = getattr(tokenizer, 'bos_token', None)
@@ -4479,9 +4037,7 @@ def sft_prepare_dataset(
 
         _warn_plain_text_without_bos(processing_class, tokenizer, test_text, dataset_name)
 
-        # Plain text gets an EOS (as TRL does), so the model learns where a document ends and packed documents stay
-        # apart. Rows already ending in EOS or any special token (chat-formatted text, notebooks adding EOS_TOKEN)
-        # are left alone.
+        # Plain text gets an EOS, as TRL does, to mark document ends, unless it already ends in EOS or a special token.
         _text_eos = getattr(tokenizer, "eos_token", None)
         _text_ends = tuple(t for t in (getattr(tokenizer, "all_special_tokens", None) or []) if isinstance(t, str) and t)
         _text_ends += tuple(
@@ -4504,7 +4060,7 @@ def sft_prepare_dataset(
                 return text
             return text + _text_eos
 
-        # The tokenizer's own truncation keeps the start, so keep_end slices the end here, as the other row layouts do.
+        # The tokenizer's own truncation keeps the start, so keep_end slices the end here.
         text_keep_end = do_truncation and isinstance(max_seq_length, int) and max_seq_length > 0 and \
             getattr(args, "truncation_mode", "keep_start") == "keep_end" and \
             not locals().get("_unsloth_wrapped_packing", False)
@@ -4528,7 +4084,7 @@ def sft_prepare_dataset(
             )
         pass
 
-        # Worker count via the shared policy; spelled exactly as the edit unsloth applies here, so unsloth sees it as done.
+        # Spelled exactly as the edit unsloth applies here, so unsloth sees it as done.
         if not isinstance(dataset, IterableDataset):
             try:
                 from unsloth_zoo.dataset_num_proc import get_dataset_num_proc as _unsloth_get_dataset_num_proc
@@ -4539,7 +4095,6 @@ def sft_prepare_dataset(
             )
         else:
             map_kwargs["batch_size"] = _iterable_batch_size(dataset)
-        # Tokenize an in-memory dataset into a temp file, not anonymous RAM; only these maps, not packing.
         from unsloth_zoo.dataset_utils import _map_to_disk_kwargs, _tokenizer_threads
         _tokenize_map_kwargs = {**map_kwargs, **_map_to_disk_kwargs(dataset)}
 
@@ -4592,7 +4147,7 @@ def sft_prepare_dataset(
                     for message in messages
                 ]
                 if is_vlm:
-                    # Processor templates index content parts, as TRL's prepare_multimodal_messages builds them.
+                    # Processor templates index content parts, not plain strings.
                     messages = [
                         {**message, "content": [{"type": "text", "text": message["content"]}]}
                         if isinstance(message, dict) and isinstance(message.get("content"), str) else message
@@ -4609,7 +4164,7 @@ def sft_prepare_dataset(
                     _completion = _completion + _eos_token
                 return _completion
 
-            # max_length None is no limit; truncation_mode picks the kept side, as TRL and messages rows below do.
+            # max_length None means no limit.
             pc_has_limit = isinstance(max_seq_length, int)
             pc_cut = slice(-max_seq_length, None) if pc_has_limit and max_seq_length > 0 and \
                 getattr(args, "truncation_mode", "keep_start") == "keep_end" else slice(None, max_seq_length)
@@ -4637,7 +4192,7 @@ def sft_prepare_dataset(
                     template_kwargs = dict(example.get("chat_template_kwargs") or {})
                     if training_chat_template is not None:
                         template_kwargs["chat_template"] = training_chat_template
-                    # Match TRL. Llama renders tool instructions even for an empty list.
+                    # Llama renders tool instructions even for an empty list.
                     tools = _row_tools(example) or None
                     prompt = _clean_messages(example["prompt"])
                     completion = _clean_messages(example["completion"])
@@ -4675,7 +4230,6 @@ def sft_prepare_dataset(
                 return _pc_result(prompt_ids, pc_ids, pc_masks, labels)
 
             def _tokenize_pc_rows(rows):
-                # Rows with per-row tools / template kwargs go row by row.
                 batch_rows, batch_prompts, batch_pcs = [], [], []
                 if _is_conv:
                     if _batch_chat_template:
@@ -4737,33 +4291,14 @@ def sft_prepare_dataset(
                         batched=_batch_map,
                         remove_columns=source_column_names, **_tokenize_map_kwargs,
                     )
-            # Drop rows truncation left without a target, as TRL does.
             # Prompt-history assistant turns are no target while completion_mask applies.
             pc_completion_only = getattr(self, "completion_only_loss", None)
             if pc_completion_only is None:
                 pc_completion_only = getattr(args, "completion_only_loss", None)
             pc_completion_only = pc_completion_only is None or pc_completion_only
-            if assistant_only_loss and pc_completion_only:
-                if _batched_columns(dataset):
-                    dataset = dataset.filter(
-                        lambda assistant_masks, completion_mask: [
-                            any(a and c for a, c in zip(row_a, row_c))
-                            for row_a, row_c in zip(assistant_masks, completion_mask)
-                        ],
-                        batched = True, input_columns = ["assistant_masks", "completion_mask"],
-                    )
-                else:
-                    dataset = dataset.filter(
-                        lambda row: any(a and c for a, c in zip(row["assistant_masks"], row["completion_mask"]))
-                    )
-            elif assistant_only_loss or pc_completion_only:
-                target_mask = "assistant_masks" if assistant_only_loss else "completion_mask"
-                if _batched_columns(dataset):
-                    dataset = dataset.filter(
-                        lambda masks: [any(row) for row in masks], batched = True, input_columns = [target_mask],
-                    )
-                else:
-                    dataset = dataset.filter(lambda row: any(row[target_mask]))
+            target_masks = ["assistant_masks"] if assistant_only_loss else []
+            if pc_completion_only: target_masks.append("completion_mask")
+            if target_masks: dataset = _drop_rows_without_target(dataset, target_masks)
         elif do_messages:
             truncate_messages = do_truncation and isinstance(max_seq_length, int) and max_seq_length > 0 and \
                 not locals().get("_unsloth_wrapped_packing", False)
@@ -4851,14 +4386,7 @@ def sft_prepare_dataset(
                         remove_columns=source_column_names, **_tokenize_map_kwargs,
                     )
             if assistant_only_loss:
-                # Truncation can drop every assistant token; such a row has no target.
-                if _batched_columns(dataset):
-                    dataset = dataset.filter(
-                        lambda assistant_masks: [any(row) for row in assistant_masks],
-                        batched = True, input_columns = ["assistant_masks"],
-                    )
-                else:
-                    dataset = dataset.filter(lambda row: any(row["assistant_masks"]))
+                dataset = _drop_rows_without_target(dataset, ["assistant_masks"])
         else:
             if use_desc: _tokenize_map_kwargs["desc"] = f'Unsloth: Tokenizing ["{dataset_text_field}"]'
             import warnings as _w
@@ -4867,7 +4395,6 @@ def sft_prepare_dataset(
                 with _tokenizer_threads(map_kwargs.get("num_proc")):
                     dataset = dataset.map(_tokenize, batched = True, remove_columns = source_column_names, **_tokenize_map_kwargs)
 
-        # VLMs need .pad; switch the data collator
         # transformers' collator rebuilds labels from input_ids, dropping assistant masks: keep TRL's for messages.
         if is_vlm and not hasattr(processing_class, "pad") and not do_prompt_completion and not do_messages:
             data_collator = DataCollatorForLanguageModeling(tokenizer, mlm = False)
@@ -4889,7 +4416,7 @@ def sft_prepare_dataset(
             mask_columns.remove("completion_mask")
         if mask_columns:
             def _labels_row(input_ids, masks):
-                # Unrolled for one or two masks: `all(m)` built a list per token. Same truthiness as all().
+                # Unrolled for one or two masks: all(m) builds a list per token.
                 if len(masks) == 1:
                     return [t if m else -100 for t, m in zip(input_ids, masks[0])]
                 if len(masks) == 2:
@@ -4911,7 +4438,7 @@ def sft_prepare_dataset(
             keep_masks = trl_collator_ignores_labels()
             collator = getattr(self, "data_collator", None)
             if keep_masks and collator is None:
-                # TRL 0.18 stores its collator only in super().__init__; read __init__'s (dict eval comprehensions add a frame).
+                # TRL 0.18 stores its collator only in super().__init__, so read it from __init__'s frame.
                 import sys as _sys
                 frame = _sys._getframe(1)
                 while frame is not None and not (frame.f_locals.get("self") is self and "data_collator" in frame.f_locals):
@@ -4929,10 +4456,8 @@ def sft_prepare_dataset(
             used_column_names = used_column_names + ["labels"]
     pass
     if packing:
-        # Use TRL's pack_dataset if available
         try:
-            # A presence probe, not a use: TRL exports pack_dataset only on some
-            # versions, and the bare name is what the except below is for.
+            # A presence probe: TRL exports pack_dataset only on some versions.
             pack_dataset  # noqa: F821
         except:
             print("Unsloth: Hugging Face's packing is currently buggy - we're disabling it for now!")
@@ -4942,7 +4467,8 @@ def sft_prepare_dataset(
             raise ValueError("When packing is enabled, `max_seq_length` can't be `None`.")
 
         if use_desc: map_kwargs["desc"] = f"Unsloth: Packing {dataset_name} dataset"
-        from unsloth_zoo.dataset_utils import _pack_cache_lookup, _pack_cache_store
+        from unsloth_zoo.dataset_utils import _pack_cache_lookup, _pack_cache_store, same_rows_when_packed
+        dataset = same_rows_when_packed(dataset)
         _unsloth_packed, _unsloth_pack_key = _pack_cache_lookup(
             dataset.select_columns(used_column_names), max_seq_length,
             getattr(args, "packing_strategy", "bfd"), map_kwargs,
@@ -4961,16 +4487,11 @@ pass
 
 
 def patch_torchcodec_audio_decoder():
-    """Make datasets AudioDecoder dict-compatible for backwards compat.
-
-    The datasets library with torchcodec backend returns AudioDecoder objects
-    that support __getitem__ but not __contains__, breaking code like
-    '"array" in audio'. This adds dict-like protocol methods.
-    """
+    """datasets' torchcodec AudioDecoder has __getitem__ but no __contains__, breaking '"array" in audio'."""
     try:
         from datasets.features._torchcodec import AudioDecoder
         if hasattr(AudioDecoder, '__contains__'):
-            return  # Already patched or newer version
+            return
 
         AudioDecoder.__contains__ = lambda self, key: key in ("array", "sampling_rate")
         AudioDecoder.__iter__ = lambda self: iter(("array", "sampling_rate"))
@@ -4979,21 +4500,4 @@ def patch_torchcodec_audio_decoder():
             self[key] if key in ("array", "sampling_rate") else default
         )
     except (ImportError, AttributeError, RuntimeError):
-        pass  # torchcodec not available or different datasets version
-
-
-# Unsloth Zoo - Utilities for Unsloth
-# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+        pass

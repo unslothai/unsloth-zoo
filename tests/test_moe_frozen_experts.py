@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""A MoE layer's frozen packed experts as one op: the gradients of the separate ops, and a checkpoint replay that takes the
-first pass's output from host RAM instead of running the experts. CPU: a toy packed stack, a device seam of CPU copies."""
+"""CPU only: a toy packed stack and a device seam of CPU copies."""
 
 import os
 import subprocess
@@ -224,15 +210,30 @@ def test_it_keeps_the_set_that_makes_steps_fastest(host, monkeypatch, both_ms, o
     monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
     layers, x = _model(2)
     now, sets = [0.0], []
-    for _ in range(14):
+    for _ in range(17):
         KO.step_begin(1000, clock = lambda: now[0])
         before = dict(KO.KEPT_OUTPUT_STATS)
         _run(layers, x)
         sets.append(tuple(k for k in KO._KINDS if KO.KEPT_OUTPUT_STATS["taken_" + k] > before.get("taken_" + k, 0)))
         now[0] += {0: 10, 1: one_ms, 2: both_ms}[len(sets[-1])] / 1000
-    assert sets[:7] == [()] * 4 + [("experts", "expert_gate_up")] * 3
-    assert sets[7:10] == [("experts",)] * 3
-    assert KO._STATE.phase == ("on" if kinds else "off") and set(sets[11:]) == {kinds or ()}
+    assert sets[:9] == [()] * 5 + [("experts", "expert_gate_up")] * 4
+    assert sets[9:13] == [("experts",)] * 4
+    assert KO._STATE.phase == ("on" if kinds else "off") and set(sets[14:]) == {kinds or ()}
+
+
+@pytest.mark.parametrize("gain, phase", [(0.0, "off"), (0.3, "on")])
+def test_steps_that_vary_by_themselves_must_gain_more_than_that(host, monkeypatch, gain, phase):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    layers, x = _model(2)
+    # Two quick steps right after two slow ones looked like a gain of 23%.
+    times = [370, 340, 370, 350, 360, 270, 275, 365, 340, 350, 330] + [370, 270, 275, 370, 340, 360, 350, 330, 345] * 3
+    now = [0.0]
+    for ms in times:
+        KO.step_begin(1000, clock = lambda: now[0])
+        taken = KO.KEPT_OUTPUT_STATS["taken_experts"]
+        _run(layers, x)
+        now[0] += ms * (1 - gain * (KO.KEPT_OUTPUT_STATS["taken_experts"] > taken)) / 1000
+    assert KO._STATE.phase == phase
 
 
 def test_little_vram_turns_it_off(host):
@@ -410,7 +411,7 @@ def test_without_room_nothing_is_timed(host, monkeypatch):
     host.ram = 0
     layers, x = _model(2)
     now = [0.0]
-    for _ in range(6):
+    for _ in range(7):
         KO.step_begin(1000, clock = lambda: now[0])
         _run(layers, x)
         now[0] += 1

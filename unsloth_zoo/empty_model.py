@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 __all__ = [
     "create_empty_model",
@@ -32,7 +19,6 @@ __all__ = [
     "vision_tower_census",
     "vllm_vision_name_to_hf",
     "get_model_layer_config",
-    "compare_attributes",
     "copy_attributes",
 ]
 
@@ -73,107 +59,6 @@ pass
 def is_comparable(val):
     from enum import Enum
     return isinstance(val, (int, float, bool, str, list, tuple, type(None), torch.dtype, Enum))
-
-def compare_dicts(orig_dict, new_dict, prefix=""):
-    all_keys = set(orig_dict.keys()) | set(new_dict.keys())
-    for key in sorted(all_keys):
-        orig_val = orig_dict.get(key, None)
-        new_val = new_dict.get(key, None)
-        key_path = f"{prefix}.{key}" if prefix else key
-        if isinstance(orig_val, dict) and isinstance(new_val, dict):
-            compare_dicts(orig_val, new_val, prefix=key_path)
-        elif is_comparable(orig_val) and is_comparable(new_val):
-            if orig_val != new_val:
-                print(f"Dict key {key_path} mismatch: original {orig_val} != new model {new_val}")
-        elif type(orig_val) != type(new_val):
-            print(f"Dict key {key_path} type mismatch: original {type(orig_val)} != new model {type(new_val)}")
-
-def compare_attributes(original_model, new_model):
-    try:
-        from transformers.configuration_utils import PreTrainedConfig
-        PretrainedConfig = PreTrainedConfig
-    except:
-        from transformers.configuration_utils import PretrainedConfig
-
-    print("=== ATTRIBUTE COMPARISON REPORT ===")
-    missing_attrs = []
-    type_mismatches = []
-    value_mismatches = []
-
-    config_keys = _extract_all_config_keys(original_model.config) if hasattr(original_model, 'config') else set()
-    config_keys = config_keys | {'config'}
-
-    for (name, module), (orig_name, original_module) in zip(
-        new_model.named_modules() if new_model is not None else [],
-        original_model.named_modules() if original_model is not None else []
-    ):
-        orig_attrs = {attr for attr in dir(original_module) if not attr.startswith('_')}
-        new_attrs = {attr for attr in dir(module) if not attr.startswith('_')}
-        buffer_names = {name for name,_ in original_module.named_buffers(recurse=False)}
-
-
-        missing_in_new = orig_attrs - new_attrs
-        missing_in_new = missing_in_new - {'hf_device_map', 'source_cls'}
-        if missing_in_new:
-            for attr in sorted(missing_in_new):
-                missing_attrs.append(f"{name}.{attr}")
-
-        extra_in_new = new_attrs - orig_attrs
-        if extra_in_new:
-            print(f'Found some extra attributes like: {list(extra_in_new)[:5]}...')
-
-        common_attrs = orig_attrs & new_attrs
-        common_buffers = orig_attrs | buffer_names
-        for attr in sorted(common_attrs):
-            if attr.startswith('.'):
-                continue
-            try:
-                original_val = getattr(original_module, attr)
-                new_val = getattr(module, attr)
-            except Exception:
-                continue
-
-            original_comparable = is_comparable(original_val)
-            new_comparable = is_comparable(new_val)
-
-            if type(original_val) != type(new_val):
-                if original_comparable or new_comparable:
-                    type_mismatches.append(f"{name}.{attr}: original {type(original_val).__name__} != new {type(new_val).__name__}")
-                continue
-
-            try:
-                if isinstance(original_val, dict) and isinstance(new_val, dict):
-                    if attr in config_keys:
-                        compare_dicts(original_val, new_val, prefix=f"{name}.{attr}")
-                elif original_comparable and new_comparable:
-                    if original_val != new_val:
-                        value_mismatches.append(f"{name}.{attr}: original {original_val} != new {new_val}")
-            except Exception as e:
-                type_mismatches.append(f"{name}.{attr}: comparison failed - {str(e)}")
-
-            try:
-                if isinstance(original_val, PretrainedConfig) and isinstance(new_val, PretrainedConfig):
-                    compare_dicts(original_val.to_dict(), new_val.to_dict(), prefix=f"{name}.{attr}")
-            except Exception as e:
-                type_mismatches.append(f"{name}.{attr}: comparison failed - {str(e)}")
-
-    if missing_attrs:
-        print(f"\n🚨 MISSING ATTRIBUTES ({len(missing_attrs)}):")
-        for attr in missing_attrs:
-            print(f"  - {attr}")
-
-    if type_mismatches:
-        print(f"\n⚠️  TYPE MISMATCHES ({len(type_mismatches)}):")
-        for mismatch in type_mismatches:
-            print(f"  - {mismatch}")
-
-    if value_mismatches:
-        print(f"\n📝 VALUE MISMATCHES ({len(value_mismatches)}):")
-        for mismatch in value_mismatches:
-            print(f"  - {mismatch}")
-
-    if not missing_attrs and not type_mismatches and not value_mismatches:
-        print("\n✅ No missing attributes or type mismatches found!")
 
 def _extract_all_config_keys(config):
     """Extract config keys at any nesting level."""
@@ -285,8 +170,7 @@ def create_empty_causal_lm(config, dtype = torch.float16):
     kwargs = {"torch_dtype" if HAS_TORCH_DTYPE else "dtype" : dtype}
     original_meta_model = None
     error = None
-    # include_buffers=False is required: buffers (e.g. Gemma 3's embed_scale, position_ids) need
-    # real values, not empty meta tensors, or attribute access fails during inference.
+    # Buffers such as Gemma 3's embed_scale need real values, or inference fails on meta tensors.
     with init_empty_weights_no_alloc():
         if model_name is not None and not using_text_subconfig:
             try:
@@ -419,8 +303,7 @@ def patch_gemma4_vllm_lora_support():
         pass
     if not classes_to_patch:
         return
-    # Deferred: this module imports vllm.config and friends, which only
-    # resolve on a real vllm install. Import once gemma4 classes exist.
+    # Deferred import: the module imports vllm.config, which needs a real vllm install.
     from unsloth_zoo import vllm_lora_worker_manager
 
     gemma4_lora_classes = set(gemma4_lora_classes)
@@ -506,9 +389,7 @@ def _patch_gemma4_vllm_expert_mapping():
 pass
 
 
-# Prequantized BnB Gemma4 k_eq_v layers lack a synthetic v quant-state shard;
-# we duplicate K -> V at loader-side quant-state stacking time.
-# vLLM 0.28 (PR #43529) moved the BnB loader into vllm-bnb-plugin, same class names.
+# vLLM 0.28 (PR #43529) moved the BnB loader into vllm-bnb-plugin.
 _VLLM_BNB_LOADER_PATHS = (
     "vllm.model_executor.model_loader.bitsandbytes_loader",  # vLLM <= 0.27.1
     "vllm_bnb_plugin.bitsandbytes_loader",                   # vLLM >= 0.28
@@ -588,8 +469,7 @@ def patch_gemma4_vllm_k_eq_v_support():
             if quant_states is None:
                 continue
 
-            # k_eq_v reuses K as V; the raw-weight loader already duplicates
-            # k_proj -> v_proj, so prequant BnB needs the matching QuantState.
+            # The raw-weight loader already copies k_proj to v_proj; prequantized BnB needs the matching QuantState.
             if kind == "packed":
                 if isinstance(quant_states, dict) and 2 not in quant_states and 1 in quant_states:
                     quant_states[2] = deepcopy(quant_states[1])
@@ -612,15 +492,7 @@ def create_empty_vision_model(config, dtype = torch.float16):
     model_type = get_model_type(config)
 
     import transformers
-    # `architectures[0]` is a raw string off the downloaded config.json, and `getattr`
-    # on the transformers namespace followed by a call is an unbounded gadget: nothing
-    # here requires it to name a model class. Restrict it to the architectures the auto
-    # mappings actually register.
-    #
-    # Checked BEFORE the SiglipVisionModel patch below, not after. That patch replaces
-    # `_init_weights` on a class shared by the whole process and undoes it at the end of
-    # this function, so raising in between would leave every later SigLIP model skipping
-    # weight init. Validate first, then touch global state.
+    # Validate the untrusted config.json name before the process-wide SiglipVisionModel patch below.
     architecture = config.architectures[0]
     if not _is_known_architecture(architecture):
         raise ValueError(
@@ -631,17 +503,7 @@ def create_empty_vision_model(config, dtype = torch.float16):
 
     from transformers.models.siglip.modeling_siglip import SiglipVisionModel
 
-    # Patch SiglipVisionModel to skip weight init on meta device.
-    #
-    # `_init_weights` lives on a class shared by the whole process, so the restore has to
-    # be in a `finally`. `except Exception` does not cover KeyboardInterrupt, and
-    # cancelling a cell mid-load is an ordinary thing to do in a notebook: without this,
-    # one cancel leaves weight init disabled for every SigLIP model built afterwards,
-    # silently and far from the cause.
-    #
-    # `patched_here` rather than the sentinel alone, so a nested or re-entrant call that
-    # found the patch already installed does not restore it out from under the outer call
-    # that owns it.
+    # The class is process-wide: restore in `finally`, and only by the call that installed the patch.
     patched_here = not hasattr(SiglipVisionModel, "_original_initialize_weights")
     if patched_here:
         SiglipVisionModel._original_initialize_weights = SiglipVisionModel._init_weights
@@ -733,12 +595,6 @@ def create_empty_model(config, dtype = torch.float16, is_vision_model = False):
 
 @functools.lru_cache(maxsize = 1)
 def _registered_architectures():
-    """Every model class name the transformers auto mappings register.
-
-    `MODEL_*_MAPPING_NAMES` maps a model_type to a *model* class name, which is what
-    `config.architectures` holds. `CONFIG_MAPPING_NAMES` lives in the same module and
-    maps to config classes, so it is excluded by the `MODEL_` prefix.
-    """
     from transformers.models.auto import modeling_auto
 
     names = set()
@@ -756,19 +612,7 @@ pass
 
 
 def _is_known_architecture(architecture):
-    """Is `architecture` a name we are willing to resolve on the transformers namespace?
-
-    `config.architectures[0]` is a raw string off a downloaded config.json, and
-    `getattr(transformers, name)` followed by a call is an unbounded gadget - nothing
-    otherwise requires it to name a model. Two ways to qualify:
-
-      - the auto mappings register it. This is the primary check and it deliberately
-        admits the lazy `Placeholder` transformers substitutes when a model's optional
-        dependency is missing, so transformers' own "install X" error still surfaces
-        instead of being masked by ours.
-      - it is a PreTrainedModel subclass. Covers a class that exists but is not in the
-        mappings on this version.
-    """
+    """Checking the mappings first lets transformers' own missing-dependency error surface."""
     import transformers
 
     if not isinstance(architecture, str) or not architecture.isidentifier():
@@ -786,19 +630,7 @@ _INDEX = re.compile(r"\[(\d+)\]")
 
 
 def _get_module_attribute(root, path):
-    """ Reads a dotted module path, e.g. `visual.blocks.0.norm.weight`
-
-    The read counterpart of `_set_module_attribute`. Replaces `eval(f"model.{path}")`:
-    same result for every path an attribute expression could express, plus numeric
-    segments, and no way for a path component to be Python rather than a name.
-    An empty `path` returns `root`, matching what `eval("model")` used to give.
-
-    Bracket components (`blocks[0]`) are resolved as well. `peft_utils` rewrites
-    `.0.` to `[0].` before splitting, and one of its two call sites can hand back a
-    path whose last component still carries the brackets, which `eval` indexed happily
-    and a bare `getattr` cannot. Indices are digits only, so this stays a name-and-index
-    walk rather than an expression.
-    """
+    """Reads a dotted path such as `blocks[0].norm` without eval; an empty path returns `root`."""
     if path == "": return root
     obj = root
     for part in path.split("."):
@@ -862,8 +694,7 @@ def set_additional_modules(new_model, quant_state_dict, config):
             pad_token_id = getattr(text_config, "pad_token_id", None)
     if pad_token_id is not None: assert pad_token_id < quant_state_dict[embed_tokens_key].shape[0], f"Pad token id {pad_token_id} out of bounds for vocab size {quant_state_dict[embed_tokens_key].shape[0]}"
 
-    # gemma3 uses Gemma3TextScaledWordEmbedding (nn.Embedding subclass with
-    # an embed_scale); in-place weight assignment preserves its forward.
+    # Assign the weight in place: gemma3's Gemma3TextScaledWordEmbedding has its own scaled forward.
     def set_embedding(module, embed_tokens_key, pad_token_id, requires_grad=False):
         num_embeddings, embedding_dim = quant_state_dict[embed_tokens_key].shape
         embeddings = _unwrap_tensor(quant_state_dict[embed_tokens_key])
@@ -881,8 +712,7 @@ def set_additional_modules(new_model, quant_state_dict, config):
         # Qwen 3 VL visual embeddings
         set_embedding(new_model.model.visual.pos_embed, 'model.visual.pos_embed.weight', None, requires_grad=False)
 
-    # LFM2 calls its final norm embedding_norm, Nemotron-H norm_f
-    # Qwen4Exp has no final norm (its hyper_connection_mixer is set below with the other non-layered keys)
+    # Qwen4Exp has no final norm; LFM2 calls it embedding_norm, Nemotron-H norm_f.
     norm_name = next((x for x in ("norm", "embedding_norm", "norm_f") if hasattr(language_model, x)), None)
     norm_key = f"{language_model_prefix}.{norm_name}.weight"
     if norm_name is not None or not is_qwen4_exp_config(config):
@@ -891,9 +721,7 @@ def set_additional_modules(new_model, quant_state_dict, config):
         norm = torch.nn.Parameter(norm, requires_grad = False)
         getattr(language_model, norm_name).weight = norm
 
-    # LM Head. For some models (e.g. Mistral3ForConditionalGeneration)
-    # tie_word_embeddings can differ between config and text_config; prefer
-    # text_config.
+    # LM Head: prefer text_config, as tie_word_embeddings can differ from config (e.g. Mistral3).
     text_config = getattr(config, "text_config", config)
     if getattr(text_config, "tie_word_embeddings", False):
         lmhead_key = embed_tokens_key
@@ -944,9 +772,6 @@ def set_additional_modules(new_model, quant_state_dict, config):
         val = _unwrap_tensor(val)
         if isinstance(val, torch.Tensor):
             val = torch.nn.Parameter(val, requires_grad = False)
-        # May live under new_model.model. instead of new_model. Walking the dotted
-        # path beats exec: exec cannot express blocks.0.weight, and a failure here
-        # is reported instead of swallowed.
         candidates = []
         if key.startswith("model."):
             candidates.append(key[len("model."):])
@@ -988,8 +813,7 @@ def _has_quantized_tensors(model):
 
 
 def _cast_unquantized_(model, device, dtype):
-    """In-place model.to(device, dtype) that leaves quantized modules untouched: their float8 /
-    tensor-subclass weights and fp32 scales are the vLLM-shared tensors."""
+    """Skips quantized modules: their weights and fp32 scales are the tensors shared with vLLM."""
     for module in model.modules():
         own = itertools.chain(module._parameters.values(), module._buffers.values())
         if any(t is not None and _is_quantized_tensor(t) for t in own):
@@ -1058,8 +882,7 @@ def finalize_huggingface_model(
                         )
 
     def _build_rotary(rotary_class, rotary_config):
-        # transformers 5.20 dropped device=; passing it raised, skipped the reinit and left
-        # inv_freq in the 16-bit dtype. config stays a keyword: Unsloth's rotary takes dim first.
+        # transformers 5.20 dropped device=; config stays a keyword because Unsloth's rotary takes dim first.
         try:
             parameters = inspect.signature(rotary_class.__init__).parameters
         except (TypeError, ValueError):
@@ -1093,11 +916,7 @@ def finalize_huggingface_model(
                         f"Unsloth: skipped rotary_emb reinit for {module_name}: {rotary_reinit_error}"
                     )
             if hasattr(module, "rotary_pos_emb") and vision_config is not None:
-                # transformers 4 takes a positional dim, transformers 5 takes the vision
-                # config. Dispatch on the signature rather than guessing, since an int
-                # is silently accepted as a config. device= is deprecated in 5.18, so
-                # construct then move, and warn rather than abort on a signature we do
-                # not know.
+                # An int is silently accepted as a config, so check the signature; device= is deprecated in 5.18.
                 rotary_class = module.rotary_pos_emb.__class__
                 try:
                     if "config" in inspect.signature(rotary_class.__init__).parameters:
@@ -1538,8 +1357,7 @@ def get_model_layer_config(return_non_layered=True):
             for bound in ("input_min", "input_max", "output_min", "output_max")
         },
         'additional_layers': {
-            # Layers that are neither language decoder nor vision transformer layers/blocks: mergers, convertors or
-            # bridges in between; preferably iterable layers.
+            # Mergers and bridges that are neither language decoder nor vision block layers.
 
             "model.visual.merger.mlp.{kk}",
             "model.visual.merger.mlp.{kk}",
@@ -1779,10 +1597,7 @@ def vision_tower_census(new_model, reference_model, tower_paths):
 
 
 def vllm_moe_expert_weights(experts, where, config = None, gated = True):
-    """A vLLM FusedMoE's (w13, w2) when exactly HF's stacked 16/32-bit expert tensors, else refuse.
-
-    gated = False: non-gated experts (Nemotron-H relu2), where w13 holds only up_proj.
-    """
+    """With gated = False (Nemotron-H relu2), w13 holds only up_proj."""
     found = _vllm_moe_routed_weights(experts, where, config, gated)
     w13, w2 = found["w13"], found["w2"]
     for name, value in (("w13", w13), ("w2", w2)):
@@ -1796,20 +1611,12 @@ def vllm_moe_expert_weights(experts, where, config = None, gated = True):
 pass
 
 
-# The one FP8 MoE runtime format training can alias: vLLM's Triton experts over canonical [E, 2I, H] / [E, H, I]
-# float8_e4m3fn weights with fp32 128x128 block dequant multipliers.
+# Only FP8 MoE layout training can share: vLLM Triton float8_e4m3fn with fp32 128x128 block multipliers.
 FP8_MOE_SHARED_BLOCK = (128, 128)
 
 
 def vllm_moe_expert_descriptor(experts, where, config = None):
-    """vLLM's finalized routed-expert tensors as a dict HF can alias without copying.
-
-    {"scheme": "16bit" | "fp8_block", "w13", "w2", "w13_scale_inv", "w2_scale_inv", "block_size"}.
-    16-bit experts pass the same checks as `vllm_moe_expert_weights`. float8 experts are accepted only for
-    vLLM's Triton FP8 MoE kernel with 128x128 fp32 block scales and dynamic activations at TP=1 without EP;
-    every other FP8 runtime (per-tensor, static activations, E8M0, FlashInfer / CUTLASS / DeepGEMM / Marlin /
-    TRT-LLM repacks, refined or TP-sharded blocks) is refused.
-    """
+    """Refuses every FP8 runtime except Triton with 128x128 blocks, so also refined or TP-sharded blocks."""
     found = _vllm_moe_routed_weights(experts, where, config)
     w13, w2, routed = found["w13"], found["w2"], found["routed"]
     if w13.dtype in (torch.float16, torch.bfloat16, torch.float32) and w2.dtype == w13.dtype:
@@ -1829,11 +1636,7 @@ pass
 
 
 def fp8_moe_checkpoint_scheme(config):
-    """For a sparse MoE checkpoint quantized to FP8: (shareable, reason). None for any other checkpoint.
-
-    Read from config only, so callers can refuse before vLLM allocates anything; the runtime tensors are
-    checked again by `vllm_moe_expert_descriptor` after vLLM processed the weights.
-    """
+    """Returns (shareable, reason) from config, so callers can refuse before vLLM allocates; None if not FP8 MoE."""
     text_config = getattr(config, "text_config", None) or config
     n_experts = None
     for key in ("num_experts", "num_local_experts", "n_routed_experts"):
@@ -1986,8 +1789,7 @@ pass
 
 
 def _vllm_moe_routed_weights(experts, where, config = None, gated = True):
-    """Shape / backend checks shared by every scheme. Only TRITON / BATCHED_TRITON keep HF's layout for
-    16-bit experts; some rewrites keep the shape (TRT-LLM padding, AITER)."""
+    """For 16-bit experts only TRITON / BATCHED_TRITON keep HF's layout; an equal shape proves nothing."""
     experts = getattr(experts, "base_layer", experts)  # FusedMoEWithLoRA under enable_lora
     routed = getattr(experts, "routed_experts", experts)  # vLLM >= 0.24: MoERunner.routed_experts
     trtllm = _find_trtllm_moe_kernel(experts, routed)
@@ -2261,9 +2063,7 @@ pass
 
 
 def _dequantize_bnb_shards(raw_weight, weight, quant_states, total_rows):
-    """Dense rows of a vLLM in-flight BnB weight: each loaded shard is packed at
-    `bnb_shard_offsets` with its own quant state, and the shards need not match the
-    module's output_sizes (vLLM loads HF in_proj_qkv as one shard). None if not that layout."""
+    """Shards are packed at `bnb_shard_offsets` and need not match output_sizes; None for any other layout."""
     offsets = getattr(raw_weight, "bnb_shard_offsets", getattr(weight, "bnb_shard_offsets", None))
     if not isinstance(quant_states, dict) or offsets is None or len(quant_states) == 0:
         return None
@@ -2510,8 +2310,7 @@ def extract_vision_layers(vllm_internals, state_dict, quant_state_dict, get_stat
     """Extract vision layers via the model-specific layer config."""
     model_type = get_model_type(vllm_internals.config)
     if model_type in ("muse_glimmer", "muse_glimmer_vision"):
-        # vLLM's root keeps the text model at .model, so the generic "model.layers.*" templates
-        # would match text norms under the wrong prefix; every vision name differs anyway.
+        # vLLM keeps the text model at .model, so generic "model.layers.*" templates would match text norms.
         return _extract_muse_glimmer_vision(vllm_internals, state_dict, quant_state_dict, get_state_dict)
     layer_config = get_model_layer_config()
 
@@ -2549,8 +2348,7 @@ def extract_vision_layers(vllm_internals, state_dict, quant_state_dict, get_stat
                          get_state_dict(f"{layer_path.replace('qkv_proj', 'k_proj')}", 1, state_dict, layer_module)
                          get_state_dict(f"{layer_path.replace('qkv_proj', 'v_proj')}", 2, state_dict, layer_module)
                 elif "gate_up_proj" in layer_path:
-                    # vLLM merged gate and up proj for qwen vl; split them back.
-                    # https://github.com/jeejeelee/vllm/commit/a71e4765cc0c1534f2a8891aaf628e1751f6df07
+                    # vLLM merged gate and up: https://github.com/jeejeelee/vllm/commit/a71e4765cc0c1534f2a8891aaf628e1751f6df07
                     get_state_dict(f"{layer_path.replace('gate_up_proj','gate_proj')}", 0, state_dict, layer_module)
                     get_state_dict(f"{layer_path.replace('gate_up_proj','up_proj')}", 1, state_dict, layer_module)
                 elif "fc" in layer_path or "proj" in layer_path:
@@ -2589,8 +2387,7 @@ def extract_vision_layers(vllm_internals, state_dict, quant_state_dict, get_stat
             else:
                 print(f"Unsloth: Skipping non-layered component '{component_path}' of unexpected type: {type(component)}")
 
-    # for mllama. vLLM uses ColumnParallelConv2dPatch which has _linear.weight of shape torch.Size([1280, 588])
-    # hf expects patch_embedding.weight of shape torch.Size([1280, 3, 14, 14])
+    # mllama: vLLM stores the patch embedding as Linear [1280, 588], HF expects [1280, 3, 14, 14].
     path = "model.vision_model.patch_embedding"
     component = _get_nested_attr(vllm_internals, path)
     if component is not None:
@@ -2598,8 +2395,7 @@ def extract_vision_layers(vllm_internals, state_dict, quant_state_dict, get_stat
         state_dict[f'{path}.weight'] = weight.reshape(weight.shape[0], 3, 14, 14)
         quant_state_dict[f'{path}.weight'] = state_dict[f'{path}.weight']
 
-    # for qwen3 vl, only needed in specific vllm which had this PR which uses Linear instead of Conv3d
-    # https://github.com/vllm-project/vllm/pull/27418
+    # qwen3 vl: vLLM with this PR uses Linear, not Conv3d: https://github.com/vllm-project/vllm/pull/27418
     path = "model.visual.patch_embed.proj"
     vision_config = vllm_internals.config.vision_config
     component = _get_nested_attr(vllm_internals, path)
@@ -2623,8 +2419,7 @@ def _store_vision_module(vllm_module, hf_name, state_dict, quant_state_dict, get
     vllm_module = getattr(vllm_module, "base_layer", vllm_module)
     quant_states = getattr(getattr(vllm_module, "weight", None), "bnb_quant_state", None)
     if quant_states is not None and ".layers." not in hf_name:
-        # Non-layered keys are installed as plain tensors (set_additional_modules), so a
-        # bitsandbytes-packed weight is dequantized (a small projection, e.g. Gemma-4 unified patch_dense).
+        # Non-layered keys are installed as plain tensors, so bitsandbytes weights are dequantized here.
         import bitsandbytes.functional as bnb_functional
         # Extraction runs under vLLM's inference_mode; the dense copy is a training weight.
         with torch.inference_mode(False), torch.no_grad():
@@ -2641,9 +2436,7 @@ pass
 
 
 def _extract_gemma4_unified_vision(vllm_internals, state_dict, quant_state_dict, get_state_dict):
-    """Encoder-free Gemma-4: vLLM vision_embedder.* / embed_vision.embedding_projection are HF
-    model.embed_vision.* / model.embed_vision.multimodal_embedder.embedding_projection
-    (transformers conversion_mapping["gemma4_unified"])."""
+    """The HF names follow transformers conversion_mapping["gemma4_unified"]."""
     stale = "model.embed_vision.embedding_projection."
     for d in (state_dict, quant_state_dict):
         for key in [k for k in d if k.startswith(stale)]:

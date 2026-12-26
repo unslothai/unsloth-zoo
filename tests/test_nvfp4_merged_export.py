@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """save_method = "merged_16bit" of an NVFP4 base through merge_and_overwrite_lora, reloaded with stock transformers."""
 from __future__ import annotations
@@ -186,7 +173,18 @@ def test_merged_export_reloads_as_the_lora_model(cell, tmp_path, monkeypatch):
     peft = H.attach_lora(model, spec, "full")
     adapted, live = H.extract_adapted(peft), _logits(peft)
     out = str(tmp_path / "out")
+    copied, copy_file = [], saving_utils._copy_file_from_source
+    monkeypatch.setattr(saving_utils, "_copy_file_from_source", lambda *args: copied.append(args[2]) or copy_file(*args))
     H.run_merge(peft, packed, out, save_dtype = torch.bfloat16)
+    # Each shard is written once, from the base where it is, and is the one a copied base gives.
+    assert not [f for f in copied if f.endswith(".safetensors")]
+    monkeypatch.setenv("UNSLOTH_MERGE_SINGLE_PASS", "0")
+    H.run_merge(peft, packed, out + "_copied", save_dtype = torch.bfloat16)
+    shards = [f for f in sorted(os.listdir(out)) if f.endswith(".safetensors")]
+    assert shards and [f for f in copied if f.endswith(".safetensors")]
+    for name in shards:
+        with open(os.path.join(out, name), "rb") as once, open(os.path.join(out + "_copied", name), "rb") as twice:
+            assert once.read() == twice.read()
 
     assert "quantization_config" not in json.load(open(os.path.join(out, "config.json")))
     assert set(H.read_safetensors_dir(out)) == set(decoded)

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""make_gqa_sdpa must not repeat k/v when SDPA would run the enable_gqa call on cuDNN (CUDA only)."""
 
 import pytest
 import torch
@@ -76,7 +61,7 @@ def _run(fn, q, k, v):
 
 @pytest.fixture
 def cudnn_sdp_on():
-    # Importing vLLM turns cuDNN SDPA off process wide, so turn it on here and restore it after.
+    # Importing vLLM turns cuDNN SDPA off process wide.
     was = torch.backends.cuda.cudnn_sdp_enabled()
     torch.backends.cuda.enable_cudnn_sdp(True)
     yield
@@ -102,10 +87,9 @@ def test_cudnn_gqa_matches_repeated_cudnn(cudnn_gqa):
     with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         ref = _run(lambda a, b, c: _ORIGINAL_SDPA(a, _repeat(b), _repeat(c), attn_mask = mask), q, k, v)
     out = _run(lambda a, b, c: helper(a, b, c, mask, 0.0, False, None, H // H_KV), q, k, v)
-    # Same cuDNN kernel on the same values: forward and dq are bitwise equal.
     assert torch.equal(out[0], ref[0])
     assert torch.equal(out[1], ref[1])
-    # dk / dv: cuDNN sums the group in its kernel, autograd sums the repeat in bf16. Check both against fp64.
+    # dk/dv: cuDNN sums the group in its kernel, autograd in bf16, so compare both to fp64.
     q64, k64, v64 = (t.detach().double().requires_grad_() for t in (q, k, v))
     with sdpa_kernel([SDPBackend.MATH]):
         gold = _run(lambda a, b, c: _ORIGINAL_SDPA(a, b, c, attn_mask = mask.double(), enable_gqa = True), q64, k64, v64)
@@ -126,7 +110,7 @@ def test_repeat_kept_when_cudnn_disabled():
 
 
 def test_repeat_kept_when_cudnn_gate_does_not_check_gqa(monkeypatch, cudnn_sdp_on):
-    # torch 2.5 - 2.7: the cuDNN gate does not check head counts, so keep repeating there.
+    # The torch 2.5 - 2.7 cuDNN gate does not check head counts, so keep repeating.
     if sdpa_gqa._efficient_takes(*_inputs()[:3], _inputs()[3], 0.0, False, True):
         pytest.skip("the mem-efficient kernel takes enable_gqa on this torch")
     monkeypatch.setattr(sdpa_gqa, "_CUDNN_GATE_CHECKS_GQA", False, raising = False)
@@ -159,7 +143,6 @@ def _saved_bytes(fn, q, k, v):
 
 
 def test_cudnn_gqa_retains_no_repeated_kv(cudnn_gqa):
-    # Autograd must not keep [B, H, S, D] copies of k / v alive until backward.
     helper, _ = _counting_helper()
     q, k, v, mask = _inputs()
     native, _ = _saved_bytes(lambda a, b, c: _ORIGINAL_SDPA(a, b, c, attn_mask = mask, enable_gqa = True), q, k, v)

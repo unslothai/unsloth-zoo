@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""MLX GRPO completions, rewards, advantages and clipped policy objective; mirrors TRL 0.24's GRPOTrainer as Unsloth
-patches it on CUDA (unsloth_zoo.rl_replacements.grpo_compute_loss)."""
+"""Mirrors TRL 0.24's GRPOTrainer as Unsloth patches it on CUDA (rl_replacements.grpo_compute_loss)."""
 
 import copy
 import hashlib
@@ -36,9 +22,11 @@ from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
     PromptVideo, _VLM_TOKEN_SPAN_KEYS, _chat_template, _make_preference_cce_scorer, _media_inputs, _preference_ids,
-    _preference_logits, _reference_scorer, _response_mask, _supervised_tokens,
+    _preference_logits, _reference_scorer, _response_mask, _supervised_tokens, shared_prompt_rung,
 )
+from .batch_rows import reads_batch_rows
 from .utils import (
+    live_state,
     _RAW_INPUT_IDS_FOR_LABELS,
     _VIDEO_PART_TYPES,
     _VLM_POSITION_GENERATING_MODEL_TYPES,
@@ -62,6 +50,7 @@ from .utils import (
     _right_pad_vlm_rows,
     _to_mx_vlm_batch,
     _vlm_batch_family,
+    _vlm_clip_frames,
     _vlm_family_divergence,
     _vlm_family_is_plannable,
     _vlm_image_encoder,
@@ -135,8 +124,6 @@ _VLLM_CONFIG_OWNED = ("seed", "n", "temperature", "max_tokens", "logprobs")
 
 
 def vllm_rollout_params(sampling, eos_id, vllm_sampling_params=None):
-    """SamplingParams kwargs for GRPO rollouts: the config's sampling, then the fields vllm_sampling_params sets
-    (``_set_kwargs``, else what differs from vLLM's defaults) except those GRPOConfig owns."""
     import inspect
 
     params = dict(
@@ -173,8 +160,7 @@ def cut_completion(token_ids, finish_reason, *, eos_id, pad_id):
 
 
 def reward_prompts_and_completions(prompts, completion_texts):
-    """What TRL hands reward functions: conversational completions become one assistant message, and a prompt ending in
-    an assistant turn yields that turn as the completion's opening."""
+    """As in TRL, a prompt's trailing assistant turn becomes the opening of the completion."""
     if not prompts or not _is_conversational_prompt(prompts[0]):
         return list(prompts), list(completion_texts)
     reward_prompts, completions = [], []
@@ -263,8 +249,7 @@ def group_advantages(rewards_per_func, reward_weights, num_generations, scale_re
 
 
 def scalerl_sample_weights(rewards, num_generations, lengths, exclude, prompt_level):
-    """ScaleRL per-completion loss weights; zero-variance groups dropped from loss and token count;
-    prompt-level aggregation averages tokens within each group, then over groups."""
+    """ScaleRL weights: exclude drops zero-variance groups from both the loss and the token count."""
     groups = rewards.reshape(-1, num_generations)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)  # fewer than two scored completions: no variance, so not zero
@@ -290,8 +275,7 @@ def completion_logps(model, batch, temperature):
 
 
 def _shared_prefix_hidden(model, batch, prefix):
-    """_preference_hidden's states, zero over prefix: each group's leading tokens (a vision batch, images included, for
-    a vision model), run once for its consecutive rows, whose own batch then needs only ids."""
+    """Hidden states are zero over the prefix, which runs once per group of consecutive rows."""
     from .utils import _forward_text_hidden_states, _get_text_backbone, _prefix_cache, _vlm_hidden_states
 
     backbone = _get_text_backbone(model)
@@ -314,9 +298,7 @@ def _shared_prefix_hidden(model, batch, prefix):
 
 
 def grpo_logps(temperature, scorer=None, *, differentiated):
-    """(model, batch, lengths, indices=None, prefix=None) -> log-probs: the logits path, or scorer's runtime CCE with its
-    own temperature over the flat positions in indices, through the shared prompt prefix; zero outside the response;
-    differentiated=False keeps the scorer on its loss-only kernel."""
+    """With a scorer, its CCE applies its own temperature and log-probs are zero outside the response."""
     if scorer is None:
         return lambda model, batch, _lengths, _indices=None, _prefix=None: completion_logps(model, batch, temperature)
 
@@ -353,9 +335,7 @@ def _scored_as_step(logps, step_compiled):
 
     def traced(model, batch, lengths, indices=None, prefix=None):
         if step_compiled() and not failed:
-            # Compiled like the step: its fused kernels differ from the eager ones in some vision towers (Qwen3.5's).
-            # A trace keeps its model and the Python numbers it read, such as the adapter scales a reference turns
-            # off, so each model and setting of them gets its own; the random state is threaded, as in the step.
+            # A trace keeps the Python numbers it read, such as adapter scales, so each model and setting gets its own.
             if id(model) not in toggles:
                 toggles[id(model)] = [
                     (module, name) for _, module in model.named_modules()
@@ -368,7 +348,8 @@ def _scored_as_step(logps, step_compiled):
                 if key not in compiled:
                     run = lambda batch, lengths, indices, prefix: mx.value_and_grad(
                         lambda anchor: (anchor, logps(model, batch, lengths, indices, prefix)))(mx.array(0.0))[0][1]
-                    compiled[key] = mx.compile(run, inputs=[model.state, mx.random.state], outputs=[mx.random.state])
+                    compiled[key] = reads_batch_rows(model, mx.compile(
+                        run, inputs=[live_state(model), mx.random.state], outputs=[mx.random.state]))
                 return compiled[key](batch, lengths, indices, prefix)
             except Exception as error:
                 # Scoring runs while a batch is fetched, outside the step's compile fallback: score eagerly instead.
@@ -414,8 +395,7 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None):
 
 
 def _reduce(objective, per_token, mask, normalizers, weights=None):
-    """k times Unsloth's micro-step loss, k the window's micro-step count (it cancels); the trainer averages micro-step
-    gradients while TRL sums them; sample weights replace every loss type's normalizer, as Unsloth's do."""
+    """Scaled by the window's micro-step count: the trainer averages micro-step gradients while TRL sums them."""
     steps_per_generation, generation_tokens = normalizers[0], normalizers[1]
     masked = per_token * mask
     if weights is not None:
@@ -462,7 +442,7 @@ def grpo_metric_values(summed):
 
 
 def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentiated=True):
-    """GRPO loss over a micro-batch (tokens, lengths, normalizers, advantages, kept, old_logps or (them, whether they are known), ref_logps, cce_indices, sample weights, shared prompt ids); kept zeroes rows TRL masks as truncated; report_logps pairs the stats with the per-token log-probs."""
+    """kept zeroes rows TRL masks as truncated; old may be a pair (log-probs, whether they are known)."""
     logps = grpo_logps(objective.temperature, scorer, differentiated=differentiated)
 
     def loss_fn(
@@ -534,7 +514,9 @@ def _grpo_videos(row, processor):
     if not _grpo_prompt_has_parts(row):
         return ()
     messages = _normalize_mlx_messages(row["prompt"], is_vlm=True)
-    _, videos, video_kwargs = _extract_vlm_media({}, messages, None, size_factor=_vlm_size_factor(processor))
+    _, videos, video_kwargs = _extract_vlm_media(
+        {}, messages, None, size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
+    )
     rates = list(video_kwargs.get("fps") or ())
     return tuple(
         PromptVideo(frames, rates[i] if len(rates) == len(videos) else None) for i, frames in enumerate(videos)
@@ -620,9 +602,7 @@ def _encode_grpo_prompt(tokenizer, row, processor=None, vision=False):
 
 
 def _grpo_vision_batch(processor, model_config, batch, lengths, media):
-    """Packed rows as one vision batch from the processor's outputs for their media; token-aligned outputs are zero over
-    each completion as TRL extends token_type_ids; image-less rows still form a dict since some vision models take no
-    bare ids."""
+    """Image-less rows still form a dict since some vision models take no bare ids."""
     outputs = {"input_ids": batch}
     if media is not None and any(images for _, images in media):
         # Some processors (falcon, deepseek_vl_v2) left-pad whatever side is asked for.
@@ -763,8 +743,7 @@ def hf_logits_filter(sampling, logits):
 
 
 def _rollout_sampling(sampling, prompt_ids, always_float32=False):
-    """``(logits processors, logits warp)``: a repetition penalty reads each row's own history, so only a batch
-    without one warps every row at once; always_float32 casts unwarped logits to float32 too."""
+    """A repetition penalty reads each row's own history, so only a batch without one warps every row at once."""
     if sampling.repetition_penalty == 1.0:
         if sampling.warps:
             return None, lambda logits: hf_logits_filter(sampling, logits.astype(mx.float32))
@@ -785,9 +764,6 @@ def _kv_element_bytes(model):
 
 
 def _cache_bytes_per_row(model, tokens):
-    """Cache bytes per row at tokens: every layer K and V for every token, more for linear-attention
-    state or layers wider than head_dim; rotating cache counts its window; 256-position blocks
-    round up; None if config lacks it."""
     tokens = -(-int(tokens) // 256) * 256
     config = getattr(model, "args", None) or getattr(model, "config", None)
     config = _config_get(config, "text_config", None) or config
@@ -811,8 +787,6 @@ def _cache_bytes_per_row(model, tokens):
 
 
 def _rollout_rows(model, rows, tokens):
-    """Rows decoded at once: the whole generation when its KV cache fits half the free working set, never fewer than
-    the engine's default."""
     floor = GenerationDefaults.completion_batch_size
     per_row = _cache_bytes_per_row(model, tokens) if rows > floor else None
     if per_row is None:
@@ -863,8 +837,7 @@ class _RepeatSamplerOrder:
 
 
 def grpo_row_layout(order, block, key, classes=None):
-    """order with each run of block rows stably sorted by key; a block is the rows of micro-steps that always share an
-    optimizer step, so every step trains the same rows."""
+    """A block must hold micro-steps that share an optimizer step, so every step trains the same rows."""
     if classes is None:
         return np.concatenate([
             sorted(order[start:start + block], key=key) for start in range(0, len(order), block)
@@ -886,8 +859,7 @@ def _image_class(prompt, images):
 
 
 def _media_signature(inputs, length):
-    """One prompt's processor outputs as a batch's compile family sees them: array shapes and dtypes, integer values
-    (grids, sizes) and other metadata, without token-aligned outputs, which batches rebuild; None if unkeyable."""
+    """Token-aligned outputs are left out because batches rebuild them; None if unkeyable."""
     def key(value):
         if isinstance(value, (list, tuple)):
             return tuple(key(item) for item in value)
@@ -929,9 +901,7 @@ class _Generation:
 
 
 class GRPOBatchPlan:
-    """Finite GRPO schedule with one entry per micro-step naming its prompt chunk; a generation covers
-    steps_per_generation * num_iterations micro-steps from start_at, so a resumed run generates at once, as TRL does
-    with an empty buffer."""
+    """Generations count from start_at, so a resumed run generates at once, as TRL does with an empty buffer."""
 
     def __init__(
         self, dataset, tokenizer, prompt_ids, max_tokens, schedule, *, cycle_length,
@@ -970,7 +940,7 @@ class GRPOBatchPlan:
         self.group_by_length = group_by_length
         self.skip_zero_advantage = skip_zero_advantage
         self.sample_weighting = sample_weighting
-        self._prefix = prefix_grouping
+        self._prefix, self._prefix_shapes = prefix_grouping, set()
         self._prefix_tokr = float(os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_TOKR", "1.3"))
         self._layout_rows = batch_size * layout_block
         self.eos_id = int(tokenizer.eos_token_id)
@@ -1008,9 +978,7 @@ class GRPOBatchPlan:
         reference_policy=None, rollout_context=None, keep_completions=False, scorer=None,
         step_compiled=None, vllm_params=None,
     ):
-        """Attach the policy, rewards and reference; trainer_state reaches reward functions and counts prompt and
-        completion tokens as TRL does; keep_completions holds the latest texts; scorer is the loss's runtime CCE, so
-        old and reference log-probs are scored as the loss scores."""
+        """scorer must be the loss's runtime CCE, so old and reference log-probs are scored as the loss scores."""
         if self.with_reference and reference_policy is None:
             raise ValueError("Unsloth MLX GRPO: this plan scores a reference policy.")
         if self._prefix and scorer is None:
@@ -1084,8 +1052,6 @@ class GRPOBatchPlan:
         return _vlm_batch_family(inputs, symbolic_axes=axes if padable else None), padable, forbidden
 
     def ensure_descriptors(self):
-        """Survey every entry vision family for a compiled run (one processor call per micro-step at
-        prompt-only placeholder width); False when a family cannot be planned."""
         if self._families is not None:
             return True
         # An engaged shared prompt lays out whole groups per micro-step, which the surveyed families do not plan.
@@ -1217,14 +1183,19 @@ class GRPOBatchPlan:
         return None if capacity is None else mx.array(grpo_cce_indices(lengths, width, capacity))
 
     def _prefix_ids(self, batch, lengths, media=None, features=None):
-        """[groups, shared] leading prompt tokens each group's rows share, or None unless that cuts padded tokens by
-        _prefix_tokr; shared, a multiple of 32, stops short of the last prompt token, which predicts the completion.
-        A vision model gets a vision batch of them with each group's images, which must all lie within them."""
+        """The shared prefix stops short of the last prompt token, which predicts the completion."""
         if not self._prefix:
             return None
         size = self.num_generations
         rows, width = batch.shape
-        groups, shared = rows // size, (int(lengths[:, 0].min()) - 1) // 32 * 32
+        groups, shared = rows // size, int(lengths[:, 0].min()) - 1
+        text, shapes = self._processor is None, self._prefix_shapes
+        if text:  # every (shared, width) is a compiled shape of its own, which no plan counts
+            shared = shared_prompt_rung(shared)
+            if (shared, width) not in shapes and len(shapes) >= _PREFIX_MAX_SHAPES:
+                shared = max((s for s, w in shapes if w == width and s < shared), default=0)
+        else:  # trains eagerly, and a shorter prompt could leave image tokens out
+            shared = shared // 32 * 32
         if shared <= 0 or rows % size or (
             batch.reshape(groups, -1, width)[:, :, :shared] != batch[::size, None, :shared]
         ).any():
@@ -1232,7 +1203,8 @@ class GRPOBatchPlan:
         full, split = rows * (width - 1), groups * shared + rows * (width - 1 - shared)
         if full < self._prefix_tokr * split:
             return None
-        if self._processor is None:
+        if text:
+            shapes.add((shared, width))
             return mx.array(batch[::size, :shared])
         media = None if media is None else media[::size]
         if media is not None and any(images for _, images in media):
@@ -1334,8 +1306,7 @@ class GRPOBatchPlan:
         ]
         rows = _rollout_rows(self._model, len(requests), max(
             len(request.prompt_token_ids) + request.max_tokens for request in requests))
-        # Shared prefixes are all held until the generation ends, so share only when it decodes in one wave; and a
-        # native text RoPE that picks frequencies from the batch's largest offset would rotate isolated prefills apart.
+        # Shared prefixes are held until the generation ends, so share only when it decodes in one wave.
         native = engine is self._model and isinstance(self._model, nn.Module)
         share = rows >= len(requests) and not (native and _length_dependent_ropes(self._model))
         defaults = GenerationDefaults(
@@ -1562,8 +1533,7 @@ class GRPOBatchPlan:
         self._shape_plan = shape_plan
 
     def _planned(self, width, index):
-        # Old and reference log-probs are scored at the width the micro-batch trains at, so a first iteration's ratio
-        # stays exactly 1, including after a compile fallback.
+        # Scoring at the training width keeps a first iteration's ratio exactly 1, even after a compile fallback.
         width = self._clear_of_vision_extents(width)
         # A truncated schedule's last generation scores slots it never trains.
         if self._shape_plan is None or self._families is not None and index >= len(self._families):
@@ -1716,9 +1686,7 @@ def create_grpo_batch_plan(
     first_pass_old_logps=False,
     rollout_logprobs_as_old=False,
 ):
-    """Encode prompts once; TRL RepeatSampler schedule; batch_size counts completions;
-    group_by_length sorts rows by length within each optimizer step; skip_zero_advantage puts
-    zero-advantage rows last; VLM processor replaces tokenizer."""
+    """batch_size counts completions, not prompts."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
     prompt_ids, max_tokens, vision, signatures = _encode_grpo_prompts(
@@ -1732,8 +1700,7 @@ def create_grpo_batch_plan(
     chunk = batch_size * steps_per_generation // num_generations
     repeats = steps_per_generation * num_iterations
     with_old_logps = grad_accum % repeats != 0
-    # Accumulation windows restart with generations (at the start, a resume, each epoch), so a generation opens a
-    # multiple of gcd(repeats, grad_accum) micro-steps into its window, and that many of its micro-steps precede an update.
+    # A generation opens a multiple of gcd(repeats, grad_accum) micro-steps into its accumulation window.
     first_pass = math.gcd(repeats, grad_accum) if first_pass_old_logps and with_old_logps else 0
     order = _RepeatSamplerOrder(len(prompt_ids), _normalize_seed(seed), shuffle)
 
@@ -1787,8 +1754,7 @@ def create_grpo_eval_plan(
     score_temperature=None, scale_rewards="group", mask_truncated_completions=False,
     with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None, sample_weighting=None,
 ):
-    """TRL's eval RepeatSampler order, one generation per batch_size completions (last batch may be short), on its own
-    seed stream without advancing num_input_tokens_seen; sample_weighting is training's, so eval_loss scores it."""
+    """Uses its own seed stream and does not advance num_input_tokens_seen."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
     prompt_ids, max_tokens, vision, _ = _encode_grpo_prompts(
@@ -1847,8 +1813,7 @@ def grpo_objective(config):
 
 
 def grpo_layout_options(objective, *, distributed=False):
-    """Layouts keeping the window gradient: bnpo normalizes per micro-batch, so it is not regrouped; a zero-advantage row
-    has no gradient only without a KL term, and a micro-step of such rows has loss 0 under every other normalizer."""
+    """bnpo normalizes per micro-batch; a zero-advantage row has no gradient only without a KL term."""
     return {
         "group_by_length": objective.loss_type != "bnpo",
         "skip_zero_advantage": (
@@ -1858,10 +1823,9 @@ def grpo_layout_options(objective, *, distributed=False):
 
 
 def grpo_prefix_grouping(config, *, distributed=False, model=None, announced=None, hint=True):
-    """Whether whole groups per micro-batch keep every step's gradient, draw no per-row noise, and fit model. Warns, on
-    every rank, why a requested prefix_grouper is refused, or, when off and given hint, prints that model and config
-    would admit it; each message once per announced set (a trainer keeps one), every time without one."""
-    if not config.prefix_grouper and model is None:
+    """prefix_grouper=None turns it on for the text models it fits; True warns why it is refused."""
+    asked = config.prefix_grouper
+    if asked is False or (not asked and model is None):
         return False
     batch_size, size = config.per_device_train_batch_size, config.num_generations
     checks = (
@@ -1876,17 +1840,18 @@ def grpo_prefix_grouping(config, *, distributed=False, model=None, announced=Non
     if problem is None and model is not None:
         scorer = _make_preference_cce_scorer(model, temperature=config.temperature) if config.use_cce else None
         problem = grpo_prefix_problem(model, scorer, config.max_seq_length, dropout_disabled=config.disable_dropout)
-    if config.prefix_grouper:
+    # A vision model gives up its compiled step for the shared prompt, so that trade stays the caller's.
+    vision = not asked and problem is None and _is_vlm_model(model)
+    message = None
+    if asked:
         message = problem and f"Unsloth MLX GRPO: prefix_grouper is off, since {problem}."
-    else:
-        text = _PREFIX_VLM_HINT if _is_vlm_model(model) else _PREFIX_HINT
-        message = None if problem or not hint else text.format(size)
+    elif vision and hint:
+        message = _PREFIX_VLM_HINT.format(size)
     if message and message not in (announced or ()):
-        if not config.prefix_grouper:
+        if not asked:
             print(message)
         else:
-            # A fresh registry leaves deduplication to announced, filled only once delivered (an "error" filter raises).
-            # Every rank warns: raised on rank 0 alone, an "error" filter would leave the others hung in a collective.
+            # Every rank warns: an "error" filter raising on rank 0 alone would hang the others in a collective.
             caller = sys._getframe(1)
             warnings.warn_explicit(
                 message, UserWarning, caller.f_code.co_filename, caller.f_lineno,
@@ -1894,19 +1859,15 @@ def grpo_prefix_grouping(config, *, distributed=False, model=None, announced=Non
             )
         if announced is not None:
             announced.add(message)
-    return bool(config.prefix_grouper) and problem is None
+    return problem is None and not vision
 
 
-_PREFIX_HINT = (
-    "Unsloth: prefix_grouper=True would run each shared prompt once for its {} completions, in micro-batches whose "
-    "prompts share enough tokens; measured at num_generations=8 on Qwen3 text: 19% (short prompts) to 59% (long "
-    "prompts) less GRPO training time."
-)
 _PREFIX_VLM_HINT = (
     "Unsloth: prefix_grouper=True would run each shared prompt and its images once for its {} completions, in "
     "micro-batches whose prompts share enough tokens; measured at num_generations=8: 12% (Qwen3.5) to 47% (Gemma 4) "
     "less GRPO training time on image prompts."
 )
+_PREFIX_MAX_SHAPES = 64
 # mlx-lm stacks whose attention applies RoPE at cache.offset and masks through cache.make_mask on every layer.
 _PREFIX_MODEL_TYPES = ("llama", "qwen2", "qwen3")
 # mlx-vlm stacks whose caches the shared-prompt forward covers: qwen3_5's linear attention, gemma4's windows, K/V.
@@ -2077,10 +2038,9 @@ def _resolve_scalerl_options(config):
 
 
 def _resolve_prefix_grouper(config):
-    """CUDA Unsloth's UNSLOTH_GRPO_PREFIX_GROUPER is the field's default, which stays off when it is unset (CUDA's is on)."""
-    if config.prefix_grouper is None:
-        value = os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER", "0").strip().lower()
-        config.prefix_grouper = value not in ("", "0", "false", "no", "off")
+    value = os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER", "").strip().lower()
+    if config.prefix_grouper is None and value:
+        config.prefix_grouper = value not in ("0", "false", "no", "off")
         if config.prefix_grouper:
             warnings.warn(
                 f"Unsloth MLX GRPO: UNSLOTH_GRPO_PREFIX_GROUPER={value} sets prefix_grouper=True, as on CUDA Unsloth; "

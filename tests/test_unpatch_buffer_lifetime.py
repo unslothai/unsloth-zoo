@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
 
-"""Unpatch must drop every staging buffer before emptying cache: resize_(0) keeps storage."""
-
 import sys
 import types
 import weakref
@@ -40,7 +38,7 @@ def test_unpatch_drops_all_staging_tensors_before_empty_cache(monkeypatch):
 
 
 def test_unpatch_empties_host_cache_after_dropping_pinned_slots(monkeypatch):
-    # Freed pinned blocks stay page-locked in torch's host cache until it is emptied (reset does, #3171).
+    # Freed pinned blocks stay page-locked in torch's host cache until it is emptied (#3171).
     modeling = types.ModuleType("transformers.modeling_utils")
     modeling.checkpoint = torch.utils.checkpoint.checkpoint
     monkeypatch.setitem(sys.modules, modeling.__name__, modeling)
