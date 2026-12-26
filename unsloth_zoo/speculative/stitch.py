@@ -1,25 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Write a trained MTP head into a saved checkpoint, or beside a LoRA adapter.
-
-transformers drops `mtp.*` on load, so the merge copies the stock head through from the
-original shards. These helpers replace it with the trained one, touching only the bytes of
-`mtp.*` tensors, so llama.cpp's converter and `reconcile_mtp_config` see a real head.
-"""
+"""transformers drops `mtp.*` on load, so a merge copies the stock head; this writes the trained one."""
 
 __all__ = [
     "MTP_HEAD_WEIGHTS_NAME",
@@ -63,6 +45,10 @@ _SAFETENSORS_DTYPES = {
     "F64": torch.float64,
     "F8_E4M3": getattr(torch, "float8_e4m3fn", None),
     "F8_E5M2": getattr(torch, "float8_e5m2", None),
+    "F8_E8M0": getattr(torch, "float8_e8m0fnu", None),
+    "U64": torch.uint64,
+    "U32": torch.uint32,
+    "U16": torch.uint16,
     "I64": torch.int64,
     "I32": torch.int32,
     "I16": torch.int16,
@@ -157,11 +143,7 @@ def _staged_copy(path):
 
 
 def _patch_shard(path, replacements):
-    """Overwrite the data bytes of `replacements` in a copy of `path`, then swap it in.
-
-    Every other byte, header included, is untouched: shape and dtype are unchanged, so the
-    data offsets are too.
-    """
+    """Shape and dtype are unchanged, so the header and data offsets stay valid."""
     header, data_start = _read_header(path)
     staged = _staged_copy(path)
     try:
@@ -243,17 +225,24 @@ def _existing_mode(paths, default = None):
     return (0o666 & ~current_umask()) if default is None else default
 
 
-def _append_mtp_shard(directory, layout, has_index, head, prefix, dtype):
+def _append_mtp_shard(directory, layout, has_index, head, prefix, dtype, keep_fp32_names = None):
     shard_path = directory / MTP_APPENDED_SHARD_NAME
     if shard_path.name in set(layout.values()):
         raise ValueError(f"Unsloth: {shard_path} already holds model tensors; refusing to overwrite it.")
     from safetensors.torch import save_file
     mode = _existing_mode(directory / f for f in sorted(set(layout.values())))
 
-    tensors = {
-        prefix + name: tensor.detach().to(device = "cpu", dtype = dtype).contiguous()
-        for name, tensor in head.items()
-    }
+    fp32_names = tuple(keep_fp32_names or ())
+    tensors = {}
+    for name, tensor in head.items():
+        full_name = prefix + name
+        if not tensor.is_floating_point():
+            target_dtype = tensor.dtype
+        elif fp32_names and any(k in full_name for k in fp32_names):
+            target_dtype = torch.float32
+        else:
+            target_dtype = dtype
+        tensors[full_name] = tensor.detach().to(device = "cpu", dtype = target_dtype).contiguous()
     handle, staged = tempfile.mkstemp(prefix = f".{shard_path.name}.", suffix = ".tmp", dir = directory)
     os.close(handle)
     try:
@@ -290,25 +279,13 @@ def _append_mtp_shard(directory, layout, has_index, head, prefix, dtype):
 
 def write_mtp_tensors(save_directory, head_state_dict, prefix = None, strict = True, verify = False,
                       append_prefix = "mtp.", is_mtp_name = None, config_key = None, num_layers = None,
-                      append_extra = None):
-    """Replace (or add) a checkpoint's `mtp.*` tensors with `head_state_dict`.
-
-    `head_state_dict` uses head-relative names (`fc.weight`, `layers.0.mlp.up_proj.weight`);
-    fully prefixed names are accepted too. Tensors already in the checkpoint keep their stored
-    dtype and only their bytes change. A checkpoint without a head gets a new
-    `model-mtp.safetensors` part, an index entry per tensor and `mtp_num_hidden_layers` in
-    config.json. `prefix` picks the stored spelling (autodetected when None); `append_prefix` is
-    the spelling for a head that is added. `verify` adds sha256 of every untouched shard before
-    and after to the report.
-
-    Families other than Qwen3.5 (NextNHead.stitch_kwargs()) pass full checkpoint names plus
-    `is_mtp_name` (which stored tensors are the head's), `config_key` and `num_layers`;
-    `append_extra` is written only when the checkpoint has no MTP tensors yet (a head's own frozen copies).
-    """
+                      append_extra = None, keep_fp32_names = None):
+    """Names may be head-relative or fully prefixed; `append_extra` is written only when no MTP tensors exist yet."""
     directory = Path(save_directory)
     if is_mtp_name is not None:
         return _write_named_mtp_tensors(directory, dict(head_state_dict), is_mtp_name, config_key,
-                                        num_layers, strict, verify, append_extra)
+                                        num_layers, strict, verify, append_extra,
+                                        keep_fp32_names = keep_fp32_names)
     head = _relative_head_state_dict(head_state_dict)
     if not head:
         raise ValueError("Unsloth: the MTP head state dict is empty.")
@@ -369,7 +346,8 @@ def write_mtp_tensors(save_directory, head_state_dict, prefix = None, strict = T
         float_dtypes = [entry["dtype"] for key, entry in header.items()
                         if key != "__metadata__" and entry["dtype"] in ("BF16", "F16", "F32")]
         dtype = _SAFETENSORS_DTYPES[max(set(float_dtypes), key = float_dtypes.count)] if float_dtypes else torch.bfloat16
-        shard_name, written = _append_mtp_shard(directory, layout, has_index, head, prefix, dtype)
+        shard_name, written = _append_mtp_shard(directory, layout, has_index, head, prefix, dtype,
+                                                keep_fp32_names = keep_fp32_names)
         report["files_touched"].extend([shard_name, _INDEX_NAME])
         report["tensors_written"].extend(sorted(written))
         report["mode"] = "appended"
@@ -390,7 +368,7 @@ def write_mtp_tensors(save_directory, head_state_dict, prefix = None, strict = T
 
 
 def _write_named_mtp_tensors(directory, head, is_mtp_name, config_key, num_layers, strict, verify,
-                             append_extra = None):
+                             append_extra = None, keep_fp32_names = None):
     if not head:
         raise ValueError("Unsloth: the MTP head state dict is empty.")
     layout, has_index = _checkpoint_layout(directory)
@@ -433,7 +411,8 @@ def _write_named_mtp_tensors(directory, head, is_mtp_name, config_key, num_layer
         float_dtypes = [entry["dtype"] for key, entry in header.items()
                         if key != "__metadata__" and entry["dtype"] in ("BF16", "F16", "F32")]
         dtype = _SAFETENSORS_DTYPES[max(set(float_dtypes), key = float_dtypes.count)] if float_dtypes else torch.bfloat16
-        shard_name, written = _append_mtp_shard(directory, layout, has_index, {**head, **(append_extra or {})}, "", dtype)
+        shard_name, written = _append_mtp_shard(directory, layout, has_index, {**head, **(append_extra or {})}, "", dtype,
+                                                keep_fp32_names = keep_fp32_names)
         report["files_touched"].extend([shard_name, _INDEX_NAME])
         report["tensors_written"].extend(sorted(written))
         report["mode"] = "appended"

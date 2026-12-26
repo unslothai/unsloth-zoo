@@ -2,9 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A once-per-process fast-path probe that hits an OOM must not cache "unavailable": the OOM is transient,
-and caching it kept the slow path for the rest of the run. CPU only: the probes are driven by stand-ins."""
-
 import contextlib
 
 import pytest
@@ -91,8 +88,7 @@ def test_fp8_w8a16_probe_oom_is_not_cached(monkeypatch):
 
 @pytest.mark.parametrize("capability, sw_fp8", [((9, 0), False), ((8, 0), True)])
 def test_fp8_w8a16_launch_pins_fp_fusion(monkeypatch, capability, sw_fp8):
-    # Triton 3.10 warns when a launch leaves enable_fp_fusion unset; every other Unsloth launch pins it.
-    # The launch reads the card's capability (software e4m3 below sm_89): pinned, since these tensors are on the CPU.
+    # The card capability read at launch is pinned, since these tensors are on the CPU.
     seen = {}
 
     class _Launch:

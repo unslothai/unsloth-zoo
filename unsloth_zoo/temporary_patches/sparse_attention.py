@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Exact skip of indexer fp32 scoring when top-k keeps every visible key (DSA index_topk, MiniMax-M3 index_topk_blocks,
-DeepSeek-V4 CSA index_topk); still updates key caches; UNSLOTH_SPARSE_ATTN_SKIP_FULL=0 restores upstream."""
+"""Skips indexer scoring when top-k keeps every visible key; key caches are still updated."""
 
 __all__ = [
     "patch_deepseek_v32_sparse_skip",
@@ -110,8 +96,11 @@ def _flat(text):
 
 
 def _has_lines(function, lines):
+    """A tuple entry matches when any one of its spellings is present."""
     source = _flat(_source(function))
-    return bool(source) and all(_flat(line) in source for line in lines)
+    return bool(source) and all(
+        any(_flat(x) in source for x in line) if isinstance(line, tuple) else _flat(line) in source for line in lines
+    )
 
 
 def _ignores_kwargs(function):
@@ -181,9 +170,7 @@ def glm_moe_dsa_indexer_forward(self, hidden_states, q_resid, position_embedding
         )
 
 
-# transformers 5.26 restructured the DSA indexer: keys are compacted to valid-token ranks
-# (prepare_indexer_keys), stored through update_compressed_states, scored, then mapped back to
-# physical KV indices (select_indexer_tokens). Causality and padding now live in those indices.
+# transformers 5.26 compacts DSA keys to valid-token ranks before scoring.
 _DSA_COMPRESSED_SOURCE = (
     "k = prepare_indexer_keys(k, attention_mask)",
     "k = past_key_values.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)",
@@ -451,8 +438,7 @@ def minimax_m3_indexer_forward(self, hidden_states, position_embeddings, past_ke
         return _minimax_indexer_forward(self, hidden_states, position_embeddings, past_key_values, position_ids)
 
 
-# transformers 5.26: forward takes the cumulative-count mask, stores keys through update_compressed_states and
-# returns (block_indices, token indices); build_block_mask is gone. Lines mirrored by the skip below:
+# transformers 5.26 lines mirrored by the MiniMax skip.
 _MINIMAX_COMPRESSED_SOURCE = (
     "idx_k = self.k_norm(self.k_proj(hidden_states).view(batch, q_len, 1, self.head_dim)).transpose(1, 2)",
     "idx_q, idx_k = apply_rotary_pos_emb(idx_q, idx_k, cos[..., : self.head_dim], sin[..., : self.head_dim])",
@@ -621,8 +607,7 @@ def deepseek_v4_indexer_scorer_forward(self, q, compressed_kv, hidden_states):
     return _deepseek_v4_scorer_forward(self, q, compressed_kv, hidden_states)
 
 
-# transformers 5.26: the indexer takes the cumulative-count mask and selects through select_compression_indices,
-# which masks incomplete groups to -inf before top-k (so constant scores keep every visible entry).
+# transformers 5.26 sets incomplete groups to -inf before top-k, so constant scores keep all visible entries.
 _V4_COMPRESSED_SOURCE = (
     "scores = self.scorer(q, kv, hidden_states)",
     "return select_compression_indices(scores, attention_mask, self.index_topk, group_size=self.compress_rate)",

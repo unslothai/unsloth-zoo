@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """MoE expert LoRA must apply exactly the adapters PEFT would; checked on CPU against PEFT per adapter and merged."""
 
@@ -23,6 +10,7 @@ import sys
 import textwrap
 
 import pytest
+from _stale_torchao import with_prelude
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -138,7 +126,8 @@ def _run(family, work, compiled):
     env.update(HF_HUB_OFFLINE = "1", OMP_NUM_THREADS = "4", REPO = REPO, PYTHONPATH = REPO,
                UNSLOTH_IS_PRESENT = "1", UNSLOTH_COMPILE_LOCATION = os.path.join(work, "ucc"),
                CUDA_VISIBLE_DEVICES = "")
-    proc = subprocess.run([sys.executable, "-c", textwrap.dedent(CODE), family, work, "1" if compiled else "0"],
+    code = with_prelude(textwrap.dedent(CODE))
+    proc = subprocess.run([sys.executable, "-c", code, family, work, "1" if compiled else "0"],
                           env = env, cwd = work, capture_output = True, text = True, timeout = 1800)
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
     lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]

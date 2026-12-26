@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import importlib
 import importlib.util
@@ -157,24 +144,98 @@ def _saved_bytes(fn):
     return sum(saved), out
 
 
-def test_saved_activations_scale_with_chunk_not_rows(monkeypatch):
-    # Checkpointed chunks keep only their inputs for backward, never the [N, V] logits.
+@pytest.mark.parametrize("train_head", [False, True])
+def test_saved_activations_scale_with_chunk_not_rows(monkeypatch, train_head):
     torch.manual_seed(0)
     N, H, V = 256, 2, 4096
     weight = torch.randn(V, H)
     labels = torch.randint(0, V, (N,))
+    weight.requires_grad_(train_head)
     full_logits_bytes = N * V * 4
     hidden = torch.randn(N, H, requires_grad = True)
+    linear = F.linear
+    calls = []
+    def counted(x, w, *args, **kwargs):
+        calls.append(x.shape[0])
+        return linear(x, w, *args, **kwargs)
+    monkeypatch.setattr(F, "linear", counted)
     ckpt_bytes, (loss, _, _) = _saved_bytes(lambda: losses.chunked_lm_loss(hidden, weight, labels, "ce", chunk_size = 32))
     loss.backward()
     grad_ckpt = hidden.grad.clone()
-    monkeypatch.setattr(losses, "_checkpoint", lambda: lambda fn, *args, **kwargs: fn(*args))
+    if not train_head:
+        assert sum(calls) == N
     hidden.grad = None
-    plain_bytes, (loss, _, _) = _saved_bytes(lambda: losses.chunked_lm_loss(hidden, weight, labels, "ce", chunk_size = 32))
+    plain_bytes, loss = _saved_bytes(lambda: F.cross_entropy(hidden @ weight.T, labels, reduction = "sum"))
     loss.backward()
     assert plain_bytes >= full_logits_bytes
     assert ckpt_bytes < full_logits_bytes / 4
-    assert torch.allclose(grad_ckpt, hidden.grad)
+    # fp64 oracle: the dense fp32 matmul sums in another order, so it is not a bitwise reference.
+    h64 = hidden.detach().double().requires_grad_()
+    F.cross_entropy(h64 @ weight.detach().double().T, labels, reduction = "sum").backward()
+    assert torch.allclose(grad_ckpt.double(), h64.grad, rtol = 1e-4, atol = 1e-5)
+
+
+def test_frozen_fp32_ce_matches_fp64():
+    torch.manual_seed(0)
+    N, H, V = 21, 8, 64
+    weight = torch.randn(V, H)
+    labels = torch.randint(0, V, (N,))
+    labels[3] = -100
+    hidden = torch.randn(N, H, requires_grad = True)
+    loss, n, n_correct = losses.chunked_lm_loss(hidden, weight, labels, "ce", chunk_size = 6)
+    (g,) = torch.autograd.grad(0.37 * loss, hidden, create_graph = True)
+    (gg,) = torch.autograd.grad((g * g).sum(), hidden)
+    h64 = hidden.detach().double().requires_grad_()
+    logits = h64 @ weight.double().T
+    ref = F.cross_entropy(logits, labels, reduction = "sum")
+    (g64,) = torch.autograd.grad(0.37 * ref, h64, create_graph = True)
+    (gg64,) = torch.autograd.grad((g64 * g64).sum(), h64)
+    valid = labels != -100
+    assert n == int(valid.sum())
+    assert n_correct == int((logits.argmax(-1) == labels)[valid].sum())
+    assert torch.allclose(loss.double(), ref, rtol = 1e-5)
+    assert torch.allclose(g.double(), g64, rtol = 1e-4, atol = 1e-6)
+    assert torch.allclose(gg.double(), gg64, rtol = 1e-4, atol = 1e-6)
+
+
+def test_frozen_fp32_ce_forward_ad_and_trace():
+    torch.manual_seed(0)
+    hidden = torch.randn(5, 4, requires_grad = True)
+    weight = torch.randn(7, 4)
+    labels = torch.randint(0, 7, (5,))
+    tangent = torch.randn(5, 4)
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(hidden, tangent)
+        loss, _, _ = losses.chunked_lm_loss(dual, weight, labels)
+        jvp = torch.autograd.forward_ad.unpack_dual(loss).tangent
+    (g,) = torch.autograd.grad(F.cross_entropy(hidden @ weight.T, labels, reduction = "sum"), hidden)
+    assert torch.allclose(jvp, (g * tangent).sum(), rtol = 1e-4, atol = 1e-6)
+    if hasattr(torch.jit, "trace"):  # removed in torch 2.16
+        traced = torch.jit.trace(lambda x, w, y: losses.chunked_lm_loss(x, w, y)[0], (hidden, weight, labels))
+        assert torch.allclose(traced(hidden, weight, labels), losses.chunked_lm_loss(hidden, weight, labels)[0])
+
+
+@pytest.mark.parametrize("loss_type", ["ce", "kl_div", "tv", "lk_hybrid"])
+def test_forward_ad_skips_checkpoint_and_matches_reverse(loss_type, monkeypatch):
+    """Forward AD on hidden and the head never enters the checkpoint (no jvp on torch 2.10) and the teacher stays constant."""
+    torch.manual_seed(0)
+    hidden = torch.randn(9, 4, dtype = torch.float64, requires_grad = True)
+    weight = torch.randn(7, 4, dtype = torch.float64, requires_grad = True)
+    teacher = torch.randn(9, 4, dtype = torch.float64)
+    labels = torch.randint(0, 7, (9,))
+    th, tw = torch.randn_like(hidden), torch.randn_like(weight)
+    kw = dict(teacher_hidden = teacher) if loss_type != "ce" else {}
+    loss, _, _ = losses.chunked_lm_loss(hidden, weight, labels, loss_type, chunk_size = 4, **kw)
+    gh, gw = torch.autograd.grad(loss, (hidden, weight))
+    def _no_checkpoint():
+        raise AssertionError("forward AD must not use the checkpoint")
+    monkeypatch.setattr(losses, "_checkpoint", _no_checkpoint)
+    with torch.autograd.forward_ad.dual_level():
+        dual_h = torch.autograd.forward_ad.make_dual(hidden, th)
+        dual_w = torch.autograd.forward_ad.make_dual(weight, tw)
+        out, _, _ = losses.chunked_lm_loss(dual_h, dual_w, labels, loss_type, chunk_size = 4, **kw)
+        jvp = torch.autograd.forward_ad.unpack_dual(out).tangent
+    assert torch.allclose(jvp, (gh * th).sum() + (gw * tw).sum(), rtol = 1e-8, atol = 1e-10)
 
 
 def test_errors():

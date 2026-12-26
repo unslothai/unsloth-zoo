@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""EAGLE-3 drafters (speculators layout): aux id k = residual entering target layer k (k == L: last layer output, pre
-final norm); fused g = fc(cat[aux]); row t = (g_t, x_{t+1}) at position t+1 predicts x_{t+2}; draft id d -> target id
-d + d2t[d]; step k>0 feeds back pre-norm h."""
+"""Row t = (g_t, x_{t+1}) predicts x_{t+2}; aux id k is the residual entering target layer k."""
 
 __all__ = [
     "EAGLE3_TARGET_TYPES",
@@ -48,8 +33,7 @@ from .trainer import token_average_scale
 from .capture import effective_lm_head_weight, resolve_text_parts, run_frozen_target
 from .soft_ce import fused_soft_kl, fused_soft_kl_may_run
 
-# Target text model_types where llama.cpp exposes layer inputs (t_layer_inp) and vLLM 0.31 implements SupportsEagle3;
-# Mistral converts to llama.cpp's llama arch.
+# Targets where llama.cpp exposes layer inputs and vLLM 0.31 implements SupportsEagle3.
 EAGLE3_TARGET_TYPES = {
     "llama"           : "llama",
     "mistral"         : "llama",
@@ -95,8 +79,7 @@ def eagle3_supported(config):
 
 
 def build_eagle3_vocab_map(token_id_lists, target_vocab_size, draft_vocab_size = 32000):
-    """(d2t, t2d) from token counts: the draft_vocab_size most frequent ids (ties by id), padded with the lowest unused
-    ids, sorted; target id = draft index + d2t[index]."""
+    """target id = draft index + d2t[index]"""
     target_vocab_size = int(target_vocab_size)
     draft_vocab_size = min(int(draft_vocab_size), target_vocab_size)
     counts = Counter()
@@ -229,9 +212,49 @@ def _additive(allowed, dtype):
     return mask.masked_fill(~allowed, torch.finfo(dtype).min)
 
 
+def _cast_min(dtype, mask_dtype):
+    return torch.tensor(torch.finfo(dtype).min, dtype = dtype, device = "cpu").to(mask_dtype).item()
+
+
+# Built eagerly at import: a traced `.item()` is a graph break without capture_scalar_outputs.
+_FLOATS = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+_BLOCKED = {(a, b): _cast_min(a, b) for a in _FLOATS for b in _FLOATS}
+
+
+def _ttt_bias(valid, T, steps, dtype, mask_dtype, device):
+    """Padded rows keep their diagonal so no row is fully masked; row stride is a multiple of 8 for SDPA's kernel."""
+    width = steps * T
+    # Match autocast's cast of finfo(dtype).min (may be -inf), not finfo(mask_dtype).min.
+    blocked = _BLOCKED.get((dtype, mask_dtype))
+    if blocked is None:
+        blocked = _cast_min(dtype, mask_dtype)
+    rows = 1 if valid is None else valid.shape[0]
+    bias = torch.full((rows, 1, T, (width + 7) // 8 * 8), blocked, dtype = mask_dtype, device = device)
+    first = bias[..., :T]
+    first.triu_(diagonal = 1)
+    if valid is not None:
+        pad = ~valid
+        first.masked_fill_(pad[:, None, :, None], blocked)
+        first.masked_fill_(pad[:, None, None, :], blocked)
+    bias[..., :width].unflatten(-1, (steps, T)).diagonal(dim1 = -3, dim2 = -1).zero_()
+    return bias
+
+
+def _sdpa_mask_dtype(config, dtype, device):
+    """SDPA casts a float mask to the autocast dtype, so build it there (eager adds it in the parameter dtype)."""
+    if getattr(config, "_attn_implementation", "sdpa") != "sdpa" or not dtype.is_floating_point:
+        return dtype
+    device_type = torch.device(device).type
+    try:
+        if not torch.is_autocast_enabled(device_type):
+            return dtype
+        return torch.get_autocast_dtype(device_type)
+    except (TypeError, AttributeError, RuntimeError):
+        return dtype
+
+
 class Eagle3Drafter(nn.Module):
-    """One-layer EAGLE-3 drafter; target embedding is shared and frozen, never saved; lm_head starts as target
-    draft-vocab rows, frozen (speculators DraftVocabMixin)."""
+    """The target embedding is shared, frozen and never saved; lm_head starts frozen."""
 
     def __init__(self, layer_config, draft_vocab_size, aux_layer_ids, target_hidden_size = None,
                  norm_before_residual = False):
@@ -260,6 +283,17 @@ class Eagle3Drafter(nn.Module):
         self.rotary_emb = LlamaRotaryEmbedding(layer_config)
         object.__setattr__(self, "_embed_weight", None)
         self.apply(self._init_weights)
+
+    def _apply(self, fn, *args, **kwargs):
+        # .to(dtype) would round the rope frequencies (vLLM and llama.cpp build them fp32); bf16 rounding cannot be undone by .float().
+        frequencies = {name: buffer.float() for name, buffer in self.rotary_emb.named_buffers(recurse = False)
+                       if "inv_freq" in name and buffer.is_floating_point()}
+        module = super()._apply(fn, *args, **kwargs)
+        for name, buffer in frequencies.items():
+            current = getattr(self.rotary_emb, name)
+            if current.dtype != torch.float32 and current.device.type != "meta":
+                setattr(self.rotary_emb, name, buffer.to(current.device))
+        return module
 
     def _init_weights(self, module):
         std = self.config.initializer_range
@@ -309,30 +343,24 @@ class Eagle3Drafter(nn.Module):
         return out
 
     def forward_train(self, aux_hidden, input_ids, attention_mask = None, ttt_steps = 3, return_hidden = False):
-        """Training-time test over full sequences (speculators forward after shift_batch); aux_hidden [B, S, 3Ht] in,
-        per-step logits [B, S-1, Vd] out; step k row t predicts x_{t+2+k}."""
+        """aux_hidden is [B, S, 3Ht]; step k row t predicts x_{t+2+k}."""
         from transformers import DynamicCache
 
         B, S = input_ids.shape
         T = S - 1
         device = input_ids.device
         dtype = self.fc.weight.dtype
-        valid = torch.ones(B, T, dtype = torch.bool, device = device) if attention_mask is None \
-            else attention_mask[:, 1:].bool().to(device)
+        valid = None if attention_mask is None else attention_mask[:, 1:].bool().to(device)
         hidden = self.fuse(aux_hidden[:, :-1])
         ids = input_ids[:, 1:]
         positions = torch.arange(1, S, device = device).unsqueeze(0).expand(B, -1)
-        idx = torch.arange(T, device = device)
-        causal = (idx[None, :, None] >= idx[None, None, :]) & valid[:, :, None] & valid[:, None, :]
-        diag = (idx[:, None] == idx[None, :]).unsqueeze(0).expand(B, -1, -1)
-        allowed = causal | diag
+        bias = _ttt_bias(valid, T, max(int(ttt_steps), 1), dtype, _sdpa_mask_dtype(self.config, dtype, device), device)
         cache = DynamicCache()
         out = []
         for k in range(ttt_steps):
             if k > 0:
-                ids = torch.cat([input_ids[:, 1 + k:], input_ids.new_zeros(B, k)], dim = 1)
-                allowed = torch.cat([allowed, diag], dim = -1)
-            mask = _additive(allowed.unsqueeze(1), dtype)
+                ids = torch.cat([input_ids[:, 1 + k:], input_ids.new_zeros(B, min(k, T))], dim = 1)
+            mask = bias[..., :(k + 1) * T]
             hidden = self._run(self.embed(ids), hidden, mask, positions + k, cache)
             out.append(hidden if return_hidden else self.logits(hidden))
         return out
@@ -472,8 +500,22 @@ def save_eagle3_drafter(directory, drafter, verifier_name_or_path, speculative_t
     return directory
 
 
-def load_eagle3_drafter(directory, target_model, dtype = None, device = None):
+def _load_eagle3_weights(drafter, directory):
     from safetensors.torch import load_file
+
+    state = load_file(os.path.join(directory, "model.safetensors"))
+    missing, unexpected = drafter.load_state_dict(state, strict = False)
+    missing = [m for m in missing if not m.startswith("rotary_emb.") and m not in ("d2t", "t2d")]
+    if missing or unexpected:
+        raise ValueError(f"Unsloth: EAGLE-3 checkpoint mismatch (missing {missing[:5]}, unexpected {unexpected[:5]}).")
+    if not drafter.uses_draft_vocab:
+        drafter.d2t.zero_()
+        drafter.t2d.fill_(True)
+    drafter.lm_head.weight.requires_grad_(False)
+    return drafter
+
+
+def load_eagle3_drafter(directory, target_model, dtype = None, device = None):
     from transformers import LlamaConfig
 
     with open(os.path.join(directory, "config.json"), encoding = "utf-8") as f:
@@ -487,14 +529,7 @@ def load_eagle3_drafter(directory, target_model, dtype = None, device = None):
     drafter = Eagle3Drafter(layer_config, config["draft_vocab_size"], config["eagle_aux_hidden_state_layer_ids"],
                             target_hidden_size = config.get("target_hidden_size"),
                             norm_before_residual = config.get("norm_before_residual", False))
-    state = load_file(os.path.join(directory, "model.safetensors"))
-    missing, unexpected = drafter.load_state_dict(state, strict = False)
-    missing = [m for m in missing if not m.startswith("rotary_emb.") and m not in ("d2t", "t2d")]
-    if missing or unexpected:
-        raise ValueError(f"Unsloth: EAGLE-3 checkpoint mismatch (missing {missing[:5]}, unexpected {unexpected[:5]}).")
-    if not drafter.uses_draft_vocab:
-        drafter.t2d.fill_(True)
-    drafter.lm_head.weight.requires_grad_(False)
+    _load_eagle3_weights(drafter, directory)
     parts = resolve_text_parts(target_model)
     if device is None:
         device = parts["lm_head"].weight.device
@@ -526,7 +561,7 @@ def eagle3_loss(step_logits, teacher_logits, loss_mask, decay = 1.0):
     stats = {"loss": [], "acc": [], "count": []}
     for k, logits in enumerate(step_logits):
         T = logits.shape[1]
-        s_logits = logits[:, :T - k] if k else logits
+        s_logits = logits[:, :max(T - k, 0)] if k else logits
         s_teacher = teacher_logits[:, k:]
         s_mask = loss_mask[:, k:].to(torch.float32)
         logp = F.log_softmax(s_logits.float(), dim = -1)
@@ -545,9 +580,7 @@ def eagle3_loss(step_logits, teacher_logits, loss_mask, decay = 1.0):
 
 def eagle3_chunked_loss(drafter, step_hidden, final_hidden, lm_head_weight, loss_mask, decay = 1.0,
                         chunk_rows = 1024, normalizer = None, teacher_logit_softcap = None):
-    """eagle3_loss on supervised rows in checkpointed chunks so per-step [B, T, Vd] fp32 logits never exist for the
-    whole batch (OOM on 24 GB cards); normalizer (supervised tokens in the accumulated batch) replaces the
-    per-microbatch count so grad accumulation weights every token equally."""
+    """normalizer is the supervised token count of the accumulated batch."""
     from unsloth_zoo.gradient_checkpointing import _torch_checkpoint
     checkpoint = _torch_checkpoint()
 
@@ -581,7 +614,7 @@ def eagle3_chunked_loss(drafter, step_hidden, final_hidden, lm_head_weight, loss
     stats = {"loss": [], "acc": [], "count": []}
     for k, hidden in enumerate(step_hidden):
         T = hidden.shape[1]
-        h = hidden[:, :T - k] if k else hidden
+        h = hidden[:, :max(T - k, 0)] if k else hidden
         th = final_hidden[:, k:]
         mask = loss_mask[:, k:].bool()
         rows, trows = h[mask], th[mask]
@@ -610,8 +643,7 @@ class Eagle3TrainingArguments(TrainingArguments):
 
 
 class _SupervisedRowLabels:
-    """Labels counting only what the loss supervises (row t is scored by labels[t + 1], never position 0 or padding);
-    every transformers version counts num_items_in_batch from raw labels."""
+    """transformers counts raw labels, so mask what the loss never scores."""
 
     def __init__(self, collate):
         self.collate = collate
@@ -630,8 +662,6 @@ class _SupervisedRowLabels:
 
 
 class UnslothEagle3Trainer(Trainer):
-    """Trains an EAGLE-3 drafter against a frozen target, one target pass per batch; rows need input_ids and optional
-    labels (-100 = not supervised, e.g. the prompt)."""
 
     def __init__(self, model = None, args = None, target_model = None, **kwargs):
         if target_model is None:
@@ -663,8 +693,7 @@ class UnslothEagle3Trainer(Trainer):
         super().__init__(model = model, args = args, **kwargs)
         # compute_loss normalizes by num_items_in_batch itself, so the Trainer must not also divide by GA.
         self.model_accepts_loss_kwargs = True
-        # After init: unsloth's Trainer.__init__ wrapper clears this marker. Without it the batch counter
-        # does not recognise the drafter and GA averages per-microbatch means.
+        # After init: unsloth's Trainer.__init__ wrapper clears this marker.
         model._unsloth_num_items_labels = "shifted"
         self._eagle3_log = []
 
@@ -672,8 +701,13 @@ class UnslothEagle3Trainer(Trainer):
         input_ids = inputs["input_ids"]
         attention_mask = inputs.get("attention_mask")
         labels = inputs.get("labels", input_ids)
-        if attention_mask is not None and bool((attention_mask[:, 0] == 0).any()):
-            raise ValueError("Unsloth: UnslothEagle3Trainer needs right-padded batches.")
+        draft_mask = attention_mask
+        if attention_mask is not None:
+            left_pad, padded = torch.stack(((attention_mask[:, 0] == 0).any(), (attention_mask == 0).any())).tolist()
+            if left_pad:
+                raise ValueError("Unsloth: UnslothEagle3Trainer needs right-padded batches.")
+            if not padded:
+                draft_mask = None
         drafter = self.accelerator.unwrap_model(model)
         ids = _aux_capture_ids(drafter.aux_layer_ids, self._num_layers)
         captured = run_frozen_target(self.target_model, input_ids, attention_mask = attention_mask, layer_ids = ids)
@@ -693,10 +727,10 @@ class UnslothEagle3Trainer(Trainer):
                            teacher_logit_softcap = self._teacher_logit_softcap)
         if isinstance(model, nn.DataParallel):
             # DataParallel scatters forward kwargs along dim 0 and cannot gather Python stats: score after the gather.
-            step_hidden = model(aux, input_ids, attention_mask, self.args.eagle3_ttt_steps, return_hidden = True)
+            step_hidden = model(aux, input_ids, draft_mask, self.args.eagle3_ttt_steps, return_hidden = True)
             loss, stats = eagle3_chunked_loss(drafter, step_hidden, **loss_kwargs)
         else:
-            loss, stats = model(aux, input_ids, attention_mask, self.args.eagle3_ttt_steps, loss_kwargs = loss_kwargs)
+            loss, stats = model(aux, input_ids, draft_mask, self.args.eagle3_ttt_steps, loss_kwargs = loss_kwargs)
             # Not under DataParallel: its loss is already over the gathered batch, with no per-replica mean to undo.
             loss = loss * token_average_scale(self, num_items_in_batch)
         if model.training:
@@ -719,6 +753,17 @@ class UnslothEagle3Trainer(Trainer):
                     logs[f"eagle3_acc_{k}"] = round(sum(s["acc"][k] * s["count"][k] for s in rows) / n, 4)
         self._eagle3_log = []
         return super().log(logs, *args, **kwargs)
+
+    def _load_from_checkpoint(self, resume_from_checkpoint, model = None):
+        if not os.path.isfile(os.path.join(resume_from_checkpoint, "model.safetensors")):
+            return super()._load_from_checkpoint(resume_from_checkpoint, model)
+        _load_eagle3_weights(model or self.model, resume_from_checkpoint)
+
+    def _load_best_model(self):
+        checkpoint = self.state.best_model_checkpoint
+        if not checkpoint or not os.path.isfile(os.path.join(checkpoint, "model.safetensors")):
+            return super()._load_best_model()
+        _load_eagle3_weights(self.model, checkpoint)
 
     def _save(self, output_dir = None, state_dict = None):
         output_dir = output_dir or self.args.output_dir

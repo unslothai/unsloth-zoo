@@ -1,24 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Layer-major gradient accumulation on mixture-of-experts decoders (CPU): with the router load-balancing loss on
-(output_router_logits, router_aux_loss_coef > 0), a router z-loss, and router logits returned by the layer itself,
-losses (aux included) and every trainable gradient (LoRA and the full-finetuned router) equal standard accumulation
-bitwise under reentrant, non-reentrant and no gradient checkpointing; decoder buffers written in the forward are
-refused."""
 
 import functools
 import importlib.util
@@ -72,7 +53,7 @@ def _model(arch, gc, coef = 0.5, seed = 0):
     routers = [p for n, p in model.named_parameters() if _ROUTER.search(n)]
     assert routers
     for p in routers:
-        p.requires_grad_(True)     # full finetuning of the router weights
+        p.requires_grad_(True)
     model.train()
     return model
 
@@ -94,7 +75,6 @@ def _step(model, batch, items, zloss = False):
     out = model(**batch, num_items_in_batch = items)
     loss = out.loss
     if zloss:
-        # A router z-loss on the recorded router logits (as switch-style routers add it).
         loss = loss + 1e-2 * sum(torch.logsumexp(r.float(), -1).square().mean() for r in out.router_logits)
     loss.backward()
     return loss.detach(), out.aux_loss.detach()
@@ -126,7 +106,7 @@ def _compare(model, zloss = False):
     assert base_grads.keys() == grads.keys() and any(_ROUTER.search(k) for k in grads)
     for k in base_grads:
         assert torch.equal(base_grads[k], grads[k]), k
-    # No capture wrapper survives the window (transformers 4.x itself leaves the bound original behind).
+    # transformers 4.x itself leaves the bound original forward in the instance dict.
     assert all(getattr(m.__dict__["forward"], "__self__", None) is m for m in model.modules() if "forward" in m.__dict__)
     return base_grads
 
@@ -142,8 +122,6 @@ def test_router_z_loss_bitwise():
 
 
 def test_the_aux_loss_gradient_reaches_the_router():
-    """Non-reentrant checkpointing differentiates the recorded router logits: the router gradient with the aux loss
-    differs from the one without, and the window reproduces both."""
     with_aux = _compare(_model("qwen3_moe", "non_reentrant", coef = 0.5))
     without = _compare(_model("qwen3_moe", "non_reentrant", coef = 0.0))
     routers = [k for k in with_aux if _ROUTER.search(k)]
@@ -151,7 +129,6 @@ def test_the_aux_loss_gradient_reaches_the_router():
 
 
 class _RouterLayer(torch.nn.Module):
-    """A decoder layer that returns its router logits after the hidden states (older / remote-code MoE layers)."""
     def __init__(self, w = 16, experts = 4, ckpt = None):
         super().__init__()
         self.lin = torch.nn.Linear(w, w)
@@ -200,8 +177,6 @@ def test_router_logits_returned_by_the_layer_bitwise(ckpt):
 
 
 def test_a_buffer_written_in_the_forward_is_refused():
-    """An expert bias updated inside the forward from the routed load (aux-free balancing done in the layer): the
-    standard order updates it micro-batch after micro-batch, so the window refuses and leaves no gradient."""
     class Biased(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -227,14 +202,10 @@ def test_a_buffer_written_in_the_forward_is_refused():
     results, why = lm.run_layer_major(layers, [functools.partial(fn, m) for m in range(2)], model = layers)
     assert results is None and "buffers" in why, why
     assert all(p.grad is None for p in layers.parameters())
-    # The standard retry starts from the values the window found, not from its micro-batches' updates.
     assert all(torch.equal(layer.bias, b) for layer, b in zip(layers, before))
 
 
 def test_capture_hooks_installed_by_the_first_call_inside_a_window():
-    """transformers 5.x installs its output-capture hooks on the first call that records: here that call is a
-    window's first micro-batch (no standard step before it on this model). Bitwise to a twin model trained the
-    standard way."""
     batches, items = _batches()
     twin = _model("qwen3_moe", "non_reentrant")
     for b in batches:
@@ -252,8 +223,7 @@ def test_capture_hooks_installed_by_the_first_call_inside_a_window():
 
 
 def _unsloth_non_reentrant_checkpoint():
-    """A stand-in with the identity of Unsloth's process-wide non-reentrant checkpoint (unsloth's
-    non_reentrant_checkpoint(), which the trainer installs when the MoE router loss is on)."""
+    """Mimics the identity of Unsloth's non_reentrant_checkpoint(), used when MoE router loss is on."""
     original = torch.utils.checkpoint.checkpoint
 
     def non_reentrant_checkpoint(original):
@@ -276,14 +246,10 @@ def test_unsloth_non_reentrant_checkpoint_engages_bitwise():
         layer._gradient_checkpointing_func = fn
     assert lm._checkpoint_mode(_layers(model)[0]) == (False, None)
     with_aux = _compare(model)
-    # The router gets the load-balancing loss's gradient there (non-reentrant), and the window reproduces it.
     assert any(_ROUTER.search(k) and with_aux[k].abs().sum() > 0 for k in with_aux)
 
 
 def test_forward_swapping_capture_in_compiled_layers_bitwise():
-    """transformers 4.x records router logits by assigning capture wrappers to the recorded modules' instance forward
-    per model call: the window swaps those per turn, so compiled decoder code sees the same instance-forward protocol
-    as in standard training. Once standard steps compiled the graphs, a window runs bitwise and compiles nothing."""
     if not lm._forward_swapping_capture():
         pytest.skip("transformers 5.x records router logits per thread through hooks")
     model = _model("qwen3_moe", "non_reentrant")
@@ -299,8 +265,6 @@ def test_forward_swapping_capture_in_compiled_layers_bitwise():
 
 @pytest.mark.parametrize("gc", ["non_reentrant", "none"])
 def test_compiled_layers_with_a_grad_mode_standard_forward_bitwise(gc):
-    """Compiled decoder layers whose standard forward runs under grad mode: the window runs that same call (through
-    the layer's own non-reentrant checkpoint), so the compiled training graph is the one standard training runs."""
     class Layer(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -345,10 +309,23 @@ def test_compiled_layers_with_a_grad_mode_standard_forward_bitwise(gc):
         assert torch.equal(base[n], p.grad), n
 
 
+@pytest.mark.parametrize("gc", ["reentrant", "non_reentrant"])
+def test_legacy_router_replay_hooks_run_inside_the_window_bitwise(gc):
+    replay = pytest.importorskip("unsloth_zoo.temporary_patches.moe_legacy_router_replay")
+    model = _model("mixtral", gc)
+    blocks = [m for m in model.modules() if type(m).__name__ == "MixtralSparseMoeBlock"]
+    routers = [replay.install_moe_legacy_router_replay(block, "gate", "logits") for block in blocks]
+    assert blocks and all(r is not None and r._forward_hooks for r in routers)
+    assert not lm._decoder_forward_hooks(_layers(model), None)
+    _compare(model)
+    handle = routers[0].register_forward_hook(lambda module, args, output: output)
+    try:
+        assert lm._decoder_forward_hooks(_layers(model), None)
+    finally:
+        handle.remove()
+
+
 def test_per_call_router_recorder_hooks_bitwise():
-    """A model forward that records router logits with forward hooks it registers per call and removes after
-    (Unsloth's gpt-oss forward), each hook recording only its own thread's calls: every micro-batch gets its own
-    router logits, and the load-balancing style loss on them is bitwise to standard accumulation."""
     import threading
     torch.manual_seed(0)
     layers = torch.nn.ModuleList()
@@ -401,8 +378,6 @@ def test_per_call_router_recorder_hooks_bitwise():
 
 
 def test_a_router_output_both_recorded_and_returned_is_backpropagated_once():
-    """The same router logits recorded by a per-call hook and returned by the layer are one leaf: its gradient (both
-    uses summed) goes through the recompute once, so the router gradient equals standard accumulation's."""
     import threading
     torch.manual_seed(0)
     layers = torch.nn.ModuleList([_RouterLayer() for _ in range(3)])
@@ -440,8 +415,7 @@ def test_a_router_output_both_recorded_and_returned_is_backpropagated_once():
 
 
 def _unsloth_collector_mirror(monkeypatch):
-    """Unsloth's mirror of transformers 5.x's output collector for compiled code (temporary_patches/misc.py
-    patch_output_collector_for_compiled_submodules), applied from its source; undone after the test."""
+    """Applies Unsloth's patch_output_collector_for_compiled_submodules from source, undone after the test."""
     oc = pytest.importorskip("transformers.utils.output_capturing")
     cls = getattr(oc, "CompileableContextVar", None)
     if cls is None:
@@ -470,10 +444,6 @@ def _mirror_state(var):
 
 
 def test_a_window_leaves_the_collector_mirror_as_it_found_it(monkeypatch):
-    """Several micro-batches' model calls set and reset transformers' collector interleaved (resets out of order):
-    Unsloth's mirror would read as unordered / multi-threaded from then on, and compiled code would take another
-    path than standard training's in every later step. A window (here one that aborts after its loss parts) puts
-    the mirror state back."""
     if lm._forward_swapping_capture():
         pytest.skip("transformers 4.x has no output collector")
     var = _unsloth_collector_mirror(monkeypatch)
@@ -496,8 +466,6 @@ def test_a_window_leaves_the_collector_mirror_as_it_found_it(monkeypatch):
 
 
 def test_a_window_with_the_mirror_pinned_leaves_it_ordered(monkeypatch):
-    """With the mirror following each turn (single-threaded, as in standard training) the micro-batches' resets come
-    out of order and Unsloth's patch marks the mirror unordered for good: the window clears what it caused."""
     if lm._forward_swapping_capture():
         pytest.skip("transformers 4.x has no output collector")
     var = _unsloth_collector_mirror(monkeypatch)
@@ -509,3 +477,59 @@ def test_a_window_with_the_mirror_pinned_leaves_it_ordered(monkeypatch):
     _compare(model)
     assert _mirror_state(var) == before
     assert not var.__dict__.get("_unsloth_eager_unordered") and var.__dict__.get("_unsloth_eager_single", True)
+
+
+def _tile_mlps(model):
+    from unsloth_zoo.tiled_mlp import patch_tiled_mlp
+    patch_tiled_mlp(model, "rows:4")
+    tiled = [m for m in model.modules() if "_unsloth_forward" in m.__dict__]
+    assert tiled
+    return tiled
+
+
+@pytest.mark.parametrize("arch", sorted(MOE))
+def test_tiled_moe_router_logits_replay_bitwise(arch):
+    model = _model(arch, "none")
+    _tile_mlps(model)
+    _compare(model, zloss = True)
+
+
+def test_tiled_per_call_router_recorder_replay_bitwise():
+    import threading
+    model = _model("gpt_oss", "none")
+    _tile_mlps(model)
+    routers = [layer.mlp.router for layer in _layers(model)]
+
+    def step(batch, items):
+        sink, me = [], threading.get_ident()
+
+        def record(module, args, output):
+            if threading.get_ident() == me:
+                sink.append(output[0] if isinstance(output, tuple) else output)
+        record._unsloth_router_recorder = (me, sink)
+        handles = [r.register_forward_hook(record) for r in routers]
+        try:
+            out = model(**batch, num_items_in_batch = items)
+        finally:
+            for h in handles:
+                h.remove()
+        assert len(sink) == len(routers)
+        loss = out.loss + 1e-2 * sum(torch.logsumexp(r.float(), -1).square().mean() for r in sink)
+        loss.backward()
+        return loss.detach()
+
+    batches, items = _batches()
+    model.zero_grad(set_to_none = True)
+    base = [step(b, items) for b in batches]
+    base_grads = _grads(model)
+    model.zero_grad(set_to_none = True)
+    lm.layer_major_stats(reset = True)
+    results, why = lm.run_layer_major(_layers(model), [functools.partial(step, b, items) for b in batches], model = model)
+    assert why is None, why
+    stats = lm.layer_major_stats()
+    assert (stats["windows"], stats["aborts"]) == (1, 0), stats
+    assert all(torch.equal(a, b) for a, b in zip(base, results))
+    grads = _grads(model)
+    assert base_grads.keys() == grads.keys()
+    for k in base_grads:
+        assert torch.equal(base_grads[k], grads[k]), k

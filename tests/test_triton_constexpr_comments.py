@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Every tl.constexpr parameter of an unsloth_zoo Triton kernel (vendored code excluded) says what it is on its own line, and no
-kernel takes a per-call size (rows, tokens, sequence length, batch) as a constexpr: each distinct
-constexpr value compiles a new kernel, so a size that changes per call recompiles per call."""
 
 import ast
 import io
@@ -10,10 +7,8 @@ import pathlib
 import tokenize
 
 ROOT = pathlib.Path(__file__).resolve().parents[1] / "unsloth_zoo"
-# Vendored upstream kernels (fla, vllm) keep their upstream source.
 SKIP_DIRS = {"_vendored", "__pycache__"}
 KERNEL_DECORATORS = {"jit", "autotune", "heuristics"}
-# Names that only ever mean a per-call size in this codebase.
 PER_CALL_NAMES = {
     "M",
     "T",
@@ -31,7 +26,7 @@ PER_CALL_NAMES = {
 
 
 def _dotted(node):
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):  # quoted annotation
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     parts = []
     while isinstance(node, ast.Attribute):
@@ -45,14 +40,13 @@ def _dotted(node):
 def _is_kernel_decorator(node):
     name = _dotted(node.func if isinstance(node, ast.Call) else node)
     last = name.split(".")[-1]
-    # jit_any_alignment(...) / _jit_any_alignment: triton.jit wrappers with specialization options.
+    # jit_any_alignment and its like are triton.jit wrappers.
     return (last in KERNEL_DECORATORS and (name.startswith("triton") or name == last)) or last.lstrip(
         "_"
     ).startswith("jit_")
 
 
 def _kernels(tree):
-    """FunctionDefs decorated as Triton kernels, or wrapped as `k = triton.jit(f)`."""
     # Keyed by node: two factories may each define a kernel with the same name.
     defs = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
     found = {id(n): n for n in defs if any(_is_kernel_decorator(d) for d in n.decorator_list)}
@@ -87,7 +81,7 @@ def _files():
 
 
 def test_finds_kernels():
-    # Guards the walk itself: a refactor that hides every kernel would pass the checks below vacuously.
+    # A walk that finds no kernels would pass the checks below vacuously.
     params = [p for path in _files() for p in _constexpr_params(path)]
     assert len(params) > 150
     assert {path.name for path in _files()} >= {"moe_routed.py", "fused_linear.py", "mxfp4_gemm.py"}

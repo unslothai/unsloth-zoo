@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Upstream slice breaks dynamic Inductor backward (pytorch issue 198553, torch <= 2.13)."""
 
@@ -47,7 +34,9 @@ for mt in ("deepseek_v4", "llama"):
     generated = open(path, encoding = "utf-8").read()
     where = generated.find("def apply_rotary_pos_emb(")
     out[mt] = generated[:where].rsplit("\n@", 1)[-1].strip() if where != -1 else None
-    out[mt + "_split"] = "x.split([x.shape[-1] - rope_dim, rope_dim]" in generated[where:where + 2000]
+    # The rewrite's split, or transformers 5.27's own split of the same slice.
+    out[mt + "_split"] = any(split in generated[where:where + 2000] for split in (
+        "x.split([x.shape[-1] - rope_dim, rope_dim]", "x.split([x.shape[-1] - rotary_dim, rotary_dim]"))
     out[mt + "_path"] = path
 
 if torch.cuda.is_available() and os.environ.get("UNSLOTH_ZOO_DISABLE_GPU_INIT") != "1":

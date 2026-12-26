@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
 import subprocess
@@ -30,7 +17,7 @@ def _minor():
 
 
 def _node():
-    return types.SimpleNamespace(get_device = lambda: torch.device("cpu"))
+    return types.SimpleNamespace(get_device = lambda: torch.device("cpu"), is_reduction = lambda: False)
 
 
 def test_combo_kernel_grouping_skipped_only_under_determinism():
@@ -53,7 +40,15 @@ def test_compile_options_unchanged():
     from unsloth_zoo.temporary_patches.common import get_torch_compile_options
     options = get_torch_compile_options(combo_kernels = True)
     assert options.get("combo_kernels") is True
-    assert options.get("benchmark_combo_kernel") is True
+    assert options.get("benchmark_combo_kernel") is (torch.version.hip is None)
+
+
+def test_combo_benchmark_off_only_on_rocm(monkeypatch):
+    from unsloth_zoo.temporary_patches.common import get_torch_compile_options
+    monkeypatch.setattr(torch.version, "hip", "7.1.0", raising = False)
+    assert get_torch_compile_options(combo_kernels = True).get("benchmark_combo_kernel") is False
+    monkeypatch.setattr(torch.version, "hip", None, raising = False)
+    assert get_torch_compile_options(combo_kernels = True).get("benchmark_combo_kernel") is True
 
 
 _ROPE = textwrap.dedent('''

@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""transformers 5.26 Qwen4 QSA: blocked indexer scoring selects like stock; sparse attend matches the dense mask."""
 import os
 
 import pytest
@@ -84,7 +70,6 @@ def test_chunked_indexer_selects_like_stock(patched, monkeypatch, packed):
         same = indexer(hidden, pe, mask)
         assert zoo.QWEN4_QSA_TOPK_STATS["chunked"] == before["chunked"]
         torch.testing.assert_close(same, want, rtol = 0, atol = 0)
-        # 64-row blocks, last one ragged.
         monkeypatch.setattr(zoo, "_TOPK_SCORE_BYTES", 1)
         got = indexer(hidden, pe, mask)
     assert zoo.QWEN4_QSA_TOPK_STATS["chunked"] == before["chunked"] + 1
@@ -93,8 +78,23 @@ def test_chunked_indexer_selects_like_stock(patched, monkeypatch, packed):
     torch.testing.assert_close(got.sort(-1).values, want.sort(-1).values, rtol = 0, atol = 0)
 
 
+def test_compiled_indexer_keeps_the_chunked_path(patched, monkeypatch):
+    indexer, hidden, pe, mask = _indexer_inputs(_config(), seq = 203)
+    select, calls = zoo._qsa_topk_select_rows, []
+    monkeypatch.setattr(zoo, "_TOPK_SCORE_BYTES", 1)
+    monkeypatch.setattr(zoo, "_qsa_topk_select_rows",
+                        torch.compiler.disable(lambda *args: calls.append(args[6]) or select(*args)))
+    torch._dynamo.reset()
+    with torch.no_grad():
+        want = indexer(hidden, pe, mask)
+        assert calls == [64]
+        got = torch.compile(indexer, backend = "eager")(hidden, pe, mask)
+    torch._dynamo.reset()
+    assert calls == [64, 64]
+    torch.testing.assert_close(got.sort(-1).values, want.sort(-1).values, rtol = 0, atol = 0)
+
+
 def test_chunked_rows_bound_the_score_tensor(patched):
-    # 32K tokens, 4 heads x 8192 groups: 2048-row blocks (256 MiB) instead of 4 GiB; 2K stays stock.
     assert zoo._qsa_topk_rows(1, 32768, 4, 8192) == 2048
     assert zoo._qsa_topk_rows(1, 2048, 4, 512) == 0
 
@@ -148,7 +148,7 @@ def test_config_output_attentions_keeps_eager_weights(patched, monkeypatch):
 
 
 def test_no_kernel_card_takes_torch_path_only_when_dense_scores_cannot_fit(patched, monkeypatch):
-    # No sparse kernel, 14 GiB free, 16 heads: 8K scores (4 GiB) stay dense, 16K (16 GiB) go torch.
+    # No sparse kernel: 8K scores (4 GiB) fit in 14 GiB free, 16K (16 GiB) do not.
     import types as _types
     from unsloth_zoo import sparse_attention
 
@@ -176,7 +176,7 @@ def _attention_case(seq = 41):
 
 
 class _CudaLike:
-    # Dynamo reads Tensor.is_cuda from tensor metadata, so a patched property does not reach compiled code.
+    # Dynamo reads is_cuda from tensor metadata, so a patched property misses compiled code.
     is_cuda = True
 
     def __init__(self, tensor):
@@ -187,7 +187,6 @@ class _CudaLike:
 
 
 def _simulated_card(monkeypatch, free_bytes):
-    """No sparse kernel, a CUDA activation, `free_bytes()` free on the card."""
     from unsloth_zoo import sparse_attention
 
     selector = zoo._qsa_topk_sparse_ok
@@ -200,7 +199,7 @@ def _simulated_card(monkeypatch, free_bytes):
 
 @pytest.mark.parametrize("free_gib,grad,sparse", [(40, False, True), (50, False, False), (50, True, True), (60, True, False)])
 def test_dense_budget_counts_math_sdpa_peak(patched, monkeypatch, free_gib, grad, sparse):
-    # 16K x 16 heads: 16 GiB of fp32 scores; math SDPA peaks at 3x (48 GiB), 3.5x under grad (56 GiB).
+    # 16K x 16 heads is 16 GiB of fp32 scores; math SDPA peaks at 3x, 3.5x under grad.
     import types as _types
     from unsloth_zoo import sparse_attention
 
@@ -224,7 +223,7 @@ def test_free_bytes_respects_per_process_fraction(monkeypatch):
 
 @pytest.mark.parametrize("free_bytes,sparse", [(1 << 40, False), (1, True)])
 def test_compiled_forward_asks_the_card(patched, monkeypatch, free_bytes, sparse):
-    # No size is safe to assume under memory pressure, so a compiled forward probes too (one graph break).
+    # No size is safe under memory pressure, so a compiled forward probes too (one graph break).
     _simulated_card(monkeypatch, lambda: free_bytes)
     probes = []
     free_device_bytes = zoo._free_device_bytes
@@ -268,7 +267,6 @@ def test_checkpoint_recompute_reuses_the_forward_choice(patched, monkeypatch, fo
 
 @pytest.mark.parametrize("compiled", [False, True])
 def test_checkpointed_forwards_before_one_backward_keep_their_own_choice(patched, monkeypatch, compiled):
-    # GRPO scores several same-shape chunks before one backward; the card fills up between them.
     from torch.utils.checkpoint import checkpoint
 
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "torch")
@@ -284,7 +282,7 @@ def test_checkpointed_forwards_before_one_backward_keep_their_own_choice(patched
     torch._dynamo.reset()
     run = torch.compile(block, backend = "eager") if compiled else block
 
-    # Each chunk's rotary tables come from the model forward, outside the layer checkpoint.
+    # Rotary tables come from the model forward, outside the layer checkpoint.
     chunks = [rotary(hidden, positions) for _ in range(2)]
     want, = torch.autograd.grad(sum(block(hidden, *c).square().mean() for c in chunks), hidden)
     before = zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0)
@@ -293,7 +291,6 @@ def test_checkpointed_forwards_before_one_backward_keep_their_own_choice(patched
     second = checkpoint(run, hidden, *chunks[1], use_reentrant = False)
     free[0] = 1 << 40
     got, = torch.autograd.grad(first.square().mean() + second.square().mean(), hidden)
-    # Dense first chunk, sparse second chunk: its forward plus its recompute.
     assert zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0) - before == 2
     torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-6)
 
@@ -305,13 +302,12 @@ def test_small_working_sets_are_probed(patched, monkeypatch):
 
 
 def test_strict_recompute_detected_on_this_torch(patched):
-    # Drift guard: if torch renames its non-reentrant recompute hook, every recompute replays (safe, no fallback).
     assert zoo._STRICT_RECOMPUTE_DETECTED and zoo._detect_strict_recompute()
 
 
 @pytest.mark.parametrize("detected", [None, False, True])
 def test_first_call_inside_a_checkpoint_saves_what_recompute_saves(patched, monkeypatch, detected):
-    # The decision must not run a checkpoint of its own under the enclosing checkpoint's hooks.
+    # The decision must not run its own checkpoint under the enclosing checkpoint's hooks.
     from torch.utils.checkpoint import checkpoint
 
     monkeypatch.setattr(zoo, "_STRICT_RECOMPUTE_DETECTED", detected)
@@ -338,10 +334,76 @@ def test_reentrant_recompute_may_fall_back_to_sparse(patched, monkeypatch, reent
     want, = torch.autograd.grad(block(hidden).square().mean(), hidden)
     before = zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0)
     out = checkpoint(block, hidden, use_reentrant = reentrant)
-    free[0] = 1  # dense no longer fits by backward
+    free[0] = 1
     hidden.grad = None
     out.square().mean().backward()  # use_reentrant=True rejects autograd.grad
     got = hidden.grad
     # Non-reentrant must replay dense; reentrant rebuilds the graph and takes the sparse path.
     assert zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0) - before == (1 if reentrant else 0)
     torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-6)
+
+
+class _LargestOutput(torch.utils._python_dispatch.TorchDispatchMode):
+
+    def __init__(self):
+        super().__init__()
+        self.numel = 0
+
+    def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+        out = func(*args, **(kwargs or {}))
+        for t in torch.utils._pytree.tree_leaves(out):
+            if isinstance(t, torch.Tensor) and t.is_floating_point():
+                self.numel = max(self.numel, t.numel())
+        return out
+
+
+@pytest.mark.parametrize("batch", [1, 2, 3])
+def test_chunked_indexer_batches_select_like_stock(patched, monkeypatch, batch):
+    config = _config()
+    indexer, hidden, pe, mask = _indexer_inputs(config, seq = 203, batch = batch)
+    stock = zoo._topk_reference(indexer, "indexer")
+    with torch.no_grad():
+        want = stock(indexer, hidden, pe, mask)
+        monkeypatch.setattr(zoo, "_TOPK_SCORE_BYTES", 1)
+        got = indexer(hidden, pe, mask)
+    torch.testing.assert_close(got.sort(-1).values, want.sort(-1).values, rtol = 0, atol = 0)
+
+
+@pytest.mark.parametrize("batch", [1, 2, 3])
+def test_row_block_scores_do_not_copy_keys_per_row(batch):
+    # matmul with k unsqueezed per row copies keys per query row, on CPU even for B = 1.
+    seq, heads, head_dim, group_size, rows = 512, 2, 64, 4, 64
+    groups = seq // group_size
+    torch.manual_seed(0)
+    q = torch.randn(batch, seq, heads, head_dim, dtype = torch.bfloat16)
+    k = torch.randn(batch, groups, head_dim, dtype = torch.bfloat16)
+    counts = torch.arange(1, seq + 2).expand(batch, -1).contiguous()
+    with _LargestOutput() as mode:
+        zoo._qsa_topk_select_rows(q, k, counts, 64, group_size, head_dim, rows, modeling.select_topk_indices)
+    assert mode.numel <= batch * rows * heads * groups, (mode.numel, batch * rows * heads * groups)
+
+
+def test_einsum_indexer_source_still_installs(patched, monkeypatch, tmp_path):
+    import importlib.util
+    import inspect
+    import sys
+
+    matmul = "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))"
+    einsum = 'scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())'
+    source = inspect.getsource(modeling)
+    if matmul not in source:
+        assert einsum in source
+        return
+    # The install accepts only forwards defined under transformers/models/qwen4*/.
+    folder = tmp_path / "transformers" / "models" / "qwen4_exp"
+    folder.mkdir(parents = True)
+    path = folder / "modeling_qwen4_exp_einsum.py"
+    path.write_text(source.replace(matmul, einsum))
+    spec = importlib.util.spec_from_file_location("transformers.models.qwen4_exp._unsloth_einsum_copy", path)
+    copy = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, copy)
+    spec.loader.exec_module(copy)
+    monkeypatch.setattr(zoo, "_TOPK_REFERENCE", dict(zoo._TOPK_REFERENCE))
+    zoo._patch_qwen4_topk_qsa(copy, "Qwen4Exp")
+    assert copy.Qwen4ExpTextQSAIndexer.forward is zoo.qwen4_topk_indexer_forward
+    assert copy.Qwen4ExpTextAttention.forward is zoo.qwen4_topk_attention_forward

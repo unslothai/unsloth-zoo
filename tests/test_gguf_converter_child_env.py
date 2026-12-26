@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests the GGUF converter child's gguf resolution (unsloth 3581): child environment, requirement scan, candidate ranking and failure diagnosis; no network or GPU."""
 
 from __future__ import annotations
 
@@ -47,7 +32,6 @@ def mod():
 
 
 def _make_gguf_py(root, *, package=True, symbols=(), version=None):
-    """`symbols` are module-level names defined in gguf/__init__.py."""
     root = Path(root)
     gguf_py = root / "gguf-py"
     if package:
@@ -162,7 +146,6 @@ def test_try_guarded_requirements_are_advisory(mod):
 
 
 def test_type_checking_imports_are_advisory(mod):
-    """A TYPE_CHECKING branch never executes, so its imports are advisory."""
     source = (
         b"from typing import TYPE_CHECKING\n"
         b"if TYPE_CHECKING:\n"
@@ -179,7 +162,6 @@ def test_type_checking_imports_are_advisory(mod):
         assert "gguf.future.TypeOnly" in advisory, test
         assert not certain, test
 
-    # The ELSE branch really runs, so it stays certain.
     source = (
         b"if TYPE_CHECKING:\n"
         b"    from gguf.future import TypeOnly\n"
@@ -190,7 +172,6 @@ def test_type_checking_imports_are_advisory(mod):
     assert "gguf.vocab.Real" in certain
     assert "gguf.future.TypeOnly" in advisory
 
-    # An ordinary guard runs AT MOST ONE branch, so neither is certain.
     source = b"import os\nif os.environ.get('X'):\n    from gguf.vocab import Real\n"
     certain, advisory = mod._gguf_requirements_from_source(source)
     assert "gguf.vocab.Real" not in certain
@@ -207,7 +188,6 @@ def test_type_checking_imports_are_advisory(mod):
     assert not certain, certain
     assert {"gguf.vocab.WindowsOnly", "gguf.vocab.PosixOnly"} <= set(advisory)
 
-    # The TEST is evaluated either way, so a gguf symbol inside it stays certain.
     source = b"import gguf\nif gguf.HAS_FEATURE:\n    X = 1\n"
     certain, _ = mod._gguf_requirements_from_source(source)
     assert "gguf.HAS_FEATURE" in certain, certain
@@ -234,7 +214,6 @@ def test_conversion_package_is_scanned_only_when_imported(mod, tmp_path):
     certain, _ = mod._converter_gguf_requirements(str(package_entry))
     assert "gguf.vocab.MistralTokenizerType" in certain
 
-    # A monolith entrypoint does not import conversion/, so it places no requirement on it.
     monolith_entry = tmp_path / "monolith_entry.py"
     monolith_entry.write_text("import gguf\n")
     certain, _ = mod._converter_gguf_requirements(str(monolith_entry))
@@ -243,7 +222,6 @@ def test_conversion_package_is_scanned_only_when_imported(mod, tmp_path):
 
 
 def _make_conversion_tree(tmp_path):
-    """An entrypoint plus a conversion/ package shaped like llama.cpp's own."""
     conversion = tmp_path / "conversion"
     conversion.mkdir()
     (conversion / "__init__.py").write_text(textwrap.dedent("""
@@ -276,7 +254,6 @@ def test_only_this_architectures_conversion_module_is_a_certain_requirement(mod,
     )
     assert "gguf.MODEL_ARCH.GEMMA3" in certain
     assert "gguf.Metadata" in certain, "conversion/base.py is imported eagerly"
-    # Another architecture's module is advisory only.
     assert "gguf.MODEL_ARCH.AFMOE" not in certain
     assert "gguf.MODEL_ARCH.AFMOE" in advisory
 
@@ -290,7 +267,6 @@ def test_an_mmproj_architecture_resolves_through_the_mmproj_map(mod, tmp_path):
 
 
 def test_an_unknown_architecture_scopes_to_the_eager_modules_only(mod, tmp_path):
-    """An unknown architecture scopes to the eager modules only."""
     entry = _make_conversion_tree(tmp_path)
     for architecture in (None, "SomethingNobodySupports"):
         certain, advisory = mod._converter_gguf_requirements(str(entry), architecture)
@@ -303,10 +279,8 @@ def test_an_unknown_architecture_scopes_to_the_eager_modules_only(mod, tmp_path)
 def test_an_unrelated_missing_architecture_does_not_switch_converters(
     mod, tmp_path, monkeypatch,
 ):
-    """unsloth 3581: a gguf-py that is behind only on an architecture nobody is converting must leave the requested converter and environment untouched."""
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(tmp_path / "absent"))
     entry = _make_conversion_tree(tmp_path)
-    # MODEL_ARCH knows GEMMA3 but not AFMOE, and AFMOE is not in this export's path.
     _make_gguf_py(
         tmp_path, symbols=("Metadata",), version="0.19.0",
     )
@@ -328,7 +302,6 @@ def test_an_unrelated_missing_architecture_does_not_switch_converters(
 def test_a_missing_architecture_on_this_path_still_switches(
     mod, tmp_path, monkeypatch, capsys,
 ):
-    """When gguf-py cannot satisfy the architecture being converted, falling back to another converter is correct."""
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(tmp_path / "absent"))
     monkeypatch.setattr(mod, "_installed_gguf_tree", lambda *args, **kwargs: None)
     entry = _make_conversion_tree(tmp_path)
@@ -347,7 +320,6 @@ def test_a_missing_architecture_on_this_path_still_switches(
         str(entry), sys.executable, "Gemma3ForCausalLM",
     )
     assert chosen == str(sibling)
-    # The announcement names the symbol that stopped this export's own module.
     announced = capsys.readouterr().out
     assert "gguf.MODEL_ARCH.GEMMA3" in announced
     assert "gguf.MODEL_ARCH.AFMOE" not in announced
@@ -356,7 +328,6 @@ def test_a_missing_architecture_on_this_path_still_switches(
 def test_the_diagnosis_names_the_symbol_that_actually_stopped_the_import(
     mod, tmp_path, monkeypatch,
 ):
-    """Scoped requirements name the real blocker, not three irrelevant symbols."""
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(tmp_path / "absent"))
     entry = _make_conversion_tree(tmp_path)
     pkg = tmp_path / "gguf-py" / "gguf"
@@ -377,7 +348,6 @@ def test_the_diagnosis_names_the_symbol_that_actually_stopped_the_import(
 
 
 def test_probe_reports_the_tree_the_entrypoint_would_self_locate(mod, tmp_path):
-    """The probe resolves gguf through the entrypoint's own sibling gguf-py."""
     gguf_py = _make_gguf_py(tmp_path, symbols=("Present",), version="0.17.1")
     entry = tmp_path / "convert_hf_to_gguf.py"
     entry.write_text("import gguf\n")
@@ -395,7 +365,6 @@ def test_probe_reports_the_tree_the_entrypoint_would_self_locate(mod, tmp_path):
 
 
 def test_probe_ignores_json_it_did_not_write(mod, tmp_path):
-    """Foreign JSON on the child's stdout must not be read as the probe report."""
     gguf_py = _make_gguf_py(tmp_path, symbols=("Present",))
     entry = tmp_path / "convert_hf_to_gguf.py"
     (gguf_py / "gguf" / "__init__.py").write_text(
@@ -415,7 +384,6 @@ def test_probe_ignores_json_it_did_not_write(mod, tmp_path):
 
 
 def test_probe_returns_none_when_only_foreign_json_is_printed(mod):
-    """No report of ours means None, and the resolver leaves the request alone."""
     completed = types.SimpleNamespace(stdout = '{}\n{"missing": []}\n', returncode = 0)
     with mock.patch.object(mod.subprocess, "run", return_value = completed):
         assert mod._probe_child_gguf(sys.executable, dict(os.environ), ("gguf.X",)) is None
@@ -429,7 +397,6 @@ def test_probe_reports_an_unimportable_gguf(mod, tmp_path):
     env["PYTHONNOUSERSITE"] = "1"
     report = mod._probe_child_gguf(sys.executable, env, ("gguf.Thing",), str(entry))
     assert report is not None
-    # Absent or present, what matters is that the probe always returns a report.
     assert "missing" in report
 
 
@@ -473,7 +440,6 @@ def test_candidates_offer_the_checkouts_own_converter_last(mod, tmp_path, monkey
 
     candidates = mod._gguf_candidate_converters(str(entry))
     assert candidates[-1][0] == str(tmp_path / "convert_hf_to_gguf.py")
-    # Never offer the requested converter back as its own fallback.
     assert [c for c, _, _ in candidates[1:]].count(str(entry)) == len(candidates) - 2
 
 
@@ -491,7 +457,6 @@ def test_resolver_leaves_a_consistent_install_alone(mod, tmp_path, monkeypatch):
 
 
 def test_resolver_falls_back_to_the_co_versioned_converter(mod, tmp_path, monkeypatch, capsys):
-    """A newer downloaded entrypoint with an older sibling gguf-py falls back to the checkout's co-versioned converter sitting beside it."""
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(tmp_path / "absent"))
     monkeypatch.setattr(mod, "_installed_gguf_tree", lambda *args, **kwargs: None)
     _make_gguf_py(tmp_path, symbols=("Metadata",), version="0.17.1")
@@ -507,7 +472,6 @@ def test_resolver_falls_back_to_the_co_versioned_converter(mod, tmp_path, monkey
 
 
 def test_resolver_pins_a_satisfying_gguf_py_from_elsewhere(mod, tmp_path, monkeypatch):
-    """With no sibling tree, the installed bundle's satisfying tree is pinned."""
     bundle = tmp_path / "bundle"
     bundle_gguf_py = _make_gguf_py(bundle, symbols=("Metadata", "SafetensorsLocal"))
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(bundle))
@@ -530,7 +494,6 @@ def test_resolver_pins_a_satisfying_gguf_py_from_elsewhere(mod, tmp_path, monkey
 
 
 def test_resolver_does_not_move_for_an_advisory_miss_only(mod, tmp_path, monkeypatch):
-    """An advisory-only miss must not switch a working install onto an older converter."""
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(tmp_path / "absent"))
     _make_gguf_py(tmp_path, symbols=("Metadata",), version="0.17.1")
     (tmp_path / "convert_hf_to_gguf.py").write_text("import gguf\nX = gguf.Metadata\n")
@@ -544,7 +507,7 @@ def test_resolver_does_not_move_for_an_advisory_miss_only(mod, tmp_path, monkeyp
 def test_the_best_candidate_wins_not_the_first_that_clears_the_certain_bar(
     mod, tmp_path, monkeypatch,
 ):
-    """A candidate can clear every certain name yet fail on an advisory one that runs in practice, so the best candidate must win, not the first."""
+    """The best candidate must win, not the first, since advisory names can run in practice."""
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(tmp_path / "absent"))
     conversion = tmp_path / "conversion"
     conversion.mkdir()
@@ -552,7 +515,6 @@ def test_the_best_candidate_wins_not_the_first_that_clears_the_certain_bar(
         'from .base import ModelBase\nTEXT_MODEL_MAP = {"L": "llama"}\n'
         'MMPROJ_MODEL_MAP = {}\n'
     )
-    # Certain (module scope) and advisory (function scope) in the same module.
     (conversion / "base.py").write_text(
         "import gguf\n"
         "CERTAIN = gguf.Metadata\n"
@@ -565,9 +527,7 @@ def test_the_best_candidate_wins_not_the_first_that_clears_the_certain_bar(
         "from conversion import get_model_class\nimport gguf\nE = gguf.OnlyNew\n"
     )
 
-    # Missing a certain name, so candidate 0 is out.
     _make_gguf_py(tmp_path, symbols=("Metadata",))
-    # Clears every certain name but not the advisory one.
     plausible = tmp_path / "plausible"
     _make_gguf_py(plausible, symbols=("Metadata", "OnlyNew"))
     coversioned = tmp_path / "coversioned"
@@ -606,7 +566,6 @@ def test_resolver_keeps_the_request_when_nothing_satisfies_it(mod, tmp_path, mon
     "ModuleNotFoundError: No module named 'gguf'",
 ])
 def test_skew_signatures_are_recognised(mod, text):
-    """These name a gguf module outright, so no requirement list is needed."""
     assert mod._looks_like_gguf_skew(text) is True
 
 
@@ -620,7 +579,7 @@ def test_unrelated_failures_are_not_diagnosed_as_skew(mod, text):
     assert mod._looks_like_gguf_skew(text) is False
 
 
-# A bare attribute error names the class but not the package, so it counts as gguf skew only when the class is one the converter asked gguf for.
+# A bare attribute error is gguf skew only if the converter asked gguf for that class.
 _ARCH_ATTRIBUTE_ERROR = (
     "AttributeError: type object 'MODEL_ARCH' has no attribute 'GEMMA4'\n"
     "  gguf.MODEL_ARCH.GEMMA4"
@@ -634,7 +593,7 @@ def test_an_attribute_error_on_a_required_gguf_class_is_skew(mod):
 
 
 def test_an_attribute_error_on_a_model_side_class_is_not_skew(mod):
-    """`gguf` appears in every failure's output, so a model-side AttributeError must not be diagnosed as gguf version skew."""
+    """`gguf` appears in every failure's output, so it is no evidence of version skew."""
     text = (
         "INFO:gguf.gguf_writer:gguf: This GGUF file is for Little Endian only\n"
         "AttributeError: type object 'Gemma3Config' has no attribute 'rope_local'"
@@ -668,18 +627,16 @@ def test_report_summary_handles_every_shape(mod):
     assert mod._gguf_report_summary(None, ()) == "reason unknown"
     assert "not importable" in mod._gguf_report_summary({"error": "ImportError: x"}, ())
     assert mod._gguf_report_summary({"missing": ["gguf.A"]}, ["gguf.B"]) == "missing gguf.B"
-    # Only the blocking subset is named.
     assert mod._gguf_report_summary({"missing": ["gguf.A"]}, ()) == "reason unknown"
     assert mod._gguf_report_summary({"missing": []}, ()) == "reason unknown"
 
 
 
 def test_every_converter_launch_passes_an_explicit_env(mod):
-    """A launch site without env= silently reintroduces the bug."""
     import inspect
     source = inspect.getsource(mod.convert_to_gguf)
     assert "_resolve_converter_and_gguf(" in source
-    runs = [line for line in source.splitlines() if "subprocess.run(command" in line]
+    runs = [line for line in source.splitlines() if "subprocess.run(command" in line or "_run_at_full_speed(command" in line]
     assert runs, "no converter launch found"
     assert source.count("env=_converter_child_env(_gguf_py_pin)") == len(runs)
     # Built at launch time, never frozen at preflight time.
@@ -691,7 +648,6 @@ def test_failure_path_attaches_the_diagnosis(mod):
     source = inspect.getsource(mod.convert_to_gguf)
     assert "_looks_like_gguf_skew(" in source
     assert "_gguf_skew_diagnosis(" in source
-    # The requirement list keeps a model-side AttributeError out of the skew advice.
     assert "_looks_like_gguf_skew(captured)" not in source
 
 
@@ -701,7 +657,7 @@ _MODEL = Path(os.environ.get("UNSLOTH_TEST_GGUF_MODEL") or os.devnull)
 
 
 def _staged(root, name):
-    # An unreadable parent raises EACCES; at module scope that would fail collection of the whole file instead of skipping this one test.
+    # An unreadable parent raises EACCES, which at module scope would fail collection of the whole file.
     try:
         return (root / name).is_file()
     except OSError:
@@ -713,7 +669,6 @@ def _staged(root, name):
     reason="set UNSLOTH_TEST_LLAMACPP_DIR and UNSLOTH_TEST_GGUF_MODEL to run this",
 )
 def test_end_to_end_conversion_survives_a_stale_ambient_gguf(mod, tmp_path, monkeypatch):
-    """With the bundle's gguf tree pinned, a stale gguf on PYTHONPATH must not decide the child's import."""
     import shutil
 
     scripts = tmp_path / "scripts"
@@ -740,12 +695,11 @@ def test_end_to_end_conversion_survives_a_stale_ambient_gguf(mod, tmp_path, monk
     )
     assert files and Path(files[0]).is_file()
     assert Path(files[0]).stat().st_size > 1024 * 1024
-    # The stale tree stays first on the parent's PYTHONPATH, so success can only have come from the pin.
+    # The stale tree stays on PYTHONPATH, so success can only have come from the pin.
     assert os.environ["PYTHONPATH"] == str(stale / "gguf-py")
 
 
 def test_the_preflight_returns_a_pin_not_a_frozen_environment(mod, tmp_path, monkeypatch):
-    """The preflight returns a directory or None, never a frozen environment."""
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(tmp_path / "absent"))
     _make_gguf_py(tmp_path, symbols=("Metadata",))
     entry = tmp_path / "unsloth_convert_hf_to_gguf.py"
@@ -758,7 +712,6 @@ def test_the_preflight_returns_a_pin_not_a_frozen_environment(mod, tmp_path, mon
 def test_the_installed_gguf_wheel_is_used_when_the_sibling_tree_is_too_old(
     mod, tmp_path, monkeypatch, capsys,
 ):
-    """An installed gguf wheel newer than the sibling tree must be pinned, keeping the newer converter rather than dropping to an older one."""
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(tmp_path / "absent"))
     wheel = _make_gguf_py(tmp_path / "site-packages", symbols=("Metadata", "SafetensorsLocal"))
     monkeypatch.setattr(mod, "_installed_gguf_tree", lambda *a, **kw: str(wheel))
@@ -772,14 +725,12 @@ def test_the_installed_gguf_wheel_is_used_when_the_sibling_tree_is_too_old(
 
     assert chosen == str(newer), "the newer converter must be kept"
     assert pin == str(wheel), pin
-    # Keeping the requested converter is not a fallback, so it is not announced.
     assert "Falling back" not in capsys.readouterr().out
 
 
 def test_the_installed_wheel_is_not_probed_when_the_request_already_works(
     mod, tmp_path, monkeypatch,
 ):
-    """The extra probe is a subprocess, and a working install must not pay for it."""
     called = {"hit": False}
     def _trap(*args, **kwargs):
         called["hit"] = True
@@ -787,7 +738,7 @@ def test_the_installed_wheel_is_not_probed_when_the_request_already_works(
     monkeypatch.setattr(mod, "_installed_gguf_tree", _trap)
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(tmp_path / "absent"))
 
-    # Uses its own sibling gguf-py, so the assertion does not depend on whatever `gguf` the developer's venv happens to ship.
+    # A sibling gguf-py keeps the result independent of the venv's installed gguf.
     _make_gguf_py(tmp_path, symbols=("GGUFWriter",))
 
     converter = tmp_path / "convert_hf_to_gguf.py"
@@ -799,12 +750,11 @@ def test_the_installed_wheel_is_not_probed_when_the_request_already_works(
 
 
 def test_installed_gguf_tree_reads_the_child_not_the_parent(mod, monkeypatch, tmp_path):
-    """The tree is what the child resolves with the sibling tree suppressed, returned only when a real gguf package sits inside it."""
     captured = {}
     tree = tmp_path / "site-packages"
     (tree / "gguf").mkdir(parents=True)
     (tree / "gguf" / "__init__.py").write_text("# gguf\n")
-    # A real one is on sys.path, and only a tree with that provenance is accepted.
+    # Only a tree that is on sys.path is accepted.
     monkeypatch.syspath_prepend(str(tree))
     # find_spec reads sys.modules first: cached gguf modules must be cleared or it gives None.
     monkeypatch.delitem(sys.modules, "gguf", raising = False)
@@ -829,7 +779,6 @@ def test_installed_gguf_tree_reads_the_child_not_the_parent(mod, monkeypatch, tm
 
 
 def test_signature_expressions_are_certain(mod):
-    """Defaults, decorators and annotations are evaluated while the module is imported, so gguf names in them are certain requirements."""
     source = (
         b"import gguf\n"
         b"@gguf.register\n"
@@ -855,7 +804,6 @@ def test_a_lambda_default_is_certain_and_its_body_is_not(mod):
 
 
 def test_postponed_annotations_are_not_evaluated(mod):
-    """PEP 563 annotations cost nothing at import time. A default still does."""
     source = (
         b"from __future__ import annotations\n"
         b"import gguf\n"
@@ -867,10 +815,7 @@ def test_postponed_annotations_are_not_evaluated(mod):
     assert "gguf.Result" not in certain
 
 
-# --- PEP 649: from 3.14 an annotation is deferred with no future import needed ---
-
 def test_an_annotation_is_deferred_on_314_without_the_future_import(mod, monkeypatch):
-    """On 3.14 the return annotation is never evaluated at import."""
     source = (
         b"import gguf\n"
         b"def convert(kind = gguf.NEW_KIND) -> gguf.Result:\n"
@@ -883,7 +828,6 @@ def test_an_annotation_is_deferred_on_314_without_the_future_import(mod, monkeyp
 
 
 def test_the_same_annotation_is_eager_on_313(mod, monkeypatch):
-    """Below 3.14 the annotation really does run at import."""
     source = (
         b"import gguf\n"
         b"def convert(kind = gguf.NEW_KIND) -> gguf.Result:\n"
@@ -907,7 +851,6 @@ def test_an_argument_annotation_is_deferred_on_314(mod, monkeypatch):
 
 
 def test_a_decorator_is_still_certain_on_314(mod, monkeypatch):
-    """PEP 649 defers annotations and nothing else."""
     source = (
         b"import gguf\n"
         b"@gguf.register\n"
@@ -920,7 +863,6 @@ def test_a_decorator_is_still_certain_on_314(mod, monkeypatch):
 
 
 def test_a_signature_under_a_try_is_still_advisory(mod):
-    """The try covers what is inside it, signature included."""
     source = (
         b"import gguf\n"
         b"try:\n"
@@ -935,7 +877,6 @@ def test_a_signature_under_a_try_is_still_advisory(mod):
 
 
 def _make_older_sibling_converter(tmp_path, *, maps_the_architecture, mmproj_only = False):
-    """A checkout's own package-based converter, co-versioned with the sibling gguf-py."""
     conversion = tmp_path / "conversion"
     conversion.mkdir(exist_ok = True)
     mapped = '"Gemma3ForCausalLM": "gemma",' if maps_the_architecture else ""
@@ -963,7 +904,6 @@ def _make_older_sibling_converter(tmp_path, *, maps_the_architecture, mmproj_onl
 def test_a_fallback_that_cannot_convert_this_architecture_is_not_taken(
     mod, tmp_path, monkeypatch, capsys,
 ):
-    """A candidate that misses nothing certain but cannot convert this architecture at all must not be substituted in."""
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(tmp_path / "absent"))
     monkeypatch.setattr(mod, "_installed_gguf_tree", lambda *args, **kwargs: None)
     _make_gguf_py(tmp_path, symbols = ("Metadata",), version = "0.17.1")
@@ -981,7 +921,6 @@ def test_a_fallback_that_cannot_convert_this_architecture_is_not_taken(
 def test_a_fallback_that_does_map_this_architecture_is_still_taken(
     mod, tmp_path, monkeypatch, capsys,
 ):
-    """The control: the same shape with the architecture mapped is still chosen."""
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(tmp_path / "absent"))
     monkeypatch.setattr(mod, "_installed_gguf_tree", lambda *args, **kwargs: None)
     _make_gguf_py(tmp_path, symbols = ("Metadata",), version = "0.17.1")
@@ -997,7 +936,6 @@ def test_a_fallback_that_does_map_this_architecture_is_still_taken(
 
 
 def test_the_architecture_check_only_refuses_on_evidence(mod, tmp_path):
-    """Only a readable map without this architecture in it counts as a refusal."""
     monolith = tmp_path / "unsloth_convert_hf_to_gguf.py"
     monolith.write_text("import gguf\nX = gguf.Metadata\n")
     packaged = _make_older_sibling_converter(tmp_path, maps_the_architecture = False)
@@ -1010,8 +948,7 @@ def test_the_architecture_check_only_refuses_on_evidence(mod, tmp_path):
 
 
 def test_a_fallback_that_maps_this_architecture_in_the_wrong_half_is_refused(mod, tmp_path):
-    """The text and mmproj maps are not interchangeable: presence in only the other map must not approve a fallback;
-    asserted on the predicate since siblings share one package."""
+    """Text and mmproj maps are not interchangeable; siblings share one package, so test the predicate."""
     _make_older_sibling_converter(
         tmp_path, maps_the_architecture = True, mmproj_only = True
     )
@@ -1022,7 +959,6 @@ def test_a_fallback_that_maps_this_architecture_in_the_wrong_half_is_refused(mod
     assert mod._converter_maps_architecture(
         str(projector_only), "Gemma3ForCausalLM", {"MMPROJ_MODEL_MAP"}
     ) is True
-    # Both halves required, only one served: refused.
     assert mod._converter_maps_architecture(
         str(projector_only), "Gemma3ForCausalLM",
         {"TEXT_MODEL_MAP", "MMPROJ_MODEL_MAP"},
@@ -1030,7 +966,6 @@ def test_a_fallback_that_maps_this_architecture_in_the_wrong_half_is_refused(mod
 
 
 def test_the_required_halves_are_read_off_the_requested_converter(mod, tmp_path):
-    """The halves that architecture really has, not a guess."""
     _make_older_sibling_converter(tmp_path, maps_the_architecture = True)
     packaged = tmp_path / "convert_hf_to_gguf.py"
     assert mod._converter_architecture_maps(str(packaged), "Gemma3ForCausalLM") == {
@@ -1041,14 +976,10 @@ def test_the_required_halves_are_read_off_the_requested_converter(mod, tmp_path)
     monolith = tmp_path / "unsloth_convert_hf_to_gguf.py"
     monolith.write_text("import gguf\nX = gguf.Metadata\n")
     assert mod._converter_architecture_maps(str(monolith), "Gemma3ForCausalLM") == set()
-    # With nothing required, presence in either map still stands.
     assert mod._converter_maps_architecture(str(packaged), "Gemma3ForCausalLM") is True
 
 
-# --- the conversion halves this call really runs ---
-
 def _make_dual_mapped_tree(tmp_path):
-    """An architecture named by both maps, whose projector module needs a symbol the text module does not."""
     conversion = tmp_path / "conversion"
     conversion.mkdir()
     (conversion / "__init__.py").write_text(textwrap.dedent("""
@@ -1069,7 +1000,6 @@ def _make_dual_mapped_tree(tmp_path):
 
 
 def test_a_text_only_export_does_not_require_the_projector_module(mod, tmp_path):
-    """A text-only conversion never imports the projector module, so a symbol only that module names is not a certain requirement."""
     entry = _make_dual_mapped_tree(tmp_path)
     arch = "DualForConditionalGeneration"
 
@@ -1078,18 +1008,16 @@ def test_a_text_only_export_does_not_require_the_projector_module(mod, tmp_path)
     assert "gguf.OnlyTheProjectorNeedsThis" not in text_certain
     assert "gguf.OnlyTheProjectorNeedsThis" in text_advisory
 
-    # A VLM export runs both halves, so there it IS certain.
     vlm_certain, _ = mod._converter_gguf_requirements(str(entry), arch, True)
     assert "gguf.OnlyTheProjectorNeedsThis" in vlm_certain
     assert "gguf.MODEL_ARCH.DUAL" in vlm_certain
 
-    # Not knowing keeps today's answer: both count.
+    # An unknown VLM status counts both halves.
     unknown_certain, _ = mod._converter_gguf_requirements(str(entry), arch)
     assert unknown_certain == vlm_certain
 
 
 def test_a_text_only_fallback_is_not_rejected_for_lacking_a_projector_map(mod, tmp_path):
-    """For a text-only call, the text map alone is the half a fallback must serve."""
     entry = _make_dual_mapped_tree(tmp_path)
     arch = "DualForConditionalGeneration"
 
@@ -1114,7 +1042,6 @@ def test_a_text_only_fallback_is_not_rejected_for_lacking_a_projector_map(mod, t
 
 
 def test_the_conversion_is_resolved_after_the_vlm_downgrade(mod):
-    """The downgrade to text-only must happen BEFORE the resolver runs."""
     import ast, inspect
     tree = ast.parse(inspect.getsource(mod.convert_to_gguf))
     downgrade_line = resolve_line = None
@@ -1129,10 +1056,7 @@ def test_the_conversion_is_resolved_after_the_vlm_downgrade(mod):
     assert downgrade_line < resolve_line, "is_vlm is downgraded after the resolver ran"
 
 
-# --- A module-level `finally` runs on every path, so it is not guarded ---
-
 def test_a_module_level_finally_is_certain(mod):
-    """A `finally` runs on every path, so at module level its gguf names are certain."""
     certain, advisory = mod._gguf_requirements_from_source(
         b"import gguf\ntry:\n    pass\nfinally:\n    x = gguf.InFinally\n"
     )
@@ -1146,14 +1070,12 @@ def test_a_module_level_finally_is_certain(mod):
     ("else",      b"import gguf\ntry:\n    pass\nexcept Exception:\n    pass\nelse:\n    x = gguf.InElse\n", "gguf.InElse"),
 ])
 def test_the_other_try_parts_stay_advisory(mod, label, source, name):
-    """The finally change must not have widened: none of these three is certain."""
     certain, advisory = mod._gguf_requirements_from_source(source)
     assert name in advisory, label
     assert name not in certain, label
 
 
 def test_a_finally_inside_a_function_body_is_still_advisory(mod):
-    """The function body demotes first: a finally inside it never runs at import."""
     certain, advisory = mod._gguf_requirements_from_source(
         b"import gguf\ndef f():\n    try:\n        pass\n    finally:\n        x = gguf.InFnFinally\n"
     )

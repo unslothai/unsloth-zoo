@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fast_inference on Qwen4 MoE (qwen4_moe, Qwen4-35B-A3B): it shares weights through the Qwen4Exp path, and on a
-vLLM without the Qwen4 MoE architecture its config reaches vLLM as a Qwen4ExpConfig (hf_overrides callable), with the
-repo's tokenizer-compat/ tokenizer instead of the remote-code tiktoken one."""
 
 import json
 import os
@@ -97,8 +80,7 @@ def test_engine_args_keep_dict_overrides_inside_the_callable(tmp_path):
 
 
 def test_mtp_speculation_is_refused_on_the_qwen4_exp_alias(tmp_path):
-    # vLLM rewrites an MTP draft's config (Qwen4ExpMTP) before the target's hf_overrides callable, which then sees
-    # qwen4_moe and rebuilds the full Qwen4Exp model: the draft would be a second full model.
+    # vLLM rewrites an MTP draft config before hf_overrides, so the draft would be a second full model.
     repo = _repo(tmp_path)
     for method in ("mtp", "qwen4_exp_mtp"):
         with pytest.raises(NotImplementedError, match = "MTP"):
@@ -111,7 +93,7 @@ def test_mtp_speculation_is_refused_on_the_qwen4_exp_alias(tmp_path):
     for spec in ({"method": "suffix"}, {"method": "ngram", "num_speculative_tokens": 3}, None):
         q4.check_qwen4_moe_speculative(_cfg(), spec, OLD_VLLM)
     assert "hf_overrides" in q4.qwen4_moe_vllm_engine_args(_cfg(), repo, {"speculative_config": {"method": "suffix"}}, OLD_VLLM)
-    # load_vllm refuses before its LoRA depth probe, which builds the same draft.
+    # load_vllm must refuse before its LoRA depth probe, which builds the draft.
     source = open(os.path.join(os.path.dirname(q4.__file__), "vllm_utils.py"), encoding = "utf-8").read()
     check = source.index("check_qwen4_moe_speculative(config, user_speculative_config)")
     assert check < source.index("user_speculative_config = _resolve_speculative_depth(")
@@ -162,7 +144,7 @@ def test_config_rebuilt_as_qwen4_exp_with_the_same_fields():
 
 
 def test_training_and_vllm_models_have_identical_tensors():
-    """The alias is safe only because the transformers Qwen4Moe and Qwen4Exp classes hold the same tensors."""
+    """The alias is safe only because transformers Qwen4Moe and Qwen4Exp hold the same tensors."""
     transformers = pytest.importorskip("transformers")
     torch = pytest.importorskip("torch")
     if not hasattr(transformers, "Qwen4MoeForConditionalGeneration"):

@@ -1,39 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Triton grouped GEMMs over expert-sorted rows, for MoE training on float16 GPUs.
-
-torch._grouped_mm takes neither fp32 operands nor an fp32 output for fp16 operands, and
-off sm90 / sm100 it copies the offsets to the host. These kernels take per-expert row
-counts on device (no host sync), accumulate in fp32 and store in any dtype, so a gpt-oss
-down projection, whose outputs overflow fp16, runs on fp16 operands with an fp32 output.
-
-  grouped_linear(x, w, counts)   y[m] = x[m] @ w[e(m)].T     w: [E, N, K], rows sorted by expert
-    * x and w of one dtype: that dtype on the tensor cores (fp32: IEEE, no TF32);
-    * x fp32, w fp16: x rounded to fp16 in the kernel, or split hi + lo (two dots);
-    * backward: dX by the same kernel; an fp32 dY against an fp16 w is scaled per row by a
-      power of two before the fp16 rounding (no underflow of unscaled gradients, exact
-      unscale), single or hi + lo; dW by a per-expert reduction kernel, no atomics.
-No TMA, no warp specialization: plain tl.dot tiles.
-
-Backends: Triton lowers tl.dot to CUDA-core FMA on sm75 (T4: no mma.sync in the PTX, ~0.8
-TFLOPs against cuBLAS's ~43), so below sm80 the same calls run per-expert cuBLAS GEMMs over
-host row counts read once per MoE layer (`host` / Groups), fp16 operands with an fp32 output
-through torch.mm(out_dtype=float32) where torch has it. UNSLOTH_GPTOSS_FP16_GEMM=triton|cublas
-overrides the choice (backend=None); backend="triton" forces the kernel, which the generic MoE
-path (moe_utils, any bf16 / fp16 expert stack) uses on the GPUs its own gate picks."""
+"""Triton grouped GEMMs over expert-sorted rows, accumulating in fp32, for MoE training on float16 GPUs."""
 
 __all__ = [
     "Groups",
@@ -65,9 +32,9 @@ except Exception:  # pragma: no cover
 
 _DISABLED_REASON = None
 CALLS = {"gemm": 0, "wgrad": 0}
-# Generic MoE path (moe_utils.grouped_mm_triton): kernel launches, and self-check fallbacks to torch._grouped_mm.
+# Generic MoE path: kernel launches, and self-check fallbacks to torch._grouped_mm.
 GENERIC_CALLS = {"gemm": 0, "wgrad": 0, "fallback": 0}
-# Folded LoRA launches (generic_grouped_mm_lora): base + LoRA in one GEMM, and LoRA-only accumulates into an output.
+# LoRA launches: base + LoRA folded in one GEMM, and LoRA-only accumulates into an output.
 LORA_CALLS = {"fold": 0, "accumulate": 0}
 
 # A operand handling when x is fp32 and w is fp16 / bf16.
@@ -86,6 +53,7 @@ if triton is not None:
         E_POW2: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # num experts pow2 / tile M / N / K
         ENDS: tl.constexpr, GROUP_M: tl.constexpr = 0, EVEN_K: tl.constexpr = False,  # cumulative ends / L2 row-tile group / K % BLOCK_K == 0
         HAS_A2: tl.constexpr = False, ACC_IN: tl.constexpr = False, BLOCK_K2: tl.constexpr = 16,  # LoRA K segment / C += / K2 tile
+        SCALE_ACC: tl.constexpr = False,  # fp16 LoRA with |scale| > 1: scale the fp32 acc, not A2, so A2 cannot overflow
     ):
         # ENDS: COUNTS holds cumulative row ends. GROUP_M > 0: 1D grid, GROUP_M row tiles at a time (L2 reuse).
         # HAS_A2: a second K segment, C = A @ B + a2_scale * (A2 @ B2[e]) in one fp32 accumulator (K2 <= BLOCK_K2): a
@@ -168,8 +136,12 @@ if triton is not None:
                          mask = mask_m[:, None] & mask_k2[None, :], other = 0.0)
             b2 = tl.load(B2 + (e - E_LO).to(tl.int64) * stride_b2e + offs_k2[:, None] * stride_b2k
                          + offs_n[None, :] * stride_b2n, mask = mask_k2[:, None] & mask_n[None, :], other = 0.0)
-            a2 = (a2.to(tl.float32) * a2_scale).to(b2.dtype)
-            acc = tl.dot(a2, b2, acc)
+            if SCALE_ACC:
+                # fp16, |scale| > 1: scaling a2 can overflow fp16, so scale the fp32 acc.
+                acc = tl.dot(a2, b2, acc * (1.0 / a2_scale)) * a2_scale
+            else:
+                a2 = (a2.to(tl.float32) * a2_scale).to(b2.dtype)
+                acc = tl.dot(a2, b2, acc)
         if HAS_BIAS:
             bias = tl.load(BIAS + e.to(tl.int64) * stride_bias_e + offs_n, mask = mask_n, other = 0.0)
             acc += bias.to(tl.float32)[None, :]
@@ -249,9 +221,7 @@ def _pow2(n):
     return 1 << max(int(n) - 1, 0).bit_length()
 
 
-# UNSLOTH_GPTOSS_FP16_DOWN_OPERAND=auto: fp16 rounds x, W and dY to fp16 (dY per-row power-of-two scaled) with fp32
-# accumulate and output on tensor cores; fp32 is the exact loop math on CUDA-core FMA; auto picks fp16 for triton and
-# cublas.
+# UNSLOTH_GPTOSS_FP16_DOWN_OPERAND=auto: fp16 rounds x, W and dY to fp16; fp32 is the exact loop math.
 DOWN_OPERAND_AUTO = {"triton": "fp16", "cublas": "fp16"}
 
 
@@ -259,8 +229,7 @@ def use_cublas(device) -> bool:
     mode = os.environ.get("UNSLOTH_GPTOSS_FP16_GEMM", "auto")
     if mode in ("cublas", "triton"):
         return mode == "cublas"
-    # Measured on a gpt-oss-20b MoE layer fwd + bwd with torch 2.11 and Triton 3.6: Triton wins on sm80, sm100 and
-    # sm120; cuBLAS ties or wins on sm89 (L4); Triton has no MMA on sm75 (T4).
+    # Measured choice: Triton has no MMA on sm75 (T4), and cuBLAS ties or wins on sm89 (L4).
     return device.type == "cuda" and (_capability(device) < (8, 0) or _capability(device) == (8, 9))
 
 
@@ -290,10 +259,7 @@ _MM_OUT_DTYPE = {}
 
 
 def _mm(x, w, out_dtype):
-    """x @ w with fp32 accumulation, stored in out_dtype (cuBLAS keeps an fp16 x fp16 -> fp32 GEMM
-    on the tensor cores when torch.mm takes out_dtype; else an fp32 GEMM, the loop's own math).
-    Callers run it with autocast off: an fp16-autocast fp32 GEMM would round the down output to
-    fp16 (the per-expert loop disables autocast around down for the same reason)."""
+    """Call with autocast off: an fp16-autocast fp32 GEMM would round the down output to fp16."""
     if x.dtype == out_dtype:
         return x @ w
     if out_dtype == torch.float32 and x.dtype in (torch.float16, torch.bfloat16):
@@ -356,8 +322,7 @@ def _wgrad_cublas(g, x, counts, out_dtype, E):
 
 
 def _gemm_config(M, E, N, K, device, split):
-    """(BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages). mma.sync tiles (no TMA / wgmma
-    assumptions), two stages and <= 32 KB of shared memory below sm80 (T4: 64 KB / SM)."""
+    """(BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages); below sm80 two stages, since T4 has 64 KB / SM."""
     per_expert = M / max(E, 1)
     BM = 16 if per_expert <= 16 else (32 if per_expert <= 32 else 64)
     BK = 32
@@ -370,8 +335,7 @@ def _gemm_config(M, E, N, K, device, split):
     return BM, max(16, min(BN, _pow2(N))), max(16, min(BK if BM == 128 else 64, _pow2(K))), 4 if BM < 128 else 8, 3
 
 
-# Best-geomean tiles per rows-per-expert bucket, swept on A100 / L4 / RTX PRO 6000; keys "big" (N, K > 32), "N" (N <=
-# 32), "K" (K <= 32); rows are (max rows per expert or None, tile).
+# Swept tiles by operand class: "N" is N <= 32, "K" is K <= 32; rows are (max rows per expert or None, tile).
 _GENERIC_GEMM = {
     "sm80": {
         "big": ((16, (32, 256, 64, 8, 3, 0)), (128, (64, 256, 64, 8, 3, 0)), (None, (128, 128, 64, 4, 3, 8))),
@@ -379,7 +343,6 @@ _GENERIC_GEMM = {
         "K": ((128, (32, 256, 16, 4, 2, 0)), (None, (64, 256, 16, 8, 2, 0))),
     },
     "sm89": {
-        # 33-128 rows: (128, 128, 64) grouped beat (128, 256, 64) ungrouped on L4 by 1.15-1.4x (E 128-256).
         "big": ((32, (32, 128, 128, 4, 3, 0)), (128, (128, 128, 64, 4, 3, 8)), (None, (128, 256, 64, 8, 3, 8))),
         "N": ((None, (32, 16, 256, 4, 4, 0)),),
         "K": ((32, (32, 256, 16, 4, 2, 0)), (64, (128, 128, 16, 4, 2, 0)), (None, (64, 256, 16, 8, 2, 0))),
@@ -407,17 +370,22 @@ _GENERIC_WGRAD = {
         "K": ((None, (32, 128, 16, 4, 3)),),
     },
 }
+# sm86 (RTX 30, A10, A40): sm89's tiles, except smaller row tiles for big operands.
+_GENERIC_GEMM["sm86"] = {
+    **_GENERIC_GEMM["sm89"], "big": ((1024, (64, 128, 64, 8, 3, 8)), (None, (128, 128, 32, 4, 3, 8))),
+}
+_GENERIC_WGRAD["sm86"] = _GENERIC_WGRAD["sm89"]
 _SMEM = {}
 
 
 def _generic_family(device):
-    """sm86 / sm87 use sm89's table (similar shared memory), sm12x sm120's, sm90+ sm80's; ROCm (64 KB LDS) sm120's."""
+    """sm87 uses sm89's table (similar shared memory), sm90+ sm80's; ROCm (64 KB LDS) sm120's."""
     cap = _capability(device)
     if cap[0] == 12 or is_rocm_torch(torch):
         return "sm120"
     if cap[0] >= 9 or cap == (8, 0):
         return "sm80"
-    return "sm89"
+    return "sm86" if cap == (8, 6) else "sm89"
 
 
 def _smem_limit(device):
@@ -484,8 +452,7 @@ def generic_wgrad_config(M, E, N, K, device, dtype):
 
 
 def row_pow2_scale(t, target_exp = 15):
-    """Per-row power of two s with max|t[m]| * s in [2^(target-1), 2^target): fp16-safe,
-    exactly invertible. Rows of zeros / non-finite rows get a finite scale."""
+    """Per-row power of two s with max|t[m]| * s in [2^(target-1), 2^target): fp16-safe, exactly invertible."""
     amax = t.detach().abs().amax(1).float()
     _, ex = torch.frexp(amax)
     ex = ex.clamp(-100, 120)
@@ -493,21 +460,13 @@ def row_pow2_scale(t, target_exp = 15):
 
 
 def _cublas_backend(device, backend):
-    # None: the measured gpt-oss choice (use_cublas); "triton" / "cublas" force one.
     return use_cublas(device) if backend is None else backend == "cublas"
 
 
 def grouped_gemm(a, b, counts, out_dtype, *, b_trans, e_lo = 0, e_hi = None, num_experts = None,
                  out = None, a_mode = None, row_scale = None, bias = None, config = None, backend = None,
                  ends = False, lora = None, acc_in = False, acc_src = None):
-    """out[m] = a[m] @ (b[e - e_lo].T if b_trans else b[e - e_lo]) for rows of experts in [e_lo, e_hi).
-
-    a: [M, K] rows sorted by expert; b: [E', N, K] (b_trans) or [E', K, N]; counts: [E] rows per
-    expert on device. Rows outside the window are not written (pass `out` across windows).
-    backend: None picks per device (use_cublas), "triton" / "cublas" force one. ends: counts holds
-    cumulative row ends (torch._grouped_mm's offs) instead of rows per expert. Triton only: lora = (a2 [M, K2],
-    b2 [E', K2, N], scale) adds scale * a2 @ b2[e] in the same accumulator (K2 <= 128); acc_in adds into `out`, or
-    onto acc_src (same shape and row stride as out) written to `out`."""
+    """out[m] = a[m] @ b[e - e_lo] (.T if b_trans), a sorted by expert; rows outside [e_lo, e_hi) are not written."""
     M, K = a.shape
     E = int(num_experts if num_experts is not None else _counts_tensor(counts).numel())
     e_hi = E if e_hi is None else int(e_hi)
@@ -541,7 +500,6 @@ def grouped_gemm(a, b, counts, out_dtype, *, b_trans, e_lo = 0, e_hi = None, num
         CALLS["gemm"] += 1
         return out
     counts = _counts_tensor(counts)
-    # config: generic_gemm_config's tuple; None = _gemm_config (#1591 tiles).
     config = config or _gemm_config(M, E, N, K, a.device, a_mode == A_SPLIT)
     BM, BN, BK, warps, stages = config[:5]
     extra = {}
@@ -552,7 +510,8 @@ def grouped_gemm(a, b, counts, out_dtype, *, b_trans, e_lo = 0, e_hi = None, num
             grid = (grid[0] * grid[1],)
     if lora is not None:
         a2, b2, a2_scale = lora
-        extra.update(HAS_A2 = True, BLOCK_K2 = max(16, _pow2(a2.shape[1])))
+        extra.update(HAS_A2 = True, BLOCK_K2 = max(16, _pow2(a2.shape[1])),
+                     SCALE_ACC = b2.dtype == torch.float16 and abs(float(a2_scale)) > 1.0)
     else:
         a2, b2, a2_scale = a, b, 1.0
     if acc_in:
@@ -615,8 +574,7 @@ def grouped_wgrad(g, x, counts, out_dtype, num_experts = None, backend = None, c
 
 
 def _bwd_dx(g, w, counts, x_dtype, dy_mode):
-    """dX = g @ w[e] for a frozen or trainable w ([E, N, K]); fp32 g against a 16-bit w is
-    scaled per row before rounding (dy_mode: "scale" single dot, "split" hi + lo)."""
+    """dX = g @ w[e], w [E, N, K]; fp32 g against a 16-bit w is scaled per row before rounding."""
     g = g.contiguous()
     if g.dtype == w.dtype:
         return grouped_gemm(g, w, counts, x_dtype, b_trans = False)
@@ -658,9 +616,7 @@ def grouped_linear(x, w, counts, out_dtype = None):
 
 
 class _GroupedFrozenLinear(torch.autograd.Function):
-    """y = x @ W[e].T + bias[e] for a frozen W from provider(lo, hi) -> [hi - lo, N, K]
-    (rebuilt in backward, in expert windows when memory is short). x may be fp32 against a
-    16-bit W (x_mode "cast" / "split"); the backward dX keeps x's dtype."""
+    """y = x @ W[e].T + bias[e] for a frozen W from provider(lo, hi) -> [hi - lo, N, K]; dX keeps x's dtype."""
 
     @staticmethod
     def forward(ctx, x, counts, provider, bias, out_dtype, x_mode, dy_mode):
@@ -716,8 +672,7 @@ _SELF_CHECKED = {}
 
 
 def _self_check(device):
-    """Compile and check every kernel variant once per device against fp64 on a small ragged
-    problem (empty expert, tails); any failure disables the path for the process."""
+    """Check the kernel variants against fp64 on a small ragged problem (empty expert, tails)."""
     g = torch.Generator(device = "cpu").manual_seed(0)
     E, N, K = 3, 40, 24
     counts = torch.tensor([5, 0, 19], dtype = torch.int32, device = device)
@@ -778,12 +733,9 @@ def unavailable_reason():
     return "float16 grouped GEMM unavailable on this device"
 
 
-# Generic MoE path (moe_utils.grouped_mm_triton): torch._grouped_mm semantics on bf16 / fp16 operands of one dtype.
-
 
 def generic_grouped_mm(inputs, weight, offsets, config_rows = None):
-    """torch._grouped_mm semantics; offsets are read on device (no host sync). Rows past offsets[-1] stay unwritten.
-    config_rows = (M, E) of the whole problem picks the tiles when this call is one slice of it."""
+    """torch._grouped_mm semantics, offsets read on device; rows past offsets[-1] stay unwritten."""
     M, K = inputs.shape
     E, _, N = weight.shape
     config_M, config_E = config_rows or (M, E)
@@ -798,7 +750,7 @@ LORA_FOLD_MAX_RANK = 128   # the folded rank is one BLOCK_K2 tile (no loop): wid
 
 
 def generic_lora_config(M, E, N, K, rank, device, dtype):
-    """generic_gemm_config's tiles with the rank tile's shared memory ([BM, K2] + [K2, BN]) taken off the budget."""
+    """generic_gemm_config's tiles with the rank tile's shared memory ([BM, K2] + [K2, BN]) off the budget."""
     BM, BN, BK, warps, stages, group_m = generic_gemm_config(M, E, N, max(K, 1), device, dtype)
     BK2 = max(16, _pow2(rank))
     elt = dtype.itemsize
@@ -808,9 +760,7 @@ def generic_lora_config(M, E, N, K, rank, device, dtype):
 
 
 def generic_grouped_mm_lora(inputs, weight, offsets, lora_in, lora_w, scale, out = None, acc_in = False, acc_src = None):
-    """inputs @ weight[e] + scale * lora_in @ lora_w[e] per expert in one accumulator (torch._grouped_mm semantics,
-    offsets = cumulative ends on device). weight [E, K, N] and lora_w [E, r, N] may be strided views; acc_in adds
-    the result into `out`. inputs may have K = 0 (only the LoRA term)."""
+    """inputs @ weight[e] + scale * lora_in @ lora_w[e]; weight [E, K, N], lora_w [E, r, N]; K may be 0."""
     M, K = inputs.shape
     E, _, N = lora_w.shape
     rank = lora_in.shape[1]
@@ -825,7 +775,7 @@ def generic_grouped_mm_lora(inputs, weight, offsets, lora_in, lora_w, scale, out
 
 
 def generic_lora_accumulate_(out, lora_in, lora_w, offsets, scale, base = None):
-    """out = (base if given, else out) + scale * lora_in @ lora_w[e], one rounding (the base GEMM ran elsewhere)."""
+    """out = (base if given, else out) + scale * lora_in @ lora_w[e], with one rounding."""
     return generic_grouped_mm_lora(lora_in[:, :0], lora_w[:, :0, :], offsets, lora_in, lora_w, scale,
                                    out = out, acc_in = True, acc_src = base)
 
@@ -848,7 +798,6 @@ _GENERIC_SELF_CHECKED = {}
 
 
 def _self_check_generic(device):
-    """Forward, dX, dW, LoRA fold and accumulate vs fp64 (bf16, fp16, transposed weight, empty expert, tails)."""
     g = torch.Generator(device = "cpu").manual_seed(0)
     E, N, K = 4, 40, 24
     counts = torch.tensor([5, 0, 19, 3], dtype = torch.int32, device = device)
@@ -862,7 +811,6 @@ def _self_check_generic(device):
     ref_y = torch.einsum("mk,mnk->mn", x.double(), w64)
     ref_dx = torch.einsum("mn,mnk->mk", dy.double(), w64)
     ref_dw = torch.stack([x.double()[e_of == e].T @ dy.double()[e_of == e] for e in range(E)])
-    # moe_lora_fold's second K segment: scale * t @ lora_w[e] in the same accumulator.
     rank, scale = 8, 0.5
     t = torch.randn(M, rank, generator = g).to(device)
     lora_w = (torch.randn(E, rank, N, generator = g) * 0.1).to(device)
@@ -892,9 +840,21 @@ def _self_check_generic(device):
         raise RuntimeError("generic grouped GEMM self-check: dW of an empty expert is not zero")
 
 
+def _old_triton_blackwell(device):
+    if is_rocm_torch(torch):
+        return False
+    try:
+        major, minor = (int(v) for v in triton.__version__.split(".")[:2])
+    except Exception:
+        return False
+    if (major, minor) >= (3, 3):
+        return False
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return torch.cuda.get_device_capability(index)[0] >= 10
+
+
 def triton_grouped_available(device) -> bool:
-    """Self-check once per device; a failure disables the generic path for the process (OOM propagates). ROCm is
-    admitted here; moe_utils' policy decides which archs route to it."""
+    """Self-check once per device; a failure disables the generic path for the process (OOM propagates)."""
     global _GENERIC_DISABLED_REASON
     if (
         triton is None
@@ -904,7 +864,17 @@ def triton_grouped_available(device) -> bool:
     ):
         return False
     key = device.index
+    if key is None:
+        # Bare "cuda" (trace-time callers) with no GPU: current_device() raises, so decline.
+        try:
+            key = torch.cuda.current_device()
+        except (RuntimeError, AssertionError):
+            return False
+        device = torch.device("cuda", key)
     ok = _GENERIC_SELF_CHECKED.get(key)
+    if ok is None and _old_triton_blackwell(device):
+        # Triton < 3.3 aborts the process lowering tl.dot on sm_100 / sm_120, which the self-check cannot catch.
+        ok = _GENERIC_SELF_CHECKED[key] = False
     if ok is None:
         saved = dict(CALLS), dict(GENERIC_CALLS), dict(LORA_CALLS)
         try:

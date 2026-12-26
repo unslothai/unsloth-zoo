@@ -1,39 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Pin `unsloth_zoo/converter_scan.py` to `scripts/scan_packages.py`.
-
-`scripts/` is excluded from the wheel by pyproject, so the GGUF export path
-cannot import the canonical scanner at runtime and carries a vendored copy of
-the patterns instead. Two copies of a ruleset drift, so this file pins them.
-
-What these tests guarantee:
-
-  * every pattern vendored into `converter_scan` is byte-identical to the
-    same-named pattern in `scan_packages`, flags included, and
-  * every `RE_*` in `scan_packages` is accounted for in `converter_scan`, either
-    as vendored or as an explicit, reasoned omission, so adding a pattern to the
-    canonical scanner fails here until someone decides about the converter.
-
-What they do NOT guarantee: that the two produce the same findings. The vendored
-scanner ports the CRITICAL and HIGH tiers of `check_py_file` only, and adds one
-converter-specific rule for the argparse defaults `llama_cpp.py` eval()s. The
-decision logic is therefore deliberately narrower than canonical and is covered
-by `tests/test_llama_cpp_converter_scan.py`, not here.
-"""
+"""Pins converter_scan's patterns to scripts/scan_packages.py, not in the wheel."""
 
 from __future__ import annotations
 
@@ -51,7 +19,7 @@ from scripts import scan_packages as canonical  # noqa: E402
 
 
 def _load_converter_scan():
-    """Loads the vendored scanner by path: importing unsloth_zoo.converter_scan runs the package's import-time device detection; the module needs only stdlib."""
+    """Load by path: importing unsloth_zoo.converter_scan runs device detection."""
     path = REPO_ROOT / "unsloth_zoo" / "converter_scan.py"
     spec = importlib.util.spec_from_file_location("converter_scan_under_test_pin", path)
     module = importlib.util.module_from_spec(spec)
@@ -84,7 +52,6 @@ def test_vendored_pattern_is_byte_identical(name):
 
 
 def test_every_canonical_pattern_is_accounted_for():
-    """A new RE_* in the canonical scanner must be vendored or refused by name."""
     accounted = set(vendored.VENDORED_PATTERNS) | set(vendored.PATTERNS_NOT_VENDORED)
     unaccounted = sorted(_canonical_pattern_names() - accounted)
     assert not unaccounted, (
@@ -94,7 +61,6 @@ def test_every_canonical_pattern_is_accounted_for():
 
 
 def test_omissions_are_still_real_patterns():
-    """Guards the other direction: a removed canonical pattern must not linger."""
     stale = sorted(set(vendored.PATTERNS_NOT_VENDORED) - _canonical_pattern_names())
     assert not stale, f"PATTERNS_NOT_VENDORED names patterns canonical no longer has: {stale}"
 
@@ -110,7 +76,6 @@ def test_no_pattern_is_both_vendored_and_omitted():
 
 
 def test_vendored_set_covers_what_check_py_file_consumes():
-    """The vendored subset must cover every RE_* name check_py_file reads, parsed from its source, so a new .py pattern cannot be skipped on the export path."""
     import ast
     import inspect
     import textwrap

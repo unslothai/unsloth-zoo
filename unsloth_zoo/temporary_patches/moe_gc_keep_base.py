@@ -1,59 +1,45 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Frozen base expert outputs kept from the no-grad first pass for the gradient checkpoint replay.
-
-Under Unsloth gradient checkpointing an MoE layer's frozen base expert GEMMs run three times per step:
-the no-grad first pass, the replay in backward, and dX. For a 4-bit base each of those dequantizes the
-whole expert stack. The replay's base outputs only feed the LoRA terms and the activation; their values
-are the first pass's (the replay reuses the first pass's routing, gradient_checkpointing #2479), and their
-backward is dX through the frozen weight, which never reads the forward value. So the first pass keeps
-each base output [rows, N] in the checkpoint's routing frame and the replay takes it back: 2 dequants and
-2 base GEMMs per projection instead of 3 and 3. Eager, with the separated LoRA path the replay computes
-the same tensors bit for bit; with the folded LoRA (moe_lora_fold) both passes add the LoRA term to the
-kept base the same way.
-
-Memory: kept outputs live from a layer's first pass to its replay, so all of them coexist at the start of
-backward. They are capped at UNSLOTH_MOE_GC_KEEP_BASE_MB per device (default auto: 4% of the device's total
-memory); past the cap the oldest kept outputs (earliest layers, replayed last) are dropped and recomputed
-as before. UNSLOTH_MOE_GC_KEEP_BASE=0 turns it off. Only the dequant / grouped_mm base path takes part
-(not the fused NF4 GEMM, MXFP4 or the selective dequant plan), and nothing engages while tracing."""
+"""Keeps frozen base expert outputs from the no-grad first pass for the gradient checkpoint replay."""
 
 __all__ = [
     "KEEP_BASE_STATS",
     "keep_base_enabled",
     "keep_base_budget_bytes",
     "keep_base_slot",
+    "keep_base_suspended",
     "kept_base_bytes",
     "kept_base_mm",
 ]
 
 import collections
+import contextlib
 import os
 import sys
+import threading
 import weakref
 
 import torch
 
-# stored / reused: first-pass outputs kept and taken back; evicted: dropped for the cap; missing: replay found none
-# (evicted, or a retain_graph second backward); bytes_peak: most bytes kept at once.
+# evicted: dropped for the cap; missing: replay found none (evicted, or a retain_graph second backward).
 KEEP_BASE_STATS = collections.Counter()
 _AUTO_FRACTION = 0.04
 _BUDGET_CACHE = {}
 # (frame weakref, key) in store order, per device: the eviction order.
 _ORDER = collections.OrderedDict()
+# Depth is thread-local but replays run on autograd's thread, so _DECLINED holds the suspended frames.
+_SUSPENDED = threading.local()
+_DECLINED = weakref.WeakSet()
+
+
+@contextlib.contextmanager
+def keep_base_suspended():
+    depth = getattr(_SUSPENDED, "depth", 0)
+    _SUSPENDED.depth = depth + 1
+    try:
+        yield
+    finally:
+        _SUSPENDED.depth = depth
 
 
 def keep_base_enabled() -> bool:
@@ -94,7 +80,6 @@ def kept_base_bytes(device = None) -> int:
 
 
 class KeepSlot:
-    """One MoE experts call inside an Unsloth checkpoint: store base outputs (first pass) or take them (replay)."""
     __slots__ = ("frame", "call", "replaying", "module")
 
     def __init__(self, frame, call, replaying, module):
@@ -137,7 +122,7 @@ class KeepSlot:
         KEEP_BASE_STATS["bytes_peak"] = max(KEEP_BASE_STATS["bytes_peak"], used + nbytes)
 
     def take(self, proj, rows, dtype, device):
-        """Replay (grad on): the first pass's output for `proj`, or None (recompute as before)."""
+        """None means the caller recomputes the base."""
         if not self.replaying or not torch.is_grad_enabled():
             return None
         key = self._key(proj)
@@ -161,9 +146,7 @@ def _grad_forward(frame):
 
 
 def keep_base_slot(module, found = None):
-    """KeepSlot for this experts call when it runs inside an Unsloth checkpoint whose routing frame stored (first
-    pass) or reused (replay) this call's routing; else None. `found` is moe_checkpoint_call()'s answer when the
-    caller already consumed it."""
+    """`found` is moe_checkpoint_call()'s answer when the caller already consumed it."""
     if not keep_base_enabled() or torch.compiler.is_compiling() or not getattr(module, "training", False):
         return None
     if found is None:
@@ -175,12 +158,25 @@ def keep_base_slot(module, found = None):
     if found is None:
         return None
     frame, call, replaying = found
+    if not replaying and getattr(_SUSPENDED, "depth", 0) and frame not in _DECLINED:
+        _DECLINED.add(frame)
     return KeepSlot(frame, call, replaying, module)
 
 
+def _unquantized(source) -> bool:
+    from unsloth_zoo.temporary_patches import moe_utils as mu
+    param = source
+    while hasattr(param, "base_layer"):
+        param = param.base_layer
+    if mu.HAS_BNB and mu.Params4bit is not None and isinstance(param, mu.Params4bit):
+        return False
+    if mu.is_packed_expert_param(param):
+        return False
+    return isinstance(param, torch.Tensor) and param.dtype in (torch.bfloat16, torch.float16, torch.float32)
+
+
 class GroupedMMKeptBase(torch.autograd.Function):
-    """Returns the kept base output (handed over in a one-element list, so it is not an autograd input); backward is
-    dX through the frozen weight from weight_provider, as _GroupedMMRecompute's."""
+    """box is a list so the output is not an autograd input; backward is dX through the frozen weight."""
 
     @staticmethod
     def forward(ctx, inputs, offsets, weight_provider, box):
@@ -202,16 +198,14 @@ class GroupedMMKeptBase(torch.autograd.Function):
 
 
 def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot, proj):
-    """(output, LoRA still to add) for one projection inside a checkpoint, or None for the normal path.
-
-    First pass (no grad): the base GEMM runs alone and its output is kept. Replay: the kept output (or, when it
-    was dropped, the base recomputed without grad) stands in for the base GEMM. Both passes add a foldable LoRA
-    onto the base the same way (moe_lora_fold), so the replay reproduces the first pass's values.
-
-    Under torch's non-reentrant checkpoint the forward takes the replay's form too, so both save the same tensors."""
+    """Returns (output, LoRA still to add), or None for the normal path; both passes must add LoRA the same way."""
     from unsloth_zoo.temporary_patches import moe_utils as mu
     if not mu._base_is_recomputable(source):
         return None   # a trainable base needs its dW from the GEMM itself
+    if slot.frame in _DECLINED and _unquantized(source):
+        if not slot.replaying:
+            KEEP_BASE_STATS["suspended"] += 1
+        return None
     grad = torch.is_grad_enabled()
     grad_forward = _grad_forward(slot.frame)
     if (slot.replaying or grad_forward) != grad:

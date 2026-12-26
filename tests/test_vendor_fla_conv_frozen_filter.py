@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""The vendored fla causal conv1d backward skips the filter gradient when the filter is frozen (LoRA, the
-Ulysses short-conv route): no B*NT x D x W float32 partials, and dx / dbias / dh0 bitwise equal to the
-trainable-filter backward."""
+"""The vendored fla causal conv1d backward skips the filter gradient when the filter is frozen."""
 
 import ast
 import os
@@ -38,7 +36,6 @@ def _injection_supported() -> bool:
 
 
 def test_both_autograd_functions_ask_for_the_filter_gradient_only_when_needed():
-    # CPU check: the dense and the context-parallel autograd functions both route needs_input_grad[1].
     triton_ops = (CONV / "triton" / "ops.py").read_text(encoding = "utf-8")
     cp_ops = (CONV / "cp" / "ops.py").read_text(encoding = "utf-8")
     assert "need_dw=_need_filter_grad(ctx)" in triton_ops
@@ -157,7 +154,7 @@ def _need_filter_grad_from_source():
 
 
 def test_frozen_filter_backward_compiles_fullgraph():
-    # CPU stand-in for the conv kernels: the backward asks _need_filter_grad, as both autograd functions do.
+    # CPU stand-in for the conv kernels.
     import torch
     ns = _need_filter_grad_from_source()
 
@@ -178,7 +175,7 @@ def test_frozen_filter_backward_compiles_fullgraph():
 
     compiled = torch.compile(step, backend = "aot_eager", fullgraph = True)
     x = torch.randn(4, 8, requires_grad = True)
-    w = torch.randn(8)  # frozen filter
+    w = torch.randn(8)
     compiled(x, w).backward()
     assert torch.equal(x.grad, w.expand(4, 8))
     x.grad = None

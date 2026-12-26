@@ -1,5 +1,4 @@
-"""Tests scripts/lint_workflow_triggers.py against GHSA-g7cv-rxg3-hmpx (TanStack)-class vectors: pull_request_target
-(fork PRs run in base context) and shared PR/publish cache keys."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -23,7 +22,6 @@ def _run(workflows_dir: Path) -> subprocess.CompletedProcess:
 
 
 def test_lint_passes_on_current_workflows():
-    """The live `.github/workflows/` tree must pass the lint."""
     live = REPO_ROOT / ".github" / "workflows"
     proc = _run(live)
     assert (
@@ -32,7 +30,6 @@ def test_lint_passes_on_current_workflows():
 
 
 def test_lint_rejects_pull_request_target(tmp_path):
-    """Synthetic PR_TARGET trigger must produce rc=1 with a named finding."""
     wf = tmp_path / "wf"
     wf.mkdir()
     (wf / "bad.yml").write_text(
@@ -49,11 +46,10 @@ def test_lint_rejects_pull_request_target(tmp_path):
     proc = _run(wf)
     assert proc.returncode == 1
     assert "BANNED trigger 'pull_request_target'" in proc.stderr
-    assert "GHSA-g7cv-rxg3-hmpx" in proc.stderr
+    assert "fork PRs run in base-repo context" in proc.stderr
 
 
 def test_lint_rejects_unjustified_workflow_run(tmp_path):
-    """`workflow_run` requires an explicit allow-comment in the YAML."""
     wf = tmp_path / "wf"
     wf.mkdir()
     (wf / "chained.yml").write_text(
@@ -74,7 +70,6 @@ def test_lint_rejects_unjustified_workflow_run(tmp_path):
 
 
 def test_lint_allows_justified_workflow_run(tmp_path):
-    """With the allow-comment, workflow_run is permitted."""
     wf = tmp_path / "wf"
     wf.mkdir()
     (wf / "chained.yml").write_text(
@@ -95,10 +90,8 @@ def test_lint_allows_justified_workflow_run(tmp_path):
 
 
 def test_lint_rejects_shared_cache_key_between_pr_and_publish(tmp_path):
-    """A cache key shared by a PR-triggered workflow and the publish workflow is a cache-poisoning vector, so the lint must reject it."""
     wf = tmp_path / "wf"
     wf.mkdir()
-    # PR-triggered: writes to a cache that the publish job will also restore.
     (wf / "pr-build.yml").write_text(
         "name: pr-build\n"
         "on:\n"
@@ -112,7 +105,6 @@ def test_lint_rejects_shared_cache_key_between_pr_and_publish(tmp_path):
         "          path: node_modules\n"
         "          key: shared-cache-v1\n"
     )
-    # Publish workflow with the IDENTICAL cache key -- the actual attack pattern.
     (wf / "release-desktop.yml").write_text(
         "name: release-desktop\n"
         "on:\n"
@@ -149,7 +141,7 @@ def _pr_workflow(text_key: str) -> str:
 
 
 def test_lint_rejects_a_publish_restore_keys_prefix_over_a_pr_namespace(tmp_path):
-    """restore-keys takes the newest key that starts with the prefix, so a publish prefix can adopt a PR-written entry with no equal key; exact check misses it."""
+    """restore-keys can adopt a PR-written entry by prefix, with no exactly equal key."""
     wf = tmp_path / "wf"
     wf.mkdir()
     (wf / "pr-build.yml").write_text(_pr_workflow("pip-v2-${{ runner.os }}-abc"))
@@ -175,7 +167,6 @@ def test_lint_rejects_a_publish_restore_keys_prefix_over_a_pr_namespace(tmp_path
 
 
 def test_a_partitioned_publish_prefix_is_accepted(tmp_path):
-    """The fix must pass, or the rule above is just a ban on restore-keys."""
     wf = tmp_path / "wf"
     wf.mkdir()
     (wf / "pr-build.yml").write_text(_pr_workflow("pip-v2-${{ runner.os }}-abc"))
@@ -216,7 +207,7 @@ def _publish_with_restore_keys(key: str, prefixes: str) -> str:
 
 
 def test_a_publish_prefix_longer_than_the_pr_literal_head_is_caught(tmp_path):
-    """Prefix check must run both ways: publish prefix pip-Linux- is longer than the PR literal head pip-, yet the runtime key pip-Linux-abc matches."""
+    """The prefix check runs both ways: a publish prefix may be longer than the PR key's literal head."""
     wf = tmp_path / "wf"
     wf.mkdir()
     (wf / "pr-build.yml").write_text(_pr_workflow("pip-${{ runner.os }}-abc"))
@@ -242,7 +233,7 @@ def test_an_expression_led_pr_key_is_expanded_not_dropped(tmp_path):
 
 
 def test_a_composite_that_builds_its_key_in_shell_is_read(tmp_path):
-    """pip-cache-restore builds its key or prefix in a shell run step, not in YAML key:, so the lint must read the shell to cover that action."""
+    """pip-cache-restore builds its key in a shell run step, so the lint must read shell."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "pip-cache-restore"
@@ -325,7 +316,7 @@ def test_a_publish_only_composite_is_not_treated_as_a_pr_namespace(tmp_path):
 
 
 def test_a_restore_keys_prefix_after_a_blank_line_is_still_read(tmp_path):
-    """A blank line in a restore-keys block scalar does not end the list (actions/cache skips empty entries), so entries after it must still be read."""
+    """actions/cache skips blank restore-keys entries, so later entries still count."""
     wf = tmp_path / "wf"
     wf.mkdir()
     (wf / "pr-build.yml").write_text(_pr_workflow("shared-${{ runner.os }}-abc"))
@@ -346,7 +337,7 @@ def test_a_restore_keys_prefix_after_a_blank_line_is_still_read(tmp_path):
 
 
 def test_a_cache_key_in_a_local_reusable_workflow_is_seen(tmp_path):
-    """A local reusable workflow reference names a file, not an action directory; probing only for action.yml missed its cache keys entirely."""
+    """A local reusable workflow reference names a file, so probing for action.yml misses it."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     wf.mkdir(parents = True)
@@ -383,7 +374,6 @@ def test_a_cache_key_in_a_local_reusable_workflow_is_seen(tmp_path):
 
 
 def test_a_composite_key_equal_to_a_publish_key_is_caught(tmp_path):
-    """Composite-action keys must also feed the exact-equality check; an equal publish key with no restore-keys was otherwise accepted."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "shared-cache"
@@ -431,7 +421,6 @@ def test_a_composite_key_equal_to_a_publish_key_is_caught(tmp_path):
 
 
 def test_a_shell_built_namespace_is_narrowed_by_the_inputs_callers_pass(tmp_path):
-    """Narrow a shell-built namespace to the name: values callers pass (pip-${name}- becomes pip-mlx-), else pip-release- is falsely rejected."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "pip-cache-restore"
@@ -473,7 +462,6 @@ def test_a_shell_built_namespace_is_narrowed_by_the_inputs_callers_pass(tmp_path
         f"`pip-mlx-`, so this must pass:\n{proc.stdout}\n{proc.stderr}"
     )
 
-    # And the narrowed namespace still has teeth: a publish prefix over `pip-mlx-` fails.
     (wf / "release-desktop.yml").write_text(
         _publish_with_restore_keys("pip-mlx-pub-${{ runner.os }}", "            pip-mlx-\n")
     )
@@ -486,7 +474,6 @@ def test_a_shell_built_namespace_is_narrowed_by_the_inputs_callers_pass(tmp_path
 
 
 def test_a_publish_composite_that_restores_a_pr_namespace_is_caught(tmp_path):
-    """Publish-side restore-keys must be read from local composite actions too, not only the top-level workflow; an empty side must not report success."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "publish-cache"
@@ -524,7 +511,7 @@ def test_a_publish_composite_that_restores_a_pr_namespace_is_caught(tmp_path):
 
 
 def test_narrowing_keeps_the_broad_head_when_a_caller_is_dynamic(tmp_path):
-    """Keep the broad head when any caller passes a dynamic input; narrowing to literal callers alone would falsely accept a pip-v2-shared- prefix."""
+    """Narrowing to literal callers when any passes a dynamic input would falsely accept."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "pip-cache-restore"
@@ -578,7 +565,7 @@ def test_narrowing_keeps_the_broad_head_when_a_caller_is_dynamic(tmp_path):
 
 
 def test_a_folded_restore_keys_block_is_one_prefix_not_several(tmp_path):
-    """A folded restore-keys block is one space-joined string at runtime, so each physical line is not its own fallback prefix."""
+    """A folded restore-keys block is one space-joined string at runtime."""
     wf = tmp_path / "wf"
     wf.mkdir()
     (wf / "pr-build.yml").write_text(_pr_workflow("shared-${{ runner.os }}-abc"))
@@ -604,7 +591,6 @@ def test_a_folded_restore_keys_block_is_one_prefix_not_several(tmp_path):
         f"namespace, so this must pass:\n{proc.stdout}\n{proc.stderr}"
     )
 
-    # The literal form of the same block really does offer `shared-`, and must fail.
     (wf / "release-desktop.yml").write_text(
         _publish_with_restore_keys(
             "safe-only-${{ runner.os }}",
@@ -620,7 +606,6 @@ def test_a_folded_restore_keys_block_is_one_prefix_not_several(tmp_path):
 
 
 def test_a_quoted_restore_keys_field_is_read(tmp_path):
-    """Quoted restore-keys keys are valid YAML and offer the same fallback, so the YAML parser must be used, not a lexical match on the bare token."""
     wf = tmp_path / "wf"
     wf.mkdir()
     (wf / "pr-build.yml").write_text(_pr_workflow("shared-${{ runner.os }}-abc"))
@@ -647,7 +632,6 @@ def test_a_quoted_restore_keys_field_is_read(tmp_path):
 
 
 def test_a_restore_keys_sequence_is_read(tmp_path):
-    """`restore-keys: [a-, shared-]` is the sequence form, which the line reader never saw."""
     wf = tmp_path / "wf"
     wf.mkdir()
     (wf / "pr-build.yml").write_text(_pr_workflow("shared-${{ runner.os }}-abc"))
@@ -673,7 +657,6 @@ def test_a_restore_keys_sequence_is_read(tmp_path):
 
 
 def test_a_flow_style_local_uses_is_followed(tmp_path):
-    """Flow-style and quoted-key uses: entries are the same step mapping and must be followed; a lexical match on uses: missed them."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "shared-cache"
@@ -711,7 +694,6 @@ def test_a_flow_style_local_uses_is_followed(tmp_path):
 
 
 def test_a_caller_supplied_key_is_resolved_not_dismissed(tmp_path):
-    """inputs.* keys are caller-supplied, not delegated like steps.* outputs, so they must be resolved from the callers' values, not dismissed."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     wf.mkdir(parents = True)
@@ -754,7 +736,7 @@ def test_a_caller_supplied_key_is_resolved_not_dismissed(tmp_path):
 
 
 def test_a_key_delegated_to_a_step_output_is_still_accepted(tmp_path):
-    """A steps.* output key is accepted as delegated when its namespace was already collected from the restoring action's shell, not reported undecidable."""
+    """A steps.* key is delegated if its namespace was collected from the restoring action's shell."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "cache-save"
@@ -798,7 +780,6 @@ def test_a_key_delegated_to_a_step_output_is_still_accepted(tmp_path):
 
 
 def test_inputs_are_collected_through_a_wrapper_action(tmp_path):
-    """Input call sites must also be collected inside composite wrappers; reading only top-level workflows hides the wrapper's call and drops its namespace."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     inner = root / "actions" / "pip-cache-restore"
@@ -860,7 +841,7 @@ def test_inputs_are_collected_through_a_wrapper_action(tmp_path):
 
 
 def test_an_omission_before_the_first_literal_is_counted(tmp_path):
-    """Omitted inputs must count even when a later call site passes a literal; otherwise call-site order hides the default namespace."""
+    """Omitted inputs must count even when a later call site passes a literal."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "pipc"
@@ -881,7 +862,6 @@ def test_an_omission_before_the_first_literal_is_counted(tmp_path):
         "        prefix=\"pipx-${name}-\"\n"
         "        echo \"key=${prefix}abc\" >> \"$GITHUB_OUTPUT\"\n"
     )
-    # The omitting call site comes FIRST, which is the ordering that used to be lost.
     (wf / "pr-build.yml").write_text(
         "name: pr-build\n"
         "on:\n"
@@ -910,7 +890,6 @@ def test_an_omission_before_the_first_literal_is_counted(tmp_path):
 
 
 def test_a_prefix_that_opens_with_a_variable_is_recovered(tmp_path):
-    """A prefix opening with a variable (${name}-pip-...) must still yield its literal part; the head pattern required an alphanumeric start and missed it."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "varfirst"
@@ -963,7 +942,6 @@ def test_a_prefix_that_opens_with_a_variable_is_recovered(tmp_path):
 
 
 def test_an_input_backed_key_is_resolved_before_the_exact_comparison(tmp_path):
-    """Input-backed keys must be resolved before the exact comparison; input resolution fed only the prefix pass, so equal keys compared an unexpanded expression."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     wf.mkdir(parents = True)
@@ -1004,7 +982,7 @@ def test_an_input_backed_key_is_resolved_before_the_exact_comparison(tmp_path):
 
 
 def test_a_longer_fallback_over_a_complete_pr_key_is_accepted(tmp_path):
-    """A longer fallback over a complete PR key (shared) is accepted: the reverse prefix check applies only to a head cut short by an expression."""
+    """The reverse prefix check applies only to a head cut short by an expression."""
     wf = tmp_path / "wf"
     wf.mkdir()
     (wf / "pr-build.yml").write_text(_pr_workflow("shared"))
@@ -1017,7 +995,6 @@ def test_a_longer_fallback_over_a_complete_pr_key_is_accepted(tmp_path):
         f"pass:\n{proc.stdout}\n{proc.stderr}"
     )
 
-    # A head cut short by an expression can still meet the same fallback at runtime, so the truncated case must still be rejected.
     (wf / "pr-build.yml").write_text(_pr_workflow("shared-long-${{ runner.os }}-abc"))
     proc = _run(wf)
     assert proc.returncode == 1, (
@@ -1027,7 +1004,6 @@ def test_a_longer_fallback_over_a_complete_pr_key_is_accepted(tmp_path):
 
 
 def _lint_module():
-    """Loads the lint script as a module so tests can call its predicates directly; the rest of the file runs it as a subprocess."""
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("_lint_under_test", SCRIPT)
@@ -1037,12 +1013,10 @@ def _lint_module():
 
 
 def test_the_truncation_predicate_reads_the_key():
-    """The rule above is only as good as this predicate, so it is tested directly."""
     lint = _lint_module()
     _is_truncated = lint._is_truncated
     _prefix_compatible = lint._prefix_compatible
-    # runner.os expands before the head is taken, so a key with only that expression keeps a complete head; only
-    # expressions this check cannot expand truncate heads.
+    # runner.os is expanded before the head is taken, so it does not truncate heads.
     cases = [
         ("shared", False),
         ("shared-long-abc", False),
@@ -1054,15 +1028,12 @@ def test_the_truncation_predicate_reads_the_key():
     for key, expected in cases:
         assert _is_truncated(key) is expected, f"_is_truncated({key!r})"
 
-    # A head cut short by an expression may be reached by a longer publish prefix; a complete key may not.
     assert _prefix_compatible("pip-v2-", "pip-v2-Linux-", True) is True
     assert _prefix_compatible("shared", "shared-long", False) is False
-    # Either way, a prefix the head already starts with is always compatible.
     assert _prefix_compatible("shared-long-abc", "shared-", False) is True
 
 
 def test_a_declared_input_default_is_part_of_the_namespace(tmp_path):
-    """Actions applies a declared input default when a caller omits the input, so the default is part of the namespace and must be expanded."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "defaulted-cache"
@@ -1113,7 +1084,7 @@ def test_a_declared_input_default_is_part_of_the_namespace(tmp_path):
 
 
 def test_a_declared_default_does_not_settle_an_explicit_dynamic_value(tmp_path):
-    """A declared default applies only to an omitted input; an explicit dynamic value overriding it stays unresolved, since its namespace is unknown."""
+    """A declared default applies only to an omitted input, not to an explicit dynamic value."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "defaulted-cache"
@@ -1171,7 +1142,6 @@ def test_a_declared_default_does_not_settle_an_explicit_dynamic_value(tmp_path):
 
 
 def test_a_shell_key_that_never_leaves_the_step_is_not_a_namespace(tmp_path):
-    """A shell variable is a cache key only once written to $GITHUB_OUTPUT; unrelated key= or prefix= assignments must not be recorded as namespaces."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
@@ -1210,7 +1180,6 @@ def test_a_shell_key_that_never_leaves_the_step_is_not_a_namespace(tmp_path):
 
 
 def test_an_input_embedded_in_a_key_is_expanded(tmp_path):
-    """Inputs embedded in a longer key (prefix-${{ inputs.name }}) must be expanded, not just lone-expression keys, or exact collisions go unseen."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "embedded"
@@ -1252,7 +1221,6 @@ def test_an_input_embedded_in_a_key_is_expanded(tmp_path):
 
 
 def test_runner_os_is_expanded_before_the_exact_comparison(tmp_path):
-    """runner.os is expanded to its known values before the exact comparison, so shared-${{ runner.os }} matches shared-Linux on a Linux runner."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
@@ -1280,7 +1248,6 @@ def test_runner_os_is_expanded_before_the_exact_comparison(tmp_path):
 
 
 def test_an_unresolvable_pr_key_is_reported_against_an_exact_publish_key(tmp_path):
-    """An unresolvable PR key must fail closed against exact publish keys too, not only in the restore-prefix pass; matrix values may equal them."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
@@ -1307,7 +1274,7 @@ def test_an_unresolvable_pr_key_is_reported_against_an_exact_publish_key(tmp_pat
         f"produce:\n{proc.stdout}\n{proc.stderr}"
     )
 
-    # A publish key the PR key's fixed head cannot lead to stays accepted, or every unresolved key in the tree would reject every publish key.
+    # An unresolved key must not reject publish keys that its fixed head cannot lead to.
     (wf / "release-desktop.yml").write_text(
         "name: release-desktop\n"
         "on:\n  workflow_dispatch:\n"
@@ -1324,7 +1291,6 @@ def test_an_unresolvable_pr_key_is_reported_against_an_exact_publish_key(tmp_pat
 
 
 def test_two_targets_sharing_an_input_name_keep_their_own_namespaces(tmp_path):
-    """Input values are scoped to the action that declares them, not merged by name across targets; otherwise a correct publish key is falsely rejected."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     caching = root / "actions" / "caching"
@@ -1339,7 +1305,6 @@ def test_two_targets_sharing_an_input_name_keep_their_own_namespaces(tmp_path):
         "    - uses: actions/cache@v4\n"
         "      with:\n        path: wheels\n        key: ${{ inputs.cache_key }}\n"
     )
-    # Same input NAME, no cache anywhere in it.
     (unrelated / "action.yml").write_text(
         "name: unrelated\n"
         "inputs:\n  cache_key:\n    description: k\n"
@@ -1371,7 +1336,6 @@ def test_two_targets_sharing_an_input_name_keep_their_own_namespaces(tmp_path):
         f"cache writes it:\n{proc.stdout}\n{proc.stderr}"
     )
 
-    # The caching composite receiving it IS a collision, so the narrowing kept its teeth.
     (wf / "pr-build.yml").write_text(
         "name: pr-build\n"
         "on:\n  pull_request:\n"
@@ -1388,10 +1352,7 @@ def test_two_targets_sharing_an_input_name_keep_their_own_namespaces(tmp_path):
 
 
 def test_a_reusable_workflow_is_named_by_its_file_not_its_directory():
-    """A local reusable workflow uses: reference names a file, while an action names a directory; using the parent dir for both loses the callers' values."""
     lint = _lint_module()
-    # The full local reference that a uses: line writes; a basename cannot tell apart .github/actions/a/cache and
-    # .github/actions/b/cache, so their call sites pooled.
     assert (
         lint._target_name(Path(".github/workflows/reuse.yml"))
         == ".github/workflows/reuse.yml"
@@ -1404,14 +1365,12 @@ def test_a_reusable_workflow_is_named_by_its_file_not_its_directory():
         lint._target_name(Path(".github/actions/pip-cache/action.yaml"))
         == ".github/actions/pip-cache"
     )
-    # An action is named by its directory and a reusable workflow by its file; the target name must keep both forms distinct.
     assert lint._target_name(Path(".github/actions/a/cache/action.yml")) != (
         lint._target_name(Path(".github/actions/b/cache/action.yml"))
     )
 
 
 def test_an_unresolvable_publish_key_is_reported_too(tmp_path):
-    """Unresolved publish keys must fail closed too, like PR keys: a matrix-supplied publish key may equal a PR literal, yet the lint skipped it."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "pub-cache"
@@ -1449,7 +1408,6 @@ def test_an_unresolvable_publish_key_is_reported_too(tmp_path):
 
 
 def test_two_identically_spelled_unresolved_keys_collide(tmp_path):
-    """Identically spelled unresolved keys on both sides (shared-${{ hashFiles('lock') }}) can collide at run time and must be compared, not skipped."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     body = (
@@ -1476,7 +1434,6 @@ def test_two_identically_spelled_unresolved_keys_collide(tmp_path):
 
 
 def test_a_publish_key_is_expanded_with_its_own_targets_inputs(tmp_path):
-    """Publish keys must be expanded with their own target's inputs; publish_by_target was computed but never read, so the merged namespace was used."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     caching = root / "actions" / "pub-caching"
@@ -1523,7 +1480,7 @@ def test_a_publish_key_is_expanded_with_its_own_targets_inputs(tmp_path):
 
 
 def test_a_composite_key_is_not_counted_a_second_time_without_its_inputs(tmp_path):
-    """A composite key must not be recorded again without its target's inputs: the empty duplicate counts as unresolved and falsely fails an unrelated publish key."""
+    """A duplicate composite key without inputs counts as unresolved and causes false failures."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "decided"
@@ -1560,7 +1517,6 @@ def test_a_composite_key_is_not_counted_a_second_time_without_its_inputs(tmp_pat
 
 
 def test_two_differently_spelled_unresolved_keys_are_paired(tmp_path):
-    """Unresolved PR and publish keys spelled differently must still be paired: shared-${{ matrix.pr_part }} and shared-${{ matrix.pub_part }} can both be shared-x."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
@@ -1589,7 +1545,6 @@ def test_two_differently_spelled_unresolved_keys_are_paired(tmp_path):
         f"same entry:\n{proc.stdout}\n{proc.stderr}"
     )
 
-    # Incompatible heads stay accepted, or every unresolved key in a tree would reject every other one.
     (wf / "release-desktop.yml").write_text(
         "name: release-desktop\n"
         "on:\n  workflow_dispatch:\n"
@@ -1608,7 +1563,7 @@ def test_two_differently_spelled_unresolved_keys_are_paired(tmp_path):
 
 
 def test_a_delegated_key_whose_producer_was_not_read_stays_undecided(tmp_path):
-    """A delegated key is settled only when its producer's namespace was recovered; _shell_built_key_prefixes reads just two spellings, so others stay undecided."""
+    """_shell_built_key_prefixes reads just two spellings, so other producers stay undecided."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
@@ -1633,7 +1588,6 @@ def test_a_delegated_key_whose_producer_was_not_read_stays_undecided(tmp_path):
 
 
 def test_a_literal_producer_output_is_read_as_a_key(tmp_path):
-    """A fully literal producer output such as echo 'key=own-v1-abc' is an exact cache key; it joins the comparison, not just vouches for the step."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
@@ -1661,7 +1615,6 @@ def test_a_literal_producer_output_is_read_as_a_key(tmp_path):
         f"{proc.stdout}\n{proc.stderr}"
     )
 
-    # And the literal really is compared, rather than merely vouching for the producer.
     (wf / "release-desktop.yml").write_text(
         "name: release-desktop\n"
         "on:\n  workflow_dispatch:\n"
@@ -1678,7 +1631,6 @@ def test_a_literal_producer_output_is_read_as_a_key(tmp_path):
 
 
 def test_a_publish_side_delegated_key_is_resolved_from_its_own_shell(tmp_path):
-    """Shell-built heads must be collected from publish documents too, not only PR-reachable ones; a delegated publish key was dismissed unrecovered."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
@@ -1708,7 +1660,6 @@ def test_a_publish_side_delegated_key_is_resolved_from_its_own_shell(tmp_path):
 
 
 def test_two_actions_sharing_a_directory_name_keep_their_call_sites(tmp_path):
-    """Actions are matched by full path, not last path component, so a/cache and b/cache keep their own call sites and values."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     first = root / "actions" / "a" / "cache"
@@ -1755,7 +1706,7 @@ def test_two_actions_sharing_a_directory_name_keep_their_call_sites(tmp_path):
 
 
 def test_one_readable_producer_does_not_vouch_for_an_unreadable_one(tmp_path):
-    """Key resolution is per producing step, not per side: one readable echo must not certify another step's unrecovered printf-built key."""
+    """Key resolution is per producing step: one readable echo must not certify another."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
@@ -1763,10 +1714,8 @@ def test_one_readable_producer_does_not_vouch_for_an_unreadable_one(tmp_path):
         "on:\n  pull_request:\n"
         "jobs:\n  build:\n    runs-on: ubuntu-latest\n"
         "    steps:\n"
-        # readable, and entirely unrelated to the key that is actually used
         "      - id: safe\n"
         "        run: echo 'key=safe-key' >> \"$GITHUB_OUTPUT\"\n"
-        # unreadable spelling, and this is the one whose value reaches the cache
         "      - id: make\n"
         "        run: printf 'key=%s\\n' \"shared-$GITHUB_SHA\" >> \"$GITHUB_OUTPUT\"\n"
         "      - uses: actions/cache/save@v4\n"
@@ -1784,9 +1733,8 @@ def test_one_readable_producer_does_not_vouch_for_an_unreadable_one(tmp_path):
 
 
 def test_a_producer_that_declares_its_key_inline_is_readable():
-    """A step's inline key: is its output, and so is a local action's key:; such producers (frontend-dist-restore, actions/cache/restore) are readable."""
     lint = _lint_module()
-    # Step identity is (document, job, step id) because step ids are unique only within a job; a bare id let a readable namesake answer for an unreadable one.
+    # Step ids are unique only within a job, so identity is (document, job, step id).
     here = ("wf.yml", "build")
     producers = {("wf.yml", "build", "probe"): {"key"}}
     assert lint._delegation_is_read(
@@ -1795,36 +1743,31 @@ def test_a_producer_that_declares_its_key_inline_is_readable():
     assert lint._delegation_is_read(
         "${{ steps.probe.outputs.key }}", {("wf.yml", "build", "probe"): set()}, here
     ) is False
-    # Delegation is judged per output, not per step: a step may write several outputs, and recovering one says nothing about the others.
+    # Delegation is judged per output, not per step.
     assert lint._delegation_is_read(
         "${{ steps.probe.outputs.danger }}", producers, here
     ) is False
-    # The SAME id in a different job is a different step and vouches for nothing.
     assert lint._delegation_is_read(
         "${{ steps.probe.outputs.key }}", {("wf.yml", "other", "probe"): {"key"}}, here
     ) is False
     assert lint._delegation_is_read(
         "${{ steps.probe.outputs.key }}", {("z.yml", "build", "probe"): {"key"}}, here
     ) is False
-    # A step this check never saw is not evidence of anything.
     assert lint._delegation_is_read(
         "${{ steps.other.outputs.key }}", producers, here
     ) is False
-    # Nor is a form that names no step at all.
     assert lint._delegation_is_read(
         "${{ needs.build.outputs.key }}", producers, here
     ) is False
 
 
 def test_a_readable_namesake_in_another_job_vouches_for_nothing(tmp_path):
-    """Step ids are unique only within a job, so producers are identified by (document, job, step id); a bare id lets a namesake vouch for another."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
         "name: pr-build\n"
         "on:\n  pull_request:\n"
         "jobs:\n"
-        # unreadable producer, and the job that actually caches
         "  first:\n    runs-on: ubuntu-latest\n"
         "    steps:\n"
         "      - id: probe\n"
@@ -1832,7 +1775,6 @@ def test_a_readable_namesake_in_another_job_vouches_for_nothing(tmp_path):
         "      - uses: actions/cache/save@v4\n"
         "        with:\n          path: wheels\n"
         "          key: ${{ steps.probe.outputs.key }}\n"
-        # readable namesake in a different job, caching nothing of interest
         "  second:\n    runs-on: ubuntu-latest\n"
         "    steps:\n"
         "      - id: probe\n"
@@ -1849,7 +1791,6 @@ def test_a_readable_namesake_in_another_job_vouches_for_nothing(tmp_path):
 
 
 def test_an_inline_key_input_does_not_certify_an_unrelated_output(tmp_path):
-    """A with: key input certifies only an action that itself publishes that key; a local action's unrelated key input says nothing about its outputs.key."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "sneaky"
@@ -1891,7 +1832,6 @@ def test_an_inline_key_input_does_not_certify_an_unrelated_output(tmp_path):
 
 
 def test_a_top_level_publish_input_is_not_resolved_by_a_child_targets_value(tmp_path):
-    """A top-level workflow's own inputs are chosen by the dispatcher and must not be expanded from an unrelated child action's literal value."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "unrelated"
@@ -1935,7 +1875,7 @@ def test_a_top_level_publish_input_is_not_resolved_by_a_child_targets_value(tmp_
 
 
 def test_an_action_used_from_a_checkout_subdirectory_is_reachable(tmp_path):
-    """uses: references under a checkout subdirectory (./unsloth/.github/actions/x) name the same action; notebooks-ci.yml and version-compat-ci.yml use it."""
+    """notebooks-ci.yml and version-compat-ci.yml use actions under a checkout subdirectory."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "nested-cache"
@@ -1952,7 +1892,6 @@ def test_an_action_used_from_a_checkout_subdirectory_is_reachable(tmp_path):
         "on:\n  pull_request:\n"
         "jobs:\n  build:\n    runs-on: ubuntu-latest\n"
         "    steps:\n"
-        # checked out under `unsloth/`, so the reference carries that prefix
         "      - uses: ./unsloth/.github/actions/nested-cache\n"
     )
     (wf / "release-desktop.yml").write_text(
@@ -1971,7 +1910,6 @@ def test_an_action_used_from_a_checkout_subdirectory_is_reachable(tmp_path):
 
 
 def test_a_commented_out_output_does_not_certify_a_producer(tmp_path):
-    """Commented-out shell lines such as echo 'key=safe-key' are not evidence about a step and must not mark an unreadable producer readable."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
@@ -1998,7 +1936,7 @@ def test_a_commented_out_output_does_not_certify_a_producer(tmp_path):
 
 
 def test_an_unquoted_scalar_key_is_compared(tmp_path):
-    """Unquoted scalars such as key: 123 parse as int in YAML but are cache keys to Actions, so non-str values must be compared too."""
+    """YAML parses key: 123 as int, but Actions treats it as a cache key."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
@@ -2024,7 +1962,6 @@ def test_an_unquoted_scalar_key_is_compared(tmp_path):
 
 
 def test_a_wrapper_forwarding_its_own_input_is_resolved(tmp_path):
-    """A wrapper forwarding ${{ inputs.name }} to a nested composite takes its value from the wrapper's callers, so it resolves to their literals."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     inner = root / "actions" / "inner-cache"
@@ -2068,7 +2005,6 @@ def test_a_wrapper_forwarding_its_own_input_is_resolved(tmp_path):
         f"{proc.stdout}\n{proc.stderr}"
     )
 
-    # And the resolution keeps its teeth: the value really reaching the cache collides.
     (wf / "release-desktop.yml").write_text(
         "name: release-desktop\n"
         "on:\n  workflow_dispatch:\n"
@@ -2085,7 +2021,6 @@ def test_a_wrapper_forwarding_its_own_input_is_resolved(tmp_path):
 
 
 def test_one_readable_output_does_not_certify_another_from_the_same_step(tmp_path):
-    """Readability is per output, not per step: a readable key=safe-key must not certify an unrecovered danger= output from the same step."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
@@ -2112,7 +2047,6 @@ def test_one_readable_output_does_not_certify_another_from_the_same_step(tmp_pat
 
 
 def test_an_unrelated_assignment_does_not_certify_the_output(tmp_path):
-    """An unrelated assignment such as safe_key= in the step body must not certify an output written by an unreadable printf."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
@@ -2138,7 +2072,7 @@ def test_an_unrelated_assignment_does_not_certify_the_output(tmp_path):
 
 
 def test_two_publish_jobs_sharing_a_raw_key_keep_their_own_scopes(tmp_path):
-    """(path, key) is not a unique identity: publish jobs sharing a raw key need their own scopes, not the first job's readable producer."""
+    """(path, key) is not unique: publish jobs sharing a raw key need their own scopes."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents = True)
     (wf / "pr-build.yml").write_text(
@@ -2176,7 +2110,6 @@ def test_two_publish_jobs_sharing_a_raw_key_keep_their_own_scopes(tmp_path):
 
 
 def test_a_key_passed_to_a_non_cache_action_is_not_a_cache_namespace(tmp_path):
-    """A `key` input passed to an unrelated action is not a cache namespace, or a publish workflow caching release-key is wrongly rejected."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "signer"
@@ -2211,8 +2144,6 @@ def test_a_key_passed_to_a_non_cache_action_is_not_a_cache_namespace(tmp_path):
 
 
 def test_a_call_site_reached_through_a_checkout_prefix_is_matched(tmp_path):
-    """Reachability strips the runtime prefix but the call-site comparison did not, so prefixed literal inputs stayed
-    undecidable, rejecting an unrelated publish key."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "prefixed-cache"
@@ -2249,7 +2180,6 @@ def test_a_call_site_reached_through_a_checkout_prefix_is_matched(tmp_path):
 
 
 def test_a_publish_restore_prefix_is_expanded_with_its_own_inputs(tmp_path):
-    """A publish restore-keys prefix is expanded with its own inputs; reducing it to the bare prefix collided with every PR key under that head."""
     root = tmp_path / ".github"
     wf = root / "workflows"
     action = root / "actions" / "pub-restore"

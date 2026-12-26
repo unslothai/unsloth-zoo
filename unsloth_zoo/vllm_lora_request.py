@@ -6,7 +6,7 @@ import msgspec
 import torch
 
 try:
-    # vLLM removed this as part of https://github.com/vllm-project/vllm/pull/25045
+    # vLLM removed this in https://github.com/vllm-project/vllm/pull/25045
     from vllm.adapter_commons.request import AdapterRequest as adapter_request
 except ImportError:
     adapter_request = None
@@ -16,17 +16,7 @@ class LoRARequest(
         msgspec.Struct,
         omit_defaults=True,  # type: ignore[call-arg]
         array_like=True):  # type: ignore[call-arg]
-    """
-    Request for a LoRA adapter.
-
-    Note that this class should be used internally. For online
-    serving, it is recommended to not allow users to use this class but
-    instead provide another layer of abstraction to prevent users from
-    accessing unauthorized LoRA adapters.
-
-    lora_int_id must be globally unique for a given adapter.
-    This is currently not enforced in vLLM.
-    """
+    """lora_int_id must be globally unique per adapter; vLLM does not enforce this."""
     if adapter_request is not None:
         __metaclass__ = adapter_request
 
@@ -85,19 +75,12 @@ class LoRARequest(
         self.lora_path = value
 
     def __eq__(self, value: object) -> bool:
-        """
-        Overrides the equality method to compare LoRARequest
-        instances based on lora_name. This allows for identification
-        and comparison lora adapter across engines.
-        """
-        return isinstance(value,
-                          self.__class__) and self.lora_name == value.lora_name
+        """A reloaded name gets a new lora_int_id while older requests may still run, so compare both."""
+        return (
+            isinstance(value, self.__class__)
+            and self.lora_name == value.lora_name
+            and self.lora_int_id == value.lora_int_id
+        )
 
     def __hash__(self) -> int:
-        """
-        Overrides the hash method to hash LoRARequest instances
-        based on lora_name. This ensures that LoRARequest instances
-        can be used in hash-based collections such as sets and dictionaries,
-        identified by their names across engines.
-        """
-        return hash(self.lora_name)
+        return hash((self.lora_name, self.lora_int_id))

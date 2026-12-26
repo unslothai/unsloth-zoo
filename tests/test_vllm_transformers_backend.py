@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
 import sys
@@ -150,6 +137,33 @@ def test_isolate_vllm_decorated_class_restores_transformers_class():
     assert private.forward.__code__ is ToyModel.forward.__code__
 
 
+def test_isolate_keeps_a_new_vllm_assigned():
+    # vLLM 0.35 stub_base_model assigns __new__ on the decorated base model class while the engine builds it.
+    vllm_utils = _vllm_utils()
+
+    class ToyModel(torch.nn.Module):
+        def __init__(self, scale = 2.0):
+            super().__init__()
+            self.scale = scale
+
+    class Owner(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = ToyModel(3.0)
+
+    owner = Owner()
+    before, bases = dict(ToyModel.__dict__), ToyModel.__bases__
+    _fake_support_torch_compile(ToyModel)
+
+    def _new(cls, *args, **kwargs):
+        return object.__new__(cls)
+
+    ToyModel.__new__ = _new
+    vllm_utils._isolate_vllm_decorated_class(owner, ToyModel, before, bases, _Wrapper)
+    assert "_ignore_compile" not in ToyModel.__dict__
+    assert ToyModel(4.0).scale == 4.0
+
+
 def test_backend_class_isolation_patch_wraps_base():
     vllm_utils = _vllm_utils()
     base = pytest.importorskip("vllm.model_executor.models.transformers.base")
@@ -169,8 +183,7 @@ def _linear(weight, output_sizes = None):
     return module
 
 
-def _vllm_transformers_backend_llama(hf):
-    """vLLM's layout when the QKV fuser does not fire: q / k / v stay separate linears."""
+def _vllm_transformers_backend_llama(hf, fused_mlp = True):
     sd = hf.state_dict()
     root, model, layers = torch.nn.Module(), torch.nn.Module(), torch.nn.ModuleList()
     model.embed_tokens = _linear(sd["model.embed_tokens.weight"])
@@ -182,7 +195,10 @@ def _vllm_transformers_backend_llama(hf):
             setattr(attn, name, _linear(sd[f"{p}.self_attn.{name}.weight"]))
         layer.self_attn = attn
         gate, up = sd[f"{p}.mlp.gate_proj.weight"], sd[f"{p}.mlp.up_proj.weight"]
-        mlp.gate_up_proj = _linear(torch.cat([gate, up]), [gate.shape[0], up.shape[0]])
+        if fused_mlp:
+            mlp.gate_up_proj = _linear(torch.cat([gate, up]), [gate.shape[0], up.shape[0]])
+        else:
+            mlp.gate_proj, mlp.up_proj = _linear(gate), _linear(up)
         mlp.down_proj = _linear(sd[f"{p}.mlp.down_proj.weight"])
         layer.mlp = mlp
         layer.input_layernorm = _linear(sd[f"{p}.input_layernorm.weight"])
@@ -191,13 +207,14 @@ def _vllm_transformers_backend_llama(hf):
     model.layers = layers
     root.model = model
     root.lm_head = _linear(sd["lm_head.weight"])
-    root.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    root.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]} if fused_mlp else {}
     engine = types.SimpleNamespace(model_executor = types.SimpleNamespace(
         driver_worker = types.SimpleNamespace(model_runner = types.SimpleNamespace(model = root))))
     return types.SimpleNamespace(llm_engine = engine)
 
 
-def test_separate_qkv_linears_reach_training():
+@pytest.mark.parametrize("fused_mlp", [True, False])
+def test_separate_qkv_linears_reach_training(fused_mlp):
     vllm_utils = _vllm_utils()
     transformers = pytest.importorskip("transformers")
     config = transformers.LlamaConfig(
@@ -209,11 +226,12 @@ def test_separate_qkv_linears_reach_training():
     for param in hf.parameters():
         torch.nn.init.normal_(param)
     state_dict, _ = vllm_utils._get_vllm_state_dict(
-        _vllm_transformers_backend_llama(hf), return_state_dict = True, config = config,
+        _vllm_transformers_backend_llama(hf, fused_mlp), return_state_dict = True, config = config,
     )
     for kk in range(config.num_hidden_layers):
-        for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
-            key = f"model.layers.{kk}.self_attn.{name}.weight"
+        keys = [f"model.layers.{kk}.self_attn.{name}.weight" for name in ("q_proj", "k_proj", "v_proj", "o_proj")]
+        keys += [f"model.layers.{kk}.mlp.{name}.weight" for name in ("gate_proj", "up_proj", "down_proj")]
+        for key in keys:
             assert key in state_dict, key
             assert torch.equal(state_dict[key], hf.state_dict()[key]), key
 
@@ -244,3 +262,87 @@ def test_disable_unless_decode_inlines_for_vllm_served_modules(attn_implementati
         # Training keeps the disable, so fullgraph refuses it.
         with pytest.raises(Exception):
             compiled(torch.ones(3))
+
+
+def _unsloth_fast_forward(self, *args, **kwargs):
+    raise AssertionError("Unsloth's fast forward must not run inside vLLM")
+
+
+_unsloth_fast_forward.__module__ = "unsloth.models.llama"
+
+
+class _UnslothRotaryEmbedding(torch.nn.Module):
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+
+
+_UnslothRotaryEmbedding.__module__ = "unsloth.models.llama"
+
+
+def _tiny_llama_config():
+    from transformers import LlamaConfig
+    return LlamaConfig(
+        vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2,
+        num_attention_heads = 4, num_key_value_heads = 2,
+    )
+
+
+def _has_interface_call(forward):
+    """Whether `forward` names ALL_ATTENTION_FUNCTIONS, the marker vLLM >= 0.35's fuser checks (fusers/attention.py)."""
+    import ast, inspect, textwrap
+    tree = ast.parse(textwrap.dedent(inspect.getsource(inspect.unwrap(forward))))
+    return "ALL_ATTENTION_FUNCTIONS" in {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+
+
+def test_vllm_gets_stock_classes_for_unsloth_patched_llama(monkeypatch):
+    vllm_utils = _vllm_utils()
+    modeling_llama = pytest.importorskip("transformers.models.llama.modeling_llama")
+    from transformers import AutoModel
+    config = _tiny_llama_config()
+    for cls in (modeling_llama.LlamaAttention, modeling_llama.LlamaDecoderLayer, modeling_llama.LlamaModel):
+        monkeypatch.setattr(cls, "forward", _unsloth_fast_forward)
+    monkeypatch.setattr(modeling_llama, "LlamaRotaryEmbedding", _UnslothRotaryEmbedding)
+    assert not _has_interface_call(type(AutoModel.from_config(config).layers[0].self_attn).forward)
+
+    with vllm_utils._vllm_stock_hf_model_class(config):
+        model = AutoModel.from_config(config)
+    attention = model.layers[0].self_attn
+    assert _has_interface_call(type(attention).forward)
+    for module in (attention, model.layers[0], model):
+        assert type(module).forward is not _unsloth_fast_forward
+        assert type(module).__module__ == modeling_llama.__name__
+    assert type(model.rotary_emb) is not _UnslothRotaryEmbedding
+    try:
+        from vllm.model_executor.models.transformers.fusers import attention as vllm_attention
+    except Exception:
+        vllm_attention = None
+    if vllm_attention is not None and hasattr(vllm_attention, "interface_call"):
+        assert vllm_attention.interface_call(type(attention).forward) is not None
+        assert vllm_attention.interface_call(_unsloth_fast_forward) is None
+
+    trained = AutoModel.from_config(config)
+    assert type(trained) is modeling_llama.LlamaModel
+    assert type(trained.layers[0].self_attn).forward is _unsloth_fast_forward
+    assert config.__class__ not in AutoModel._model_mapping._extra_content
+
+
+def test_vllm_stock_classes_leave_unpatched_models_alone():
+    vllm_utils = _vllm_utils()
+    modeling_llama = pytest.importorskip("transformers.models.llama.modeling_llama")
+    from transformers import AutoModel
+    config = _tiny_llama_config()
+    assert vllm_utils._unsloth_patched_hf_names(modeling_llama) == []
+    with vllm_utils._vllm_stock_hf_model_class(config):
+        assert config.__class__ not in AutoModel._model_mapping._extra_content
+        model = AutoModel.from_config(config)
+    assert type(model) is modeling_llama.LlamaModel
+
+
+def test_backend_stock_classes_patch_wraps_base():
+    vllm_utils = _vllm_utils()
+    base = pytest.importorskip("vllm.model_executor.models.transformers.base")
+    assert vllm_utils.patch_vllm_transformers_backend_stock_classes()
+    assert getattr(base.Base.__init__, "__unsloth_stock_hf_classes__", False)
+    wrapped = base.Base.__init__
+    assert vllm_utils.patch_vllm_transformers_backend_stock_classes()
+    assert base.Base.__init__ is wrapped

@@ -1,9 +1,4 @@
-# Unsloth Zoo - Utilities for Unsloth
-# Pin the seed-immediately-before-linear_to_lora_layers ordering in
-# FastMLXModel.get_peft_model so we match mlx-lm CLI's basin family.
-# The numerical test (bit-identical lora_a) needs real MLX and is
-# covered by probe 39 on danielhanchen/unsloth-staging-2; locally we
-# guard against a refactor moving the seed call far from the LoRA init.
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -30,7 +25,7 @@ def _get_peft_model_source():
 
 
 def test_seed_immediately_precedes_each_linear_to_lora_layers_call():
-    """Seed within ~20 lines above each adapter call, else lazy MLX state diverges from mlx-lm."""
+    """Lazy MLX state diverges from mlx-lm unless seeded right before the LoRA init."""
     src = _get_peft_model_source()
     lines = src.splitlines()
 
@@ -55,16 +50,15 @@ def test_seed_immediately_precedes_each_linear_to_lora_layers_call():
 
 
 def test_get_peft_model_still_accepts_random_state_arg():
-    """Ensure the API surface didn't change while moving the seed."""
     import inspect
     from unsloth_zoo.mlx.loader import FastMLXModel
     sig = inspect.signature(FastMLXModel.get_peft_model)
     assert "random_state" in sig.parameters
-    assert sig.parameters["random_state"].default == 3407
+    assert sig.parameters["random_state"].default is None
+    assert getattr(FastMLXModel.get_peft_model, "_unsloth_default_lora_seed", False)
 
 
 def test_no_other_mlx_op_between_seed_and_linear_to_lora_layers():
-    """Only comments may separate the seed call from linear_to_lora_layers; an MLX op could slip in."""
     src = _get_peft_model_source()
     pattern = re.compile(
         r"_seed_mlx_random_state\(random_state\)\s*"

@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Sequence tiling for token-local modules: each row tile runs under torch's non-reentrant checkpoint."""
+"""Row tiling for token-local modules under torch's non-reentrant checkpoint."""
 
 import functools
 import os
@@ -34,7 +21,7 @@ __all__ = [
 _CONTRACTS = ("rows", "rows_flat", "sum", "none")
 
 
-# Unsloth's checkpoint shims force the reentrant path; tiles need torch's genuine non-reentrant one.
+# Unsloth's checkpoint shims force the reentrant path; tiles need torch's non-reentrant one.
 _IMPORT_TIME_CHECKPOINT = torch.utils.checkpoint.checkpoint
 
 
@@ -53,7 +40,7 @@ def current_tile():
 pass
 
 
-# Traced (unroll) tiles: (start, rows) as traced values, read at trace time by code that passes them to an op.
+# (start, rows) of a traced (unroll) tile as traced values, read at trace time.
 _TRACED_TILE = [None]
 
 
@@ -63,7 +50,7 @@ pass
 
 
 def _publishes_traced_tile():
-    # Only routing replay reads it: the store is a side effect an enclosing checkpoint (a checkpointed layer) rejects.
+    # Only routing replay reads it: an enclosing checkpoint rejects the store as a side effect.
     replay = sys.modules.get("unsloth_zoo.routing_replay")
     return replay is not None and getattr(replay, "_READS_TRACED_TILE", False)
 pass
@@ -80,13 +67,34 @@ pass
 
 
 def _owned(fn, x, *args):
-    """Runs on a copy of the rows: a fused LoRA MLP with inplace=True writes dX into the shared input."""
+    """Copies the rows: a fused LoRA MLP with inplace=True writes dX into the shared input."""
     return fn(x.clone(), *args)
 pass
 
 
+try:
+    from torch.utils.checkpoint import CheckpointPolicy as _CheckpointPolicy
+    from torch.utils.checkpoint import create_selective_checkpoint_contexts as _selective_contexts
+except ImportError:
+    _CheckpointPolicy = _selective_contexts = None
+
+
+def _keep_moe_routing(ctx, op, *args, **kwargs):
+    # Must save: a recompute in the compiled backward would take the graph's own top-k.
+    route = getattr(getattr(torch.ops, "unsloth_zoo", None), "moe_checkpoint_route", None)
+    if route is not None and op is route.default:
+        return _CheckpointPolicy.MUST_SAVE
+    return _CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def _traced_checkpoint_kwargs():
+    if _selective_contexts is None:
+        return {}
+    return {"context_fn": functools.partial(_selective_contexts, _keep_moe_routing)}
+
+
 def _checkpoint(fn, args, preserve_rng_state, span = None):
-    # Inductor min-cut fails on checkpointed one-row tiles (torch 2.14+); skip checkpoint.
+    # Inductor min-cut fails on checkpointed one-row tiles (torch 2.14+).
     if _is_compiling() and args[0].numel() <= args[0].shape[-1]:
         return _owned(fn, *args)
     body = functools.partial(_owned, fn)
@@ -94,6 +102,7 @@ def _checkpoint(fn, args, preserve_rng_state, span = None):
         # Dynamo matches checkpoint by identity, which a shim may have replaced: call its higher order op directly.
         return _tag_activation_checkpoint(
             body, *args, use_reentrant = False, preserve_rng_state = preserve_rng_state,
+            **_traced_checkpoint_kwargs(),
         )
     flag = _block_inline_flag()
     return _torch_checkpoint_fn()(
@@ -105,7 +114,7 @@ pass
 
 
 def _block_inline_flag():
-    """Looked up, never imported: importing temporary_patches mid-tile patches its recompute (CheckpointError)."""
+    """Never import it here: importing temporary_patches mid-tile patches its recompute (CheckpointError)."""
     return getattr(sys.modules.get("unsloth_zoo.temporary_patches.utils"), "UNSLOTH_DECODE_COMPILE", None)
 pass
 
@@ -129,8 +138,7 @@ _TILE_TAKES = threading.local()
 
 
 def tile_kept_take(frame, key, tensor):
-    """KeepSlot.take's kept base output inside a tile: noted for that tile's recompute (and any enclosing tile's), and
-    handed out as a copy, since the LoRA fold writes into the base it gets."""
+    """Notes the kept output for the tile's recompute; a copy, since the LoRA fold writes into the base it gets."""
     noted = False
     for owner, taken in getattr(_TILE_TAKES, "stack", ()):
         if owner is frame:
@@ -164,12 +172,7 @@ pass
 
 
 def _pin_routing(routing):
-    """Tile forward and recompute must route alike, else CheckpointError (MoE routing replay saves more tensors).
-
-    A tile's forward can run inside an Unsloth checkpoint replay, whose routing frame hands it the first pass's
-    routing and kept base expert outputs, while its recompute runs later in backward, after that scope closed. The
-    first call notes the routing frame, its cursors and the kept outputs it takes; each later call (a recompute, one
-    per backward) restores them for its run. Returns the state to put back, or None."""
+    """Tile forward and recompute must route alike, else CheckpointError; returns the state to put back."""
     tls = _routing_tls() if routing is not None else None
     if tls is None:
         return None
@@ -188,7 +191,7 @@ def _pin_routing(routing):
         frame.replaying, frame.cursor, frame.selection_cursor = cursors
         frame.current = None
         if consumed:
-            # The forward took these, so the recompute would rebuild them from its own (maybe rounded) inputs.
+            # The forward took these; the recompute would rebuild them from its own (maybe rounded) inputs.
             added = {key: value for key, value in consumed.items() if key not in frame.kept}
             frame.kept.update(added)
             entry = _note_takes(frame)
@@ -222,8 +225,7 @@ pass
 
 
 def _replay_tile(fn, gc_flag, *args, choice = None, inline = None, span = None, routing = None):
-    """Forward and recompute must read the same in_gradient_checkpoint_recompute() and MoE routing frame; else
-    CheckpointError."""
+    """Forward and recompute must read the same GC recompute flag and MoE routing frame, else CheckpointError."""
     pinned = _pin_routing(routing)
     tls = _gc_tls() if gc_flag is not None else None
     previous = getattr(tls, "active", False) if tls is not None else None
@@ -238,13 +240,12 @@ def _replay_tile(fn, gc_flag, *args, choice = None, inline = None, span = None, 
     try:
         body = fn.args[0] if isinstance(fn, functools.partial) and fn.func is _owned and fn.args else None
         if isinstance(body, _TileBody):
-            return body.run(choice, args[0].clone(), *args[1:])  # _owned with the pinned side
+            return body.run(choice, args[0].clone(), *args[1:])
         if _is_dynamic_body(fn):
             return fn(*args)
         return _dynamic_inner_compiles(fn, *args)
     except BaseException as exc:
-        # with_traceback(None) breaks the cycle a re-raise creates, which keeps every tile
-        # recomputed intermediates alive; bare raise re-attaches the traceback on Py 3.9/3.10.
+        # with_traceback(None) breaks a re-raise cycle that keeps every tile's recomputed intermediates alive.
         if _STOP_RECOMPUTATION is not None and isinstance(exc, _STOP_RECOMPUTATION):
             raise exc.with_traceback(None)
         raise
@@ -270,7 +271,7 @@ pass
 
 
 def _dynamic_inner_compiles(fn, *args):
-    """Compile dynamic from first call, else recompute raises "A different number of tensors was saved"."""
+    """Dynamic from the first call, else recompute raises "A different number of tensors was saved"."""
     try:
         patch = torch._dynamo.config.patch(assume_static_by_default = False)
     except Exception:
@@ -334,9 +335,7 @@ def _sym_max(a, b):
 
 
 def _tile_bounds(rows, n_tiles, compiling):
-    """(start, length) per tile, ceil(rows / n_tiles) rows each. Depending on rows only through that ceil keeps one
-    compiled graph per tile-count bucket (tensor_split guards on rows % n_tiles). Compiled callers keep 0-row tiles:
-    dropping them would guard on the length."""
+    """Compiled callers keep 0-row tiles: dropping them would guard on the length."""
     chunk = (rows + n_tiles - 1) // n_tiles
     bounds = []
     for i in range(n_tiles):
@@ -354,9 +353,7 @@ pass
 
 
 def tiled_call(fn, x, *token_args, n_tiles, needs_rng = True, output_contract = None):
-    """Runs token-local fn(x, *token_args) over n_tiles row tiles of x under non-reentrant
-    checkpoint; x is [B, S, H], [1, N, H] or [N, H] (3-D tiles [1, t, H], 2-D [t, H]); token_args
-    share row bounds; output_contract per output: rows, rows_flat, sum or none; None infers it."""
+    """fn must be token-local; output_contract per output: rows, rows_flat, sum or none; None infers it."""
     n_tiles = int(n_tiles)
     if n_tiles <= 1:
         return fn(x, *token_args)
@@ -399,8 +396,7 @@ def tiled_call(fn, x, *token_args, n_tiles, needs_rng = True, output_contract = 
     for i, (start, length) in enumerate(bounds):
         x_tile = flat.narrow(dim, start, length)
         args = (x_tile,) + tuple(None if a is None else a.narrow(dim, start, length) for a in token_flat)
-        # Traced (unroll), a Python global would only be set at trace time: the traced span goes to the
-        # tile's ops as graph values instead (set out here, a checkpointed body must not mutate globals).
+        # When traced, a Python global would only be set at trace time, so the span is passed as graph values.
         span = None if compiling else (start, rows)
         if publish:
             _TRACED_TILE[0] = (start, rows)
@@ -470,8 +466,7 @@ _ENV_COMPILE = "UNSLOTH_TILED_COMPILE"
 
 
 def _outside_graph_mode():
-    """Modes: unroll, op, compile_tile, break (UNSLOTH_TILED_COMPILE forces one); blocks use op as
-    unrolling costs compile time and loses overlap; fullgraph=True user compiles unroll."""
+    """Blocks use op, as unrolling costs compile time and loses overlap; UNSLOTH_TILED_COMPILE forces a mode."""
     mode = os.environ.get(_ENV_COMPILE, "auto").strip().lower()
     if mode in ("unroll", "op", "compile_tile", "break"):
         return mode
@@ -482,7 +477,7 @@ pass
 
 
 class _tile_gc_scope:
-    """Every tile reads "not in a checkpoint recompute" (see _replay_tile), forward and backward alike."""
+    """Every tile reads "not in a checkpoint recompute", forward and backward alike."""
     __slots__ = ("tls", "previous")
 
     def __enter__(self):
@@ -521,9 +516,7 @@ def _autocast_on(device):
 
 
 class _autograd_reenabled:
-    """A custom op's kernel runs below autograd and autocast; the tile body must run as it would outside the op (its
-    backward kernel differentiates it), so lift the autograd exclusion and, where the caller enabled autocast, that
-    device's autocast exclusion (an autocast key is excluded by default and casts even when disabled)."""
+    """A custom op's kernel runs below autograd and autocast; the tile body must run as it would outside the op."""
     __slots__ = ("guard",)
 
     def __enter__(self):
@@ -551,14 +544,14 @@ pass
 _COMPILED_TILES = {}
 # Tile frames Dynamo cannot compile whole; eager from then on.
 _EAGER_TILES = set()
-# A fullgraph frame past the recompile limit raises FailOnRecompileLimitHit, a plain Exception (torch 2.9 to 2.15).
+# FailOnRecompileLimitHit is a plain Exception (torch 2.9 to 2.15), so list it explicitly.
 _TRACE_ERRORS = (torch._dynamo.exc.TorchDynamoException,) + tuple(
     e for e in (getattr(torch._dynamo.exc, "FailOnRecompileLimitHit", None),) if isinstance(e, type)
 )
 
 
 def _compiled_tile_for(key):
-    """One compiled tile frame per (class, inner fn): a shared frame guards on the class and hits the recompile limit."""
+    """One frame per (class, inner fn): a shared frame guards on the class and hits the recompile limit."""
     compiled = _COMPILED_TILES.get(key)
     if compiled is None:
         code = _call_tile.__code__.replace(co_name = f"_call_tile_{len(_COMPILED_TILES)}")
@@ -569,8 +562,7 @@ pass
 
 
 class _TileBody:
-    """Fullgraph-compiled or eager, never partly compiled: a partial body's recompute saves other tensors than its
-    forward (qwen3_moe LoRA router CheckpointError). A checkpointed tile recomputes on its forward's side."""
+    """Never partly compiled: a partial body's recompute saves other tensors than its forward (CheckpointError)."""
     _unsloth_dynamic_body = True
     __slots__ = ("key", "compiled", "eager")
 

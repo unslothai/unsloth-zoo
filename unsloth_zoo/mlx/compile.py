@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Compile qualification, policy resolution, and runtime monkey patches for MLX.
 
@@ -45,6 +32,8 @@ from typing import Any, Callable, Iterable, Mapping
 
 _PATCHES_INSTALLED = False
 _PATCHED_ARCHES: set[str] = set()
+# Families whose installed embedder encodes images and videos of one batch (`_encode_media_streams`).
+_MIXED_MEDIA_ARCHES: set[str] = set()
 _PATCHED_PATTERN_BUNDLES: set[str] = set()
 _PATCH_BINDINGS: set[tuple[str, str, str, str]] = set()
 
@@ -61,9 +50,7 @@ def set_qwen3_vision_norm_cast_output(enabled: bool) -> None:
     global _QWEN3_VISION_NORM_CAST_OUTPUT
     _QWEN3_VISION_NORM_CAST_OUTPUT = bool(enabled)
 
-# mlx compile verified: qwen2_5_vl real training; gemma4_unified real training; gemma3, qwen3_vl, qwen3_5, qwen3_5_moe,
-# gemma4, paligemma, moondream3 synthetic only; SmolVLM patched, unqualified until a real run passes (mlx-vlm hits MLX
-# primitive-less-array failures after compiled calls).
+# SmolVLM is patched but unqualified: mlx-vlm hits MLX primitive-less-array failures after compiled calls.
 _VERIFIED_TRAINING_ARCHES: set[str] = {
     "aya_vision",
     "deepseekocr",
@@ -77,8 +64,7 @@ _VERIFIED_TRAINING_ARCHES: set[str] = {
     "dots_ocr",
     "ernie4_5_moe_vl",
     "glm4v",
-    # glm4v_moe stays eager: MLX 0.32 raises IndexError (_Map_base::at) compiling its decoder, which re-sections one
-    # cos/sin array per layer; the fallback misses it.
+    # glm4v_moe stays eager: MLX 0.32 raises IndexError compiling its decoder, and the fallback misses it.
     "glm5_next",
     "glm_ocr",
     "idefics2",
@@ -303,8 +289,6 @@ class MLXVLMTraitReport:
 
 @dataclass(frozen=True)
 class CompilePatternBundle:
-    """Reusable compile patch bundle keyed by architecture traits: declares its matcher, semantic primitives, family
-    adapter and runtime primitives; installed by a generic patch-plan executor, not per-architecture dispatch."""
 
     name: str
     description: str
@@ -369,8 +353,6 @@ class CompilePatchPrimitive:
 
 @dataclass(frozen=True)
 class CompilePatchAdapter:
-    """Thin family-level contract for shared patch primitives; prefer semantic matching (source traits or naming) over
-    explicit architecture lists so new families pick up existing adapters."""
 
     name: str
     description: str
@@ -578,8 +560,7 @@ def _support_state(
     patched: bool,
     matched_patterns: tuple[str, ...] = (),
 ) -> str:
-    """User-facing support state for one architecture; `supported_inferred` means patterns matched but the family is not
-    explicitly verified, so runtime policy stays conservative."""
+    """supported_inferred: patterns matched but the family is not explicitly verified."""
 
     if training_ok or generation_ok:
         return "supported_verified"
@@ -849,8 +830,6 @@ def _config_get(config, key, default=None):
 
 
 def _iter_backend_subconfigs(config) -> Iterable[tuple[str, object]]:
-    """Yield likely nested backend configs: the explicit `*_config` allowlist, then visible attributes or mapping keys
-    with a `model_type` to catch newer mlx-vlm families."""
 
     if config is None:
         return ()
@@ -939,11 +918,17 @@ def _build_trait_report(
     )
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=None)
+def _trait_report(arch: str) -> MLXVLMTraitReport | None:
+    """The trait report of one installed architecture, from its own source alone."""
+
+    return _build_trait_report(arch) if arch in discover_architectures() else None
+
+
 def build_compile_trait_reports() -> dict[str, MLXVLMTraitReport]:
     """Build trait reports for every discovered architecture in the venv."""
 
-    return {arch: _build_trait_report(arch) for arch in discover_architectures()}
+    return {arch: _trait_report(arch) for arch in discover_architectures()}
 
 
 def get_model_architecture(model) -> str | None:
@@ -961,7 +946,7 @@ def get_compile_trait_report(model_or_arch) -> MLXVLMTraitReport | None:
     arch = model_or_arch if isinstance(model_or_arch, str) else get_model_architecture(model_or_arch)
     if not arch:
         return None
-    report = build_compile_trait_reports().get(arch)
+    report = _trait_report(arch)
     if report is None or isinstance(model_or_arch, str):
         return report
 
@@ -1263,70 +1248,13 @@ def validate_compile_patchability(model_or_arch) -> CompilePatchabilityReport:
     )
 
 
-def suggest_compile_patch_plan(model_or_arch) -> tuple[CompilePatchPlan, ...]:
-    """Return the dry-run bundle plan that would be used for a family."""
-
-    return validate_compile_patchability(model_or_arch).suggested_patch_plan
-
-
-def find_similar_compile_families(
-    model_or_arch,
-    *,
-    limit: int = 5,
-    verified_only: bool = False,
-) -> tuple[tuple[str, float, tuple[str, ...]], ...]:
-    """Return nearby families by shared traits, bundles and protocols, to compare patchability and trace against a neighbor when adding a new family."""
-
-    arch = model_or_arch if isinstance(model_or_arch, str) else get_model_architecture(model_or_arch)
-    if not arch:
-        return ()
-
-    report = validate_compile_patchability(model_or_arch if not isinstance(model_or_arch, str) else arch)
-    traits = set(get_compile_trait_report(model_or_arch if not isinstance(model_or_arch, str) else arch).pattern_traits)
-    bundles = set(report.matched_bundles)
-    protocols = set(report.satisfied_protocols)
-    query_features = traits | bundles | protocols
-    if not query_features:
-        return ()
-
-    qualifications = build_compile_qualifications()
-    candidates = []
-    for other_arch, other_report in build_compile_trait_reports().items():
-        if other_arch == arch:
-            continue
-        qualification = qualifications.get(other_arch)
-        if verified_only and (qualification is None or qualification.support_state != "supported_verified"):
-            continue
-        other_patchability = validate_compile_patchability(other_arch)
-        other_features = (
-            set(other_report.pattern_traits)
-            | set(other_patchability.matched_bundles)
-            | set(other_patchability.satisfied_protocols)
-        )
-        if not other_features:
-            continue
-        overlap = query_features & other_features
-        if not overlap:
-            continue
-        score = len(overlap) / len(query_features | other_features)
-        candidates.append(
-            (
-                other_arch,
-                score,
-                tuple(sorted(overlap)),
-            )
-        )
-    candidates.sort(key=lambda item: (-item[1], item[0]))
-    return tuple(candidates[: max(0, limit)])
-
-
 def _build_compile_qualification(
     arch: str,
     trait_report: MLXVLMTraitReport | None = None,
 ) -> MLXVLMCompileQualification:
     """Build a user-facing compile qualification for one architecture."""
 
-    report = trait_report or build_compile_trait_reports().get(arch)
+    report = trait_report or _trait_report(arch)
     if report is None:
         return MLXVLMCompileQualification(
             arch=arch,
@@ -1399,7 +1327,7 @@ def build_compile_qualifications() -> dict[str, MLXVLMCompileQualification]:
     """Build compile qualifications for every discovered architecture."""
 
     return {
-        arch: _build_compile_qualification(arch, build_compile_trait_reports().get(arch))
+        arch: _build_compile_qualification(arch)
         for arch in discover_architectures()
     }
 
@@ -1411,7 +1339,7 @@ def get_compile_qualification(model_or_arch) -> MLXVLMCompileQualification | Non
     if not arch:
         return None
     if isinstance(model_or_arch, str):
-        return build_compile_qualifications().get(arch)
+        return _build_compile_qualification(arch) if _trait_report(arch) is not None else None
     report = get_compile_trait_report(model_or_arch)
     return _build_compile_qualification(arch, report)
 
@@ -1433,8 +1361,7 @@ def _defined_beside_gated_delta_update(module) -> bool:
 
 
 def _module_is_gated_delta(module) -> bool:
-    """Match gated-delta (GDN linear attention) layers structurally: most name
-    themselves after the recurrence, but GLM-5.x calls it `Glm5NextLinearAttention`."""
+    """Structural match, since GLM-5.x names its gated-delta layer `Glm5NextLinearAttention`."""
     if not (hasattr(module, "A_log") and hasattr(module, "dt_bias")):
         return False
     return (
@@ -1463,8 +1390,7 @@ def model_has_qwen35_attention_layers(model) -> bool:
 
 
 def _model_repo_training_compile_block_reason(model_or_arch) -> str | None:
-    """Repo-specific reason to stay eager for training; separate from arch qualification, since a patchable arch can
-    still fail real training on an unresolved runtime issue."""
+    """A patchable arch can still fail real training on an unresolved runtime issue."""
 
     if isinstance(model_or_arch, str):
         return None
@@ -1614,7 +1540,7 @@ def _adapter_matches(
 def _adapter_names_for_arch(arch: str, report: MLXVLMTraitReport | None = None) -> tuple[str, ...]:
     """Return matching adapter names for one architecture."""
 
-    report = report or build_compile_trait_reports().get(arch)
+    report = report or _trait_report(arch)
     if report is None:
         return ()
 
@@ -1694,8 +1620,6 @@ def resolve_training_compile(
     args=None,
     use_cce=None,
 ) -> ResolvedTrainingCompileDecision:
-    """Resolve whether training uses `mx.compile`: normalize policy, check the repo blocklist, require main and backend
-    archs training-qualified, then enable it or fall back to eager or raise depending on policy strictness."""
 
     arch = model_or_arch if isinstance(model_or_arch, str) else get_model_architecture(model_or_arch)
     compiled_policy = build_compile_policy(policy=policy, args=args)
@@ -1894,7 +1818,7 @@ def resolve_training_compile(
 def _invalidate_qualification_cache():
     """Clear cached trait/qualification reports after patch installation."""
 
-    build_compile_trait_reports.cache_clear()
+    _trait_report.cache_clear()
     build_compile_qualifications.cache_clear()
 
 
@@ -1932,8 +1856,6 @@ def _patch_method(cls, name, fn):
 
 
 def _try_import_module(module_name: str):
-    """Best-effort import of optional mlx_vlm modules, returning None silently since not every architecture is
-    installed; keeps the patch registry idempotent across environments."""
 
     try:
         return importlib.import_module(module_name)
@@ -1942,13 +1864,7 @@ def _try_import_module(module_name: str):
 
 
 def _install_safe_fused_sdpa_mask_patches():
-    """Work around MLX SDPA NaN gradients on fully masked query rows.
-
-    Patches `mx.fast.scaled_dot_product_attention` itself so every direct
-    mlx-vlm caller inherits the fix. Upstream bug: an additive float mask with
-    a fully `-inf` query row gives finite forward but non-finite backward.
-    Fix: clear fully masked rows before SDPA, zero those output rows after.
-    """
+    """MLX SDPA gives NaN gradients when a float mask has a fully -inf query row."""
     fast_ns = getattr(mx, "fast", None)
     current = getattr(fast_ns, "scaled_dot_product_attention", None) if fast_ns is not None else None
     if current is None or getattr(fast_ns, "_unsloth_safe_sdpa_mask_patch", False):
@@ -1956,15 +1872,12 @@ def _install_safe_fused_sdpa_mask_patches():
 
     original_fast_sdpa = current
 
-    # why: no @mx.compile — already reached from inside step_fn; nesting
-    # mx.compile around **kwargs corrupts VLM gradients.
+    # No @mx.compile: nesting it around **kwargs inside step_fn corrupts VLM gradients.
     @wraps(original_fast_sdpa)
     def safe_scaled_dot_product_attention(q, k, v, scale=1.0, mask=None, **kwargs):
         row_all_masked = None
         if mask is not None and hasattr(mask, "dtype") and mx.issubdtype(mask.dtype, mx.floating):
-            # Clear all-masked rows before SDPA (avoids the unstable backward),
-            # zero them in the output after. Only true -inf rows count: large
-            # finite negative biases (-1e9, -1e30) are valid and pass through.
+            # Only true -inf rows count: large finite negative biases (-1e9, -1e30) are valid.
             row_all_masked = mx.all(
                 mx.logical_and(mx.logical_not(mx.isfinite(mask)), mask < 0),
                 axis=-1,
@@ -1986,6 +1899,8 @@ def _install_safe_fused_sdpa_mask_patches():
 
     # wraps copies the training wrapper's teardown marker, whose release would drop this wrapper.
     safe_scaled_dot_product_attention.__dict__.pop("_unsloth_original", None)
+    from . import attention
+    attention._register_sdpa_guard(safe_scaled_dot_product_attention, current)
     fast_ns.scaled_dot_product_attention = safe_scaled_dot_product_attention
     fast_ns._unsloth_safe_sdpa_mask_patch = True
 
@@ -2020,8 +1935,7 @@ def _flatten_feature_rows(feature_rows, hidden_dim):
 
 
 def _raise_on_feature_count_mismatch(mask, feature_rows, inputs_embeds, exact=True):
-    """Each tower's upstream count check: counts must be equal, or with exact=False no feature shortfall is allowed; a
-    traced mask is left alone since it needs host values."""
+    """A traced mask is left unchecked, since the count needs host values."""
 
     import mlx.core as mx
 
@@ -2068,6 +1982,56 @@ def _merge_sequence_mask_features(
     return flat_out.reshape(inputs_embeds.shape), mx.expand_dims(sequence_mask, axis=-1)
 
 
+def _interleave_media_features(input_ids, image_token_id, video_token_id, image_features, video_features):
+    """Image and video feature rows in placeholder order, the single stream the Qwen merges expect."""
+
+    import mlx.core as mx
+
+    hidden_dim = image_features.shape[-1]
+    image_features = _flatten_feature_rows(image_features, hidden_dim)
+    video_features = _flatten_feature_rows(video_features, hidden_dim)
+    flat_ids = input_ids.reshape((-1,))
+    is_image = flat_ids == image_token_id
+    is_video = flat_ids == video_token_id
+    image_rows = mx.cumsum(is_image.astype(mx.int32)) - 1
+    video_rows = mx.cumsum(is_video.astype(mx.int32)) - 1
+    image_rows = mx.clip(image_rows, 0, max(image_features.shape[0] - 1, 0))
+    video_rows = mx.clip(video_rows, 0, max(video_features.shape[0] - 1, 0))
+    per_token = mx.where(
+        mx.expand_dims(is_image, -1), image_features[image_rows], video_features[video_rows]
+    )
+    visual = mx.logical_or(is_image, is_video)
+    total = image_features.shape[0] + video_features.shape[0]
+    # Non-placeholder positions all land in one spare row, dropped below; a scatter keeps it traceable.
+    slots = mx.where(visual, mx.cumsum(visual.astype(mx.int32)) - 1, total)
+    rows = mx.zeros((total + 1, hidden_dim), dtype=per_token.dtype)
+    rows = rows.at[slots].add(per_token * mx.expand_dims(visual, -1).astype(per_token.dtype))
+    return rows[:total]
+
+
+def _encode_media_streams(encode, pixel_values, kwargs, input_ids, image_token_id, video_token_id):
+    """For a batch with both images and videos: one tower pass per stream, rows in placeholder order; else None."""
+
+    # Grids, not pixels: a video-only batch arrives with its clips copied into `pixel_values`.
+    if not _holds_both_media(kwargs) or kwargs.get("cached_image_features") is not None:
+        return None
+    image = encode(pixel_values, kwargs["image_grid_thw"])
+    video = encode(kwargs["pixel_values_videos"].astype(pixel_values.dtype), kwargs["video_grid_thw"])
+
+    def interleave(image_part, video_part):
+        return _interleave_media_features(
+            input_ids, image_token_id, video_token_id, image_part, video_part
+        )
+
+    if not isinstance(image, tuple):
+        return interleave(image, video)
+    features = interleave(image[0], video[0])
+    layers = image[1]
+    if layers is not None:
+        layers = [interleave(a, b) for a, b in zip(layers, video[1])]
+    return features, layers
+
+
 def _merge_exclusive_special_token_features(
     image_token_id,
     video_token_id,
@@ -2109,40 +2073,6 @@ def _merge_special_token_features_only(
         input_ids,
     )
     return outputs
-
-
-def _merge_replacement_segments(inputs_embeds, replacements_by_batch):
-    batch_size = inputs_embeds.shape[0]
-    merged_batches = []
-    max_len = 0
-
-    for batch_idx in range(batch_size):
-        cur_embeds = inputs_embeds[batch_idx]
-        replacements = sorted(replacements_by_batch[batch_idx], key=lambda item: item[0])
-        parts = []
-        prev = 0
-        seq_len = int(cur_embeds.shape[0])
-        for start, end, features in replacements:
-            start = int(start)
-            end = int(end)
-            if start > prev:
-                parts.append(cur_embeds[prev:start])
-            parts.append(features.astype(cur_embeds.dtype))
-            prev = end
-        if prev < seq_len:
-            parts.append(cur_embeds[prev:])
-        merged = mx.concatenate(parts, axis=0) if parts else cur_embeds
-        merged_batches.append(merged)
-        max_len = max(max_len, int(merged.shape[0]))
-
-    if batch_size == 1:
-        return merged_batches[0][None, :]
-
-    hidden_dim = int(inputs_embeds.shape[-1])
-    padded = mx.zeros((batch_size, max_len, hidden_dim), dtype=inputs_embeds.dtype)
-    for idx, embeds in enumerate(merged_batches):
-        padded[idx, : embeds.shape[0]] = embeds
-    return padded
 
 
 def _masked_scatter_no_numpy(final_embedding, image_mask_expanded, scaled_image_features):
@@ -2201,30 +2131,6 @@ def _positions_to_tuple(positions):
     return tuple((int(item[0]), int(item[1])) for item in positions)
 
 
-def _positions_per_batch_to_tuple(positions):
-    """Normalize batched 1D position metadata to immutable Python tuples."""
-
-    if positions is None:
-        return ()
-    positions = _tolist_if_needed(positions)
-    return tuple(
-        tuple(int(pos) for pos in batch_positions)
-        for batch_positions in positions
-    )
-
-
-def _spans_per_batch_to_tuple(spans):
-    """Normalize batched `(start, end)` span metadata to Python tuples."""
-
-    if spans is None:
-        return ()
-    spans = _tolist_if_needed(spans)
-    return tuple(
-        tuple((int(start), int(end)) for start, end in batch_spans)
-        for batch_spans in spans
-    )
-
-
 def _lengths_to_tuple(lengths):
     """Normalize 1D length metadata to immutable Python tuples."""
 
@@ -2263,12 +2169,24 @@ def _attach_position_ids(features, position_ids):
     return features
 
 
+def _holds_both_media(kwargs):
+    return kwargs.get("image_grid_thw") is not None and kwargs.get("video_grid_thw") is not None
+
+
+def _collated_mixed_media(kwargs):
+    """A collated batch with images and videos, which upstream Qwen embedders encode as one stream."""
+    return _holds_both_media(kwargs) and kwargs.get("position_ids") is not None
+
+
 def _explicit_position_embedding_adapter(original, replacement):
-    """Use Zoo's explicit-position path only while training."""
+    """Use Zoo's explicit-position path while training, and for collated mixed-media batches."""
 
     @wraps(original)
     def patched(self, input_ids=None, pixel_values=None, **kwargs):
-        if not getattr(self, "training", False) or kwargs.get("position_ids") is None:
+        use_replacement = (
+            getattr(self, "training", False) and kwargs.get("position_ids") is not None
+        ) or _collated_mixed_media(kwargs)
+        if not use_replacement:
             return original(self, input_ids, pixel_values, **kwargs)
         return replacement(self, input_ids, pixel_values, **kwargs)
 
@@ -2537,8 +2455,7 @@ def _qwen3_visual_window(
     position_widths=None,
     window,
 ):
-    """Restore flattened Qwen3 features for one compact-state window; positions use the coordinates of the full packed
-    mask row, where a shorter live mask is a slice of it and a whole-row mask starts at zero."""
+    """Positions use the coordinates of the full packed mask row; a shorter live mask is a slice of it."""
 
     batch_size = int(visual_pos_masks.shape[0])
     mask_offsets = tuple(int(offset) for offset in mask_offsets)
@@ -2578,8 +2495,7 @@ def _qwen3_visual_window(
 
         row_positions = visual_positions[row]
         if whole_row and visual_pos_masks.shape[-1] >= position_width:
-            # The whole mask row is consumed, so the feature window spans the whole row too; a non-zero cache offset
-            # there belongs to an earlier prompt, not this mask.
+            # A non-zero cache offset here belongs to an earlier prompt, not this mask.
             feature_start, feature_stop = 0, int(visual_pos_masks.shape[-1])
         else:
             feature_start = max(0, mask_start)
@@ -2735,8 +2651,7 @@ def _pad_qwen3_prompt_rows(prompt_kwargs_list):
     if template is None:
         return prompt_kwargs_list
 
-    # A row still on mlx-vlm's native deepstack keys owns real features, so synthesizing an empty compact state would
-    # replace them with zeros; leave the batch unchanged.
+    # A row on native deepstack keys owns real features; an empty compact state would zero them.
     if any(
         kwargs
         and kwargs.get(_QWEN3_VISUAL_STATE_KEY) is None
@@ -2901,8 +2816,9 @@ def _qwen3_batch_embedding_adapter(original, replacement=None):
     @wraps(original)
     def patched(self, input_ids=None, pixel_values=None, **kwargs):
         training = getattr(self, "training", False)
-        use_replacement = (
-            replacement is not None and training and kwargs.get("position_ids") is not None
+        use_replacement = replacement is not None and (
+            (training and kwargs.get("position_ids") is not None)
+            or _collated_mixed_media(kwargs)
         )
         embedding_call = replacement if use_replacement else original
         features = embedding_call(self, input_ids, pixel_values, **kwargs)
@@ -3026,14 +2942,8 @@ def _downsample_square_tokens(x, downsample_ratio):
     return x.reshape(bs, -1, input_dim * downsample_ratio * downsample_ratio)
 
 
-def _install_qwen2_5_compile_patches():
-    """Install compile-safe vision and embedding patches for Qwen2.5-VL."""
-
-    try:
-        module = importlib.import_module("mlx_vlm.models.qwen2_5_vl.qwen2_5_vl")
-        vision_module = importlib.import_module("mlx_vlm.models.qwen2_5_vl.vision")
-    except Exception:
-        return
+def _qwen2_vision_patches(module, vision_module):
+    """The rotary, attention and embedding patches Qwen2-VL and Qwen2.5-VL share."""
 
     InputEmbeddingsFeatures = module.InputEmbeddingsFeatures
 
@@ -3077,6 +2987,65 @@ def _install_qwen2_5_compile_patches():
         output = mx.concatenate(outputs, axis=2)
         output = output.transpose(0, 2, 1, 3).reshape(seq_length, -1)
         return self.proj(output)
+
+    def patched_qwen2_get_input_embeddings(self, input_ids=None, pixel_values=None, **kwargs):
+        if pixel_values is None:
+            pixel_values = kwargs.get("pixel_values_videos", None)
+        image_grid_thw = kwargs.get("image_grid_thw", None)
+        video_grid_thw = kwargs.get("video_grid_thw", None)
+        explicit_position_ids = kwargs.get("position_ids", None)
+        grid_thw = image_grid_thw if image_grid_thw is not None else video_grid_thw
+
+        if pixel_values is None:
+            self.language_model._position_ids = None
+            self.language_model._rope_deltas = None
+            return InputEmbeddingsFeatures(
+                inputs_embeds=self.language_model.model.embed_tokens(input_ids)
+            )
+
+        dtype = self.vision_tower.patch_embed.proj.weight.dtype
+        pixel_values = pixel_values.astype(dtype)
+        inputs_embeds = self.language_model.model.embed_tokens(input_ids)
+        cached = kwargs.get("cached_image_features", None)
+        hidden_states = _encode_media_streams(
+            lambda pixels, grid: self.vision_tower(pixels, grid, output_hidden_states=False),
+            pixel_values, kwargs, input_ids, self.config.image_token_id, self.config.video_token_id,
+        )
+        if hidden_states is None:
+            hidden_states = (
+                cached
+                if cached is not None
+                else self.vision_tower(pixel_values, grid_thw, output_hidden_states=False)
+            )
+        final_inputs_embeds = self.merge_input_ids_with_image_features(
+            self.config.image_token_id,
+            self.config.video_token_id,
+            hidden_states,
+            inputs_embeds,
+            input_ids,
+        )
+
+        position_ids = explicit_position_ids
+        self.language_model._position_ids = position_ids
+        self.language_model._rope_deltas = None
+
+        features = InputEmbeddingsFeatures(inputs_embeds=final_inputs_embeds)
+        return _attach_position_ids(features, position_ids)
+
+    return patched_qwen2_rotary, patched_qwen2_attention, patched_qwen2_get_input_embeddings
+
+
+def _install_qwen2_5_compile_patches():
+    """Install compile-safe vision and embedding patches for Qwen2.5-VL."""
+
+    try:
+        module = importlib.import_module("mlx_vlm.models.qwen2_5_vl.qwen2_5_vl")
+        vision_module = importlib.import_module("mlx_vlm.models.qwen2_5_vl.vision")
+    except Exception:
+        return
+
+    patched_qwen2_rotary, patched_qwen2_attention, patched_qwen2_get_input_embeddings = _qwen2_vision_patches(
+        module, vision_module)
 
     def patched_qwen2_rot_pos_emb(self, grid_thw):
         import mlx.core as mx
@@ -3199,45 +3168,6 @@ def _install_qwen2_5_compile_patches():
         hidden_states = hidden_states[reverse_indices, :]
         return hidden_states
 
-    def patched_qwen2_get_input_embeddings(self, input_ids=None, pixel_values=None, **kwargs):
-        if pixel_values is None:
-            pixel_values = kwargs.get("pixel_values_videos", None)
-        image_grid_thw = kwargs.get("image_grid_thw", None)
-        video_grid_thw = kwargs.get("video_grid_thw", None)
-        explicit_position_ids = kwargs.get("position_ids", None)
-        grid_thw = image_grid_thw if image_grid_thw is not None else video_grid_thw
-
-        if pixel_values is None:
-            self.language_model._position_ids = None
-            self.language_model._rope_deltas = None
-            return InputEmbeddingsFeatures(
-                inputs_embeds=self.language_model.model.embed_tokens(input_ids)
-            )
-
-        dtype = self.vision_tower.patch_embed.proj.weight.dtype
-        pixel_values = pixel_values.astype(dtype)
-        inputs_embeds = self.language_model.model.embed_tokens(input_ids)
-        cached = kwargs.get("cached_image_features", None)
-        hidden_states = (
-            cached
-            if cached is not None
-            else self.vision_tower(pixel_values, grid_thw, output_hidden_states=False)
-        )
-        final_inputs_embeds = self.merge_input_ids_with_image_features(
-            self.config.image_token_id,
-            self.config.video_token_id,
-            hidden_states,
-            inputs_embeds,
-            input_ids,
-        )
-
-        position_ids = explicit_position_ids
-        self.language_model._position_ids = position_ids
-        self.language_model._rope_deltas = None
-
-        features = InputEmbeddingsFeatures(inputs_embeds=final_inputs_embeds)
-        return _attach_position_ids(features, position_ids)
-
     _patch_method(vision_module.VisionRotaryEmbedding, "__call__", patched_qwen2_rotary)
     _patch_method(vision_module.Attention, "__call__", patched_qwen2_attention)
     _patch_method(vision_module.VisionModel, "rot_pos_emb", patched_qwen2_rot_pos_emb)
@@ -3245,6 +3175,7 @@ def _install_qwen2_5_compile_patches():
     _patch_method(vision_module.VisionModel, "__call__", patched_qwen2_vision_call)
     _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings)
     _PATCHED_ARCHES.add("qwen2_5_vl")
+    _MIXED_MEDIA_ARCHES.add("qwen2_5_vl")
 
 
 def _install_qwen2_compile_patches():
@@ -3256,48 +3187,8 @@ def _install_qwen2_compile_patches():
     except Exception:
         return
 
-    InputEmbeddingsFeatures = module.InputEmbeddingsFeatures
-
-    def patched_qwen2_rotary(self, seqlen):
-        import mlx.core as mx
-
-        seqlen = int(seqlen) if not hasattr(seqlen, "item") else int(seqlen.item())
-        inv_freq = 1.0 / (
-            self.theta ** (mx.arange(0, self.dim, 2, dtype=mx.float32) / self.dim)
-        )
-        seq = mx.arange(seqlen, dtype=inv_freq.dtype)
-        return mx.outer(seq, inv_freq)
-
-    def patched_qwen2_attention(self, x, cu_seqlens, rotary_pos_emb=None):
-        import mlx.core as mx
-
-        seq_length = x.shape[0]
-        qkv = (
-            self.qkv(x).reshape(seq_length, 3, self.num_heads, -1).transpose(1, 0, 2, 3)
-        )
-        q, k, v = mx.split(qkv, 3)
-
-        q = vision_module.apply_rotary_pos_emb_vision(mx.expand_dims(q, 0), rotary_pos_emb)[0]
-        k = vision_module.apply_rotary_pos_emb_vision(mx.expand_dims(k, 0), rotary_pos_emb)[0]
-
-        q = q.transpose(0, 2, 1, 3)
-        k = k.transpose(0, 2, 1, 3)
-        v = v.transpose(0, 2, 1, 3)
-
-        split_indices = _split_points(cu_seqlens)
-        splits = [mx.split(tensor, split_indices, axis=2) for tensor in (q, k, v)]
-
-        outputs = []
-        for q_chunk, k_chunk, v_chunk in zip(*splits):
-            outputs.append(
-                mx.fast.scaled_dot_product_attention(
-                    q_chunk, k_chunk, v_chunk, scale=self.scale, mask=None
-                )
-            )
-
-        output = mx.concatenate(outputs, axis=2)
-        output = output.transpose(0, 2, 1, 3).reshape(seq_length, -1)
-        return self.proj(output)
+    patched_qwen2_rotary, patched_qwen2_attention, patched_qwen2_get_input_embeddings = _qwen2_vision_patches(
+        module, vision_module)
 
     def patched_qwen2_rot_pos_emb(self, grid_thw):
         import mlx.core as mx
@@ -3353,51 +3244,13 @@ def _install_qwen2_compile_patches():
 
         return self.merger(hidden_states)
 
-    def patched_qwen2_get_input_embeddings(self, input_ids=None, pixel_values=None, **kwargs):
-        if pixel_values is None:
-            pixel_values = kwargs.get("pixel_values_videos", None)
-        image_grid_thw = kwargs.get("image_grid_thw", None)
-        video_grid_thw = kwargs.get("video_grid_thw", None)
-        explicit_position_ids = kwargs.get("position_ids", None)
-        grid_thw = image_grid_thw if image_grid_thw is not None else video_grid_thw
-
-        if pixel_values is None:
-            self.language_model._position_ids = None
-            self.language_model._rope_deltas = None
-            return InputEmbeddingsFeatures(
-                inputs_embeds=self.language_model.model.embed_tokens(input_ids)
-            )
-
-        dtype = self.vision_tower.patch_embed.proj.weight.dtype
-        pixel_values = pixel_values.astype(dtype)
-        inputs_embeds = self.language_model.model.embed_tokens(input_ids)
-        cached = kwargs.get("cached_image_features", None)
-        hidden_states = (
-            cached
-            if cached is not None
-            else self.vision_tower(pixel_values, grid_thw, output_hidden_states=False)
-        )
-        final_inputs_embeds = self.merge_input_ids_with_image_features(
-            self.config.image_token_id,
-            self.config.video_token_id,
-            hidden_states,
-            inputs_embeds,
-            input_ids,
-        )
-
-        position_ids = explicit_position_ids
-        self.language_model._position_ids = position_ids
-        self.language_model._rope_deltas = None
-
-        features = InputEmbeddingsFeatures(inputs_embeds=final_inputs_embeds)
-        return _attach_position_ids(features, position_ids)
-
     _patch_method(vision_module.VisionRotaryEmbedding, "__call__", patched_qwen2_rotary)
     _patch_method(vision_module.Attention, "__call__", patched_qwen2_attention)
     _patch_method(vision_module.VisionModel, "rot_pos_emb", patched_qwen2_rot_pos_emb)
     _patch_method(vision_module.VisionModel, "__call__", patched_qwen2_vision_call)
     _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings)
     _PATCHED_ARCHES.add("qwen2_vl")
+    _MIXED_MEDIA_ARCHES.add("qwen2_vl")
 
 
 def _install_qwen3_family_compile_patches():
@@ -3511,12 +3364,7 @@ def _install_qwen3_family_compile_patches():
         return rotated.astype(orig_dtype)
 
     def _qwen3_torch_like_layer_norm(norm, x):
-        """Match PyTorch bf16 LayerNorm: fp32 stats/affine, cast result back.
-
-        Honors the module-level `_QWEN3_VISION_NORM_CAST_OUTPUT` flag (set
-        from MLXTrainingConfig.cast_norm_output_to_input_dtype); when
-        disabled the fp32 result is returned without recasting.
-        """
+        """Matches PyTorch bf16 LayerNorm: fp32 stats/affine, cast back only if _QWEN3_VISION_NORM_CAST_OUTPUT is set."""
         import mlx.core as mx
 
         source_dtype = x.dtype
@@ -3725,7 +3573,13 @@ def _install_qwen3_family_compile_patches():
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
         cached = kwargs.get("cached_image_features", None)
-        if cached is not None:
+        streams = _encode_media_streams(
+            self.vision_tower, pixel_values, kwargs, input_ids,
+            self.config.image_token_index, self.config.video_token_index,
+        )
+        if streams is not None:
+            hidden_states, deepstack_image_embeds = streams
+        elif cached is not None:
             hidden_states = cached
             deepstack_image_embeds = None
         else:
@@ -3775,7 +3629,12 @@ def _install_qwen3_family_compile_patches():
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
         cached = kwargs.get("cached_image_features", None)
-        hidden_states = cached if cached is not None else self.vision_tower(pixel_values, grid_thw)[0]
+        hidden_states = _encode_media_streams(
+            lambda pixels, grid: self.vision_tower(pixels, grid)[0], pixel_values, kwargs, input_ids,
+            self.config.image_token_index, self.config.video_token_index,
+        )
+        if hidden_states is None:
+            hidden_states = cached if cached is not None else self.vision_tower(pixel_values, grid_thw)[0]
         inputs_embeds, _ = self.merge_input_ids_with_image_features(
             hidden_states,
             inputs_embeds,
@@ -3844,6 +3703,7 @@ def _install_qwen3_family_compile_patches():
             ),
         )
         _PATCHED_ARCHES.add("qwen3_vl_moe")
+        _MIXED_MEDIA_ARCHES.add("qwen3_vl_moe")
     if None not in (omni_module, omni_thinker_module, omni_vision_module, omni_language_module):
         _install_qwen3_omni_compile_patches(
             omni_module,
@@ -3859,6 +3719,7 @@ def _install_qwen3_family_compile_patches():
             ),
         )
     _PATCHED_ARCHES.update({"qwen3_vl", "qwen3_5", "qwen3_5_moe", "prism_hadamard_qwen35"})
+    _MIXED_MEDIA_ARCHES.update({"qwen3_vl", "qwen3_5", "qwen3_5_moe"})
 
 
 def _install_qwen3_omni_compile_patches(
@@ -4228,8 +4089,6 @@ def _install_glm_ocr_compile_patches():
 
 
 def _install_dots_ocr_compile_patches():
-    """Install compile-safe dots_ocr vision and merge patches: the tower reads the grid on the host and reduces the same
-    array with mx.max; the merge counts placeholders on the device."""
 
     module = _try_import_module("mlx_vlm.models.dots_ocr.dots_ocr")
     vision_module = _try_import_module("mlx_vlm.models.dots_ocr.vision")
@@ -4370,8 +4229,63 @@ def _install_kimi_k3_compile_patches():
     _PATCHED_ARCHES.add("kimi_k3")
 
 
+_MUSE_GLIMMER_VISION_MAX_PATCHES = 16384
+
+
+def _muse_glimmer_encode_chunked(tower, pixel_values, grid, pool):
+    """mlx-vlm >= 0.8.6's VisionModel.__call__ on a host grid: a long clip encodes a few temporal groups at a time."""
+
+    import mlx.core as mx
+
+    if pixel_values.shape[0] <= _MUSE_GLIMMER_VISION_MAX_PATCHES:
+        return tower._encode(pixel_values, grid, pool)
+    outputs, offset = [], 0
+    for temporal, height, width in grid:
+        step = max(1, _MUSE_GLIMMER_VISION_MAX_PATCHES // (height * width))
+        for start in range(0, temporal, step):
+            groups = min(step, temporal - start)
+            end = offset + groups * height * width
+            features = tower._encode(pixel_values[offset:end], [(groups, height, width)], pool)
+            try:  # bounds eager peak memory; mx.compile and mx.vmap refuse eval inside a trace
+                mx.eval(features)
+            except ValueError:
+                pass
+            outputs.append(features)
+            offset = end
+    return mx.concatenate(outputs)
+
+
+def _merged_muse_glimmer_modalities(model, input_ids, inputs_embeds, pixel_values, kwargs):
+    """mlx-vlm >= 0.8.6's Muse Glimmer merge; placeholder counts go unchecked under a trace."""
+
+    config = model.config
+    video_values = kwargs.get("pixel_values_videos")
+    image_grid, video_grid = kwargs.get("image_grid_thw"), kwargs.get("video_grid_thw")
+    if video_values is None and video_grid is not None and image_grid is None:
+        video_values, pixel_values = pixel_values, None
+
+    def insert(embeds, mask, rows):
+        rows = rows.astype(embeds.dtype)
+        _raise_on_feature_count_mismatch(mask, rows, embeds)
+        return _merge_sequence_mask_features(mask, rows, embeds)[0]
+
+    features = kwargs.get("cached_image_features")
+    if features is not None and video_values is None:
+        # A cached stream can hold both modalities in token order.
+        mask = (input_ids == config.image_token_id) | (input_ids == config.video_token_id)
+        return insert(inputs_embeds, mask, features)
+    if features is None and pixel_values is not None:
+        features = model._encode_vision(pixel_values, image_grid)
+    if features is not None:
+        inputs_embeds = insert(inputs_embeds, input_ids == config.image_token_id, features)
+    if video_values is not None:
+        video = model._encode_vision(video_values, video_grid, is_video=True)
+        inputs_embeds = insert(inputs_embeds, input_ids == config.video_token_id, video)
+    return inputs_embeds
+
+
 def _install_muse_glimmer_compile_patches():
-    """Install compile-safe muse_glimmer patches: the tower reads the grid on the host, and the merge counts placeholders on the device before scattering."""
+    """Install compile-safe muse_glimmer patches: the tower reads the grid on the host, and the merge skips its placeholder count check under a trace."""
 
     module = _try_import_module("mlx_vlm.models.muse_glimmer.muse_glimmer")
     vision_module = _try_import_module("mlx_vlm.models.muse_glimmer.vision")
@@ -4380,10 +4294,12 @@ def _install_muse_glimmer_compile_patches():
 
     InputEmbeddingsFeatures = module.InputEmbeddingsFeatures
 
-    def patched_vision_call(self, pixel_values, grid_thw):
+    def patched_vision_call(self, pixel_values, grid_thw, *, is_video=False):
         import mlx.core as mx
 
         grid = [list(row) for row in _grid_to_tuple(grid_thw)]
+        if hasattr(self, "_encode"):
+            return _muse_glimmer_encode_chunked(self, pixel_values, grid, self.video_pool_factor if is_video else 1)
         full_split_points = vision_module._cu_seqlens(grid)[1:-1]
         window_index, window_cu = vision_module._window_index(
             grid, self.config.pos_emb_height
@@ -4412,6 +4328,9 @@ def _install_muse_glimmer_compile_patches():
     def patched_get_input_embeddings(self, input_ids=None, pixel_values=None, **kwargs):
         language_model = self.language_model.model
         inputs_embeds = language_model.embed_norm(language_model.embed_tokens(input_ids))
+        if hasattr(self, "_encode_vision"):
+            return InputEmbeddingsFeatures(inputs_embeds=_merged_muse_glimmer_modalities(
+                self, input_ids, inputs_embeds, pixel_values, kwargs))
         if pixel_values is None:
             pixel_values = kwargs.get("pixel_values_videos")
         if pixel_values is None:
@@ -4442,8 +4361,6 @@ def _install_muse_glimmer_compile_patches():
 
 
 def _install_minimax_m3_vl_compile_patches():
-    """Install compile-safe minimax_m3_vl patches: host reads of the grid go through `_segment_grid_thw`, the encoder
-    splits on cumulative lengths read back, and the merge compares counts on the host."""
 
     module = _try_import_module("mlx_vlm.models.minimax_m3_vl.minimax_m3_vl")
     vision_module = _try_import_module("mlx_vlm.models.minimax_m3_vl.vision")
@@ -4474,8 +4391,7 @@ def _install_minimax_m3_vl_compile_patches():
         rotary_pos_emb = (mx.cos(rotary_pos_emb), mx.sin(rotary_pos_emb))
 
         seqlens = [t * h * w for t, h, w in self._segment_grid_thw(grid_thw)]
-        # A tuple instead of the upstream array: the attention below splits on
-        # these boundaries, which has to stay a host value under the tracer.
+        # A tuple, not an array: attention splits on these boundaries, which must stay host values under a trace.
         return self.encoder(
             hidden_states,
             tuple(accumulate(seqlens, initial=0)),
@@ -4585,8 +4501,6 @@ def _install_minimax_m3_vl_compile_patches():
 
 
 def _install_ernie4_5_moe_vl_compile_patches():
-    """Install compile-safe ernie4_5_moe_vl vision, resampler and merge patches; they take the grid as Python tuples
-    because each part otherwise reads it back on the host."""
 
     module = _try_import_module("mlx_vlm.models.ernie4_5_moe_vl.ernie4_5_moe_vl")
     vision_module = _try_import_module("mlx_vlm.models.ernie4_5_moe_vl.vision")
@@ -4649,9 +4563,7 @@ def _install_ernie4_5_moe_vl_compile_patches():
         k = vision_module.apply_rotary_pos_emb_vision(mx.expand_dims(k, 0), rotary_pos_emb)[0]
         q, k, v = (tensor.transpose(0, 2, 1, 3) for tensor in (q, k, v))
 
-        # Upstream splits at its first two boundaries only, which leaves empty
-        # segments for one or two images; an empty segment crashes the compiled
-        # attention kernel, so those are dropped and the rest kept as upstream has them.
+        # Empty segments crash the compiled attention kernel; upstream's split gives them for one or two images.
         lengths = [end - start for start, end in zip(cu_seqlens[:-1], cu_seqlens[1:])]
         split_points = sorted(
             {point for point in (lengths[0], sum(lengths[:2])) if 0 < point < seq_length}
@@ -5256,8 +5168,7 @@ def _install_paddleocr_vl_compile_patches():
 
 
 def _install_qwen_like_image_merge_patches():
-    """Patch qwen-style one-placeholder-per-image-segment merges with a shared helper; Qwen3 is excluded since it
-    returns an extra broadcast mask and has its own deepstack plumbing."""
+    """Qwen3 is excluded: it returns an extra broadcast mask and has its own deepstack plumbing."""
 
     for arch in sorted(_QWEN_LIKE_MERGE_ARCHES):
         module = _try_import_module(f"mlx_vlm.models.{arch}.{arch}")
@@ -5303,64 +5214,6 @@ def _install_qwen_like_image_merge_patches():
 
     qwen3_module.masked_scatter = _masked_scatter_no_numpy
     _patch_staticmethod(qwen3_module.Model, "merge_input_ids_with_image_features", merge_qwen3)
-    _PATCHED_ARCHES.add("qwen3_vl")
-
-
-def _install_qwen3_get_input_embeddings_patch():
-    """Patch Qwen3-VL embeddings to expose compile-safe multimodal metadata."""
-
-    module = _try_import_module("mlx_vlm.models.qwen3_vl.qwen3_vl")
-    if module is None:
-        return
-
-    InputEmbeddingsFeatures = module.InputEmbeddingsFeatures
-
-    def patched_get_input_embeddings(self, input_ids=None, pixel_values=None, **kwargs):
-        image_grid_thw = kwargs.get("image_grid_thw", None)
-        video_grid_thw = kwargs.get("video_grid_thw", None)
-        mask = kwargs.get("mask", None)
-        grid_thw = image_grid_thw if image_grid_thw is not None else video_grid_thw
-
-        if pixel_values is None:
-            self.language_model._position_ids = None
-            self.language_model._rope_deltas = None
-            return InputEmbeddingsFeatures(
-                inputs_embeds=self.language_model.model.embed_tokens(input_ids)
-            )
-
-        dtype = self.vision_tower.patch_embed.proj.weight.dtype
-        pixel_values = pixel_values.astype(dtype)
-        inputs_embeds = self.language_model.model.embed_tokens(input_ids)
-
-        cached = kwargs.get("cached_image_features", None)
-        if cached is not None:
-            hidden_states = cached
-            deepstack_image_embeds = None
-        else:
-            hidden_states, deepstack_image_embeds = self.vision_tower(pixel_values, grid_thw)
-
-        inputs_embeds, image_mask = self.merge_input_ids_with_image_features(
-            hidden_states,
-            inputs_embeds,
-            input_ids,
-            self.config.image_token_index,
-            self.config.video_token_index,
-        )
-
-        if image_grid_thw is not None or video_grid_thw is not None:
-            position_ids, rope_deltas = self.language_model.get_rope_index(
-                input_ids, image_grid_thw, video_grid_thw, mask
-            )
-            self.language_model._position_ids = position_ids
-            self.language_model._rope_deltas = rope_deltas
-
-        return InputEmbeddingsFeatures(
-            inputs_embeds=inputs_embeds,
-            visual_pos_masks=image_mask[..., 0],
-            deepstack_visual_embeds=deepstack_image_embeds,
-        )
-
-    _patch_method(module.Model, "get_input_embeddings", patched_get_input_embeddings)
     _PATCHED_ARCHES.add("qwen3_vl")
 
 
@@ -7292,7 +7145,7 @@ def _matching_pattern_bundle_names(
 ) -> tuple[str, ...]:
     """Return bundle names whose matchers apply to one architecture report."""
 
-    report = report or build_compile_trait_reports().get(arch)
+    report = report or _trait_report(arch)
     if report is None:
         return ()
     return tuple(
@@ -7308,7 +7161,7 @@ def _matching_pattern_bundles(
 ) -> tuple[CompilePatternBundle, ...]:
     """Return full bundle objects whose matchers apply to one architecture."""
 
-    report = report or build_compile_trait_reports().get(arch)
+    report = report or _trait_report(arch)
     if report is None:
         return ()
     return tuple(
@@ -7331,8 +7184,6 @@ def _resolve_compile_patch_plan(bundle: CompilePatternBundle) -> CompilePatchPla
 
 
 def _runtime_patch_primitive_installers() -> dict[str, Callable[[], None]]:
-    """Runtime primitive executor registry: small semantic units composed by bundle plans, so installation no longer
-    dispatches on architecture-local installer names."""
 
     return {
         "qwen_like_image_merge_runtime": _install_qwen_like_image_merge_patches,
@@ -7380,87 +7231,6 @@ def _apply_compile_patch_plan(plan: CompilePatchPlan) -> None:
                 f"for bundle {plan.bundle_name!r}"
             )
         executor()
-
-
-def trace_patch_bindings(model_or_arch) -> tuple[tuple[str, str, str, str], ...]:
-    """Concrete runtime patch bindings for one arch: which class and method names were monkey-patched, a lower-level
-    view than trace_compile_application, for diffing upstream."""
-
-    arch = model_or_arch if isinstance(model_or_arch, str) else get_model_architecture(model_or_arch)
-    if not arch:
-        return ()
-    arch_token = f"mlx_vlm.models.{arch}"
-    return tuple(
-        sorted(
-            binding
-            for binding in _PATCH_BINDINGS
-            if arch_token in binding[1]
-        )
-    )
-
-
-def explain_compile_failure(model_or_arch, compile_error=None) -> str:
-    """Summarize why compile support is missing or fragile for a family."""
-
-    decision = resolve_training_compile(model_or_arch)
-    patchability = validate_compile_patchability(model_or_arch)
-    lines = [
-        f"arch={patchability.arch}",
-        f"decision={'enabled' if decision.enabled else 'disabled'}",
-        f"decision_reason={decision.reason}",
-    ]
-    if compile_error is not None:
-        lines.append(f"compile_error={compile_error}")
-    if patchability.matched_bundles:
-        lines.append("matched_bundles=" + ",".join(patchability.matched_bundles))
-    if patchability.direct_protocols:
-        lines.append("direct_protocols=" + ",".join(patchability.direct_protocols))
-    if patchability.inferred_protocols:
-        lines.append("inferred_protocols=" + ",".join(patchability.inferred_protocols))
-    if patchability.satisfied_protocols:
-        lines.append("satisfied_protocols=" + ",".join(patchability.satisfied_protocols))
-    if patchability.missing_protocols:
-        lines.append("missing_protocols=" + ",".join(patchability.missing_protocols))
-    if patchability.blockers:
-        lines.append("blockers=" + "; ".join(patchability.blockers))
-    bindings = trace_patch_bindings(model_or_arch)
-    if bindings:
-        lines.append(
-            "patch_bindings="
-            + ", ".join(f"{class_name}.{method_name}" for _, _, class_name, method_name in bindings[:12])
-        )
-    similar = find_similar_compile_families(model_or_arch, verified_only=True)
-    if similar:
-        lines.append(
-            "similar_verified="
-            + ", ".join(f"{arch}:{score:.2f}" for arch, score, _ in similar[:3])
-        )
-    return "\n".join(lines)
-
-
-def diff_patchability(model_or_arch_a, model_or_arch_b) -> dict[str, Any]:
-    """Compare compile patchability between two families or loaded models."""
-
-    left = validate_compile_patchability(model_or_arch_a)
-    right = validate_compile_patchability(model_or_arch_b)
-    return {
-        "left_arch": left.arch,
-        "right_arch": right.arch,
-        "left_bundles": left.matched_bundles,
-        "right_bundles": right.matched_bundles,
-        "left_direct_protocols": left.direct_protocols,
-        "right_direct_protocols": right.direct_protocols,
-        "left_inferred_protocols": left.inferred_protocols,
-        "right_inferred_protocols": right.inferred_protocols,
-        "left_protocols": left.satisfied_protocols,
-        "right_protocols": right.satisfied_protocols,
-        "only_left_protocols": tuple(sorted(set(left.satisfied_protocols) - set(right.satisfied_protocols))),
-        "only_right_protocols": tuple(sorted(set(right.satisfied_protocols) - set(left.satisfied_protocols))),
-        "left_missing_protocols": left.missing_protocols,
-        "right_missing_protocols": right.missing_protocols,
-        "left_blockers": left.blockers,
-        "right_blockers": right.blockers,
-    }
 
 
 def trace_compile_application(
@@ -7580,12 +7350,12 @@ def explain_compile_support(
     return "\n".join(lines)
 
 
-def install_mlx_compile_patches():
-    """Install every shared compile patch bundle once and rebuild reports."""
+def install_mlx_compile_patches() -> None:
+    """Install every shared compile patch bundle once; reports made before that are dropped."""
 
     global _PATCHES_INSTALLED
     if _PATCHES_INSTALLED:
-        return build_compile_qualifications()
+        return
 
     _install_safe_fused_sdpa_mask_patches()
     _PATCHED_PATTERN_BUNDLES.add("safe_fused_sdpa_mask")
@@ -7597,7 +7367,6 @@ def install_mlx_compile_patches():
     _install_qwen_video_tensor_patches()
     _PATCHES_INSTALLED = True
     _invalidate_qualification_cache()
-    return build_compile_qualifications()
 
 
 def summarize_compile_qualifications() -> dict[str, int]:

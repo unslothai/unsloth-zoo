@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Qwen3-Next vLLM-to-HF GDN extraction: fused in_proj_qkvz / in_proj_ba are aliased whole, not split as in Qwen3.5."""
 
@@ -91,6 +78,25 @@ def test_qwen3_next_gdn_aliases_fused_projections(vllm_version):
     x = torch.randn(2, 5, config.hidden_size)
     with torch.no_grad():
         torch.testing.assert_close(rebuilt(x), hf(x), rtol = 0, atol = 0)
+
+
+def test_qwen3_next_gdn_row_fp8_is_hf_oriented():
+    # vLLM's online row FP8 (load_in_fp8 = True) keeps the weight transposed, (in, out), with an [out, 1] scale.
+    from unsloth_zoo.empty_model import extract_gdn_layers
+    _, _, hf = _hf_gdn()
+    gdn = _vllm_gdn(hf)
+    for name in ("in_proj_qkvz", "in_proj_ba"):
+        w = getattr(hf, name).weight.detach()
+        layer = _Linear(w.to(torch.float8_e4m3fn).t(), [w.shape[0]])
+        layer.weight_scale = torch.nn.Parameter(torch.ones(w.shape[0], 1), requires_grad = False)
+        setattr(gdn, name, layer)
+    state_dict, quant_state_dict = {}, {}
+    extract_gdn_layers(gdn, "p", state_dict, quant_state_dict, _get_state_dict)
+    for name in ("in_proj_qkvz", "in_proj_ba"):
+        got = quant_state_dict[f"p.{name}.weight"]
+        assert got.shape == getattr(hf, name).weight.shape
+        assert got.data_ptr() == getattr(gdn, name).weight.data_ptr()
+        assert quant_state_dict[f"p.{name}.weight_scale"].shape == (got.shape[0], 1)
 
 
 def test_qwen3_5_gdn_still_split():

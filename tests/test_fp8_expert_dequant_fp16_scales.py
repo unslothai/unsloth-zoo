@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""PyTorch FP8 expert dequant fallbacks: an FP16 target rounds q * s once, never the scale first (subnormal scales flushed to 0)."""
+"""An FP16 target rounds q * s once; rounding the scale first flushes subnormal scales to 0."""
 
 import pytest
 import torch
@@ -67,11 +54,15 @@ def test_vectorized_fp16_rounds_once(device, scale, layout):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("layout", list(_layouts("cpu", 1.0)))
-def test_vectorized_bf16_unchanged(device, layout):
+def test_vectorized_bf16(device, layout):
+    # Block grids round an FP32 product once; other layouts keep the BF16 scale.
     q = _fp8((E, M, N), device)
     s, expand = _layouts(device, 3e-5)[layout]
     out = F._dequantize_full_expert_weights_vectorized(q, s, torch.bfloat16)
-    assert torch.equal(out, q.to(torch.bfloat16) * expand(s).to(torch.bfloat16))
+    if layout == "block":
+        assert torch.equal(out, (q.float() * expand(s).float()).to(torch.bfloat16))
+    else:
+        assert torch.equal(out, q.to(torch.bfloat16) * expand(s).to(torch.bfloat16))
 
 
 @pytest.mark.parametrize("device", DEVICES)

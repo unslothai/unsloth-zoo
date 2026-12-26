@@ -2,9 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Smart GC host slots are leased per checkpoint, so a forward after a backward never rewinds CPU_INDEX (1F1B cannot
-overwrite offloaded activations); grads match a plain stack bit for bit; the usual loop keeps its slot map and buffer
-count."""
 import contextlib
 
 import pytest
@@ -98,7 +95,6 @@ def test_interleaved_schedules_match_plain_stack(G, name):
     for k in ref:
         for a, b in zip(ref[k], got[k]):
             assert torch.equal(a, b), (name, k)
-    # Every slot came back once each backward ran.
     if hasattr(G, "_FREE_CPU_SLOTS"):
         assert sorted(G._FREE_CPU_SLOTS) == list(range(G._CPU_SLOT_TOP))
 
@@ -117,7 +113,7 @@ def test_sequential_loop_keeps_slot_map_and_buffers(G):
         _run(G, [("F", 0), ("B", 0), ("F", 1), ("B", 1), ("F", 2), ("B", 2)], True)
     finally:
         G.UnslothCheckpointFunction.forward = staticmethod(orig)
-    # First pass offloads every layer, later passes skip the last one (LAST_GC_INDEX): same slots each step.
+    # First pass offloads every layer, later passes skip the last one (LAST_GC_INDEX).
     assert seen == list(range(L)) + list(range(L - 1)) + [None] + list(range(L - 1)) + [None]
     assert len(G.CPU_BUFFERS) == n
 
@@ -127,10 +123,10 @@ def test_dropped_graph_returns_its_slots(G):
     loss = _fwd(G, ws, xs[0].requires_grad_(), True)
     held = G._CPU_SLOT_TOP
     assert held > 0 and not G._FREE_CPU_SLOTS
-    del loss  # graph freed without a backward (e.g. an exception between forward and backward)
+    del loss  # graph freed without a backward
     assert sorted(G._FREE_CPU_SLOTS) == list(range(held))
     loss = _fwd(G, ws, xs[1].requires_grad_(), True)
-    assert G._CPU_SLOT_TOP == held  # reused, not grown
+    assert G._CPU_SLOT_TOP == held
     loss.backward()
 
 
@@ -147,12 +143,12 @@ def test_slot_fence_is_kept_before_a_second_device_appears(G):
     G._reset_cpu_slots()
     s0, s1 = _FenceStream("cuda:0"), _FenceStream("cuda:1")
     lease = G._CpuSlotLease(0, s0)
-    lease.release()  # only one device has offloaded so far
+    lease.release()
     assert G._SLOT_FENCES[0] == (0, ("cuda:0", "event"))
     again = G._CpuSlotLease(0, s0)  # same device: stream order already holds
     assert again.index == 0 and s0.waited == [] and 0 not in G._SLOT_FENCES
     again.release()
-    other = G._CpuSlotLease(1, s1)  # first lease ever on device 1 still waits on device 0's release
+    other = G._CpuSlotLease(1, s1)  # device 1's first lease still waits on device 0's release
     assert other.index == 0 and s1.waited == [("cuda:0", "event")]
     other.release()
     G._reset_cpu_slots()

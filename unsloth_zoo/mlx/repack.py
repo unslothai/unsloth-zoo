@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """In-place weight repacking for Apple Silicon NAX affine projections."""
 
@@ -383,7 +370,7 @@ def record_pack(stock, bits, *, group_size=64):
 
 @cache
 def _exact_kernel(n, k, dtype, bits, sg, group_size=64):
-    helpers = nax._mlx_kernel_header("quantized.h", "qdot_safe")
+    helpers = nax._mlx_kernel_header("quantized.h", "qouter")
     return mx.fast.metal_kernel(
         name=f"compact_affine_qmv_{n}_{k}_{bits}_{sg}_{group_size}",
         input_names=["x", "w"],
@@ -424,8 +411,7 @@ def _spread_code(bits):
 """
 
 
-# Every simdgroup of the threadgroup refines a share of each flagged output: one simdgroup refining them alone
-# held the threadgroup for most of the guard's cost on deep weights.
+# Every simdgroup refines a share of each flagged output, since one alone would hold the threadgroup.
 _INLINE_GUARD = """
     // The flagged outputs, their shares and their count, in the partial sums' storage once those are read.
     threadgroup uint* guard_items = storage;
@@ -480,8 +466,7 @@ _INLINE_GUARD = """
 """
 _GUARD_WORDS = "EL * 32 + 64 * NSG + 1"
 
-# One simdgroup's float-float share of a record column's dot product with `input`: units of 32 inputs (whole words
-# of codes) from unit t on, every `stride` units.
+# One simdgroup's share of a column's dot product: every `stride`-th unit of 32 inputs from t.
 _REFINE_PART = """
 inline float2 refine_part(const device T* input, const device uint* w, uint n, uint t, uint stride, uint G) {
     constexpr uint UNITS = GS / 32;
@@ -549,8 +534,7 @@ def _inline_refinement():
     )
 
 
-# Lanes load their runs of four codes into matmul2d's right operand themselves, without a staged tile: element
-# NC / 2 * s + 4 * j + i is column r0 + 8 * j, input 16 * s + c0 + i.
+# Right operand element NC / 2 * s + 4 * j + i is column r0 + 8 * j, input 16 * s + c0 + i.
 LANE_CODES = """
         _Pragma("unroll") for (int j = 0; j < NC / 8; ++j) {
             const device uint* codes = record_codes(w, n0 + r0 + 8 * j, g, G);
@@ -1491,10 +1475,18 @@ def repacked_staged_qmm(x, tile, group_size, bits, *, record = True):
         output_shapes = [(M, N)], output_dtypes = [x.dtype])[0]
 
 
+def _float_qmm(probe):
+    # Probes read stock's float qmm routes; an opt-in MLX_ENABLE_INT8_QMM at probe time would be cached as one.
+    @functools.wraps(probe)
+    def run():
+        with mx.config.scoped_update(MLX_ENABLE_INT8_QMM = 0):
+            return probe()
+    return run
+
+
+@_float_qmm
 def _stock_split_budget():
-    """The threadgroups stock's NAX split-K route grants a K = 2048 product, read off stock itself: twice the most
-    64-column tiles of a 64-row product it still splits (it is unsplit where it matches the staged tile). Probed
-    once on first use; None where it cannot run, which keeps every split-K shape off the packed reader."""
+    """Probed threadgroup budget of stock's NAX split-K route; None keeps split-K shapes off the packed reader."""
     if _SPLIT_BUDGET:
         return _SPLIT_BUDGET[0]
     from .attention import _stock_runs_nax
@@ -1524,8 +1516,8 @@ def _stock_split_budget():
 
 
 def _native_qmm_splits(M, N, K, group_size):
-    # A negative count denotes the 0.32.5 NAX split kernel, which has no packed reader.
-    if mx.__version__ == "0.32.5":
+    # A negative count denotes the NAX split kernel, which has no packed reader.
+    if nax.stock_qmm_mirrored():
         tiles = (N // 64) * -(-M // (32 if M <= 32 else 64))
         align = max(64, group_size)
         if N % 64 == K % 64 == 0 and tiles * 2 <= 256 and K % (2 * align) == 0:
@@ -1552,7 +1544,7 @@ def _native_simd_qmm_splits(M, N, K, group_size):
 
 def native_qmm_staged(M, N, K, group_size):
     """Whether the pinned MLX dispatch uses a single 64-row NAX tile per output block."""
-    return (mx.__version__ == "0.32.5" and M > 32 and nax.nax_available()
+    return (nax.stock_qmm_mirrored() and M > 32 and nax.nax_available()
             and repacked_staged_supported(N, K, group_size, 4, "affine")
             and _native_qmm_splits(M, N, K, group_size) == 1
             and _repacked_staged_kernel(False) is not None)
@@ -1845,10 +1837,9 @@ def _wide_product(x, tile, bits = 4, group_size = 64):
                          output_shapes = [(x.shape[0], tile.shape[0])], output_dtypes = [x.dtype])[0]
 
 
+@_float_qmm
 def _stock_vector_limits():
-    """Stock's qmv batch limit for products whose wider side is at most 2048, at most 4096, or more, read off stock
-    itself: the first row count at which it no longer matches the qmv_wide copy. K is an odd number of groups of 64, so
-    stock takes neither qmv_nax nor its NAX split. Probed once on first use; None where it cannot run or found no limit."""
+    """K is an odd number of groups of 64, so stock takes neither qmv_nax nor its NAX split."""
     if _VECTOR_LIMITS:
         return _VECTOR_LIMITS[0]
     from .attention import _stock_runs_nax
@@ -1886,12 +1877,13 @@ def _prefill_route(rows, n, k, bits = 4, group_size = 64):
     limit = _vector_limit(n, k)
     if limit is None or _stock_split_budget() is None:
         return -1
-    return _stock_route(rows, n, k, limit, bits, group_size)
+    # MLX_ENABLE_INT8_QMM is read per launch, and stock then runs int8 kernels the mirrored routes do not model.
+    return _stock_route(rows, n, k, limit, bits, group_size, nax.stock_qmm_mirrored())
 
 
 @functools.cache
-def _stock_route(rows, n, k, limit, bits = 4, group_size = 64):
-    if mx.__version__ == "0.32.5":
+def _stock_route(rows, n, k, limit, bits = 4, group_size = 64, mirrored = True):
+    if mirrored:
         # Offsets can select either qmv_wide or qmv_nax (from 4 rows at 4 bits, 6 at others) for the same shape.
         if (4 if bits == 4 else 6) <= rows <= 16 and n >= 512 and k >= 1024 and n % 32 == k % 128 == 0:
             return -1
@@ -1936,7 +1928,7 @@ def _resident_wide_kernel(n, k, rows):
     return mx.fast.metal_kernel(name = f"unsloth_resident_wide_{n}_{k}_{rows}",
                                 input_names = ["original", "x", "tile"], output_names = ["y"],
                                 ensure_row_contiguous = False, source = _RESIDENT_PREFILL_WIDE,
-                                header = nax._mlx_kernel_header("quantized.h", "qdot_safe"))
+                                header = nax._mlx_kernel_header("quantized.h", "qouter"))
 
 
 def _resident_wide(x, tile, n, k):
@@ -2089,7 +2081,7 @@ _batched_verified = {}
 
 
 def _probe_available():
-    if mx.__version__ != "0.32.5" or not nax.nax_available():
+    if not nax.stock_qmm_mirrored() or not nax.nax_available():
         return False
     key = _prefill_probe_key()
     return key is not None and nax.kernel_probe_passed(key, __name__, "probe_prefill")
@@ -2163,7 +2155,7 @@ def prefill_ready(module, x):
     n, k = module.logical_shape
     rows, local = x.size // k, x.shape[-2]
     shape = prefill_key(module, x.dtype)
-    if rows < 2 or not nax.nax_available():
+    if rows < 2 or not nax.nax_available() or not nax.stock_qmm_mirrored():
         return False
     parts = _prefill_route(rows, n, k, module.bits, module.group_size)
     verified = rows in _verified.get(shape, ()) or (rows != local and local <= 32 and shape in _verified
@@ -2664,7 +2656,9 @@ def _verify_source_digest(v):
 
 # Native header and the loader's promoted-partial-sums header.
 _NATIVE_DIGESTS = {"bde809f33b0c80205b7198ed21f6bd31027814c8d4ccbb88e39dda3157a33963",
-                   "5bcca55312f78645f476aba5b892e7be6af7f4dcc5b4cf768cb382ea546fbbc7"}
+                   "5bcca55312f78645f476aba5b892e7be6af7f4dcc5b4cf768cb382ea546fbbc7",
+                   "8e382080c7399c284353d3255e4a2d152781016a92ef792184f55864b5a6e58e",
+                   "bef8e12805f3508eb828cd364a5d4625c9b20aa9a1abab361464957b6e2dfeb8"}
 
 @functools.cache
 def _repacked_dequantize_slice_kernel():
@@ -2776,6 +2770,8 @@ def _repacked_qmm_staged_start(N, K, group_size):
 
 
 def _repacked_int8_qmm(flat, tile, group_size, bits, *, record = True, check_finite = False, bounded = False):
+    if not nax._int8_dtype_ok(flat.dtype):
+        return None
     weight = tile.reshape(tile.shape[0], -1)
     key = ("dense", weight.shape[0], flat.shape[-1], group_size, bits, flat.dtype)
     if record and not matmul.record_packed_launch(nax._int8_qmm, flat.dtype, group_size, *((bits,) if bits != 4 else ()),
@@ -2790,6 +2786,8 @@ def _repacked_int8_qmm(flat, tile, group_size, bits, *, record = True, check_fin
 def repacked_prefill_qmm(reader, group_size, *, record = True, bits = 4, check_finite = False, bounded = False):
     """A packed prefill product, or None if its stock runtime verdict declined it."""
     def project(x, tile):
+        if reader == "int8" and x.ndim >= 3 and x.shape[-2] == 1:
+            return None
         flat = mx.stop_gradient(x).reshape(-1, x.shape[-1])
         if reader == "int8":
             y = inference._checked_int8_result(_repacked_int8_qmm(flat, tile, group_size, bits, record = record,
@@ -2838,7 +2836,8 @@ def _int8_sample_inputs(k, group_size, bits, dtype, session):
     if session is not None and key in session.int8_inputs:
         return session.int8_inputs[key]
     x = mx.random.normal((_PREFILL_SAMPLE_ROWS, k), key = mx.random.key(k)).astype(dtype)
-    rows, rounded, abs_rounded, quant_ok = inference._nax_int8_quantized_sample(x, group_size, bits)
+    rowwise = nax._int8_rowwise_default(False, bits, group_size)
+    rows, rounded, abs_rounded, quant_ok = inference._nax_int8_quantized_sample(x, group_size, bits, rowwise = rowwise)
     mx.eval(x, rows, rounded, abs_rounded, quant_ok)
     entry = x, rows, rounded, abs_rounded, bool(quant_ok.item())
     if session is not None:
@@ -2847,7 +2846,8 @@ def _int8_sample_inputs(k, group_size, bits, dtype, session):
 
 
 def _int8_check_exprs(tile, stock, n, k, group_size, bits, dtype, mode, session):
-    if (not nax.int8_prefill_min_rows(n, k) or not nax.int8_qmm_supported(n, k, group_size, bits, mode)
+    if (not nax.int8_prefill_dense_min_rows(n, k, bits, group_size) or not nax.int8_qmm_supported(n, k, group_size, bits, mode)
+            or not nax._int8_dtype_ok(dtype)
             or not nax.kernel_probe_passed(nax.INT8_QMM_PROBE_KEY, nax.__name__, "probe_int8_qmm")):
         return None
     x, rows, rounded, abs_rounded, quant_ok = _int8_sample_inputs(k, group_size, bits, dtype, session)
@@ -2901,8 +2901,7 @@ _REPACKED_QMM_VERIFIED = {}
 
 
 def repacked_qmm_ready(module, x, stock = None):
-    """Whether MLX's quantized matmul of a multi-row call of this packed projection runs the 64-row tile the staged
-    kernel reproduces, so the call can read the tile. Compared bit for bit on first use per shape and dtype."""
+    """Whether the call can read the packed tile, compared bit for bit with MLX on first use per key."""
     N, K = module.logical_shape
     if (x.ndim < 2 or x.shape[-1] != K or not K or x.dtype != module.dtype
             or x.dtype not in (mx.bfloat16, mx.float16)):
@@ -3811,14 +3810,16 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                         if st_got is None or st_ref is None:
                             return None
                         wide_eqs.append(_equal_bits(st_got, st_ref, mx.uint32))
-                i8_got = repacked_prefill_qmm("int8", gs, record = False, bits = bits)(wide, tile)
-                i8_ref = nax.int8_qmm(wide, *arrays, bits)
-                if i8_got is None or i8_ref is None:
-                    return None
-                wide_eqs.append(_equal_bits(i8_got, i8_ref, mx.uint32))
-                mx.eval(*wide_eqs)
-                if not all(eq.item() for eq in wide_eqs):
-                    return None
+                if nax._int8_dtype_ok(scales.dtype):
+                    i8_got = repacked_prefill_qmm("int8", gs, record = False, bits = bits)(wide, tile)
+                    i8_ref = nax.int8_qmm(wide, *arrays, bits)
+                    if i8_got is None or i8_ref is None:
+                        return None
+                    wide_eqs.append(_equal_bits(i8_got, i8_ref, mx.uint32))
+                if wide_eqs:
+                    mx.eval(*wide_eqs)
+                    if not all(eq.item() for eq in wide_eqs):
+                        return None
             if not install_verify():
                 return None
             q = cls(tile, scales.dtype, p.get("bias"), group_size = gs, bits = bits, _evaluated = True)
@@ -4106,12 +4107,9 @@ _SMALL_ROWS = ("small_rows",)
 _ROW_QMV = ("row_qmv",)
 # Measured record mean ratios to stock reach 1.0043, against a 1.0069–1.0113 null p99.
 _VERIFY_MEAN_FACTOR = 1.005
-# Exact rows by stock's multi-row QMV, reading the record layout, in one launch of the named kind; records share a
-# launch only when they pick the same kind, and prepared inputs are built once for all of them.
 _EXACT_KINDS = {("row_qmv_prepared",): "prepared", ("row_qmv_inline",): "inline"}
 VERIFY_BANDS = (2, 4, 8, 16, matmul.LANE_QMM_MAX_ROWS)
-# A record reader's cost grows with the code width and stock's barely does, so 3-bit record launches pay on NAX GPUs (g64)
-# from this many weight elements, and wider codes from proportionally more.
+# 3-bit g64 record launches pay on NAX GPUs from this many elements, wider codes from proportionally more.
 _REPACK_MIN_ELEMENTS = 1 << 23
 # Stock reads 4- and 8-bit codes as whole aligned words; their tiles pay only on launches this wide and this deep.
 _ALIGNED_BITS = (4, 8)
@@ -4314,8 +4312,6 @@ def record_exact_rows_route(n, k, bits, route, rows, group_size=64):
 
 
 def record_exact_rows(x, records, bits, route, *, group_size=64):
-    """Each record's rows of x, bit for bit as stock's multi-row QMV, in one launch of the route's kind each;
-    the records share its launch inputs."""
     args = matmul.qmv_rows_args(x, bits, _EXACT_KINDS[route])
     return [matmul.qmv_rows(x, w, None, None, group_size, bits, *args, record=False) for w in records]
 
@@ -4469,8 +4465,7 @@ def _decode_profile(value):
     return RepackProfile(*map(freeze, value))
 
 
-# One-row readers from the fastest measured to the slowest: stock's multi-row QMV on the record layout, then the
-# record QMV by simdgroups per output strip, then the small-row reader, then prepared lane sums.
+# Ordered from the fastest measured reader to the slowest.
 _ONE_ROW_ORDER = (("row_qmv_inline",), 2, 4, 1, 8, _SMALL_ROWS, ("row_qmv_prepared",))
 
 
@@ -5155,6 +5150,8 @@ def repack_target(model):
         if state.get("_unsloth_repack_done") or not _target_repackable(model):
             return
         state["_unsloth_repack_done"] = True
+        inference.invalidate_inference_scopes(model)
+        inference._release_kept_moe_plans(model)   # their references would fail every projection's ownership check
         _, verifier, languages, covered = inference._lane_coverage(model, None)
         bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
         # Calibration runs the lane kernels in this process; verify wrappers install lazily on the first _install_one (a rolled-back group leaves them installed).
@@ -5206,10 +5203,11 @@ def repack_target(model):
                 batch.flush()
         finally:
             served_widths.reset(served)
-            # mlx-vlm's one-row decode caches its projections' stock arrays concatenated on the first.
+            # mlx-vlm's one-row decode and zoo's fused decode linears cache their projections' stock arrays concatenated on the first.
             for language in languages:
                 for _, module in language.named_modules():
                     dict.pop(module, ONE_ROW_CACHE, None)
+                    module.__dict__.pop(inference._FUSED_LINEARS_CACHE, None)
 
 
 def _served_widths(model):

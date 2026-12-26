@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import pytest
 import torch
@@ -123,8 +110,9 @@ def test_mm_out_default_is_pre_sm80_cuda_only(setting, cap, want, monkeypatch):
 @pytest.mark.parametrize("ggml_type", [T.Q4_K, T.IQ1_S, T.Q3_K, T.Q8_0], ids = lambda t: GGML_TYPE_NAMES[int(t)])
 @pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
 def test_mm_out_cuda_bitwise_vs_indexed_loop(ggml_type, transpose_b, monkeypatch):
-    # Force the host-counts fallback on every GPU; sm80+ would otherwise take the fused / torch kernels.
+    # Force the host-counts fallback on every GPU; sm80+ would otherwise take the fused / torch / device-window kernels.
     monkeypatch.setattr(gguf_ops, "_fused_ok", lambda *a, **k: False)
+    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
     monkeypatch.setattr(gguf_ops, "_native_grouped_gemm", lambda index: False)
     dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
     E, N, K = 16, 64, 512
