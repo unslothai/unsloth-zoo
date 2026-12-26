@@ -228,6 +228,10 @@ jobs:
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_resume_adapter_mismatch.py -v -rs
 
+      - name: tests/test_mlx_step_state.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_step_state.py -v -rs
+
       - name: tests/test_mlx_shape_guard.py
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_shape_guard.py -v -rs
