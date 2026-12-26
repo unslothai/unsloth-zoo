@@ -3379,6 +3379,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
     try:
         # https://github.com/vllm-project/vllm/pull/28431 removed vLLM's Hopper weight-scale transpose.
+        # https://github.com/vllm-project/vllm/commit/f9a4087182ffcd9404779fcda876f820b3b26d5f#diff-cce58c0ceb6a9b15a01f117d734b93736acc25ed89921c2eacc58ea05bd34d0eL1155-L1157
         from vllm.model_executor.layers.quantization.utils.fp8_utils import maybe_post_process_fp8_weight_block
         from inspect import getsource
         needs_transpose_check = 'layer.weight_scale.data.T.contiguous()' in getsource(maybe_post_process_fp8_weight_block)
@@ -3471,6 +3472,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                         should_use_deepgemm = is_deep_gemm_supported and getattr(proj, "orig_dtype", torch.bfloat16) == torch.bfloat16 and qweight.shape[0] % 128 == 0 and qweight.shape[1] % 128 == 0
                         if sm_cap==90 and cutlass_block_fp8_supported and not should_use_deepgemm:
                             # Before https://github.com/vllm-project/vllm/pull/28431, vLLM transposed the scale on SM90 for CUTLASS.
+                            # https://github.com/vllm-project/vllm/blob/294c805f1df9ddf62c2290989710da9d48ab4973/vllm/model_executor/layers/quantization/utils/fp8_utils.py#L1172-L1179
                             weight_scale = weight_scale.T
                             logger.info(f"Unsloth: Transposed weight scale for {prefix} for weight shape {qweight.shape} and scale shape {weight_scale.shape}")
                     pass
@@ -3528,7 +3530,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             elif tp_split == "row":
                 _tag_vllm_tp_view(weight, 1, (weight.shape[0], int(proj.input_size)), tp_group)
 
-        # mllama's org_vocab_size is text_config.vocab_size + 8: https://github.com/huggingface/transformers
+        # mllama's org_vocab_size is text_config.vocab_size + 8: https://github.com/huggingface/transformers/blob/1cea763ba422b83778a8db0374ea90f43b09992b/src/transformers/models/mllama/modeling_mllama.py#L1147
         shrink_size = getattr(proj,"org_vocab_size", vocab_size)
         # Nemotron-H's HF name is model.embeddings
         is_vocab = "embed_tokens" in prefix or "lm_head" in prefix or prefix.endswith(".embeddings")
@@ -3625,7 +3627,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                     if kv_proj is not None and kk not in gemma4_kv_shared_layers:
                         get_state_dict(f"{prefix}.{kv_name}", 0, state_dict, kv_proj)
             elif use_fused_qkv:
-                # phi3 keeps qkv fused; splitting breaks the adapter: https://github.com/vllm-project/vllm (phi3.py)
+                # phi3 keeps qkv fused; splitting breaks the adapter: https://github.com/vllm-project/vllm/blob/9b693d023cf595e60b5346fdeeb41cf2a6eda838/vllm/model_executor/models/phi3.py
                 get_state_dict(f"{prefix}.qkv_proj", 0, state_dict, qkv_proj, slice_weights=False)
             else:
                 get_state_dict(f"{prefix}.q_proj", 0, state_dict, qkv_proj)
@@ -3782,7 +3784,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             get_state_dict(f"{vllm_text_model_prefix}.layers.{kk}.mlp.gate_proj", 0, state_dict, layer.mlp.gate_proj)
             get_state_dict(f"{vllm_text_model_prefix}.layers.{kk}.mlp.up_proj",   0, state_dict, layer.mlp.up_proj)
         elif use_fused_gate_up:
-            # phi3 keeps gate_up_proj fused; splitting breaks the adapter: https://github.com/vllm-project/vllm (phi3.py)
+            # phi3 keeps gate_up_proj fused; splitting breaks the adapter: https://github.com/vllm-project/vllm/blob/9b693d023cf595e60b5346fdeeb41cf2a6eda838/vllm/model_executor/models/phi3.py
             get_state_dict(f"{vllm_text_model_prefix}.layers.{kk}.mlp.gate_up_proj", 0, state_dict, proj, slice_weights=False)
         else:
             get_state_dict(f"{vllm_text_model_prefix}.layers.{kk}.mlp.gate_proj", 0, state_dict, proj)
@@ -4523,7 +4525,7 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                 full_shape = tp_layout[1] if tp_layout is not None else weight.shape
                 layer.in_features  = full_shape[1]
                 layer.out_features = full_shape[0]
-                # vLLM 0.11.1+ wraps .weight as ModelWeightParameter: https://github.com/vllm-project/vllm/commit/de94289a98
+                # vLLM 0.11.1+ wraps .weight as ModelWeightParameter: https://github.com/vllm-project/vllm/commit/de94289a98d7ec52a5ef02719e01a1db8b505170
                 layer.weight = torch.nn.Parameter(_unwrap_tensor(weight), requires_grad = False)
                 if tp_layout is not None: layer.weight._unsloth_vllm_tp = tp_layout
                 layer.bias = bias
@@ -7568,6 +7570,7 @@ def load_vllm(
         major_version, minor_version = torch.cuda.get_device_capability(get_target_device())
         if major_version == 10:
             # DeepGEMM is generally slower than triton for vLLM on compute capability 10.x.
+            # https://x.com/TheZachMueller/status/2024619480580510117
             os.environ['VLLM_USE_DEEP_GEMM'] = '0'
 
     assert not (use_bitsandbytes and is_fp8), f'`load_in_4bit` and `load_in_8bit` should be set to false for loading FP8 quantized models with fast inference'
@@ -7749,6 +7752,7 @@ def load_vllm(
     try:
 
         # Keep the block while an engine built under it lives: it still imports FlashInfer lazily at run time.
+        # https://docs.vllm.ai/en/latest/serving/env_vars.html
         _no_flashinfer = os.environ.get("UNSLOTH_VLLM_NO_FLASHINFER", "0") != "0"
         if not _no_flashinfer and _UNSLOTH_FLASHINFER_BLOCK_OWNERS == 0:
             _unblock_flashinfer_import()
@@ -8034,6 +8038,7 @@ def load_vllm(
                 if torchao_fp8:
                     compile_flags["inductor_compile_config"].pop("triton.enable_persistent_tma_matmul", None)
                 good_keys = inspect.signature(CompilationConfig).parameters.keys()
+                # https://docs.vllm.ai/en/v0.10.2/api/vllm/config/compilation.html#vllm.config.compilation.CUDAGraphMode
                 if "cudagraph_mode" in good_keys:
                     try:
                         from vllm.config import CUDAGraphMode

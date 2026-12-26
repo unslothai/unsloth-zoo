@@ -1885,7 +1885,7 @@ def grpo_compute_loss(
     if kwargs.get("rollout_rs_retained", False) and rs_keep is not None:
         norm_mask = mask * rs_keep.to(mask.dtype)
 
-    # https://github.com/huggingface/trl/blob/e8b8499f1f8d/trl/trainer/grpo_trainer.py#L1624
+    # https://github.com/huggingface/trl/blob/e8b8499f1f8d76838155b515e414ee98f757d6d5/trl/trainer/grpo_trainer.py#L1624
     if sample_weight is not None:
         # Same process / accumulation rescale as the dapo branch, whose weights are 1 / num_items_in_batch.
         normalizer = 1.0 / num_processes
