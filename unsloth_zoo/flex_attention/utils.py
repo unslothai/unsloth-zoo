@@ -366,6 +366,24 @@ try:
         sliding_window.__name__ = sliding_window.__doc__ = "sliding_window_with_valid_tokens"
         return sliding_window
 
+    def generate_causal_mask_with_documents(document):
+        assert type(document) is torch.Tensor and document.dim() == 1
+        document = torch.nn.functional.pad(document, (0, -document.shape[0] % FLEX_ATTENTION_BLOCK_SIZE), value = -1)
+        def causal_mask(batch_idx, head_idx, q_idx, kv_idx):
+            return (document[q_idx] == document[kv_idx]) & (q_idx >= kv_idx)
+        causal_mask.__name__ = causal_mask.__doc__ = "causal_mask_with_documents"
+        return causal_mask
+
+    def generate_sliding_window_mask_with_documents(window_size: int, document):
+        assert type(document) is torch.Tensor and document.dim() == 1
+        document = torch.nn.functional.pad(document, (0, -document.shape[0] % FLEX_ATTENTION_BLOCK_SIZE), value = -1)
+        def sliding_window(batch_idx, head_idx, q_idx, kv_idx):
+            keep = (document[q_idx] == document[kv_idx]) & (q_idx >= kv_idx)
+            return keep & (q_idx - kv_idx < window_size)
+        # No window size in the name, as in the valid-tokens variant: formatting a symbolic one fails under Dynamo.
+        sliding_window.__name__ = sliding_window.__doc__ = "sliding_window_with_documents"
+        return sliding_window
+
     def generate_decoding_sliding_window_mask_with_padding(window_size: int, padding_start_idx = None):
         """Ignores padding_start_idx on purpose: with KV size = window, it could mask every key."""
         return generate_sliding_window_mask(window_size)
@@ -511,6 +529,8 @@ except:
     flex_output_and_lse = None
     generate_causal_mask_with_valid_tokens = None
     generate_sliding_window_mask_with_valid_tokens = None
+    generate_causal_mask_with_documents = None
+    generate_sliding_window_mask_with_documents = None
 pass
 
 
