@@ -16,11 +16,8 @@
 
 """Card memory to ordinary RAM through one small page-locked buffer.
 
-A plain `.to("cpu")` goes through one small buffer of the driver, emptied by one thread. Here the card fills some parts
-of a page-locked buffer while others are emptied: into a file by the thread that writes it (`Parts`), or into RAM by a
-few threads of our own (`to_ram`). Not by torch's: on a busy machine with many cores every part would wait for the
-slowest of them. The buffer exists only inside `fast_copies_to_ram()` and is freed when the last load or save that uses
-it ends."""
+The card fills some parts while others are emptied into a file (`Parts`) or into RAM (`to_ram`), by a few threads of our
+own: with torch's, on a busy machine with many cores, every part would wait for the slowest."""
 
 import os
 import threading
@@ -36,7 +33,7 @@ __all__ = ["Parts", "fast_copies_to_ram", "model_to_ram", "to_ram"]
 _PART = 8 << 20
 _PARTS = 4  # 32 MiB in all
 _SMALLEST = 2 << 20
-_FREE_RAM = 1 << 30  # what must be free beside the buffer
+_FREE_RAM = 1 << 30  # beside the buffer
 
 _LOCK = threading.Lock()
 _COPYING = threading.Lock()
@@ -46,7 +43,7 @@ _BUFFER = None  # (page-locked bytes, registration, threads), or False once refu
 
 @contextmanager
 def fast_copies_to_ram():
-    """`to_ram` may use the shared buffer inside: made at the first large copy, freed by the last user."""
+    """The shared buffer may be used inside: made at the first large copy, freed by the last user."""
     global _USERS, _BUFFER
     with _LOCK:
         _USERS += 1
@@ -83,7 +80,7 @@ def _lock_pages():
             pages = torch.empty(_PART * _PARTS, dtype = torch.uint8)
         return pages, block_swap._Registered(pages, pages.numel()), ThreadPoolExecutor(_PARTS, "unsloth-to-ram")
     except Exception:
-        return None  # no room for page-locked memory, or a driver without it
+        return None
 
 
 def _fill(src, pages, event):
@@ -118,7 +115,7 @@ def _copy_in_parts(out, src, held, event):
                 break
             try:
                 working.append(threads.submit(empty, *filled))
-            except RuntimeError:  # no thread to be had
+            except RuntimeError:
                 filled[2].synchronize()
                 raise
         while working:

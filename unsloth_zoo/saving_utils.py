@@ -11233,10 +11233,8 @@ class _SinglePassShardWriter:
     """Takes the merge loop's `mm[a:b] = bytes` writes and streams the source shard around them, so the
     output equals copy-then-overwrite but is written once. A write behind the cursor is still correct.
 
-    The disk starts on what is there while the next weights are merged: left to the kernel, most of a shard waits in RAM
-    for the sync in `commit`, which then holds up the merge. Linux only: on Windows the median save was no faster and some
-    took 2 to 3 times as long. And only where the merge does not need the same disk to read its next weights: a hard disk
-    that did both was 10% slower."""
+    Early syncs keep the one in `commit` short. Not on Windows (some saves took 2 to 3 times as long), nor where a hard
+    disk must also read the next weights (10% slower)."""
     _CHUNK = 64 * 1024 * 1024
     _EARLY = 256 * 1024 * 1024
 
@@ -11434,7 +11432,6 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
 
         # Zero-copy write into the mmap avoids a bytes() copy that doubled peak RAM; reshape(-1) gives the 1D buffer the
         # slice needs, as multi-dim assignment errors on some Pythons.
-        # From the card the bytes go into the file without a tensor in RAM between them.
         mm[index_L:index_R] = Parts(tensor_formatted) if in_parts else memoryview(
             tensor_formatted.detach().reshape(-1).view(torch.uint8).numpy())
 

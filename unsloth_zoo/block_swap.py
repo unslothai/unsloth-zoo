@@ -265,7 +265,6 @@ def _has_disk_ref(p):
 
 def _host_copy(t):
     t = t.detach()
-    # What is on the card gets a copy in any case.
     return (_copies().to_ram(t) if t.device.type == "cuda" else t.to("cpu", copy = True)).contiguous()
 
 
