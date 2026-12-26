@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Dict swaps are exact-class only: substring matching broke Jamba's attention."""
+"""Dict swaps are exact-class only: substrings broke Jamba's attention."""
 
 import json
 import os

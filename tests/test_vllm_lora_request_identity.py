@@ -21,7 +21,6 @@ def test_two_generations_of_one_name_stay_distinct_in_a_batch():
     LoRARequest = _request_class()
     old = LoRARequest("policy", 41, "adapters/v1")
     new = LoRARequest("policy", 42, "adapters/v2")
-    # vLLM keeps active adapters in a set, loads by lora_int_id.
     active = {old, new, LoRARequest("policy", 41, "adapters/v1")}
     assert old != new
     assert sorted(r.lora_int_id for r in active) == [41, 42]
@@ -32,3 +31,25 @@ def test_the_same_request_still_deduplicates_and_distinct_names_stay_apart():
     assert LoRARequest("a", 7, "adapters/a") == LoRARequest("a", 7, "adapters/a")
     assert len({LoRARequest("a", 7, "adapters/a"), LoRARequest("a", 7, "adapters/a")}) == 1
     assert len({LoRARequest("a", 7, "adapters/a"), LoRARequest("b", 7, "adapters/a")}) == 2
+
+
+def test_the_fields_that_newer_vllm_reads_on_every_request():
+    LoRARequest = _request_class()
+    for request in (LoRARequest("policy", 41, "adapters/v1"), LoRARequest("policy", 42, lora_tensors = {}, lora_config = {})):
+        assert (request.load_inplace, request.is_3d_lora_weight, request.lora_version) == (False, False, None)
+
+
+def test_every_field_of_the_installed_vllm_is_there():
+    request = pytest.importorskip("vllm.lora.request")
+    # Only vLLM's own worker manager, which Unsloth replaces, reads tensorizer_config_dict.
+    missing = set(request.LoRARequest.__struct_fields__) - set(_request_class().__struct_fields__)
+    assert missing <= {"tensorizer_config_dict"}
+
+
+def test_the_cache_version_survives_the_way_to_another_process():
+    import msgspec
+    LoRARequest = _request_class()
+    sent = LoRARequest("policy", 41, "adapters/v1", lora_version = "step-1")
+    got = msgspec.msgpack.decode(msgspec.msgpack.encode(sent), type = LoRARequest)
+    assert (got.lora_version, got.load_inplace, got.lora_path) == ("step-1", False, "adapters/v1")
+    assert got.lora_config is None

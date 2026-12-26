@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Host-RAM embedding lookup as one opaque op; inference only: no autograd, skips the module's forward hooks."""
+"""Host-RAM embedding lookup, inference only: no autograd and no module forward hooks."""
 
 from typing import Optional
 

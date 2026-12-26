@@ -13,7 +13,7 @@ def _install_mlx_shim():
 
 
 def _mlx_lm_padded_len(max_len, pad_to=32):
-    """Mirrors mlx_lm/tuner/trainer.py:158."""
+    """As mlx_lm/tuner/trainer.py:158."""
     return 1 + pad_to * ((max_len + pad_to - 1) // pad_to)
 
 

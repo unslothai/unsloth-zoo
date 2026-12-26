@@ -40,7 +40,7 @@ def test_there_are_lane_steps_to_check() -> None:
 
 
 def test_every_mac_test_step_runs_in_one_part() -> None:
-    """A step whose condition names no part of the matrix would be skipped for ever, and the job stays green."""
+    """A step naming no matrix part is skipped while the job stays green."""
     doc = yaml.safe_load((WORKFLOWS / "mlx-ci.yml").read_text(encoding = "utf-8"))
     job = doc["jobs"]["mlx-smoke"]
     conditions = {f"matrix.part == {part}" for part in job["strategy"]["matrix"]["part"]}
@@ -72,7 +72,7 @@ def test_every_lane_step_is_valid_shell(workflow: str, job: str, name: str, run:
     ids = lambda v: v if isinstance(v, str) and len(v) < 40 else "",
 )
 def test_no_double_backslash_continuations(workflow: str, job: str, name: str, run: str) -> None:
-    """bash -n does not flag a doubled backslash at line end."""
+    """bash -n misses a doubled backslash at line end."""
     bad = [
         i + 1
         for i, line in enumerate(run.splitlines())
@@ -84,7 +84,7 @@ def test_no_double_backslash_continuations(workflow: str, job: str, name: str, r
     )
 
 
-# Files are named, not counted; removing one means dropping it here in the same commit.
+# Files are named, not counted; drop removed ones here in the same commit.
 _FUSED_CORE_LANE_REQUIRED = frozenset({
     "tests/test_compiler_dynamic_exec.py",
     "tests/test_compiler_rewriter_exhaustive.py",
@@ -125,7 +125,7 @@ def test_the_fused_core_job_still_runs_every_drift_file() -> None:
         f"matrix cells it replaced each ran all of them, so dropping one silently "
         f"narrows upstream-drift coverage. Lane currently runs: {sorted(files)}"
     )
-    # The set check is blind to a repeated name, which could mask a dropped file.
+    # The set check misses repeats, which could mask a dropped file.
     duplicated = sorted({name for name in files if files.count(name) > 1})
     assert not duplicated, (
         f"the fused Core lane names {duplicated} more than once; pytest would collect "
@@ -204,7 +204,7 @@ def test_the_chaining_idiom_actually_propagates_failure() -> None:
 
 
 def test_network_bound_installs_are_retried() -> None:
-    """pip --retries misses truncated downloads (IncompleteRead), hence retry()."""
+    """pip --retries misses IncompleteRead, hence retry()."""
     for workflow, job, name, run in _lane_steps():
         for body in _capture_groups(run):
             installs = [

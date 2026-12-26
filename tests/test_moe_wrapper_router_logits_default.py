@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""From transformers 5.27, output_router_logits=None overrides the config."""
+"""transformers 5.27+: output_router_logits=None overrides the config."""
 import os
 
 import pytest

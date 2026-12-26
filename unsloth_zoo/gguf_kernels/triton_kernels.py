@@ -106,6 +106,7 @@ def _signed(v, s):
 def _decode(
     b, j, jh, m, tab,
     TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
+    PAIR_Q4_K: tl.constexpr = False,
 ):
     """jh is j rounded down to a multiple of 8, so fields indexed by it load once per 8 values."""
     if TYPE == _Q8_0:
@@ -139,7 +140,7 @@ def _decode(
         h = (_u8(b + j % 32, m) >> (jh // 32)) & 1
         v = dl * (ql - ((h ^ 1) << 2)).to(tl.float32)
     elif (TYPE == _Q4_K) or (TYPE == _Q5_K):
-        s = jh // 32
+        s = tl.arange(0, 8)[None, None, :, None] if PAIR_Q4_K else jh // 32
         s4 = s % 4
         a = _u8(b + 4 + s4, m)
         mm = _u8(b + 8 + s4, m)
@@ -147,12 +148,20 @@ def _decode(
         low = s < 4
         sc = tl.where(low, a & 0x3F, (md & 0xF) | ((a >> 2) & 0x30))
         mn = tl.where(low, mm & 0x3F, (md >> 4) | ((mm >> 2) & 0x30))
-        if TYPE == _Q4_K:
+        if PAIR_Q4_K:
+            # Four groups of 32 bytes. The low nibbles precede the high ones in each group.
+            off = tl.arange(0, 4)[:, None] * 32 + tl.arange(0, 32)[None, :]
+            packed = _u8(b + 16 + off[None, None, :, :], m)
+            both = tl.permute(tl.join(packed & 15, packed >> 4), (0, 1, 2, 4, 3))
+            q = tl.reshape(both, (b.shape[0], b.shape[1], 8, 32))
+        elif TYPE == _Q4_K:
             q = (_u8(b + 16 + (jh // 64) * 32 + j % 32, m) >> (4 * ((jh % 64) // 32))) & 0xF
         else:
             ql = (_u8(b + 48 + (jh // 64) * 32 + j % 32, m) >> (4 * ((jh % 64) // 32))) & 0xF
             q = ql | (((_u8(b + 16 + j % 32, m) >> (jh // 32)) & 1) << 4)
         v = (_f16(b, m) * sc.to(tl.float32)) * q.to(tl.float32) - (_f16(b + 2, m) * mn.to(tl.float32))
+        if PAIR_Q4_K:
+            v = tl.reshape(v, (b.shape[0], b.shape[1], 1, 256))
     elif TYPE == _Q6_K:
         lq = (_u8(b + (jh // 128) * 64 + j % 64, m) >> (4 * ((jh % 128) // 64))) & 0xF
         hq = (_u8(b + 128 + (jh // 128) * 32 + j % 32, m) >> (2 * ((jh % 128) // 32))) & 3
@@ -284,6 +293,39 @@ def _decode(
 
 
 @triton.jit
+def _iq_eight(b, ib, k, m, tab, aux, db, PART: tl.constexpr, TYPE: tl.constexpr):
+    if TYPE == _IQ2_XXS:
+        idx = _u8(b + 2 + 8 * ib + PART, m)
+        grid = _lut(tab + _IQ2XXS_T, idx * 8 + k, m)
+    else:
+        idx = _u8(b + 2 + 8 * ib + 2 * PART + k // 4, m)
+        grid = _lut(tab + _IQ3XXS_T, idx * 4 + k % 4, m)
+    code = ((aux >> (7 * PART)) & 0x7F).to(tl.int32)
+    sign = (_lut(tab + _KSIGNS, code, m) >> k) & 1
+    return _signed(db * grid.to(tl.float32), sign)
+
+
+@triton.jit
+def _iq_groups(b, m, tab, TYPE: tl.constexpr):
+    """IQ2_XXS / IQ3_XXS: the scale and sign word of 32 values is read once, not once per 8 values."""
+    ib = tl.arange(0, 8)[None, None, :, None]
+    k = tl.arange(0, 8)[None, None, None, :]
+    if TYPE == _IQ2_XXS:
+        aux = _u32(b + 6 + 8 * ib, m)
+        db = (_f16(b, m) * (0.5 + (aux >> 28).to(tl.float32))) * 0.25
+    else:
+        aux = _u32(b + 66 + 4 * ib, m)
+        db = (_f16(b, m) * (0.5 + (aux >> 28).to(tl.float32))) * 0.5
+    x0 = _iq_eight(b, ib, k, m, tab, aux, db, 0, TYPE)
+    x1 = _iq_eight(b, ib, k, m, tab, aux, db, 1, TYPE)
+    x2 = _iq_eight(b, ib, k, m, tab, aux, db, 2, TYPE)
+    x3 = _iq_eight(b, ib, k, m, tab, aux, db, 3, TYPE)
+    # join appends an axis: put the two part bits before k to get parts 0, 1, 2, 3.
+    pairs = tl.join(tl.join(x0, x2), tl.join(x1, x3))
+    return tl.reshape(tl.permute(pairs, (0, 1, 2, 4, 5, 3)), (b.shape[0], b.shape[1], 32, 8))
+
+
+@triton.jit
 def _tile3(
     P, rows, blk0, rmask, row_bytes, nblk, tab,
     TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
@@ -291,6 +333,8 @@ def _tile3(
     BS: tl.constexpr,  # bytes per ggml block
     NB: tl.constexpr,  # ggml blocks per tile along the value axis
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
+    PAIR_Q4_K: tl.constexpr = False,
+    IQ_GROUPS: tl.constexpr = False,
 ):
     """Decoded float32 tile (rows, NB blocks, G groups, QK // G values) starting at block blk0."""
     G: tl.constexpr = QK // 8 if (QK >= 8 and SPLIT) else 1  # groups per block
@@ -298,13 +342,15 @@ def _tile3(
     blk = blk0 + tl.arange(0, NB)
     b = P + rows.to(tl.int64)[:, None, None, None] * row_bytes + (blk * BS)[None, :, None, None]
     m = rmask[:, None, None, None] & (blk < nblk)[None, :, None, None]
+    if IQ_GROUPS:
+        return _iq_groups(b, m, tab, TYPE)
     if G > 1:
         jh = (tl.arange(0, G) * W)[None, None, :, None]
         j = jh + tl.arange(0, W)[None, None, None, :]
     else:
         j = tl.arange(0, W)[None, None, None, :]
         jh = j
-    return _decode(b, j, jh, m, tab, TYPE)
+    return _decode(b, j, jh, m, tab, TYPE, PAIR_Q4_K)
 
 
 @triton.jit
@@ -485,6 +531,8 @@ def mm_kernel(
     BLOCK_N: tl.constexpr,  # output columns per program
     BLOCK_K: tl.constexpr,  # reduction elements per loop step
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
+    PAIR_Q4_K: tl.constexpr = False,
+    IQ_GROUPS: tl.constexpr = False,
 ):
     """W[e] is (R, C): TRANS_B gives x (M, K = C) @ W[e]^T, else x (M, K = R) @ W[e]."""
     pid_m = tl.program_id(0)
@@ -524,7 +572,7 @@ def mm_kernel(
         for k0 in range(0, K, BLOCK_K):
             offs_k = k0 + tl.arange(0, BLOCK_K)
             a = tl.load(x_rows + offs_k[None, :], mask = mask_m[:, None] & (offs_k < K)[None, :], other = 0.0)
-            w = _tile3(Pe, offs_n, k0 // QK, mask_n, row_bytes, nblk, tab, TYPE, QK, BS, NBK, SPLIT)
+            w = _tile3(Pe, offs_n, k0 // QK, mask_n, row_bytes, nblk, tab, TYPE, QK, BS, NBK, SPLIT, PAIR_Q4_K, IQ_GROUPS)
             w = tl.reshape(w, (BLOCK_N, BLOCK_K))
             acc = tl.dot(a, tl.trans(w.to(a.dtype)), acc)
     else:
@@ -534,7 +582,7 @@ def mm_kernel(
             offs_k = k0 + tl.arange(0, BLOCK_K)
             mask_k = offs_k < K
             a = tl.load(x_rows + offs_k[None, :], mask = mask_m[:, None] & mask_k[None, :], other = 0.0)
-            w = _tile3(Pe, offs_k, (pid_n * BLOCK_N) // QK, mask_k, row_bytes, nblk, tab, TYPE, QK, BS, NBN, SPLIT)
+            w = _tile3(Pe, offs_k, (pid_n * BLOCK_N) // QK, mask_k, row_bytes, nblk, tab, TYPE, QK, BS, NBN, SPLIT, PAIR_Q4_K, IQ_GROUPS)
             w = tl.reshape(w, (BLOCK_K, BLOCK_N))
             acc = tl.dot(a, w.to(a.dtype), acc)
     if HAS_BIAS == 1:

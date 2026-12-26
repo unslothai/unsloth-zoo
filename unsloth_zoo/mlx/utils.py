@@ -5410,8 +5410,7 @@ def _vlm_token_messages(processor, messages):
 
 
 def _mark_vlm_image_parts(messages, image_token):
-    """Copies shallowly, since deepcopy would duplicate the row's PIL images on every render.
-    Without keep_list, Unsloth would join the blocks of such a row with line breaks (unsloth#26857)."""
+    """Shallow copy (deepcopy duplicates PIL images); keep_list stops Unsloth newline-joining blocks (unsloth#26857)."""
     if not image_token:
         return messages
     marked = []
@@ -18758,9 +18757,7 @@ def _array_names(tree, names=None):
 
 
 def compile_step(step, model, inputs, outputs):
-    """`mx.compile` for a step that captures `model`. MLX writes a step's results into `outputs` by position, without a
-    look at their number or names, so a state that gained or lost an array since the trace gets them in wrong places or
-    crashes. Each set of names gets its own trace; one that changes the names while it runs is traced every time."""
+    """MLX writes `outputs` by position, so each set of array names needs its own trace."""
     # The positions Qwen-like models keep from their last forward or generation: dropped, so that they cost no trace.
     kept = [(module, name) for _, module in (model.named_modules() if isinstance(model, nn.Module) else ())
             for name in ("_position_ids", "_rope_deltas") if hasattr(module, name)]

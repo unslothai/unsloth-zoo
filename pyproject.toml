@@ -28,7 +28,7 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.4.0,<2.17.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
-    # PyTorch's index has no current torchao for Windows and Linux ARM64, so uv --torch-backend picked an old Unsloth.
+    # PyTorch's index lacks current torchao for Windows and Linux ARM64; uv --torch-backend picked old Unsloth.
     "torchao>=0.13.0 ; sys_platform != 'win32' and (sys_platform != 'darwin' or platform_machine != 'arm64') and (sys_platform != 'linux' or platform_machine != 'aarch64')",
     "triton>=3.0.0 ; ('linux' in sys_platform)",
     "accelerate>=0.34.1 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
@@ -52,7 +52,7 @@ dependencies = [
     "numpy",
     "protobuf",
     "huggingface_hub>=0.34.0",
-    # huggingface_hub 0.x requires hf-xet for "amd64" only, but Windows reports "AMD64".
+    # hf_hub 0.x wants hf-xet on "amd64" only; Windows says "AMD64".
     "hf-xet>=1.1.3,<2.0.0 ; platform_machine == 'AMD64'",
     "pillow",
     "regex",
@@ -65,6 +65,7 @@ dependencies = [
 
 [project.entry-points."vllm.general_plugins"]
 unsloth_biased_linear = "unsloth_zoo_downloads.biased_linear:register"
+unsloth_lora_add = "unsloth_zoo_downloads.vllm_lora_add:register"
 
 [tool.setuptools.dynamic]
 version = {attr = "unsloth_zoo.__init__.__version__"}
@@ -76,13 +77,13 @@ include-package-data = false
 unsloth_zoo = ["diffusion_studio/*.html"]
 
 [tool.setuptools.packages.find]
-# unsloth_zoo* would also match unsloth_zoo_cache/.
+# unsloth_zoo* also matches unsloth_zoo_cache/.
 include = ["unsloth_zoo", "unsloth_zoo.*", "unsloth_zoo_downloads", "unsloth_zoo_downloads.*"]
 exclude = ["images*", "tests*", "scripts*"]
 
 [project.optional-dependencies]
 mlx = [
-    # Sync with the MLX pins above.
+    # Sync with MLX pins above.
     "mlx==0.33.0 ; python_version >= '3.11' and (sys_platform != 'darwin' or '23.' not in platform_release)",
     "mlx==0.32.5 ; python_version < '3.11' or sys_platform == 'darwin' and '23.' in platform_release",
     "mlx-lm>=0.31.3,<=0.32.2",

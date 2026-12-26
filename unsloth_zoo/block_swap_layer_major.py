@@ -428,9 +428,14 @@ def _unwrapped_forward(mod):
 _NO_COMPILE_MESSAGE = "torch.compile stance is 'fail_on_recompile'"
 
 
+def compile_refused(error):
+    """A window refused a new graph and its standard retry compiles it: callers re-raise, never latch a fallback."""
+    return isinstance(error, RuntimeError) and _NO_COMPILE_MESSAGE in str(error)
+
+
 def _recompile_limit(error):
     """True for a compile the window must not do: it rolls back and the caller's standard step compiles."""
-    if isinstance(error, RuntimeError) and _NO_COMPILE_MESSAGE in str(error):
+    if compile_refused(error):
         return True
     exc = sys.modules.get("torch._dynamo.exc")
     kinds = tuple(cls for name in ("FailOnRecompileLimitHit", "RecompileLimitExceeded", "CacheLimitExceeded")
@@ -493,7 +498,7 @@ _MT_MAX_TWISTS = 1 << 18
 
 
 def _mt_twist(words):
-    """One MT19937 state regeneration (ATen's mt19937::next_state) of 624 uint32 words."""
+    """MT19937 regeneration (ATen's mt19937::next_state) of 624 uint32 words."""
     import numpy as np
     old = words
     new = np.empty_like(old)
@@ -1233,7 +1238,7 @@ class _Window:
         self.layer_devices = [{p.device for p in layer.parameters() if p.is_cuda} for layer in self.layers]
         # Layers whose standard forward runs under grad mode: the no-grad forward must match its recompute.
         self.check_values = [False] * self.L
-        # Layers whose standard forward is a non-reentrant checkpoint: the window goes through that checkpoint too.
+        # Layers whose standard forward is a non-reentrant checkpoint: the window uses that checkpoint too.
         self.through_checkpoint = [False] * self.L
         self.in_backward = False
         self.input_used = [False] * n
@@ -1262,7 +1267,7 @@ class _Window:
             sig += (hooks, len(mod._forward_pre_hooks), id(forward))
         return tuple(sig)
 
-    # Turn taking: exactly one worker runs at a time, in micro-batch order.
+    # Exactly one worker runs at a time, in micro-batch order.
     def _wait_turn(self, m):
         with self.cv:
             while self.turn != m and self.abort_reason is None:
@@ -2103,7 +2108,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
         # Standard checkpointing runs these hooks once around the forward; the window calls each layer twice.
         return None, "a decoder layer has forward hooks the window cannot reproduce"
     if _saved_tensor_hooks_active():
-        # Saved-tensor hooks are thread-local: the workers' loss parts would run without them.
+        # Saved-tensor hooks are thread-local: the workers would run without them.
         return None, "saved-tensor hooks are active (activation offloading)"
     # Loss parts must not write decoder gradients: they would land before every recompute contribution.
     decoder, seen_dec = [], set()

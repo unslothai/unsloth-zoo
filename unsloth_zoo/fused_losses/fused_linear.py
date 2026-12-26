@@ -69,6 +69,9 @@ _BWD_TILE_BYTES = max(int(_env_float("UNSLOTH_FUSED_LINEAR_BWD_TILE_MB", 8 if _H
 _HALF = (torch.float16, torch.bfloat16)
 # Frozen CUDA head: tiled forward gradient; no-grad makes the same calls, so policy == reference bitwise.
 _FLASH = os.environ.get("UNSLOTH_FUSED_LINEAR_FLASH", "1") != "0"
+_FLASH_TILE = os.environ.get("UNSLOTH_FUSED_LINEAR_FLASH_TILE", "1") != "0"
+# Measured-faster arches only: a T4 (sm75) lost up to 13%.
+_FLASH_TILE_ARCHS = frozenset(((8, 6), (8, 9), (12, 0)))
 _FLASH_MIN_ROWS = (max(int(_env_float("UNSLOTH_FUSED_LINEAR_FLASH_MIN_ROWS", 0)), 0)
                    if os.environ.get("UNSLOTH_FUSED_LINEAR_FLASH_MIN_ROWS") is not None else None)
 _SMALL_CARD_BYTES = 24.5 * 1024**3
@@ -99,7 +102,7 @@ _LP_BWD_OP = "fused_linear_logprobs_bwd_v4"
 _CE_OP = "fused_linear_ce_v2"
 
 CALLS = {"ce": 0, "logprobs": 0, "logprobs_bwd": 0, "triton": 0, "torch": 0, "tiled": 0, "exact_top": 0,
-         "bwd_single": 0, "flash": 0}
+         "bwd_single": 0, "flash": 0, "flash_tile": 0}
 
 
 @functools.cache
@@ -647,6 +650,74 @@ if _HAS_TRITON:
             dz = dz * inv_t * d
             tl.store(dz_row + offs, dz.to(dz_ptr.dtype.element_ty), mask = ok)
 
+
+    @triton.jit(do_not_specialize = ("n_rows", "split0", "stride_k"))
+    def _fl_flash_tile_kernel(
+        x_ptr, x_stride, p_ptr, p_stride, n_cols, n_rows, col0, split0, stride_k, part_ptr, tgt_ptr,
+        m_ptr, acc_ptr, acc_stride, H, inv_t, gscale,
+        WANT_ENT: tl.constexpr,  # metric entropy in addition to log p
+        BLOCK: tl.constexpr, BLOCK_H: tl.constexpr,  # same reduction width as partial, hidden rescale tile
+    ):
+        # One full 16K split. Keep its eight groups of logits until the row max is known.
+        row = tl.program_id(0).to(tl.int64)
+        x_row = x_ptr + row * x_stride
+        cols = tl.arange(0, BLOCK)
+        tgt = tl.load(tgt_ptr + row).to(tl.int64) - col0
+        here = (tgt >= 0) & (tgt < 8 * BLOCK)
+        m = tl.full((), -float("inf"), tl.float32)
+        s = tl.zeros((), tl.float32)
+        a = tl.zeros((), tl.float32)
+        sb = tl.zeros((), tl.float32)
+        values = ()
+        for j in tl.static_range(8):
+            x = tl.load(x_row + j * BLOCK + cols).to(tl.float32)
+            values += (x,)
+            # Always true here: the mask keeps partial's multiply rounding when temperature != 1.
+            ok = j * BLOCK + cols < n_cols
+            z = tl.where(ok, x * inv_t, -float("inf"))
+            m_new = tl.maximum(m, tl.max(z, axis = 0))
+            m_e = tl.where(m_new > -float("inf"), m_new, 0.0)
+            r = tl.exp(m - m_e)
+            e = tl.exp(z - m_e)
+            if WANT_ENT:
+                shift = tl.where(s + sb > 0, (m - m_new) * (s + sb), 0.0)
+                lz = tl.maximum(z - m_e, -3.4028234663852886e38)
+                a = r * (a + shift) + tl.sum(tl.where(ok, e * lz, 0.0), axis = 0)
+            es = tl.sum(e, axis = 0)
+            inb = (tgt >= j * BLOCK) & (tgt < (j + 1) * BLOCK)
+            s = s * r + tl.where(inb, 0.0, es)
+            sb = sb * r + tl.where(inb, es, 0.0)
+            m = m_new
+        p = part_ptr + split0.to(tl.int64) * n_rows + row
+        if here:
+            m_o = tl.where(m > -float("inf"), m, 0.0)
+            s += _fl_block_others(x_row, x_row, (tgt // BLOCK) * BLOCK, 8 * BLOCK, tgt, m_o, inv_t,
+                                  1.0, 1.0, cols, False, False, False)
+            tl.store(p + 7 * stride_k, tl.load(x_row + tgt))
+        tl.store(p, m)
+        tl.store(p + stride_k, s)
+        if WANT_ENT:
+            tl.store(p + 2 * stride_k, a)
+        m_old = tl.load(m_ptr + row)
+        m_run = tl.maximum(m_old, m)
+        if (m_run > m_old) & (m_old > -float("inf")):
+            r = tl.exp(m_old - m_run)
+            hc = tl.arange(0, BLOCK_H)
+            for hs in range(0, H, BLOCK_H):
+                ho = hs + hc
+                ac = acc_ptr + row * acc_stride + ho
+                tl.store(ac, tl.load(ac, mask = ho < H, other = 0.0) * r, mask = ho < H)
+        # p aliases x. Finish the target reread and every warp's m_old load before either overwrite.
+        tl.debug_barrier()
+        tl.store(m_ptr + row, m_run)
+        p_row = p_ptr + row * p_stride
+        c = inv_t * gscale
+        for j in tl.static_range(8):
+            offs = j * BLOCK + cols
+            # Retain flash_p's fused subtraction even if the compiler reuses the rounded z from above.
+            e = tl.exp(tl.fma(values[j], inv_t, -m_run)) * c
+            # Four-wide stores keep partial's reduction layout, so the sums match bit for bit.
+            tl.store(tl.max_contiguous(p_row + offs, 4), tl.where(offs == tgt, 0.0, e).to(p_ptr.dtype.element_ty))
 
     @triton.jit(do_not_specialize = ("n_rows", "split0", "stride_k",))
     def _fl_flash_p_kernel(
@@ -1341,6 +1412,11 @@ def _tiled_layout(n_keep, V, cap_rows, bpl, device):
     return R, tile
 
 
+@functools.cache
+def _flash_tile_card(device):
+    return device.type == "cuda" and not _IS_HIP and torch.cuda.get_device_capability(device) in _FLASH_TILE_ARCHS
+
+
 def _tiled_forward(device, hidden, idx, n_keep, w, bias, targets, exact_mode, scalars, want, fp32_logits,
                    compute_dtype, outs, cap_rows, block_top = None, u = None, gscale = 1.0, g = None, top1_half = False):
     """u [N, H] (fp32 logits only) gets d logp / d hidden; g (0-dim fp32) scales u before rounding."""
@@ -1379,6 +1455,17 @@ def _tiled_forward(device, hidden, idx, n_keep, w, bias, targets, exact_mode, sc
             bias_t = bias[first:last] if bias is not None else None
 
             def run():
+                if (_FLASH_TILE and _flash_tile_card(device) and u is not None and _SPLIT_COLS == 16384 and last - first == 16384
+                        and _split_block() == 2048 and bias_t is None and scale == 1.0 and cap == 0.0
+                        and not (want_sum or want_lssp or want_top1) and block_top is None):
+                    p = buf.buf.view(compute_dtype)[:n, : last - first]
+                    _fl_flash_tile_kernel[(n,)](
+                        x, x.stride(0), p, p.stride(0), last - first, n, first, first // _SPLIT_COLS, splits * n, part, t,
+                        m_run, acc, acc.stride(0), H, scal[0], float(gscale), WANT_ENT = want_ent,
+                        BLOCK = _split_block(), BLOCK_H = block_h, num_warps = 4, enable_fp_fusion = True,
+                    )
+                    CALLS["flash_tile"] += 1
+                    return
                 for c, n_c, k in _split_launches(last - first):
                     _fl_partial_kernel[(n, k)](
                         x[:, c:], x.stride(0), n_c, n, _SPLIT_COLS, splits * n, first + c, (first + c) // _SPLIT_COLS,

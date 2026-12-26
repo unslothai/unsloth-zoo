@@ -373,3 +373,17 @@ def test_sm80_gate_and_kill_switch(monkeypatch):
     assert F._min_capability() == (8, 0)
     monkeypatch.setenv("UNSLOTH_MOE_FP8_FUSED_SM80", "0")
     assert F._min_capability() == (8, 9)
+
+
+def test_rtx50_groups_row_tiles_of_large_stacks_only(monkeypatch):
+    monkeypatch.setattr(F, "_capability", lambda device: (12, 0))
+    large, small = (64, 4096, 2048), (60, 1040, 1000)
+    for rows, (E, N, K), group in (
+        (1024, large, 8), (64, large, 8), (63, large, 0), (4096, large, 8), (512, small, 0), (4096, small, 8),
+    ):
+        config = F._config(rows, E, N, K, 128, None)
+        assert config[5] == group, (rows, E, N, K)
+        # Tile sizes decide the rounding: grouping must not change them.
+        assert config[:3] == ((32, 128, 128) if rows <= 32 * E else (64, 128, 64)), config
+    monkeypatch.setattr(F, "_capability", lambda device: (9, 0))
+    assert F._config(1024, *large, 128, None)[5] == 0
