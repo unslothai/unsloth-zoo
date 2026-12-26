@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -274,3 +277,71 @@ def test_bias_gradient_of_a_one_dim_input_with_a_row_bias():
     assert out.shape == want.shape
     out.backward(torch.arange(32.0).reshape(out.shape))
     torch.testing.assert_close(bias.grad, torch.arange(32.0).reshape(1, 32))
+
+
+class _FakeCuda(torch.Tensor):
+    is_cuda = property(lambda self: True)
+
+
+def test_one_launch_takes_only_the_rows_it_asks_for(monkeypatch):
+    packed, shape = _weight()
+    dense = dequantize_gguf(packed, T.Q4_K, shape, torch.float32)
+    calls, declines = [], []
+
+    def product(x, packed, ggml_type, N, bias):
+        calls.append((tuple(x.shape), ggml_type, N, None if bias is None else bias.dtype))
+        return None if declines else torch.full((x.shape[0], N), 7.0, dtype = x.dtype)
+
+    def run(*lead, dtype = torch.float16, bias = None, trans_b = True):
+        x = torch.randn(*lead, 256 if trans_b else 32, dtype = dtype)
+        y = gguf_ops._linear_impl(x.as_subclass(_FakeCuda), packed, T.Q4_K, shape, bias, trans_b).as_subclass(torch.Tensor)
+        return x, y
+
+    monkeypatch.setattr(gguf_ops, "_fused_ok", lambda x, t: False)
+    run(2, 2)
+    assert calls == []
+    monkeypatch.setattr(gguf_ops, "ONE_LAUNCH", [(lambda index, t, N, K: 4 if (t, N, K) == (T.Q4_K, 32, 256) else 0, product)])
+    for lead in ((), (1,), (4,), (2, 2), (4, 1)):
+        y = run(*lead, bias = torch.ones(32))[1]
+        assert y.shape == (*lead, 32) and (y == 7).all()
+        assert calls.pop() == ((max(1, torch.Size(lead).numel()), 256), T.Q4_K, 32, torch.float16)
+    run(5), run(4, dtype = torch.float32), run(4, trans_b = False), run(0)
+    assert calls == []
+    declines.append(True)
+    x, y = run(2, 2)
+    assert len(calls) == 1
+    torch.testing.assert_close(y.float(), x.float() @ dense.t(), atol = 0.1, rtol = 1e-2)
+
+
+def test_the_real_kernels_add_a_bias_per_value_without_a_gpu(tmp_path):
+    pytest.importorskip("triton")
+    script = tmp_path / "interpret.py"
+    script.write_text(_INTERPRETED)
+    env = {**os.environ, "TRITON_INTERPRET": "1", "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    done = subprocess.run([sys.executable, str(script)], env = env, capture_output = True, text = True, timeout = 600)
+    assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+
+
+_INTERPRETED = """
+import contextlib
+import torch
+from unsloth_zoo.gguf_kernels import GGMLType as T, dequantize_reference, ops
+from unsloth_zoo.gguf_kernels.testing import random_packed
+torch.cuda.device = lambda *a, **k: contextlib.nullcontext()
+torch.manual_seed(0)
+N, K = 37, 512
+for ggml_type in (T.Q8_0, T.Q4_K, T.IQ4_XS):
+    packed = random_packed(ggml_type, N, K, special = False)
+    w = dequantize_reference(packed, ggml_type, (N, K), torch.float32)
+    for M in (2, 7, 35):
+        x = torch.randn(M, K, dtype = torch.float16) * 0.1
+        for bias in (torch.randn(N).half(), torch.randn(M, N).half()):
+            want = x.float() @ w.t() + bias.float()
+            for rows in (True, False)[M > 8:]:
+                out = torch.full((M, N), float("nan"), dtype = torch.float16)
+                if rows:
+                    ops._gemv_rows_launch(x, packed, ggml_type, out, bias, M, N, K)
+                else:
+                    ops._mm_launch_tile(x, packed, ggml_type, out, bias, None, M, N, K, 1, N, True, False, 32)
+                assert (out.float() - want).abs().max() <= 4e-3 * want.abs().max(), (ggml_type, M, rows, bias.shape)
+"""
