@@ -8730,9 +8730,10 @@ def _plain_moe_kernels(rows = False):
                     (const device uint8_t*)(b + expert * b_strides[0]), I, row, lane);
                 dots::template run<1>(&projection, h + slot * I, I, lane, value);
             }
-            if (lane == 0) {
-                for (int r = 0; r < DR; ++r) products[slot * DR + r] = common ? T(value[r]) : T(value[r]) * scores[slot];
-            }
+            float own = value[0];
+            #pragma clang loop unroll(full)
+            for (int r = 1; r < DR; ++r) own = select(own, value[r], lane == uint(r));
+            if (lane < DR) products[slot * DR + lane] = common ? T(own) : T(own) * scores[slot];
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (simd == 0 && lane < DR) {
                 y[row + lane] = shared_add(slot_sum<T>(products + lane, DR, TOP), shared_scale[0], products[TOP * DR + lane]);
