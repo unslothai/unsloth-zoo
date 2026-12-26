@@ -300,8 +300,6 @@ def test_more_rows_than_fit_keep_those_of_the_batch(model, monkeypatch):
 
 
 class _Hasher(nn.Module):
-    """Qwen4's n-gram embedding in small: four rows per token, hashed from it and the token before, from a sharded table."""
-
     def __init__(self, table):
         super().__init__()
         self.ngram_embedding = table
@@ -331,7 +329,6 @@ class ShardedEmbedding(nn.Module):
 
 @pytest.fixture(params = ["float", "4-bit"])
 def hashed(request, tmp_path, monkeypatch):
-    """`(model as loaded, its table held in memory, the memory the table takes)`"""
     monkeypatch.setattr(batch_rows, "_MIN_TABLE_BYTES", 1)
     monkeypatch.setattr(batch_rows, "_HELD_NGRAMS", 256)
     monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "1")
@@ -372,16 +369,16 @@ def test_an_ngram_table_trains_without_ever_being_in_memory(hashed):
         for tokens, expected in ((TOKENS, want), (TOKENS[:, ::-1], None), (TOKENS, want)):
             got = step(tokens)
             assert mx.array_equal(got, kept.language_model.model(tokens, None) if expected is None else expected).item()
-        assert mx.array_equal(model.language_model.model(TOKENS, None), want).item()  # eager, as a rollout calls it
+        assert mx.array_equal(model.language_model.model(TOKENS, None), want).item()
         unread = mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state])
         assert mx.isnan(unread(TOKENS + 400)).any().item()
         assert len(tables.on_disk()) == 1 and mx.get_active_memory() - before < 0.6 * size
-    assert model._unsloth_unread_tables and mx.get_active_memory() - before < 0.6 * size  # and stays out after the run
+    assert model._unsloth_unread_tables and mx.get_active_memory() - before < 0.6 * size
 
 
 def test_more_ngram_rows_than_are_kept_leave_those_of_the_batch(hashed, monkeypatch):
     model, kept, _ = hashed
-    monkeypatch.setattr(batch_rows, "_HELD_NGRAMS", 1024)  # each batch has up to 480
+    monkeypatch.setattr(batch_rows, "_HELD_NGRAMS", 1024)
     with batch_rows.tables_on_disk(model, lambda *_: None):
         step = batch_rows.reads_batch_rows(model, mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state]))
         for key in range(12):
@@ -396,7 +393,7 @@ def test_an_unread_ngram_table_is_read_when_it_fits(hashed, monkeypatch, setting
     monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", setting)
     monkeypatch.setattr(batch_rows, "_has_metal", lambda: True)
     monkeypatch.setattr(mx, "device_info", lambda *_: {"max_recommended_working_set_size": limit})
-    for generates in (False, True):  # GRPO too: slower rows are better than a model that does not fit
+    for generates in (False, True):
         with batch_rows.tables_on_disk(model, lambda *_: None, generates = generates):
             assert (type(model.language_model.model.ngram_embedding) is batch_rows.NgramRowEmbedding) is stays
     assert bool(model._unsloth_unread_tables) is stays
@@ -404,7 +401,7 @@ def test_an_unread_ngram_table_is_read_when_it_fits(hashed, monkeypatch, setting
     assert mx.array_equal(model.language_model.model(TOKENS, None), kept.language_model.model(TOKENS, None)).item()
 
 
-# GB of Qwen4-35B-A3B 4-bit on an M5 Max: loaded with adapters on the experts, or on the attention only (20.0, almost nothing trained).
+# Qwen4-35B-A3B 4-bit on an M5 Max, GB (held, trained): adapters on the experts (25.0, 15.7), or on the attention only (20.0, 0.3).
 @pytest.mark.parametrize("mac, held, trained, stays", [
     (128, 25.0, 15.7, False), (96, 25.0, 15.7, False), (64, 25.0, 15.7, True), (64, 20.0, 0.3, False), (48, 20.0, 0.3, True), (36, 20.0, 0.3, True)])
 def test_the_choice_counts_what_a_run_adds(monkeypatch, mac, held, trained, stays):
@@ -426,7 +423,6 @@ def test_a_probe_before_the_run_does_not_bring_the_table_into_memory(hashed, mon
     mx.eval(want)
     gc.collect()
     before = mx.get_active_memory()
-    # The trainer probes a text run on a vision model like this, and restores the modules' state afterwards.
     assert mx.array_equal(loader._call_restoring_module_state(model, lambda: model.language_model.model(TOKENS, None)), want).item()
     assert mx.get_active_memory() - before < 0.3 * size and model._unsloth_unread_tables
 
@@ -493,6 +489,6 @@ def test_after_a_whole_model_save_the_table_is_out_of_memory_again(hashed, tmp_p
         utils.save_merged_model(model, None, tmp_path if same_folder else tmp_path / "other", dequantize)
         assert written == [True]
         assert bool(run.on_disk()) is bool(model._unsloth_unread_tables) is not same_folder
-        assert mx.array_equal(step(TOKENS), kept.language_model.model(TOKENS, None)).item()  # the run goes on
+        assert mx.array_equal(step(TOKENS), kept.language_model.model(TOKENS, None)).item()
         gc.collect()
         assert (mx.get_active_memory() - before < 0.6 * size) is not same_folder

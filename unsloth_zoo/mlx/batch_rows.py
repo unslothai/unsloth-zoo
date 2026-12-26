@@ -21,10 +21,10 @@ from ._keep_layers import _PEAK
 _MIN_TABLE_BYTES = 256 << 20
 _COMPARED_BYTES = 64 << 20
 _HELD_ROWS = 8192
-_HELD_NGRAMS = 1 << 17  # 9 MB for Qwen4-35B-A3B in 4-bit: 16 rows a token
+_HELD_NGRAMS = 1 << 17
 _NO_ROW = np.iinfo(np.int64).max
-_STEP_SHARE = 0.9  # of the trainer's memory limit, for the weights, their gradients and the optimizer: the rest is for activations
-_PROBED_ROWS = 1024  # 64 tokens of Qwen4
+_STEP_SHARE = 0.9
+_PROBED_ROWS = 1024
 _SWAPPED_SHARE = 0.2  # of the tables' size, in one step
 _READ_SHARE, _READ_SECONDS = 0.1, 1.0  # a disk above this share of training time, and at least this long, is too slow
 
@@ -84,9 +84,6 @@ class BatchRowEmbedding(nn.Module):
 
 
 class NgramRowEmbedding(BatchRowEmbedding):
-    """The same for an n-gram table, whose ids the model hashes from the tokens: `read` hashes them too, and a compiled
-    step finds an id among the held ones, which are sorted, by bisection."""
-
     def __init__(self, disk, owner):
         nn.Module.__init__(self)
         for name, value in (("disk", disk), ("owner", owner), ("held", np.zeros(0, np.int64)),
@@ -106,7 +103,6 @@ class NgramRowEmbedding(BatchRowEmbedding):
         new = np.setdiff1d(wanted, self.held, assume_unique=True)
         if not new.size:
             return
-        # A new size compiles the step again.
         capacity = max(self.ids.size if "ids" in self else _HELD_NGRAMS, 1 << int(wanted.size - 1).bit_length())
         room = self.held.size + new.size <= capacity
         kept = np.arange(self.held.size) if room else np.flatnonzero(np.isin(self.held, wanted, assume_unique=True))
@@ -132,7 +128,7 @@ class NgramRowEmbedding(BatchRowEmbedding):
     def __call__(self, x):
         if _is_traced(x):
             ids, at, step = x.astype(mx.int64), mx.zeros(x.shape, mx.int32), self.ids.size // 2
-            while step:  # the number of held ids below each id
+            while step:
                 at = mx.where(self.ids[at + step - 1] < ids, at + step, at)
                 step //= 2
             at = mx.where(self.ids[at] == ids, at + 1, 0)
@@ -286,7 +282,6 @@ class BatchRowTables:
 
 
 def _stored_parts(folder, path, module):
-    """`(parts, quantization, store)` of a table that the checkpoint in `folder` holds as `module` does; else Nones."""
     from .offload import CheckpointTensors, _ple_parts
 
     if getattr(module, "weight_scale", None) is not None or getattr(module, "fused", None) is not None:
@@ -298,7 +293,6 @@ def _stored_parts(folder, path, module):
 
 
 def _lazy(parts, store):
-    """`(part, field, value)` of a table's tensors as arrays still in the checkpoint, on any thread's streams."""
     from .loader import _any_thread_streams, _default_streams
 
     with _default_streams(_any_thread_streams()):  # a save may bring them back on another thread
@@ -324,8 +318,6 @@ def _setting():
 
 
 def _stays_on_disk(tables, share, more=0):
-    """Whether tables that the load left unread do so further on: on request, or when they would take the memory in use,
-    and the `more` that a run adds to it, over `share` of what the trainer allows itself."""
     setting, size = _setting(), sum(_bytes(module) for module in tables if not module.__dict__["_unsloth_unread"]["read"])
     if setting in ("on", "off") or not size or not _has_metal():
         return setting == "on"
@@ -334,7 +326,6 @@ def _stays_on_disk(tables, share, more=0):
 
 
 def _run_bytes(model):
-    """Gradients and Adam's two float32 moments of what trains."""
     return sum(value.size * (value.itemsize + 8) for _, value in tree_flatten(model.trainable_parameters()))
 
 
@@ -348,8 +339,7 @@ def _is_traced(ids):
 
 @functools.lru_cache(maxsize=None)
 def _rows_until_read(native):
-    """`native`, a sharded table whose weights a load left unread: a call reads them if they fit, else its own rows. So do
-    the first few calls: the trainer probes a model with some tokens before it decides where the table goes."""
+    """`native`, a sharded table a load left unread: a call reads it if it fits, else takes its own rows; so do the first few calls, for the trainer's probe."""
     def call(self, ids, *args, **kwargs):
         unread = self.__dict__["_unsloth_unread"]
         unread["rows"] += ids.size
@@ -370,7 +360,6 @@ def _rows_until_read(native):
 
 
 def leave_ngram_tables(model, folder):
-    """Paths of the large n-gram tables that can stay unread, as lazy arrays, until something calls or saves them."""
     paths = set()
     for path, module in _ngram_tables(model) if isinstance(model, nn.Module) else ():
         if "_unsloth_native" not in vars(type(module)) and _bytes(module) >= _MIN_TABLE_BYTES and _stored_parts(str(folder), path, module)[0] is not None:
@@ -383,7 +372,6 @@ def leave_ngram_tables(model, folder):
 
 
 def read_ngram_tables(model, share=None):
-    """Read the n-gram tables that the load of `model` left unread; with a `share`, only if they fit in it."""
     unread = getattr(model, "_unsloth_unread_tables", ())
     found = {path: module for path, module in _ngram_tables(model) if path in unread} if unread else {}
     if not found or share is not None and _stays_on_disk(found.values(), share):
@@ -410,7 +398,7 @@ def forget_ngram_tables(model, saved_to):
         model._unsloth_unread_tables |= leave_ngram_tables(model, folder)
     run = getattr(model, "_unsloth_batch_rows", None)
     if run is not None and getattr(model, "_unsloth_unread_tables", ()):
-        run.move()  # the next step of the run it interrupted takes its rows from disk again
+        run.move()
 
 
 def _stamp(fd):
@@ -428,8 +416,7 @@ def _raise_if_changed(files):
 
 @contextlib.contextmanager
 def tables_on_disk(model, report=print, generates=False):
-    """A run that `generates` its batches reads from disk only on request: each token waits for its row. N-gram tables
-    that the load left unread are read now if they fit, and stay on disk otherwise."""
+    """A run that `generates` moves no per-layer tables unless forced: each token would wait for its row. Unread n-gram tables are read if they fit, else stay on disk."""
     from .offload import ple_sites
 
     setting = _setting()

@@ -9923,8 +9923,6 @@ def _leave_media_weights_unread(model, model_dir=None, text_only=True) -> None:
 
 
 def _leave_ngram_tables_unread(model, model_dir) -> None:
-    """Keep n-gram tables, 11.5 of the 32 GB of Qwen4-35B-A3B in 4-bit, as lazy arrays too, where the checkpoint holds
-    them as the model does: a call then reads them, or only its own rows if they do not fit (`batch_rows`)."""
     from .batch_rows import leave_ngram_tables
 
     if model_dir:
@@ -9932,7 +9930,6 @@ def _leave_ngram_tables_unread(model, model_dir) -> None:
 
 
 def read_unread_weights(model) -> None:
-    """Read everything the load left unread, before a save that may write over the checkpoint."""
     _read_unread_media(model)
     if getattr(model, "_unsloth_unread_tables", ()):
         from .batch_rows import read_ngram_tables
