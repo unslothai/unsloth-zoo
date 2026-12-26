@@ -2,6 +2,9 @@
 # Copyright 2023-present the Unsloth team. All rights reserved.
 """A compiled training step keeps weights and optimizer state in their places when a model remembers positions."""
 
+import gc
+import weakref
+
 import pytest
 
 mx = pytest.importorskip("mlx.core")
@@ -98,3 +101,17 @@ def test_a_steady_state_is_traced_once_for_each_shape():
     for rows in (1, 3, 1, 1, 3):
         mx.eval(run(mx.ones((rows, 2))))
     assert len(traces) == 2 and optimizer["moment"].item() == 5
+
+
+def test_the_model_is_freed_with_the_step():
+    model = _Remembers(False)
+    state = [model.state]
+    run = compile_step(lambda x: model(x), model, inputs = state, outputs = state)
+    mx.eval(run(mx.array([1.0])))
+    freed = weakref.ref(model)
+    gc.disable()
+    try:
+        del model, state, run
+        assert freed() is None
+    finally:
+        gc.enable()

@@ -19510,9 +19510,9 @@ def live_state(model):
     return {name: child for name, child in model.state.items() if name not in unread}
 
 
-def _array_names(tree, names=()):
+def _array_names(tree, names=None):
     """The keys on the way to each array of `tree`, in the order MLX walks it, as one flat list."""
-    names = names or []
+    names = [] if names is None else names
     for key, value in tree.items() if isinstance(tree, dict) else enumerate(tree):
         if isinstance(value, mx.array):
             names.append(key)
@@ -19530,7 +19530,7 @@ def compile_step(step, model, inputs, outputs):
     # The positions Qwen-like models keep from their last forward or generation: dropped, so that they cost no trace.
     kept = [(module, name) for _, module in (model.named_modules() if isinstance(model, nn.Module) else ())
             for name in ("_position_ids", "_rope_deltas") if hasattr(module, name)]
-    unsteady, count = set(), 0
+    changes = []  # what each trace that did so added or dropped
 
     def forget():
         for module, name in kept:
@@ -19538,7 +19538,7 @@ def compile_step(step, model, inputs, outputs):
                 setattr(module, name, None)
 
     @functools.wraps(step)
-    def traced(*args, _names, **kwargs):
+    def traced(*args, **kwargs):
         before = _array_names(outputs)
         try:
             result = step(*args, **kwargs)
@@ -19546,22 +19546,29 @@ def compile_step(step, model, inputs, outputs):
             forget()
         after = _array_names(outputs)
         if after != before:
-            unsteady.add(_names[0])
-            if count == 2:
-                changed = sorted({str(name) for name in {*before} ^ {*after}})
-                warnings.warn(f"Unsloth: the training step adds or drops {', '.join(changed) or 'arrays'} in the model's "
-                              "state, so MLX compiles it again every time.", RuntimeWarning, stacklevel=2)
+            changes.append(sorted({str(name) for name in {*before} ^ {*after}}))
         return result
 
-    compiled = mx.compile(traced, inputs=inputs, outputs=outputs)
+    def build():  # MLX keeps its traces by function, so each set of names needs its own
+        return mx.compile(functools.wraps(step)(lambda *args, **kwargs: traced(*args, **kwargs)), inputs=inputs, outputs=outputs)
+
+    forget()
+    compiled = {hash(tuple(_array_names(inputs))): build()}
 
     @functools.wraps(step)
     def call(*args, **kwargs):
-        nonlocal count
         forget()
-        names = hash(tuple(_array_names(inputs)))
-        count += names in unsteady
-        return compiled(*args, _names=(names, count if names in unsteady else 0), **kwargs)
+        names, seen = hash(tuple(_array_names(inputs))), len(changes)
+        if names not in compiled:
+            compiled[names] = build()
+        try:
+            return compiled[names](*args, **kwargs)
+        finally:
+            if len(changes) > seen:
+                del compiled[names]
+                if len(changes) == 3:
+                    warnings.warn(f"Unsloth: the training step adds or drops {', '.join(changes[-1]) or 'arrays'} in the "
+                                  "model's state, so MLX compiles it again every time.", RuntimeWarning, stacklevel=2)
     return call
 
 
