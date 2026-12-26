@@ -83,3 +83,26 @@ def test_switch(value, on):
     code = _CHECK.split("@triton.jit")[0] + "print('HALF', mg._HALF_DECODE)"
     out = _run(code, UNSLOTH_NVFP4_GROUPED_HALF_DECODE = value)
     assert f"HALF {on}" in out.stdout, out.stdout[-500:] + out.stderr[-2000:]
+
+
+@pytest.mark.parametrize("card,forward,tile,rows,cols,want", [
+    ((8, 6), True, 16, 1024, 2048, True),
+    ((8, 6), False, 16, 1024, 2048, False),
+    ((12, 0), False, 32, 1024, 2048, True),
+    ((8, 9), True, 32, 2048, 512, True),
+    ((8, 9), True, 32, 1024, 2048, False),
+    ((8, 9), False, 32, 2048, 512, False),
+    ((8, 0), True, 32, 2048, 512, False),
+    ((9, 0), True, 32, 2048, 512, False),
+])
+def test_half_decode_only_where_it_measured_faster(monkeypatch, card, forward, tile, rows, cols, want):
+    import torch
+
+    from unsloth_zoo import mxfp4_gemm as mg
+    if not hasattr(mg, "_half_decode_pays"):
+        pytest.skip("Triton kernels are not available here")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: card)
+    monkeypatch.setattr(mg, "_HALF_DECODE", True)
+    assert mg._half_decode_pays(torch.device("cuda", 0), forward, tile, rows, cols) is want
+    monkeypatch.setattr(mg, "_HALF_DECODE", False)
+    assert mg._half_decode_pays(torch.device("cuda", 0), forward, tile, rows, cols) is False

@@ -1109,6 +1109,19 @@ def _pick_packed_config(M, E, transpose_b):
     return (64, 128, 64, 4, 3)
 
 
+def _half_decode_pays(device, transpose_b, BM, NR, KC):
+    """Where unpacking both NVFP4 values of a byte at once measured faster (the bits are the same everywhere)."""
+    if not _HALF_DECODE:
+        return False
+    if device.type != "cuda":
+        return True
+    card = tuple(torch.cuda.get_device_capability(device))
+    if card in ((8, 6), (12, 0)):  # RTX 3090, 5060 Ti; the smallest backward tile lost 3.5% on the 3090
+        return bool(transpose_b) or BM > 16
+    # RTX 4090: 12 to 34% faster for a short packed row, up to 10% slower for a long one and in the backward.
+    return card == (8, 9) and bool(transpose_b) and KC < NR
+
+
 def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, multiply = False, out = None, config = None):
     """x rows sorted by expert; NVFP4 low nibble = even column; glob is (E, P) NVFP4 scales, None for MXFP8."""
     f = _PACKED_FORMATS[fmt]
@@ -1131,8 +1144,7 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
         g, parts = x, 1
     BM, BN, BK, warps, stages = config or _pick_packed_config(M, E, transpose_b)
     grid = (-(-M // BM) + min(E, M), -(-N // BN))
-    # The small backward tile keeps the old unpacking: 3.5% faster on an RTX 3090.
-    half = _HALF_DECODE and f == 0 and (transpose_b or BM > 16)
+    half = f == 0 and _half_decode_pays(x.device, transpose_b, BM, NR, KC)
     with torch.cuda.device(x.device):
         _packed_grouped_mm_kernel[grid](
             x, codes.contiguous(), scales.contiguous(), g, out, counts.to(device = x.device, dtype = torch.int32).contiguous(),
