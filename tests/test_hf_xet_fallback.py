@@ -300,6 +300,7 @@ def test_file_watchdog_resumed_partial_fires_without_pid_ownership(hf_cache, mon
     blobs = _blobs_dir(hf_cache)
     (blobs / "resumed.incomplete").write_bytes(b"\0" * 4096)
     monkeypatch.setattr(xf, "_child_open_incomplete_blobs", lambda pid: None)
+    monkeypatch.setattr(xf, "_windows_pids_using", lambda path: None)
 
     calls: list[str] = []
     stop = xf.start_watchdog(
