@@ -23,13 +23,21 @@ _KIND = {"grpo": 0, "bnpo": 0, "dr_grpo": 0, "dapo": 0, "luspo": 0, "cispo": 1, 
 
 def _token_terms(lp, adv, old, ref, isr, kind, eps_low, eps_high, delta, beta, sapo_pos, sapo_neg, bias_kl):
     """Per-token loss l and dl/dlogp as TRL builds them; old None is on-policy (ratio 1, derivative 1)."""
-    r = torch.exp(lp - (old if old is not None else lp.detach()))
+    log_r = lp - (old if old is not None else lp.detach())
+    # As in grpo_compute_loss, stop at the last fp32 input with finite exp.
+    # The hand-written backward must also stop the ratio derivative beyond it.
+    if old is not None and log_r.dtype == torch.float32:
+        limit = 88.72283172607422
+        r = torch.exp(log_r.clamp_max(limit))
+        dr = torch.where(log_r <= limit, r, 0.0)
+    else:
+        r = dr = torch.exp(log_r)
     if kind == 0:
-        r1, d1 = r, r
+        r1, d1 = r, dr
         if delta < math.inf:  # None (no upper clip) arrives as inf
-            r1, d1 = torch.clamp(r, max = delta), r * (r <= delta)
+            r1, d1 = torch.clamp(r, max = delta), dr * (r <= delta)
         lo, hi = 1.0 - eps_low, 1.0 + eps_high
-        r2, d2 = torch.clamp(r, lo, hi), r * ((r >= lo) & (r <= hi))
+        r2, d2 = torch.clamp(r, lo, hi), dr * ((r >= lo) & (r <= hi))
         t1, t2 = r1 * adv, r2 * adv
         # torch.minimum: ties send half the gradient to each side.
         s1 = (t1 < t2).to(lp.dtype) + 0.5 * (t1 == t2).to(lp.dtype)
@@ -43,7 +51,7 @@ def _token_terms(lp, adv, old, ref, isr, kind, eps_low, eps_high, delta, beta, s
         tau = torch.where(adv > 0, torch.full_like(adv, sapo_pos), torch.full_like(adv, sapo_neg))
         s = torch.sigmoid(tau * (r - 1.0))
         loss = -s * 4.0 / tau * adv
-        grad = -4.0 * adv * s * (1.0 - s) * r
+        grad = -4.0 * adv * s * (1.0 - s) * dr
     if isr is not None:
         loss, grad = loss * isr, grad * isr
     if beta != 0.0:
@@ -54,7 +62,7 @@ def _token_terms(lp, adv, old, ref, isr, kind, eps_low, eps_high, delta, beta, s
         kl = torch.expm1(d) - d
         dkl = torch.where(live, -torch.expm1(d), torch.zeros_like(d))
         if bias_kl:
-            kl, dkl = kl * r, dkl * r + kl * r
+            kl, dkl = kl * r, dkl * r + kl * dr
         dkl = torch.where((kl >= -10.0) & (kl <= 10.0), dkl, torch.zeros_like(dkl))
         kl = torch.clamp(kl, -10.0, 10.0)
         loss, grad = loss + beta * kl, grad + beta * dkl
