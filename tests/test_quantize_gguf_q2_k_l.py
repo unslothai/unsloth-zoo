@@ -234,6 +234,39 @@ def test_imatrix_flag_is_prepended_before_positional_args(tmp_path, monkeypatch)
     )
 
 
+def test_dense_layers_without_imatrix_data_are_kept_at_q8_0(tmp_path, monkeypatch):
+
+    llama_cpp = _load_llama_cpp_module()
+    _stub_output_exists(monkeypatch)
+    imat = tmp_path / "imatrix.dat"
+    imat.write_bytes(b"x")
+    option = '--tensor-type "dense_[23]=Q8_0"'
+    commands = []
+
+    def fake_run(cmd, *args, **kwargs):
+        commands.append(cmd)
+        if "embedding.gguf" in cmd and option not in cmd:
+            message = "Missing importance matrix for tensor dense_2.weight in a very low-bit quantization"
+            raise subprocess.CalledProcessError(1, cmd, stderr=message)
+        return SimpleNamespace(stdout="ok", returncode=0)
+
+    monkeypatch.setattr(llama_cpp.subprocess, "run", fake_run)
+    # Releases before May 2025 refuse the option, so other models must not get it.
+    for name, runs in (("embedding.gguf", 2), ("chat.gguf", 1)):
+        commands.clear()
+        llama_cpp.quantize_gguf(
+            input_gguf=f"/tmp/{name}",
+            output_gguf="/tmp/out.gguf",
+            quant_type="iq2_xxs",
+            quantizer_location="/usr/bin/llama-quantize",
+            n_threads=4,
+            print_output=False,
+            imatrix=str(imat),
+        )
+        assert len(commands) == runs, commands
+        assert (option in commands[-1].split(f"/tmp/{name}")[0]) is (runs == 2), commands
+
+
 def test_imatrix_none_or_blank_is_a_noop(tmp_path, monkeypatch):
 
     llama_cpp = _load_llama_cpp_module()
