@@ -21,6 +21,7 @@ import posixpath
 
 
 def _shard_name_stays_inside(name):
+    """Checks both POSIX and Windows rules, as exports move between them."""
     if not isinstance(name, str) or not name:
         return False
     if "\x00" in name:

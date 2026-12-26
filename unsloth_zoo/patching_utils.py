@@ -316,7 +316,7 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     pass
 
     os.environ["UNSLOTH_PATCHED"] = "1"
-    # No AUTOTUNE_REMOTE_CACHE (needs Redis).
+    # No TORCHINDUCTOR_AUTOTUNE_REMOTE_CACHE: it needs Redis.
     # https://pytorch.org/tutorials/recipes/torch_compile_caching_tutorial.html
     # https://dev-discuss.pytorch.org/t/impact-of-multithreading-and-local-caching-on-torch-compile/2498/3
     os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
@@ -353,7 +353,8 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
         f"config.aggressive_fusion = {O3}", # Changes results
         # No combo_kernels: it makes everything slower.
         "config.freezing = False", # Only useful for inference
-        # No emulate_precision_casts (torch 2.6 TypeError). https://docs.google.com/document/d/1y5CRfMLdwEoF1nTk9q8qEu1mgMUuUtvhklPKJ2emLU8
+        # No emulate_precision_casts: TypeError on torch 2.6.
+        # torch.compile manual: https://docs.google.com/document/d/1y5CRfMLdwEoF1nTk9q8qEu1mgMUuUtvhklPKJ2emLU8
     ]
     torch_dynamo_arguments = [
         "config.accumulated_cache_size_limit = 1024",

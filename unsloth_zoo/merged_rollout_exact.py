@@ -142,6 +142,8 @@ if triton is not None:
     ):
         x = new.to(tl.float32)
         if CHANCE:
+            # The step of new is W's unless the update crossed a power of two: take it again from the weight that gives;
+            # what is still wrong goes to the store.
             back = (x - _whole_steps(new, d, r, MANT, EXPM)).to(new.dtype)
             d = _whole_steps(back, d, r, MANT, EXPM)
         return (x - d).to(new.dtype)
