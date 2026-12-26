@@ -3,6 +3,8 @@
 
 """transpose_expert_bank must equal transpose(-2, -1).contiguous() bit for bit, values, strides and gradients."""
 
+import contextlib
+
 import pytest
 import torch
 
@@ -207,3 +209,39 @@ def test_rank_major_expert_lora_operand(monkeypatch, enabled):
     out.backward(g)
     assert torch.equal(w.grad, g.permute(2, 1, 0).reshape_as(w))
     assert len(calls) == (0 if enabled else 2)
+
+
+@pytest.mark.skipif(mwt.triton is None, reason = "needs Triton")
+def test_every_layer_of_a_chain_launches_the_expert_lora_kernel(monkeypatch):
+    from unsloth_zoo.temporary_patches import moe_utils as mu
+
+    dim, rank, experts, layers = 96, 4, 40, 4
+    launches = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(src, dst, rows, cols, stride_batch, stride_row, **options):
+                launches.append(options)
+                view = src.as_strided((rows, rank, cols), (stride_row, stride_batch, 1))
+                dst.copy_(view.permute(2, 1, 0))
+            return launch
+
+    def run(declined):
+        monkeypatch.setattr(mwt, "_lora_b_decline", lambda *args: declined)
+        torch.manual_seed(0)
+        weights = [torch.nn.Parameter(torch.randn(dim, rank * experts)) for _ in range(layers)]
+        x = torch.randn(experts, 3, dim)
+        for w in weights:
+            b = mu._ExpertMajorGroupedOperand.apply(w, experts, rank, mu.LORA_B_LAYOUT_RANK_MAJOR)
+            x = x + torch.bmm(torch.bmm(x, b.transpose(1, 2)).tanh(), b)
+        x.sum().backward()
+        return [x.detach()] + [w.grad for w in weights]
+
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(mwt, "_transpose_last2_kernel", Kernel())
+    want = run(declined = True)
+    assert not launches
+    got = run(declined = False)
+    assert len(launches) == 2 * layers and not mwt._LORA_B_FAILED
+    assert all(o["INTERLEAVED"] and o["enable_fp_fusion"] for o in launches)
+    assert all(torch.equal(a, b) for a, b in zip(got, want))

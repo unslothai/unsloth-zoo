@@ -180,7 +180,7 @@ def transpose_lora_b(w, rows, rank, cols):
         with torch.cuda.device(w.device):
             _transpose_last2_kernel[grid](
                 w, out, rows, cols, cols, rank * cols, BLOCK_R = _BLOCK, BLOCK_C = _BLOCK,
-                INTERLEAVED = True, num_warps = _NUM_WARPS,
+                INTERLEAVED = True, num_warps = _NUM_WARPS, enable_fp_fusion = True,
             )
         return out
     except Exception as exc:
