@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import threading
+import time
 
 import pytest
 
@@ -12,9 +14,10 @@ from unsloth_zoo.diffusion_studio import visual_engine as V
 
 # Speaks the visual server's line protocol; replies echo the request, so a shifted reply shows.
 FAKE_SERVER = r'''
-import json, os, sys
+import json, os, sys, time
 fits, log = int(os.environ["FAKE_FITS"]), os.environ["FAKE_LOG"]
-maxtok = int(os.environ["MAXTOK"]) or int(os.environ["FAKE_AUTO"])
+maxtok = max(int(os.environ["MAXTOK"]) or int(os.environ["FAKE_AUTO"]), int(os.environ.get("FAKE_FLOOR", 0)))
+if "FAKE_HANG" in os.environ and os.path.exists(log): time.sleep(600)
 open(log, "a").write(f"{maxtok}\n")
 say = lambda *a: print(*a, flush = True)
 say("READY", 10, *([] if "FAKE_OLD" in os.environ else [maxtok]))
@@ -29,6 +32,7 @@ for line in sys.stdin:
     say("F 0 1 2", json.dumps("noise"))
     broken = broken or maxtok > fits or os.path.exists(log + ".fail")
     if os.path.exists(log + ".fail"): os.remove(log + ".fail")
+    if broken and str(maxtok) == os.environ.get("FAKE_DIES_AT"): os._exit(9)
     if broken:
         say("ERR gen"); say("DONE"); continue
     say("C 0", json.dumps("re: " + text)); say("STATS prompt_n=1"); say("DONE")
@@ -124,3 +128,73 @@ def test_an_interrupted_reply_does_not_leak_into_the_next(start):
     with pytest.raises(ValueError):
         V.generate_visual(server, [{"role": "user", "content": "one"}], on_frame = _boom)
     assert _ask(server, "two") == "re: two"
+
+
+def test_retries_end_when_the_server_opens_more_than_it_was_asked_for(start, monkeypatch):
+    monkeypatch.setenv("FAKE_FLOOR", "2048")
+    server, spawns = start(fits = 0, maxtok = 4096)
+    limit = threading.Timer(20, server.close)
+    limit.start()
+    with pytest.raises(V.DecodeFailed):
+        _ask(server, "one")
+    limit.cancel()
+    assert spawns() == [4096, 2048, 2048]
+
+
+def test_a_respawned_server_outlives_the_request_thread_that_respawned_it(start):
+    server, spawns = start(fits = 4096)
+    replies = []
+    for text in ("one", "two"):
+        thread = threading.Thread(target = lambda: replies.append(_ask(server, text)))
+        thread.start()
+        thread.join(60)
+        time.sleep(0.3)
+        assert server.p.poll() is None
+    assert replies == ["re: one", "re: two"]
+    assert spawns() == [8192, 4096]
+
+
+def test_a_respawn_that_hangs_is_given_up(start, monkeypatch):
+    monkeypatch.setenv("FAKE_HANG", "1")
+    server, spawns = start(fits = 0)
+    server.restart_limit = 2
+    with pytest.raises(V.DecodeFailed):
+        _ask(server, "one")
+    assert server.p.wait(timeout = 10) is not None
+    assert spawns() == [8192]
+
+
+def test_no_second_server_while_the_old_one_still_runs(start, monkeypatch):
+    monkeypatch.setattr(V, "EXIT_LIMIT_S", 0.5, raising = False)
+    server, spawns = start(fits = 4096)
+    stuck, kill = server.p, server.p.kill
+    stuck.kill = lambda: None
+    with pytest.raises(V.DecodeFailed):
+        _ask(server, "one")
+    assert server.p is stuck and spawns() == [8192]
+    stuck.kill = kill
+    assert _ask(server, "two") == "re: two"
+
+
+def test_a_closed_server_is_not_respawned(start):
+    server, spawns = start(fits = 8192)
+    server.close()
+    with pytest.raises(RuntimeError, match = "closed"):
+        _ask(server, "one")
+    assert spawns() == [8192]
+
+
+def test_a_server_that_dies_during_the_retry_still_gets_a_smaller_context(start, monkeypatch):
+    monkeypatch.setenv("FAKE_DIES_AT", "4096")
+    server, spawns = start(fits = 3000)
+    assert [_ask(server, t) for t in ("one", "two")] == ["re: one", "re: two"]
+    assert spawns() == [8192, 4096, 2048]
+
+
+def test_a_crash_without_a_failed_decode_keeps_the_context(start, monkeypatch):
+    monkeypatch.setenv("FAKE_DIES_AT", "8192")
+    server, spawns = start(fits = 3000)
+    for _ in range(2):
+        with pytest.raises(V.VisualServerCrashed):
+            _ask(server, "one")
+    assert set(spawns()) == {8192}
