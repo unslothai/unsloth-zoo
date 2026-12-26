@@ -18939,7 +18939,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
             _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
     finally:
-        if getattr(model, "_unsloth_tables_read_to_save", ()):
+        if getattr(model, "_unsloth_tables_read_to_save", ()) or getattr(model, "_unsloth_unread_tables", ()):
             from .batch_rows import forget_ngram_tables
             forget_ngram_tables(model, path)
         mx.clear_cache()
@@ -20242,7 +20242,8 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             by_name[path].unfreeze()
     model._unsloth_full_state_modules = dict(applied_full_state)
     model._unsloth_peft_converted = True
-    mx.eval(model.parameters())
+    unread = tuple(f"{path}." for path in getattr(model, "_unsloth_unread_tables", ()))
+    mx.eval([value for name, value in _tree_flatten(model.parameters()) if not name.startswith(unread)])
     model._unsloth_lora_module_scales = dict(module_scales)
     model._unsloth_lora_module_ranks = dict(module_ranks)
     return len(staged)

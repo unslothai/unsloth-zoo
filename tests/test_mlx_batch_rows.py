@@ -594,3 +594,31 @@ def test_a_save_over_the_checkpoint_that_fails_leaves_it_whole(too_large, tmp_pa
     with pytest.raises(OSError, match = "No space"):
         _save_over_its_checkpoint(model, tmp_path, dict.fromkeys(batch_rows.rows_to_save(model), full))
     assert (tmp_path / "model.safetensors").read_bytes() == before and not list(tmp_path.glob("*.tmp*"))
+
+
+@pytest.mark.parametrize("same_folder", [False, True])
+def test_a_save_during_a_run_leaves_a_table_over_the_largest_buffer_on_disk(too_large, tmp_path, monkeypatch, same_folder):
+    model, kept = too_large
+    table = nn.QuantizedEmbedding(ROWS, DIMS) if "scales" in kept else nn.Embedding(ROWS, DIMS)
+    table.update(kept)
+    (tmp_path / "other").mkdir()
+    ids, other = mx.array([[1, 5, 4095]]), mx.array([[7, 2, 9]])
+    monkeypatch.setattr(utils, "_write_merged_model", lambda model, _, path, *__: _save_over_its_checkpoint(model, path, batch_rows.rows_to_save(model)))
+    with batch_rows.tables_on_disk(model, lambda *_: None) as run:
+        step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
+        assert mx.allclose(step(ids), table(ids)).item()
+        utils.save_merged_model(model, None, tmp_path if same_folder else tmp_path / "other")
+        assert run.on_disk() and isinstance(model.table, batch_rows.BatchRowEmbedding)
+        assert mx.allclose(step(other), table(other)).item()
+
+
+def test_a_peft_adapter_attaches_beside_a_table_over_the_largest_buffer(too_large, tmp_path):
+    model, _ = too_large
+    model.language_model.model.q_proj = nn.Linear(8, 8, bias = False)
+    (tmp_path / "adapter").mkdir()
+    path = "base_model.model.language_model.model.q_proj"
+    mx.save_safetensors(str(tmp_path / "adapter" / "adapter_model.safetensors"),
+                        {f"{path}.lora_A.weight": mx.ones((2, 8)), f"{path}.lora_B.weight": mx.ones((8, 2))})
+    cfg = {"peft_type": "LORA", "r": 2, "lora_alpha": 2, "target_modules": ["q_proj"]}
+    assert utils.attach_and_bind_peft_adapter(model, str(tmp_path / "adapter"), cfg) == 1
+    assert model._unsloth_unread_tables == {NAME}
