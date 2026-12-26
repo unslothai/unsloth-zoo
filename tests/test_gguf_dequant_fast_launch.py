@@ -57,6 +57,6 @@ def test_decode_launch_route(monkeypatch, fast):
 def test_constexprs_follow_the_runtime_arguments():
     # The cached launch needs constexprs as the signature's tail, in order, or it silently falls back to the slow launch.
     import inspect
-    fn = getattr(ops._tk.dequantize_kernel, "fn", None)
-    names = list(inspect.signature(fn).parameters) if fn is not None else list(ops._tk.dequantize_kernel.arg_names)
+    kernel = ops._tk.dequantize_kernel
+    names = list(inspect.signature(getattr(kernel, "fn", kernel)).parameters)   # without Triton it is the plain function
     assert names[6:] == ["TYPE", "QK", "BS", "BLOCK_R", "NB", "SPLIT"]
