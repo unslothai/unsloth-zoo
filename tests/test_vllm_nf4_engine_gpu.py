@@ -122,7 +122,8 @@ def test_the_base_in_one_launch(kind, nested, dtype, monkeypatch):
         assert ran == {"one_launch" if M <= 32 else "bnb": len(SHARDS[kind])}
         if M <= 32:
             ref = _ref(x, weight, rounded = False)
-            assert (ours.double() - ref).norm() < 1.1 * (ref.to(dtype).double() - ref).norm(), (M, ran)
+            error, once = ((t.double() - ref).norm() for t in (ours, ref.to(dtype)))
+            assert error < 1.25 * once and error < 1.02 * (_bnb_apply(x, weight).double() - ref).norm(), M
         else:
             assert torch.equal(ours, _bnb_apply(x, weight))
 
