@@ -456,7 +456,7 @@ def _bind_fp8_tables(new_model, tables, source):
     # All Unsloth Zoo code licensed under LGPLv3
     from .empty_model import _resolve_safetensors_index
     from .frozen_table_store import UnslothFrozenTableEmbedding, bind_frozen_tables
-    from .temporary_patches.qwen4_exp import _NgramIds
+    from unsloth_zoo.temporary_patches.qwen4_exp import _NgramIds
     weight_map = _resolve_safetensors_index(*source) if source is not None else None
     files = sorted({file for name, file in (weight_map or {}).items() if ".ngram_embedding." in name})
     if not files: _refuse("cannot find the checkpoint files of the FP8 PLE n-gram table.")
