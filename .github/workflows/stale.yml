@@ -4,7 +4,7 @@ on:
   schedule:
     - cron: '30 5 * * *'
 
-# Overlapping runs double-ping issues; cancelling leaves them half-pinged.
+# Overlap double-pings issues; cancelling leaves them half-pinged.
 concurrency:
   group: stale-${{ github.repository }}
   cancel-in-progress: false

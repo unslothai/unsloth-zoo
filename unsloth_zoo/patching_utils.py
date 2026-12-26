@@ -316,7 +316,7 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     pass
 
     os.environ["UNSLOTH_PATCHED"] = "1"
-    # No TORCHINDUCTOR_AUTOTUNE_REMOTE_CACHE: it needs a Redis server.
+    # No AUTOTUNE_REMOTE_CACHE (needs Redis).
     # https://pytorch.org/tutorials/recipes/torch_compile_caching_tutorial.html
     # https://dev-discuss.pytorch.org/t/impact-of-multithreading-and-local-caching-on-torch-compile/2498/3
     os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
@@ -353,8 +353,7 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
         f"config.aggressive_fusion = {O3}", # Changes results
         # No combo_kernels: it makes everything slower.
         "config.freezing = False", # Only useful for inference
-        # torch.compile, the missing manual: https://docs.google.com/document/d/1y5CRfMLdwEoF1nTk9q8qEu1mgMUuUtvhklPKJ2emLU8
-        # No emulate_precision_casts: enabling it raises a TypeError on torch 2.6.
+        # No emulate_precision_casts (torch 2.6 TypeError). https://docs.google.com/document/d/1y5CRfMLdwEoF1nTk9q8qEu1mgMUuUtvhklPKJ2emLU8
     ]
     torch_dynamo_arguments = [
         "config.accumulated_cache_size_limit = 1024",
@@ -362,8 +361,7 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
         f"config.do_not_emit_runtime_asserts = {not debug}",
         "config.inline_inbuilt_nn_modules = True", # Torch 2.5 Regional recompilation
         "config.numpy_default_float = 'float32'",
-        # FAILS for Gemma!
-        # https://pytorch.org/tutorials/intermediate/compiled_autograd_tutorial.html
+        # Fails for Gemma: https://pytorch.org/tutorials/intermediate/compiled_autograd_tutorial.html
         "config.compiled_autograd = False",
         "config.recompile_limit = 1024", # Past this limit it runs eager
         "config.cache_size_limit = 1024",

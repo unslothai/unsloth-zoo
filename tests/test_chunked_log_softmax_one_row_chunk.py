@@ -47,7 +47,7 @@ CHILD = textwrap.dedent(
 @pytest.mark.parametrize(
     "rows, head_grad, cap",
     [(rows, head_grad, 0) for rows in (8, 13, 17, 24, 25, 49) for head_grad in (True, False)]
-    # A row cap re-splits the one-row tail with the chunk before it.
+    # A row cap re-splits the one-row tail with its previous chunk.
     + [(49, True, 2), (100, True, 3)],
 )
 def test_one_row_chunk_matches_eager(rows, head_grad, cap):

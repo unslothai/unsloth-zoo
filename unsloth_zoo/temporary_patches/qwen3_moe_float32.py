@@ -23,7 +23,6 @@ from .utils import (
 # Full finetuning without bfloat16 has float32 weights and no autocast, so cast at each Linear boundary.
 from .gemma import _linear_boundary_dtype, _to_boundary_dtype, _to_forced_output_dtype
 
-# Mirrors gemma.py: flex dispatch can be turned off globally.
 _UNSLOTH_FLEX_ATTENTION_DISABLED = os.environ.get("UNSLOTH_ENABLE_FLEX_ATTENTION", "1") == "0"
 
 

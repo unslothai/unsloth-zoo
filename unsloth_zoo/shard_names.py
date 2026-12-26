@@ -14,21 +14,20 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Apart from saving_utils, whose import loads the GPU patches: the CPU and MLX loaders use this too."""
+"""Apart from saving_utils, whose import loads the GPU patches: CPU and MLX loaders use this too."""
 
 import ntpath
 import posixpath
 
 
 def _shard_name_stays_inside(name):
-    """Whether `name` stays under its directory by both POSIX and Windows rules, as exports move between them."""
     if not isinstance(name, str) or not name:
         return False
     if "\x00" in name:
-        # `os.path.exists` raises ValueError on NUL.
+        # `os.path.exists` raises on NUL.
         return False
     if ntpath.splitdrive(name)[0]:
-        # `ntpath.isabs("C:..\\x")` is False and normpath keeps `C:` ahead of the `..`, so reject any drive.
+        # Reject any drive: `C:..\\x` is not absolute.
         return False
     # Windows trims trailing spaces and periods, so `.. .` opens as `..`; a plain rstrip would miss that.
     def _as_windows_opens_it(component):
@@ -46,9 +45,9 @@ def _shard_name_stays_inside(name):
             if _module.isabs(_candidate):
                 return False
             if _candidate[:1] in ("\\", "/"):
-                # Rooted but drive-relative: `ntpath.isabs` can say False, yet it lands at the current drive's root.
+                # Rooted but drive-relative: `ntpath.isabs` may be False, yet it lands at the current drive's root.
                 return False
-            # Normalise the candidate alone: a prefix test on a stand-in root can be fooled by a sibling of its name.
+            # Normalise the candidate alone: a sibling of a stand-in root's name can fool a prefix test.
             _normalized = _module.normpath(_candidate)
             if _normalized in (_module.curdir, _module.pardir):
                 return False

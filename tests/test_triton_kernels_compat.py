@@ -134,7 +134,7 @@ def test_self_check_rejects_a_wrong_layout(fresh):
     if tkc.get_triton_kernels() is None:
         pytest.skip("no triton_kernels build (top-level or vLLM's) in this environment")
     real = tkc.mxfp4_ogs_weight
-    # Experts rolled by one: every routed GEMM reads its neighbour's weights.
+    # Experts rolled by one: each routed GEMM reads its neighbour's weights.
     fresh.setattr(tkc, "mxfp4_ogs_weight", lambda b, s: real(b.roll(1, 0), s.roll(1, 0)))
     assert tkc._self_check(torch.device("cuda")) is False
 

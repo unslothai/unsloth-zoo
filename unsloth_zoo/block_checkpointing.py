@@ -205,7 +205,7 @@ def _unwrap(block):
 
 
 def _wrap_blocks(model, every_n_blocks, use_reentrant, checkpoint_function):
-    # A weight-shared block listed twice is one caller: a later alias must not undo the first one's wrapper.
+    # A block listed twice is one caller: a later alias must not undo the first one's wrapper.
     blocks = list({id(block): block for block in find_repeated_blocks(model)}.values())
     if not blocks:
         raise ValueError(f"{type(model).__name__} has no repeated blocks to checkpoint.")

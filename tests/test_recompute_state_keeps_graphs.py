@@ -9,7 +9,7 @@ from unsloth_zoo import gradient_checkpointing as GC
 
 
 def _in_a_new_thread(check):
-    """Recompute state is per thread, so a new thread has not run a recompute yet."""
+    """Recompute state is per thread: a new thread has not run a recompute yet."""
     result = []
 
     def run():

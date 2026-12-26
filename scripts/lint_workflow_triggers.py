@@ -84,7 +84,7 @@ def _parse(path: Path):
 
 
 def _extract_cache_keys(path: Path) -> list[str]:
-    """Parse the YAML; text scanning misses `uses :` and flow style, which is a bypass."""
+    """Parse YAML: text scanning misses `uses :` and flow style, a bypass."""
     doc = _parse(path)
     keys: list[str] = []
     for mapping in _mappings(doc):
@@ -503,7 +503,7 @@ def _expand_key(
             delegated = entry[2] if len(entry) > 2 else set()
             if not values:
                 nxt.add(k)
-                # Resolved without literals means all call sites delegate, so producers must be readable.
+                # Resolved but no literals: all sites delegate, so producers must be readable.
                 readable = bool(delegated) and all(
                     _delegation_is_read(expr, producers or {}, expr_scope)
                     for expr, expr_scope in delegated

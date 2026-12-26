@@ -80,7 +80,7 @@ def _strict_symbols(ctx):
 
 
 def _sequence_sizes(ctx):
-    """flex_attention takes (B, H, L, E); batch, heads and head dim stay as the enclosing graph has them."""
+    """flex_attention takes (B, H, L, E); batch, heads and head dim stay as in the enclosing graph."""
     sizes = []
     for name in ("query", "key", "value"):
         fake = ctx.get_local(name).as_fake()

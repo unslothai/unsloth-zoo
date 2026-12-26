@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-# A bare torch import on a torch-less runner aborts the session.
+# A bare torch import aborts the session on torch-less runners.
 torch = pytest.importorskip("torch")
 
 from unsloth_zoo.temporary_patches import bitsandbytes as bnb_patch
@@ -30,7 +30,7 @@ def _packed_weight(n_bytes = 8192):
 
 
 def _real_bitsandbytes():
-    """zoo's stub bitsandbytes passes importorskip but cannot be patched."""
+    """zoo's bitsandbytes stub passes importorskip but can't be patched."""
     bitsandbytes = pytest.importorskip("bitsandbytes")
     from unsloth_zoo.stubs.bitsandbytes_stub import real_bitsandbytes_available
     if not real_bitsandbytes_available():

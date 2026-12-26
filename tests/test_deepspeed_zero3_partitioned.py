@@ -59,7 +59,7 @@ def test_patch_keeps_partitioned_embedding_modules(monkeypatch, tokenizer_len, r
 
     patch_model_and_tokenizer(model, tokenizer, downcast_rope = False)
 
-    # Resized only if the tokenizer is longer, and sized from ds_shape, not the empty placeholder.
+    # Resized only for a longer tokenizer, sized from ds_shape, not the empty data.
     assert calls == resized
     assert model.model.embed_tokens is embed and model.lm_head is head
     assert embed.weight.shape == (0,) and head.weight.shape == (0,)
@@ -140,7 +140,7 @@ def live_zero3(monkeypatch):
 
 @pytest.mark.parametrize("factory", ["_eager_during_decode", "eager_under_zero3"])
 def test_compiled_regions_run_eager_under_zero3(live_zero3, factory):
-    """Under torch.compile ZeRO-3's getter returns the empty placeholder, so run eager."""
+    """torch.compile sees ZeRO-3's empty placeholder, so run eager."""
     from unsloth_zoo.temporary_patches import utils
 
     calls = []
@@ -162,7 +162,7 @@ def test_patch_function_compiled_patch_runs_eager_under_zero3(live_zero3):
     traced = []
 
     def forward(self, x):
-        # Runs at trace time under torch.compile (True), on every call when eager (False).
+        # Traced under torch.compile (True), run on each eager call (False).
         traced.append(torch.compiler.is_compiling())
         return x + 1
 

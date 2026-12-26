@@ -25,7 +25,7 @@ class _LargeEmptyOnMeta(TorchFunctionMode):
 
 @contextlib.contextmanager
 def init_empty_weights_no_alloc():
-    """Large parameters are never allocated in RAM; buffers stay real."""
+    """Large parameters never allocate RAM; buffers stay real."""
     from accelerate import init_empty_weights
 
     with init_empty_weights(include_buffers = False), _LargeEmptyOnMeta():

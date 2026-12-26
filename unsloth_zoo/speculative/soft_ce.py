@@ -18,7 +18,7 @@ def _load_is_rocm_torch():
     if __package__:
         from unsloth_zoo.rocm_build import is_rocm_torch
         return is_rocm_torch
-    # Importing the package would run its __init__, so load rocm_build.py by path.
+    # Load by path, as importing the package would run its __init__.
     import importlib.util
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rocm_build.py")
     try:

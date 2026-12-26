@@ -21,7 +21,6 @@ def test_two_generations_of_one_name_stay_distinct_in_a_batch():
     LoRARequest = _request_class()
     old = LoRARequest("policy", 41, "adapters/v1")
     new = LoRARequest("policy", 42, "adapters/v2")
-    # vLLM keeps active adapters in a set, loads by lora_int_id.
     active = {old, new, LoRARequest("policy", 41, "adapters/v1")}
     assert old != new
     assert sorted(r.lora_int_id for r in active) == [41, 42]
