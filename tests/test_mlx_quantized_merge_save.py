@@ -435,7 +435,6 @@ def test_merged_files_are_what_mlx_writes(tmp_path):
 
 
 def test_a_large_quantized_table_is_written_by_rows(tmp_path, monkeypatch):
-    """Metal limits the size of one array: 3.8 GB on an 8 GB Mac, where Gemma 4 E2B's per-layer table takes 4.7 GB in 16-bit."""
     from unsloth_zoo.mlx import utils
 
     model = _tiny_llama(mx.bfloat16)
@@ -459,7 +458,6 @@ def test_a_large_quantized_table_is_written_by_rows(tmp_path, monkeypatch):
 
 
 def test_a_renamed_tensor_is_copied_and_not_loaded(tmp_path, monkeypatch):
-    """The GGUF export renames every tensor of a vision model: that needs none of them in memory."""
     from unsloth_zoo.mlx import utils
 
     table, moved = mx.random.normal((64, 32)).astype(mx.bfloat16), mx.random.normal((2, 3, 4, 5, 6))
@@ -483,7 +481,6 @@ def test_a_renamed_tensor_is_copied_and_not_loaded(tmp_path, monkeypatch):
 
 
 def test_the_gguf_renames_hold_one_tensor_at_a_time_and_a_few_rows_of_a_large_table(tmp_path, monkeypatch):
-    """They held a whole file, 5.5 GB for Gemma 4 E2B, and could not load its largest table on an 8 GB Mac."""
     from unsloth_zoo.mlx import utils
 
     names = [f"language_model.model.layers.{i}.weight" for i in range(8)] + ["language_model.model.embed.weight"]

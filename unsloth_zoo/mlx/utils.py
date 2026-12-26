@@ -17459,7 +17459,6 @@ def _prepare_mlx_gguf_export_directory(
             name_map[name] = new_name
             file_rewritten += int(changed)
         if file_rewritten:
-            # Beside the source, which is read while this is written.
             tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
             unread.clear()
             copies = _copied_tensors(file, copied)
@@ -18964,7 +18963,6 @@ def _prepare_moe_gguf_export_directory(
                 for expert, expert_name in enumerate(expert_names):
                     updated[expert_name] = tensor[expert]
             name_map[name] = expert_names
-        # Beside the source, which is read while this is written.
         tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
         held = {id(value): name for name, value in tensors.items()}
         kept = {name: held[id(value)] for name, value in updated.items() if id(value) in held}
@@ -19543,8 +19541,6 @@ _SAVED_AT_ONCE = 128 << 20  # bytes
 
 
 def _write_safetensors(path, tensors, blocks=None):
-    """`tensors` (emptied on the way) as one file, a few computed at a time. `blocks` gives `name: function` for those that
-    should not become one array: the function yields the tensor's rows, as arrays or bytes, in pieces."""
     names = {mx.bool_: "BOOL", mx.float16: "F16", mx.bfloat16: "BF16", mx.float32: "F32", mx.uint8: "U8", mx.uint16: "U16",
              mx.uint32: "U32", mx.uint64: "U64", mx.int8: "I8", mx.int16: "I16", mx.int32: "I32", mx.int64: "I64"}
     header, end, batch, blocks = {"__metadata__": {"format": "mlx"}}, 0, [], blocks or {}
@@ -19584,7 +19580,6 @@ def _write_safetensors(path, tensors, blocks=None):
 
 
 def _quantized_rows(module):
-    """The rows of a quantized table in 16-bit, a block at a time: whole, a table can be over Metal's largest buffer."""
     def rows():
         weight, scales, biases = (module.get(name) for name in ("weight", "scales", "biases"))
         step = max(1, _SAVED_AT_ONCE // (2 * module.dims))
@@ -19597,7 +19592,6 @@ def _quantized_rows(module):
 
 
 def _copied_tensors(path, names):
-    """`{name: function}` for `_write_safetensors`: the bytes of tensors that `path` already holds, never loaded."""
     with open(path, "rb") as stream:
         start = int.from_bytes(stream.read(8), "little")
         header = json.loads(stream.read(start))
