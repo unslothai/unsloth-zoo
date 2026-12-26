@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Expert-stack slicing under bitsandbytes' 2**31 abort limit; results equal one unsliced call."""
 from pathlib import Path
 
 import pytest
@@ -30,7 +16,6 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 
 @pytest.fixture
 def small_threshold(monkeypatch):
-    """Force slicing for a stack of a few experts, not a few billion elements."""
     monkeypatch.setattr(M, "_BNB_MAX_QUANTIZE_NUMEL", 3 * 64 * 128 + 1)
     # Otherwise the Triton dequant answers first and bitsandbytes is never called.
     monkeypatch.setenv("UNSLOTH_MOE_TRITON_KERNELS", "0")
@@ -56,7 +41,6 @@ def test_sliced_quantization_matches_one_call(small_threshold):
     a = bnb.functional.dequantize_4bit(sliced.data, sliced.quant_state)
     b = bnb.functional.dequantize_4bit(whole.data, whole.quant_state)
     assert tuple(sliced.quant_state.shape) == tuple(value.shape)
-    # Same block boundaries and absmax per block as one call, so the result must be exactly equal, not within a tolerance.
     assert torch.equal(a.reshape(value.shape), b.reshape(value.shape))
 
 
@@ -69,12 +53,11 @@ def test_sliced_quantization_round_trips(small_threshold):
         sliced.data, sliced.quant_state
     ).reshape(value.shape).to(value.dtype)
     assert back.shape == value.shape
-    # NF4 on unit-normal data gives about 0.073 mean absolute error sliced or not, so the 0.1 bound only catches a mangled layout, not drift.
+    # 0.1 only catches a mangled layout.
     assert (back.float() - value.float()).abs().mean() < 0.1
 
 
 def test_small_stacks_take_the_unsliced_path(small_threshold):
-    """Below the threshold nothing changes, including double quantization, which the sliced path deliberately turns off."""
     value = _stack(experts=1)
     param = M._make_expert_params4bit(
         value, requires_grad=False, blocksize=64, quant_type="nf4",
@@ -91,7 +74,6 @@ def test_slicing_declines_when_one_expert_is_already_too_large(monkeypatch):
 
 
 def test_slicing_declines_on_a_partial_block(monkeypatch):
-    """An expert that is not a whole number of blocks would put a block across two slices, and byte concatenation silently rescales the tail."""
     monkeypatch.setattr(M, "_BNB_MAX_QUANTIZE_NUMEL", 2)
     value = torch.empty(4, 3, 7, dtype=torch.bfloat16, device="cuda").normal_()
     assert M._quantize_expert_stack_in_slices(
@@ -100,7 +82,6 @@ def test_slicing_declines_on_a_partial_block(monkeypatch):
 
 
 def test_sliced_dequant_matches_one_call(small_threshold):
-    """dequantize_4bit also counts in 32 bits and runs on every forward unlike quantize, so the sliced read must agree with one call exactly."""
     value = _stack()
     param = M._make_expert_params4bit(
         value, requires_grad=False, blocksize=64, quant_type="nf4",
@@ -134,7 +115,6 @@ def test_expert_dequant_helper_returns_the_logical_shape(small_threshold):
 
 
 def test_ragged_slice_at_the_end(small_threshold):
-    """Expert count not a multiple of the slice size, so the last call is short."""
     value = _stack(experts=7)
     sliced = M._make_expert_params4bit(
         value, requires_grad=False, blocksize=64, quant_type="nf4",
@@ -147,7 +127,7 @@ def test_ragged_slice_at_the_end(small_threshold):
     "quant_storage", [torch.uint8, torch.float16, torch.bfloat16, torch.float32]
 )
 def test_the_configured_quant_storage_survives_slicing(small_threshold, quant_storage):
-    """FSDP needs float bnb_4bit_quant_storage, not uint8; byte indexing overruns 2/4-byte."""
+    """FSDP needs float bnb_4bit_quant_storage; byte indexing overruns 2/4-byte storage."""
     value = _stack()
     sliced = M._make_expert_params4bit(
         value, requires_grad=False, blocksize=64, quant_type="nf4",
@@ -175,7 +155,6 @@ def test_the_configured_quant_storage_survives_slicing(small_threshold, quant_st
 
 
 def test_the_forward_read_slices_too(small_threshold, monkeypatch):
-    """Forward/recompute reads via moe_utils._get_base_weight must slice; unsliced they abort."""
     from unsloth_zoo.temporary_patches import moe_utils as MU
 
     value = _stack()
@@ -205,7 +184,6 @@ def test_the_forward_read_slices_too(small_threshold, monkeypatch):
 
 
 def test_get_base_weight_is_unchanged_below_the_threshold(monkeypatch):
-    """No slicing, and still exactly one call, for every ordinary expert."""
     from unsloth_zoo.temporary_patches import moe_utils as MU
     monkeypatch.setenv("UNSLOTH_MOE_TRITON_KERNELS", "0")
 
@@ -227,7 +205,7 @@ def test_get_base_weight_is_unchanged_below_the_threshold(monkeypatch):
 
 
 def test_sliced_dequant_does_not_hold_every_slice_at_once(small_threshold, monkeypatch):
-    """Avoids torch.cat (all slices live at once, 2x peak); mocked: allocator peaks are noisy."""
+    """torch.cat is mocked because allocator peaks are noisy."""
     value = _stack()
     param = M._make_expert_params4bit(
         value, requires_grad=False, blocksize=64, quant_type="nf4",
@@ -256,7 +234,7 @@ def test_sliced_dequant_does_not_hold_every_slice_at_once(small_threshold, monke
 def test_the_forward_read_still_slices_from_the_cached_top_level_module(
     small_threshold, monkeypatch, tmp_path
 ):
-    """Absolute import (compiler.py emits it): relative raises when cached; fallback aborts."""
+    """compiler.py needs an absolute import: a relative one raises when cached."""
     import importlib.util
     import shutil
     import sys
@@ -312,6 +290,5 @@ def test_a_sliced_stack_is_as_movable_and_shardable_as_an_unsliced_one(
     for param in (whole, sliced):
         parts = op(param, 2) if op is torch.chunk else op(param, param.shape[0] // 2)
         assert len(parts) == 2
-    # moving is the other thing a manually built parameter tends to lose
     assert sliced.to("cpu").data.device.type == "cpu"
     assert sliced.to(value.device).data.device.type == "cuda"

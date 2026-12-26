@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU chunked CE with bf16 weights (bf16 full finetuning): the LM head gradient comes from bf16 GEMMs, not an fp32
-GEMM into an fp32 [V, H] buffer, and stays as close to fp64 as the fp32 path."""
 
 import pytest
 import torch
@@ -60,7 +44,6 @@ def _rel(a, ref):
 
 
 def _stock_autograd(hidden, weight, labels):
-    """What a plain bf16 nn.Linear head under autocast gives: bf16 GEMMs on the bf16 logit gradient."""
     h = hidden.clone().requires_grad_()
     w = weight.clone().requires_grad_()
     with torch.autocast("cpu", dtype = torch.bfloat16):
@@ -79,9 +62,9 @@ def _forward_head_grad_dtype(hidden, weight, labels, chunk_rows, amp = True):
 
 
 @pytest.mark.parametrize("rows, hd, chunk_rows, dtype", [
-    (64, 64, 128, torch.bfloat16),    # one chunk
+    (64, 64, 128, torch.bfloat16),
     (300, 512, 64, torch.bfloat16),   # five chunks, one GEMM over all rows
-    (300, 64, 64, torch.float32),     # more rows than the hidden size: the fp32 path
+    (300, 64, 64, torch.float32),     # More rows than the hidden size: fp32 path.
 ])
 def test_bf16_weights_take_one_bf16_head_gradient_gemm(rows, hd, chunk_rows, dtype):
     hidden, weight, labels = _inputs(rows, hd = hd)
@@ -96,10 +79,8 @@ def test_bf16_head_gradient_matches_stock_autograd_precision(rows, hd, chunk_row
     monkeypatch.setenv("UNSLOTH_CPU_HEAD_GRAD_FP32", "1")
     loss32, dh32, dw32 = _grads(hidden, weight, labels, chunk_rows)
     assert dw.dtype == dw32.dtype == torch.bfloat16
-    # Loss and hidden gradient do not depend on how the head gradient is formed.
     assert torch.equal(loss, loss32) and torch.equal(dh, dh32)
-    # The bf16 GEMM rounds the logit gradient to bf16, as autograd does for a bf16 nn.Linear: the same distance from
-    # fp64 as stock autograd, and at most twice the fp32 path's (both at bf16 resolution, 2^-9).
+    # The bf16 GEMM rounds the logit gradient to bf16, as autograd does for a bf16 nn.Linear.
     err, err32, stock = _rel(dw, ref_dw), _rel(dw32, ref_dw), _rel(_stock_autograd(hidden, weight, labels), ref_dw)
     assert err <= 1.02 * stock + 1e-5, (err, stock)
     assert err <= 2 * err32, (err, err32)

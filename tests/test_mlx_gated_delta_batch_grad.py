@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Gated-delta VJP grads match autodiff at B>1; issue 776 scatter-add read a wrong batch stride on MLX 0.31.2 Metal,
-corrupting rows past 0; needs real mlx, torch shim rejected."""
 
 from __future__ import annotations
 
@@ -25,12 +9,12 @@ import pytest
 
 try:
     import mlx.core as mx
-    # Needs real Metal/CPU/CUDA mlx: the torch shim (tests/mlx_simulation) routes to functorch, so skip.
+    # The torch shim routes to functorch, so it cannot test this.
     _HAS_MLX = "mlx_simulation" not in (getattr(mx, "__file__", "") or "")
 except Exception:
     _HAS_MLX = False
 
-# Import gated_delta_vjp only with real mlx, outside the guard, so import regressions fail loudly.
+# Outside the try so import regressions fail loudly.
 if _HAS_MLX:
     from unsloth_zoo.gated_delta_vjp import gated_delta_ops_efficient, _gated_delta_step
 
@@ -81,7 +65,6 @@ def _make_inputs(B, T, Hk, Dk, Hv, Dv, vectorized_gating, with_mask, identical_r
 
 
 def _plain_reference(q, k, v, g, beta, mask):
-    """Autodiff ground truth: unrolled recurrence, no custom VJP or chunking; GQA repeat and zero state."""
     B, T, Hk, Dk = q.shape
     Hv, Dv = v.shape[-2:]
     qr, kr = q, k
@@ -114,7 +97,6 @@ def _efficient(q, k, v, g, beta, mask):
 
 
 def _rel_l2(a, b):
-    # Keep the reduction in MLX and sync once: avoids a device-to-host transfer per gradient tensor.
     num = sum(mx.sum((x.astype(mx.float32) - y.astype(mx.float32)) ** 2) for x, y in zip(a, b))
     den = sum(mx.sum(y.astype(mx.float32) ** 2) for y in b)
     return ((num ** 0.5) / (den ** 0.5 + 1e-12)).item()
@@ -122,16 +104,15 @@ def _rel_l2(a, b):
 
 _NAMES = ("q", "k", "v", "g", "beta")
 
-# Parity cases cover B>1, both gating forms, GQA on and off, single- and multi-chunk (CHUNK_SIZE=min(64,T)), and masked and unmasked.
 _PARITY_CASES = [
     (B, T, gqa, mask_on, vec)
     for B in (2, 3, 4)
     for T, gqa, mask_on, vec in [
-        (8, False, False, False),    # base, single chunk
-        (8, True, True, False),      # GQA + mask
-        (8, False, False, True),     # vectorized gating
-        (96, True, False, False),    # multi-chunk + GQA
-        (96, False, True, True),     # multi-chunk + mask + vectorized
+        (8, False, False, False),
+        (8, True, True, False),
+        (8, False, False, True),
+        (96, True, False, False),
+        (96, False, True, True),
     ]
 ]
 
@@ -139,7 +120,7 @@ _PARITY_CASES = [
 @mlx_only
 @pytest.mark.parametrize("B,T,gqa,mask_on,vec", _PARITY_CASES)
 def test_batched_grad_matches_plain_recurrence(B, T, gqa, mask_on, vec):
-    """Custom-VJP grads match plain autodiff at B > 1; pre-fix scatter-add corrupted rows > 0 on Metal."""
+    """Issue 776: batched scatter-add corrupted rows > 0 on Metal."""
     Hk = 2
     Hv = Hk * (2 if gqa else 1)
     Dk = Dv = 16
@@ -157,7 +138,6 @@ def test_batched_grad_matches_plain_recurrence(B, T, gqa, mask_on, vec):
 @mlx_only
 @pytest.mark.parametrize("gqa,vec", list(itertools.product([False, True], [False, True])))
 def test_identical_rows_give_identical_grads(gqa, vec):
-    """Identical batch rows must give identical grads (spread ~0); pre-fix bug corrupted only rows > 0."""
     B, T = 4, 24
     Hk = 2
     Hv = Hk * (2 if gqa else 1)

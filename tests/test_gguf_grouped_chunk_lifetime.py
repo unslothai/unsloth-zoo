@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The grouped GGUF fallback decodes expert chunks one at a time: the previous chunk must be freed before the next
-decode allocates, so the peak holds one chunk, not two (CPU, weakrefs on the decoded chunks)."""
 
 import weakref
 
@@ -31,7 +15,6 @@ from unsloth_zoo.gguf_kernels.testing import random_packed
 @pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
 def test_grouped_fallback_frees_each_chunk_before_the_next(device_bounds, transpose_b, monkeypatch):
     E, N, K = 6, 8, 64
-    # One expert per chunk.
     monkeypatch.setattr(gguf_ops, "_GROUPED_CHUNK_ELEMS", N * K)
     if device_bounds:
         monkeypatch.setattr(gguf_ops, "_no_host_sync", lambda device: True)
@@ -60,9 +43,7 @@ def test_grouped_fallback_frees_each_chunk_before_the_next(device_bounds, transp
 
 @pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
 def test_grouped_gemm_chunks_free_without_a_per_expert_view(transpose_b, monkeypatch):
-    # When the torch grouped GEMM handles a chunk, the per-expert view `we` is never bound: freeing the chunk must
-    # not touch it (UnboundLocalError), and the chunk must still be freed before the next decode. The grouped GEMM
-    # runs on CUDA only, so it is stood in for here by the same per-expert products.
+    # Stand-in for the CUDA grouped GEMM, which never binds `we`; freeing must not raise UnboundLocalError.
     E, N, K = 6, 8, 64
     monkeypatch.setattr(gguf_ops, "_GROUPED_CHUNK_ELEMS", N * K)
     handled = []

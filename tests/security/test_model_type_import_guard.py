@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Untrusted model_type reaches imports and cache names only via get_transformers_model_type."""
-
 import re
 
 import pytest
@@ -11,7 +9,6 @@ from unsloth_zoo.hf_utils import get_transformers_model_type
 
 
 class _StubConfig:
-    """Minimal stand-in for a (possibly remote-code) PretrainedConfig."""
     def __init__(self, model_type):
         self._model_type = model_type
 
@@ -37,7 +34,6 @@ def test_injected_model_type_rejected(model_type):
 
 
 def test_path_traversal_cannot_survive():
-    """Slashes and dots are rewritten to underscores before the guard, so traversal cannot reach the import path or the cache filename."""
     for model_type in ("../../../etc/passwd", "a/../../b"):
         result = get_transformers_model_type(_StubConfig(model_type))
         assert all(re.fullmatch(r"[a-z0-9_]+", t) for t in result), result
@@ -45,7 +41,6 @@ def test_path_traversal_cannot_survive():
 
 
 def test_every_shipped_model_type_accepted():
-    """A false rejection breaks loading a real model, so the whole transformers set plus known remote-code model types must stay accepted."""
     import transformers.models
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
@@ -68,7 +63,7 @@ def test_every_shipped_model_type_accepted():
 
 @pytest.mark.parametrize("name", ["dbrx", "got_ocr2", "qwen3_omni_moe"])
 def test_composite_config_with_empty_nested_sentinels(name):
-    """PretrainedConfig.model_type defaults to an empty string, so nested sub-configs serialise empty sentinels that must not be read as injected module names."""
+    """Nested sub-configs serialise empty model_type sentinels, which are not injected names."""
     from transformers import AutoConfig
 
     config = AutoConfig.for_model(name)
@@ -76,7 +71,6 @@ def test_composite_config_with_empty_nested_sentinels(name):
 
 
 def test_all_empty_model_types_is_unresolved():
-    """If only empty sentinels remain the architecture is unknown, which is the existing cannot-determine case, not an injection."""
     class OnlySentinels:
         def to_dict(self):
             return {"model_type": "", "text_config": {"model_type": ""}}

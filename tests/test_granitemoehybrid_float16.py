@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Granite-4 float16: the decoder folds residual_multiplier into the shared MLP input so output_linear cannot overflow."""
 
 import pytest
 import torch
@@ -22,7 +7,6 @@ import torch
 gm = pytest.importorskip("transformers.models.granitemoehybrid.modeling_granitemoehybrid")
 from unsloth_zoo.temporary_patches import granitemoehybrid as patch
 
-# transformers 4.56.2 decoder tail (older API: tuple outputs, router_logits); keeps the rewrite honest on the notebook stack.
 LEGACY_FORWARD = '''
     @deprecate_kwarg("past_key_value", new_name="past_key_values", version="4.58")
     def forward(self, hidden_states, attention_mask=None, output_router_logits=False, **kwargs):
@@ -81,7 +65,6 @@ def _tiny_model(experts, dtype):
 
 @pytest.mark.parametrize("experts", [0, 4])
 def test_float16_forward_is_the_same_function(experts, monkeypatch):
-    # Run the rewritten forward in float32: the fold is exact algebra, so logits must match the stock layer.
     model = _tiny_model(experts, torch.float32)
     ids = torch.randint(0, 64, (2, 7))
     stock = _stock_forward()
@@ -97,7 +80,7 @@ def test_float16_dispatch_and_overflow(monkeypatch):
     monkeypatch.setattr(gm.GraniteMoeHybridDecoderLayer, "forward", _stock_forward())
     model = _tiny_model(0, torch.float16)
     with torch.no_grad():
-        # Constant activations give a shared-MLP output of ~71k per layer: past float16's 65504, ~18k after residual_multiplier.
+        # The shared-MLP output (~71k) overflows float16 (65504); ~18k after residual_multiplier.
         model.model.embed_tokens.weight.fill_(1.0)
         for layer in model.model.layers:
             layer.shared_mlp.input_linear.weight.fill_(0.1)
@@ -150,7 +133,7 @@ def test_float16_forward_helper_is_a_module_global():
 
 
 def test_patch_keeps_transformers_layer_checkpointing(monkeypatch):
-    # Wrapping the transformers >= 5.23 checkpoint wrapper silently disabled gradient checkpointing.
+    # Wrapping the >= 5.23 checkpoint wrapper silently disabled gradient checkpointing.
     stock = gm.GraniteMoeHybridDecoderLayer.__dict__["forward"]
     while getattr(stock, "_unsloth_granite_float16", False) or getattr(getattr(stock, "__code__", None), "co_name", "") == "forward_with_checkpointing":
         stock = stock.__wrapped__

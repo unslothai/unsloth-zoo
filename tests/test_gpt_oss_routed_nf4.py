@@ -1,27 +1,12 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Routed NF4 gpt-oss experts match bitsandbytes' dequantized weights and the dense eval branch (with and without LoRA),
-incl. torch.compile fullgraph and CUDA graph replay with changed routes."""
 import os
 
 import pytest
 import torch
 
-# T4 (sm75) has no bf16: run the same checks in fp16 there. UNSLOTH_TEST_DTYPE=float16 simulates it.
+# T4 (sm75) has no bf16, so use fp16; UNSLOTH_TEST_DTYPE=float16 simulates it.
 DT = getattr(torch, os.environ.get("UNSLOTH_TEST_DTYPE", "")) if os.environ.get("UNSLOTH_TEST_DTYPE") else (
     torch.bfloat16 if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8 else torch.float16)
 
@@ -46,7 +31,7 @@ def _linear4bit(i, o, nested, seed):
     g = torch.Generator().manual_seed(seed)
     lin = bnb.nn.Linear4bit(i, o, bias = True, compute_dtype = DT, quant_type = "nf4",
                             compress_statistics = nested)
-    scale = 0.02 * (1 + seed % 5)  # distinct absmax / offsets per expert
+    scale = 0.02 * (1 + seed % 5)
     lin.weight = bnb.nn.Params4bit(torch.randn(o, i, generator = g) * scale, requires_grad = False,
                                    quant_type = "nf4", compress_statistics = nested)
     lin.bias = torch.nn.Parameter(torch.randn(o, generator = g) * 0.1, requires_grad = False)
@@ -101,7 +86,6 @@ def _lora_wrap(ex, **kwargs):
 
 
 def _reference(ex, x, idx, w):
-    """fp64 routed reference from bitsandbytes' dequantized weights (+ LoRA if present)."""
     def proj(m, v):
         base = getattr(m, "base_layer", m)
         W = bnb.functional.dequantize_4bit(base.weight.data, base.weight.quant_state).double()
@@ -136,7 +120,7 @@ def test_routed_forward_matches_reference(lora, T):
     assert routed is not None and routed.shape == dense.shape and routed.dtype == dense.dtype
     err_routed = (routed.double() - ref).abs().max().item()
     err_dense = (dense.double() - ref).abs().max().item()
-    # Routed accumulates in fp32 and rounds once; dense rounds every expert to bf16 first.
+    # Routed sums in fp32 and rounds once; dense rounds every expert to bf16 first.
     assert err_routed <= err_dense + 1e-6, (err_routed, err_dense)
     assert err_routed <= 2 ** -8 * ref.abs().max().item() + 1e-3, (err_routed, ref.abs().max().item())
     if lora:
@@ -168,7 +152,7 @@ def test_compile_fullgraph_and_cuda_graph_replay(lora):
         ex = _lora_wrap(ex).eval()
     assert prepare_routed_experts(ex)
     T = 4
-    # fp32 activations: compiled and eager then agree to rounding (bf16 output casts can flip an ulp).
+    # fp32 activations keep compiled and eager within rounding; bf16 output casts can flip an ulp.
     x = torch.randn(1, T, H, device = "cuda", dtype = torch.float32)
     idx, w = _routing(T, seed = 1)
     idx2, w2 = _routing(T, seed = 2)
@@ -198,7 +182,6 @@ def test_compile_fullgraph_and_cuda_graph_replay(lora):
 
 
 def test_lora_update_is_not_stale():
-    # An optimizer step edits the adapters in place; the next routed call must see it.
     ex = _lora_wrap(_Experts(True)).eval()
     x = torch.randn(1, 2, H, device = "cuda", dtype = torch.float32)
     idx, w = _routing(2, seed = 3)
@@ -214,7 +197,6 @@ def test_lora_update_is_not_stale():
 
 
 def test_inplace_bias_update_is_not_stale():
-    # load_state_dict copies into frozen expert biases in place; the next routed call must see it.
     ex = _Experts(True).eval()
     x = torch.randn(1, 2, H, device = "cuda", dtype = torch.float32)
     idx, w = _routing(2, seed = 5)
@@ -248,7 +230,6 @@ def test_lora_storage_swap_is_not_stale():
 @pytest.mark.parametrize("which", ["lora_A", "lora_B"])
 @pytest.mark.parametrize("compiled", [False, True])
 def test_replaced_middle_expert_adapter_is_not_stale(which, compiled):
-    # Replacing one middle expert's adapter Parameter (not an in-place edit) must reach the kernels.
     ex = _lora_wrap(_Experts(True)).eval()
     x = torch.randn(1, 2, H, device = "cuda", dtype = torch.float32)
     idx, w = _routing(2, seed = 6)
@@ -305,7 +286,6 @@ def test_mixed_adapter_batch_is_left_to_peft():
 
 
 def test_lora_bias_is_left_to_peft():
-    # lora_bias=True adds lora_B's bias, which the routed kernels do not apply.
     ex = _lora_wrap(_Experts(True), lora_bias = True).eval()
     for name, p in ex.named_parameters():
         if "lora_B" in name and name.endswith("bias"):
@@ -317,7 +297,6 @@ def test_lora_bias_is_left_to_peft():
 
 
 def _routes_through(e, T):
-    # Every token picks expert e first, then three others: the replaced expert is always read.
     idx, w = _routing(T, seed = 5)
     idx = idx.clone()
     for t in range(T):
@@ -332,7 +311,7 @@ def _routes_through(e, T):
     "what", ["module", "weight", "requantize", "absmax", "nested_absmax", "nested_code", "offset", "offset_inplace"]
 )
 def test_replaced_middle_expert_rebuilds_tables(proj, what):
-    # Replacing any expert buffer must rebuild the tables, not leave kernels on freed memory.
+    # Replaced buffers must rebuild the tables, or kernels read freed memory.
     ex = _Experts(True).eval()
     T = 4
     x = torch.randn(1, T, H, device = "cuda", dtype = DT)

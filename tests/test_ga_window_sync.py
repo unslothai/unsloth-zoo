@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A length-less dataloader ending mid gradient accumulation window: every window steps, nothing leaks into the next
-epoch. Drives the `_fast_inner_training_loop` that `unsloth_compile_transformers` execs (transformers <= 5.2)."""
 
 import json
 import os
@@ -129,8 +113,7 @@ def _train(tmp_path, **env_extra):
     assert line is not None, result.stdout[-3000:] + result.stderr[-3000:]
     payload = json.loads(line[3:])
     assert payload["loop"] == "_fast_inner_training_loop", payload
-    # transformers 5.0 to 5.2 divide every micro-batch loss by gradient_accumulation_steps once more (upstream, with or
-    # without Unsloth): read the gradients in units of the first window, which is always full and never leaked into.
+    # transformers 5.0 to 5.2 divide each loss by accumulation steps again, so rescale by the first window.
     first = payload["grads"][0]
     payload["grads"] = [round(g * 2.5 / first, 4) for g in payload["grads"]]
     return payload
@@ -139,9 +122,7 @@ def _train(tmp_path, **env_extra):
 def test_compiled_training_loop_steps_every_window(tmp_path):
     pytest.importorskip("transformers.models.llama.modeling_llama")
     payload = _train(tmp_path)
-    # 10 batches per epoch in windows of 4, 4, 2; each micro-batch loss is divided by its window's batch count.
-    # Unfixed, the last window's 9.5 is never stepped and leaks into the next epoch's first window: 12.0.
-    # On transformers 5.3+ the window loop lives in _run_epoch (patched by Unsloth at import, not here).
+    # Windows of 4, 4, 2; unfixed, the last window leaks into the next epoch.
     if payload["has_run_epoch"]:
         pytest.skip(reason = f"transformers {payload['version']} keeps the window loop in _run_epoch (Unsloth patches it at import)")
     assert payload["grads"] == [2.5, 6.5, 9.5] * 2, payload
@@ -152,5 +133,5 @@ def test_kill_switch_restores_upstream_loop(tmp_path):
     payload = _train(tmp_path, UNSLOTH_GA_WINDOW_SYNC = "0")
     if payload["has_run_epoch"]:
         pytest.skip(reason = f"transformers {payload['version']} keeps the window loop in _run_epoch (Unsloth patches it at import)")
-    # Upstream behaviour: each epoch's last two batches (9.5) ride into the next epoch's first window.
+    # Upstream behaviour: each epoch's last two batches ride into the next window.
     assert payload["grads"] == [2.5, 6.5, 12.0, 6.5, 12.0, 6.5], payload

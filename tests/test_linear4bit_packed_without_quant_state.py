@@ -1,34 +1,17 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A packed 4-bit weight without quant_state must be named as an error, never fed to F.linear; transformers 5.4.0 and
-5.5.x drop these sidecars (unsloth issues 9867, 10010, 10017, 10276); CPU only."""
 
 from __future__ import annotations
 
 import pytest
 
-# Use importorskip, not a bare import: a torch-less runner turns a bare import into a collection error that aborts the session instead of skipping the module.
+# A bare torch import on a torch-less runner aborts the session.
 torch = pytest.importorskip("torch")
 
 from unsloth_zoo.temporary_patches import bitsandbytes as bnb_patch
 
 
 class _FakeLinear4bit(torch.nn.Module):
-    """Fake Linear4bit with quant_state dropped; set both feature counts, else the guard fires."""
 
     def __init__(self, weight, bias = None, out_features = 5120, in_features = 5120):
         super().__init__()
@@ -47,7 +30,7 @@ def _packed_weight(n_bytes = 8192):
 
 
 def _real_bitsandbytes():
-    """importorskip is not enough: zoo's stub bitsandbytes has unpatchable no-op attributes."""
+    """zoo's stub bitsandbytes passes importorskip but cannot be patched."""
     bitsandbytes = pytest.importorskip("bitsandbytes")
     from unsloth_zoo.stubs.bitsandbytes_stub import real_bitsandbytes_available
     if not real_bitsandbytes_available():
@@ -56,18 +39,16 @@ def _real_bitsandbytes():
 
 
 def _patched_forward():
-    """The real patched Linear4bit.forward, as installed by the temporary patch."""
     bitsandbytes = _real_bitsandbytes()
     bnb_patch.patch_bitsandbytes_linear4bit_forward()
     forward = bitsandbytes.nn.modules.Linear4bit.forward
     forward = getattr(forward, "__wrapped__", forward)
-    # patch_function returning False is discarded; the assert stops tests passing on upstream.
+    # Else a silently failed patch tests upstream forward.
     assert forward.__module__ == "unsloth_zoo.temporary_patches.bitsandbytes"
     return forward
 
 
 def test_packed_weight_without_quant_state_raises_instead_of_a_shape_error():
-    """This is the whole point: the reported RuntimeError must not happen again."""
     forward = _patched_forward()
     module = _FakeLinear4bit(_packed_weight(15728640), out_features = 6144, in_features = 5120)
     x = torch.zeros(8, 5120, dtype = torch.float16)
@@ -76,7 +57,6 @@ def test_packed_weight_without_quant_state_raises_instead_of_a_shape_error():
     message = str(excinfo.value)
     assert "quant_state" in message
     assert "PACKED" in message
-    # The old behaviour, verbatim from unsloth #10010, which must never be what a user sees.
     assert "mat1 and mat2 shapes cannot be multiplied" not in message
 
 
@@ -84,21 +64,18 @@ def test_error_message_names_the_transformers_window_when_installed(monkeypatch)
     monkeypatch.setattr(
         bnb_patch, "_transformers_drops_prequantized_quant_state", lambda: True
     )
-    # Forces the no-repair case so another test's runtime repair cannot change the result.
     monkeypatch.setattr(
         bnb_patch, "_composite_renaming_repair_installed", lambda: False
     )
     message = bnb_patch._packed_weight_without_quant_state_error(_FakeLinear4bit(_packed_weight()))
     assert "5.4.0" in message and "5.5.4" in message
     assert "#45567" in message
-    # Regeneration advice stays conditional on trying a supported transformers first, since a checkpoint with genuinely absent sidecars reaches the same branch.
     assert "before regenerating anything" in message
     assert "does need rebuilding" in message
-    # Check advice only: a bare `not in message` matches the version; 4.57.6 lacks qwen3_5.
+    # 4.57.6 lacks qwen3_5, so don't suggest 4.57.
     _, _, advice = message.partition("fixed by PR #45567 in 5.6.0.")
     assert advice, "the advice section moved; this assertion no longer reads it"
     assert "4.57" not in advice
-    # Where the state was lost is a version inference, not an observation of the checkpoint, so the message must stay hedged.
     assert "most likely" in message
 
 
@@ -147,7 +124,6 @@ def test_predicate_never_raises_without_transformers(monkeypatch):
 
 
 def test_version_falls_back_to_an_already_imported_transformers(monkeypatch):
-    """A checkout with no .dist-info still gets the defect-window explanation."""
     import importlib.metadata as _md
     import sys
     import types
@@ -164,7 +140,6 @@ def test_version_falls_back_to_an_already_imported_transformers(monkeypatch):
 
 
 def test_unquantized_layer_still_falls_through():
-    """A genuinely unquantized [out, in] weight must keep working, not raise."""
     forward = _patched_forward()
     module = _FakeLinear4bit(torch.randn(16, 8), out_features = 16, in_features = 8)
     out = forward(module, torch.randn(3, 8))
@@ -172,7 +147,6 @@ def test_unquantized_layer_still_falls_through():
 
 
 def test_a_packed_one_by_one_weight_is_not_mistaken_for_a_scalar_layer():
-    """Without sidecars a packed 1x1 weight is a plain Parameter with the unquantized shape; its uint8 dtype survives, and an unquantized weight is never uint8."""
     forward = _patched_forward()
     packed = _FakeLinear4bit(
         torch.zeros((1, 1), dtype = torch.uint8), out_features = 1, in_features = 1,
@@ -181,15 +155,13 @@ def test_a_packed_one_by_one_weight_is_not_mistaken_for_a_scalar_layer():
         forward(packed, torch.zeros(4, 1, dtype = torch.float16))
     assert "quant_state" in str(excinfo.value)
 
-    # The real scalar layer this exemption exists for still works.
     scalar = _FakeLinear4bit(torch.randn(1, 1), out_features = 1, in_features = 1)
     assert tuple(forward(scalar, torch.randn(4, 1)).shape) == (4, 1)
 
 
 @pytest.mark.parametrize("in_features,itemsize", [(2, 1), (4, 2), (8, 4)])
 def test_packed_blob_whose_rows_equal_out_features_is_still_caught(in_features, itemsize):
-    """Packed rows equal out_features when in_features == 2 * itemsize (2 uint8, 4 fp16/bf16, 8 fp32), so a row-count
-    check alone misses it; only a real one-input layer is excused."""
+    """Packed rows equal out_features when in_features == 2 * itemsize."""
     forward = _patched_forward()
     out_features = 16
     packed = torch.zeros((out_features * in_features // (2 * itemsize), 1), dtype = torch.uint8)
@@ -202,11 +174,10 @@ def test_packed_blob_whose_rows_equal_out_features_is_still_caught(in_features, 
 
 
 def test_unquantized_linear4bit_with_one_input_feature_is_not_accused():
-    """Unquantized one-input Linear4bit: (out_features, 1) weight; guard must check out_features."""
     bnb = _real_bitsandbytes()
     bnb_patch.patch_bitsandbytes_linear4bit_forward()
     module = bnb.nn.Linear4bit(1, 16)
-    # CPU bitsandbytes leaves the layer unquantized, the tested state; pinned so a future bnb that quantizes here fails loudly, not by passing wrongly.
+    # Fails loudly if bnb quantizes on CPU.
     assert getattr(module.weight, "quant_state", None) is None
     out = module(torch.randn(4, 1))
     assert tuple(out.shape) == (4, 16)

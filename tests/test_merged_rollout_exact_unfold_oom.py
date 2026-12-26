@@ -1,26 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""An out-of-memory error anywhere in exact_unfold never leaves a weight half restored without the caller knowing.
-
-Each case fails the k-th allocation exact_unfold makes, for every k, then does what Unsloth's restore does: retry
-when no target is marked restoring, else give up (poisoned). Every k must end bit exact after at most one retry.
-After the first in-place write nothing may allocate on the device, and any failure there must leave the targets
-restoring (never unfolded without the checksum compared). Without CUDA the kernels run under TRITON_INTERPRET=1 in a
-subprocess; torch.version.hip is mocked only for the simulated ROCm cases, so a native ROCm run keeps its own."""
 
 import contextlib
 import os
@@ -49,7 +28,6 @@ def _cuda():
 
 
 class _FailingTorch:
-    """The module's torch, with its k-th allocation (counted from arming) raising an out-of-memory error once."""
 
     def __init__(self, k):
         self.k, self.seen, self.armed, self.fired = k, 0, False, False
@@ -70,8 +48,7 @@ class _FailingTorch:
 
 
 class _AfterWrite(TorchDispatchMode):
-    """Every aten op after the first unfold kernel (Triton launches excluded): records the ones that return new
-    device storage, and with fail = k raises an out-of-memory error at the k-th op (any op, allocating or not)."""
+    """fail = k raises OOM at the k-th aten op after the first unfold kernel, allocating or not."""
 
     def __init__(self, device, fail = 0):
         super().__init__()
@@ -124,7 +101,7 @@ def _sweep(device, count, after_kernels, hip = None, subset = None, strided = Fa
         ws, ts = _targets(device, count, seed = 7 * count + k, strided = strided)
         before = [w.clone() for w in ws]
         ex.exact_fold(ts)
-        assert sum(t.bad for t in ts) > 0  # escapes and codes are exercised
+        assert sum(t.bad for t in ts) > 0
         unfold = ts if subset is None else ts[:subset]
         uploads = [t.store for t in unfold if t.store.dev is None]
         fake = _FailingTorch(k)
@@ -155,7 +132,7 @@ def _sweep(device, count, after_kernels, hip = None, subset = None, strided = Fa
 
 
 def _armed_after_first_write(mode):
-    # The dispatch mode from the first unfold kernel on; Triton launches themselves run outside it.
+    # Triton launches run outside the dispatch mode.
     real_launch, real_escape = ex._launch, ex._escape_kernel
 
     def launch(t, kind, **kwargs):
@@ -196,13 +173,12 @@ def _after_write(device, count, hip = None, subset = None, strided = False, fail
 
 
 _CASES = (
-    # (count, hip, subset): whole store (one escape launch), one weight, simulated ROCm per-target, part of a store.
+    # (count, hip, subset); hip "7.0" simulates ROCm.
     (2, None, None), (1, None, None), (2, "7.0", None), (3, None, 2),
 )
 
 
 def check_preparation(device):
-    # Failing from exact_unfold's start; per-target strided views address storage offsets.
     for count, hip, subset in _CASES:
         _sweep(device, count, False, hip, subset)
     _sweep(device, 1, False, strided = True)
@@ -219,7 +195,6 @@ def check_no_device_allocation_after_write(device):
 
 
 def check_failure_after_write_is_never_silent(device):
-    # Failure after a corrupted write: never a clean state, only restoring targets or mismatch.
     for count, hip, subset in ((2, None, None), (1, None, None), (2, "7.0", None)):
         for k in range(1, 200):
             ws, ts, unfold, before, mode, error = _after_write(device, count, hip, subset, fail = k, corrupt = True)
@@ -227,7 +202,7 @@ def check_failure_after_write_is_never_silent(device):
                 assert isinstance(error, RuntimeError) and "checksum mismatch" in str(error), error
                 break
             assert isinstance(error, torch.cuda.OutOfMemoryError), error
-            if any(t.restoring for t in unfold): continue  # poisoned, and the caller knows
+            if any(t.restoring for t in unfold): continue
             with _hip(hip):
                 with pytest.raises(RuntimeError, match = "checksum mismatch"):
                     ex.exact_unfold(unfold)
@@ -236,7 +211,6 @@ def check_failure_after_write_is_never_silent(device):
 
 
 def check_grad_enabled_view(device):
-    # A grad-enabled non-leaf weight restores directly, as on main (the per-target gather is out=).
     for count, hip in ((1, None), (2, "7.0")):
         ws, ts = _targets(device, count, seed = 53)
         leaves = [w.clone().requires_grad_() for w in ws]
@@ -261,7 +235,6 @@ def run_all(device, only = None):
 
 
 def test_vllm_exact_restore_retries_one_oom_before_any_write():
-    # vLLM's merged rollout: an out-of-memory error with no target restoring is retried once; a restoring one poisons.
     from unsloth_zoo import vllm_utils
     for restoring, expect_ok in ((False, True), (True, False)):
         target = types.SimpleNamespace(folded = True, restoring = False)
@@ -276,7 +249,6 @@ def test_vllm_exact_restore_retries_one_oom_before_any_write():
                 scratch = torch.zeros(4)  # held by this frame through the traceback
                 held.append(weakref.ref(scratch))
                 raise torch.cuda.OutOfMemoryError("CUDA out of memory (injected)")
-            # The retry runs after the failed attempt's traceback was released.
             assert held[0]() is None, "the failed attempt's scratch is still alive during the retry"
         state = types.SimpleNamespace(
             entries = [(None, torch.zeros(1), None)], exact_targets = [target], stream = None, poisoned = None,

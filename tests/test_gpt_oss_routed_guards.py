@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Routed NF4 gpt-oss decline guards: torch_native_forward vs fp64 reference with PEFT math."""
 import os
 
 import pytest
@@ -51,7 +37,7 @@ def _reference_with_lora_bias(ex, x, idx, w):
 
 
 def test_lora_bias_decode_matches_peft_math():
-    # lora_bias=True: PEFT adds scaling * lora_B.bias; the routed kernels would drop it.
+    # lora_bias=True: PEFT adds lora_B.bias, which the routed kernels drop.
     ex = _lora_wrap(_Experts(True), lora_bias = True).eval()
     for name, p in ex.named_parameters():
         if "lora_B" in name and name.endswith("bias"):
@@ -81,7 +67,7 @@ class _NF4MLP(torch.nn.Module):
 
 
 def test_routed_mlp_forward_nf4_compiles_fullgraph():
-    # The pointer tables are read, not built, while compiling (data_ptr is not traceable).
+    # Pointer tables are read, not built, while compiling: data_ptr is not traceable.
     from unsloth_zoo.temporary_patches.gpt_oss_routed import routed_mlp_forward
     mlp = _NF4MLP(_Experts(True).eval()).eval()
     x = torch.randn(3, 1, H, device = "cuda", dtype = torch.float32)

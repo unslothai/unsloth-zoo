@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The packed first-use verifier must dispatch on width too: a forward ignoring UNSLOTH_RETURN_HIDDEN_STATES returns
-vocab logits, which would set _unsloth_seq_packing_grad_ok False for the run; the block is exec'd."""
 
 import contextlib
 import inspect
@@ -39,8 +23,7 @@ PAD_ID, L, KEEP = 0, 8, 4
 
 
 class _Model(torch.nn.Module):
-    """hidden_states=False ignores UNSLOTH_RETURN_HIDDEN_STATES and returns real [.., vocab] logits; True is the Unsloth
-    generated forward; position-local, so packed and per-row forwards agree exactly."""
+    """hidden_states=False ignores UNSLOTH_RETURN_HIDDEN_STATES; position-local, so packed matches per-row."""
     def __init__(self, hidden_states = False):
         super().__init__()
         torch.manual_seed(0)
@@ -55,7 +38,6 @@ class _Model(torch.nn.Module):
 
 
 def _line_at(src, needle):
-    """Start of the line holding `needle`, so the slice dedents at any body indent."""
     return src.rindex("\n", 0, src.index(needle)) + 1
 
 
@@ -67,10 +49,8 @@ def _packed_block_source():
 
 
 def _run_packed_block(hidden_states = False, need_entropy = False):
-    """Exec the real packed + verify block and hand back its locals."""
     model = _Model(hidden_states = hidden_states)
     lm_head = model.head.weight                       # [vocab, hidden]
-    # left-padded rows, as the caller has already left-packed them
     input_ids = torch.tensor([
         [PAD_ID, PAD_ID, 3, 5, 7, 9, 11, 13],
         [PAD_ID, 2,      4, 6, 8, 10, 12, 14],
@@ -89,7 +69,7 @@ def _run_packed_block(hidden_states = False, need_entropy = False):
         "_fused_route": False, "_fused_pack": None, "_pg_layout": None, "_sc_ids": None, "_sampling_support": None,
         "create_completion_attention_mask": rr.create_completion_attention_mask,
         "device_synchronize": lambda *a, **k: None,
-        # Logging on (UNSLOTH_ENABLE_LOGGING): the block swallows its own exceptions, so its log line is the only record of why the packed path was rejected.
+        # The block swallows exceptions, so logging is on to record why packing was rejected.
         "UNSLOTH_ENABLE_LOGGING": True,
         "trainer": SimpleNamespace(processing_class = SimpleNamespace(pad_token_id = PAD_ID)),
         "unwrapped_model": model,
@@ -123,13 +103,12 @@ def _run_packed_block(hidden_states = False, need_entropy = False):
 
 
 def _rejected(ns, capsys):
-    """Why the block fell back: its own log line (exception or verify diff)."""
     reason = capsys.readouterr().out.strip() or "no log line"
     return f"packed path rejected; nothing to compare (verify diff={ns.get('_pack_diff')}): {reason}"
 
 
 def _reference_logprobs(model, input_ids, max_left_pad):
-    """Per-row logprobs with pads dropped first, so each row's leading token has no predecessor and stays 0, as in the packed scatter and the padded loop."""
+    """Pads are dropped first, so each row's leading token stays 0, as in the packed scatter."""
     width = KEEP + max_left_pad
     out = torch.zeros(input_ids.shape[0], L)
     for row in range(input_ids.shape[0]):
