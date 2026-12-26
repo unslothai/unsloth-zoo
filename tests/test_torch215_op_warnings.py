@@ -8,7 +8,7 @@ import torch
 
 def _op_warning():
     a, b, out = torch.ones(2), torch.ones(2), torch.empty(3)
-    torch.ops.aten.add.out(a, b, out = out)  # Resizing non-empty out: TORCH_WARN
+    torch.ops.aten.add.out(a, b, out = out)  # Resizes non-empty out: TORCH_WARN
 
 
 def test_unsloth_zoo_installs_no_global_filter_for_torch_op_warnings():

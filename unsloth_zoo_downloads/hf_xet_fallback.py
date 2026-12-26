@@ -39,7 +39,7 @@ into a blob (for a snapshot, every completed shard), so the cost is replaying th
 ``snapshot_download_with_xet_fallback`` warms a whole repo in a killable child before Unsloth's
 in-process load; ``hf_hub_download_with_xet_fallback`` does a single file. Unsloth cache / secret /
 process helpers are used best-effort (imported only if present) or injected. The child imports only
-this package; it still inherits ``UNSLOTH_ZOO_DISABLE_GPU_INIT=1`` so any ``unsloth_zoo`` import there
+this package; it sets ``UNSLOTH_ZOO_DISABLE_GPU_INIT=1`` for itself so any ``unsloth_zoo`` import there
 takes the lightweight path (no torch / transformers).
 """
 
@@ -1988,6 +1988,8 @@ def _download_child_entry(
     result_queue: Any,
 ) -> None:
     """Sets Xet env before huggingface_hub import; own process group; never logs tokens or URLs"""
+    # Never set in the parent: another thread there may import unsloth_zoo just then and keep the triton stub for good.
+    os.environ["UNSLOTH_ZOO_DISABLE_GPU_INIT"] = "1"
     # Die with the parent on Linux under Unsloth (best-effort; module absent standalone).
     try:
         from utils.process_lifetime import bind_current_process_to_parent_lifetime  # type: ignore
@@ -2117,11 +2119,7 @@ def _run_download_attempt(
         daemon = True,
     )
     # Set in parent around spawn; HF caches HF_HUB_DISABLE_XET at import, child-side too late
-    child_env = {
-        "HF_HUB_DISABLE_PROGRESS_BARS": "1",
-        # Skip unsloth_zoo's heavy torch / transformers / device init in the child.
-        "UNSLOTH_ZOO_DISABLE_GPU_INIT": "1",
-    }
+    child_env = {"HF_HUB_DISABLE_PROGRESS_BARS": "1"}
     if disable_xet:
         child_env["HF_HUB_DISABLE_XET"] = "1"
         child_env["HF_HUB_ENABLE_HF_TRANSFER"] = "0"

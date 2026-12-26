@@ -8,6 +8,9 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
 trainer_module = pytest.importorskip("unsloth_zoo.mlx.trainer")
+from mlx_simulation import mlx_is_simulated  # noqa: E402
+
+real_mlx = pytest.mark.skipif(mlx_is_simulated(), reason = "Requires native MLX")
 
 GB = 10**9
 
@@ -40,15 +43,15 @@ def _trainer(**args):
 
 def test_the_cache_follows_the_step_and_is_restored(machine):
     trainer = _trainer()
-    assert machine.cache == int(5.5 * GB)  # nothing is known before the first step
+    assert machine.cache == int(5.5 * GB)
     trainer._limit_buffer_cache()
-    assert machine.cache == 2 * GB  # what the step added
+    assert machine.cache == 2 * GB
     machine.peak = 4 * GB
     trainer._limit_buffer_cache()
     assert machine.cache == 3 * GB
     machine.active = 2 * GB
     trainer._limit_buffer_cache()
-    assert machine.cache == 3 * GB  # never lower again: a longer batch may come back
+    assert machine.cache == 3 * GB  # stays: a longer batch may come back
     trainer._restore_memory_limits()
     assert machine.cache == int(5.5 * GB)
 
@@ -92,7 +95,6 @@ MEMORY = int(7.6 * GB)  # what the process had before the run
 
 @pytest.fixture
 def memory(machine, monkeypatch):
-    """The memory limits a run sets, in order."""
     limits = [MEMORY]
 
     def set_memory_limit(limit):
@@ -125,6 +127,7 @@ def test_a_limit_someone_chose_stays(memory):
     assert memory[-1] == memory[1]
 
 
+@real_mlx
 def test_a_run_that_does_not_fit_names_the_adapters_of_the_experts(memory):
     class LoRASwitchLinear(nn.Module):
         def __init__(self):
@@ -155,6 +158,7 @@ class _TinyLM(nn.Module):
         return self.proj(self.embed(input_ids))
 
 
+@real_mlx
 @pytest.mark.parametrize("peak, limits", [(2 * GB, 0), (5 * GB, 1)])
 def test_a_real_run_above_the_limit_is_not_held_back(machine, memory, monkeypatch, tmp_path, capsys, peak, limits):
     from unsloth_zoo.mlx import _keep_layers

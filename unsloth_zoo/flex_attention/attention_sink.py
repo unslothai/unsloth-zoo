@@ -39,6 +39,9 @@ from .utils import (
 
     generate_causal_mask_with_valid_tokens,
     generate_sliding_window_mask_with_valid_tokens,
+
+    generate_causal_mask_with_documents,
+    generate_sliding_window_mask_with_documents,
 )
 
 try:
@@ -240,6 +243,19 @@ def _padding_start_to_query_device(attention_mask, device):
     return _PEER_PADDING_START(attention_mask, device)
 
 
+def _document_block_mask(documents, sliding_window, q_len, device):
+    window = sliding_window if type(sliding_window) is int and 0 < sliding_window < documents.max_seqlen else None
+    key = (window, q_len, device)
+    block_mask = documents.block_masks.get(key)
+    if block_mask is None:
+        document = documents.document.to(device)
+        mask_mod = generate_causal_mask_with_documents(document) if window is None else \
+            generate_sliding_window_mask_with_documents(window, document)
+        # One row, and the mask never reads batch_idx or head_idx.
+        block_mask = compiled_create_block_mask(mask_mod, None, None, q_len, q_len, device = device)
+        documents.block_masks[key] = block_mask
+    return block_mask
+
 def flex_attention_with_sink(
     self_attn,
     query,
@@ -250,6 +266,7 @@ def flex_attention_with_sink(
     sliding_window = None,
     compile = True,
     has_static_cache = True,
+    documents = None,
 ):
     """One attention sink (Efficient Streaming LMs paper); higher error than the old version, but does inference."""
     assert getattr(self_attn, "sinks", None) is not None, "Unsloth: self_attn must have sinks"
@@ -265,7 +282,10 @@ def flex_attention_with_sink(
     mask_mod = None
     block_mask = None
     has_flex_cache = hasattr(self_attn, "_flex_attention_cache")
-    if attention_mask is not None and has_static_cache:
+    if documents is not None:
+        block_mask = _document_block_mask(documents, sliding_window, qlen_Q, key.device)
+        mask_mod = causal_mask   # unused: the block mask carries its own
+    elif attention_mask is not None and has_static_cache:
         if is_training or (
             not is_training and (not has_flex_cache or qlen_Q != 1)
         ):

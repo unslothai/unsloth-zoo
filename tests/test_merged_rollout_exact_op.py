@@ -109,7 +109,7 @@ def test_failed_coalesce_leaves_a_consistent_arena():
 
 
 def run_hip_escapes_per_target(device):
-    # ROCm cannot address other allocations in one launch, so it restores escapes per target.
+    # ROCm cannot address other allocations in one launch: escapes restore per target.
     ws, As, Bs, before = _lists(device, 3, seed = 95, scale = 1)
     with mock.patch.object(torch.version, "hip", "7.0"), mock.patch.object(ex, "_escape_slice", wraps = ex._escape_slice) as per:
         targets = _targets(ws, As, Bs, 0.5)
@@ -207,7 +207,7 @@ def test_ops_fold_exactly_without_pinned_memory(monkeypatch, how):
             raise RuntimeError("pinned memory refused")
 
         monkeypatch.setattr(torch.Tensor, "pin_memory", refuse)
-        # Fresh pool: a pinned chunk left by an earlier test would be reused.
+        # Fresh pool: else an earlier test's pinned chunk is reused.
         monkeypatch.setitem(ex._ARENAS, True, ex._HostArena(True))
         monkeypatch.setattr(ex._ARENAS[True], "_new", lambda nbytes: refuse())
     ws, As, Bs, before = _lists("cuda", 2, seed = 90, rows = 64)
@@ -250,7 +250,6 @@ def run_empty_tiles(device):
         caches = getattr(ex._exact_merge_kernel, "device_caches", None) or {}
         return {key: set(kernels[0]) for key, kernels in caches.items()}
 
-    # Count only this run's variants; other tests may have compiled some already.
     seen = variants()
     g = torch.Generator().manual_seed(7)
     for dtype in (torch.float16, torch.bfloat16):

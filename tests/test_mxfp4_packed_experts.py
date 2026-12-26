@@ -375,6 +375,7 @@ def _train_step(model, x, idx, w, checkpoint):
 
 @pytest.mark.parametrize("checkpoint", [False, True])
 def test_packed_experts_train_like_the_load_time_dequant(monkeypatch, grouped_mm_device, checkpoint):
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")  # the dense reference rounds its product before the LoRA is added
     if checkpoint and grouped_mm_device != "cuda":
         pytest.skip("Unsloth gradient checkpointing offloads to a CUDA device")
     packed_model, dense_model = _peft_pair(grouped_mm_device)
