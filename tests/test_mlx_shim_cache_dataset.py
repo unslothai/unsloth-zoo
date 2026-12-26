@@ -11,7 +11,7 @@ import torch  # noqa: F401  (the simulation shim runs MLX ops on torch)
 
 @pytest.fixture(autouse=True, scope="module")
 def _install_shim():
-    """No teardown: mlx refs live on."""
+    """No teardown: mlx refs stay."""
     from mlx_simulation import simulate_mlx_on_torch
 
     simulate_mlx_on_torch()

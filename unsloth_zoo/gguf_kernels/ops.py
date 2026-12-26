@@ -403,9 +403,7 @@ def _out_of_resources(err):
     return type(err).__name__ == "OutOfResources"
 
 
-# Grouped x @ W above 32 rows per expert, 256-value blocks: 64-row tiles with 4 warps on these cards, else the tiles below.
-# RTX 3090 and 5060 Ti, 40 to 64 rows: IQ2_XXS 1.2 to 1.3 times as fast, IQ4_XS and Q4_K 1.4 to 1.6 times, the same output
-# bit for bit. At 32 rows and fewer the smaller tiles below are often faster. Other cards are not measured.
+# Cards where 64-row, 4-warp tiles win for grouped x @ W, 256-value blocks, above 32 rows per expert.
 _DX_FOUR_WARPS_ARCHS = frozenset(((8, 6), (12, 0)))
 
 
@@ -738,8 +736,7 @@ def _no_host_sync(device):
 
 
 def _few_rows_pay_on_rocm(device):
-    """RX 9000 and R9700 cards, recorded decode steps: a token of gpt-oss 20B takes half the time, of Gemma 4 26B 26% less.
-    An eager step waits for the CPU instead, and the launch costs it 3%."""
+    """RX 9000 / R9700 (major 12): pays off in recorded decode steps; eager ones wait for the CPU and lose 3%."""
     if not is_rocm_torch() or not _no_host_sync(device):
         return False
     return tuple(torch.cuda.get_device_capability(device.index or 0))[0] == 12
@@ -871,8 +868,7 @@ _GROUPED_CAP_DEVICE = {
     (8, 9): {True: (96, 64, 128, 80), False: (320, 160, 112, 256)},
     (12, 0): {True: (96, 64, 96, 64), False: (224, 96, 96, 224)},
 }
-# x @ W^T of IQ2_XXS: from 33 rows on, where the tiles grow to 64 rows, decoding first is faster. At 40 rows 1.1 to 1.3 times
-# on an RTX 3090 and 1.0 to 1.3 times on an RTX 5060 Ti, at 48 rows 1.3 to 1.4 times on both.
+# x @ W^T of IQ2_XXS: above 32 rows, decoding first is faster on these cards.
 _GROUPED_CAP_DEVICE_IQ2_XXS = {(8, 6): 32, (12, 0): 32}
 _I_QUANTS_256 = frozenset((T.IQ1_S, T.IQ1_M, T.IQ2_XXS, T.IQ2_XS, T.IQ2_S, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS))
 _DEVICE_CHUNK_ROW_CAPS = {}

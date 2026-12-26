@@ -62,7 +62,7 @@ FIELD = (
     "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\n<think>\n' }}{%- endif %}"
 )
 
-# This template emits the empty tag even on the trained turn, so the tag must be kept.
+# Emits the empty tag even on the trained turn, so the tag must be kept.
 ALWAYS = (
     "{%- for m in messages %}"
     "{%- if m['role'] == 'user' %}{{ '<|im_start|>user\n' + m['content'] + '<|im_end|>\n' }}"

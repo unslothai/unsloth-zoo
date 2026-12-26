@@ -19,13 +19,13 @@ def _linear(weight, output_sizes = None, bias = None):
 
 
 def _pad_vocab(weight, multiple = 64):
-    # vLLM pads embed_tokens / lm_head rows to a multiple of 64 even at TP = 1
+    # vLLM pads embed_tokens / lm_head rows to a multiple of 64, even at TP 1
     rows = -(-weight.shape[0] // multiple) * multiple
     return torch.cat([weight, weight.new_zeros(rows - weight.shape[0], *weight.shape[1:])])
 
 
 def _vllm_nemotron_h_from_hf(hf, backend = "TRITON"):
-    """Mirrors vllm/model_executor/models/nemotron_h.py and mamba_mixer2.py at TP = 1."""
+    """Mirrors vllm/model_executor/models/{nemotron_h,mamba_mixer2}.py at TP = 1."""
     sd = hf.state_dict()
     config = hf.config
     root = torch.nn.Module()
@@ -105,7 +105,7 @@ def _tiny_nemotron_h(monkeypatch, vocab_size = 64, moe_latent_size = None):
     return hf, config
 
 
-# vocab 60: padded rows get trimmed; moe_latent_size: Super / Ultra expert width
+# 60: padded rows are trimmed; latent size: Super / Ultra experts
 @pytest.mark.parametrize("vocab_size, moe_latent_size", [(64, None), (60, None), (64, 12)])
 def test_nemotron_h_vllm_state_dict_matches_hf(monkeypatch, vocab_size, moe_latent_size):
     from unsloth_zoo import vllm_utils
@@ -117,7 +117,7 @@ def test_nemotron_h_vllm_state_dict_matches_hf(monkeypatch, vocab_size, moe_late
     assert set(expected) - set(state_dict) == set()
     for key, value in expected.items():
         if key.endswith(".A_log"):
-            # vLLM keeps A = -exp(A_log), so A_log comes back through a float32 log
+            # vLLM keeps A = -exp(A_log); A_log returns through a float32 log
             torch.testing.assert_close(state_dict[key].to(value.dtype), value)
         else:
             assert torch.equal(state_dict[key], value), key

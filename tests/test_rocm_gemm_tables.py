@@ -350,9 +350,9 @@ def test_which_good_kernel(monkeypatch):
     assert chosen(("Ailk_Bljk", "MT64x64x32_LDSB1_CLR1_EPS0_SIA3_SS0", (size,))) == 107283
     assert chosen(("Ailk_Bljk", "MT64x64x32_LDSB1_CLR1_EPS0_SUM1_VWA1_PGR2", (size,))) == 107283
     assert chosen(("Ailk_Bljk", "MT64x64x32_LDSB1_CLR1_SUM1_VWA1_PGR2_NLCA1", (size,))) == 107286  # 4 of 6 are not found
-    assert chosen(("Alik_Bljk", "MT64x64x32_LDSB1_CLR1_EPS0_SIA3_SS0", (size,))) == 107286  # another layout
-    assert chosen(("Ailk_Bljk", "MT64x64x32_LDSB1_CLR1_EPS0_SIA3_SS0", ((8, 8, 32),))) == 107286  # timed at a size far away
-    assert chosen(("Ailk_Bljk", "MT64x64x64_LDSB1_CLR1_EPS0_SIA3_SS0", (size,))) == 107286  # another tile
+    assert chosen(("Alik_Bljk", "MT64x64x32_LDSB1_CLR1_EPS0_SIA3_SS0", (size,))) == 107286
+    assert chosen(("Ailk_Bljk", "MT64x64x32_LDSB1_CLR1_EPS0_SIA3_SS0", ((8, 8, 32),))) == 107286
+    assert chosen(("Ailk_Bljk", "MT64x64x64_LDSB1_CLR1_EPS0_SIA3_SS0", (size,))) == 107286
     first, second = "MT64x64x32_LDSB1_CLR1_EPS0_SIA3_SS0", "MT64x64x32_LDSB0_CLR0_EPS1_SIA1_SS1"
     for lines, number in (((first, second), 107283), ((second, first), 107286), (("MT64x64x64_SS0", first), 107283)):
         assert chosen(*(("Ailk_Bljk", name, (size,)) for name in lines)) == number  # the first one that this file has

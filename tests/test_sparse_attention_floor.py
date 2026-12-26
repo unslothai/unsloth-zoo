@@ -22,7 +22,7 @@ def test_gather_needs_its_triton_kernels_not_only_the_api(monkeypatch):
         pytest.skip("triton is unsloth_zoo's stub (UNSLOTH_ZOO_DISABLE_GPU_INIT=1)")
     monkeypatch.setattr(sa, "_GATHER", None)
     if hasattr(triton, "constexpr_function"):
-        assert sa._gather_importable()   # api + ops cached; their op definitions never run twice below
+        assert sa._gather_importable()   # api + ops cached; their op definitions never run twice
         monkeypatch.delattr(triton, "constexpr_function")
         for name in [m for m in sys.modules if m.startswith(_VENDORED_TRITON)]:
             monkeypatch.delitem(sys.modules, name)
@@ -233,7 +233,7 @@ def test_gather_compiles_one_variant_set_per_width_bucket(form):
 
 
 def test_gather_width_bucketing_does_not_recompile_under_dynamic(monkeypatch):
-    # The bucket pad is eager-only: under dynamic=True it would guard on each exact width.
+    # The bucket pad is eager-only: dynamic=True would guard on each exact width.
     monkeypatch.setattr(sa, "_gather_fn", lambda: lambda q, lkv, skv, idx, sink, **kw: q * idx.shape[-1])
     torch._dynamo.reset()
     from torch._dynamo.utils import counters

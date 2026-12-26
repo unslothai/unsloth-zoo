@@ -57,7 +57,7 @@ def test_float32_activations_run_the_gemms_in_bf16(monkeypatch):
 
 
 def test_float16_weights_keep_float32_activations(monkeypatch):
-    # float16 weights keep float32 X: the intermediate gradient can overflow.
+    # float16 weights keep float32 X: intermediate gradients can overflow.
     tuned, gemm_inputs = _run(monkeypatch, torch.float32, torch.float16)
     assert gemm_inputs[0] == (torch.float32, torch.float16)
 

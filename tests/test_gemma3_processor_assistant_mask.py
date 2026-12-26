@@ -92,5 +92,5 @@ def test_replacement_offsets_point_at_the_expansion(pan_and_scan):
     if pan_and_scan:
         assert offsets[0]["replacement"].startswith(f"Here is the original image {full}")
     assert proc.tokenizer.decode(out["input_ids"][0]) == expanded
-    # Unrequested offsets would reach the model as an unexpected kwarg.
+    # Unrequested offsets would be an unexpected model kwarg.
     assert "text_replacement_offsets" not in proc(text = [prompt], images = [[wide, small]], **kw)

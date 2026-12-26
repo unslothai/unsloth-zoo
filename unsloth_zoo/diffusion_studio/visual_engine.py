@@ -21,7 +21,7 @@ EXIT_LIMIT_S = 60
 
 
 class ContextOverflow(RuntimeError):
-    """needed is the token count the request requires, budget the server's resolved MAXTOK."""
+    """budget is the server's resolved MAXTOK."""
 
     def __init__(self, needed, budget):
         self.needed = int(needed)
@@ -252,8 +252,7 @@ class VisualServer:
         self._spawn(self.restart_limit if limit is None else limit)
 
     def recover(self, deadline):
-        """Respawns after a failed decode (Metal fails every later one), at a smaller context
-        unless this one already worked; False once there is nothing smaller, or no time, to try."""
+        """Respawn after failed decode (Metal fails all later ones), smaller if none had worked; False: no size/time left"""
         left = deadline - time.monotonic()
         if left <= 0:
             return False
@@ -300,7 +299,6 @@ class VisualServer:
             self.p.stdin.write(self.req + "\n")
             self.p.stdin.flush()
         except (BrokenPipeError, OSError):
-            # Died between the poll above and the write: respawn once and retry the send.
             self.restart()
             self.p.stdin.write(self.req + "\n")
             self.p.stdin.flush()
@@ -335,8 +333,7 @@ def _parse_stats(line):
 
 
 def generate_visual(server, messages, seed=3407, max_blocks=8, on_frame=None, on_commit=None, on_stats=None, tools=None):
-    """Returns the reply; crash before any frame is retried once; ContextOverflow past budget.
-    A failed decode is retried at smaller contexts: it commits no text, so nothing repeats."""
+    """Returns reply; retries a pre-frame crash once, failed decodes at smaller contexts; ContextOverflow past budget."""
     progressed = {"emitted": False, "committed": False}
 
     def _frame(b, s, t, x):
@@ -377,8 +374,7 @@ def generate_visual(server, messages, seed=3407, max_blocks=8, on_frame=None, on
 
 
 def _finish_reply(server):
-    """`ERR toolong` is still followed by DONE: left unread, it ends the next request and every later
-    reply answers the message before it."""
+    """`ERR toolong` is still followed by DONE: left unread, it ends the next request."""
     for line in iter(server.p.stdout.readline, ""):
         if line.rstrip("\n") == "DONE":
             server.mid_reply = False

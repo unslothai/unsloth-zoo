@@ -16,7 +16,7 @@ from unsloth_zoo import sparse_attention as sa  # noqa: E402
 def window_gather(monkeypatch):
     monkeypatch.setattr(sa, "_FAILED", {})
     monkeypatch.delenv("UNSLOTH_SPARSE_ATTN_BACKEND", raising = False)
-    # Side effects in this fake would add guards.
+    # Side effects here would add guards.
     def gather(q, window_kv, compress_kv, compress_idxs, attn_sink, softmax_scale, window_size):
         return q * softmax_scale + 1000.0
 

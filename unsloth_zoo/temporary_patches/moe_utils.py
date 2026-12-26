@@ -662,8 +662,7 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
     (7, 5):  {"lora": 128, "many": 0,   "mid": 0,    "few": 0,   "dw": 0,   "dw_few": 0},
 }
 _TRITON_GROUPED_MM_LARGE_EXPERT = 24 << 20
-# ROCm limits by gfx version; auto base GEMMs also need a K-major weight, as Triton loses on N-major stacks.
-# (12,) is every gfx12 card (RX 9000, R9700): LoRA only.
+# (12,) is every gfx12 card: LoRA only. Auto base GEMMs also need K-major weights; Triton loses on N-major.
 _TRITON_GROUPED_MM_AUTO_ROWS_ROCM = {
     (11, 5): {"lora": -1, "many": 64, "mid": 0, "few": 0, "dw": 0, "dw_few": 0},
     (12,): {"lora": -1, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0},
