@@ -105,8 +105,7 @@ def test_the_bias_is_a_second_op_only_where_the_bug_is(monkeypatch, capfd, cuda,
         (131100, [(12, 1)], None, True, True),
         (131000, [(12, 0)], None, True, True),
         (131000, [(12, 1)], "0", True, True),
-        # Not PyTorch's default, so the user set it.
-        (131000, [(12, 1)], None, (True, False), (True, False)),
+        # The user switched it off, and split K too.
         (131000, [(12, 1)], None, (False, False), (False, False)),
     ],
 )

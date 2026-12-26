@@ -99,10 +99,8 @@ def _reduction_off():
     if not _is_affected((12, 1)):
         return
     matmul = torch.backends.cuda.matmul
-    # Anything but PyTorch's default is the user's choice.
-    if matmul.allow_bf16_reduced_precision_reduction and getattr(
-        matmul, "allow_bf16_reduced_precision_reduction_split_k", True
-    ):
+    # Already off is the user's choice, and may forbid split K as well.
+    if matmul.allow_bf16_reduced_precision_reduction:
         matmul.allow_bf16_reduced_precision_reduction = False
 
 
