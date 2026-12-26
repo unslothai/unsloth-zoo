@@ -66,7 +66,6 @@ def test_processor_without_audio_is_untouched():
 
 
 def test_template_that_skips_lists_gets_the_token_in_text():
-    """Like Qwen3's own template: a list gives an empty turn. Unsloth rewrites a chat of only text for it."""
     from tokenizers import Tokenizer, models
     from transformers import PreTrainedTokenizerFast
     from unsloth_zoo.vision_utils import _patch_string_content_chat_template

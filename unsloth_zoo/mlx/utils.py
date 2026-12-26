@@ -5410,8 +5410,7 @@ def _vlm_token_messages(processor, messages):
 
 def _mark_vlm_image_parts(messages, image_token):
     """Copies shallowly, since deepcopy would duplicate the row's PIL images on every render.
-
-    Without the extra field, Unsloth would join the blocks of such a row with line breaks (unsloth#26857)."""
+    Without keep_list, Unsloth would join the blocks of such a row with line breaks (unsloth#26857)."""
     if not image_token:
         return messages
     marked = []

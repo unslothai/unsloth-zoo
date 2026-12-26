@@ -1670,8 +1670,7 @@ def _flatten_message_content(messages, placeholders):
 pass
 
 
-# Unsloth gives a template that reads only strings a string when a chat is only text (unsloth#26857), but not when it has
-# media. The extra field keeps the list, so a probe sees what a row with media sees.
+# Without keep_list, Unsloth turns text-only chats into strings for string-only templates (unsloth#26857), not media chats.
 _LIST_PROBE_TEXT = {"type": "text", "text": "Hello!", "keep_list": True}
 
 
