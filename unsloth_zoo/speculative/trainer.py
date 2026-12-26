@@ -104,13 +104,23 @@ def mtp_step_losses(head, parts, final_hidden, input_ids, attention_mask, data_l
             ]).view(final_hidden.shape[:2])
             # Rows past the end are zero hidden states (all-zero logits, argmax 0); their labels are -100.
     total = final_hidden.new_zeros((), dtype = torch.float32)
+    # Keep teacher argmax on the target. For a sharded frozen target, each depth's
+    # checkpoint would otherwise keep a separate copy of the same vocabulary matrix.
+    loss_weights = {}
     stats = []
     for k, (step, weight) in enumerate(zip(steps, weights)):
         hidden, labels = step["hidden"], step["labels"]
         # Heads that ship their own lm_head copy draft with it (llama.cpp does); the teacher stays the target's.
         lm_head_weight = step.get("lm_head_weight")
-        if lm_head_weight is None:
-            lm_head_weight = target_lm_head_weight
+        teacher_weight = None
+        if lm_head_weight is None or args.mtp_loss_type != "ce":
+            if hidden.device not in loss_weights:
+                w = target_lm_head_weight
+                loss_weights[hidden.device] = w if w.requires_grad else w.to(hidden.device)
+            if lm_head_weight is None:
+                lm_head_weight = loss_weights[hidden.device]
+            else:
+                teacher_weight = loss_weights[hidden.device]
         length = labels.shape[1]
         keep = _shift_window(supervised, k + 1, length, False)
         labels = torch.where(keep, labels, torch.full_like(labels, -100))
@@ -126,7 +136,7 @@ def mtp_step_losses(head, parts, final_hidden, input_ids, attention_mask, data_l
             labels.reshape(-1),
             loss_type = args.mtp_loss_type,
             teacher_hidden = teacher_hidden,
-            teacher_lm_head_weight = None if lm_head_weight is target_lm_head_weight else target_lm_head_weight,
+            teacher_lm_head_weight = teacher_weight,
             chunk_size = args.mtp_chunk_size,
         )
         n = max(int(n_tokens), 1)
