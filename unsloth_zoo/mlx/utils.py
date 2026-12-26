@@ -19492,6 +19492,46 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
         model._unsloth_batch_rows.put_back()
 
 
+_SAVED_AT_ONCE = 128 << 20  # bytes of a merged save that are computed, written and let go together
+
+
+def _save_model_files(path, model):
+    """mlx-lm's save_model for a model that is only written: it computes a whole file of 5 GB at a time, with the float32
+    merges of all its layers, and here a few layers are in memory. Takes the arrays out of `model`."""
+    from mlx_lm.utils import get_total_parameters, make_shards
+
+    names = {mx.bool_: "BOOL", mx.float16: "F16", mx.bfloat16: "BF16", mx.float32: "F32", mx.uint8: "U8", mx.uint16: "U16",
+             mx.uint32: "U32", mx.uint64: "U64", mx.int8: "I8", mx.int16: "I16", mx.int32: "I32", mx.int64: "I64"}
+    path, weights = Path(path), dict(mlx.utils.tree_flatten(model.parameters()))
+    size, count = sum(value.nbytes for value in weights.values()), get_total_parameters(model)
+    model.update(mlx.utils.tree_map(lambda _: mx.array([]), model.parameters()))
+    shards, weight_map = make_shards(weights), {}
+    weights.clear()
+    for index in range(len(shards)):
+        shard, shards[index] = shards[index], None
+        file = f"model-{index + 1:05d}-of-{len(shards):05d}.safetensors" if len(shards) > 1 else "model.safetensors"
+        header, end = {"__metadata__": {"format": "mlx"}}, 0
+        for name, value in shard.items():
+            header[name] = {"dtype": names[value.dtype], "shape": list(value.shape), "data_offsets": [end, end := end + value.nbytes]}
+        weight_map.update(dict.fromkeys(shard, file))
+        header = json.dumps(header).encode()
+        header += b" " * (-len(header) % 8)
+        with open(path / file, "wb") as stream:
+            stream.write(len(header).to_bytes(8, "little") + header)
+            batch = []
+            for name in list(shard):
+                batch.append(shard.pop(name))
+                if shard and sum(value.nbytes for value in batch) < _SAVED_AT_ONCE:
+                    continue
+                mx.eval(batch)
+                for value in batch:
+                    if value.size:
+                        stream.write(memoryview(value.reshape(-1).view(mx.uint8)))
+                batch, value = [], None
+    index = {"metadata": {"total_size": size, "total_parameters": count}, "weight_map": dict(sorted(weight_map.items()))}
+    (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))
+
+
 def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False):
     """Fuse LoRA and save an HF-style merged dir (sharded safetensors, config, tokenizer, card); dequantize=True writes
@@ -19510,7 +19550,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
 
 
 def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized):
-    from mlx_lm.utils import save_model, create_model_card, dequantize_model
+    from mlx_lm.utils import create_model_card, dequantize_model
     from mlx.utils import tree_unflatten
 
     path = Path(path)
@@ -19557,8 +19597,7 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         if (dtype := getattr(m, "_unsloth_full_module_dtype", None)) is not None:
             m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
-    # Donated: each shard is computed, written and let go, else a 4-bit model's whole 16-bit copy would stay in memory.
-    save_model(path, model, donate_model=True)
+    _save_model_files(path, model)
     config = _get_model_config(model)
 
     if config:

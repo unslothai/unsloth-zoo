@@ -397,24 +397,43 @@ def test_a_merged_save_gives_a_trained_model_back(tmp_path, how):
     assert first.keys() == second.keys() and all(mx.array_equal(first[name], second[name]) for name in first)
 
 
-def test_a_merged_save_lets_each_file_go_once_it_is_written(tmp_path, monkeypatch):
-    """A 4-bit model's 16-bit copy is several times as large as the model; only the file being written may be in memory."""
-    import mlx_lm.utils
-
-    from unsloth_zoo.mlx.utils import save_merged_model
-
-    alive = []
-    monkeypatch.setattr(mlx_lm.utils, "make_shards", lambda weights, *_: [{name: value} for name, value in weights.items()])
-    real = mx.save_safetensors
-
-    def save(path, shard, **kwargs):
-        alive.append(sum(value.size > 0 for _, value in tree_flatten(model.parameters())))
-        return real(path, shard, **kwargs)
-
+def test_a_merged_save_holds_a_few_tensors_at_a_time(tmp_path, monkeypatch):
+    """A 4-bit model's 16-bit copy is several times as large as the model, and one file of it holds up to 5 GB."""
     from mlx.utils import tree_flatten
-    monkeypatch.setattr(mx, "save_safetensors", save)
+
+    from unsloth_zoo.mlx import utils
+
     model = _tiny_llama(mx.float32)
     model._config = _tiny_llama_config()
-    save_merged_model(model, _StubTokenizer(), tmp_path / "merged", dequantize=True)
-    assert len(alive) > 1 and not any(alive)
-    assert all(value.size for _, value in tree_flatten(model.parameters()))
+    model.scalar = mx.array(3.0)
+    largest = max(value.nbytes for _, value in tree_flatten(model.parameters()))
+    monkeypatch.setattr(utils, "_SAVED_AT_ONCE", largest)
+    evaluated, real = [], mx.eval
+    monkeypatch.setattr(mx, "eval", lambda *args: (evaluated.append(sum(v.nbytes for _, v in tree_flatten(args))), real(*args))[1])
+    utils._write_merged_model(model, _StubTokenizer(), tmp_path / "merged", False, False)
+    monkeypatch.undo()
+    assert len(evaluated) > 2 and max(evaluated) < 2 * largest
+    assert not any(value.size for _, value in tree_flatten(model.parameters()))  # nothing of it stays with the model
+
+
+def test_merged_files_are_what_mlx_writes(tmp_path):
+    from mlx.utils import tree_flatten
+
+    import mlx_lm.utils
+
+    from unsloth_zoo.mlx.utils import _save_model_files
+
+    model = _tiny_llama(mx.float16)
+    nn.quantize(model.model.layers[0], group_size=64, bits=4)
+    model.set_dtype(mx.bfloat16, lambda dtype: dtype == mx.float16)
+    model.scalar, model.none, model.turned = mx.array(3.0), mx.zeros((0, 4)), mx.arange(12).reshape(3, 4).T
+    for folder in ("mlx", "ours"):
+        (tmp_path / folder).mkdir()
+    mlx_lm.utils.save_model(tmp_path / "mlx", model)
+    _save_model_files(tmp_path / "ours", model)
+    want, got = (mx.load(str(tmp_path / folder / "model.safetensors"), return_metadata=True) for folder in ("mlx", "ours"))
+    assert want[1] == got[1] and want[0].keys() == got[0].keys()
+    for name, value in want[0].items():
+        assert value.dtype == got[0][name].dtype and value.shape == got[0][name].shape
+        assert mx.array_equal(value, got[0][name]).item(), name
+    assert (tmp_path / "mlx/model.safetensors.index.json").read_text() == (tmp_path / "ours/model.safetensors.index.json").read_text()
