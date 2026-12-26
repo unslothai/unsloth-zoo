@@ -221,6 +221,30 @@ def _disk():
     return _DISK[0]
 
 
+class _PlainCopies:
+    """Stands in when host_copy cannot be imported (this file loaded on its own)."""
+    fast_copies_to_ram = nullcontext
+
+    @staticmethod
+    def to_ram(t, out = None):
+        return t.to("cpu") if out is None else out.copy_(t)
+
+
+_COPIES = []
+
+
+def _copies():
+    if not _COPIES:
+        mod = None
+        if __package__ == "unsloth_zoo":
+            try:
+                from unsloth_zoo import host_copy as mod
+            except Exception:
+                pass
+        _COPIES.append(mod if mod is not None else _PlainCopies)
+    return _COPIES[0]
+
+
 def _consume_cuda_error():
     """Clear this thread's pending CUDA / HIP error (block_swap_disk.consume_cuda_error). Never raises."""
     fn = getattr(_disk(), "consume_cuda_error", None)
@@ -240,7 +264,8 @@ def _has_disk_ref(p):
 
 
 def _host_copy(t):
-    return t.detach().to("cpu", copy = True).contiguous()
+    t = t.detach()
+    return (_copies().to_ram(t) if t.device.type == "cuda" else t.to("cpu", copy = True)).contiguous()
 
 
 def _pow2_ceil(n):
@@ -1272,7 +1297,7 @@ class _Block:
         with torch.no_grad():
             for p, d, off in zip(self.params, self.devices, self.layout):
                 view = regions[d][off:off + p.data.nbytes].view(p.dtype).view(p.shape)
-                view.copy_(p.data)
+                _copies().to_ram(p.data, view)
                 self.host.append(view)
 
     def compressible(self):
@@ -2158,7 +2183,8 @@ class BlockSwap:
                     self.blocks[k].tier = self._disk_tier
                 if self._prespilled and getattr(self, "_host_own", None) is not None:
                     _publish_host_pending(self._host_walk.pending(-1))
-            self._pack()
+            with _copies().fast_copies_to_ram():
+                self._pack()
             if self._disk_tier is not None and not self._compress and _discrete_host():
                 self._recover_disk_layers()
             # After packing freed the originals, so setup never holds both on the card.
@@ -5222,7 +5248,7 @@ def _spill_layer_weights(layer, shared_ids, need_bytes, index = None):
     with torch.no_grad():
         for p in layer.parameters():
             if id(p) not in spilled and p.device.type not in ("cpu", "meta"):
-                p.data = p.data.to("cpu")
+                p.data = _copies().to_ram(p.data)
     return off
 
 
@@ -5252,8 +5278,9 @@ def build_host_layers(make_layer, first_idx, count, tensors, device, compute_dty
     # Refuse before copying anything when the layers cannot fit in host RAM (sized on meta, no tensor read).
     _begin_host_session()
     try:
-        return _build_host_layers(make_layer, first_idx, count, tensors, device, compute_dtype, quantize_4bit,
-                                  skip_modules, prefix, bnb)
+        with _copies().fast_copies_to_ram():
+            return _build_host_layers(make_layer, first_idx, count, tensors, device, compute_dtype, quantize_4bit,
+                                      skip_modules, prefix, bnb)
     finally:
         _end_host_session()
 
@@ -5539,7 +5566,7 @@ class _HostLoad:
         with torch.no_grad():
             weight.requires_grad_(False)
             if weight.device.type != "cpu":
-                weight.data = weight.data.to("cpu")
+                weight.data = _copies().to_ram(weight.data)
         self.embeddings.append(module)
         self.embedding_bytes.append(weight.nbytes)
         if own is not None:
@@ -5583,7 +5610,7 @@ class _HostLoad:
                 if p.is_floating_point():
                     p.requires_grad_(False)
                 if p.device.type not in ("cpu", "meta"):
-                    p.data = p.data.to("cpu")
+                    p.data = _copies().to_ram(p.data)
         self.moved_storages.update(p.untyped_storage().data_ptr() for p in params
                                    if p.device.type != "meta" and id(p) in counted)
         self.done.add(i)
@@ -5710,6 +5737,13 @@ def _read_tables_on_host(state):
 
 @contextmanager
 def load_layers_to_host(n, placement = "spread", embeddings = False):
+    """Wrap `from_pretrained`: `_load_layers_to_host`, with the shared copy buffer for as long as the load runs."""
+    with _copies().fast_copies_to_ram(), _load_layers_to_host(n, placement, embeddings) as state:
+        yield state
+
+
+@contextmanager
+def _load_layers_to_host(n, placement, embeddings):
     """Wrap `from_pretrained`: each chosen layer moves to host RAM once its last (quantized) weight lands.
 
     Install `BlockSwap` on the yielded `.layers` / `.indices` afterwards; `embeddings` also streams
