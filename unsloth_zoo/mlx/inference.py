@@ -25453,6 +25453,7 @@ _INKLING2_ATTN_RES_CONTRACT = {
     "mlx.core": {"fast.rms_norm": None},
 }
 _ATTN_RES_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
+_ATTN_RES_MAX_HIDDEN = 4096
 # Stock's value mix (MLX gemv_t) sums 4 states per lane; a running sum matches its lane tree only for 2 lanes.
 _ATTN_RES_MAX_STATES = 2 * 4
 _ATTN_RES_LOCK = RLock()
@@ -25700,7 +25701,7 @@ def _attn_res_launch(blocks, partial, query, normalize_values, norm_weight, norm
 
 
 @functools.cache
-def _attn_res_prefill_kernel(count, fuse_norm):
+def _attn_res_parallel_kernel(count, fuse_norm, queries = 1):
     block_names = [f"b{i}" for i in range(count - 1)]
     block_ptrs = ", ".join(block_names) or "nullptr"
     unused_norm = "" if fuse_norm else "const device float* nw = nullptr;"
@@ -25710,11 +25711,11 @@ def _attn_res_prefill_kernel(count, fuse_norm):
         terms = [f"({left} + {right})" for left, right in zip(terms[::2], terms[1::2])]
     softmax_sum = " + ".join(terms)
     return mx.fast.metal_kernel(
-        name = f"unsloth_inkling2_attn_res_prefill_L{count}_fn{int(fuse_norm)}",
+        name = f"unsloth_inkling2_attn_res_prefill_L{count}_fn{int(fuse_norm)}" + ("_q3" if queries == 3 else ""),
         input_names = [*block_names, "partial", "query", *(["nw"] if fuse_norm else []), "cfg"],
         output_names = ["out"],
         source = f"""
-        constexpr uint L = {count};
+        constexpr uint L = {count}, Q = {queries};
         constexpr bool FUSE_NORM = {str(fuse_norm).lower()};
         const device BT* blocks[] = {{{block_ptrs}}};
         {unused_norm}
@@ -25724,9 +25725,10 @@ def _attn_res_prefill_kernel(count, fuse_norm):
         uint sg = simdgroup_index_in_threadgroup;
         uint lane = thread_index_in_simdgroup;
         size_t offset = size_t(threadgroup_position_in_grid.y) * H;
+        size_t q_offset = Q == 1 ? 0 : size_t(threadgroup_position_in_grid.z) * H;
         float q[steps];
         #pragma unroll
-        for (uint i = 0; i < steps; ++i) q[i] = query[tid + i * 256];
+        for (uint i = 0; i < steps; ++i) q[i] = query[q_offset + tid + i * 256];
 
         threadgroup float square_sums[L][8], dot_sums[L][8], inv[L], weights[L];
         #pragma unroll
@@ -25787,7 +25789,7 @@ def _attn_res_prefill_kernel(count, fuse_norm):
                 mixed[i] = value;
                 squares = fma(value, value, squares);
             } else {
-                out[idx] = OUTT(value);
+                out[idx + offset * (Q - 1) + q_offset] = OUTT(value);
             }
         }
         threadgroup float norms[8], norm;
@@ -25810,24 +25812,35 @@ def _attn_res_prefill_kernel(count, fuse_norm):
     )
 
 
-def _attn_res_prefill_launch(blocks, partial, query, normalize_values, norm_weight, norm_eps, out_dtype):
+def _attn_res_parallel_launch(blocks, partial, query, normalize_values, norm_weight, norm_eps, out_dtype):
     count = len(blocks) + 1
     hidden = partial.shape[-1]
     fuse_norm = norm_weight is not None
     bt = blocks[0].dtype if blocks else partial.dtype
-    out_shape = partial.shape if fuse_norm else (*partial.shape[:-1], 1, hidden)
-    return _attn_res_prefill_kernel(count, fuse_norm)(
+    queries = query.size // hidden
+    out_shape = partial.shape if fuse_norm else (*partial.shape[:-1], queries, hidden)
+    return _attn_res_parallel_kernel(count, fuse_norm, queries)(
         inputs = [*blocks, partial, query, *([norm_weight] if fuse_norm else []), _attn_res_cfg(hidden, norm_eps)],
         template = [("BT", bt), ("OUTT", out_dtype), ("H", hidden), ("NORM_V", bool(normalize_values))],
-        grid = (256, partial.size // hidden, 1), threadgroup = (256, 1, 1),
+        grid = (256, partial.size // hidden, queries), threadgroup = (256, 1, 1),
         output_shapes = [out_shape], output_dtypes = [out_dtype],
     )[0]
 
 
-def _attn_res_verified(native_fn, count, hidden, bt, pt, nwt, out_dtype, normalize_values, norm_eps, *, prefill = False):
+def _inkling2_within_tolerance(fused, native, out_dtype):
+    native = native.astype(mx.float32)
+    magnitude = mx.abs(native)
+    # Allow FP32 reduction error and one output rounding step at low precision.
+    tol = 2.0 ** -18 * mx.max(magnitude, axis = -1, keepdims = True)
+    if out_dtype != mx.float32:
+        tol = tol + mx.finfo(out_dtype).eps * magnitude
+    return bool(_settled(mx.all(mx.abs(fused.astype(mx.float32) - native) <= tol).item()))
+
+
+def _attn_res_verified(native_fn, count, hidden, bt, pt, nwt, out_dtype, normalize_values, norm_eps, *, mode = None):
     key = (count, hidden, bt, pt, nwt, out_dtype, bool(normalize_values), float(norm_eps))
-    if prefill:
-        key += ("prefill",)
+    if mode is not None:
+        key += (mode,)
     verdict = _ATTN_RES_VERIFIED.get(key)
     if verdict is not None:
         return verdict
@@ -25836,24 +25849,18 @@ def _attn_res_verified(native_fn, count, hidden, bt, pt, nwt, out_dtype, normali
         if verdict is not None:
             return verdict
         try:
-            v_rows = 2 if prefill else min(2, hidden // (16 * count))
+            v_rows = min(2, hidden // (16 * count)) if mode is None else 2 if mode == "prefill" else 1
             keys = mx.random.split(mx.random.key(hidden ^ (count * 31)), count + 2)
             blocks = [(mx.random.normal((v_rows, 1, hidden), key = keys[i]) * 2.0).astype(bt) for i in range(count - 1)]
             partial = (mx.random.normal((v_rows, 1, hidden), key = keys[count - 1]) * 2.0).astype(pt)
-            query = mx.random.normal((hidden,), key = keys[count]).astype(mx.float32)
+            query = mx.random.normal((3, hidden) if mode == "three_queries" else (hidden,), key = keys[count]).astype(mx.float32)
             nw = (mx.random.normal((hidden,), key = keys[count + 1]) + 1.0).astype(nwt) if nwt is not None else None
             native = native_fn(mx.stack([*blocks, partial], axis = -2), query, normalize_values)
             if nw is not None:
                 native = mx.fast.rms_norm(native[..., 0, :], nw, norm_eps).astype(out_dtype)
-            if prefill:
-                fused = _attn_res_prefill_launch(blocks, partial, query, normalize_values, nw, norm_eps, out_dtype)
-                native = native.astype(mx.float32)
-                magnitude = mx.abs(native)
-                # Allow FP32 reduction error and one output rounding step at low precision.
-                tol = 2.0 ** -18 * mx.max(magnitude, axis = -1, keepdims = True)
-                if out_dtype != mx.float32:
-                    tol = tol + mx.finfo(out_dtype).eps * magnitude
-                verdict = bool(_settled(mx.all(mx.abs(fused.astype(mx.float32) - native) <= tol).item()))
+            if mode is not None:
+                fused = _attn_res_parallel_launch(blocks, partial, query, normalize_values, nw, norm_eps, out_dtype)
+                verdict = _inkling2_within_tolerance(fused, native, out_dtype)
             else:
                 fused = _attn_res_launch(blocks, partial, query, normalize_values, nw, norm_eps, out_dtype)
                 verdict = bool(_settled(mx.array_equal(fused.view(mx.uint8), native.view(mx.uint8)).item()))
@@ -25863,10 +25870,17 @@ def _attn_res_verified(native_fn, count, hidden, bt, pt, nwt, out_dtype, normali
             _unless_failed_buffer(error)
             return False
         if not verdict:
-            logger.warning("fused AttentionResidual differs from stock for L=%d H=%d (%s/%s/%s); using stock",
-                           count, hidden, bt, pt, nwt)
+            logger.warning("rejecting %s AttentionResidual kernel for L=%d H=%d (%s/%s/%s): stock check failed",
+                           mode or "bitwise", count, hidden, bt, pt, nwt)
         _ATTN_RES_VERIFIED[key] = verdict
         return verdict
+
+
+def _attn_res_single_query_decode(native_fn, count, hidden, bt, pt, nwt, out_dtype, normalize_values, norm_eps):
+    # Below a full 256-thread, four-column tile, the bitwise kernel has no second tile to reduce.
+    return (1024 <= hidden <= _ATTN_RES_MAX_HIDDEN and hidden % 256 == 0
+            and _attn_res_verified(native_fn, count, hidden, bt, pt, nwt, out_dtype, normalize_values, norm_eps,
+                                   mode = "single_query_decode"))
 
 
 def _try_fused_attn_res(native_fn, ar, blocks, partial, norm = None, out_dtype = None):
@@ -25877,7 +25891,7 @@ def _try_fused_attn_res(native_fn, ar, blocks, partial, norm = None, out_dtype =
     hidden = partial.shape[-1]
     rows = partial.size // hidden
     count = len(blocks) + 1
-    if hidden <= 64 or hidden > 4096 or count > _ATTN_RES_MAX_STATES:
+    if hidden <= 64 or hidden > _ATTN_RES_MAX_HIDDEN or count > _ATTN_RES_MAX_STATES:
         return None
     # MLX uses the decode kernel's BN=8, SN=32 GEMV when H >= 16 * rows * count.
     prefill = hidden < 16 * rows * count
@@ -25885,7 +25899,13 @@ def _try_fused_attn_res(native_fn, ar, blocks, partial, norm = None, out_dtype =
     if prefill and (hidden % 256 or 16 * partial.shape[-2] <= hidden):
         return None
     query = getattr(ar, "query", None)
-    if not isinstance(query, mx.array) or query.dtype != mx.float32 or query.shape not in ((hidden,), (1, hidden)):
+    if not isinstance(query, mx.array) or query.dtype != mx.float32:
+        return None
+    three_queries = query.shape == (3, hidden)
+    if three_queries:
+        if rows != 1 or hidden % 256 or norm is not None:
+            return None
+    elif query.shape not in ((hidden,), (1, hidden)):
         return None
     if blocks:
         bt = getattr(blocks[0], "dtype", None)
@@ -25905,14 +25925,18 @@ def _try_fused_attn_res(native_fn, ar, blocks, partial, norm = None, out_dtype =
         norm_eps = float(norm.eps)
     else:
         out_dtype = mx.float32
-    if prefill and _traced_arrays(partial, query, *blocks, *(() if norm_weight is None else (norm_weight,))):
+    if _traced_arrays(partial, query, *blocks, *(() if norm_weight is None else (norm_weight,))):
         return None
     normalize_values = bool(ar.normalize_values)
     nwt = norm_weight.dtype if norm_weight is not None else None
-    if not _attn_res_verified(native_fn, count, hidden, bt, partial.dtype, nwt, out_dtype, normalize_values, norm_eps,
-                              prefill = prefill):
+    if rows == 1 and not three_queries and _attn_res_single_query_decode(
+        native_fn, count, hidden, bt, partial.dtype, nwt, out_dtype, normalize_values, norm_eps,
+    ):
+        return _attn_res_parallel_launch(blocks, partial, query, normalize_values, norm_weight, norm_eps, out_dtype)
+    mode = "prefill" if prefill else "three_queries" if three_queries else None
+    if not _attn_res_verified(native_fn, count, hidden, bt, partial.dtype, nwt, out_dtype, normalize_values, norm_eps, mode = mode):
         return None
-    launch = _attn_res_prefill_launch if prefill else _attn_res_launch
+    launch = _attn_res_parallel_launch if mode is not None else _attn_res_launch
     return launch(blocks, partial, query, normalize_values, norm_weight, norm_eps, out_dtype)
 
 
@@ -27330,8 +27354,8 @@ def _inkling2_scope(model, modules, tag, switch, contract, leaf_name, leaf_fusio
 
 @contextmanager
 def exact_inkling2_attn_res(model, *, _modules = None):
-    """Fuse single-query Inkling 2 `AttentionResidual` calls (and downstream `RMSNorm` when no loop
-    messages intervene). Decode is bitwise-identical, while prefill uses a tolerance-checked FP32 kernel.
+    """Fuse Inkling 2 `AttentionResidual` calls and the following `RMSNorm` where applicable.
+    Eligible single-row decode and prefill use tolerance-checked FP32.
 
     `UNSLOTH_MLX_INKLING2_ATTN_RES=0` disables this scope.
     """
@@ -27413,8 +27437,8 @@ _ATTN_PROJ_NAMES = ("q_proj", "k_proj", "v_proj", "r_proj", "sink_proj", "gate_p
 
 
 _Inkling2VisitCfg = namedtuple("_Inkling2VisitCfg", (
-    "is_sliding", "is_boundary", "has_messages", "has_attn_in", "has_tau", "attn_norm_v", "mlp_norm_v", "mc_eps",
-    "rkey", "ckey", "hidden", "dtype", "n_heads", "n_kv", "in_eps", "post_eps", "qk_clip", "rel_clip", "rms_eps",
+    "is_sliding", "is_boundary", "has_messages", "has_attn_in", "has_tau", "attn_norm_v", "mlp_norm_v", "mc_eps", "attn_fast_qkv_residual",
+    "attn_fast_residual", "mlp_fast_residual", "rkey", "ckey", "hidden", "dtype", "n_heads", "n_kv", "in_eps", "post_eps", "qk_clip", "rel_clip", "rms_eps",
     "gate_cap", "up_cap", "pre_specs", "post_specs",
 ))
 _Inkling2PreW = namedtuple("_Inkling2PreW", ("aq", "nws", "mc_ws", "k", "v", "q", "r", "sink", "gate", "ck_w", "cv_w", "wpk", "wpv"))
@@ -27544,9 +27568,6 @@ def _inkling2_enter_compile(model, cache, x):
                  switch_glu_cls, cache_cls, sink_kv_cls)
             or cache_cls.__getattribute__ is not object.__getattribute__
             or sink_kv_cls.__getattribute__ is not object.__getattribute__):
-        return None
-    decoder_call = vars(layer_base).get("__call__")
-    if type(decoder_call) is not FunctionType:
         return None
     nvfp4_mod = sys.modules.get("mlx_vlm.quantization.nvfp4")
     scaled_sw = nvfp4_mod.__dict__.get("ScaledQuantizedSwitchLinear") if nvfp4_mod is not None else None
@@ -27702,7 +27723,7 @@ def _inkling2_enter_compile(model, cache, x):
     return SimpleNamespace(
         sdpa_raw = cur_sdpa, sdpa_unmasked = sdpa_unmasked,
         nvfp4_gate_up_ok = env_get("UNSLOTH_MLX_FUSED_NVFP4_GATE_UP") != "0",
-        prep_heads = prep_heads, ar_fn = ar_fn, swiglu_fn = swiglu_fn, decoder_call = decoder_call,
+        prep_heads = prep_heads, ar_fn = ar_fn, swiglu_fn = swiglu_fn,
         scaled_sw = scaled_sw, qswitch_cls = qswitch_cls,
         compile_disabled = False, bounded_col0 = {}, mc_t1_weights = {}, taus = {},
     )
@@ -27749,16 +27770,18 @@ def _inkling2_build_visit_compiled(cfg, prep_heads, ar_fn, swiglu_fn):
 
     def _pre(x, blocks_pre, conv_k, conv_v, messages, tau, q_scale, rel_scale, w):
         _INKLING2_COMPILE_TRACE.pre = True
+        launch = _attn_res_parallel_launch if cfg.attn_fast_residual else _attn_res_launch
         if cfg.is_sliding and not cfg.has_messages:
-            normed = (_attn_res_launch(blocks_pre, x, w.aq, cfg.attn_norm_v, w.nws[0], cfg.in_eps, cfg.dtype)
+            normed = (launch(blocks_pre, x, w.aq, cfg.attn_norm_v, w.nws[0], cfg.in_eps, cfg.dtype)
                       if cfg.has_attn_in else mx.fast.rms_norm(x, w.nws[0], cfg.in_eps).astype(cfg.dtype))
             xq = xk = xv = normed
         else:
             if cfg.is_sliding:
-                mixed0 = _attn_res_launch(blocks_pre, x, w.aq, cfg.attn_norm_v, None, cfg.in_eps, mx.float32)[..., 0, :]
+                mixed0 = launch(blocks_pre, x, w.aq, cfg.attn_norm_v, None, cfg.in_eps, mx.float32)[..., 0, :]
                 parts, shared_x = (mixed0, mixed0, mixed0), True
             else:
-                mixed = ar_fn(mx.stack([*blocks_pre, x], axis = -2), w.aq, cfg.attn_norm_v)
+                mixed = (_attn_res_parallel_launch(blocks_pre, x, w.aq, cfg.attn_norm_v, None, 1e-6, mx.float32)
+                         if cfg.attn_fast_qkv_residual else ar_fn(mx.stack([*blocks_pre, x], axis = -2), w.aq, cfg.attn_norm_v))
                 parts, shared_x = (mixed[..., 0, :], mixed[..., 1, :], mixed[..., 2, :]), False
             if cfg.has_messages:
                 stubs = (_MCStub(w.mc_ws[0], w.mc_ws[1], w.mc_ws[2], cfg.mc_eps),
@@ -27809,10 +27832,11 @@ def _inkling2_build_visit_compiled(cfg, prep_heads, ar_fn, swiglu_fn):
         else:
             residual, new_ca = _sc(sc_k_res, [attn_res_in, w.aw, conv_attn, x], sc_tpl_f32, H, sc_f32_out)
             blocks_post = blocks_pre
+        launch = _attn_res_parallel_launch if cfg.mlp_fast_residual else _attn_res_launch
         if not cfg.has_messages:
-            mlp_x = _attn_res_launch(blocks_post, residual, w.mq, cfg.mlp_norm_v, w.post_nw, cfg.post_eps, cfg.dtype)
+            mlp_x = launch(blocks_post, residual, w.mq, cfg.mlp_norm_v, w.post_nw, cfg.post_eps, cfg.dtype)
         else:
-            mixed = _attn_res_launch(blocks_post, residual, w.mq, cfg.mlp_norm_v, None, cfg.post_eps, mx.float32)[..., 0, :]
+            mixed = launch(blocks_post, residual, w.mq, cfg.mlp_norm_v, None, cfg.post_eps, mx.float32)[..., 0, :]
             stub = _MCStub(w.mc_w[0], w.mc_w[1], w.mc_w[2], cfg.mc_eps)
             mlp_x = _mc_t1_graph((stub,), (mixed,), messages, 3, 4, (w.post_nw,), cfg.post_eps,
                                  True, True, out_dtype = cfg.dtype)[0]
@@ -27842,6 +27866,10 @@ def _inkling2_build_visit_compiled(cfg, prep_heads, ar_fn, swiglu_fn):
 
 def _inkling2_arr_ok(a, shape, dtypes):
     return type(a) is mx.array and a.shape == shape and a.dtype in dtypes
+
+
+def _inkling2_residual_is_patched(ar):
+    return type(ar) is vars(ar).get("_unsloth_attn_res_patched")
 
 
 def _inkling2_collect_visit(layer, step, x, blocks, kv, conv, messages):
@@ -27888,6 +27916,9 @@ def _inkling2_collect_visit(layer, step, x, blocks, kv, conv, messages):
     if bt not in _ATTN_RES_DTYPES or any(not _inkling2_arr_ok(b, x.shape, (bt,)) for b in blocks):
         return None
     attn_in, mlp_in = _DICT_GET(layer, "attention_input"), _DICT_GET(layer, "mlp_input")
+    if (mlp_in is None or not _inkling2_residual_is_patched(mlp_in)
+            or (attn_in is not None and not _inkling2_residual_is_patched(attn_in))):
+        return None
     if attn_in is None and (not is_sliding or has_messages):
         return None
     attn_norm_v, mlp_norm_v = (bool(attn_in.normalize_values) if attn_in is not None else False), bool(mlp_in.normalize_values)
@@ -27921,13 +27952,20 @@ def _inkling2_collect_visit(layer, step, x, blocks, kv, conv, messages):
     mlp_count = n_blocks + (2 if is_boundary else 1)
     bt_post = bt if (n_blocks or is_boundary) else mx.float32
     ar_out = mx.float32 if has_messages else dt
-    if not _ATTN_RES_VERIFIED.get((mlp_count, H, bt_post, mx.float32, None if has_messages else post_nw.dtype,
-                                   ar_out, mlp_norm_v, 1e-6 if has_messages else post_eps)):
+    mlp_key = (mlp_count, H, bt_post, mx.float32, None if has_messages else post_nw.dtype,
+               ar_out, mlp_norm_v, 1e-6 if has_messages else post_eps)
+    mlp_fast_residual = (mlp_count <= _ATTN_RES_MAX_STATES and
+                         _attn_res_single_query_decode(step.ar_fn, *mlp_key))
+    if not mlp_fast_residual and not _ATTN_RES_VERIFIED.get(mlp_key):
         return None
-    if (is_sliding and attn_in is not None
-            and not _ATTN_RES_VERIFIED.get((n_blocks + 1, H, bt, dt, None if has_messages else in_nwt,
-                                            ar_out, attn_norm_v, 1e-6 if has_messages else in_eps))):
-        return None
+    attn_fast_residual = False
+    if is_sliding and attn_in is not None:
+        attn_key = (n_blocks + 1, H, bt, dt, None if has_messages else in_nwt,
+                    ar_out, attn_norm_v, 1e-6 if has_messages else in_eps)
+        attn_fast_residual = (n_blocks < _ATTN_RES_MAX_STATES and
+                              _attn_res_single_query_decode(step.ar_fn, *attn_key))
+        if not attn_fast_residual and not _ATTN_RES_VERIFIED.get(attn_key):
+            return None
     mc_eps, mc_pre_ws, mc_post_ws, mc_wt, mc_rank = 0.0, None, None, None, 0
     if has_messages:
         cmap = _DICT_GET(layer, "controllers")
@@ -28041,9 +28079,14 @@ def _inkling2_collect_visit(layer, step, x, blocks, kv, conv, messages):
         down_spec, down_a = _inkling2_extract_proj(down_p, True)
     has_tau = not is_sliding and cfg.log_scaling_n_floor is not None
     act = _DICT_GET(sm, "activation")
+    attn_fast_qkv_residual = (
+        not is_sliding and H % 256 == 0 and n_blocks < _ATTN_RES_MAX_STATES and aq.dtype == mx.float32
+        and _attn_res_verified(step.ar_fn, n_blocks + 1, H, bt, dt, None, mx.float32, attn_norm_v, 1e-6,
+                               mode = "three_queries")
+    )
     visit_cfg = _Inkling2VisitCfg(
-        is_sliding, is_boundary, has_messages, attn_in is not None, has_tau, attn_norm_v, mlp_norm_v, mc_eps,
-        rkey, ckey, H, dt, n_heads, n_kv, in_eps, post_eps,
+        is_sliding, is_boundary, has_messages, attn_in is not None, has_tau, attn_norm_v, mlp_norm_v, mc_eps, attn_fast_qkv_residual,
+        attn_fast_residual, mlp_fast_residual, rkey, ckey, H, dt, n_heads, n_kv, in_eps, post_eps,
         float(cfg.qk_l2_clip_threshold), float(rel_clip), float(cfg.rms_norm_eps), float(act.gate_cap), float(act.up_cap),
         (*(p[0] for p in pre_p), wpk_spec, wpv_spec),
         (o_spec, packed_spec, up_spec, gate_sw_spec, down_spec, use_down_lhs),
@@ -28058,7 +28101,7 @@ def _inkling2_collect_visit(layer, step, x, blocks, kv, conv, messages):
     )
 
 
-def _inkling2_verify_visit(layer, step, x, blocks, kv, conv, messages, kv_state):
+def _inkling2_verify_visit(layer, x, blocks, kv, conv, messages, kv_state):
     snap_k, snap_v, off, end, wr = kv_state
     ref_kv = type(kv)(max_size = kv.max_size)
     ref_kv.step = kv.step
@@ -28068,7 +28111,8 @@ def _inkling2_verify_visit(layer, step, x, blocks, kv, conv, messages, kv_state)
     ref_conv = type(conv)(len(conv.cache))
     ref_conv.cache = list(conv.cache)
     ref_conv._left_padding, ref_conv._speculation = conv._left_padding, conv._speculation
-    ref_out = step.decoder_call(layer, x, list(blocks), (ref_kv, ref_conv), messages, speculative_verify = False)
+    # Keep the residual and its norm on the same route as ordinary decode.
+    ref_out = layer(x, list(blocks), (ref_kv, ref_conv), messages, speculative_verify = False)
     _staged_ready()
     ref_arrs = (ref_out, ref_conv.cache[0], ref_conv.cache[1], ref_conv.cache[2], ref_conv.cache[3],
                 ref_kv.keys[..., ref_kv._end - 1 : ref_kv._end, :], ref_kv.values[..., ref_kv._end - 1 : ref_kv._end, :])
@@ -28153,7 +28197,7 @@ def _inkling2_try_compiled_visit(layer, step, x, blocks, kv, conv, messages):
         if unchecked := unchecked or _INKLING2_COMPILE_TRACE.post:
             got_arrs = (final_out, new_ck, new_cv, new_ca, new_cm,
                         kv.keys[..., kv._end - 1 : kv._end, :], kv.values[..., kv._end - 1 : kv._end, :])
-            ref_arrs, ref_meta = _inkling2_verify_visit(layer, step, x, blocks, kv, conv, messages, kv_state)
+            ref_arrs, ref_meta = _inkling2_verify_visit(layer, x, blocks, kv, conv, messages, kv_state)
             eval_got = True
             mx.eval(*got_arrs)
             eval_got = False
