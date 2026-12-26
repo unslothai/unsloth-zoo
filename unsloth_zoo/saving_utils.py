@@ -6449,11 +6449,12 @@ def merge_and_overwrite_lora(
         if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
             _source_config = _source_config_dict(model_name, token, _config_commit)
             _refuse_packed_quant_base(_find_quantization_config(_source_config), model_name, save_method)
-        # A quantized or float32 merge grows its shards, so it still needs the full size.
+        # A quantized or float32 merge, or one that stacks experts from several shards, grows a shard: check the full size.
         _merges_in_place = (
             save_method == "merged_16bit" and is_local_path and not push_to_hub and not upcast_to_float32
             and not _find_quantization_config(_source_config)
             and os.path.isdir(save_directory) and os.path.samefile(model_name, save_directory)
+            and not has_single_experts([os.path.join(model_name, f) for f in safetensors_list], find_lora_base_model(model))
         )
 
         (
