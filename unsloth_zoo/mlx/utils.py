@@ -19510,6 +19510,61 @@ def live_state(model):
     return {name: child for name, child in model.state.items() if name not in unread}
 
 
+def _array_names(tree, names=()):
+    """The keys on the way to each array of `tree`, in the order MLX walks it, as one flat list."""
+    names = names or []
+    for key, value in tree.items() if isinstance(tree, dict) else enumerate(tree):
+        if isinstance(value, mx.array):
+            names.append(key)
+        elif isinstance(value, (dict, list, tuple)) and value:
+            names.append((key,))
+            _array_names(value, names)
+            names.append(None)
+    return names
+
+
+def compile_step(step, model, inputs, outputs):
+    """`mx.compile` for a step that captures `model`. MLX writes a step's results into `outputs` by position, without a
+    look at their number or names, so a state that gained or lost an array since the trace gets them in wrong places or
+    crashes. Each set of names gets its own trace; one that changes the names while it runs is traced every time."""
+    # The positions Qwen-like models keep from their last forward or generation: dropped, so that they cost no trace.
+    kept = [(module, name) for _, module in (model.named_modules() if isinstance(model, nn.Module) else ())
+            for name in ("_position_ids", "_rope_deltas") if hasattr(module, name)]
+    unsteady, count = set(), 0
+
+    def forget():
+        for module, name in kept:
+            if getattr(module, name, None) is not None:
+                setattr(module, name, None)
+
+    @functools.wraps(step)
+    def traced(*args, _names, **kwargs):
+        before = _array_names(outputs)
+        try:
+            result = step(*args, **kwargs)
+        finally:
+            forget()
+        after = _array_names(outputs)
+        if after != before:
+            unsteady.add(_names[0])
+            if count == 2:
+                changed = sorted({str(name) for name in {*before} ^ {*after}})
+                warnings.warn(f"Unsloth: the training step adds or drops {', '.join(changed) or 'arrays'} in the model's "
+                              "state, so MLX compiles it again every time.", RuntimeWarning, stacklevel=2)
+        return result
+
+    compiled = mx.compile(traced, inputs=inputs, outputs=outputs)
+
+    @functools.wraps(step)
+    def call(*args, **kwargs):
+        nonlocal count
+        forget()
+        names = hash(tuple(_array_names(inputs)))
+        count += names in unsteady
+        return compiled(*args, _names=(names, count if names in unsteady else 0), **kwargs)
+    return call
+
+
 def refuse_released_vision(model, action, *, whole_model=True) -> None:
     adapter_state = getattr(model, "_unsloth_released_adapter_state", False)
     if getattr(model, "_unsloth_vision_released", False) and (whole_model or adapter_state):
