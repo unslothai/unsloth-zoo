@@ -42,14 +42,15 @@ def test_the_fields_that_newer_vllm_reads_on_every_request():
 
 def test_every_field_of_the_installed_vllm_is_there():
     request = pytest.importorskip("vllm.lora.request")
-    names = getattr(request.LoRARequest, "__struct_fields__", ())
-    if request.LoRARequest.__module__ != "vllm.lora.request": pytest.skip("already Unsloth's class")
-    assert set(names) <= set(_request_class().__struct_fields__)
+    # Only vLLM's own worker manager, which Unsloth replaces, reads tensorizer_config_dict.
+    missing = set(request.LoRARequest.__struct_fields__) - set(_request_class().__struct_fields__)
+    assert missing <= {"tensorizer_config_dict"}
 
 
 def test_the_cache_version_survives_the_way_to_another_process():
-    msgspec = pytest.importorskip("msgspec")
+    import msgspec
     LoRARequest = _request_class()
-    sent = LoRARequest("policy", 41, "adapters/v1", lora_config = {}, lora_version = "step-1")
+    sent = LoRARequest("policy", 41, "adapters/v1", lora_version = "step-1")
     got = msgspec.msgpack.decode(msgspec.msgpack.encode(sent), type = LoRARequest)
     assert (got.lora_version, got.load_inplace, got.lora_path) == ("step-1", False, "adapters/v1")
+    assert got.lora_config is None
