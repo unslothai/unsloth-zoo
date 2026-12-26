@@ -19,12 +19,13 @@ def patched(monkeypatch):
     layer = cache_utils.DynamicSlidingWindowLayer
     original = getattr(layer.update, "__wrapped__", layer.update)
     monkeypatch.setattr(layer, "update", original)
+    monkeypatch.setattr(layer, "crop", getattr(layer.crop, "__wrapped__", layer.crop))
     sliding_cache.patch_sliding_cache_storage()
     return original
 
 
-def _model():
-    torch.manual_seed(0)
+def _model(seed = 0):
+    torch.manual_seed(seed)
     config = transformers.Gemma3TextConfig(
         vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 3, num_attention_heads = 2,
         num_key_value_heads = 1, head_dim = 16, sliding_window = WINDOW, max_position_embeddings = 256,
@@ -70,3 +71,42 @@ def test_one_token_copies_nothing(patched, monkeypatch):
     layer.update(torch.randn(1, 1, 100, 4), torch.randn(1, 1, 100, 4))
     monkeypatch.setattr(sliding_cache, "_holds_too_much", lambda t: pytest.fail("looked at a single token"))
     layer.update(torch.randn(1, 1, 1, 4), torch.randn(1, 1, 1, 4))
+
+
+needs_past_recording = pytest.mark.skipif(
+    not hasattr(cache_utils.DynamicSlidingWindowLayer, "activate_past_recording"),
+    reason = "assisted decoding uses no sliding window cache before past recording",
+)
+
+
+@needs_past_recording
+@pytest.mark.parametrize("remove", (0, 3))
+def test_crop_after_a_recorded_prompt_owns_only_its_window(patched, remove):
+    layer = cache_utils.DynamicSlidingWindowLayer(sliding_window = WINDOW)
+    layer.activate_past_recording()
+    states = torch.randn(1, 1, 100, 4)
+    layer.update(states, states.clone())
+    layer.crop(-remove)
+    end = 100 - remove
+    want = states[:, :, end - WINDOW + 1 : end]
+    assert torch.equal(layer.keys, want) and torch.equal(layer.values, want)
+    assert max(_bytes(layer)) <= 2, _bytes(layer)
+
+
+@needs_past_recording
+def test_assisted_decoding_drops_the_prompt_and_keeps_the_answer(patched, monkeypatch):
+    held, layer_type = [], cache_utils.DynamicSlidingWindowLayer
+    crop = layer_type.crop
+
+    def spy(self, *args, **kwargs):
+        out = crop(self, *args, **kwargs)
+        held.append(max(_bytes(self)))
+        return out
+
+    monkeypatch.setattr(layer_type, "crop", spy)
+    model, assistant = _model(), _model(seed = 1)
+    ids = torch.randint(3, 64, (1, 100), generator = torch.Generator().manual_seed(1))
+    kwargs = dict(max_new_tokens = 12, do_sample = False, pad_token_id = 0, eos_token_id = None)
+    got = model.generate(ids, assistant_model = assistant, **kwargs)
+    assert held and max(held) <= 2, held
+    assert torch.equal(got, model.generate(ids, **kwargs))

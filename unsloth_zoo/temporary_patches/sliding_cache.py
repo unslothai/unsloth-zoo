@@ -29,27 +29,41 @@ def _holds_too_much(t):
     return type(t) is torch.Tensor and t.untyped_storage().nbytes() > 2 * t.numel() * t.element_size()
 
 
+def _keep_only_the_window(layer):
+    if torch.compiler.is_compiling():
+        return
+    if _holds_too_much(layer.keys):
+        layer.keys = layer.keys.clone()
+    if _holds_too_much(layer.values):
+        layer.values = layer.values.clone()
+
+
 def patch_sliding_cache_storage():
     try:
         from transformers.cache_utils import DynamicSlidingWindowLayer
     except Exception:
         return
-    original = DynamicSlidingWindowLayer.update
+    original, original_crop = DynamicSlidingWindowLayer.update, DynamicSlidingWindowLayer.crop
     if getattr(original, "_unsloth_patched", False):
         return
 
     @functools.wraps(original)
     def update(self, key_states, value_states, *args, **kwargs):
         out = original(self, key_states, value_states, *args, **kwargs)
-        if key_states.shape[-2] > 1 and not torch.compiler.is_compiling():
-            if _holds_too_much(self.keys):
-                self.keys = self.keys.clone()
-            if _holds_too_much(self.values):
-                self.values = self.values.clone()
+        if key_states.shape[-2] > 1:
+            _keep_only_the_window(self)
+        return out
+
+    # Assisted decoding on transformers 5 keeps the whole prompt in update and slices it here.
+    @functools.wraps(original_crop)
+    def crop(self, *args, **kwargs):
+        out = original_crop(self, *args, **kwargs)
+        _keep_only_the_window(self)
         return out
 
     update._unsloth_patched = True
     DynamicSlidingWindowLayer.update = update
+    DynamicSlidingWindowLayer.crop = crop
     if UNSLOTH_ENABLE_LOGGING:
         logger.info("Unsloth: Patched the sliding window cache to drop the rest of a long prompt at once.")
 
