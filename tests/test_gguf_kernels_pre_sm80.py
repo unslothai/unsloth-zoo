@@ -217,6 +217,26 @@ def test_grouped_decode_gemv_routing(spoof, monkeypatch, cap):
     assert grouped["n"] == 1 and got["mm"] == 1
 
 
+@pytest.mark.parametrize("gfx", [(12, 0), (11, 5)])
+@pytest.mark.parametrize("recorded", [True, False])
+def test_radeon_takes_the_few_rows_kernel_in_recorded_steps(monkeypatch, gfx, recorded):
+    x, packed, shape, counts = _grouped_case(counts = (1, 0, 1, 0, 0, 1))
+    monkeypatch.delenv("UNSLOTH_GGUF_GROUPED_GEMV", raising = False)
+    monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda: True)
+    monkeypatch.setattr(gguf_ops, "_fused_ok", lambda *a: True)
+    monkeypatch.setattr(gguf_ops, "_fma_dot", lambda device: False)
+    monkeypatch.setattr(gguf_ops, "_no_host_sync", lambda device: recorded)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: gfx)
+    ok = lambda rows, trans_b = True: gguf_ops._grouped_gemv_ok(x, T.Q4_K, rows, shape[0], trans_b)
+    assert ok(3) == (recorded and gfx[0] == 12)
+    assert not ok(4) and not ok(3, trans_b = False)
+    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_GEMV", "0")
+    assert not ok(3)
+    monkeypatch.delenv("UNSLOTH_GGUF_GROUPED_GEMV")
+    monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda: False)
+    assert not ok(3)
+
+
 def _whole_stack(x, packed, shape, counts, transpose_b):
     E, N, K = shape
     w = dequantize_reference(packed, T.Q4_K, shape, x.dtype)

@@ -273,6 +273,8 @@ async def chat(req: Request):
                              "finish_reason": "length"}],
                 "usage": {"prompt_tokens": exc.needed, "completion_tokens": 0, "total_tokens": exc.needed},
             })
+        except RuntimeError as exc:
+            return JSONResponse({"error": {"message": str(exc), "type": "server_error"}}, status_code = 500)
         _, P, G = _timings_from_stats(stats_box)
         reasoning, content = _split_thought_channels(text)
         message = {"role": "assistant", "content": content}
