@@ -146,7 +146,7 @@ def test_merged_16bit_save_fully_dequantizes_model(monkeypatch, tmp_path):
     assert calls["eval"] is True
     assert calls["fuse"] == [True]
     assert calls["dequantize"] == 1
-    assert calls["donate_model"] is False
+    assert calls["donate_model"] is True  # the model gets its own arrays back
     assert "quantization" not in calls["saved_config"]
     assert "quantization_config" not in calls["saved_config"]["nested"]
 

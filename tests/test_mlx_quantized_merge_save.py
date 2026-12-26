@@ -359,3 +359,62 @@ def test_vlm_merge_strips_a_grid_that_lives_on_model_config(tmp_path):
     config = json.loads((tmp_path / "merged" / "config.json").read_text())
     assert "quantization" not in config, config
     assert "quantization_config" not in config, config
+
+
+@pytest.mark.parametrize("how", [dict(dequantize=True), dict(dequantize=False)])
+def test_a_merged_save_gives_a_trained_model_back(tmp_path, how):
+    """Its 4-bit base and its adapters: training goes on, the next save merges the same weights, and no 16-bit copy stays in memory."""
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from mlx_lm.tuner.utils import linear_to_lora_layers
+
+    from unsloth_zoo.mlx.utils import save_merged_model
+
+    model = _tiny_llama(mx.float32)
+    model._config = _tiny_llama_config()
+    nn.quantize(model, group_size=64, bits=4)
+    linear_to_lora_layers(model, 2, {"rank": 4, "scale": 1.0, "dropout": 0.0})
+    for name, module in model.named_modules():
+        if hasattr(module, "lora_b"):
+            module.lora_b = mx.ones_like(module.lora_b) * 0.01
+    held_in_a_list = nn.QuantizedLinear.from_linear(nn.Linear(64, 64), 64, 4)
+    model.extra = [held_in_a_list]
+    before = dict(tree_flatten(model.parameters()))
+    kinds = [type(module) for _, module in model.named_modules()]
+    assert any("lora" in name for name in before)
+
+    contents = []
+    for folder in ("first", "second"):
+        save_merged_model(model, _StubTokenizer(), tmp_path / folder, **how)
+        contents.append({name: value for file in sorted((tmp_path / folder).glob("*.safetensors"))
+                         for name, value in mx.load(str(file)).items()})
+    assert model.extra[0] is held_in_a_list
+    assert [type(module) for _, module in model.named_modules()] == kinds
+    after = dict(tree_flatten(model.parameters()))
+    assert after.keys() == before.keys() and all(mx.array_equal(after[name], before[name]) for name in before)
+    first, second = contents
+    assert not any("lora" in name for name in first)
+    assert first.keys() == second.keys() and all(mx.array_equal(first[name], second[name]) for name in first)
+
+
+def test_a_merged_save_lets_each_file_go_once_it_is_written(tmp_path, monkeypatch):
+    """A 4-bit model's 16-bit copy is several times as large as the model; only the file being written may be in memory."""
+    import mlx_lm.utils
+
+    from unsloth_zoo.mlx.utils import save_merged_model
+
+    alive = []
+    monkeypatch.setattr(mlx_lm.utils, "make_shards", lambda weights, *_: [{name: value} for name, value in weights.items()])
+    real = mx.save_safetensors
+
+    def save(path, shard, **kwargs):
+        alive.append(sum(value.size > 0 for _, value in tree_flatten(model.parameters())))
+        return real(path, shard, **kwargs)
+
+    from mlx.utils import tree_flatten
+    monkeypatch.setattr(mx, "save_safetensors", save)
+    model = _tiny_llama(mx.float32)
+    model._config = _tiny_llama_config()
+    save_merged_model(model, _StubTokenizer(), tmp_path / "merged", dequantize=True)
+    assert len(alive) > 1 and not any(alive)
+    assert all(value.size for _, value in tree_flatten(model.parameters()))

@@ -17514,13 +17514,20 @@ def _mlx_stacked_expert_tensor_names(model, tensor_names):
 
 @contextlib.contextmanager
 def _mlx_module_state_restored(modules):
-    """Restores each mlx module's dict entries (parameters and children) and plain attributes on exit; state inside
-    plain objects it merely references is not reached."""
+    """Restores each mlx module's dict entries (parameters, children and the lists that hold them) and plain attributes
+    on exit; state inside plain objects it merely references is not reached."""
     state = [(module, dict(module) if isinstance(module, dict) else None,
               dict(vars(module))) for module in modules]
+    pending, lists = [value for _, items, _ in state for value in (items or {}).values()], []
+    while pending:
+        if isinstance(value := pending.pop(), list):
+            lists.append((value, list(value)))
+            pending += value
     try:
         yield
     finally:
+        for value, items in lists:
+            value[:] = items
         for module, items, attributes in state:
             if items is not None:
                 # Through `dict`: `Module.update` reads a nested parameter tree.
@@ -19461,31 +19468,6 @@ def _quantize_merged_model_for_save(model):
 _ABSENT = object()
 
 
-def _snapshot_mlx_model_state(model):
-    """Hold references to the live model's modules, parameters and config for undoing a save-time cast and quantize;
-    holding them keeps originals alive beside the copies, raising peak save memory."""
-    return (model.leaf_modules(), model.parameters(),
-            getattr(model, "_config", _ABSENT))
-
-
-def _restore_mlx_model_state(model, snapshot):
-    """Undo the save-time cast and quantize, else a merged_4bit save leaves a 4-bit model for later merged_16bit exports
-    and training; the deliberate LoRA fuse stays."""
-    leaf_modules, parameters, config = snapshot
-    model.update_modules(leaf_modules)
-    model.update(parameters)
-    if config is _ABSENT:
-        # Quantizing sets `_config` unconditionally, so a model that had none must lose it again or saves write 4-bit
-        # metadata over full-precision weights; use delattr since mlx Modules subclass dict.
-        try:
-            delattr(model, "_config")
-        except AttributeError:
-            pass
-    else:
-        model._config = config
-    mx.clear_cache()
-
-
 def live_state(model):
     """`model.state` without the modules a text-only load left unread: a compiled step or an mx.eval that takes them
     in reads them. An array held by the model itself needs `model.state`: a step's update to it would stay in the copy."""
@@ -19514,19 +19496,27 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False):
     """Fuse LoRA and save an HF-style merged dir (sharded safetensors, config, tokenizer, card); dequantize=True writes
     fp16/bf16 for GGUF; quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False
-    (push_to_hub_merged's default, which must keep precision)."""
-    from mlx_lm.utils import save_model, create_model_card, dequantize_model
-    from mlx.utils import tree_unflatten
-
+    (push_to_hub_merged's default, which must keep precision). The caller's model comes back as it was, with its adapters
+    and its quantization, so a later save or more training starts from the same weights."""
     refuse_released_vision(model, "saving")
     if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
         repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
+    model.eval()
+    try:
+        with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
+            _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
+    finally:
+        mx.clear_cache()
+
+
+def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized):
+    from mlx_lm.utils import save_model, create_model_card, dequantize_model
+    from mlx.utils import tree_unflatten
+
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
-    restore_after_save = None
 
     # Fuse LoRA weights into base model (mlx-lm pattern)
-    model.eval()
     packed_only = _packed_only_modules(model)
     fused_linears = [
         (n, _fuse_mlx_module(m, dequantize and id(m) not in packed_only, key=n))
@@ -19560,39 +19550,16 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
             if isinstance(cfg, dict):
                 model._config = _strip_mlx_quantization_metadata(cfg)
         else:
-            # Quantizing rewrites the caller's live model; snapshot it before the try and restore it even when the quantize itself fails.
-            restore_after_save = _snapshot_mlx_model_state(model)
-
-    # `model` is rebound below; this is what the caller still holds.
-    caller_model = model
-    # Float32 masters of float16 full modules save at the checkpoint's float16.
-    full_module_params = [
-        (m, m.parameters()) for _, m in model.named_modules()
-        if getattr(m, "_unsloth_full_module_dtype", None) is not None
-    ]
-    for m, params in full_module_params:
-        m.update(mlx.utils.tree_map(
-            lambda v, d=m._unsloth_full_module_dtype: v.astype(d) if v.dtype == mx.float32 else v,
-            params,
-        ))
-
-    try:
-        if restore_after_save is not None:
             model = _quantize_merged_model_for_save(model)
 
-        de_lora_model = model
+    # Float32 masters of float16 full modules save at the checkpoint's float16.
+    for _, m in model.named_modules():
+        if (dtype := getattr(m, "_unsloth_full_module_dtype", None)) is not None:
+            m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
-        # Save sharded safetensors + index.json
-        save_model(path, de_lora_model, donate_model=False)
-
-        # Save config.json
-        config = _get_model_config(model)
-    finally:
-        if restore_after_save is not None:
-            _restore_mlx_model_state(caller_model, restore_after_save)
-            restore_after_save = None
-        for m, params in full_module_params:
-            m.update(params)
+    # Donated: each shard is computed, written and let go, else a 4-bit model's whole 16-bit copy would stay in memory.
+    save_model(path, model, donate_model=True)
+    config = _get_model_config(model)
 
     if config:
         is_vlm = _is_vlm_model(model) or _has_vision_config(config)
