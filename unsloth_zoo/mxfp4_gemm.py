@@ -389,7 +389,7 @@ if _HAS_TRITON:
     @triton.jit
     def _decode_packed_tile(
         codes_ptr, scales_ptr, glob_ptr, e64, rows, col0, NR, KC, ROWS_PER_PART, PARTS,
-        ROWS: tl.constexpr, COLS: tl.constexpr, FMT: tl.constexpr, MULTIPLY: tl.constexpr, HALF_DECODE: tl.constexpr,
+        ROWS: tl.constexpr, COLS: tl.constexpr, FMT: tl.constexpr, MULTIPLY: tl.constexpr, HALF_DECODE: tl.constexpr,  # tile rows / decoded cols (% 32) / 0 NVFP4, 1 MXFP8 / global multiplies
     ):
         """fp32 values of packed rows ``rows``, decoded columns ``col0 .. col0 + COLS``; out of range reads 0."""
         mask_r = rows < NR
@@ -443,7 +443,7 @@ if _HAS_TRITON:
         TRANS_B: tl.constexpr, E_POW2: tl.constexpr,  # x @ W[e]^T (W packed (E, NR, KC)) / num experts pow2
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M rows / N cols / K reduction
         FMT: tl.constexpr, MULTIPLY: tl.constexpr,  # 0 NVFP4, 1 MXFP8 / NVFP4 global multiplies (else divides)
-        HALF_DECODE: tl.constexpr,
+        HALF_DECODE: tl.constexpr,  # NVFP4 codes through fp16 bits
     ):
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
