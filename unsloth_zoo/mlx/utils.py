@@ -18820,7 +18820,7 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
         tables = getattr(model, "_unsloth_unread_tables", ())
         read_unread_weights(model)
         if tables:
-            model._unsloth_tables_read_to_save = tables
+            model._unsloth_tables_read_to_save = tables - getattr(model, "_unsloth_unread_tables", frozenset())
 
 
 _SAVED_AT_ONCE = 128 << 20  # bytes
@@ -18907,10 +18907,23 @@ def _save_model_files(path, model, blocks=None):
     model.update(mlx.utils.tree_map(lambda _: mx.array([]), model.parameters()))
     shards, weight_map = make_shards(weights), {}
     weights.clear()
+    # A table still read from the checkpoint may be read from the very file this writes: that one is replaced at the end.
+    unread, replaced = bool(getattr(model, "_unsloth_unread_tables", ())), {}
     for index, shard in enumerate(shards):
         file = f"model-{index + 1:05d}-of-{len(shards):05d}.safetensors" if len(shards) > 1 else "model.safetensors"
         weight_map.update(dict.fromkeys(shard, file))
-        _write_safetensors(path / file, shard, blocks)
+        target = path / file
+        if unread and target.exists():
+            replaced[target] = target = target.with_name(f"{target.stem}.tmp{target.suffix}")
+        try:
+            _write_safetensors(target, shard, blocks)
+        except BaseException:
+            for tmp_file in replaced.values():
+                tmp_file.unlink(missing_ok=True)
+            raise
+    for target, tmp_file in replaced.items():
+        _inherit_target_permissions(tmp_file, target)
+        os.replace(tmp_file, target)
     index = {"metadata": {"total_size": size, "total_parameters": count}, "weight_map": dict(sorted(weight_map.items()))}
     (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))
 
@@ -18926,7 +18939,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
             _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
     finally:
-        if getattr(model, "_unsloth_tables_read_to_save", ()):
+        if getattr(model, "_unsloth_tables_read_to_save", ()) or getattr(model, "_unsloth_unread_tables", ()):
             from .batch_rows import forget_ngram_tables
             forget_ngram_tables(model, path)
         mx.clear_cache()
@@ -18950,12 +18963,15 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         model.update_modules(tree_unflatten(fused_linears))
 
     blocks = {}
+    if getattr(model, "_unsloth_unread_tables", ()):
+        from .batch_rows import rows_to_save
+        blocks = rows_to_save(model, dequantize)
     if dequantize:
         unpacked = _unpack_hadamard_modules(model)
         _dense_quantized_modules_mlx_lm_skips(model)
         blocks = {f"{name}.weight": _quantized_rows(module) for name, module in model.named_modules()
                   if type(module) is nn.QuantizedEmbedding and 2 * module.num_embeddings * module.dims > _SAVED_AT_ONCE
-                  and module.scales.dtype in (mx.float16, mx.bfloat16)}
+                  and module.scales.dtype in (mx.float16, mx.bfloat16)} | blocks
         model = dequantize_model(model)
         # Rewrite what is saved: it may resolve from `model.config` or `model.args`.
         cfg = _get_model_config(model)
