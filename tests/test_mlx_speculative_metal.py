@@ -1488,6 +1488,7 @@ def test_dspark_drafts_trees_over_its_markov_lattice_and_keeps_its_replies(qwen_
             tokens, parents, depths, logq = (a.tolist() for a in (tree.tokens, tree.parent, tree.block.depth, tree.logq))
             first = next((i for i in range(1, 16) if parents[i] != i - 1), 16)
             assert tokens[0] == anchor and first > 2 and tokens[1:first] == chain[0, : first - 1].tolist()
+            assert set(tokens[1:]) <= set(tree.seed_tokens.tolist())   # vocabulary ids, not the lattice's slots
             pairs = [(a, b) for a in range(1, 16) for b in range(a + 1, 16) if parents[a] == parents[b]]
             assert any(depths[a] > 1 for a, _ in pairs)
             for a, b in pairs:
@@ -3900,6 +3901,50 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
     monkeypatch.setattr(S.SpeculativeEngine, "_plain", fail_plain)
     S.warm_speculative_rounds(model)
     assert isinstance(drafter.tree_budget, S.SizedTreeBudget) and drafter.tree_budget._plain_prior is None
+
+
+def test_load_builds_the_ranked_head_that_sampled_replies_use(monkeypatch):
+    import mlx.nn as nn
+    from unsloth_zoo.mlx import inference as I, matmul, nax, speculative as S
+    if not nax.nax_available():
+        pytest.skip("the ranked head needs tensor units")
+    model, _ = _qwen4_model()
+    head = nn.QuantizedLinear(512, 1024, bias = False, group_size = 64, bits = 8)
+    head.set_dtype(mx.bfloat16)
+    model.language_model.lm_head = head.eval()
+    _tree_mode(model, monkeypatch)
+    monkeypatch.delenv("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", raising = False)
+    drafter = _tree_drafter(model)
+    drafter._tree = lambda anchor, context, cache, width, scan = None, **_: _crafted_tree(drafter, anchor, list(range(2, 9)), width, context, cache)
+    monkeypatch.setitem(vars(model.language_model), "_unsloth_warm_drafter", lambda: drafter)
+    drawn, offered, draw, fits = [], [], matmul.ranked_head_draw, I.ranked_head_widths
+    monkeypatch.setattr(matmul, "ranked_head_draw", lambda x, *a, **kw: drawn.append((x.shape[0], kw["temperature"])) or draw(x, *a, **kw))
+
+    def served(lm, widths):
+        offered.append(fits(lm, (2, 3, 8, 9)))
+        if len(offered) > 1:
+            return fits(lm, widths)
+        with monkeypatch.context() as patch:   # a head it does not cover gets no sampled round
+            patch.setattr(matmul, "ranked_head_supported", lambda *a: False)
+            assert not fits(lm, widths)
+        with monkeypatch.context() as patch:   # nor does a width that a raised cutoff keeps native
+            patch.setattr(I, "_LANE_LOW_ROWS", 6)
+            assert fits(lm, widths) == (7, 8)
+        return fits(lm, widths)
+    monkeypatch.setattr(I, "ranked_head_widths", served)
+    S.warm_speculative_rounds(model)
+    assert drawn == [(n, 1.0) for n in range(3, 9)] and offered == [(3, 8)]
+    assert "_unsloth_ranked_head_copy" in vars(head) and isinstance(drafter.tree_budget, S.SizedTreeBudget)
+    drafter.sized_trees, drafter.tree_widths = False, (8,)   # as on a dense target
+    del vars(head)["_unsloth_ranked_head_copy"], drawn[:]
+    S.warm_speculative_rounds(model)
+    assert drawn == [(8, 1.0)] and "_unsloth_ranked_head_copy" in vars(head) and isinstance(drafter.tree_budget, S.TreeBudget)
+    drafter.sized_trees, drafter.tree_widths = True, tuple(range(3, 9))
+    monkeypatch.setattr(matmul, "ranked_head_draw", Mock(side_effect = RuntimeError("no such kernel")))
+    for _ in range(2):   # greedy replies keep their trees, and no later round asks for the failed kernel
+        S.warm_speculative_rounds(model)
+        assert matmul.ranked_head_draw.call_count == 1 and isinstance(drafter.tree_budget, S.SizedTreeBudget)
+    assert offered[2:] == [(3, 8), ()] and "_unsloth_ranked_head_copy" not in vars(head)
 
 
 @pytest.mark.parametrize("prompt", [58, 2040])
@@ -7735,6 +7780,51 @@ def test_sampled_top_k_logits_matches_stock_sampler():
             assert inference._sampled_top_k_logits(logits, keys, 1, *extreme) is None
 
 
+def test_a_ranked_head_takes_the_kept_rows_keys_and_only_widths_the_full_head_serves(monkeypatch):
+    import mlx.nn as nn
+    from unsloth_zoo.mlx import inference as I, matmul
+
+    head = nn.QuantizedLinear(256, 2048, bias = False, group_size = 64, bits = 8)
+    head.set_dtype(mx.bfloat16)
+    head._unsloth_lane_qmm = True
+    target, taken = I._TargetHeadFP32(head.eval(), ()), []
+    monkeypatch.setattr(I, "_ranked_head_cache", lambda *a: ())
+    monkeypatch.setattr(matmul, "ranked_head_supported", lambda *a: serves)
+    monkeypatch.setattr(matmul, "ranked_head_draw", lambda x, *a, keys, **kw: taken.append((x.shape[0], keys.tolist())) or (None, None))
+    checks, check = [], I._nax_small_m_qmm
+    monkeypatch.setattr(I, "_nax_small_m_qmm", lambda head, x, *a: checks.append(x.shape[1]) or check(head, x, *a))
+    monkeypatch.setattr(I._VERIFY_STATE, "lane", True, raising = False)
+    monkeypatch.setenv("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", "0")
+    verdicts = {}
+    monkeypatch.setattr(I, "_packing_cache", lambda cache: verdicts)
+    serves = False   # a head it cannot serve costs no check
+    monkeypatch.setattr(I._VERIFY_STATE, "ranked_head", I._RankedHeadRequest(0, 0.0, 1.0, 0.0, None, None, []), raising = False)
+    assert target.verify_rows(mx.zeros((1, 3, 256), mx.bfloat16)) is None and not checks
+    serves = True
+    keys = mx.arange(16, dtype = mx.uint32).reshape(8, 2)   # drafted for 8 rows; a verify keeps the first ones
+    for cutoff, widths in ((4, [3, 5, 8]), (6, [8]), (8, [])):
+        monkeypatch.setattr(I, "_LANE_LOW_ROWS", cutoff)
+        taken.clear()
+        monkeypatch.setattr(I._VERIFY_STATE, "ranked_head", I._RankedHeadRequest(20, 1.0, 0.95, 0.0, keys, None, []), raising = False)
+        for rows in (2, 3, 5, 8, 9):
+            target.verify_rows(mx.zeros((1, rows, 256), mx.bfloat16))
+        assert taken == [(rows, keys[:rows].tolist()) for rows in widths], cutoff
+    monkeypatch.setattr(I, "_LANE_LOW_ROWS", 4)
+    for top_k, top_p, compiles in ((20, 0.95, 0), (20, 1.0, 1), (20, 1.0, 0), (1, 1.0, 1)):   # a round that compiles is no price
+        monkeypatch.setattr(I._VERIFY_STATE, "ranked_head", I._RankedHeadRequest(top_k, 1.0, top_p, 0.0, keys, None, []), raising = False)
+        work = I.first_use_work()
+        target.verify_rows(mx.zeros((1, 3, 256), mx.bfloat16))
+        assert I.first_use_work() - work == compiles
+    # Where the full head's kernel failed its first-use check, which now covered 3 rows too, nothing may fall back to it.
+    assert 0 < len(checks) == len(verdicts) and all(verdicts.values())   # once a kernel variant
+    verdicts.update(dict.fromkeys(verdicts, False))
+    head.__dict__.pop("_unsloth_lane_qmm_ready")
+    taken.clear()
+    for rows in (3, 5, 8):
+        assert target.verify_rows(mx.zeros((1, rows, 256), mx.bfloat16)) is None
+    assert not taken
+
+
 def test_sampled_tree_round_uses_depth_keys_and_matches_categorical(monkeypatch):
     from unsloth_zoo.mlx import inference, speculative as S
     from unsloth_zoo.mlx.generate import SamplingParams
@@ -7754,17 +7844,21 @@ def test_sampled_tree_round_uses_depth_keys_and_matches_categorical(monkeypatch)
         [0.4, 0.9, 1.3, 0.1, -0.5, -0.2],
     ], mx.float32)
 
-    def run_round(seed, *, stop = frozenset(), max_tokens = None, logits = row_logits, check_sync = False):
+    discarded, ahead = [], ("prefetched", "prefetched_confidence", "prefetched_tree")
+
+    def run_round(seed, *, stop = frozenset(), max_tokens = None, logits = row_logits, check_sync = False, ranked = None):
         ctrl = S.DraftController(max_depth = 7)
         params = SamplingParams(temperature = 0.8, top_p = 0.9, top_k = 4, seed = seed)
-        row = S._Row(S.EngineRow([], 5, [9], sampling = params, max_tokens = max_tokens, emitted = 3, stop_tokens = stop), ctrl, scored = True)
+        row = S._Row(S.EngineRow([], 5, [9], sampling = params, max_tokens = max_tokens, emitted = 3, stop_tokens = stop), ctrl, scored = ranked is None)
         row.draft = S.ContextRow([])
         eval_before_predraft, predrafted = [], []
         real_eval = mx.eval
         drafter = SimpleNamespace(
             trained_depth = 7, tree_budget = None,
             tree = lambda d, n: tree, push = lambda *a: None, prefetch = lambda *a: None,
-            predraft = lambda *a, **kw: predrafted.append((len(eval_before_predraft), kw["emitted"].item())),
+            predraft = lambda draft, *a, **kw: (predrafted.append((len(eval_before_predraft), kw["emitted"].item())),
+                                                vars(draft).update(dict.fromkeys(ahead, "drafted from the round's picks"))),
+            discard = discarded.append,
         )
         engine = S.SpeculativeEngine.__new__(S.SpeculativeEngine)
         engine.__dict__.update(
@@ -7774,6 +7868,9 @@ def test_sampled_tree_round_uses_depth_keys_and_matches_categorical(monkeypatch)
             _verify = lambda x: (logits[None], mx.zeros((1, 4, 2)), SimpleNamespace(abort = lambda: None)),
             _prepare_next_plan = lambda: None, _materialize_deferred = lambda: None,
         )
+        if ranked is not None:
+            hit = (*(mx.array(part, mx.uint32) for part in ranked), None, None, None)
+            engine._ranked_head_request = lambda *a: inference._RankedHeadRequest(4, 0.8, 0.9, 0.0, None, None, [hit])
         monkeypatch.setattr(inference, "tree_commit", lambda *a: None)
         if check_sync:
             monkeypatch.setattr(mx, "eval", lambda *a: (eval_before_predraft.append(a), real_eval(*a))[1])
@@ -7793,6 +7890,16 @@ def test_sampled_tree_round_uses_depth_keys_and_matches_categorical(monkeypatch)
     want_tok = S._RowSampler(SamplingParams(temperature = 0.8, top_p = 0.9, top_k = 4, seed = diff_seed))(lp3, 5).item()
     assert taken == [2, 3, want_tok]
     assert row.scores[-1] == pytest.approx(lp3[0, want_tok].item(), abs = 1e-5)
+
+    # A ranked head's round takes the full head when a row on the accepted path is uncertain, and only then.
+    monkeypatch.setattr(inference, "_ranked_head_fallback", lambda *a: mx.array([2, 0, 3, want_tok], mx.uint32))
+    other = (want_tok + 1) % 4
+    for picks, uncertain, fell_back in (([2, 0, 3, other], [0, 0, 0, 1], 1), ([4, 0, 3, want_tok], [1, 0, 0, 0], 1),
+                                        ([2, 0, 3, want_tok], [0, 1, 0, 0], 0)):
+        discarded.clear()
+        taken, row = run_round(diff_seed, ranked = (picks, uncertain))
+        assert taken == [2, 3, want_tok] and len(discarded) == fell_back, uncertain
+        assert [getattr(row.draft, name) is None for name in ahead] == [bool(fell_back)] * 3, uncertain
 
     # Stop token, reply end (max_tokens), and seed=None.
     stop_taken, stop_row = run_round(diff_seed, stop = frozenset({3}))
@@ -8175,3 +8282,185 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
                 with patch.object(I, "sparse_drafter", lambda model, target, draft: I._SparseDrafter(model, target, draft, ())):
                     loaded = S._built(S.ContextDrafter, companion, lm)
                 assert loaded.attention_tree and loaded.trained_depth == size - 1 and loaded.tree_widths == offered
+
+
+def test_ranked_head_exact_bounds_and_lifecycle():
+    import gc, weakref
+    import mlx.nn as nn
+    import numpy as np
+    from unsloth_zoo.mlx import inference as I, matmul, nax, speculative as S
+
+    assert matmul.ranked_head_supported(256, 256, 64, 8, "affine", mx.bfloat16) == nax.nax_available()
+    assert not matmul.ranked_head_supported(256, 256, 64, 4, "affine", mx.bfloat16)
+    assert not matmul.ranked_head_supported(256, 18 * 64, 64, 8, "affine", mx.bfloat16)   # its full head adds the bias otherwise
+    positions = mx.array([-1, 0, 1, 7, 2 ** 31 - 2], mx.int32)
+    for seed in (0, 37, 2 ** 64 - 1):
+        assert mx.array_equal(S._ranked_position_keys(seed, positions), S._position_keys(seed, positions)).item(), seed
+    if not nax.nax_available():
+        return
+
+    N, K = 4096, 256
+    key = mx.random.key(0)
+    dense = mx.random.normal((N, K), key=key).astype(mx.bfloat16) * 0.25
+    boost = mx.array(np.linspace(0.0, 1.5, 24, dtype=np.float32), mx.bfloat16)[:, None]
+    dense = mx.concatenate([dense[:-24], dense[-24:] + boost], axis=0)
+    w, scales, biases = mx.quantize(dense, group_size=64, bits=8)
+    mx.eval(w, scales, biases)
+    planes = matmul.ranked_head_build(w, scales, biases, group_size=64)
+
+    settled, compiled = {}, set()
+    I._RANKED_HEAD_SEEN.clear()
+
+    def check_case(x, *, top_k, temperature, top_p=1.0, min_p=0.0, seed=1, seeds=None, force_fallback=False):
+        keys = None if temperature == 0 else S._position_keys(seed, mx.arange(x.shape[0], dtype=mx.int32))
+        ref_logits = matmul.lane_qmm(x, w, scales, biases, 64, 8, output_dtype=mx.float32)
+        ref = (mx.argmax(ref_logits - mx.logsumexp(ref_logits, axis=-1, keepdims=True), axis=-1).astype(mx.uint32)
+               if temperature == 0
+               else I._sampled_top_k_logits(ref_logits, keys, top_k, temperature, top_p, min_p,
+                                            norm=mx.logsumexp(ref_logits, axis=-1))[0])
+        tok, unc = matmul.ranked_head_draw(x, *planes, top_k=top_k, temperature=temperature,
+                                           top_p=top_p, min_p=min_p, keys=keys, seed_tokens=seeds,
+                                           group_size=64, force_fallback=force_fallback)
+        mx.eval(ref, tok, unc)
+        got, u = tok.tolist(), unc.tolist()
+        settled[top_k] = settled.get(top_k, 0) + len(u) - sum(u)
+        if any(u):
+            req = I._RankedHeadRequest(top_k, temperature, top_p, min_p, keys, seeds, [], force_fallback)
+            fb_head = type("_H", (dict,), {"group_size": 64, "bits": 8})(weight=w, scales=scales, biases=biases)
+            I._ranked_head_first_use("draw", x, fb_head, req)   # the round's own kernels came first
+            work = I.first_use_work()
+            fb = I._ranked_head_fallback(fb_head, x, req, keys)
+            kernels = (x.shape[0], top_k, 0 < top_p < 1, min_p > 0)   # only the round that compiles them is no price
+            assert I.first_use_work() - work == (kernels not in compiled)
+            compiled.add(kernels)
+            mx.eval(fb)
+            for idx, flag in enumerate(u):
+                if flag:
+                    got[idx] = fb[idx].item()
+        assert got == ref.tolist()
+        return u
+
+    for rows in (3, 5, 8):
+        x = mx.random.normal((rows, K), key=mx.random.key(10 + rows)).astype(mx.bfloat16)
+        hi_seeds = mx.arange(N - 24, N, dtype=mx.uint32)
+        for seeds in (hi_seeds, None):   # clear winners, settled without the full head
+            assert not any(check_case(x, top_k=0, temperature=0.0, seeds=seeds))
+        for seed in (1, 17, 99):
+            for k, temp, tp, mp in ((20, 1.0, 0.95, 0.0), (20, 0.7, 0.80, 0.0), (64, 0.6, 0.95, 0.0), (20, 1.0, 0.95, 0.05),
+                                    (20, 1.0, 1.0, 0.0), (1, 1.0, 0.95, 0.0)):
+                check_case(x, top_k=k, temperature=temp, top_p=tp, min_p=mp, seed=seed, seeds=hi_seeds)
+    assert min(settled[20], settled[64]) > 0
+    x_zero = mx.zeros((3, K), mx.bfloat16)
+    check_case(x_zero, top_k=0, temperature=0.0)
+    check_case(x_zero, top_k=20, temperature=1.0, top_p=0.95, seed=7)
+    u_fb = check_case(mx.ones((5, K), mx.bfloat16), top_k=20, temperature=1.0, top_p=0.95, force_fallback=True)
+    for _ in range(2):
+        check_case(mx.ones((5, K), mx.bfloat16), top_k=20, temperature=1.0, top_p=0.95, min_p=0.05, force_fallback=True)
+    assert all(u_fb)
+
+    # Adversarial 1-ULP bound check: tile 0 unseeded, token 0 saturates Cauchy-Schwarz and ties token 32 (lower id wins).
+    Na, Ga = 2080, 4
+    codes = np.zeros((Na, K), dtype=np.uint8)
+    sc_a = np.zeros((Na, Ga), dtype=np.float32)
+    bi_a = np.zeros((Na, Ga), dtype=np.float32)
+    sc_a[[0, 32, 33]] = 2.0 ** -10
+    sa = mx.array(sc_a, mx.bfloat16)
+    xa = mx.ones((3, K), mx.bfloat16)
+    seeds = mx.arange(32, Na, 32, dtype=mx.uint32)
+    for step, code in enumerate((7, 3)):
+        codes[[0, 32, 33]] = code
+        wa = mx.array(codes).view(mx.uint32)
+        la, ta, norms, source = matmul.ranked_head_build(wa, sa, sa * (-code * 0.5))
+        tok, unc = matmul.ranked_head_draw(xa, la, ta, norms, source, top_k=0, temperature=0.0, seed_tokens=seeds)
+        assert tok.tolist() == [0] * 3 and unc.tolist() == [1] * 3
+        raw = np.float32(16.0 * code * 0.5 * (2.0 ** -10))
+        bad = np.array(norms)
+        bad[step, 0] = np.nextafter(raw, np.float32(0.0))
+        tok, _ = matmul.ranked_head_draw(xa, la, ta, mx.array(bad), source, top_k=0, temperature=0.0, seed_tokens=seeds)
+        assert tok.tolist() == [32] * 3
+
+    # Tokens 18 and 19 tie only once the normalizer is subtracted, right at the top_p cutoff: the full sampler decides.
+    bi_a[:] = 0
+    bi_a[:, 0] = -24
+    bi_a[:21, 0] = [0.5] * 18 + [2.0 ** -24, 0, -8]
+    planes = matmul.ranked_head_build(mx.zeros_like(wa), mx.full(sa.shape, 2.0 ** -20, mx.bfloat16), mx.array(bi_a, mx.bfloat16))
+    x_tie = mx.broadcast_to((mx.arange(K) == 0).astype(mx.bfloat16), (5, K))
+    keys = S._position_keys(37, mx.arange(5, dtype=mx.int32))
+    for tp, want in ((0.95, 1), (0.93, 0)):
+        _, unc = matmul.ranked_head_draw(x_tie, *planes, top_k=20, temperature=1.0, top_p=tp, keys=keys)
+        assert unc.tolist() == [want] * 5, tp
+
+    # Heads whose rounding picks the leader: group sums bf16 parts cannot hold (whole 16s of groups, and a tail),
+    # then code and bias terms that cancel, which leave more rounding the more of them there are.
+    def check_rounding(groups, codes, bias, x):
+        ws = mx.array(codes.reshape(2048, groups * 16, 4)).view(mx.uint32).reshape(2048, groups * 16)
+        ss, bs = mx.full((2048, groups), 2.0 ** -9, mx.bfloat16), mx.array(bias, mx.bfloat16)
+        packed = matmul.ranked_head_build(ws, ss, bs, group_size=64)
+        for rows in (3, 5, 8):
+            xs = mx.broadcast_to(mx.array(x.reshape(-1), mx.bfloat16), (rows, groups * 64))
+            full = mx.argmax(matmul.lane_qmm(xs, ws, ss, bs, 64, 8, output_dtype=mx.float32), axis=-1)
+            tok, unc = matmul.ranked_head_draw(xs, *packed, top_k=0, temperature=0.0)
+            assert all(u or t == want for t, u, want in zip(tok.tolist(), unc.tolist(), full.tolist())), (groups, rows, tok, unc, full)
+
+    for groups, held, lead in ((16, slice(0, 15), 2.0 ** -10), (20, slice(16, 19), 2.0 ** -13)):
+        codes, bias, group = np.zeros((2048, groups, 64), np.uint8), np.full((2048, groups), -0.25, np.float32), np.zeros((groups, 64), np.float32)
+        bias[:2] = 0
+        codes[0, held], bias[0, held], bias[1, -1] = 128, -0.25, lead
+        group[held], group[held, 0], group[held, 1], group[-1, 0] = 1, 2.125, 2.0 ** -11, 1   # a sum of 64.125 + 2^-11
+        check_rounding(groups, codes, bias, group)
+    codes, bias, group = np.zeros((2048, 64, 64), np.uint8), np.full((2048, 64), -1.0, np.float32), np.zeros((64, 64), np.float32)
+    bias[:2] = 0
+    codes[:2, :32], bias[:2, :32], codes[1, 32:, 0] = 128, -0.25, 1
+    group[:32], group[32:, 0] = 1, 2.0 ** -9
+    check_rounding(64, codes, bias, group)
+
+    # Cache builds once and frees its buffers when the head dies.
+    head = nn.QuantizedLinear(K, N, bias=False, group_size=64, bits=8)
+    head.weight, head.scales, head.biases = w, scales, biases
+    first_work = I.first_use_work()
+    held = I._ranked_head_cache(head, N, K)
+    assert held is not None and I.first_use_work() == first_work + 1
+    assert I._ranked_head_cache(head, N, K) is held and I.first_use_work() == first_work + 1
+    head.scales = mx.zeros_like(scales)
+    previous = weakref.ref(head.scales)
+    swapped = I._ranked_head_cache(head, N, K)
+    assert swapped is not held
+    swapped_lead = weakref.ref(swapped[0])
+    del swapped
+    head.scales = scales
+    gc.collect()
+    assert previous() is None and swapped_lead() is None
+    assert "_unsloth_ranked_head_copy" not in vars(head)
+    held = I._ranked_head_cache(head, N, K)
+    ref_lead = weakref.ref(held[0])
+    del held, head
+    gc.collect()
+    assert ref_lead() is None
+
+
+def test_ranked_head_extreme_operands_and_candidate_overflow(monkeypatch):
+    from unsloth_zoo.mlx import matmul, nax
+
+    if not nax.nax_available():
+        return
+    n, k = 4096, 256
+    assert not matmul.ranked_head_supported(n, 512 * 64, 64, 8, "affine", mx.bfloat16)
+    w = mx.full((n, k // 4), 0x08080808, mx.uint32)
+    w[37] = 0x10101010
+    bias = mx.zeros((n, 4), mx.bfloat16)
+    for power in (-40, 40):
+        scale = mx.full(bias.shape, 2.0 ** power, mx.bfloat16)
+        packed = matmul.ranked_head_build(w, scale, bias)
+        x = mx.full((3, k), 2.0 ** -power, mx.bfloat16)
+        tok, unc = matmul.ranked_head_draw(x, *packed, top_k=0, temperature=0.0)
+        assert tok.tolist() == [37] * 3 and not any(unc.tolist())
+        x[1, 3] = 2.0 ** -76
+        x[2, 7] = 2.0 ** 63
+        _, unc = matmul.ranked_head_draw(x, *packed, top_k=0, temperature=0.0)
+        assert unc.tolist() == [0, 1, 1]
+    assert matmul.ranked_head_build(w, mx.full(scale.shape, 2.0 ** -76, mx.bfloat16), bias) is None
+    assert matmul.ranked_head_build(w, scale, mx.full(bias.shape, 2.0 ** 63, mx.bfloat16)) is None
+    monkeypatch.setattr(matmul, "_RANKED_HEAD_MAX_TRIP", 1)
+    # Keep the unique winner even if the queue is silently truncated.
+    _, unc = matmul.ranked_head_draw(mx.ones_like(x), *packed, top_k=0, temperature=0.0, seed_tokens=mx.array([37]))
+    assert unc.tolist() == [1] * 3

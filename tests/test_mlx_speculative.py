@@ -2246,6 +2246,59 @@ def test_a_temperature_whose_scores_overflow_drafts_without_noise():
     assert noise(0.5) == (1, 2, 2.0, 0.25, 9) and noise(1e-40) is None
 
 
+def test_the_ranked_head_leaves_extreme_sampling_to_the_sampler(monkeypatch):
+    monkeypatch.setattr(I, "_fast_verify_held", lambda model: True)
+    monkeypatch.setattr(S.mx.metal, "is_available", lambda: True)
+    engine = SimpleNamespace(_invariant = True, lm = None)
+    drafted = SimpleNamespace(seed_tokens = None, tokens = S.mx.array([1, 2]), block = SimpleNamespace(depth = S.mx.array([0, 1])))
+
+    def served(**changed):
+        sample = SimpleNamespace(**{"temperature": 1.0, "top_k": 20, "top_p": 0.95, "min_p": 0.0, "seed": 3, **changed})
+        row = SimpleNamespace(processors = None, scores = None, greedy = False, normalizes = True, sample = sample, emitted = 0)
+        return S.SpeculativeEngine._ranked_head_request(engine, row, drafted) is not None
+
+    assert served() and served(top_p = 0) and served(top_p = 1.0)
+    for changed in ({"temperature": 1e-40}, {"temperature": 1e38}, {"top_k": 0}, {"top_k": 65}, {"top_p": 1e-46}, {"top_p": 1 - 1e-8}):
+        assert not served(**changed), changed
+    greedy = SimpleNamespace(processors = None, scores = None, greedy = True, normalizes = True)
+    for shortlist, asked in ((None, False), ("1", False), ("0", True)):   # greedy rounds keep the cheaper shortlist while it is on
+        monkeypatch.delenv("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", raising = False)
+        if shortlist:
+            monkeypatch.setenv("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", shortlist)
+        assert (S.SpeculativeEngine._ranked_head_request(engine, greedy, drafted) is not None) == asked, shortlist
+
+
+@pytest.mark.parametrize("widths, outcome, pinned", [
+    ((4, 6), [[1]], [4, 6]), ((4, 6), None, [4]), ((4, 6), RuntimeError("no such kernel"), [4]),
+    ((4, 6), ValueError("no such kernel in this threadgroup size"), [4]),
+    ((4, 6), RuntimeError("[METAL] Command buffer execution failed: GPU Timeout"), [4]), ((), [[1]], [])])
+@pytest.mark.parametrize("sized", [True, False])
+def test_warming_the_ranked_head_leaves_the_greedy_setup_alone(monkeypatch, widths, outcome, pinned, sized):
+    work = {4: 1.0, 6: 1.1, 8: 1.2}
+    drafter = SimpleNamespace(tree_budget = S._tree_budgets(SizedTreeBudget, work) if sized else S._tree_budgets(S.TreeBudget, work, chain_work = {2: 1.0}))
+    engine, budget, rounds, added = _attention_steps(drafter), drafter.tree_budget, [], []
+    engine._invariant, engine._rows[0].draft, engine.add = True, SimpleNamespace(ready = True, tree_rows = 0), added.append
+    refused = []
+    monkeypatch.setattr(I, "ranked_head_widths", lambda lm, offered: widths)
+    monkeypatch.setattr(I, "refuse_ranked_head", refused.append)
+    monkeypatch.setattr(S.mx, "synchronize", lambda *_: None)
+
+    def run(plan, states):
+        trial = drafter.tree_budget
+        rounds.append(trial.pinned)
+        assert plan.tree == engine._rows[0].draft.tree_rows == (8 if sized else trial.pinned) and trial not in (budget, budget.sampled)
+        trial.observe(trial.pinned, (), *(() if sized else (0,)), 9.0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+    engine._round = run
+    with pytest.raises(RuntimeError, match = "GPU Timeout") if "Command buffer" in str(outcome) else nullcontext():
+        S._warm_ranked_head(engine, drafter, lambda: "its own row")
+    assert rounds == pinned and added == ["its own row"] * bool(widths) and drafter.tree_budget is budget
+    assert refused == [engine.lm] * ("no such kernel" in str(outcome))
+    assert not any(n for kind in (budget, budget.sampled) for n in (kind.samples.values() if sized else (e.count for e in kind._tree_cycles.values())))
+
+
 def test_sampled_and_greedy_replies_size_their_trees_apart():
     drafter = object.__new__(S.ContextDrafter)
     drafter.tree_budget = budget = S._tree_budgets(S.SizedTreeBudget, {3: 1.0, 8: 1.3})

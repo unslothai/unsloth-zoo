@@ -1917,6 +1917,36 @@ def _position_keys(seed: int, positions: mx.array) -> mx.array:
     return mx.stack([(x >> u64(32)).astype(mx.uint32), x.astype(mx.uint32)], axis = -1)
 
 
+@functools.cache
+def _ranked_position_keys_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_ranked_position_keys",
+        input_names = ["positions", "seed"],
+        output_names = ["keys"],
+        source = """
+            const uint i = thread_position_in_grid.x;
+            if (i >= uint(positions_shape[0])) return;
+            ulong x = seed + (ulong(positions[i]) + 1ul) * 0x9E3779B97F4A7C15ul;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ul;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBul;
+            x ^= x >> 31;
+            keys[i * 2u] = uint(x >> 32);
+            keys[i * 2u + 1u] = uint(x);
+        """,
+    )
+
+
+def _ranked_position_keys(seed: int, positions: mx.array) -> mx.array:
+    if mx.default_device() != mx.gpu:
+        return _position_keys(seed, positions)
+    keys, = _ranked_position_keys_kernel()(
+        inputs = [positions, mx.array(np.uint64(seed & _U64))],
+        grid = (positions.size, 1, 1), threadgroup = (32, 1, 1),
+        output_shapes = [(positions.size, 2)], output_dtypes = [mx.uint32],
+    )
+    return keys
+
+
 class _RowSampler:
     """A draw depends only on logits and (seed, position), so rounds, batching and rejections leave it unchanged."""
 
@@ -3047,9 +3077,31 @@ class SpeculativeEngine:
             return _normalized_tree_argmax(logits)
         return None
 
+    def _ranked_head_request(self, row, drafted):
+        from .inference import _RankedHeadRequest, _fast_verify_held, _verify_shortlist_on
+
+        if (not self._invariant or not _fast_verify_held(self.lm) or row.processors
+                or row.scores is not None or not mx.metal.is_available()):
+            return None
+        seeds = drafted.seed_tokens if drafted.seed_tokens is not None else drafted.tokens
+        if row.greedy and row.normalizes:
+            if _verify_shortlist_on():   # which costs a greedy round less
+                return None
+            return _RankedHeadRequest(0, 0.0, 1.0, 0.0, None, seeds, [])
+        top_p = row.sample.top_p
+        if (1e-30 <= row.sample.temperature <= 1e30 and 0 < row.sample.top_k <= 64
+                and not 0 < top_p < 1e-30 and not 1 - 1e-6 < top_p < 1):
+            keys = _ranked_position_keys(row.sample.seed, row.emitted + drafted.block.depth)
+            return _RankedHeadRequest(row.sample.top_k, row.sample.temperature, top_p,
+                                      row.sample.min_p, keys, seeds, [])
+        return None
+
     def _tree_round(self, plan: RoundPlan, states: list[RowState]) -> list[list[int]]:
         """A round verifying a best-first tree as one block: the emitted tokens are the target's along the branch it agrees with."""
-        from .inference import _defer_gdn_replay, draft_tree_accept, first_use_work, tree_commit, tree_index_rows
+        from .inference import (
+            _defer_gdn_replay, _ranked_head_fallback, _ranked_head_verify, draft_tree_accept, first_use_work,
+            tree_commit, tree_index_rows,
+        )
 
         row, draft = self._rows[0], self._rows[0].draft
         deferred = self.__dict__.get("_deferred")
@@ -3073,9 +3125,12 @@ class SpeculativeEngine:
                 sized.append(budget.size([(math.exp(score) if depth <= room else 0.0, depth) for score, depth in nodes]))
                 return sized[-1]
             mx.async_eval(tree.tokens)
+        with mx.stream(self._stream):
+            ranked_req = self._ranked_head_request(row, drafted)
+
         def verify():
             nonlocal transaction, plan, tree
-            with mx.stream(self._stream), _defer_gdn_replay(deferred):
+            with mx.stream(self._stream), _defer_gdn_replay(deferred), _ranked_head_verify(ranked_req):
                 logits, hidden, transaction = self._verify_tree(tree.tokens[None], tree.block, size if sizes else None)
             if sizes:
                 if not sized:   # a verify that asked for no size took every row
@@ -3094,27 +3149,37 @@ class SpeculativeEngine:
             if attention_only:
                 logits, hidden = verify()
             with mx.stream(self._stream):
-                tree_logits = logits.squeeze(0)
-                target = self._greedy_tree_target(row, tree_logits)
-                if target is None:
-                    # Siblings share a position, so a seed keeps the text that one-token steps draw.
-                    positions = row.emitted if row.sample.temperature == 0 else row.emitted + tree.block.depth
-                    fast = None if row.processors else row.sample.draw_from_logits(tree_logits, positions)
-                    if fast is not None:
-                        target, scores = fast[0], None if row.scores is None else fast[1]
-                    else:
-                        if row.processors:
-                            # Off the drafted arrays, which the verify already waits on: a slice would be a new op behind it.
-                            mx.eval(drafted.tokens, drafted.parent)
-                            n = tree.tokens.size
-                            logprobs = row.tree_logprobs(tree_logits, drafted.tokens.tolist()[:n], drafted.parent.tolist()[:n])
-                        else:
-                            logprobs = row.logprobs(tree_logits)
-                        target, scores = row.draw(logprobs, positions)
-                else:
+                ranked_hit = ranked_req.out[0] if ranked_req is not None and ranked_req.out else None
+                path_unc = None
+                if ranked_hit is not None:
+                    target, unc, flat_x, base_head, used_keys = ranked_hit
                     scores = None
+                else:
+                    tree_logits = logits.squeeze(0)
+                    target = self._greedy_tree_target(row, tree_logits)
+                    if target is None:
+                        # Siblings share a position, so a seed keeps the text that one-token steps draw.
+                        positions = row.emitted if row.sample.temperature == 0 else row.emitted + tree.block.depth
+                        fast = None if row.processors else row.sample.draw_from_logits(tree_logits, positions)
+                        if fast is not None:
+                            target, scores = fast[0], None if row.scores is None else fast[1]
+                        else:
+                            if row.processors:
+                                # Off the drafted arrays, which the verify already waits on: a slice would be a new op behind it.
+                                mx.eval(drafted.tokens, drafted.parent)
+                                n = tree.tokens.size
+                                logprobs = row.tree_logprobs(tree_logits, drafted.tokens.tolist()[:n], drafted.parent.tolist()[:n])
+                            else:
+                                logprobs = row.logprobs(tree_logits)
+                            target, scores = row.draw(logprobs, positions)
+                    else:
+                        scores = None
                 path, walked = draft_tree_accept(tree, target)
-            mx.async_eval(target, path, walked, *([] if scores is None else [scores]))
+                if ranked_hit is not None:
+                    path_unc = mx.any(mx.where(mx.arange(target.size, dtype = mx.int32) <= walked[0],
+                                               mx.take(unc, path, axis = 0) != 0, False))
+            mx.async_eval(target, path, walked, *([] if scores is None else [scores]),
+                          *([] if path_unc is None else [path_unc]))
             with mx.stream(self._stream):
                 tree_hidden = hidden.squeeze(0)
                 extras = {}
@@ -3128,7 +3193,15 @@ class SpeculativeEngine:
             if not self._exact and (index_rows := tree_index_rows(self._cache)):
                 mx.async_eval(index_rows)
             # Full rank, already submitted by the lattice: a prefix slice would queue behind predraft.
-            mx.eval(target, path, walked, drafted.rank, tree.tokens, *([] if scores is None else [scores]))
+            mx.eval(target, path, walked, drafted.rank, tree.tokens, *([] if scores is None else [scores]),
+                    *([] if path_unc is None else [path_unc]))
+            if path_unc is not None and path_unc.item():
+                draft.prefetched = draft.prefetched_confidence = draft.prefetched_tree = None
+                self.drafter.discard(draft)
+                with mx.stream(self._stream):
+                    target = _ranked_head_fallback(base_head, flat_x, ranked_req, used_keys)
+                    path, walked = draft_tree_accept(tree, target)
+                mx.eval(target, path, walked)
             # Read off the evaluated arrays: indexing one first would be a new op the host then waits on the GPU for.
             tokens, (count, _) = tree.tokens.tolist(), walked.tolist()
             if tokens[0] != row.pending:
@@ -5075,6 +5148,36 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
         drafter.tree_budget = _tree_budgets(TreeBudget, prior_work, chain_work = chain_work, trained_rows = trained + 1)
 
 
+def _warm_ranked_head(engine: SpeculativeEngine, drafter: ContextDrafter, row: Callable[[], EngineRow]) -> None:
+    """Builds the ranked head's copy and kernels, which greedy rounds leave to the shortlist, so no sampled reply waits for them."""
+    from .inference import _unless_failed_buffer, ranked_head_widths, refuse_ranked_head
+
+    budget = drafter.tree_budget
+    if not engine._invariant or budget is None:
+        return
+    sized = isinstance(budget, SizedTreeBudget)
+    works = (budget.prior_work,) if sized else (budget.tree_work, budget.chain_work, budget.trained_rows)
+    trial, widest = type(budget)(*works), max(works[0])
+    trial.calibration = TreeCalibration(widest - 1)
+    try:
+        if not (widths := ranked_head_widths(engine.lm, works[0])):
+            return
+        drafter.tree_budget = trial
+        engine.add(row())
+        for width in widths:
+            offered = widest if sized else width
+            trial.pinned, engine._rows[0].draft.tree_rows = width, offered
+            plan = RoundPlan("round", rows = (RowPlan("draft", offered - 1),), tree = offered)
+            if engine._round(plan, engine._states()) is None:
+                return
+            mx.synchronize(engine._stream)
+    except (RuntimeError, ValueError) as error:
+        _unless_failed_buffer(error)
+        refuse_ranked_head(engine.lm)   # or the first sampled reply would meet the same error
+    finally:
+        drafter.tree_budget = budget
+
+
 def _warm_draft_depths(drafter: ContextDrafter, prompt: list[int], hidden: mx.array, pending: int,
                        widest: int) -> None:
     context = hidden[:, -1:]
@@ -5114,16 +5217,27 @@ def warm_speculative_rounds(model) -> None:
             engine = SpeculativeEngine(model, DraftController(max_depth = drafter.max_depth), drafter, logprobs = True)
             if not (engine._invariant or getattr(drafter, "attention_tree", False)):
                 return
-        prompt, cache = list(range(1, _WARM_ROUNDS_PROMPT + 1)), make_prompt_cache(lm)
-        with mx.stream(engine._stream):
-            out = lm(mx.array([prompt]), cache = cache, **_capture(drafter))
-            hidden = _features(drafter, out)
+        prompt = list(range(1, _WARM_ROUNDS_PROMPT + 1))
+
+        def prefilled():
+            cache = make_prompt_cache(lm)
+            with mx.stream(engine._stream):
+                out = lm(mx.array([prompt]), cache = cache, **_capture(drafter))
+                return cache, out, _features(drafter, out)
+        cache, out, hidden = prefilled()
         if widest > trained and not drafter.extension_serves(SimpleNamespace(empty_context = hidden[:, :0]), widest):
             widest = trained
         pending = int(mx.argmax(out.logits[0, -1]).item())
         engine.add(EngineRow(cache, pending, prompt, hidden = hidden, logprobs = False))
         if not engine._exact:   # its chain rounds settle their checks as they serve; a tree's need settling first
             _warm_trees(engine, drafter, work)
+
+            def sampled():
+                cache, _, hidden = prefilled()
+                common = SamplingParams(temperature = 1.0, top_p = 0.95, top_k = 20, seed = 0)
+                return EngineRow(cache, pending, prompt, common, hidden = hidden, logprobs = False)
+            # A row of its own: its rounds would advance the cache, prices and drafts of the greedy one.
+            _warm_ranked_head(SpeculativeEngine(model, DraftController(max_depth = drafter.max_depth), drafter, logprobs = True), drafter, sampled)
             return
         # The normal warm rounds can slice a prefetched trained block and skip building the tail's shorter drafts.
         with mx.stream(engine._stream):
