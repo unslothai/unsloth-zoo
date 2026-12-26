@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""GGUF export on Windows: the converter and llama-quantize keep the fast cores without a visible window."""
-
 import subprocess
 import sys
 import threading
@@ -24,7 +22,6 @@ def no_studio(monkeypatch):
 
 @pytest.fixture
 def asked(no_studio, monkeypatch, tmp_path):
-    """A package laid out as unsloth's, with a helper that collects the id of every program it is asked for."""
     utils = tmp_path / "site" / "studio" / "backend" / "utils"
     utils.mkdir(parents = True)
     for folder in (utils, utils.parent, utils.parent.parent):
@@ -50,14 +47,13 @@ def test_the_program_behind_the_shell_is_reached_once(asked, monkeypatch):
 
 
 def test_the_python_behind_a_virtual_environment_is_reached(asked, monkeypatch, tmp_path):
-    """On Windows its python.exe only starts the real Python, which is what converts."""
     monkeypatch.setattr(L, "IS_WINDOWS", True)
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(tmp_path / "venv")], check = True)
     python = tmp_path / "venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     run = L._run_at_full_speed([str(python), "-c", SLEEP], check = True, stdout = subprocess.PIPE, text = True)
     assert int(run.stdout.split()[0]) in asked
     if sys.platform == "win32":
-        assert len(asked) >= 2  # the launcher and the real one
+        assert len(asked) >= 2
 
 
 def test_programs_that_ran_before_are_left_alone(asked, monkeypatch):
@@ -84,7 +80,6 @@ def test_errors_and_other_systems_are_as_before(asked, monkeypatch):
 
 
 def test_a_slow_first_import_misses_no_program(asked, monkeypatch, tmp_path):
-    """The program starts beside the import of the helper."""
     monkeypatch.setattr(L, "IS_WINDOWS", True)
     for name in [name for name in sys.modules if name.split(".")[0] == "studio"]:
         del sys.modules[name]

@@ -217,15 +217,15 @@ IS_WINDOWS = sys.platform == "win32"
 
 
 def _full_speed_for_children(stop, started):
-    """llama-quantize is a grandchild (cmd.exe starts it), and Windows' power throttling is set per process."""
+    """llama-quantize is a grandchild (cmd.exe starts it); power throttling is per process."""
     try:
-        # Looked up before the import, which would run a user's own studio.py.
+        # find_spec, not import: importing would run a user's own studio.py.
         folder = importlib.util.find_spec("studio").submodule_search_locations[0]
         if not os.path.isfile(os.path.join(folder, "backend", "utils", "windows_power.py")):
             return
         from studio.backend.utils.windows_power import full_speed_without_window
     except Exception:
-        return  # unsloth without this helper
+        return
     seen = set()
     for wait in (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2):
         if stop.wait(wait):
@@ -240,7 +240,6 @@ def _full_speed_for_children(stop, started):
 
 
 def _run_at_full_speed(command, **kwargs):
-    """subprocess.run. On Windows a program that Studio starts without a window would run on the slow cores."""
     if not IS_WINDOWS:
         return subprocess.run(command, **kwargs)
     stop = threading.Event()
