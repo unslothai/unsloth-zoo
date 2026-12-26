@@ -215,6 +215,38 @@ IS_COLAB_ENVIRONMENT  = _is_colab_environment()
 IS_KAGGLE_ENVIRONMENT = _is_kaggle_environment()
 IS_WINDOWS = sys.platform == "win32"
 
+
+def _full_speed_for_children(stop):
+    """llama-quantize is a grandchild (cmd.exe starts it), and Windows' power throttling is set per process."""
+    try:
+        from studio.backend.utils.windows_power import full_speed_without_window
+    except ImportError:
+        return  # unsloth without this helper
+    seen = set()
+    started = time.time() - 1
+    for wait in (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2):
+        if stop.wait(wait):
+            return
+        try:
+            for child in psutil.Process().children(recursive = True):
+                if child.pid not in seen and child.create_time() >= started:
+                    seen.add(child.pid)
+                    full_speed_without_window(child.pid)
+        except psutil.Error:
+            pass
+
+
+def _run_at_full_speed(command, **kwargs):
+    """subprocess.run. On Windows a program that Studio starts without a window would run on the slow cores."""
+    if not IS_WINDOWS:
+        return subprocess.run(command, **kwargs)
+    stop = threading.Event()
+    threading.Thread(target = _full_speed_for_children, args = (stop,), daemon = True).start()
+    try:
+        return subprocess.run(command, **kwargs)
+    finally:
+        stop.set()
+
 # Not moved on Kaggle: home sits on the same large overlay as /tmp, and only /kaggle/working is small.
 UNSLOTH_HOME = os.path.join(str(Path.home()), ".unsloth")
 LLAMA_CPP_DEFAULT_DIR = os.environ.get(
@@ -6166,13 +6198,13 @@ def convert_to_gguf(
             try:
                 # encoding/errors pinned so non-UTF8 output never crashes decoding.
                 if print_output:
-                    result = subprocess.run(command, shell=False, check=True,
+                    result = _run_at_full_speed(command, shell=False, check=True,
                                           encoding="utf-8", errors="replace",
                                           env=_converter_child_env(_gguf_py_pin),
                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                     print(result.stdout)
                 else:
-                    subprocess.run(command, shell=False, check=True,
+                    _run_at_full_speed(command, shell=False, check=True,
                                    encoding="utf-8", errors="replace",
                                    env=_converter_child_env(_gguf_py_pin),
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -6558,12 +6590,12 @@ def quantize_gguf(
     while True:
         try:
             if print_output:
-                result = subprocess.run(command, shell=True, check=True, env=child_env,
+                result = _run_at_full_speed(command, shell=True, check=True, env=child_env,
                                       encoding="utf-8", errors="replace",
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 print(result.stdout)
             else:
-                subprocess.run(command, shell=True, check=True, env=child_env,
+                _run_at_full_speed(command, shell=True, check=True, env=child_env,
                                encoding="utf-8", errors="replace",
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             break
