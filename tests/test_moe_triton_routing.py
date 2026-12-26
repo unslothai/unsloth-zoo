@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""moe_routing_triton vs the torch routing path, bit for bit: sizes, sync-free, graphs, compile, fallbacks. GPU only."""
 import importlib
 import importlib.util
 import os
@@ -36,7 +22,6 @@ def _load_module():
     name = "unsloth_zoo.temporary_patches.moe_routing_triton"
     if name in sys.modules:
         return sys.modules[name]
-    # Standalone: load the file itself so the package's heavy imports are not needed.
     name = "_unsloth_moe_routing_triton_test"
     if name in sys.modules:
         return sys.modules[name]
@@ -89,7 +74,7 @@ def test_matches_stable_argsort(E, k, dist):
         ids = _ids(T, k, E, dist, gen)
         for t in (ids, ids.to(torch.int32)):
             _check(t, E)
-            # Force the three-kernel path with tiny blocks: every block boundary case.
+            # Tiny blocks force the three-kernel path.
             _check(t, E, single_block_max = 0, block = 16)
 
 
@@ -110,11 +95,11 @@ def test_non_contiguous(T):
     E, k = 64, 6
     wide = _ids(T, 2 * k, E, "random", gen)
     for t in (
-        wide[:, ::2],                               # strided columns
-        wide[:, :k],                                # sliced, row stride 2k
-        _ids(k, T, E, "random", gen).t(),           # transposed storage
+        wide[:, ::2],
+        wide[:, :k],
+        _ids(k, T, E, "random", gen).t(),
         wide.to(torch.int32)[:, 1::2],
-        _ids(T * k, 1, E, "random", gen).view(-1),  # 1-D input
+        _ids(T * k, 1, E, "random", gen).view(-1),
     ):
         assert T == 1 or not t.is_contiguous() or t.dim() == 1
         _check(t, E)
@@ -171,7 +156,7 @@ def test_cuda_graph_capture_replay():
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            mrt.moe_routing_sort(static, E)   # warm on the side stream
+            mrt.moe_routing_sort(static, E)
             with torch.cuda.graph(graph, stream = stream):
                 outs = mrt.moe_routing_sort(static, E)
         torch.cuda.current_stream().wait_stream(stream)
@@ -239,7 +224,7 @@ def test_first_call_verification_disables_on_mismatch(monkeypatch):
 
     def wrong(ids, E, **kw):
         counts, order, offsets = real(ids, E, **kw)
-        return counts, order.flip(0), offsets   # a plausible but wrong permutation
+        return counts, order.flip(0), offsets
     monkeypatch.setattr(mrt, "_launch", wrong)
     monkeypatch.setattr(mrt, "_VERIFIED", {})
     monkeypatch.setattr(mrt, "_DISABLED_REASON", None)
@@ -288,7 +273,7 @@ def _compiled_variants(kernel):
 
 
 def _clear_compiled(kernel):
-    # Earlier tests in this file may already have compiled every tile size: start empty.
+    # Earlier tests may have compiled every tile size: start empty.
     caches = getattr(kernel, "device_caches", None)
     if caches is not None:
         for v in caches.values():
@@ -298,7 +283,7 @@ def _clear_compiled(kernel):
             v.clear()
 
 
-# Bounds are Triton's 16-byte pointer-alignment specializations of the scratch slices; scatter reads two, whose alignment follows block count mod 4 and mod 2.
+# Bounds are Triton's 16-byte pointer-alignment specializations; scatter reads two scratch slices.
 @pytest.mark.parametrize("name, bound", [("_route_scan_kernel", 2), ("_route_hist_kernel", 2), ("_route_scatter_kernel", 4)])
 def test_kernels_compile_once_across_token_counts(name, bound):
     # Token counts change every training step (9 NB values, 16 to 512 blocks); only per-model top-k and experts are

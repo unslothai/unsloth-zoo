@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Unsloth's NF4 kernels for vLLM's bitsandbytes 4-bit layers, in a custom op that torch.compile keeps opaque."""
 
@@ -24,7 +11,7 @@ from unsloth_zoo.rocm_build import is_rocm_torch
 
 __all__ = ["apply_nf4", "STATS"]
 
-_GEMV, _GEMV_WIDE, _DEQUANT = 1, 2, 3
+_GEMV, _GEMV_WIDE, _DEQUANT, _ONE_LAUNCH = 1, 2, 3, 4
 
 
 def _gemv_k_waste(K):
@@ -50,14 +37,79 @@ def _a100_route(N, K, M):
     return None
 
 
+_ROWS = (1, 2, 4, 8, 16)
+# Per _ROWS entry on RTX 4090, keyed (N, K): kernel taking <= 0.97x of bitsandbytes 0.49.2's time, else 0.
+_RTX_4090_KERNELS = {
+    (4096, 4096): (0, 1, 1, 2, 3),
+    (1024, 4096): (1, 1, 1, 1, 3),
+    (14336, 4096): (0, 1, 1, 2, 0),
+    (4096, 14336): (0, 1, 1, 2, 0),
+    (12288, 4096): (0, 1, 1, 2, 0),
+    (4096, 12288): (0, 1, 1, 2, 0),
+    (2048, 2048): (0, 1, 1, 2, 2),
+    (256, 2048): (1, 1, 1, 1, 2),
+    (11008, 2048): (0, 1, 1, 2, 3),
+    (2048, 11008): (0, 1, 1, 2, 3),
+    (5120, 5120): (0, 0, 1, 2, 3),
+    (1280, 5120): (0, 1, 1, 2, 3),
+    (17920, 5120): (0, 0, 1, 2, 0),
+    (5120, 17920): (1, 1, 1, 2, 0),
+    (3584, 3584): (0, 1, 1, 2, 3),
+    (512, 3584): (1, 1, 1, 1, 2),
+    (18944, 3584): (0, 1, 1, 2, 0),
+    (3584, 18944): (0, 1, 1, 2, 0),
+    (4096, 2560): (0, 0, 1, 2, 3),
+    (1024, 2560): (0, 1, 1, 1, 0),
+    (2560, 4096): (0, 0, 0, 1, 3),
+    (9728, 2560): (0, 0, 0, 3, 0),
+    (2560, 9728): (0, 1, 0, 1, 3),
+    (3072, 3072): (0, 0, 0, 2, 3),
+    (1024, 3072): (1, 1, 1, 1, 0),
+    (3072, 8192): (0, 0, 1, 1, 3),
+    (2304, 2304): (0, 0, 0, 0, 2),
+    (1024, 2304): (0, 1, 1, 1, 2),
+    (9216, 2304): (0, 0, 0, 3, 3),
+    (2304, 9216): (0, 0, 0, 1, 3),
+    (1536, 1536): (1, 1, 1, 2, 2),
+    (256, 1536): (1, 1, 1, 1, 2),
+    (8960, 1536): (1, 1, 1, 3, 3),
+    (1536, 8960): (0, 1, 1, 2, 3),
+    (6144, 6144): (0, 0, 1, 2, 3),
+    (1024, 6144): (1, 1, 1, 1, 3),
+    (16384, 6144): (0, 1, 1, 2, 0),
+    (6144, 16384): (0, 0, 1, 2, 0),
+}
+
+
+def _rtx_4090_route(N, K, M):
+    """No simple rule kept every measured shape ahead of bitsandbytes, hence this table."""
+    kernels = _RTX_4090_KERNELS.get((N, K))
+    return (kernels[_ROWS.index(M)] or None) if kernels and M in _ROWS else None
+
+
+def _one_launch_route(N, K, M):
+    """Ahead of bitsandbytes at 1 to 32 rows on a T4 and an RTX 5060 Ti, whole answers of Llama-3.2-3B."""
+    return _ONE_LAUNCH if M <= 32 and _base_linear() else None
+
+
+def _card_route(name):
+    if name in _CARD_ROUTES:
+        return _CARD_ROUTES[name]
+    # Professional cards of the same chips are not measured.
+    return _one_launch_route if name == "Tesla T4" or name.startswith("NVIDIA GeForce RTX 50") else None
+
+
 _ARCH_ROUTES = {(8, 0): _a100_route}
 _FORCE_ARCH = (8, 0)
+# By full name: an L4 or a smaller RTX 40 shares the architecture, not the speeds.
+_CARD_ROUTES = {"NVIDIA GeForce RTX 4090": _rtx_4090_route}
 # Calls per kernel, counted in eager Python (CUDA graph captures count once, replays do not).
-STATS = {"gemv": 0, "dequant": 0, "bnb": 0}
+STATS = {"gemv": 0, "dequant": 0, "one_launch": 0, "bnb": 0}
 
 _OP = None
 _OP_ERROR = None
 _KERNELS = None
+_BASE_LINEAR = None
 _DEVICE_ROUTES = {}
 _SHAPE_ROUTES = {}
 
@@ -97,6 +149,16 @@ def _load_kernels():
     return _KERNELS
 
 
+def _base_linear():
+    global _BASE_LINEAR
+    if _BASE_LINEAR is None:
+        try:
+            from unsloth.kernels.nf4_lora_rows_cuda import nf4_base_linear as _BASE_LINEAR
+        except Exception:  # an older unsloth beside this zoo
+            _BASE_LINEAR = False
+    return _BASE_LINEAR
+
+
 def _route(device):
     index = device.index
     route = _DEVICE_ROUTES.get(index, 0)
@@ -104,11 +166,13 @@ def _route(device):
         route = None
         env = _env()
         if env != "0" and device.type == "cuda" and _load_kernels():
+            arch = name = None
             try:
                 arch = torch.cuda.get_device_capability(device)
+                name = torch.cuda.get_device_name(device)
             except Exception:
-                arch = None
-            route = _ARCH_ROUTES.get(_FORCE_ARCH if env == "1" else arch)
+                pass
+            route = _ARCH_ROUTES.get(_FORCE_ARCH if env == "1" else arch) or _card_route(name or "")
         _DEVICE_ROUTES[index] = route
     return route
 
@@ -131,10 +195,15 @@ def _shard_ok(qs, W, x, unpack):
 
 def _run_kernel(kind, kernels, x, W, qs, view, M, size):
     gemv_nf4, gemv_nf4_rows, fast_dequantize, unpack = kernels
+    if kind == _ONE_LAUNCH:
+        if _base_linear()(x, W, qs, view) is None:
+            return False
+        STATS["one_launch"] += 1
+        return True
     if kind == _DEQUANT:
         torch.mm(x, fast_dequantize(W, qs).t(), out = view)
         STATS["dequant"] += 1
-        return
+        return True
     absmax, shape, dtype, blocksize, code, code2, absmax2, offset, blocksize2 = unpack(qs)
     if M == 1:
         gemv_nf4(
@@ -147,6 +216,7 @@ def _run_kernel(kind, kernels, x, W, qs, view, M, size):
             view.unsqueeze(1), max_rows = M if kind == _GEMV_WIDE else None,
         )
     STATS["gemv"] += 1
+    return True
 
 
 def _apply_nf4(x: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, out: torch.Tensor) -> None:
@@ -175,7 +245,8 @@ def _apply_nf4(x: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, out
                 kind = None
         if kind is not None:
             try:
-                _run_kernel(kind, kernels, x, W, qs, out[:, current : current + size], M, size)
+                if not _run_kernel(kind, kernels, x, W, qs, out[:, current : current + size], M, size):
+                    kind = None
             except Exception as error:
                 if isinstance(error, torch.cuda.OutOfMemoryError):
                     raise

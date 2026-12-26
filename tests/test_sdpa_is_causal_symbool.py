@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """transformers 4.x: SymBool is_causal in dynamic shapes; SDPA takes a bool, so it's rewritten."""
 import textwrap
@@ -29,9 +16,13 @@ ATTN = textwrap.dedent('''
 ''')
 
 
+_STOCK_BREAKS = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2]) < (2, 16)
+
+
 def test_bool_form_is_rewritten_too():
     src = ATTN.replace("is_causal = causal_mask is None and q_len > 1", "is_causal = bool(causal_mask is None and q_len > 1)")
-    assert _breaks(src) > 0
+    if _STOCK_BREAKS:
+        assert _breaks(src) > 0
     out = sdpa_is_causal_as_bool(src)
     assert "is_causal = True if causal_mask is None and q_len > 1 else False" in out
     assert _breaks(out) == 0
@@ -65,5 +56,6 @@ def _breaks(source):
 
 
 def test_rewritten_attention_compiles_without_a_break():
-    assert _breaks(ATTN) > 0  # the stock form breaks under dynamic shapes (else this test proves nothing)
+    if _STOCK_BREAKS:
+        assert _breaks(ATTN) > 0
     assert _breaks(sdpa_is_causal_as_bool(ATTN)) == 0

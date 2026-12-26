@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A heterogeneous config must not break the dtype walk in patch_model_and_tokenizer: transformers
-5.15 raises AmbiguousGlobalPerLayerAttributeError, which getattr's default does not catch."""
-
 import sys
 import types
 
@@ -12,11 +9,10 @@ import torch
 
 
 class AmbiguousGlobalPerLayerAttributeError(Exception):
-    """Stands in for the transformers exception; deliberately not an AttributeError, so the getattr default in the walk does not catch it."""
+    """Deliberately not an AttributeError, so getattr's default does not catch it."""
 
 
 class _HeterogeneousConfig:
-    """Config whose to_dict() lists head_dim (a transformers 5.15 MatFormer shape): a global value is serialised, but reading it raises because it varies per layer."""
 
     def __init__(self, **kw):
         self._data = dict(kw)
@@ -43,7 +39,7 @@ class _HeterogeneousConfig:
 
 
 def _fix_dtype_walk(config, correct_dtype):
-    """Re-expresses the __fix_dtype closure from patch_model_and_tokenizer so it runs without a model; the fix is asserted against the real source separately."""
+    """Copy of the __fix_dtype closure in patch_model_and_tokenizer, so it runs without a model."""
     if not hasattr(config, "to_dict"):
         return
     for key in config.to_dict():
@@ -58,7 +54,6 @@ def _fix_dtype_walk(config, correct_dtype):
 
 
 def test_the_unfixed_walk_dies_on_a_heterogeneous_config():
-    """Reproduces the bug first, so the fix is measured against a failure that genuinely happens rather than against nothing."""
 
     def unfixed(config, correct_dtype):
         if not hasattr(config, "to_dict"):
@@ -75,14 +70,12 @@ def test_the_unfixed_walk_dies_on_a_heterogeneous_config():
 
 
 def test_the_fixed_walk_survives_and_still_corrects_the_dtype():
-    """The walk must both survive and still correct the dtype: skipping it silently would leave the model in bfloat16 on a card without bfloat16 support."""
     config = _HeterogeneousConfig(head_dim = 256, dtype = torch.bfloat16, num_layers = 4)
     _fix_dtype_walk(config, torch.float16)
     assert config.to_dict()["dtype"] is torch.float16
 
 
 def test_a_nested_config_is_still_reached():
-    """The walk must still descend into nested configs; catching around the recursion instead of the read would stop at the first awkward key."""
     inner = _HeterogeneousConfig(dtype = torch.bfloat16)
     outer = _HeterogeneousConfig(head_dim = 256, vision_config = inner, dtype = torch.bfloat16)
     _fix_dtype_walk(outer, torch.float16)
@@ -98,7 +91,6 @@ def test_an_ordinary_config_is_unaffected():
 
 
 def test_the_production_source_guards_the_read_and_not_the_recursion():
-    """Checks the shipped source, not the re-expression: the try must wrap only the getattr, with the recursion outside it, so deeper errors are not swallowed."""
     import inspect
 
     from unsloth_zoo import patching_utils

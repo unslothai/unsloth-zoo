@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
 
@@ -26,8 +13,7 @@ def _qsa_selects_topk():
     return hasattr(modeling, "select_compression_indices")
 
 
-# These paths re-implement the selection-mask QSA of transformers 5.22 - 5.25; on the top-k one (5.26+) Unsloth leaves
-# the indexer and attention stock (test_qwen4_exp_transformers_5_26.py).
+# Covers transformers 5.22 - 5.25 selection-mask QSA, not 5.26+.
 pytestmark = pytest.mark.skipif(_qsa_selects_topk(), reason = "transformers' QSA selects top-k blocks; left stock")
 import torch
 

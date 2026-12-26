@@ -1,136 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Head-aware multi-GPU device map planner.
-
-Why this exists
----------------
-When a quantised causal LM or vision-LM is split over several GPUs, the tail of
-the model (final norm + output head) lands on the *last* card that the layout
-walk touches. Anything that materialises a full-vocabulary logit tensor then has
-to allocate `rows x vocab` on that same card:
-
-* TRL / Unsloth GRPO calls
-  `unsloth_zoo.rl_replacements.chunked_hidden_states_selective_log_softmax`,
-  which builds `chunk_rows x vocab` logits in the compute dtype and then a
-  float32 copy of them.
-* On a 200k-token vocabulary that is hundreds of MB per chunk, on top of the
-  weights already resident on that card.
-
-`device_map="auto"` / `"balanced"` splits the weights *evenly*, so the head's
-card ends up with the same weight load as every other card and no room for the
-logits. `device_map="sequential"` fills greedily, but accelerate only reserves
-`max_layer_size` on GPU 0 (`main_devices = [gpus[0], "cpu"]`), never on the card
-that actually holds the head.
-
-Capping the head's card with `max_memory` does not work either: accelerate's
-allocator never backtracks to an earlier device, so once the capped card is
-full the remaining modules (the head itself, typically) are pushed to `"cpu"` /
-`"disk"`, and bitsandbytes then refuses to load with
-
-    ValueError: Some modules are dispatched on the CPU or the disk.
-
-This module therefore builds an **explicit** `device_map` dict: every split unit
-of the model is named and pinned to a GPU, so accelerate has no freedom to spill.
-
-Core idea
----------
-Reserve headroom on whichever device holds the output head, sized from the real
-vocabulary width and the real per-chunk row count, and hand out the rest of the
-slack as an activation budget for every device (``free_space_policy="balanced"``,
-the default). ``free_space_policy="head_max"`` instead fills the non-head cards as
-far as they go, which maximises head free space but can starve GPU 0.
-
-Caveat, measured: activations follow layers. Moving decoder layers off the head's
-card raises the other card's peak by more than the weight it gained (about
-0.55 GiB per layer for a 4 x 640-token GRPO step on a 30B 4-bit model, against
-about 0.27 GiB saved
-on the head card). On a vision-LM whose GPU 0 also holds the vision tower, the input
-embedding and the generation KV cache, pass ``activation_reserve_bytes`` as a
-per-device mapping built from measurements instead of trusting the equal split.
-
-Formula (see :func:`logit_headroom_bytes`), with ``s = logit dtype itemsize``::
-
-    per_chunk = rows_per_chunk * vocab * (s + 4)          # logits + float32 copy
-              + rows_per_chunk * vocab * s   if logit_scaled      # scaled copy
-              + rows_per_chunk * vocab * s   if softcapped        # tanh temporary
-              + rows_per_chunk * vocab * 4   if temperature != 1  # 2nd fp32 buffer
-              + rows_per_chunk * vocab * 4   if retained_rows      # backward grad buffer
-    retained  = retained_rows  * vocab * (4 + (s if softcapped else 0))
-    headroom  = per_chunk + retained + safety_bytes
-
-* ``rows_per_chunk * vocab * s`` is ``chunk_hidden @ lm_head.T``.
-* ``+ 4`` bytes/element is the ``chunk_logits.to(torch.float32)`` copy, which is
-  live at the same time as the low-precision tensor it was copied from.
-* the scaling term is the out-of-place ``chunk_logits * logit_scale_multiply``
-  (or ``/ logit_scale_divide``), which is live alongside the tensor it reads.
-* the softcap term is the ``logit_softcapping * tanh(x / logit_softcapping)``
-  temporary, which is also the tensor autograd saves for the tanh backward.
-* ``retained_rows`` is the autograd case: when the log-softmax is
-  differentiated, the float32 logits of *every* chunk (plus the saved tanh
-  output when softcapping is on) stay alive until backward, so the retained
-  term scales with ``total_rows``, not with ``rows_per_chunk``. Chunking does
-  not help there. Pass ``retained_rows=0`` for a ``torch.no_grad()`` /
-  reference-model pass.
-
-Usage
------
-    from unsloth_zoo.device_map_planner import plan_device_map_for_pretrained
-
-    plan = plan_device_map_for_pretrained(
-        "unsloth/Qwen3-14B-unsloth-bnb-4bit",
-        max_memory     = {0: "14GiB", 1: "14GiB"},
-        vocab_size     = None,          # read from the config
-        rows_per_chunk = 128,
-        retained_rows  = 0,
-    )
-    if plan is None:                    # single GPU, nothing to plan
-        device_map = "sequential"
-    else:
-        device_map = plan.device_map
-        print(plan.describe())
-
-    model, tok = FastModel.from_pretrained(..., device_map = device_map)
-
-Degradation contract
---------------------
-* 0 or 1 usable GPU  -> returns ``None``; the caller keeps its current
-  behaviour (``"auto"`` / ``"sequential"`` / single device).
-* enough memory      -> a plan that is a strict superset of what
-  ``"sequential"`` would have done, with the head's card deliberately
-  under-filled.
-* not enough memory  -> raises :class:`DeviceMapInfeasible` with the exact
-  numbers. It never silently offloads to CPU or disk.
-
-Model agnostic
---------------
-Nothing here is specific to one architecture:
-
-* split granularity comes from ``model._no_split_modules`` (falling back to a
-  scan of ``nn.ModuleList`` children),
-* the head comes from ``model.get_output_embeddings()`` resolved back to its
-  module name by identity,
-* tied embeddings are detected from the config *and* by parameter identity, and
-  the tied input embedding is pinned to the head's device; any other group of
-  modules sharing a parameter is placed as one unit, since the size table counts
-  a shared tensor once,
-* multimodal projectors / final norms are just ordinary split units and are
-  placed by the same greedy walk; non-text sub-model towers stay on one device
-  (see :func:`_sub_model_towers`).
-"""
+"""Plans an explicit multi-GPU device_map that keeps logit headroom free on the output head's card."""
 
 from __future__ import annotations
 
@@ -138,6 +9,7 @@ import inspect
 import logging
 import os
 import re
+import sys
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
@@ -168,15 +40,8 @@ class _SearchExhausted(Exception):
     """Internal: the bounded exact-packing search hit its node budget."""
 
 
-# --------------------------------------------------------------------------- #
-# logit transform detection
-# --------------------------------------------------------------------------- #
 def _config_attr(holder, name, default = None):
-    """``getattr`` that a hostile config cannot break out of.
-
-    ``getattr``'s default only swallows ``AttributeError``, but a remote-code
-    config can raise anything. Sub-configs left as plain dicts are read as dicts.
-    """
+    """Remote-code configs can raise anything; getattr's default only swallows AttributeError."""
     try:
         if isinstance(holder, Mapping):
             return holder.get(name, default)
@@ -190,12 +55,7 @@ _TEXT_CONFIG_ATTRS = ("text_config", "decoder", "text_encoder")
 
 
 def _model_config(model_or_config):
-    """The config, through the wrappers a training model arrives in.
-
-    ``nn.Module.__getattr__`` resolves submodules, not plain attributes, so DDP
-    and ``torch.compile`` wrappers have no ``.config``; unwrap those two. PEFT
-    already forwards ``config``, and a config itself falls straight through.
-    """
+    """DDP and torch.compile wrappers do not forward .config, so unwrap them; PEFT forwards it."""
     obj = model_or_config
     for _ in range(4):
         config = _config_attr(obj, "config")
@@ -210,11 +70,9 @@ def _model_config(model_or_config):
     return model_or_config
 
 
-# Own-head composites over a bare AutoModel tower never apply its logit_scale (absent in aya_vision,
-# cohere2_vision), so none is credited; Granite Speech divides, Gemma 3n re-applies its cap.
-_OWN_UNTRANSFORMED_HEAD = frozenset({"aya_vision", "cohere2_vision"})
+# Own head, tower's logit_scale never applied. Not aya_vision: its compiled forward applies it.
+_OWN_UNTRANSFORMED_HEAD = frozenset({"cohere2_vision"})
 
-# Config field -> which magnitude it contributes, by default.
 _TRANSFORM_FIELDS = (
     ("logit_softcapping",
      ("final_logit_softcapping", "logits_soft_cap", "output_logit_soft_cap")),
@@ -231,12 +89,7 @@ _BUCKET_OVERRIDES = {
 
 
 def _text_configs(config):
-    """``config`` and every text sub-config it exposes, outermost first.
-
-    Composites put the head's settings on a sub-config (Gemma 3 on
-    ``text_config``, T5Gemma on ``decoder``). First holder to report a transform
-    wins, so this order is the precedence order.
-    """
+    """config and its text sub-configs, outermost first; the first holder to report a transform wins."""
     seen = [config]
     candidates = [_config_attr(config, name) for name in _TEXT_CONFIG_ATTRS]
     get_text_config = _config_attr(config, "get_text_config")
@@ -254,34 +107,7 @@ def _text_configs(config):
 
 
 def detect_logit_transforms(model_or_config) -> dict:
-    """What the loss will do to the logits, read off the model config.
-
-    The planner sizes a temporary for each of these and the GRPO loss applies
-    them; both derive from here, or the reserve stops matching the allocation.
-
-    Returns ``logit_softcapping``, ``logit_scale_multiply`` and
-    ``logit_scale_divide``, ``0.0`` when the architecture does not use one:
-
-    * ``final_logit_softcapping`` (Gemma 2/3/3n, T5Gemma, VaultGemma), its
-      RecurrentGemma spelling ``logits_soft_cap`` and its xLSTM spelling
-      ``output_logit_soft_cap``.
-    * ``logit_scale`` multiplies (Cohere, Cohere 2), as do ``lm_head_multiplier``
-      (Falcon-H1, on the ``lm_head`` call itself) and ``output_multiplier``
-      (Muse Glimmer, which then soft caps as well).
-    * ``logits_scaling`` divides (Granite and its MoE variants), except in
-      HyperCLOVA X where it multiplies and MiniCPM3 where it scales the hidden
-      states before the head and so is not a logit transform.
-
-    Every scale field is applied unguarded in its ``forward``, so a no-op value
-    like ``1.0`` still allocates the buffer and still owes the reserve.
-
-    CLIP-style models also carry a ``logit_scale``, but it scales image-text
-    similarity, not an output head, and is never what the planner is asked about.
-
-    Never raises, short of ``KeyboardInterrupt`` and friends: an unreadable
-    config or field is skipped on its own and reported as zero, leaving the
-    caller on the behaviour it had before this existed.
-    """
+    """Logit transforms the GRPO loss applies, read off the config; the headroom reserve must match them."""
     zero = {
         "logit_softcapping": 0.0,
         "logit_scale_multiply": 0.0,
@@ -292,7 +118,6 @@ def detect_logit_transforms(model_or_config) -> dict:
         if config is None:
             return zero
         found = dict(zero)
-        # A re-heading wrapper carries the tower's transforms without applying them, so only its own top-level config counts.
         own_head = _config_attr(config, "model_type") in _OWN_UNTRANSFORMED_HEAD
         for holder in _text_configs(config):
             if own_head and holder is not config:
@@ -300,7 +125,6 @@ def detect_logit_transforms(model_or_config) -> dict:
             model_type = _config_attr(holder, "model_type")
             for key, names in _TRANSFORM_FIELDS:
                 for name in names:
-                    # Same spelling, different meaning in some families.
                     bucket = _BUCKET_OVERRIDES.get((name, model_type), key)
                     if bucket is None or found[bucket]:
                         continue
@@ -318,9 +142,6 @@ def detect_logit_transforms(model_or_config) -> dict:
         return zero
 
 
-# --------------------------------------------------------------------------- #
-# headroom formula
-# --------------------------------------------------------------------------- #
 def logit_headroom_bytes(
     vocab_size: int,
     rows_per_chunk: int,
@@ -332,32 +153,7 @@ def logit_headroom_bytes(
     temperature_scaled: bool = False,
     safety_bytes: int = 256 * 1024 ** 2,
 ) -> int:
-    """Bytes that must stay free on the device holding the output head.
-
-    Args:
-        vocab_size: width of the output head (``lm_head.out_features``).
-        rows_per_chunk: number of token rows the log-softmax materialises at
-            once. For ``chunked_hidden_states_selective_log_softmax`` this is
-            ``ceil(total_rows / chunks)``, or the ``TOKENS_PER_CHUNK`` cap if
-            the caller enforces one.
-        logit_dtype: dtype of the matmul output, i.e. the lm_head dtype.
-        retained_rows: total rows whose logits stay alive until backward. ``0``
-            under ``torch.no_grad()``; ``total_rows`` when the log-softmax is
-            differentiated, because autograd keeps every chunk's saved tensors.
-        softcapped: the caller passes a non-zero ``logit_softcapping``, adding a
-            ``tanh`` temporary of the chunk shape (also saved for backward).
-        logit_scaled: the caller passes a non-zero ``logit_scale_multiply`` or
-            ``logit_scale_divide``. Both are out-of-place, so one more buffer of
-            the chunk shape in the logit dtype is live before the float32 copy.
-        temperature_scaled: the caller passes ``temperature != 1``, adding one
-            more float32 buffer of the chunk shape.
-        safety_bytes: allocator fragmentation / cuBLAS workspace slack. The
-            default 256 MiB was chosen from measurements: the modelled terms
-            below land within ~0.25 GiB of the observed allocator peak.
-
-    Returns:
-        Headroom in bytes.
-    """
+    """Bytes to keep free on the head's device; retained_rows is the total rows kept for backward, 0 under no_grad."""
     if vocab_size <= 0 or rows_per_chunk <= 0:
         return int(safety_bytes)
     s = torch.empty((), dtype=logit_dtype).element_size()
@@ -369,22 +165,18 @@ def logit_headroom_bytes(
     if temperature_scaled:
         per_chunk += rows_per_chunk * vocab_size * 4
     if retained_rows:
-        # Backward allocates one float32 gradient buffer of the chunk shape while every chunk's saved forward tensors are still resident.
+        # Backward allocates one chunk-shaped float32 gradient buffer while all saved forward tensors are resident.
         per_chunk += rows_per_chunk * vocab_size * 4
     retained = int(retained_rows) * vocab_size * (4 + (s if softcapped else 0))
     return int(per_chunk + retained + safety_bytes)
 
 
-# --------------------------------------------------------------------------- #
-# plan object
-# --------------------------------------------------------------------------- #
 # Plan notes warning that the load may still fail; DeviceMapPlan.summary keeps them visible.
 _PLAN_RISK_NOTES = ("run out of memory", "device mismatch")
 
 
 @dataclass
 class DeviceMapPlan:
-    """Result of :func:`plan_device_map`."""
 
     device_map: dict[str, int]
     head_module: str | None
@@ -410,16 +202,10 @@ class DeviceMapPlan:
 
     @property
     def free_bytes(self) -> dict[int, int]:
-        """Budget minus placed weights, per device (what activations may use)."""
         return {d: self.raw_budgets[d] - self.weight_bytes.get(d, 0) for d in self.raw_budgets}
 
     def summary(self) -> str:
-        """One line for the default load log; :meth:`describe` is the full table.
-
-        Notes that warn the load itself may still fail (run out of memory, hit a device
-        mismatch) follow on their own lines; the rest of the planner's working (budgets,
-        reserves, headroom, quantizer haircuts) is only in :meth:`describe`.
-        """
+        """Short load log: placement plus the notes warning that the load may still fail."""
         placed = {d: w for d, w in sorted(self.weight_bytes.items()) if w > 0}
         where = ", ".join(f"cuda:{d} {w / _GiB:.2f} GiB" for d, w in placed.items())
         if not placed:
@@ -458,11 +244,7 @@ class DeviceMapPlan:
         return "\n".join(lines)
 
 
-# --------------------------------------------------------------------------- #
-# introspection helpers (all generic)
-# --------------------------------------------------------------------------- #
 def _parse_size(value: Any) -> int:
-    """Accept 12345, "14GiB", "14GB", "500MiB"."""
     if isinstance(value, (int,)) and not isinstance(value, bool):
         return int(value)
     if isinstance(value, float):
@@ -516,7 +298,6 @@ def _undeclared_sibling_blocks(model: nn.Module, declared: set[str]) -> set[str]
 
 
 def resolve_no_split_classes(model: nn.Module) -> list[str]:
-    """Decoder / encoder block classes that must not be split across devices."""
     classes = getattr(model, "_no_split_modules", None)
     # [] declares nothing atomic (camembert, fuyu do it); only None triggers detection.
     if classes is not None:
@@ -526,7 +307,7 @@ def resolve_no_split_classes(model: nn.Module) -> list[str]:
             if module is not model:
                 declared |= {str(c) for c in (getattr(module, "_no_split_modules", None) or ())}
         return sorted(declared | _undeclared_sibling_blocks(model, declared))
-    # Fallback: every distinct child class of each nn.ModuleList holding more than one entry, which is where repeated transformer blocks live.
+    # Fallback: repeated transformer blocks live in ModuleLists with more than one entry.
     found: set[str] = set()
     for _, mod in model.named_modules():
         if isinstance(mod, nn.ModuleList) and len(mod) > 1:
@@ -537,11 +318,6 @@ def resolve_no_split_classes(model: nn.Module) -> list[str]:
 
 
 def resolve_output_head(model: nn.Module) -> tuple[str | None, nn.Module | None]:
-    """Locate the output head generically.
-
-    Prefers ``get_output_embeddings()``. Falls back to a name scan for the
-    usual head attribute names, then to the widest ``nn.Linear`` in the model.
-    """
     head = None
     getter = getattr(model, "get_output_embeddings", None)
     if callable(getter):
@@ -569,7 +345,6 @@ def resolve_output_head(model: nn.Module) -> tuple[str | None, nn.Module | None]
 
 
 def resolve_head_width(model: nn.Module, head: nn.Module | None) -> int:
-    """Vocabulary width of the output head."""
     if head is not None:
         w = getattr(head, "out_features", None)
         if isinstance(w, int) and w > 0:
@@ -586,7 +361,6 @@ def resolve_head_width(model: nn.Module, head: nn.Module | None) -> int:
 
 
 def head_is_tied(model: nn.Module, head: nn.Module | None) -> bool:
-    """True when the output head shares storage with the input embedding."""
     cfg = _config_attr(model, "config")
     for holder in (cfg, _config_attr(cfg, "text_config")):
         flag = _config_attr(holder, "tie_word_embeddings")
@@ -606,7 +380,6 @@ def head_is_tied(model: nn.Module, head: nn.Module | None) -> bool:
 
 
 def _model_dtype(model: nn.Module) -> Any:
-    """The dtype the checkpoint will be loaded in, as the config declares it."""
     cfg = _config_attr(model, "config")
     for holder in (cfg, _config_attr(cfg, "text_config")):
         for attr in ("dtype", "torch_dtype"):
@@ -620,20 +393,7 @@ def _model_dtype(model: nn.Module) -> Any:
 
 
 def _keep_in_fp32_modules(model: nn.Module, hf_quantizer: Any = None) -> list[str]:
-    """Modules the loader will leave in float32, mirroring transformers.
-
-    ``from_pretrained`` hands this list to ``preprocess_model`` so the quantiser
-    skips those modules and they keep the load dtype. Passing ``[]`` instead
-    sizes them at the quantised width while the loader keeps them wide, which
-    undercounts the weights of a tight plan and OOMs during loading. Both
-    bitsandbytes quantisers set ``use_keep_in_fp32_modules``, and real
-    checkpoints do declare the list (gpt-oss keeps its layer norms, the T5
-    family keeps `wo`), so this is not a rare path.
-
-    The gate is the same as ``modeling_utils``: the plain list applies under
-    float16 or when the quantiser asks for it, the strict list under float16 or
-    bfloat16, both against the dtype the quantiser resolved.
-    """
+    """Modules the loader leaves in float32; the gates mirror transformers modeling_utils."""
     dtype = _model_dtype(model)
     update = getattr(hf_quantizer, "update_dtype", None)
     if callable(update):
@@ -653,24 +413,7 @@ def _keep_in_fp32_modules(model: nn.Module, hf_quantizer: Any = None) -> list[st
 
 
 def _quantized_size_kwargs(model: nn.Module, hf_quantizer: Any) -> dict[str, Any]:
-    """`dtype` / `special_dtypes` for `compute_module_sizes`, quantiser-aware.
-
-    Mirrors what ``transformers.modeling_utils._get_device_map`` does before it
-    calls ``infer_auto_device_map``: the quantiser turns the load dtype into the
-    storage dtype it will really allocate (``CustomDtype.INT4`` for bnb-4bit,
-    half a byte per element), and names the modules it will NOT convert so those
-    keep the load dtype.
-
-    This matters a lot. ``preprocess_model`` leaves a meta ``Params4bit`` at the
-    full unpacked shape in float32, so measuring the modules directly reports a
-    4-bit checkpoint at roughly four times its real size, and the planner then
-    refuses or badly partitions exactly the quantised models it exists for.
-
-    The fp32 exceptions apply with no quantiser at all: an fp16 checkpoint whose
-    class declares ``_keep_in_fp32_modules`` (the T5 family keeps ``wo`` that
-    way) has those tensors loaded as float32 while the meta model still holds
-    them in the config dtype, so without this the planner charges half.
-    """
+    """Mirrors transformers _get_device_map: a meta Params4bit would otherwise be sized as unpacked float32."""
     dtype = _model_dtype(model)
     if dtype is None:
         return {}
@@ -701,36 +444,7 @@ def _quantized_size_kwargs(model: nn.Module, hf_quantizer: Any) -> dict[str, Any
 
 
 def _compute_module_sizes(model: nn.Module, hf_quantizer: Any = None) -> dict[str, int]:
-    """Bytes per module subtree. Uses transformers'/accelerate's version when
-    available so quantised (bnb / Params4bit) sizes match what the loader will
-    actually allocate; otherwise falls back to a plain walk.
-
-    The two available implementations take the quantiser differently and neither
-    tolerates the other's arguments, so dispatch on the signature:
-
-    * ``transformers.integrations.accelerate.compute_module_sizes(model,
-      hf_quantizer=...)`` asks the quantiser for the element size of each
-      parameter, which is exact. It returns a 2-tuple.
-    * ``accelerate.utils.modeling.compute_module_sizes(model, dtype=...,
-      special_dtypes=...)`` has no quantiser argument, so it gets the storage
-      dtype and the not-converted modules instead (see
-      :func:`_quantized_size_kwargs`).
-
-    Passing the wrong pair is not a near miss. ``hf_quantizer`` in accelerate's
-    second positional slot is read as a dtype and raises, and a ``dtype`` keyword
-    on the transformers version is unexpected, so either mistake ends in the
-    plain walk below -- which measures a preprocessed meta ``Params4bit`` at the
-    full unpacked shape in float32, several times the real size of a 4-bit
-    checkpoint.
-
-    Signature support decides the ORDER, not just the arguments. The transformers
-    implementation is preferred, but it takes only ``hf_quantizer``, so on an
-    unquantised model with fp32 loader exceptions it cannot express them at all:
-    picking it there silently dropped the exceptions and charged an fp16 T5's
-    ``wo`` half. An implementation that cannot carry everything
-    :func:`_quantized_size_kwargs` asked for is therefore kept only as a
-    fallback, and the walk continues to one that can.
-    """
+    """Bytes per module subtree; transformers' and accelerate's versions reject each other's arguments."""
     size_kwargs = _quantized_size_kwargs(model, hf_quantizer)
     fallback: dict[str, int] | None = None
     for mod_path in ("transformers.integrations.accelerate", "accelerate.utils.modeling"):
@@ -751,8 +465,7 @@ def _compute_module_sizes(model: nn.Module, hf_quantizer: Any = None) -> dict[st
                 attempts.append((supported, supported.keys() >= size_kwargs.keys()))
             if "dtype" in supported and len(supported) > 1:
                 attempts.append(({"dtype": supported["dtype"]}, False))
-        # Last resort: correct for an unquantised model with nothing to say, an over-estimate for a quantised one, which
-        # refuses rather than OOMs, so it is the safe way to be wrong.
+        # Last resort: over-estimates a quantised model, which makes the plan refuse rather than OOM.
         attempts.append(({}, hf_quantizer is None and not size_kwargs))
         for kwargs, complete in attempts:
             try:
@@ -781,9 +494,7 @@ def _compute_module_sizes(model: nn.Module, hf_quantizer: Any = None) -> dict[st
 
 
 def _mxfp4_scale_bytes(model: nn.Module, hf_quantizer: Any = None) -> tuple[dict[str, int], dict[str, int]]:
-    """MXFP4 expert stack scales as ``(counted, missing)`` ``{param name: bytes}``; they stay on the card when the
-    layer is swapped (``block_swap._place_companions``). transformers 4: ``*_scales`` params already in the sizes;
-    transformers 5 attaches them at load, so the 3D / 4D uint8 codes stand in (numel / 16 bytes)."""
+    """(counted, missing) scale bytes; transformers 5 attaches scales at load, so uint8 codes stand in (numel / 16)."""
     if hf_quantizer is None or "mxfp4" not in type(hf_quantizer).__name__.lower():
         return {}, {}
     if getattr(getattr(hf_quantizer, "quantization_config", None), "dequantize", False):
@@ -803,7 +514,6 @@ def _mxfp4_scale_bytes(model: nn.Module, hf_quantizer: Any = None) -> tuple[dict
 
 
 def _finish_sizes(model: nn.Module, hf_quantizer: Any, sizes: dict[str, int]) -> dict[str, int]:
-    """Tied head charged once, load-time MXFP4 scales charged to their module, packed expert stacks at their bytes."""
     sizes = _drop_tied_head_bytes(model, sizes)
     _, missing = _mxfp4_scale_bytes(model, hf_quantizer)
     packed = _packed_stack_bytes(model)
@@ -825,20 +535,20 @@ def _finish_sizes(model: nn.Module, hf_quantizer: Any, sizes: dict[str, int]) ->
     return sizes
 
 
-# Unsloth's packed expert loader (unsloth/models/packed_expert_loader.py) keeps per-expert NVFP4 / MXFP8 codes and
-# scales where the transformers 5 meta model holds 16-bit 3-D stacks; these mirror its checks so the plan charges
-# what the load allocates.
+# Mirrors the checks in unsloth/models/packed_expert_loader.py so the plan charges what the load allocates.
 _PACKED_STACKS_ATTR = "_unsloth_packed_stack_bytes"
 _PACKED_EXPERT_KEY = re.compile(
     r"^(?P<prefix>.+)\.experts\.(?P<idx>\d+)\.(?P<proj>[A-Za-z0-9_]+)\."
     r"(?P<suffix>weight_packed|weight_scale_2|weight_scale|weight_global_scale|weight)$"
 )
-_SAFETENSORS_BYTES = {"U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F16": 2, "BF16": 2, "F32": 4, "I32": 4, "I64": 8}
+_SAFETENSORS_BYTES = {
+    "U8": 1, "I8": 1, "BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1, "F16": 2, "BF16": 2, "I16": 2, "U16": 2,
+    "F32": 4, "I32": 4, "U32": 4, "F64": 8, "I64": 8, "U64": 8,
+}
 
 
 def _packed_stack_bytes(model: nn.Module) -> dict[str, tuple[int, int]]:
-    """``{stack param name: (bytes, bytes kept on the card when its layer swaps)}`` set by
-    :func:`attach_packed_expert_sizes`, else empty."""
+    """{stack param name: (bytes, bytes kept on the card when its layer swaps)}"""
     return getattr(model, "__dict__", {}).get(_PACKED_STACKS_ATTR) or {}
 
 
@@ -850,8 +560,7 @@ def _packed_experts_enabled() -> bool:
 
 
 def _packed_loader_installed() -> bool:
-    """Whether unsloth's packed expert loader patched the quantizer; without it (planner used alone, or an unsloth
-    that predates the loader) the experts load in 16 bit."""
+    """Without the packed expert loader patch, the experts load in 16 bit."""
     try:
         from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
     except Exception:
@@ -860,18 +569,32 @@ def _packed_loader_installed() -> bool:
     return bool(getattr(hook, "_unsloth_packed_experts", False))
 
 
+def _keeps_ungated_experts(module) -> bool:
+    loader = sys.modules.get("unsloth.models.packed_expert_loader")
+    if not hasattr(loader, "_runs_packed"):
+        return False
+    from unsloth_zoo.temporary_patches.moe_experts_interface import runs_packed_ungated_experts
+    return runs_packed_ungated_experts(module)
+
+
+def _transformers_decodes_fp8_rows(model: nn.Module, stack: str) -> bool:
+    """Whether transformers joins FP8 per-row experts in 16 bit, as unsloth's loader leaves them to it."""
+    joins = getattr(sys.modules.get("unsloth.models.packed_expert_loader"), "_transformers_joins_experts", None)
+    return joins is None or joins(model, stack)
+
+
 def _fused_expert_stacks(model: nn.Module) -> list:
     out = []
     for name, module in model.named_modules():
-        gu, dn = module._parameters.get("gate_up_proj"), module._parameters.get("down_proj")
-        if gu is not None and dn is not None and gu.dim() == 3 and dn.dim() == 3:
-            out.append((name, module, gu, dn))
+        up, dn = module._parameters.get("gate_up_proj"), module._parameters.get("down_proj")
+        if up is None and _keeps_ungated_experts(module):
+            up = module._parameters.get("up_proj")
+        if up is not None and dn is not None and up.dim() == 3 and dn.dim() == 3:
+            out.append((name, module, up, dn))
     return out
 
 
 def _safetensors_header_entries(model_name_or_path: str, hub_kwargs: Mapping[str, Any]) -> list[tuple[str, str, tuple]]:
-    """``[(key, dtype, shape)]`` from the safetensors headers only: a local folder, the hub cache when offline, else
-    ranged Hub reads."""
     import glob
     import json
     import struct
@@ -906,7 +629,7 @@ def _safetensors_header_entries(model_name_or_path: str, hub_kwargs: Mapping[str
 
 
 def _packed_expert_format(entries: Mapping[tuple, tuple]) -> str | None:
-    """unsloth packed_expert_loader._format_of: nvfp4, nvfp4_modelopt or mxfp8 when every projection agrees."""
+    """Must match unsloth packed_expert_loader._format_of."""
     by_proj: dict = {}
     for (idx, proj, suffix), (dtype, shape) in entries.items():
         by_proj.setdefault((idx, proj), {})[suffix] = (dtype, shape)
@@ -921,6 +644,9 @@ def _packed_expert_format(entries: Mapping[tuple, tuple]) -> str | None:
             shape, sshape = parts["weight"][1], parts["weight_scale"][1]
             ok = len(shape) == 2 and tuple(sshape) == (shape[0], shape[1] // 32)
             kinds.add("mxfp8" if ok else "other")
+        elif dt.get("weight") == "F8_E4M3" and dt.get("weight_scale") in ("BF16", "F16", "F32"):
+            shape, sshape = parts["weight"][1], parts["weight_scale"][1]
+            kinds.add("fp8_row" if len(shape) == 2 and tuple(sshape) == (shape[0], 1) else "other")
         else:
             kinds.add("other")
     return kinds.pop() if len(kinds) == 1 and "other" not in kinds else None
@@ -931,6 +657,8 @@ def _match_expert_prefix(module_name: str, prefixes: Sequence[str]) -> str | Non
     if not module_name.endswith(".experts"):
         return None
     parts = module_name[: -len(".experts")].split(".")
+    if "mtp" not in parts:
+        prefixes = [p for p in prefixes if "mtp" not in p.split(".")]   # they count their layers from 0 again
     for i in range(len(parts)):
         tail = ".".join(parts[i:])
         hits = [p for p in prefixes if p == tail or p.endswith("." + tail)]
@@ -944,8 +672,7 @@ def _match_expert_prefix(module_name: str, prefixes: Sequence[str]) -> str | Non
 def packed_expert_stack_bytes(
     model: nn.Module, hf_quantizer: Any, entries: Sequence[tuple[str, str, tuple]]
 ) -> dict[str, tuple[int, int]]:
-    """``{stack param name: (bytes, bytes kept on the card when its layer swaps)}`` for the stacks the packed expert
-    loader keeps packed, from the checkpoint's ``(key, dtype, shape)`` headers. All or nothing, as the loader."""
+    """Maps each packed stack to (bytes, bytes kept on the card when its layer swaps); all or nothing, as the loader."""
     if hf_quantizer is None or type(hf_quantizer).__name__ != "CompressedTensorsHfQuantizer":
         return {}
     if getattr(getattr(hf_quantizer, "quantization_config", None), "dequantize", False) or not _packed_experts_enabled():
@@ -965,6 +692,7 @@ def packed_expert_stack_bytes(
             found.setdefault(m["prefix"], {})[(int(m["idx"]), m["proj"], m["suffix"])] = (dtype, tuple(shape))
     out, formats, prefixes = {}, set(), set()
     for name, module, gu, dn in fused:
+        gated = "gate_up_proj" in module._parameters
         prefix = _match_expert_prefix(name, list(found))
         if prefix is None or prefix in prefixes:
             return {}
@@ -972,13 +700,14 @@ def packed_expert_stack_bytes(
         fmt = _packed_expert_format(found[prefix])
         try:
             orient = (stack_rows_are_transposed(module, "gate_up_proj", "gate_up"),
-                      stack_rows_are_transposed(module, "down_proj", "down"))
+                      stack_rows_are_transposed(module, "down_proj", "down")) if gated else (False, False)
         except Exception:
             return {}
         if fmt is None or not isinstance(orient[0], bool) or orient[0] is not orient[1]:
             return {}
         E, two_i, H = (gu.shape[0], gu.shape[2], gu.shape[1]) if orient[0] else tuple(gu.shape)
-        want_down = (E, two_i // 2, H) if orient[0] else (E, H, two_i // 2)
+        inner = two_i // 2 if gated else two_i
+        want_down = (E, inner, H) if orient[0] else (E, H, inner)
         if tuple(dn.shape) != want_down or {idx for idx, _, _ in found[prefix]} != set(range(E)):
             return {}
         formats.add(fmt)
@@ -994,25 +723,26 @@ def packed_expert_stack_bytes(
             elif suffix == "weight_scale" or suffix == glob_key:
                 kept += nbytes  # block_swap._STACK_COMPANIONS stay resident
         total = gu.numel() + dn.numel()
-        # The codes must cover both stacks exactly: a missing projection or a reshaped one is not what the loader fills.
-        if codes * (1 if fmt == "mxfp8" else 2) != total:
+        # The codes must cover both stacks exactly, or the loader does not fill them.
+        if codes * (1 if fmt in ("mxfp8", "fp8_row") else 2) != total:
             return {}
-        for leaf, p in (("gate_up_proj", gu), ("down_proj", dn)):
+        for leaf, p in (("gate_up_proj" if gated else "up_proj", gu), ("down_proj", dn)):
             share = p.numel() / total
             out[f"{name}.{leaf}" if name else leaf] = (int((codes + kept) * share), int(kept * share))
-    return out if len(formats) == 1 else {}
+    if formats == {"fp8_row"} and _transformers_decodes_fp8_rows(model, "gate_up_proj" if gated else "up_proj"):
+        return {}
+    return out if len(formats) == 1 or formats == {"nvfp4", "fp8_row"} else {}
 
 
 def attach_packed_expert_sizes(
     model: nn.Module, hf_quantizer: Any, model_name_or_path: str | None, hub_kwargs: Mapping[str, Any] | None = None
 ) -> dict[str, tuple[int, int]]:
-    """Record the packed expert stacks on the meta model so every size taken from it charges their packed bytes.
-    Any failure leaves them at 16 bit, an over-estimate."""
+    """Any failure leaves the stacks sized at 16 bit, an over-estimate."""
     if model_name_or_path is None or hf_quantizer is None:
         return {}
     if type(hf_quantizer).__name__ != "CompressedTensorsHfQuantizer" or not _packed_experts_enabled():
         return {}
-    # Before any header read: a dense model or a missing loader would only pay a Hub round trip for nothing.
+    # Checked before any header read, which may cost a Hub round trip.
     if not _fused_expert_stacks(model) or not _packed_loader_installed():
         return {}
     try:
@@ -1028,11 +758,7 @@ def attach_packed_expert_sizes(
 
 
 def _drop_tied_head_bytes(model: nn.Module, sizes: dict[str, int]) -> dict[str, int]:
-    """Charge a tied output head's weight once.
-
-    On transformers 4 the head is counted twice: init_empty_weights re-wraps the
-    tied embedding in a fresh meta Parameter, so the head is not the same object.
-    """
+    """On transformers 4, init_empty_weights re-wraps the tied embedding, so the head is counted twice."""
     head_name, head = resolve_output_head(model)
     if not head_name or head is None:
         return sizes
@@ -1076,18 +802,7 @@ def _drop_tied_head_bytes(model: nn.Module, sizes: dict[str, int]) -> dict[str, 
 def _adjust_budgets_for_quantizer(
     raw_budgets: Mapping[int, int], hf_quantizer: Any
 ) -> tuple[dict[int, int], str | None]:
-    """Apply the quantiser's own budget haircut, exactly as transformers does.
-
-    ``transformers.modeling_utils._get_device_map`` runs
-    ``hf_quantizer.adjust_max_memory(max_memory)`` before it infers a device map,
-    and the bitsandbytes quantisers hold back 10% of every budget for the buffers
-    they allocate while quantising. An explicit device map skips that whole path,
-    so without this the planner hands out memory the loader still needs and a plan
-    that measured as feasible OOMs while the checkpoint loads.
-
-    Only ever lowers a budget: a quantiser that hands back more than was asked for
-    cannot talk the planner into overcommitting a card.
-    """
+    """An explicit device map skips transformers' adjust_max_memory, so apply it here; only ever lower a budget."""
     budgets = dict(raw_budgets)
     adjust = getattr(hf_quantizer, "adjust_max_memory", None)
     if not callable(adjust):
@@ -1130,7 +845,6 @@ _MERGING_OPS = ("MergeModulelist", "Concatenate", "ErnieFuseAndSplitTextVisionEx
 
 
 def _is_merging_op(op, depth: int = 1) -> bool:
-    """A merging op itself, or one built around one (a fuse op holding a ``Concatenate``)."""
     if any(base.__name__ in _MERGING_OPS for base in type(op).__mro__):
         return True
     if depth <= 0:
@@ -1155,7 +869,7 @@ def _expandable_segments_enabled() -> bool:
 
 
 def _merged_parameter_patterns(model: nn.Module, hf_quantizer: Any = None) -> list:
-    """Targets of converters merging several checkpoint tensors on the card; ``force_cpu`` ones cost it nothing."""
+    """Skips force_cpu converters, whose merges cost the card nothing."""
     try:
         from transformers.conversion_mapping import get_model_conversion_mapping
     except Exception:
@@ -1215,7 +929,6 @@ def _merging_target_patterns(conversions, unanchored_only: bool = False) -> list
 
 
 def _text_only_parent_model_types(model: nn.Module) -> list[str]:
-    """Model types of the composite configs that declare this decoder's config as their ``text_config``."""
     config = getattr(model, "config", None)
     if config is None or getattr(config, "base_config_key", None) != "text_config":
         return []
@@ -1237,7 +950,7 @@ def _text_only_parent_model_types(model: nn.Module) -> list[str]:
 
 
 def _storage_bytes_per_element(model: nn.Module, hf_quantizer: Any):
-    """Storage bytes per element of each parameter, or ``None`` to keep the tensor's own size."""
+    """Returns None to keep each tensor's own element size."""
     per_param = getattr(hf_quantizer, "param_element_size", None)
     if callable(per_param):
         def size_of(name: str, tensor: torch.Tensor) -> float:
@@ -1313,7 +1026,7 @@ def _load_transient_by_unit(
     return out
 
 
-# The only stacks `forward_moe_backend_fp8` dequantizes whole; ungated (`up_proj`) experts keep transformers' kernels.
+# forward_moe_backend_fp8 dequantizes only these stacks whole; ungated experts keep transformers' kernels.
 _EXPERT_STACK_NAMES = ("gate_up_proj", "down_proj")
 _SCALE_SUFFIXES = ("_weight_scale_inv", "_weight_scale", "_scale_inv", "_scale")
 _FP8_DTYPES = tuple(
@@ -1323,9 +1036,7 @@ _FP8_DTYPES = tuple(
 
 
 def _dequant_peak(module: nn.Module | None, leaf: str, weight: torch.Tensor, size: int) -> int:
-    """Bytes live while one stack of `size` dequantized bytes converts: the Triton block kernel writes it
-    once (plus one expert when a partial block forces its per-expert loop), the vectorized fallback holds
-    `weight.to(dtype)` and `* scale` (2x), and a non-square block grid also expands the scale (3x)."""
+    """Peak bytes: the Triton kernel writes the stack once; the fallback holds 2x, or 3x if it expands the scale."""
     scale = None
     for suffix in _SCALE_SUFFIXES:
         scale = getattr(module, leaf + suffix, None)
@@ -1353,11 +1064,10 @@ def _moe_dequant_transient_by_unit(
     model: nn.Module,
     units: Sequence[tuple[str, int]],
 ) -> dict[str, int]:
-    """Bytes each unit must keep free for its FP8 fused experts, dequantized whole to bf16 on every forward
-    by `moe_utils_fp8.forward_moe_backend_fp8` (14 + 7 GiB per layer on Mistral-Large-3)."""
+    """moe_utils_fp8.forward_moe_backend_fp8 dequantizes FP8 fused experts whole on every forward."""
     unit_names = sorted((u for u, _ in units), key=len, reverse=True)
     modules = dict(model.named_modules())
-    # Stacks dequantize to the hidden states' dtype, which is the load dtype (float32 loads need 4 bytes).
+    # Stacks dequantize to the hidden states' dtype, which is the load dtype.
     compute = _model_dtype(model)
     itemsize = (
         compute.itemsize
@@ -1396,13 +1106,7 @@ def _moe_dequant_transient_by_unit(
 
 
 def _tied_parameter_groups(model: nn.Module) -> list[list[str]]:
-    """Names of every tensor that is one shared object under several names.
-
-    ``compute_module_sizes`` counts a shared tensor once, so two modules that
-    share a parameter are only correctly sized when they land on the same device.
-    Grouping by object identity (rather than ``data_ptr``) is what makes this work
-    on a meta model, where every tensor reports the same null pointer.
-    """
+    """Group by object identity, not data_ptr: every meta tensor reports the same null pointer."""
     by_object: dict[int, list[str]] = {}
     for name, tensor in list(model.named_parameters(remove_duplicate=False)) + \
                         list(model.named_buffers(remove_duplicate=False)):
@@ -1415,19 +1119,12 @@ def _split_units(
     no_split_classes: Sequence[str],
     sizes: Mapping[str, int],
 ) -> list[tuple[str, int]]:
-    """Ordered, non-overlapping list of (module name, bytes) placement units.
-
-    Descends the module tree in definition order and stops at (a) modules whose
-    class is in ``no_split_classes``, (b) modules with no child modules, and
-    (c) modules with no parameters or buffers at all (they still get an entry so
-    the map covers the whole model).
-    """
+    """Ordered, non-overlapping (module name, bytes) units; empty modules keep an entry so the map covers the model."""
     no_split = set(no_split_classes)
     units: list[tuple[str, int]] = []
 
     def walk(prefix: str, module: nn.Module) -> None:
-        # Use _modules, not named_children(), which drops repeated registrations; aliases are zero
-        # bytes beside the weight's name, else the remove_duplicate=False coverage check fails.
+        # Use _modules: named_children() drops repeated registrations, which fails the coverage check.
         children = [(n, m) for n, m in module._modules.items() if m is not None]
         size = sizes.get(prefix, 0)
         if prefix and (type(module).__name__ in no_split or not children or size == 0):
@@ -1436,24 +1133,19 @@ def _split_units(
         if not children:
             units.append((prefix, size))
             return
-        # Direct parameters and buffers owned by this module (not a child) travel with it, so they are kept as their own unit.
         own_tensors = list(module.named_parameters(recurse=False)) + \
                       list(module.named_buffers(recurse=False))
-        # Direct state: quantiser-aware table minus children, not element_size(): meta Params4bit is
-        # unpacked float32, so units miss total_weight_bytes and a fitting model is refused.
+        # Do not use element_size() for direct state: a meta Params4bit is unpacked float32.
         child_bytes = sum(
             sizes.get(f"{prefix}.{child_name}" if prefix else child_name, 0)
             for child_name, _ in children
         )
-        # Emit even at zero bytes: a tensor tied elsewhere weighs nothing, and dropping it fails
-        # coverage.
+        # Emit even at zero bytes: dropping a tensor tied elsewhere fails coverage.
         own = max(0, size - child_bytes) if own_tensors else 0
         if own_tensors and prefix:
             units.append((prefix, own))
         elif own_tensors:
-            # Root tensors are named: empty prefix is the accelerate catch-all that would fight
-            # explicit entries; lookup tries the full name first; unnamed, coverage raises on root
-            # scale or bias.
+            # Name root tensors: an empty prefix is accelerate's catch-all and would fight explicit entries.
             for tensor_name, tensor in own_tensors:
                 units.append((tensor_name, sizes.get(
                     tensor_name, tensor.numel() * tensor.element_size()
@@ -1466,13 +1158,7 @@ def _split_units(
 
 
 def _sub_model_towers(model: nn.Module) -> list[str]:
-    """Names of the non-text sub-model towers (vision, audio, ...), outermost first.
-
-    Their forward reads child weights directly (Qwen-VL ``pos_embed.weight``,
-    SigLIP ``position_embedding.weight``), bypassing accelerate hooks, so a split
-    tower hits a device mismatch. Config compared by class: ``_from_config``
-    deep-copies it. Never raises; unreadable -> ``[]``.
-    """
+    """Tower forwards read child weights directly, bypassing accelerate hooks, so a split tower can hit a device mismatch."""
     try:
         from transformers import PreTrainedModel, PretrainedConfig
     except Exception:
@@ -1553,7 +1239,7 @@ def _tower_blocks(model: nn.Module, tower: str, no_split_classes: Sequence[str])
 
 
 def _anchor_excluded(model: nn.Module, tower: str, no_split_classes: Sequence[str]) -> tuple[str, ...]:
-    """Everything a split tower may spread: blocks after the first and the children defined after them (mergers)."""
+    """What a split tower may spread: blocks after the first and the children defined after them."""
     blocks = _tower_blocks(model, tower, no_split_classes)
     if not blocks:
         return ()
@@ -1564,7 +1250,7 @@ def _anchor_excluded(model: nn.Module, tower: str, no_split_classes: Sequence[st
 
 
 def _first_execution_device(tower: nn.Module):
-    """Where the tower's first weight runs: its accelerate hook's device, since an offloaded weight is ``meta``."""
+    """Prefer the accelerate hook's device, since an offloaded weight is on meta."""
     for module in tower.modules():
         hook = getattr(module, "_hf_hook", None)
         for h in getattr(hook, "hooks", None) or ([hook] if hook is not None else []):
@@ -1578,8 +1264,7 @@ def _first_execution_device(tower: nn.Module):
 
 
 def attach_tower_input_hooks(model: nn.Module) -> list[str]:
-    """Move each split tower's inputs to its first parameter's device (Qwen3-VL builds
-    interpolation weights on ``grid_thw``'s device before any child hook runs). Never raises."""
+    """Move a split tower's inputs to its first weight's device; Qwen3-VL uses grid_thw's before child hooks run."""
     try:
         device_map = getattr(model, "hf_device_map", None)
         if not isinstance(device_map, dict) or len(set(map(str, device_map.values()))) < 2:
@@ -1611,8 +1296,7 @@ def attach_tower_input_hooks(model: nn.Module) -> list[str]:
 
 
 def _offload_refusal(hf_quantizer: Any) -> str:
-    """Why the plan refuses to spill: the bitsandbytes reason only for a bitsandbytes load (a packed GGUF or 16-bit
-    model was told it was a 4-bit one)."""
+    """Give the bitsandbytes reason only for a bitsandbytes load."""
     config = getattr(hf_quantizer, "quantization_config", None)
     method = getattr(config, "quant_method", None)
     method = str(getattr(method, "value", method) or "")
@@ -1633,9 +1317,6 @@ def _usable_devices(max_memory: Mapping[Any, Any] | None) -> list[int]:
     return list(range(torch.cuda.device_count()))
 
 
-# --------------------------------------------------------------------------- #
-# the planner
-# --------------------------------------------------------------------------- #
 def plan_device_map(
     model: nn.Module,
     *,
@@ -1658,62 +1339,7 @@ def plan_device_map(
     reserve_load_transient: bool = True,
     _colocate: Sequence[tuple[str, Sequence[str]]] | None = None,
 ) -> DeviceMapPlan | None:
-    """Build an explicit device map that reserves logit headroom on the head's card.
-
-    Args:
-        model: the model, real or on the meta device (see :func:`build_meta_model`).
-        max_memory: ``{device_index: bytes or "14GiB"}``. Defaults to the free
-            memory reported by every visible CUDA device.
-        rows_per_chunk: rows the log-softmax materialises at once.
-        retained_rows: rows whose float32 logits survive to backward
-            (``total_rows`` with autograd, ``0`` under ``no_grad``).
-        vocab_size: override the detected head width.
-        logit_dtype: dtype of the logits; defaults to the head's dtype.
-        softcapped: whether a non-zero ``logit_softcapping`` is in play.
-            ``None`` (default) detects it from the config, aliases and text
-            sub-configs included.
-        logit_scaled: whether the logits are multiplied or divided before the
-            loss. ``None`` (default) detects it. See ``detect_logit_transforms``.
-        temperature_scaled: whether the caller divides by a temperature != 1.
-        headroom_bytes: bypass the formula entirely.
-        safety_bytes: slack added to the headroom.
-        activation_reserve_bytes: bytes kept free for ordinary activations. An
-            int applies to every device; a ``{device: bytes_or_str}`` mapping
-            sets it per device, which is what you want when one card also holds
-            a vision tower or the generation KV cache. Kept free on *every* device for ordinary
-            activations, on top of the head headroom on the head's device.
-            Defaults follow ``free_space_policy``. A value you pass is a **hard
-            constraint**: if the model cannot be placed while keeping it free,
-            :class:`DeviceMapInfeasible` is raised rather than a plan that
-            quietly leaves less room than you asked for. Only the default,
-            auto-derived reserve is relaxed to make a placement fit.
-        free_space_policy: how the leftover memory is shared.
-            ``"balanced"`` (default) gives every device an equal activation
-            budget ``(total_slack - headroom) / n_devices`` and hands the head's
-            device the logit headroom on top. ``"head_max"`` reserves only the
-            largest split unit per device (accelerate's rule) and lets the
-            greedy fill push as much weight as possible off the head's card,
-            which maximises head free space but can starve GPU 0.
-        hf_quantizer: pass the model's ``HfQuantizer`` so quantised sizes are
-            exact.
-        no_split_module_classes: override the detected block classes. ``[]``
-            removes every no-split constraint, so blocks may be split at their
-            children; ``None`` (default) detects the classes from the model and
-            keeps sub-model towers on one card when a plan fits.
-        prefer_head_device: force the head onto this device index.
-        exclude_modules: modules left out of the plan and the map, e.g. decoder
-            layers that block swap keeps in host RAM and the load never builds.
-        reserve_load_transient: keep room on each card for tensors transformers 5
-            merges while loading (expert stacks). When no placement keeps it the
-            plan is returned without it and says so in ``notes``.
-
-    Returns:
-        A :class:`DeviceMapPlan`, or ``None`` when there are fewer than two
-        usable GPUs (the caller should keep its existing behaviour).
-
-    Raises:
-        DeviceMapInfeasible: when no assignment fits without CPU/disk offload.
-    """
+    """Plan a device map with logit headroom on the head's card; None means fewer than two usable GPUs."""
     # Must stay the first statement: locals() is only the arguments here.
     call = {k: v for k, v in locals().items() if k not in ("model", "_colocate")}
     devices = _usable_devices(max_memory)
@@ -1763,14 +1389,14 @@ def plan_device_map(
     if quantizer_note is not None:
         notes.append(quantizer_note)
 
-    # [] is a real override meaning split anywhere with no atomic block; it is not the same request as None, which means detect the block classes.
+    # An empty list means split anywhere; None means detect the block classes.
     no_split = (
         list(no_split_module_classes) if no_split_module_classes is not None
         else resolve_no_split_classes(model)
     )
     sizes = _compute_module_sizes(model, hf_quantizer)
     units = _split_units(model, no_split, sizes)
-    # Floor on what a card holding FP8 fused experts keeps free; an explicit reserve is the caller's to size.
+    # Floor on what a card with FP8 fused experts keeps free; an explicit reserve is the caller's to size.
     runtime_of: dict[str, int] = (
         {} if activation_reserve_bytes is not None else _moe_dequant_transient_by_unit(model, units)
     )
@@ -1817,7 +1443,7 @@ def plan_device_map(
     if free_space_policy not in ("balanced", "head_max"):
         raise ValueError(f"free_space_policy must be 'balanced' or 'head_max', got {free_space_policy!r}")
 
-    # Units that must travel with the head are resolved before the reserve is derived, since the head's device pays for them on top of the headroom.
+    # Resolve pinned units before the reserve: the head's device pays for them on top of the headroom.
     pinned: list[str] = []
     if head_name is not None:
         pinned.append(head_name)
@@ -1891,7 +1517,7 @@ def plan_device_map(
         )
     pinned_bytes = sum(unit_size[p] for p in pinned)
 
-    # Placement items are one per co-location group in first-appearance order, so the walks cannot split units that share a tensor.
+    # One placement item per co-location group, so the walks cannot split units that share a tensor.
     free_groups: list[tuple[tuple[str, ...], int]] = []
     _group_index: dict[str, int] = {}
     for name, size in units:
@@ -1910,28 +1536,18 @@ def plan_device_map(
     reserve_is_explicit = activation_reserve_bytes is not None
     requested_reserve = activation_reserve_bytes
 
-    # Per head candidate, the reserve the flat-average planner asked for; `attempt` relaxes from it as well as from the prorated one.
+    # Per head candidate, the flat-average reserve; `attempt` relaxes from it and from the prorated one.
     flat_reserve: dict[int, dict[int, int]] = {}
 
     def reserve_for(head_device: int) -> dict[int, int]:
-        """The per-device reserve to try for this head candidate.
-
-        Derived PER CANDIDATE, because the cap below depends on which card pays
-        the headroom. Computing it once against the smallest budget clamped the
-        reserve using a card that will not hold the head: with 8 and 16 GiB
-        budgets, 10 GiB of weights and 2 GiB of headroom the equal share is
-        6 GiB but the shared cap cut it to 1 GiB, so the balanced policy stopped
-        balancing and the packing could fill the small card to within 1 GiB.
-        """
+        """Derived per head candidate: the cap depends on which card pays the headroom."""
         value = requested_reserve
         if value is None:
             if free_space_policy == "balanced":
-                # An equal split plus head headroom assumes symmetric demand; a vision-LM with its
-                # tower, embedding and KV cache on GPU 0 can OOM, so pass a per-device mapping.
+                # Assumes symmetric demand: a vision-LM loading GPU 0 more can OOM, so pass a per-device mapping.
                 slack = sum(raw_budgets.values()) - total
                 value = max(0, (slack - headroom) // len(devices))
-                # Card cap = budget less weight (head also pays headroom), floored at 0; smaller of
-                # flat/prorated share keeps reserve >= flat; pinned floor zeroes small cards.
+                # Each card's cap is its budget less its weight share; the head also pays pinned units and headroom.
                 capacity = sum(raw_budgets.values()) or 1
                 flat = -(-total // len(devices))
                 share = {
@@ -1949,7 +1565,6 @@ def plan_device_map(
                     )))
                     for d in devices
                 }
-                # Flat planner's reserve with pinned floor reproduces the old planner exactly.
                 flat_reserve[head_device] = {
                     d: int(max(0, min(
                         value,
@@ -1972,21 +1587,12 @@ def plan_device_map(
         return bool(reserve_floor) and any(kept[d] < reserve_floor.get(d, 0) for d in devices)
 
     def attempt(head_device: int):
-        """Try progressively smaller activation reserves on the non-head devices.
-
-        The head device always keeps ``activation_reserve + headroom`` free; when
-        block granularity makes the ideal split infeasible we take the slack out
-        of the *other* cards, never out of the head's logit headroom.
-
-        Only an auto-derived reserve is relaxed. A caller-supplied one is a hard
-        constraint, so an explicit reserve either fits or the plan is refused.
-        """
+        """Relax only an auto-derived reserve; a caller-supplied one is a hard constraint."""
         reserve = reserve_for(head_device)
         if reserve_is_explicit:
             return _fill(head_device, reserve, max(reserve.values()))
 
-        # Try every rung either planner tried, down from the per-device range and floor; head
-        # reserve relaxes too, as other cards alone may refuse a fit; logit headroom never moves.
+        # The head's reserve relaxes too, as relaxing only the other cards may not fit; logit headroom never moves.
         def ladder(base: dict[int, int]) -> list[dict[int, int]]:
             top, floor = max(base.values()), min(base.values())
             rungs = sorted(
@@ -2005,14 +1611,14 @@ def plan_device_map(
                 out.append(dict.fromkeys(devices, floor * (20 - step) // 20))
             return out
 
-        # Both ladders: rungs step 5% of base; coarser can skip a fitting flat-average rung.
+        # Both ladders: the prorated one alone can skip a flat-average rung that fits.
         candidates = ladder(reserve)
         flat = flat_reserve.get(head_device)
         legacy = ladder(flat) if flat is not None and flat != reserve else []
         candidates += legacy
 
         def _ordered(cands):
-            # Most-kept first; passing `max(kept.values())` as the non-head cap makes `_fill` keep exactly this mapping.
+            # Most-kept first; `max(kept.values())` as the non-head cap makes `_fill` keep exactly this mapping.
             seen = set()
             out = []
             for kept in cands:
@@ -2052,7 +1658,6 @@ def plan_device_map(
         return None
 
     def _fill(head_device: int, reserve: dict[int, int], other_reserve: int):
-        # Per-device reserve: attempt relaxes non-head cards, so a scalar overstates headroom.
         kept = {d: reserve[d] if d == head_device else min(reserve[d], other_reserve)
                 for d in devices}
         budget = {
@@ -2068,10 +1673,10 @@ def plan_device_map(
             return None
         used, assign = _walk_in_order(free_groups, budget, head_device)
         if used is None:
-            # No backtracking: best-fit runs after it fails. In-order keeps layers together.
+            # In-order runs first because it keeps consecutive layers together.
             used, assign = _best_fit(free_groups, budget, head_device)
         if used is None:
-            # Best-fit can miss packings (caps 10,10; units 6,5,3,2,2,2); exact fit runs last.
+            # Best-fit can miss packings (caps 10,10; units 6,5,3,2,2,2).
             used, assign = _exact_fit(free_groups, budget, head_device)
         if used is None:
             return None
@@ -2079,13 +1684,13 @@ def plan_device_map(
             assign[p] = head_device
             used[head_device] += unit_size[p]
         weight_bytes = {d: used[d] for d in devices}
-        # Budget is the remaining capacity after the head paid for pinned units; public budgets add `pinned_bytes` back since `weight_bytes` counts them too.
+        # Public budgets add `pinned_bytes` back since `weight_bytes` counts the pinned units too.
         public_budgets = {d: budget[d] for d in devices}
         public_budgets[head_device] += pinned_bytes
         return assign, weight_bytes, public_budgets, kept
 
     def _transient_cap(head_device: int) -> dict[int, int]:
-        # Nothing else is resident while loading, so the transient need not fit on top of the reserve.
+        # The activation reserve is unused while loading, so the transient may use it.
         return {d: raw_budgets[d] - (pinned_bytes if d == head_device else 0) for d in devices}
 
     def _group_transient(names) -> int:
@@ -2110,7 +1715,7 @@ def plan_device_map(
         return peak
 
     def _walk_in_order(free, budget, head_device: int):
-        # head_max walks head last; plain order fills non-last head, leaving later GPUs empty.
+        # head_max walks the head's device last, so the other GPUs fill first.
         order = devices
         if free_space_policy == "head_max":
             order = [d for d in devices if d != head_device] + [head_device]
@@ -2139,7 +1744,7 @@ def plan_device_map(
                     break
                 cursor += 1
             if not placed:
-                # When the sequential cursor is exhausted, try any earlier device with room rather than falling back to CPU.
+                # Try earlier devices with room before giving up.
                 for d in order:
                     if fits(d, size, t, r):
                         assign.update(dict.fromkeys(names, d))
@@ -2153,7 +1758,6 @@ def plan_device_map(
         return used, assign
 
     def _best_fit(free, budget, head_device: int):
-        """Largest unit first into the device it leaves least room on."""
         used = dict.fromkeys(devices, 0)
         peak = _start_peak(head_device)
         cap = _transient_cap(head_device)
@@ -2175,16 +1779,7 @@ def plan_device_map(
         return used, assign
 
     def _exact_fit(free, budget, head_device: int, node_budget=20000, max_units=512):
-        """Bounded depth-first packing, largest unit first.
-
-        Runs only after both heuristics have failed, so it can turn a refusal
-        into a plan and can never rewrite one that already worked. Two prunes
-        keep it cheap: at each depth a device whose remaining capacity was
-        already tried is skipped (interchangeable), and the whole search gives up
-        after ``node_budget`` placements rather than exploring an exponential
-        tree. Deep unit lists (a fine-grained ``no_split_module_classes = []``)
-        are left to the heuristics, which handle uniform units well.
-        """
+        """Bounded depth-first packing, largest unit first; gives up after `node_budget` placements."""
         order = sorted(free, key=lambda item: -item[1])
         if not order or len(order) > max_units:
             return None, None
@@ -2260,7 +1855,7 @@ def plan_device_map(
         return {d: budget[d] - remaining[d] for d in devices}, assign
 
     if prefer_head_device is not None and prefer_head_device not in devices:
-        # Raise here for an unknown `prefer_head_device`; otherwise the candidate loop skips every option and reports a memory shortfall instead.
+        # Raise here: the candidate loop would skip an unknown `prefer_head_device` and report a memory shortfall.
         raise ValueError(
             f"prefer_head_device={prefer_head_device} is not one of the usable "
             f"devices {devices}"
@@ -2330,7 +1925,7 @@ def plan_device_map(
             " loading may run out of memory"
         )
     if result is None:
-        # Report the reserve of the first candidate actually tried, since that is what the failing arithmetic used.
+        # Report the reserve of the first candidate actually tried: the failing arithmetic used it.
         reserve = reserve_for(next((c for c in order if c in devices), devices[0]))
         reserved_total = sum(reserve.values())
         slack = sum(raw_budgets.values()) - total - reserved_total
@@ -2391,36 +1986,15 @@ def plan_device_map(
     )
 
 
-# --------------------------------------------------------------------------- #
-# pre-load convenience
-# --------------------------------------------------------------------------- #
 def _runtime_quantization_config(kwargs: dict[str, Any]) -> Any:
-    """The quantisation the CALLER asked for, popped out of the loader kwargs.
-
-    A full-precision checkpoint loaded with ``load_in_4bit=True`` has no
-    serialized ``config.quantization_config``, so inspecting the config alone
-    left the quantiser as ``None``: the planner then sized the checkpoint at
-    full precision and skipped the quantiser's budget adjustment, refusing
-    models the matching ``from_pretrained`` loads happily.
-
-    Built the way the loader builds it, through
-    ``BitsAndBytesConfig.from_dict(..., return_unused_kwargs=True)`` over the
-    remaining kwargs. The two booleans alone are not enough: the loader also
-    consumes options like ``llm_int8_skip_modules``, which becomes
-    ``modules_to_not_convert`` and keeps whole modules at full precision, so
-    ignoring them sizes those modules small and the map OOMs on load.
-
-    Pops rather than reads: these are loader options, not config options, and
-    ``AutoConfig`` would otherwise set them as stray config attributes.
-    """
+    """Pop the caller's quantization options, built as the loader does so llm_int8_skip_modules etc. are honoured."""
     explicit = kwargs.pop("quantization_config", None)
     load_in_4bit = kwargs.pop("load_in_4bit", False)
     load_in_8bit = kwargs.pop("load_in_8bit", False)
     if not (load_in_4bit or load_in_8bit):
         return explicit
     if explicit is not None:
-        # Same contradiction `from_pretrained` refuses, raised here rather than
-        # silently planning for one of the two.
+        # `from_pretrained` refuses this contradiction too.
         raise ValueError(
             "Pass either `quantization_config` or `load_in_4bit` / `load_in_8bit`, "
             "not both."
@@ -2456,15 +2030,7 @@ class _DropUnknownQuantizationWarning(logging.Filter):
 
 
 def _quantization_method_is_known(quantization_config: Any) -> bool:
-    """``get_hf_quantizer``'s own check; anything it cannot judge is left to transformers.
-
-    Asked quietly: this is a sizing probe, and the real ``from_pretrained`` that
-    follows runs the same check and prints transformers' "Unknown quantization type"
-    warning itself when it still applies. Asking loudly printed it a second time, and
-    for a config the loader had already cleaned (Inkling 2 drops its ModelOpt block
-    before loading, but the planner reads the repo's config) it printed it for a
-    quantization_config the load never sees.
-    """
+    """Asked quietly: the real `from_pretrained` prints the warning itself when it applies."""
     from transformers.quantizers import AutoHfQuantizer
 
     quiet = _DropUnknownQuantizationWarning()
@@ -2479,7 +2045,7 @@ def _quantization_method_is_known(quantization_config: Any) -> bool:
 
 
 def _apply_config_overrides(config: Any, overrides: Mapping[str, Any]) -> Any:
-    """Copy of ``config`` with overrides applied as ``PretrainedConfig.from_dict`` does."""
+    """Copy of `config` with overrides applied as `PretrainedConfig.from_dict` does."""
     import copy
 
     config = copy.deepcopy(config)
@@ -2515,7 +2081,7 @@ def _apply_config_overrides(config: Any, overrides: Mapping[str, Any]) -> Any:
 
 
 def _merge_sub_config(current: Any, override: Mapping[str, Any]) -> Any:
-    """Deep-merge ``override``; rebuilt as the same class so derived fields regenerate."""
+    """Deep-merge `override`; rebuilt as the same class so derived fields regenerate."""
     merged = current.to_dict()
     for key, value in override.items():
         child = getattr(current, key, None)
@@ -2542,21 +2108,10 @@ def build_meta_model(
     config: Any = None,
     **from_pretrained_kwargs: Any,
 ):
-    """Instantiate the model on the meta device, quantiser included.
-
-    Returns ``(model, hf_quantizer, config)``. Costs no GPU memory and no weight
-    IO, so the plan can be computed before ``from_pretrained``.
-
-    ``quantization_config`` / ``load_in_4bit`` / ``load_in_8bit`` are honoured
-    the way the loader honours them, so runtime quantisation of a full-precision
-    checkpoint is sized as it will really be loaded.
-
-    ``config`` overrides the repo's config (eg a VLM's ``text_config``).
-    ``rewritten_quantization_config`` replaces the serialized block (ModelOpt FP8 ->
-    ``fp8``), sized as pre-quantized.
-    """
-    from accelerate import init_empty_weights
+    """Build the model on the meta device; returns `(model, hf_quantizer, config)`."""
     from transformers import AutoConfig
+
+    from .meta_init import init_empty_weights_no_alloc
 
     rewritten_qcfg = from_pretrained_kwargs.pop("rewritten_quantization_config", None)
     runtime_qcfg = _runtime_quantization_config(from_pretrained_kwargs)
@@ -2573,9 +2128,7 @@ def build_meta_model(
     if runtime_qcfg is not None or serialized_qcfg is not None:
         from transformers.quantizers import AutoHfQuantizer
 
-        # `pre_quantized` says whether the weights on disk are ALREADY quantised:
-        # false for runtime quantisation of a full-precision checkpoint, which is
-        # also what stops a calibration-free quantiser taking the wrong path.
+        # `pre_quantized` means the weights on disk are already quantised; False for runtime quantisation.
         if serialized_qcfg is None:
             hf_quantizer = AutoHfQuantizer.from_config(runtime_qcfg, pre_quantized=False)
         elif runtime_qcfg is not None and not _quantization_method_is_known(serialized_qcfg):
@@ -2583,31 +2136,22 @@ def build_meta_model(
             hf_quantizer = AutoHfQuantizer.from_config(runtime_qcfg, pre_quantized=False)
             config.quantization_config = runtime_qcfg
         else:
-            # The checkpoint's own method wins and the runtime config only
-            # overlays its loading attributes -- an 8-bit checkpoint handed a
-            # 4-bit runtime config still loads as 8-bit, so sizing it as 4-bit
-            # would underestimate it. `merge_quantization_configs` is the
-            # loader's own rule, including the mismatched-class error.
+            # The checkpoint's own method wins; the runtime config only overlays its loading attributes.
             merge = getattr(AutoHfQuantizer, "merge_quantization_configs", None)
             qcfg = merge(serialized_qcfg, runtime_qcfg) if callable(merge) else serialized_qcfg
             hf_quantizer = AutoHfQuantizer.from_config(qcfg)
-    with init_empty_weights():
-        # `trust_remote_code` has to travel to `from_config` too. AutoConfig can
-        # resolve a dynamic config on its own, but the model class then lives in
-        # the same Hub repo and `from_config` only fetches it when it is allowed
-        # to, so without this a remote-code checkpoint raises instead of
-        # honouring the option the caller already passed.
+    with init_empty_weights_no_alloc():
+        # `from_config` needs `trust_remote_code` too: the model class lives in the Hub repo.
         model = _from_config_remote_aware(auto_cls, config, from_pretrained_kwargs) \
             if trust_remote_code else auto_cls.from_config(config)
     model.eval()
     if hf_quantizer is not None:
-        # Loader order: compressed-tensors sets `use_fp8_kernel` here, else preprocess raises and Linears stay bf16.
+        # compressed-tensors sets `use_fp8_kernel` here; without it preprocess raises and Linears stay bf16.
         try:
             hf_quantizer.validate_environment(device_map=None)
         except Exception:
             pass
-        # Swap in the quantised Linear classes so the size table matches the
-        # bytes the loader will really allocate.
+        # Swap in the quantised Linear classes so sizes match what the loader allocates.
         try:
             hf_quantizer.preprocess_model(
                 model=model, device_map=None,
@@ -2629,24 +2173,7 @@ _HUB_KWARGS = (
 
 
 def _from_config_remote_aware(auto_cls: Any, config: Any, from_pretrained_kwargs: Mapping[str, Any]):
-    """``from_config`` for a remote-code checkpoint, with the Hub options applied.
-
-    Resolving a dynamic model class is a second Hub lookup, and the config's own
-    options do not travel with it: a private repo then fails to authenticate,
-    ``code_revision`` is ignored and ``local_files_only`` is violated.
-
-    They cannot simply be handed to ``from_config``. It forwards its leftover
-    kwargs to ``_from_config``, which passes them straight to ``cls(config,
-    **kwargs)``, and a model ``__init__`` takes the config alone -- so
-    ``token=...`` there is a ``TypeError`` on every ordinary checkpoint. Resolve
-    the class explicitly instead, and fall back to plain ``from_config`` for
-    anything that is not a dynamic class.
-
-    The fallback is chosen before the lookup, never after it: retrying a *failed*
-    resolution without the options would go to the network under
-    ``local_files_only``, drop the token, or take a different ``code_revision``
-    than the caller asked for, so a genuine Hub failure is raised as is.
-    """
+    """`from_config` would pass Hub options to the model `__init__`; never retry a failed lookup without them."""
     hub_kwargs = {k: from_pretrained_kwargs[k] for k in _HUB_KWARGS
                   if k in from_pretrained_kwargs}
     auto_map = getattr(config, "auto_map", None)
@@ -2656,13 +2183,7 @@ def _from_config_remote_aware(auto_cls: Any, config: Any, from_pretrained_kwargs
             from transformers.dynamic_module_utils import get_class_from_dynamic_module
         except ImportError:
             get_class_from_dynamic_module = None
-        # Hand over the reference UNSPLIT, with the model's own path. The
-        # `repo--module.Class` form names a separate code repository, and
-        # `get_class_from_dynamic_module` compares the two before deciding
-        # anything: `if code_revision is None and pretrained_model_name_or_path
-        # == repo_id: code_revision = revision`. Splitting it here and passing
-        # the code repo as the path makes those two always equal, so a model
-        # `revision` would be looked for as a branch of the unrelated code repo.
+        # Pass the reference unsplit: splitting it would apply the model's `revision` to a separate code repo.
         model_path = getattr(config, "_name_or_path", None) \
             or getattr(config, "name_or_path", None) or ""
         if get_class_from_dynamic_module is not None and (model_path or "--" in class_ref):
@@ -2672,7 +2193,6 @@ def _from_config_remote_aware(auto_cls: Any, config: Any, from_pretrained_kwargs
 
 
 def _auto_class_for(config: Any, trust_remote_code: bool = False):
-    """Pick the right Auto* class without hardcoding an architecture."""
     from transformers import (
         AutoModelForCausalLM,
         AutoModelForImageTextToText,
@@ -2681,21 +2201,14 @@ def _auto_class_for(config: Any, trust_remote_code: bool = False):
     )
 
     archs = list(getattr(config, "architectures", None) or [])
-    # A dynamic (remote-code) config is not in any `_model_mapping`, so the
-    # mapping walk below always falls through to AutoModel and construction
-    # fails. The repo says which Auto class it registered for; `from_config`
-    # looks the model class up under exactly that name, so pick the matching one.
+    # Remote-code configs are in no `_model_mapping`; use the Auto class the repo registered.
     auto_map = getattr(config, "auto_map", None)
     if trust_remote_code and isinstance(auto_map, Mapping):
         for auto_cls in (AutoModelForImageTextToText, AutoModelForCausalLM,
                          AutoModelForSeq2SeqLM, AutoModel):
             if auto_cls.__name__ in auto_map:
                 return auto_cls
-    # Seq2Seq is in the walk because an encoder-decoder checkpoint (T5, mT5) is
-    # registered ONLY under `AutoModelForSeq2SeqLM`; without it the walk fell
-    # through to the bare `AutoModel`, whose meta model has no output head at
-    # all, so the plan reserved the logit headroom around some unrelated linear
-    # and undercounted the weights the loader would really place.
+    # T5-style checkpoints are registered only under Seq2SeqLM; bare AutoModel has no output head.
     first_hit = None
     for auto_cls in (AutoModelForImageTextToText, AutoModelForCausalLM,
                      AutoModelForSeq2SeqLM):
@@ -2709,9 +2222,7 @@ def _auto_class_for(config: Any, trust_remote_code: bool = False):
         names = {model_cls.__name__} if not isinstance(model_cls, (list, tuple)) else {
             c.__name__ for c in model_cls
         }
-        # A config can appear in two mappings -- BART is both `BartForCausalLM`
-        # and `BartForConditionalGeneration` -- so let the checkpoint's own
-        # `architectures` break the tie, and keep the first hit otherwise.
+        # A config can be in two mappings (BART), so the checkpoint's `architectures` breaks the tie.
         if archs and names & set(archs):
             return auto_cls
         if first_hit is None:
@@ -2720,10 +2231,7 @@ def _auto_class_for(config: Any, trust_remote_code: bool = False):
 
 
 def no_placement_matcher(model: nn.Module, names = None):
-    """Predicate: is this tensor name one of ``model._no_placement_params``? transformers reads the names relative to a
-    ``_no_split_modules`` module: a bare name ("weight", DeepSeek-V4.1's engram table) matches only a direct tensor of
-    such a module (a suffix match would take every weight in the model); a dotted one (Qwen4Exp's
-    "ple.ple_embedding.ngram_embedding.weight") keeps the suffix match."""
+    """Bare names match only direct tensors of `_no_split_modules` modules; dotted names match by suffix."""
     names = list(getattr(model, "_no_placement_params", None) or [] if names is None else names)
     dotted = [n for n in names if "." in n]
     bare = {n for n in names if "." not in n}
@@ -2742,8 +2250,7 @@ def no_placement_matcher(model: nn.Module, names = None):
 
 
 def drop_no_placement_modules(model: nn.Module) -> list[str]:
-    """Drop ``model._no_placement_params`` owners from a META model so the load keeps them on
-    CPU (e.g. Qwen4Exp's ~102 GB n-gram table). ``UNSLOTH_PLACE_NO_PLACEMENT_PARAMS=1`` opts out."""
+    """Drop META `_no_placement_params` owners (they stay on CPU) unless UNSLOTH_PLACE_NO_PLACEMENT_PARAMS=1."""
     names = getattr(model, "_no_placement_params", None)
     if not names or os.environ.get("UNSLOTH_PLACE_NO_PLACEMENT_PARAMS", "0") == "1":
         return []
@@ -2763,8 +2270,7 @@ def drop_no_placement_modules(model: nn.Module) -> list[str]:
 
 
 def unmap_dropped_modules(device_map: dict, model: nn.Module, dropped: Sequence[str]) -> dict:
-    """Split map entries that are ancestors of ``dropped`` paths into their other children:
-    transformers expands keys by prefix, so ``model.layers.0: 0`` would still place the table."""
+    """Split map entries above `dropped` paths: transformers expands keys by prefix and would place them."""
     out = dict(device_map)
     for path in dropped:
         key = max(
@@ -2810,23 +2316,7 @@ def plan_device_map_for_pretrained(
     config: Any = None,
     **config_kwargs: Any,
 ) -> DeviceMapPlan | None:
-    """Plan a device map straight from a checkpoint id or path.
-
-    Builds the model on the meta device, so this is cheap and touches no GPU.
-    Returns ``None`` when fewer than two GPUs are usable.
-
-    Takes the same ``no_split_module_classes`` override and ``reserve_load_transient``
-    switch as :func:`plan_device_map` (``[]`` to allow splitting inside a block that
-    fits on no single card). Both have to be declared here: routed through
-    ``**config_kwargs`` they would go to ``AutoConfig`` instead, and the plan would
-    silently use the detected classes and reserve the load transient anyway.
-
-    ``quantization_config`` / ``load_in_4bit`` / ``load_in_8bit`` pass through to
-    :func:`build_meta_model`, so a full-precision checkpoint you intend to load
-    quantised is sized as it will really be loaded.
-
-    ``config`` plans from an already resolved config; see :func:`build_meta_model`.
-    """
+    """Plan a device map from a checkpoint id or path on the meta device; None with fewer than two usable GPUs."""
     if len(_usable_devices(max_memory)) < 2:
         return None
     model, hf_quantizer, _config = build_meta_model(
@@ -2857,11 +2347,9 @@ def plan_device_map_for_pretrained(
     return plan
 
 
-# Lowest LoRA rank the auto plan tries on the expert stacks before it plans for the attention / dense linears only.
+# Lowest LoRA rank the auto plan tries on the expert stacks.
 _MIN_EXPERT_LORA_RANK = 4
-# Opt-in: when rank `lora_rank` on the expert stacks fits no layer count, plan them at the highest lower rank that fits
-# instead of planning for the attention / dense linears only. Off by default: on Qwen4-35B-A3B on a 15 GiB T4, rank 8
-# on the expert stacks lowered eval loss by 0.006 after 200 steps but each step took about 20% longer.
+# Opt-in: if `lora_rank` on expert stacks never fits, plan the highest lower rank that does; steps get slower.
 EXPERT_LORA_LOWER_RANK_ENV = "UNSLOTH_OFFLOAD_EXPERT_LORA_LOWER_RANK"
 
 
@@ -2870,17 +2358,12 @@ def _expert_lora_lower_rank_enabled():
 
 
 def _lora_training_bytes(params: int) -> int:
-    """Card bytes a LoRA step holds per trainable param under adamw_8bit, the optimizer Unsloth's trainers default
-    to: the fp32 weight and its fp32 grad (4 + 4) plus two 8-bit moments with one fp32 absmax per 256-value block each
-    (2 + 8 / 256). The 32-bit AdamW this used to assume (two fp32 moments and the foreach step's temporary, 20 in
-    all) charged a 128-expert MoE twice what its adapters take: Inkling-2-Mini at rank 16 is 427M LoRA params, 7.95
-    GiB at 20 bytes against 3.98 GiB at this rate, which alone refused every count on a 15 GiB T4."""
+    """adamw_8bit bytes per param: fp32 weight and grad (4 + 4), two 8-bit moments with absmax (2 + 8 / 256)."""
     return int(params) * 10 + int(params) // 32
 
 
 @dataclass
 class BlockSwapPlan:
-    """Result of :func:`plan_block_swap`."""
 
     layers: int
     """Decoder layers to keep in host RAM, the last ones; 0 = everything fits."""
@@ -2921,6 +2404,22 @@ class BlockSwapPlan:
         return "\n".join(lines)
 
 
+def _uncounted_embedding_bytes(model: nn.Module, hf_quantizer: Any, sizes: Mapping[str, int]) -> int:
+    """transformers 4 sizes the input embedding as quantised, but bitsandbytes keeps it 16-bit."""
+    if not type(hf_quantizer).__name__.startswith("Bnb"):
+        return 0
+    try:
+        module = model.get_input_embeddings()
+        weight = module.weight
+        return max(0, weight.numel() * weight.element_size() - sizes[_name_of_module(model, module)])
+    except (AttributeError, KeyError, NotImplementedError):
+        return 0
+
+
+# training_step_bytes ran up to 14% above a measured step; unsloth refuses a trainer's batch at this share.
+_STEP_SURELY_TAKES = 0.85
+
+
 def plan_block_swap(
     model_name_or_path: str | None = None,
     *,
@@ -2944,32 +2443,10 @@ def plan_block_swap(
     max_host_bytes: int | None = None,
     **config_kwargs: Any,
 ) -> BlockSwapPlan:
-    """How many trailing decoder layers to keep in host RAM so training fits.
-
-    Sized on the meta device, before anything loads. One GPU: the resident
-    weights, the slot pool and ``reserve_bytes`` must fit its free memory. Two
-    or more: :func:`plan_device_map` must place the resident model keeping
-    ``reserve_bytes`` free on every card (the swapped tail fetches onto one card,
-    so its slot pool is charged to each). ``reserve_bytes`` defaults to
-    :func:`unsloth_zoo.block_swap.estimate_training_reserve_bytes` for
-    ``seq_len * batch_size`` tokens and rank ``lora_rank`` LoRA on every linear.
-
-    ``offload_embedding`` (one GPU, untied embeddings): the input embedding may
-    move to host RAM after the load, tried before any layer since only the looked
-    up rows cross PCIe. The load itself still holds it on the card, so the
-    resident weights alone must fit the budget too. Other large token tables
-    (``extra_input_embeddings``) move with it, streamed to host during the load.
-
-    ``placement``: which layers the count names (``block_swap.swap_indices``).
-
-    ``max_host_bytes``: host RAM the swapped layers may take when no disk tier backs them (packed GGUF loads); a
-    count over it is refused here, before any weight loads.
-
-    Raises :class:`DeviceMapInfeasible` when even one resident layer does not fit.
-    """
+    """How many decoder layers to keep in host RAM to fit; `max_host_bytes` caps them if no disk tier backs them."""
     from .block_swap import (
         find_decoder_layers, estimate_training_reserve_bytes, lora_param_count, _pool_bytes, _layer_signature,
-        extra_input_embeddings, swap_indices,
+        extra_input_embeddings, swap_indices, tables_load_straight_to_host, remember_small_logits, training_step_bytes,
     )
 
     config = None
@@ -3003,7 +2480,7 @@ def plan_block_swap(
     for i, layer in enumerate(layers):
         for p in layer.parameters():
             owners.setdefault(id(p), set()).add(i)
-    # Module sizes count each shared tensor once, under its first name: take it off only where it was counted.
+    # Module sizes count a shared tensor once, under its first name: subtract it only there.
     first_name = {}
     for k, p in model.named_parameters():
         first_name.setdefault(id(p), k)
@@ -3025,21 +2502,25 @@ def plan_block_swap(
     L = len(layers)
 
     reserve_basis = ""
-    dense_reserve = None
+    dense_reserve = small_reserve = None
+    small_logits = False
     expert_reserves = []
-    if reserve_bytes is None:
+    estimated = reserve_bytes is None
+    if estimated:
         lora_params = lora_param_count(layers, lora_rank)
-        reserve_bytes = estimate_training_reserve_bytes(
-            config, seq_len, batch_size, extra_bytes = _lora_training_bytes(lora_params), device = devices[0]
-        )
+        reserve_bytes, small_reserve = (estimate_training_reserve_bytes(
+            config, seq_len, batch_size, extra_bytes = _lora_training_bytes(lora_params), device = devices[0],
+            small_logits = small,
+        ) for small in (False, True))
         reserve_basis = f"LoRA rank {lora_rank} with adamw_8bit"
-        # MoE fallback when LoRA on every expert stack fits no count: dense-linear adapters (low-VRAM MoE recipe).
+        # MoE fallback when LoRA on every expert stack fits no count: adapters on dense linears only.
         dense_params = lora_param_count(layers, lora_rank, expert_stacks = False)
         if dense_params < lora_params:
+            small_reserve = None   # the full logits charge is also the room expert stacks are decoded in
             dense_reserve = estimate_training_reserve_bytes(
                 config, seq_len, batch_size, extra_bytes = _lora_training_bytes(dense_params), device = devices[0]
             )
-            # Before dropping the expert stacks: the same adapters at a lower rank there (expert LoRA is linear in r).
+            # Before dropping the expert stacks, try a lower rank there (expert LoRA is linear in r).
             expert_rank = lora_rank // 2
             while expert_rank >= _MIN_EXPERT_LORA_RANK:
                 params = dense_params + (lora_params - dense_params) * expert_rank // lora_rank
@@ -3075,6 +2556,8 @@ def plan_block_swap(
             embedding = sizes.get(name, 0)
         tables = [sizes.get(n, 0) for n, _ in extra_input_embeddings(model)]
         streamed, largest_table = sum(tables), max(tables, default = 0)
+        if tables_load_straight_to_host():
+            largest_table = 0
     use_embedding = False
 
     def fits(n):
@@ -3083,7 +2566,7 @@ def plan_block_swap(
         if len(devices) == 1:
             resident = total - sum(out) - (streamed if use_embedding else 0)
             off = embedding if use_embedding else 0
-            # Peaks: training (reserve), attach (pool beside the embedding), load (a whole streamed table in flight).
+            # Load peak: on transformers 4 a whole streamed table passes through the card.
             in_flight = largest_table if use_embedding else 0
             ok = (
                 resident - off + pool + reserve_bytes <= budgets[devices[0]]
@@ -3093,9 +2576,9 @@ def plan_block_swap(
         excluded = [names[i] for i in swap_indices(L, n, placement)]
         # Excluded layers' MXFP4 scales still land on the card, beside the slot pool.
         pool += sum(layer_scales[i] for i in swap_indices(L, n, placement))
-        # The slot pool lives on the head's card: accept a plan only if the head landed on the card charged.
+        # The slot pool lives on the head's card, so the head must land on the card charged.
         for pool_device in (reversed(devices) if n else devices[:1]):
-            # plan_device_map applies the quantizer's haircut itself: hand it the raw budgets, the pool scaled to survive it.
+            # plan_device_map applies the quantizer's haircut itself: pass raw budgets and scale the pool to match.
             max_memory = {
                 d: raw_budgets[d] - (pool * raw_budgets[d] // max(budgets[d], 1) if d == pool_device else 0)
                 for d in devices
@@ -3132,7 +2615,7 @@ def plan_block_swap(
             ok, plan = fits(0)
         if ok:
             return 0, plan
-        # Identical layers: feasibility only improves as more leave the cards, so bisect on the count.
+        # With identical layers, feasibility only improves as more leave the cards, so bisect.
         lo, hi = 1, L - 1
         ok_hi, plan_hi = fits(hi)
         if not ok_hi:
@@ -3155,7 +2638,6 @@ def plan_block_swap(
                     lo = mid + 1
         else:
             # Spread picks for n and n + 1 are not nested: mixed layers can fit at n but not at n + 1.
-            # Under a host cap the first card fit may hold more host RAM than a later count: take the first under it.
             first = None
             for m in range(lo, hi):
                 ok_m, plan_m = fits(m)
@@ -3175,7 +2657,7 @@ def plan_block_swap(
         return max_host_bytes is not None and host_bytes(n) > max_host_bytes
 
     def capped_search():
-        # The embedding is tried first; under a host cap it may need to stay on the card while layers move instead.
+        # Under a host cap the embedding may need to stay on the card while layers move.
         nonlocal use_embedding
         n, plan = search()
         if use_embedding and over_host(n):
@@ -3188,11 +2670,53 @@ def plan_block_swap(
             use_embedding = True
         return n, plan
 
-    try:
-        n, plan = capped_search()
-        full_error = None
-    except DeviceMapInfeasible as error:
-        n, plan, full_error = 0, None, error
+    def attempt():
+        try:
+            return (*capped_search(), None)
+        except DeviceMapInfeasible as error:
+            return 0, None, error
+
+    def tight(error):
+        # The reserve estimate runs high: refuse only a step that surely does not fit.
+        nonlocal use_embedding, reserve_bytes
+        # A dense model was already planned with the smaller logits charge.
+        if (not estimated or dense_reserve is None or len(devices) != 1 or L < 2
+                or os.environ.get("UNSLOTH_OFFLOAD_AUTO_TIGHT", "1").strip().lower() in ("0", "false", "no", "off")):
+            raise error
+        use_embedding = bool(embedding or streamed)
+        out = swapped(L - 1)
+        pool = _pool_bytes(out, prefetch_depth, [layer_sigs[i] for i in swap_indices(L, L - 1, placement)])
+        resident = total - sum(out) - (streamed if use_embedding else 0)
+        off = embedding if use_embedding else 0
+        left = budgets[devices[0]] - (resident - off + pool)
+        try:
+            step = training_step_bytes(
+                config, seq_len, batch_size, device = devices[0],
+                extra_bytes = _lora_training_bytes(dense_params),
+                logit_rows = 2048,   # also the room expert stacks are decoded in
+            )
+        except Exception:
+            raise error
+        if (left < _STEP_SURELY_TAKES * step or over_host(L - 1)
+                or resident + max(pool, largest_table if use_embedding else 0) > budgets[devices[0]]):
+            raise error
+        notes.append(
+            f"a training step of {seq_len * batch_size} tokens may take up to {reserve_bytes / _GiB:.2f} GiB, and "
+            f"{left / _GiB:.2f} GiB stays free with {L - 1} of {L} decoder layers in host RAM: lower max_seq_length "
+            "or the batch size if training runs out of memory"
+        )
+        reserve_bytes = left
+        return L - 1, None
+
+    n, plan, full_error = attempt()
+    if (full_error is not None or over_host(n)) and small_reserve is not None and small_reserve < reserve_bytes:
+        # Any other load keeps the full charge: larger batches rely on that room.
+        reserve_bytes, small_logits = small_reserve, True
+        uncounted = _uncounted_embedding_bytes(model, hf_quantizer, sizes)
+        total += uncounted
+        embedding += uncounted if embedding else 0
+        reserve_basis += f", batches of {max(2, batch_size)} x {seq_len} tokens"
+        n, plan, full_error = attempt()
     expert_lora_rank = fitting_rank = None
     if full_error is not None or over_host(n):
         # Each search may move the embedding decision: the fallbacks below read the full plan's.
@@ -3245,9 +2769,12 @@ def plan_block_swap(
                 else ""
             )
         )
-        n, plan = capped_search()
+        try:
+            n, plan = capped_search()
+        except DeviceMapInfeasible as error:
+            n, plan = tight(error)
     elif full_error is not None:
-        raise full_error
+        n, plan = tight(full_error)
     if over_host(n):
         moved = f"{n} of {L} decoder layers" + (" and the input embedding" if use_embedding else "")
         raise DeviceMapInfeasible(
@@ -3259,6 +2786,8 @@ def plan_block_swap(
         )
     if plan is not None and dropped:
         plan.device_map = unmap_dropped_modules(plan.device_map, model, dropped)
+    if small_reserve is not None:
+        remember_small_logits(config, small_logits)
     return BlockSwapPlan(
         layers = n,
         total_layers = L,

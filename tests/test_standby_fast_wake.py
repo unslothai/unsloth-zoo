@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Standby wake_up without vLLM's refused FABRIC cuMemCreate (vLLM >= 0.16), against a fake CUDA driver."""
 
 import ctypes
 import inspect
@@ -35,7 +20,7 @@ class FakeDriver:
         self.next_handle = 0xABC0
 
     def cuDeviceGetAttribute(self, out, attr, device):
-        # 116 (non-VMM RDMA) answers 0 so a wrong attribute would leave the RDMA flag unset
+        # 116 is non-VMM RDMA; 0 makes a wrong attribute leave the RDMA flag unset.
         out._obj.value = {FAB_ATTR: self.fabric_attr, RDMA_VMM_ATTR: 1, RDMA_ATTR: 0}.get(attr, 0)
         return 0
 
@@ -98,7 +83,7 @@ def test_refused_fabric_is_probed_once_then_mapped_directly(env):
     wake(handle, vllm_calls)
     assert vllm_calls == []
     creates = [c for c in drv.calls if c[0] == "create"]
-    # one small FABRIC probe, then one POSIX fd create per wake with vLLM's RDMA flag and the full size
+    # One FABRIC probe, then one POSIX fd create per wake.
     assert [c[1] for c in creates] == [FABRIC, POSIX_FD, POSIX_FD]
     assert all(c[2] == 1 for c in creates) and creates[1][3] == 16 << 30
     assert [c for c in drv.calls if c[0] == "map"][0][1] == 0x7000_0000
@@ -108,10 +93,10 @@ def test_refused_fabric_is_probed_once_then_mapped_directly(env):
 
 
 @pytest.mark.parametrize("case", [
-    dict(vllm = "0.15.1"),                   # vLLM before the FABRIC attempt: its own path, untouched
-    dict(fabric_create = 0),                 # fabric handles work here (IMEX): keep vLLM's FABRIC handle
-    dict(fabric_attr = 0),                   # device without fabric support: vLLM never asks for it
-    dict(ctx = 0),                           # no current context: let vLLM's ensure_context handle it
+    dict(vllm = "0.15.1"),
+    dict(fabric_create = 0),                 # IMEX: fabric handles work
+    dict(fabric_attr = 0),
+    dict(ctx = 0),
 ])
 def test_other_machines_keep_vllms_create_and_map(env, case):
     drv, slot, vllm_calls, handle = env(**case)

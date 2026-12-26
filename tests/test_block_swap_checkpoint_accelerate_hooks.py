@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Accelerate's dispatch hook hides transformers' per-layer checkpoint; BlockSwap must still find it or it OOMs."""
 
 import pytest
 import torch
@@ -56,7 +41,7 @@ def test_accelerate_dispatched_layer_checkpoints_in_forward():
     assert "forward" in layer.__dict__
     assert bs._checkpoints_in_forward(layer)
     with torch.no_grad():
-        # Grad off: 5.24+ reports no checkpoint, 5.23 still does, so compare against plain instead of asserting True.
+        # Grad off: 5.24+ reports no checkpoint but 5.23 does, so compare with plain.
         assert bs._checkpoints_in_forward(layer) == bs._checkpoints_in_forward(plain)
 
 

@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Compressed VRAM tier (UNSLOTH_OFFLOAD_VRAM_CODEC=1): swapped bf16 blocks stay on their card stored with the
-lossless codec, and each fetch decodes into the slot pool instead of copying from host RAM. GPU tests compare
-training, state_dict and remove() bitwise with no swap and with the host RAM tier, and count what engaged."""
 
 import copy
 import importlib.util
@@ -29,8 +12,7 @@ import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
 _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# The sibling modules are registered only while this copy of block_swap latches them, so test files loaded later
-# register (and patch) their own copies.
+# Unregister these siblings once latched, so later test files register and patch their own copies.
 _added = []
 for _name, _file in (("unsloth_zoo.block_swap_codec", "block_swap_codec.py"),
                      ("unsloth_zoo.block_swap_disk", "block_swap_disk.py")):
@@ -142,7 +124,7 @@ def _per(layers):
 
 
 def _limit_for(layers, ram_layers):
-    # BlockSwap keeps the staging ring (two layers) and a layer of release lag out of the host budget.
+    # BlockSwap keeps the two-layer staging ring and a layer of release lag out of the host budget.
     per = _per(layers)
     return 2 * _disk.staging_slot_bytes(per) + per + ram_layers * per + 1024
 
@@ -187,7 +169,6 @@ def test_vram_tier_trains_bitwise_and_takes_no_host_ram(monkeypatch, reentrant):
         seen[vram] = (st["vram_codec"]["layers"], st["ram_bytes"], st["pinned_bytes"], st["vram_codec"]["fetches"],
                       st["vram_codec"]["stored_bytes"], st["vram_codec"]["raw_bytes"])
         _check_readback(base, layers, sw, want)
-    # Kill switch N vs 0: host RAM tier without the env; with it every swapped layer is encoded on the card.
     assert seen[False][0] == 0 and seen[False][1] > 0, seen
     layers_n, ram, pinned, fetches, stored, raw = seen[True]
     assert layers_n == 11 and ram == 0 and pinned == 0 and fetches > 0, seen
@@ -196,7 +177,7 @@ def test_vram_tier_trains_bitwise_and_takes_no_host_ram(monkeypatch, reentrant):
 
 @_codec_gpu
 def test_vram_tier_frees_the_raw_weights(monkeypatch):
-    # 39 layers of 2 MiB: a quarter of them saved outweighs the 3-slot pool and the decoder's 4-chunk ring.
+    # Enough layers that the savings outweigh the slot pool and the decoder's chunk ring.
     base = _stack(n = 40, w = 1024)
     layers = copy.deepcopy(base)
     torch.cuda.synchronize()
@@ -207,7 +188,6 @@ def test_vram_tier_frees_the_raw_weights(monkeypatch):
     after = torch.cuda.memory_allocated()
     v = sw.stats()["vram_codec"]
     decoders = sum(d.nbytes() for d in sw._vram_decoders.values())
-    # The originals are gone; only the encodings, the slot pool and the decoder buffers are new.
     assert after - before <= v["stored_bytes"] - v["raw_bytes"] + sw.pool_bytes() + decoders + (1 << 20), \
         (after - before, v, sw.pool_bytes(), decoders)
     assert after < before, (after, before)
@@ -258,8 +238,6 @@ def test_vram_tier_adds_no_graph_breaks(monkeypatch):
 @_codec_gpu
 @pytest.mark.parametrize("direct", ["1", "0"])
 def test_vram_tier_decodes_straight_from_the_card(monkeypatch, direct):
-    """Fetches decode the card-resident encoding in place (no staging copy); UNSLOTH_OFFLOAD_VRAM_DIRECT=0 routes
-    them through the staged decoder instead. Both train bitwise like no swap."""
     monkeypatch.setenv("UNSLOTH_OFFLOAD_VRAM_DIRECT", direct)
     base = _stack()
     ref, _ = _train(copy.deepcopy(base), _NoSwap())
@@ -281,8 +259,6 @@ def test_vram_tier_decodes_straight_from_the_card(monkeypatch, direct):
 @_codec_gpu
 @pytest.mark.parametrize("one_launch", [1, 0])
 def test_resident_decode_is_bitwise_in_one_launch_or_per_chunk(monkeypatch, one_launch):
-    """decode_resident over a multi-chunk region (every 16 bit word, a short last chunk) matches the raw bytes
-    whether all chunks go in one launch or one launch per chunk, and the one-launch kernel is what ran."""
     monkeypatch.setattr(_codec, "_ONE_LAUNCH", one_launch)
     d = torch.device("cuda", torch.cuda.current_device())
     g = torch.Generator().manual_seed(3)
@@ -317,8 +293,6 @@ def test_resident_decode_is_bitwise_in_one_launch_or_per_chunk(monkeypatch, one_
 
 @_codec_gpu
 def test_remove_drops_each_encoding_once_its_layer_is_restored(monkeypatch):
-    """remove() releases a block's card-resident encoding right after restoring it, so the restore never holds
-    the whole raw stack beside every encoding; the restored weights equal the originals."""
     base = _stack()
     want = _frozen(base)
     layers, sw = _install(base, 11, monkeypatch)
@@ -333,7 +307,7 @@ def test_remove_drops_each_encoding_once_its_layer_is_restored(monkeypatch):
 
     monkeypatch.setattr(_mod._Block, "_region_on", watched)
     sw.remove()
-    # When block k restores, only it and the blocks after it still hold an encoding.
+    # When block k restores, only it and later blocks still hold an encoding.
     assert held and all(a == b for a, b in held), held
     assert len(sw.blocks) == 0
     sd = layers.state_dict()
@@ -344,8 +318,6 @@ def test_remove_drops_each_encoding_once_its_layer_is_restored(monkeypatch):
 @_codec_gpu
 @pytest.mark.parametrize("upload_oom", [False, True])
 def test_vram_tier_packs_on_the_host_when_the_card_has_no_room_for_a_raw_layer(monkeypatch, upload_oom):
-    """No room on the card for a raw copy of the layer: the layer is assembled and encoded on the host and the
-    encoding uploaded (after the originals go, when even that does not fit); it still trains bitwise."""
     base = _stack()
     ref, _ = _train(copy.deepcopy(base), _NoSwap())
     real_encode = _codec.encode_region
@@ -364,7 +336,7 @@ def test_vram_tier_packs_on_the_host_when_the_card_has_no_room_for_a_raw_layer(m
         fail_next = [True]
 
         def to(t, *args, **kwargs):
-            # Every block's first upload of its encoding fails, the retry (after the originals go) succeeds.
+            # Each block's first encoding upload fails; the retry after the originals go succeeds.
             dev = args[0] if args else kwargs.get("device")
             if t.device.type == "cpu" and isinstance(dev, torch.device) and dev.type == "cuda" and t.dtype == torch.uint8:
                 fail, fail_next[0] = fail_next[0], not fail_next[0]
@@ -408,8 +380,6 @@ def _variants(kernel):
 
 @_codec_gpu
 def test_resident_decode_kernels_compile_once_across_sizes(monkeypatch):
-    """Region sizes, chunk sizes and short last chunks are runtime arguments: one compiled variant of the
-    one-launch kernel and of the per-chunk kernel over every shape."""
     shapes = [(_codec.GROUP + 256, _codec.GROUP), (3 * _codec.GROUP + 4096 + 512, 2 * _codec.GROUP),
               (5 * _codec.GROUP, 4 * _codec.GROUP), (2 * _codec.GROUP + 1024, 3 * _codec.GROUP)]
     for one in (1, 0):
@@ -429,8 +399,7 @@ def test_resident_decode_kernels_compile_once_across_sizes(monkeypatch):
 
 @_codec_gpu
 def test_resident_decode_replays_bitwise_in_a_cuda_graph():
-    """No host sync inside decode_resident: it captures on the capture stream and each replay rewrites the
-    same bytes."""
+    """decode_resident must not sync with the host, so a CUDA graph can capture and replay it."""
     c, blob, raw = _resident(3 * _codec.GROUP + 4096, 2 * _codec.GROUP, 7)
     d = raw.device
     out = torch.zeros(c.raw_nbytes, dtype = torch.uint8, device = d)
@@ -455,8 +424,6 @@ def test_resident_decode_replays_bitwise_in_a_cuda_graph():
 
 @_codec_gpu
 def test_vram_install_fails_cleanly_when_even_an_encoding_does_not_fit(monkeypatch):
-    """Both uploads of one layer's encoding fail after its originals went: the install raises and its rollback
-    restores every weight exactly from the host copy (nothing lost, no unbudgeted host RAM tier)."""
     base = _stack()
     want = _frozen(base)
     real_encode = _codec.encode_region
@@ -492,8 +459,7 @@ def test_vram_install_fails_cleanly_when_even_an_encoding_does_not_fit(monkeypat
 
 @_codec_gpu
 def test_remove_drops_the_vram_decoders_before_the_host_decode_retry(monkeypatch):
-    """remove() near capacity: once a card decode of a region fails it decodes on the host, and by then no
-    reference (the VRAM tier's own included) keeps the decoder buffers alive."""
+    """After a failed card decode, nothing may keep the decoder buffers alive during the host retry."""
     import gc
     import weakref
     base = _stack()
@@ -529,8 +495,6 @@ def test_remove_drops_the_vram_decoders_before_the_host_decode_retry(monkeypatch
 
 @_codec_gpu
 def test_remove_moves_a_refused_raw_region_to_the_host_when_its_copy_does_not_fit(monkeypatch):
-    """A region the codec refused stays raw on its card. When remove() has no room for a second raw copy beside
-    it, the region moves to the host, its VRAM goes back, and the weights still come back bitwise."""
     monkeypatch.setattr(_codec, "encode_region", lambda *args, **kwargs: None)
     base = _stack()
     want = _frozen(base)
@@ -549,7 +513,7 @@ def test_remove_moves_a_refused_raw_region_to_the_host_when_its_copy_does_not_fi
 
     monkeypatch.setattr(_mod, "_restore_raw_weights", restore_raw)
     sw.remove()
-    # First try with the raw region on the card, the retry after it moved to the host.
+    # First try has the raw region on the card; the retry has it moved to the host.
     assert seen == [True, False], seen
     sd = layers.state_dict()
     for k, v in want.items():
@@ -559,8 +523,6 @@ def test_remove_moves_a_refused_raw_region_to_the_host_when_its_copy_does_not_fi
 
 @_codec_gpu
 def test_vram_install_refuses_host_packing_without_host_room(monkeypatch):
-    """No VRAM to encode a layer on the card and no host RAM for the raw layer plus its encoding: the install
-    fails before any original is released, and every weight is intact."""
     base = _stack()
     want = _frozen(base)
     real_encode = _codec.encode_region
@@ -603,8 +565,7 @@ def test_vram_install_refuses_host_packing_without_host_room(monkeypatch):
 
 @_codec_gpu
 def test_vram_blocks_publish_no_host_reservation(monkeypatch):
-    """VRAM-tier blocks take no host RAM: packing them publishes nothing, so another rank never reads a host
-    block before them as already packed."""
+    """Publishing VRAM blocks would make another rank read earlier host blocks as already packed."""
     base = _stack()
     published = []
     real = BlockSwap._publish_packed
@@ -616,7 +577,6 @@ def test_vram_blocks_publish_no_host_reservation(monkeypatch):
 
 
 def test_resident_decode_refuses_the_huffman_format():
-    """decode_resident reads only the fixed-width format; a Huffman region is refused, not misread."""
     if not hasattr(_codec, "huff_enabled"):
         pytest.skip("no Huffman format in this codec")
     raw = (torch.randn(8 * _codec.GROUP, generator = torch.Generator().manual_seed(0)) * 0.02).to(torch.bfloat16)

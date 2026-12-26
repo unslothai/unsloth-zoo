@@ -2,7 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""_empty_host_cache must flush a pinned block that stays counted active until its copy event."""
 import pytest
 import torch
 
@@ -52,6 +51,7 @@ def test_pageable_fallback_frees_block_last_used_by_async_copy(gc_module, monkey
     torch._C._host_emptyCache()
     base = torch.cuda.host_memory_stats()["allocated_bytes.current"]
     monkeypatch.setattr(gc_module, "_block_fits_host_ram", lambda block: False)
+    monkeypatch.setattr(gc_module, "_recent_reading_has_room", lambda block: False, raising = False)
     n = 4 << 20
     x = gc_module._mark_host_buffer(torch.empty(n, dtype = torch.float16, pin_memory = True))
     gc_module.GC_PINNED_BYTES = gc_module._pinned_block_bytes(gc_module._storage_bytes(x))
@@ -62,14 +62,13 @@ def test_pageable_fallback_frees_block_last_used_by_async_copy(gc_module, monkey
     grown = gc_module._grow_host_buffer(x, 2 * n)  # host RAM "full": pageable
     assert not grown.is_pinned()
     del x
-    # The fallback itself frees the old block (its last use was the async copy above).
+    # The fallback frees the old block; its last use was the async copy.
     assert torch.cuda.host_memory_stats()["allocated_bytes.current"] == base
     assert gc_module.GC_PINNED_BYTES == 0 and not any(gc_module._PINNED_CACHED.values())
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA pinned memory")
 def test_flush_waits_for_a_copy_still_in_flight(gc_module):
-    # Flush must not drop bookkeeping while a non_blocking copy is still in flight.
     torch.cuda.synchronize()
     torch._C._host_emptyCache()
     base = torch.cuda.host_memory_stats()["allocated_bytes.current"]
@@ -113,4 +112,4 @@ def test_flush_raises_a_device_error_from_the_sync(gc_module, monkeypatch):
     gc_module.GC_PINNED_BYTES = 1 << 24
     with pytest.raises(RuntimeError, match = "illegal memory access"):
         gc_module._empty_host_cache()
-    assert gc_module._PINNED_CACHED == {1 << 24: 1}  # bookkeeping kept
+    assert gc_module._PINNED_CACHED == {1 << 24: 1}

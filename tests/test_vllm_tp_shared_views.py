@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Per-rank tensor parallel views of vLLM's shards alias them and gather back to the whole HF weights."""
 
@@ -89,6 +76,7 @@ def test_tp_seed_is_shared_within_a_tp_group(tmp_path):
         engine_args = {"seed": 3, "tensor_parallel_size": 2}
         vu._setup_vllm_external_launcher(engine_args, info)
         json.dump(engine_args, open(os.path.join(sys.argv[1], "r%d.json" % dist.get_rank()), "w"))
+        dist.barrier()  # a rank that leaves first can close the group while its peer is still joining
         dist.destroy_process_group()
     """)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]

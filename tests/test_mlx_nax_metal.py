@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""NAX detection, GPU identity, MLX gap tracking and the kernel probe, on real MLX."""
 
 from __future__ import annotations
 
@@ -53,7 +38,7 @@ def test_nax_detection_mirrors_mlx(monkeypatch, architecture, release, expected)
 
 @pytest.mark.parametrize("metallib,env,expected", [
     (b"..._nax_...", "1", True),
-    (b"...steel...", "1", False),   # a wheel built below macOS 26.2 ships no NAX kernels
+    (b"...steel...", "1", False),   # Wheels built below macOS 26.2 ship no NAX kernels.
     (None, "1", False),
     (b"..._nax_...", "0", False),
 ])
@@ -82,10 +67,10 @@ def test_every_gap_names_the_pinned_mlx_release():
     pyproject = (Path(__file__).parents[1] / "pyproject.toml").read_text()
     pinned = set(re.findall(r'"mlx==([0-9.]+)', pyproject))
     assert pinned == set(nax.MLX_DISPATCH_VERSIONS)
-    # Each Apple Silicon Python / macOS gets exactly the pin that has a wheel there (0.33.0: cp311+, macOS 15+).
+    # mlx 0.33.0 wheels need cp311+ and macOS 15+.
     from packaging.requirements import Requirement
     base, extra = pyproject.split("[project.optional-dependencies]")
-    for section in (base, extra[:extra.index("\n[")]):   # the base pins, then the [mlx] extra's
+    for section in (base, extra[:extra.index("\n[")]):
         lines = [Requirement(line) for line in re.findall(r'"(mlx==[^"]+)"', section)]
         for python, darwin, want in (("3.10", "25.5.0", "0.32.5"), ("3.12", "23.6.0", "0.32.5"),
                                      ("3.12", "24.6.0", "0.33.0"), ("3.13", "25.5.0", "0.33.0")):
@@ -111,7 +96,7 @@ def test_int8_qmm_turns_off_stock_mirrors_adoption_and_probe_int8(monkeypatch):
     module, x = SimpleNamespace(logical_shape = (2048, 2048), bits = 4, group_size = 64), nax.mx.zeros((1, 100, 2048), nax.mx.bfloat16)
     monkeypatch.setitem(repack._verified, repack.prefill_key(module, x.dtype), frozenset({100}))
     assert repack._prefill_route(8, 2048, 2048) == -1 and repack._prefill_route(100, 2048, 2048) >= 0 and repack.prefill_ready(module, x)
-    with int8():   # still routed (published readers call it), past the declines that mirror stock's float dispatch
+    with int8():   # Still routed, since published readers call it.
         assert repack._prefill_route(8, 2048, 2048) == 0 and not repack.prefill_ready(module, x)
         assert repack._prefill_route(100, 2048, 2048) == repack._native_simd_qmm_splits(100, 2048, 2048, 64) >= 1
     seen = []
@@ -128,8 +113,8 @@ def test_int8_qmm_turns_off_stock_mirrors_adoption_and_probe_int8(monkeypatch):
 
 @pytest.mark.parametrize("version,closed_on_main,expected", [
     ("0.32.2", True, True),
-    ("0.33.0", True, False),   # the release carrying the upstream fix
-    ("0.31.1", True, False),   # unmeasured older release
+    ("0.33.0", True, False),
+    ("0.31.1", True, False),
     ("0.33.0", False, True),
 ])
 def test_gap_closes_off_the_measured_releases(monkeypatch, version, closed_on_main, expected):
@@ -156,7 +141,7 @@ def test_kernel_probe_runs_once_per_build_and_survives_a_bad_cache(monkeypatch, 
     monkeypatch.setattr(nax, "nax_available", lambda: False)
     assert nax.kernel_probe_passed("good", "unsloth_probe_target", "good") is False
     assert not log.exists()
-    assert nax.kernel_probe_passed("good", "unsloth_probe_target", "good", lambda: True) is True   # a route without NAX
+    assert nax.kernel_probe_passed("good", "unsloth_probe_target", "good", lambda: True) is True
     nax._PROBES.clear()
     monkeypatch.setattr(nax, "nax_available", lambda: True)
     assert nax.kernel_probe_passed("good", "unsloth_probe_target", "good") is True
@@ -179,7 +164,7 @@ def test_kernel_probe_does_not_import_from_the_working_directory(monkeypatch, tm
     (tmp_path / "unsloth_planted_probe.py").write_text("def good():\n    pass\n")
     monkeypatch.chdir(tmp_path)
     assert nax._run_probe("unsloth_planted_probe", "good") != ""
-    monkeypatch.syspath_prepend(str(tmp_path))   # on this process's own path it is importable
+    monkeypatch.syspath_prepend(str(tmp_path))
     assert nax._run_probe("unsloth_planted_probe", "good") == ""
 
 

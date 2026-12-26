@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tiled MoE inside Unsloth's checkpoint: tile forward (in the replay) and recompute (after it) route alike,
-else CheckpointError ("A different number of tensors was saved")."""
 
 import os
 import sys
@@ -96,7 +80,7 @@ def test_tiled_moe_inside_unsloth_checkpoint_backward_matches_untiled(monkeypatc
 
 @pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
 def test_tile_recompute_keeps_the_first_pass_routing(monkeypatch, checkpointer):
-    # Backward-only rerouting: flipped slots keep the plain run's grads; a shifted set matches the untiled checkpoint.
+    # Rerouting is backward-only: flipped slots keep plain grads, shifted sets match untiled.
     dtype = H._setup(monkeypatch, "cpu")
     _, plain = _run("cpu", dtype, 1, None)
     H.Layer.reroute = "flip"
@@ -133,7 +117,7 @@ def test_tiled_nf4_moe_inside_unsloth_checkpoint(monkeypatch, checkpointer):
 @pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
 @pytest.mark.parametrize("device", H.DEVICES)
 def test_tile_recompute_reuses_the_kept_base_outputs(monkeypatch, device, checkpointer):
-    # Kept outputs nudged off a recompute's (as bf16-offloaded inputs do): the tile recompute must read them too.
+    # Kept outputs are nudged off a recompute's so that reading them is detectable.
     dtype = H._setup(monkeypatch, device)
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", "1024")
@@ -150,7 +134,6 @@ def test_tile_recompute_reuses_the_kept_base_outputs(monkeypatch, device, checkp
 
 @pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
 def test_nested_tiles_keep_the_kept_base_outputs(monkeypatch, checkpointer):
-    # An inner tiled MoE inside an outer tile: both recomputes must read the kept outputs their forwards took.
     dtype = H._setup(monkeypatch, "cpu")
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", "1024")
@@ -179,7 +162,7 @@ def test_nested_tiles_keep_the_kept_base_outputs(monkeypatch, checkpointer):
 @pytest.mark.skipif(not H._CUDA, reason = "the LoRA fold needs CUDA Triton grouped GEMM")
 @pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
 def test_tile_recompute_with_lora_fold_onto_the_kept_base(monkeypatch, checkpointer):
-    # The replay folds LoRA into the base it takes, in place: the recompute must start from the untouched kept base.
+    # The replay folds LoRA into its base in place; recompute needs the untouched kept base.
     dtype = H._setup(monkeypatch, "cuda")
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
     monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "1")

@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# With CI set, torch >= 2.11 raises on a compiled function's first call under inference_mode
-# when memory_planning pools buffers: inductor::_alloc_from_pool returns a view of its pool.
+# torch >= 2.11 with CI set raises on pooled buffers.
 import os
 import subprocess
 import sys
@@ -68,7 +54,7 @@ def test_memory_planning_inference_mode_with_ci(tmp_path):
 def test_other_custom_ops_still_checked():
     from unsloth_zoo.temporary_patches.common import allow_inductor_pool_aliasing
     allow_inductor_pool_aliasing()
-    allow_inductor_pool_aliasing()  # idempotent: one wrapper
+    allow_inductor_pool_aliasing()
     check = runtime_wrappers._check_custom_op_aliasing
     assert check._unsloth_skips_alloc_from_pool
     x = torch.randn(4)
@@ -80,8 +66,7 @@ def test_other_custom_ops_still_checked():
 
 
 def test_helper_before_dynamo_import_keeps_compile_working():
-    # Called before torch._dynamo is imported, the helper must not trigger the runtime_wrappers circular import, which
-    # leaves torch._dynamo half initialised and breaks torch.compile.
+    # An early runtime_wrappers import half-initialises torch._dynamo.
     path = os.path.join(os.path.dirname(__file__), "..", "unsloth_zoo", "temporary_patches", "common.py")
     code = textwrap.dedent(f"""
         import ast, sys, torch

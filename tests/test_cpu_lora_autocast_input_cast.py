@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU autocast: no fp32 LoRA input copy, same bits; PEFT's cast stays wherever it is not a round trip."""
 
 from __future__ import annotations
 
@@ -101,10 +86,10 @@ def test_no_input_upcast_and_same_bits_under_autocast(dtype, stock_cast):
     with _InputUpcasts(32) as ref_casts:
         ref_loss, ref_grads = _step(model, x, dtype)
     assert ops.patch_peft_lora_autocast_input()
-    assert ops.patch_peft_lora_autocast_input()  # idempotent
+    assert ops.patch_peft_lora_autocast_input()
     with _InputUpcasts(32) as casts:
         loss, grads = _step(model, x, dtype)
-    # PEFT: both LoRA inputs upcast in forward, and the down layer's input grad comes back through fp32 again.
+    # Stock PEFT: two input upcasts in forward, one on the input grad.
     assert ref_casts.count == 3
     assert casts.count == 0
     assert torch.equal(loss, ref_loss)
@@ -128,7 +113,7 @@ def test_cast_kept_where_autocast_would_not_undo_it(case, stock_cast):
     with _InputUpcasts(32) as casts:
         loss, grads = _step(model, x, amp)
     if case == "autocast_other_dtype":
-        # The second layer's input is already fp16 (its base layer ran under fp16 autocast), so only it skips.
+        # Only the second layer skips: its input is already fp16.
         assert ref_casts.count == 3 and casts.count == 1
     else:
         assert casts.count == ref_casts.count >= 2

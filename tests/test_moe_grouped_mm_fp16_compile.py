@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fp16 uses an opaque custom op as torch._grouped_mm's fake impl rejects it; bf16 untouched."""
 
 import json
 import os
@@ -37,17 +22,17 @@ def _supported():
 
 def _case(dtype, seed = 0):
     g = torch.Generator(device = "cuda").manual_seed(seed)
-    counts = torch.tensor([10, 0, 18, 12], device = "cuda", dtype = torch.int32)   # one empty expert
+    counts = torch.tensor([10, 0, 18, 12], device = "cuda", dtype = torch.int32)
     offs = torch.cumsum(counts, 0, dtype = torch.int32)
     M, K, N, R = int(counts.sum()), 32, 48, 16
     x = (torch.randn(M, K, device = "cuda", generator = g) * 0.5).to(dtype).requires_grad_(True)
-    base = (torch.randn(4, N, K, device = "cuda", generator = g) * 0.1).to(dtype)           # frozen [E, out, in]
+    base = (torch.randn(4, N, K, device = "cuda", generator = g) * 0.1).to(dtype)
     lora = (torch.randn(4, K, R, device = "cuda", generator = g) * 0.1).to(dtype).requires_grad_(True)
     return x, base, lora, offs
 
 
 def _fn(x, base, lora, offs):
-    y = MU._grouped_mm_with_backward_fix(x, base.transpose(-2, -1), offs)   # transposed view, as the MoE path
+    y = MU._grouped_mm_with_backward_fix(x, base.transpose(-2, -1), offs)
     h = MU._grouped_mm_with_backward_fix(x, lora, offs)
     return y, h
 
@@ -79,7 +64,6 @@ def test_compiled_grouped_mm_matches_eager_fullgraph(dtype):
             assert torch.equal(a, b), f"{name}: compiled differs from eager"
         else:
             torch.testing.assert_close(b.float(), a.float(), rtol = 1e-2, atol = 1e-2, msg = name)
-    # the empty expert gets no LoRA gradient
     assert compiled[3][1].abs().max() == 0
     joined = "\n".join(graphs)
     if dtype == torch.float16:
@@ -97,7 +81,6 @@ def test_eager_float16_does_not_use_custom_op(monkeypatch):
 
 
 def test_custom_op_backward_matches_per_group_fp32():
-    """dX and dW of the op against an fp32 per-group reference, including the empty group."""
     _supported()
     op = MU._GROUPED_MM_FP16_OP
     assert op is not None
@@ -167,7 +150,6 @@ print("RESULT " + json.dumps({"err": err, "grads": grads, "frames": dict(counter
 
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
 def test_compiled_mixtral_expert_lora_traces(tmp_path, dtype_name):
-    """Mixtral expert LoRA compiles with suppress_errors off; grads are finite and non-zero."""
     _supported()
     script = tmp_path / "child.py"
     script.write_text(_CHILD)
@@ -183,14 +165,13 @@ def test_compiled_mixtral_expert_lora_traces(tmp_path, dtype_name):
     r = json.loads(line[len("RESULT "):])
     assert r["err"] is None, r["err"]
     if not r["grads"]:
-        # transformers 4.x keeps Mixtral experts as per-expert ModuleLists: no stacked expert LoRA to check.
+        # transformers 4.x keeps Mixtral experts per-expert, so there is no stacked expert LoRA.
         pytest.skip(reason = "no stacked expert LoRA in this transformers")
     assert r["grads"] and all(0 < g < float("inf") for g in r["grads"]), r["grads"]
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_modulelist_grouped_mm_fix_compiles(dtype):
-    """The transformers < 5 ModuleList grouped path calls torch._grouped_mm through its own helper."""
     _supported()
     from unsloth_zoo.temporary_patches import moe_grouped_modulelist as ML
     x, base, _, offs = _case(dtype, seed = 5)

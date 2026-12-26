@@ -1,4 +1,4 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 
 import contextlib
 import copy
@@ -39,7 +39,7 @@ PAST_WINDOW = "Summarize these notes in one paragraph:\n" + "The planets orbit t
 def _load(repo, *extra):
     from mlx_vlm import load
     from unsloth_zoo.mlx.loader import _ensure_exact_verify_sums_promoted, _ensure_verify_qk_norm_matches_decode
-    _ensure_exact_verify_sums_promoted()  # as FastMLXModel's VLM load does
+    _ensure_exact_verify_sums_promoted()
     _ensure_verify_qk_norm_matches_decode()
     model, processor = load(repo)
     model._processor, tok = processor, processor.tokenizer
@@ -58,7 +58,6 @@ EXACT_VERIFY_SUMS = [("mlx_vlm.models.quantized_verifier", "_AFFINE_MOE_HC_HEADE
 
 
 def _verify_sources(monkeypatch):
-    """The listed sources as they stand, restored after the test, with promotion not yet done."""
     import importlib
     from unsloth_zoo.mlx import loader
     monkeypatch.setattr(loader, "_exact_verify_sums_promoted", False)
@@ -83,7 +82,7 @@ def test_exact_verify_kernels_sum_their_input_as_the_installed_mlx_decode_does(m
     built = modules["mlx_vlm.models.quantized_verifier"]._target_verify_qmv_kernel
     built(4, 64, mx.bfloat16, 2, 64, 64)
     loader._ensure_exact_verify_sums_promoted()
-    assert built.cache_info().currsize == 0  # a kernel built from the old sources is dropped
+    assert built.cache_info().currsize == 0
     _assert_promoted(modules, before)
 
 
@@ -132,7 +131,7 @@ def qwen_4bit():
 
 @pytest.fixture(scope = "module")
 def qwen4():
-    """Random quantized qwen4_exp like the 4-bit releases: decode takes the batch-invariant forward, and its expert and hyper-connection widths pick the kernels."""
+    """Quantized like the 4-bit releases; expert and hyper-connection widths pick the kernels."""
     return _qwen4_model()
 
 
@@ -141,7 +140,7 @@ def _qwen4_model(**text):
     from mlx.utils import tree_map
     from mlx_vlm.models import qwen4_exp
     from unsloth_zoo.mlx.loader import _ensure_exact_verify_sums_promoted
-    _ensure_exact_verify_sums_promoted()  # as FastMLXModel's VLM load does
+    _ensure_exact_verify_sums_promoted()
     vision = dict(depth = 1, hidden_size = 64, num_heads = 2, intermediate_size = 128, out_hidden_size = 512)
     model = qwen4_exp.Model(qwen4_exp.ModelConfig.from_dict(dict(model_type = "qwen4_exp", text_config = {**QWEN4_TEXT, **text}, vision_config = vision)))
     # Constructors zero gates and residual scales, which would cut the paths under test.
@@ -161,7 +160,7 @@ def _qwen4_model(**text):
 @pytest.fixture(scope = "module")
 def gemma():
     from unsloth_zoo.mlx.speculative import companion_drafter
-    # The bf16 per-layer embedding table is one 5.6 GB buffer, past the Metal buffer cap of 8 GB machines.
+    # The bf16 per-layer embedding table is one 5.6 GB buffer, past the Metal cap of 8 GB machines.
     limit = (getattr(mx, "device_info", None) or mx.metal.device_info)().get("max_buffer_length", 1 << 62)
     if limit < 6 << 30:
         pytest.skip(f"{GEMMA} needs a 5.6 GB Metal buffer; this device allows {limit} bytes")
@@ -217,7 +216,6 @@ def _solo(model, prompt, n, sampling, processors = ()):
 
 
 def _presence():
-    """History-only: charges the reply's tokens, counted from its first call, and favours half the vocabulary by the last token's parity."""
     def penalty(tokens, logits):
         start, ids = penalty.__dict__.setdefault("start", tokens.shape[0]), mx.arange(logits.shape[-1])
         return logits - 3 * (ids[:, None] == tokens[start:]).any(-1) + 2 * ((ids + tokens[-1]) % 2 == 0)
@@ -267,7 +265,6 @@ def _run(model, prompts, n, controller, sampling, processors = None, patch = Non
 
 
 def _script(*cycle):
-    """A controller replaying ``cycle``: ("plain", window) or (source, length) rounds."""
     from unsloth_zoo.mlx.speculative import DraftController, RoundPlan, RowPlan
 
     class Script(DraftController):
@@ -332,7 +329,7 @@ def test_quantized_rows_roll_back_row_by_row_and_match_each_decoded_alone(qwen, 
     monkeypatch.setattr(speculative, "_join", lambda *a: (merged := join(*a), joined.extend(map(type, merged)))[0])
     prepare, ragged = BatchQuantizedKVCache.prepare, []
     monkeypatch.setattr(BatchQuantizedKVCache, "prepare", lambda cache, **k: (ragged.append(max(k.get("right_padding", (0,)))), prepare(cache, **k))[1])
-    prompts = [*ids, ids[0][3:]]  # a third row joins through extend
+    prompts = [*ids, ids[0][3:]]
     rows, drafted, _ = _run(model, prompts, 64, _script(("copy", 8), ("plain", 2)), SamplingParams())
     assert rows == [_solo(model, prompt, 64, SamplingParams()) for prompt in prompts]
     assert BatchQuantizedKVCache in joined and max(ragged) > 0 and any(accepted > 0 for _, accepted in drafted.values())
@@ -455,7 +452,6 @@ def _clone(cache):
 
 
 def _state(out, cache):
-    """Output tensors, then every cache entry's state and bookkeeping."""
     from mlx.utils import tree_flatten
     found = tree_flatten((out.logits, out.hidden_states))
     for i, entry in enumerate(cache):
@@ -475,7 +471,6 @@ def _captured(lm):
 
 
 def _verified(lm, cache, block, keep):
-    """A verify block on a copy of `cache`, aborted or committed at `keep` rows."""
     run = _clone(cache)
     out = lm(block, cache = run, speculative_verify = True, **_captured(lm))
     out.gdn_states.commit(keep) if keep else out.gdn_states.abort()
@@ -483,7 +478,6 @@ def _verified(lm, cache, block, keep):
 
 
 def _serving(monkeypatch):
-    """Keys whose replacement ran, in order."""
     from unsloth_zoo.mlx import inference
     served, admitted = [], inference._verify_admitted
     monkeypatch.setattr(inference, "_verify_admitted", lambda key, native, fused: admitted(key, native, lambda: served.append(key) or fused()))
@@ -733,17 +727,16 @@ def test_verify_rows_serve_only_projections_whose_one_row_call_is_stock(monkeypa
     linear.set_dtype(mx.bfloat16)
     p = nn.QuantizedLinear.from_linear(linear, group_size = 64, bits = 4)
     assert inference._qmv_rows_kernel(p) == (mx.bfloat16, 64, 4) and len(supported) == 1
-    # A wrapper zoo installs during generation, stock on one row, keeps the verdict settled at load.
+    # A wrapper zoo installs during generation, stock on one row, keeps the load-time verdict.
     stock_call = lambda self, x: nn.QuantizedLinear.__call__(self, x)
     monkeypatch.setattr(inference, "_ONE_ROW_STOCK_CALLS", {stock_call})
     p.__class__ = type("Wrapped", (nn.QuantizedLinear,), {"__call__": stock_call})
     assert inference._qmv_rows_kernel(p) == (mx.bfloat16, 64, 4) and len(supported) == 1
-    # A subclass whose call changes the projection is never bypassed.
     p.__class__ = type("Scaled", (nn.QuantizedLinear,), {"__call__": lambda self, x: nn.QuantizedLinear.__call__(self, x) * 2})
     assert inference._qmv_rows_kernel(p) is None
     p.__class__ = nn.QuantizedLinear
     assert inference._qmv_rows_kernel(p) == (mx.bfloat16, 64, 4)
-    # Nor is the stock call once something rebinds it, until the MLX body is back.
+    # Nor is the stock call bypassed once rebound, until the MLX body is back.
     linear_call = nn.QuantizedLinear.__call__
     monkeypatch.setattr(nn.QuantizedLinear, "__call__", lambda self, x: linear_call(self, x) * 2)
     assert inference._qmv_rows_kernel(p) is None
@@ -765,34 +758,34 @@ def test_row_invariant_lane_projections_are_opt_in_run_decode_and_verify_and_res
     held = lambda name: [m for _, m in model.named_modules() if name in vars(m)]
     quantized = lambda: [m for _, m in model.named_modules() if isinstance(m, (nn.QuantizedLinear, nn.QuantizedEmbedding))]
     verifier, native = language._EXACT_SPECULATIVE_VERIFIER, speculative_verifier.Qwen3_5BatchInvariantForward
-    unscoped, block = copy.copy(model.language_model), mx.array([ids[0][24:36]])   # shares the projections
+    unscoped, block = copy.copy(model.language_model), mx.array([ids[0][24:36]])
     monkeypatch.setattr(matmul, "lane_qmm", lambda *args, **kwargs: rows.append((len(args[0]), args[1].shape[0])) or kernel(*args, **kwargs))
-    if mixed:   # projections as wide as `in_proj_z` stay native, so the GDN input group mixes lane and native members
+    if mixed:   # Projections as wide as `in_proj_z` stay native, so the GDN input group mixes lane and native.
         z = next(m.weight.shape[0] for name, m in model.language_model.named_modules() if name.endswith("in_proj_z"))
         supported = matmul.lane_qmm_supported
         monkeypatch.setattr(matmul, "lane_qmm_supported", lambda N, *args: N != z and supported(N, *args))
     monkeypatch.setattr(inference, "_LANE_LOW_ROWS", 0)
     monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising = False)
     with generation_mode(model):
-        assert "_unsloth_lane_verify_native" not in vars(type(verifier)) and not inference.fast_verify_enabled(model)   # off unless asked for
-    with monkeypatch.context() as patch:   # nor when asked for with the kernel switched off
+        assert "_unsloth_lane_verify_native" not in vars(type(verifier)) and not inference.fast_verify_enabled(model)
+    with monkeypatch.context() as patch:
         [patch.setenv(*switch) for switch in (("UNSLOTH_MLX_FAST_VERIFY", "1"), ("UNSLOTH_MLX_LANE_QMM", "0"))]
         with generation_mode(model, call = ("batch", "speculative")):
             assert "_unsloth_lane_verify_native" not in vars(type(verifier)) and not inference.fast_verify_enabled(model)
             assert not invariant()
-            assert len(held("_unsloth_singleton_scopes")) == len(quantized())   # a batch's decode keeps its one-row arithmetic
-    with monkeypatch.context() as patch:   # as it does when the kernel's probe fails
+            assert len(held("_unsloth_singleton_scopes")) == len(quantized())
+    with monkeypatch.context() as patch:
         patch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
         patch.setattr(inference.nax, "kernel_probe_passed", lambda *args: False)
         with generation_mode(model, call = ("batch", "speculative")):
             assert not held("_unsloth_lane_qmm") and len(held("_unsloth_singleton_scopes")) == len(quantized())
-    with inference.row_invariant_lane_projections(model):   # also without the exact scope under it, which may nest inside
+    with inference.row_invariant_lane_projections(model):
         assert type(verifier)._unsloth_lane_verify_native is native
         with inference.exact_speculative_verify(model):
             assert type(verifier)._unsloth_lane_verify_native._unsloth_verify_native is native
         assert type(verifier)._unsloth_lane_verify_native is native
     assert type(verifier) is native
-    with inference.row_invariant_attention(model):   # decode attention moves only with the verifier its blocks take
+    with inference.row_invariant_attention(model):
         assert invariant() == attention.invariant_attention_available()
     with monkeypatch.context() as patch:
         patch.setattr(native, "_linear", lambda self, *args: None)
@@ -801,13 +794,13 @@ def test_row_invariant_lane_projections_are_opt_in_run_decode_and_verify_and_res
     monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
     assert inference.fast_verify_enabled(model) and not inference.fast_verify_enabled(object())
     with generation_mode(model, call = ("batch", "speculative")):
-        # Every projection decodes a batch row by row: on the kernel, or one row at a time where it stays native.
+        # A batch decodes row by row: on the kernel, or one row at a time where a projection stays native.
         assert held("_unsloth_lane_qmm") and bool(held("_unsloth_singleton_scopes")) == mixed
         assert all(("_unsloth_lane_qmm" in vars(m)) != ("_unsloth_singleton_scopes" in vars(m)) for m in quantized())
-        # Layered over the exact scope's verifier, which keeps serving what lane does not cover, nested or not.
+        # Layered over the exact scope's verifier, which keeps serving what lane does not cover.
         with inference.exact_speculative_verify(model):
             pass
-        with monkeypatch.context() as patch:   # nor does a scope that ends while a binding has drifted
+        with monkeypatch.context() as patch:
             patch.setattr(native, "_linear", lambda self, *args: None)
             with inference.row_invariant_lane_projections(model):
                 pass
@@ -817,13 +810,13 @@ def test_row_invariant_lane_projections_are_opt_in_run_decode_and_verify_and_res
         x = mx.ones((1, 1, head.weight.shape[1] * 32 // head.bits), mx.bfloat16)
         assert verifier.quantized_argmax(head, x) is None and verifier.quantized_linear(head, x) is None
         _verified(unscoped, cache, block, 0)
-        # A model outside the scope verifies off the kernel; only its one-row calls of the shared modules take it.
+        # Outside the scope, only one-row calls of the shared modules take the kernel.
         assert rows and all(m == 1 for m, _ in rows)
         rows.clear()
         speculative, drafted, _ = _run(model, [ids[0], ids[1]], 96, _rounds_only(), SamplingParams())
-        assert speculative == [_solo(model, prompt, 96, SamplingParams()) for prompt in ids[:2]]   # the same greedy output
-    assert drafted[0][1] > 0 and {1, 2} <= {m for m, _ in rows}   # one-token steps and accepted copies' blocks
-    # Projections back to the hidden size verify alone, the input groups together: both take the kernel.
+        assert speculative == [_solo(model, prompt, 96, SamplingParams()) for prompt in ids[:2]]
+    assert drafted[0][1] > 0 and {1, 2} <= {m for m, _ in rows}
+    # Projections back to hidden size verify alone, input groups together: both take the kernel.
     assert model.language_model.args.hidden_size in {n for _, n in rows} and len({n for _, n in rows}) > 1
     assert type(verifier) is native
     assert not any(k.startswith("_unsloth_lane") for _, m in model.named_modules() for k in m.__dict__)
@@ -859,7 +852,7 @@ def test_lane_projections_serve_a_family_with_no_exact_verifier(qwen_4bit, monke
 
 @pytest.fixture(scope = "module")
 def inkling2():
-    """Random quantized looped Inkling 2: only a loop passes speculative_verify to its expert layers."""
+    """Looped Inkling 2: only a loop passes speculative_verify to its expert layers."""
     import mlx.nn as nn
     from mlx.utils import tree_map
     language = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
@@ -873,7 +866,7 @@ def inkling2():
     lm.update(tree_map(lambda a: mx.random.normal(a.shape, key = mx.random.key(a.size)) * 0.05
                        if mx.issubdtype(a.dtype, mx.floating) and not mx.any(a).item() else a, lm.parameters()))
     lm.set_dtype(mx.bfloat16)
-    # As Inkling-2-Mini-oQ4e quantizes: NVFP4 experts (the grouped kernel takes no other 4-bit mode), 8-bit affine elsewhere.
+    # As Inkling-2-Mini-oQ4e: NVFP4 experts (grouped kernel takes no other 4-bit mode), else 8-bit affine.
     nn.quantize(lm, class_predicate = lambda path, module: hasattr(module, "to_quantized") and module.weight.shape[-1] % 64 == 0 and (
         dict(group_size = 16, bits = 4, mode = "nvfp4") if "switch_mlp" in path else dict(group_size = 64, bits = 8, mode = "affine")))
     lm.eval()
@@ -951,7 +944,7 @@ def test_verify_rows_equal_one_token_decoding_where_decode_attention_changes_ker
     invariant, kernel, widths = opt_in == "1" and attention.invariant_attention_available(), attention.invariant_attention, []
     monkeypatch.setattr(attention, "invariant_attention", lambda q, *a: widths.append(q.shape[2]) or kernel(q, *a))
     with generation_mode(model, call = ("batch", "speculative")):
-        # Rows on either side of MLX's decode attention kernel changes; a batch cache's blocks carry a mask array.
+        # Rows straddle MLX's decode attention kernel changes; a batch cache's blocks carry a mask array.
         for prefix, make in [(1018, make_prompt_cache)] + [(prefix, make) for prefix in (1022, 4090)
                                                            for make in (make_prompt_cache, lambda lm: batched())]:
             cache = make(lm)
@@ -964,7 +957,7 @@ def test_verify_rows_equal_one_token_decoding_where_decode_attention_changes_ker
                 assert mx.array_equal(out.logits.view(mx.uint16), decoded.view(mx.uint16)).item(), (prefix, width)
         layers = sum(not layer.is_linear for layer in lm.model.layers)
         assert sorted(widths) == (sorted(([1] * 75 + [2, 5, 8] * 5) * layers) if invariant else []), widths[:9]
-        if invariant:   # a ragged batch's one-token step: each row attends its own keys, as it decodes alone
+        if invariant:
             caches, lengths = [make_prompt_cache(lm) for _ in range(2)], (1018, 1030)
             for cache, n in zip(caches, lengths):
                 mx.eval(lm(mx.array([tokens[:n]]), cache = cache).logits)
@@ -995,15 +988,14 @@ def test_a_verify_block_row_has_its_one_row_sdpa_bits_where_the_vector_kernel_ch
     [monkeypatch.setattr(inference, f, __import__("functools").lru_cache(getattr(inference, f).__wrapped__)) for f in ("_causal_chunks", "_causal_rows_blocks")]
     monkeypatch.setattr(inference, "_VERIFY_VERDICTS", {})
     one_row = lambda q, last: mx.concatenate([fused(q[:, :, i:i + 1], k[:, :, : last - q.shape[2] + i + 1], v[:, :, : last - q.shape[2] + i + 1], scale = scale) for i in range(q.shape[2])], axis = 2)
-    # Blocks ending around 1024, 4096, 8192 and 16384 keys, where some GPU's vector SDPA launch changes.
+    # Blocks end around 1024, 4096, 8192 and 16384 keys, where some GPU's vector SDPA launch changes.
     lasts = (1021, 1023, 1024, 1025, 1030, 2000, 4094, 4097, 5000, 8190, 8193, 8200, 16383, 16386)
-    for last in lasts[::-1] + lasts:   # admissions met in either order
+    for last in lasts[::-1] + lasts:
         for width in (2, 3, 5, 8):
             q = mx.random.normal((1, heads[0], width, dim), key = mx.random.key(last + width)).astype(mx.bfloat16)
             out = inference._native_causal_attention(q, k[:, :, :last], v[:, :, :last], scale, None, None, lambda: one_row(q, last))
             assert mx.array_equal(out.view(mx.uint16), one_row(q, last).view(mx.uint16)).item(), (last, width)
-    # An unmodelled change at a chunk boundary in one block and inside a chunk in the next; a block wider than one launch
-    # runs as chunks, which Fast Verify's lane scope takes unchecked.
+    # An unmodelled chunk-boundary change; wider blocks run as chunks, unchecked in Fast Verify's lane scope.
     monkeypatch.setattr(inference, "_VERIFY_VERDICTS", {})
     monkeypatch.setattr(inference, "_exact_attention_kernels", lambda: None)
     for last, width in ((last, width) for last in (8195, 8196, 8197) * 2 for width in (8, 24)):
@@ -1017,12 +1009,11 @@ def test_a_verify_block_row_has_its_one_row_sdpa_bits_where_the_vector_kernel_ch
 
 # Preorder, row 0 the anchor: a depth-5 main path with branches at depths 1 to 3.
 TREE_PARENTS = [-1, 0, 1, 2, 3, 4, 2, 1, 0, 8]
-# The order a best-first tree takes its nodes in: every prefix is a tree, and a child may come long after its parent.
+# Best-first take order: every prefix is a tree, and a child may come long after its parent.
 TAKEN_PARENTS = [-1, 0, 1, 0, 2, 3, 1, 4, 6, 5]
 
 
 def _tree_block(parents):
-    """`parents` as a `TreeBlock`, and each row's path from the anchor."""
     from unsloth_zoo.mlx.inference import TreeBlock
     paths, fork, back, slots = [], [-1] * len(parents), [-1] * len(parents), {}
     for row, parent in enumerate(parents):
@@ -1042,7 +1033,7 @@ def _tree_mode(model, monkeypatch, held = True):
     from unsloth_zoo.mlx.generate import generation_mode
     if not (matmul.lane_qmm_available() and (attention.invariant_attention_available() or not held)):
         pytest.skip("tree verify needs the row-invariant kernels")
-    if not held:   # as where the invariant kernel fails its probe
+    if not held:
         monkeypatch.setattr(attention, "invariant_attention_available", lambda: False)
     monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
     monkeypatch.setattr(inference, "_LANE_LOW_ROWS", 0)
@@ -1114,7 +1105,7 @@ def test_tree_verify_rows_equal_their_paths_one_token_decoding(qwen_4bit, monkey
         for row, path in enumerate(paths):
             decoded = _stepped(lm, _clone(cache), [tokens[i] for i in path], **rope)[-1]
             assert _path_row(logits[row], decoded, held or path == list(range(len(path)))), row
-        # A sized tree: the first layer has verified every row when the size is asked, the rest verify the first rows.
+        # The first layer verifies every row before the size is asked; the rest verify the first rows.
         block, paths = _tree_block(TAKEN_PARENTS)
         run, built = _clone(cache), []
         size = lambda: built.append([bool(entry._speculation["records"]) for entry in run[:2]]) or 6
@@ -1142,7 +1133,7 @@ def test_a_tree_verify_raises_where_a_layer_takes_its_chain_path(qwen_4bit, monk
     monkeypatch.setattr(inference, "_tree_position_ids", nest)
     with _tree_mode(model, monkeypatch, held = False):
         _warm_tree_widths(lm, cache, tokens)
-        # Pins keep trees off; a fallback fails its forward after a passing one a forward nests in, leaving the caches as they were.
+        # Pins keep trees off; a failing fallback after a passing one must leave the caches as they were.
         for name, enabled in (("_attention", False), ("_layer", False), ("_gated_delta", True)):
             native, run = getattr(forward, name), _clone(cache)
             with monkeypatch.context() as patch, inference.tree_verify(block):
@@ -1251,8 +1242,7 @@ def test_the_tree_builder_grows_best_first_and_lays_rows_out_in_preorder():
     assert sorted(tree.rank.tolist()) == list(range(16))
     assert mx.allclose(tree.score, mx.array(score), atol = 1e-3).item()
     assert mx.allclose(tree.logq, mx.array([0.0] + [score[row] - score[parent[row]] for row in range(1, 16)]), atol = 1e-3).item()
-    # In taking order the same nodes go out as taken, so a narrower tree of the lattice is the first rows; a row keeps its
-    # state exactly where a row other than the next continues from it.
+    # In taking order the same nodes go out, so a narrower tree is the first rows.
     rank = tree.rank.tolist()
     order = sorted(range(16), key = rank.__getitem__)
     taken = inference.draft_tree(_flat_selector(64), mx.zeros((1, L, 32), mx.bfloat16), mx.array([7], mx.int32), ids, unary, 8,
@@ -1326,7 +1316,7 @@ def _tree_engine(model, monkeypatch, rows = 6, cycle = (("draft", 4), ("plain", 
     engine = S.SpeculativeEngine(model, _script(*cycle), drafter, logprobs = True)
     engine.controller.max_depth = drafter.trained_depth   # a controller capped below it keeps its chain
     reference, commits, commit = [], [], inference.tree_commit
-    drafter._tree = lambda anchor, context, cache, width, scan = None: _crafted_tree(
+    drafter._tree = lambda anchor, context, cache, width, scan = None, **_: _crafted_tree(
         drafter, anchor, reference[engine._rows[0].emitted:], width, context, cache)
     monkeypatch.setattr(inference, "tree_commit", lambda transaction, cache, path: commits.append(path) or commit(transaction, cache, path))
     drafter.tree_budget = SimpleNamespace(choose = lambda: rows, observe = lambda *args: None)
@@ -1417,8 +1407,6 @@ def test_a_lone_greedy_row_verifies_draft_trees_and_keeps_its_tokens_and_scores(
         replies = [_scored_reply(model, ids, run, 72, join = (6, 12), processors = [_presence()]) for run in (chain, engine)]
     # With a second row in, a row stops drafting trees ahead.
     assert any(len(rows) == 2 for rows in drafts) and not any(sum(rows) for rows in drafts if len(rows) == 2)
-    # The tree rounds' tokens and scores are the chain rounds' (and decoding's), across plain windows, copies and a second
-    # row joining and leaving; their accepted paths run down later branches.
     assert replies[0][0] == expected == replies[1][0] and mx.allclose(mx.array(replies[0][1]), mx.array(replies[1][1])).item()
     assert len(commits) >= 4 and any(len(path) >= 3 and path != list(range(len(path))) for path in commits)
     # A sampled row keeps its chain rounds.
@@ -1598,6 +1586,53 @@ def test_a_tree_round_verifies_the_width_its_budget_sizes_from_its_lattice_and_k
     assert all(sorted(nodes[rank - 1][1] for rank in ranks) == list(range(1, len(ranks) + 1)) for nodes, (_, ranks) in zip(seen, observed))
 
 
+@pytest.mark.parametrize("n, cut", [(3, True), (4, False), (6, True)])   # a round takes at most 3 tokens
+def test_sized_trees_verify_a_replys_last_tokens_and_stop_at_its_limit(qwen_4bit, monkeypatch, n, cut):
+    from unsloth_zoo.mlx import inference, speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+    model, ids, _ = qwen_4bit
+    with _tree_mode(model, monkeypatch):
+        _warm_tree_widths(model.language_model, _prefill(model.language_model, ids[0], SamplingParams())[0], ids[1][:6])
+        expected = _solo(model, ids[0], 24, SamplingParams())
+        engine, reference, commits = _tree_engine(model, monkeypatch, cycle = (("draft", 4),))
+        reference += expected   # the trees hold tokens past the reply's limit
+        budget, offered, agreed, priced, fits, planned, rows = S.SizedTreeBudget({6: 1.0}), [], [], [], [], [], []
+        size, observe, accept, record = budget.size, budget.observe, inference.draft_tree_accept, engine.controller.record_round
+        budget.size = lambda nodes: rows.append(engine._rows[0]) or offered.append(nodes) or size(nodes)
+        budget.observe = lambda width, ranks, *args: priced.append(len(ranks)) or observe(width, ranks, *args)
+        budget.yields_to_controller = lambda *args: False
+
+        def accepted(*args):
+            path, walked = accept(*args)
+            agreed.append(path.tolist()[: walked.tolist()[0] + 1])
+            return path, walked
+        monkeypatch.setattr(inference, "draft_tree_accept", accepted)
+        verify, verified = engine._verify, []
+
+        def verifying(*args):
+            logits, *rest = verify(*args)
+            verified.append(logits[0])
+            return logits, *rest
+        engine._verify = verifying
+        engine.controller.record_round = lambda plan, states, counts, **kwargs: planned.append((plan.rows[0].length, counts[0])) or record(plan, states, counts, **kwargs)
+        engine.drafter.tree_budget, engine.drafter.sized_trees = budget, True
+        engine.drafter.tree_calibration = SimpleNamespace(observe = lambda *args: fits.append(args[-1]))
+        reply, scores = _scored_reply(model, ids, engine, n)
+    assert reply == expected[:n]
+    left, scored = n - 1, []
+    for logits, nodes, path, walked, (depth, _) in zip(verified, offered, commits, agreed, planned, strict = True):
+        # Nodes the reply has no room for are worth nothing, and no path commits them.
+        assert all((probability > 0) == (at < left) for probability, at in nodes)
+        assert path == walked[:left] and depth == min(5, left - 1)
+        logprobs = logits - mx.logsumexp(logits, axis = -1, keepdims = True)
+        scored += [logprobs[row, token].item() for row, token in zip(path, reply[n - left :])]
+        left -= len(path)
+    assert left == 0 and (commits != agreed) == cut and scores == scored
+    assert rows[0].draft_n_accepted == sum(len(path) - 1 for path in commits)
+    # The budget and the calibration hear the whole walk: a cut one rejected nothing.
+    assert fits == agreed and priced == [len(path) - 1 for path in agreed] == [count for _, count in planned]
+
+
 @pytest.mark.parametrize("context_rows, contexts", [(None, [1]), (12, [1, 12]), (8192, [1, 4096])])
 def test_load_warms_pending_and_empty_sliding_history(context_rows, contexts, monkeypatch):
     from mlx_vlm.models import cache
@@ -1636,7 +1671,7 @@ def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwe
     drafter.draft = lambda *args: drafts.append(draft(*args)) or drafts[-1]
     fresh_depths, block = [], drafter._block
     drafter._block = lambda row, depth: fresh_depths.append(depth) or block(row, depth)
-    drafter._tree = lambda anchor, context, cache, width, scan = None: _crafted_tree(drafter, anchor, list(range(1, 8)), width, context, cache)
+    drafter._tree = lambda anchor, context, cache, width, scan = None, **_: _crafted_tree(drafter, anchor, list(range(1, 8)), width, context, cache)
     widths, orig_verify = [], S.SpeculativeEngine._verify
     monkeypatch.setattr(S.SpeculativeEngine, "_verify", lambda self, tokens: widths.append(int(tokens.shape[1])) or orig_verify(self, tokens))
     with monkeypatch.context() as patch:
@@ -1980,8 +2015,7 @@ def test_warm_inference_builds_the_pipeline_a_verify_block_launches(qwen_4bit, q
     finally:
         mx.set_default_device(device)
     assert not launched
-    # A qwen4_exp load builds its L2 q/k norm and sigmoid gate variant only for a drafter, and settles each width through
-    # its own forward.
+    # qwen4_exp builds its L2 q/k norm and sigmoid gate variant only for a drafter.
     monkeypatch.setattr(qwen4[0], "generate", lambda *args, **kwargs: None, raising = False)
     monkeypatch.setattr(qwen4[0], "_unsloth_speculates", False, raising = False)
     inference.warm_inference(qwen4[0])
@@ -2154,7 +2188,7 @@ def test_pathsum_tree_budget_keeps_the_widths_that_match(pathsum_engine, monkeyp
     drafter = object.__new__(S.ContextDrafter)
     drafter.tree_widths, drafter.sized_trees, drafter.trained_depth = (8, 16), sized, 7
     drafter.predraft_rows, drafter.max_lag, drafter.capture = 0, 512, {"capture_layer_ids": [0]}
-    def build(anchor, context, cache, width, scan):
+    def build(anchor, context, cache, width, scan, **_):
         parents = [-1, *([0] * 15 if width == 16 else range(7))]
         rows, scores = mx.arange(width), mx.full((width,), -float(width))
         return I.DraftTree(rows, mx.array(parents), _tree_block(parents)[0], rows, scores, scores)
@@ -2301,10 +2335,9 @@ def test_a_served_verify_call_submits_each_layer_as_it_is_built(qwen_4bit, monke
         assert _verified(unscoped, cache, block, 0) and not submitted
         assert all(_same(expected, _verified(lm, cache, block, keep)) for keep, expected in native.items())
         assert len(submitted) == 2 * len(lm.model.layers) and not submitted.clear()
-        # Each submission is that layer's own output: the captured layers sit at their own positions.
         out = lm(block, cache = _clone(cache), speculative_verify = True, **_captured(lm))
         assert [index for index, (layer,) in enumerate(submitted) if any(layer is hidden for hidden in out.hidden_states)] == _captured(lm)["capture_layer_ids"]
-        # A function transformation cannot evaluate: the layers are built and nothing is submitted.
+        # A function transformation cannot evaluate, so nothing is submitted.
         assert mx.compile(lambda x: lm(x, cache = _clone(cache), speculative_verify = True).logits)(block).shape[1] == 5
     assert len(submitted) == len(lm.model.layers)
 
@@ -2326,19 +2359,18 @@ def test_engine_tokens_and_scores_are_unchanged_by_the_verify_scope_over_wide_ra
         return out, scores, drafted, (first_use, verified)
     closed, scores, drafted, _ = run()
     inference._VERIFY_VERDICTS.clear()
-    # Projections earlier tests settled settle again, so the first blocks run their first-use checks.
+    # Reset projections earlier tests settled, so the first blocks run their first-use checks.
     monkeypatch.setattr(inference, "_QMV_ROWS_LAYOUTS", {})
     for _, module in model.named_modules():
         vars(module).pop("_unsloth_qmv_rows", None)
     with inference.exact_speculative_verify(model):
         opened = run()
     assert opened[:2] == (closed, scores) and any(scores) and drafted[0][1] > 8 and len({accepted for _, accepted in drafted.values()}) > 1
-    # Exactly the rounds whose verify ran a first-use check are flagged, so the controller leaves just those out of its costs.
+    # Rounds that ran a first-use check are flagged so the controller leaves them out of its costs.
     assert opened[3][0] == opened[3][1] and any(opened[3][0]) and not all(opened[3][0])
 
 
 def _decoded(lm, prompt, steps, block):
-    """`steps` one-token decode steps after `prompt`, then a verify block on a copy of that cache, and that copy's state."""
     from mlx_vlm.models.cache import make_prompt_cache
     cache = make_prompt_cache(lm)
     lm(mx.array([prompt]), cache = cache)
@@ -2378,7 +2410,7 @@ def test_qwen4_decode_steps_and_verify_blocks_run_the_routed_experts_bit_for_bit
     lm, native = model.language_model, type(language._QWEN4_BATCH_INVARIANT_FORWARD)
     args = (lm, ids[0][:20], ids[0][20:26], ids[0][26:31])
     expected = _decoded(*args)
-    with inference.inference_scopes(model, ()):   # every generation holds the forward
+    with inference.inference_scopes(model, ()):
         assert type(language._QWEN4_BATCH_INVARIANT_FORWARD) is not native
     with inference.inference_scopes(model, ("speculative",)):
         assert _same(expected, _decoded(*args))
@@ -2388,13 +2420,12 @@ def test_qwen4_decode_steps_and_verify_blocks_run_the_routed_experts_bit_for_bit
     assert {key[0] for key in admitted} == {(1, 1), "rows alone", "causal chunks"}
     assert any(key[0] == "rows alone" and key[2][0] == 1 for key in admitted)
     assert all(served.count(key) == (6 if key[0] == (1, 1) else 1) * len(lm.layers) for key in admitted if key[0] in ((1, 1), (1, 5)))
-    # A drafted target settles its projections' multi-row kernels at load, through the batch-invariant forward too.
     projections = [p for _, p in lm.named_modules() if type(p).__name__ == "QuantizedLinear"]
     for p in projections:
         p.__dict__.pop("_unsloth_qmv_rows", None)
     held = []
     monkeypatch.setattr(model, "generate", lambda *args, **kwargs: held.append("_unsloth_speculative_call" in vars(lm)), raising = False)
-    inference.warm_inference(model)   # a plain load warms what a plain generation runs
+    inference.warm_inference(model)
     assert held == [False] and not any(vars(p).get("_unsloth_qmv_rows") for p in projections)
     monkeypatch.setattr(model, "_unsloth_speculates", True, raising = False)
     inference.warm_inference(model)
@@ -2425,7 +2456,7 @@ def test_batched_qwen4_decode_rows_run_the_plain_moe_bit_for_bit(monkeypatch):
 @pytest.mark.parametrize("width, seqs, tree, trim, simd, scopes, training, outer, mode, raised", [(4, 1, 0, 0, 1, 1, 0, 0, 2, 1), (5, 1, 0, 0, 1, 1, 0, 0, 0, 0), (2, 2, 0, 0, 1, 1, 0, 0, 2, 1), (3, 2, 0, 0, 1, 1, 0, 0, 0, 0), (2, 1, 2, 0, 1, 1, 0, 0, 0, 0), (3, 1, 0, 1, 1, 1, 0, 0, 0, 1), (4, 1, 0, 0, 0, 1, 0, 0, 0, 1),
                                                                                                      (4, 1, 0, 0, 1, 0, 0, 0, 0, 0), (4, 1, 0, 0, 1, 2, 0, 0, 0, 1), (4, 1, 0, 0, 1, 3, 0, 0, 0, 0), (4, 1, 0, 0, 1, 1, 1, 0, 0, 0), (4, 1, 0, 0, 1, 1, 0, 1000, 0, 1), (4, 1, 0, 0, 1, 1, 0, 0, 1, 1)])
 def test_narrow_fast_verify_rounds_take_larger_command_buffers(width, seqs, tree, trim, simd, scopes, training, outer, mode, raised):
-    # Fast Verify is asked for and covering, but runs only under the lane scope as installed (scopes 1, 2) at step time, whatever the drafter's flag (set only without it); an adaptive round drafts 8 wide and is trimmed to `width`; mode 0 swaps a cache entry in the verify, 1 raises in it, 2 accepts and fails in the commit.
+    # Fast Verify runs only with the lane scope installed at step time; mode 0 swaps cache, 1 and 2 raise.
     I, S, seen = importlib.import_module("unsloth_zoo.mlx.inference"), importlib.import_module("unsloth_zoo.mlx.speculative"), []
     limits, plan = lambda: tuple(map(S._mlx_buffer_setting, ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER"))), S.RoundPlan("round", rows = (S.RowPlan("draft", 7),), trim = True) if trim else S.RoundPlan("round", rows = (S.RowPlan("copy", width - 1),) * seqs, tree = tree)
     controller, drafter = type("C", (S.DraftController,), {"plan": lambda self, *a: plan, "trim": lambda self, *a: S.RoundPlan("round", rows = (S.RowPlan("draft", width - 1),))})(max_depth = 7), SimpleNamespace(catch_up = lambda *a: None, draft = lambda *a: mx.zeros((1, 7), mx.int32), settle = lambda *a: None, fast_verify = scopes in (0, 3))
@@ -2477,7 +2508,6 @@ def test_fast_verify_lanes_leave_verify_widths_to_the_plain_moe_plan_on_simd_mat
             return len(inference._lane_projections(pair, x, bindings))
         finally:
             inference.repack._live.pop(id(live), None)
-    # The plan's own call sees its projections on stock kernels, even through warm grouped lanes.
     monkeypatch.setattr(inference._PlainMoE, "run", lambda self, x: runs.append(x.shape[1]) or grouped.extend(
         lanes(x, repacked) for repacked in (False, True)) or plain_run(self, x))
     with inference.inference_scopes(model, ()):
@@ -2489,7 +2519,7 @@ def test_fast_verify_lanes_leave_verify_widths_to_the_plain_moe_plan_on_simd_mat
             for name in ("serving", "lane"):   # as the verifier's entry sets them for a Fast Verify block
                 monkeypatch.setattr(inference._VERIFY_STATE, name, True, raising = False)
             warm = mx.random.normal((1, 6, 512), key = mx.random.key(1)).astype(mx.bfloat16)
-            mx.eval(*(p(warm) for p in pair))   # a 6-row prefill verifies and warms the lanes
+            mx.eval(*(p(warm) for p in pair))
             assert len(inference._lane_projections(pair, warm, bindings)) == 2
             served = []
             for rows in (3, 6, 8, 9):
@@ -2497,14 +2527,13 @@ def test_fast_verify_lanes_leave_verify_widths_to_the_plain_moe_plan_on_simd_mat
                 out, plan = experts.verify(block, x, lambda: native(target, block, x), target), experts.verify_plans.get(rows)
                 # A bitwise verdict: the native reference also ran the projections on stock kernels.
                 served.append(out is not None and plan is not None and plan.verdict is True)
-                # Outside the plan's own call, prefill and other calls of these widths keep their lanes.
                 assert vars(block.shared_expert.down_proj).get("_unsloth_lane_qmm") and not inference._lane_low(block.gate, 6)
             assert served == [True, simd_matrix, simd_matrix, False]
             assert batch() is not None
             for name in ("serving", "lane"):
                 monkeypatch.setattr(inference._VERIFY_STATE, name, False)
         runs.clear()
-        assert batch() is not None and runs == [3]   # and after it restores them
+        assert batch() is not None and runs == [3]
         experts.plan_sets.clear()   # as in a process whose low-row cutoff is 2 from the start
         with monkeypatch.context() as patch:
             patch.setattr(inference, "_LANE_LOW_ROWS", 2)
@@ -2512,7 +2541,7 @@ def test_fast_verify_lanes_leave_verify_widths_to_the_plain_moe_plan_on_simd_mat
                 x = mx.random.normal((1, 6, 512), key = mx.random.key(6)).astype(mx.bfloat16)
                 experts.verify(block, x, lambda: native(target, block, x))
                 assert (experts.verify_plans.get(6) is not None) == simd_matrix
-                assert batch() is None   # lanes hold these rows: no plan, nor a verify plan's clone
+                assert batch() is None
         assert batch() is not None and runs == [3, *[6] * simd_matrix, 3]
     assert grouped == [0] * 2 * (5 + 3 * simd_matrix)
 
@@ -2528,10 +2557,10 @@ def test_warm_inference_settles_each_verify_width_moe_check_for_a_drafted_target
         monkeypatch.setattr(inference, "_LANE_LOW_ROWS", low_rows)
         monkeypatch.setattr(inference, "_simd_matrix_gpu", lambda: True)
         monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
-    # The cached verifier class pins the `_VERIFY_VERDICTS` it was built with, which earlier tests rebind.
+    # The cached verifier class pins its _VERIFY_VERDICTS, which earlier tests rebind.
     inference._exact_verify_class.cache_clear()
     monkeypatch.setattr(model, "generate", lambda *args, **kwargs: None, raising = False)
-    if first_raises:   # the plan falls back to native on the error; the next layer of its geometry settles that width
+    if first_raises:
         run, raised = inference._PlainMoE.run, []
 
         def raises_once(self, x):
@@ -2573,13 +2602,11 @@ def test_a_qwen4_verify_block_taped_and_fused_commits_what_stock_commits(qwen4, 
         assert all(_same(expected, verified(keep)) for keep, expected in zip(keeps, native))
         assert set(inference._TAPE_VERDICTS.values()) == {True} and len(inference._VERIFY_GDN_VERDICTS) == 1 and all(inference._VERIFY_GDN_VERDICTS.values())
         checked = len(fused)
-        # Each gated-delta layer's cache holds its tapes until the commit replays them, then is a plain cache again.
         run, transaction, out = verify()
         taped = [entry for entry in run if "_unsloth_tapes" in vars(entry)]
         assert len(taped) == linear == len(fused) - checked and all(v["l2"] and v["sigmoid"] and v.get("tree") is None and not v.get("pathsum") for v in fused)
         transaction.commit([keeps[0]])
         assert _same(native[0], _state(out, run)) and all(type(entry) is ArraysCache and "_unsloth_tapes" not in vars(entry) for entry in taped)
-        # A cache that started another block before committing the taped one commits that block alone.
         run, transaction, _ = verify()
         taped = [entry for entry in run if "_unsloth_tapes" in vars(entry)]
         entry, held = taped[0], taped[0][1]
@@ -2588,19 +2615,16 @@ def test_a_qwen4_verify_block_taped_and_fused_commits_what_stock_commits(qwen4, 
         assert entry[1] is held and type(entry) is ArraysCache
         transaction.abort()
         assert not any("_unsloth_tapes" in vars(entry) or type(entry) is not ArraysCache for entry in taped)
-        # A rebound cache method the replay relies on leaves blocks untaped.
         for name in ("update_recurrent", "commit_speculation", "abort_speculation"):
             with monkeypatch.context() as patch:
                 patch.setattr(ArraysCache, name, (lambda method: lambda self, *args, **kwargs: method(self, *args, **kwargs))(getattr(ArraysCache, name)))
                 run, transaction, _ = verify()
                 assert not any("_unsloth_tapes" in vars(entry) for entry in run), name
                 transaction.abort()
-        # The forward's decode steps are never taped, so they skip the block checks.
         fits, fit = [], inference._verify_gdn_fits
         monkeypatch.setattr(inference, "_verify_gdn_fits", lambda *args: fits.append(args) or fit(*args))
         lm(mx.array([[ids[0][24]]]), cache = _clone(cache))
         assert not fits and verify() and len(fits) == linear
-        # The fast single commit defers each replay with the caller's count; the next block folds it in.
         next_block = mx.array([ids[0][26:31]])
         warm, predecessor, _ = verify()
         predecessor.commit([2])
@@ -2827,7 +2851,7 @@ def test_qwen4_attention_fuses_qkv_and_prep_qk_bit_for_bit(monkeypatch, caplog):
         hidden, _, transaction, logits = lm.speculative_verify_logits(mx.array([ids[0][24 : 24 + width]]), run, lambda lg: lg)
         transaction.abort()
         return _state(SimpleNamespace(logits = logits, hidden_states = [hidden]), run)
-    with inference.exact_batch_invariant_decode(model):   # Exact keeps mlx-vlm's prep
+    with inference.exact_batch_invariant_decode(model):
         qk_calls.clear()
         verified(5)
         assert not qk_calls
@@ -2882,7 +2906,7 @@ def test_qwen4_attention_fuses_qkv_and_prep_qk_bit_for_bit(monkeypatch, caplog):
     with inference.exact_batch_invariant_decode(model):
         assert _same(native, decoded())
     assert inference._PREP_QK_VERDICTS == warm_qk
-    monkeypatch.setattr(attn, "__class__", type(attn).__mro__[1])  # back to stock preparation, with a custom rotary
+    monkeypatch.setattr(attn, "__class__", type(attn).__mro__[1])
     monkeypatch.setattr(attn.rotary_emb, "__class__", type("Shifted", (type(attn.rotary_emb),), {}))
     with inference.exact_batch_invariant_decode(model):
         assert _same(native, decoded())
@@ -2912,7 +2936,7 @@ def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, 
     spans = np.diff(np.searchsorted(table.shard_offsets, np.stack([starts, starts + sizes - 1]), side = "right"), axis = 0)[0] + 1
     assert spans.max() == {4: 2, 128: 9, 129: 10}[parts]
     per = -(-parts // inference._PLE_WINDOW)
-    # A later head's ids on both sides of a run edge, the second row past it dequantizing to -0.0.
+    # A later head's ids straddle a run edge; the second row past it dequantizes to -0.0.
     head, edge = next((h, e) for e in table.shard_offsets[per:-1:per] for h in range(1, len(starts)) if starts[h] < e < starts[h] + sizes[h])
     shard = table.shards[table.shard_offsets.index(edge)]
     for name in ("scales", "biases"):
@@ -2928,20 +2952,16 @@ def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, 
     monkeypatch.setattr(inference, "_ple_bound_rows", bound := Mock(wraps = inference._ple_bound_rows))
     with inference.singleton_quantized_decode(model), inference.resident_ple_lookup(model):
         assert vars(shard).get("_unsloth_singleton_scopes") and all(map(_bits, native, [table(mx.array(rows)), *map(forward, (1, 5, 16))])) and lookups.call_count == 7
-        # Each run's shards view one array per field, so the table is held once.
         runs = [table.shards[first : first + per] for first in range(0, parts, per)]
         assert len(runs) <= inference._PLE_WINDOW and all(inference._ple_packed([s[name] for s in run]) for run in runs for name in inference._PLE_FIELDS)
-        # Fast Verify's lane lookup dequantizes every head's rows, across the run edge, in one launch.
         with monkeypatch.context() as patch:
             patch.setattr(inference._VERIFY_STATE, "lane", True, raising = False)
             patch.setattr(inference, "_PLE_LOOKUP_VERDICTS", {})
             patch.setattr(inference, "_ple_lookup_kernel", kernels := Mock(wraps = inference._ple_lookup_kernel))
             assert _bits(table(mx.array(rows[:1])), native[0][:1]) and _bits(table(mx.array(rows[:1])), native[0][:1])
             assert [call.args[1] for call in kernels.call_args_list] == [True, True] and list(inference._PLE_LOOKUP_VERDICTS.values()) == [True]
-            # A lane layout whose dequantized rows failed their check reads the packed rows instead.
             inference._PLE_LOOKUP_VERDICTS.update({key: False for key in inference._PLE_LOOKUP_VERDICTS})
             assert _bits(table(mx.array(rows[:1])), native[0][:1]) and lookups.call_count == 8
-        # A shard array or a pinned body replaced after entry takes the stock lookup.
         for owner, name, value in ((shard, "weight", shard["weight"] + 0), (language.ShardedEmbedding, "__call__", functools.wraps(stock := language.ShardedEmbedding.__call__)(lambda *args: stock(*args)))):
             with monkeypatch.context() as patch:
                 patch.setattr(owner, name, value)
@@ -2951,7 +2971,6 @@ def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, 
         with generation_mode(model, call = call):
             assert _bits(table(mx.array(rows)), native[0])
     assert bound.call_count == built and built > 0
-    # A shard, then a shard array, then a routing array, replaced between entries rebuilds the plan.
     with monkeypatch.context() as patch:
         for i, (owner, key, value) in enumerate(((table, "shards", [copy.copy(other) if other is shard else other for other in table.shards]),
                                                  (table.shards[0], "weight", table.shards[0]["weight"] + 0), (ngram, "ngram_heads_offsets", ngram.ngram_heads_offsets + 0))):
@@ -3018,7 +3037,6 @@ def test_ple_verify_hash_and_strided_lookup_match_causal_history(qwen4, monkeypa
     assert list(inference._PLE_HASH_VERDICTS.values()) == ([True, True] if fault is None else [True, False])
     if fault is not None:
         return
-    # One launch per lookup reads every head, at any row count and id order.
     assert [call.args[1:] for call in lookup.call_args_list] == [(), ()]
     table = ngram.ngram_embedding
     rows = (ngram.ngram_heads_offsets + mx.arange(5)[:, None])[None]
@@ -3079,18 +3097,18 @@ def test_disk_ple_read_ahead_reads_the_next_chunks_rows(qwen4, monkeypatch):
             inference._ple_ahead_pool().submit(lambda: None).result()
         assert type(ngram) is not Qwen4ExpNGramEmbedding and mx.array_equal(ours[3], chained[3]).item()
         assert _bits(ngram(floats, ArraysCache(4)), expected[-1])
-        monkeypatch.setattr(Qwen4ExpNGramEmbedding, "_shift_right_ignore_eos", lambda *args: shift(*args))   # rebound: stock path
+        monkeypatch.setattr(Qwen4ExpNGramEmbedding, "_shift_right_ignore_eos", lambda *args: shift(*args))
         assert _bits(ngram(mx.array([prompt[:20]]), ArraysCache(4)), expected[0]) and not monkeypatch.setattr(Qwen4ExpNGramEmbedding, "_shift_right_ignore_eos", shift)
         inference._ple_ahead_pool().submit(lambda: None).result()
     assert type(ngram) is Qwen4ExpNGramEmbedding and inference._PLE_AHEAD_PROMPTS not in vars(model)
-    # Bulk calls take host-hashed ids after one check against the model's hash; decode-sized and float ids hash as stock.
+    # Only bulk calls take host-hashed ids; decode-sized and float ids hash as stock.
     assert len(xors) == 4 * (ngram.ngram_size - 1) * ngram.ngram_size // 2 and list(inference._PLE_HASH_VERDICTS.values()) == [True]
-    assert inference._PLE_WINDOW_VERDICTS == {ArraysCache.update_window: True}  # the chained call's window, kept on the host
+    assert inference._PLE_WINDOW_VERDICTS == {ArraysCache.update_window: True}
     assert [call.args[0].tolist() for call in prefetch.call_args_list] == [stock_rows(20, 40), stock_rows(40, 50), stock_rows(49, 50), stock_rows(20, 40)]
     assert [call.args[0].tolist() for call in prepared.call_args_list] == [stock_rows(20, 40), stock_rows(40, 50)]
     monkeypatch.setattr(inference, "_ple_host_ids", lambda *args, host_ids = inference._ple_host_ids: host_ids(*args) + 1)
     monkeypatch.setattr(inference, "_PLE_HASH_VERDICTS", {})
-    with inference.disk_ple_read_ahead(model):   # a host hash that fails its check leaves the stock path in use
+    with inference.disk_ple_read_ahead(model):
         assert all(_bits(ngram(mx.array([prompt[:20]]), ArraysCache(4)), expected[0]) for _ in range(2))
     assert list(inference._PLE_HASH_VERDICTS.values()) == [False]
 
@@ -3220,7 +3238,7 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
             monkeypatch.setattr(inference, "_STAGED_ROWS_OFF", [True])
             assert _same(native, decoded())
             submits.clear()
-            assert _same(native, decoded())  # past first-use work
+            assert _same(native, decoded())
             unstaged, submits[:] = list(submits), []
             staged.clear(); early.clear()
             monkeypatch.setattr(inference, "_STAGED_ROWS_OFF", [])
@@ -3228,14 +3246,13 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
             assert (experts or bool(early) == bool(staged)) and all(any(len(a) == 1 and a[0] is r for a in submits) for r in early)
             roots = [arrays for arrays in submits if not (is_ids(arrays) or any(arrays is s for s in spins) or any(len(arrays) == 1 and arrays[0] is r for r in early))]
             ids_submitted = [arrays[0] for arrays in submits if is_ids(arrays)]
-            # One ID submission per staged lookup; every layer root follows its row read, in native order.
             assert len(staged) >= 4 and not pending
             assert any(x.shape[1] == verify for x in staged) == (0 < verify and bool(after))
             assert _same(tree_flatten(ids_submitted), tree_flatten([x.astype(mx.int64).reshape(-1) for x in staged]))
             assert _same(tree_flatten(roots), tree_flatten(unstaged))
             assert decodes and all(d is True for d in decodes)
         assert offload.STAGED_FILLS.decode is outer and not inference._STAGED_ROWS_OFF
-        # A check settling while rows wait unread may have evaluated them unfilled: staging turns off for good.
+        # A check settling while rows wait unread may have evaluated them unfilled.
         offload.STAGED_FILLS.fills = [lambda: None]
         inference._settled(True)
         assert inference._STAGED_ROWS_OFF
@@ -3282,7 +3299,7 @@ def test_a_qwen4_verify_block_attends_and_projects_as_its_decode_steps(qwen4, fl
     monkeypatch.setattr(inference, "_LANE_LOW_ROWS", 6 if low else 4 if mid else 0)
     monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", flag)
     (model, _), served, lanes, lane_qmm = qwen4, _serving(monkeypatch), [], matmul.lane_qmm
-    # "mid": the shipped split, its lanes rounding apart from the exact routes as at the real model's widths.
+    # "mid" makes lanes round apart from the exact routes, as at the real model's widths.
     lane = (lambda *args, **kwargs: lane_qmm(*args, **kwargs) * (1 + 2 ** -7)) if mid else lane_qmm
     monkeypatch.setattr(matmul, "lane_qmm", lambda *args, **kwargs: lanes.append(args[0].shape[0]) or lane(*args, **kwargs))
     lm, tokens = model.language_model, [(7 * i + 3) % 1000 + 2 for i in range(prompt + 6)]
@@ -3298,7 +3315,7 @@ def test_a_qwen4_verify_block_attends_and_projects_as_its_decode_steps(qwen4, fl
     with inference.inference_scopes(model, ("speculative",)):
         cache = prefilled()
         steps = mx.concatenate([lm(mx.array([[token]]), cache = cache).logits for token in tokens[prompt:]], axis = 1)
-        for _ in range(2):  # a plan's first block checks it, the next is served
+        for _ in range(2):
             cache = prefilled()
             lanes.clear(), sparse.clear()
             *_, transaction, logits = lm.speculative_verify_logits(mx.array([tokens[prompt:]]), cache, lambda x: x)
@@ -3307,8 +3324,7 @@ def test_a_qwen4_verify_block_attends_and_projects_as_its_decode_steps(qwen4, fl
                 assert mx.allclose(logits.astype(mx.float32), steps.astype(mx.float32), atol = 5e-2).item()
             else:
                 assert _same([("logits", steps)], [("logits", logits)])
-    # Its dense-regime mask is the causal one, so its attention takes the exact route; past the indexer's budget the
-    # block is selected and attended whole, the served block in one sparse call. The opt-in mode's rows take the lanes.
+    # A causal dense-regime mask takes the exact attention route; opt-in mode's rows take the lanes.
     assert prompt > 2048 or any("causal" in str(part) for key in served for part in key)
     # A batch cache keeps mlx-vlm's pairs.
     assert any(key[0] == "qsa_block" and verdict for key, verdict in inference._VERIFY_VERDICTS.items()) == (prompt > 2048 and not batch)
@@ -3331,7 +3347,7 @@ def test_a_qwen4_mask_is_causal_only_while_no_row_passes_the_indexer_top_k(qwen4
     assert not inference._qwen4_causal_mask(attention, padded, 2)
 
 
-# Per width, a tree whose branch rows' parents, grandparents and convolution taps are not their neighbours in the block.
+# Branch rows' parents, grandparents and conv taps are not their neighbours in these trees.
 QWEN4_TREES = {3: [-1, 0, 0], 4: [-1, 0, 1, 0], 5: [-1, 0, 1, 1, 0], 6: [-1, 0, 1, 2, 0, 4], 7: [-1, 0, 1, 0, 3, 4, 5],
                8: [-1, 0, 1, 0, 3, 4, 5, 6]}
 
@@ -3349,12 +3365,12 @@ def _qwen4_trees_settled(model, prompt, width):
     from unsloth_zoo.mlx.generate import SamplingParams
     engine = S.SpeculativeEngine(model, _rounds_only())
     engine.add(S.EngineRow(cache = _prefill(model.language_model, prompt, SamplingParams())[0], pending = 2, prompt = prompt))
-    # As load does, a chain verify as wide settles the unsplit fused gated delta block a tree's rows take.
+    # As load does, a same-width chain verify first settles the gated delta block tree rows take.
     assert inference.tree_verify_matches(engine, width)
 
 
 def _dense_tree_route(monkeypatch):
-    # Probe now, before `_tree_mode` turns the kernel's availability off; clear the cache after so no later test inherits it.
+    # Probe before _tree_mode disables the kernel; clear the cache so later tests don't inherit it.
     from unsloth_zoo.mlx import inference
     inference._invariant_trees_ready.cache_clear()
     ready = inference._verify_nax_available() and inference._invariant_trees_ready()
@@ -3364,7 +3380,7 @@ def _dense_tree_route(monkeypatch):
 
 
 def _qwen4_held_alike(run, chain, atol):
-    # Pooled index blocks may be a prefix of the chain's: the indexer pools the rest when it next reads them.
+    # Pooled index blocks may be a prefix of the chain's: the indexer pools the rest on its next read.
     from mlx.utils import tree_flatten
     pooled = [(x.index_block_keys, y.index_block_keys) for x, y in zip(run, chain) if getattr(y, "index_block_keys", None) is not None]
     held = lambda cache: [leaf for entry in cache for _, leaf in tree_flatten(entry.state)
@@ -3400,7 +3416,7 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
         engine = S.SpeculativeEngine(model, _rounds_only())
         engine.add(S.EngineRow(cache = _clone(cache), pending = stream[prompt], prompt = stream[:prompt], rope_delta = delta))
         monkeypatch.setattr(inference, "_PLE_HASH_VERDICTS", {})
-        # Fast Verify's admission compares trees with trees alone; without its lanes, straight chains are the reference.
+        # Fast Verify's admission compares only trees; without its lanes, straight chains are the reference.
         with monkeypatch.context() as patch:
             verify = engine._verify
             patch.setattr(engine, "_verify", lambda inputs: (lambda out: out if getattr(inference._VERIFY_STATE, "tree", None) is not None
@@ -3418,7 +3434,7 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
         for width, parents in QWEN4_TREES.items():
             assert inference.tree_verify_matches(engine, width), width
             (block, paths), tokens = _tree_block(parents), [*ids[1][:width]]
-            tokens[1] = 1   # an end of sequence on the spine, in a branch row's neighbours but not its history
+            tokens[1] = 1   # An end of sequence on the spine: a branch row's neighbour, not in its history.
             built.clear()
             called, split_called, dense_called = sparse.call_count, split.call_count, dense.call_count
             with monkeypatch.context() as patch:
@@ -3444,7 +3460,7 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
             alike = _bits if prompt < 2048 else lambda x, y: mx.allclose(x, y, atol = 0.01).item()
             assert alike(scanned, _qwen4_verified(lm, _clone(cache), tokens)[0]), width
             for row, path in enumerate(paths):
-                # A row matches its path's row in a chain-shaped tree: bit for bit at the same block row, else to the attention chunks' rounding.
+                # A path's row matches a chain tree bit for bit at the same block row, else to attention-chunk rounding.
                 chain, transaction = _qwen4_verified(lm, _clone(cache), [tokens[i] for i in path] + ids[0][: width - len(path)], chained)
                 transaction.abort()
                 same = _bits if row == len(path) - 1 else lambda x, y: mx.allclose(x, y, atol = 0.01).item()
@@ -3469,7 +3485,6 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
             assert _bits(_qwen4_verified(lm, run, tokens, block)[0], _qwen4_verified(lm, fresh, tokens, block)[0]), width
             assert prompt < 2048 or all(entry.index_block_keys.shape[2] == (prompt + 1) // 4 for entry in run
                                         if getattr(entry, "index_keys", None) is not None), width
-        # Without its gated delta tapes a tree's commit could not replay its path, so the verify refuses.
         monkeypatch.setattr(inference, "_promote_qwen4_tapes", lambda transaction: None)
         with pytest.raises(RuntimeError, match = "replay tapes"):
             _qwen4_verified(lm, _clone(cache), tokens, block)
@@ -3628,7 +3643,7 @@ def test_a_qwen4_trees_offloaded_ple_ids_hash_in_one_launch_bit_for_bit(tmp_path
     monkeypatch.delitem(inference.sys.modules, inference._PLE_LANGUAGE, raising = False)
     served, tree_hashed = [], inference._tree_ple_hashed
     monkeypatch.setattr(inference, "_tree_ple_hashed", lambda *a: served.append(tree_hashed(*a)) or served[-1])
-    # Outer scopes: on darwin read-ahead has already wrapped the n-gram module when the tree's scopes enter.
+    # Outer scopes: on darwin, read-ahead has wrapped the n-gram module before the tree's scopes enter.
     with inference.disk_ple_read_ahead(model), inference.resident_ple_lookup(model):
         with _tree_mode(model, monkeypatch, held = False):
             ngram = next(m for m in lm.modules() if isinstance(m, native))
@@ -3745,7 +3760,7 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
     monkeypatch.setitem(vars(model.language_model), "_unsloth_warm_drafter", None)
     _tree_mode(model, monkeypatch, held = False)
     drafter = _tree_drafter(model)
-    drafter._tree = lambda anchor, context, cache, width, scan = None: _crafted_tree(drafter, anchor, list(range(2, 9)), width, context, cache)
+    drafter._tree = lambda anchor, context, cache, width, scan = None, **_: _crafted_tree(drafter, anchor, list(range(2, 9)), width, context, cache)
     for predrafts in (True, False):
         if not predrafts:
             drafter, drafter._tree = monkeypatch.setattr(inference, "predraft_attention", lambda model: 0) or _tree_drafter(model), drafter._tree
@@ -3841,6 +3856,21 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
                 assert {key[2]: verdict for key, verdict in inference._QSA_TREE_VERDICTS.items()} == {False: True, True: False}
         assert inference._QSA_TREE_SPLIT and all(inference._QSA_TREE_SPLIT.values())
         split = attention.split_attention
+        if not exact:
+            from unsloth_zoo.mlx import nax as _nax
+            seen_nax = []
+            with monkeypatch.context() as patch:
+                patch.setattr(attention, "split_attention", lambda *a, **kw: (seen_nax.append(kw.get("use_nax")) or split(*a, **kw)))
+                patch.setenv("UNSLOTH_MLX_NAX", "0")
+                _qwen4_verified(lm, _clone(cache), [first, *ids[1][:7]], _tree_block(QWEN4_TREES[8])[0])[1].abort()
+                assert seen_nax and all(flag is False for flag in seen_nax)
+                seen_nax.clear()
+                patch.delenv("UNSLOTH_MLX_NAX", raising = False)
+                patch.setattr(inference, "_QSA_TREE_SPLIT", {k: v for k, v in inference._QSA_TREE_SPLIT.items() if not k[2]})
+                inference._qsa_tree_admit(lm, cache, 8)
+                seen_nax.clear()
+                _qwen4_verified(lm, _clone(cache), [first, *ids[1][:7]], _tree_block(QWEN4_TREES[8])[0])[1].abort()
+                assert seen_nax and all(flag is _nax.nax_available() for flag in seen_nax)
 
         def nudged(*args, **kwargs):
             out = split(*args, **kwargs)
@@ -4004,6 +4034,256 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
                 assert _bits(logits, stock) and list(inference._QSA_INDEX_PREP_VERDICTS.values()) == [False]
 
 
+def _glimmer_round_model(monkeypatch, dtype = mx.float32, vocab_size = 128):
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+    from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+    monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising = False)
+    mx.random.seed(0)
+    model = LanguageModel(TextConfig(hidden_size = 128, intermediate_size = 256, head_dim = 64, vocab_size = vocab_size,
+                                     num_hidden_layers = 2, num_attention_heads = 2, num_key_value_heads = 1,
+                                     sliding_window = 16))
+    model.eval()
+    model.set_dtype(dtype)
+    mx.eval(model.parameters())
+    return model
+
+
+def _glimmer_round_row(model, uid, length, **kwargs):
+    from unsloth_zoo.mlx.speculative import EngineRow
+
+    prompt = [(uid * 11 + i) % 100 + 1 for i in range(length)]
+    cache = model.make_cache()
+    mx.eval(model(mx.array([prompt]), cache = cache).logits)
+    return EngineRow(cache, 1, prompt, uid = uid, **kwargs)
+
+
+def _glimmer_round_follows(lm, entries, tokens, emitted = 0, atol = 2e-5):
+    logits = lm(mx.array([tokens])).logits[0].astype(mx.float32)
+    actual = lm(mx.array([tokens[-1:]]), cache = entries).logits[0, -1]
+    assert [entry.offset for entry in entries] == [len(tokens)] * len(entries)
+    assert mx.allclose(actual, logits[-1], atol = atol).item()
+    for i in range(len(tokens) - emitted, len(tokens)):
+        assert (logits[i - 1].max() - logits[i - 1, tokens[i]]).item() <= atol
+
+
+@pytest.mark.parametrize("kept", [(1, 3), (3, 1)])
+@pytest.mark.parametrize("mode", ["default", "undeclared", "uniform", "fast", "rectangular", "wrapped-drafter", "two-only"])
+def test_glimmer_round_gate_uses_live_cache_layout_and_target_policy(mode, kept, monkeypatch):
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import inference, speculative as S
+    from unsloth_zoo.mlx.generate import generation_mode
+
+    lm = _glimmer_round_model(monkeypatch)
+    native = callable(lm.requires_uniform_batch_acceptance)
+    if mode == "undeclared":
+        monkeypatch.delattr(type(lm), "requires_uniform_batch_acceptance")
+    elif mode == "uniform":
+        monkeypatch.setattr(lm, "requires_uniform_batch_acceptance", lambda entries: True)
+    elif mode in ("rectangular", "two-only"):
+        monkeypatch.setattr(lm, "requires_uniform_batch_acceptance",
+                            lambda entries: mode == "two-only" and entries[0].offset.shape[0] != 2)
+    elif mode == "fast":
+        monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    engine = S.SpeculativeEngine(lm, _rounds_only())
+    left, right, third = [_glimmer_round_row(lm, uid, 10 + uid, max_tokens = 32) for uid in range(3)]
+    if mode == "rectangular":
+        for row in (left, right, third):
+            ragged = row.cache[1]
+            entry = cache.KVCache()
+            entry.state = ragged.state
+            row.cache[1] = entry
+
+    def decode(*kept):
+        """One step: a round keeping `kept` tokens per row where the gate is open, else one plain token each."""
+        rounds, drafted = engine._rounds_allowed(), [row.draft_n for row in engine._rows]
+        for row, keep in zip(engine._rows, kept):
+            tokens = list(row.tokens)
+            for _ in range(keep):
+                tokens.append(mx.argmax(lm(mx.array([tokens])).logits[0, -1]).item())
+            drafts = (tokens[-keep:-1] + [(tokens[-1] + 1) % 128] * 4)[:4]
+            row.proposer = SimpleNamespace(propose = lambda history, size, drafts = drafts: drafts[:size])
+        with generation_mode(lm, call = ("batch", "speculative")):
+            assert inference._fast_verify_held(lm) == (mode == "fast")
+            outputs = list(engine.step(lambda: True))
+        assert [(len(out.tokens), out.draft_n) for out in outputs] == [(keep, n + 4) if rounds else (1, n) for keep, n in zip(kept, drafted)]
+        for i, row in enumerate(engine._rows):
+            _glimmer_round_follows(lm, [entry.extract(i) for entry in engine.cache], row.tokens, len(outputs[i].tokens))
+
+    engine.add(left)
+    assert engine._rounds_allowed()
+    engine.add(right)
+    if mode == "wrapped-drafter":
+        engine.drafter = SimpleNamespace(model = SimpleNamespace(requires_uniform_batch_acceptance = True))
+        engine._refresh_batch_rounds()
+        engine.drafter = None
+    assert engine._rounds_allowed() == (native and mode in ("default", "two-only"))
+    decode(*kept)
+    engine.add(third)
+    assert engine._rounds_allowed() == (native and mode in ("default", "wrapped-drafter"))
+    decode(*kept, 2)
+    engine.remove(1)
+    assert engine._rounds_allowed() == (native and mode in ("default", "two-only", "wrapped-drafter"))
+    decode(*kept)
+    engine.remove(0)
+    assert engine.rows == [2] and engine._rounds_allowed()
+
+
+@pytest.mark.parametrize("format", ["bf16", "fp16", "nvfp4"])
+@pytest.mark.parametrize("lengths,ticks", [((9, 11), 0), ((13, 16), 0), ((25, 26), 3)])
+def test_glimmer_round_commit_retains_each_rows_verified_kv(format, lengths, ticks, monkeypatch):
+    import mlx.nn as nn
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import speculative as S
+
+    if not hasattr(cache, "RaggedBatchKVCache"):
+        pytest.skip("Needs mlx-vlm's ragged full cache")
+    lm = _glimmer_round_model(monkeypatch, mx.float16 if format == "fp16" else mx.bfloat16)
+    if format == "nvfp4":
+        nn.quantize(lm, group_size = 16, bits = 4, mode = "nvfp4")
+        mx.eval(lm.parameters())
+    engine = S.SpeculativeEngine(lm, _rounds_only())
+    for uid, length in enumerate(lengths):
+        engine.add(_glimmer_round_row(lm, uid, length))
+    assert engine._rounds_allowed()
+    for tick in range(ticks):
+        mx.eval(lm(mx.array([[tick + 2], [tick + 10]]), cache = engine.cache).logits)
+    for keeps, tokens in [((1, 3), [[1, 2, 3, 4], [11, 12, 13, 14]]), ((3, 1), [[31, 32, 33, 34], [41, 42, 43, 44]])]:
+        previous = [[layer.extract(i) for i in range(2)] for layer in engine.cache]
+        starts = [None if isinstance(layer, cache.BatchRotatingKVCache)
+                  else (layer.offset + layer.left_padding).tolist() for layer in engine.cache]
+        logits, _, txn = engine._verify(mx.array(tokens))
+        mx.eval(logits)
+        expected = []
+        for layer, prior, start in zip(engine.cache, previous, starts):
+            update = txn._rotating[id(layer)].updates[0] if start is None else None
+            for i, (single, kept) in enumerate(zip(prior, keeps)):
+                for key, name in enumerate(("keys", "values")):
+                    past = getattr(single, name)
+                    if start is None:
+                        past = single._temporal_order(past)[..., -single.size():, :]
+                        added = update[key][i:i+1, :, :kept]
+                    else:
+                        past = past[..., :single.size(), :]
+                        added = getattr(layer, name)[i:i+1, :, start[i]:start[i]+kept]
+                    prefix = mx.concatenate([past, added], axis = 2)
+                    size = min(single.size() + kept, layer.max_size) if start is None else single.size() + kept
+                    expected.append((layer, i, name, single.offset + kept, prefix[..., -size:, :]))
+        txn.commit(keeps)
+        for layer, i, name, offset, wanted in expected:
+            row = layer.extract(i)
+            assert row.offset == offset
+            assert _bits(getattr(row, name)[..., -row.size():, :], wanted)
+
+
+@pytest.mark.parametrize("stop_uid", [0, 1])
+def test_glimmer_round_stop_keeps_scored_prefix_for_prompt_cache_reuse(stop_uid, monkeypatch):
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+
+    if not hasattr(cache, "RaggedBatchKVCache"):
+        pytest.skip("Needs mlx-vlm's ragged full cache")
+    lm = _glimmer_round_model(monkeypatch)
+    engine = S.SpeculativeEngine(lm, _script(("plain", 4), ("copy", 4)), logprobs = True)
+
+    def processor(history, logits):
+        left, ids = (history * mx.arange(1, history.size + 1)).sum() % 61 + 1, mx.arange(logits.shape[-1])
+        return mx.where(ids == left, 0.0, mx.where(ids == left + 64, -0.01 * history.size, -20.0))[None]
+
+    processor.history_only = True
+    # The splitmix64 stream of seed 71 from its second output: draw keys for positions 1 to 5.
+    keys = [0x7208f77cd2fb905a, 0xa1f3b74f09a42ffb, 0xc9e8ea6a0f96a238, 0x5598637517ec9f7b, 0xb4c9e2bdf3efa38]
+    histories, gold, retired = [], [], {}
+    for uid in range(2):
+        row = _glimmer_round_row(lm, uid, 19 + uid, processors = (processor,), sampling = SamplingParams(temperature = 0.7 * uid, seed = 71),
+                                 max_tokens = 7 if uid == stop_uid else 6)
+        tokens, scores = [*row.prompt, row.pending], []
+        for key in keys:
+            raw = processor(mx.array(tokens), mx.zeros((1, 128)))[0]
+            tokens.append(mx.argmax(raw / 0.7 + uid * mx.random.gumbel(raw.shape, key = mx.random.key(key))).item())
+            scores.append((raw[tokens[-1]] - mx.logsumexp(raw)).item())
+        histories.append(tokens)
+        gold.append(scores)
+        drafts = list(tokens)
+        if uid == stop_uid:
+            row.stop_tokens = frozenset(tokens[21 + uid : 22 + uid])
+        else:
+            drafts[23] = 127
+        engine.add(row)
+        engine._rows[-1].proposer = SimpleNamespace(propose = lambda history, size, drafts = drafts: drafts[len(history):len(history) + size])
+        engine.retiring[uid] = lambda take, uid = uid: retired.update({uid: take()})
+        if uid == 0:
+            first = list(engine.step(lambda: True))
+            assert first[0].tokens == tokens[20:21] and engine.controller.steps_planned == 1
+
+    assert engine._rounds_allowed()
+    survivor, ends = 1 - stop_uid, [24, 24]
+    ends[stop_uid] = 22 + stop_uid
+    outputs = list(engine.step())
+    assert engine.rows == [survivor] and set(retired) == {stop_uid} and all(out.draft_n > 0 for out in outputs)
+    for out in outputs:
+        assert out.tokens == histories[out.uid][21:ends[out.uid]]
+        assert out.logprobs == pytest.approx(gold[out.uid][1 - out.uid : ends[out.uid] - 20 - out.uid])
+    live = _clone(engine.cache)
+    engine.remove(survivor)
+    for uid, entries in ((stop_uid, retired[stop_uid]), (survivor, live), (survivor, retired[survivor])):
+        _glimmer_round_follows(lm, entries, histories[uid][:ends[uid]])
+
+
+@pytest.mark.parametrize("tree", [False, True])
+def test_glimmer_round_admission_consumes_prefetched_context(tree, monkeypatch):
+    import mlx.nn as nn
+    from mlx_vlm.models import cache
+    from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+    from unsloth_zoo.mlx import matmul, speculative as S
+
+    if not hasattr(cache, "RaggedBatchKVCache"):
+        pytest.skip("Needs mlx-vlm's ragged full cache")
+    if tree and not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    lm = _glimmer_round_model(monkeypatch, mx.bfloat16, 1024)
+    nn.quantize(lm, group_size = 64, bits = 4, class_predicate = lambda path, module: path == "lm_head")
+    lm.eval()
+    config = DFlash2Config(hidden_size = 128, intermediate_size = 256, vocab_size = 1024, head_dim = 64,
+                           num_hidden_layers = 1, num_attention_heads = 2, num_key_value_heads = 1,
+                           num_target_layers = 2, target_layer_ids = [0], block_size = 4, mask_token_id = 127,
+                           conv_kernel_size = 2, conv_group_size = 32, selector_rank = 8, selector_top_k = 4)
+    model = DFlash2DraftModel(config)
+    model.set_dtype(mx.bfloat16)
+    drafter = S._built(S.ContextDrafter, model, lm)
+    if tree:
+        drafter.tree_budget = S.SizedTreeBudget({4: 1.0}, compare_chain = True)
+    engine = S.SpeculativeEngine(lm, _script(("draft", 3)), drafter)
+    left, right = [_glimmer_round_row(lm, i, 18 + i, max_tokens = 16) for i in range(2)]
+    for row in (left, right):
+        row.hidden = drafter.features(lm(mx.array([row.prompt]), **drafter.capture))
+    native, proposed = drafter.draft, []
+    alone = [native([], [drafter.start(row.prompt, row.hidden, row.pending)[0]], 3, []) for row in (left, right)]
+    drafter.draft = lambda *args: proposed.append(native(*args)) or proposed[-1]
+    engine.add(left)
+    draft = engine._rows[0].draft
+    draft.tree_rows = 4 * tree
+    drafter.prefetch([draft])
+    assert (draft.prefetched_tree is not None and draft.lattice is not None) if tree else draft.prefetched is not None
+    assert not draft.features and draft.cache[0].offset == len(left.prompt)
+    engine.add(right)
+    output = list(engine.step())
+    assert [out.draft_n for out in output] == [3, 3] and mx.array_equal(proposed[0], mx.concatenate(alone))
+    assert draft.tree_rows == 0 and draft.prefetched_tree is None and draft.prefetched is not None
+    for i, row in enumerate(engine._rows):
+        assert row.draft.cache[0].offset == len(row.tokens) - 1
+        _glimmer_round_follows(lm, [entry.extract(i) for entry in engine.cache], row.tokens, len(output[i].tokens), 0.02)
+    ahead = draft.prefetched
+    engine.remove(1)
+    assert engine.rows == [0] and engine._rounds_allowed() and engine._rows[0].draft is draft
+    output, tokens = list(engine.step()), engine._rows[0].tokens
+    assert output[0].draft_n == 6 and mx.array_equal(proposed[1], ahead)
+    assert draft.cache[0].offset == len(tokens) - 1
+    _glimmer_round_follows(lm, engine.cache, tokens, len(output[0].tokens), 0.02)
+
+
 @pytest.mark.parametrize("scoped", [False, True])
 def test_qwen4_rounds_verify_and_commit_ragged_rows_as_their_own_decode_steps(qwen4, scoped):
     from mlx_vlm.models.cache import make_prompt_cache
@@ -4013,7 +4293,7 @@ def test_qwen4_rounds_verify_and_commit_ragged_rows_as_their_own_decode_steps(qw
     (model, ids), greedy = qwen4, SamplingParams()
     lm, engine, stepped = model.language_model, SpeculativeEngine(model, _rounds_only()), []
     prompts, streams = [ids[0][:30], ids[1][:16], ids[0][:23]], [ids[0][30:44], ids[0][2:16], ids[0][23:37]]
-    # Rows of different MRoPE deltas, as image prompts leave them; the last row's is the model's own afterwards.
+    # Per-row MRoPE deltas, as image prompts leave them; the last row's is the model's own.
     for uid, (prompt, stream, delta) in enumerate(zip(prompts, streams, (0, -4, 7))):
         cache = make_prompt_cache(lm)
         lm(mx.array([prompt]), cache = cache)
@@ -4024,7 +4304,7 @@ def test_qwen4_rounds_verify_and_commit_ragged_rows_as_their_own_decode_steps(qw
     for row in engine._rows:
         row.draft = object()  # a drafting row, so verify returns the hidden states an MTP head reads
     assert engine._invariant and engine._batch_rounds
-    # Blocks of each row's own stream, kept raggedly, so a rejected tail left in any cache shows in the next block.
+    # Rows keep ragged lengths, so a rejected tail left in any cache shows in the next block.
     starts, taped = [0, 0, 0], []
     for keeps in ((5, 2, 3), (1, 5, 2), (4, 3, 1)):
         with inference.exact_batch_invariant_decode(model) if scoped else contextlib.nullcontext():
@@ -4039,8 +4319,7 @@ def test_qwen4_rounds_verify_and_commit_ragged_rows_as_their_own_decode_steps(qw
             if isinstance(padding, mx.array) and not hasattr(entry, "metadata_revision"):
                 entry.left_padding = padding + 0
         starts = [start + keep for start, keep in zip(starts, keeps)]
-    assert not any("keys" in vars(entry) for entry in engine.cache)  # the commit's view of the QSA keys is gone
-    # Served, each round's gated-delta layers committed through their tapes.
+    assert not any("keys" in vars(entry) for entry in engine.cache)
     assert taped == [sum(layer.is_linear for layer in lm.layers) if scoped else 0] * 3
 
 
@@ -4054,7 +4333,7 @@ def test_a_qwen4_dflash_drafter_reads_its_layer_taps_off_the_decode_and_verify_f
     (model, ids), lm = qwen4, qwen4[0].language_model
     monkeypatch.setenv("UNSLOTH_MLX_QWEN4_DFLASH_TAPS", read) if read == "mixer" else monkeypatch.delenv("UNSLOTH_MLX_QWEN4_DFLASH_TAPS", raising = False)
     drafter = S._built(S.ContextDrafter, _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2"), lm)
-    # Checkpoint order; layer 0, read by the PLE layer after it, and the last layer, which no next layer reads.
+    # Checkpoint order; includes layer 0, read by the next PLE layer, and the last, which none reads.
     taps = drafter.capture["capture_layer_ids"] = sorted({0, *drafter.config.target_layer_ids, len(lm.model.layers) - 1}, reverse = True)
     assert "ple" in lm.model.layers[1]
     classes = [type(layer) for layer in lm.model.layers]
@@ -4184,12 +4463,12 @@ def test_a_block_read_in_one_pass_over_the_kv_prefix_matches_one_row_sdpa_calls_
     first, second = inference._exact_attention_kernels()
     templates = set()
     monkeypatch.setattr(inference, "_exact_attention_kernels", lambda: (lambda **kw: templates.add(tuple(kw["template"])) or first(**kw), second))
-    # Batched rows, a row count past one threadgroup's, and key counts on each side of MLX's block-count steps.
+    # Batched rows, more rows than one threadgroup, and key counts around MLX's block-count steps.
     cases = ((1, 3, 5000, mx.bfloat16), (2, 5, 9000, mx.float16), (1, 8, 40000, mx.bfloat16), (1, 13, 70000, mx.bfloat16), (1, 4, 70000, mx.bfloat16))
     for batch, width, keys, dtype in cases:
         blocks = inference._sdpa_vector_blocks(gqa, keys - width + 1)
         assert blocks == inference._sdpa_vector_blocks(gqa, keys)
-        # Cache-shaped: a capacity-padded buffer cut to `keys`, and queries transposed from (B, L, H, D).
+        # Cache-shaped: capacity-padded buffer cut to `keys`, queries transposed from (B, L, H, D).
         k, v = (mx.random.normal((batch, heads[1], keys + 100, 256)).astype(dtype)[..., :keys, :] for _ in range(2))
         q = (2 * mx.random.normal((batch, width, heads[0], 256))).astype(dtype).transpose(0, 2, 1, 3)
         rows = mx.concatenate([mx.fast.scaled_dot_product_attention(
@@ -4199,20 +4478,18 @@ def test_a_block_read_in_one_pass_over_the_kv_prefix_matches_one_row_sdpa_calls_
             out = inference._exact_attention_rows(q, k, v, 0.0625, blocks)
             mx.eval(out)
         except ValueError as error:
-            # A device whose limit refuses the widest threadgroup (M1-class GPUs) launches fewer row pairs per threadgroup.
+            # M1-class GPUs refuse the widest threadgroup, so fewer row pairs are launched per threadgroup.
             assert inference._fit_threadgroup(error, dtype, gqa)
             out = inference._exact_attention_rows(q, k, v, 0.0625, blocks)
         assert mx.array_equal(out.view(mx.uint16), rows.view(mx.uint16)).item()
-        # One row pair per threadgroup, the narrowest any limit leaves, reads the same bits.
         with monkeypatch.context() as patch:
             patch.setitem(inference._EXACT_ATTENTION_THREADS, (dtype, gqa), 32 * gqa)
             narrow = inference._exact_attention_rows(q, k, v, 0.0625, blocks)
             assert mx.array_equal(narrow.view(mx.uint16), rows.view(mx.uint16)).item()
-    # One compile per layout serves every width: the row count is an input, not a template parameter.
+    # The row count is a kernel input, not a template parameter: one compile per layout.
     assert templates == {(("T", dtype), ("D", 256), ("G", gqa), ("BLOCKS", inference._sdpa_vector_blocks(gqa, keys - width + 1)))
                          for _, width, keys, dtype in cases}
     monkeypatch.undo()
-    # Rows on both sides of a block-count step stay one-row calls, as do array masks, quantized caches and float32 rows.
     monkeypatch.setattr(inference, "_EXACT_ATTENTION_MIN_KEYS", 0)
     monkeypatch.setattr(inference, "_VERIFY_VERDICTS", {})
     blocks = lambda n: inference._sdpa_vector_blocks(gqa, n)
@@ -4256,7 +4533,6 @@ def test_long_verify_blocks_read_attention_in_one_pass_and_match_the_native_veri
     attention = lambda: [key for key in served if key[0] == "causal attention"]
     served = _serving(monkeypatch)
     with inference.exact_speculative_verify(model):
-        # An unscoped copy of the model stays on the one-row calls.
         assert _same(native[0], _verified(unscoped, cache, block, 0)) and not attention()
         assert all(_same(expected, _verified(lm, cache, block, keep)) for keep, expected in native.items())
     layers = sum(not layer.is_linear for layer in lm.model.layers)
@@ -4335,7 +4611,7 @@ def test_mtp_catches_up_after_plain_windows_and_copies(qwen_mtp, max_lag, monkey
     assert out == _solo(model, ids[0], 128, SamplingParams())
     assert any(drafter.dropped.values()) == (max_lag < 8)
     assert apart[:4] == [True, False, max_lag >= 8, False]
-    # A head that dropped context past max_lag accepts less; a misaligned catch-up would accept next to nothing.
+    # Dropping context past max_lag lowers acceptance; a misaligned catch-up would accept next to nothing.
     assert sum(count for count, _ in accepted) >= (0.6 if max_lag >= 8 else 0.5) * sum(length for _, length in accepted)
 
 
@@ -4406,7 +4682,7 @@ def test_a_head_whose_overrides_name_its_checkpoint_paths_is_built_at_its_stored
     import mlx.nn as nn
     from mlx.utils import tree_flatten
     from mlx_vlm.speculative.drafters import qwen4_exp_mtp
-    from unsloth_zoo.mlx.speculative import native_mtp_drafter
+    from unsloth_zoo.mlx.speculative import DraftController, SpeculativeEngine, companion_drafter, native_mtp_drafter
     default = {"group_size": 64, "bits": 4, "mode": "affine"}
     wide = {"fc_hidden": {**default, "bits": 8}, "layers.0.self_attn.q_proj": {**default, "bits": 8},
             "layers.0.mlp.shared_expert.down_proj": {**default, "bits": 8, "group_size": 128}}
@@ -4423,6 +4699,12 @@ def test_a_head_whose_overrides_name_its_checkpoint_paths_is_built_at_its_stored
     assert [(module.bits, module.group_size) for module in modules] == [(4, 64), (8, 64), (8, 64), (4, 64), (8, 128), (4, 64)]
     assert built.keys() == {key.removeprefix("mtp.") for key in tensors}
     assert all(mx.array_equal(built[key.removeprefix("mtp.")], value) for key, value in tensors.items())
+    companion = companion_drafter(tmp_path, qwen4[0])
+    for head, builtin in ((drafter, True), (companion, False)):
+        controller = DraftController(max_depth = 2)
+        SpeculativeEngine(qwen4[0], controller, head)
+        assert controller.reply_local_doubt is builtin
+        assert (controller._mtp_costs is not None) is builtin
 
 
 
@@ -4597,7 +4879,7 @@ def test_a_qwen4_moe_checkpoint_in_mlx_lm_layout_loads_as_the_model_it_was_conve
             for head, (start, size) in enumerate(zip(offsets, sizes)):
                 lm.update({f"{path}.ngram_embedding.{head}.{part}": table[part][start:start + size] for part in parts})
                 quantization[f"{path}.ngram_embedding.{head}"] = spec(module.ngram_embedding.shards[0])
-    # An MTP head grafted on as-is (HF layout): its own block_inject_weight must not read as a non-mlx-lm trunk.
+    # The HF-layout MTP head's block_inject_weight must not read as a non-mlx-lm trunk.
     head = qwen4_exp_mtp.Model(qwen4_exp_mtp.ModelConfig.from_dict({"text_config": QWEN4_TEXT}))
     nn.quantize(head, group_size = 32, bits = 4, class_predicate = lambda name, layer: hasattr(layer, "to_quantized") and not name.endswith("mlp.gate"))
     prefix = "model.mtp." if model_type == "qwen4_moe" else "language_model.mtp."
@@ -4607,7 +4889,7 @@ def test_a_qwen4_moe_checkpoint_in_mlx_lm_layout_loads_as_the_model_it_was_conve
     # mlx-vlm resolves the family case-insensitively and keeps the config's spelling.
     config = {**_qwen4_moe_config(model), "model_type": "Qwen4_moe"} if model_type == "qwen4_moe" else _qwen4_moe_config(model)["text_config"]
     (tmp_path / "config.json").write_text(json.dumps({**config, "quantization": quantization}))
-    # mlx-vlm 0.8.5 unfolds this layout's norms in qwen4_exp's own sanitize; the export's measurement must not see it.
+    # mlx-vlm 0.8.5 unfolds these norms in qwen4_exp's sanitize; the export's measurement must not see it.
     shapes = {k: v.shape for k, v in tree_flatten(model.parameters())}
     assert zoo_utils._mlx_measure_norm_offsets(lambda probe: zoo_utils._mlx_sanitize_probe(model, probe), lm) == {}
     assert {k: v.shape for k, v in tree_flatten(model.parameters())} == shapes
@@ -4650,13 +4932,13 @@ def test_a_nextn_head_omlx_stores_as_mtp_blocks_is_built_as_from_its_source_layo
     from mlx_vlm.speculative.drafters import glm5_next_mtp
     from unsloth_zoo.mlx import speculative
     head = glm5_next_mtp.Model(glm5_next_mtp.ModelConfig.from_dict({"model_type": "glm5_next_mtp", "text_config": GLM5_TEXT, "block_size": 2}))
-    # Distinct values per tensor, so a mapping that swaps two same-shaped tensors (enorm, hnorm) shows.
+    # Distinct values per tensor, so swapping two same-shaped tensors (enorm, hnorm) shows.
     head.update(tree_unflatten([(key, mx.random.normal(value.shape, key = mx.random.key(i)) * 0.05) for i, (key, value) in enumerate(tree_flatten(head.parameters()))]))
     default, wide = {"group_size": 64, "bits": 4, "mode": "affine"}, {"group_size": 64, "bits": 8, "mode": "affine"}
     nn.quantize(head, class_predicate = lambda name, layer: hasattr(layer, "to_quantized") and not name.endswith("mlp.gate")
                 and layer.weight.shape[-1] % 64 == 0 and (wide if ".self_attn." in name or "shared_experts" in name else default))
     expected = dict(tree_flatten(head.parameters()))
-    # As omlx converts the nextn layer: the decoder layer as the target's own sanitize leaves it, the fusion tensors beside it.
+    # omlx layout: nextn decoder layer as the target's sanitize leaves it, fusion tensors beside it.
     stored, split = {}, {"mlp.shared_experts.gate_up_proj": (("gate_proj", "up_proj"), 2), "self_attn.qkv_a_proj": (("q_a_proj", "kv_a_proj_with_mqa"), [GLM5_TEXT["q_lora_rank"]])}
     for key, value in expected.items():
         module, leaf = key.rsplit(".", 1)
@@ -4691,19 +4973,19 @@ def test_an_assistant_merged_into_its_target_checkpoint_is_built_as_its_own_chec
     from unsloth_zoo.mlx.speculative import AssistantDrafter, has_native_mtp_head, native_mtp_drafter
     model, _, companion = gemma
     assistant, target = get_model_path(GEMMA_ASSISTANT), json.loads((get_model_path(GEMMA) / "config.json").read_text())
-    # As omlx merges it: the assistant's config inside the target's, its weights under language_model.mtp.
+    # As omlx merges it: assistant config inside the target's, weights under language_model.mtp.
     target["text_config"]["mtp_assistant_config"] = json.loads((assistant / "config.json").read_text())
     tensors = {f"language_model.mtp.{key}": value for key, value in mx.load(str(assistant / "model.safetensors")).items()}
-    # Beside a target tensor, which the build must leave out.
+    # A target tensor the build must leave out.
     mx.save_safetensors(str(tmp_path / "model.safetensors"), {**tensors, "language_model.model.norm.weight": mx.ones(8)}, metadata = {"format": "mlx"})
     (tmp_path / "config.json").write_text(json.dumps(target))
     assert has_native_mtp_head(tmp_path) and not has_native_mtp_head(get_model_path(GEMMA))
     drafter = native_mtp_drafter(tmp_path, model)
     built, expected = dict(tree_flatten(drafter.model.parameters())), dict(tree_flatten(companion.model.parameters()))
     assert type(drafter) is AssistantDrafter and built.keys() == expected.keys()
-    # Dtypes too: the stored int64 token ordering is the assistant's int32 only after its own sanitize.
+    # The stored int64 token ordering becomes int32 only after the assistant's own sanitize.
     assert all(built[key].dtype == value.dtype and mx.array_equal(built[key], value) for key, value in expected.items())
-    # Only a Gemma 4 assistant drafts against its target's KV, so neither another family's nor another Gemma 4 drafter kind is a head.
+    # Only a Gemma 4 assistant drafts against its target's KV, so other kinds are not a head.
     for model_type in ("muse_glimmer_assistant", "gemma4_dflash"):
         target["text_config"]["mtp_assistant_config"]["model_type"] = model_type
         (tmp_path / "config.json").write_text(json.dumps(target))
@@ -4761,7 +5043,7 @@ def test_generate_step_decodes_our_drafter_through_the_engine(request, monkeypat
         monkeypatch.setattr(draft.drafter, "start", lambda prompt, hidden, pending: started.append(hidden) or start(prompt, hidden, pending))
     generate = lambda **kwargs: [int(token) for token, _ in ar.generate_step(mx.array([ids[0]]), model, None, None, max_tokens = 96, temperature = 0.0, **kwargs)]
     for prefill_step_size in (16, None):  # unchunked, the final forward returns every prompt position's hidden
-        # Chunking the prefill alone can flip a bf16 near-tie on Metal (M1 runners), so the reference is prefilled alike.
+        # Chunked prefill can flip a bf16 near-tie on Metal (M1), so the reference is chunked alike.
         plain = generate(prefill_step_size = prefill_step_size)
         penalized = generate(prefill_step_size = prefill_step_size, logits_processors = [_presence()])
         draft.prepare(ids[0], SamplingParams())
@@ -4774,7 +5056,7 @@ def test_generate_step_decodes_our_drafter_through_the_engine(request, monkeypat
         assert favour.committed[-1] == favoured
     assert rounds and [hidden.shape[1] for hidden in started] == ([48] * 6 if native else []) and draft.draft_n >= draft.draft_n_accepted > 0
     assert not native or (len(ids[0]) > max(kept) == 48 and not any(draft.drafter.dropped.values()))
-    # The same positions from six chunks as from one forward: chunking moves them ~0.07 on average, a one-position shift ~3.3.
+    # Chunking moves hiddens ~0.07 on average; a one-position shift moves them ~3.3.
     assert not native or (started[0] - started[3]).abs().mean().item() < 0.5
     with pytest.raises(RuntimeError, match = "prepare"):
         generate(draft_model = draft, draft_kind = draft.draft_kind)
@@ -4826,7 +5108,7 @@ def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monk
     def run(overlapped, step = 16):
         calls.clear()
         cache, marks, copies, hidden = make_prompt_cache(model.language_model), [], [], None
-        # A checkpoint one token short of the last splits off a one-token last chunk; one at the last reads its lazy state.
+        # A checkpoint 1 token short of the last makes a 1-token chunk; one at the last reads lazy state.
         keep = lambda n, entries: marks.append(n) or copies.extend(mx.array(a) for _, a in tree_flatten([e.state for e in entries]))
         options = dict(prefill_step_size = step, prompt_cache = cache, prompt_cache_checkpoint = keep,
                        prompt_cache_checkpoint_lengths = [len(ids[0]) - 2, len(ids[0]) - 1])
@@ -4843,7 +5125,7 @@ def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monk
 
     chunks = -(-(len(ids[0]) - 2) // 16) + 1
     stock, overlapped = run(False), run(True)
-    # Earlier chunks still wait and release; the last is submitted, and released once the first-token step is.
+    # The last chunk is only submitted, and released once the first-token step is.
     assert chunks > 2 and stock[2][:2 * chunks] == ["eval", "clear_cache"] * chunks
     assert overlapped[2][:2 * chunks + 1] == ["eval", "clear_cache"] * (chunks - 1) + ["async_eval"] * 2 + ["clear_cache"]
     assert overlapped[0] == stock[0] and stock[0][-2:] == [len(ids[0]) - 2, len(ids[0]) - 1]
@@ -4869,7 +5151,7 @@ def test_a_lazy_drafter_weighs_its_checkpoint_and_holds_a_started_row_without_al
     grown = speculative.probe_drafter(model, lazy, 40) and mx.get_active_memory() - before  # before any eager build below
     mx.reset_peak_memory()
     held, stored = mx.get_active_memory(), (_drafter(model) if companion is None else speculative.companion_drafter(companion, model)).weight_bytes
-    # An eager build quantizes a bf16 DFlash drafter before evaluating it, so never holds the bf16 weights whole.
+    # An eager build quantizes a bf16 DFlash drafter before eval, never holding it whole.
     assert companion is None or mx.get_peak_memory() - held < 2 * stored
     assert grown < lazy.weight_bytes / 100 and lazy.weight_bytes == stored > 0 and (companion or _probe_matches_a_started_row(model, _drafter(model), list(range(1, 41)), lambda started: started[1]))
 
@@ -4893,7 +5175,7 @@ def test_other_mtp_heads_match_a_head_that_never_drafted_even_in_a_wrapping_wind
                   num_experts_per_tok = 2, index_n_heads = 1, index_head_dim = 16, num_hash_layers = 0, hc_mult = 2, sliding_window = 16)
     model = (arch := get_model_and_args(dict(config))[0]).Model(arch.ModelConfig.from_dict(config))
     head = deepseek_v4_mtp.Model(deepseek_v4_mtp.ModelConfig.from_dict({"model_type": "deepseek_v4_mtp", "text_config": config}))
-    assert _head_drafter(head, model, max_lag = 4).prompt_tail == 4  # only qwen4_exp's head primes on a longer tail
+    assert _head_drafter(head, model, max_lag = 4).prompt_tail == 4
     drafter, chunks, compared, prompt = HeadDrafter(head, model, max_lag = 4), [[]], [], [(7 * i + 3) % 200 + 1 for i in range(37)]
     start, push, catch_up, draft = drafter.start, drafter.push, drafter.catch_up, drafter.draft
     drafter.start = lambda prompt, hidden, token: start(prompt, hidden[:, -20:], token)  # as after a reused prompt prefix
@@ -4910,7 +5192,7 @@ def test_other_mtp_heads_match_a_head_that_never_drafted_even_in_a_wrapping_wind
     drafter.draft = against_replay
     _run(model, [prompt], 96, _script(("draft", 3), ("draft", 3), ("plain", 12), ("copy", 4), ("draft", 2)), SamplingParams(), drafter = drafter)
     assert len(compared) > 6 and all(compared)
-    assert [len(t) for t, _ in chunks[0]] == [20]  # a head with no tail past max_lag primes in one replay
+    assert [len(t) for t, _ in chunks[0]] == [20]
     assert max(sum(len(t) for t, _ in chunk) for chunk in chunks[1:]) <= 8  # max_lag - 1 pending plus one 5-token round
     assert _probe_matches_a_started_row(model, HeadDrafter(head, model), prompt, lambda started: started[0].head._cache)
 
@@ -4932,11 +5214,10 @@ def test_a_qwen4_head_primes_a_long_tail_in_max_lag_pieces_and_holds_only_verifi
     monkeypatch.setattr(model, "_unsloth_speculates", False, raising = False)
     if accept_all: monkeypatch.setattr(model.language_model, "lm_head", nn.Linear(512, 1024, bias = False).update({"weight": mx.zeros((1024, 512), mx.bfloat16)}))
     drafter = _head_drafter(head, model, max_lag = 4)
-    # The prefill keeps the hidden states of SpeculativeDraft.prompt_tail positions.
     assert SpeculativeDraft(None, drafter).prompt_tail == MTPDrafter.prompt_tail and HeadDrafter(head, model, max_lag = 4).prompt_tail == 4
     with exact_qsa_trim(head): _assert_head_early_replay(kept := type(drafter)(head, model), ids, accept_all)
     verdicts = dict(kept._replay_verdicts)
-    _assert_head_early_replay(kept, ids, accept_all)  # the same drafter, now with the native trim, which drops the pooled indexer blocks
+    _assert_head_early_replay(kept, ids, accept_all)  # The native trim drops the pooled indexer blocks.
     assert not any(kept._replay_verdicts.values())
     lane = Qwen4ExpMTPDraftModel(Qwen4ExpMTPConfig(text_config = model.language_model.args)).update(head.parameters())
     nn.quantize(lane, group_size = 32, bits = 4, class_predicate = lambda path, m: hasattr(m, "to_quantized") and not path.endswith("mlp.gate"))
@@ -4965,7 +5246,6 @@ def test_a_qwen4_head_primes_a_long_tail_in_max_lag_pieces_and_holds_only_verifi
         return draft(cache, rows, depth, target)
     drafter.draft = against_replay
     _run(model, [ids[0]], 64, _script(("draft", 3), ("draft", 3), ("plain", 6), ("copy", 4), ("draft", 2)), SamplingParams(), drafter = drafter)
-    # The prompt went in max_lag pieces, all of it, and every draft started from a cache of verified pairs alone.
     priming = [len(tokens) for chunk in chunks[: started[0]] for tokens, _ in chunk]
     assert sum(priming) == len(ids[0]) and max(priming) == 4
     assert len(compared) > 4 and all(compared) and any(prefetched)
@@ -5112,7 +5392,6 @@ def test_speculative_batch_stream_rows_join_and_leave_as_if_decoded_alone(qwen, 
     reference = lambda request: list(ar.generate_step(mx.array([tok.encode(request.prompt, add_special_tokens = False)]), model, None, None,
                                                       max_tokens = request.max_tokens, temperature = 0.0, logits_processors = request.logits_processors))
     upstream = [reference(request) for request in greedy]
-    # History-free, so mlx-vlm applies it as the batch does: it bans the second reply's greedy opening.
     bias = mx.zeros_like(upstream[1][0][1]).at[upstream[1][0][0]].add(-1e9)
     greedy.append(GenerationRequest(prompt = texts[1], max_tokens = 24, logits_processors = [lambda tokens, logits: logits + bias]))
     upstream.append(reference(greedy[2]))
@@ -5138,7 +5417,7 @@ def test_speculative_batch_stream_rows_join_and_leave_as_if_decoded_alone(qwen, 
         assert result.token_ids == [token for token, _ in expected[:n]] and (n == request.max_tokens or expected[n][0] in tok.stopping_criteria.eos_token_ids)
         assert result.logprobs == pytest.approx([logprobs[token].item() for token, logprobs in expected[:n]], abs = 0.02)
     assert (batched[6].token_ids, batched[6].logprobs) == (alone[0].token_ids, alone[0].logprobs)
-    assert batched[9].token_ids == batched[0].token_ids  # a token-id prompt prefills as its rendered twin
+    assert batched[9].token_ids == batched[0].token_ids
     assert (batched[10].token_ids, batched[10].draft_tokens) == (batched[0].token_ids, 0)
     assert [batched[0].finish_reason, batched[3].finish_reason] == ["length", "stop"]
     assert batched[0].draft_tokens >= batched[0].accepted_draft_tokens > 0
@@ -5150,7 +5429,6 @@ def test_speculative_batch_stream_rows_join_and_leave_as_if_decoded_alone(qwen, 
     kv = [(i, entry) for i, entry in enumerate(banked[size - 9]) if hasattr(entry, "keys")]
     assert len(retired) == 3 and kv and all(mx.array_equal(getattr(taken[i], name)[..., : size - 9, :], getattr(entry, name)[..., : size - 9, :]).item()
                                              for taken in retired for i, entry in kv for name in ("keys", "values"))
-    # Rows that join mid-flight draft from the features their own prefill captured.
     assert not companion or all(batched[row].draft_tokens > 0 for row in (3, 6))
 
 
@@ -5288,7 +5566,6 @@ def test_a_specforge_dflash2_export_loads_with_the_target_depth_and_its_causal_b
 
 
 def _loop_companion(path, depth, taps, declared = "top"):
-    """A tiny DFlash2 companion of `inkling2` declaring `depth` target layers at the top level or in its dflash_config, or omitting it."""
     from mlx.utils import tree_flatten
     from mlx_vlm.speculative.drafters import dflash2
     dflash = dict(block_size = 8, conv_group_size = 16, conv_kernel_size = 2, final_logit_softcapping = 30.0, mask_token_id = 500,
@@ -5327,17 +5604,17 @@ def test_a_dflash2_companion_of_a_looped_inkling2_target_taps_its_visits_on_its_
     drafter = companion_drafter(_loop_companion(tmp_path / "companion", visits, [1, 3, visits], declared), lm)
     draft = drafter.model
     assert type(draft) is DFlash2DraftModel and draft.config.num_target_layers == visits and drafter.capture == {"capture_layer_ids": [1, 3, visits]}
-    assert draft.argmax_from_hidden is None   # drafts through DFlash2's selector and head, not the target's greedy head
+    assert draft.argmax_from_hidden is None
     embedded = draft._embed_input_tokens(prompt)
     assert mx.array_equal(embedded, lm.model.embed(prompt)).item() and not mx.array_equal(embedded, lm.model.embed_tokens(prompt)).item()
     assert _run(model, ids[:1], 24, _script(("draft", 4)), SamplingParams(), drafter = drafter)[1][0][0] > 0
-    if declared == "omitted":   # physical taps bind by the visit rules too, so a physical depth is refused
-        physical = companion_drafter(_loop_companion(tmp_path / "physical", None, [1, 3, 5]), lm).model   # null depth
+    if declared == "omitted":
+        physical = companion_drafter(_loop_companion(tmp_path / "physical", None, [1, 3, 5]), lm).model
         assert physical.config.num_target_layers == visits and mx.array_equal(physical._embed_input_tokens(prompt), lm.model.embed(prompt)).item()
         with pytest.raises(ValueError, match = "layer-count mismatch"):
             companion_drafter(_loop_companion(tmp_path / "declared", len(lm.model.layers), [1, 3, 5]), lm)
 
-    other = language.LanguageModel(lm.config)   # as many visits, its own embedding and a greedy head
+    other = language.LanguageModel(lm.config)
     other.speculative_argmax_from_hidden = lambda hidden: hidden
     draft.bind(target_model = other)   # upstream's keyword
     assert draft.argmax_from_hidden is None and mx.array_equal(draft._embed_input_tokens(prompt), other.model.embed(prompt)).item()
@@ -5381,7 +5658,7 @@ def test_a_dflash2_companion_loads_while_another_load_holds_the_adapted_parser(i
                              "__exit__": lambda self, *exc: lock.__exit__(*exc)})
     monkeypatch.setattr(speculative, "_DFLASH2_EXPORTS", gate())
 
-    def other_load():   # holds the lock with `from_dict` adapted until this thread's load reaches it
+    def other_load():
         with speculative._dflash2_exports(lm):
             held.set()
             arrived.wait(60)
@@ -5419,7 +5696,7 @@ def test_a_dflash2_companion_keeps_physical_taps_unless_a_pinned_loop_visits_the
                 patch.setitem(names, name, "0" * 16)
             with pytest.raises(ValueError, match = "inside the target layer range"):
                 speculative.companion_drafter(path, target)
-    assert set(vars(target)) == state   # refused at parse, before the target is bound or pinned
+    assert set(vars(target)) == state
 
 
 def test_unquantized_companion_mtp_heads_and_dflash_drafters_load_at_4_bits_unless_turned_off(qwen, qwen_mtp, monkeypatch, tmp_path):
@@ -5428,7 +5705,7 @@ def test_unquantized_companion_mtp_heads_and_dflash_drafters_load_at_4_bits_unle
     from mlx_vlm.speculative.drafters.mtp_split import detect_mtp_splitter, get_model_path
     from unsloth_zoo.mlx import speculative
     detect_mtp_splitter(source := get_model_path(MTP_MODEL)).split(str(source), str(split := tmp_path / "bf16"))
-    shutil.copytree(split, packed := tmp_path / "packed")  # the same head with only its MLP stored at 4 bits
+    shutil.copytree(split, packed := tmp_path / "packed")
     for file in split.glob("*.safetensors"):
         tensors = mx.load(str(file))
         for key in [key for key in tensors if ".mlp." in key and key.endswith("_proj.weight")]:
@@ -5440,7 +5717,7 @@ def test_unquantized_companion_mtp_heads_and_dflash_drafters_load_at_4_bits_unle
         dflash = _tiny_companion(qwen[0], "incoai/Qwen3.8-27B-DFlash2")
         return speculative.companion_drafter(split, qwen_mtp[0]), speculative._built(speculative.ContextDrafter, dflash, qwen[0].language_model, quantize = True)
     head, dflash = built(None)
-    # A partly quantized head keeps its full-precision layers; a head read whole from a checkpoint, as its own head or a companion, stays as stored.
+    # A head read whole from a checkpoint stays as stored; partly quantized ones keep full-precision layers.
     kept, native, whole = (build(path, qwen_mtp[0]) for build, path in ((speculative.companion_drafter, packed), (speculative.native_mtp_drafter, source), (speculative.companion_drafter, source)))
     plain_head, plain_dflash = built("0")
     assert head.model.fc.bits == head.model.layers[0].mlp.up_proj.bits == dflash.model.fc.bits == dflash.model.layers[0].mlp.up_proj.bits == 4
@@ -5464,26 +5741,25 @@ def test_a_dflash2_drafter_convolves_and_selects_its_drafts_bit_for_bit_in_fewer
     assert type(selector)._unsloth_fused_native is CandidateSelector
     mx.random.seed(0)
     conv = convs[-1]
-    conv.base_kernel = (mx.random.normal(conv.base_kernel.shape) * 0.1).astype(mx.bfloat16)   # loaded kernels are not zero
-    # Two rows of five positions, so a result that read the first row or position for all would differ.
+    conv.base_kernel = (mx.random.normal(conv.base_kernel.shape) * 0.1).astype(mx.bfloat16)
+    # Distinct rows and positions catch a result that reads the first one for all.
     hidden = mx.random.normal((2, 5, size)).astype(mx.bfloat16)
     (prepared, dynamic), (native, native_dynamic) = conv.prepare(hidden), GroupedDynamicCausalConv.prepare(conv, hidden)
     finished, native_finished = conv.finish(hidden, dynamic), GroupedDynamicCausalConv.finish(conv, hidden, native_dynamic)
     assert mx.array_equal(prepared, native) and mx.array_equal(finished, native_finished)
     assert prepared.dtype == native.dtype and finished.dtype == native_finished.dtype and ran == ["conv", "conv"]
-    with monkeypatch.context() as patch:   # a call the kernel refuses takes the compiled convolution, which matches too
+    with monkeypatch.context() as patch:
         patch.setattr(inference, "_draft_convolution", lambda *args: None)
         assert mx.array_equal(conv.prepare(hidden)[0], native) and mx.array_equal(conv.finish(hidden, dynamic), native_finished)
-    # Logits on a coarse grid tie often: candidates must come in argpartition's order for the walk to break ties alike.
+    # Coarse logits tie often; candidates must keep argpartition's order to break ties alike.
     logits = (mx.round(mx.random.normal((2, 5, selector.predecessor_codebook.weight.shape[0])) * 2) / 2).astype(mx.bfloat16)
     top, expected = inference._top_candidates(logits, selector.top_k), mx.argpartition(logits, -selector.top_k, axis = -1)[..., -selector.top_k:]
     assert mx.array_equal(top, expected) and top.dtype == expected.dtype
     greedy, anchors = lambda scores: mx.argmax(scores, axis = -1), mx.array([3, 7])
     drafts, expected = selector.select(hidden, logits, anchors, greedy), CandidateSelector.select(selector, hidden, logits, anchors, greedy)
     assert mx.array_equal(drafts, expected) and drafts.dtype == expected.dtype and ran[-1] == "walk"
-    # A k past every chunk keeps the one argpartition.
     assert mx.array_equal(inference._top_candidates(logits, 600), mx.argpartition(logits, -600, axis = -1)[..., -600:])
-    # On the CPU, whose argpartition does not sort, the native methods run.
+    # The CPU argpartition does not sort, so native methods run there.
     served = len(ran)
     mx.set_default_device(mx.cpu)
     try:
@@ -5491,7 +5767,6 @@ def test_a_dflash2_drafter_convolves_and_selects_its_drafts_bit_for_bit_in_fewer
     finally:
         mx.set_default_device(mx.gpu)
     assert len(ran) == served
-    # Methods rebound upstream are what a fused module then runs.
     monkeypatch.setattr(GroupedDynamicCausalConv, "prepare", lambda self, hidden: ("native", None))
     monkeypatch.setattr(CandidateSelector, "select", lambda self, *args: "native")
     assert conv.prepare(hidden)[0] == "native" and selector.select(hidden, logits, anchors, greedy) == "native"
@@ -5529,8 +5804,92 @@ def test_sparse_draft_head_refines_each_shortlisted_row(monkeypatch, bits, dtype
         after_ids, after_values = inference._sparse_head_candidates(head, changed, shape)
         assert mx.array_equal(before_ids, after_ids) and mx.array_equal(before_values[:3], after_values[:3])
         assert not mx.array_equal(before_values[3:], after_values[3:])
-    assert set(readers) == {matmul.lane_shortlist_reader(6, bits)}   # chosen by shape
+    assert set(readers) == {matmul.lane_shortlist_reader(6, bits)}
     assert inference._sparse_head_candidates(head, hidden[:, :1], shape) and readers[-1] == matmul.lane_shortlist_reader(2, bits)
+
+
+def test_draft_mlp_shares_sums_in_the_lane_kernels_order(monkeypatch):
+    from functools import partial
+    from unsloth_zoo.mlx import matmul, nax
+
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    N, K = 64, 512
+    weights = mx.quantize(mx.random.normal((N, K), key = mx.random.key(84)).astype(mx.bfloat16), group_size = 64, bits = 4)
+    # Magnitudes spread over 2^20 make a group's fp32 sum depend on addition order.
+    spread = 2.0 ** mx.random.randint(-10, 11, (16, K), key = mx.random.key(83))
+    x = (mx.random.normal((16, K), key = mx.random.key(82)) * spread).astype(mx.bfloat16)
+    launch = partial(matmul._lane_simd_launch, 16, (N,), K, 64, 4, mx.bfloat16, mx.float32, K // 64, None)
+    own = launch()(inputs = [x, *weights])[0]
+    paired, in_order = (launch(input_sums = True)(inputs = [x, *weights, matmul._lane_sums_launch(
+        16, K, 64, mx.bfloat16, paired = order)(inputs = [x])[0]])[0] for order in (True, False))
+    assert mx.array_equal(paired, own) and not mx.array_equal(in_order, own)
+
+
+@pytest.mark.parametrize("bits", [None, 4, 5, 6, 8])
+def test_draft_mlp_shares_affine_input_sums(monkeypatch, bits):
+    import mlx.nn as nn
+    from unsloth_zoo.mlx import inference, matmul, nax
+
+    if bits == 4 and not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
+    monkeypatch.setenv("UNSLOTH_MLX_LANE_QMM", "1")
+    mlp = nn.Module()
+    mlp.gate = nn.Linear(128, 512, bias = False)
+    mlp.up = nn.Linear(128, 512, bias = False)
+    if bits is not None:
+        nn.quantize(mlp, group_size = 64, bits = bits)
+    mlp.set_dtype(mx.bfloat16)
+    mlp.eval()
+    inference.lane_drafter_projections(mlp)
+    inputs = mx.random.normal((1, 16, 128), key = mx.random.key(82)).astype(mx.bfloat16)
+    apply = lambda x: (mlp.gate(x), mlp.up(x))
+    expected = apply(inputs)
+    mx.eval(expected)
+    sums, products = [], []
+    original_sums, original_product = matmul._lane_sums_launch, matmul._lane_simd_launch
+
+    def count_sums(*args, **kwargs):
+        sums.append(args[0])
+        return original_sums(*args, **kwargs)
+
+    def count_product(*args, **kwargs):
+        if kwargs.get("input_sums"):
+            products.append(args[0])
+        return original_product(*args, **kwargs)
+
+    monkeypatch.setattr(matmul, "_lane_sums_launch", count_sums)
+    monkeypatch.setattr(matmul, "_lane_simd_launch", count_product)
+    for source in (inputs, -inputs):
+        expected = apply(source)
+        with inference.native_lane_projections():
+            mx.eval(inference._draft_mlp(apply, source))
+        assert not sums and not products
+        actual = inference._draft_mlp(apply, source)
+        for a, b in zip(actual, expected):
+            assert mx.array_equal(a.view(mx.uint16), b.view(mx.uint16))
+        assert sums == ([16] if bits == 4 else [])
+        assert products == ([16, 16] if bits == 4 else [])
+        sums.clear()
+        products.clear()
+        mx.eval(apply(source))
+        assert not sums and not products
+
+
+@pytest.mark.parametrize("bits", [4, 5, 6, 8])
+def test_grouped_draft_head_rescore_matches_each_candidate(bits):
+    from unsloth_zoo.mlx import matmul
+
+    weights = mx.random.normal((64, 128), key = mx.random.key(101)).astype(mx.bfloat16)
+    rows = mx.random.normal((3, 128), key = mx.random.key(103)).astype(mx.bfloat16)
+    arrays = mx.quantize(weights, group_size = 64, bits = bits)
+    ids = ((mx.arange(33).reshape(3, 11) * 19) % 64).astype(mx.uint32)
+    expected = matmul._lane_indexed(rows, *arrays, ids, 64, bits)
+    assert mx.array_equal(matmul._lane_indexed(rows, *arrays, ids, 64, bits, simdgroups = 4).view(mx.uint16),
+                          expected.view(mx.uint16))
+    assert mx.array_equal(matmul._lane_indexed(rows[::-1], *arrays, ids[::-1, ::-1], 64, bits,
+                                              simdgroups = 4).view(mx.uint16), expected[::-1, ::-1].view(mx.uint16))
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
@@ -5580,7 +5939,7 @@ def test_sparse_draft_head_shortlists_from_the_blocks_a_reply_has_seen(monkeypat
         assert mx.array_equal(values, matmul._lane_indexed(hidden[0], head.weight, head.scales, head.biases, ids, 64, 4))
         assert mx.any(ids[2] == 5000).item() == (4 in blocks) and mx.any(ids[3] == 3100).item()
         scan.note([5000, N + 2000])
-    for name in ("scales", "biases"):   # a replaced array is not read through its old spans
+    for name in ("scales", "biases"):
         head[name] = -head[name]
         assert mx.array_equal(inference._sparse_head_candidates(head, hidden, shape, scan)[0], scanned[matmul.radix_shortlist(coarse()[:, scanned])])
     scan.note([5200, 6200])   # past three quarters of the head
@@ -5622,7 +5981,7 @@ def test_context_rows_pass_their_reply_tokens_to_the_head_scan():
     drafter, hidden = ContextDrafter(model, nn.Module()), mx.zeros((1, 2, 4))
     plain, _ = drafter.start([1, 2], hidden, 3)
     drafter._block(plain, 7)
-    assert plain.scan is None and len(seen[0]) == 6   # a drafter with no head scan is called as before
+    assert plain.scan is None and len(seen[0]) == 6
     drafter._draft = Draft()
     row, _ = drafter.start([1, 2], hidden, 3)
     drafter.push(row, [4, 5], hidden[0])
@@ -5632,8 +5991,8 @@ def test_context_rows_pass_their_reply_tokens_to_the_head_scan():
     drafter.tree(row, 8)
     row.tree_rows = 8
     drafter.push(row, [7], hidden[0, :1])
-    drafter.sized_trees = True   # their trees go out in taking order
-    drafter.tree_calibration = SimpleNamespace(parameters = "fit")   # and grow by its fit
+    drafter.sized_trees = True
+    drafter.tree_calibration = SimpleNamespace(parameters = "fit")
     drafter.prefetch([row])
     drafter.predraft_rows = 8
     for row.tree_rows in (8, 0):
@@ -5666,7 +6025,6 @@ def test_sparse_draft_selection_preserves_canonical_ties_and_call_ownership():
                                                              mx.take_along_axis(values, order, axis = -1), 1.25, ascending = True)
         assert mx.array_equal(ascending(), first)
         assert mx.array_equal(second, dense((ids + 17) % 1024, -values))
-        # A budget asking the selector for confidences gets them from the sparse walk too.
         selector.__dict__["_unsloth_wants_confidence"] = True
         assert mx.array_equal(inference._sparse_candidate_walk(selector, hidden, anchors, ids, values, 1.25), first)
         confidence = selector.__dict__.pop("_unsloth_confidence")
@@ -5761,6 +6119,49 @@ def test_sparse_drafter_engages_and_matches_stock_draft_block(monkeypatch):
         assert inference.sparse_drafter(model, target, model.draft_block) == model.draft_block
 
 
+def test_a_sixteen_row_draft_shares_mlp_sums_and_groups_its_rescore(monkeypatch):
+    import mlx.nn as nn
+    from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+    from unsloth_zoo.mlx import inference, matmul, nax
+    if not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
+    monkeypatch.setenv("UNSLOTH_MLX_LANE_QMM", "1")
+    N, K, layers = 8224, 256, 2
+    extra = {"layer_types": ["full_attention"] * layers} if hasattr(DFlash2DraftModel, "_window_context") else {}
+    model = DFlash2DraftModel(DFlash2Config(hidden_size = K, intermediate_size = 512, num_hidden_layers = layers,
+        num_attention_heads = 4, num_key_value_heads = 2, head_dim = 64, vocab_size = N, block_size = 16,
+        mask_token_id = 0, target_layer_ids = [0], num_target_layers = 1, conv_kernel_size = 3, conv_group_size = 64,
+        selector_rank = 16, selector_top_k = 16, **extra))
+    for layer in model.layers:
+        nn.quantize(layer.mlp, group_size = 64, bits = 4)
+    model.set_dtype(mx.bfloat16)
+    model.embed_tokens = nn.Embedding(N, K)
+    model.embed_tokens.set_dtype(mx.bfloat16)
+    model.lm_head = nn.QuantizedLinear(K, N, bias = False, group_size = 64, bits = 6)
+    model.lm_head.set_dtype(mx.bfloat16)
+    model.eval()
+    target = nn.Module()
+    target.lm_head = model.lm_head
+    assert (inference.fused_drafter_ops(model) and inference.fused_drafter_layers(model) == layers
+            and inference.lane_drafter_projections(model))
+    sparse = inference.sparse_drafter(model, target, model.draft_block)
+    assert isinstance(sparse, inference._SparseDrafter)
+    sums, groups, launch_sums, indexed = [], [], matmul._lane_sums_launch, matmul._lane_indexed
+    monkeypatch.setattr(matmul, "_lane_sums_launch", lambda *a, **kw: sums.append(a[0]) or launch_sums(*a, **kw))
+    monkeypatch.setattr(matmul, "_lane_indexed",
+                        lambda *a, **kw: groups.append((a[0].shape[0], kw["simdgroups"])) or indexed(*a, **kw))
+    greedy = lambda logits: mx.argmax(logits, axis = -1)
+    hidden = mx.random.normal((1, 4, K), key = mx.random.key(5)).astype(mx.bfloat16)
+    for block, shared, grouped in ((16, [16] * layers, 4), (8, [], 1)):
+        mx.eval(sparse(mx.array([3], mx.int32), hidden, model.make_cache(), block, greedy, mx.int32))
+        assert sums == shared and [count for _, count in groups] == [grouped], (block, sums, groups)
+        sums.clear()
+        groups.clear()
+
+
 def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeypatch):
     import gc, math, weakref
     from contextlib import ExitStack
@@ -5799,7 +6200,6 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
             prob *= ema.value
             lost += k * prob
         return head_s / (lost * eng.token_wall_cost.value)
-    # Token-wall pricing and deferred calibration (when cold, >= 75% covered, or all rows finished).
     calibrations = []
     fake_draft = SimpleNamespace(head_seconds = lambda: calibrations.append(1) or first)
     controller = S.DraftController(max_depth = 3)
@@ -5819,7 +6219,6 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
     assert calibrations == [1]
     engine.token_wall_cost = S._Ema(0.04, 3)
     assert math.isclose(engine._scan_miss_budget(cold), expected_budget(engine, first), rel_tol = 1e-9)
-    # Real SpeculativeEngine wiring: add (cold 0.0), per-engine EMA, fake-clock sampling, leak-free close(), batched _round, and _tree_round.
     model, ids, _ = qwen_4bit
     def attach_scan(drafter, *, on_head = None, seed = None):
         orig_draft = drafter._draft
@@ -5844,7 +6243,6 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
         sess.close()
         gc.collect()
         assert refs[0]() is None and refs[1]() is None
-    # 1) Cold add + single-row _round + fresh engine sharing controller starts cold + leak-free close().
     drafter1 = attach_scan(S._built(S.ContextDrafter, _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2"), model.language_model))
     seen_cold, orig_push = [], drafter1.push
     with monkeypatch.context() as patch:
@@ -5872,7 +6270,6 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
         del eng_fresh
         h1 = [eng1]; del eng1
         assert_close_collects(h1)
-    # 1b) Finished step skips calibration even when token_wall_cost populates; non-sparse drafter leaks nothing on close.
     finish_cals = []
     with monkeypatch.context() as patch:
         patch.setattr(drafter1._draft, "head_seconds", lambda: finish_cals.append(1) or first)
@@ -5889,7 +6286,6 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
     hp = [eng_plain]; del eng_plain
     assert_close_collects(hp)
     del drafter_plain
-    # 2) Controllable-clock B=2 _round + _plain pauses + add/remove/exception resets + first_use_work skip.
     drafter2 = attach_scan(S._built(S.ContextDrafter, _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2"), model.language_model))
     eng2 = S.SpeculativeEngine(model, _script(("draft", 3), ("draft", 3), ("draft", 3), ("draft", 3)), drafter2)
     for uid in (0, 1):
@@ -5959,8 +6355,9 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
         run_plain_pause(True, [0.10, 0.06], 0.02, 0.08, 2)
         run_plain_pause(False, [0.10, 0.04], 5.0, 0.04, 2)
     del timed_round, run_plain_pause, eng2
+    orig_push = orig_round = drafter2 = None   # a live drafter keeps Fast Verify, and so trees, off
     gc.collect()
-    # 3) Tree-only reply (_tree_round on fresh engine): proves tree_commit ran and live tree scan skips.
+    assert inference._FAST_VERIFY_PIN not in inference._fast_verify_state(model)
     with _tree_mode(model, monkeypatch):
         _warm_tree_widths(model.language_model, _prefill(model.language_model, ids[0][:16], SamplingParams())[0], ids[1][:6])
         eng3, ref3, commits = _tree_engine(model, monkeypatch, rows = 6, cycle = (("draft", 4), ("draft", 4), ("draft", 4), ("draft", 4)))
@@ -6002,13 +6399,13 @@ def test_a_quantized_drafter_projects_on_the_lane_kernel_unless_switched_off(qwe
         monkeypatch.setenv("UNSLOTH_MLX_LANE_QMM", switch) if switch else monkeypatch.delenv("UNSLOTH_MLX_LANE_QMM", raising = False)
         rows.clear()
         companion = _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2")
-        companion.set_dtype(mx.bfloat16)   # as released drafters are
+        companion.set_dtype(mx.bfloat16)
         nn.quantize(companion, group_size = 64, bits = 4, class_predicate = lambda _, layer: (
             isinstance(layer, nn.Linear) and layer.weight.shape[-1] % 64 == 0))
         drafter = speculative._built(speculative.ContextDrafter, companion, model.language_model)
         quantized = [m for _, m in drafter.model.named_modules() if isinstance(m, nn.QuantizedLinear)]
         out, drafted, _ = _run(model, ids[:1], 32, _script(("draft", 3), ("draft", 5)), generate.SamplingParams(), drafter = drafter)
-        # Drafts only propose: the output is the target's own whichever kernel drafted them.
+        # Drafts only propose, so output is the target's own whichever kernel drafted.
         assert out == [_solo(model, ids[0], 32, generate.SamplingParams())] and all(n for n, _ in drafted.values())
         on = [m for m in quantized if m.__dict__.get("_unsloth_lane_qmm")]
         assert (on, rows) == ([], []) if switch else (on == quantized and type(on[0]).__name__.startswith("_Lane") and rows)
@@ -6017,7 +6414,6 @@ def test_a_quantized_drafter_projects_on_the_lane_kernel_unless_switched_off(qwe
         bound = [inference.lane_drafter_head(drafter.model, head) for _ in range(2)]
         assert (bound, type(drafter.model.lm_head).__name__ != "QuantizedLinear", drafter.model.lm_head.weight is head.weight,
                 type(head)) == ([not switch, False], not switch, True, nn.QuantizedLinear)
-    # The projection returns the kernel's rows, not a native call beside it.
     x = mx.random.normal((1, 3, on[0].weight.shape[1] * 32 // on[0].bits)).astype(mx.bfloat16)
     monkeypatch.setattr(matmul, "lane_qmm", lambda *args, **kwargs: kernel(*args, **kwargs) * 2)
     assert mx.array_equal(on[0](x).reshape(3, -1), kernel(x.reshape(3, -1), on[0].weight, on[0].scales, on[0].biases, on[0].group_size, on[0].bits) * 2)
@@ -6044,11 +6440,11 @@ def test_a_predraft_projects_a_layers_queries_keys_and_values_in_two_launches(qw
     monkeypatch.setattr(matmul, "lane_qmms", lambda x, ws, *args: launches.append(len(ws)) or qmms(x, ws, *args))
     with monkeypatch.context() as patch:
         patch.setattr(inference, "_lane_projections", lambda *args: {})
-        alone = predraft()   # each projection on its own, which also verifies its shapes
+        alone = predraft()
     tensor = matmul.lane_qmms_reader(attention.q_proj.weight.shape[0], K, 64, 4, mx.bfloat16) is not None
     assert mx.array_equal(predraft(), alone).item() and launches == ([2, 3] if tensor else [])
     monkeypatch.setenv("UNSLOTH_MLX_LANE_QMM", "0")
-    assert mx.array_equal(predraft(), alone).item() and launches == ([2, 3] if tensor else [])   # no further shared launch
+    assert mx.array_equal(predraft(), alone).item() and launches == ([2, 3] if tensor else [])
 
 
 def test_a_predraft_reads_its_window_in_place_and_attends_as_stock_does(qwen, monkeypatch):
@@ -6072,7 +6468,7 @@ def test_a_predraft_reads_its_window_in_place_and_attends_as_stock_does(qwen, mo
     joined = []
     monkeypatch.setattr(mx, "concatenate", lambda arrays, *args, **kwargs: joined.append(sum(a.shape[2] for a in arrays if a.ndim == 4)) or concatenate(arrays, *args, **kwargs))
     predraft()
-    assert all(rows < 300 for rows in joined)   # no copy of the window
+    assert all(rows < 300 for rows in joined)
     monkeypatch.undo()
     monkeypatch.setattr(inference, "_draft_attention_on", lambda: False)
     want = predraft()
@@ -6093,8 +6489,6 @@ def test_a_causal_predraft_reads_its_wrapped_ring_in_place_and_drops_what_its_wi
         cache.update_and_fetch(*(mx.random.normal((1, layer.n_kv_heads, 1, layer.head_dim), key = mx.random.key(2 * i + j)).astype(mx.bfloat16) for j in (0, 1)))
     held, written = cache.keys.shape[2], cache._idx
     assert held == 63 and 0 < written < held
-    # Block row i (position offset + 3 + i) has passed the oldest 3 + i: three rows none may read, then rows its window
-    # drops one block row at a time.
     cache.values[:, :, (written + mx.arange(3)) % held] = 50.0
     cache.values[:, :, (written + 3 + mx.arange(3)) % held] = -50.0
     K = drafter.config.hidden_size
@@ -6105,13 +6499,13 @@ def test_a_causal_predraft_reads_its_wrapped_ring_in_place_and_drops_what_its_wi
     read, kernel, concatenate = [], kernels.draft_causal_attention, mx.concatenate
     monkeypatch.setattr(kernels, "draft_causal_attention", lambda q, k, *args: read.append(k.shape[2]) or kernel(q, k, *args))
     got = predraft()
-    with mx.stream(mx.cpu):   # stock attention where the kernel cannot dispatch
+    with mx.stream(mx.cpu):
         predraft()
     assert read == [held]
     joined = []
     monkeypatch.setattr(mx, "concatenate", lambda arrays, *args, **kwargs: joined.append(sum(a.shape[2] for a in arrays if a.ndim == 4)) or concatenate(arrays, *args, **kwargs))
     predraft()
-    assert all(rows < held for rows in joined)   # no copy of the window
+    assert all(rows < held for rows in joined)
     monkeypatch.undo()
     monkeypatch.setattr(inference, "_draft_causal_attention_on", lambda: False)
     want = predraft()
@@ -6123,9 +6517,8 @@ def test_dflash_family_drafts_from_every_committed_feature_alone_batched_and_thr
     from unsloth_zoo.mlx import generate, speculative
     (model, ids), ar, SamplingParams = qwen, __import__("mlx_vlm.generate.ar", fromlist = ["ar"]), generate.SamplingParams
     drafter, blocks, rows, sequences = speculative.ContextDrafter(_tiny_companion(model, repo), model.language_model, max_lag = 8), [], [], []
-    # Only the lone row mixes in plain windows: batched ones carry ordinary batched numerics.
+    # Only the lone row mixes in plain windows: batched ones carry batched numerics.
     cases = ((ids[:1], (("draft", 3), ("plain", 9), ("copy", 4), ("draft", 5))), (ids[:2], (("draft", 3), ("copy", 4), ("draft", 5))))
-    # Blocks drafted before their round's acceptance is read keep the output exact.
     ahead, predrafted = speculative.ContextDrafter(drafter.model, model.language_model, max_lag = 8), []
     predraft = ahead.predraft
     ahead.predraft = lambda *args: predrafted.append(got := predraft(*args)) or got
@@ -6134,7 +6527,7 @@ def test_dflash_family_drafts_from_every_committed_feature_alone_batched_and_thr
         assert _run(model, prompts, 48, _script(*script), SamplingParams(), drafter = ahead)[0] == [_solo(model, prompt, 48, SamplingParams()) for prompt in prompts]
         assert any(predrafted)
     assert drafter.predraft_rows
-    # Those read every verified row's projection, which stock matmul rounds by row count; the checks below are bitwise.
+    # Predrafts read all verified rows, which stock matmul rounds by row count; checks below are bitwise.
     drafter.predraft_rows = 0
     block, start = drafter._block, drafter.start
     drafter._block = lambda row, depth: blocks.append((row, row.pending, mx.concatenate(row.features), got := block(row, depth))) or got
@@ -6149,9 +6542,8 @@ def test_dflash_family_drafts_from_every_committed_feature_alone_batched_and_thr
     step = lambda **kwargs: [*ids[0], *(int(token) for token, _ in ar.generate_step(
         mx.array([ids[0]]), model, None, None, max_tokens = 48, temperature = 0.0, prefill_step_size = 16, **kwargs))]
     sequences.append(step(draft_model = draft, draft_kind = draft.draft_kind))
-    # Against plain decoding chunked alike: chunking alone can flip a bf16 near-tie on Metal.
+    # Compare with plain decoding chunked alike: chunking can flip a bf16 near-tie on Metal.
     assert sequences[-1] == step() and start(ids[0], None, 0) == (None, [])
-    # Contexts run on from the prompt's first position (six prefill chunks); anchors follow; drafts equal a fresh drafter's.
     for row, sequence in zip(rows, sequences, strict = True):
         reference, fed, fresh = drafter.features(model.language_model(mx.array([sequence]), **drafter.capture))[0], 0, drafter.model.make_cache()
         for pending, context, got in [block[1:] for block in blocks if block[0] is row]:
@@ -6170,7 +6562,7 @@ def test_a_dflash_block_drafted_before_its_acceptance_is_read_drafts_and_caches_
     from unsloth_zoo.mlx import inference
     placed, in_place = [], inference._append_in_place
     monkeypatch.setattr(inference, "_append_in_place", lambda *args: placed.append(got := in_place(*args)) or got)
-    # Short window: rows rotate out in the test; as loaded, projections round each row alike.
+    # A short window makes rows rotate out; as loaded, projections round each row alike.
     drafter = speculative._built(ContextDrafter, _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2", sliding_window = 24), model.language_model, quantize = True)
     assert drafter.predraft_rows == 23
     mx.random.seed(0)
@@ -6183,7 +6575,6 @@ def test_a_dflash_block_drafted_before_its_acceptance_is_read_drafts_and_caches_
     for width in (0, 24):
         assert not drafter.predraft(ahead, mx.zeros((width, size)), mx.array(0), mx.array(7))
     for step in range(40):
-        # The round takes `count + 1` of `width` verified rows; rows past them differ in each step.
         width = rng.choice([1, 3, 5, 8])
         count, anchor, hidden = rng.randrange(width), rng.randrange(1000), mx.random.normal((width, size))
         assert drafter.predraft(ahead, hidden, mx.array(count), mx.array(anchor))
@@ -6191,7 +6582,7 @@ def test_a_dflash_block_drafted_before_its_acceptance_is_read_drafts_and_caches_
         assert not drafter.predraft(ahead, hidden, mx.array(count), mx.array(anchor + 1))
         assert ahead.prefetched is prefetched
         if step % 10 == 9:
-            # The host's count disagrees with the device's: the block is drafted again from the rows pushed.
+            # A host count disagreeing with the device's redrafts the block from pushed rows.
             drafter.discard(ahead)
             count = (count + 1) % width
         drafter.push(ahead, [0] * count + [anchor], hidden[: count + 1])
@@ -6242,6 +6633,7 @@ def test_a_context_block_projects_only_the_rows_its_sliding_layers_keep(qwen, mo
     projected, fc = [], drafter.model.fc
     monkeypatch.setattr(drafter.model, "fc", lambda x: projected.append(x.shape[1]) or fc(x))
     rows = []
+    monkeypatch.setattr(drafter.model, "prefill_context_limit", None, raising = False)   # mlx-vlm 0.8.6 trims the context itself
     for context_rows in (23, None):
         drafter.context_rows, row = context_rows, ContextRow(drafter.model.make_cache())
         drafter.push(row, [5], hidden)
@@ -6252,23 +6644,94 @@ def test_a_context_block_projects_only_the_rows_its_sliding_layers_keep(qwen, mo
         assert a.offset == b.offset == 40 and all(mx.allclose(x, y, rtol = 2e-2, atol = 2e-2).item() for x, y in zip(a.state, b.state))
 
 
-def test_sliding_draft_prompt_capture():
+class _KeepsEveryChunk:
+    """SpeculativePrefill as mlx-vlm had it before 0.8.6."""
+
+    def __init__(self, draft_kind, drafter):
+        self.chunks = []
+
+    def append(self, output):
+        self.chunks.append(output.hidden_states)
+
+    def finish(self, output):
+        if self.chunks:
+            output.hidden_states = [mx.concatenate(parts, axis = 1) for parts in zip(*self.chunks, output.hidden_states)]
+        return output
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_sliding_draft_prompt_capture(installed):
     from mlx_vlm.speculative.utils import SpeculativePrefill
     from unsloth_zoo.mlx import speculative as S
     context = S.ContextDrafter.__new__(S.ContextDrafter)
     context.model, context.target_language = SimpleNamespace(config = SimpleNamespace(target_layer_ids = [0, 1])), lambda: None
     draft, x = S.SpeculativeDraft(None, context), mx.arange(40).reshape(1, 20, 2)
-    for context.context_rows, context.max_lag, length, kept in ((8, 8, 20, 8), (8, 9, 20, 20), (8, 8, 19, 20), (None, 8, 20, 20), (8, 4, 32, 8)):
-        draft._request = S.EngineRow([], 0, range(length))
-        prefill = S._prompt_tail_prefill(SpeculativePrefill)("dflash", draft)
-        for part in (x[:, :7], x[:, 7:14], x[:, 14:19]):
+    for context.context_rows, context.max_lag, served, last, kept in (
+            (8, 8, True, 19, [7, 8, 8, 8]), (6, 6, True, 14, [6, 6, 6]), (4, 4, True, 14, [4, 4, None]), (19, 4, True, 19, [7, 14, 19, 19]),
+            (8, 9, True, 19, [7, 14, 19, 20]), (None, 8, True, 19, [7, 14, 19, 20]), (8, 8, False, 19, [7, 14, 19, 20])):
+        draft._request = S.EngineRow([], 0, range(20)) if served else (range(20), None, [])
+        prefill = S._prompt_tail_prefill(SpeculativePrefill if installed else _KeepsEveryChunk)("dflash", draft)
+        held, borders = [], [n for n in (0, 7, 14, 19) if n <= last]
+        for part in (x[:, start:end] for start, end in zip(borders, borders[1:])):
             prefill.append(SimpleNamespace(hidden_states = [part, -part]))
-        out = prefill.finish(SimpleNamespace(hidden_states = [x[:, -1:], -x[:, -1:]]))
-        assert mx.array_equal(mx.stack(out.hidden_states), mx.stack([x, -x])[:, :, -kept:]).item()
+            held.append(sum(chunk[0].shape[1] for chunk in prefill.chunks))
+        out = prefill.finish(SimpleNamespace(hidden_states = [x[:, last:], -x[:, last:]]))
+        rows = out.hidden_states[0].shape[1]
+        assert [*held, rows if kept[-1] else None] == kept and rows >= min(context.context_rows or 20, 20)
+        assert mx.array_equal(mx.stack(out.hidden_states), mx.stack([x, -x])[:, :, -rows:]).item()
+        assert getattr(out, "prompt_rows", 0) == (20 if served and (context.context_rows or 0) >= context.max_lag else 0)
+    context.context_rows, context.max_lag, draft._request = 8, 8, S.EngineRow([], 0, range(20))
+    full = [x, -x]
+    for chunks, last in (([], full), ([], None), ([full], None), ([full], []), ([[]], full), ([full, []], full), ([full, [], full], full)):
+        prefill = S._prompt_tail_prefill(SpeculativePrefill if installed else _KeepsEveryChunk)("dflash", draft)
+        for chunk in chunks:
+            prefill.append(SimpleNamespace(hidden_states = chunk))
+        out = prefill.finish(SimpleNamespace(hidden_states = last))
+        assert (out.hidden_states, getattr(out, "prompt_rows", 0)) == ((full, 20) if last and not chunks else ([], 0))
+
+
+def test_a_prefill_that_drops_unread_features_drafts_as_one_that_keeps_them(qwen, monkeypatch):
+    import importlib
+    from unsloth_zoo.mlx import speculative
+    from unsloth_zoo.mlx.speculative import ContextDrafter, EngineRow, SpeculativeDraft, SpeculativeEngine
+    (model, ids), ar = qwen, importlib.import_module("mlx_vlm.generate.ar")
+    drafter = speculative._built(ContextDrafter, _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2", sliding_window = 24), model.language_model, quantize = True)
+    [monkeypatch.setattr(ar, name, getattr(ar, name)) for name in ("run_speculative_rounds", "SpeculativePrefill", "_chunked_prefill_enabled")]
+    speculative.install_speculative_seam()
+
+    def drafted(max_lag):
+        draft, engine, seen = SpeculativeDraft(_rounds_only(), drafter), SpeculativeEngine(model, _rounds_only(), drafter), []
+
+        def admit(uid, tokens, start = 0, dropped = 0, **options):
+            drafter.max_lag = max_lag
+            # Media forwards run more positions than the prompt has tokens.
+            row, _ = draft.admit(model, EngineRow(None, 0, tokens[dropped:], uid = uid), mx.array([tokens[start:]]), prefill_step_size = 16, **options)
+            drafter.max_lag = 16
+            engine.add(row)
+            state = engine._rows[-1].draft
+            seen.append((row.hidden.shape[1], [state.prefetched, *(x for entry in state.cache for x in entry.state)], [entry.offset for entry in state.cache]))
+            return row
+
+        text = ids[0][:80]
+        admit("text", text)
+        admit("short", text[:20])
+        admit("media", text, dropped = 5)
+        admit("mostly media", text, dropped = 70)
+        for uid, end in (("hit", 50), ("hit past the window", 70)):
+            first, _ = draft.admit(model, EngineRow(None, 0, text[:35], uid = "prefix"), mx.array([text[:35]]), prefill_step_size = 16)
+            admit(uid, text[:end], start = 35, prompt_cache = first.cache, position_ids = mx.broadcast_to(mx.arange(end), (3, 1, end)))
+        # Only prompts whose features sit at their tokens' positions serve later ones.
+        assert sorted(len(prompt) for _, prompt, *_ in draft._contexts._entries) == [20, 35, 50, 70, 80]
+        return seen
+
+    kept, cropped = drafted(1 << 20), drafted(16)
+    assert [rows for rows, *_ in kept] == [80, 20, 80, 80, 23, 35] and [rows for rows, *_ in cropped] == [23, 20, 23, 23, 23, 23]
+    assert [offsets for *_, offsets in cropped] == [offsets for *_, offsets in kept] == [[n] * 2 for n in (80, 20, 80, 80, 50, 70)]
+    for (_, want, _), (_, got, _) in zip(kept, cropped):
+        assert all(mx.array_equal(a, b).item() for a, b in zip(want, got, strict = True))
 
 
 def test_a_context_started_from_its_windows_last_rows_drafts_as_from_the_whole_prompt(qwen):
-    """A prompt-cache hit hands over only the window's rows; they must sit at the positions the whole prompt gives them."""
     from unsloth_zoo.mlx import speculative
     from unsloth_zoo.mlx.speculative import ContextDrafter
     model, _ = qwen
@@ -6280,7 +6743,7 @@ def test_a_context_started_from_its_windows_last_rows_drafts_as_from_the_whole_p
         drafted.append((drafter.draft([], [row], drafter.max_depth, []), [entry.offset for entry in row.cache]))
     (whole, offsets), (resumed, resumed_offsets) = drafted
     assert mx.array_equal(whole, resumed).item() and offsets == resumed_offsets
-    row, _ = drafter.start(list(range(1, 41)), hidden[:, -1:], 5)   # a hit with nothing kept still drafts
+    row, _ = drafter.start(list(range(1, 41)), hidden[:, -1:], 5)
     assert drafter.draft([], [row], drafter.max_depth, []).shape == whole.shape
 
 
@@ -6293,7 +6756,7 @@ def test_predraft_context_rows_append_in_place_and_wrap_once_the_window_fills():
         keys, values = (mx.random.normal((1, 2, rows, 4), key = mx.random.key(2 * i + j)).astype(mx.bfloat16) for j in range(2))
         native.update_and_fetch(keys, values)
         placed = inference._append_in_place(ahead, keys, values)
-        if not placed:   # the first rows, and more rows than the window, take the native update
+        if not placed:
             ahead.update_and_fetch(keys, values)
         assert placed == (0 < i and rows <= 600) and ahead.keys.shape[2] == size and ahead.offset == native.offset
         held = min(ahead.offset, 600)
@@ -6411,23 +6874,51 @@ def test_draft_layer_folds_convolution_residual_and_keeps_context_cache(monkeypa
     assert folds == [(1, 7, 128)] * 8
 
 
-def test_draft_projections_keep_their_arrays_and_read_as_their_targets_do(monkeypatch):
+@pytest.mark.parametrize("few", [None, 4, 6])
+def test_draft_projections_keep_their_arrays_and_read_as_their_targets_do(monkeypatch, few):
     import mlx.nn as nn
-    from unsloth_zoo.mlx import inference, matmul
+    from unsloth_zoo.mlx import inference, matmul, nax
     if not matmul.lane_qmm_available():
         pytest.skip("the lane kernel needs an Apple GPU")
+    monkeypatch.setattr(nax, "stock_few_rows", lambda N, K, group_size, bits: few if (N, K, group_size, bits) == (16384, 1024, 64, 4) else None)
     model = nn.Module()
     model.layers = [nn.QuantizedLinear(1024, n, bias = False, bits = 4, group_size = 64) for n in (128, 16384)]
     model.eval().set_dtype(mx.bfloat16)
-    hidden = mx.random.normal((17, 1024), key = mx.random.key(31)).astype(mx.bfloat16)
+    hidden = mx.random.normal((40, 1024), key = mx.random.key(31)).astype(mx.bfloat16)
     arrays = [(layer.weight, layer.scales, layer.biases) for layer in model.layers]
-    expected = [[matmul.lane_qmm(hidden[:rows], *weights, 64, 4, reader = "slices") for rows in (1, 7, 17)] for weights in arrays]
-    mx.eval(expected)
+    calls = [(hidden[:rows], [rows]) for rows in (1, 3, 4, 5, 6, 16, 17)] + [
+        (hidden[:batch * rows].reshape(batch, rows, -1), [32, batch * rows - 32]) for batch, rows in ((3, 12), (2, 20))]
+    lanes, lane = [], matmul.lane_qmm
+    def expect(x, blocks, weights, stock):
+        if stock:
+            return mx.quantized_matmul(x, *weights, group_size = 64, bits = 4)
+        flat = x.reshape(-1, 1024)
+        return mx.concatenate([lane(flat[start:start + 32], *weights, 64, 4, reader = "slices")
+                               for start in range(0, sum(blocks), 32)]).reshape(*x.shape[:-1], -1)
     assert inference.lane_drafter_projections(model) == 2
-    for layer, weights, reference in zip(model.layers, arrays, expected):
+    monkeypatch.setattr(matmul, "lane_qmm", lambda x, *a, **k: lanes.append(x.shape[0]) or lane(x, *a, **k))
+    for layer, weights, threshold in zip(model.layers, arrays, (None, few)):
         assert all(layer[name] is a for name, a in zip(("weight", "scales", "biases"), weights))
-        for rows, value in zip((1, 7, 17), reference):
-            assert mx.array_equal(layer(hidden[:rows]).view(mx.uint16), value.view(mx.uint16))
+        for x, blocks in calls:
+            stock = threshold is not None and threshold <= sum(blocks) <= 16
+            lanes.clear()
+            assert mx.array_equal(layer(x).view(mx.uint16), expect(x, blocks, weights, stock).view(mx.uint16)), blocks
+            assert lanes == ([] if stock else blocks)
+
+
+@pytest.mark.parametrize("weights, few", [
+    ((512, 1024, 64, 4), 4), ((512, 1024, 32, 5), 6), ((512, 1024, 64, 6), 6), ((512, 1024, 64, 8), 6), ((512, 1024, 64, 3), None),
+    ((512, 1024, 128, 4), None), ((480, 1024, 64, 4), None), ((528, 1024, 64, 4), None), ((512, 896, 64, 4), None), ((512, 1088, 64, 4), None),
+])
+def test_stock_few_rows_follow_mlx_dispatch(monkeypatch, weights, few):
+    from unsloth_zoo.mlx import nax
+    for name in ("_nax_gpu", "_stock_nax_kernels", "stock_qmm_mirrored"):
+        monkeypatch.setattr(nax, name, lambda: True)
+    assert nax.stock_few_rows(*weights) == few
+    for name in ("_nax_gpu", "_stock_nax_kernels", "stock_qmm_mirrored"):
+        with monkeypatch.context() as patch:
+            patch.setattr(nax, name, lambda: False)
+            assert nax.stock_few_rows(*weights) is None
 
 
 def test_a_long_prompts_first_round_reads_its_backlog_flush_and_prices_no_width(qwen_4bit, monkeypatch):
@@ -6450,7 +6941,7 @@ def test_a_long_prompts_first_round_reads_its_backlog_flush_and_prices_no_width(
     controller.verify_cost[1] = {4: S._Ema(0.1, 10)}
     assert len(ids[0]) >= drafter.max_lag
     _run(model, ids[:1], 24, controller, SamplingParams(), drafter = drafter)
-    # The prompt's backlog flush serves the first round, which is cold; later rounds read ordinary prefetched blocks.
+    # The prompt's backlog flush serves the first round, which is cold.
     assert reads[0] == [True] and colds[0] and not any(flags[0] for flags in reads[1:]) and False in colds
 
 
@@ -6503,19 +6994,17 @@ def test_fast_verify_takes_the_argument_then_the_env_and_the_outermost_scope_dec
     with generation_mode(model, call = speculative):
         assert _lanes_held(model)
     assert all(scope.speculative for scope in inference.INFERENCE_SCOPES if scope.fast_verify)
-    with generation_mode(model, fast_verify = True):   # a generation with no drafter holds nothing
+    with generation_mode(model, fast_verify = True):
         assert not _lanes_held(model)
     with generation_mode(model, call = ("batch",), fast_verify = True):
         assert not _lanes_held(model) and inference._fast_verify_held(model)
-        with generation_mode(model, call = speculative):   # but decides what nests in it
+        with generation_mode(model, call = speculative):
             assert _lanes_held(model)
-    # Another model's decision is its own, singleton decode included.
     other = nn.Module()
     other.proj = nn.QuantizedLinear(512, 512, bias = False, group_size = 64, bits = 4)
     other.eval()
     with generation_mode(model, call = speculative), inference.inference_scopes(other, speculative, fast_verify = False):
         assert "_unsloth_singleton_scopes" in vars(other.proj) and not inference._fast_verify_held(other)
-    # A drafter built inside a scope takes that scope's decision over the environment's.
     with generation_mode(model, fast_verify = False):
         with pytest.raises(ValueError, match = "open scope"):
             inference.pin_fast_verify(model, True)
@@ -6534,7 +7023,7 @@ def test_a_drafter_pins_fast_verify_for_its_target(qwen_4bit, monkeypatch, pinne
     assert drafter.fast_verify == pinned == inference.fast_verify_enabled(model) and drafter.confidences != pinned
     with generation_mode(model, call = ("batch", "speculative")):
         assert _lanes_held(model) == pinned
-    with generation_mode(model, call = ("batch",)):   # stock bits, the decision kept for what nests in it
+    with generation_mode(model, call = ("batch",)):
         assert not _lanes_held(model) and inference._fast_verify_held(model) == pinned
     with pytest.raises(ValueError, match = "reload"), generation_mode(model, call = ("batch",), fast_verify = not pinned):
         pass
@@ -6754,7 +7243,6 @@ def test_fused_gdn_reads_split_windows():
         assert all(mx.array_equal(x, y).item() for x, y in zip(reference, split, strict = True))
         tree = _tree_block([-1, 0, 1, 0, 3])[0]
         pending = (*reference[3:5], a, b, mx.array([3], mx.uint32), mx.array([0, 3, 4], mx.int32))
-        # The recurrence's serial row loop reads no tree index from memory.
         assert not any(name in source.split("for (uint dv = sg;")[1] for name in ("back[", "fork[")
                        for source in (inference._VERIFY_GDN_TREE_SOURCE, inference._VERIFY_GDN_TREE_FOLD_SOURCE))
         for folded in (False, True):
@@ -6811,3 +7299,235 @@ def test_qwen4_verify_speculative_engine_keeps_invariant_and_batch_rounds_with_i
         assert I._INT8_PREFILL_CHECKS.get() is True and type(lm) is native_type and type(lm).__module__ == native_type.__module__
         e_on = S.SpeculativeEngine(model, _rounds_only())
     assert (e_off._invariant, e_off._batch_rounds) == (e_on._invariant, e_on._batch_rounds) == (True, True)
+
+
+def _tiny_glimmer(monkeypatch, seed, dtype):
+    from mlx_vlm.models.muse_glimmer import language
+    from mlx_vlm.speculative.drafters.dflash2 import dflash2 as D
+    from unsloth_zoo.mlx import inference as I, speculative as S
+
+    mx.random.seed(seed)
+    lm = language.LanguageModel(language.TextConfig(
+        vocab_size=80, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=16, sliding_window=16,
+    )).eval()
+    lm.set_dtype(dtype)
+    model = D.DFlash2DraftModel(D.DFlash2Config(hidden_size=64, intermediate_size=64, num_hidden_layers=1,
+        num_attention_heads=1, num_key_value_heads=1, head_dim=64, vocab_size=80, mask_token_id=0, block_size=8,
+        target_layer_ids=[0, 1], conv_kernel_size=2, conv_group_size=16, selector_rank=8, selector_top_k=4)).eval()
+    model.set_dtype(dtype)
+    I.fused_drafter_ops(model)
+    drafter = S.ContextDrafter(model, lm)
+    drafter.attention_tree = drafter.sized_trees = True
+    sparse = drafter._draft = I._SparseDrafter(model, lm, model.draft_block, ())
+    monkeypatch.setattr(sparse, "head_shape", lambda *args: (80, 64, dtype))
+
+    def shortlist(head, hidden, *args):
+        scores = head(hidden[0])
+        ids = mx.argpartition(scores, -8, axis=-1)[:, -8:]
+        return ids, mx.take_along_axis(scores, ids, axis=-1)
+
+    monkeypatch.setattr(I, "_sparse_head_candidates", shortlist)
+    return lm, drafter, sparse
+
+
+def test_attention_tree_short_lattice_hands_off_to_chain(monkeypatch):
+    from unsloth_zoo.mlx import speculative as S
+
+    _, drafter, sparse = _tiny_glimmer(monkeypatch, 53, mx.bfloat16)
+    drafter.tree_budget = S.SizedTreeBudget({4: 0.070}, compare_chain=True)
+    features = mx.random.normal((9, 128)).astype(mx.bfloat16)
+    ahead, plain = [drafter.start([1, 2, 3], features[None, :3], 9)[0] for _ in range(2)]
+    mx.eval(drafter.draft([], [ahead, plain], drafter.max_depth, []))
+    ahead.tree_rows = 4
+    assert drafter.predraft(ahead, features[3:7], mx.array(1), mx.array(17), short=True)
+    assert drafter.predraft(plain, features[3:7], mx.array(1), mx.array(17))
+    assert ahead.lattice.hidden.shape[1] == 3 and ahead.prefetched_tree.tokens.size == 4
+    ahead.tree_rows = 0
+    for tokens, hidden, offset, calls in (([12, 17], features[3:5], 5, 1), ([19, 23, 29], features[5:8], 8, 2)):
+        for row in (ahead, plain):
+            drafter.push(row, tokens, hidden)
+        before = sparse.sparse_calls
+        got = drafter.draft([], [ahead, plain], drafter.max_depth, [])
+        left, right = drafter.confidence
+        assert sparse.sparse_calls == before + calls
+        assert mx.array_equal(got[0], got[1]) and mx.array_equal(left, right)
+        for a, b in zip(ahead.cache, plain.cache, strict=True):
+            assert a.offset == b.offset == offset
+            for x, y in zip(a.state, b.state, strict=True):
+                assert mx.array_equal(x, y)
+
+
+@pytest.mark.parametrize("stop, taken", [(None, 14), (11, 12)])
+@pytest.mark.parametrize("branched, left", [(False, [13, 5]), (True, [13, 6])])
+def test_attention_tree_reply_ends_inside_its_last_tree_as_plain_decoding_does(monkeypatch, stop, taken, branched, left):
+    from unsloth_zoo.mlx import inference as I, speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+
+    lm, drafter, _ = _tiny_glimmer(monkeypatch, 2, mx.float32)
+    prompt, reply, cache = [3, 14, 15, 9, 26, 5], [], lm.make_cache()
+    tokens = prompt
+    for _ in range(14):
+        reply.append(lm(mx.array([tokens]), cache=cache).logits[0, -1].argmax().item())
+        tokens = reply[-1:]
+    assert stop is None or reply.index(reply[stop]) == stop
+    drafter.fast_verify = True
+    drafter.tree_budget = S.SizedTreeBudget(dict.fromkeys(range(3, 9), 0.07), frontier=True, compare_chain=True)
+    engine, rounds, drafted = S.SpeculativeEngine(lm, S.DraftController(max_depth=7), drafter), [], drafter.tree
+
+    def tree(draft, rows):
+        drafted(draft, rows)
+        row, line = engine._rows[0], mx.arange(rows)
+        ahead = (reply[len(row.tokens) - len(prompt) - 1:] + [0] * rows)[:rows - branched]
+        parents, paths = [-1, *range(rows - 1)], [[0]]
+        if branched:
+            ahead.insert(1, (ahead[1] + 1) % 80)
+            parents[2] = 0
+        for at in range(1, rows):
+            paths.append([*paths[parents[at]], at])
+        rounds.append(row.remaining)
+        block = I.TreeBlock(mx.array([len(path) - 1 for path in paths]), mx.array([path + [0] * (rows - len(path)) for path in paths]), line * 0 - 1, line * 0 - 1)
+        return I.DraftTree(mx.array(ahead, mx.int32), mx.array(parents), block, line, line * -0.01, line * 0.0)
+
+    monkeypatch.setattr(drafter, "tree", tree)
+    cache = lm.make_cache()
+    hidden = mx.concatenate(lm(mx.array([prompt]), cache=cache, capture_layer_ids=[0, 1]).hidden_states, axis=-1)
+    engine.add(S.EngineRow(cache, reply[0], prompt, hidden=hidden, sampling=SamplingParams(), max_tokens=14,
+                           stop_tokens=set() if stop is None else {reply[stop]}))
+    got = reply[:1]
+    with I.fused_centered_decoder(lm):
+        while engine.rows:
+            got += [token for step in engine.step() for token in step.tokens]
+    assert got == reply[:taken] and rounds == left
+
+
+@pytest.mark.parametrize("prefix,window,split", [(3, 8, False), (13, 8, False), (7, 2, False), (13, 8, True)])
+def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, split):
+    from dataclasses import replace
+
+    from mlx_vlm.models.muse_glimmer import language
+    from mlx_vlm.speculative.drafters.dflash2 import dflash2 as D
+    from unsloth_zoo.mlx import inference as I, speculative as S
+
+    mx.random.seed(72 if split else 71)
+    lm = language.LanguageModel(language.TextConfig(
+        vocab_size=80, hidden_size=64, intermediate_size=128, num_hidden_layers=2, sliding_window=window,
+        num_attention_heads=32 if split else 4, num_key_value_heads=2, head_dim=64 if split else 16))
+    lm.set_dtype(mx.float16 if split else mx.float32)
+    lm.eval()
+    tokens, paths = [19, 7, 31, 62, 54], [[0], [0, 1], [0, 2], [0, 2, 3], [0, 1, 4]]
+    depths, ancestors = [len(path) - 1 for path in paths], [path + [0] * (3 - len(path)) for path in paths]
+    block = I.TreeBlock(mx.array(depths), mx.array(ancestors), None, None)
+    def prefill():
+        cache = lm.make_cache()
+        for token in range(prefix):
+            mx.eval(lm(mx.array([[token + 3]]), cache=cache).logits)
+        return cache
+    with I.fused_centered_decoder(lm):
+        cache = prefill()
+        assert I.attention_tree_fits(lm, cache) and not I.attention_tree_fits(lm, cache[:1])
+        assert prefix <= window or cache[0]._idx != cache[0].keys.shape[2]
+        capture, inputs, tol = {"capture_layer_ids": [0, 1]}, mx.array([tokens]), 0.02 if split else 2e-5
+        model = D.DFlash2DraftModel(D.DFlash2Config(hidden_size=64, intermediate_size=64, num_hidden_layers=1,
+            num_attention_heads=1, num_key_value_heads=1, head_dim=64, vocab_size=80, mask_token_id=0, block_size=5,
+            target_layer_ids=[0, 1], conv_kernel_size=2, conv_group_size=16, selector_rank=8, selector_top_k=4)).eval()
+        model.set_dtype(lm.model.embed_tokens.weight.dtype)
+        drafter = S.ContextDrafter(model, lm)
+        drafter.attention_tree = drafter.sized_trees = True
+        drafter.fast_verify, drafter.predraft_rows, drafter.tree_widths = not split, 0, (2, 5, 17)
+        engine = S.SpeculativeEngine(lm, S.DraftController(max_depth=4), drafter)
+        engine.add(S.EngineRow(cache, tokens[0], [], hidden=mx.ones((1, 1, 128), model.fc.weight.dtype)))
+        def verify(cache):
+            engine._cache = cache
+            return engine._verify_tree(inputs, block, None)
+        if split:
+            sparse = drafter._draft = I._SparseDrafter(model, lm, model.draft_block, ())
+            with patch.object(engine, "_round", return_value=[[]]):
+                S._warm_trees(engine, drafter, float)
+            assert tuple(drafter.tree_budget.prior_work) == (5,)
+            assert drafter.tree_budget._plain_prior > 0
+            cache = prefill()
+            engine = S.SpeculativeEngine(lm, S.DraftController(max_depth=4), drafter)
+            engine.add(S.EngineRow(cache, tokens[0], [], hidden=mx.ones((1, 1, 128), model.fc.weight.dtype)))
+            with patch.object(I, "_gated_prologue_verified", return_value=False):
+                assert not I.attention_tree_fits(lm, cache)
+            with patch.object(engine, "_hidden", side_effect=ValueError("missing taps")), pytest.raises(ValueError, match="missing taps"):
+                verify(cache)
+            assert [entry.offset for entry in cache] == [prefix, prefix]
+            engine.controller.plan = lambda *a: S.RoundPlan("round", rows=(S.RowPlan("draft", 4),))
+            row, ids = engine._rows[0], mx.arange(76, 80)
+            def refuse(*args):
+                assert not row.draft.ready and row.draft.cache[0].offset == 1
+                before = _clone(engine._cache)
+                with patch.object(I, "_gated_prologue_verified", lambda layer, *_: layer is lm.model.layers[0].self_attn):
+                    try:
+                        S.SpeculativeEngine._verify_tree(engine, *args)
+                    finally:
+                        for actual, expected in zip(engine._cache, before):
+                            assert (actual.offset, getattr(actual, "_idx", None)) == (expected.offset, getattr(expected, "_idx", None))
+                            assert _bits(actual.keys, expected.keys) and _bits(actual.values, expected.values)
+            shortlist = lambda head, hidden, *_: (mx.broadcast_to(ids, (hidden.shape[1], ids.size)), head(hidden[0])[:, -ids.size:])
+            clock = SimpleNamespace(perf_counter=iter((1., 1., 1.5, 1.5, 1.52, 1.52, 2., 2., 2.02, 2.02)).__next__)
+            with (patch.object(engine, "_verify_tree", side_effect=refuse), patch.object(S, "time", clock), patch.object(sparse, "head_shape", return_value=(80, 64)),
+                  patch.object(I, "_sparse_head_candidates", shortlist), patch.object(engine, "_verify", wraps=engine._verify) as chain,
+                  patch.object(drafter, "draft", wraps=drafter.draft) as draft):
+                got = [list(engine.step())[0].tokens[0] for _ in range(2)]
+            assert [call.kwargs.get("retry", False) for call in draft.call_args_list] == [True, False]
+            assert mx.min(chain.call_args_list[0].args[0][:, 1:]).item() >= 76
+            reference = lm(mx.array([[tokens[0], got[0]]]), cache=prefill()).logits[0]
+            assert (reference.max(axis=-1) - mx.sort(reference, axis=-1)[:, -2]).min().item() >= 0.02
+            assert got == reference.argmax(axis=-1).tolist() and [entry.offset for entry in cache] == [prefix + 2] * 2
+            assert engine.token_wall_cost.value == pytest.approx(0.02)
+            cache = prefill()
+        logits, hidden_states, txn = verify(cache)
+        mx.eval(logits, hidden_states)
+        txn.abort()
+        assert [entry.offset for entry in cache] == [prefix, prefix]
+        for row, path in enumerate(paths):
+            replay_cache = prefill()
+            replay = lm(mx.array([[tokens[i] for i in path]]), cache=replay_cache, **capture)
+            for got, want in zip([logits, *mx.split(hidden_states, 2, axis=-1)], [replay.logits, *replay.hidden_states]):
+                assert mx.allclose(got[0, row], want[0, -1], atol=tol, rtol=tol).item()
+            if row in (3, 4):
+                cache = prefill()
+                I.tree_commit(verify(cache)[2], cache, path)
+                assert [entry.offset for entry in cache] == [prefix + len(path)] * 2
+                after = mx.array([[53, 23, 11]])
+                assert mx.allclose(lm(after, cache=cache).logits, lm(after, cache=replay_cache).logits, atol=tol, rtol=tol).item()
+        if split:
+            engine._cache, reference = prefill(), prefill()
+            linear = mx.array([[19, 7, 31, 62, 54, 11, 8, 21]])
+            path = mx.arange(8)
+            block = I.TreeBlock(path, mx.broadcast_to(path, (8, 8)), None, None)
+            wide = mx.random.randint(3, 80, (1, 16), key=mx.random.key(5))
+            parents, routes = [-1, 0, 0, 1, 1, 2, 3, 3, 5, 6, 8, 9, 9, 10, 12, 14], [[0]]
+            for row, parent in enumerate(parents[1:], 1):
+                routes.append([*routes[parent], row])
+            deep = I.TreeBlock(mx.array([len(route) - 1 for route in routes]),
+                               mx.array([route + [0] * (8 - len(route)) for route in routes]), None, None)
+            cache = engine._cache = prefill()
+            with patch.object(I.attention, "split_verify_attention", wraps=I.attention.split_verify_attention) as fused:
+                logits, _, txn = engine._verify_tree(wide, deep, None)
+            assert [call.kwargs["mask"].shape[0] for call in fused.call_args_list] == [16, 16]
+            for row, route in enumerate(routes):
+                replay_cache = prefill()
+                replay = lm(wide[:, mx.array(route)], cache=replay_cache).logits
+                assert mx.allclose(logits[0, row], replay[0, -1], atol=tol, rtol=tol).item(), row
+            I.tree_commit(txn, cache, routes[-1])
+            after = mx.array([[53, 23, 11]])
+            assert mx.allclose(lm(after, cache=cache).logits, lm(after, cache=replay_cache).logits, atol=tol, rtol=tol).item()
+            engine._cache = prefill()
+            with patch.object(engine, "_verify", wraps=engine._verify) as causal:
+                _, _, txn = engine._verify_tree(linear, block, lambda: 8)
+                causal.assert_called_once()
+            I.tree_commit(txn, engine._cache, [0, 1, 2])
+            mx.eval(lm(linear[:, :3], cache=reference).logits)
+            assert [entry.offset for entry in engine._cache] == [prefix + 3] * 2
+            follow = mx.array([[53, 23]])
+            assert mx.allclose(lm(follow, cache=engine._cache).logits,
+                               lm(follow, cache=reference).logits, atol=tol, rtol=tol).item()
+            for size, offered in ((5, (3, 4, 5)), (16, (3, 4, 5, 6, 7, 8, 16))):
+                companion = D.DFlash2DraftModel(replace(model.config, block_size=size))
+                with patch.object(I, "sparse_drafter", lambda model, target, draft: I._SparseDrafter(model, target, draft, ())):
+                    loaded = S._built(S.ContextDrafter, companion, lm)
+                assert loaded.attention_tree and loaded.trained_depth == size - 1 and loaded.tree_widths == offered

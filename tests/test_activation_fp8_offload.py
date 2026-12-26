@@ -1,23 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""UNSLOTH_ACTIVATION_FP8=1: offloaded bf16 / fp16 saved activations stored as 1x128 block float8_e4m3fn.
-The format round trips +-Inf and NaN, the host copy is 1 byte per element (scales stay on the device), and only
-bf16 / fp16 records use it.
-"fake" runs the offloader bookkeeping on CPU tensors; "cuda" needs an sm89+ GPU."""
 import contextlib
 
 import pytest
@@ -56,7 +39,7 @@ def test_byte_ratio_and_error(G, dtype, numel):
     assert codes.dtype == torch.uint8 and codes.numel() == blocks * 128
     assert scales.dtype == torch.float32 and scales.numel() == blocks
     assert y.dtype == dtype and y.shape == x.shape
-    # e4m3 keeps 3 mantissa bits: half an ulp is 1/16 relative, plus the subnormal floor of each block.
+    # e4m3 has 3 mantissa bits: 1/16 relative error plus each block's subnormal floor.
     floor = x.float().abs().view(-1).amax() / 448 * 2.0 ** -9
     err = (y.float() - x.float()).abs()
     assert bool((err <= x.float().abs() / 16 + floor + 1e-12).all())
@@ -72,19 +55,19 @@ def test_inf_nan_roundtrip(G):
     x[2, 7] = float("nan")
     _, y = _roundtrip(G, x)
     assert y[0, 3].item() == float("inf") and y[0, 9].item() == float("-inf")
-    # Infinities stay out of the amax: the finite values of their block keep their precision.
+    # Infinities stay out of the amax, so finite values in their block keep precision.
     finite = torch.isfinite(x[0])
     assert torch.allclose(y[0][finite].float(), x[0][finite].float(), rtol = 1 / 16, atol = 1e-2)
     assert y[1, 1].item() == float("inf")
     assert y[1, 0].item() == pytest.approx(1e30, rel = 1 / 16)
-    assert bool(torch.isnan(y[2]).all())  # a NaN block decodes as NaN, never as an infinity
+    assert bool(torch.isnan(y[2]).all())
     assert bool(torch.isfinite(y[3]).all())
     assert torch.allclose(y[3].float(), x[3].float(), rtol = 1 / 16, atol = x[3].float().abs().max().item() / 448)
 
 
 def test_zero_and_subnormal_blocks(G):
     x = torch.zeros(256, dtype = torch.float16)
-    x[128:] = 1e-7  # fp16 subnormal
+    x[128:] = 1e-7
     _, y = _roundtrip(G, x)
     assert bool((y[:128] == 0).all())
     assert torch.allclose(y[128:].float(), x[128:].float(), rtol = 1 / 16)
@@ -147,16 +130,15 @@ def test_offloader_fp8_records(G, monkeypatch, dtype, stream_mode):
     reference = _run(None, dtype)
     off = _fake_offloader(G, stream_mode = stream_mode)
     assert all(torch.equal(a, b) for a, b in zip(_run(off, dtype), reference))
-    assert off.stats["fp8"] == 0  # off by default: bit identical
+    assert off.stats["fp8"] == 0
     monkeypatch.setenv("UNSLOTH_ACTIVATION_FP8", "1")
     off = _fake_offloader(G, stream_mode = stream_mode)
     grads = _run(off, dtype)
-    # 3 checkpoint inputs of 512 x 256; stream mode keeps the last one on the device unquantized.
+    # Stream mode keeps the last of 3 checkpoint inputs on the device unquantized.
     expected = 2 if stream_mode else 3
     assert off.stats["fp8"] == expected
     assert off.stats["fp8_saved_bytes"] == expected * 512 * 256
     assert off.stats["fp8_scale_bytes"] == expected * 512 * 256 // 32
-    # The host copies are the 1 byte codes (stream mode never copies the one it keeps).
     assert off.stats["offloaded_bytes"] == expected * 512 * 256
     for g, r in zip(grads, reference):
         assert torch.isfinite(g).all()
@@ -181,7 +163,7 @@ def test_int_tensor_never_quantized(G, monkeypatch):
     off = _fake_offloader(G)
     assert not off._fp8_eligible(torch.zeros(1 << 17, dtype = torch.int64))
     assert not off._fp8_eligible(torch.zeros(1 << 17, dtype = torch.float32))
-    assert not off._fp8_eligible(torch.zeros(512, 512, dtype = torch.bfloat16).t())  # non contiguous
+    assert not off._fp8_eligible(torch.zeros(512, 512, dtype = torch.bfloat16).t())
     assert off._fp8_eligible(torch.zeros(1 << 17, dtype = torch.bfloat16))
 
 
@@ -192,7 +174,7 @@ def test_fp8_streams_recorded(G, monkeypatch):
     off._record_stream = lambda x, stream: recorded.append(x)
     activation = torch.randn(512, 256, dtype = torch.bfloat16, requires_grad = True) * 1
     record = off.pack(activation)
-    # The source is recorded on the quantizing stream, the scales on the dequantizing one.
+    # The source is recorded on the quantizing stream, scales on the dequantizing one.
     assert any(t.data_ptr() == activation.data_ptr() for t in recorded)
     scales = record.fp8[0]
     off.unpack(record)
@@ -200,7 +182,7 @@ def test_fp8_streams_recorded(G, monkeypatch):
 
 
 def test_offloaded_parameters_never_quantized(G, monkeypatch):
-    # UNSLOTH_GC_OFFLOAD_PARAMS=1 (or FSDP2 / ZeRO-3) copies saved weights to the host: they stay exact.
+    # With UNSLOTH_GC_OFFLOAD_PARAMS=1, saved weights go to the host and must stay exact.
     monkeypatch.setenv("UNSLOTH_ACTIVATION_FP8", "1")
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_PARAMS", "1")
     off = _fake_offloader(G)
