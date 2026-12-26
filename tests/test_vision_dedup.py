@@ -14,6 +14,8 @@ from unsloth_zoo import vision_dedup  # noqa: E402
 MODELS = {
     "gemma3": "trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
     "qwen2_5_vl": "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+    "gemma4": "trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+    "gemma4_unified": "trl-internal-testing/tiny-Gemma4UnifiedForConditionalGeneration",
 }
 G = 4
 
@@ -32,7 +34,7 @@ def _tower(model):
     for name, module in model.named_modules():
         if "language_model" in name:
             continue
-        if name.endswith("vision_tower") or name.endswith("visual"):
+        if name.endswith("vision_tower") or name.endswith("visual") or hasattr(module, "patch_dense"):
             return module
     raise AssertionError("no vision tower")
 
@@ -173,6 +175,56 @@ def test_single_distinct_image_encodes_two(key, monkeypatch):
     lp_head, _, seen_head = _run(model, inputs, tower, monkeypatch, enabled = True)
     assert sum(seen_base) == G and sum(seen_head) == 2, (seen_base, seen_head)
     torch.testing.assert_close(lp_head, lp_base, rtol = 1e-5, atol = 1e-5)
+
+
+class _FlatStates(torch.nn.Module):
+    """Gemma 4's layout: features per image, but the states of all images as one [all tokens, dim] matrix."""
+
+    def __init__(self):
+        super().__init__()
+        self.proj, self.rows = torch.nn.Linear(3, 5), []
+
+    def get_image_features(self, pixel_values, image_position_ids = None):
+        self.rows.append(pixel_values.shape[0])
+        keep = (image_position_ids != -1).all(-1)
+        states = self.proj(pixel_values)[keep]
+        sizes = keep.sum(-1).tolist()
+        return {"last_hidden_state": states, "pooler_output": torch.split(states * 2, sizes)}
+
+
+@pytest.mark.parametrize("trained", [False, True], ids = ["frozen", "trained"])
+@pytest.mark.parametrize("copies", [4, 8])
+def test_flat_states_of_all_images_are_shared(copies, trained):
+    model = _FlatStates().requires_grad_(trained)
+    # Two pictures with 6 and 4 patches; the rest is padding.
+    pixels = torch.rand(2, 6, 3)
+    places = torch.arange(6)[None, :, None].repeat(2, 1, 2)
+    places[1, 4:] = -1
+    pixels[1, 4:] = 0
+    order = [0] * copies + [1] * copies
+    inputs = dict(pixel_values = pixels[order], image_position_ids = places[order])
+
+    def run():
+        model.zero_grad(set_to_none = True)
+        out = model.get_image_features(**inputs)
+        if trained:
+            (sum(x.square().sum() for x in out["pooler_output"]) + out["last_hidden_state"].sum()).backward()
+        return out, [p.grad for p in model.parameters()]
+
+    full, full_grads = run()
+    assert vision_dedup.install_image_dedup(model) == 1
+    before = vision_dedup.DEDUP_STATS["fallbacks"]
+    model.rows.clear()
+    for _ in range(3):
+        out, grads = run()
+    # The first call encodes in full once more, to check the shared result.
+    assert model.rows == [2, 2 * copies, 2, 2]
+    assert vision_dedup.DEDUP_STATS["fallbacks"] == before
+    torch.testing.assert_close(out["last_hidden_state"], full["last_hidden_state"])
+    assert [x.shape for x in out["pooler_output"]] == [x.shape for x in full["pooler_output"]]
+    torch.testing.assert_close(torch.cat(out["pooler_output"]), torch.cat(full["pooler_output"]))
+    if trained:
+        torch.testing.assert_close(grads, full_grads)
 
 
 def test_self_check_catches_a_wrong_mapping():
