@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """Drives llama-diffusion-gemma-visual-server over stdin/stdout; the GGUF embeds the tokenizer."""
-import ctypes
 import io
 import json
 import os
 import shutil
-import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -39,13 +38,29 @@ class DecodeFailed(RuntimeError):
     """The visual server could not run the model (`ERR gen`), in practice GPU out of memory."""
 
 
-def _set_pdeathsig():
-    """Linux: SIGTERM this child when the parent dies, so a killed shim never orphans a GPU process."""
-    try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
-    except Exception:
-        pass
+# Runs in the new process, then becomes the server: a preexec_fn makes Popen fork with every library's fork
+# hooks, which can crash or hang the child of a process with many threads. exec keeps SIG_IGN, which Python sets.
+_DIE_WITH_PARENT = """
+import os, signal, sys
+try:
+    import ctypes
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+except Exception:
+    pass
+if os.getppid() != int(sys.argv[1]): sys.exit("the parent process is gone")
+for name in ("SIGPIPE", "SIGXFSZ"): signal.signal(getattr(signal, name), signal.SIG_DFL)
+try:
+    os.execv(sys.argv[2], sys.argv[2:])
+except OSError as error:
+    sys.exit(f"cannot run {sys.argv[2]!r}: {error}")
+"""
+
+
+def _server_command(cmd):
+    """Linux: SIGTERM the server when the parent dies, so a killed shim never orphans a GPU process."""
+    if not sys.platform.startswith("linux") or not sys.executable or getattr(sys, "frozen", False):
+        return cmd
+    return [sys.executable, "-I", "-S", "-c", _DIE_WITH_PARENT, str(os.getpid()), *cmd]
 
 
 def _resolve_bin(server_bin=None):
@@ -213,9 +228,8 @@ class VisualServer:
         with self._launch_lock:
             if self.closed:
                 raise RuntimeError("visual server is closed")
-            self.p = subprocess.Popen([self.server_bin, self.gguf], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      env=self.env, bufsize=1, text=True,
-                                      preexec_fn=_set_pdeathsig if os.name == "posix" else None)
+            self.p = subprocess.Popen(_server_command([self.server_bin, self.gguf]), stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, env=self.env, bufsize=1, text=True)
 
     def _spawn(self, limit=None):
         self.mid_reply = False
@@ -233,8 +247,12 @@ class VisualServer:
             if watchdog is not None:
                 watchdog.cancel()
         if not line.startswith("READY"):
+            try:
+                code = self.p.wait(timeout=5) if not line else self.p.poll()
+            except subprocess.TimeoutExpired:
+                code = None
             self.p.kill()
-            raise RuntimeError(f"visual server failed to start: {line!r}")
+            raise RuntimeError(f"visual server failed to start: {line!r}, exit code {code}")
         # READY <n_vocab> <maxtok>: maxtok auto-fit to VRAM when MAXTOK=0; old servers omit it.
         parts = line.split()
         self.n_vocab = int(parts[1]) if len(parts) > 1 else 0
