@@ -66,7 +66,7 @@ def _logps(model, inputs, positions = 32):
     (hidden,), target = hidden, inputs["input_ids"][:, 1:]
 
     def score(h, t):
-        return torch.log_softmax(head(h).float(), -1).gather(-1, t.unsqueeze(-1)).squeeze(-1)
+        return torch.log_softmax(head(h).double(), -1).gather(-1, t.unsqueeze(-1)).squeeze(-1)
 
     lp = torch.cat([checkpoint(score, h, t, use_reentrant = False)
                     for h, t in zip(hidden[:, :-1].split(positions, 1), target.split(positions, 1))], 1)
@@ -109,9 +109,10 @@ def _peft(model, key, vision_lora, dropout = 0.0):
 @pytest.mark.parametrize("vision_lora", [False, True], ids = ["tower_frozen", "tower_lora"])
 def test_dedup_parity_and_engagement(key, vision_lora, monkeypatch):
     proc, model = _load(key)
-    model = _peft(model, key, vision_lora)
+    # float64: in float32 the summing order alone moves these gradients by up to 1.5e-4, depending on the CPU threads.
+    model = _peft(model, key, vision_lora).double()
     model.train()
-    inputs = _batch(proc)
+    inputs = {k: v.double() if v.is_floating_point() else v for k, v in _batch(proc).items()}
     tower = _tower(model)
     assert vision_dedup.install_image_dedup(model) == 1
     assert vision_dedup.install_image_dedup(model) == 0
@@ -138,11 +139,10 @@ def test_dedup_parity_and_engagement(key, vision_lora, monkeypatch):
     bitwise = torch.equal(lp_head, lp_base) and all(torch.equal(g_head[n], g_base[n]) for n in g_base)
     print(f"[vision_dedup] {key} {'tower_lora' if vision_lora else 'tower_frozen'}: logp max|d| = {lp_diff:.3e}, "
           f"grad max|d|/max|g| = {g_diff:.3e}, bitwise = {bitwise}")
-    torch.testing.assert_close(lp_head, lp_base, rtol = 1e-5, atol = 1e-5)
+    torch.testing.assert_close(lp_head, lp_base, rtol = 1e-7, atol = 1e-7)
     for n in g_base:
-        # Summing the copies before or after the vision layers rounds small entries of a large gradient differently.
-        atol = 2e-5 * max(1.0, g_base[n].abs().max().item())
-        torch.testing.assert_close(g_head[n], g_base[n], rtol = 1e-4, atol = atol, msg = lambda m: f"{n}: {m}")
+        atol = 1e-6 * g_base[n].abs().max().item()
+        torch.testing.assert_close(g_head[n], g_base[n], rtol = 0, atol = atol, msg = lambda m: f"{n}: {m}")
 
 
 @pytest.mark.parametrize("key", list(MODELS))
