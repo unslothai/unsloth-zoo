@@ -18843,10 +18843,23 @@ def _save_model_files(path, model, blocks=None):
     model.update(mlx.utils.tree_map(lambda _: mx.array([]), model.parameters()))
     shards, weight_map = make_shards(weights), {}
     weights.clear()
+    # A table still read from the checkpoint may be read from the very file this writes: that one is replaced at the end.
+    unread, replaced = bool(getattr(model, "_unsloth_unread_tables", ())), {}
     for index, shard in enumerate(shards):
         file = f"model-{index + 1:05d}-of-{len(shards):05d}.safetensors" if len(shards) > 1 else "model.safetensors"
         weight_map.update(dict.fromkeys(shard, file))
-        _write_safetensors(path / file, shard, blocks)
+        target = path / file
+        if unread and target.exists():
+            replaced[target] = target = target.with_name(f"{target.stem}.tmp{target.suffix}")
+        try:
+            _write_safetensors(target, shard, blocks)
+        except BaseException:
+            for tmp_file in replaced.values():
+                tmp_file.unlink(missing_ok=True)
+            raise
+    for target, tmp_file in replaced.items():
+        _inherit_target_permissions(tmp_file, target)
+        os.replace(tmp_file, target)
     index = {"metadata": {"total_size": size, "total_parameters": count}, "weight_map": dict(sorted(weight_map.items()))}
     (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))
 

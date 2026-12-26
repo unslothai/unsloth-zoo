@@ -565,3 +565,32 @@ def test_a_table_over_the_largest_buffer_is_only_read_by_rows(too_large):
     for name, rows in batch_rows.rows_to_save(model).items():
         parts = list(rows())
         assert (len(parts) > 1 or not name.endswith("weight")) and mx.array_equal(mx.concatenate(parts), kept[name.rpartition(".")[2]]).item()
+
+
+def _save_over_its_checkpoint(model, folder, rows):
+    with utils._mlx_module_state_restored(list(model.modules())):
+        utils._save_model_files(folder, model, rows)
+
+
+def test_a_table_over_the_largest_buffer_can_be_saved_over_its_own_checkpoint(too_large, tmp_path):
+    model, kept = too_large
+    ids = mx.array([[1, 5, 4095], [0, 7, 1]])
+    table = nn.QuantizedEmbedding(ROWS, DIMS) if "scales" in kept else nn.Embedding(ROWS, DIMS)
+    table.update(kept)
+    _save_over_its_checkpoint(model, tmp_path, batch_rows.rows_to_save(model))
+    saved = mx.load(str(tmp_path / "model.safetensors"))
+    assert all(mx.array_equal(saved[f"{NAME}.{name}"], value).item() for name, value in kept.items())
+    assert mx.array_equal(model(ids), table(ids)).item() and not list(tmp_path.glob("*.tmp*"))
+
+
+def test_a_save_over_the_checkpoint_that_fails_leaves_it_whole(too_large, tmp_path):
+    model, _ = too_large
+    before = (tmp_path / "model.safetensors").read_bytes()
+
+    def full():
+        yield mx.zeros((1, 1))
+        raise OSError("No space left on device")
+
+    with pytest.raises(OSError, match = "No space"):
+        _save_over_its_checkpoint(model, tmp_path, dict.fromkeys(batch_rows.rows_to_save(model), full))
+    assert (tmp_path / "model.safetensors").read_bytes() == before and not list(tmp_path.glob("*.tmp*"))
