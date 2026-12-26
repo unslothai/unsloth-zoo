@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Routing replay of the rollout's fp32 routing weights (UNSLOTH_GRPO_ROUTING_REPLAY_WEIGHTS). CPU only."""
 
 import inspect
 import sys
@@ -87,7 +72,6 @@ def _natural(model, ids):
 
 
 def _perturbed(weights, seed = 1, scale = 0.03):
-    # Rollout weights as another engine computes them: close to the trainer's, still normalised.
     generator = torch.Generator().manual_seed(seed)
     w = (weights + scale * torch.rand(weights.shape, generator = generator)).clamp_min(1e-4)
     return w / w.sum(-1, keepdim = True)
@@ -109,8 +93,7 @@ def _install(model):
 
 
 def _reference(model, ids, forced, rollout, straight_through = True):
-    """Each router takes `forced` ids. Value = `rollout` weights where given (finite), else the
-    trainer's softmax renorm weights; gradient = the trainer's weights."""
+    """Forward value is `rollout` weights where finite; gradient is the trainer's softmax renorm weights."""
     originals = []
     for li, layer in enumerate(model.model.layers):
         gate = layer.mlp.gate
@@ -138,7 +121,7 @@ def _reference(model, ids, forced, rollout, straight_through = True):
 def test_pack_round_trips_fp32_bits_exactly():
     generator = torch.Generator().manual_seed(0)
     weights = torch.rand(64, 3, 4, generator = generator)
-    weights[0, 0] = torch.tensor([0.0, 1.0, 1e-40, 0.5])  # zero, one, a subnormal
+    weights[0, 0] = torch.tensor([0.0, 1.0, 1e-40, 0.5])
     ids = torch.randint(0, 300, (64, 3, 4), generator = generator)
     packed = rr._pack_routed_weights(ids, weights)
     assert packed.dtype == torch.int32 and packed.shape == (64, 3, 12)
@@ -173,10 +156,10 @@ def test_rollout_weights_replace_trainer_values_with_trainer_gradient(replay):
     out.float().pow(2).mean().backward()
 
     torch.testing.assert_close(out, expected, rtol = 1e-5, atol = 1e-6)
-    assert not torch.allclose(out, ids_only, atol = 1e-4)  # the weights really changed the forward
+    assert not torch.allclose(out, ids_only, atol = 1e-4)
     for layer, want in zip(model.model.layers, want_grads):
         torch.testing.assert_close(layer.mlp.gate.weight.grad, want, rtol = 1e-4, atol = 1e-6)
-        assert layer.mlp.gate.weight.grad.abs().sum() > 0  # the router keeps its gradient
+        assert layer.mlp.gate.weight.grad.abs().sum() > 0
     torch.testing.assert_close(model.model.embed_tokens.weight.grad, want_embed, rtol = 1e-4, atol = 1e-7)
     stats = rr.routing_replay_stats()
     assert stats["recorded_weights"] == 1
@@ -185,7 +168,7 @@ def test_rollout_weights_replace_trainer_values_with_trainer_gradient(replay):
 
 
 def test_rollout_weights_off_without_the_vllm_patch(replay, monkeypatch):
-    # An engine whose routes keep k columns (out of process, or vLLM < 0.28) is read as ids only.
+    # Routes with k columns (out of process, or vLLM < 0.28) are read as ids only.
     monkeypatch.setattr(rr, "_PACKED_TOP_K", None)
     monkeypatch.setattr(rr, "_VLLM_WEIGHTS_PACKED", False)
     model = _model()
@@ -209,10 +192,10 @@ def test_unusable_rollout_weights_keep_the_trainer_weights(replay):
     natural, weights = _natural(model, ids)
     rollout = _perturbed(weights)
     bad = rollout.clone()
-    bad[0, 0] = torch.tensor([float("nan"), 0.5])  # not finite
+    bad[0, 0] = torch.tensor([float("nan"), 0.5])
     bad[1, 0] = torch.tensor([0.9, 0.9])  # sums past 1 (a scaled router)
     bad[2, 0] = torch.tensor([0.0, 0.0])  # an ids-only capture
-    bad[3, 0] = (weights[3, 0] + torch.tensor([0.3, -0.3])).clamp(0, 1)  # far from the trainer's
+    bad[3, 0] = (weights[3, 0] + torch.tensor([0.3, -0.3])).clamp(0, 1)
     used = torch.isfinite(bad).all(-1)
     used[:4, 0] = False
     used[-1] = False
@@ -272,7 +255,6 @@ def test_gradient_checkpointing_recompute_replays_the_same_weights(replay, use_r
     torch.testing.assert_close(grad_gc, grad_plain, rtol = 1e-4, atol = 1e-6)
     assert stats_plain["replayed_weight_rows"] > 0
     assert stats_gc["router_calls_recomputed"] == NUM_LAYERS
-    # The recompute applied the rollout weights again.
     assert stats_gc["replayed_weight_rows"] == 2 * stats_plain["replayed_weight_rows"]
 
 
@@ -332,7 +314,7 @@ def test_compiled_fullgraph_layer_replays_weights_like_eager(replay, backend):
     torch._dynamo.reset()
     forced = torch.tensor([[1, 4], [0, 7], [5, 2]])
     trainer = torch.linspace(-1, 1, 24).reshape(3, 8).gather(-1, forced).softmax(-1)
-    # Within the 0.1 tolerance of the trainer's weights, last row without rollout weights.
+    # Within the 0.1 tolerance of the trainer's weights.
     rollout = trainer + torch.tensor([[0.04, -0.04], [-0.03, 0.03], [0.0, 0.0]])
     rollout[2] = float("nan")
     results = []
@@ -350,7 +332,6 @@ def test_compiled_fullgraph_layer_replays_weights_like_eager(replay, backend):
     assert torch.equal(ids_c, ids_e) and torch.equal(ids_e, forced)
     torch.testing.assert_close(out_c, out_e, rtol = 1e-5, atol = 1e-6)
     torch.testing.assert_close(grad_c, grad_e, rtol = 1e-5, atol = 1e-6)
-    # Forward value = rollout weights on the two rows that have them.
     x = torch.linspace(-1, 1, 24).reshape(3, 8)
     want = (x.gather(-1, forced) * rollout).sum(-1, keepdim = True) * x.sin()
     torch.testing.assert_close(out_e[:2], want[:2], rtol = 1e-5, atol = 1e-6)
@@ -359,7 +340,7 @@ def test_compiled_fullgraph_layer_replays_weights_like_eager(replay, backend):
 
 
 def _fake_vllm(monkeypatch, num_experts = 8, top_k = 2):
-    """Just the vLLM pieces the patch touches, shaped like vLLM 0.28 - 0.34."""
+    """Shaped like vLLM 0.28 - 0.34."""
     capturer_module = types.ModuleType("vllm.model_executor.layers.fused_moe.routed_experts_capturer")
 
     def _get_routed_experts_shape(vllm_config):
@@ -407,7 +388,7 @@ def test_vllm_patch_widens_capture_and_packs_weights(monkeypatch):
     capturer_module, BaseRouter = _fake_vllm(monkeypatch)
     original_select = BaseRouter._select_experts
     assert rr._patch_vllm_routed_weights()
-    assert rr._patch_vllm_routed_weights()  # idempotent
+    assert rr._patch_vllm_routed_weights()
     assert capturer_module._get_routed_experts_shape(None) == (3, 257, 6)  # 257 experts: uint16 snapshot
     assert rr._PACKED_TOP_K == 2
 
@@ -417,12 +398,12 @@ def test_vllm_patch_widens_capture_and_packs_weights(monkeypatch):
     logits = torch.randn(4, 8)
     weights, ids = router._select_experts(None, logits)
     want_weights, want_ids = original_select(BaseRouter(), None, logits)
-    assert torch.equal(weights, want_weights) and torch.equal(ids, want_ids)  # vLLM's own outputs unchanged
+    assert torch.equal(weights, want_weights) and torch.equal(ids, want_ids)
     got_ids, got_weights = rr._unpack_routed_weights(capturer.device_buffer[:4, 1], 2)
-    assert torch.equal(got_ids, want_ids - 100)  # logical ids, captured before the EPLB map
+    assert torch.equal(got_ids, want_ids - 100)
     assert torch.equal(got_weights, want_weights)
 
-    capturer.capture(2, torch.tensor([[3, 5]]))  # an ids-only capture source
+    capturer.capture(2, torch.tensor([[3, 5]]))
     assert capturer.device_buffer[0, 2].tolist() == [3, 5, 0, 0, 0, 0]
     router.capture_fn = None
     assert torch.equal(router._select_experts(None, logits)[1], want_ids)
@@ -437,7 +418,7 @@ def test_vllm_patch_refuses_an_unknown_capture_layout(monkeypatch):
 
 
 def _reworded_select(top_k = 2):
-    # The same contract as vLLM's _select_experts, worded so no "self.capture_fn(topk_ids)" text appears.
+    # Deliberately lacks the text "self.capture_fn(topk_ids)".
     def _select_experts(self, hidden_states, router_logits, topk_indices_dtype = None, **kwargs):
         weights, ids = router_logits.softmax(-1).topk(top_k, -1)
         weights = weights / weights.sum(-1, keepdim = True)
@@ -471,7 +452,7 @@ def test_vllm_patch_survives_a_reworded_select(monkeypatch):
 
 
 def test_vllm_patch_refuses_a_select_that_does_not_capture(monkeypatch):
-    # Capture moved out of _select_experts: swapping capture_fn there would capture twice, so stay ids only.
+    # Capture outside _select_experts: swapping capture_fn there would capture twice.
     monkeypatch.setattr(rr, "_VLLM_WEIGHTS_PACKED", False)
     capturer_module, BaseRouter = _fake_vllm(monkeypatch)
 
@@ -497,7 +478,6 @@ def test_engine_args_warn_when_weights_cannot_be_returned(replay, monkeypatch):
 
 
 def test_prompt_start_prefix_reuse_keeps_the_earlier_turn_weights(replay):
-    # Multi-turn: turn 2 skips the rows turn 1 returned; the reused prefix keeps turn 1's weights too.
     generator = torch.Generator().manual_seed(0)
     ids1 = torch.stack([torch.randperm(NUM_EXPERTS, generator = generator)[:TOP_K] for _ in range(5 * NUM_LAYERS)]).reshape(5, NUM_LAYERS, TOP_K)
     w1 = torch.rand(5, NUM_LAYERS, TOP_K, generator = generator)
@@ -513,5 +493,5 @@ def test_prompt_start_prefix_reuse_keeps_the_earlier_turn_weights(replay):
     rows, weights = rr._lookup_routes(tuple(prompt2 + [11, 12]))
     assert torch.equal(rows[:5].long(), ids1.long()) and torch.equal(rows[6:8].long(), ids2.long())
     assert torch.equal(weights[:5], w1) and torch.equal(weights[6:8], w2)
-    # Turn 1 never forwarded its last sampled token, nor turn 2 its own: no weights there.
+    # Each turn's last sampled token was never forwarded, so it has no weights.
     assert bool(torch.isnan(weights[5]).all()) and bool(torch.isnan(weights[8]).all())

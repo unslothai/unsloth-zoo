@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""UNSLOTH_VLLM_SPECULATIVE_CONFIG resolved before memory estimate; AST-checked, no GPU."""
 
 import ast
 import json
@@ -103,7 +88,7 @@ def test_draft_sizing_edge_paths(ns, tmp_path):
     (tmp_path / "model.safetensors").write_bytes(b"\0" * (1 << 20))
     (tmp_path / "broken.safetensors").symlink_to(tmp_path / "gone.safetensors")
     assert fn({"method": "draft_model", "model": str(tmp_path)}, "t") == pytest.approx(1 / 1024)
-    # MTP in the target's own checkpoint, by an equivalent path or the Hub snapshot the repo id resolved to.
+    # MTP inside the target's checkpoint may be named by another path or the Hub snapshot.
     assert fn({"method": "mtp", "model": str(tmp_path) + "/"}, str(tmp_path)) == 0.0
     snap = tmp_path / "hub" / "models--org--target" / "snapshots" / "abc"; snap.mkdir(parents = True)
     assert fn({"method": "mtp", "model": "org/target"}, str(snap)) == 0.0
@@ -130,7 +115,7 @@ def test_supported_methods_pass_through_as_a_copy(ns, value):
 
 
 def test_hyphenated_keys_are_normalized_like_vllm(ns, monkeypatch):
-    # (15) vLLM's create_speculative_config rewrites '-' to '_'; the LoRA fit must read the same key.
+    # vLLM rewrites '-' to '_' in keys, so the LoRA fit must read the same key.
     out = ns()
     got = out["_vllm_speculative_config"]({"method": "ngram", "num-speculative-tokens": 7})
     assert got == {"method": "ngram", "num_speculative_tokens": 7}
@@ -161,15 +146,13 @@ def test_suffix_env_still_works_and_loses_to_the_new_config(ns, monkeypatch, cap
     ("{bad", "not valid JSON"),
     ("[1, 2]", "must be a dict"),
     (5, "must be a dict"),
-    # (7) / (11) / (16) vLLM would infer the method from the draft name (ngram alias, Python proposer path).
+    # vLLM would otherwise infer the method from the draft name.
     ({"num_speculative_tokens": 4}, "explicit 'method'"),
     ({"model": "org/draft", "num_speculative_tokens": 4}, "explicit 'method'"),
     ({"model": "ngram", "num_speculative_tokens": 4}, "explicit 'method'"),
     ({"model": "pkg.module.Proposer", "num_speculative_tokens": 4}, "explicit 'method'"),
-    # (24) a non-string method gets a clear error, not a TypeError from a set lookup.
     ({"method": ["ngram"], "num_speculative_tokens": 4}, "must be a string"),
     ({"method": {"x": 1}, "num_speculative_tokens": 4}, "must be a string"),
-    # (6) unverified methods and plugin speculators are refused explicitly.
     ({"method": "warp_drive", "num_speculative_tokens": 4}, "not supported for Unsloth rollouts"),
     ({"method": "medusa", "model": "x", "num_speculative_tokens": 4}, "not supported for Unsloth rollouts"),
     ({"method": "custom_class", "model": "pkg.P", "num_speculative_tokens": 4}, "not supported for Unsloth rollouts"),
@@ -179,7 +162,7 @@ def test_suffix_env_still_works_and_loses_to_the_new_config(ns, monkeypatch, cap
     ({"method": "eagle3", "num_speculative_tokens": 3}, "needs the draft checkpoint"),
     ({"method": "draft_model", "model": 3, "num_speculative_tokens": 3}, "'model' must be a string"),
     ({"method": "draft_model", "model": "x", "revision": 2, "num_speculative_tokens": 3}, "'revision' must be a string"),
-    # (12) lossy verification would sample rollouts from another distribution than the reported target logprobs.
+    # Lossy verification samples from another distribution than the reported target logprobs.
     ({"method": "eagle3", "model": "x", "num_speculative_tokens": 3, "rejection_sample_method": "synthetic"}, "lossy"),
     ({"method": "ngram", "num_speculative_tokens": 3, "rejection_sample_method": "fly"}, "lossy"),
 ])
@@ -194,7 +177,7 @@ def test_lossy_verification_allowed_outside_training(ns):
 
 
 def test_method_missing_from_the_installed_vllm_is_refused(ns):
-    # (1) / (5) support comes from the installed vLLM: 0.34 dropped custom_class / medusa from the Literal.
+    # Support comes from the installed vLLM's Literal of methods.
     with pytest.raises(ValueError, match = "not one this vLLM"):
         ns(methods = typing.Literal["ngram", "suffix"])["_vllm_speculative_config"]({"method": "eagle3", "model": "x", "num_speculative_tokens": 3})
 
@@ -206,7 +189,7 @@ def test_bad_env_names_the_env(ns, monkeypatch):
 
 
 def test_suffix_arctic_check_is_per_release(ns):
-    # (8) vLLM 0.34 ships native suffix decoding; older releases need Arctic Inference.
+    # vLLM 0.34 ships native suffix decoding; older releases need Arctic Inference.
     with pytest.raises(RuntimeError, match = "arctic-inference.*drop speculative_config"):
         ns(has_arctic = False, version = "0.33.0")["_vllm_speculative_config"]({"method": "suffix"})
     assert ns(has_arctic = False, version = "0.34.0")["_vllm_speculative_config"]({"method": "suffix"}) == {"method": "suffix"}
@@ -216,7 +199,7 @@ def test_suffix_arctic_check_is_per_release(ns):
 
 @pytest.mark.parametrize("method", ["ngram", "suffix", "draft_model", "eagle3"])
 def test_forced_model_runner_v2_is_left_to_vllm(ns, monkeypatch, method):
-    # (1) / (3) no hard-coded runner preflight: vLLM validates its own runner, and replay arbitrates first.
+    # No hard-coded runner preflight: vLLM validates its own runner.
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     cfg = {"method": method, "num_speculative_tokens": 2}
     if method in ("draft_model", "eagle3"): cfg["model"] = "x"
@@ -236,7 +219,7 @@ def test_mrv2_unsupported_methods_follow_the_installed_release(ns, release, bloc
 
 
 def test_replay_drop_is_decided_before_the_draft_is_charged(ns, monkeypatch):
-    # (13) replay drops a V2-unsupported draft before the memory estimate, so it is never charged.
+    # Replay drops a V2-unsupported draft before the memory estimate, so it is never charged.
     out = ns(version = "0.31.0")
     rr = types.ModuleType("unsloth_zoo.routing_replay")
     rr.routing_replay_requested = lambda: True
@@ -248,9 +231,9 @@ def test_replay_drop_is_decided_before_the_draft_is_charged(ns, monkeypatch):
     cfg = types.SimpleNamespace(architectures = ["Qwen3MoeForCausalLM"])
     assert fn(cfg, {"method": "ngram", "num_speculative_tokens": 4}) is True
     assert fn(cfg, {"method": "eagle3", "model": "x", "num_speculative_tokens": 3}) is False
-    assert fn(cfg, {"method": "ngram", "num_speculative_tokens": 4}, enable_prefix_caching = False) is False  # replay goes off
+    assert fn(cfg, {"method": "ngram", "num_speculative_tokens": 4}, enable_prefix_caching = False) is False
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
-    assert fn(cfg, {"method": "ngram", "num_speculative_tokens": 4}) is False  # user V1: replay goes off, spec stays
+    assert fn(cfg, {"method": "ngram", "num_speculative_tokens": 4}) is False
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER")
     rr.routing_replay_requested = lambda: False
     assert fn(cfg, {"method": "ngram", "num_speculative_tokens": 4}) is False
@@ -293,7 +276,7 @@ def fake_parallel(ns):
 
 
 def test_checkpoint_depth_fits_lora_on_start_and_retry(fake_parallel):
-    # (2) / (21) the draft's n_predict (here 3) is what vLLM checks: tokens >= seqs * (k + 1), at start and on retry.
+    # vLLM checks the draft's n_predict (here 3): tokens >= seqs * (k + 1).
     out = fake_parallel()
     args = {"model": "t", "enable_lora": True, "max_num_seqs": 32, "max_num_batched_tokens": 64,
             "speculative_config": {"method": "eagle3", "model": "org/draft"}}
@@ -303,13 +286,13 @@ def test_checkpoint_depth_fits_lora_on_start_and_retry(fake_parallel):
     assert (seqs, out["_fit_max_num_batched_tokens_to_speculation"](seqs, 64, spec)) == (16, 64)
     s2, t2 = out["_shrink_for_memory_retry"](16, 64, 128, args["speculative_config"])
     assert t2 >= s2 * 4
-    # Before: an unresolved depth left (32, 64) unfitted, which vLLM refuses (64 < 32 * 4).
+    # An unresolved depth leaves (32, 64) unfitted.
     unresolved = {"method": "eagle3", "model": "org/draft"}
     assert out["_fit_max_num_seqs_to_speculation"](32, 64, unresolved) == 32
 
 
 def test_suffix_depth_comes_from_the_installed_vllm(fake_parallel):
-    # (10) vLLM 0.34 native suffix defaults to 8, not Arctic's 24.
+    # vLLM 0.34 native suffix defaults to 8, not Arctic's 24.
     args = {"model": "t", "speculative_config": {"method": "suffix"}}
     assert fake_parallel()["_resolve_speculative_depth"](args, _FakeEngineArgs)["num_speculative_tokens"] == 8
 
@@ -330,7 +313,6 @@ def test_unresolvable_depth_asks_for_it(fake_parallel):
 
 
 def test_banner_and_vllm_log_redact_nested_credentials(ns, monkeypatch):
-    # (14) / (20) a credential nested in the draft loader config is never printed.
     out = ns()
     cfg = {"method": "eagle3", "model": "x", "num_speculative_tokens": 3,
            "draft_load_config": {"model_loader_extra_config": {"s3_secret_access_key": "SEKRET", "s3_endpoint": "e"}}}
@@ -347,11 +329,11 @@ def test_banner_and_vllm_log_redact_nested_credentials(ns, monkeypatch):
     args = types.SimpleNamespace(speculative_config = cfg)
     llm_mod.log_non_default_args(args)
     assert logged and "SEKRET" not in logged[0] and args.speculative_config is cfg
-    assert out["_patch_vllm_log_non_default_args"]() is True  # idempotent
+    assert out["_patch_vllm_log_non_default_args"]() is True
 
 
 def test_draft_weight_selection_matches_vllms_default_loader(ns):
-    # (4) / (25) one format, root-level files only, index-filtered, like DefaultModelLoader.
+    # Like vLLM's DefaultModelLoader: one format, root-level files only, index-filtered.
     sel = ns()["_select_draft_weight_files"]
     G = 1 << 30
     files = [("model.safetensors", 1 * G), ("pytorch_model.bin", 1 * G), ("checkpoint-500/model.safetensors", 1 * G),
@@ -380,13 +362,13 @@ def test_draft_gb(ns, tmp_path):
     assert fn({"method": "suffix"}, "t") == 0.0
     assert fn({"method": "mtp"}, "t") == 0.0                                  # MTP layers inside the target
     assert fn({"method": "mtp", "model": "t"}, "t") == 0.0
-    assert fn({"method": "mtp", "model": "org/assistant"}, "t") == 3.0         # (22) a separate MTP assistant counts
-    assert fn({"method": "draft_model", "model": "t"}, "t") == 3.0             # (23) a same-ID standalone draft counts
-    assert fn({"method": "mtp", "model": "t", "revision": "r2"}, "t") == 3.0   # (23) a different revision is separate
-    assert fn({"method": "eagle3", "model": "org/draft"}, "t") == 3.0          # (25) nested ckpt/ and .bin not counted
+    assert fn({"method": "mtp", "model": "org/assistant"}, "t") == 3.0
+    assert fn({"method": "draft_model", "model": "t"}, "t") == 3.0
+    assert fn({"method": "mtp", "model": "t", "revision": "r2"}, "t") == 3.0
+    assert fn({"method": "eagle3", "model": "org/draft"}, "t") == 3.0
     assert fn({"method": "draft_model", "model": "org/missing"}, "t") is None
     (tmp_path / "model.safetensors").write_bytes(b"\0" * (1 << 20))
-    (tmp_path / "pytorch_model.bin").write_bytes(b"\0" * (1 << 20))          # (4) alternate format not double-counted
+    (tmp_path / "pytorch_model.bin").write_bytes(b"\0" * (1 << 20))
     (tmp_path / "sub").mkdir(); (tmp_path / "sub" / "model.safetensors").write_bytes(b"\0" * (1 << 20))
     (tmp_path / "config.json").write_text("{}")
     assert fn({"method": "draft_model", "model": str(tmp_path)}, "t") == pytest.approx(1 / 1024)
@@ -426,7 +408,6 @@ def test_replay_arbitration_reads_the_release_table_and_drops_adaptive_verificat
 
 
 def test_speculative_padded_vocab_never_silently_sampleable():
-    # (19) speculation without an in-process model to patch raises instead of leaving the rows sampleable.
     src = ast.unparse(next(n for n in _tree().body if isinstance(n, ast.FunctionDef) and n.name == "suppress_vllm_padded_vocab"))
     assert "stay sampleable. Drop speculative_config" in src
     assert "alignment rows stay sampleable.')\n        return llm" not in src
@@ -442,7 +423,6 @@ def test_real_vllm_methods_if_installed():
 
 
 def test_draft_weights_shrink_the_capacity_estimate(monkeypatch):
-    # Counting the draft up front shrinks max_num_batched_tokens and KV budget, not KV alone.
     import types
     import unsloth_zoo.vllm_utils as vu
     monkeypatch.setattr(vu, "get_mem_info", lambda: (80 * 1024**3, 80 * 1024**3))

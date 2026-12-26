@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Text-mode subprocess calls that omit an explicit codec decode with the locale code page
-# (cp1252 on Windows) and crash on llama.cpp build / convert output (unslothai/unsloth#2660).
+# unslothai/unsloth#2660
 
 import ast
 from pathlib import Path
@@ -59,7 +45,7 @@ def test_llama_cpp_text_mode_subprocess_calls_pin_utf8():
 
 
 def test_try_execute_reads_non_locale_utf8_output():
-    # U+201D encodes as E2 80 9D; 0x9D is undefined in cp1252, so a locale decode raises.
+    # cp1252 cannot decode the 0x9D byte of U+201D, so a locale decode raises.
     import sys
     import unsloth_zoo.llama_cpp as llama_cpp
 
@@ -68,7 +54,6 @@ def test_try_execute_reads_non_locale_utf8_output():
     llama_cpp.try_execute(f'"{sys.executable}" -c "{raw}"', print_outputs = lines)
     assert "".join(lines) == "tensor ” ok\n"
 
-    # A Python child printing to the pipe must emit UTF-8 too, as must the GGUF converter.
     assert llama_cpp._converter_child_env()["PYTHONIOENCODING"] == "utf-8"
     lines = []
     llama_cpp.try_execute(f'"{sys.executable}" -c "print(chr(0x201D) + chr(0xE9) + chr(0x4E2D))"', print_outputs = lines)

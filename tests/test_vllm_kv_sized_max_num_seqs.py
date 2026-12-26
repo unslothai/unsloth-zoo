@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""vLLM max_num_seqs: the KV-gigabyte table ran 32 sequences on an L4 whose cache holds ~49 of 1024 tokens, so a
-64-row GRPO generate call decoded in two waves (72 s vs 54 s per step). The KV-sized rule raises the table to the
-full-length sequences the estimated cache holds, never past it, and leaves explicit / vision / hybrid models alone."""
 
 import os
 import re
@@ -45,7 +28,7 @@ def _qwen3_4b(**kw):
 
 
 def _table(kv_gb):
-    # The load_vllm table rows (KV GB -> max_num_seqs) these cases land in.
+    # load_vllm table rows: (KV GB, max_num_seqs).
     for limit, seqs in ((2, 8), (4, 16), (8, 32), (12, 48), (16, 64), (24, 80), (40, 96), (48, 112), (80, 128)):
         if kv_gb <= limit:
             return seqs
@@ -74,18 +57,16 @@ def test_never_below_table_never_past_the_cache(card, total_gb, util, max_seq_le
     seqs = vllm_utils._kv_sized_max_num_seqs(table, kv_seqs, config)
     assert seqs >= table
     if seqs > table:
-        # Raised: every admitted sequence fits at full length inside the estimated cache, with the margin.
         assert seqs * max_seq_length <= tokens * vllm_utils._KV_SIZED_MAX_NUM_SEQS_MARGIN
         assert seqs <= vllm_utils._KV_SIZED_MAX_NUM_SEQS_CEILING
 
 
 def test_l4_short_context_runs_a_64_row_call_wider():
-    # The measured case: Qwen3-4B on an L4 at 0.7, max_seq_length 1024. vLLM profiled 50,752 KV tokens.
     config = _qwen3_4b()
     tokens, kv_seqs, _, kv_gb = _estimate(config, 22.03, 0.7, 1024)
     assert _table(kv_gb) == 32
     seqs = vllm_utils._kv_sized_max_num_seqs(32, kv_seqs, config)
-    assert 40 <= seqs <= 50_752 // 1024  # one wave up to ~48 rows, inside the 64 the table graphs cover
+    assert 40 <= seqs <= 50_752 // 1024
 
 
 def test_hybrid_and_sliding_models_keep_the_table():
@@ -107,7 +88,7 @@ def test_kill_switch_and_bad_inputs_keep_the_table(monkeypatch):
     assert vllm_utils._kv_sized_max_num_seqs(32, 200, config) == 32
     monkeypatch.delenv("UNSLOTH_VLLM_KV_SIZED_MAX_NUM_SEQS")
     assert vllm_utils._kv_sized_max_num_seqs(32, None, config) == 32
-    assert vllm_utils._kv_sized_max_num_seqs(32, 10, config) == 32  # a smaller cache bound never lowers the table
+    assert vllm_utils._kv_sized_max_num_seqs(32, 10, config) == 32
 
 
 def test_raise_stays_inside_the_tables_cuda_graphs():
@@ -126,26 +107,22 @@ def test_cudagraph_capture_pinned():
     assert not vllm_utils._cudagraph_capture_pinned(default, 32)
     assert not vllm_utils._cudagraph_capture_pinned(3, 32)   # CompilationConfig build failed: vLLM default range
     assert not vllm_utils._cudagraph_capture_pinned(None, 32)
-    # An int only sets the compile mode; vLLM V1 still captures FULL_DECODE_ONLY graphs at 2 x max_num_seqs.
+    # An int only sets the compile mode; vLLM V1 still captures graphs at 2 x max_num_seqs.
     for mode in (0, 1, 2):
         assert not vllm_utils._cudagraph_capture_pinned(mode, 32)
-    # enforce_eager captures no graphs, so nothing widens.
     assert vllm_utils._cudagraph_capture_pinned(2, 32, enforce_eager = True)
     assert vllm_utils._cudagraph_capture_pinned(wide, 32, enforce_eager = True)
 
 
 def test_load_vllm_wiring():
     src = open(vllm_utils.__file__, encoding = "utf-8").read()
-    # The bound is the estimate's own value, read before the table overwrites it.
     j = src.index("kv_max_num_seqs = approx_max_num_seqs")
     t = src.index("approx_max_num_seqs = max_num_seqs # vLLM default is 256")
-    # Raised only after the batch-token budget and conservativeness are sized from the table value.
     r = src.index("table_max_num_seqs = approx_max_num_seqs")
     assert j < t < src.index("approx_max_num_seqs = int(approx_max_num_seqs * conservativeness)") < r
     block = src[r:r + 500]
     assert "if not explicit_max_num_seqs and not is_vision_model and user_speculative_config is None:" in block
     assert "_kv_sized_max_num_seqs(approx_max_num_seqs, kv_max_num_seqs, mem_config)" in block
-    # Graph capture pinned to the table's range, else the raise is dropped before the engine is built.
     assert 'compile_flags["max_cudagraph_capture_size"] = _table_cudagraph_capture_size(table_max_num_seqs)' in src
     e = src.index("engine_args = dict(\n            model                  = model_name,")
     guard = src[e - 400:e]
@@ -154,6 +131,6 @@ def test_load_vllm_wiring():
 
 
 def test_sm100_keeps_the_table(monkeypatch):
-    # Pinning the capture range there would turn off vLLM's wider SM100 default graph grids.
+    # Pinning the capture range on SM100 would turn off vLLM's wider default graph grids.
     monkeypatch.setattr(vllm_utils, "_wide_cudagraph_default_device", lambda: True)
     assert vllm_utils._kv_sized_max_num_seqs(32, 200, _qwen3_4b()) == 32

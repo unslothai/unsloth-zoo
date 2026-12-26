@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Per-layer embedding tables read from the checkpoint while a model trains: same rows, no table in memory, put back after."""
-
+import contextlib
 import gc
 
 import pytest
@@ -27,6 +13,9 @@ if mlx_is_simulated():
     pytest.skip("Requires native MLX", allow_module_level = True)
 nn = pytest.importorskip("mlx.nn")
 batch_rows = pytest.importorskip("unsloth_zoo.mlx.batch_rows")
+loader = pytest.importorskip("unsloth_zoo.mlx.loader")
+utils = pytest.importorskip("unsloth_zoo.mlx.utils")
+from mlx.utils import tree_flatten, tree_unflatten  # noqa: E402
 
 ROWS, DIMS = 4096, 256
 NAME = "language_model.model.embed_tokens_per_layer"
@@ -69,7 +58,7 @@ def model(request, tmp_path, monkeypatch):
 
 
 def _compiled(model, batches):
-    """What a compiled call of the table in memory gives: on some CPUs MLX rounds a 4-bit row differently there."""
+    """On some CPUs MLX rounds a 4-bit row differently when compiled."""
     step = mx.compile(lambda ids: model(ids), inputs = [model.state])
     rows = [step(ids) for ids in batches]
     mx.eval(rows)
@@ -80,7 +69,9 @@ def test_eager_and_compiled_calls_see_the_same_rows(model):
     batches = [mx.array([[1, 5, 5, 4095], [0, 7, 9, 1]]), mx.array([[2, 3, 1000, 4095], [8, 8, 8, 0]])]
     expected, compiled = [model(ids) for ids in batches], _compiled(model, batches)
     mx.eval(expected)
-    with batch_rows.tables_on_disk(model, lambda *_: None) as moved:
+    said = []
+    with batch_rows.tables_on_disk(model, said.append) as moved:
+        assert len(said) == 1 and "FROM_DISK=1 asks" in said[0] and "short of memory" not in said[0]
         assert moved.on_disk() and isinstance(model.table, batch_rows.BatchRowEmbedding)
         step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
         for ids, rows, compiled_rows in zip(batches * 2, expected * 2, compiled * 2):
@@ -143,7 +134,7 @@ GB = 10 ** 9
 
 @pytest.fixture
 def auto(model, monkeypatch):
-    """A run that decides by itself: `mac.peak` is what a step needed, `mac.swap` what macOS wrote to swap during it."""
+    """`mac.peak`: what a step needed; `mac.swap`: what macOS wrote to swap during it."""
     from types import SimpleNamespace
     from unsloth_zoo.mlx import _memory
 
@@ -171,7 +162,7 @@ def test_a_table_that_fits_is_never_read_from_disk(model, auto):
     assert not auto.said
 
 
-# GB that macOS wrote to swap in each step of real runs of Gemma 4 E2B 4-bit on a 7 GB M1; the table is 1.32 GB.
+# GB swapped per step on a 7 GB M1 (Gemma 4 E2B 4-bit); the table is 1.32 GB.
 @pytest.mark.parametrize("name, swap, moves", [
     ("1 x 512 tokens", (0.508, 0.0, 0.205, 0.115, 0.095, 0.0, 0.0), None),
     ("1 x 2048 tokens", (0.0,) * 6, None),
@@ -212,7 +203,7 @@ def test_a_table_leaves_after_steps_that_needed_more_than_there_is(model, auto, 
     with batch_rows.tables_on_disk(model, auto.said.append) as tables:
         step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
         auto.peak, auto.swap = peak, swap
-        for number in range(1, 5):  # the compiled step carries on with the rows
+        for number in range(1, 5):
             assert mx.array_equal(step(ids), expected).item()
             tables.after_step()
             assert bool(tables.on_disk()) is (number >= steps)
@@ -306,3 +297,228 @@ def test_more_rows_than_fit_keep_those_of_the_batch(model, monkeypatch):
         step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
         for ids, rows in zip(batches, expected):
             assert mx.array_equal(step(ids), rows).item()
+
+
+class _Hasher(nn.Module):
+    def __init__(self, table):
+        super().__init__()
+        self.ngram_embedding = table
+
+    def _ids(self, tokens):
+        tokens = tokens.astype(mx.int64)
+        before = mx.concatenate([mx.zeros((tokens.shape[0], 1), mx.int64), tokens[:, :-1]], axis = 1)
+        return mx.stack([(tokens * (7 + 2 * k) + before * (31 + 6 * k)) % 1000 + 1000 * k for k in range(4)], axis = -1)
+
+    def __call__(self, tokens, cache):
+        rows = self.ngram_embedding(self._ids(tokens))
+        return rows.reshape(*rows.shape[:-2], -1)
+
+
+class ShardedEmbedding(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.dims, self.shard_offsets = 64, (0, 1500, 4000)
+        self.shards = [nn.Embedding(1500, 64), nn.Embedding(2500, 64)]
+        for i, shard in enumerate(self.shards):
+            shard.weight = mx.random.normal(shard.weight.shape, key = mx.random.key(i))
+
+    def __call__(self, ids):
+        first, second = (shard(mx.clip(ids - start, 0, shard.weight.shape[0] - 1)) for shard, start in zip(self.shards, (0, 1500)))
+        return mx.where((ids < 1500)[..., None], first, second)
+
+
+@pytest.fixture(params = ["float", "4-bit"])
+def hashed(request, tmp_path, monkeypatch):
+    monkeypatch.setattr(batch_rows, "_MIN_TABLE_BYTES", 1)
+    monkeypatch.setattr(batch_rows, "_HELD_NGRAMS", 256)
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "1")
+    monkeypatch.setattr(mx, "set_wired_limit", lambda limit: 0)  # Metal refuses the limits of the Macs these tests pretend
+
+    def build():
+        model = nn.Module()
+        model.language_model = nn.Module()
+        model.language_model.model = _Hasher(ShardedEmbedding())
+        if request.param == "4-bit":
+            nn.quantize(model, 64, 4)
+        return model
+
+    kept, model, prefix = build(), build(), "language_model.model.ngram_embedding."
+    weights = {name: value for name, value in tree_flatten(kept.parameters())}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    lazy = mx.load(str(tmp_path / "model.safetensors"))
+    model.update(tree_unflatten(list(lazy.items())))
+    model.freeze()
+    model._src_path = str(tmp_path)
+    assert all(name.startswith(prefix) for name in weights)
+    loader._leave_ngram_tables_unread(model, tmp_path)
+    mx.eval(kept.parameters(), loader._resident_parameters(model))
+    return model, kept, sum(value.nbytes for value in weights.values())
+
+
+TOKENS = mx.array([[3, 9, 9, 250, 7], [1, 0, 77, 4000, 12]])
+
+
+def _compiled_lookup(model):
+    return mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state])
+
+
+def test_an_ngram_table_trains_without_ever_being_in_memory(hashed):
+    model, kept, size = hashed
+    want, compiled = kept.language_model.model(TOKENS, None), _compiled_lookup(kept)
+    mx.eval(want)
+    gc.collect()
+    before = mx.get_active_memory()
+    with batch_rows.tables_on_disk(model, lambda *_: None) as tables:
+        step = batch_rows.reads_batch_rows(model, _compiled_lookup(model))
+        for tokens in (TOKENS, TOKENS[:, ::-1], TOKENS):
+            assert mx.array_equal(step(tokens), compiled(tokens)).item()
+        assert mx.array_equal(model.language_model.model(TOKENS, None), want).item()
+        unread = _compiled_lookup(model)
+        assert mx.isnan(unread(TOKENS + 400)).any().item()
+        assert len(tables.on_disk()) == 1 and mx.get_active_memory() - before < 0.6 * size
+    assert model._unsloth_unread_tables and mx.get_active_memory() - before < 0.6 * size
+
+
+def test_more_ngram_rows_than_are_kept_leave_those_of_the_batch(hashed, monkeypatch):
+    model, kept, _ = hashed
+    compiled = _compiled_lookup(kept)
+    monkeypatch.setattr(batch_rows, "_HELD_NGRAMS", 1024)
+    with batch_rows.tables_on_disk(model, lambda *_: None):
+        step = batch_rows.reads_batch_rows(model, _compiled_lookup(model))
+        for key in range(12):
+            tokens = mx.random.randint(0, 5000, (2, 60), key = mx.random.key(key))
+            assert mx.array_equal(step(tokens), compiled(tokens)).item()
+        assert model.language_model.model.ngram_embedding.held.size <= 1024
+
+
+@pytest.mark.parametrize("setting, limit, stays", [("auto", 10 ** 12, False), ("auto", 1, True), ("0", 1, False), ("1", 10 ** 12, True)])
+def test_an_unread_ngram_table_is_read_when_it_fits(hashed, monkeypatch, setting, limit, stays):
+    model, kept, _ = hashed
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", setting)
+    monkeypatch.setattr(batch_rows, "_has_metal", lambda: True)
+    monkeypatch.setattr(mx, "device_info", lambda *_: {"max_recommended_working_set_size": limit})
+    for generates in (False, True):
+        with batch_rows.tables_on_disk(model, lambda *_: None, generates = generates):
+            assert (type(model.language_model.model.ngram_embedding) is batch_rows.NgramRowEmbedding) is stays
+    assert bool(model._unsloth_unread_tables) is stays
+    assert (type(model.language_model.model.ngram_embedding) is ShardedEmbedding) is not stays
+    assert mx.array_equal(model.language_model.model(TOKENS, None), kept.language_model.model(TOKENS, None)).item()
+
+
+# Qwen4-35B-A3B 4-bit on an M5 Max, GB (held, trained): adapters on the experts (25.0, 15.7), or on the attention only (20.0, 0.3).
+@pytest.mark.parametrize("mac, held, trained, stays", [
+    (128, 25.0, 15.7, False), (96, 25.0, 15.7, False), (64, 25.0, 15.7, True), (64, 20.0, 0.3, False), (48, 20.0, 0.3, True), (36, 20.0, 0.3, True)])
+def test_the_choice_counts_what_a_run_adds(monkeypatch, mac, held, trained, stays):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "auto")
+    monkeypatch.setattr(batch_rows, "_has_metal", lambda: True)
+    monkeypatch.setattr(batch_rows, "_bytes", lambda module: 11.52 * GB)
+    monkeypatch.setattr(mx, "device_info", lambda *_: {"max_recommended_working_set_size": 0.75 * mac * 2 ** 30})
+    monkeypatch.setattr(mx, "get_active_memory", lambda: held * GB)
+    table = SimpleNamespace(_unsloth_unread = {"read": False})
+    assert batch_rows._stays_on_disk([table], batch_rows._STEP_SHARE, trained * GB) is stays
+
+
+def test_a_probe_before_the_run_does_not_bring_the_table_into_memory(hashed, monkeypatch):
+    model, kept, size = hashed
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "auto")
+    want = kept.language_model.model(TOKENS, None)
+    mx.eval(want)
+    gc.collect()
+    before = mx.get_active_memory()
+    assert mx.array_equal(loader._call_restoring_module_state(model, lambda: model.language_model.model(TOKENS, None)), want).item()
+    assert mx.get_active_memory() - before < 0.3 * size and model._unsloth_unread_tables
+
+
+@pytest.mark.parametrize("limit, stays", [(10 ** 12, False), (1, True)])
+def test_a_longer_prompt_without_a_run_reads_a_table_that_fits(hashed, monkeypatch, limit, stays):
+    model, kept, _ = hashed
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "auto")
+    monkeypatch.setattr(batch_rows, "_has_metal", lambda: True)
+    monkeypatch.setattr(mx, "device_info", lambda *_: {"max_recommended_working_set_size": limit})
+    prompt = mx.random.randint(0, 5000, (2, 200), key = mx.random.key(0))
+    for _ in range(2):
+        assert mx.array_equal(model.language_model.model(prompt, None), kept.language_model.model(prompt, None)).item()
+        assert bool(model._unsloth_unread_tables) is stays
+
+
+@pytest.mark.parametrize("limit, stays", [(10 ** 12, False), (1, True)])
+def test_generation_reads_a_table_that_fits_before_it_starts(hashed, monkeypatch, limit, stays):
+    model, *_ = hashed
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "auto")
+    monkeypatch.setattr(batch_rows, "_has_metal", lambda: True)
+    monkeypatch.setattr(mx, "device_info", lambda *_: {"max_recommended_working_set_size": limit})
+    from unsloth_zoo.mlx import generate, inference
+    monkeypatch.setattr(inference, "inference_scopes", lambda model, *_, **__: contextlib.nullcontext(model))
+    with generate.generation_mode(model):
+        assert (type(model.language_model.model.ngram_embedding) is ShardedEmbedding) is not stays
+    assert bool(model._unsloth_unread_tables) is stays
+
+
+def test_a_table_that_trains_is_read(hashed):
+    model, *_ = hashed
+    model.language_model.model.ngram_embedding.shards[0].unfreeze()
+    with batch_rows.tables_on_disk(model, lambda *_: None):
+        assert type(model.language_model.model.ngram_embedding) is ShardedEmbedding and not model._unsloth_unread_tables
+
+
+def test_a_whole_model_save_reads_an_unread_ngram_table(hashed):
+    model, kept, _ = hashed
+    with batch_rows.tables_on_disk(model, lambda *_: None):
+        utils.refuse_released_vision(model, "saving", whole_model = False)
+        assert model._unsloth_unread_tables
+        utils.refuse_released_vision(model, "saving")
+        assert not model._unsloth_unread_tables
+        assert all(mx.array_equal(value, dict(tree_flatten(model.parameters()))[name]).item()
+                   for name, value in tree_flatten(kept.parameters()))
+
+
+@pytest.mark.parametrize("dequantize", [False, True])
+@pytest.mark.parametrize("same_folder", [False, True])
+def test_after_a_whole_model_save_the_table_is_out_of_memory_again(hashed, tmp_path, monkeypatch, same_folder, dequantize):
+    model, kept, size = hashed
+    gc.collect()
+    before = mx.get_active_memory()
+    with batch_rows.tables_on_disk(model, lambda *_: None) as run:
+        step = batch_rows.reads_batch_rows(model, _compiled_lookup(model))
+        written = []
+
+        def write(model, *_):
+            assert mx.get_active_memory() - before > 0.9 * size and not run.on_disk()
+            written.append(all(mx.array_equal(value, dict(tree_flatten(model.parameters()))[name]).item()
+                               for name, value in tree_flatten(kept.parameters())))
+
+        monkeypatch.setattr(utils, "_write_merged_model", write)
+        utils.save_merged_model(model, None, tmp_path if same_folder else tmp_path / "other", dequantize)
+        assert written == [True]
+        assert bool(run.on_disk()) is bool(model._unsloth_unread_tables) is not same_folder
+        assert mx.array_equal(step(TOKENS), _compiled_lookup(kept)(TOKENS)).item()
+        gc.collect()
+        assert (mx.get_active_memory() - before < 0.6 * size) is not same_folder
+
+
+def test_an_unread_table_follows_the_dtype_the_load_converts_to(hashed, tmp_path, monkeypatch):
+    model, kept, _ = hashed
+    for one in (model, kept):
+        loader._convert_mlx_dtype(one, mx.float16)
+    want = kept.language_model.model(TOKENS, None)
+    assert mx.array_equal(model.language_model.model(TOKENS, None), want).item() and model._unsloth_unread_tables
+    with batch_rows.tables_on_disk(model, lambda *_: None) as run:
+        step = batch_rows.reads_batch_rows(model, _compiled_lookup(model))
+        got, compiled = step(TOKENS), _compiled_lookup(kept)(TOKENS)
+        assert run.on_disk() and got.dtype == want.dtype == mx.float16 and mx.array_equal(got, compiled).item()
+        monkeypatch.setattr(utils, "_write_merged_model", lambda *_: None)
+        utils.save_merged_model(model, None, tmp_path / "other")
+        assert run.on_disk() and mx.array_equal(step(TOKENS), compiled).item()
+    for (_, value), (_, expected) in zip(tree_flatten(model.parameters()), tree_flatten(kept.parameters())):
+        assert value.dtype == expected.dtype and mx.array_equal(value, expected).item()
+
+
+def test_an_unread_table_that_no_longer_matches_its_checkpoint_is_read(hashed):
+    model, kept, _ = hashed
+    for one in (model, kept):
+        for shard in one.language_model.model.ngram_embedding.shards:
+            shard.weight = mx.concatenate([shard.weight, shard.weight[:1]])
+    assert mx.array_equal(model.language_model.model(TOKENS, None), kept.language_model.model(TOKENS, None)).item()
+    assert not model._unsloth_unread_tables

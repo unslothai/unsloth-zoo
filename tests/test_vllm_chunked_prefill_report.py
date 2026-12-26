@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Banner reads swap space after good_keys, which drops it on vLLM >= 0.18.0; AST-based, no GPU."""
 
 import ast
 import pathlib
@@ -24,7 +9,7 @@ LOG_PREFIX = "Chunked prefill tokens = "
 
 def _module_source_text() -> str:
     path = pathlib.Path(__file__).resolve().parents[1] / "unsloth_zoo" / "vllm_utils.py"
-    # utf-8-sig: a BOM CPython itself strips would otherwise break ast.parse.
+    # utf-8-sig strips a BOM that would break ast.parse.
     return path.read_text(encoding = "utf-8-sig")
 
 
@@ -37,7 +22,6 @@ def _load_vllm_node() -> ast.FunctionDef:
 
 
 def _banner_value(load_vllm : ast.FunctionDef) -> ast.expr:
-    """The expression interpolated straight after the log line's prefix."""
     for node in ast.walk(load_vllm):
         if not isinstance(node, ast.JoinedStr): continue
         for prefix, value in zip(node.values, node.values[1:]):
@@ -50,7 +34,6 @@ def _banner_value(load_vllm : ast.FunctionDef) -> ast.expr:
 
 
 def _engine_args_lookup(node : ast.expr) -> str:
-    """The key `node` reads out of engine_args, or "" if it reads something else."""
     if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) \
             and node.value.id == "engine_args" and isinstance(node.slice, ast.Constant):
         return node.slice.value
@@ -73,7 +56,7 @@ def test_banner_reports_the_budget_vllm_receives():
 def test_banner_is_printed_after_the_unsupported_key_filter():
     load_vllm = _load_vllm_node()
     banner = _banner_value(load_vllm)
-    # engine_args is filtered against EngineArgs' signature, so the banner must print after that filter; swap space was reported after vLLM 0.18.0 dropped it.
+    # The banner must print after engine_args is filtered against EngineArgs' signature.
     deletes = [n.lineno for n in ast.walk(load_vllm)
                if isinstance(n, ast.Delete)
                for t in n.targets
@@ -110,7 +93,6 @@ def test_budget_is_clamped_when_chunked_prefill_is_off():
 def test_no_second_chunked_prefill_variable_is_computed_and_dropped():
     load_vllm = _load_vllm_node()
 
-    # Assignments only: prose about the old bug may stay, a revived variable may not.
     assigned = {
         target.id
         for node in ast.walk(load_vllm)

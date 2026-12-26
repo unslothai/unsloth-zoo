@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Expert LoRA shapes per layer and LoRA slot, from vllm/lora/layers/fused_moe.py; 2D not-gated and 3D are 0.29.0 only."""
+"""Expert LoRA shapes from vllm/lora/layers/fused_moe.py; 2D not-gated and 3D are 0.29.0 only."""
 
 import sys
 import os
@@ -102,7 +89,7 @@ def test_each_layout_charges_vllms_buffers(name, r, monkeypatch):
 
 
 def test_3d_layout_total_matches_table(monkeypatch):
-    # Attention LoRA is the same in both layouts and cancels in the difference, leaving the expert buffers.
+    # Attention LoRA cancels in the difference, leaving the expert buffers.
     config, r = _qwen3_30b_a3b(), 64
     gated_2d = _lora_gap(config, monkeypatch, r, moe_lora_layout = LAYOUTS["2d_gated"])
     assert gated_2d - _lora_gap(config, monkeypatch, r, moe_lora_layout = LAYOUTS["3d"]) == \
@@ -141,7 +128,6 @@ def test_layout_follows_the_installed_vllm():
         stacked = vllm_utils._stacked_moe_lora_class("qwen3_moe") is not None
     except Exception:
         stacked = False
-    # patch_vllm_stacked_moe_lora marks Qwen3-MoE as 3D only when transformers stacks the experts.
     assert vllm_utils._vllm_moe_lora_layout(_qwen3_30b_a3b()) == (has_3d and stacked, True)
     assert vllm_utils._vllm_moe_lora_layout(_qwen2_moe()) == (False, True)
 
@@ -163,7 +149,7 @@ def test_layout_reads_the_registered_class(monkeypatch):
     import types
     stacked = type("Stacked", (), {"is_3d_moe_weight": True})
     _fake_vllm(monkeypatch, {"Qwen4ExpForConditionalGeneration": stacked, "Plain2D": type("Plain2D", (), {})})
-    # Qwen4 MoE on a vLLM without that architecture runs as Qwen4Exp, which Unsloth marks 3D.
+    # Without Qwen4Moe in vLLM, Qwen4 MoE runs as Qwen4Exp, which Unsloth marks 3D.
     qwen4_moe = types.SimpleNamespace(model_type = "qwen4_moe", architectures = ["Qwen4MoeForConditionalGeneration"])
     assert vllm_utils._vllm_moe_lora_layout(qwen4_moe) == (True, True)
     plain = types.SimpleNamespace(model_type = "plain_moe", architectures = ["Plain2D"])

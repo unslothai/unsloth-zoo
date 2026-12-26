@@ -1,27 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Grouped GEMM that reads MXFP4 expert stacks directly: the e2m1 nibbles are decoded to bf16 in the
-GEMM main loop, so no dense bf16 expert stack is ever materialised.
-
-The packed stack ``P`` is ``blocks (E, R, G, 16)`` + ``scales (E, R, G)``, one row of ``C = G * 32``
-values per ``r``. Rows of ``x`` are sorted by expert (``counts[e]`` rows each, like torch._grouped_mm's
-``offs``). ``transpose_b=True`` computes ``x @ P[e]^T`` (GPT-OSS forward: logical weight ``(E, C, R)``),
-``transpose_b=False`` computes ``x @ P[e]`` (its dX backward). ``mxfp4_matmul`` runs the same kernel on one weight
-(no expert schedule), e.g. a packed MXFP4 Linear."""
+"""Grouped GEMM that decodes MXFP4 per tile; packed stack is blocks (E, R, G, 16) + scales (E, R, G)."""
 
 import torch
 from unsloth_zoo.fake_tensors import dispatch_modes_active
@@ -124,8 +104,7 @@ if _HAS_TRITON:
 
     @triton.jit
     def _decode_mxfp4_tile_cvt(packed, scale):
-        """Hardware convert decode (PTX 9.2 ``cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0``). Scale 255 is NaN to the
-        cvt but value * 2^128 in the reference, so it decodes at 254 and is doubled."""
+        """Scale 255 is NaN to the cvt but value * 2^128 in the reference, so it decodes at 254 and is doubled."""
         R: tl.constexpr = packed.shape[0]
         CB: tl.constexpr = packed.shape[1]
         CG: tl.constexpr = scale.shape[1]
@@ -323,7 +302,7 @@ if _HAS_TRITON:
                         mask = mask_k[:, None] & (offs_ng[None, :] < G), other = 127,
                     )
                     if ASM:
-                        # The convert decode is slower here on sm_120 (dX tile, 256 rows: +2 to 6%): fma decode.
+                        # The convert decode is slower here on sm_120, so ASM == 2 also uses the fma decode.
                         w = _decode_mxfp4_tile_asm(packed, scale)
                     else:
                         w = _decode_mxfp4_tile(packed.to(tl.int32), scale.to(tl.int32), BLOCK_K, BLOCK_N)
@@ -392,8 +371,7 @@ if _HAS_TRITON:
 
 
 if _HAS_TRITON:
-    # NVFP4 / MXFP8 expert stacks (packed_experts.py): the same fp32 decode as their dequantize kernels, done per GEMM
-    # tile, so a frozen stack feeds the grouped GEMM without a dense bf16 copy. No fp8 instructions (sm_80 decodes).
+    # Same fp32 decode as the packed_experts.py dequantize kernels; no fp8 instructions, so sm_80 works.
     from .packed_experts import _e2m1_value, _e4m3_value, _e8m0_value
 
     @triton.jit
@@ -500,7 +478,7 @@ def _decode_for_test(blocks, scales):
 
 
 def _pick_config(M, E, N, K, transpose_b, asm = False, big_tiles = True):
-    """Swept on B200 (gpt-oss, Kimi-K3, uniform + skewed routing); ``big_tiles=False`` = sm_120 sweep, where 128x256 spills."""
+    """Swept on B200; big_tiles=False is the sm_120 sweep, where 128x256 tiles spill."""
     per_expert = M / max(E, 1)
     if not big_tiles and (transpose_b or asm):
         if transpose_b:
@@ -538,7 +516,7 @@ def _split_permute(x, block_k):
 
 
 def _pick_dense_config(M, N, K, transpose_b, big_tiles = True):
-    """Single-weight tiles (B200 sweep, Llama-3-8B shapes, M <= 64); wider inputs reuse the grouped table."""
+    """Single-weight tiles tuned for M <= 64; wider inputs reuse the grouped table."""
     if M > 64:
         return _pick_config(M, 1, N, K, transpose_b, big_tiles = big_tiles)
     if transpose_b:
@@ -570,9 +548,8 @@ _ASM_OK = {}
 
 
 def _asm_ok(device, eager = False):
-    """Decode mode (the kernels' ASM constexpr): 0 plain Triton, 1 inline-PTX bf16x2 fma decode (Kimi-K3 port, sm_80+
-    CUDA; UNSLOTH_MXFP4_ASM=0 turns it off), 2 the hardware e2m1 convert where ``_cvt_ok`` passes."""
-    # May be a plain index: Dynamo cannot trace ``torch.device.__new__`` (hit on T4).
+    """Decode mode: 0 plain Triton, 1 inline-PTX fma decode (sm_80+), 2 hardware e2m1 convert."""
+    # device may be a plain index: Dynamo cannot trace torch.device.__new__.
     key = device if device is None or isinstance(device, int) else device.index
     ok = _ASM_OK.get(key)
     if ok is None:
@@ -593,8 +570,7 @@ def _asm_ok(device, eager = False):
 
 
 def _cvt_ok(index, eager = False):
-    """Needs PTX 9.2 ptxas and sm_100f / sm_120f; checked bit for bit vs the fma decode once. sm_100 is untimed,
-    so auto only enables sm_120. None = cannot probe here (inside a trace or a CUDA graph capture)."""
+    """Needs PTX 9.2 ptxas and sm_100f / sm_120f; None means it cannot probe here (trace or graph capture)."""
     import os
     mode = os.environ.get("UNSLOTH_MXFP4_CVT", "auto").strip().lower()
     if is_rocm_torch(torch):
@@ -637,7 +613,7 @@ def _cvt_ok(index, eager = False):
 
 
 def _gemv_rows(M, E, transpose_b):
-    """Decode: at most one row per two experts, where the CUDA-core GEMV beats the MMA tile kernel."""
+    """At most one row per two experts: the GEMV beats the MMA tile kernel there."""
     return transpose_b and 2 * M <= E
 
 
@@ -697,7 +673,7 @@ def _out_shape(x, blocks, transpose_b):
 
 
 def mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = True, out = None, config = None):
-    """Grouped ``x @ P[e]^T`` (``transpose_b``) or ``x @ P[e]``; rows sorted by expert, ``counts`` (E,) int32 on device."""
+    """Grouped x @ P[e]^T (transpose_b) or x @ P[e]; x rows sorted by expert, counts (E,) int32 on device."""
     shape = _out_shape(x, blocks, transpose_b)
     if x.stride(-1) != 1:
         x = x.contiguous()
@@ -709,7 +685,7 @@ def mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = True, out = None, 
         return _launch(x, blocks, scales, counts, out, transpose_b, config, lambda kernel: kernel)
 
 
-# Custom op so torch.compile (and CUDA graphs) can capture the kernel inside a fused MoE region.
+# Custom op so torch.compile can capture the kernel.
 mxfp4_grouped_mm_op = None
 mxfp4_grouped_gemv_op = None
 if _HAS_TRITON:
@@ -741,15 +717,12 @@ _assume_constant_result = getattr(torch.compiler, "assume_constant_result", None
 
 @_assume_constant_result
 def _resolve_decode_mode(index):
-    # Dynamo runs this eagerly on real tensors at trace time, so a cold compiled region bakes in the probed mode, not
-    # the fma fallback the op body (traced on FakeTensors) would see; pass the index so a traced call never builds a
-    # torch.device.
+    # Dynamo runs this eagerly at trace time, so a cold compiled region bakes in the probed decode mode.
     return _asm_ok(index, eager = True)
 
 
 def _never_a_root_frame(fn):
-    """Never compile ``fn`` as its own frame. When the caller is skipped (sm_75 BF16 SkipFrame), its int arg turns
-    symbolic under ``dynamic=True`` and ``fullgraph`` raises."""
+    """If the caller is skipped, compiling fn as its own frame makes its int arg symbolic and fullgraph raises."""
     try:
         from torch._dynamo.eval_frame import set_code_exec_strategy
         from torch._dynamo.types import FrameAction, FrameExecStrategy
@@ -767,8 +740,7 @@ _never_a_root_frame(_resolve_decode_mode)
 
 
 def mxfp4_grouped_mm_compiled(x, blocks, scales, counts, transpose_b):
-    """``mxfp4_grouped_mm_op`` for compiled regions. The GEMV / tile choice is made here, where dynamo guards on the
-    row count; inside the op the trace-time shape would freeze it for every later size."""
+    """The GEMV / tile choice is made here, where dynamo guards the row count; inside the op it would freeze."""
     if x.is_cuda and not is_rocm_torch(torch):
         _resolve_decode_mode(x.device.index)
     if mxfp4_grouped_gemv_op is not None and _gemv_rows(x.shape[0], blocks.shape[0], transpose_b):
@@ -811,7 +783,7 @@ def _triton_too_old():
 
 
 def _triton_lowers_dot(capability, triton_version) -> bool:
-    """Triton 3.3+ on NVIDIA: 3.2 aborts the process compiling these kernels (LLVM assert), past any try / except."""
+    """Triton 3.2 aborts the process compiling these kernels (LLVM assert), past any try / except."""
     try:
         major, minor = (int(v) for v in str(triton_version).split(".")[:2])
     except ValueError:
@@ -820,7 +792,6 @@ def _triton_lowers_dot(capability, triton_version) -> bool:
 
 
 def mxfp4_grouped_mm_available(device = None) -> bool:
-    """Whether the fused kernel compiles on ``device`` and matches dequantize + matmul on a probe."""
     if not _HAS_TRITON or not torch.cuda.is_available() or _triton_too_old():
         return False
     device = torch.device(device) if device is not None else torch.device("cuda")
@@ -835,13 +806,13 @@ def mxfp4_grouped_mm_available(device = None) -> bool:
     key = str(device)
     from unsloth_zoo.mxfp4_dequant import _tracing
     if _tracing():
-        # Traced, the _AVAILABLE read and the probe break the graph: probe outside the trace, bake in the verdict.
+        # The _AVAILABLE read and the probe break the graph: probe outside the trace, bake in the verdict.
         return _grouped_mm_available_outside_trace(key)
     return _grouped_mm_available_eager(device, key)
 
 
 def _probe_context_ok(device):
-    """False inside a graph capture (the probe syncs) or a dispatch mode (make_fx's proxy mode would record the probe's ops)."""
+    """False inside a graph capture (the probe syncs) or a dispatch mode (make_fx would record the probe's ops)."""
     if dispatch_modes_active():
         return False
     try:
@@ -851,7 +822,7 @@ def _probe_context_ok(device):
         return True
 
 
-# Devices whose last eager grouped probe was deferred (capture, dispatch mode, OOM): callers must not latch False.
+# Devices whose last eager grouped probe was deferred: callers must not latch False.
 _GROUPED_DEFERRED = set()
 
 
@@ -878,8 +849,7 @@ def _grouped_mm_available_eager(device, key):
 
 
 def _grouped_mm_available_in_trace(key):
-    """The verdict a traced graph bakes in; only a passing probe is kept, the next eager call repeats a failed one
-    and warns."""
+    """Only a passing probe is cached; the next eager call repeats a failed one and warns."""
     if key in _AVAILABLE:
         return _AVAILABLE[key]
     if not _probe_context_ok(torch.device(key)):
@@ -1003,12 +973,12 @@ def _probe_dense(device, dtype):
     return True
 
 
-# Answers reached inside a trace: read only by the next eager call (see mxfp4_dequant._TRACE_VERIFIED).
+# Answers reached inside a trace: read only by the next eager call.
 _TRACE_AVAILABLE = {}
 
 
 def _available_in_trace(name, dtype, tiles, mode):
-    """``_available``'s answer without touching the caches a traced frame reads."""
+    """Does not write _AVAILABLE_DTYPE, which a traced frame reads."""
     key = (name, dtype) + (("tiles",) if tiles and mode != "1" else ())
     try:
         device = torch.device(name) if name is not None else torch.device("cuda", torch.cuda.current_device())
@@ -1035,8 +1005,7 @@ _available_outside_trace = _make_available_outside_trace()
 
 
 def mxfp4_gemm_available(device = None, dtype = torch.bfloat16) -> bool:
-    """Self-checked once per (device, dtype), bf16 / fp16, sm_80+ (``UNSLOTH_MXFP4_FUSED_GEMM=1`` also below);
-    ``UNSLOTH_MXFP4_FUSED_GEMM=0`` turns it off."""
+    """UNSLOTH_MXFP4_FUSED_GEMM: 0 turns it off, 1 also allows GPUs below sm_80."""
     return _available(device, dtype, True)
 
 
@@ -1052,8 +1021,7 @@ def _available(device, dtype, tiles):
     mode = os.environ.get("UNSLOTH_MXFP4_FUSED_GEMM", "auto")
     if mode in ("0", "dequant"):
         return False
-    # Keyed by the resolved GPU, so an unindexed device cannot reuse another GPU's answer.
-    # An int index is a CUDA ordinal ("cuda:N"); torch.device(int) asks the accelerator API, which raises on CPU torch.
+    # An int is a CUDA ordinal; torch.device(int) asks the accelerator API, which raises on CPU torch.
     if isinstance(device, int):
         device = torch.device("cuda", device)
     name = None if device is None else str(torch.device(device))
@@ -1069,7 +1037,7 @@ def _available(device, dtype, tiles):
         return ok
     from unsloth_zoo.mxfp4_dequant import _tracing
     if _tracing():
-        # The self-check is data dependent (torch.allclose): run it outside the trace, the graph gets the verdict.
+        # The self-check is data dependent, so it runs outside the trace.
         return _available_outside_trace(name, dtype, tiles, mode)
     if _TRACE_AVAILABLE.get(key) is True:
         _AVAILABLE_DTYPE[key] = True
@@ -1101,13 +1069,11 @@ def _available(device, dtype, tiles):
     return ok
 
 
-# NVFP4 / MXFP8 packed expert stacks ------------------------------------------------------------------------------
-
 _PACKED_FORMATS = {"nvfp4": 0, "mxfp8": 1}
 
 
 def _pick_packed_config(M, E, transpose_b):
-    """(BLOCK_M, BLOCK_N, BLOCK_K, warps, stages) by routed rows per expert; the decoded tile side is a multiple of 32."""
+    """(BLOCK_M, BLOCK_N, BLOCK_K, warps, stages); the decoded tile side must be a multiple of 32."""
     per_expert = M / max(E, 1)
     if transpose_b:
         if per_expert <= 16:
@@ -1125,12 +1091,7 @@ def _pick_packed_config(M, E, transpose_b):
 
 
 def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, multiply = False, out = None, config = None):
-    """Grouped ``x @ W[e]^T`` (``transpose_b``) or ``x @ W[e]`` over a frozen NVFP4 / MXFP8 stack, decoded per tile.
-
-    ``codes`` uint8 ``(E, N, K / 2)`` (NVFP4, low nibble = even column) or ``(E, N, K)`` (MXFP8 e4m3 bytes); ``scales``
-    uint8 e4m3 ``(E, N, K / 16)`` or e8m0 ``(E, N, K / 32)``; ``glob`` fp32 ``(E, P)`` NVFP4 global scales (divide, or
-    ``multiply``), None for MXFP8. Rows of ``x`` sorted by expert, ``counts`` (E,) on device. The weight tile is the
-    value the dequantize kernels write, so this equals dequantize + grouped GEMM up to the GEMM's summation order."""
+    """x rows sorted by expert; NVFP4 low nibble = even column; glob is (E, P) NVFP4 scales, None for MXFP8."""
     f = _PACKED_FORMATS[fmt]
     E, NR, packed_cols = codes.shape
     KC = packed_cols * 2 if f == 0 else packed_cols
@@ -1178,11 +1139,7 @@ _PACKED_MAX_ROWS = {}
 
 
 def _packed_default_max_rows(capability):
-    """Default auto cutoff (rows per expert) from LoRA training steps, Qwen3-30B-A3B expert shapes, NVFP4 experts,
-    fused vs dequantize + grouped GEMM, whole step (fwd, checkpoint replay, dX):
-    RTX PRO 6000 (sm_120) +14-18% at 32 rows, +1-9% at 64, +4-9% at 128 -> 192 on sm_12x;
-    L4 (sm_89) +26-32% at 32 rows, -0.3 to +7% at 64, -5 to +3% at 128 -> 64 on sm_86 / sm_89;
-    A100 (sm_80) the layer alone gains only below 32 rows -> 32 elsewhere."""
+    """Auto cutoff in rows per expert, measured with NVFP4 experts against dequantize + grouped GEMM."""
     capability = tuple(capability)
     if capability[0] == 12:
         return 192
@@ -1191,17 +1148,12 @@ def _packed_default_max_rows(capability):
     return 32
 
 
-# Cards measured on their own, NVFP4 experts only (other sm_89 cards differ: the L4 gains nothing at 128 rows).
-# RTX 4090, LoRA steps of 8 Qwen4-35B-A3B layers: 28% less time at 32 rows per expert, 19% at 64, 10% at 128, 3% at
-# 256 (there with 1.1 GiB more peak memory, hence 192).
-# RTX 3090, the same experts alone (forward and input gradient): 7% less time at 64 rows, 14% at 96, 6% at 128, equal at
-# 160, 5% more at 192.
+# Cards measured on their own, NVFP4 experts only; other sm_89 cards differ.
 _NVFP4_CARD_MAX_ROWS = {"NVIDIA GeForce RTX 4090": 192, "NVIDIA GeForce RTX 3090": 160}
 
 
 def packed_grouped_mm_max_rows(device = None, fmt = None):
-    """Routed rows per expert below which the fused kernel runs under auto (UNSLOTH_PACKED_EXPERTS_FUSED_MAX_ROWS);
-    the default is the card's own for NVFP4 (_NVFP4_CARD_MAX_ROWS), else its architecture's (_packed_default_max_rows)."""
+    """Routed rows per expert below which auto runs the fused kernel."""
     import os
     value = os.environ.get("UNSLOTH_PACKED_EXPERTS_FUSED_MAX_ROWS")
     if value is not None:
@@ -1225,7 +1177,7 @@ def packed_grouped_mm_max_rows(device = None, fmt = None):
 
 
 def _packed_arch_supported(capability, triton_version):
-    """sm_80+ and Triton 3.3+: on 3.2 the kernels fault (unrecoverable context) or abort the process, so no probe."""
+    """On Triton 3.2 the kernels fault or abort the process, so the version is checked without a probe."""
     if tuple(capability) < (8, 0):
         return False
     try:
@@ -1236,7 +1188,6 @@ def _packed_arch_supported(capability, triton_version):
 
 
 def packed_grouped_mm_available(device, fmt, dtype = torch.bfloat16) -> bool:
-    """CUDA sm_80+ (not ROCm), bf16 / fp16 inputs, and a per (device, format, dtype) self-check against dequantize."""
     if fmt not in _PACKED_FORMATS or dtype not in (torch.bfloat16, torch.float16):
         return False
     if not _HAS_TRITON or _triton_too_old() or is_rocm_torch(torch) or not torch.cuda.is_available():
@@ -1253,8 +1204,7 @@ def packed_grouped_mm_available(device, fmt, dtype = torch.bfloat16) -> bool:
         _PACKED_AVAILABLE[key] = False
         return False
     try:
-        # The probe syncs: decide on the next uncaptured call. The query sees only the current device, and a
-        # split-device model can capture on the operand's GPU.
+        # The probe syncs, and the capture query sees only the current device: check the operand's GPU too.
         if torch.cuda.is_current_stream_capturing():
             return False
         with torch.cuda.device(index):

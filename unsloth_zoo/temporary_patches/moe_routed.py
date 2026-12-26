@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Routed MoE expert inference for decode-sized no-grad calls: only the routed experts are read."""
 
@@ -69,9 +56,7 @@ ACT_GPTOSS, ACT_SILU, ACT_GELU_TANH, ACT_GELU = 0, 1, 2, 3
 
 
 def _eager_out_of_dynamo(fn):
-    """fn inlined while Dynamo traces it, and run with Dynamo off otherwise. When Inductor skips a compiled frame
-    (SkipFrame, e.g. bfloat16 on a T4) the frame runs eagerly but Dynamo still converts every nested frame, and the
-    eager branches here (pointer tables, data_ptr, direct Triton launches) cannot be traced on their own."""
+    """Dynamo converts nested frames of a frame Inductor skipped, and the eager branches cannot be traced."""
     eager = torch.compiler.disable(fn)
 
     @functools.wraps(fn)
@@ -97,10 +82,7 @@ NF4_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_MAX_SLOTS", -1)
 NF4_MAX_SLOTS = None if NF4_MAX_SLOTS < 0 else NF4_MAX_SLOTS
 NF4_SLOTS_PER_EXPERT = 1.0
 BF16_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_MAX_SLOTS", 32)
-# Under a CUDA-graph decode step below sm80 the other path (torch._grouped_mm over host-copied offsets) cannot be
-# captured, so the routed kernels serve every row up to this many slots there (16 rows x top_k 8). Setting
-# UNSLOTH_MOE_ROUTED_MAX_SLOTS keeps main's rule instead, graph steps included (more than one row then takes the
-# other path, so below sm80 such a step is not captured).
+# Slot cap for CUDA-graph steps below sm80 (no torch._grouped_mm) unless UNSLOTH_MOE_ROUTED_MAX_SLOTS is set.
 GRAPH_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_GRAPH_MAX_SLOTS", 128)
 _SLOTS_PINNED = "UNSLOTH_MOE_ROUTED_MAX_SLOTS" in os.environ
 
@@ -635,8 +617,7 @@ def _lora_op_args(lora):
 
 
 def _flat_index(idx):
-    """idx flattened with unit stride: the kernels read expert ids at IDX + p, and reshape(-1) of a strided view
-    (a column slice of the router's top-k) can keep a non-unit stride and read the wrong ids."""
+    """Kernels read ids at IDX + p, so a strided view would give wrong ids."""
     return idx.reshape(-1).contiguous()
 
 
@@ -814,9 +795,7 @@ def routed_lora_a(x, idx, a, row_div = 1):
 
 
 def routed_lora_b(base, h, idx, b, scaling, prev = None):
-    """fp32 [P, out]: base + (prev + scaling * h[p] @ b[idx[p]]) for a stacked [E, r, out] b.
-
-    base (any float dtype, unit last stride) and prev (fp32 [P, out], an earlier term) may be None."""
+    """fp32 [P, out]: base + prev + scaling * h[p] @ b[idx[p]]; base and prev may be None."""
     idx, h = _flat_index(idx), h.contiguous()
     prev = prev.contiguous() if prev is not None else None
     if base is not None and base.stride(-1) != 1:
@@ -1170,11 +1149,7 @@ def routed_fused_enabled():
 def routed_bf16_gate_up_act(x, idx, w_gu, b_gu = None, lora_a = None, lora_b = None, lora_h = None, scaling = 0.0,
                             top_k = 1, act = ACT_SILU, interleaved = False, alpha = 1.702, limit = 7.0,
                             out_dtype = torch.float32):
-    """[P, I] gated activation of x[p // top_k] @ w_gu[idx[p]] + b_gu + scaling * (x @ A) @ B, computed in
-    fp32 and stored as out_dtype.
-
-    lora_a [E, H, r] / lora_b [E, r, 2I], any strides. lora_h ([P, r] or [S, P, r] fp32 partials)
-    replaces the in-kernel A product when given."""
+    """lora_h ([P, r] or [S, P, r] fp32 partials) replaces the in-kernel x @ A when given."""
     idx = _flat_index(idx)
     if torch.compiler.is_compiling():
         return torch.ops.unsloth_zoo.routed_bf16_gate_up_act(
@@ -1506,8 +1481,7 @@ def _live_biases(experts, state):
 
 
 def _stash_lora(experts, hidden_dim, gate_up_dim):
-    """(gate_up terms, down terms) from the ParamWrapper stash; False for other adapter setups. While generating they are
-    views of the stored factors: the kernels read any strides, and nothing is copied per token."""
+    """(gate_up terms, down terms) from the ParamWrapper stash; False for other adapter setups."""
     from .moe_utils import take_moe_lora_stash, _has_lora_adapters
     gu = take_moe_lora_stash(experts, "gate_up_proj")
     dn = take_moe_lora_stash(experts, "down_proj")
@@ -1549,8 +1523,6 @@ OWN_GATE_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_OWN_GATE_MAX_SLOTS", 32)
 
 
 def _nf4_own_gate(experts, state, x, idx, rw, top_k, gu_lora, dn_lora, out_dtype):
-    """Stacked NF4 experts with their own _apply_gate: dequantize only the routed experts (bit-exact), one batched
-    GEMV per projection, the module's gate between them, routed outputs weighted and summed in fp32."""
     from .moe_utils import _apply_own_gate
     gu_tb, dn_tb = state["gate_up"], state["down"]
     T, H = x.shape
@@ -1620,8 +1592,7 @@ def _bf16_supported(device):
     return _bf16_supported_index(device.index if device.index is not None else torch.cuda.current_device())
 
 
-# Below sm80 (T4) the 16-bit routed kernels only pay off for one-token decode, since grouped_mm is faster from 2 tokens
-# up; this lists the visible CUDA devices below sm80, built once.
+# Visible CUDA devices below sm80, where grouped_mm beats the 16-bit routed kernels from 2 tokens up.
 _SUB_SM80_DEVICES = None
 
 
@@ -1647,8 +1618,7 @@ def _graph_decode_step():
 
 
 def bf16_routes(one_token_only, rows, slots, graph_step = False):
-    """Whether the 16-bit routed kernels take a call of rows tokens and slots (token, expert) pairs.
-    one_token_only: the device is below sm80, where eager grouped_mm wins from 2 rows up but cannot be captured."""
+    """Whether the 16-bit routed kernels take a call. one_token_only: below sm80, eager wins from 2 rows up."""
     if graph_step and one_token_only and not _SLOTS_PINNED:
         return slots <= max(BF16_MAX_SLOTS, GRAPH_MAX_SLOTS)
     return slots <= BF16_MAX_SLOTS and not (one_token_only and rows > 1)

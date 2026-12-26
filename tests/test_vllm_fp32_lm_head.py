@@ -1,23 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The fp32 output head on both GRPO sides: trainer logits stay fp32 under bf16 autocast and unchanged when off;
-load_vllm passes hf_overrides head_dtype=float32 only where vLLM honours it (LogitsProcessor._apply_head,
-vLLM >= 0.26.0). UNSLOTH_VLLM_FP32_LM_HEAD=1 refuses an older vLLM, =0 turns it off, and unset (the default)
-requests it on CUDA whenever the trainer scorers project in fp32, silently skipping it otherwise."""
 
 import ast
 import os
@@ -64,7 +46,6 @@ def test_fp32_head_under_autocast_matches_fp64(temperature):
     fp32_err = (fp32.double() - ref).abs().max().item()
     bf16_err = (bf16.double() - ref).abs().max().item()
     assert fp32_err < 1e-4, fp32_err
-    # The 16-bit head rounds logits of magnitude ~20 to steps of ~0.1.
     assert bf16_err > 20 * fp32_err, (bf16_err, fp32_err)
 
 
@@ -81,7 +62,7 @@ def test_fp32_head_gradients_flow():
 
 
 def test_default_is_bit_identical_to_the_def_time_flag():
-    # A CPU head: the default is the explicit flag bound at import (the unset default covers CUDA heads only).
+    # A CPU head: the unset default covers CUDA heads only.
     import inspect
     flag = inspect.signature(chunked_hidden_states_selective_log_softmax).parameters["fp32_lm_head"].default
     states, weight, index = _inputs(2)
@@ -93,7 +74,6 @@ def test_default_is_bit_identical_to_the_def_time_flag():
     assert torch.equal(a, b)
 
 
-# Unset: fp32 for CUDA heads only (fp32_lm_head_cuda), on CUDA (not ROCm) torch with aten::mm.dtype.
 _AUTO_DEFAULT = str(torch.version.hip is None and torch.cuda.is_available() and hasattr(torch.ops.aten.mm, "dtype"))
 
 
@@ -101,7 +81,7 @@ _AUTO_DEFAULT = str(torch.version.hip is None and torch.cuda.is_available() and 
     (None, f"False {_AUTO_DEFAULT}"), ("", f"False {_AUTO_DEFAULT}"), ("0", "False False"), ("1", "True False"),
 ])
 def test_env_sets_the_default(value, expected):
-    # The default is bound when the function is defined, so probe a fresh interpreter.
+    # The default is bound at function definition, so probe a fresh interpreter.
     env = {k: v for k, v in os.environ.items() if k != "UNSLOTH_VLLM_FP32_LM_HEAD"}
     if value is not None:
         env["UNSLOTH_VLLM_FP32_LM_HEAD"] = value
@@ -154,7 +134,6 @@ def _fake_trainer_default(monkeypatch, ns, value):
 
 
 def test_default_is_silent_on_old_vllm(monkeypatch):
-    # Unset on a vLLM without head_dtype (0.11.2 - 0.25.x): no override and no error.
     monkeypatch.delenv("UNSLOTH_VLLM_FP32_LM_HEAD", raising = False)
     ns = _helpers(monkeypatch, has_apply_head = False, version = "0.11.2")
     _fake_platform(monkeypatch, cuda = True)
@@ -196,7 +175,6 @@ def test_overrides_on_supported_vllm(monkeypatch):
     monkeypatch.setenv("UNSLOTH_VLLM_FP32_LM_HEAD", "1")
     ns = _helpers(monkeypatch, has_apply_head = True, version = "0.29.0")
     assert ns["_vllm_fp32_lm_head_overrides"](True) == {"head_dtype": "float32"}
-    # Inference-only engines produce no rollout logprobs, so they keep the 16-bit head.
     assert ns["_vllm_fp32_lm_head_overrides"](False) == {}
 
 
@@ -205,7 +183,6 @@ def test_overrides_refuse_old_vllm(monkeypatch):
     ns = _helpers(monkeypatch, has_apply_head = False, version = "0.24.0")
     with pytest.raises(RuntimeError, match = "vLLM >= 0.26.0"):
         ns["_vllm_fp32_lm_head_overrides"](True)
-    # Inference-only engines never request the override, so an old vLLM must not block them.
     assert ns["_vllm_fp32_lm_head_overrides"](False) == {}
 
 
@@ -223,8 +200,7 @@ def test_load_vllm_merges_override_before_arg_filter():
 
 
 def _fake_vllm_layers(monkeypatch, accepts_linear_method):
-    # Mirrors the head_dtype guard of LogitsProcessor._apply_head: vLLM 0.26.0 - 0.28.x accept only
-    # UnquantizedEmbeddingMethod; 0.29.0 also accepts UnquantizedLinearMethod.
+    # Mirrors LogitsProcessor._apply_head: 0.26.0 - 0.28.x reject UnquantizedLinearMethod; 0.29.0 accepts it.
     class UnquantizedLinearMethod:
         pass
 
@@ -294,19 +270,15 @@ def test_excluded_quant_head_fp32_on_vllm_026_028(monkeypatch):
     hidden = torch.randn(3, 16).to(torch.bfloat16)
     processor = LogitsProcessor()
     processor.head_dtype = torch.float32
-    # The ModelOpt excluded head fails before the backport ...
     with pytest.raises(ValueError):
         processor._apply_head(head, hidden, None)
     assert ns["_vllm_fp32_lm_head_overrides"](True) == {"head_dtype": "float32"}
-    # ... and projects in fp32 after it, leaving the layer's own quant method in place.
     out = processor._apply_head(head, hidden, None)
     assert out.dtype == torch.float32
     torch.testing.assert_close(out, hidden.float() @ head.weight.float().t())
     assert type(head.quant_method) is Linear
-    # Default head dtype and plain embedding heads go through the original method untouched.
     processor.head_dtype = None
     assert processor._apply_head(head, hidden, None).dtype == torch.bfloat16
-    # Patching twice wraps once.
     patched = LogitsProcessor._apply_head
     assert ns["_patch_vllm_fp32_lm_head_excluded_quant"]() is False
     assert LogitsProcessor._apply_head is patched
@@ -318,7 +290,6 @@ def test_excluded_quant_head_untouched_on_vllm_029(monkeypatch):
     original = LogitsProcessor._apply_head
     ns = _exec_helpers("0.29.0")
     assert ns["_vllm_fp32_lm_head_overrides"](True) == {"head_dtype": "float32"}
-    # Wrapped only for the quantized-head fallback: plain heads reach vLLM's own method with their quant method.
     assert LogitsProcessor._apply_head.__wrapped__ is original
     head = _excluded_head(Linear)
     hidden = torch.randn(3, 16).to(torch.bfloat16)
@@ -330,7 +301,7 @@ def test_excluded_quant_head_untouched_on_vllm_029(monkeypatch):
 
 @pytest.mark.parametrize("accepts_linear_method, version", [(False, "0.27.0"), (True, "0.34.0")])
 def test_quantized_head_keeps_the_model_dtype(monkeypatch, capsys, accepts_linear_method, version):
-    # vLLM raises for an fp32 head_dtype on a quantized lm_head (GGUF, AWQ / GPTQ heads): project it as usual.
+    # vLLM raises for an fp32 head_dtype on a quantized lm_head, so project it as usual.
     monkeypatch.setenv("UNSLOTH_VLLM_FP32_LM_HEAD", "1")
     LogitsProcessor, Linear, Embedding = _fake_vllm_layers(monkeypatch, accepts_linear_method = accepts_linear_method)
     ns = _exec_helpers(version)
@@ -357,14 +328,12 @@ def test_excluded_quant_patch_not_reached_when_off(monkeypatch):
     ns = _exec_helpers("0.27.0")
     assert ns["_vllm_fp32_lm_head_overrides"](True) == {}
     monkeypatch.setenv("UNSLOTH_VLLM_FP32_LM_HEAD", "1")
-    # Inference-only engines never request the override, so they never patch either.
     assert ns["_vllm_fp32_lm_head_overrides"](False) == {}
     assert LogitsProcessor._apply_head is original
 
 
 def test_return_args_callers_get_no_fp32_head_override():
-    # SyntheticDataKit turns load_vllm(return_args = True) into vllm serve flags with str(); vLLM json-parses
-    # --hf-overrides, so a dict from this flag would make the server exit.
+    # SyntheticDataKit str()s return_args into vllm serve flags; a dict --hf-overrides makes the server exit.
     load_vllm = next(
         n for n in ast.walk(_vllm_utils_tree()) if isinstance(n, ast.FunctionDef) and n.name == "load_vllm"
     )
@@ -399,7 +368,7 @@ def test_flag_set_after_import_warns(monkeypatch, capsys, trainer_default, warns
 
 
 def test_flag_set_late_against_the_real_projectors(monkeypatch, capsys):
-    # Warns exactly when the real projectors were defined with the flag off and no CUDA default (CPU / ROCm, or =0).
+    # Warns only when the real projectors were defined with the flag off and no CUDA default.
     import inspect
     import unsloth_zoo.rl_replacements as rl
     monkeypatch.setitem(sys.modules, "unsloth_zoo.rl_replacements", rl)

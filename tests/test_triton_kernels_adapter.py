@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU fakes of each triton_kernels API generation's index semantics: a translation mistake gives a wrong MoE output."""
 
 import dataclasses
 import logging
@@ -42,7 +27,6 @@ def _expert_rows(x_rows, w, bias, hist):
 
 
 def _activate(y, reduction_n):
-    # Stand-in fused activation: sums column pairs, so the reduction width must arrive.
     return y.view(y.shape[0], -1, reduction_n).sum(-1)
 
 
@@ -168,7 +152,7 @@ def _make_fake(name, api):
 
     def sorted_topk(logits, k):
         vals, indx = torch.topk(logits, k, dim = -1)
-        # Dense (n, E) weights: topk_to_routing_tensors reads an (n, k) array as dense when k == E.
+        # Dense (n, E) weights: topk_to_routing_tensors reads (n, k) as dense when k == E.
         dense = torch.zeros_like(logits).scatter_(1, indx, torch.softmax(vals, -1))
         return indx, dense
 
@@ -263,8 +247,7 @@ def fresh(monkeypatch):
     monkeypatch.setattr(tkc, "_import_vllm_vendored", lambda: None)
     before = set(sys.modules)
     yield monkeypatch
-    # monkeypatch only restores modules it replaced, not ones imported fresh: a fake vllm left in sys.modules would make
-    # a later importorskip('vllm') return it instead of skipping.
+    # monkeypatch keeps fresh imports: a leftover fake vllm would defeat importorskip('vllm').
     for key in [k for k in sys.modules if k not in before and k.split(".", 1)[0] in ("vllm", "triton_kernels")]:
         del sys.modules[key]
 
@@ -344,7 +327,6 @@ def test_vendored_copy_is_used_when_top_level_is_missing(fresh):
 
 
 def test_forced_vendored_import_ignores_cached_top_level_children(fresh, tmp_path):
-    """Its absolute `triton_kernels.topk` import must load the vendored topk, not a cached top-level one."""
     vendored_dir = tmp_path / "vllm" / "third_party" / "triton_kernels"
     vendored_dir.mkdir(parents = True)
     (tmp_path / "vllm" / "__init__.py").write_text("")
@@ -495,7 +477,7 @@ def test_new_generation_down_rows_stay_in_output_dtype(fresh):
 
 
 def test_dense_training_follows_the_copy_that_built_ragged_routing(fresh):
-    # Routing came from the top-level copy: resolve it from the ragged metadata, not the SOURCE env var.
+    # Resolve the copy from the ragged metadata that built the routing, not the SOURCE env var.
     _install(fresh, "triton_kernels", tkc.API_MATMUL_RAGGED)
     vendored = _install(fresh, "vllm.third_party.triton_kernels", tkc.API_OGS_ROUTING)
     fresh.setattr(tkc, "_import_vllm_vendored", lambda: tkc._probe(vendored))
@@ -580,7 +562,6 @@ def test_renamed_kernel_hopper_only_assert_is_detected(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason = "needs CUDA")
 def test_real_routing_matches_a_dense_moe_across_experts():
-    """The installed copy's own routing (topk metadata on newer APIs) with k = 4 of 8 experts."""
     backend = tkc.get_triton_kernels_backend()
     if backend is None:
         pytest.skip("no triton_kernels copy installed")
@@ -601,7 +582,7 @@ def test_real_routing_matches_a_dense_moe_across_experts():
             precision_config = precision, gammas = rdata.gate_scal,
         ).float()
     else:
-        # sm_12x + release/3.6.x: the matmul cannot run there, so the experts take the exact bf16 decode instead.
+        # sm_12x + release/3.6.x cannot run this matmul, so experts take the exact bf16 decode.
         from unsloth_zoo.temporary_patches import gpt_oss as go
         assert tkc.matmul_ogs_available(x.device) is False
         rows = x[torch.div(gather.src_indx.long(), k, rounding_mode = "floor")]
@@ -642,7 +623,7 @@ def test_dense_training_follows_the_copy_the_patched_forward_launches(fresh):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("k", [1, 2, 4, 8])
 def test_new_generation_k_sum_needs_no_fp32_temporary(k, dtype):
-    # The k-sum of the down rows must not materialise a (tokens, hidden) fp32 copy: 3.5's matmul_ogs does not.
+    # The k-sum must not materialise a (tokens, hidden) fp32 copy.
     import types as _types
     T, H = 2048, 2880
     gen = torch.Generator(device = "cuda").manual_seed(k)
@@ -689,7 +670,7 @@ def test_strided_conversion_to_the_layout_already_held_keeps_the_storage():
 
 
 def test_hopper_value_layout_gets_a_negative_k_axis_on_dataclass_layouts():
-    # 3.7+ HopperMXValueLayout asserts mx_axis in (-1, -2); 3.5 / 3.6 take the positional axis 1 of (E, K, N).
+    # 3.7+ HopperMXValueLayout asserts mx_axis in (-1, -2); 3.5 / 3.6 take positional axis 1.
     seen = []
 
     @dataclasses.dataclass(frozen = True)

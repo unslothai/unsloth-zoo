@@ -6,8 +6,7 @@ _MLX = Path(__file__).resolve().parents[1] / "unsloth_zoo" / "mlx"
 
 
 def test_cooperative_tensor_operand_types_drop_the_thread_address_space():
-    # Metal 4.1 (macOS 27) keeps `thread` in decltype of a local; MPP's matmul2d then rejects the operand type and the
-    # kernel does not build (the int8 and lane NAX kernels all fell back to the native path there).
+    # Metal 4.1 decltype keeps `thread`; MPP rejects it
     bare = []
     for path in sorted(_MLX.glob("*.py")):
         text = path.read_text(encoding="utf-8")

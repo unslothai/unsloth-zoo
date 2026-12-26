@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 # Copyright © 2026
 
@@ -31,8 +18,6 @@ __all__ = [
 
 
 def _get_memory_budget() -> int:
-    """Per-chunk logit byte budget: 0.1% of the device's recommended working set, floored at 4 MB and capped at 128 MB
-    (128 MB if device info is unavailable); the cap keeps at least 16 chunks for 128K vocab at batch size 4 or less."""
     try:
         import mlx.core as _mx
         info = _mx.device_info()
@@ -63,8 +48,7 @@ def _resolve_chunk_size(
     if _CHUNK_BUDGET is None:
         _CHUNK_BUDGET = _get_memory_budget()
 
-    # Choose chunk_v so the MLX scheduler frees each chunk's logits before the next: target 16 chunks, at least 2048
-    # vocab entries each (GEMM floor), within a per-chunk byte budget that adapts to device memory, capped at 128 MB.
+    # Small chunks let MLX free logits between chunks; 2048 is the GEMM floor.
 
     min_chunk_v = 2048
     target_chunks = 16
@@ -140,8 +124,7 @@ def _target_validity_masks(
     vocab_size: int,
     ignore_index: int,
 ) -> tuple[mx.array, mx.array]:
-    # Cast unsigned labels to int64 first: direct `>= 0` on uint16/32/64 crashes
-    # the torch-backed MLX shim ("ge_cpu" not implemented).
+    # Cast unsigned labels first: `>= 0` on them crashes the torch-backed MLX shim.
     _unsigned_safe_to_i64 = tuple(
         dtype for dtype in (
             getattr(mx, "uint8", None),
@@ -152,10 +135,7 @@ def _target_validity_masks(
     )
     _uint64_dtype = getattr(mx, "uint64", None)
     if _uint64_dtype is not None and targets.dtype == _uint64_dtype:
-        # uint64 -> int64: values >= 2**63 wrap negative. Route those to an
-        # out-of-vocab sentinel (1<<62) so wrap artifacts (e.g. 2**64-100)
-        # NaN-poison instead of colliding with ignore_index. Avoid float
-        # validation: float32 loses precision above 2**24.
+        # uint64 labels >= 2**63 wrap negative: the sentinel keeps them from matching ignore_index.
         targets_i64 = targets.astype(mx.int64)
         overflow = targets_i64 < 0
         invalid_sentinel = mx.array(1 << 62, dtype=mx.int64)
@@ -219,8 +199,7 @@ inline float cce_softcap_tanh(float ratio) {
 }
 """
 
-# p_t of a confident row rounds to 1 in float32, so lse - z_t and p_t - 1 read 0. The sum
-# leaves the target out: loss = softplus(lse_others - z_t), target gradient expm1(-loss).
+# p_t of a confident row rounds to 1, so the sum omits the target: loss = softplus(lse_others - z_t).
 _TARGET_NLL_HEADER = """
 inline float cce_log1p(float x) {
     float u = 1.0f + x;
@@ -358,8 +337,7 @@ def _build_forward_update_kernel() -> Callable:
     )
 
 
-# INVARIANT: kernel emits finite lse_out/loss_out for every row (no vocab_size); callers MUST _poison_invalid_targets on
-# loss and lse before the dlogits kernel, else invalid rows silently get finite wrong gradients.
+# Callers must _poison_invalid_targets loss and lse before dlogits, else invalid rows get wrong gradients.
 def _build_forward_update_finalize_kernel() -> Callable:
     source = """
         uint gid = thread_position_in_grid.x;
@@ -826,8 +804,7 @@ def _forward_chunked_fused_finalize(
 ) -> tuple[mx.array, mx.array]:
     hidden_compute = hidden
     weight_compute = weight
-    # Validate in the original dtype so wide ints can't wrap into a valid class
-    # id or ignore_index after the int32 narrow.
+    # Validate in the original dtype: the int32 narrowing can wrap ids into valid ones.
     targets_raw = targets
 
     n, _ = hidden_compute.shape
@@ -918,8 +895,7 @@ def _forward_chunked_fused_finalize(
 
         if sum_capped is not None:
             lse = running_max + mx.log(running_sum_exp + 1e-9)
-            # loss = lse - (1-eps)*target - eps*mean_v(logits): equals
-            # (1-eps)*NLL + eps*uniform smoothing (HF LabelSmoother form).
+            # loss = (1-eps)*NLL + eps*uniform smoothing (HF LabelSmoother form).
             eps = label_smoothing
             token_loss = lse - (1.0 - eps) * target_logit - eps * (sum_capped / vocab_size)
         else:
@@ -1044,9 +1020,6 @@ def _forward_with_hidden_gradient(
     forward_update_finalize_kernel: Callable,
     dlogits_kernel: Callable,
 ) -> tuple[mx.array, mx.array]:
-    """Token losses and per-unit-cotangent hidden gradients for a frozen head; the bracket is built one vocab chunk at a
-    time against a rescaled running normaliser, so no vocab-wide buffer outlives its chunk; the backward is then a
-    product."""
     n, dim = hidden.shape
     vocab_size = weight.shape[0]
     if n == 0 or len(targets.shape) != 1 or targets.shape[0] != n:
@@ -1177,8 +1150,7 @@ def _fallback_dlogits(
         t = mx.tanh(logits / softcap)
         d_capped = d_capped * (1.0 - t * t)
 
-    # NaN grad on lse-NaN rows BEFORE the ignore_index mask, so wide invalid
-    # labels that narrow to ignore_index do not silently zero-grad.
+    # NaN before the ignore mask: wide invalid labels may narrow to ignore_index.
     invalid_lse = mx.isnan(lse)
     nan_grad = mx.full(d_capped.shape, float("nan"), dtype=d_capped.dtype)
     d_capped = mx.where(mx.expand_dims(invalid_lse, -1), nan_grad, d_capped)
@@ -1234,15 +1206,7 @@ def make_runtime_cce_loss_fused_finalize(
             vocab_size,
             bytes_per_element=compute_bytes,
         )
-        # A split under 4096 gives the GEMM too little work per launch, so widen it
-        # while every buffer it grows stays under 8 MB.
-        #
-        # 8 MB is calibrated against ONE token-side buffer per chunk, not the true live
-        # set: logits and d_logits are always both live. Two cells break that ratio badly
-        # enough to invert the result, so each is held out rather than re-calibrating the
-        # rest. Trainable bfloat16 on the kernel path is 4x, not 2x: dlogits_out_dtype
-        # below writes d_logits float32 and the hidden GEMM casts it back.
-        # Label smoothing stays excluded. Promoting either one costs memory instead of saving it.
+        # A split under 4096 gives the GEMM too little work; trainable bfloat16 writes float32 d_logits.
         promoted_chunk = 4096
         promoted_bytes = promoted_chunk * compute_bytes
         token_bytes = compute_bytes
@@ -1463,9 +1427,7 @@ def make_runtime_cce_loss_fused_finalize(
                 )
                 grad_hidden = mx.depends([grad_hidden], [d_logits])[0]
 
-            # Quantized weight gradients are zero: correct for LoRA (frozen LM head,
-            # gradients flow only through grad_hidden). Full fine-tuning of quantized
-            # models would need dequantize -> grad -> requantize, which is unsupported.
+            # Quantized weight gradients are zero: training a quantized head is unsupported.
             return (
                 grad_hidden.astype(hidden.dtype),
                 mx.zeros_like(weight),
@@ -1484,8 +1446,7 @@ def make_runtime_cce_loss_fused_finalize(
             losses, lse = runtime_cce_loss_full(
                 hidden, weight, scales, biases, targets
             )
-            # Keep lse live for the custom VJP under mx.compile (read from outputs
-            # during backward); zero-weight add preserves losses.
+            # Keeps lse live for the custom VJP under mx.compile.
             return losses + lse * mx.array(0.0, dtype=mx.float32)
 
         runtime_cce_loss._unsloth_chunk_plan_cache_info = get_chunk_plan_cache_info
@@ -1547,8 +1508,7 @@ def make_runtime_cce_loss_fused_finalize(
         logits_dtype = mx.result_type(hidden_compute, weight_compute)
         d_logits_bytes = (4 if dlogits_kernel is not None and logits_dtype == mx.bfloat16
                           else logits_dtype.size)
-        # The weight gradient is consumed last, so its GEMM would hold every chunk's d_logits;
-        # run it per chunk when those outweigh the weight gradient it then holds instead.
+        # The weight GEMM runs per chunk when pending d_logits outweigh the weight gradient.
         order_weight_gradient = (not weight_is_frozen and hidden_compute.shape[0] * d_logits_bytes
                                  > hidden_compute.shape[1] * weight.dtype.size)
 
@@ -1605,8 +1565,7 @@ def make_runtime_cce_loss_fused_finalize(
                 axes=(0, 1),
             )
             if weight_is_frozen:
-                # Under mx.compile the gradient sum would otherwise run as one
-                # fused chain that keeps every chunk's d_logits alive.
+                # Under mx.compile a fused gradient sum would keep every chunk's d_logits alive.
                 grad_hidden = mx.depends([grad_hidden], [d_logits])[0]
             elif order_weight_gradient:
                 grad_hidden = mx.depends([grad_hidden], [grad_weight_chunk])[0]
@@ -1615,8 +1574,7 @@ def make_runtime_cce_loss_fused_finalize(
 
     def runtime_cce_loss(hidden: mx.array, weight: mx.array, targets: mx.array) -> mx.array:
         losses, lse = runtime_cce_loss_full(hidden, weight, targets)
-        # Return losses, but keep lse live for the custom VJP under mx.compile
-        # (it reads lse from custom-function outputs during backward).
+        # Keeps lse live for the custom VJP under mx.compile.
         return losses + lse * mx.array(0.0, dtype=mx.float32)
 
     runtime_cce_loss._unsloth_chunk_plan_cache_info = get_chunk_plan_cache_info
@@ -1637,9 +1595,7 @@ def make_chunked_cross_entropy_loss(
     weight_is_frozen: bool = False,
     precompute_hidden_gradient: bool = False,
 ):
-    """Returns loss and kernel flag; weight_is_frozen exactly when no classifier grad is requested (trainable heads may
-    compute grads even under stop_gradient); precompute_hidden_gradient (frozen or quantized heads, Metal, no label
-    smoothing) saves backward memory but doubles cost if never differentiated."""
+    """weight_is_frozen only if no head gradient is requested; precompute doubles cost if never differentiated."""
 
     return make_runtime_cce_loss_fused_finalize(
         ignore_index=ignore_index,

@@ -1,26 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Cached eager Triton launches for small, frequently launched kernels (gpt-oss decode).
-
-JITFunction.run re-binds every argument per call (15-30 us host time); launch() keeps the compiled
-kernel from the first call per specialization and calls its launcher directly afterwards. The key is
-at least as fine as Triton's specialization. Each kernel's first fast launch is checked bitwise against
-the full launch (outputs poisoned first); a mismatch or exception falls back to Triton's own path.
-Kill switch: UNSLOTH_TRITON_FAST_LAUNCH=0, read at import.
-"""
+"""Cached eager Triton launches; the cache key must be at least as fine as Triton's specialization."""
 
 __all__ = [
     "launch",
@@ -166,8 +146,7 @@ def _run(entry, grid, device, args):
 
 
 def launch(kernel, grid, args, constexprs, device, outs, **options):
-    """kernel[grid](*args, **constexprs, **options). device: index, -1 for CPU. constexprs must be the
-    signature arguments after args, in order. outs: tensors written but never read (self-checked)."""
+    """constexprs must be the signature arguments after args, in order; outs are written but never read."""
     global _ENABLED
     if (
         not _ENABLED or device < 0 or device != _current_device() or _hooks_set()
@@ -204,7 +183,7 @@ def launch(kernel, grid, args, constexprs, device, outs, **options):
             for t, r in zip(outs, refs):
                 t.copy_(r)
             if isinstance(exc, torch.cuda.OutOfMemoryError):
-                return compiled  # transient: neither a verdict nor a reason to disable fast launch
+                return compiled  # Out of memory is transient: record no verdict and keep fast launch enabled.
             _ENABLED = False
             _PLANS.clear()
             return compiled

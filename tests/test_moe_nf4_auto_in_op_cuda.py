@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""UNSLOTH_MOE_NF4_FUSED=auto on CUDA: below the cap the fused kernel, above it the dequant path bit for bit,
-forward and dX, and one compiled frame across the cap (two with the Python-side choice)."""
 import pytest
 import torch
 
@@ -77,7 +62,7 @@ def test_auto_matches_each_path_forward_and_dx(auto):
 
 @pytest.mark.parametrize("in_op", ["1", "0"])
 def test_crossing_the_cap_compiles(auto, monkeypatch, in_op):
-    """Rows below the cap first (automatic dynamic settles), then above: in-op adds no frame, Python-side does."""
+    """Rows below the cap run first so automatic dynamic settles, then rows above."""
     from torch._dynamo.testing import CompileCounter
     monkeypatch.setenv("UNSLOTH_MOE_NF4_AUTO_IN_OP", in_op)
     p = _stack()

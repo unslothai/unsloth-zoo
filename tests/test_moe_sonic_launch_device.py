@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""The sonic-moe dgated Triton kernel launches under its operand's device (CPU only, AST): Triton
-launches on the current device, which is not the operand's when experts are spread with device_map."""
+"""Triton launches on the current device, not the operand's, under device_map."""
 
 import ast
 import pathlib
@@ -12,7 +11,6 @@ KERNEL = "_swiglu_bwd_interleaved_kernel"
 
 
 def _launches(tree):
-    """(launch call, enclosing `with` context expressions) for every `KERNEL[grid](...)`."""
     out = []
 
     def visit(node, ctx):

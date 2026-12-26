@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""torchao is a dependency everywhere except Windows and Apple Silicon."""
 
 from pathlib import Path
 
@@ -39,9 +24,13 @@ def test_torchao_is_not_required_on_windows(machine):
     assert not _torchao_required("win32", machine)
 
 
-@pytest.mark.parametrize("platform", [("linux", "x86_64"), ("linux", "aarch64"), ("darwin", "x86_64")])
+@pytest.mark.parametrize("platform", [("linux", "x86_64"), ("darwin", "x86_64")])
 def test_torchao_stays_required_elsewhere(platform):
     assert _torchao_required(*platform)
+
+
+def test_torchao_is_not_required_on_linux_arm64():
+    assert not _torchao_required("linux", "aarch64")
 
 
 def test_apple_silicon_never_required_it():

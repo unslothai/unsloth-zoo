@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""load_vllm must not force VLLM_USE_FLASHINFER_SAMPLER=1 where vLLM rejects the GPU: engine init then raises."""
+"""vLLM raises at engine init if the sampler is forced on a GPU it rejects."""
 
 import ast
 import importlib
@@ -61,8 +48,7 @@ def _sampler_env(major_version, vllm_version, inherited = None):
 
 
 def _vllm_sampler_init(value, major_version, vllm_version, usable = True):
-    """vLLM >= 0.21 flashinfer_sampler_supported: default on, sm_75 floor (sm_80 from 0.24), raises only if forced.
-    usable = False: its later checks (16 or fewer SMs, no nvcc under CUDA_HOME or no ninja at import) say no."""
+    """Mimics vLLM >= 0.21: raises only if forced; usable=False means its later checks say no."""
     if value is not None and not int(value):
         return "native"
     floor = 8 if Version(vllm_version) >= Version("0.24.0") else 7

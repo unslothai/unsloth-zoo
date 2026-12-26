@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""swap_moe_weights_for_call must leave expert parameters registered as found; restoring via object.__setattr__ left a
-__dict__ shadow that breaks FSDP2's _parameters swaps."""
+"""Restoring via object.__setattr__ left a __dict__ shadow that breaks FSDP2's swaps."""
 
 import torch
 import torch.nn as nn
@@ -46,7 +32,7 @@ def test_swap_does_not_shadow_registered_parameters():
     assert "gate_up_proj" not in experts.__dict__
     assert "down_proj" not in experts.__dict__
     assert set(dict(experts.named_parameters())) == {"gate_up_proj", "down_proj"}
-    # What FSDP2's unsafe_setattr_param does around each forward: replace the registered Parameter.
+    # FSDP2's unsafe_setattr_param replaces the registered Parameter like this.
     replacement = nn.Parameter(torch.full((2, 8, 4), 3.0), requires_grad = False)
     experts._parameters["gate_up_proj"] = replacement
     assert experts.gate_up_proj is replacement
@@ -55,7 +41,7 @@ def test_swap_does_not_shadow_registered_parameters():
 def test_swap_restores_plain_instance_attributes_and_raises_through():
     experts = nn.Module()
     plain_gu, plain_dn = torch.zeros(1), torch.zeros(2)
-    experts.gate_up_proj = plain_gu  # a plain tensor attribute lives in __dict__
+    experts.gate_up_proj = plain_gu
     experts.down_proj = plain_dn
 
     def boom(module, x):
@@ -76,14 +62,13 @@ import pytest
 
 from unsloth_zoo.temporary_patches.moe_utils import _torch_version_tuple
 
-# torch < 2.5 swaps through __dict__ (one graph break) because its Dynamo ignores the `_parameters` swap.
+# torch < 2.5 Dynamo ignores the `_parameters` swap, so it swaps through __dict__.
 _FULLGRAPH_SWAP = _torch_version_tuple() >= (2, 5)
 
 
 @pytest.mark.parametrize("backend", ["eager", "aot_eager", "inductor"])
 @pytest.mark.parametrize("fullgraph", [False, True])
 def test_compiled_swap_computes_with_and_backprops_into_the_swapped_weights(backend, fullgraph):
-    # torch 2.4 compiled the `_parameters` swap against the original Parameters: zeros out, no grads.
     if fullgraph and not _FULLGRAPH_SWAP:
         pytest.skip("torch < 2.5 swaps through __dict__, which graph-breaks")
     experts = _Experts()
@@ -117,7 +102,6 @@ def test_compiled_swap_computes_with_and_backprops_into_the_swapped_weights(back
 @pytest.mark.parametrize("backend", ["eager", "aot_eager"])
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_swap_traces_fullgraph_and_restores_under_compile(backend, dynamic):
-    # fullgraph=True on torch >= 2.5 (2.10 rejected the old `__dict__.pop` restore).
     from torch._dynamo.utils import counters
 
     experts = _Experts()
@@ -156,7 +140,7 @@ def test_swap_traces_fullgraph_and_restores_under_compile(backend, dynamic):
 @pytest.mark.parametrize("backend", ["eager", "aot_eager"])
 @pytest.mark.parametrize("fullgraph", [False, True])
 def test_compiled_swap_keeps_parameters_registered(backend, fullgraph):
-    # torch 2.12 replayed a traced `__dict__.pop` as DELETE_ATTR, unregistering both expert Parameters.
+    # torch 2.12 replayed a traced `__dict__.pop` as DELETE_ATTR, unregistering Parameters.
     if fullgraph and not _FULLGRAPH_SWAP:
         pytest.skip("torch < 2.5 swaps through __dict__, which graph-breaks")
     experts = _Experts()

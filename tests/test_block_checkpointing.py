@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Tests unsloth_zoo.block_checkpointing on tiny diffusers, transformers and plain models (CPU); loaded from file because import unsloth_zoo needs unsloth installed."""
+"""Loaded from file because import unsloth_zoo needs unsloth installed."""
 
 import functools
 import importlib.util
@@ -36,7 +23,7 @@ _spec.loader.exec_module(bc)
 
 @pytest.fixture(autouse = True)
 def _no_stashed_pristine_checkpoint(monkeypatch):
-    # Process-global, set once by any real patch_unsloth_gradient_checkpointing in this xdist worker.
+    # Process-global: any real patch_unsloth_gradient_checkpointing in this xdist worker sets it.
     monkeypatch.delattr(torch.utils.checkpoint, "_unsloth_pristine_checkpoint", raising = False)
 
 
@@ -87,7 +74,6 @@ def test_plain_module_checkpoints_every_nth_block_with_identical_grads(every_n):
     step = lambda m: m(x).pow(2).mean()  # noqa: E731
     _assert_same(_grads(ref, step), _grads(model, step))
     assert len(calls) == len(range(0, 6, every_n))
-    # Idempotent: re-enabling with another N replaces the wrappers instead of stacking them.
     calls.clear()
     bc.enable_block_gradient_checkpointing(model, 1, checkpoint_function = run)
     _grads(model, step)
@@ -107,7 +93,6 @@ def test_every_n_counts_callers_in_forward_order():
     for _ in range(2):
         for block in blocks:
             function(block, x)
-    # Blocks 0, 2, 4 are checkpointed on every forward; partials of a bound __call__ resolve to the same owner.
     assert calls == [blocks[0], blocks[2], blocks[4]] * 2
     calls.clear()
     function(functools.partial(blocks[2].__call__), x)
@@ -156,7 +141,7 @@ def test_sdxl_style_unet_skips_blocks_when_every_n_is_above_one():
         bc.enable_block_gradient_checkpointing(model, every_n, checkpoint_function = run)
         _assert_same(_grads(ref, step), _grads(model, step))
         counts[every_n] = len(calls)
-    # The UNet also checkpoints resnets, outside its _repeated_blocks list: N=2 must still halve the recomputes.
+    # The UNet also checkpoints resnets outside _repeated_blocks; N=2 must still halve recomputes.
     assert counts[1] > 2 and counts[2] == (counts[1] + 1) // 2
 
 
@@ -185,7 +170,6 @@ def test_default_checkpoint_is_looked_up_per_call(monkeypatch):
     monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", lambda f, *a, **k: seen.append(k) or real(f, *a, **k))
     function(nn.Linear(2, 2), torch.randn(1, 2, requires_grad = True))
     assert seen == [{"use_reentrant": False}]
-    # An Unsloth shim patched over torch's checkpoint is bypassed for the pristine function it stashed.
     pristine = []
     monkeypatch.setattr(
         torch.utils.checkpoint, "_unsloth_pristine_checkpoint",
@@ -201,7 +185,7 @@ class _Scaled(nn.Module):
         self.lin = nn.Linear(4, 4)
 
     def forward(self, x, scale = 1.0, debug = False):
-        # debug shares its name with a torch.utils.checkpoint keyword: it must still reach the block.
+        # debug is also a torch checkpoint keyword; it must still reach the block.
         return self.lin(x) * (scale + float(debug))
 
 
@@ -234,7 +218,6 @@ def test_copied_and_saved_plain_models_keep_their_own_checkpointed_blocks(monkey
     clone = copy.deepcopy(model)
     x = torch.randn(2, 8)
     clone(x).pow(2).mean().backward()
-    # The copy trains its own parameters and checkpoints via torch's function (the custom one stays with the original).
     assert all(p.grad is None for p in model.parameters())
     assert all(p.grad is not None for p in clone.parameters())
     assert not calls and all(bc._is_wrapped(b) for b in clone.layers)
@@ -243,7 +226,7 @@ def test_copied_and_saved_plain_models_keep_their_own_checkpointed_blocks(monkey
     buffer.seek(0)
     loaded = torch.load(buffer, weights_only = False)
     torch.testing.assert_close(loaded(x), model(x))
-    # The loaded model still checkpoints its own blocks (through torch's function: the custom one is not saved).
+    # The custom checkpoint function is not saved; the loaded model uses torch's.
     assert all(bc._is_wrapped(b) and b.forward.block is b for b in loaded.layers)
     seen = []
     real = torch.utils.checkpoint.checkpoint
@@ -265,7 +248,7 @@ def test_a_forward_patched_before_enabling_is_kept_and_restored():
     block.forward = patched
     bc.enable_block_gradient_checkpointing(model)
     model(torch.randn(1, 8, requires_grad = True)).sum().backward()
-    assert seen  # forward ran (and again on recompute) through the earlier patch
+    assert seen
     bc.enable_block_gradient_checkpointing(model, 2)
     assert bc._is_wrapped(model.layers[0]) and block.__dict__["forward"].block is block
     bc._unwrap(block)
@@ -282,14 +265,12 @@ def test_find_repeated_blocks_prefers_declared_classes_then_the_heaviest_list():
 
 
 class _NeedsState(nn.Module):
-    # A forward that only works while its hooks hold transient state, like block swapping's weight fetch / release.
     def __init__(self):
         super().__init__()
         self.lin = nn.Linear(4, 4)
 
     def forward(self, x):
-        # State used by the first op (like fetched weights) means recompute cannot stop before it; a trailing op that
-        # saves nothing makes non-reentrant recompute stop before the post-hook.
+        # A trailing op that saves nothing makes non-reentrant recompute stop before the post-hook.
         return self.lin(x * self.scale) + 1
 
 
