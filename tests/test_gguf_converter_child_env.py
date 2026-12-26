@@ -636,7 +636,7 @@ def test_every_converter_launch_passes_an_explicit_env(mod):
     import inspect
     source = inspect.getsource(mod.convert_to_gguf)
     assert "_resolve_converter_and_gguf(" in source
-    runs = [line for line in source.splitlines() if "subprocess.run(command" in line]
+    runs = [line for line in source.splitlines() if "subprocess.run(command" in line or "_run_at_full_speed(command" in line]
     assert runs, "no converter launch found"
     assert source.count("env=_converter_child_env(_gguf_py_pin)") == len(runs)
     # Built at launch time, never frozen at preflight time.

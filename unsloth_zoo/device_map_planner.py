@@ -9,6 +9,7 @@ import inspect
 import logging
 import os
 import re
+import sys
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
@@ -69,8 +70,8 @@ def _model_config(model_or_config):
     return model_or_config
 
 
-# These composites put their own head on the text tower and never apply the tower's logit_scale.
-_OWN_UNTRANSFORMED_HEAD = frozenset({"aya_vision", "cohere2_vision"})
+# Own head, tower's logit_scale never applied. Not aya_vision: its compiled forward applies it.
+_OWN_UNTRANSFORMED_HEAD = frozenset({"cohere2_vision"})
 
 _TRANSFORM_FIELDS = (
     ("logit_softcapping",
@@ -568,12 +569,28 @@ def _packed_loader_installed() -> bool:
     return bool(getattr(hook, "_unsloth_packed_experts", False))
 
 
+def _keeps_ungated_experts(module) -> bool:
+    loader = sys.modules.get("unsloth.models.packed_expert_loader")
+    if not hasattr(loader, "_runs_packed"):
+        return False
+    from unsloth_zoo.temporary_patches.moe_experts_interface import runs_packed_ungated_experts
+    return runs_packed_ungated_experts(module)
+
+
+def _transformers_decodes_fp8_rows(model: nn.Module, stack: str) -> bool:
+    """Whether transformers joins FP8 per-row experts in 16 bit, as unsloth's loader leaves them to it."""
+    joins = getattr(sys.modules.get("unsloth.models.packed_expert_loader"), "_transformers_joins_experts", None)
+    return joins is None or joins(model, stack)
+
+
 def _fused_expert_stacks(model: nn.Module) -> list:
     out = []
     for name, module in model.named_modules():
-        gu, dn = module._parameters.get("gate_up_proj"), module._parameters.get("down_proj")
-        if gu is not None and dn is not None and gu.dim() == 3 and dn.dim() == 3:
-            out.append((name, module, gu, dn))
+        up, dn = module._parameters.get("gate_up_proj"), module._parameters.get("down_proj")
+        if up is None and _keeps_ungated_experts(module):
+            up = module._parameters.get("up_proj")
+        if up is not None and dn is not None and up.dim() == 3 and dn.dim() == 3:
+            out.append((name, module, up, dn))
     return out
 
 
@@ -627,6 +644,9 @@ def _packed_expert_format(entries: Mapping[tuple, tuple]) -> str | None:
             shape, sshape = parts["weight"][1], parts["weight_scale"][1]
             ok = len(shape) == 2 and tuple(sshape) == (shape[0], shape[1] // 32)
             kinds.add("mxfp8" if ok else "other")
+        elif dt.get("weight") == "F8_E4M3" and dt.get("weight_scale") in ("BF16", "F16", "F32"):
+            shape, sshape = parts["weight"][1], parts["weight_scale"][1]
+            kinds.add("fp8_row" if len(shape) == 2 and tuple(sshape) == (shape[0], 1) else "other")
         else:
             kinds.add("other")
     return kinds.pop() if len(kinds) == 1 and "other" not in kinds else None
@@ -637,6 +657,8 @@ def _match_expert_prefix(module_name: str, prefixes: Sequence[str]) -> str | Non
     if not module_name.endswith(".experts"):
         return None
     parts = module_name[: -len(".experts")].split(".")
+    if "mtp" not in parts:
+        prefixes = [p for p in prefixes if "mtp" not in p.split(".")]   # they count their layers from 0 again
     for i in range(len(parts)):
         tail = ".".join(parts[i:])
         hits = [p for p in prefixes if p == tail or p.endswith("." + tail)]
@@ -670,6 +692,7 @@ def packed_expert_stack_bytes(
             found.setdefault(m["prefix"], {})[(int(m["idx"]), m["proj"], m["suffix"])] = (dtype, tuple(shape))
     out, formats, prefixes = {}, set(), set()
     for name, module, gu, dn in fused:
+        gated = "gate_up_proj" in module._parameters
         prefix = _match_expert_prefix(name, list(found))
         if prefix is None or prefix in prefixes:
             return {}
@@ -677,13 +700,14 @@ def packed_expert_stack_bytes(
         fmt = _packed_expert_format(found[prefix])
         try:
             orient = (stack_rows_are_transposed(module, "gate_up_proj", "gate_up"),
-                      stack_rows_are_transposed(module, "down_proj", "down"))
+                      stack_rows_are_transposed(module, "down_proj", "down")) if gated else (False, False)
         except Exception:
             return {}
         if fmt is None or not isinstance(orient[0], bool) or orient[0] is not orient[1]:
             return {}
         E, two_i, H = (gu.shape[0], gu.shape[2], gu.shape[1]) if orient[0] else tuple(gu.shape)
-        want_down = (E, two_i // 2, H) if orient[0] else (E, H, two_i // 2)
+        inner = two_i // 2 if gated else two_i
+        want_down = (E, inner, H) if orient[0] else (E, H, inner)
         if tuple(dn.shape) != want_down or {idx for idx, _, _ in found[prefix]} != set(range(E)):
             return {}
         formats.add(fmt)
@@ -700,12 +724,14 @@ def packed_expert_stack_bytes(
                 kept += nbytes  # block_swap._STACK_COMPANIONS stay resident
         total = gu.numel() + dn.numel()
         # The codes must cover both stacks exactly, or the loader does not fill them.
-        if codes * (1 if fmt == "mxfp8" else 2) != total:
+        if codes * (1 if fmt in ("mxfp8", "fp8_row") else 2) != total:
             return {}
-        for leaf, p in (("gate_up_proj", gu), ("down_proj", dn)):
+        for leaf, p in (("gate_up_proj" if gated else "up_proj", gu), ("down_proj", dn)):
             share = p.numel() / total
             out[f"{name}.{leaf}" if name else leaf] = (int((codes + kept) * share), int(kept * share))
-    return out if len(formats) == 1 else {}
+    if formats == {"fp8_row"} and _transformers_decodes_fp8_rows(model, "gate_up_proj" if gated else "up_proj"):
+        return {}
+    return out if len(formats) == 1 or formats == {"nvfp4", "fp8_row"} else {}
 
 
 def attach_packed_expert_sizes(
