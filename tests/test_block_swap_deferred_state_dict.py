@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""deferred_swapped_state_dict: state_dict() hands out meta stand-ins for disk-backed / compressed blocks instead of
-reading each block to the host; resolve() reads the weight from the resident block, renamed child keys and tied
-aliases included. Outside the scope state_dict() is unchanged."""
 
 import importlib.util
 import os
@@ -174,7 +157,7 @@ _cuda = pytest.mark.skipif(not torch.cuda.is_available() or not sys.platform.sta
 
 @pytest.fixture
 def _restore_peft():
-    # BlockSwap() wraps peft's get_peft_model_state_dict with this module copy's flag: undo it for later tests.
+    # BlockSwap() wraps PEFT's get_peft_model_state_dict with this module copy's flag: undo it.
     saved = [(m, m.get_peft_model_state_dict) for n, m in list(sys.modules.items())
              if (n == "peft" or n.startswith("peft.")) and hasattr(m, "get_peft_model_state_dict")]
     yield
@@ -228,7 +211,6 @@ def test_real_tiers_deferred_state_dict(monkeypatch, tmp_path, tier, _restore_pe
                         got = resolve(value)
                         got = value if got is None else got
                         assert torch.equal(got.detach().cpu(), want[key]), key
-        # A plain state_dict() still hands out host copies.
         plain = net.state_dict()
         assert all(torch.equal(plain[k].detach().cpu(), want[k]) for k in want)
     finally:

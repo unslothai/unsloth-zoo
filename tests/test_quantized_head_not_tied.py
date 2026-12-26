@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""An untied torchao lm_head survives patch_model_and_tokenizer: every torchao tensor reports address 0."""
+"""Every torchao tensor reports address 0; an untied lm_head must survive patching."""
 
 import pytest
 import torch
@@ -26,7 +26,6 @@ def _patched(model):
 
 
 class _NoTieFlag(transformers.LlamaConfig):
-    """Some composite configs have no top level tie_word_embeddings on transformers 5."""
 
     def __getattribute__(self, name):
         if name == "tie_word_embeddings":

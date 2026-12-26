@@ -1,32 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Register the bundled fla (flash-linear-attention) snapshot as top-level ``fla``.
-
-Env: ``UNSLOTH_DISABLE_VENDORED_FLA=1`` never injects (an installed fla is untouched);
-an installed fla strictly newer than the snapshot wins unless ``UNSLOTH_FORCE_VENDORED_FLA=1``;
-``UNSLOTH_DISABLE_HOPPER_FLA_BWD=1`` forces pure torch on Hopper + Triton [3.4.0, 3.7.1) (fla #640);
-``UNSLOTH_GDN_BACKEND=flashqla`` sends supported chunk_gated_delta_rule calls to FlashQLA (``pip install flash-qla``);
-otherwise fla's own FlashQLA dispatch (fla >= 0.6) is defaulted off with ``FLA_FLASH_QLA=0``;
-on SM120 only with ``UNSLOTH_FLASHQLA_ALLOW_SM120=1`` (QwenLM/FlashQLA#35);
-``UNSLOTH_KDA_SAFE_GATE=0`` keeps GLM-5.3-Flash's bounded KDA gates off fla's safe_gate path.
-On ROCm gfx11 float32 chunk_gated_delta_rule calls take transformers' pure-torch reference
-(fla's float32 chunk kernels fault there); bfloat16 / float16 and CUDA are untouched.
-Injects only with torch >= 2.7, triton >= 3.3 and CUDA.
-"""
+"""Registers the bundled fla (flash-linear-attention) snapshot as top-level fla."""
 
 __all__ = [
     "patch_vendor_fla",
@@ -60,7 +35,6 @@ _REPAIR_MODELING = ("qwen3_5", "qwen3_5_moe", "qwen3_next", "qwen4_exp", "qwen4_
 # Kimi delta attention consumers; they reach fla only through kernel-hub wrappers.
 _KDA_MODELING = ("glm5_next", "kimi_linear")
 
-# Modules whose kernel-hub wrappers are re-resolved against the live fla.
 _HUB_REPAIR_MODELING = _REPAIR_MODELING + _KDA_MODELING
 
 # olmo_hybrid is not covered: it has not been validated on the vendored tree.
@@ -118,8 +92,7 @@ def _version_strictly_after(value, threshold):
 
 
 def _hopper_dqkwg_suspect(torch_mod, triton_mod):
-    """Any visible GPU is Hopper with triton in [3.4.0, 3.7.1) (fla issue 640 miscompile); probes every device, since a
-    mixed host may run the model on a nonzero Hopper card."""
+    """Probes every device, since a mixed host may run the model on a nonzero Hopper card (fla issue 640)."""
     try:
         from packaging import version
         v = version.parse(str(triton_mod.__version__).split("+")[0])
@@ -148,7 +121,6 @@ def _hopper_dqkwg_suspect(torch_mod, triton_mod):
 
 
 def _torch_triton_cuda_supported():
-    """The vendored fla-core 0.5.1 kernels need torch >= 2.7, triton >= 3.3, CUDA."""
     # The snapshot uses runtime PEP 604 annotations, which fail on Python 3.9.
     if sys.version_info < (3, 10):
         return False
@@ -175,7 +147,6 @@ _NO_DOT_INSTRUCTION_GFX = ("gfx1010", "gfx1013")
 
 
 def _gpu_lacks_dot_instructions(torch_mod=None):
-    """ROCm and any visible GPU is RDNA1 without dot instructions; unreadable -> False."""
     try:
         if torch_mod is None:
             import torch as torch_mod
@@ -208,16 +179,12 @@ def _mark_fla_disabled_no_dot_instructions():
         logger.warning(_FLA_DISABLED_REASON)
 
 
-# transformers' pure-torch l2norm reduces in the input dtype; in fp16 it overflows to
-# inf and gives NaN grads in eager mode (RX 5700 XT). fla reduces in float32. Up to at least
-# transformers 5.5 torch_chunk_gated_delta_rule calls it before casting to float32, so any host
-# that takes the pure-torch path in float16 (no Triton/CUDA, the Hopper opt-out, RDNA1) needs it;
-# later releases cast first, where this is a no-op in effect.
+# transformers' l2norm may reduce in the input dtype; in fp16 it overflows to inf and gives NaN grads.
 _L2NORM_FP32_MARK = "_unsloth_fp32_l2norm"
 
 
 def _fp32_l2norm(x, dim = -1, eps = 1e-6):
-    """``l2norm`` with the reduction in at least float32, result in the input dtype: what fla's kernel does."""
+    """l2norm reduced in at least float32, result in the input dtype, as fla's kernel does."""
     import torch
 
     xf = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
@@ -233,7 +200,6 @@ _UNSLOTH_COMPILED_MODULE_PREFIX = "unsloth_compiled_module"
 
 
 def _l2norm_modules(packages = None):
-    """transformers' gated-delta modeling modules plus unsloth's compiled copies."""
     if packages is None:
         packages = _GATED_DELTA_MODELING
     names = [f"transformers.models.{pkg}.modeling_{pkg}" for pkg in packages]
@@ -245,7 +211,6 @@ def _l2norm_modules(packages = None):
 
 
 def _patch_l2norm_fp32_on_torch_path(packages = None):
-    """Rebind ``l2norm`` to the float32 version on imported gated-delta modules. Idempotent."""
     patched = []
     for modname in _l2norm_modules(packages):
         mod = sys.modules.get(modname)
@@ -304,12 +269,11 @@ _FLA_DISABLED_REASON = None
 
 
 def fla_unavailable_reason():
-    """User-facing reason Unsloth disabled fla's gated-delta kernels, or None if they were not disabled; read by unsloth's model loader."""
+    """User-facing reason Unsloth disabled fla's gated-delta kernels, or None; read by unsloth's model loader."""
     return _FLA_DISABLED_REASON
 
 
 def _vendored_injection_supported():
-    """The exact production support gate, so tests skip on unsupported hosts."""
     return _torch_triton_cuda_supported()
 
 
@@ -349,7 +313,7 @@ def _should_defer_to_installed_fla():
 
 
 def _neutralize_tilelang_backend_probe():
-    """Forces the pruned TileLang backend unavailable, since a broken tilelang can raise a non-ImportError in its probe; call while tilelang is shadowed."""
+    """Call while tilelang is shadowed: a broken tilelang can raise a non-ImportError in its probe."""
     try:
         from fla.ops.common.backends.tilelang import TileLangBackend
         TileLangBackend.is_available = classmethod(lambda cls: False)
@@ -378,8 +342,7 @@ def _neutralize_intracard_backend_probe():
 
 
 def _withhold_kda_on_rocm():
-    """ROCm: Triton's AMD pipeline fails compiling KDA kernels (gfx1151, triton 3.6), so fla.ops.kda stays unimportable
-    and kernel-hub wrappers keep the torch fallback."""
+    """On ROCm, blocks importing fla.ops.kda: Triton 3.6's AMD pipeline fails compiling its kernels (gfx1151)."""
     try:
         import torch
         if not is_rocm_torch(torch):
@@ -419,7 +382,7 @@ def _ignore_triton_fp_fusion_default_warning():
 
 
 def _inject_vendored_fla():
-    """Register vendored tree as fla; returns (injected, replaced_real), latter if real fla was purged."""
+    """Returns (injected, replaced_real); replaced_real means a real fla was purged from sys.modules."""
     vendored_dir = _vendored_fla_dir()
     init_path = os.path.join(vendored_dir, "__init__.py")
     if not os.path.isfile(init_path):
@@ -551,7 +514,7 @@ def _patch_is_available(probe=None):
 
 
 def _repair_already_imported_modeling(force_rebind=False):
-    """Rebind fla globals in pre-imported modeling modules; force_rebind also replaces purged-fla ones."""
+    """Rebinds fla globals in imported modeling modules; force_rebind also replaces ones from a purged fla."""
     fused_rms = chunk_fn = fused_recurrent_fn = None
     loaded = False
     for pkg in _REPAIR_MODELING:
@@ -595,8 +558,7 @@ def _repair_already_imported_modeling(force_rebind=False):
 
 
 def _disable_already_imported_gated_delta(packages=_GATED_DELTA_MODELING, why="UNSLOTH_DISABLE_HOPPER_FLA_BWD"):
-    """Unbind ``chunk_gated_delta_rule`` on imported gated-delta modules; layers read
-    ``chunk or torch_chunk``. Only chunk: #640 is backward-only."""
+    """Unbinds only chunk (fla issue 640 is backward-only); layers then fall back to torch_chunk."""
     for pkg in packages:
         modname = f"transformers.models.{pkg}.modeling_{pkg}"
         mod = sys.modules.get(modname)
@@ -758,7 +720,6 @@ def _transformers_uses_availability_probe():
 
 
 def _warn_hopper_optout_degraded():
-    """Warn that UNSLOTH_DISABLE_HOPPER_FLA_BWD cannot force pure torch post-#47630."""
     logger.warning(
         "Unsloth: UNSLOTH_DISABLE_HOPPER_FLA_BWD=1 could not force the pure-PyTorch\n"
         "path. This Transformers selects gated-deltanet kernels through the\n"
@@ -782,7 +743,6 @@ _MISSING_GATED_DELTA_ALIASES = {
 
 
 def _alias_missing_gated_delta_names():
-    """Add missing gated-delta names to the live fla; never replaces existing ones."""
     module = sys.modules.get("fla.ops.gated_delta_rule")
     if module is None:
         try:
@@ -811,18 +771,7 @@ def _alias_missing_gated_delta_names():
     return tuple(added)
 
 
-# GLM-5.3-Flash (glm5_next) bounds its KDA forget gate: Glm5NextTextForgetGate returns
-# config.linear_lower_bound * sigmoid(.), in [linear_lower_bound, 0] (-5 in the released config).
-# For such gates fla's chunk_kda(safe_gate=True) computes the 16x16 intra-chunk diagonal blocks on
-# tensor cores instead of token by token (1.2x KDA fwd + bwd on A100 at 64 heads, T = 8192).
-# Kimi-Linear's gate is unbounded (-exp(A_log) * softplus(.)), so only glm5_next is patched: each
-# Glm5NextTextLinearAttention records config.linear_lower_bound at __init__, and while every
-# glm5_next layer built so far shares one bound in fla's accepted [-5, 0), the fla kernel behind
-# glm5_next's kernel-hub chunk_kimi_delta_attention becomes functools.partial(chunk_kda,
-# safe_gate = True, lower_bound = bound). The call path keeps its frames (no new graph breaks).
-# Only on the vendored tree (it carries fla #1242 and #1554, without which the safe_gate dg error
-# is 5e-2 to 2.6e-1), Triton >= 3.6 (bf16x3 backward dots) and SM80+ (T4 is slower with it).
-# UNSLOTH_KDA_SAFE_GATE=0 disables (read when a layer is built).
+# Only glm5_next: its KDA gate is bounded as fla's safe_gate needs; Kimi-Linear's gate is unbounded.
 _GLM5_NEXT_MODULE = "transformers.models.glm5_next.modeling_glm5_next"
 _KDA_SAFE_GATE_MARK = "_unsloth_kda_safe_gate"
 _KDA_SAFE_GATE_INNER = "_unsloth_kda_inner"
@@ -847,8 +796,7 @@ def _kda_safe_gate_hardware_ok():
 
 
 def _hub_dispatcher(wrapper):
-    """With kernels installed the hub decorator returns a Func module whose forward closes over
-    transformers' dispatcher (holding __wrapped__ and the implementation cell): return that."""
+    """With kernels installed the hub decorator returns a Func module whose forward closes over the dispatcher."""
     torch = sys.modules.get("torch")
     if torch is None or not isinstance(wrapper, torch.nn.Module):
         return wrapper
@@ -864,7 +812,6 @@ def _hub_dispatcher(wrapper):
 
 
 def _hub_implementation_cell(wrapper):
-    """The ``implementation`` closure cell of a kernel-hub fallback wrapper, or None."""
     wrapper = _hub_dispatcher(wrapper)
     code = getattr(wrapper, "__code__", None)
     for name, cell in zip(getattr(code, "co_freevars", ()), getattr(wrapper, "__closure__", None) or ()):
@@ -882,7 +829,6 @@ def _glm5_modules():
 
 
 def _apply_glm5_kda_safe_gate(bound):
-    """Point glm5_next's chunk_kimi_delta_attention at chunk_kda with (bound) or without (None) safe_gate."""
     applied = 0
     for module in _glm5_modules():
         wrapper = getattr(module, "chunk_kimi_delta_attention", None)
@@ -957,7 +903,6 @@ def _install_kda_cpu_torch_path(packages = _KDA_MODELING):
 
 
 def _glm5_record_kda_bound(bound):
-    """Called from Glm5NextTextLinearAttention.__init__ with config.linear_lower_bound."""
     state = _kda_safe_gate_state
     valid = not isinstance(bound, bool) and isinstance(bound, (int, float))
     low, high = _KDA_SAFE_GATE_RANGE
@@ -976,7 +921,6 @@ def _glm5_record_kda_bound(bound):
 
 
 def _install_glm5_kda_safe_gate():
-    """Patch Glm5NextTextLinearAttention.__init__ to record its bound, independent of import order."""
     module = sys.modules.get(_GLM5_NEXT_MODULE)
     if module is None:
         if "transformers.modeling_utils" not in sys.modules:
@@ -1005,7 +949,7 @@ def _install_glm5_kda_safe_gate():
     return True
 
 
-# Kernel-hub decorated wrapper -> (fla module, kernel). causal_conv1d is not vendored.
+# causal_conv1d is not vendored.
 _KERNEL_HUB_DECORATED = {
     "torch_chunk_gated_delta_rule": ("fla.ops.gated_delta_rule", "chunk_gated_delta_rule"),
     "torch_recurrent_gated_delta_rule": ("fla.ops.gated_delta_rule", "recurrent_gated_delta_rule"),
@@ -1015,7 +959,6 @@ _KERNEL_HUB_DECORATED = {
 
 
 def _resolved_implementation(wrapper):
-    """The callable a kernel-hub wrapper will actually dispatch to, or None."""
     wrapper = _hub_dispatcher(wrapper)
     cells = getattr(wrapper, "__closure__", None) or ()
     # Newer transformers also close over get_input_device_type, sorted ahead of implementation.
@@ -1049,8 +992,7 @@ def _decorated_kernel_name(wrapper, default):
 
 
 def _rebind_dispatcher_in_place(wrapper, rebuilt):
-    """Copy a rebuilt dispatcher's closure into the kernels Func's own one, keeping the Func object:
-    kernelize() swaps forward on it (kernels 0.17) or routes by its id (0.19). False if not a Func."""
+    """Keep the Func object: kernelize() swaps forward on it (kernels 0.17) or routes by its id (0.19)."""
     old, new = _hub_dispatcher(wrapper), _hub_dispatcher(rebuilt)
     if old is wrapper or new is rebuilt:
         return False
@@ -1067,16 +1009,12 @@ def _rebind_dispatcher_in_place(wrapper, rebuilt):
 
 
 def _live_fla_kernel(module_name, name):
-    """The kernel ``name`` currently resolves to on the live fla, or None."""
     module = sys.modules.get(module_name)
     return getattr(module, name, None) if module is not None else None
 
 
 def _repair_kernel_hub_closures(packages=_HUB_REPAIR_MODELING, cpu_wrapped_only=False):
-    """Re-apply kernel-hub decorators frozen before the live fla existed (post-#47630).
-    Re-decorate rather than patch cell_contents: the wrapper also closes over param names.
-    cpu_wrapped_only: only closures holding exactly the kernel the CPU pure-torch wrapper now wraps
-    (models whose fla binding is otherwise left alone, such as olmo_hybrid on installed fla)."""
+    """Re-decorate rather than patch cell_contents: the wrapper also closes over param names."""
     try:
         from transformers.integrations.hub_kernels import (
             use_kernel_func_from_hub_with_fallback,
@@ -1135,7 +1073,7 @@ def _gdn_backend():
 
 
 def _flashqla_version(flash_qla):
-    """Distribution version only if it owns the imported file; earlier sys.path checkout can shadow it."""
+    """Distribution version only if it owns the imported file: a sys.path checkout can shadow it."""
     version = getattr(flash_qla, "__version__", None)
     if version:
         return version
@@ -1163,16 +1101,14 @@ def _load_flashqla():
         capability = tuple(torch.cuda.get_device_capability())
         if capability not in _FLASHQLA_ARCHES:
             raise RuntimeError(f"FlashQLA does not support compute capability {capability}")
-        # Its SM120 forward can return garbage (errors ~1e17) on some drivers with grouped value
-        # heads, varlen and padded alike, unfixed upstream (QwenLM/FlashQLA#35).
+        # The SM120 forward can return garbage on some drivers, unfixed upstream (QwenLM/FlashQLA#35).
         if capability[0] == 12 and os.environ.get("UNSLOTH_FLASHQLA_ALLOW_SM120", "0") != "1":
             raise RuntimeError(
                 "its SM120 forward can return wrong outputs on some drivers (QwenLM/FlashQLA#35); "
                 "set UNSLOTH_FLASHQLA_ALLOW_SM120=1 to use it anyway"
             )
         import flash_qla
-        # 0.1.1's id()-keyed tensor cache can reuse stale chunk indices for packed batches (fixed
-        # in 0.1.2); 0.1.0 lacks state_v_first. An unversioned build cannot be told apart.
+        # Before 0.1.2, the id()-keyed tensor cache can reuse stale chunk indices for packed batches.
         installed = _flashqla_version(flash_qla)
         if installed is None or not _version_at_least(installed, "0.1.2"):
             raise RuntimeError(f"flash-qla >= 0.1.2 is required (found {installed or 'an unversioned build'})")
@@ -1228,9 +1164,7 @@ def _flashqla_unsupported(q, k, v, g, beta, initial_state, cu_seqlens, cp_contex
 
 
 def _make_flashqla_chunk_gated_delta_rule(original):
-    """Dispatch eligible calls to FlashQLA, everything else to ``original``. functools.wraps
-    keeps ``inspect.signature`` on the original: transformers' kernel-hub wrapper filters
-    kwargs by it."""
+    """functools.wraps keeps the original signature: transformers' kernel-hub wrapper filters kwargs by it."""
     signature = inspect.signature(original)
 
     @functools.wraps(original)
@@ -1262,8 +1196,7 @@ def _make_flashqla_chunk_gated_delta_rule(original):
                 _flashqla_state["skipped"].add(reason)
                 logger.info(f"Unsloth: FlashQLA skipped ({reason}); using fla.")
             return original(*args, **kwargs)
-        # A toolchain can accept a call and still fail to build its kernel (fp16 on SM100 with
-        # TileLang 0.1.12 and nvcc 13.1): fall back to fla, and stop retrying that dtype.
+        # FlashQLA can accept a call and still fail to build its kernel: stop retrying that dtype.
         dtype = getattr(q, "dtype", None)
         failed_key = (_flashqla_state["capability"], dtype)
         failed_calls = _flashqla_state.setdefault("failed_calls", set())
@@ -1296,8 +1229,7 @@ def _make_flashqla_chunk_gated_delta_rule(original):
                 f"Unsloth: FlashQLA failed on {dtype} ({type(e).__name__}: {message[:200]}); "
                 f"using the fla Triton kernels for {dtype}."
             )
-        # Outside the handler: the traceback, and the failed FlashQLA buffers its frames
-        # hold, are released before fla allocates its own.
+        # Outside the handler, so the traceback and the FlashQLA buffers it holds are freed before fla allocates.
         return original(*args, **kwargs)
 
     setattr(chunk_gated_delta_rule, _GDN_BACKEND_MARK, "flashqla")
@@ -1305,8 +1237,6 @@ def _make_flashqla_chunk_gated_delta_rule(original):
 
 
 def _install_gdn_backend():
-    """``UNSLOTH_GDN_BACKEND=flashqla``: route the live fla's chunk_gated_delta_rule through
-    FlashQLA where it applies. Unset: nothing is touched. Idempotent."""
     if _gdn_backend() != "flashqla":
         return False
     module = sys.modules.get("fla.ops.gated_delta_rule")
@@ -1334,18 +1264,14 @@ def _install_gdn_backend():
     return True
 
 
-# ROCm gfx11 (RDNA3 / RDNA3.5): fla's chunked gated-delta kernels built for float32 inputs
-# fault on gfx1151 (Radeon 8060S, Triton 3.6 / ROCm 7.13): chunk_gated_delta_rule_fwd_kernel_h_blockdim64
-# hits an illegal memory access and prepare_wy_repr_bwd_kernel hangs, with every config that fits
-# in 64 KB of LDS. The same kernels in bfloat16 / float16 run and match an fp64 reference, so only
-# float32 calls leave fla: they take transformers' pure-torch chunked reference. Never on CUDA.
+# fla's float32 chunked gated-delta kernels fault or hang on ROCm gfx11; bfloat16 / float16 run correctly.
 _ROCM_FP32_TORCH_PATH_GFX = "gfx11"
 _ROCM_FP32_MARK = "_unsloth_rocm_fp32_torch_path"
 _rocm_fp32_state = {"arch": {}, "reference": None, "recurrent_reference": None, "calls": 0, "logged": False}
 
 
 def _hip_gfx_arch(torch_mod, index):
-    """gcnArchName of HIP device ``index`` without feature flags ("gfx1151"), or "" if unknown."""
+    """gcnArchName without feature flags ("gfx1151"), or "" if unknown."""
     try:
         props = torch_mod.cuda.get_device_properties(index)
         return str(getattr(props, "gcnArchName", "") or "").split(":", 1)[0].strip().lower()
@@ -1354,7 +1280,6 @@ def _hip_gfx_arch(torch_mod, index):
 
 
 def _rocm_has_fp32_faulting_gpu(torch_mod=None):
-    """ROCm and some visible GPU is gfx11; CUDA, CPU or unreadable -> False."""
     try:
         if torch_mod is None:
             import torch as torch_mod
@@ -1371,7 +1296,6 @@ def _rocm_has_fp32_faulting_gpu(torch_mod=None):
 
 
 def _rocm_fp32_on_faulting_gpu(*tensors):
-    """Any float32 tensor among ``tensors`` sits on a ROCm gfx11 device."""
     import torch
     if not is_rocm_torch(torch):
         return False
@@ -1388,8 +1312,7 @@ def _rocm_fp32_on_faulting_gpu(*tensors):
 
 
 def _import_reference(model, recurrent):
-    """``from ... import`` statements, one per candidate: Dynamo runs these at trace time, while it refuses to trace
-    importlib.import_module (a fullgraph error) and a sys.modules guard the import then changes fails on its frame."""
+    """Dynamo traces `from ... import` statements but refuses to trace importlib.import_module."""
     if model == "qwen3_next":
         if recurrent:
             from transformers.models.qwen3_next.modeling_qwen3_next import torch_recurrent_gated_delta_rule as fn
@@ -1409,7 +1332,7 @@ def _import_reference(model, recurrent):
 
 
 def _plain_reference(fn):
-    """Unwraps kernels' Func to the pure-torch fn, or None: calling the dispatcher would recurse into our fla patch."""
+    """Unwrap kernels' Func to the pure-torch fn: calling the dispatcher would recurse into our fla patch."""
     try:
         import torch
         if isinstance(fn, torch.nn.Module):
@@ -1429,11 +1352,7 @@ def _plain_reference(fn):
 
 
 def _torch_reference_gated_delta_rule(recurrent = False, import_missing = True):
-    """transformers' pure-torch ``torch_chunk_gated_delta_rule`` (or ``torch_recurrent_gated_delta_rule``,
-    the kernel-hub fallbacks), unwrapped. The recurrent one decays the state token by token like fla's
-    fused_recurrent kernel, so a reset gate (g = -inf, decay exp(g) = 0) clears it; the chunk one forms
-    exp(g_i - g_j) from cumulative gates, which is -inf - -inf = NaN there.
-    ``import_missing=False`` only looks in modeling modules already imported and returns None if none has it."""
+    """Only the recurrent reference handles a reset gate (g = -inf): the chunk one forms -inf - -inf = NaN."""
     key = "recurrent_reference" if recurrent else "reference"
     if _rocm_fp32_state[key] is not None:
         return _rocm_fp32_state[key]
@@ -1474,8 +1393,7 @@ def _rocm_fp32_chunk_gated_delta_rule(
     state_v_first = False, cu_seqlens = None, cu_seqlens_cpu = None, cp_context = None, *, _recurrent = False,
     **kwargs,
 ):
-    """fla's ``chunk_gated_delta_rule`` contract computed by transformers' torch reference; ``_recurrent``:
-    fla's ``fused_recurrent_gated_delta_rule`` contract (token-by-token reference, output in v's dtype)."""
+    """fla's gated-delta contract on transformers' torch reference; _recurrent: fused_recurrent's contract."""
     import torch
     if "transpose_state_layout" in kwargs:
         # fla's deprecated name for state_v_first, with fla's conflict check.
@@ -1488,8 +1406,7 @@ def _rocm_fp32_chunk_gated_delta_rule(
             "not support context parallel, use_gate_in_kernel or head_first. Use bfloat16 / float16 on the GPU."
         )
     reference = _torch_reference_gated_delta_rule(_recurrent)
-    # fla computes in float32 and stores into v's dtype (fused_recurrent) or returns q's (chunk). The reference casts
-    # its output to its query's dtype, so it gets float32 q / k: an fp16 q would overflow a value v's dtype holds.
+    # The reference casts output to q's dtype: pass float32, as fp16 could overflow values that v's dtype holds.
     out_dtype = v.dtype if _recurrent else q.dtype
     if _recurrent and beta is None:
         # fla's fused_recurrent default: beta = 1 per value head.
@@ -1540,7 +1457,6 @@ def _rocm_fp32_chunk_gated_delta_rule(
 
 
 def _make_rocm_fp32_chunk_gated_delta_rule(original):
-    """float32 on a ROCm gfx11 GPU -> torch reference; everything else -> ``original``, untouched."""
     signature = inspect.signature(original)
 
     # updated=(): a copied fla disable marker makes torch < 2.11 disable() run fla, not this wrapper.
@@ -1612,7 +1528,6 @@ def _gated_delta_export_names(name):
 
 
 def _rebind_gated_delta_exports(name, original, wrapped, modules = ()):
-    """Rebind exports still identical to ``original`` onto ``wrapped``; separate ones are kept."""
     rebound = 0
     for modname in _GATED_DELTA_NAMESPACES + tuple(modules):
         module = sys.modules.get(modname)
@@ -1626,8 +1541,6 @@ def _rebind_gated_delta_exports(name, original, wrapped, modules = ()):
 
 
 def _install_rocm_fp32_torch_path(torch_mod=None):
-    """ROCm with a gfx11 GPU: route the live fla's float32 chunk_gated_delta_rule calls to the
-    torch reference and guard its float32 internals. Anything else: nothing is touched. Idempotent."""
     if not _rocm_has_fp32_faulting_gpu(torch_mod):
         return False
     package = sys.modules.get("fla.ops.gated_delta_rule")
@@ -1644,7 +1557,6 @@ def _install_rocm_fp32_torch_path(torch_mod=None):
     except Exception:
         wrapped = _make_rocm_fp32_chunk_gated_delta_rule(original)
     setattr(wrapped, _ROCM_FP32_MARK, "torch")
-    # The package, chunk_gdn and modeling modules (and unsloth's compiled copies) that bound the original.
     _rebind_gated_delta_exports("chunk_gated_delta_rule", original, wrapped, _l2norm_modules(_GATED_DELTA_MODELING))
     if chunk_mod is not None:
         for name in ("chunk_gated_delta_rule_fwd", "chunk_gated_delta_rule_bwd"):
@@ -1656,8 +1568,7 @@ def _install_rocm_fp32_torch_path(torch_mod=None):
     return True
 
 
-# transformers picks fla per import, not per device, so CPU tensors on a GPU host reached fla's Triton kernels
-# and crashed; CPU calls take the torch reference via the ROCm gfx11 contract adapter.
+# transformers picks fla per import, not per device, so CPU tensors would reach fla's Triton kernels.
 _CPU_TORCH_MARK = "_unsloth_cpu_torch_path"
 _cpu_torch_state = {"calls": 0, "logged": False}
 
@@ -1684,8 +1595,7 @@ def _on_cpu(args, kwargs):
 
 
 def _make_cpu_gated_delta_rule(original, recurrent):
-    """CPU tensors use transformers torch reference, others the original; plain Python so
-    torch.compile traces it; updated=() keeps fla disable marker from being copied onto wrapper."""
+    """Plain Python so torch.compile traces it; updated=() avoids copying fla's disable marker."""
     names = [
         n for n, p in inspect.signature(original).parameters.items()
         if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
@@ -1721,8 +1631,6 @@ def _make_cpu_gated_delta_rule(original, recurrent):
 
 
 def _install_cpu_torch_path():
-    """Route the live fla's chunk / fused-recurrent gated delta entry points to pure torch for CPU tensors,
-    including modeling modules that bound them at import. Idempotent; False when no fla is live."""
     package = sys.modules.get("fla.ops.gated_delta_rule")
     if package is None:
         return False
@@ -1732,8 +1640,7 @@ def _install_cpu_torch_path():
         if original is None:
             continue
         try:
-            # Resolved here, not in the first (possibly traced) call where an import breaks the
-            # graph; GPU hosts skip the costly import unless already loaded; no-GPU hosts import.
+            # Resolved here because an import in a traced first call breaks the graph; GPU hosts skip the costly import.
             _torch_reference_gated_delta_rule(recurrent, import_missing = not _has_gpu())
         except Exception:
             pass
@@ -1743,16 +1650,12 @@ def _install_cpu_torch_path():
         else:
             wrapped = _make_cpu_gated_delta_rule(original, recurrent)
         if original is not None:
-            # Rebind every export and the modeling modules that bound the kernel at import.
             _rebind_gated_delta_exports(name, original, wrapped, _l2norm_modules(_GATED_DELTA_MODELING))
         installed = True
     return installed
 
 
-# sm75 (T4, RTX 20xx): Triton 3.4+ lowers every tl.dot to FMA there (0 mma.sync; 3.2 still emitted m16n8k8, 3.3 fails
-# to compile a float16 dot), so fla's chunk kernels run on CUDA cores. sm75 calls take unsloth_zoo.gdn_torch_chunk
-# instead; other GPUs, ROCm, CPU, context parallel, the in-kernel gate and packed rows with per-document states keep
-# fla. UNSLOTH_GDN_SM75_TORCH=0 keeps fla everywhere.
+# Triton 3.4+ lowers every tl.dot to FMA on sm75 (T4, RTX 20xx), so fla's chunk kernels run on CUDA cores.
 _SM75_TORCH_MARK = "_unsloth_sm75_torch_path"
 _sm75_state = {"capability": None, "calls": 0, "logged": False, "budget": {}, "over_budget": 0, "logged_budget": False}
 
@@ -1769,13 +1672,12 @@ def _triton_lacks_sm75_dots():
         return False
 
 
-# sm75 without tensor cores (GTX 16xx, Quadro T400-T2000) keeps fla: only T4 and Turing RTX parts.
+# sm75 parts without tensor cores (GTX 16xx, Quadro T400-T2000) keep fla.
 _SM75_TENSOR_CORE_NAME = re.compile(r"\bT4\b|RTX", re.IGNORECASE)
 
 
 def _sm75_capabilities():
-    """{device index: (7, 5)} for visible sm75 GPUs with tensor cores, other GPUs their capability; read once
-    outside tracing; {} on ROCm / CPU."""
+    """Maps device index to capability; sm75 GPUs without tensor cores get a marker; empty on ROCm / CPU."""
     caps = _sm75_state["capability"]
     if caps is None:
         caps = {}
@@ -1794,7 +1696,6 @@ def _sm75_capabilities():
 
 
 def _on_sm75(t):
-    """``t`` is a CUDA tensor on an sm75 GPU (by the tensor's own device, not device 0)."""
     import torch
     if not isinstance(t, torch.Tensor) or t.device.type != "cuda":
         return False
@@ -1809,7 +1710,7 @@ def _sm75_torch_chunk_gated_delta_rule(
     use_qk_l2norm_in_kernel = False, use_beta_sigmoid_in_kernel = False, allow_neg_eigval = False,
     state_v_first = False, cu_seqlens = None, **kwargs,
 ):
-    """fla's chunk_gated_delta_rule contract on unsloth_zoo.gdn_torch_chunk (context parallel excluded by the caller)."""
+    """fla's chunk_gated_delta_rule contract on the torch path; the caller must exclude context parallel."""
     from unsloth_zoo.gdn_torch_chunk import torch_chunk_gated_delta_rule
     if "transpose_state_layout" in kwargs:
         # fla's deprecated name for state_v_first, with fla's conflict check.
@@ -1830,9 +1731,7 @@ def _sm75_torch_chunk_gated_delta_rule(
     return o, final_state
 
 
-# Torch path keeps chunk intermediates for backward: peak per token x value head, K=V=128, fwd+bwd:
-# float16 12 KB compiled / 16 KB eager, bfloat16 13 / 17 KB (fla recomputes); sm75 calls estimated
-# above a GPU memory fraction keep fla.
+# Peak bytes per token x value head at K=V=128: the torch path keeps chunk intermediates for backward.
 _SM75_BYTES_PER_TOKEN_HEAD = {"float16": 16 * 1024, "other": 24 * 1024}
 _SM75_MEM_FRACTION = 0.5
 
@@ -1845,7 +1744,7 @@ def _sm75_mem_fraction():
 
 
 def _sm75_budget_impl(index):
-    """Bytes on GPU ``index``: fraction of memory free at first sm75 call, read once per device."""
+    """Budget in bytes from the memory free at the first sm75 call, read once per device."""
     budgets = _sm75_state["budget"]
     if index not in budgets:
         try:
@@ -1864,8 +1763,7 @@ def _sm75_budget(index):
 
 try:
     import torch._dynamo as _dynamo
-    # Traced calls read the cached budget as a constant: no graph break, and the shape comparison becomes a guard
-    # (at most one more graph: the fla one, for shapes over the budget).
+    # Traced calls read the cached budget as a constant: no graph break, and the shape comparison becomes a guard.
     _sm75_budget = _dynamo.assume_constant_result(_sm75_budget)
 except Exception:
     pass
@@ -1881,8 +1779,7 @@ def _sm75_over_budget(q, v):
 
 
 def _make_sm75_chunk_gated_delta_rule(original):
-    """sm75 CUDA calls that fit the torch path -> unsloth_zoo.gdn_torch_chunk; everything else -> ``original``.
-    Plain Python, so an enclosing torch.compile traces it (the recurrence inside is an opaque op)."""
+    """Plain Python, so an enclosing torch.compile traces it (the recurrence inside is an opaque op)."""
     import torch
     signature = inspect.signature(original)
 
@@ -1896,13 +1793,13 @@ def _make_sm75_chunk_gated_delta_rule(original):
         q, k, v, g = a.get("q"), a.get("k"), a.get("v"), a.get("g")
         if (
             not _on_sm75(q)
-            # Packed documents: one row, no per-document initial / final states (what training passes).
+            # Packed documents: the torch path takes one row, without initial / final states.
             or (a.get("cu_seqlens") is not None and (
                 q.shape[0] != 1 or a.get("initial_state") is not None or a.get("output_final_state")
             ))
             or a.get("cp_context") is not None
             or extra.get("use_gate_in_kernel")
-            # Keywords fla reads (or rejects) that the torch path does not implement: fla decides.
+            # Keywords the torch path does not implement: fla handles or rejects them.
             or set(extra) - {"use_gate_in_kernel", "A_log", "dt_bias", "transpose_state_layout"}
             or (a.get("allow_neg_eigval") and not a.get("use_beta_sigmoid_in_kernel"))
             or g is None
@@ -1914,7 +1811,6 @@ def _make_sm75_chunk_gated_delta_rule(original):
         ):
             return original(*args, **kwargs)
         if _sm75_over_budget(q, v):
-            # The torch path's workspace would not fit beside what fla needs: fla, as without this path.
             if not _compiling():
                 _sm75_state["over_budget"] += 1
                 if not _sm75_state["logged_budget"]:
@@ -1928,7 +1824,7 @@ def _make_sm75_chunk_gated_delta_rule(original):
             a.pop(name, None)
         for name in ("use_gate_in_kernel", "A_log", "dt_bias"):
             extra.pop(name, None)
-        # Host-side bookkeeping only outside tracing: a traced global counter is a guard, recompiling every call.
+        # Only outside tracing: a traced global counter is a guard, recompiling every call.
         if not _compiling():
             _sm75_state["calls"] += 1
             if not _sm75_state["logged"]:
@@ -1948,9 +1844,6 @@ def _make_sm75_chunk_gated_delta_rule(original):
 
 
 def _install_sm75_torch_path():
-    """An sm75 GPU is visible and Triton has no sm75 tensor-core dot: route the live fla's chunk_gated_delta_rule
-    through _make_sm75_chunk_gated_delta_rule (every export and the modeling modules that bound it). Anything else:
-    nothing is touched. Idempotent."""
     if not _sm75_torch_enabled() or not _triton_lacks_sm75_dots():
         return False
     if not any(cap == (7, 5) for cap in _sm75_capabilities().values()):
@@ -1975,13 +1868,7 @@ _FP32_IEEE_MARK = "_unsloth_fp32_ieee_dots"
 
 
 def _make_fp32_ieee_dots(original):
-    """float32 gated delta runs its tl.dot calls in IEEE float32. Triton's default for float32 operands is TF32,
-    which rounds them to 10 mantissa bits inside each dot while the kernels' elementwise terms keep all 23: the decay
-    gradient dg = sum(dq * q) - sum(dk * k) cancels to far below either term, so it came out wrong (B200, tiny
-    Qwen3.8-Flash-Next: dA_log 32x the fp64 value on strongly decaying heads, cos 0.3 in a model), while dq / dk / dv
-    and bfloat16 inputs (exact in every dot) were fine. TRITON_F32_DEFAULT is read when a kernel compiles and is part
-    of Triton's cache key, and float32 kernel specializations only compile here. An explicit TRITON_F32_DEFAULT wins;
-    UNSLOTH_FLA_FP32_TF32=1 keeps TF32."""
+    """Triton's default TF32 dots make the float32 decay gradient dg wrong: its two terms nearly cancel."""
 
     @functools.wraps(original)
     def wrapped(*args, **kwargs):
@@ -2005,8 +1892,7 @@ def _make_fp32_ieee_dots(original):
 
 
 def _install_fp32_ieee_dots():
-    """Wrap the live fla's chunk_gated_delta_rule_fwd / _bwd (module globals its autograd Function and unsloth's
-    opaque gated-delta op both call) so float32 inputs take IEEE dots. Idempotent."""
+    """Wraps the module globals that fla's autograd Function and unsloth's opaque gated-delta op both call."""
     chunk_mod = sys.modules.get("fla.ops.gated_delta_rule.chunk")
     if chunk_mod is None:
         return False
@@ -2021,7 +1907,7 @@ _NO_FLA_HUB_MARK = "_unsloth_rdna1_no_fla"
 
 
 def _block_fla_hub_decorator(packages=_GATED_DELTA_MODELING + _KDA_MODELING):
-    """RDNA1: later kernel-hub decorations bind the torch function; the decorator resolves fla when applied, and unsloth's compiler re-applies it after the last patch phase."""
+    """RDNA1: unsloth's compiler re-applies the hub decorator after the last patch phase, so it must not resolve fla."""
     try:
         from transformers.integrations import hub_kernels
     except Exception:
@@ -2091,8 +1977,7 @@ def _force_kernel_hub_fallback(packages=_GATED_DELTA_MODELING + _KDA_MODELING):
 
 
 def _pin_fla_flash_qla_off():
-    """fla >= 0.6 sends only grad-free calls to FlashQLA on SM120, so a checkpoint forward and its recompute ran
-    different kernels; default FLA_FLASH_QLA=0 unless set or UNSLOTH_GDN_BACKEND=flashqla."""
+    """fla >= 0.6 sends only grad-free calls to FlashQLA on SM120, so checkpoint forward and recompute would differ."""
     if "FLA_FLASH_QLA" in os.environ or _gdn_backend() == "flashqla":
         return False
     os.environ["FLA_FLASH_QLA"] = "0"
@@ -2100,10 +1985,7 @@ def _pin_fla_flash_qla_off():
 
 
 def patch_vendor_fla(phase=None):
-    """Register the bundled fla kernels and advertise availability.
-
-    Idempotent; safe to call at import time and again from TEMPORARY_PATCHES.
-    """
+    """Register the bundled fla kernels and advertise availability; idempotent."""
     try:
         _pin_fla_flash_qla_off()
     except Exception as e:
@@ -2112,8 +1994,7 @@ def patch_vendor_fla(phase=None):
     try:
         return _patch_vendor_fla(phase)
     finally:
-        # Whichever way the kernels were resolved, the pure-torch fallback is what runs when
-        # they are not, and it must not overflow in float16. Only that fallback calls l2norm.
+        # The pure-torch fallback runs when fla is not resolved, and its l2norm must not overflow in float16.
         try:
             _patch_l2norm_fp32_on_torch_path()
         except Exception as e:
@@ -2184,7 +2065,6 @@ def _patch_vendor_fla(phase=None):
         # Sample layout before _patch_is_available creates the probe attribute.
         if _transformers_uses_availability_probe():
             _patch_is_available(_unavailable_probe)
-        # post-#47630: _force_kernel_hub_fallback in the finally handles decorators.
         _disable_already_imported_gated_delta(why="no dot instructions on this GPU (RDNA1)")
         # The fp16 torch path needs a float32 l2norm.
         _patch_l2norm_fp32_on_torch_path()

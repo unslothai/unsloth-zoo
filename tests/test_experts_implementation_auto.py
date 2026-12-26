@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""transformers 5.27 resolves an unset experts implementation to "auto"; FP4 / FP8 experts must keep LoRA and Unsloth's FP8 path."""
 import pytest
 import torch
 
@@ -46,7 +32,7 @@ def _tiny_deepseek_v4_fp4():
 
 
 def _pack_experts_as_fp4(experts):
-    # Same layout as an FP4 checkpoint: int8 holding two e2m1 values per byte, one e8m0 scale per 32 inputs.
+    # FP4 checkpoint layout: two e2m1 values per int8 byte, one e8m0 scale per 32 inputs.
     torch.manual_seed(0)
     e8m0 = getattr(torch, "float8_e8m0fnu", torch.uint8)
     for name in ("gate_up_proj", "down_proj"):

@@ -1,36 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see https://www.gnu.org/licenses/
-#
-# ============================================================================
-# Banded (block-local) SDPA for sliding-window attention layers.
-#
-# A sliding window only needs keys in (i-w, i] for query i, but SDPA with a band
-# mask still materialises the full O(S^2) score matrix. Compute it in O(S*w):
-# cut the sequence into w-sized blocks, let query block b attend key blocks b-1
-# and b (length 2w) under one static (w, 2w) mask (block 0 masks its phantom
-# previous block), and fold blocks into the batch dim for a single SDPA call.
-# Backward is exact through SDPA; fp32 rel ~1e-8 vs full SDPA + band mask.
-# Engaged only when the mask is exactly the causal+sliding band with no token
-# padding (fully verified, so packed masks defer), else defers to SDPA.
-#
-# This is the pure-SDPA fallback kernel for the gemma-4 sliding-window router
-# in gemma4_flash_sliding.py: it delivers the same O(S*w) speedup when
-# FlashAttention-2 is not importable. The router owns all routing decisions;
-# this module only exports the block-local kernel and the shared band probe.
-# ============================================================================
+# Block-local O(S*w) SDPA: each w-sized query block attends its own and the previous key block.
 
 import os
 import torch
@@ -52,7 +22,7 @@ def _block_mask(w, nb, device):
     m = base[None].expand(nb, w, 2 * w).clone()           # (nb, w, 2w)
     m[0] &= (torch.arange(2 * w, device=device)[None, :] >= w)  # block 0: drop phantom prev-block
     m = m[:, None]                                         # (nb, 1, w, 2w)
-    # FIFO-bounded at 8 entries to avoid a leak: varying seq lengths make many (w, nb) keys.
+    # Bounded: varying sequence lengths make many (w, nb) keys.
     if len(_MASK_CACHE) >= 8:
         _MASK_CACHE.pop(next(iter(_MASK_CACHE)))
     _MASK_CACHE[key] = m
@@ -60,7 +30,6 @@ def _block_mask(w, nb, device):
 
 
 def _packed_documents(packed_seq_lengths):
-    """More than one packed document (no host sync)."""
     if packed_seq_lengths is None:
         return False
     numel = getattr(packed_seq_lengths, "numel", None)
@@ -73,8 +42,7 @@ def _packed_documents(packed_seq_lengths):
 
 
 def _mask_is_plain_band(mask, S, w, _block=1024, packed_seq_lengths=None):
-    """True only if mask is exactly the causal+sliding band with no padding (packed or per-head
-    masks and mask-free multi-doc rows fail); cached by version and band params."""
+    """True only if mask is exactly the causal+sliding band with no padding, or None without packed documents."""
     if mask is None:
         return not _packed_documents(packed_seq_lengths)
     if not torch.is_tensor(mask) or mask.dim() != 4:
@@ -82,16 +50,16 @@ def _mask_is_plain_band(mask, S, w, _block=1024, packed_seq_lengths=None):
     # Band check (.item(), attr mutation) breaks fullgraph; use original SDPA while compiling.
     if torch.compiler.is_compiling():
         return False
-    # Inference tensors have no version counter, so they are keyed by (S, w) only; otherwise every sliding layer re-scans the shared mask during prefill.
+    # Inference tensors have no version counter, so they are keyed by (S, w) only.
     key = (S, w, None if mask.is_inference() else mask._version)
     cached = getattr(mask, "_unsloth_plain_band", None)
     if cached is not None and cached[0] == key:
         return cached[1]
-    # Reject per-head masks (shape[1] > 1): one block mask or window applies to every head, so a distinct per-head mask cannot be honoured.
+    # One block mask applies to every head, so per-head masks cannot be honoured.
     if mask.shape[1] != 1 or mask.shape[-2] != S or mask.shape[-1] != S:
         ok = False
     else:
-        # Every batch row, not just 0: per-sample left padding is dropped by both kernels.
+        # Check every batch row: both kernels drop per-sample left padding.
         m = mask[:, 0]                                    # (B, S, S)
         # Row blocks avoid dense SxS bands; float in-band bias must be 0 else silently dropped.
         is_bool = m.dtype == torch.bool
@@ -139,7 +107,7 @@ def _banded_sdpa_core(query, key, value, w, scaling, dropout, num_key_value_grou
     return out.transpose(1, 2).contiguous()               # (B,S,H,d) to match sdpa_attention_forward
 
 
-_PACKED_DOC_ENGAGED = [0]    # debug counter
+_PACKED_DOC_ENGAGED = [0]
 
 
 def _packed_lengths(packed_seq_lengths):
@@ -159,7 +127,6 @@ def _packed_lengths(packed_seq_lengths):
 
 
 def _mask_is_block_causal(mask, lengths, w, _block=1024):
-    """True only if `mask` (1,1,T,T) is exactly the (windowed) block-causal mask of `lengths`."""
     T = sum(lengths)
     if (not torch.is_tensor(mask) or mask.dim() != 4 or mask.shape[0] != 1 or mask.shape[1] != 1
             or mask.shape[-2] != T or mask.shape[-1] != T or min(lengths, default=0) <= 0):
@@ -200,7 +167,7 @@ def _mask_is_block_causal(mask, lengths, w, _block=1024):
 
 def _packed_document_sdpa(query, key, value, mask, packed_seq_lengths, w, scaling, num_key_value_groups,
                           batch_equal_lengths=None):
-    """Per-document SDPA for a packed row; None unless `mask` is its block-causal mask."""
+    """Returns None unless `mask` is exactly the block-causal mask of the packed row."""
     if query.shape[0] != 1 or key.shape[2] != query.shape[2]:
         return None
     lengths = _packed_lengths(packed_seq_lengths)
@@ -214,7 +181,7 @@ def _packed_document_sdpa(query, key, value, mask, packed_seq_lengths, w, scalin
         value = value.repeat_interleave(num_key_value_groups, dim=1)
     outs, start, i, n_docs = [], 0, 0, len(lengths)
     while i < n_docs:
-        # Batch equal-length consecutive documents (batch-1 idles SMs; T4 744 -> 824 tok/s); still per-document.
+        # Batch consecutive equal-length documents; attention stays per document.
         L, j = lengths[i], i + 1
         while batch_equal_lengths and j < n_docs and lengths[j] == L:
             j += 1

@@ -1,22 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Kernel choices inside a generate() call Unsloth decodes through CUDA graphs (decode_graph_state scopes): the
-# routed MoE kernels serve every decode row below sm80, gpt-oss decodes one token over a dense mask. Outside the
-# scopes every dispatch decision is the one main makes.
 from __future__ import annotations
 
 import itertools
@@ -33,7 +17,6 @@ from unsloth_zoo import decode_graph_state as S
 def test_scopes_nest_and_need_the_generate_scope():
     assert not S.in_graph_generate() and not S.in_graph_decode_step()
     with S.graph_decode_step():
-        # A step scope alone (no planned generate call) is not a graph decode step.
         assert not S.in_graph_decode_step()
     with S.graph_generate():
         assert S.in_graph_generate() and not S.in_graph_decode_step()
@@ -78,11 +61,11 @@ def test_bf16_gate_without_the_graph_scope_is_mains(R):
 
 def test_bf16_gate_in_a_graph_step_routes_every_row_below_sm80(R, monkeypatch):
     monkeypatch.setattr(R, "_SLOTS_PINNED", False)
-    # Below sm80 (one_token_only): grouped_mm cannot be captured, so up to GRAPH_MAX_SLOTS route.
+    # Below sm80 grouped_mm cannot be captured, so up to GRAPH_MAX_SLOTS route.
     assert R.bf16_routes(True, 4, 32, graph_step = True)
     assert R.bf16_routes(True, 16, 128, graph_step = True)
     assert not R.bf16_routes(True, 16, R.GRAPH_MAX_SLOTS + 1, graph_step = True)
-    # sm80+ keeps its measured cap: Triton grouped GEMM captures there.
+    # sm80+ keeps its cap: Triton grouped GEMM captures there.
     for rows, top_k in itertools.product((1, 4, 16), (2, 8)):
         slots = rows * top_k
         assert R.bf16_routes(False, rows, slots, graph_step = True) == (slots <= R.BF16_MAX_SLOTS)
@@ -126,7 +109,6 @@ def test_dense_graph_decode_selection(G, monkeypatch):
     assert not G._gpt_oss_dense_graph_decode(one)
     with S.graph_generate():
         assert G._gpt_oss_dense_graph_decode(one)
-        # Prefill and multi-token continuations keep flex.
         assert not G._gpt_oss_dense_graph_decode(many)
         assert not G._gpt_oss_dense_graph_decode(None)
         monkeypatch.setenv("UNSLOTH_GPT_OSS_GRAPH_DECODE_ATTENTION", "flex")
@@ -141,8 +123,7 @@ class _Attn(torch.nn.Module):
 
 
 def _reference(module, query, key, value, mask, scaling, kv_heads):
-    # transformers' gpt-oss eager attention with sinks (repeat_kv, logits + mask, sink column, fp32 softmax stored
-    # back in the logits dtype, sink dropped).
+    # Mirrors transformers' gpt-oss eager attention with sinks.
     groups = query.shape[1] // kv_heads
     k = key.repeat_interleave(groups, dim = 1)
     v = value.repeat_interleave(groups, dim = 1)
@@ -164,7 +145,7 @@ def test_decode_attention_matches_eager_sink_attention(G, dtype, bsz, heads, kv_
     k = torch.randn(bsz, kv_heads, kv_len, D, generator = g).to(dtype)
     v = torch.randn(bsz, kv_heads, kv_len, D, generator = g).to(dtype)
     sinks = torch.randn(heads, generator = g).to(dtype)
-    # Left padding + an unwritten static tail: per row visible keys, additive min-dtype mask.
+    # Left padding plus an unwritten static-cache tail.
     visible = torch.ones(bsz, kv_len, dtype = torch.bool)
     for b in range(bsz):
         visible[b, : b * 3] = False
@@ -181,7 +162,7 @@ def test_decode_attention_matches_eager_sink_attention(G, dtype, bsz, heads, kv_
 
 
 def test_decode_attention_trims_a_longer_cache_to_the_mask(G):
-    # Static caches can return more slots than the mask covers (_align_kv_to_mask): extra slots are dropped.
+    # Static caches can return more slots than the mask covers; extras are dropped.
     q = torch.randn(1, 4, 1, 8, dtype = torch.float64)
     k = torch.randn(1, 2, 20, 8, dtype = torch.float64)
     v = torch.randn(1, 2, 20, 8, dtype = torch.float64)
@@ -196,7 +177,7 @@ def _decode_mask(G, monkeypatch, mask_function, q_offset, kv_len = 300):
     pytest.importorskip("torch.nn.attention.flex_attention")
     from torch.nn.attention.flex_attention import create_block_mask
     import unsloth_zoo.flex_attention.utils as U
-    # CPU-only hosts leave the CUDA-sized flex helpers undefined; decode never calls this one.
+    # CPU-only hosts leave the CUDA-sized flex helpers undefined.
     monkeypatch.setattr(U, "compiled_create_block_mask",
                         lambda m, b, h, M, N, device = "cpu": create_block_mask(m, b, h, M, N, device = device),
                         raising = False)
@@ -242,8 +223,6 @@ def test_flex_graph_contract_refuses_tensor_closures_and_dense_mode(G, monkeypat
 
 
 def test_decode_attention_reads_per_head_masks(G):
-    # A caller-built [B, H, 1, L] mask (different visible keys per head) must match the eager formula,
-    # and shapes the grouped attention cannot read are left to the eager path.
     g = torch.Generator().manual_seed(7)
     bsz, heads, kv_heads, kv_len, D = 2, 8, 2, 40, 16
     q = torch.randn(bsz, heads, 1, D, generator = g, dtype = torch.float64)
@@ -266,7 +245,6 @@ def test_decode_attention_reads_per_head_masks(G):
 
 
 def test_decode_attention_per_head_mask_with_one_kv_head(G):
-    # Multi-query attention: one KV head, a [B, H, 1, L] mask with its own row per query head.
     g = torch.Generator().manual_seed(11)
     bsz, heads, kv_heads, kv_len, D = 2, 8, 1, 40, 16
     q = torch.randn(bsz, heads, 1, D, generator = g, dtype = torch.float64)
@@ -285,7 +263,6 @@ def test_decode_attention_per_head_mask_with_one_kv_head(G):
 
 
 def test_flex_graph_contract_names_the_mask_function(G, monkeypatch):
-    # Identity tells windows apart; a mask_function with non-scalar data publishes no contract.
     import functools
     from transformers.masking_utils import causal_mask_function, sliding_window_causal_mask_function
     monkeypatch.setenv("UNSLOTH_GPT_OSS_GRAPH_DECODE_ATTENTION", "flex")
@@ -313,7 +290,7 @@ def test_flex_graph_contract_names_the_mask_function(G, monkeypatch):
 
 @pytest.mark.parametrize("dtype,autocast", [(torch.float32, torch.bfloat16), (torch.bfloat16, torch.float16)])
 def test_decode_attention_keeps_its_dtype_under_autocast(G, dtype, autocast):
-    # The eager path writes the value matmul with out=, which autocast leaves alone: same dtype, same values.
+    # The eager path's out= matmul ignores autocast, so values must match exactly.
     g = torch.Generator().manual_seed(3)
     q = torch.randn(2, 8, 1, 16, generator = g).to(dtype)
     k = torch.randn(2, 2, 24, 16, generator = g).to(dtype)
@@ -325,7 +302,7 @@ def test_decode_attention_keeps_its_dtype_under_autocast(G, dtype, autocast):
     assert got.dtype == dtype
     torch.testing.assert_close(got, want, rtol = 0, atol = 0)
     if dtype == torch.bfloat16:
-        # Values past fp16's range stay finite (an fp16-autocast matmul would give inf).
+        # 70000 exceeds fp16's range; an fp16-autocast matmul would give inf.
         zq, zk = torch.zeros_like(q), torch.zeros_like(k)
         big = torch.full_like(v, 70000)
         with torch.autocast("cpu", dtype = autocast):
@@ -346,8 +323,6 @@ def _global_dict(b, h, q, kv):
 
 
 def test_flex_graph_contract_names_module_globals(G, monkeypatch):
-    # A mask_function reading module-level state: a scalar global is part of the identity (changing it changes
-    # the graph key), one holding anything else publishes no contract.
     monkeypatch.setenv("UNSLOTH_GPT_OSS_GRAPH_DECODE_ATTENTION", "flex")
     global WINDOW
     with S.graph_generate():
@@ -395,8 +370,6 @@ def _torch_attr_mask(b, h, q, kv):
 
 
 def test_flex_graph_contract_keys_module_and_class_attributes(G, monkeypatch):
-    # Module or class attributes read by the mask join the graph key; a non-scalar one publishes
-    # none.
     monkeypatch.setenv("UNSLOTH_GPT_OSS_GRAPH_DECODE_ATTENTION", "flex")
     with S.graph_generate():
         ident = lambda fn: getattr(_decode_mask(G, monkeypatch, fn, torch.tensor(140)), "_unsloth_mask_identity", None)
@@ -432,7 +405,7 @@ def test_flex_graph_contract_tells_same_line_lambdas_apart(G, monkeypatch):
 
 
 class _NoHostRead(torch.Tensor):
-    # A device offset stand-in: reading it on the host (a sync on CUDA, an error inside a capture) raises.
+    # Reading on the host is a sync on CUDA, or an error inside a capture.
     def __int__(self):
         raise AssertionError("kv_offset read on the host")
 
@@ -441,8 +414,6 @@ class _NoHostRead(torch.Tensor):
 
 
 def test_flex_mask_never_reads_a_tensor_kv_offset_on_the_host(G, monkeypatch):
-    # transformers passes an int kv_offset today (every cache layer's get_mask_sizes); a tensor one must not be
-    # turned into a host int to size the padding, and the mask must be the int offset's mask.
     from torch.nn.attention.flex_attention import create_block_mask, create_mask
     import unsloth_zoo.flex_attention.utils as U
     from transformers.masking_utils import causal_mask_function
@@ -460,7 +431,6 @@ def test_flex_mask_never_reads_a_tensor_kv_offset_on_the_host(G, monkeypatch):
 
 
 def _visible_through_blocks(block_mask, kv_len):
-    # What flex attends to: keys inside the listed blocks that mask_mod keeps.
     from torch.nn.attention.flex_attention import create_mask
     rows = block_mask.kv_num_blocks.shape[0]
     dense = create_mask(block_mask.mask_mod, rows, 1, 1, kv_len, device = "cpu")[:, 0, 0]
@@ -474,7 +444,7 @@ def _visible_through_blocks(block_mask, kv_len):
 
 @pytest.mark.parametrize("window", [None, 200])
 def test_flex_graph_contract_refill_moves_across_blocks(G, monkeypatch, window):
-    # Replay refills BlockMask tensors (block counts included); the mask must track the new blocks.
+    # Replay refills BlockMask tensors, block counts included.
     import copy
     from torch.nn.attention.flex_attention import _DEFAULT_SPARSE_BLOCK_SIZE as BLOCK
     from transformers.masking_utils import causal_mask_function, sliding_window_causal_mask_function
@@ -517,8 +487,6 @@ def test_flex_graph_contract_refill_moves_across_blocks(G, monkeypatch, window):
 
 
 def test_auto_graph_decode_falls_back_to_the_dense_mask(G, monkeypatch):
-    # "auto": stock masks go flex with a graph contract; a mask function the graph cannot key comes back as the
-    # dense eager mask, which the dense decode attention reads.
     from transformers.masking_utils import causal_mask_function, eager_mask
     monkeypatch.setenv("UNSLOTH_GPT_OSS_GRAPH_DECODE_ATTENTION", "auto")
     holder = {"w": 8}
@@ -551,7 +519,7 @@ def test_auto_graph_decode_falls_back_to_the_dense_mask(G, monkeypatch):
 
 
 def test_flex_graph_contract_keeps_its_shape_on_a_rolling_window(G, monkeypatch):
-    # Rolling window: closure tensors keep one shape; slot j maps to position kv_offset + j.
+    # Rolling window: slot j maps to position kv_offset + j.
     from torch.nn.attention.flex_attention import create_block_mask
     from transformers.masking_utils import sliding_window_causal_mask_function
     import unsloth_zoo.flex_attention.utils as U
@@ -600,7 +568,6 @@ def test_graph_decode_attention_default_follows_compute_capability(G, monkeypatc
         monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None, m = major: (m, 0))
         assert G._gpt_oss_graph_decode_attention() == expected
-        # An explicit setting always wins.
         monkeypatch.setenv("UNSLOTH_GPT_OSS_GRAPH_DECODE_ATTENTION", "dense")
         assert G._gpt_oss_graph_decode_attention() == "dense"
         monkeypatch.delenv("UNSLOTH_GPT_OSS_GRAPH_DECODE_ATTENTION")

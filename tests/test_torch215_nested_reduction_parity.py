@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""torch 2.15 turns Inductor's nested-reduction fusion on by default. It is the same fusion family as the
-2.10-2.14 mix-order reduction that wrote wrong trainable-norm gradients, so pin its numerics: compiled norm
-training blocks with the knob on must match the knob off and an fp64 eager reference, and the fusion must
-really fire on the norm + block-amax graph it targets (else the parity cases prove nothing)."""
+"""torch 2.15 enables nested-reduction fusion; its family wrote wrong norm gradients on 2.10-2.14."""
 
 import pytest
 import torch

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""An OOM in the GRPO packed (grad) forward caps the packed length rather than disabling packing for the run; the real grpo_accumulated_loss block runs on CPU."""
 
 import contextlib
 import inspect
@@ -57,7 +42,6 @@ class _Model(torch.nn.Module):
 
 
 class _OOMInVerifyModel(_Model):
-    """The packed forward succeeds; the first per-row verifier forward runs out of memory."""
 
     def __init__(self):
         super().__init__()
@@ -166,6 +150,24 @@ def test_oom_in_the_per_row_verifier_disables_packing(monkeypatch):
     assert getattr(model, "_unsloth_seq_packing_grad_unsafe_T", None) is None
 
 
+@pytest.mark.parametrize("diff, runs", [(None, True), (0.1, True), (1.0, False), (2.0, False)])
+def test_a_refused_first_batch_never_reaches_the_compiled_packed_forward(monkeypatch, diff, runs):
+    seen = []
+    packing = SimpleNamespace(first_packed_batch_diff = lambda model, rows, targets, score: seen.append((rows, targets)) or diff)
+    monkeypatch.setitem(sys.modules, "unsloth.utils.packing", packing)
+    model = _Model()
+    ns = _run(model, LONG)
+    rows, targets = seen[0]
+    assert [row.tolist() for row in rows] == [[3, 5, 7, 9, 11, 13], [2, 4, 6, 8, 10, 12, 14]]
+    assert targets == ns["_pack_ntgt_cpu"]
+    assert ns["_pack_use"] is runs and model.packed_calls == int(runs)
+    assert getattr(model, "_unsloth_seq_packing_grad_ok", None) is {None: True, 0.1: True, 1.0: None, 2.0: False}[diff]
+    calls = model.packed_calls
+    ns = _run(model, SHORT)
+    assert ns["_pack_use"] is (diff in (None, 0.1)) and len(seen) == (2 if diff == 1.0 else 1)
+    assert model.packed_calls == calls + int(runs)
+
+
 def test_oom_log_reports_the_cap_not_disabled(monkeypatch, capsys):
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     model = _Model(torch.cuda.OutOfMemoryError("CUDA out of memory"))
@@ -190,7 +192,6 @@ def test_capped_batch_skips_packing_prep(monkeypatch):
     assert ns["_pack_T"] == int((LONG != PAD_ID).sum())
     assert "_pack_flat_ids" not in ns
     assert "_pack_active" not in ns
-    # below the cap the prep runs as before
     ns = _run(model, SHORT)
     assert ns["_pack_flat_ids"].shape[1] == ns["_pack_T"]
     assert "_pack_active" in ns

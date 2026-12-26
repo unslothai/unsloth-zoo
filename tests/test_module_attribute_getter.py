@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Tests _get_module_attribute, the read side of the PR 1083 attribute walk that replaces the peft_utils eval of module
-paths; eval ran them as Python with globals in scope; eval kept as oracle; CPU-only, network-free"""
+"""eval ran module paths as Python; it is kept here as the oracle."""
 
 import pytest
 import torch
@@ -40,14 +39,12 @@ def _build_model():
     "lm_head.weight",
 ])
 def test_matches_the_old_eval(path):
-    """The walk must return exactly what `eval(f"model.{path}")` returned."""
     model = _build_model()
     reference = eval(f"model.{path}", {}, {"model": model})
     assert _get_module_attribute(model, path) is reference
 
 
 def test_empty_path_returns_the_root():
-    """`eval("model")` gave the model itself; the walk keeps that."""
     model = _build_model()
     assert _get_module_attribute(model, "") is model
 
@@ -58,7 +55,6 @@ def test_empty_path_returns_the_root():
     "model.layers.2.weight",
 ])
 def test_numeric_segments_resolve(path):
-    """`blocks.0.weight` is a syntax error for an attribute expression."""
     with pytest.raises(SyntaxError):
         compile(f"model.{path}", "<test>", "eval")
 
@@ -74,7 +70,6 @@ def test_numeric_segments_resolve(path):
     "model.__class__.__init__.__globals__['os']",
 ])
 def test_a_path_component_is_a_name_not_an_expression(path):
-    """Path components are looked up as attribute names, so no call, subscript or operator runs where eval would have run them; each path must raise."""
     model = _build_model()
     with pytest.raises((AttributeError, IndexError, KeyError, TypeError, ValueError)):
         _get_module_attribute(model, path)
@@ -103,8 +98,6 @@ def test_round_trip_with_the_setter(path):
     assert _get_module_attribute(model, path) is value
 
 
-# Bracket components, from the parallel review of PR #1108.
-
 def test_bracket_components_resolve_like_eval():
     """peft_utils rewrites .0. to [0]; name[0] must resolve or gradient checkpointing breaks."""
     import torch
@@ -129,7 +122,6 @@ def test_bracket_components_resolve_like_eval():
 
 
 def test_bracket_components_stay_a_name_and_index_walk():
-    """Only digits are accepted inside the brackets, so this is not an expression."""
     import torch
     from unsloth_zoo.empty_model import _get_module_attribute
 
@@ -144,7 +136,7 @@ def test_bracket_components_stay_a_name_and_index_walk():
 
 
 def test_a_unicode_named_submodule_resolves():
-    """Non-ASCII names like 层[0] must resolve; an ASCII-only pattern falls through to getattr."""
+    """An ASCII-only pattern would send names like 层[0] to getattr."""
     import torch
 
     class Block(torch.nn.Module):
@@ -163,7 +155,6 @@ def test_a_unicode_named_submodule_resolves():
     for path in ("层[0]", "层[1]", "层[0].weight"):
         oracle = eval("model." + path, {}, {"model": model})
         assert _get_module_attribute(model, path) is oracle, path
-    # The dotted-index spelling too, which eval could never parse at all.
     assert _get_module_attribute(model, "层.0") is model.层[0]
     for hostile in ("层[x]", "层[0+0]", "层[-1]", "层['a']"):
         try:

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Multi-line masked-shift `loss_fct(...)` (Qwen2-Audio, Granite Speech) gets pattern 3 fused CE."""
 
 import importlib
 import inspect
@@ -139,18 +124,17 @@ def test_installed_forwards_are_fused(module, cls):
     if "loss = loss_fct(\n" not in source:
         pytest.skip(f"{cls} does not use the multi-line call in this transformers")
     if "self.lm_head(" not in source:
-        # transformers 4.x takes the logits from the inner language model: nothing local to fuse.
+        # transformers 4.x takes logits from the inner model: nothing local to fuse.
         pytest.skip(f"{cls} has no local lm_head in this transformers")
     _, fused = _fused(source, cls)
     if "self.lm_head(" not in source:
-        # Inner-model logits (transformers 4.57, Qwen2-Audio 5.4-5.9): rewriter must decline.
         assert not fused, f"{cls} has no local lm_head call, yet its forward was rewritten"
     else:
         assert fused
 
 
 def test_inner_model_logits_are_not_fused():
-    # Qwen2-Audio 5.4 - 5.9 takes logits from the inner model: no local `hidden_states` to fuse.
+    # Qwen2-Audio 5.4-5.9 takes logits from the inner model.
     source = QWEN2_AUDIO.replace(
         "        hidden_states = outputs.last_hidden_state\n        logits = self.lm_head(hidden_states)\n",
         "        logits = outputs.logits\n",

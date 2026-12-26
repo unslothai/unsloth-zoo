@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 __all__ = [
     "convert_to_gguf",
@@ -44,6 +31,7 @@ import sys
 import os
 import time
 import functools
+import itertools
 import re
 import ast
 import requests
@@ -71,7 +59,7 @@ import psutil
 try:
     from .device_type import device_is_bf16_supported
 except (ImportError, NotImplementedError):
-    # ImportError when torch is absent, or NotImplementedError when get_device_type() runs at import on an unrecognised platform; then probe the platform.
+    # ImportError: torch is absent. NotImplementedError: get_device_type() does not recognise the platform.
     import platform as _platform
     _IS_APPLE_SILICON = (
         _platform.system() == "Darwin" and _platform.machine() == "arm64"
@@ -94,7 +82,7 @@ COMMANDS_NOT_FOUND = (
     "not found",
     "No such file or directory",
 )
-# Shell messages for a missing command; cmake's OpenMP and pthreads not found lines on a successful configure must not fail the build.
+# These must not match cmake's OpenMP or pthreads not found lines on a successful configure.
 SHELL_COMMAND_NOT_FOUND = (
     "command not found",
     ": not found",
@@ -148,7 +136,6 @@ PIP_MODULE_NOT_FOUND = (
     "modulenotfounderror: no module named 'pip'",
 )
 
-# Subset of llama.cpp targets chosen so the build is faster than with the full list.
 LLAMA_CPP_TARGETS = [
     "llama-quantize",
     "llama-cli",
@@ -161,12 +148,12 @@ _RUNNING_PIP = f'"{sys.executable}" -m pip'
 
 PIP_OPTIONS = [
     _RUNNING_PIP,  # Always prefer the running interpreter's pip
-    "uv pip", # Astral's uv
+    "uv pip",
     "pip",
     "pip3",
-    "python3 -m pip", # Python standalone installation
-    "py -m pip", # Windows
-    "poetry", # Poetry
+    "python3 -m pip",
+    "py -m pip",
+    "poetry",
 ]
 
 BAD_OUTCOMES = {
@@ -182,16 +169,14 @@ BAD_OUTCOMES = {
     "Failed "                    : "",
 }
 
-# Detection lives in disk_utils so unsloth and unsloth_zoo cannot drift apart; a KAGGLE_USERNAME exported for the Kaggle CLI must not look like a Kaggle kernel.
+# Detection lives in disk_utils so unsloth and unsloth_zoo cannot drift apart.
 try:
     from .disk_utils import (
         is_colab_environment as _is_colab_environment,
         is_kaggle_environment as _is_kaggle_environment,
     )
 except ImportError:
-    # Loaded as a standalone file with no package context, which is how the
-    # tests skip unsloth_zoo's import-time device detection. Load the sibling
-    # by path rather than duplicating it.
+    # Tests load this file standalone to skip unsloth_zoo's import-time device detection.
     import importlib.util as _importlib_util
     _disk_utils_spec = _importlib_util.spec_from_file_location(
         "_unsloth_zoo_disk_utils",
@@ -202,7 +187,7 @@ except ImportError:
     _is_colab_environment = _disk_utils.is_colab_environment
     _is_kaggle_environment = _disk_utils.is_kaggle_environment
 
-# Static scan of the converter we download and execute; vendored inside the package because pyproject excludes scripts/ from the wheel.
+# Vendored inside the package because pyproject excludes scripts/ from the wheel.
 try:
     from .converter_scan import (
         RE_ARGPARSE_DEFAULT,
@@ -212,7 +197,7 @@ try:
         warn_on_suspicious_converter,
     )
 except ImportError:
-    # Standalone file load with no package context, as above.
+    # Standalone file load with no package context.
     import importlib.util as _importlib_util
     _converter_scan_spec = _importlib_util.spec_from_file_location(
         "_unsloth_zoo_converter_scan",
@@ -230,16 +215,13 @@ IS_COLAB_ENVIRONMENT  = _is_colab_environment()
 IS_KAGGLE_ENVIRONMENT = _is_kaggle_environment()
 IS_WINDOWS = sys.platform == "win32"
 
-# Default llama.cpp location is ~/.unsloth/llama.cpp, overridable with UNSLOTH_LLAMA_CPP_PATH; not moved on Kaggle
-# because home sits on the same large overlay as /tmp, and only /kaggle/working is small.
+# Not moved on Kaggle: home sits on the same large overlay as /tmp, and only /kaggle/working is small.
 UNSLOTH_HOME = os.path.join(str(Path.home()), ".unsloth")
 LLAMA_CPP_DEFAULT_DIR = os.environ.get(
     "UNSLOTH_LLAMA_CPP_PATH",
     os.path.join(UNSLOTH_HOME, "llama.cpp"),
 )
 
-# Prebuilts and converter sources come only from unslothai/llama.cpp releases, sha256-verified
-# against llama-prebuilt-sha256.json. Tags are <upstream>-mix-<sha>, e.g. b11443-mix-d65395f.
 # Marker file distinguishes a prebuilt install from a corrupted source checkout.
 UNSLOTH_PREBUILT_INFO_FILENAME = "UNSLOTH_PREBUILT_INFO.json"
 LLAMA_CPP_FORK_REPO = "unslothai/llama.cpp"
@@ -251,8 +233,7 @@ LLAMA_CPP_SOURCE_TARBALL = (
 LLAMA_CPP_PREBUILT_MANIFEST_ASSET = "llama-prebuilt-manifest.json"
 LLAMA_CPP_PREBUILT_SHA256_ASSET = "llama-prebuilt-sha256.json"
 
-# Co-versioned converter sources keyed by immutable tag, so a hit needs no freshness check or network; never garbage
-# collected, since readers hold no lock and eviction could delete a tree a concurrent export imports from.
+# Staged converters are never garbage collected: readers hold no lock, so eviction could break a live export.
 UNSLOTH_CONVERTER_STAGE_FILENAME = "UNSLOTH_CONVERTER_STAGE.json"
 # Bump to re-stage entries written by an older unsloth_zoo.
 UNSLOTH_CONVERTER_STAGE_SCHEMA = 1
@@ -263,14 +244,11 @@ LLAMA_CPP_CONVERTER_CACHE_DIR = os.environ.get(
 
 
 def _converter_cache_root():
-    """Where staged converters live. Read at the call, not at import, so setting
-    UNSLOTH_LLAMA_CPP_CONVERTER_CACHE after `import unsloth` works, as the sibling
-    switches already promise."""
+    """Read at the call, so setting UNSLOTH_LLAMA_CPP_CONVERTER_CACHE after `import unsloth` works."""
     return os.environ.get(
         "UNSLOTH_LLAMA_CPP_CONVERTER_CACHE", "",
     ).strip() or LLAMA_CPP_CONVERTER_CACHE_DIR
-# conversion/ is required only when the entrypoint imports it (_staged_sources_are_complete), since pre-split revisions
-# legitimately have none; convert_lora_to_gguf.py is required so older cache entries re-stage for Studio adapter export.
+# conversion/ is not listed because pre-split revisions legitimately have none.
 _CONVERTER_STAGE_REQUIRED = (
     "convert_hf_to_gguf.py",
     "convert_lora_to_gguf.py",
@@ -282,25 +260,13 @@ _STAGE_DISABLED_VALUES = frozenset({"0", "OFF", "FALSE", "NO"})
 
 
 def _converter_staging_enabled():
-    """Whether the export path may stage co-versioned converter sources.
-
-    UNSLOTH_CONVERTER_STAGE=0 restores the lone-entrypoint download. Read at the
-    call, not at import. Prebuilt installs still hydrate their own converter."""
+    """UNSLOTH_CONVERTER_STAGE=0 restores the lone-entrypoint download; read at the call, not at import."""
     return os.environ.get("UNSLOTH_CONVERTER_STAGE", "1").strip().upper() \
         not in _STAGE_DISABLED_VALUES
 
 
 def _converter_network_allowed():
-    """Whether converter acquisition may touch the network.
-
-    Read at the call, not at import, so setting it after `import unsloth` works.
-
-    Unsloth's own switches only. HF_HUB_OFFLINE is deliberately NOT honoured: it is
-    documented as "no HTTP calls will be made to the Hugging Face Hub", and the
-    converter comes from GitHub, not the Hub. Treating it as a global network kill
-    switch stopped exports for people who set it for Hub reasons while having GitHub
-    access, and it silently disabled this repo's own converter download in any test
-    session that imported tests/_merge_e2e_helpers.py, which sets it process-wide."""
+    """HF_HUB_OFFLINE is deliberately not honoured: the converter comes from GitHub, not the Hub."""
     for name in ("UNSLOTH_LLAMA_CPP_OFFLINE", "UNSLOTH_OFFLINE"):
         if os.environ.get(name, "").strip().upper() in _OFFLINE_TRUE_VALUES:
             return False
@@ -308,12 +274,7 @@ def _converter_network_allowed():
 
 
 def _converter_stage_dir(repo, tag):
-    """Cache directory for one llama.cpp revision's converter sources.
-
-    repo/tag are untrusted, so both are sanitised to stay inside the cache root.
-    Sanitising is not injective (`v/a` and `v_a` both clean to `v_a`), and two
-    revisions sharing a directory means one gets deleted as a wreck under a live
-    reader, so the exact identity is digested into the name to restore it."""
+    """Sanitising is not injective, so a digest of the exact repo and tag keeps revisions apart."""
     def _safe(text):
         cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", str(text or "unknown"))
         # A leading dot would hide the entry; "." and ".." would escape it.
@@ -328,11 +289,7 @@ def _converter_stage_dir(repo, tag):
 
 
 def _resolve_local_convert_script():
-    """Return (abs_path, mtime_ns, size) for a local convert_hf_to_gguf.py if
-    UNSLOTH_LLAMA_CPP_SCRIPTS_DIR holds one, else None. mtime_ns/size are part
-    of the cache key so in-place updates are honored. An invalid env var raises
-    RuntimeError (an explicit pin fails closed rather than hitting the network).
-    """
+    """mtime_ns and size are cache key parts; an invalid UNSLOTH_LLAMA_CPP_SCRIPTS_DIR raises."""
     scripts_dir = os.environ.get("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR")
     if not scripts_dir:
         return None
@@ -362,15 +319,7 @@ def _resolve_local_convert_script():
 
 
 def _resolve_bundle_convert_script():
-    """Fallback when UNSLOTH_LLAMA_CPP_SCRIPTS_DIR is unset: a prebuilt llama.cpp
-    bundle ships convert_hf_to_gguf.py alongside its own conversion/ package, so
-    the two are co-versioned. Downloading the latest entrypoint instead runs it
-    against the bundle's older conversion/ModelBase and crashes (e.g. unexpected
-    target_model_dir kwarg). Prefer the bundle's converter when, and only when,
-    that paired conversion/ package is present. We require both __init__.py and
-    base.py, the same signal _detect_converter_layout uses, so selection and
-    layout detection never disagree. Returns (path, mtime_ns, size) or None
-    (monolith installs / trees without a paired conversion/ fall through)."""
+    """A newer downloaded entrypoint can crash against the bundle's older conversion/ package."""
     bundle_dir = LLAMA_CPP_DEFAULT_DIR
     if not bundle_dir or not os.path.isdir(bundle_dir):
         return None
@@ -396,17 +345,7 @@ pass
 
 
 def _resolve_monolith_bundle_convert_script(require_gguf_py = True):
-    """Last local resolver before the network: a pre-split install whose converter
-    carries its own model classes and needs no conversion/ package.
-
-    _resolve_bundle_convert_script refuses these because it cannot tell a genuine
-    monolith from a package install that lost its package; reading the entrypoint
-    settles it. Keeps that whole population offline.
-
-    `require_gguf_py`: without the sibling tree the converter's own
-    `sys.path.insert(1, __file__.parent / "gguf-py")` falls through to an unpinned
-    site-packages `gguf`, the very skew staging removes. The caller retries without
-    the demand only after staging failed, so such installs keep converting."""
+    """Without gguf-py beside it, the converter falls through to an unpinned site-packages gguf."""
     bundle_dir = LLAMA_CPP_DEFAULT_DIR
     if not bundle_dir or not os.path.isdir(bundle_dir):
         return None
@@ -416,11 +355,9 @@ def _resolve_monolith_bundle_convert_script(require_gguf_py = True):
             if not os.path.isfile(candidate):
                 continue
             if _entrypoint_needs_conversion_package(candidate):
-                # Package-era entrypoint without its package; `continue`, not `return`, since another filename in this directory may be a complete monolith.
+                # `continue`, not `return`: another filename in this directory may be a complete monolith.
                 continue
-            # Positive evidence, not just the absence of the import: a truncated
-            # converter also has no conversion import, and accepting it means
-            # staging never gets a chance to repair the install.
+            # A truncated converter also lacks the conversion import, so require registered architectures.
             try:
                 with open(candidate, "rb") as f: source = f.read()
             except OSError:
@@ -442,7 +379,7 @@ def _resolve_monolith_bundle_convert_script(require_gguf_py = True):
                     f"than self-contained."
                 )
                 continue
-            # Registrations alone are not enough: a file truncated after a complete registered class keeps them but still cannot be driven.
+            # A file truncated after a complete registered class keeps its registrations but cannot be driven.
             if not _CONVERTER_ADD_ARGUMENT_RE.search(source):
                 logger.info(
                     f"Unsloth: Ignoring {candidate}: it registers model architectures "
@@ -468,20 +405,13 @@ _GGUF_MODULE_SWAP_LOCK = threading.RLock()
 
 @contextlib.contextmanager
 def use_local_gguf(gguf_py_path = None):
-    """Context manager to temporarily use llama.cpp's local gguf-py
-
-    `gguf_py_path` defaults to the tree beside the default install. `convert_to_gguf`
-    passes the tree it resolved for the converter child, so a file is read back with
-    the same `gguf` that wrote it.
-
-    Only one swap runs at a time: see `_GGUF_MODULE_SWAP_LOCK`.
-    """
+    """Pass the converter child's gguf-py so a file is read back with the gguf that wrote it."""
     with _GGUF_MODULE_SWAP_LOCK:
         yield from _use_local_gguf(gguf_py_path)
 
 
 def _use_local_gguf(gguf_py_path):
-    """The swap itself, run under `_GGUF_MODULE_SWAP_LOCK`."""
+    """The caller must hold `_GGUF_MODULE_SWAP_LOCK`."""
     original_sys_path = sys.path.copy()
     original_modules = set(sys.modules.keys())
     if gguf_py_path is None:
@@ -495,7 +425,6 @@ def _use_local_gguf(gguf_py_path):
             # Insert at index 0 so this gguf-py beats the script dir at sys.path[0].
             sys.path.insert(0, gguf_py_path)
 
-            # Drop system gguf modules to force a reimport from gguf-py
             gguf_modules = [key for key in sys.modules.keys() if key.startswith('gguf')]
             for module in gguf_modules:
                 original_gguf_modules[module] = sys.modules[module]
@@ -530,11 +459,9 @@ def _auto_install_enabled() -> bool:
 
 
 def _stdin_is_usable() -> bool:
-    """Whether sys.stdin still refers to a live descriptor we could have read from."""
     try:
         os.fstat(sys.stdin.fileno())
     except Exception:
-        # None, closed, detached, or a wrapper with no real fd. All mean no one to ask.
         return False
     return True
 
@@ -551,8 +478,7 @@ def _sudo_prefix():
 def install_package(package, sudo = False, print_output = False, print_outputs = None, system_type = "debian"):
     # All Unsloth Zoo code licensed under LGPLv3
 
-    # Checked before the platform branch. The Windows arm returns early and the Colab
-    # and Kaggle paths skip the prompt, so an opt out placed any lower would miss them.
+    # Checked first: the Windows arm returns early, and Colab and Kaggle skip the prompt.
     if not _auto_install_enabled():
         raise RuntimeError(
             f"Unsloth: Installation of `{package}` was cancelled (UNSLOTH_AUTO_INSTALL=0)!\n"\
@@ -560,8 +486,7 @@ def install_package(package, sudo = False, print_output = False, print_outputs =
         )
 
     if IS_WINDOWS:
-        # Per-package winget config aligned with setup.ps1
-        # Each entry: (winget_id, extra_args_list)
+        # Keep aligned with setup.ps1; each entry is (winget_id, extra_args_list).
         WINGET_PACKAGES = {
             'git': ('Git.Git', []),
             'cmake': ('Kitware.CMake', []),
@@ -573,7 +498,6 @@ def install_package(package, sudo = False, print_output = False, print_outputs =
             'openssl': ('ShiningLight.OpenSSL.Dev', []),
         }
 
-        # Handle space-separated multi-package strings
         packages = package.strip().split()
         for pkg in packages:
             pkg_lower = pkg.lower()
@@ -619,49 +543,26 @@ def install_package(package, sudo = False, print_output = False, print_outputs =
         install_cmd = f"{_sudo_prefix() if sudo else ''}zypper --non-interactive install {package}"
     elif system_type == "gentoo":
         install_cmd = f"{_sudo_prefix() if sudo else ''}emerge --ask=n {package}"
-    else:  # Default to debian/apt-get
+    else:
         install_cmd = f"{_sudo_prefix() if sudo else ''}apt-get install {package} -y"
 
     print(f"Unsloth: Installing packages: {package}")
     if not (IS_COLAB_ENVIRONMENT or IS_KAGGLE_ENVIRONMENT):
-        # input() raises in non-interactive contexts. Under `docker run` without -i, or with
-        # stdin from /dev/null, this used to propagate through save_pretrained_gguf as
-        # `RuntimeError: Unsloth: GGUF conversion failed: EOF when reading a line`.
+        # Unhandled, `docker run` without -i ends in `GGUF conversion failed: EOF when reading a line`.
         try:
             acceptance = input(f"Missing system packages. We need to execute `{install_cmd}` - do you accept? Press ENTER. Type NO if not.")
         except (EOFError, RuntimeError, ValueError, OSError) as exception:
-            # A stdin closed AFTER interpreter start raises neither EOFError nor
-            # RuntimeError. Measured on CPython 3.13:
-            #   sys.stdin.close()  -> ValueError: I/O operation on closed file.
-            #   os.close(0)        -> OSError: [Errno 9] Bad file descriptor
-            #   sys.stdin = None   -> RuntimeError: lost sys.stdin
-            #   stdin=/dev/null    -> EOFError
-            # Daemon and process wrappers close fd 0, so without the first two a headless
-            # export still dies on the input() call this whole branch exists to survive.
-            # All four mean the same thing: there is no one to ask. The terminal check
-            # below still distinguishes Ctrl-D, and it holds for these too, since a closed
-            # sys.stdin makes isatty() raise and a closed fd 0 makes it return False.
-            #
-            # Each type is accepted only in the exact state that means "stdin is gone".
-            # An unrelated I/O error on a live stdin is not consent: EIO from a serial
-            # console, or a ValueError out of a custom stdin wrapper, must still propagate.
-            # CPython raises RuntimeError for a lost stdout or stderr too.
+            # `sys.stdin.close()` gives "I/O operation on closed file.", a closed fd 0 gives "Bad file descriptor".
             if isinstance(exception, RuntimeError) and sys.stdin is not None:
                 raise
-            # EBADF on its own is not enough. input() writes the prompt to stdout before
-            # it reads, so a closed fd 1 raises EBADF while fd 0 is open, non-tty and
-            # holding an unread answer. Reproduced on CPython: `python -u` with fd 1
-            # closed gives OSError(9) with sys.stdin.closed and isatty() both False.
-            # So ask stdin itself, not the errno.
+            # A closed fd 1 also raises EBADF, because input() writes the prompt first, so ask stdin itself.
             if isinstance(exception, OSError) and (
                 exception.errno != errno.EBADF or _stdin_is_usable()
             ):
                 raise
             if isinstance(exception, ValueError) and not getattr(sys.stdin, "closed", False):
                 raise
-            # EOFError on a terminal is Ctrl-D and still cancels. EOFError with no terminal
-            # means there was never anyone to ask, which is the same implicit ENTER the
-            # prompt already documents. A stdin whose isatty() raises counts as no terminal.
+            # EOFError on a terminal is Ctrl-D and cancels; without a terminal there is no one to ask.
             try:
                 _stdin_is_a_tty = sys.stdin is not None and sys.stdin.isatty()
             except Exception:
@@ -705,7 +606,6 @@ def do_we_need_sudo(system_type="debian"):
     if IS_WINDOWS:
         return False
 
-    # Check apt-get updating
     sudo = False
     print("Unsloth: Updating system package directories")
 
@@ -749,7 +649,6 @@ def do_we_need_sudo(system_type="debian"):
     if not sudo or os.geteuid() == 0:
         return False
 
-    # Update all package lists as well
     update_cmd_sudo = f"{_sudo_prefix()}{update_cmd}"
 
     start_time = time.time()
@@ -763,7 +662,6 @@ def do_we_need_sudo(system_type="debian"):
                 sp.terminate()
                 raise RuntimeError("[FAIL] Unsloth: You do not have internet connection!")
             elif time.time() - start_time >= 180:
-                # Failure if longer than 3 minutes
                 sp.terminate()
                 raise RuntimeError("[FAIL] Unsloth: You do not have internet connection!")
         pass
@@ -776,7 +674,6 @@ pass
 def check_pip():
     # All Unsloth Zoo code licensed under LGPLv3
     def _is_safe_candidate(pip):
-        # Guard against malformed or shell-injected candidates.
         if any(char in pip for char in (";", "|", "&", ">", "<", "`", "$", "\n", "\r")):
             return False
         try:
@@ -804,7 +701,7 @@ def check_pip():
     for pip in PIP_OPTIONS:
         if not _is_safe_candidate(pip):
             continue
-        # Probe uv pip with --help since it expects a subcommand; other candidates are probed with --version.
+        # uv pip expects a subcommand, so probe it with --help.
         probe_command = f"{pip} --help" if pip.startswith("uv pip") else f"{pip} --version"
         probe = subprocess.run(
             probe_command,
@@ -820,11 +717,9 @@ def check_pip():
         if _is_missing_command(output): continue
         if _is_missing_pip_module(output): continue
         if probe.returncode != 0: continue
-        # For non-uv candidates, require pip-like output to avoid selecting arbitrary commands.
         if not pip.startswith("uv pip") and "pip" not in output.lower():
             continue
-        # A bare `pip` / `python3 -m pip` on PATH can belong to another interpreter (the system
-        # Python from inside a uv venv, which has no pip): installing there never reaches us.
+        # A pip on PATH can belong to another interpreter, and installing there never reaches this one.
         if pip != _RUNNING_PIP and not pip.startswith("uv pip") and not _pip_is_for_running_python(output):
             continue
         return pip
@@ -879,6 +774,14 @@ def _pip_install_command(pip, packages):
 pass
 
 
+def _without_torch_matmul_tables(environ):
+    try:
+        from .rocm_gemm_tables import without_our_tables
+    except ImportError:  # loaded by file path (tests)
+        return dict(environ)
+    return without_our_tables(environ)
+
+
 def _utf8_child_env():
     # Python children write piped stdio in the ANSI code page on Windows; make them emit the UTF-8 we decode.
     return {**os.environ, "PYTHONIOENCODING": "utf-8"}
@@ -920,7 +823,6 @@ pass
 
 
 def try_execute_with_auto_install(command, sudo=False, print_output=False, print_outputs=None, cwd = None, system_type = "debian", ignore_deprecation = False):
-    """Try to execute a command, and if it fails due to missing package, try to install it"""
     try:
         try_execute(command, sudo, print_output, print_outputs, cwd, system_type, ignore_deprecation)
     except RuntimeError as e:
@@ -935,8 +837,7 @@ pass
 
 
 def _find_visual_studio():
-    """Detect VS Build Tools (aligned with setup.ps1 Find-VsBuildTools).
-    Returns (cmake_generator, vs_install_path) or (None, None)."""
+    """Keep aligned with setup.ps1 Find-VsBuildTools; returns (cmake_generator, vs_install_path)."""
     program_files = [
         os.environ.get('ProgramFiles', r'C:\Program Files'),
         os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'),
@@ -954,8 +855,7 @@ def _find_visual_studio():
 
 
 def _find_openssl_root():
-    """Find OpenSSL dev on Windows (aligned with setup.ps1 $OpenSslRoots).
-    Returns the root path or None."""
+    """Keep aligned with setup.ps1 $OpenSslRoots."""
     openssl_roots = [
         r'C:\Program Files\OpenSSL-Win64',
         r'C:\Program Files\OpenSSL',
@@ -968,7 +868,6 @@ def _find_openssl_root():
 
 
 def _find_lib_path(lib_name):
-    """Find a shared library path via gcc's linker search; abs path or None."""
     try:
         result = subprocess.run(
             ['gcc', f'-print-file-name={lib_name}'],
@@ -978,14 +877,12 @@ def _find_lib_path(lib_name):
         if os.path.isabs(path) and os.path.exists(path):
             return path
     except Exception as exc:
-        # Treat any error during probing as "library not found" but log for debugging purposes.
         logger.debug("Failed to locate shared library %r via gcc: %s", lib_name, exc)
     return None
 
 
 def _is_cmake_only_llama_cpp(llama_cpp_folder):
-    """True if llama.cpp's Makefile is the post-CMake-migration deprecation
-    stub (or missing entirely), so `make` cannot build it."""
+    """True if the Makefile is missing or a deprecation stub, so `make` cannot build llama.cpp."""
     makefile = os.path.join(llama_cpp_folder, "Makefile")
     if not os.path.exists(makefile):
         return True
@@ -998,15 +895,12 @@ def _is_cmake_only_llama_cpp(llama_cpp_folder):
     return "build system changed" in lowered or ("cmake" in lowered and "deprecated" in lowered)
 
 
-# llama.cpp downloads llama-server's prebuilt web UI from an HF bucket at build time (LLAMA_USE_PREBUILT_UI, default ON).
-# With it and LLAMA_BUILD_UI (npm, default OFF) both OFF, scripts/ui-assets.cmake builds without an embedded UI.
 # Trees predating these options only warn about an unused -D variable, so passing them is harmless.
 LLAMA_CPP_NO_UI_CMAKE_FLAGS = ("-DLLAMA_USE_PREBUILT_UI=OFF", "-DLLAMA_BUILD_UI=OFF")
-# Trees from the first HF bucket download (ggml-org/llama.cpp#22937) until the UI rename (#23064) spell them WEBUI.
+# Trees between ggml-org/llama.cpp#22937 and the UI rename (#23064) spell them WEBUI.
 LLAMA_CPP_NO_WEBUI_CMAKE_FLAGS = ("-DLLAMA_USE_PREBUILT_WEBUI=OFF", "-DLLAMA_BUILD_WEBUI=OFF")
 LLAMA_CPP_NO_UI_ENV = "UNSLOTH_LLAMA_CPP_NO_UI"
-# Errors raised by the UI asset step itself (CMake script error, Make / Ninja / MSBuild target failure), not the
-# "UI: download ... failed" status, which also prints on builds that fall back to no UI and fail elsewhere.
+# Must not match "UI: download ... failed", which also prints on builds that fail elsewhere.
 _LLAMA_CPP_UI_FAILURE_RE = re.compile(
     r"CMake Error at [^\n]*ui-assets\.cmake"
     r"|llama-ui-assets[^\n]*(?:error|failed)"
@@ -1022,8 +916,7 @@ def _llama_cpp_no_ui_env():
 
 
 def _llama_cpp_no_ui_requested():
-    """UI off unless UNSLOTH_LLAMA_CPP_NO_UI is 0 / false / no / off: nothing in Unsloth serves llama-server's own page,
-    and its configure-time download is a network step the build can fail on. Opting in keeps the one-retry fallback."""
+    """UI is off by default: its configure-time download is a network step the build can fail on."""
     return _llama_cpp_no_ui_env() not in ("0", "false", "no", "off")
 
 
@@ -1034,7 +927,6 @@ def _llama_cpp_no_ui_reason():
 
 
 def _llama_cpp_no_ui_flags(llama_cpp_folder):
-    """The flags that turn the UI off in this tree: the WEBUI spelling only where the top CMakeLists.txt still declares it."""
     try:
         with open(os.path.join(llama_cpp_folder, "CMakeLists.txt"), "r", encoding = "utf-8", errors = "ignore") as f:
             if "option(LLAMA_USE_PREBUILT_WEBUI" in f.read():
@@ -1054,14 +946,12 @@ def _llama_cpp_no_ui_notice(reason, flags = LLAMA_CPP_NO_UI_CMAKE_FLAGS):
 
 def check_llama_cpp(llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR):
     # All Unsloth Zoo code licensed under LGPLv3
-    # Check if the folder exists
     if not os.path.exists(llama_cpp_folder):
         raise RuntimeError(f"llama.cpp folder '{llama_cpp_folder}' does not exist")
 
     quantizer_location = None
     converter_location = None
 
-    # On Windows, binaries have .exe extension and live in build/bin/Release/
     if IS_WINDOWS:
         quantizer_names = ["llama-quantize.exe", "quantize.exe"]
         search_dirs = [
@@ -1072,7 +962,6 @@ def check_llama_cpp(llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR):
         quantizer_names = ["llama-quantize", "quantize"]
         search_dirs = [llama_cpp_folder]
 
-    # Check for quantizer binary
     for quantizer in quantizer_names:
         for search_dir in search_dirs:
             location = os.path.join(search_dir, quantizer)
@@ -1099,7 +988,6 @@ def check_llama_cpp(llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR):
     pass
 
     if quantizer_location is None:
-        # List what files are actually there for debugging
         import glob
         all_files = []
         for search_dir in search_dirs:
@@ -1110,7 +998,6 @@ def check_llama_cpp(llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR):
         )
     pass
 
-    # Check for converter script
     for converter in LLAMA_CPP_CONVERTER_FILENAMES:
         location = os.path.join(llama_cpp_folder, converter)
         if os.path.isfile(location):
@@ -1127,19 +1014,16 @@ pass
 
 
 def _is_safe_to_delete(path):
-    """Check if a path is safe to delete (must be under UNSLOTH_HOME or be a llama.cpp dir)."""
     try:
         real_path = os.path.realpath(path)
         real_home = os.path.realpath(UNSLOTH_HOME)
-        # Safe if under ~/.unsloth/
         if real_path.startswith(real_home + os.sep):
             return True
-        # Safe if it's the CWD-relative llama.cpp (backward-compat path)
+        # Backward-compatible CWD-relative llama.cpp path.
         cwd_llama = os.path.realpath(os.path.join(os.getcwd(), "llama.cpp"))
         if real_path == cwd_llama:
             return True
     except Exception as exc:
-        # On any unexpected error, treat the path as unsafe but log for debugging.
         logger.debug("Failed to check if path %r is safe to delete: %s", path, exc)
     return False
 
@@ -1164,14 +1048,67 @@ def _requests_get_with_retries(url, timeout = (10, 120), headers = None, stream 
             return response
         except requests.exceptions.RequestException as e:
             last_error = e
+            if _github_api_refused(url, e): break  # the quota resets hourly: seconds later is the same answer
             if attempt + 1 < max_attempts:
                 time.sleep(2 ** attempt)
     raise last_error
 
 
+def _github_api_refused(url, error):
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    return str(url).startswith("https://api.github.com/") and status in (403, 429)
+
+
+_RELEASE_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _release_tags_from_feed():
+    text = _requests_get_with_retries(f"{LLAMA_CPP_FORK_GIT_URL}/releases.atom", max_attempts = 2).text
+    # The feed does not list the releases of one build by date; <updated> is the API's published_at.
+    entries = re.findall(r"<id>tag:github\.com,\d+:Repository/\d+/([^<]+)</id>\s*<updated>([^<]+)</updated>", text)
+    entries.sort(key = lambda entry: entry[1], reverse = True)
+    return [t for t, _ in entries if "-mix-" in t and _RELEASE_TAG.fullmatch(t)]
+
+
+def _latest_release_tags_without_api():
+    """The releases feed does not mark the latest, so the releases/latest redirect goes first."""
+    try:
+        url = _requests_get_with_retries(f"{LLAMA_CPP_FORK_GIT_URL}/releases/latest", stream = True, max_attempts = 2).url
+        tag = url.partition("/releases/tag/")[2]
+        if _RELEASE_TAG.fullmatch(tag):
+            yield tag
+    except Exception as e:
+        logger.info("Unsloth: Could not read the %s releases page (%s).", LLAMA_CPP_FORK_REPO, e)
+    try:
+        yield from _release_tags_from_feed()
+    except Exception as e:
+        logger.info("Unsloth: Could not read the %s releases feed (%s).", LLAMA_CPP_FORK_REPO, e)
+
+
+def _release_assets_without_api(tag):
+    if not _RELEASE_TAG.fullmatch(tag or ""):
+        return None
+    base = f"{LLAMA_CPP_FORK_GIT_URL}/releases/download/{tag}"
+    try:
+        published = _requests_get_with_retries(f"{base}/{LLAMA_CPP_PREBUILT_SHA256_ASSET}", max_attempts = 2).json()
+        names = [n for n in published["artifacts"] if _RELEASE_TAG.fullmatch(n)]
+    except Exception as e:
+        logger.info("Unsloth: Could not read the assets of %s %s (%s).", LLAMA_CPP_FORK_REPO, tag, e)
+        return None
+    if not names:
+        return None
+    return {name: f"{base}/{name}" for name in names + [LLAMA_CPP_PREBUILT_SHA256_ASSET]}
+
+
+def _resolve_release_without_api(tag = None):
+    for candidate in itertools.islice([tag] if tag else _latest_release_tags_without_api(), 3):
+        assets = _release_assets_without_api(candidate)
+        if assets:
+            return candidate, assets
+    return None
+
+
 def _resolve_llama_cpp_release(releases_api = LLAMA_CPP_RELEASES_API):
-    """Return (tag, {asset_name: download_url}) for the UNSLOTH_LLAMA_TAG
-    pinned release or the latest one, or None when resolution fails."""
     tag = os.environ.get("UNSLOTH_LLAMA_TAG", "").strip()
     if tag and "-mix-" not in tag and releases_api == LLAMA_CPP_PUBLISHED_RELEASES_API:
         # A plain upstream pin (b11443) names the fork release built on it (b11443-mix-...).
@@ -1182,6 +1119,12 @@ def _resolve_llama_cpp_release(releases_api = LLAMA_CPP_RELEASES_API):
         assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", [])}
         return release["tag_name"], assets
     except Exception as e:
+        # Unauthenticated API calls are limited to 60 an hour per address, which Colab machines share.
+        if releases_api == LLAMA_CPP_PUBLISHED_RELEASES_API:
+            release = _resolve_release_without_api(tag)
+            if release is not None:
+                logger.info("Unsloth: Using llama.cpp release %s, found without the GitHub API (%s).", release[0], e)
+                return release
         logger.warning("Unsloth: Could not resolve a llama.cpp release (%s).", e)
         return None
 
@@ -1204,14 +1147,7 @@ _SHADOWING_INTEGRATED_GFX = frozenset(
 
 
 def _detect_gpu_target():
-    """Return ("cuda", sm, "cuda12"/"cuda13"/None) or ("rocm", "gfxNNNN")
-    from torch, or None when no GPU target is detectable.
-
-    The bundle serves every visible device, not just device 0. CUDA: sm is the minimum
-    visible SM, and a mixed host appends the sorted visible SMs as a 4th element so
-    _select_gpu_assets only offers bundles covering all of them. ROCm: the current
-    device's arch (a discrete card's when the current one is a shadowing iGPU) when every
-    discrete card shares its bundle family, else None (a source build, which _gpu_cmake_flags targets at every visible arch)."""
+    """Mixed CUDA hosts append the visible SMs as a 4th element; discrete ROCm cards of mixed families give None."""
     if torch is None:
         return None
     try:
@@ -1276,13 +1212,13 @@ def _gpu_cmake_flags(gpu_support):
         return [f"-DGGML_CUDA={gpu_support}"]
     if torch is None or not getattr(torch.version, "hip", None):
         return ["-DGGML_CUDA=ON"]
-    # Static libggml-hip.a is non-PIC (llama.cpp sets PIC only for BUILD_SHARED_LIBS): PIE link fails without this.
+    # llama.cpp builds static libggml-hip.a without PIC, so the PIE link fails without this.
     flags = ["-DGGML_HIP=ON", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"]
     rocm_path = os.environ.get("ROCM_PATH") or "/opt/rocm"
     hip_clang = os.path.join(rocm_path, "llvm", "bin", "clang")
     if os.path.exists(hip_clang):
         flags.append(f"-DCMAKE_HIP_COMPILER={hip_clang}")
-    # Every visible arch, not just device 0, so a mixed-arch host gets code objects for each card.
+    # Cover every visible arch so a mixed-arch host gets code objects for each card.
     targets = []
     try:
         count = torch.cuda.device_count() if torch.cuda.is_available() else 0
@@ -1302,12 +1238,7 @@ def _gpu_cmake_flags(gpu_support):
 
 
 def _select_gpu_assets(tag, assets, manifest, target = None):
-    """Ordered download attempts [(asset_name, url), ...] of unslothai/llama.cpp
-    GPU bundles for this host: narrowest CUDA coverage for the torch runtime
-    line first, that line's portable build next, then the other line; ROCm by
-    gfx family; macOS by the fork's Metal bundles. Empty list = compile.
-    target is the _detect_gpu_target() result; pass it to reuse an already-probed
-    value (the caller's gate probes it once), else it is detected here."""
+    """Attempts are ordered by preference; an empty list means compile from source."""
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64"): arch = "x64"
     elif machine in ("aarch64", "arm64"): arch = "arm64"
@@ -1384,10 +1315,7 @@ def _sha256_file(path):
 
 
 def _select_prebuilt_asset(tag, assets):
-    """Map this host to an upstream-style llama-{tag}-bin-* CPU archive name.
-    Kept for callers outside this module: _install_llama_cpp_prebuilt no longer
-    uses it, since prebuilts come only from the fork (_select_cpu_assets). Returns
-    (name, url) or None for unsupported platforms or releases missing the asset."""
+    """Kept for callers outside this module; _install_llama_cpp_prebuilt does not use it."""
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64"): arch = "x64"
     elif machine in ("aarch64", "arm64"): arch = "arm64"
@@ -1447,9 +1375,7 @@ def _cuda_bundle_major(asset_name):
 
 
 def _cuda_runtime_candidate_dirs():
-    """Directories that may hold the CUDA runtime + cuBLAS a fork CUDA bundle needs
-    but does not ship: PyTorch's NVIDIA wheels first (the runtime torch itself loads),
-    then CUDA toolkit installs."""
+    """PyTorch's NVIDIA wheels come first: that is the runtime torch itself loads."""
     import glob
     dirs = []
     for root in sys.path:
@@ -1466,9 +1392,7 @@ def _cuda_runtime_candidate_dirs():
 
 
 def _list_cuda_devices(install_folder):
-    """CUDA devices the installed llama.cpp itself sees (`--list-devices`), so a bundle
-    whose CUDA backend cannot load on this host (missing runtime, old driver) reads as
-    zero devices. Any failure to run the probe is also zero."""
+    """Asks llama.cpp itself, so a CUDA backend that cannot load on this host counts as zero devices."""
     for name in ("llama-cli", "llama-server", "llama-completion"):
         binary = os.path.join(install_folder, name)
         if not os.path.isfile(binary):
@@ -1485,10 +1409,7 @@ def _list_cuda_devices(install_folder):
 
 
 def _link_cuda_runtime(install_folder, major):
-    """Symlink libcudart / libcublas / libcublasLt .so.<major> next to the bundle's
-    libggml-cuda.so (RUNPATH $ORIGIN) when the dynamic loader cannot already find
-    them, so llama-cli / llama-server started from a shell load the CUDA backend
-    without LD_LIBRARY_PATH. Returns the link paths created."""
+    """Links beside libggml-cuda.so (RUNPATH $ORIGIN), so shell launches need no LD_LIBRARY_PATH."""
     created = []
     for lib in (f"libcudart.so.{major}", f"libcublas.so.{major}", f"libcublasLt.so.{major}"):
         link = os.path.join(install_folder, lib)
@@ -1507,11 +1428,7 @@ def _link_cuda_runtime(install_folder, major):
 
 
 def _enable_cuda_bundle(install_folder, asset_name, require_device = False):
-    """After staging a Linux fork CUDA bundle: confirm its CUDA backend sees a GPU,
-    linking the CUDA runtime in from PyTorch's wheels / the toolkit when that is what
-    is missing. require_device raises when no CUDA device shows up, so the caller
-    moves on to the next bundle (the CPU one) instead of keeping a CUDA build that
-    would silently run on the CPU."""
+    """require_device raises when no GPU shows up, so the caller tries the next bundle, not a silent CPU run."""
     major = _cuda_bundle_major(asset_name)
     if major is None or platform.system() != "Linux":
         return
@@ -1531,11 +1448,7 @@ def _enable_cuda_bundle(install_folder, asset_name, require_device = False):
 
 
 def _open_new_sibling(directory, mode):
-    """Create a uniquely named file in `directory` with `mode`, returning (fd, path).
-
-    Not mkstemp, which hardcodes 0600. os.open masks `mode` with the current umask,
-    so the umask is never read: reading it means setting it to 0 and back, which two
-    threads can interleave into leaving the process at 0 forever."""
+    """Not mkstemp, which hardcodes 0600; reading the umask to fix that up is not thread-safe."""
     for _ in range(_TEMP_NAME_ATTEMPTS):
         staged = os.path.join(
             directory, ".unsloth_tmp_" + binascii.hexlify(os.urandom(8)).decode(),
@@ -1548,10 +1461,7 @@ def _open_new_sibling(directory, mode):
 
 
 def _atomic_write_bytes(path, content):
-    """Write `content` to `path` so a concurrent reader never sees a partial file.
-
-    Sibling temp file plus os.replace gives a defined winner on POSIX and Windows;
-    the fsync means a crash cannot leave a truncated file under the real name."""
+    """A concurrent reader never sees a partial file; the fsync guards against truncation after a crash."""
     directory = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(directory, exist_ok = True)
     handle, staged = _open_new_sibling(directory, 0o666)
@@ -1560,8 +1470,7 @@ def _atomic_write_bytes(path, content):
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
-        # os.replace carries the temp file's mode over, so an existing destination
-        # keeps the mode it had rather than one a fresh create would give it.
+        # os.replace carries over the temp file's mode, so copy an existing destination's mode first.
         try:
             os.chmod(staged, os.stat(path).st_mode & 0o7777)
         except OSError:
@@ -1581,7 +1490,6 @@ def _download_archive(url, dest_path):
 
 
 def _extract_archive(archive_path, extract_dir):
-    """Extract a release .zip / .tar.gz, refusing path-escaping members."""
     real_root = os.path.realpath(extract_dir)
     def _escapes(target):
         try:
@@ -1596,8 +1504,7 @@ def _extract_archive(archive_path, extract_dir):
     def _check_tar_member(member):
         member_target = _check(member.name)
         if member.issym() or member.islnk():
-            # Hardlink targets are archive-relative (resolve from the root);
-            # symlink targets resolve from the link's own directory.
+            # Hardlink targets resolve from the archive root, symlink targets from the link's own directory.
             link_base = real_root if member.islnk() else os.path.dirname(member_target)
             link_target = member.linkname if os.path.isabs(member.linkname) else os.path.join(link_base, member.linkname)
             if _escapes(os.path.realpath(link_target)):
@@ -1615,10 +1522,7 @@ def _extract_archive(archive_path, extract_dir):
         # Catches link chains the upfront pass cannot; backported to 3.8.17+ / 3.11.4+.
         tar_kwargs = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
         with tarfile.open(archive_path, "r:gz") as archive:
-            # Validate every member (rejecting links whose targets escape) before
-            # extracting anything, so no escaping symlink is ever written for a
-            # later member to traverse through. extractall defers directory attrs
-            # until contents are written, which per-member extract would break.
+            # Validate every member before extracting any, so no escaping symlink is written for a later one to traverse.
             members = archive.getmembers()
             for member in members: _check_tar_member(member)
             if not tar_kwargs:
@@ -1634,8 +1538,6 @@ def _extract_archive(archive_path, extract_dir):
 
 
 def _single_extracted_root(extract_dir):
-    """Release archives nest contents under llama-{tag}/ (source tarballs
-    under llama.cpp-{tag}/); flat archives extract in place."""
     entries = [os.path.join(extract_dir, e) for e in os.listdir(extract_dir)]
     dirs = [e for e in entries if os.path.isdir(e)]
     if len(dirs) == 1 and len(entries) == 1:
@@ -1644,10 +1546,7 @@ def _single_extracted_root(extract_dir):
 
 
 def _place_prebuilt_binaries(extracted_root, install_folder):
-    """Copy executables + shared libs where check_llama_cpp/quantize_gguf
-    look: folder root on Linux/macOS (RPATH $ORIGIN needs libs as siblings),
-    build/bin/Release on Windows. ROCm bundles also carry hipblaslt/ and
-    rocblas/ Tensile kernel trees that must sit next to the libs."""
+    """RPATH $ORIGIN needs libs beside the binaries; ROCm's hipblaslt/ and rocblas/ must sit there too."""
     dest = os.path.join(install_folder, "build", "bin", "Release") if IS_WINDOWS else install_folder
     os.makedirs(dest, exist_ok = True)
     n_executables = 0
@@ -1670,16 +1569,11 @@ def _place_prebuilt_binaries(extracted_root, install_folder):
 
 
 def _fork_source_asset_name(tag):
-    """Name of the source archive every unslothai/llama.cpp release publishes."""
     return f"llama.cpp-source-{tag}.tar.gz"
 
 
 def _converter_source_url(tag, source_assets = None):
-    """URL of the unslothai/llama.cpp release asset carrying convert_hf_to_gguf.py,
-    convert_lora_to_gguf.py, conversion/ and gguf-py/ for one fork release tag.
-
-    The release's own asset URL when known, else the release download URL built
-    from the tag. Never an upstream archive: upstream publishes no digest for it."""
+    """Never an upstream archive: upstream publishes no digest for it."""
     fork_source_name = _fork_source_asset_name(tag)
     if source_assets and fork_source_name in source_assets:
         return source_assets[fork_source_name]
@@ -1687,7 +1581,6 @@ def _converter_source_url(tag, source_assets = None):
 
 
 def _published_source_sha256(checksums, tag):
-    """The sha256 llama-prebuilt-sha256.json publishes for this tag's source archive."""
     entry = (checksums or {}).get(_fork_source_asset_name(tag))
     if not isinstance(entry, dict):
         return None
@@ -1696,30 +1589,26 @@ def _published_source_sha256(checksums, tag):
 
 
 def _fork_release_source_assets(tag, source_assets = None):
-    """(asset map, checksum artifacts) of the unslothai/llama.cpp release `tag`.
-
-    Reuses source_assets when it names both the source archive and the sha256 list;
-    otherwise reads the release by tag. Raises on failure."""
     assets = dict(source_assets or {})
     if _fork_source_asset_name(tag) not in assets or LLAMA_CPP_PREBUILT_SHA256_ASSET not in assets:
-        release = _requests_get_with_retries(
-            f"{LLAMA_CPP_PUBLISHED_RELEASES_API}/tags/{tag}", headers = _github_auth_headers(),
-        ).json()
-        if not isinstance(release, dict) or release.get("draft"):
-            raise RuntimeError(f"Unsloth: {LLAMA_CPP_FORK_REPO} has no published release {tag}.")
-        assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", [])}
+        try:
+            release = _requests_get_with_retries(
+                f"{LLAMA_CPP_PUBLISHED_RELEASES_API}/tags/{tag}", headers = _github_auth_headers(),
+            ).json()
+        except Exception:
+            assets = _release_assets_without_api(tag)
+            if assets is None: raise
+        else:
+            if not isinstance(release, dict) or release.get("draft"):
+                raise RuntimeError(f"Unsloth: {LLAMA_CPP_FORK_REPO} has no published release {tag}.")
+            assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", [])}
     published = _fetch_release_json_asset(assets, LLAMA_CPP_PREBUILT_SHA256_ASSET) or {}
     artifacts = published.get("artifacts") if isinstance(published, dict) else None
     return assets, (artifacts if isinstance(artifacts, dict) else {})
 
 
 def _source_imports_conversion_package(entry_content_bytes):
-    """True iff this converter source imports the conversion/ package, in any spelling.
-
-    Parsed rather than substring-matched: `import conversion`, `import conversion
-    as c` and `from conversion.base import X` need the package just as much as
-    upstream's current `from conversion import (...)`. Falls back to the substring
-    on unparseable source so it is never silently downgraded to 'monolith'."""
+    """Parsed, not substring-matched, to catch every import spelling; unparseable source uses the substring."""
     try:
         tree = ast.parse(entry_content_bytes)
     except (SyntaxError, ValueError):
@@ -1727,7 +1616,7 @@ def _source_imports_conversion_package(entry_content_bytes):
                b"import conversion" in entry_content_bytes
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
-            # `level` is non-zero for `from . import x`; module is None for that.
+            # module is None for `from . import x`.
             root = (node.module or "").split(".")[0]
             if root == "conversion": return True
         elif isinstance(node, ast.Import):
@@ -1737,10 +1626,7 @@ def _source_imports_conversion_package(entry_content_bytes):
 
 
 def _entrypoint_needs_conversion_package(converter_path):
-    """True iff the entrypoint at this path imports the conversion/ package.
-
-    Read off the file: a pre-split revision is a self-contained monolith whose
-    staged tree legitimately has no conversion/."""
+    """A pre-split converter is a self-contained monolith that legitimately has no conversion/."""
     try:
         with open(converter_path, "rb") as f:
             return _source_imports_conversion_package(f.read())
@@ -1749,10 +1635,7 @@ def _entrypoint_needs_conversion_package(converter_path):
 
 
 def _staged_sources_are_complete(stage_dir):
-    """Whether stage_dir holds every tree this revision's converter needs.
-
-    Checked before publication and again on every cache probe, so a truncated or
-    hand-deleted entry is re-staged rather than served."""
+    """Also run on every cache probe, so a truncated or hand-deleted entry is re-staged."""
     for member in _CONVERTER_STAGE_REQUIRED:
         if not os.path.exists(os.path.join(stage_dir, member)):
             return False
@@ -1773,35 +1656,27 @@ def _staged_sources_are_complete(stage_dir):
         if not (os.path.isfile(os.path.join(conversion, "__init__.py")) and
                 os.path.isfile(os.path.join(conversion, "base.py"))):
             return False
-        # File presence is not enough: an entrypoint truncated after its
-        # `from conversion import (` line still carries that text and would be
-        # accepted, then stay a warm-cache hit forever while every export dies.
+        # An entrypoint truncated after its conversion import would otherwise stay a cache hit forever.
         try:
             ast.parse(source)
         except (SyntaxError, ValueError):
             return False
-        # Parsing is not enough either: `from conversion import ModelBase` alone
-        # parses. Require what the patcher requires, a CLI it can read flags from.
+        # A truncated file can still parse, so also require the CLI flags the patcher reads.
         return bool(_CONVERTER_ADD_ARGUMENT_RE.search(source))
-    # No conversion import, so this should be a pre-split monolith. An entrypoint
-    # truncated to nothing looks the same, and accepting it makes the damage
-    # permanent: a cache hit on every later export that staging never replaces.
+    # An entrypoint truncated to nothing also lacks the import; accepting it would cache the damage forever.
     text_archs, vision_archs = _extract_archs_from_monolith_source(source)
     if not (text_archs or vision_archs):
         return False
-    # Same flag requirement as the package branch: a truncation keeping a
-    # `@ModelBase.register` decorator still cannot be driven.
+    # A truncation that keeps a `@ModelBase.register` decorator still cannot be driven without flags.
     return bool(_CONVERTER_ADD_ARGUMENT_RE.search(source))
 
 
-# The patcher parses flags with this same parser.add_argument match and raises 'no arguments found' when it matches nothing.
+# The patcher matches flags with this same pattern and raises when it finds none.
 _CONVERTER_ADD_ARGUMENT_RE = re.compile(rb"parser\.add_argument\(")
 
 
 def _read_converter_stage_manifest(stage_dir):
-    """The stage manifest, or None when absent, unreadable, incomplete or written
-    by an older schema. `completed` is written last, so its absence is exactly the
-    signal that a previous attempt died part-way through."""
+    """None also when `completed` is missing, which means an earlier attempt died part-way."""
     try:
         with open(os.path.join(stage_dir, UNSLOTH_CONVERTER_STAGE_FILENAME), "r", encoding = "utf-8") as f:
             manifest = json.load(f)
@@ -1817,9 +1692,7 @@ def _read_converter_stage_manifest(stage_dir):
 
 
 def _is_inside_converter_cache(directory):
-    """Whether this directory sits under the converter cache root.
-
-    Containment alone does not make a directory ours: see _is_converter_stage_dir."""
+    """Containment alone does not make a directory ours: see _is_converter_stage_dir."""
     if not directory: return False
     try:
         root = os.path.realpath(_converter_cache_root())
@@ -1830,11 +1703,7 @@ def _is_inside_converter_cache(directory):
 
 
 def _is_converter_stage_dir(directory):
-    """Whether this directory is one of our own staged revisions.
-
-    Containment is not enough: the cache root is configurable, so a user's own
-    checkout can sit beneath it and must not be written into. Only we write the
-    stage manifest, so it is what identifies a stage."""
+    """A user's checkout can sit under the configurable cache root; only we write the stage manifest."""
     return (
         _is_inside_converter_cache(directory)
         and _read_converter_stage_manifest(directory) is not None
@@ -1842,12 +1711,7 @@ def _is_converter_stage_dir(directory):
 
 
 def _converter_stage_is_usable(stage_dir, repo = None, tag = None):
-    """A cache hit: complete manifest, the identity we asked for, AND every
-    required tree still on disk.
-
-    The identity check is not redundant with the directory name: sanitising can map
-    distinct tags onto one directory, so without comparing the manifest we would
-    serve one revision's sources under another's. A mismatch is a miss."""
+    """Compare repo and tag too: sanitising can map distinct tags onto one directory."""
     manifest = _read_converter_stage_manifest(stage_dir)
     if manifest is None: return False
     if repo is not None and manifest.get("repo") != repo: return False
@@ -1856,10 +1720,7 @@ def _converter_stage_is_usable(stage_dir, repo = None, tag = None):
 
 
 def _staged_converter_tag(converter_location):
-    """The llama.cpp tag a converter was staged from, or None when it was not staged.
-
-    The patched entrypoint is written beside the sources it imports, so the stage
-    manifest is its sibling."""
+    """The patched entrypoint is written beside its sources, so the stage manifest is its sibling."""
     if not converter_location:
         return None
     try:
@@ -1876,12 +1737,7 @@ def _staged_converter_tag(converter_location):
 
 
 def _incomplete_sources_remedy(llama_cpp_dir):
-    """What to actually do about an entrypoint with no conversion/ beside it.
-
-    UNSLOTH_LLAMA_CPP_SCRIPTS_DIR outranks UNSLOTH_LLAMA_CPP_CONVERTER_TAG, so when
-    that pin is what selected this directory, telling the user to set the tag sends
-    them to a knob the pin will keep overriding: they set it, nothing changes, and
-    the same sentence comes back. Name the knob that is actually in force."""
+    """UNSLOTH_LLAMA_CPP_SCRIPTS_DIR outranks the converter tag, so name whichever knob is in force."""
     pin = os.environ.get("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR", "").strip()
     if pin:
         try:
@@ -1906,14 +1762,7 @@ def _incomplete_sources_remedy(llama_cpp_dir):
 
 
 def _unsupported_arch_message(arch, converter_location):
-    """The message for an architecture the converter does not know.
-
-    Sources are pinned to a single revision, so an upstream-only architecture will
-    not convert until a release cuts. The remedy is the same whichever row of the
-    ladder answered, so it is always named; only the sentence identifying the
-    revision needs a staged converter, since an installed one carries no manifest.
-    Naming the revision but withholding the remedy would leave the population this
-    PR newly routes to an installed converter with no way out."""
+    """Always name the remedy; only a staged converter has a manifest that identifies its revision."""
     message = (
         f"Unsloth: llama.cpp GGUF conversion does not yet support "
         f"converting model types of `{arch}`."
@@ -1942,16 +1791,75 @@ def _unsupported_arch_message(arch, converter_location):
     )
 
 
+def _user_pinned_llama_cpp():
+    scripts_dir = os.environ.get("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR", "").strip()
+    if scripts_dir and os.path.abspath(os.path.expanduser(scripts_dir)) != _internal_scripts_dir_pin:
+        return True
+    return any(os.environ.get(n, "").strip() for n in ("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "UNSLOTH_LLAMA_TAG"))
+
+
+def _newer_converter_for(architecture, converter_location, supported_types = None):
+    """Never changes the install (Unsloth Studio may run from it); the newer converter is staged separately."""
+    if not architecture:
+        return None
+    if _converter_maps_architecture(converter_location, architecture) and (
+        not supported_types or architecture in supported_types
+    ):
+        return None
+    if _user_pinned_llama_cpp() or not _converter_staging_enabled() or not _converter_network_allowed():
+        return None
+    try:
+        tag = _latest_converter_release_tag("")
+        installed = _staged_converter_tag(converter_location) or \
+            _read_prebuilt_marker(os.path.dirname(os.path.abspath(converter_location)))[1]
+        if not tag or tag == installed:
+            return None
+        location, text_archs, vision_archs = _download_convert_hf_to_gguf(staged_tag = tag)
+    except Exception as e:
+        logger.warning("Unsloth: Could not get a newer GGUF converter for %s (%s).", architecture, e)
+        return None
+    if architecture not in (set(text_archs or ()) | set(vision_archs or ())):
+        return None
+    print(f"Unsloth: The installed llama.cpp cannot convert `{architecture}` yet. Using the converter of "
+          f"release {tag} for this export.")
+    return location, text_archs, vision_archs
+
+
+def _newer_quantizer(quantizer_location):
+    if (_user_pinned_llama_cpp() or _force_compile_requested()
+            or not _auto_install_enabled() or not _converter_network_allowed()):
+        return None
+    try:
+        release = _resolve_llama_cpp_release(LLAMA_CPP_PUBLISHED_RELEASES_API)
+        if release is None:
+            return None
+        tag, assets = release
+        folder = os.path.join(_converter_cache_root(), f"llama-quantize-{tag}")
+        if os.path.abspath(quantizer_location).startswith(os.path.abspath(folder) + os.sep):
+            return None
+        try:
+            return check_llama_cpp(llama_cpp_folder = folder)[0]
+        except Exception:
+            pass
+        manifest = _fetch_release_json_asset(assets, LLAMA_CPP_PREBUILT_MANIFEST_ASSET)
+        checksums = (_fetch_release_json_asset(assets, LLAMA_CPP_PREBUILT_SHA256_ASSET) or {}).get("artifacts", {})
+        for name, url in _select_cpu_assets(tag, assets, manifest):
+            sha256 = (checksums.get(name) or {}).get("sha256")
+            if not sha256:
+                continue
+            print(f"Unsloth: The installed llama-quantize is too old for this model. Downloading the one of "
+                  f"release {tag}.")
+            return _stage_prebuilt_install(
+                folder, tag, name, url, expected_sha256 = sha256, source_assets = assets, checksums = checksums,
+            )[0]
+    except Exception as e:
+        logger.warning("Unsloth: Could not get a newer llama-quantize (%s).", e)
+    return None
+
+
 def _extract_converter_sources_into(tag, dest_folder, source_assets = None, archive_dir = None,
                                     checksums = None):
-    """Download the unslothai/llama.cpp source archive for `tag` and copy the
-    converter trees into dest_folder. Returns the archive's sha256. Raises when the
-    archive cannot be verified or does not carry the converter.
-
-    These are the files the converter subprocess executes, so the archive must match
-    the sha256 its release publishes in llama-prebuilt-sha256.json. When the caller
-    has no digest for it, the release's own list is fetched; a release publishing
-    none is refused rather than trusted."""
+    """The converter subprocess executes these files, so a release publishing no sha256 is refused."""
     fork_source_name = _fork_source_asset_name(tag)
     expected_sha256 = _published_source_sha256(checksums, tag)
     if not expected_sha256:
@@ -2001,17 +1909,7 @@ def _extract_converter_sources_into(tag, dest_folder, source_assets = None, arch
 
 
 def _stage_converter_sources(tag, repo = LLAMA_CPP_FORK_REPO, source_assets = None):
-    """Return a directory holding convert_hf_to_gguf.py, convert_lora_to_gguf.py,
-    conversion/ and gguf-py/ all taken from the same unslothai/llama.cpp release, or
-    None when that is impossible. `tag` is a fork release tag; `repo` only names the
-    cache entry, the sources always come from the fork release's verified archive.
-
-    Transactional: probe, acquire into a private staging directory, validate,
-    write `completed` LAST, publish by moving the directory into place. An
-    interrupted attempt therefore leaves something that fails the probe.
-
-    No lock: entries are keyed on an immutable tag, so two processes staging the
-    same tag produce equivalent trees and whichever publishes first wins."""
+    """No lock: entries are keyed on an immutable tag, so whichever process publishes first wins."""
     if not tag:
         return None
     stage_dir = _converter_stage_dir(repo, tag)
@@ -2027,13 +1925,10 @@ def _stage_converter_sources(tag, repo = LLAMA_CPP_FORK_REPO, source_assets = No
         return None
 
     parent_dir = os.path.dirname(stage_dir) or "."
-    # Its own try: an unwritable cache root is a staging MISS returning None, not an
-    # exception that would fail an export working today. It cannot live in the main
-    # try, whose `finally` removes `staging`, which a failed mkdtemp never bound.
+    # Own try: an unwritable cache returns None, and the main `finally` needs `staging` to be bound.
     try:
         os.makedirs(parent_dir, exist_ok = True)
-        # Beside the destination so publication is a same-filesystem move, and
-        # private to this process so cleanup can never touch a live entry.
+        # Beside the destination so publishing is a same-filesystem move; private so cleanup is safe.
         staging = tempfile.mkdtemp(prefix = ".llama_cpp_converter_", dir = parent_dir)
     except OSError as e:
         logger.warning(
@@ -2066,25 +1961,19 @@ def _stage_converter_sources(tag, repo = LLAMA_CPP_FORK_REPO, source_assets = No
             json.dumps(manifest, indent = 2).encode("utf-8"),
         )
         if os.path.exists(stage_dir) and not _converter_stage_is_usable(stage_dir, repo = repo, tag = tag):
-            # A wreck from an attempt that died mid-publish blocks its own
-            # replacement forever, so move it into our private staging dir for the
-            # `finally` to dispose of, rather than deleting a tree in place.
+            # A wreck from an interrupted publish would block its replacement forever, so move it into staging.
             try:
                 if _converter_stage_is_usable(stage_dir, repo = repo, tag = tag):
                     raise _StageRepairedByAnother()
                 superseded = os.path.join(staging, "superseded")
-                # os.rename, not shutil.move: taking the entry must be one atomic
-                # step so nothing can be half moved.
+                # os.rename, not shutil.move: taking the entry must be one atomic step.
                 os.rename(stage_dir, superseded)
-                # Re-check AFTER the move: a process publishing a valid replacement
-                # in between leaves us holding ITS tree, which `finally` would delete
-                # under its live export. Put a valid one straight back and adopt it.
+                # Re-check after the move: we may hold a valid tree another process just published, so put it back.
                 if _converter_stage_is_usable(superseded, repo = repo, tag = tag):
                     try:
                         os.rename(superseded, stage_dir)
                     except OSError:
-                        # A third process published into the name; same revision, so
-                        # ours is redundant.
+                        # A third process published into the name; its revision matches, so ours is redundant.
                         pass
                     raise _StageRepairedByAnother()
             except _StageRepairedByAnother:
@@ -2094,9 +1983,7 @@ def _stage_converter_sources(tag, repo = LLAMA_CPP_FORK_REPO, source_assets = No
                 pass
         if not os.path.exists(stage_dir):
             try:
-                # os.rename, not shutil.move: move onto an EXISTING directory nests
-                # the source inside it silently, while rename raises, which is the
-                # signal the loser needs.
+                # os.rename, not shutil.move, which would silently nest the source inside an existing directory.
                 os.rename(staged_sources, stage_dir)
             except OSError as exc:
                 # Another process published first; same revision, so take its tree.
@@ -2116,8 +2003,7 @@ def _stage_converter_sources(tag, repo = LLAMA_CPP_FORK_REPO, source_assets = No
         )
         return None
     finally:
-        # Only the private staging directory: published entries are never collected,
-        # since readers hold no lock that would make that safe.
+        # Published entries are never collected, since readers hold no lock that would make that safe.
         shutil.rmtree(staging, ignore_errors = True)
 
 
@@ -2131,11 +2017,7 @@ def _unusable_prebuilt_marker(marker, why):
 
 
 def _read_prebuilt_marker(install_folder):
-    """The prebuilt marker's (repo, tag), or (None, None), so the converter can be
-    staged from the same revision as the quantizer it will feed.
-
-    A present-but-unusable marker is announced, not collapsed into the absent case:
-    falling through stages the latest release, abandoning the binary match."""
+    """An unusable marker is announced, since falling through abandons the match with the binaries."""
     marker = os.path.join(install_folder, UNSLOTH_PREBUILT_INFO_FILENAME)
     try:
         with open(marker, "r", encoding = "utf-8") as f:
@@ -2164,15 +2046,11 @@ _FORK_RELEASE_PAGES = 100
 
 
 def _upstream_tag_of(fork_tag):
-    """b11443 for b11443-mix-d65395f: fork release tags are <upstream_tag>-mix-<sha>,
-    the same upstream_tag each release's llama-prebuilt-sha256.json records."""
+    """Fork release tags are <upstream_tag>-mix-<sha>."""
     return fork_tag.split("-mix-")[0]
 
 
 def _staged_fork_release_tag_for(upstream_tag):
-    """Newest fork release tag for upstream_tag already staged in the converter cache.
-
-    The offline answer: no network, so only revisions on disk can be named."""
     root = _converter_cache_root()
     try:
         entries = os.listdir(root)
@@ -2195,12 +2073,7 @@ def _staged_fork_release_tag_for(upstream_tag):
 
 
 def _fork_release_tag_for(tag):
-    """The unslothai/llama.cpp release tag that serves `tag`, or None.
-
-    A fork tag (contains -mix-) is its own answer. A plain upstream tag such as
-    b9999 maps to the newest published (non-draft, non-prerelease) fork release built
-    on it; None when the fork never released on that upstream tag. Positive answers
-    are memoized; offline, only revisions already staged in the cache are named."""
+    """Newest published fork release built on upstream `tag`; a fork (-mix-) tag is its own answer, else None."""
     tag = (tag or "").strip()
     if not tag:
         return None
@@ -2236,6 +2109,11 @@ def _fork_release_tag_for(tag):
                 break
     except Exception as e:
         logger.warning("Unsloth: Could not list %s releases (%s).", LLAMA_CPP_FORK_REPO, e)
+        if not found:
+            try:
+                found = next((t for t in _release_tags_from_feed() if _upstream_tag_of(t) == tag), None)
+            except Exception:
+                pass
         return found or _staged_fork_release_tag_for(tag)
     if found:
         _FORK_RELEASE_TAGS[tag] = found
@@ -2246,18 +2124,12 @@ _CONVERTER_RELEASE_TAGS = {}
 
 
 def _latest_converter_release_tag(_llama_tag_pin):
-    """The unslothai/llama.cpp release tag a fresh install would get, memoized for
-    the process. The releases/latest endpoint never returns a draft or prerelease.
-
-    Otherwise a warm cache still pays a releases API round-trip per export.
-    UNSLOTH_LLAMA_TAG is the cache key, not read inside, so changing the pin
-    mid-process still re-resolves."""
+    """Memoized per UNSLOTH_LLAMA_TAG pin, so changing the pin mid-process re-resolves."""
     if _llama_tag_pin in _CONVERTER_RELEASE_TAGS:
         return _CONVERTER_RELEASE_TAGS[_llama_tag_pin]
     release = _resolve_llama_cpp_release(LLAMA_CPP_PUBLISHED_RELEASES_API)
     if release is None:
-        # Failures are NOT remembered: a tag is immutable, but a failed lookup only
-        # describes the network a second ago.
+        # Failures are not memoized: a failed lookup may only be a passing network error.
         return None
     _CONVERTER_RELEASE_TAGS[_llama_tag_pin] = release[0]
     return release[0]
@@ -2267,25 +2139,7 @@ _latest_converter_release_tag.cache_clear = _CONVERTER_RELEASE_TAGS.clear
 
 
 def _resolve_converter_revision(llama_cpp_dir):
-    """Which unslothai/llama.cpp release the converter sources should come from, as
-    (repo, tag), or (None, None) when the answer is "whatever is already on disk".
-    The repo is always unslothai/llama.cpp: converter sources are never fetched from
-    upstream.
-
-    Precedence, highest first:
-
-      1. UNSLOTH_LLAMA_CPP_CONVERTER_TAG, the explicit escape hatch for an
-         architecture newer than the installed release. A fork tag
-         (b11443-mix-d65395f) is used as is; a plain upstream tag (b11443) maps to
-         the newest fork release built on it. No such release resolves to
-         (None, None), and the caller then fails the export naming the pin.
-      2. UNSLOTH_PREBUILT_INFO.json, so the converter matches the binaries that
-         will quantize its output. A marker left by an older install of an upstream
-         ggml-org prebuilt maps its tag the same way, else falls through to 3.
-      3. the latest fork release, which is the revision a fresh install would get.
-
-    UNSLOTH_LLAMA_CPP_SCRIPTS_DIR is NOT a row: that explicit pin is authoritative
-    and its caller returns before reaching here."""
+    """Env pin, then prebuilt marker, then latest; (None, None) means use the disk copy, or fail if a pin was set."""
     pinned = os.environ.get("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "").strip()
     if pinned:
         fork_tag = _fork_release_tag_for(pinned)
@@ -2311,8 +2165,7 @@ def _resolve_converter_revision(llama_cpp_dir):
         )
     llama_tag_pin = os.environ.get("UNSLOTH_LLAMA_TAG", "").strip()
     if not _converter_network_allowed():
-        # A revision this process already resolved is a local fact, so a process
-        # switched offline after staging can still find its own warm cache.
+        # A process switched off from the network after staging can still find its own warm cache.
         memoized = _CONVERTER_RELEASE_TAGS.get(llama_tag_pin)
         if memoized:
             return LLAMA_CPP_FORK_REPO, memoized
@@ -2324,12 +2177,7 @@ def _resolve_converter_revision(llama_cpp_dir):
 
 
 def _hydrate_converter_sources(tag, install_folder, source_assets = None, checksums = None):
-    """Copy convert_hf_to_gguf.py, conversion/ and gguf-py/ from the same-tag
-    source tarball so check_llama_cpp and the converter machinery work
-    without a git checkout, and tensor mappings match the binaries.
-
-    Shares _extract_converter_sources_into with the export-time staging cache so the
-    two cannot drift on which trees count as "the converter" or on mix-tag resolution."""
+    """Copies the same-tag converter sources, so no git checkout is needed and tensor mappings match the binaries."""
     _extract_converter_sources_into(
         tag, install_folder, source_assets = source_assets,
         archive_dir = os.path.dirname(install_folder) or ".",
@@ -2353,14 +2201,10 @@ def _write_prebuilt_marker(install_folder, tag, asset_name, repo = LLAMA_CPP_FOR
 
 
 def _stage_prebuilt_install(llama_cpp_folder, tag, asset_name, asset_url, expected_sha256 = None, repo = LLAMA_CPP_FORK_REPO, source_assets = None, checksums = None, require_cuda_device = False):
-    """Download one prebuilt asset, verify, hydrate, validate in staging,
-    then activate into llama_cpp_folder. Raises on any failure. source_assets is
-    the release's asset map, used so the converter sources hydrate from the fork's
-    own source tarball for "mix" tags (see _hydrate_converter_sources).
-    require_cuda_device: a Linux CUDA bundle must see a CUDA device (_enable_cuda_bundle)."""
+    """Raises on any failure; require_cuda_device means a Linux CUDA bundle must see a CUDA device."""
     parent_dir = os.path.dirname(llama_cpp_folder) or "."
     os.makedirs(parent_dir, exist_ok = True)
-    # Stage next to the target so activation is an atomic same-filesystem move, and validate before touching the real folder.
+    # Stage next to the target so activation is a same-filesystem move.
     staging = tempfile.mkdtemp(prefix = ".llama_cpp_prebuilt_", dir = parent_dir)
     try:
         archive_path = os.path.join(staging, asset_name)
@@ -2385,8 +2229,7 @@ def _stage_prebuilt_install(llama_cpp_folder, tag, asset_name, asset_url, expect
         if not os.path.exists(llama_cpp_folder):
             shutil.move(staged_install, llama_cpp_folder)
         else:
-            # Folder exists with broken or missing binaries: merge into it rather than deleting a tree the user may own.
-            # symlinks=True keeps _link_cuda_runtime's links as links (copy2 placed no other symlinks).
+            # Merge, as the user may own this tree; symlinks=True keeps _link_cuda_runtime's links as links.
             shutil.copytree(staged_install, llama_cpp_folder, dirs_exist_ok = True, symlinks = True)
         return check_llama_cpp(llama_cpp_folder = llama_cpp_folder)
     finally:
@@ -2404,12 +2247,9 @@ def _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_out
     caller compiles from source as before."""
     try:
         is_darwin = platform.system() == "Darwin"
-        # Each attempt carries its own (repo, tag, checksums, source_assets) so
-        # staging verifies the right sha256 and hydrates the converter from the
-        # matching source. (repo, asset_name) dedups the macOS bundle, which both
-        # fork selectors return.
+        # Each attempt carries its own checksums and source_assets, so staging verifies and hydrates from its release.
         attempts = []          # [(repo, tag, checksums, source_assets, name, url, needs_cuda), ...]
-        seen = set()           # {(repo, asset_name)}
+        seen = set()
 
         def _extend(repo, tag, checksums, source_assets, selected, needs_cuda = False):
             for asset_name, asset_url in selected:
@@ -2427,27 +2267,17 @@ def _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_out
             manifest = _fetch_release_json_asset(fork_assets, LLAMA_CPP_PREBUILT_MANIFEST_ASSET)
             fork_checksums = _fetch_release_json_asset(fork_assets, LLAMA_CPP_PREBUILT_SHA256_ASSET) or {}
             fork_checksums = fork_checksums.get("artifacts", {})
-            # 1: GPU bundle, only with a usable GPU target (or macOS Metal).
-            # Probe the GPU target once and reuse it inside _select_gpu_assets.
             is_linux = platform.system() == "Linux"
             gpu_target = _detect_gpu_target() if (not is_darwin and (gpu_support or is_linux)) else None
             if gpu_support and (is_darwin or gpu_target is not None):
                 _extend(fork_repo, fork_tag, fork_checksums, fork_assets,
                         _select_gpu_assets(fork_tag, fork_assets, manifest, target = gpu_target))
             elif is_linux and gpu_target is not None and gpu_target[0] == "cuda":
-                # 1b: a CPU-oriented install (GGUF export) on a Linux CUDA host. The CUDA
-                # bundle ships the same llama-quantize plus llama-cli / llama-server that
-                # then offload with -ngl; the CPU bundle only computes on the CPU. Kept only
-                # if its CUDA backend sees a GPU here, else the CPU bundle below is next.
+                # The CUDA bundle also ships llama-quantize, and its llama-cli can offload; kept only if it sees a GPU.
                 _extend(fork_repo, fork_tag, fork_checksums, fork_assets,
                         _select_gpu_assets(fork_tag, fork_assets, manifest, target = gpu_target),
                         needs_cuda = True)
-            # 2: CPU bundle -- the final prebuilt fallback for CPU-oriented
-            # installs. Skipped for an explicit GPU request so a failed GPU
-            # prebuilt compiles a GPU-enabled build (the pre-prebuilt behavior)
-            # rather than silently landing on a CPU-only prebuilt. macOS export
-            # passes gpu_support=False and still gets the right archive: on Darwin
-            # the CPU selector returns the same universal macOS/Metal bundle.
+            # Skipped for an explicit GPU request, so a failed GPU prebuilt compiles a GPU build, not a CPU-only one.
             if not gpu_support:
                 _extend(fork_repo, fork_tag, fork_checksums, fork_assets,
                         _select_cpu_assets(fork_tag, fork_assets, manifest))
@@ -2486,17 +2316,13 @@ def _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_out
         return None
 
 
-# The source build's last resort when no release source can be placed: the fork's default branch.
+# Last resort of the source build when no release source can be placed.
 LLAMA_CPP_FORK_GIT_URL = f"https://github.com/{LLAMA_CPP_FORK_REPO}"
-# UNSLOTH_LLAMA_TAG pin -> (tag, assets) of the release the prebuilt install resolved, so a source build that
-# follows a failed prebuilt compiles that same release.
+# UNSLOTH_LLAMA_TAG pin -> (tag, assets), so a source build after a failed prebuilt compiles that release.
 _PREBUILT_RESOLVED_RELEASE = {}
 
 
 def _source_build_release():
-    """(tag, assets) of the unslothai/llama.cpp release a source build compiles: the one the prebuilt install
-    resolved in this process, else resolved the same way now (UNSLOTH_LLAMA_TAG, else the latest). None when no
-    release resolves."""
     pin = os.environ.get("UNSLOTH_LLAMA_TAG", "").strip()
     if pin in _PREBUILT_RESOLVED_RELEASE:
         return _PREBUILT_RESOLVED_RELEASE[pin]
@@ -2504,13 +2330,7 @@ def _source_build_release():
 
 
 def _install_fork_release_source(llama_cpp_folder):
-    """Place the unslothai/llama.cpp release's source tree at llama_cpp_folder for a source build. Returns the tag,
-    or None with nothing written.
-
-    The tree comes from the release's llama.cpp-source-<tag>.tar.gz, verified against the sha256 the release
-    publishes: the upstream base plus the merged pins that its prebuilt binaries and converter were built from. The
-    fork's git tags mark its scripts branch, not that merged tree, so a `git clone --branch <tag>` would compile
-    something else."""
+    """Uses the release's source tarball: the fork's git tags mark its scripts branch, not the merged tree."""
     if os.path.exists(llama_cpp_folder):
         try:
             if os.listdir(llama_cpp_folder): return None
@@ -2549,11 +2369,14 @@ def _install_fork_release_source(llama_cpp_folder):
     return tag
 
 
+def _force_compile_requested():
+    return os.environ.get("UNSLOTH_LLAMA_FORCE_COMPILE", "0").lower() in ("1", "true", "yes", "on")
+
+
 def _maybe_install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_output = False):
-    """Gate for the prebuilt path; UNSLOTH_LLAMA_FORCE_COMPILE=1 always
-    compiles. No exception ever propagates to install_llama_cpp."""
+    """No exception ever propagates to install_llama_cpp."""
     try:
-        if os.environ.get("UNSLOTH_LLAMA_FORCE_COMPILE", "0").lower() in ("1", "true", "yes", "on"):
+        if _force_compile_requested():
             return None
         return _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = gpu_support, print_output = print_output)
     except Exception as e:
@@ -2576,7 +2399,7 @@ pass
 
 
 def _with_granite_layer_types_patch(install):
-    """LoRA export runs convert_lora_to_gguf.py straight from the installed folder, without _download_convert_hf_to_gguf."""
+    """LoRA export runs convert_lora_to_gguf.py from the installed folder, without _download_convert_hf_to_gguf."""
     @functools.wraps(install)
     def wrapped(llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR, *args, **kwargs):
         result = install(llama_cpp_folder, *args, **kwargs)
@@ -2595,7 +2418,6 @@ def install_llama_cpp(
     just_clone_repo = False,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
-    # Installs llama.cpp
     quantizer = None
     converter = None
 
@@ -2605,10 +2427,9 @@ def install_llama_cpp(
     needs_build = False
     needs_wipe  = False
 
-    # Ensure ~/.unsloth/ exists before we try to use it
     os.makedirs(UNSLOTH_HOME, exist_ok=True)
 
-    # C3: Backward compat -- if using the new default location but CWD has a working ./llama.cpp, use it
+    # Backward compatibility: a working ./llama.cpp in the CWD is used over the new default location.
     cwd_llama_cpp = os.path.join(os.getcwd(), "llama.cpp")
     if (
         llama_cpp_folder == LLAMA_CPP_DEFAULT_DIR
@@ -2623,28 +2444,22 @@ def install_llama_cpp(
             )
             return q, c
         except Exception:
-            pass  # CWD copy is broken, proceed with default location
+            pass
 
     if os.path.exists(llama_cpp_folder):
-        # Repo integrity check -- a source checkout has src/ggml/common; a
-        # prebuilt install instead carries the UNSLOTH_PREBUILT_INFO.json marker
+        # A source checkout has src/ggml/common; a prebuilt install carries the marker file.
         required_dirs = ['src', 'ggml', 'common']
         is_source_checkout = all(os.path.isdir(os.path.join(llama_cpp_folder, d)) for d in required_dirs)
         is_prebuilt_install = os.path.isfile(os.path.join(llama_cpp_folder, UNSLOTH_PREBUILT_INFO_FILENAME))
         if not (is_source_checkout or is_prebuilt_install):
             print("Unsloth: llama.cpp repo appears corrupted (missing src/ggml/common) - will re-clone")
-            # Deleting is part of installing, so it waits for the opt-out check below.
-            # `llama_cpp_folder` can be a custom path holding the user's own files, and
-            # wiping it only to then report that installation was declined would be the
-            # worst of both outcomes.
+            # Deletion waits for the opt-out check below: a custom path may hold the user's own files.
             needs_wipe = True
             needs_clone = True
             needs_build = True
         else:
-            # Repo is intact -- check for existing binaries
             try:
                 quantizer, converter = check_llama_cpp(llama_cpp_folder=llama_cpp_folder)
-                # C2: If binaries work, use them directly (no auto-update)
                 print(f"Unsloth: llama.cpp found at `{llama_cpp_folder}` -- using existing install.")
                 return quantizer, converter
             except Exception:
@@ -2663,12 +2478,7 @@ def install_llama_cpp(
         needs_build = True
     pass
 
-    # Everything below this point installs something: the prebuilt download, the clone, and
-    # do_we_need_sudo, which probes by RUNNING `apt-get update -y` / `pacman -Sy` / a yum
-    # check-update and then retrying under sudo. Checking the opt-out only inside
-    # install_package left all of that reachable, so UNSLOTH_AUTO_INSTALL=0 still fetched and
-    # activated a prebuilt llama.cpp, and still ran a package-manager update as root.
-    # An existing install is unaffected: that returns above without reaching here.
+    # Check the opt-out before anything below: even do_we_need_sudo runs package-manager updates, maybe under sudo.
     if (needs_build or needs_clone) and not _auto_install_enabled():
         raise RuntimeError(
             "Unsloth: llama.cpp is not installed and automatic installation was declined "
@@ -2677,7 +2487,6 @@ def install_llama_cpp(
         )
 
     if needs_wipe:
-        # C4: Only delete if the path is safe
         if _is_safe_to_delete(llama_cpp_folder):
             shutil.rmtree(llama_cpp_folder)
         else:
@@ -2686,8 +2495,6 @@ def install_llama_cpp(
                 f"Please manually remove or fix it."
             )
 
-    # Prefer official prebuilt binaries before any source-build work
-    # (no system package installs, no clone, no compile).
     if needs_build and not just_clone_repo:
         prebuilt = _maybe_install_llama_cpp_prebuilt(
             llama_cpp_folder,
@@ -2711,19 +2518,21 @@ def install_llama_cpp(
         print(f"Unsloth: Will attempt to install missing system packages.")
         install_package(packages_to_install, sudo, system_type = system_type)
 
-    # Clone repo if needed
     if needs_clone:
         parent_dir = os.path.dirname(llama_cpp_folder)
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)
-        # Always unslothai/llama.cpp: the source of the release a prebuilt install would use, else the fork's
-        # default branch.
         source_tag = _install_fork_release_source(llama_cpp_folder)
         if source_tag is not None:
             print(f"Unsloth: Using the {LLAMA_CPP_FORK_REPO} {source_tag} source.")
         else:
+            print(
+                f"Unsloth: No {LLAMA_CPP_FORK_REPO} release could be downloaded, so its default branch is cloned and "
+                f"built instead. That branch can be older than the releases: exporting a new model may fail with "
+                f"'Model ... is not supported'. If it does, check the connection to github.com or set GH_TOKEN, "
+                f"move `{llama_cpp_folder}` away and export again."
+            )
             print(f"Unsloth: Cloning {LLAMA_CPP_FORK_REPO}...")
-            # H2: Quote path to handle spaces in directory names
             quoted_folder = shlex.quote(llama_cpp_folder) if not IS_WINDOWS else f'"{llama_cpp_folder}"'
             try_execute_with_auto_install(
                 f"git clone {LLAMA_CPP_FORK_GIT_URL} {quoted_folder}",
@@ -2733,7 +2542,6 @@ def install_llama_cpp(
 
     pip = check_pip()
 
-    # Install Python packages (only if not already satisfied)
     try_execute(_pip_install_command(pip, "gguf protobuf sentencepiece mistral_common"), **kwargs)
     if just_clone_repo: return llama_cpp_folder
 
@@ -2745,19 +2553,17 @@ def install_llama_cpp(
     build_success = False
     build_errors = []
 
-    # Check for Colab / Kaggle, and deduct some CPUs to conserve memory
+    # Leave one CPU free on Colab / Kaggle to conserve memory.
     cpu_count = psutil.cpu_count() or 1
     if IS_COLAB_ENVIRONMENT or IS_KAGGLE_ENVIRONMENT:
         cpu_count = cpu_count - 1
         cpu_count = max(cpu_count, 1)
 
     if IS_WINDOWS:
-        # Windows: cmake-only build with Visual Studio generator
-        # Aligned with setup.ps1 Phase 4 build logic
+        # Keep aligned with the setup.ps1 Phase 4 build logic.
         try:
             build_dir = os.path.join(llama_cpp_folder, "build")
 
-            # Detect Visual Studio generator
             cmake_generator, vs_install_path = _find_visual_studio()
 
             if not cmake_generator:
@@ -2767,7 +2573,6 @@ def install_llama_cpp(
                     '--override "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --wait"'
                 )
 
-            # cmake configure
             cmake_args = [
                 "cmake", "-S", llama_cpp_folder, "-B", build_dir,
                 "-G", cmake_generator,
@@ -2778,7 +2583,7 @@ def install_llama_cpp(
             if vs_install_path:
                 cmake_args.append(f"-DCMAKE_GENERATOR_INSTANCE={vs_install_path}")
 
-            # Check for OpenSSL (enables HTTPS for llama-server)
+            # OpenSSL enables HTTPS for llama-server.
             openssl_root = _find_openssl_root()
             if openssl_root:
                 cmake_args.extend([
@@ -2786,7 +2591,6 @@ def install_llama_cpp(
                     "-DLLAMA_OPENSSL=ON",  # Defined in common/CMakeLists.txt
                 ])
 
-            # cmake build
             build_cmd = [
                 "cmake", "--build", build_dir, "--config", "Release",
                 f"-j{cpu_count}", "--target",
@@ -2798,7 +2602,6 @@ def install_llama_cpp(
             while True:
                 configure_args = cmake_args + (no_ui_flags if no_ui else [])
                 try:
-                    # Clean up any partial build
                     if os.path.exists(build_dir):
                         shutil.rmtree(build_dir)
 
@@ -2836,9 +2639,7 @@ def install_llama_cpp(
             build_errors.append(f"Windows cmake build failed: {str(e)}")
 
     else:
-        # Linux/macOS: Try make first, then cmake. Modern llama.cpp Makefiles
-        # are CMake migration stubs; skip make there so the misleading
-        # "Build system changed" error never surfaces (unslothai/unsloth#5832).
+        # Modern llama.cpp Makefiles are CMake migration stubs, so make is skipped there (unslothai/unsloth#5832).
         try_make = not _is_cmake_only_llama_cpp(llama_cpp_folder)
         if try_make:
             try:
@@ -2853,16 +2654,10 @@ def install_llama_cpp(
         elif print_output:
             print("CMake-only llama.cpp checkout detected; skipping make...")
         if not build_success:
-            # Use cmake instead
             try:
-                # Clean up any partial build
                 try_execute(f"rm -rf build", cwd = llama_cpp_folder, **kwargs)
 
-                # Build cmake configure command with library detection.
-                # Set CMAKE_BUILD_TYPE=Release at configure time: on single-config
-                # generators (Unix Makefiles / Ninja on Linux/macOS) the build
-                # step's `--config Release` is ignored, so without this the
-                # binaries are built unoptimized.
+                # Single-config generators ignore `--config Release`, so without CMAKE_BUILD_TYPE the build is unoptimized.
                 cmake_configure = (
                     "cmake . -B build "
                     "-DCMAKE_BUILD_TYPE=Release "
@@ -2879,7 +2674,6 @@ def install_llama_cpp(
                         f" -DOpenMP_gomp_LIBRARY={gomp_path}"
                     )
 
-                # Detect OpenSSL library paths
                 ssl_path = _find_lib_path('libssl.so')
                 crypto_path = _find_lib_path('libcrypto.so')
                 if ssl_path and crypto_path:
@@ -2896,8 +2690,7 @@ def install_llama_cpp(
                     try:
                         if no_ui:
                             try_execute(f"rm -rf build", cwd = llama_cpp_folder, **kwargs)
-                        # LLAMA_CURL is deprecated upstream (ggml-org/llama.cpp#18791),
-                        # so we pass ignore_deprecation=True to handle any deprecation warnings.
+                        # LLAMA_CURL is deprecated upstream (ggml-org/llama.cpp#18791), so deprecation warnings are ignored.
                         try_execute(
                             cmake_configure + ("".join(" " + flag for flag in no_ui_flags) if no_ui else ""),
                             cwd = llama_cpp_folder,
@@ -2919,16 +2712,13 @@ def install_llama_cpp(
                         build_errors.append(f"CMake build with web UI failed: {str(e)}")
                         no_ui = True
                         _llama_cpp_no_ui_notice("llama.cpp web UI asset download failed; retrying the build once without it", no_ui_flags)
-                # Move compiled objects to main folder.
-                # Remove only the target binaries first to avoid
-                # "same file" errors when symlinks point into build/bin/.
+                # Remove the target binaries first: symlinks into build/bin/ cause "same file" errors.
                 try_execute(
                     "rm -f " + " ".join(llama_cpp_targets) + " && cp build/bin/llama-* .",
                     cwd = llama_cpp_folder,
                     **kwargs
                 )
                 build_success = True
-                # Remove build folder
                 try_execute(f"rm -rf build", cwd = llama_cpp_folder, **kwargs)
                 if print_output: print("Successfully built with cmake")
             except Exception as e:
@@ -2941,7 +2731,6 @@ def install_llama_cpp(
         error_msg += "".join(print_outputs)
         raise RuntimeError(error_msg)
 
-    # Check if it installed correctly
     try:
         quantizer, converter = check_llama_cpp(llama_cpp_folder)
         print(f"Unsloth: Successfully installed llama.cpp!")
@@ -2955,12 +2744,7 @@ pass
 
 
 def _extract_archs_from_monolith_source(source_bytes):
-    """Read (text_archs, vision_archs) out of a monolithic convert_hf_to_gguf.py.
-
-    Parsed, not imported: the file is downloaded from llama.cpp master at
-    runtime, so importing it would execute whatever the download contained.
-    Mirrors _extract_dict_keys_from_conversion_init for the package layout.
-    """
+    """Parsed, not imported: the file is downloaded at runtime, so importing it would execute its contents."""
     try:
         tree = ast.parse(source_bytes)
     except Exception:
@@ -2970,7 +2754,6 @@ def _extract_archs_from_monolith_source(source_bytes):
     vision_archs = set()
 
     def _is_register_call(node):
-        # Matches ModelBase.register(...) / Model.register(...) / <X>.register(...)
         return (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -3004,7 +2787,6 @@ def _extract_archs_from_monolith_source(source_bytes):
         for keyword in call_node.keywords:
             if keyword.arg != "model_type": continue
             value = keyword.value
-            # model_type=ModelType.MMPROJ, or a bare MMPROJ / "mmproj"
             name = None
             if isinstance(value, ast.Attribute): name = value.attr
             elif isinstance(value, ast.Name): name = value.id
@@ -3026,8 +2808,7 @@ def _extract_archs_from_monolith_source(source_bytes):
             if _is_mmproj(node, decorator): vision_archs.update(names)
             else: text_archs.update(names)
 
-    # A converter may seed `_model_classes` literally instead of decorating. The
-    # import path saw those entries, so harvest them rather than report nothing.
+    # A converter may seed `_model_classes` literally instead of decorating.
     def _bucket_for(key_node):
         name = None
         if   isinstance(key_node, ast.Attribute): name = key_node.attr
@@ -3059,13 +2840,13 @@ pass
 
 _UNSLOTH_BRANDING_MARKER = b"# UNSLOTH_BRANDING_APPLIED"
 
-# Idempotency marker for the monolith branding patch, which edits the in-memory entrypoint and so cannot add a marker comment of its own.
+# Idempotency marker for the monolith branding patch, which adds no marker comment of its own.
 _UNSLOTH_BRANDING_LINE = b"self.metadata.quantized_by = 'Unsloth'"
 
 _GGUF_GUARD_LINE = b"except AttributeError: gguf."
 # Anchored on the except half, since `try: gguf.X` also matches the reference scan.
 _GGUF_GUARD_PATTERN = re.compile(rb"except AttributeError: gguf\.([\.A-Z_0-9]{3,}) = None")
-# Matches the whole guard so the reference scan can run with previous guards stripped; otherwise it finds gguf.X inside its own guards and re-guards every name.
+# Strips previous guards before the reference scan, which would otherwise re-guard every name.
 _GGUF_GUARD_BLOCK_PATTERN = re.compile(
     rb"try: gguf\.[\.A-Z_0-9]{3,}\r?\n?except AttributeError: gguf\.[\.A-Z_0-9]{3,} = None\r?\n?"
 )
@@ -3076,52 +2857,47 @@ _BRANDING_PATTERN = re.compile(
 
 
 def _get_llama_cpp_dir(local_script_info):
-    """Directory holding the converter being patched: UNSLOTH_LLAMA_CPP_SCRIPTS_DIR
-    when set, else ~/.unsloth/llama.cpp. Single anchor for layout detection,
-    branding patch, Qwen check, and sibling-info cache key."""
     if local_script_info is not None:
         return os.path.dirname(local_script_info[0])
     return LLAMA_CPP_DEFAULT_DIR
 pass
 
 
-# Enough to cover the package a converter imports without walking a tree an
-# attacker chooses the size of. Measured against llama.cpp master: conversion/
-# holds 94 modules today, so the original 64 refused the real package on every
-# export and, under UNSLOTH_CONVERTER_SCAN_STRICT, refused the export itself.
-# A cap below the thing it is meant to read is not a safety margin.
+# Must stay above the size of llama.cpp's conversion/ package, or strict mode refuses every export.
 MAX_CONVERSION_PACKAGE_FILES = 256
-# Caps traversal: empty dirs skip the file cap, and a huge tree was walked on every export.
+# Caps traversal, since empty directories never count towards the file cap.
 MAX_CONVERSION_PACKAGE_ENTRIES = 4096
-# And a bound on how many places get that allowance. Every root directory became
-# a location of its own, with no limit on how many there could be, so a tree with
-# thousands of top-level directories multiplied the per-location budget by
-# thousands. llama.cpp master has about twenty. Crossing this is not reported
-# separately: a root that wide trips the root location's own entry budget, which
-# already says the tree is too big to read.
+# Bounds how many locations get the per-location budgets.
 MAX_SCAN_LOCATIONS = 64
 
-# Keying on this self-generated converter made each cache miss rewrite it and miss again; exclude it by exact name only
-# where written, since a prefix match let a conversion/ module skip both the scan and the key, and a clean __init__.py
-# could then import and run it.
+# Skip this generated file by exact name, only in the folder it is written to: a prefix could hide a module.
 GENERATED_CONVERTER_NAME = "unsloth_convert_hf_to_gguf.py"
 
-# Not read whole: past MAX_MODULE_BYTES a module can't be judged; a huge one exhausted memory.
+# Bounds memory: a module past MAX_MODULE_BYTES is not read whole.
 MAX_MODULE_BYTES = 8 * 1024 * 1024
 MODULE_READ_CHUNK = 1024 * 1024
 
-# Scans conversion/ and gguf-py/gguf: gguf-py comes from the same undigested tarball and is put on sys.path, so scanning
-# only conversion/ let a payload run, strict mode included.
+# gguf-py comes from the same unverified tarball and is put on sys.path, so it is scanned too.
 IMPORTED_PACKAGE_SUBDIRS = ("conversion", "gguf-py/gguf")
 
-# The directories that end up on sys.path: the converter's own, which Python puts
-# at index 0 for the subprocess, and gguf-py, which the entrypoint inserts itself.
-# Anything directly under either is importable by its own name.
+# Directories on the converter's sys.path: anything directly under either is importable by name.
 IMPORT_ROOTS = (".", "gguf-py")
-# Packages imported by name; only in these is a native file a Python module rather than one of the prebuilt bundle's runtime libraries.
+# Only in these packages is a native file a Python module rather than a prebuilt bundle's runtime library.
 NAMED_IMPORT_PACKAGES = frozenset(IMPORTED_PACKAGE_SUBDIRS)
 
-# Files Python executes that a source scan cannot read: native extensions are dlopened, and a .pyc with no source beside it runs as a sourceless import.
+# gguf-py's command line tools: a finding counts only if something the converter runs can load it.
+GGUF_TOOLS_PREFIX = "scripts/"
+# Always count: Unsloth's decision model export imports gguf_new_metadata, which runs __init__.py too.
+GGUF_TOOLS_UNSLOTH_IMPORTS = frozenset(("__init__.py", "gguf_new_metadata.py"))
+# Names that run or import code picked by a value, which could be any file unless the value is readable.
+CODE_LOADER_NAMES = frozenset((
+    "__import__", "import_module", "spec_from_file_location", "SourceFileLoader",
+    "exec_module", "load_module", "runpy", "pkgutil", "imp",
+    "exec", "eval", "compile", "builtins", "__builtins__",
+    "__path__", "_gcd_import", "get_code", "marshal", "pydoc", "runsource", "subprocess",
+))
+
+# Python executes these but a source scan cannot read them.
 NATIVE_MODULE_SUFFIXES = (".so", ".pyd", ".dll", ".dylib")
 BYTECODE_SUFFIXES = (".pyc", ".pyo")
 COLLECTED_MODULE_SUFFIXES = (".py",) + BYTECODE_SUFFIXES + NATIVE_MODULE_SUFFIXES
@@ -3130,27 +2906,7 @@ COLLECTED_MODULE_SUFFIXES = (".py",) + BYTECODE_SUFFIXES + NATIVE_MODULE_SUFFIXE
 def _purge_regenerable_bytecode(
     package_dir, entry_limit = None, recursive = True, boundary = None,
 ):
-    """Delete bytecode caches that came with an unverified package.
-
-    CPython's cache validation proves that a .pyc CLAIMS to belong to the source
-    beside it, not that its bytecode was compiled from that source: a timestamp
-    cache is accepted when the source's mtime and size match the header, and a
-    checked-hash cache when the source hashes to the value in the header. Anyone
-    who ships both files sets both, so a clean .py can be paired with arbitrary
-    marshalled code and that code is what runs. Verified directly: a
-    timestamp-validated cache whose source reads `VALUE = "clean"` imported as
-    `PWNED`. So the invalidation mode says nothing about trust, and an earlier
-    version of this file was wrong to read it that way.
-
-    Deleting is better than reporting for any cache that has a source, because
-    Python simply rebuilds it from the .py this scan did read: nothing is lost,
-    nothing legitimate breaks, and an ordinary export's own caches are removed
-    and rebuilt without a word. A sourceless .pyc is left alone and reported
-    instead, since deleting that one would break a package that needs it.
-
-    Returns the caches it could not remove, which are reported like any other
-    file Python will execute and this scan cannot read.
-    """
+    """Delete caches that have a source: CPython never checks that a .pyc was compiled from the .py beside it."""
     stuck = []
     entries = 0
     pending = [package_dir]
@@ -3170,8 +2926,7 @@ def _purge_regenerable_bytecode(
                         return stuck
                     try:
                         if entry.is_dir():
-                            # Containment, unlike the scan (which follows symlinks as the import does): a symlink to an
-                            # unrelated directory must not have its caches deleted, even before strict mode refuses.
+                            # A symlink to an unrelated directory must not have its caches deleted.
                             if not _stays_within(boundary or package_dir, entry.path):
                                 continue
                             if recursive:
@@ -3197,39 +2952,20 @@ def _purge_regenerable_bytecode(
     return stuck
 
 
-# Named like PackageWalk: a positional read of an older shape would silently go wrong once fields are added.
 ScanLocation = collections.namedtuple("ScanLocation", "label path recursive natives skip")
-# Named too: `truncated` has to reach the caller, and a bare list could not say it.
 ScanPlan = collections.namedtuple("ScanPlan", "locations truncated")
 
 
 def _imported_top_level_names(directory, only = None, recursive = False):
-    """The top-level names imported by the modules under `directory`.
-
-    `only` names the files to read, or None for every module. `recursive` walks
-    nested packages too, because `conversion/__init__.py` can import
-    `conversion.nested.mod` and that module's own imports are just as much a part
-    of what the converter runs.
-
-    Returns None when nothing here could be parsed, which the caller reads as "do
-    not narrow anything on the strength of this": a syntax error must not be a way
-    to choose what gets looked at.
-    """
+    """Returns None when nothing could be parsed: the caller must then not narrow the scan."""
     names, parsed_any, read = set(), False, 0
     pending = [directory]
     seen = set()
-    # ONE budget for the whole traversal, not one per directory. Counting per
-    # directory bounded nothing: `read` advances only for .py files, so a tree
-    # that branches without holding any modules was walked in full. A checkout
-    # with 14400 empty directories, three and a half times this budget, was
-    # traversed entirely, and nothing about that shape is hard to build at a
-    # scale that stalls the export before strict mode can refuse the checkout.
+    # One budget for the whole traversal: per directory, a tree of empty directories would be walked in full.
     examined = 0
     while pending and read < MAX_CONVERSION_PACKAGE_FILES:
         if examined > MAX_CONVERSION_PACKAGE_ENTRIES:
-            # An early exit, not the bound. The check inside the scandir loop is
-            # what stops the walk; without this the queue would still drain, one
-            # scandir per directory that breaks on its first entry.
+            # Stops the queue from draining; the check inside the scandir loop is the actual bound.
             break
         current = pending.pop()
         identity = _directory_identity(current)
@@ -3240,10 +2976,7 @@ def _imported_top_level_names(directory, only = None, recursive = False):
         try:
             with os.scandir(current) as scanner:
                 for entry in scanner:
-                    # Iterated lazily and counted, not materialized: a checkout
-                    # with millions of entries in one directory would otherwise
-                    # exhaust memory here, before any budget was consulted, and
-                    # this runs on a tree nothing has verified yet.
+                    # Iterated lazily: millions of entries in one directory would otherwise exhaust memory.
                     examined += 1
                     if examined > MAX_CONVERSION_PACKAGE_ENTRIES:
                         break
@@ -3282,30 +3015,7 @@ def _imported_top_level_names(directory, only = None, recursive = False):
 
 
 def _scanned_locations(llama_cpp_dir):
-    """Every place the converter can import from, as a ScanPlan of ScanLocations.
-
-    Two directories go on sys.path: the one the converter script sits in, which
-    Python puts at index 0 for the subprocess, and gguf-py, which the entrypoint
-    inserts at index 1 itself. Both are IMPORT ROOTS, meaning anything directly
-    under them is importable by its own name. Scanning gguf-py/gguf while leaving
-    the rest of gguf-py alone left `gguf-py/payload.py` importable as `payload`
-    from a clean-looking gguf/__init__.py, and nothing read it.
-
-    Each import root contributes its own modules, walked WITHOUT recursion, and
-    each directory under it as a location of its own. The root's subdirectories
-    are the rest of the llama.cpp checkout, which is enormous and not importable
-    as one thing; walking it whole would cross every budget on an ordinary
-    install and refuse the export. A directory that is itself an import root is
-    not also taken as a child of another, so gguf-py is walked once.
-
-    `natives` is true only for the packages the converter imports by name. A
-    prebuilt install copies the bundle's own .so and .dylib into the root and
-    beside it, so calling those Python modules refused every ordinary install.
-
-    One list, used by the scan, the bytecode purge and the cache key alike.
-    Keeping two of these in step by hand is what left gguf-py scanned but
-    unkeyed earlier in this branch.
-    """
+    """Import roots are walked without recursion: the rest of the checkout would cross every budget."""
     if not llama_cpp_dir or not os.path.isdir(llama_cpp_dir):
         return ScanPlan([], False)
 
@@ -3314,16 +3024,7 @@ def _scanned_locations(llama_cpp_dir):
 
     locations, truncated = [], False
     root_labels = [label for label in IMPORT_ROOTS if os.path.isdir(_path_of(label))]
-    # The converter's own sources, not every script in the checkout. Reading the
-    # root wholesale put `examples` back in the scan set, because llama.cpp's
-    # unrelated convert_llama_ggml_to_gguf.py imports examples.convert_legacy_llama
-    # and Unsloth never runs that script.
-    # Seeded from the entrypoint AND the packages it imports. Seeding from the
-    # entrypoint alone looks equivalent, since conversion/ and gguf-py/gguf are
-    # taken by name below and feed their own imports back, but it is not: a
-    # checkout whose entrypoint is missing, renamed or unparseable then yields
-    # nothing at all, and nothing means "widen to every directory". Reading the
-    # packages too is what keeps such a checkout narrow.
+    # Seed from the packages too: an unparseable entrypoint alone yields nothing at all, which widens the scan.
     seeds = [(llama_cpp_dir, LLAMA_CPP_CONVERTER_FILENAMES + (GENERATED_CONVERTER_NAME,))]
     seeds += [
         (_path_of(label), None) for label in IMPORTED_PACKAGE_SUBDIRS
@@ -3333,10 +3034,7 @@ def _scanned_locations(llama_cpp_dir):
     unreadable = True
     walked = set()
     for path, only in seeds:
-        # Recursively for the packages, and remembered: these are admitted below
-        # by name and their imports collected again there, and parsing each of
-        # them twice was 250 ms of the 560 ms this took per export on a checkout
-        # the size of llama.cpp master.
+        # Remember walked packages so their imports are not parsed twice.
         recursive = only is None
         found = _imported_top_level_names(path, only = only, recursive = recursive)
         if recursive:
@@ -3346,8 +3044,7 @@ def _scanned_locations(llama_cpp_dir):
         unreadable = False
         imported_names |= found
     if unreadable:
-        # Nothing could be parsed, so there is no closure to narrow by and every
-        # directory is a candidate again.
+        # Nothing could be parsed, so every directory is a candidate again.
         imported_names = None
     for label in root_labels:
         locations.append(
@@ -3359,30 +3056,20 @@ def _scanned_locations(llama_cpp_dir):
                 (GENERATED_CONVERTER_NAME,) if label == "." else (),
             )
         )
-    # Every child directory of every import root, as candidates. Collected first
-    # and then filtered in passes, because the closure grows as it is walked: a
-    # directory admitted late can import the name of one passed over early, and a
-    # single scandir pass would have already skipped it. conversion/nested/mod.py
-    # importing a root `payload` package is exactly that shape.
+    # Collected first, then filtered in passes: a directory admitted late can import one passed over early.
     candidates = []
     for label in root_labels:
         try:
             with os.scandir(_path_of(label)) as scanner:
                 examined = 0
                 for entry in scanner:
-                    # Counted as they arrive. Collecting every child first and
-                    # capping afterwards meant a downloaded tree with millions of
-                    # entries in its root exhausted memory before the cap, the
-                    # truncation finding or a strict-mode refusal could say
-                    # anything at all.
+                    # Counted as they arrive, so a huge root cannot exhaust memory before the cap applies.
                     examined += 1
                     if examined > MAX_CONVERSION_PACKAGE_ENTRIES:
                         truncated = True
                         break
                     child = entry.name if label == "." else f"{label}/{entry.name}"
                     if child in root_labels or entry.name == "__pycache__":
-                        # An import root is walked as itself, and a cache belongs
-                        # to the directory whose modules it holds.
                         continue
                     try:
                         if not entry.is_dir():
@@ -3393,20 +3080,7 @@ def _scanned_locations(llama_cpp_dir):
         except OSError:
             continue
 
-    # A directory is scanned when the converter imports its name. Scanning every
-    # directory in the checkout instead read files no import can reach, and
-    # measured against a real clone of llama.cpp master that was not a
-    # theoretical cost: scripts/server-bench.py polls a /health endpoint in a
-    # while loop and examples/llama-eval/llama-eval.py spawns a process, so the
-    # scan reported both on every export and UNSLOTH_CONVERTER_SCAN_STRICT
-    # refused the export outright. A control that rejects every clean upstream
-    # checkout is not a control.
-    #
-    # Name-matched rather than skipped, because a directory called gguf or torch
-    # beside the converter SHADOWS the real package for the subprocess:
-    # llama.cpp's own directory is sys.path[0] there, so it wins over
-    # site-packages. That is the case these directories were added for, and it is
-    # the one kept.
+    # Match by imported name: a directory beside the converter shadows the real package, as sys.path[0] wins.
     taken = set()
     progressed = True
     while progressed and not truncated:
@@ -3424,45 +3098,112 @@ def _scanned_locations(llama_cpp_dir):
                 ScanLocation(child, path, True, child in NAMED_IMPORT_PACKAGES, ())
             )
             if imported_names is not None and os.path.realpath(path) not in walked:
-                # This directory is part of what runs, so what IT imports is too.
                 walked.add(os.path.realpath(path))
                 reached = _imported_top_level_names(path, recursive = True)
                 if reached:
                     imported_names |= reached
             if len(locations) > MAX_SCAN_LOCATIONS:
-                # One past, then trim: stopping AT the cap called a root of
-                # exactly that many directories truncated and refused it under
-                # strict mode, the same off-by-one the file and entry budgets
-                # avoid by asking for one more than they keep. Reported rather
-                # than dropped quietly, because a root wide enough to reach this
-                # is nowhere near the entry budget that would otherwise have said
-                # something.
+                # One past the cap, then trim: exactly MAX_SCAN_LOCATIONS directories is not truncated.
                 truncated = True
                 locations = locations[:MAX_SCAN_LOCATIONS]
                 break
     return ScanPlan(locations, truncated)
 
 
+def _may_load(source, words):
+    """Whether `source` names one of `words`, or loads code whose name cannot be read."""
+    tree, readable = ast.parse(source), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and node.args:
+            called = getattr(node.func, "id", getattr(node.func, "attr", None))
+            target = node.args[0]
+            if called in ("__import__", "import_module"):
+                # conversion/__init__.py picks its model module with __import__(f"conversion.{name}").
+                if isinstance(target, ast.JoinedStr) and target.values:
+                    head = getattr(target.values[0], "value", None)
+                    known = isinstance(head, str) and head.startswith("conversion.")
+                else:
+                    known = isinstance(getattr(target, "value", None), str)
+                if known:
+                    readable.add(id(node.func))         # walked after its call
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            text = node.value
+            if isinstance(text, bytes):
+                text = text.decode("latin-1")
+        elif isinstance(node, ast.Name):
+            text = node.id
+        elif isinstance(node, ast.Attribute):
+            text = "" if node.attr in ("eval", "compile") else node.attr     # model.eval(), re.compile()
+        elif isinstance(node, ast.alias):
+            text = node.name
+        elif isinstance(node, ast.ImportFrom):
+            text = node.module or ""
+        else:
+            continue
+        if text in CODE_LOADER_NAMES and id(node) not in readable:
+            return True
+        text = text.lower()
+        if any(word in text for word in words):
+            return True
+    return False
+
+
+def _is_gguf_tool(name):
+    """Whether a path relative to gguf-py/gguf is a command line tool Unsloth never imports."""
+    tool = name[len(GGUF_TOOLS_PREFIX):]
+    return (
+        name.startswith(GGUF_TOOLS_PREFIX) and "/" not in tool and name.isascii()
+        and tool not in GGUF_TOOLS_UNSLOTH_IMPORTS
+    )
+
+
+def _unreachable_gguf_tools(plan, entrypoint = None):
+    """gguf/scripts files nothing the converter runs can load; empty if anything is unread or loads a computed name."""
+    if plan.truncated:
+        return frozenset()
+    tools, sources = [], [] if entrypoint is None else [entrypoint]
+    for location in plan.locations:
+        walk = _conversion_package_modules(
+            location.path,
+            file_limit = MAX_CONVERSION_PACKAGE_FILES + 1,
+            entry_limit = MAX_CONVERSION_PACKAGE_ENTRIES + 1,
+            recursive = location.recursive,
+            skip_names = location.skip,
+        )
+        if not walk.complete or _unscannable_modules(
+            location.path, walk.names, natives = location.natives,
+        ):
+            return frozenset()
+        for name in walk.names:
+            if not name.lower().endswith(".py"):
+                continue
+            if location.label == "gguf-py/gguf" and _is_gguf_tool(name):
+                tools.append(name)
+            else:
+                sources.append(os.path.join(location.path, *name.split("/")))
+    words = {GGUF_TOOLS_PREFIX.rstrip("/")}
+    words.update(name[len(GGUF_TOOLS_PREFIX):-len(".py")].lower() for name in tools)
+    try:
+        for source in sources:
+            if isinstance(source, str):
+                with open(source, "rb") as handle:
+                    source = handle.read(MAX_MODULE_BYTES + 1)
+            if len(source) > MAX_MODULE_BYTES or _may_load(source, words):
+                return frozenset()
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return frozenset()
+    return frozenset(tools)
+
+
 def _purge_imported_package_bytecode(llama_cpp_dir, is_local_copy = False):
-    """Purge every imported package's supplied bytecode, and say what is stuck.
-
-    Called before the patcher cache is consulted, not only inside it. The purge
-    used to run within the cached function, so once strict mode had completed one
-    clean export in a long-lived process, dropping a fresh valid .pyc beside an
-    unchanged source left every component of the key identical: the cached result
-    came back, nothing purged it, and the next converter subprocess executed it.
-
-    The names it could not delete travel into the key, so bytecode that appears
-    and cannot be removed re-runs the scan that reports it, rather than hiding
-    behind a cache entry made when the tree was clean.
-    """
+    """Call before the patcher cache lookup, or a .pyc added after a clean export in the same process still runs."""
     if not llama_cpp_dir:
         return ()
     if scan_is_disabled():
-        # With the opt-out set this does nothing, since deleting files inside a checkout the user pinned is the last thing it should do.
+        # The opt-out must not delete files inside a checkout the user pinned.
         return ()
     if is_local_copy:
-        # A pinned local copy is reported but never rewritten; a checkout someone works in has its own caches, which are none of this scan's business.
+        # A pinned local copy is reported but never rewritten.
         return ()
     stuck = []
     for location in _scanned_locations(llama_cpp_dir).locations:
@@ -3472,8 +3213,7 @@ def _purge_imported_package_bytecode(llama_cpp_dir, is_local_copy = False):
                 location.path,
                 entry_limit = MAX_CONVERSION_PACKAGE_ENTRIES + 1,
                 recursive = location.recursive,
-                # Boundary is the checkout, not this location: _scanned_locations promotes a top-level symlink to its
-                # own location, so containment measured there would delete a linked tree's caches.
+                # The checkout, not this location: a symlinked location would let a linked tree's caches be deleted.
                 boundary = llama_cpp_dir,
             )
         )
@@ -3481,22 +3221,7 @@ def _purge_imported_package_bytecode(llama_cpp_dir, is_local_copy = False):
 
 
 def _bytecode_matches_its_source(cache_path, source_path):
-    """Whether this cache really is the compiled form of that source.
-
-    Only asked when the cache is being left in place, which is what happens for a
-    checkout the user pinned. "A cache exists" is not a finding there: an ordinary
-    working tree has one per module, and warning about all of them on every export
-    is the false positive this module says is worse than the warning is a win.
-    Measured on a tree shaped like llama.cpp master, that was seven warnings
-    naming 215 files, every time.
-
-    "This cache disagrees with the source beside it" IS a finding, and it is the
-    whole of the attack: CPython checks the header against the source and never
-    checks that the bytecode came from it. Compiling the source and comparing is
-    exact for the interpreter that will run the converter, which is this one.
-    Anything unreadable or unparseable counts as disagreement, since then nothing
-    here can say it agrees.
-    """
+    """CPython checks only the cache header, never that the bytecode came from the source, so compile and compare."""
     try:
         with open(cache_path, "rb") as handle:
             cached = handle.read(MAX_MODULE_BYTES + 1)
@@ -3507,18 +3232,15 @@ def _bytecode_matches_its_source(cache_path, source_path):
     if len(cached) <= 16:
         return False
     if cached[:4] != importlib.util.MAGIC_NUMBER:
-        # Bytecode built by a different Python is not reported: this interpreter never loads that file, and warning
-        # would flag every checkout used with two Pythons.
+        # This interpreter never loads bytecode built by a different Python, so it is not reported.
         return True
     payload = cached[16:]
     try:
-        # Compile with dont_inherit as importlib's loader does; otherwise the calling code's future flags land in the
-        # code object and every cache reads as a mismatch.
+        # Without dont_inherit, the calling code's future flags make every cache read as a mismatch.
         code = compile(source, source_path, "exec", dont_inherit = True)
         if payload == marshal.dumps(code):
             return True
-        # marshal tags the outermost object with FLAG_REF only when its refcount is above one, so on mismatch recompile
-        # without holding it to compare code rather than writers; rare path.
+        # marshal sets FLAG_REF on the outermost object only when its refcount is above one, so retry without a ref.
         del code
         return payload == marshal.dumps(
             compile(source, source_path, "exec", dont_inherit = True)
@@ -3528,7 +3250,6 @@ def _bytecode_matches_its_source(cache_path, source_path):
 
 
 def _stays_within(root, path):
-    """Whether `path` resolves to somewhere still under `root`."""
     try:
         resolved_root = os.path.realpath(root)
         resolved = os.path.realpath(path)
@@ -3551,73 +3272,32 @@ def _source_beside(root, name):
 
 
 def _has_a_source(root, name):
-    """Whether this cache has a .py beside it that Python can rebuild it from."""
     return _source_beside(root, name) is not None
 
 
 def _counts_as_a_module(root, name, purged = True, verify = True):
-    """Whether this file is one the scan has to account for.
-
-    A .py is read; a native extension and a sourceless .pyc cannot be read and so
-    are reported. Everything else here is a bytecode cache of a .py that is
-    already counted, and those must NOT count: an ordinary export leaves one per
-    module behind, so counting them made a package of 40 modules with 25 caches
-    read as 65 files, over the cap. That is a false security warning in advisory
-    mode and, under UNSLOTH_CONVERTER_SCAN_STRICT, a refusal of every export
-    after the first, which is the one outcome this scan must never produce.
-
-    Decided here rather than after the walk because the cap stops the walk, so a
-    file that does not count must not consume the budget either.
-    """
+    """Caches of an already counted .py must not count, or ordinary exports would cross the file cap."""
     suffix = os.path.splitext(name)[1].lower()
     if suffix == ".py" or suffix in NATIVE_MODULE_SUFFIXES:
         return True
     if suffix not in BYTECODE_SUFFIXES:
         return False
-    # A cache with a source is deleted before the converter runs and rebuilt by
-    # Python from the .py this scan read, so it is not a module of its own. One
-    # without a source is, and gets reported.
-    #
-    # Unless nothing was deleted. For a pinned checkout this scan does not touch
-    # the user's files, and a cache left in place executes instead of the source
-    # beside it, whatever that source says. Reported then, but only when it
-    # actually disagrees with that source: every working tree carries one cache
-    # per module, and reporting those was seven warnings naming 215 files on
-    # every export of a tree shaped like llama.cpp master.
     source = _source_beside(root, name)
     if source is None:
         if os.path.basename(root) == "__pycache__":
-            # Not importable, so not code that runs. CPython loads a sourceless
-            # cache only from the legacy location, mod.pyc in the package
-            # directory itself; a __pycache__ entry whose .py is gone is dead
-            # weight an upstream update leaves behind. Verified directly: with
-            # the source deleted, importing it raises ModuleNotFoundError, while
-            # the same bytes copied to the legacy path import and run.
+            # CPython loads a sourceless cache only from the package directory itself, never from __pycache__.
             return False
         return True                 # nothing could rebuild it: reported
     if purged:
         return False                # deleted before the converter runs
     if not verify:
-        # The cache key asks a different question: not "is this a finding" but
-        # "has anything the converter will execute changed since the last scan".
-        # Every cache a pin keeps answers that one, and answering it by compiling
-        # each source would put the scan's cost on every export instead of on
-        # the cache miss.
+        # The cache key asks a different question: whether anything executable changed, so skip the costly compile.
         return True
-    # Left in place, so it is what executes. Reported only when it disagrees with
-    # the source that was scanned, which is the difference between a finding and
-    # an ordinary working tree.
+    # Left in place, so it is what executes: report it only when it disagrees with the scanned source.
     return not _bytecode_matches_its_source(os.path.join(root, name), source)
 
 
 def _unscannable_modules(package_dir, names, natives = True):
-    """The collected names Python can execute and `warn_on_suspicious_converter` cannot read.
-
-    Native extensions, and bytecode with no source to rebuild it from. A cache
-    that HAS a source never reaches here: _purge_regenerable_bytecode removes it
-    before the converter runs, and anything it could not remove is reported by
-    that function instead.
-    """
     found = []
     for name in names:
         suffix = os.path.splitext(name)[1].lower()
@@ -3630,31 +3310,8 @@ def _unscannable_modules(package_dir, names, natives = True):
 
 
 def _conversion_sibling_info(llama_cpp_dir, is_local_copy = False):
-    """Hashable (path, digest) pairs for EVERY module the converter imports,
-    folded into the patcher cache key so re-pulled checkouts re-patch and
-    re-scan. None only when there is nothing on disk to look at.
-
-    Covers the same places the scan does, the converter's own directory included.
-    A monolith checkout used to key on nothing, which is exactly where a module
-    that shadows one of the converter's imports would sit.
-
-    Every package in IMPORTED_PACKAGE_SUBDIRS, not just conversion/: the key is
-    what decides whether the scan runs again, so a package it does not cover is
-    one a long-lived process will re-import without rescanning.
-
-    Every module, not the three the patcher edits. The key also decides whether
-    _scan_conversion_package runs again, and that reads the whole directory: with
-    only __init__.py, base.py and qwen.py in the key, changing any other module
-    in a long-lived process left the key identical, so the next export returned
-    the cached converter without rescanning and then executed the changed file.
-    The same MAX_CONVERSION_PACKAGE_FILES cap applies, for the same reason it
-    applies there, and the count travels in the key so crossing the cap is itself
-    a change. The count saturates one past the cap, because the walk stops there;
-    above the cap the package is reported as unread on every pass that scans it,
-    so the key is not what protects anything there and buying a finer count would
-    cost an unbounded walk of a directory an attacker sized."""
-    # Every existing directory is keyed: skipping conversion/ without base.py let a changed module reuse the cache
-    # unscanned; with the scan off, (mtime, size) still moves on re-pull, and _converter_scan_mode is in the key.
+    """Keys every module the scan covers: one left out could change and run without a rescan."""
+    # With the scan off, (mtime, size) still changes on a re-pull.
     _scan_off = scan_is_disabled()
 
     def _identity(p):
@@ -3664,13 +3321,7 @@ def _conversion_sibling_info(llama_cpp_dir, is_local_copy = False):
                 return (p, stat.st_size, stat.st_mtime_ns)
             except OSError:
                 return (p, -1, 0)
-        # The bytes, not (mtime, size): a module replaced with same-sized content
-        # under a preserved mtime left the key identical, so the next export
-        # returned the cached converter without rescanning and the subprocess
-        # imported bytes nothing had read. That is a metadata copy away from
-        # deliberate, and free on a coarse-timestamp filesystem. Hashing at most
-        # MAX_CONVERSION_PACKAGE_FILES small modules is nothing beside the export
-        # this key gates, and the scan reads the same bytes anyway.
+        # Hash the bytes: same-sized content under a preserved mtime would otherwise skip the rescan.
         try:
             size = os.path.getsize(p)
             digest = hashlib.sha256()
@@ -3682,8 +3333,7 @@ def _conversion_sibling_info(llama_cpp_dir, is_local_copy = False):
                         break
                     digest.update(chunk)
                     read += len(chunk)
-            # The size travels beside the digest of the prefix, so a file too big
-            # for this scan to read still moves the key when it changes length.
+            # The size covers changes in length past the hashed prefix.
             return (p, size, digest.hexdigest())
         except OSError:
             return (p, -1, "")
@@ -3698,23 +3348,20 @@ def _conversion_sibling_info(llama_cpp_dir, is_local_copy = False):
             entry_limit = MAX_CONVERSION_PACKAGE_ENTRIES + 1,
             recursive = recursive,
             skip_names = location.skip,
-            # A pin's caches run in the next subprocess, so the key must move when they change; they are only identified
-            # here, not verified, since verifying costs far more on every export.
+            # A pin's caches run in the subprocess, so they are keyed, but verifying them on every export is too costly.
             purged = not is_local_copy,
             verify = False,
         )
         names = walk.names if walk.names is not None else ["__init__.py", "base.py"]
-        # Unreadable directories go in the key too: one becoming readable, or a new one appearing, changes what the scan can say, so it must re-run.
+        # A directory becoming readable or unreadable changes what the scan can say, so it must re-run.
         header.append((subdir, len(names), walk.complete, walk.unreadable))
         entries.extend(
             _identity(os.path.join(package_dir, *name.split("/")))
             for name in names[:MAX_CONVERSION_PACKAGE_FILES]
         )
     if not found_any:
-        # Nothing on disk at all, not even a directory to look in.
         return None
-    # The header stays one element however much it carries: callers read per-module entries as info[1:], so widening it
-    # would feed them a count or flag where they expect a (path, digest) pair.
+    # Keep the header one element: callers read per-module entries as info[1:].
     return (tuple(header),) + tuple(entries)
 pass
 
@@ -3724,25 +3371,11 @@ class _StageRepairedByAnother(Exception):
 
 
 class _ConverterSourcesIncomplete(RuntimeError):
-    """The converter entrypoint and its conversion/ package are not both present.
-
-    Its own type so the patcher's broad `except Exception` re-raises the actionable
-    message unchanged."""
+    """Its own type so the patcher's broad `except Exception` can re-raise the message unchanged."""
 
 
 def _detect_converter_layout(entry_content_bytes, llama_cpp_dir):
-    """Return 'package', 'monolith' or 'incomplete' for a converter entrypoint.
-
-    Structural, never by import:
-
-      package    entrypoint imports the conversion/ package, in any spelling, AND
-                 conversion/__init__.py + conversion/base.py exist on disk.
-      monolith   entrypoint carries the model classes itself (no conversion import).
-      incomplete entrypoint imports conversion/ but the package is not on disk.
-
-    'incomplete' used to be reported as 'monolith', which silently produced empty
-    arch sets, skipped patches and a shim whose own import cannot resolve. Naming it
-    lets the caller stage co-versioned sources instead."""
+    """'incomplete' means the entrypoint imports conversion/ but the package is not on disk."""
     try:
         if not _source_imports_conversion_package(entry_content_bytes):
             return "monolith"
@@ -3752,17 +3385,13 @@ def _detect_converter_layout(entry_content_bytes, llama_cpp_dir):
             return "package"
         return "incomplete"
     except Exception:
-        # Detection is best-effort; on any I/O or attribute error fall back
-        # to monolith so the legacy regex patches still run.
+        # Best-effort: fall back to monolith so the legacy regex patches still run.
         return "monolith"
 pass
 
 
 def _converter_dir_is_incomplete(llama_cpp_dir):
-    """Whether this directory holds a converter that cannot run as it stands.
-
-    Positive evidence only: an entrypoint that imports conversion/ with no such
-    package beside it. A directory with no converter is empty, not incomplete."""
+    """Positive evidence only: a directory with no converter is empty, not incomplete."""
     for filename in LLAMA_CPP_CONVERTER_FILENAMES:
         entry = os.path.join(llama_cpp_dir, filename)
         try:
@@ -3776,9 +3405,7 @@ def _converter_dir_is_incomplete(llama_cpp_dir):
 
 
 def _extract_dict_keys_from_conversion_init(conv_init_path, dict_name):
-    """AST-parse conversion/__init__.py for TEXT_MODEL_MAP / MMPROJ_MODEL_MAP
-    keys. Used as the arch allowlist on the new layout, where
-    ModelBase._model_classes is empty until load_all_models() runs."""
+    """Parsed because ModelBase._model_classes is empty until load_all_models() runs."""
     try:
         with open(conv_init_path, "rb") as f:
             tree = ast.parse(f.read())
@@ -3803,11 +3430,7 @@ pass
 
 
 def _dominant_newline(content):
-    """The line ending the file mostly uses, b"\r\n" or b"\n".
-
-    The patches below insert whole lines, so a CRLF checkout must stay CRLF rather
-    than come out mixed. A lone CR is not a line ending in Python 3, so counting
-    is enough."""
+    """The patches insert whole lines, so a CRLF checkout must stay CRLF."""
     # All Unsloth Zoo code licensed under LGPLv3
     crlf = content.count(b"\r\n")
     if crlf == 0: return b"\n"
@@ -3816,9 +3439,6 @@ pass
 
 
 def _apply_branding_patch_to_base(conv_base_path):
-    """Insert Unsloth metadata branding after `self.metadata = gguf.Metadata.load(...)`
-    in conversion/base.py (idempotent via a one-line marker).
-    Returns 'applied' / 'already-applied' / 'pattern-missing'."""
     try:
         with open(conv_base_path, "rb") as f:
             content = f.read()
@@ -3846,7 +3466,7 @@ def _apply_branding_patch_to_base(conv_base_path):
     if n == 0:
         return "pattern-missing"
     try:
-        # Atomic write: conversion/base.py is shared, and a partial write would surface as a SyntaxError in the converter child, not here.
+        # Atomic: conversion/base.py is shared, and a partial write would be a SyntaxError in the converter child.
         _atomic_write_bytes(conv_base_path, new_content)
     except OSError:
         return "pattern-missing"
@@ -3858,7 +3478,7 @@ _GRANITE_ATTENTION_PATTERN = re.compile(rb"""\btyp == (["'])attention\1""")
 
 
 def _patch_granite_layer_types(llama_cpp_dir):
-    """Make conversion/granite.py count transformers 5's "full_attention" layer_type as attention; without it every Granite 4 / Bamba layer reads as Mamba."""
+    """Count transformers 5's "full_attention" as attention, or every Granite 4 / Bamba layer reads as Mamba."""
     path = os.path.join(llama_cpp_dir, "conversion", "granite.py")
     try:
         with open(path, "rb") as f:
@@ -3881,17 +3501,13 @@ _NUM_EXPERTS_PATTERN = re.compile(
 
 
 def _patch_num_experts(content, eol_fallback = None):
-    """Rewrite `n_experts = self.hparams["num_experts"]` to also accept
-    num_local_experts, reusing the captured indent (the converter is not always
-    written at the same depth) and line ending. Returns (new_content, applied)."""
     # A match on the last line carries no terminator to reuse; inherit the file's own.
     fallback = eol_fallback or _dominant_newline(content)
 
     def _replace(match):
         indent, trailer, newline = match.group(1), match.group(3), match.group(4)
         eol = newline or fallback
-        # Keep `trailer` (trailing spaces or an inline comment) so a checkout that
-        # carries one still gets patched, as it did under the old unanchored regex.
+        # Keep `trailer`: it may hold an inline comment.
         return (
             indent + b"# Qwen3MoE seems to use num_local_experts instead of num_experts" + eol +
             indent + b"n_experts = self.hparams.get('num_experts', None) or self.hparams.get('num_local_experts')" +
@@ -3904,8 +3520,7 @@ pass
 
 _CHECKPOINT_HPARAMS_MARKER = b"# UNSLOTH_CHECKPOINT_HPARAMS_APPLIED"
 _MAIN_GUARD_PATTERN = re.compile(rb"^if __name__ == (['\"])__main__\1:", re.MULTILINE)
-# conversion/bailingmoe3.py reads config.json as before transformers 5.20, since bailing_hybrid to_dict() renames
-# norm_topk_prob and rewrites head_dim 128 to 64 (ref 14916).
+# Read config.json: since transformers 5.20 bailing_hybrid to_dict() renames norm_topk_prob, rewrites head_dim.
 _CHECKPOINT_HPARAMS_BLOCK = b"""\
 # UNSLOTH_CHECKPOINT_HPARAMS_APPLIED
 _UNSLOTH_CHECKPOINT_HPARAMS_ARCHS = ("BailingMoeV3ForCausalLM", "BailingMoeV3VLForConditionalGeneration")
@@ -3928,10 +3543,7 @@ ModelBase.load_hparams = staticmethod(_unsloth_checkpoint_hparams(ModelBase.load
 
 
 def _patch_checkpoint_hparams(content, layout = "package"):
-    """Insert _CHECKPOINT_HPARAMS_BLOCK before the entrypoint's `if __name__ == "__main__":`.
-    Returns (new_content, status): 'applied' / 'already-applied' / 'pattern-missing' / 'not-package'."""
-    # A monolith converter has no BailingMoeV3, and older ones name the class `Model` with
-    # `load_hparams(dir_model)`: wrapping `ModelBase` there is a NameError on every conversion.
+    # Older monolith converters name the class `Model`, so wrapping `ModelBase` there is a NameError.
     if layout != "package": return content, "not-package"
     if _CHECKPOINT_HPARAMS_MARKER in content: return content, "already-applied"
     match = _MAIN_GUARD_PATTERN.search(content)
@@ -3941,11 +3553,220 @@ def _patch_checkpoint_hparams(content, layout = "package"):
 pass
 
 
-def _patched_content_parses(content):
-    """True iff the patched converter is still syntactically valid Python.
+_SOURCE_TOKENIZER_MARKER = b"# UNSLOTH_SOURCE_TOKENIZER_APPLIED"
+# Fields of the GGUF in UNSLOTH_GGUF_SOURCE_TOKENIZER win over the rebuilt tokenizer; user token edits stay.
+_SOURCE_TOKENIZER_BLOCK = b"""\
+# UNSLOTH_SOURCE_TOKENIZER_APPLIED
+def _unsloth_read_gguf_tokenizer(path):
+    import mmap, struct
+    formats = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+    fields = {}
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access = mmap.ACCESS_READ) as data:
+        if data[:4] != b"GGUF":
+            return fields
+        pos = 24
+        def text():
+            nonlocal pos
+            size = struct.unpack_from("<Q", data, pos)[0]
+            pos += 8 + size
+            return data[pos - size : pos]
+        def value(kind):
+            nonlocal pos
+            if kind == 8:
+                return text().decode("utf-8", "surrogateescape")
+            if kind == 9:
+                sub, count = struct.unpack_from("<IQ", data, pos)
+                pos += 12
+                if sub in formats:
+                    layout = f"<{count}{formats[sub]}"
+                    pos += struct.calcsize(layout)
+                    return sub, list(struct.unpack_from(layout, data, pos - struct.calcsize(layout)))
+                return sub, [value(sub) for _ in range(count)]
+            layout = "<" + formats[kind]
+            pos += struct.calcsize(layout)
+            return struct.unpack_from(layout, data, pos - struct.calcsize(layout))[0]
+        for _ in range(struct.unpack_from("<Q", data, 16)[0]):
+            key = text().decode("utf-8")
+            kind = struct.unpack_from("<I", data, pos)[0]
+            pos += 4
+            found = value(kind)
+            if key.startswith("tokenizer."):
+                fields[key] = (kind, *found) if kind == 9 else (kind, None, found)
+    return fields
 
-    Parse the bytes, not a decoded string, so a utf-8 BOM or a PEP 263 coding
-    cookie is honoured the way CPython honours it on import."""
+
+def _unsloth_merge_gguf_tokenizer(source, written, special = ()):
+    # Both: {key: (type, element type, value)}; special: ids the saved tokenizer marks. Returns the fields to write.
+    prefix = "tokenizer.ggml."
+    listed = lambda fields, key: fields[prefix + key][2] if prefix + key in fields else None
+    old, new = listed(source, "tokens"), listed(written, "tokens")
+    old_types, new_types = listed(source, "token_type"), listed(written, "token_type")
+    if not old or not new or len(new) < len(old) or not old_types or not new_types:
+        return None
+    plain = lambda token: token.replace("\\u2581", " ")
+    spelled = lambda token: token.encode("utf-8", "surrogateescape").decode("utf-8", "replace") \\
+        .replace("\\ufffd", "\\u00ef\\u00bf\\u00bd")
+    unreadable = lambda token: any(c == "\\ufffd" or "\\udc80" <= c <= "\\udcff" for c in token)
+    replaced = []
+    for index, (a, b) in enumerate(zip(old, new)):
+        # Runs of spaces have two spellings. A token that is not text is U+FFFD, raw bytes, or spelled byte by byte.
+        if a == b or plain(a) == plain(b) or unreadable(b) or spelled(a) == b:
+            continue
+        if new_types[index] == 5 and b == f"[PAD{index}]":
+            continue  # the rebuilt tokenizer has no token here and the converter filled the hole
+        if old_types[index] == 1:
+            return None  # an ordinary token differs: this is another tokenizer
+        replaced.append(index)
+    merged = {**written, **source}
+    tokens, types = old + new[len(old):], old_types + new_types[len(old):]
+    for index in replaced:
+        tokens[index], types[index] = new[index], new_types[index]
+    changed = {written[k][2] for k in written if k.endswith("_token_id") and k in source and source[k][2] != written[k][2]}
+    for index, (a, b) in enumerate(zip(old_types, new_types)):
+        # An existing token the user made special is control. From 4 to 3 can also be the converter's guess by name.
+        if b == 3 and (a == 1 or a == 4 and (index in changed or index in special)):
+            types[index] = 3
+    merged[prefix + "tokens"] = (*source[prefix + "tokens"][:2], tokens)
+    merged[prefix + "token_type"] = (*source[prefix + "token_type"][:2], types)
+    scores = listed(source, "scores")
+    if scores is not None and len(scores) == len(old):
+        merged[prefix + "scores"] = (*source[prefix + "scores"][:2], scores + [-1000.0] * (len(tokens) - len(old)))
+    for key in written:
+        # What the user can change after the load: the chat template and which tokens are special.
+        if "chat_template" in key or key.endswith("_token_id"):
+            merged[key] = written[key]
+    scheme = prefix + "metaspace.prepend_scheme"
+    if scheme not in source:
+        # Guessed from the rebuilt tokenizer: it would cut texts that start with a space unlike the source does.
+        merged.pop(scheme, None)
+    if listed(source, "model") != listed(written, "model") and listed(source, "merges") is None:
+        merged.pop(prefix + "merges", None)
+    return merged
+
+
+def _unsloth_source_tokenizer():
+    path = os.environ.get("UNSLOTH_GGUF_SOURCE_TOKENIZER")
+    source = {}
+    if path and os.path.isfile(path):
+        try:
+            source = _unsloth_read_gguf_tokenizer(path)
+        except Exception as error:
+            print(f"Unsloth: WARNING: the tokenizer of {path} could not be read ({error}).")
+    from conversion.base import TextModel
+    find = TextModel.get_vocab_base_pre
+    state = {}
+    def get_vocab_base_pre(self, tokenizer, *args, **kwargs):
+        import json, logging
+        try:
+            with open(os.path.join(str(self.dir_model), "tokenizer_config.json"), "r", encoding = "utf-8") as f:
+                saved = json.load(f).get("unsloth_gguf_pre")
+        except Exception:
+            saved = None
+        saved = saved if saved and isinstance(saved, str) else None
+        name = saved or source.get("tokenizer.ggml.pre", (None, None, None))[2]
+        if not name:
+            return find(self, tokenizer, *args, **kwargs)
+        # The guess first: some model classes check it. The name replaces it when the header is written.
+        state.update(saved = saved, error = None)
+        level = logging.root.manager.disable
+        logging.disable(max(level, logging.WARNING))
+        try:
+            return find(self, tokenizer, *args, **kwargs)
+        except NotImplementedError as error:
+            state["error"] = error
+            return name
+        finally:
+            logging.disable(level)
+    TextModel.get_vocab_base_pre = get_vocab_base_pre
+    models, init = [], TextModel.__init__
+    def __init__(self, *args, **kwargs):
+        models.append(self)
+        init(self, *args, **kwargs)
+    if source:
+        TextModel.__init__ = __init__
+    def special_ids():
+        import json
+        try:
+            with open(os.path.join(str(models[-1].dir_model), "tokenizer.json"), "r", encoding = "utf-8") as f:
+                return {token["id"] for token in json.load(f)["added_tokens"] if token.get("special")}
+        except Exception:
+            return set()
+    try:
+        from conversion.phi import Phi3MiniModel
+    except ImportError:
+        Phi3MiniModel = None
+    if Phi3MiniModel is not None:
+        # Phi-4-mini: the converter goes by the class name GPT2Tokenizer, which a tokenizer read from a GGUF lacks.
+        set_vocab = Phi3MiniModel.set_vocab
+        def phi_set_vocab(self):
+            import json
+            try:
+                with open(os.path.join(str(self.dir_model), "tokenizer.json"), "r", encoding = "utf-8") as f:
+                    decoder = json.load(f).get("decoder") or {}
+            except Exception:
+                decoder = {}
+            if decoder.get("type") == "ByteLevel" and not os.path.exists(os.path.join(str(self.dir_model), "tokenizer.model")):
+                return self._set_vocab_gpt2()
+            return set_vocab(self)
+        Phi3MiniModel.set_vocab = phi_set_vocab
+    write = gguf.GGUFWriter.write_header_to_file
+    def write_header_to_file(self, *args, **kwargs):
+        for fields in self.kv_data:
+            if "tokenizer.ggml.tokens" not in fields or not (source or state):
+                continue
+            pre = fields.get("tokenizer.ggml.pre")
+            if state.get("saved") and pre is not None:
+                pre.value = state["saved"]
+            if not source:
+                continue
+            text = lambda v: v.decode("utf-8", "surrogateescape") if isinstance(v, (bytes, bytearray)) else v
+            raw = lambda v: v.encode("utf-8", "surrogateescape") if isinstance(v, str) else v
+            written = {
+                k: (int(v.type), None if v.sub_type is None else int(v.sub_type),
+                    [text(x) for x in v.value] if isinstance(v.value, (list, tuple)) else v.value)
+                for k, v in fields.items() if k.startswith("tokenizer.")
+            }
+            try:
+                merged = _unsloth_merge_gguf_tokenizer(source, written, special_ids())
+            except Exception as error:
+                print(f"Unsloth: WARNING: the tokenizer of {path} was not taken over ({error}).")
+                merged = None
+            if merged is None:
+                if state.get("error") and not state["saved"]:
+                    raise state["error"]  # the source's name belongs to another tokenizer
+                continue
+            for key in written:
+                del fields[key]
+            kinds = gguf.GGUFValueType
+            for key, (kind, sub, value) in merged.items():
+                value = [raw(x) for x in value] if isinstance(value, list) else raw(value)
+                fields[key] = type_of(value, kinds(kind), None if sub is None else kinds(sub))
+            print(f"Unsloth: the tokenizer is written as in {path}.")
+        return write(self, *args, **kwargs)
+    from gguf.gguf_writer import GGUFValue as type_of
+    gguf.GGUFWriter.write_header_to_file = write_header_to_file
+
+
+try:
+    _unsloth_source_tokenizer()
+except (ImportError, AttributeError) as _error:
+    print(f"Unsloth: WARNING: this llama.cpp converter cannot take over the source GGUF's tokenizer ({_error}).")
+
+"""
+
+
+def _patch_source_tokenizer(content, layout = "package"):
+    if layout != "package": return content, "not-package"
+    if _SOURCE_TOKENIZER_MARKER in content: return content, "already-applied"
+    match = _MAIN_GUARD_PATTERN.search(content)
+    if match is None: return content, "pattern-missing"
+    block = _SOURCE_TOKENIZER_BLOCK.replace(b"\n", _dominant_newline(content))
+    return content[:match.start()] + block + content[match.start():], "applied"
+pass
+
+
+def _patched_content_parses(content):
+    """Parse bytes, not a decoded string, so a BOM or PEP 263 coding cookie is honoured."""
     try:
         ast.parse(content)
         return True
@@ -3956,14 +3777,7 @@ pass
 
 
 def _choose_content_to_write(stages):
-    """Pick the most patched converter content that is still valid Python.
-
-    `stages` is [(label, content), ...] oldest first, starting with the
-    untouched upstream script. Returns (label, content, dropped_labels).
-
-      * Only blame our own patches: if the untouched script does not parse on
-        this interpreter, dropping them fixes nothing, so keep them all.
-      * Drop the fewest possible, by walking back one stage at a time."""
+    """`stages` is oldest first; if the untouched script does not parse either, keep all patches."""
     # All Unsloth Zoo code licensed under LGPLv3
     base_label, base_content = stages[0]
     final_label, final_content = stages[-1]
@@ -3985,10 +3799,7 @@ pass
 
 
 def _qwen_already_handles_expert_aliases(conv_qwen_path):
-    """True iff conversion/qwen.py already searches both num_local_experts and
-    num_experts (upstream master uses
-    find_hparam(["num_local_experts", "num_experts"])), making the legacy
-    patch a no-op with a misleading warning."""
+    """Upstream master already searches both names, making the legacy patch a no-op with a misleading warning."""
     try:
         with open(conv_qwen_path, "rb") as f:
             content = f.read()
@@ -3998,20 +3809,15 @@ def _qwen_already_handles_expert_aliases(conv_qwen_path):
 pass
 
 
-def _resolve_staged_convert_script():
-    """Stage convert_hf_to_gguf.py, conversion/ and gguf-py/ from one llama.cpp
-    revision and return (path, mtime_ns, size) for the staged entrypoint, or None.
-
-    Same shape as the two resolvers above, so _get_llama_cpp_dir points at the stage
-    and every later patch lands beside the trees the child actually imports. None
-    means "could not stage" and the caller falls back to the single-file download."""
+def _resolve_staged_convert_script(staged_tag = None):
+    """Stage the converter, conversion/ and gguf-py/ from one llama.cpp revision; None means it could not stage."""
     if not _converter_staging_enabled():
         logger.info(
             "Unsloth: UNSLOTH_CONVERTER_STAGE is off, so co-versioned converter "
             "sources will not be staged."
         )
         return None
-    repo, tag = _resolve_converter_revision(LLAMA_CPP_DEFAULT_DIR)
+    repo, tag = (LLAMA_CPP_FORK_REPO, staged_tag) if staged_tag else _resolve_converter_revision(LLAMA_CPP_DEFAULT_DIR)
     if not tag:
         return None
     stage_dir = _stage_converter_sources(tag, repo = repo or LLAMA_CPP_FORK_REPO)
@@ -4033,10 +3839,7 @@ def _resolve_staged_convert_script():
 
 
 def _restore_owner_write(root):
-    """Add the owner write bit to `root` and everything under it, best effort.
-
-    copytree copies the source's mode last, so a copy of a read-only tree is itself
-    read-only and cannot even be renamed."""
+    """copytree copies the source's mode last, so a copy of a read-only tree is itself read-only."""
     for parent, directories, files in os.walk(root):
         for entry in [parent] + [os.path.join(parent, n) for n in directories + files]:
             try:
@@ -4050,8 +3853,7 @@ def _restore_owner_write(root):
 
 
 def _tree_is_writable(root):
-    """Whether every directory the patcher writes into can be written to: the top
-    level, `conversion/` and `gguf-py/gguf`, so a writable top level is not enough."""
+    """The patcher also writes into subdirectories, so a writable top level is not enough."""
     for relative in ("", "conversion", os.path.join("gguf-py", "gguf")):
         directory = os.path.join(root, relative) if relative else root
         if os.path.isdir(directory) and not os.access(directory, os.W_OK):
@@ -4060,18 +3862,7 @@ def _tree_is_writable(root):
 
 
 def _writable_stage(stage_dir, repo, tag):
-    """`stage_dir`, or a writable copy of it, or None.
-
-    The patched entrypoint must land in the resolved directory, because the child
-    resolves `from conversion import ...` and its own gguf-py relative to the file
-    it runs. A read-only or shared cache would therefore fail every export, so such
-    a stage is copied once into the user's default cache root and used from there.
-
-    POSIX in practice: os.access(W_OK) does not report a read-only DIRECTORY on
-    Windows, so a read-only cache is taken as writable there and the copy below is
-    never made. The export then fails when the patch is written rather than being
-    mirrored. Detecting it properly needs an ACL check, which is why the tests for
-    this path are skipped on Windows rather than asserting a state it cannot make."""
+    """Return `stage_dir`, a writable copy, or None; os.access misses read-only directories on Windows."""
     if stage_dir is None: return None
     if os.access(stage_dir, os.W_OK): return stage_dir
     default_root = os.path.join(UNSLOTH_HOME, "llama.cpp-converter")
@@ -4086,8 +3877,7 @@ def _writable_stage(stage_dir, repo, tag):
         default_root, os.path.basename(_converter_stage_dir(repo, tag)),
     )
     if _converter_stage_is_usable(mirror, repo = repo, tag = tag):
-        # Contents alone are not enough: an existing mirror can lose writability to tightened permissions or a shared
-        # cache root; as it is ours, restore the owner write bit recursively, as the patcher writes into subdirectories.
+        # An existing mirror can lose writability to tightened permissions or a shared cache root.
         if not os.access(mirror, os.W_OK) or not _tree_is_writable(mirror):
             _restore_owner_write(mirror)
         if os.access(mirror, os.W_OK) and _tree_is_writable(mirror):
@@ -4119,13 +3909,12 @@ def _writable_stage(stage_dir, repo, tag):
         _restore_owner_write(copied)
         if not os.path.exists(mirror):
             try:
-                # Publish with os.rename as staging does, so a process that got there first raises instead of nesting its tree inside.
+                # os.rename raises if another process published first, where shutil.move would nest the tree inside.
                 os.rename(copied, mirror)
             except OSError:
                 pass
         elif not _converter_stage_is_usable(mirror, repo = repo, tag = tag):
-            # An unusable mirror that is present must not block retries: move the dead tree aside and publish a
-            # replacement, since a schema bump is expected to create that state.
+            # An unusable mirror must not block retries, so move it aside and publish a replacement.
             superseded = f"{mirror}.superseded_{binascii.hexlify(os.urandom(6)).decode()}"
             try:
                 os.rename(mirror, superseded)
@@ -4133,8 +3922,7 @@ def _writable_stage(stage_dir, repo, tag):
                 # Someone else is repairing it; fall through to the validation below.
                 pass
             else:
-                # Recheck the moved-aside tree: the usability test and rename are not one step, and another process may
-                # have published a good, patched mirror meanwhile; deleting would unpatch it.
+                # Recheck the moved tree: another process may have published a good mirror before the rename.
                 if _converter_stage_is_usable(superseded, repo = repo, tag = tag):
                     try:
                         os.rename(superseded, mirror)
@@ -4159,16 +3947,7 @@ def _writable_stage(stage_dir, repo, tag):
 
 
 def _refuse_unscannable_conversion_package(conversion_dir, reason, is_local_copy = False):
-    """Warn, or under strict mode refuse, a conversion/ package too big to read.
-
-    Mirrors warn_on_suspicious_converter's contract, but cannot go through it:
-    this is a fact about the DIRECTORY and that function takes the bytes it
-    scans. Silent when the scan is switched off entirely, as everything here is.
-
-    Says "more than", not how many: counting them all is the unbounded walk the
-    cap exists to avoid, so the walk stops one past the cap and the exact size of
-    an oversized tree is deliberately never learned.
-    """
+    """Warn, or raise under strict mode, about unread modules; silent when the scan is switched off."""
     if scan_is_disabled():
         return
     message = (
@@ -4176,7 +3955,7 @@ def _refuse_unscannable_conversion_package(conversion_dir, reason, is_local_copy
         f"of the modules the converter imports have not been checked."
     )
     logger.warning(message)
-    # is_local_copy means what it does in warn_on_suspicious_converter: the user pinned the directory, so it is reported and never refused under strict mode.
+    # A directory the user pinned is reported but never refused under strict mode.
     if scan_is_strict() and not is_local_copy:
         raise ConverterScanError(
             f"{message} Refusing to run it with UNSLOTH_CONVERTER_SCAN_STRICT=1. Pin a "
@@ -4186,24 +3965,17 @@ def _refuse_unscannable_conversion_package(conversion_dir, reason, is_local_copy
 
 
 def _directory_identity(path):
-    """(device, inode) for a directory, or None when the filesystem has no usable one.
-
-    Only ever used to notice a directory reached twice. None on anything that
-    cannot answer, so an unidentifiable directory is walked rather than pruned:
-    losing the loop guard is recoverable (the cap stops it), pruning a real
-    subtree would drop modules from the scan.
-    """
+    """(device, inode), or None if unknown: walking a directory twice is safer than pruning a real subtree."""
     try:
         info = os.stat(path)
     except OSError:
         return None
-    # st_ino is 0 on filesystems that do not report inodes; every directory would then share one identity and the first would prune the rest.
+    # st_ino is 0 on filesystems without inodes, which would give every directory one shared identity.
     if not info.st_ino:
         return None
     return (info.st_dev, info.st_ino)
 
 
-# Named because this result has grown three times, and twice a caller read a new field as though it were an old one.
 PackageWalk = collections.namedtuple("PackageWalk", "names complete unreadable")
 
 
@@ -4216,35 +3988,7 @@ def _conversion_package_modules(
     purged = True,
     verify = True,
 ):
-    """`(names, complete)` for the .py files under `conversion_dir`, nested included.
-
-    Relative POSIX paths, sorted, so the caller's cap is stable across platforms.
-    `complete` is False when a limit stopped the walk early, which is the caller's
-    signal that the package is too big to have been read, not that it is clean.
-    `names` is None when the directory could not be walked at all, which the
-    caller treats as nothing to scan rather than as a clean package.
-
-    Recursive, because `os.listdir` saw immediate children only: a clean
-    `conversion/__init__.py` doing `from .nested import x` fronted
-    `conversion/nested/__init__.py`, which was neither scanned nor counted
-    against the cap, and Python imported and ran it all the same. Subdirectories
-    are walked whether or not they hold an `__init__.py`, since a namespace
-    package imports just as well.
-
-    followlinks, because the import machinery follows directory symlinks and
-    os.walk does not. Without it a clean `conversion/__init__.py` importing
-    `conversion.linked`, where `linked` is a symlink to a directory holding the
-    payload, returned only the clean initializer: the whole package read as
-    scanned and strict mode let the payload run. Following them means the walk
-    can be sent round a loop, so a directory reached a second time is pruned.
-
-    The limits are how the caller's cap becomes a bound on the WORK and not just
-    on what gets read: the directory is attacker-supplied, so traversing all of it
-    to discover it was too big hands over exactly the unbounded time and memory
-    the cap denies. `file_limit` stops once that many modules are in hand;
-    `entry_limit` stops on entries visited, because a tree can be enormous while
-    holding almost no Python at all and only the second bound sees that.
-    """
+    """Symlinks are followed as imports do: a package that is a symlink must not escape the scan."""
     found = []
     seen_directories = set()
     unreadable = []
@@ -4289,13 +4033,11 @@ def _conversion_package_modules(
                         os.path.relpath(entry.path, conversion_dir).replace(os.sep, "/")
                     )
                     if file_limit is not None and len(found) >= file_limit:
-                        # Sorted before truncating, so which names survive is deterministic even though which directories were reached is not.
                         return PackageWalk(
                             sorted(found)[:file_limit], False, tuple(unreadable),
                         )
         except OSError:
-            # Unreadable subdirectories are recorded and skipped, since aborting would hide a
-            # malicious module nearby, even in strict mode; an unreadable conversion/ root fails.
+            # Record and continue: aborting on an unreadable subdirectory would hide a malicious module nearby.
             if root == conversion_dir:
                 return PackageWalk(None, False, (".",))
             unreadable.append(
@@ -4305,22 +4047,12 @@ def _conversion_package_modules(
     return PackageWalk(sorted(found), not unreadable, tuple(unreadable))
 
 
-def _scan_conversion_package(llama_cpp_dir, is_local_copy = False):
-    """Scan every package the converter imports, beside an unverified converter.
-
-    Same warn-or-raise contract as the entrypoint: these files are imported and
-    executed by it, so leaving them unscanned let a clean entrypoint front a
-    payload in conversion/__init__.py, or in a nested module below it, or in
-    gguf-py/gguf, which arrives in the same undigested tarball and which the
-    entrypoint puts on sys.path itself.
-    """
-    # Scan runs once per process; the cache key rebuilds the scan plan on every export and dominates its cost; memoizing
-    # the plan is the cheaper option if needed; re-measure against a real clone before widening the scan.
+def _scan_conversion_package(llama_cpp_dir, is_local_copy = False, entrypoint = None):
+    """Scan every package the converter imports; `entrypoint` is its bytes, which may lie outside `llama_cpp_dir`."""
     if not llama_cpp_dir:
         return
     if scan_is_disabled():
-        # With the scan disabled, return early: per-file checks would otherwise walk the whole tree and read every
-        # module before returning, and opting out should cost nothing.
+        # Return before planning, so that opting out does not walk the tree.
         return
     plan = _scanned_locations(llama_cpp_dir)
     if plan.truncated:
@@ -4330,6 +4062,10 @@ def _scan_conversion_package(llama_cpp_dir, is_local_copy = False):
             f"looks in, so the ones past that were not read",
             is_local_copy = is_local_copy,
         )
+    # Lazy and cached, because it parses every module.
+    unreachable = functools.lru_cache(maxsize = None)(
+        lambda: _unreachable_gguf_tools(plan, entrypoint)
+    )
     for location in plan.locations:
         _scan_imported_package(
             location.path,
@@ -4338,35 +4074,23 @@ def _scan_conversion_package(llama_cpp_dir, is_local_copy = False):
             is_local_copy = is_local_copy,
             skip_names = location.skip,
             boundary = llama_cpp_dir,
+            unreachable = unreachable if location.label == "gguf-py/gguf" else None,
         )
 
 
 def _scan_imported_package(
     package_dir, recursive = True, natives = True, is_local_copy = False,
-    skip_names = (), boundary = None,
+    skip_names = (), boundary = None, unreachable = None,
 ):
-    """Read every module in one imported package, or report why it could not be.
-
-    `natives` is False outside the packages the converter imports by name. A
-    prebuilt install copies the bundle's own .so/.dylib/.dll into the llama.cpp
-    root and into directories beside it, so treating every native file there as
-    an opaque Python module warned on an ordinary prebuilt install and, under
-    strict mode, refused the export before the converter ran. Inside conversion/
-    or gguf-py/gguf a native file has no business being there and is still
-    reported. The cost of that line is stated plainly: a native file planted in
-    the root under exactly the name of a module the converter imports is not
-    reported, and refusing every prebuilt install is not a price worth paying for
-    it.
-    """
-    # Shipped bytecode runs in place of the scanned source and CPython validation will not catch it, so it is removed
-    # and rebuilt before the walk, with failures reported; pins are skipped.
+    """`natives` is False where prebuilt installs put their own shared libraries, which strict mode would refuse."""
+    # Shipped bytecode can run in place of the scanned source, so purge it before the walk, except for pins.
     stuck_bytecode = [] if is_local_copy else _purge_regenerable_bytecode(
         package_dir,
         entry_limit = MAX_CONVERSION_PACKAGE_ENTRIES + 1,
         recursive = recursive,
         boundary = boundary,
     )
-    # Limits are one past each cap: stopping exactly at the cap would report a package of that many entries as over the limit, which strict mode then refuses.
+    # One past each cap: stopping exactly at the cap would report a package of that size as over the limit.
     walk = _conversion_package_modules(
         package_dir,
         file_limit = MAX_CONVERSION_PACKAGE_FILES + 1,
@@ -4377,8 +4101,7 @@ def _scan_imported_package(
     )
     names, complete = walk.names, walk.complete
     if walk.unreadable:
-        # Unreadable directories must be reported, not silent: one beside a module the initializer imports would leave
-        # the whole package unscanned and unreported, even in strict mode.
+        # Unreadable directories must be reported, or a payload in one would pass even strict mode.
         shown = ", ".join(walk.unreadable[:5]) + ("..." if len(walk.unreadable) > 5 else "")
         _refuse_unscannable_conversion_package(
             package_dir,
@@ -4389,7 +4112,7 @@ def _scan_imported_package(
     if names is None:
         return
     if not complete and len(names) <= MAX_CONVERSION_PACKAGE_FILES and not walk.unreadable:
-        # Stopped on the traversal entry budget, not the file cap: few modules but too many entries to walk, so the package is refused with its modules unread.
+        # Stopped on the entry budget, not the file cap.
         _refuse_unscannable_conversion_package(
             package_dir,
             f"holds more than the {MAX_CONVERSION_PACKAGE_ENTRIES} directory "
@@ -4397,8 +4120,7 @@ def _scan_imported_package(
             is_local_copy = is_local_copy,
         )
     if len(names) > MAX_CONVERSION_PACKAGE_FILES:
-        # Truncating silently let a payload in z_payload.py go unscanned, unreported under strict mode; the cap stays so
-        # an attacker cannot choose the scan work; overflow is a finding.
+        # Truncation must be reported, or a payload sorted past the cap would go unscanned silently.
         _refuse_unscannable_conversion_package(
             package_dir,
             f"holds more than the {MAX_CONVERSION_PACKAGE_FILES} Python files "
@@ -4408,9 +4130,7 @@ def _scan_imported_package(
         names = names[:MAX_CONVERSION_PACKAGE_FILES]
     opaque = _unscannable_modules(package_dir, names, natives = natives) + stuck_bytecode
     if opaque:
-        # Reporting is the whole answer available here: this scan reads source,
-        # and these are the files it provably cannot. Passing over them quietly
-        # is what let bytecode and native modules ride in under a clean package.
+        # Python executes these files but a source scan cannot read them, so they must be reported.
         shown = ", ".join(opaque[:5]) + ("..." if len(opaque) > 5 else "")
         _refuse_unscannable_conversion_package(
             package_dir,
@@ -4424,8 +4144,7 @@ def _scan_imported_package(
         path = os.path.join(package_dir, *name.split("/"))
         try:
             with open(path, "rb") as handle:
-                # Reads one byte past MAX_MODULE_BYTES so a module too big to judge is told apart from one that exactly
-                # fills the cap; a full read would defeat the ceiling.
+                # One extra byte tells an oversized module from one that exactly fills the cap.
                 content = handle.read(MAX_MODULE_BYTES + 1)
         except OSError:
             continue
@@ -4437,35 +4156,22 @@ def _scan_imported_package(
                 f"bytes this scan reads, so only its first part was checked",
                     is_local_copy = is_local_copy,
             )
+        tool = {}
+        if unreachable is not None and _is_gguf_tool(name):
+            tool["never_runs"] = lambda name = name: name in unreachable()
         warn_on_suspicious_converter(
-            content, path, is_local_copy = is_local_copy, log = logger,
+            content, path, is_local_copy = is_local_copy, log = logger, **tool,
         )
 
 
-# A pin Unsloth set itself, to route the patcher at an install it has just made.
-# Not the same thing as a pin the user set to choose a converter they reviewed,
-# and only the second is a reason to skip the scan.
-# Reentrant: held across the conversion, and the MLX save path enters this pin inside a
-# caller that already pinned around save_pretrained_gguf; a plain Lock hangs the export there.
+# Reentrant: the MLX save path enters this pin inside a caller that already holds it; a Lock would hang.
 _INTERNAL_SCRIPTS_DIR_LOCK = threading.RLock()
 _internal_scripts_dir_pin = None
 
 
 @contextlib.contextmanager
 def internal_scripts_dir_pin(folder):
-    """Point the patcher at `folder` without that counting as the user's choice.
-
-    MLX export installs llama.cpp itself and then sets
-    UNSLOTH_LLAMA_CPP_SCRIPTS_DIR so the patcher resolves against that install.
-    Trust was read from the variable alone, so a converter Unsloth had just
-    downloaded looked exactly like one the user had pinned and reviewed:
-    UNSLOTH_CONVERTER_SCAN_STRICT only logged the entrypoint's findings instead
-    of raising, and the imported packages were not scanned at all. The whole
-    strict control was therefore off for save_pretrained_gguf.
-
-    A pin already in the environment is left untouched, because that one IS the
-    user's and carries their exemption.
-    """
+    """Point the patcher at `folder` without the user-pin scan exemption; an existing user pin is left untouched."""
     global _internal_scripts_dir_pin
     with _INTERNAL_SCRIPTS_DIR_LOCK:
         existing = os.environ.get("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR")
@@ -4484,42 +4190,17 @@ def internal_scripts_dir_pin(folder):
 
 
 def _converter_is_trusted_local(script_path):
-    """Whether a local converter was pinned deliberately by the user.
-
-    The strict-mode exemption means "you chose this file", so it cannot cover
-    every local path. UNSLOTH_LLAMA_CPP_SCRIPTS_DIR is an explicit pin and is the
-    only thing that is, and then only when Unsloth did not set it itself: MLX
-    export points it at the llama.cpp it has just installed, which is routing and
-    not a judgement about the converter, so internal_scripts_dir_pin marks that
-    case and it gets no exemption either. When no prebuilt is available install_llama_cpp falls
-    back to a source build of unslothai/llama.cpp (a release's source archive, or
-    an unpinned `git clone` of the fork's default branch), and
-    _resolve_bundle_convert_script accepts that checkout on the strength of a
-    conversion/ package alone. A converter fetched automatically like that is
-    not a converter the user pinned, so it gets no exemption.
-
-    UNSLOTH_PREBUILT_INFO.json is NOT accepted, though it used to be. The marker
-    reads like proof that these bytes were verified and it is not: _stage_prebuilt
-    _install checks a sha256 for the BINARY asset only, and even that only when
-    the release published one, while _hydrate_converter_sources downloads the
-    source tarball separately with no digest at all and the marker is written
-    afterwards. So a replaced source tarball wore a "verified" marker, took the
-    exemption, and skipped the conversion/ scan with it. The converter from a
-    prebuilt bundle is now scanned like any other download, which is what it is.
-    """
+    """Only a user-set scripts dir is trusted; UNSLOTH_PREBUILT_INFO.json does not prove the sources were verified."""
     if not script_path:
         return False
     script_path = os.path.abspath(os.path.expanduser(script_path))
     scripts_dir = os.environ.get("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR")
     if not scripts_dir:
         return False
-    # expanduser to match _resolve_local_convert_script, which accepts the pin
-    # after expanding it. Comparing an unexpanded "~/llama.cpp" against the
-    # expanded script path made a deliberate pin fail this test and be refused
-    # under strict mode as though it had been downloaded.
+    # expanduser matches _resolve_local_convert_script; otherwise a "~" pin would not count as trusted.
     scripts_dir = os.path.abspath(os.path.expanduser(scripts_dir))
     if _internal_scripts_dir_pin is not None and scripts_dir == _internal_scripts_dir_pin:
-        # Unsloth's own routing, not a choice anyone made about these bytes.
+        # Unsloth's own routing, not a converter the user reviewed.
         return False
     try:
         return os.path.commonpath([scripts_dir, script_path]) == scripts_dir
@@ -4527,35 +4208,28 @@ def _converter_is_trusted_local(script_path):
         return False
 
 
-def _download_convert_hf_to_gguf(name = "unsloth_convert_hf_to_gguf"):
-    # Resolve env vars + sibling mtimes each call; both feed the @lru_cache key
-    # so re-pulled checkouts re-run the patcher. Anchor conversion/ to the
-    # converter being patched (matters when UNSLOTH_LLAMA_CPP_SCRIPTS_DIR points
-    # at a different checkout), not always LLAMA_CPP_DEFAULT_DIR.
-    local_script_info = _resolve_local_convert_script()
-    # An explicit revision pin outranks everything discovered on disk, since it is
-    # what the unsupported-architecture message tells people to set.
-    # UNSLOTH_LLAMA_CPP_SCRIPTS_DIR still outranks the pin, being more specific.
+def _download_convert_hf_to_gguf(name = "unsloth_convert_hf_to_gguf", staged_tag = None):
+    # Resolved on each call because path, mtime and size feed the lru_cache key, so updated checkouts are repatched.
+    local_script_info = _resolve_local_convert_script() if staged_tag is None else None
+    if staged_tag is not None:
+        local_script_info = _resolve_staged_convert_script(staged_tag)
+        if local_script_info is None:
+            raise _ConverterSourcesIncomplete(f"Unsloth: The converter of llama.cpp {staged_tag} could not be staged.")
+    # A revision pin outranks installed converters, but UNSLOTH_LLAMA_CPP_SCRIPTS_DIR outranks the pin.
     _revision_pinned = bool(os.environ.get("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "").strip())
     if local_script_info is None and not _revision_pinned:
         local_script_info = _resolve_bundle_convert_script()
     if local_script_info is None and not _revision_pinned:
-        # Answered before the network: a pre-split install already has a
-        # self-contained converter matching its binaries, so staging would download a
-        # tarball only to find no conversion/ in that revision and decline.
+        # Before staging: a pre-split install has a self-contained converter, so a download would be wasted.
         local_script_info = _resolve_monolith_bundle_convert_script()
     if local_script_info is None:
-        # Nothing co-versioned on disk. Stage all three trees from one revision
-        # rather than pairing a lone entrypoint with whatever is around.
+        # Stage all three trees from one revision, so the entrypoint matches its conversion/ and gguf-py.
         local_script_info = _resolve_staged_convert_script()
     if local_script_info is None and not _revision_pinned:
-        # Staging could not answer, so a self-contained converter with no sibling
-        # gguf-py beats failing an export that works offline today.
+        # Staging failed, so accept a self-contained converter without a sibling gguf-py.
         local_script_info = _resolve_monolith_bundle_convert_script(require_gguf_py = False)
     if local_script_info is None and _revision_pinned:
-        # Fail closed: the pin suppressed both installed-converter rows, so falling
-        # through would silently convert with the master entrypoint and the install's
-        # older gguf-py, a revision the user did not ask for.
+        # Fail closed: falling through would silently convert with a revision the user did not ask for.
         raise _ConverterSourcesIncomplete(
             f"Unsloth: UNSLOTH_LLAMA_CPP_CONVERTER_TAG is set to "
             f"'{os.environ.get('UNSLOTH_LLAMA_CPP_CONVERTER_TAG', '').strip()}' but its "
@@ -4568,12 +4242,10 @@ def _download_convert_hf_to_gguf(name = "unsloth_convert_hf_to_gguf"):
             f"UNSLOTH_LLAMA_CPP_SCRIPTS_DIR at a checkout holding convert_hf_to_gguf.py, "
             f"conversion/ and gguf-py/ together."
         )
-    # Outside the cache on purpose: cheap, idempotent, and a checkout pulled
-    # or replaced after the first conversion still gets the Qwen3.5 aliases.
+    # Outside the cache on purpose: a checkout replaced after the first conversion still needs the Qwen3.5 aliases.
     _llama_cpp_dir = _get_llama_cpp_dir(local_script_info)
     _patch_tensor_mapping_for_qwen35(_llama_cpp_dir)
-    # Before the cache is consulted and before the key is built, so the key
-    # describes the tree the converter will actually run against.
+    # Purge before building the cache key, so the key describes the tree the converter will run against.
     trusted_local = _converter_is_trusted_local(
         local_script_info[0] if local_script_info is not None else None
     )
@@ -4591,21 +4263,7 @@ def _download_convert_hf_to_gguf(name = "unsloth_convert_hf_to_gguf"):
 
 
 def _converter_scan_mode():
-    """The scan switches, read at call time so they are part of the cache key.
-
-    The scan runs inside the cached patcher below, so without this a user who
-    sees a warning, sets UNSLOTH_CONVERTER_SCAN_STRICT=1 and retries in the same
-    session gets the cached converter back and no second scan, which reads as the
-    strict mode having accepted the file.
-
-    Whether the converter is a user pin travels in the key for the same reason
-    and is computed beside this one: a first call under an explicit pin could
-    accept a flagged converter as trusted and cache it, and MLX routing to that
-    same folder afterwards matched every other component of the key, so the
-    cached result came back without the trust test or the package scan running
-    again. The distinction internal_scripts_dir_pin draws is only as good as the
-    key that carries it.
-    """
+    """Part of the cache key, so enabling strict mode in the same session triggers a new scan."""
     return (
         os.environ.get("UNSLOTH_CONVERTER_SCAN_STRICT", ""),
         os.environ.get("UNSLOTH_DISABLE_CONVERTER_SCAN", ""),
@@ -4618,35 +4276,26 @@ def _download_convert_hf_to_gguf_cached(
     _stuck_bytecode = (),
 ):
     # All Unsloth Zoo code licensed under LGPLv3
-    # Download from llama.cpp's GitHub, or read a local copy when
-    # UNSLOTH_LLAMA_CPP_SCRIPTS_DIR is set. _local_script_info is
-    # (path, mtime_ns, size); mtime/size in the cache key invalidate stale
-    # entries on in-place updates. Cache size is 1 because the patched script
-    # is written to one shared on-disk path, so a second entry would read stale
-    # bytes.
+    # Cache size is 1 because the patched script is written to one shared path; a second entry would be stale.
 
-    # Ensure llama.cpp directory exists
     os.makedirs(LLAMA_CPP_DEFAULT_DIR, exist_ok=True)
 
     supported_types = set()
     text_archs = set()
     vision_archs = set()
-    # Default to 'monolith' so a failed introspection still drives the legacy
-    # patches; set by introspection and read by Patch 2 + Patch 3 below.
+    # Default to 'monolith' so a failed introspection still drives the legacy patches.
     _layout = "monolith"
     _llama_cpp_dir = _get_llama_cpp_dir(_local_script_info)
 
     _local_script = _local_script_info[0] if _local_script_info is not None else None
 
     try:
-        # 1. Obtain the file (local override takes precedence over network)
         if _local_script is not None:
             logger.info(f"Unsloth: Using local convert_hf_to_gguf.py from {_local_script}")
             with open(_local_script, "rb") as f:
                 original_content = f.read()
         elif not _converter_network_allowed():
-            # The offline switches gate staging and must gate this too, or a process
-            # that declared itself offline still puts requests on the wire.
+            # The offline switches must gate this too, or an offline process still makes network requests.
             raise _ConverterSourcesIncomplete(
                 f"Unsloth: No llama.cpp converter is available locally and this "
                 f"process is offline (UNSLOTH_LLAMA_CPP_OFFLINE / UNSLOTH_OFFLINE). "
@@ -4656,8 +4305,7 @@ def _download_convert_hf_to_gguf_cached(
                 f"be staged."
             )
         else:
-            # Retry with exponential backoff: the upstream host can
-            # exceed the default read timeout on slower networks.
+            # Retry with backoff: the upstream host can exceed the read timeout on slower networks.
             _last_err = None
             original_content = None
             for _attempt in range(3):
@@ -4678,44 +4326,23 @@ def _download_convert_hf_to_gguf_cached(
             if original_content is None:
                 raise _last_err  # type: ignore[misc]
 
-        # 1b. Scan the bytes we are about to patch, eval defaults out of, write
-        # to disk and run. Deliberately before every one of those steps. Warns
-        # by default (see converter_scan for why it does not block), and raises
-        # ConverterScanError only under UNSLOTH_CONVERTER_SCAN_STRICT=1 on
-        # downloaded bytes.
-        # Passed in, not recomputed: it is a cache key component, so deciding it
-        # again in here could disagree with the entry that was looked up.
+        # Scan before any patch, eval, write or run; use _trusted_local as passed, since it is part of the cache key.
         warn_on_suspicious_converter(
             original_content,
             _local_script if _local_script is not None else LLAMA_CPP_CONVERT_FILE,
             is_local_copy = _trusted_local,
             log = logger,
         )
-        # The package entrypoint runs `from conversion import ...` on import, so
-        # those files execute too. They are covered by a sha256 only when the
-        # release published one for the SOURCE archive they came out of, which
-        # is a second download from the one the bundle's own sha256 covers. An
-        # earlier version of this comment said the bundle's digest covered them;
-        # it does not, and until that archive was verified as well nothing did.
-        # From an unpinned `git clone` there is still no digest to check, and a payload can sit in
-        # conversion/__init__.py behind a clean entrypoint.
-        # Always, pinned or not. The entrypoint itself is scanned either way and
-        # only the refusal is waived for a pin; skipping the sibling packages
-        # entirely meant a stale or tampered conversion/ beside a pinned
-        # entrypoint executed without even the advisory warning.
-        _scan_conversion_package(_llama_cpp_dir, is_local_copy = _trusted_local)
+        # The entrypoint executes conversion/ on import, so scan it even when the entrypoint is pinned.
+        _scan_conversion_package(
+            _llama_cpp_dir, is_local_copy = _trusted_local, entrypoint = original_content,
+        )
 
-        # 2. Detect layout BEFORE importing: the package entrypoint does
-        # `from conversion import ...`, which a temp-file import resolves
-        # against LLAMA_CPP_DEFAULT_DIR; with a different
-        # UNSLOTH_LLAMA_CPP_SCRIPTS_DIR that would ModuleNotFoundError and
-        # abort before the AST-based arch extraction path.
+        # Detect the layout before any import: `from conversion import ...` could resolve against the wrong directory.
         _layout = _detect_converter_layout(original_content, _llama_cpp_dir)
         logger.info(f"Unsloth: convert_hf_to_gguf layout detected: {_layout}")
         if _layout == "incomplete":
-            # The entrypoint imports conversion/ and it is not there. By this point
-            # _resolve_staged_convert_script has already failed to supply a
-            # co-versioned tree, so say so rather than proceed as a monolith.
+            # _resolve_staged_convert_script has already failed to supply a co-versioned tree by this point.
             raise _ConverterSourcesIncomplete(
                 f"Unsloth: The llama.cpp converter at '{_llama_cpp_dir}' imports the "
                 f"conversion/ package, but that package is not in that directory. "
@@ -4725,9 +4352,6 @@ def _download_convert_hf_to_gguf_cached(
         logger.info("Unsloth: Identifying llama.cpp gguf supported architectures...")
 
         if _layout == "package":
-            # Package layout: archs come from AST-parsing the static
-            # TEXT_MODEL_MAP / MMPROJ_MODEL_MAP in conversion/__init__.py.
-            # No module import required, so we skip the temp-write entirely.
             conv_init_py = os.path.join(_llama_cpp_dir, "conversion", "__init__.py")
             text_archs   = _extract_dict_keys_from_conversion_init(conv_init_py, "TEXT_MODEL_MAP")
             vision_archs = _extract_dict_keys_from_conversion_init(conv_init_py, "MMPROJ_MODEL_MAP")
@@ -4740,8 +4364,7 @@ def _download_convert_hf_to_gguf_cached(
                     "allowlist will be empty; conversion will still attempt to run."
                 )
         else:
-            # Monolith layout: read the registrations out of the entrypoint. It is
-            # downloaded from llama.cpp master at runtime, so parse, never import.
+            # The entrypoint may be downloaded from llama.cpp master at runtime, so parse it, never import it.
             text_archs, vision_archs = _extract_archs_from_monolith_source(original_content)
             supported_types.update(text_archs)
             supported_types.update(vision_archs)
@@ -4749,9 +4372,8 @@ def _download_convert_hf_to_gguf_cached(
                 logger.info("Unsloth: No TEXT model architectures found registered in the original script.")
             if not vision_archs:
                 logger.info("Unsloth: No VISION model architectures found registered in the original script.")
-        # --- End Architecture Extraction ---
 
-        # Convert final set to frozenset for immutability (good practice for cache keys/return values)
+        # Frozen because each is a cached return value.
         text_archs = frozenset(text_archs)
         vision_archs = frozenset(vision_archs)
         supported_types = frozenset(supported_types)
@@ -4765,29 +4387,21 @@ def _download_convert_hf_to_gguf_cached(
         # Already actionable; wrapping it below would bury the point.
         raise
     except ConverterScanError:
-        # A deliberate refusal under UNSLOTH_CONVERTER_SCAN_STRICT=1. Propagate it
-        # with its own message instead of relabelling it an introspection failure.
+        # A deliberate refusal under UNSLOTH_CONVERTER_SCAN_STRICT=1, not an introspection failure.
         raise
     except Exception as e:
          logger.error(f"Unsloth: Error during loading or introspecting the original script: {e}", exc_info=True)
          raise RuntimeError(f"Failed during loading/introspection of original script: {e}") from e
 
 
-    # --- Proceed with patching and saving ---
     try:
-        patched_content = original_content # Start patching from original
-        # Snapshot after every patch so a patch that breaks the file can be dropped
-        # on its own instead of discarding the others (see _choose_content_to_write).
+        patched_content = original_content
+        # Snapshot after every patch so one that breaks the file can be dropped without discarding the others.
         _patch_stages = [("unpatched upstream script", original_content)]
 
-        # 3. Apply Patches (gguf attributes, metadata branding - same logic as before)
         logger.info("Unsloth: Applying patches...")
-        # Patch 1: gguf Attribute Handling
         try:
-            # Scan with any previous guards stripped out: they spell `gguf.X` themselves,
-            # so a scan over the patched file re-finds every name it already covers. The
-            # old fix was to bail out on the first guard line, which left a newly
-            # referenced enum unguarded on a converter that had been patched once.
+            # Strip existing guards before scanning: they spell `gguf.X` themselves and would be found again.
             _unguarded_source = _GGUF_GUARD_BLOCK_PATTERN.sub(b"", patched_content)
             archs = list(set(re.findall(rb"[\n\s]gguf\.([\.A-Z\_0-9]{3,})[\n\s\,]", _unguarded_source)))
             archs = [x.decode("utf-8") for x in archs if not x.startswith(b"_")]
@@ -4798,8 +4412,6 @@ def _download_convert_hf_to_gguf_cached(
             # Sorted, so a re-patch writes the same bytes rather than a set's order.
             archs = sorted(name for name in archs if name not in _already_guarded)
             if not archs and _GGUF_GUARD_LINE in patched_content:
-                # Everything is already covered, so the file converges instead of
-                # growing one copy of the block per patch.
                 logger.info(
                     "Unsloth: gguf attribute guards already cover every referenced "
                     "attribute (idempotent skip)."
@@ -4825,11 +4437,7 @@ def _download_convert_hf_to_gguf_cached(
 
 
 
-        # Patch 2: Metadata Branding.
-        # Monolith: target lives in the entrypoint; patch the in-memory bytes.
-        # Package: target moved to conversion/base.py; patch that file in place
-        # (idempotent via _UNSLOTH_BRANDING_MARKER) since the entrypoint just
-        # imports ModelBase from it at runtime.
+        # In the package layout the branding target lives in conversion/base.py, so that file is patched in place.
         try:
             if _layout == "package":
                 conv_base_py = os.path.join(_llama_cpp_dir, "conversion", "base.py")
@@ -4844,10 +4452,7 @@ def _download_convert_hf_to_gguf_cached(
                         f"Upstream may have refactored Metadata.load again."
                     )
             elif _UNSLOTH_BRANDING_LINE in patched_content:
-                # This patch has no marker of its own, so without this check the regex
-                # matches `Metadata.load(...)` again and appends another copy of the
-                # branding on every conversion. Upstream never ships this line, so a
-                # pristine checkout is unaffected.
+                # Without this check the regex matches again and appends another copy of the branding on every conversion.
                 logger.info(
                     "Unsloth: Metadata branding patch already present in the converter "
                     "(idempotent skip)."
@@ -4872,10 +4477,7 @@ def _download_convert_hf_to_gguf_cached(
         _patch_stages.append(("metadata branding", patched_content))
 
 
-        # Patch 3: Qwen2MoE / Qwen3MoE num_experts fix.
-        # Package layout uses find_hparam(["num_local_experts", "num_experts"])
-        # already, so the legacy patch is obsolete and its warning misleading.
-        # Skip it (info-log) on new layout; run unchanged on monolith.
+        # Package layouts may already handle the Qwen MoE num_experts aliases via find_hparam, so skip the legacy patch.
         try:
             _qwen_handled = False
             if _layout == "package":
@@ -4904,7 +4506,6 @@ def _download_convert_hf_to_gguf_cached(
         if _layout == "package" and _patch_granite_layer_types(_llama_cpp_dir) == "applied":
             logger.info("Unsloth: Granite hybrid layer_types patch applied to conversion/granite.py.")
 
-        # Patch 4: architectures whose converter reads the checkpoint's own config.json keys.
         try:
             patched_content, _hparams_status = _patch_checkpoint_hparams(patched_content, _layout)
             if _hparams_status == "pattern-missing":
@@ -4914,21 +4515,20 @@ def _download_convert_hf_to_gguf_cached(
             raise
         _patch_stages.append(("checkpoint hparams", patched_content))
 
+        patched_content, _source_tokenizer_status = _patch_source_tokenizer(patched_content, _layout)
+        if _source_tokenizer_status == "pattern-missing":
+            logger.warning("Unsloth: source tokenizer patch target `if __name__ == '__main__':` not found.")
+        _patch_stages.append(("source tokenizer", patched_content))
 
-        # 4. Write Patched File
-        # Package entrypoints stay beside conversion/ so the child resolves
-        # `from conversion import ...`. A staged MONOLITH needs the same for its
-        # `sys.path.insert(1, __file__.parent / 'gguf-py')`, which would otherwise
-        # resolve against the INSTALL's gguf-py. So anchor anything from our cache
-        # on its stage, whatever the layout.
+
+        # Package and staged scripts must stay beside their own conversion/ and gguf-py/ to import the right revision.
         patched_dir = _llama_cpp_dir if (
             _layout == "package" or _is_converter_stage_dir(_llama_cpp_dir)
         ) else LLAMA_CPP_DEFAULT_DIR
         os.makedirs(patched_dir, exist_ok=True)
         patched_filename = os.path.join(patched_dir, f"{name}.py")
 
-        # Never write a converter we just broke: fall back to the last content that
-        # still parses, rather than failing later far from the cause.
+        # Never write a converter we just broke: fall back to the last content that still parses.
         _kept_label, _kept_content, _dropped_labels = _choose_content_to_write(_patch_stages)
         if _dropped_labels:
             logger.warning(
@@ -4940,18 +4540,13 @@ def _download_convert_hf_to_gguf_cached(
         pass
 
         logger.info(f"Unsloth: Saving patched script to {patched_filename}")
-        # Atomic: this path is shared across processes, so a plain write lets a
-        # concurrent reader launch a half-written converter.
+        # Atomic: this path is shared across processes, so a plain write could expose a half-written converter.
         _atomic_write_bytes(patched_filename, patched_content)
 
-        # 5. Parse Flags from Patched Content (same logic as before)
         logger.info("Unsloth: Parsing arguments from patched script...")
         flags = re.findall(rb"parser\.add_argument\([\s]*[\"\']([^\"\']{1,})[\'\"]", patched_content)
         if not flags: raise RuntimeError(f"Unsloth: Failed parsing {patched_filename} - no arguments found.")
-        # The same compiled regex converter_scan vets these tokens with, so the
-        # two cannot drift apart. The scan reads the pre-patch bytes; the patches
-        # above only insert Unsloth-authored lines and never an add_argument call,
-        # so both see the same set of defaults.
+        # Must stay the regex converter_scan vets with, since these defaults are passed to eval.
         defaults = RE_ARGPARSE_DEFAULT.findall(patched_content)
         all_flags = {}
         for flag_bytes, default_bytes in defaults:
@@ -4971,7 +4566,6 @@ def _download_convert_hf_to_gguf_cached(
         for flag in essential_flags:
              if flag not in all_flags and flag not in rest_flags: logger.warning(f"Essential flag '{flag}' potentially missing."); all_flags[flag] = None
         logger.info("Unsloth: Successfully processed convert_hf_to_gguf.py.")
-        # Return path to PATCHED file and combined architectures set
         return patched_filename, text_archs, vision_archs
 
     except requests.exceptions.RequestException as e:
@@ -4984,15 +4578,13 @@ def _download_convert_hf_to_gguf_cached(
 pass
 
 
-# Keeps cache_clear/cache_info/cache_parameters for external callers; __wrapped__ is not forwarded:
-# the inner takes a private (name, _local_script_info) pair, the wrapper is single-arg.
+# __wrapped__ is not forwarded: the inner function takes a private (name, _local_script_info) pair.
 _download_convert_hf_to_gguf.cache_clear = _download_convert_hf_to_gguf_cached.cache_clear
 _download_convert_hf_to_gguf.cache_info = _download_convert_hf_to_gguf_cached.cache_info
 _download_convert_hf_to_gguf.cache_parameters = _download_convert_hf_to_gguf_cached.cache_parameters
 
 
-# Qwen3.5 HF tensor names from empty_model.py's GDN export, keyed by the tensor_mapping.py block each belongs to on
-# llama.cpp master; dt_bias needs no entry (the converter renames it to dt_proj.bias before mapping).
+# Keyed by tensor_mapping.py block; dt_bias is omitted as the converter renames it to dt_proj.bias.
 _QWEN35_TENSOR_MAPPINGS = (
     ("ATTN_QKV",   "model.layers.{bid}.linear_attn.in_proj_qkv"),
     ("ATTN_GATE",  "model.layers.{bid}.linear_attn.in_proj_z"),
@@ -5007,11 +4599,7 @@ _QWEN35_TENSOR_MAPPINGS = (
 
 
 def _patch_tensor_mapping_for_qwen35(llama_cpp_dir: str):
-    """Insert missing Qwen3.5 linear_attn aliases into a stale
-    gguf-py/gguf/tensor_mapping.py. The converter script is fetched from
-    llama.cpp master, but gguf-py comes from the local checkout, so a
-    checkout predating Qwen3.5 cannot map the split GDN projections.
-    Idempotent per entry; blocks absent from old checkouts are skipped."""
+    """Add Qwen3.5 aliases to a local gguf-py that may be older than the converter fetched from master."""
     tensor_mapping_path = os.path.join(llama_cpp_dir, "gguf-py", "gguf", "tensor_mapping.py")
     if not os.path.isfile(tensor_mapping_path):
         return
@@ -5050,7 +4638,6 @@ def _patch_tensor_mapping_for_qwen35(llama_cpp_dir: str):
 
 def _split_str_to_n_bytes(split_str: str) -> int:
     # All Unsloth Zoo code licensed under LGPLv3
-    # Converts 50G to bytes
     if split_str.endswith("K"):
         n = float(split_str[:-1]) * 1000
     elif split_str.endswith("M"):
@@ -5071,7 +4658,6 @@ pass
 
 def _convert_to_gguf(command, output_filename, print_output = False, print_outputs = None):
     # All Unsloth Zoo code licensed under LGPLv3
-    # Filter warnings / errors with dates
     import datetime
     datetime = datetime.datetime.today().strftime("%Y-%m-%d")
 
@@ -5106,11 +4692,9 @@ def _convert_to_gguf(command, output_filename, print_output = False, print_outpu
             pass
 
         elif line.startswith("INFO:gguf.gguf_writer") and "total_size = " in line:
-            # Get name of file as well
             name = re.findall(r"INFO:gguf\.gguf_writer:([^\:]{1,})\:", line)
             if len(name) == 1:
                 name = name[0]
-                # Save final size of model
                 x = re.findall(r"total_size = ([\d\.]{1,}(?:K|M|G))", line)
                 if len(x) == 1:
                     try:
@@ -5123,21 +4707,17 @@ def _convert_to_gguf(command, output_filename, print_output = False, print_outpu
             pass
 
         elif line.startswith((datetime, "WARNING:", "INFO:numexpr")):
-            # Skip warnings / errors
             continue
 
         elif line.startswith("INFO:hf-to-gguf:blk"):
-            # Skip showcasing conversions - unnecessary
             continue
 
         elif line.startswith("INFO:gguf.vocab:Setting chat_template"):
-            # Do not print super long chat templates - allow 5 lines
             chat_template_line = 1
 
         if chat_template_line != 0: chat_template_line += 1
 
         if chat_template_line >= 10:
-            # Restart if possible
             if line.startswith("INFO:hf-to-gguf:"):
                 chat_template_line = 0
             else:
@@ -5148,7 +4728,6 @@ def _convert_to_gguf(command, output_filename, print_output = False, print_outpu
             pass
         pass
 
-        # Fix up start of strings
         if line.startswith("INFO:"): line = "Unsloth GGUF:" + line[len("INFO:"):]
 
         if print_output: print(line, flush = True, end = "")
@@ -5162,7 +4741,6 @@ def _convert_to_gguf(command, output_filename, print_output = False, print_outpu
         raise subprocess.CalledProcessError(return_code, command)
     pass
 
-    # Check final size approximately
     if len(metadata) != 0:
         for output_filename, (total_size, x,) in metadata.items():
             actual_size = os.path.getsize(output_filename)
@@ -5188,7 +4766,6 @@ pass
 
 def check_quantization_type(quantization_type = "Q8_0"):
     # All Unsloth Zoo code licensed under LGPLv3
-    # Gets quantization and multiplier
     assert(type(quantization_type) is str)
     quantization_type = quantization_type.lower()
     SUPPORTED_GGUF_TYPES = frozenset(("f32", "f16", "bf16", "q8_0"))
@@ -5220,12 +4797,10 @@ def check_max_shard_size(max_shard_size = "50GB"):
 pass
 
 
-# Converter deps, only installed in install_llama_cpp() (skipped when llama.cpp
-# already exists), so a stale `gguf` can fail with exit 1.
+# Installed only by install_llama_cpp(), which is skipped when llama.cpp already exists, so they can be stale.
 _CONVERTER_PYTHON_DEPS = ("gguf", "protobuf", "sentencepiece", "mistral_common")
 
-# Markers meaning the converter env (not the model) is broken; only these
-# trigger auto-repair, genuine model errors surface as-is.
+# Markers of a broken converter env; only these trigger auto-repair, genuine model errors surface as-is.
 _CONVERTER_DEP_ERROR_MARKERS = (
     "ModuleNotFoundError",
     "No module named",
@@ -5244,7 +4819,6 @@ def _looks_like_converter_dep_error(text):
 
 def _reinstall_converter_deps(python_exe, print_output = False):
     # All Unsloth Zoo code licensed under LGPLv3
-    # Force-reinstall converter deps into their interpreter to self-heal.
     if print_output:
         print(
             f"Unsloth: The GGUF converter environment looks broken (stale/missing "
@@ -5264,9 +4838,7 @@ def _reinstall_converter_deps(python_exe, print_output = False):
 
 
 def _require_safe_bin_checkpoint_load(input_folder):
-    # torch < 2.6 runs code from a crafted pickle even with weights_only=True. Both the MTP inspection
-    # below and llama.cpp's converter (same interpreter) torch.load a `.bin`-only checkpoint, so refuse it here, once.
-    # Safetensors folders (every Unsloth save) and torch >= 2.6 are unaffected.
+    # torch < 2.6 can run code from a crafted pickle even with weights_only=True, and the converter loads it too.
     input_folder = Path(input_folder)
     if any(input_folder.glob("model*.safetensors")) or not any(input_folder.glob("pytorch_model*.bin")):
         return
@@ -5284,7 +4856,6 @@ def _require_safe_bin_checkpoint_load(input_folder):
 
 
 def _has_mtp_weight_tensors(input_folder, num_layers):
-    """Return whether the checkpoint's tensor names include an MTP layer."""
     input_folder = Path(input_folder)
     _layer_re = re.compile(r"^(?:model\.)?layers\.(\d+)\.")
 
@@ -5358,10 +4929,9 @@ def _has_mtp_weight_tensors(input_folder, num_layers):
 
 
 def _converter_supports_no_mtp(converter_location):
-    """Return whether the selected converter declares the `--no-mtp` option."""
     try:
         source = Path(converter_location).read_bytes()
-    # Missing, unreadable, None or NUL-bearing paths all mean 'cannot prove support' (return False); omitting --no-mtp just restores the old behaviour.
+    # An unreadable path cannot prove support; returning False just omits --no-mtp.
     except (OSError, TypeError, ValueError):
         return False
     return re.search(
@@ -5372,10 +4942,7 @@ def _converter_supports_no_mtp(converter_location):
 
 
 def _find_bitsandbytes_quantization(config, _path = "config.json"):
-    """Where a bitsandbytes `quantization_config` sits, or None.
-
-    Recursive: VLMs keep theirs under a sub-config like `text_config`.
-    """
+    """Path of a bitsandbytes `quantization_config`, searched recursively as VLMs nest it in a sub-config, or None."""
     if not isinstance(config, dict):
         return None
     quant = config.get("quantization_config")
@@ -5397,14 +4964,12 @@ def _find_bitsandbytes_quantization(config, _path = "config.json"):
 
 
 def _converter_was_oom_killed(exc):
-    """Was the converter OOM-killed (SIGKILL), rather than failing on its own?"""
     if getattr(exc, "returncode", None) in (-9, 137):
         return True
     return "sigkill" in f"{exc}".lower()
 
 
-# Matches one line only, so a failure that merely names the counter must not match; non-newline whitespace, not plain
-# whitespace, keeps it off the stderr/stdout join.
+# Matches one line only, so a failure that merely names the counter does not match.
 _MTP_INFERENCE_ASSERTION = re.compile(
     r"\bassert\b[^\r\n]*\bopt_num_mtp_layers[^\S\r\n]*!=[^\S\r\n]*0"
 )
@@ -5429,25 +4994,18 @@ def _converter_rejected_no_mtp(text):
 
 
 def _drop_no_mtp(command):
-    """The same command without `--no-mtp`, or None when it has none to drop."""
     if "--no-mtp" not in command: return None
     return [token for token in command if token != "--no-mtp"]
 
 
 def _add_no_mtp(command):
-    """The same command with `--no-mtp`, or None when it already has it."""
     if "--no-mtp" in command: return None
     # The positional model directory must stay last.
     return command[:-1] + ["--no-mtp", command[-1]]
 
 
 def _checkpoint_has_mtp_tensors(input_folder, num_layers):
-    """Does the checkpoint carry an MTP head, whatever it declares?
-
-    Unlike `_keep_mtp` this ignores the declaration, since the checkpoints that
-    reach the assertion declare nothing. Only consulted after a failure, so an
-    unreadable index answers "no evidence" and lets the retry proceed.
-    """
+    """Ignores the config's MTP declaration, since checkpoints that hit the converter's MTP assertion declare none."""
     if not isinstance(num_layers, int) or isinstance(num_layers, bool) or num_layers <= 0:
         return False
     try:
@@ -5457,12 +5015,7 @@ def _checkpoint_has_mtp_tensors(input_folder, num_layers):
 
 
 def _retry_with_temp_file(command):
-    """The same command spooling tensors to disk instead of holding them in RAM.
-
-    llama.cpp refuses `--use-temp-file` alongside splitting ("Cannot use temp
-    file when splitting"), so the split options are dropped. None when the
-    command already has the flag, so the retry cannot loop.
-    """
+    """Drops the split options, since llama.cpp refuses `--use-temp-file` with splitting; None if already set."""
     if "--use-temp-file" in command:
         return None
     out = []
@@ -5482,7 +5035,6 @@ def _retry_with_temp_file(command):
 
 
 def _gguf_output_paths(output_file):
-    """`output_file` plus any shards llama.cpp names after it."""
     basename_without_gguf = os.path.splitext(output_file)[0]
     shard_pattern = re.compile(
         re.escape(os.path.basename(basename_without_gguf)) + r'-(\d{5})-of-(\d{5})\.gguf'
@@ -5490,7 +5042,7 @@ def _gguf_output_paths(output_file):
     parent_dir = os.path.dirname(output_file) or '.'
     paths = [output_file]
     try:
-        # Uses fullmatch, not search: matched files get os.remove'd, and an unanchored match would take a neighbour like old-model.BF16-00001-of-00002.
+        # fullmatch, not search: matches get deleted, and a loose match would take a neighbour's shards.
         paths += sorted(os.path.join(parent_dir, f) for f in os.listdir(parent_dir)
                         if shard_pattern.fullmatch(f))
     except OSError:
@@ -5499,12 +5051,7 @@ def _gguf_output_paths(output_file):
 
 
 def _remove_gguf_outputs(output_file):
-    """Delete what a failed or abandoned conversion left at `output_file`.
-
-    The writer opens every shard with "wb" before any tensor byte and cleans up
-    nothing on failure, and callers upload every save_directory/*.gguf, so a
-    truncated leftover gets published as a valid artifact.
-    """
+    """The converter leaves truncated files on failure, and callers upload every *.gguf in the directory."""
     for path in _gguf_output_paths(output_file):
         try:
             os.remove(path)
@@ -5512,37 +5059,26 @@ def _remove_gguf_outputs(output_file):
             pass
 
 
-# GGUF converter / gguf-py version skew (unsloth#3581). Every converter entrypoint
-# self-locates with `sys.path.insert(1, __file__/../gguf-py)`, which outranks
-# PYTHONPATH and site-packages, so the child's gguf is decided by the tree beside
-# the entrypoint. Version numbers cannot settle which tree is right (the fork's
-# gguf-py calls itself 0.19.0 while carrying architectures PyPI 0.19.0 lacks), so
-# probe for the symbols the entrypoint needs instead.
+# The entrypoint's sibling gguf-py outranks PYTHONPATH, and versions mislead, so probe symbols (unsloth#3581).
 
 # Cap so an unexpected directory cannot turn the preflight into a filesystem walk.
 _GGUF_REQUIREMENT_SCAN_LIMIT = 200
 
-# Anchored on a `gguf`-rooted name: a bare "type object 'X' has no attribute 'Y'"
-# is also the shape of a model-side AttributeError.
+# Anchored on a `gguf` name, since a model-side AttributeError has the same shape.
 _GGUF_SKEW_SIGNATURES = (
     re.compile(r"cannot import name ['\"]([^'\"]+)['\"] from ['\"](gguf[\w\.]*)['\"]"),
     re.compile(r"module ['\"](gguf[\w\.]*)['\"] has no attribute ['\"]([^'\"]+)['\"]"),
     re.compile(r"No module named ['\"](gguf[\w\.]*)['\"]"),
 )
 
-# `gguf.MODEL_ARCH.GEMMA4` raises an error naming the class but not the package,
-# so the class is matched against the collected requirement chains instead.
+# This error names the class but not the package, so the class is matched against the requirement chains.
 _GGUF_ATTRIBUTE_ERROR = re.compile(
     r"(?:type object|object) ['\"]([\w]+)['\"] has no attribute ['\"]([^'\"]+)['\"]"
 )
 
 
 def _looks_like_gguf_skew(text, requirements = ()):
-    """Whether the converter's output is the gguf version-skew failure.
-
-    `requirements` are the collected `gguf` chains; without them the bare
-    attribute-error shape is never attributed to gguf.
-    """
+    """Without `requirements`, a bare attribute error is never attributed to gguf."""
     if not text:
         return False
     if "gguf" not in text:
@@ -5551,7 +5087,6 @@ def _looks_like_gguf_skew(text, requirements = ()):
         return True
     owners = set()
     for requirement in requirements or ():
-        # "gguf.MODEL_ARCH.GEMMA4" -> the intermediate names gguf owns.
         parts = str(requirement).split(".")
         owners.update(parts[1:-1])
     if not owners:
@@ -5562,10 +5097,7 @@ def _looks_like_gguf_skew(text, requirements = ()):
 
 
 def _importable_gguf_py(directory):
-    """`<directory>/gguf-py` when it really holds an importable `gguf` package.
-
-    Requires the package __init__, since a gguf-py dir can exist but be empty.
-    """
+    """Requires the package __init__, since a gguf-py directory can exist but be empty."""
     if not directory:
         return None
     candidate = os.path.join(directory, "gguf-py")
@@ -5575,12 +5107,7 @@ def _importable_gguf_py(directory):
 
 
 def _gguf_requirements_from_source(source_bytes):
-    """Requirements a single module places on `gguf`, as dotted expressions.
-
-    Returns `(certain, advisory)`. Certain = evaluated at import time (module or
-    class-body scope), so its absence is a guaranteed failure. Advisory = may
-    never run (function body, `try` body). Never raises.
-    """
+    """Returns (certain, advisory): certain names are evaluated at import, advisory ones may never run."""
     certain, advisory = set(), set()
     try:
         tree = ast.parse(source_bytes)
@@ -5598,8 +5125,7 @@ def _gguf_requirements_from_source(source_bytes):
             return "gguf." + ".".join(reversed(parts))
         return None
 
-    # Annotations evaluate at import only before PEP 649 (3.14) and without PEP 563 `from __future__ import
-    # annotations`; test this interpreter's version since the child runs as [sys.executable, converter_location].
+    # Annotations evaluate at import only before Python 3.14 (PEP 649) and without the PEP 563 future import.
     annotations_eager = sys.version_info < (3, 14) and not any(
         isinstance(node, ast.ImportFrom)
         and node.module == "__future__"
@@ -5608,7 +5134,6 @@ def _gguf_requirements_from_source(source_bytes):
     )
 
     def _eagerly_evaluated_signature(function, annotations_eager):
-        """The expressions in a function's signature that run when the module is imported."""
         pieces = []
         pieces.extend(getattr(function, "decorator_list", []) or [])
         arguments = getattr(function, "args", None)
@@ -5628,11 +5153,9 @@ def _gguf_requirements_from_source(source_bytes):
         return pieces
 
     def visit_expression(expression, eager):
-        """Run the walk over one expression, as if it stood on its own at this level."""
         visit(ast.Module(body = [ast.Expr(value = expression)], type_ignores = []), eager)
 
     def visit_body(function, eager):
-        """The statements of a function, without its signature."""
         for statement in function.body if isinstance(function.body, list) else [
             ast.Expr(value = function.body)
         ]:
@@ -5664,14 +5187,14 @@ def _gguf_requirements_from_source(source_bytes):
                     visit_expression(piece, eager)
                 visit_body(child, False)
             elif isinstance(child, ast.Try):
-                # A try body may probe for a symbol on purpose, so it is advisory; finally runs on every path and stays eager.
+                # A try body may probe for a symbol on purpose, so it is advisory; finally always runs.
                 for part in (child.body, child.handlers, child.orelse):
                     for statement in part:
                         visit(ast.Module(body = [statement], type_ignores = []), False)
                 for statement in child.finalbody:
                     visit(ast.Module(body = [statement], type_ignores = []), eager)
             elif isinstance(child, ast.If) and _is_type_checking_test(child.test):
-                # For a TYPE_CHECKING test the body is False at run time, so it never executes; the else branch is the one that runs and keeps eager.
+                # A TYPE_CHECKING body never executes at run time; the else branch does.
                 for statement in child.body:
                     visit(ast.Module(body = [statement], type_ignores = []), False)
                 for statement in child.orelse:
@@ -5689,11 +5212,7 @@ def _gguf_requirements_from_source(source_bytes):
 
 
 def _is_type_checking_test(test):
-    """True for an `if` whose body cannot run at import time.
-
-    Any spelling of `TYPE_CHECKING`, or a literal `if False:`. Anything it cannot
-    prove false keeps its eager reading.
-    """
+    """True only for an `if` test that is provably false at import time."""
     if isinstance(test, ast.Constant):
         return test.value is False
     if isinstance(test, ast.Name):
@@ -5704,8 +5223,6 @@ def _is_type_checking_test(test):
 
 
 def _extract_dict_values_from_conversion_init(conv_init_path, dict_name):
-    """`{architecture: module}` out of conversion/__init__.py's TEXT_MODEL_MAP /
-    MMPROJ_MODEL_MAP."""
     mapping = {}
     try:
         with open(conv_init_path, "rb") as f:
@@ -5731,14 +5248,7 @@ def _extract_dict_values_from_conversion_init(conv_init_path, dict_name):
 
 
 def _conversion_modules_for(conversion_dir, architecture, is_vlm = None):
-    """The conversion/ modules this conversion will really import.
-
-    Only these place a CERTAIN requirement on `gguf`: __init__.py and base.py are
-    eager, plus the one module the architecture maps to. Everything else is
-    imported by `load_all_models` under a try/except that only warns.
-
-    `is_vlm` selects which halves run; None means both.
-    """
+    """Conversion modules imported eagerly for this architecture; load_all_models only warns if the rest fail."""
     eager = [os.path.join(conversion_dir, "__init__.py"),
              os.path.join(conversion_dir, "base.py")]
     modules = [path for path in eager if os.path.isfile(path)]
@@ -5758,20 +5268,14 @@ def _conversion_modules_for(conversion_dir, architecture, is_vlm = None):
 
 
 def _conversion_maps_in_play(is_vlm):
-    """The maps a call with this `is_vlm` dispatches through. Every export runs the
-    text half; only a VLM export adds the projector. None means both."""
+    """Every export runs the text half; only a VLM export adds the projector. None means both."""
     if is_vlm is False:
         return ("TEXT_MODEL_MAP",)
     return ("TEXT_MODEL_MAP", "MMPROJ_MODEL_MAP")
 
 
 def _converter_architecture_maps(script_path, architecture, is_vlm = None):
-    """Which of a converter's maps name *architecture*, as a set of dict names.
-
-    The pair is not interchangeable: a fallback mapping the architecture in only
-    one of them fails the other half outright. Empty for a monolith entrypoint or
-    an unreadable __init__.py, which are failures to look rather than answers.
-    """
+    """Names of the maps listing the architecture; an empty set may also mean the maps could not be read."""
     if not architecture:
         return set()
     try:
@@ -5793,22 +5297,10 @@ def _converter_architecture_maps(script_path, architecture, is_vlm = None):
 
 
 def _converter_maps_architecture(script_path, architecture, required_maps = None):
-    """Whether this converter's OWN maps name *architecture*.
-
-    Asked of a fallback before it is chosen: a converter predating the architecture
-    maps it to nothing, so the requirement scan sees only the eager modules and
-    ranks it a perfect match for a model it cannot convert.
-
-    ``required_maps`` is which maps have to name it, read off the REQUESTED
-    converter. Absent, presence in either map stands.
-
-    True on anything that is not positive evidence of absence (monolith entrypoint,
-    unreadable __init__.py, no architecture).
-    """
+    """Returns True unless the converter's own maps give positive evidence that the architecture is absent."""
     if not architecture:
         return True
-    # A conversion package sitting beside a monolith entrypoint is not that
-    # entrypoint's dispatch table.
+    # A conversion package beside a monolith entrypoint is not that entrypoint's dispatch table.
     try:
         with open(script_path, "rb") as f:
             entry_source = f.read()
@@ -5832,11 +5324,7 @@ def _converter_maps_architecture(script_path, architecture, required_maps = None
 
 
 def _converter_gguf_requirements(script_path, architecture = None, is_vlm = None):
-    """Everything the entrypoint and the modules it will import need from `gguf`.
-
-    Returns `(certain, advisory)` as sorted tuples, so the result is hashable for
-    the probe cache. Modules not imported for `architecture` are advisory only.
-    """
+    """Returns hashable (certain, advisory) tuples; modules not imported for `architecture` are advisory only."""
     certain, advisory = set(), set()
     sources = [script_path]
     advisory_sources = []
@@ -5845,7 +5333,7 @@ def _converter_gguf_requirements(script_path, architecture = None, is_vlm = None
             entry_source = f.read()
     except OSError:
         entry_source = b""
-    # Only an entrypoint with a 'from conversion import' pulls in conversion/; a monolith entrypoint places no requirement on a package beside it.
+    # A monolith entrypoint places no requirement on a conversion/ package beside it.
     conversion_dir = os.path.join(os.path.dirname(script_path) or ".", "conversion")
     if b"from conversion import" in entry_source and os.path.isdir(conversion_dir):
         imported = _conversion_modules_for(conversion_dir, architecture, is_vlm)
@@ -5868,7 +5356,7 @@ def _converter_gguf_requirements(script_path, architecture = None, is_vlm = None
         module_certain, module_advisory = _gguf_requirements_from_source(source)
         certain |= module_certain
         advisory |= module_advisory
-    # Another architecture's module, imported only by load_all_models, which swallows errors.
+    # These modules are imported only by load_all_models, which swallows errors.
     for path in advisory_sources:
         try:
             with open(path, "rb") as f:
@@ -5881,7 +5369,7 @@ def _converter_gguf_requirements(script_path, architecture = None, is_vlm = None
     return tuple(sorted(certain)), tuple(sorted(advisory - certain))
 
 
-# Resolves a dotted expression rooted at `gguf` inside the child interpreter by importing the longest importable module prefix, then getattr-ing the remainder.
+# Runs in the child: imports the longest importable module prefix, then resolves the rest with getattr.
 _GGUF_PROBE_SOURCE = r"""
 import importlib, json, os, sys
 
@@ -5984,25 +5472,17 @@ print(json.dumps(report))
 
 
 def _probe_child_gguf(python_exe, env, requirements, converter_location = None, timeout = 120):
-    """Ask the child interpreter which `gguf` it resolves and what it cannot
-    satisfy. Returns a dict with `missing`, `location`, `version`, `error`, or
-    None when the probe itself could not run."""
-    # `python -c` puts the WORKING DIRECTORY at the child's sys.path[0], which the
-    # real converter run never has (a script gets its own directory there), so a
-    # `gguf` package dropped in the CWD would outrank the converter's own tree and
-    # be the one this report names. PYTHONSAFEPATH drops that entry; it is ignored
-    # before 3.11, where _trusted_gguf_tree is what holds.
+    """Report which `gguf` the child resolves and what it lacks, or None when the probe could not run."""
+    # `python -c` puts the CWD on sys.path, where a planted `gguf` would win; PYTHONSAFEPATH needs Python 3.11+.
     env = dict(env) if env is not None else dict(os.environ)
-    # Read BEFORE we set our own: this is the converter child's environment, so a
-    # caller who already runs in safe-path mode gets a converter that does too, and
-    # the probe has to place the sibling tree where THAT run will place it.
+    # Read before we set our own: the probe must mirror the converter child's safe-path mode.
     converter_safe = "1" if env.get("PYTHONSAFEPATH") else "0"
     env["PYTHONSAFEPATH"] = "1"
     try:
         completed = subprocess.run(
             [python_exe, "-c", _GGUF_PROBE_SOURCE,
              str(converter_location or ""), converter_safe],
-            # On stdin for the Windows argv ceiling; see _GGUF_PROBE_SOURCE.
+            # On stdin, since Windows caps the command line length.
             input = json.dumps(list(requirements)),
             env = env,
             stdout = subprocess.PIPE,
@@ -6022,8 +5502,7 @@ def _probe_child_gguf(python_exe, env, requirements, converter_location = None, 
             parsed = json.loads(line)
         except Exception:
             continue
-        # The sentinel is required: any other JSON the child prints would read as a
-        # report with nothing missing, i.e. a perfect score for an unprobed candidate.
+        # Without the sentinel, any other JSON the child prints would read as nothing missing.
         if isinstance(parsed, dict) and parsed.get("unsloth_gguf_probe") == 1:
             return parsed
     logger.debug(
@@ -6033,8 +5512,7 @@ def _probe_child_gguf(python_exe, env, requirements, converter_location = None, 
 
 
 def asset_link_stays_in_the_model(file, source):
-    """Refuse sidecar symlinks pointing outside the model, since a writable dir could aim generation_config.json at a
-    credential file; for snapshots/<sha> sources the root is the cache repo dir, so blobs/ links pass."""
+    """Refuse sidecar symlinks that leave the model, which could expose a credential file; HF cache blobs pass."""
     try:
         if not file.is_symlink():
             return True
@@ -6136,8 +5614,7 @@ def preserve_sentencepiece_tokenizer_assets(tokenizer, directory, *, token = Non
 
 
 def loaded_remote_code(*objects):
-    """True when a model / tokenizer class comes from transformers_modules: the load ran (and so approved) auto_map
-    code, or the model carries the loader's `_unsloth_trust_remote_code` stamp."""
+    """True when a class comes from transformers_modules or carries the loader's trust_remote_code stamp."""
     seen, queue = set(), list(objects)
     while queue and len(seen) < 16:
         node = queue.pop(0)
@@ -6156,9 +5633,7 @@ def loaded_remote_code(*objects):
 
 @contextlib.contextmanager
 def converter_remote_code_guard(approved):
-    """convert_hf_to_gguf.py loads several architectures' tokenizers with trust_remote_code=True. Transformers
-    imports auto_map code only from HF_MODULES_CACHE, which the converter child inherits, so unless the load
-    approved remote code that is pointed at a path no directory can be created at, as the GPU export does."""
+    """The converter sets trust_remote_code=True for some models; unless approved, HF_MODULES_CACHE is made invalid."""
     if approved:
         yield
         return
@@ -6174,12 +5649,7 @@ def converter_remote_code_guard(approved):
 
 
 def _converter_child_env(gguf_py_dir = None, base_env = None):
-    """The environment a converter child should run with.
-
-    A copy of the parent environment. Given `gguf_py_dir`, it is prepended to
-    PYTHONPATH and NO_LOCAL_GGUF is set so the entrypoint stops inserting its own
-    sibling tree ahead of our choice. Idempotent.
-    """
+    """With `gguf_py_dir`, pins it on PYTHONPATH and stops the entrypoint inserting its own sibling tree."""
     env = dict(os.environ if base_env is None else base_env)
     env["PYTHONIOENCODING"] = "utf-8"
     if not gguf_py_dir:
@@ -6195,8 +5665,6 @@ def _converter_child_env(gguf_py_dir = None, base_env = None):
 
 
 def _gguf_report_summary(report, blocking):
-    """Short human phrase for what a probe report found wrong. Names `blocking`,
-    the subset that certainly runs, rather than the full advisory list."""
     if not report:
         return "reason unknown"
     if report.get("error"):
@@ -6208,25 +5676,15 @@ def _gguf_report_summary(report, blocking):
 
 
 def _gguf_blocking_missing(report, certain):
-    """The unsatisfied names that certainly run, i.e. the ones that break it."""
     return sorted(set(report.get("missing") or ()) & set(certain or ()))
 
 
 def _installed_gguf_tree(python_exe):
-    """The directory holding the installed `gguf` package, as the child sees it with
-    the converter's own sibling tree suppressed, or None.
-
-    An upgraded `gguf` wheel only wins if pinned like any other tree, since the
-    entrypoint's `sys.path.insert(1, ...)` outranks it. Asked of the child, because
-    the parent may resolve a different one and importing it would be a side effect.
-    """
+    """Asks the child, since the parent may resolve a different `gguf`; the converter's sibling tree is suppressed."""
     # All Unsloth Zoo code licensed under LGPLv3
     env = dict(os.environ)
     env["NO_LOCAL_GGUF"] = "1"
-    # This probe asks what is INSTALLED; it is not emulating a converter, so it has
-    # no reason to honour a relative PYTHONPATH entry. Those mean the working
-    # directory, and a `gguf` planted there would execute in a child holding the
-    # parent's credentials -- refusing its tree afterwards does not unrun it.
+    # Relative PYTHONPATH entries mean the CWD, where a planted `gguf` would run with the parent's credentials.
     env["PYTHONPATH"] = os.pathsep.join(
         entry for entry in env.get("PYTHONPATH", "").split(os.pathsep)
         if entry and os.path.isabs(entry)
@@ -6238,20 +5696,13 @@ def _installed_gguf_tree(python_exe):
     tree = os.path.dirname(os.path.dirname(os.path.abspath(location)))
     if not os.path.isfile(os.path.join(tree, "gguf", "__init__.py")):
         return None
-    # A tree from here is pinned for the converter child AND swapped into this
-    # process for the read-back, so it answers to the same provenance rule.
+    # This tree is also imported into this process for the read-back, so it must be trusted.
     return _trusted_gguf_tree(tree)
 pass
 
 
 def _gguf_candidate_converters(converter_location):
-    """(converter, gguf_py_dir, label) candidates, best first.
-
-    0. The converter as asked for, environment untouched (pre-existing behaviour).
-    1. The same converter with an explicit gguf-py pinned.
-    2. A sibling entrypoint co-versioned with its own gguf-py. May be much older,
-       so switching to it is announced rather than silent.
-    """
+    """Returns (converter, gguf_py_dir, label) candidates, best first; a sibling entrypoint may be much older."""
     converter_dir = os.path.dirname(os.path.abspath(converter_location)) or "."
     candidates = [(converter_location, None, "as configured")]
 
@@ -6280,11 +5731,7 @@ def _gguf_candidate_converters(converter_location):
 
 
 def _gguf_tree_of_location(location):
-    """The sys.path entry that makes the `gguf` at `location` importable, or None.
-
-    `location` is the child's `gguf.__file__`, so `<tree>/gguf/__init__.py`. Anything
-    not laid out as a package directory named `gguf` is rejected rather than guessed.
-    """
+    """The sys.path entry that makes the `gguf` at `location` importable, or None."""
     if not isinstance(location, str) or not location:
         return None
     package = os.path.dirname(os.path.abspath(location))
@@ -6296,59 +5743,38 @@ def _gguf_tree_of_location(location):
 
 
 def _gguf_readback_tree(report):
-    """The tree to read a fresh GGUF back with: the one the converter child used.
-
-    Candidate zero pins nothing, so without this the read-back would run against
-    whatever the PARENT has, and a mismatch degrades the whole verification gate
-    into one warning. The probe report already names the package the child
-    resolved, so the tree is derivable without touching the child again.
-
-    No version comparison: fork and release can report the same number with
-    different contents, so all that is known is which package wrote the bytes.
-    """
+    """Read back with the `gguf` the converter child used, since the parent's may differ even at an equal version."""
     return _gguf_tree_of_location((report or {}).get("location"))
 
 
 def _importing_gguf_tree():
-    """The resolved directory this process would import `gguf` from right now, or
-    None when it would not import one. Locating a spec does not run the package."""
+    """Directory this process would import `gguf` from, or None; finding the spec does not run the package."""
     try:
         spec = importlib.util.find_spec("gguf")
     except Exception:
-        # A broken parent package or a finder that raises is not an answer.
         return None
     if spec is None:
         return None
     if spec.origin:
         return os.path.realpath(os.path.dirname(os.path.dirname(spec.origin)))
-    # Namespace package: no __init__.py, so it has search locations instead.
+    # A namespace package has no __init__.py, so it has search locations.
     for location in (spec.submodule_search_locations or ()):
         return os.path.realpath(os.path.dirname(location))
     return None
 
 
 def _trusted_gguf_tree(tree, converter_location = None):
-    """`tree` when it sits inside a directory Unsloth itself chose, else None.
-
-    The tree the read-back pins comes from a path string a CHILD reported, and the
-    parent puts it at its own sys.path[0] and imports it. Shape says nothing about
-    who owns the directory, so a well-formed `gguf` package anywhere a lower-trust
-    principal can write would execute in the process holding the user's token.
-    Refusing costs nothing: it degrades to the unpinned read-back that ran before
-    the writer's tree was derived at all.
-    """
+    """The parent imports this child-reported tree, so refuse any outside directories Unsloth chose."""
     if not tree:
         return None
-    # Resolve the path once and both check and return that result: the link belongs to the principal being screened, and
-    # a second resolution could return an unapproved tree.
+    # Resolve once and return that result: a second resolution could follow a swapped link to an unapproved tree.
     resolved = os.path.realpath(tree)
     roots = [LLAMA_CPP_DEFAULT_DIR, os.environ.get("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR")]
     if converter_location:
-        # Both the link's directory and the target's directory are roots, since either may hold the tree used; no wider, as this is the converter script run.
+        # Both the link's directory and its target's directory are roots, since either may hold the tree used.
         roots.append(os.path.dirname(os.path.abspath(converter_location)))
         roots.append(os.path.dirname(os.path.realpath(converter_location)))
-    # Compared lexically against a separately resolved ROOT, not via _stays_within (which would realpath again);
-    # resolving once only holds if nothing resolves again, since a path component can be swapped.
+    # Compare lexically, not via _stays_within, which would resolve the path again after a possible swap.
     for root in roots:
         if not root:
             continue
@@ -6359,9 +5785,7 @@ def _trusted_gguf_tree(tree, converter_location = None):
         if resolved == root_real or \
             resolved.startswith(root_real.rstrip(os.sep) + os.sep):
             return resolved
-    # Also accepts the tree this process imports if it wins resolution (a shadowed package promoted to index 0 would
-    # run) and an absolute sys.path entry names it (not '' or '.', which resolve to the excluded cwd); exact match,
-    # since a project root on sys.path does not vouch for its subtree.
+    # Also accept the tree this process already imports, if an absolute sys.path entry names it exactly.
     if _importing_gguf_tree() == resolved and any(
         entry and os.path.isabs(entry) and os.path.realpath(entry) == resolved
         for entry in sys.path
@@ -6378,23 +5802,7 @@ def _trusted_gguf_tree(tree, converter_location = None):
 
 def _resolve_converter_and_gguf(converter_location, python_exe, architecture = None,
                                 is_vlm = None):
-    """Pick the (converter, gguf-py) pair whose `gguf` can satisfy the converter.
-
-    Returns `(converter_location, gguf_py_dir, report)`.
-
-    `gguf_py_dir` is the gguf-py to pin, or None to leave the child's resolution
-    untouched. A directory rather than a finished environment, so that the launch
-    sites still build the env from the live os.environ.
-
-    `report` is the probe result for the chosen pair, kept for failure diagnosis.
-
-    Candidate 0 (the requested pair, environment untouched) wins unless something
-    it CERTAINLY needs is missing, so a false positive in the scan cannot turn a
-    working export into a refusal. Only then are the rest ranked: fewest certain
-    misses, then fewest advisory misses. The advisory tie-break picks the genuinely
-    co-versioned tree, since a name in a `conversion/base.py` function body is
-    advisory by construction yet runs on every conversion.
-    """
+    """Returns (converter, gguf_py_dir or None, report); keeps the requested pair unless it definitely cannot work."""
     requested_certain, requested_advisory = _converter_gguf_requirements(
         converter_location, architecture, is_vlm,
     )
@@ -6411,9 +5819,7 @@ def _resolve_converter_and_gguf(converter_location, python_exe, architecture = N
         if candidate == converter_location:
             certain, advisory = requested_certain, requested_advisory
         else:
-            # Checked before the probe, which costs a subprocess. A converter that does
-            # not map this architecture cannot convert the model however well its gguf
-            # matches, and its empty requirement scan is what makes it rank first.
+            # An unmapped architecture has an empty requirement scan, so this converter would wrongly rank first.
             if not _converter_maps_architecture(candidate, architecture, requested_maps):
                 continue
             certain, advisory = _converter_gguf_requirements(candidate, architecture, is_vlm)
@@ -6422,7 +5828,6 @@ def _resolve_converter_and_gguf(converter_location, python_exe, architecture = N
             python_exe, env, tuple(certain) + tuple(advisory), candidate,
         )
         if report is None:
-            # Probe unavailable: keep today's behaviour.
             return converter_location, None, None
         blocking = _gguf_blocking_missing(report, certain)
         if index == 0:
@@ -6431,14 +5836,13 @@ def _resolve_converter_and_gguf(converter_location, python_exe, architecture = N
             if not (report.get("error") or blocking):
                 # Never move off the requested pair on a maybe.
                 return converter_location, gguf_py, report
-            # Only now, and only once, since probing costs a subprocess.
+            # Probed only here, since probing costs a subprocess.
             installed_tree = _installed_gguf_tree(python_exe)
             known = {
                 os.path.abspath(tree) for _candidate, tree, _label in candidates if tree
             }
             if installed_tree and os.path.abspath(installed_tree) not in known:
-                # Ahead of the older trees: the newest gguf most likely matches the
-                # requested converter, which is the newest thing here.
+                # Ahead of the older trees: the newest gguf most likely matches the requested converter.
                 candidates.insert(1, (
                     converter_location, installed_tree, "the installed gguf package",
                 ))
@@ -6474,8 +5878,6 @@ def _resolve_converter_and_gguf(converter_location, python_exe, architecture = N
 
 
 def _gguf_skew_diagnosis(converter_location, python_exe, report = None, architecture = None):
-    """One actionable paragraph naming the gguf the child resolved, what it could
-    not satisfy, and the remedy. Never raises."""
     try:
         certain, advisory = _converter_gguf_requirements(converter_location, architecture)
         if report is None:
@@ -6511,11 +5913,7 @@ def _gguf_skew_diagnosis(converter_location, python_exe, report = None, architec
 
 def _verify_run_outputs(files, description, required, quantization_type,
                         print_output = False, gguf_py_dir = None):
-    """Read one converter run's outputs back. True to keep them, False to drop them.
-
-    A REQUIRED run raises. An OPTIONAL run (the projector) does not: it degrades to
-    the existing text-only downgrade, and the bad file is removed so nothing
-    uploads it."""
+    """If the read-back fails, a required run raises; an optional run's files are removed and it returns False."""
     try:
         _verify_converted_gguf(
             files, quantization_type, print_output = print_output,
@@ -6549,7 +5947,6 @@ def convert_to_gguf(
     print_outputs = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
-    # Converts to GGUF using convert_hf_to_gguf.py. Quantization handled by quantize_gguf.
 
     max_shard_size = check_max_shard_size(max_shard_size)
     if quantization_type not in ["None", "f32", "f16", "bf16", "q8_0"]:
@@ -6562,15 +5959,12 @@ def convert_to_gguf(
     if not os.path.exists(config_path):
         raise RuntimeError(f"Unsloth: `config.json` does not exist inside `{input_folder}`.")
 
-    # Load config.json
     with open(config_path, "r", encoding = "utf-8") as f:
         config_file = json.load(f)
 
     _bnb_where = _find_bitsandbytes_quantization(config_file)
     if _bnb_where is not None:
-        # llama.cpp has no bitsandbytes dequantizer and only refuses after
-        # reading the whole model, so fail here instead of after a multi-GB
-        # download. Both flags are named: 8bit checkpoints hit this too.
+        # llama.cpp cannot dequantize bitsandbytes and only refuses after reading the whole model, so fail early.
         raise RuntimeError(
             f"Unsloth: `{input_folder}` still holds bitsandbytes quantized "
             f"weights (`quantization_config` at {_bnb_where}), and llama.cpp "
@@ -6585,8 +5979,17 @@ def convert_to_gguf(
 
     _require_safe_bin_checkpoint_load(input_folder)
 
-    # Decided BEFORE resolving the converter, so the resolution is scoped to the
-    # halves this call really converts.
+    _architectures = config_file.get("architectures") or ()
+    _architecture = _architectures[0] if _architectures else None
+    _newer = _newer_converter_for(
+        _architecture, converter_location, (supported_vision_archs or set()) | (supported_text_archs or set()),
+    )
+    if _newer is not None:
+        converter_location, _newer_text_archs, _newer_vision_archs = _newer
+        if supported_text_archs is not None: supported_text_archs = _newer_text_archs
+        if supported_vision_archs is not None: supported_vision_archs = _newer_vision_archs
+
+    # Decided before resolving the converter, so resolution covers only the halves this call converts.
     if is_vlm and supported_vision_archs is not None:
         if "architectures" in config_file:
             arch = config_file["architectures"][0]
@@ -6596,19 +5999,11 @@ def convert_to_gguf(
                 is_vlm = False
                 print(f"Unsloth: {arch} is not supported for MMPROJ conversion. Converting as text-only model.")
 
-    # Resolve, once, which converter and which `gguf` the child will run with; a
-    # consistent install is left untouched. See _resolve_converter_and_gguf.
-    _architectures = config_file.get("architectures") or ()
-    _architecture = _architectures[0] if _architectures else None
     converter_location, _gguf_py_pin, _gguf_report = _resolve_converter_and_gguf(
         converter_location, sys.executable, _architecture, is_vlm,
     )
 
-    # The converter sizes block_count from the config, so keep `mtp_num_hidden_layers`
-    # only when the weights still carry the MTP layer (else it crashes on the extra
-    # tensor), and strip it when they don't (else it errors on the missing one).
-    # `unsloth_fixed_mtp` is an internal marker, always dropped. Only Qwen3.5/3.6 set
-    # these keys, so other arches are untouched.
+    # The converter crashes if `mtp_num_hidden_layers` disagrees with the MTP tensors in the weights.
     _tc = config_file.get("text_config")
     if not isinstance(_tc, dict):
         _tc = {}
@@ -6629,8 +6024,7 @@ def convert_to_gguf(
         and not _keep_mtp
         and _converter_supports_no_mtp(converter_location)
     )
-    # Keep the declaration when `--no-mtp` carries the intent: deleting it made
-    # a retry or second export read none, omit the flag, and hit the assertion.
+    # Keep the declaration when `--no-mtp` is used, or a retry or second export would omit the flag and fail.
     _strip_keys = (
         ("unsloth_fixed_mtp",)
         if _keep_mtp or _no_mtp
@@ -6649,7 +6043,6 @@ def convert_to_gguf(
             json.dump(config_file, f, indent = 2)
     pass
 
-    # Check if arch is supported
     supported_types = (supported_vision_archs or set()) | (supported_text_archs or set())
     if supported_types and "architectures" in config_file:
         arch = config_file["architectures"][0]
@@ -6660,13 +6053,11 @@ def convert_to_gguf(
     pass
 
     all_output_files = []
-    # Which files came from which run, and whether that run was required: the
-    # read-back treats an optional run's failure as a text-only downgrade.
+    # The read-back treats an optional run's failure as a text-only downgrade.
     verify_groups = []
     runs_to_do = []
 
     if is_vlm:
-        # VLM: dual conversion (text + mmproj)
         if not model_name.endswith(".gguf") and quantization_type == "None":
             text_output = f"{model_name}.{model_dtype.upper()}.gguf"
             mmproj_output = f"{model_name}.{model_dtype.upper()}-mmproj.gguf"
@@ -6682,7 +6073,6 @@ def convert_to_gguf(
                 mmproj_dtype = model_dtype if model_dtype else ("bf16" if device_is_bf16_supported() else "f16")
                 mmproj_output = f"{model_name}.{mmproj_dtype.upper()}-mmproj.gguf"
 
-        # Text model conversion
         if quantization_type == "None":
             text_args = {
                 "--outfile"        : text_output,
@@ -6698,7 +6088,6 @@ def convert_to_gguf(
             text_args["--no-mtp"] = ""
         runs_to_do.append((text_args, text_output, "text model", True))
 
-        # Vision projector conversion
         mmproj_args = {
             "--outfile"        : mmproj_output,
             "--outtype"        : model_dtype if model_dtype else "bf16" if device_is_bf16_supported() else "f16",
@@ -6712,7 +6101,6 @@ def convert_to_gguf(
         if is_gpt_oss:
         # GPT-OSS models always preserve mxfp4 quantization regardless of user input
             final_output = f"{model_name}.MXFP4.gguf"
-        # Non-VLM: single conversion
         elif quantization_type == "None":
             if is_gpt_oss:
                 final_output = f"{model_name}.MXFP4.gguf"
@@ -6736,10 +6124,7 @@ def convert_to_gguf(
             args["--no-mtp"] = ""
         runs_to_do.append((args, final_output, "model", True))
 
-    # A bare --outfile lands in the process CWD. On Windows that CWD is often not writable
-    # (app launched from a protected dir), so the final write failed with PermissionError
-    # [Errno 13] even though conversion succeeded. Only then redirect the bare name into
-    # input_folder; a writable CWD (Linux/Mac/Colab) is left unchanged.
+    # A bare --outfile lands in the CWD, which on Windows is often not writable.
     def _dir_is_writable(d):
         # mkstemp is exclusive: never truncates an existing file or follows a symlink.
         try:
@@ -6751,11 +6136,8 @@ def convert_to_gguf(
             return False
     _cwd_writable = _dir_is_writable(os.getcwd())
 
-    # Execute conversions
     for args, output_file, description, required in runs_to_do:
-        # Redirect only a bare filename under an unwritable CWD. Absolute paths and
-        # relative paths with a directory are the caller's choice; input_folder is probed
-        # too since it may be a read-only model source.
+        # Redirect only bare filenames; input_folder is probed too, since it may be read-only.
         if (not _cwd_writable
                 and not os.path.isabs(output_file)
                 and os.path.dirname(output_file) == ""):
@@ -6773,8 +6155,6 @@ def convert_to_gguf(
                 command.extend([str(key), str(value)])
         command.append(str(input_folder))
 
-        # Run the converter; self-heal and retry once if the env (not the model)
-        # is broken. No cost on the happy path.
         attempted_repair = False
         attempted_temp_file = False
         attempted_no_mtp_drop = False
@@ -6792,16 +6172,13 @@ def convert_to_gguf(
                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                     print(result.stdout)
                 else:
-                    # Capture so a failure surfaces the real traceback.
                     subprocess.run(command, shell=False, check=True,
                                    encoding="utf-8", errors="replace",
                                    env=_converter_child_env(_gguf_py_pin),
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 break
             except subprocess.CalledProcessError as e:
-                # Joined, never concatenated: an unterminated stderr line glued
-                # to stdout's first splices two harmless fragments into a line
-                # that matches a self-heal signature.
+                # Joined with a newline: gluing two stream fragments could fake a line matching a self-heal signature.
                 captured_streams = []
                 for stream in (getattr(e, "stderr", None), getattr(e, "stdout", None)):
                     if stream:
@@ -6809,13 +6186,7 @@ def convert_to_gguf(
                             stream if isinstance(stream, str) else stream.decode("utf-8", errors="replace"))
                 captured = "\n".join(captured_streams)
 
-                # Self-heal: reinstall the converter deps (command[0] = its
-                # interpreter) and retry once instead of failing.
-                # `_auto_install_enabled` gates this too: the repair runs pip with
-                # --upgrade --force-reinstall, so it mutates the environment just as much
-                # as the installer does. An existing checkout returns out of
-                # install_llama_cpp before its gate, so this is the one remaining way a
-                # refusal could still reach pip.
+                # The repair force-reinstalls with pip, so the auto-install opt-out must gate it too.
                 if (not attempted_repair and _auto_install_enabled()
                         and _looks_like_converter_dep_error(captured)):
                     attempted_repair = True
@@ -6827,9 +6198,7 @@ def convert_to_gguf(
                     except Exception as repair_error:
                         repair_note = f"\n--- dependency reinstall failed ---\n{repair_error}"
 
-                # `--no-mtp` is architecture-gated, so a config key alone cannot
-                # prove it is accepted. Retry once without it: the pre-existing
-                # behaviour, and correct for an arch with no MTP block to strip.
+                # `--no-mtp` is architecture-gated, so a config key alone cannot prove it is accepted.
                 if not attempted_no_mtp_drop and _converter_rejected_no_mtp(captured):
                     retry = _drop_no_mtp(command)
                     if retry is not None:
@@ -6837,13 +6206,11 @@ def convert_to_gguf(
                         command = retry
                         continue
 
-                # Text runs only: `--no-mtp` never belonged on the projector
-                # command, and a projector failure is degraded, not repaired.
+                # Text runs only: `--no-mtp` never belongs on the projector command.
                 if not attempted_no_mtp_add and required and _converter_needs_no_mtp(captured):
                     retry = _add_no_mtp(command)
                     if retry is not None and _checkpoint_has_mtp_tensors(input_folder, _num_layers):
-                        # `--no-mtp` would discard the `mtp.*` tensors that are
-                        # here and call the lossy export a success.
+                        # `--no-mtp` would silently discard the `mtp.*` tensors present in this checkpoint.
                         no_mtp_note = (
                             "\n--- unsloth ---\nThe converter could not infer this "
                             "checkpoint's multi-token prediction (MTP) head, but the "
@@ -6855,18 +6222,14 @@ def convert_to_gguf(
                         attempted_no_mtp_add = True
                     elif retry is not None:
                         attempted_no_mtp_add = True
-                        # The one self-heal that changes what the GGUF contains.
                         print(
                             "Unsloth: The GGUF converter recognised no multi-token "
                             "prediction (MTP) head in this checkpoint. Retrying with "
                             "--no-mtp; if it succeeds the GGUF will have no MTP head."
                         )
-                        # The failed attempt leaves a truncated --outfile and,
-                        # when splitting, shards beside it. Callers scan the
-                        # output directory for *.gguf and would ship them.
+                        # The failed attempt leaves partial *.gguf files that callers would glob and ship.
                         _remove_gguf_outputs(output_file)
-                        # Else a retry that fails for its own reason discards
-                        # the assertion that caused it.
+                        # Keep the first error, or a retry failing for its own reason would hide it.
                         no_mtp_note = (
                             f"\n--- first attempt, before retrying with --no-mtp ---\n"
                             f"{captured.strip()}"
@@ -6874,9 +6237,7 @@ def convert_to_gguf(
                         command = retry
                         continue
 
-                # OOM-killed: retry once spooling to disk, the one resource
-                # these machines have. Only for a kill, so a converter that
-                # failed on its own is not quietly run twice.
+                # Only for an OOM kill, so a converter that failed on its own is not run twice.
                 if not attempted_temp_file and _converter_was_oom_killed(e):
                     retry = _retry_with_temp_file(command)
                     if retry is not None:
@@ -6886,9 +6247,7 @@ def convert_to_gguf(
                             "and was killed. Retrying with --use-temp-file, "
                             "which spools tensors to disk instead."
                         )
-                        # The retry drops --split-max-size, so the killed
-                        # run's shards would linger beside the good file and
-                        # be uploaded with it.
+                        # The retry drops --split-max-size, so the killed run's shards would linger and be uploaded.
                         _remove_gguf_outputs(output_file)
                         command = retry
                         continue
@@ -6896,8 +6255,6 @@ def convert_to_gguf(
                 if print_output and getattr(e, 'stdout', None):
                     print(e.stdout)
                 cmd = " ".join(str(x) for x in command)
-                # Surface the converter output, else the failure is just "exit
-                # status 1" with the real traceback discarded.
                 details = ""
                 for label, stream in (("stderr", getattr(e, "stderr", None)),
                                       ("stdout", getattr(e, "stdout", None))):
@@ -6906,17 +6263,13 @@ def convert_to_gguf(
                     text = text.strip()
                     if text: details += f"\n--- converter {label} ---\n{text}"
                 if not required:
-                    # Degrade like the "Converting as text-only model" path,
-                    # but for listed archs whose projector conversion fails.
                     reason = ""
                     for line in reversed((details or "").splitlines()):
                         line = line.strip()
                         if line and ("Error" in line or "Exception" in line):
                             reason = line
                             break
-                    # The converter truncates its --outfile at header time,
-                    # so the failed run leaves a partial projector that callers
-                    # would upload as if it were valid.
+                    # The failed run leaves a partial projector that callers would upload as valid.
                     _remove_gguf_outputs(output_file)
                     is_vlm = False
                     optional_failed = True
@@ -6936,13 +6289,16 @@ def convert_to_gguf(
                     skew_note = _gguf_skew_diagnosis(
                         converter_location, command[0], _gguf_report, _architecture,
                     )
-                raise RuntimeError(f"Unsloth: Failed to convert {description} to GGUF with command `{cmd}`: {e}{details}{repair_note}{no_mtp_note}{skew_note}")
+                arch_note = ""
+                unsupported = re.search(r"Model (\S+) is not supported", captured)
+                if unsupported:
+                    arch_note = "\n--- unsloth ---\n" + _unsupported_arch_message(unsupported.group(1), converter_location)
+                raise RuntimeError(f"Unsloth: Failed to convert {description} to GGUF with command `{cmd}`: {e}{details}{repair_note}{no_mtp_note}{skew_note}{arch_note}")
 
         # Its partial output was just removed, so validation would fail for nothing.
         if optional_failed:
             continue
 
-        # Simple validation using native Python - check for main file or sharded files
         if os.path.exists(output_file):
             all_output_files.append(output_file)
             found_files = [output_file]
@@ -6965,7 +6321,6 @@ def convert_to_gguf(
                     f"output file {output_file} not created"
                 )
 
-            # Validate shard completeness
             shard_numbers = []
             for f in shard_files:
                 m = shard_pattern.search(os.path.basename(f))
@@ -6988,9 +6343,9 @@ def convert_to_gguf(
 
         if print_output:
             file_size_bytes = sum(os.path.getsize(f) for f in found_files)
-            if file_size_bytes >= 1024**3:  # GB
+            if file_size_bytes >= 1024**3:
                 size_str = f"{file_size_bytes / (1024**3):.1f}G"
-            elif file_size_bytes >= 1024**2:  # MB
+            elif file_size_bytes >= 1024**2:
                 size_str = f"{file_size_bytes / (1024**2):.1f}M"
             else:
                 size_str = f"{file_size_bytes / 1024:.1f}K"
@@ -6999,12 +6354,7 @@ def convert_to_gguf(
             else:
                 print(f"Unsloth: Successfully saved {description} GGUF as {len(found_files)} shards (total size: {size_str})")
 
-    # The converter never re-reads what it wrote, so it reports success on a file
-    # no llama.cpp build can load (unsloth#6056, unsloth#8360, unsloth#8513).
-    # `_gguf_py_pin` is None when nothing needed pinning; derive the writer's tree
-    # from the probe report instead.
-    # The report names a directory the child chose, so it only goes on this
-    # process's sys.path when its provenance checks out.
+    # The report names a directory the child chose, so it must pass a provenance check before use on sys.path.
     _readback_tree = _gguf_py_pin or _trusted_gguf_tree(
         _gguf_readback_tree(_gguf_report), converter_location,
     )
@@ -7020,10 +6370,7 @@ def convert_to_gguf(
 pass
 
 
-# Quants tensor_requires_imatrix rejects for any transformer, measured with
-# `llama-quantize --dry-run`, not read off the ftype defaults. iq3_xs is here despite defaulting
-# to IQ3_S: the attention Q/K overrides promote to IQ3_XXS unconditionally, failing on blk.0.
-# iq3_s, iq3_m, iq4_nl, iq4_xs, q2_k, q3_k_s and tq*_0 all quantize fine without one.
+# Quants llama-quantize rejects without an imatrix, measured with --dry-run, not read off ftype defaults.
 IMATRIX_REQUIRED_QUANTS = frozenset((
     "iq1_s", "iq1_m", "iq1_xs", "iq1_xxs", "iq1_xxxs",
     "iq2_xxs", "iq2_xs", "iq2_s", "iq2_m",
@@ -7031,8 +6378,7 @@ IMATRIX_REQUIRED_QUANTS = frozenset((
     "q2_k_s",
 ))
 
-# All three are in live use across unsloth/*-GGUF, and --imatrix reads any of them. .gguf_file is
-# a GGUF imatrix named so the Hub does not list it as a model; plain .gguf skips that guard.
+# .gguf_file is a GGUF imatrix named so the Hub does not list it as a model.
 IMATRIX_UPSTREAM_NAMES = (
     "imatrix_unsloth.dat", "imatrix_unsloth.gguf_file", "imatrix_unsloth.gguf",
 )
@@ -7042,7 +6388,7 @@ def quant_requires_imatrix(quant_type):
     return str(quant_type).strip().lower() in IMATRIX_REQUIRED_QUANTS
 
 
-# A repackaging suffix names no other model and the imatrix is published against the base, so peel them repeatedly.
+# The imatrix is published against the base model, so repackaging suffixes are peeled repeatedly.
 _REPACKAGED_MODEL_SUFFIX = re.compile(
     r"-(?:\d+-?bit|int\d+|bf16|fp16|f16|fp8|mxfp4|float16|float32|mlx|awq|gptq|hqq|bnb|unsloth)$", re.IGNORECASE,
 )
@@ -7082,11 +6428,7 @@ def _materialize_imatrix(path, dest_dir):
 
 
 def resolve_imatrix_file(imatrix_file, dest_dir, repo_candidates = (), token = None):
-    """Resolve imatrix_file to a local path, or None.
-
-    None/False -> None; a path -> a copy in dest_dir (*.gguf_file renamed to .gguf); True -> the
-    first upstream imatrix across repo_candidates, or a RuntimeError naming what was searched.
-    """
+    """Resolve imatrix_file to a local copy in dest_dir: None/False -> None, a path, or True to search upstream."""
     if imatrix_file is None or imatrix_file is False:
         return None
 
@@ -7094,8 +6436,7 @@ def resolve_imatrix_file(imatrix_file, dest_dir, repo_candidates = (), token = N
         path = os.path.expanduser(os.fspath(imatrix_file))
         if not os.path.isfile(path):
             raise FileNotFoundError(f"Unsloth: imatrix_file '{path}' does not exist.")
-        # Always copy, even when already local: an imatrix under save_directory would otherwise be uploaded and reported
-        # as an exported model, as both paths glob save_directory/*.gguf.
+        # Always copy: an imatrix under save_directory would be globbed and uploaded as an exported model.
         return _materialize_imatrix(path, dest_dir)
 
     if imatrix_file is not True:
@@ -7115,7 +6456,7 @@ def resolve_imatrix_file(imatrix_file, dest_dir, repo_candidates = (), token = N
         try:
             files = set(api.list_repo_files(repo))
         except Exception as error:
-            # Keeps the first lookup error, reported only when no candidate hits; otherwise a bad token or outage would read as no imatrix exists.
+            # Keep the first lookup error, or a bad token or outage would read as no imatrix exists.
             if lookup_error is None: lookup_error = f"{repo}: {type(error).__name__}: {error}"
             continue
         for name in IMATRIX_UPSTREAM_NAMES:
@@ -7143,10 +6484,8 @@ def quantize_gguf(
     imatrix = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
-    # Use llama-quantize for fast quantization of GGUF files.
 
-    # quant_type reaches the shell command below straight from the user facing
-    # quantization_method, and every real value is a bare token, so require one.
+    # quant_type reaches a shell command straight from user input, so require a bare token.
     if not isinstance(quant_type, str) or \
         re.fullmatch(r"[A-Za-z0-9_.\-]+", quant_type.strip()) is None:
         raise ValueError(
@@ -7155,9 +6494,8 @@ def quantize_gguf(
         )
     quant_type = quant_type.strip()
 
-    # Fix default path on Windows: binaries are in build/bin/Release/
     default_quantizer = os.path.join(LLAMA_CPP_DEFAULT_DIR, "llama-quantize")
-    # H3: Use normpath for reliable path comparison on Windows (/ vs \)
+    # normpath makes the comparison reliable on Windows (/ vs \).
     if IS_WINDOWS and os.path.normpath(quantizer_location) == os.path.normpath(default_quantizer):
         quantizer_location = os.path.join(
             LLAMA_CPP_DEFAULT_DIR, "build", "bin", "Release", "llama-quantize.exe"
@@ -7171,7 +6509,6 @@ def quantize_gguf(
     n_threads = int(n_threads)
 
     def _quote(s):
-        """Quote a path for shell usage (the command runs under shell=True)."""
         s = str(s)
         if IS_WINDOWS:
             # cmd.exe: always wrap so spaces and metachars (& | ^) stay literal.
@@ -7179,13 +6516,7 @@ def quantize_gguf(
         import shlex
         return shlex.quote(s)
 
-    # Q2_K_L is an Unsloth preset (q2_k base + selective upcasts), not a native
-    # llama.cpp ftype. Recipe: token_embd->Q6_K, output->Q6_K, every
-    # ffn_down/ffn_down_exps->Q3_K. token_embd must not go below Q6_K: on a
-    # tied-embedding GGUF (no output.weight) --token-embedding-type also sets
-    # the shared LM head, so Q4_K would leave Q2_K_L worse than plain q2_k.
-    # --tensor-type is regex_search first-match-wins: MoE pattern first, and
-    # the leading `\.` keeps it off other tensors containing "ffn_down".
+    # --tensor-type is first match wins, so MoE goes first; tied embeddings need token_embd at Q6_K or above.
     _display_quant_type = quant_type
     _extra_flags = ""
     _is_q2_k_l_preset = str(quant_type).strip().lower() == "q2_k_l"
@@ -7198,21 +6529,19 @@ def quantize_gguf(
         )
         quant_type = "q2_k"
 
-    # An imatrix unlocks the IQ low-bit quants; prepend it (before positional args) and quote.
     if imatrix is not None and str(imatrix).strip() != "":
-        # Normalize to a clean string first: os.path.exists(True) would treat a bool as a file
-        # descriptor, and a space-padded path must be trimmed before the existence check / quoting.
+        # Convert to str first: os.path.exists(True) would treat a bool as a file descriptor.
         imatrix = str(imatrix).strip()
         if not os.path.exists(imatrix):
             raise FileNotFoundError(f"Unsloth: imatrix file `{imatrix}` does not exist.")
         _extra_flags = f"--imatrix {_quote(imatrix)} " + _extra_flags
 
-    command = (
-        f"{_quote(quantizer_location)} {_extra_flags}"
-        # Validated above as a bare token, so quoting would only add a pair of
-        # quotes that cmd.exe did not see in previous releases.
+    arguments = (
+        f"{_extra_flags}"
+        # quant_type is validated above as a bare token, so it needs no quoting.
         f"{_quote(input_gguf)} {_quote(output_gguf)} {quant_type} {n_threads}"
     )
+    command = f"{_quote(quantizer_location)} {arguments}"
 
     if print_output:
         print(f"Unsloth: Quantizing to {_display_quant_type}...")
@@ -7223,31 +6552,46 @@ def quantize_gguf(
                 "output=Q6_K, token_embd=Q6_K)."
             )
 
-    try:
-        if print_output:
-            result = subprocess.run(command, shell=True, check=True,
-                                  encoding="utf-8", errors="replace",
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            print(result.stdout)
-        else:
-            # Capture so llama-quantize's output can be surfaced on failure.
-            subprocess.run(command, shell=True, check=True,
-                           encoding="utf-8", errors="replace",
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    newer_quantizer = None
+    # llama-quantize may bring its own ROCm: the matmul tables made for torch's version are not for it.
+    child_env = _without_torch_matmul_tables(os.environ)
+    while True:
+        try:
+            if print_output:
+                result = subprocess.run(command, shell=True, check=True, env=child_env,
+                                      encoding="utf-8", errors="replace",
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                print(result.stdout)
+            else:
+                subprocess.run(command, shell=True, check=True, env=child_env,
+                               encoding="utf-8", errors="replace",
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            break
 
-    except subprocess.CalledProcessError as e:
-        if print_output and hasattr(e, 'stdout') and e.stdout:
-            print(e.stdout)
-        details = ""
-        for label, stream in (("stderr", getattr(e, "stderr", None)),
-                              ("stdout", getattr(e, "stdout", None))):
-            if not stream: continue
-            text = stream if isinstance(stream, str) else stream.decode("utf-8", errors="replace")
-            text = text.strip()
-            if text: details += f"\n--- llama-quantize {label} ---\n{text}"
-        raise RuntimeError(f"Failed to quantize {input_gguf} to {_display_quant_type}: {e}{details}")
+        except subprocess.CalledProcessError as e:
+            details = ""
+            for label, stream in (("stderr", getattr(e, "stderr", None)),
+                                  ("stdout", getattr(e, "stdout", None))):
+                if not stream: continue
+                text = stream if isinstance(stream, str) else stream.decode("utf-8", errors="replace")
+                text = text.strip()
+                if text: details += f"\n--- llama-quantize {label} ---\n{text}"
+            too_old = "unknown model architecture" in details
+            if too_old and newer_quantizer is None:
+                newer_quantizer = _newer_quantizer(quantizer_location)
+                if newer_quantizer is not None:
+                    command = f"{_quote(newer_quantizer)} {arguments}"
+                    continue
+            if print_output and hasattr(e, 'stdout') and e.stdout:
+                print(e.stdout)
+            if too_old:
+                details += (
+                    f"\n--- unsloth ---\nThe llama-quantize at `{newer_quantizer or quantizer_location}` does not know "
+                    f"this model's architecture yet. Update llama.cpp, or export with a type the converter writes "
+                    f"itself (`bf16`, `f16` or `q8_0`)."
+                )
+            raise RuntimeError(f"Failed to quantize {input_gguf} to {_display_quant_type}: {e}{details}")
 
-    # Verify output exists and get size using pathlib
     output_path = Path(output_gguf)
     if not output_path.exists():
         raise RuntimeError(f"Quantization failed - output file {output_gguf} not created")
@@ -7260,23 +6604,18 @@ def quantize_gguf(
 pass
 
 
-# Post-conversion GGUF checks: the converter does not verify its own output, so a GGUF missing a key llama.cpp reads
-# unconditionally is published yet loads nowhere (unsloth issues 8360 and 8513); keys are from src/llama-arch.cpp
-# LLM_KV_NAMES.
+# The converter does not verify its output; keys are from LLM_KV_NAMES in llama.cpp src/llama-arch.cpp.
 
 GGUF_ARCHITECTURE_KEY = "general.architecture"
 
-# Read by llama_model_base::load_hparams without required = false, so a missing one throws;
-# {arch}.attention.head_count and {arch}.feed_forward_length are read optionally, so not listed.
+# llama_model_base::load_hparams throws when one is missing; keys it reads optionally are not listed.
 GGUF_UNIVERSAL_REQUIRED_KEYS = (
-    "{arch}.context_length",    # ml.get_key(LLM_KV_CONTEXT_LENGTH,   hparams.n_ctx_train)
-    "{arch}.embedding_length",  # ml.get_key(LLM_KV_EMBEDDING_LENGTH, hparams.n_embd)
-    "{arch}.block_count",       # ml.get_key(LLM_KV_BLOCK_COUNT,      hparams.n_layer_all)
+    "{arch}.context_length",
+    "{arch}.embedding_length",
+    "{arch}.block_count",
 )
 
-# A tensor namespace implies metadata keys: required only if every architecture with it reads them
-# with no trailing `false` in `src/models/*.cpp`; optional readers are exempt, weaker ones advisory;
-# a hit refuses to publish; verified on llama.cpp b49650adb31f2e49a0d76113aeb1792134fd8413.
+# A key is listed only if every non-exempt architecture with the tensors requires it in src/models/*.cpp.
 GGUF_CONDITIONAL_REQUIRED_KEYS = (
     (
         ".indexer",
@@ -7285,7 +6624,7 @@ GGUF_CONDITIONAL_REQUIRED_KEYS = (
             "{arch}.attention.indexer.key_length",
             "{arch}.attention.indexer.top_k",
         ),
-        # hy-v4.cpp reads all three optionally and builds the indexer only when top_k is non-zero, so a hy_v4 file without them still loads.
+        # hy-v4.cpp reads all three optionally, so a hy_v4 file without them still loads.
         frozenset(("hy_v4",)),
         "DeepSeek sparse attention indexer tensors. Seven architectures define "
         "them and six read these three keys as required: deepseek32.cpp, "
@@ -7326,7 +6665,7 @@ GGUF_CONDITIONAL_ADVISORY_KEYS = (
     ),
 )
 
-# load_hparams returns early for these, so the gate must not fire on a projector; clip is the dummy architecture every mmproj file carries.
+# load_hparams returns early for clip, the dummy architecture every mmproj file carries.
 GGUF_METADATA_EXEMPT_ARCHITECTURES = frozenset(("clip",))
 
 _GGUF_SHARD_PATTERN = re.compile(r"^(?P<stem>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf$")
@@ -7336,14 +6675,12 @@ GGUF_VERIFY_SAMPLE_DEFAULT = 8
 
 
 def _gguf_verify_enabled():
-    """Whether post-conversion verification runs. Read at the call, not at import,
-    so setting it after `import unsloth` works."""
+    """Read at the call, not at import, so setting the variable after `import unsloth` works."""
     return os.environ.get("UNSLOTH_GGUF_VERIFY", "1").strip().upper() \
         not in ("0", "OFF", "FALSE", "NO")
 
 
 def _gguf_sample_size():
-    """`UNSLOTH_GGUF_VERIFY_TENSORS`, clamped to >= 0. Junk reads as the default."""
     raw = os.environ.get("UNSLOTH_GGUF_VERIFY_TENSORS", "")
     if not raw.strip():
         return GGUF_VERIFY_SAMPLE_DEFAULT
@@ -7358,11 +6695,7 @@ def _gguf_sample_size():
 
 
 def _gguf_shard_siblings(path):
-    """Every shard of a split GGUF, in order, given any one of them.
-
-    Only shard 1 carries the KV metadata, so a gate handed shard 3 would find no
-    `general.architecture` and reject a fine file. `[path]` for a single file.
-    """
+    """Every shard on disk, in order, given any one: only shard 1 carries the KV metadata."""
     match = _GGUF_SHARD_PATTERN.match(os.path.basename(path))
     if match is None:
         return [path]
@@ -7377,12 +6710,7 @@ def _gguf_shard_siblings(path):
 
 
 def _gguf_missing_shards(path):
-    """Basenames the split set declares but does not have on disk, in order.
-
-    `_gguf_shard_siblings` drops an absent shard silently, so without this an
-    incomplete set is indistinguishable from a complete smaller one: the expected
-    count lives only in the filename.
-    """
+    """Basenames the split set declares but lacks on disk; _gguf_shard_siblings drops them silently."""
     match = _GGUF_SHARD_PATTERN.match(os.path.basename(path))
     if match is None:
         return []
@@ -7397,7 +6725,6 @@ def _gguf_missing_shards(path):
 
 
 def _gguf_field_text(reader, key):
-    """A string KV value, or None when absent or not readable as one."""
     field = reader.fields.get(key)
     if field is None:
         return None
@@ -7411,7 +6738,6 @@ def _gguf_field_text(reader, key):
 
 
 def _gguf_field_int(reader, key):
-    """An integer KV value, or None when absent or not readable as one."""
     field = reader.fields.get(key)
     if field is None:
         return None
@@ -7431,7 +6757,6 @@ _HF_BLOCK_INDEX_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks|block)\.(\d+)(?:\.|
 
 
 def _model_block_count(shapes):
-    """Blocks inferred from parameter names, or None. The fallback for a missing KV."""
     highest = -1
     for name in shapes:
         match = _HF_BLOCK_INDEX_RE.search(name)
@@ -7450,11 +6775,7 @@ _GGUF_VERIFY_BULK_ARRAY_MIN = 1024
 
 
 def _open_gguf_reader(path):
-    """A `GGUFReader` for the verifier only: arrays past 1024 entries skip the stock
-    two-views-per-token parse (numeric -> one view, string -> first entry only), since
-    the verifier never reads array entries. Anything out of bounds goes to the stock
-    parser, so a corrupt file fails exactly as before.
-    """
+    """Skips the stock per-entry parse of large arrays, whose entries the verifier never reads."""
     import struct
     import sys
     import numpy as np
@@ -7552,13 +6873,7 @@ def _open_gguf_reader(path):
 
 
 def _gguf_open_shards(gguf_file):
-    """`[(path, reader or None), ...]` for a GGUF and, if it is split, its siblings.
-
-    Built once and threaded through the checks below: `GGUFReader.__init__` parses
-    every KV entry eagerly (6.7 s and ~1.5 GB on a 262k vocabulary), so opening the
-    file per check tripled the cost. A reader is None when that shard could not be
-    read; the caller decides whether that is a problem or a warning.
-    """
+    """Open once and pass the readers on: GGUFReader parses every KV eagerly; an unreadable shard gives None."""
     opened = []
     for path in _gguf_shard_siblings(gguf_file):
         try:
@@ -7570,15 +6885,9 @@ def _gguf_open_shards(gguf_file):
 
 
 def _gguf_metadata_scan(gguf_file, readers, conditional, include_universal):
-    """Shared body of gguf_metadata_problems and gguf_metadata_warnings.
-
-    Returns a list of strings. `conditional` is one of the two tables above;
-    `include_universal` adds the keys llama.cpp reads for every architecture,
-    which belong to the fatal pass only.
-    """
     if readers is None:
         readers = _gguf_open_shards(gguf_file)
-    # Structural faults are fatal, so only the fatal pass reports them; reporting them twice would read as two separate faults.
+    # Only the fatal pass reports structural faults, so they are not reported twice.
     report_structural = include_universal
     reader = readers[0][1]
     if reader is None:
@@ -7586,7 +6895,7 @@ def _gguf_metadata_scan(gguf_file, readers, conditional, include_universal):
             return []
         return [f"`{os.path.basename(readers[0][0])}` could not be read as a GGUF file"]
 
-    # Only shard 1 carries the KV metadata, so without it every key reads as missing; report the absent file instead.
+    # Only shard 1 carries the KV metadata, so without it every key would read as missing.
     first = _GGUF_SHARD_PATTERN.match(os.path.basename(readers[0][0]))
     if first is not None and int(first.group("index")) != 1:
         if not report_structural:
@@ -7598,7 +6907,7 @@ def _gguf_metadata_scan(gguf_file, readers, conditional, include_universal):
             f"metadata"
         ]
 
-    # Shard 1 is present, so checks would pass on the remaining shards; a later shard being absent is just as unloadable.
+    # llama.cpp cannot load a split model with a later shard missing.
     absent = _gguf_missing_shards(readers[0][0])
     if absent:
         if not report_structural:
@@ -7630,7 +6939,7 @@ def _gguf_metadata_scan(gguf_file, readers, conditional, include_universal):
             continue
         tensor_names.extend(tensor.name for tensor in shard_reader.tensors)
 
-    # Before the architecture exemption (metadata keys only); a corrupt shard is unloadable.
+    # Must precede the architecture exemption, which covers metadata keys only.
     if unreadable_shards and report_structural:
         listed = ", ".join(f"`{name}`" for name in unreadable_shards)
         return [
@@ -7672,36 +6981,21 @@ def _gguf_metadata_scan(gguf_file, readers, conditional, include_universal):
 
 
 def gguf_metadata_problems(gguf_file, readers = None):
-    """Architecture-required metadata missing from a GGUF, as a list of strings.
-
-    Empty means the file carries everything llama.cpp reads unconditionally for the
-    architecture it declares. Needs no torch model or checkpoint, so it also runs on
-    a downloaded GGUF. Every entry is something llama.cpp refuses to load without;
-    keys that only make the model silently wrong go to `gguf_metadata_warnings`.
-    Passing any shard of a split export is the same as passing the first.
-    """
+    """Missing metadata that llama.cpp refuses to load without; any shard of a split set may be passed."""
     return _gguf_metadata_scan(
         gguf_file, readers, GGUF_CONDITIONAL_REQUIRED_KEYS, True,
     )
 
 
 def gguf_metadata_warnings(gguf_file, readers = None):
-    """Metadata a GGUF should carry but that llama.cpp will load without.
-
-    Same shape as `gguf_metadata_problems`, but logged rather than raised, so a
-    file llama.cpp accepts is never refused.
-    """
+    """Missing metadata that llama.cpp loads without, so callers log it and never refuse the file."""
     return _gguf_metadata_scan(
         gguf_file, readers, GGUF_CONDITIONAL_ADVISORY_KEYS, False,
     )
 
 
 def _gguf_sample_indices(count, sample_size, seed_material):
-    """`sample_size` indices into `range(count)`, plus the first and last.
-
-    Seeded from `seed_material` rather than the clock or `PYTHONHASHSEED`, so a
-    rejection reproduces.
-    """
+    """Seeded from seed_material so a rejection reproduces; always includes the first and last index."""
     if count <= 0:
         return []
     if count <= sample_size + 2:
@@ -7713,12 +7007,10 @@ def _gguf_sample_indices(count, sample_size, seed_material):
     return sorted(chosen)
 
 
-# Elements read from each end of every tensor by the cheap pass, so scanning a 4000 tensor export costs tens of MB of reads whatever its size.
+# Elements read from each end of every tensor that is not read whole.
 GGUF_VERIFY_WINDOW_DEFAULT = 4096
 
-# A tensor above this many elements is windowed even when the sample picks it, so
-# verification never reads gigabytes (`token_embd.weight` is 168M elements on a
-# 262k vocabulary, and the first and last tensors are always sampled).
+# Larger tensors are windowed even when sampled, so verification never reads gigabytes.
 GGUF_VERIFY_DEEP_MAX_ELEMENTS = 64 * 1024 * 1024
 
 # LLaMA Pro (arXiv 2401.02415) zero-inits o_proj, down_proj for identity; llama.cpp loads it.
@@ -7726,7 +7018,6 @@ GGUF_IDENTITY_INIT_SUFFIXES = (".attn_output.weight", ".ffn_down.weight")
 
 
 def _gguf_window_size():
-    """`UNSLOTH_GGUF_VERIFY_ELEMENTS`, clamped to >= 1. Junk reads as the default."""
     raw = os.environ.get("UNSLOTH_GGUF_VERIFY_ELEMENTS", "")
     if not raw.strip():
         return GGUF_VERIFY_WINDOW_DEFAULT
@@ -7740,46 +7031,28 @@ def _gguf_window_size():
         return GGUF_VERIFY_WINDOW_DEFAULT
 
 
-# GGUF float types gguf-py returns as raw bytes, with the unsigned view exposing
-# their exponent bits. numpy has no bfloat16, so BF16 arrives as uint8 and fails a
-# plain `np.issubdtype(..., np.floating)` test; F32, F64 and F16 come back as real
-# float dtypes. Values from gguf-py's GGMLQuantizationType.
+# gguf-py returns BF16 as uint8 since numpy has no bfloat16; type id -> (unsigned view, exponent mask).
 _GGUF_BYTEWISE_FLOAT_TYPES = {
     30: ("uint16", 0x7F80),  # BF16: 8 exponent bits
 }
 
 
 def _gguf_float_view(tensor):
-    """`(values, exponent_mask)` for a tensor whose bits can be examined, else
-    `(None, None)`.
-
-    `exponent_mask` is None when numpy can answer `isfinite` directly; otherwise it
-    isolates the exponent field of the integer view, all-ones meaning NaN or Inf.
-    """
+    """(values, mask), (None, None) if quantized; mask None: np.isfinite works, else all-ones bits mean NaN or Inf."""
     import numpy as np
     data = np.asarray(tensor.data)
     if np.issubdtype(data.dtype, np.floating):
         return data.reshape(-1), None
     entry = _GGUF_BYTEWISE_FLOAT_TYPES.get(int(tensor.tensor_type))
     if entry is None:
-        # A quantized block format: its bytes are not values, so only the all-zero
-        # test below applies.
+        # Quantized blocks hold bytes, not values, so only the all-zero test applies.
         return None, None
     view_dtype, mask = entry
     return data.reshape(-1).view(view_dtype), mask
 
 
 def _gguf_degenerate_problem(tensor, sample_deeply, window, check_zero = True):
-    """Why a GGUF tensor cannot be a real weight, or None.
-
-    Every tensor gets a window from each end; one in the deep sample is read whole,
-    catching a non-finite value away from both ends.
-
-    `check_zero` gates the all-zero test, since zero is legitimate outside the
-    blocks (BERT `token_types.weight`, projector padding). It works on raw bytes, so
-    it covers quantized types; the NaN/Inf test needs the exponent position, so it
-    is F32/F64/F16/BF16 only, but runs on every tensor.
-    """
+    """check_zero is False for tensors that may legitimately be entirely zero."""
     import numpy as np
     values, exponent_mask = _gguf_float_view(tensor)
     raw = np.asarray(tensor.data).reshape(-1)
@@ -7809,28 +7082,14 @@ def _gguf_degenerate_problem(tensor, sample_deeply, window, check_zero = True):
         return None
     if whole:
         return "is entirely zero"
-    # Ends are zero: confirm against the whole tensor, so a legitimately
-    # zero-padded weight is not reported.
+    # Only the ends were read: check the whole tensor so a zero-padded weight is not reported.
     return None if raw.any() else "is entirely zero"
 
 
 def gguf_tensor_problems(
     gguf_file, sample_size = None, readers = None, float_tensors_only = False,
 ):
-    """Tensors in a GGUF that cannot be real weights, as a list of strings.
-
-    Rejects only what no architecture produces legitimately: an entirely zero
-    weight, or one holding NaN or Inf. Every tensor is checked through a bounded
-    window, and `sample_size` of them, chosen deterministically, are read in full.
-
-    No comparison against the source checkpoint: converters transform tensors on the
-    way out (norm weights get +1, `attn_q`/`attn_k` are permuted, experts are
-    concatenated), so no value comparison can tell a transform from damage.
-
-    `float_tensors_only` restricts the pass to tensors with a float view, which is
-    what the export gate wants, since a quantized file still carries float tensors.
-    Off by default, so `verify_gguf` keeps checking quantized blocks too.
-    """
+    """Values are not compared with the checkpoint, since converters transform tensors on the way out."""
     if sample_size is None:
         sample_size = _gguf_sample_size()
     if readers is None:
@@ -7852,8 +7111,7 @@ def gguf_tensor_problems(
                 except Exception:
                     values = None
                 if values is None: continue
-            # All-zero is only a defect inside a block and outside the
-            # identity-init projections; NaN and Inf stay checked everywhere.
+            # Zero can be legitimate outside blocks, in biases and in identity-init projections.
             check_zero = (
                 tensor.name.startswith("blk.")
                 and not tensor.name.endswith(".bias")
@@ -7875,12 +7133,7 @@ def gguf_tensor_problems(
 
 
 def _gguf_holds_any_float_tensor(readers):
-    """Whether any tensor here has a float view, so a value check means something.
-
-    ANY rather than ALL: a quantized export still carries float tensors (projector,
-    `token_embd`, norms), and requiring every tensor to be float turned the value
-    check off for every quantized file.
-    """
+    """Any, not all: a quantized export still carries float tensors such as norms."""
     for _path, reader in readers:
         if reader is None:
             continue
@@ -7898,31 +7151,18 @@ def _verify_converted_gguf(
     output_files, quantization_type = None, print_output = False, gguf_py_dir = None,
     _writer_tree_known = False,
 ):
-    """The gate `convert_to_gguf` runs on what it just wrote.
-
-    Metadata always; tensor sanity only where a float view of the bytes means
-    anything. Raises on a problem. `quantization_type` is accepted and ignored: the
-    file itself is the authority on what it holds.
-
-    `gguf_py_dir` is the tree the converter child was pinned to. Reading back with
-    the same `gguf` that wrote the file keeps the checks from degrading into an
-    "unreadable, so unverified" warning, and it decides what an unreadable file
-    MEANS, hence `_writer_tree_known` being carried into the recursion.
-    """
+    """With gguf_py_dir, reads back with the same gguf that wrote the file; quantization_type is ignored."""
     if not _gguf_verify_enabled():
         logger.info("Unsloth: UNSLOTH_GGUF_VERIFY is off; skipping GGUF verification.")
         return
     if gguf_py_dir:
-        # Nesting is safe: the context manager snapshots and restores sys.path and
-        # every `gguf` module, so an outer use_local_gguf() is unaffected.
+        # Nesting is safe: use_local_gguf restores sys.path and every gguf module on exit.
         with use_local_gguf(gguf_py_dir):
             return _verify_converted_gguf(
                 output_files, quantization_type, print_output = print_output,
                 _writer_tree_known = True,
             )
-    # One entry per split set, so a 40 shard export is checked once.
     checked = set()
-    # Separate from `checked`: this is what the closing message counts.
     verified = set()
     values_skipped = set()
     started = time.perf_counter()
@@ -7930,9 +7170,7 @@ def _verify_converted_gguf(
         shards = _gguf_shard_siblings(output_file)
         if shards[0] in checked:
             continue
-        # Say what the wait is for before paying for it: the cost is GGUFReader
-        # parsing the vocabulary (15 s at 262k entries, regardless of file size),
-        # and a silent stall after "Successfully saved" reads like a hang.
+        # Explain the wait first: parsing a large vocabulary is slow and silence looks like a hang.
         if not checked:
             message = (
                 "Unsloth: Reading the GGUF back to check it before anything publishes or "
@@ -7950,9 +7188,7 @@ def _verify_converted_gguf(
                 os.path.basename(path) for path, reader in readers if reader is None
             )
             detail = ""
-            # An ImportError never reached the file's bytes, so it says nothing about
-            # the file: the reader runs in the PARENT, which does not reproduce the
-            # child's PYTHONPATH or NO_LOCAL_GGUF.
+            # An ImportError says nothing about the file: the parent does not reproduce the child's PYTHONPATH.
             reader_unavailable = False
             for path, reader in readers:
                 if reader is not None: continue
@@ -7965,9 +7201,7 @@ def _verify_converted_gguf(
                     detail = f" ({type(error).__name__}: {error})"
                 break
             if _writer_tree_known and not reader_unavailable:
-                # Elsewhere only a warning, because an older installed `gguf` fails on
-                # a good export. Not here: this IS the tree the child wrote with, so a
-                # file its own writer cannot reopen is malformed.
+                # The child wrote with this same gguf tree, so a file it cannot reopen is malformed.
                 raise RuntimeError(
                     f"Unsloth: the GGUF converter wrote {unreadable}, and the same `gguf` "
                     f"package that wrote it cannot read it back{detail}. The file is "
@@ -7975,16 +7209,14 @@ def _verify_converted_gguf(
                     f"being published. Re-run the conversion, and set "
                     f"UNSLOTH_GGUF_VERIFY=0 if you need to keep the file anyway."
                 )
-            # Warn rather than refuse: the installed `gguf` can simply be older than
-            # the converter that wrote this file.
+            # Warn only: the installed gguf may be older than the converter that wrote this file.
             logger.warning(
                 f"Unsloth: could not read {unreadable} with the installed gguf "
                 f"package{detail}, so it was not verified. Upgrade `gguf` if you want "
                 f"GGUF exports checked before they are published."
             )
             continue
-        # Counted after the unreadable check: a set that could not be read had no
-        # gate run on it, so it is not verified.
+        # Counted after the unreadable check, since an unreadable set had no checks run.
         verified.add(shards[0])
         problems = gguf_metadata_problems(output_file, readers = readers)
         if _gguf_holds_any_float_tensor(readers):
@@ -7992,8 +7224,7 @@ def _verify_converted_gguf(
                 output_file, readers = readers, float_tensors_only = True,
             )
         else:
-            # No float view anywhere, so this set got the metadata gate only; counted
-            # so the closing line cannot report a value check that never ran.
+            # No float view, so only metadata was checked; the closing message must say so.
             values_skipped.add(shards[0])
         # llama.cpp loads these, so they never refuse the file.
         for advisory in gguf_metadata_warnings(output_file, readers = readers):
@@ -8023,7 +7254,7 @@ def _verify_converted_gguf(
         print("Unsloth: No GGUF file could be read back, so none was verified.")
 
 
-# GGUF special token id key mapped to the tokenizer attribute holding the same id; these are integers, not rewritten like token strings, so compared exactly.
+# These ids are not rewritten like token strings, so they are compared exactly.
 _GGUF_SPECIAL_TOKEN_IDS = (
     ("tokenizer.ggml.bos_token_id",     "bos_token_id"),
     ("tokenizer.ggml.eos_token_id",     "eos_token_id"),
@@ -8033,16 +7264,7 @@ _GGUF_SPECIAL_TOKEN_IDS = (
 
 
 def _gguf_tokenizer_problems(tokenizer, reader):
-    """Disagreements between a tokenizer and a GGUF's tokenizer metadata.
-
-    Checks the vocabulary is there at all, then compares the special token ids: a
-    GGUF written with the base `<eos>` instead of the instruct chat EOS never stops
-    generating.
-
-    It does NOT compare the token strings. llama.cpp rewrites SPM pieces on the way
-    out (U+2581 runs become spaces), and `get_vocab()` can legitimately hold one
-    more entry than the file, so a string comparison rejects correct exports.
-    """
+    """Token strings are not compared: llama.cpp rewrites SPM pieces, so correct exports would fail."""
     problems = []
     field = reader.fields.get("tokenizer.ggml.tokens")
     if field is None or not field.data:
@@ -8069,7 +7291,6 @@ def _gguf_tokenizer_problems(tokenizer, reader):
 
 
 def _model_tensor_shapes(model):
-    """`{parameter name: shape tuple}` for a model, or `{}` if it has none."""
     try:
         return {name: tuple(parameter.shape) for name, parameter in model.named_parameters()}
     except Exception:
@@ -8077,17 +7298,7 @@ def _model_tensor_shapes(model):
 
 
 def _gguf_shape_problems(model, readers, sample_size):
-    """Sampled GGUF tensors whose shape contradicts the model's, as strings.
-
-    `readers` is the whole shard set, not one file, since a split export puts most
-    of its tensors past shard 0. The architecture and name map come from the first
-    readable shard, which is where the KV block lives.
-
-    Matched by NAME through gguf-py's inverted `TensorNameMap`, not by `shape[0]`,
-    which mismatched e.g. `output_norm.weight` against a 2-D parameter. Values are
-    not compared: converters transform tensors on the way out, so only the shape
-    (up to GGUF's reversed dimension order) is decidable.
-    """
+    """Matched by name, and only shapes are compared, since converters transform the values."""
     shapes = _model_tensor_shapes(model)
     if not shapes:
         return []
@@ -8107,9 +7318,7 @@ def _gguf_shape_problems(model, readers, sample_size):
     )
     if arch_enum is None:
         return []
-    # `TensorNameMap`'s second argument is the BLOCK count, and it expands every
-    # per-block template once per index, so a parameter count here builds hundreds of
-    # megabytes of names for layers that do not exist.
+    # TensorNameMap's second argument is the block count; a parameter count would build hundreds of MB of names.
     block_count = _gguf_field_int(reader, f"{architecture}.block_count")
     if block_count is None or block_count <= 0:
         block_count = _model_block_count(shapes)
@@ -8119,7 +7328,6 @@ def _gguf_shape_problems(model, readers, sample_size):
         name_map = TensorNameMap(arch_enum, block_count)
     except Exception:
         return []
-    # HF name -> GGUF name, inverted so a sampled GGUF tensor finds its parameter.
     gguf_to_hf = {}
     for hf_name, (_, gguf_name) in name_map.mapping.items():
         for suffix in (".weight", ".bias", ""):
@@ -8131,8 +7339,9 @@ def _gguf_shape_problems(model, readers, sample_size):
     problems = []
     for shard, shard_reader in readable:
         tensors = shard_reader.tensors
-        # Keyed on the shard name too, so equal-sized shards do not sample the
-        # same positions and leave the same gaps.
+        # llama-quantize since December 2026 pads every tensor to 4 dimensions; a shorter one means no padding.
+        padded = all(len(tensor.shape) == 4 for tensor in tensors)
+        # Keyed on the shard name so equal-sized shards do not sample the same positions.
         indices = _gguf_sample_indices(
             len(tensors), sample_size, ("shapes", os.path.basename(shard), len(tensors)),
         )
@@ -8144,7 +7353,8 @@ def _gguf_shape_problems(model, readers, sample_size):
             # GGUF stores dimensions in reverse order.
             gguf_shape = tuple(int(x) for x in reversed(list(tensor.shape)))
             model_shape = shapes[hf_name]
-            if gguf_shape != model_shape:
+            stored_shape = (1,) * (4 - len(model_shape)) + model_shape if padded else model_shape
+            if gguf_shape != stored_shape:
                 problems.append(
                     f"`{tensor.name}` has shape {gguf_shape} but the model's "
                     f"`{hf_name}` has shape {model_shape}"
@@ -8154,7 +7364,6 @@ def _gguf_shape_problems(model, readers, sample_size):
 
 def _assert_correct_gguf(model_name, model, tokenizer, sample_size = None):
     # All Unsloth Zoo code licensed under LGPLv3
-    # Verify a conversion against the model and tokenizer it came from.
     if sample_size is None:
         sample_size = _gguf_sample_size()
     readers = _gguf_open_shards(model_name)
@@ -8165,7 +7374,7 @@ def _assert_correct_gguf(model_name, model, tokenizer, sample_size = None):
         )
 
     problems = list(gguf_metadata_problems(model_name, readers = readers))
-    # Skipped for projectors: an mmproj holds a vision encoder, not a vocabulary, so the tokenizer pass would reject every valid multimodal conversion.
+    # An mmproj holds a vision encoder and no vocabulary, so the tokenizer check would reject it.
     if _gguf_field_text(reader, GGUF_ARCHITECTURE_KEY) not in GGUF_METADATA_EXEMPT_ARCHITECTURES:
         problems += _gguf_tokenizer_problems(tokenizer, reader)
     problems += _gguf_shape_problems(model, readers, sample_size)
@@ -8180,22 +7389,11 @@ def _assert_correct_gguf(model_name, model, tokenizer, sample_size = None):
 
 
 def assert_correct_gguf(model_name, model, tokenizer, sample_size = None):
-    """Check one or more converted GGUF files against their source model.
-
-    OPT-IN, and not wired into the export path: it needs the live torch model and
-    tokenizer, which `unsloth.save.save_to_gguf` does not have in scope. Call it
-    yourself when you hold both, e.g. after `save_pretrained_merged`.
-
-    `_verify_converted_gguf` is the gate that runs on every conversion; it needs no
-    model and does not compare the special token ids, which is what this adds.
-
-    Raises on the first file that does not check out.
-    """
+    """Opt-in check of GGUF files against the live model and tokenizer; not part of the export path."""
     # All Unsloth Zoo code licensed under LGPLv3
     if type(model_name) not in (list, tuple,):
         model_name = [model_name,]
-    # One entry per split set: `convert_to_gguf` returns the shard LIST, so without
-    # this a 40 shard model is reopened and reparsed 40 times.
+    # convert_to_gguf returns a list of shards, so check each split set once.
     checked = set()
     for name in model_name:
         shards = _gguf_shard_siblings(name)
@@ -8206,16 +7404,13 @@ def assert_correct_gguf(model_name, model, tokenizer, sample_size = None):
 
 
 def check_build_requirements():
-    """Check if build requirements are available (tool-based approach)"""
 
     if IS_WINDOWS:
         missing = []
 
-        # Check git (setup.ps1 L266: Get-Command git)
         if shutil.which('git') is None:
             missing.append('git')
 
-        # Check cmake (setup.ps1 L290: Get-Command cmake)
         if shutil.which('cmake') is None:
             missing.append('cmake')
 
@@ -8237,21 +7432,21 @@ def check_build_requirements():
     }
 
     missing_packages = []
-    system_type = check_linux_type()  # Get system type first
+    system_type = check_linux_type()
 
     for tool, package in required_tools.items():
         # shutil.which, not `which`: minimal Fedora / Arch / openSUSE images lack the binary.
         if shutil.which(tool) is None:
             missing_packages.append(DISTRO_PACKAGES.get(system_type, {}).get(package, package))
 
-    # Check for libgomp (OpenMP runtime) - needed for llama.cpp CPU backend linking
+    # libgomp is needed to link the llama.cpp CPU backend.
     gomp_path = _find_lib_path('libgomp.so')
     if gomp_path is None:
         gomp_packages = {'debian': 'libgomp1', 'rpm': 'libgomp', 'arch': 'gcc',
                          'alpine': 'libgomp', 'suse': 'libgomp1', 'gentoo': 'sys-devel/gcc'}
         missing_packages.append(gomp_packages.get(system_type, 'libgomp1'))
 
-    # Check for libssl-dev (OpenSSL development) - needed for HTTPS support
+    # OpenSSL development files are needed for HTTPS support.
     ssl_path = _find_lib_path('libssl.so')
     if ssl_path is None:
         ssl_packages = {'debian': 'libssl-dev', 'rpm': 'openssl-devel', 'arch': 'openssl',
@@ -8262,11 +7457,10 @@ def check_build_requirements():
     if not is_installed:
         missing_packages.append(package_name)
 
-    return list(set(missing_packages)), system_type  # Remove duplicates
+    return list(set(missing_packages)), system_type
 pass
 
 def check_libcurl_dev():
-    """Check if required libcurl dev package is installed (cross-platform)"""
     system_type = check_linux_type()
 
     if system_type == "windows":
@@ -8327,7 +7521,6 @@ pass
 
 
 def _os_release_ids():
-    """ID and ID_LIKE tokens from /etc/os-release, lower-cased. Empty if unreadable."""
     ids = set()
     try:
         with open('/etc/os-release', encoding='utf-8', errors='replace') as f:
@@ -8342,7 +7535,6 @@ pass
 
 
 def check_linux_type():
-    """Determine the linux distribution type"""
     import platform
 
     system = platform.system().lower()
@@ -8377,8 +7569,7 @@ pass
 
 
 def _llama_cpp_chat_source_url():
-    """common/chat.cpp on unslothai/llama.cpp, at the installed prebuilt's release tag, else the fork's default
-    branch."""
+    """Uses the installed prebuilt's release tag, else the fork's default branch."""
     repo, tag = _read_prebuilt_marker(LLAMA_CPP_DEFAULT_DIR)
     ref = tag if repo == LLAMA_CPP_FORK_REPO and tag else "refs/heads/master"
     return f"https://raw.githubusercontent.com/{LLAMA_CPP_FORK_REPO}/{ref}/common/chat.cpp"
@@ -8387,7 +7578,6 @@ def _llama_cpp_chat_source_url():
 @lru_cache(1)
 def _check_llama_cpp_appended_system_message():
     # See https://github.com/ggml-org/llama.cpp/issues/18323
-    # See https://docs.unsloth.ai/basics/inference-and-deployment/llama-server-and-openai-endpoint#llama-server-quirks
     llama_cpp_appended = '''Respond in JSON format, either with `tool_call` (a request to call tools) or with `response` reply to the user's request'''
     try:
         check = requests.get(_llama_cpp_chat_source_url(), timeout = 5)
@@ -8401,7 +7591,6 @@ def _check_llama_cpp_appended_system_message():
 
 
 def add_llama_cpp_system_message(messages, tools, inplace = False):
-    # See https://github.com/ggml-org/llama.cpp/issues/18323
     if not messages or not tools:
         return messages
     extra = _check_llama_cpp_appended_system_message()
@@ -8419,19 +7608,3 @@ def add_llama_cpp_system_message(messages, tools, inplace = False):
         else:
             messages = [{"role" : "system", "content" : extra}] + messages
     return messages
-
-# Unsloth Zoo - Utilities for Unsloth
-# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.

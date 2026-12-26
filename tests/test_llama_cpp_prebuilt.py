@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -131,16 +132,12 @@ def test_force_compile_skips_prebuilt(monkeypatch, tmp_path):
 
 
 def test_gpu_without_detectable_target_falls_back(monkeypatch, tmp_path):
-    # gpu_support=True with no detectable GPU target never substitutes a CPU prebuilt: it returns None so the caller
-    # compiles a GPU build; no release resolves here either.
     monkeypatch.delenv("UNSLOTH_LLAMA_FORCE_COMPILE", raising = False)
     _patch_platform(monkeypatch, "Linux", "x86_64")
     monkeypatch.setattr(llama_cpp, "_detect_gpu_target", lambda: None)
     monkeypatch.setattr(llama_cpp, "_resolve_llama_cpp_release", lambda releases_api = None: None)
     assert llama_cpp._maybe_install_llama_cpp_prebuilt(str(tmp_path / "llama.cpp"), gpu_support = True) is None
 
-
-# --- GPU asset selection (unslothai/llama.cpp fork bundles) -------------------
 
 FORK_MANIFEST = {"artifacts": [
     {"asset_name": "app-b9585-linux-x64-cuda12-older.tar.gz",    "install_kind": "linux-cuda",
@@ -170,7 +167,7 @@ def test_select_gpu_assets_narrowest_coverage_first(monkeypatch):
     _patch_platform(monkeypatch, "Linux", "x86_64")
     monkeypatch.setattr(llama_cpp, "_detect_gpu_target", lambda: ("cuda", 86, "cuda12"))
     names = [n for n, _ in llama_cpp._select_gpu_assets("b9585", FORK_ASSETS, FORK_MANIFEST)]
-    # sm86 fits cuda12-older (range 19) before cuda12-newer (range 34), then the cuda12 portable, then the other runtime line.
+    # sm86 ranks cuda12-older first because its SM range is narrower than cuda12-newer's.
     assert names[:2] == [
         "app-b9585-linux-x64-cuda12-older.tar.gz",
         "app-b9585-linux-x64-cuda12-portable.tar.gz",
@@ -193,7 +190,6 @@ def test_select_gpu_assets_rocm_family(monkeypatch):
 
 
 def test_select_gpu_assets_macos_metal_bundle(monkeypatch):
-    # macOS needs no torch GPU detection; the fork Metal bundle is selected.
     _patch_platform(monkeypatch, "Darwin", "arm64")
     monkeypatch.setattr(llama_cpp, "_detect_gpu_target", lambda: None)
     names = [n for n, _ in llama_cpp._select_gpu_assets("b9585", FORK_ASSETS, FORK_MANIFEST)]
@@ -312,7 +308,7 @@ def test_extract_rejects_symlink_escape(tmp_path):
 @pytest.mark.skipif(not IS_POSIX, reason = "symlink extraction (POSIX)")
 @pytest.mark.parametrize("data_filter", [True, False], ids = ["data_filter", "no_data_filter"])
 def test_extract_rejects_chained_symlink_escape(tmp_path, monkeypatch, data_filter):
-    # Each link resolves inside when checked against an empty tree; only once `sub -> .` exists does `sub/up -> ..` escape the extraction dir.
+    # sub/up -> .. escapes only after `sub -> .` exists; checking against an empty tree misses it.
     if data_filter and not hasattr(tarfile, "data_filter"):
         pytest.skip("tarfile has no data filter on this Python")
     if not data_filter:
@@ -390,7 +386,7 @@ def test_extract_rejects_zip_symlink(tmp_path):
 
 @pytest.mark.skipif(not IS_POSIX or os.geteuid() == 0, reason = "read-only dir perms (non-root POSIX)")
 def test_extract_allows_readonly_dir_before_contents(tmp_path):
-    # A read-only dir entry preceding its files must not trip extraction, since extractall defers directory perms until contents are written.
+    # extractall defers directory permissions until contents are written.
     archive = tmp_path / "ro.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
         d = tarfile.TarInfo("ro")
@@ -401,13 +397,12 @@ def test_extract_allows_readonly_dir_before_contents(tmp_path):
     out = tmp_path / "out"
     llama_cpp._extract_archive(str(archive), str(out))
     content = (out / "ro" / "file.txt").read_text()
-    os.chmod(out / "ro", 0o755)  # restore write bit so tmp_path cleanup can unlink
+    os.chmod(out / "ro", 0o755)
     assert content == "ok"
 
 
 @pytest.mark.skipif(not IS_POSIX, reason = "symlink semantics")
 def test_extract_allows_in_tree_symlink(tmp_path):
-    # Real release tarballs ship relative .so symlinks that stay in-tree.
     archive = tmp_path / "libs.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
         _add_file(tar, "libllama.so.0", "not really elf")
@@ -445,7 +440,7 @@ def _make_binary_zip(path, tag):
 
 
 def test_extract_and_place_windows_zip(monkeypatch, tmp_path):
-    # _place_prebuilt_binaries must put the Windows .zip's binaries in build/bin/Release, where check_llama_cpp looks; IS_WINDOWS is patched, so nothing runs.
+    # IS_WINDOWS is patched, so nothing runs.
     archive = tmp_path / "llama-b9000-bin-win-cpu-x64.zip"
     _make_binary_zip(str(archive), "b9000")
     extract_dir = tmp_path / "extracted"
@@ -464,7 +459,6 @@ def test_extract_and_place_windows_zip(monkeypatch, tmp_path):
 
 
 def _wire_fake_downloads(monkeypatch, tmp_path, tag, quantize_script = FAKE_QUANTIZE):
-    """Point fork release resolution and downloads at local fixture archives."""
     asset = f"app-{tag}-linux-x64-cpu.tar.gz"
     source_name = f"llama.cpp-source-{tag}.tar.gz"
     binary = tmp_path / "fixtures" / asset
@@ -544,7 +538,6 @@ def test_corrupt_archive_falls_back(monkeypatch, tmp_path):
 
 @pytest.mark.skipif(not IS_POSIX, reason = "shell-script fake binaries")
 def test_install_llama_cpp_reuses_prebuilt_without_delete(monkeypatch, tmp_path):
-    # The second install must reuse the existing install and NOT rmtree the marker-bearing folder; the first installs via the stubbed prebuilt path.
     folder = str(tmp_path / "llama.cpp")
 
     def fake_prebuilt(llama_cpp_folder, **kwargs):
@@ -573,8 +566,6 @@ def test_install_llama_cpp_reuses_prebuilt_without_delete(monkeypatch, tmp_path)
     assert os.path.isfile(os.path.join(folder, "sentinel.txt"))
 
 
-# --- fork CPU asset selection (final prebuilt fallback) -----------------------
-
 @pytest.mark.parametrize("system,machine,expected", [
     ("Linux",   "x86_64",  "app-b9585-linux-x64-cpu.tar.gz"),
     ("Linux",   "AMD64",   "app-b9585-linux-x64-cpu.tar.gz"),
@@ -592,8 +583,8 @@ def test_select_cpu_assets_matrix(monkeypatch, system, machine, expected):
 
 
 @pytest.mark.parametrize("system,machine", [
-    ("Linux",   "i686"),    # unsupported arch
-    ("FreeBSD", "x86_64"),  # unsupported OS
+    ("Linux",   "i686"),
+    ("FreeBSD", "x86_64"),
 ])
 def test_select_cpu_assets_unsupported(monkeypatch, system, machine):
     _patch_platform(monkeypatch, system, machine)
@@ -612,10 +603,7 @@ def test_select_cpu_assets_linux_missing_from_release(monkeypatch):
     assert llama_cpp._select_cpu_assets("b9585", assets, FORK_MANIFEST) == []
 
 
-# --- converter hydration source resolution (fork "mix" tag fix) ---------------
-
 def _capture_hydrate_url(monkeypatch):
-    """Records the source URL _hydrate_converter_sources resolves, then stops the download so only URL selection is tested."""
     seen = {}
     def rec(url, dest_path):
         seen["url"] = url
@@ -637,7 +625,7 @@ def test_hydrate_prefers_fork_source_asset(monkeypatch, tmp_path):
 
 
 def test_hydrate_without_an_asset_map_reads_the_fork_release(monkeypatch, tmp_path):
-    # With no asset map the fork release is read by its tag for the source asset and digest; the -mix- suffix is never stripped and ggml-org is never asked.
+    # The -mix- suffix must never be stripped, and ggml-org never asked.
     seen = _capture_hydrate_url(monkeypatch)
     tag = "b9739-mix-2d6bd50"
     name = f"llama.cpp-source-{tag}.tar.gz"
@@ -663,10 +651,7 @@ def test_hydrate_refuses_a_source_archive_with_no_published_digest(monkeypatch, 
     assert seen == {}, "an unverifiable archive must not even be downloaded"
 
 
-# --- attempt ORDER across the fork-GPU -> fork-CPU chain ----------------------
-
 def _wire_attempt_recorder(monkeypatch, *, fork_release, ggml_release, manifest = FORK_MANIFEST):
-    """Records (repo, asset_name) for every staged attempt, then raises, so the whole attempt chain is walked deterministically with no download."""
     calls = []
     def fake_resolve(releases_api = None):
         if releases_api == llama_cpp.LLAMA_CPP_PUBLISHED_RELEASES_API:
@@ -681,7 +666,7 @@ def _wire_attempt_recorder(monkeypatch, *, fork_release, ggml_release, manifest 
         folder, tag, asset_name, asset_url, expected_sha256 = None, repo = None,
         source_assets = None, checksums = None,
     ):
-        # The checksum map must reach staging: the source archive the converter is copied from is verified against it; a double dropping it would go unnoticed.
+        # The converter's source archive is verified against this checksum map, so it must reach staging.
         assert checksums is not None, "the checksum map did not reach staging"
         calls.append((repo, asset_name))
         raise RuntimeError("forced fall-through")
@@ -694,17 +679,15 @@ def _wire_attempt_recorder(monkeypatch, *, fork_release, ggml_release, manifest 
 def test_attempt_order_cpu_only_linux(monkeypatch, tmp_path):
     _patch_platform(monkeypatch, "Linux", "x86_64")
     monkeypatch.delenv("UNSLOTH_LLAMA_FORCE_COMPILE", raising = False)
-    # No GPU: a CUDA host would try the CUDA bundle first (test_llama_cpp_cuda_bundle_for_export.py).
+    # No GPU: a CUDA host would try the CUDA bundle first.
     monkeypatch.setattr(llama_cpp, "_detect_gpu_target", lambda: None)
     ggml = _fake_release("b9000", ["llama-b9000-bin-ubuntu-x64.tar.gz"])
     calls = _wire_attempt_recorder(monkeypatch, fork_release = ("b9585", FORK_ASSETS), ggml_release = ggml)
     assert llama_cpp._install_llama_cpp_prebuilt(str(tmp_path / "llama.cpp"), gpu_support = False) is None
-    # Fork CPU only: no ggml-org attempt follows, the caller compiles instead.
     assert calls == [("unslothai/llama.cpp", "app-b9585-linux-x64-cpu.tar.gz")]
 
 
 def test_attempt_order_gpu_cuda_host(monkeypatch, tmp_path):
-    # gpu_support=True with a CUDA target attempts ONLY fork GPU bundles (no CPU prebuilt, no ggml-org), so if all fail the caller compiles a GPU build.
     _patch_platform(monkeypatch, "Linux", "x86_64")
     monkeypatch.delenv("UNSLOTH_LLAMA_FORCE_COMPILE", raising = False)
     monkeypatch.setattr(llama_cpp, "_detect_gpu_target", lambda: ("cuda", 100, "cuda13"))
@@ -718,7 +701,6 @@ def test_attempt_order_gpu_cuda_host(monkeypatch, tmp_path):
 
 
 def test_attempt_order_gpu_no_target_compiles(monkeypatch, tmp_path):
-    # gpu_support=True with no GPU target attempts nothing: CPU prebuilts are never substituted for a GPU request, so the caller compiles a GPU build.
     _patch_platform(monkeypatch, "Linux", "x86_64")
     monkeypatch.delenv("UNSLOTH_LLAMA_FORCE_COMPILE", raising = False)
     monkeypatch.setattr(llama_cpp, "_detect_gpu_target", lambda: None)
@@ -729,7 +711,7 @@ def test_attempt_order_gpu_no_target_compiles(monkeypatch, tmp_path):
 
 
 def test_attempt_order_darwin_fork_only_no_ggml(monkeypatch, tmp_path):
-    # macOS tries only the fork Metal bundle (GPU and CPU selectors dedupe to one); ggml-org is never consulted, since its recent macOS build needs macOS 26+.
+    # ggml-org's recent macOS build needs macOS 26+.
     _patch_platform(monkeypatch, "Darwin", "arm64")
     monkeypatch.delenv("UNSLOTH_LLAMA_FORCE_COMPILE", raising = False)
     monkeypatch.setattr(llama_cpp, "_detect_gpu_target", lambda: None)
@@ -768,8 +750,6 @@ def test_attempt_order_fork_unreachable_compiles(monkeypatch, tmp_path):
 
 @pytest.mark.skipif(not IS_POSIX, reason = "shell-script fake binaries")
 def test_cpu_fork_full_install_happy_path(monkeypatch, tmp_path):
-    # End-to-end: gpu_support=False installs the fork app-*-cpu bundle, hydrating the converter from the fork's own
-    # source asset for a mix tag, not the 404-ing ggml-org URL.
     tag = "b9585-mix-abc1234"
     asset = f"app-{tag}-linux-x64-cpu.tar.gz"
     fork_source = f"llama.cpp-source-{tag}.tar.gz"
@@ -787,7 +767,6 @@ def test_cpu_fork_full_install_happy_path(monkeypatch, tmp_path):
         fork_source : f"https://example.invalid/{fork_source}",
     }
     def fake_resolve(releases_api = None):
-        # Only the fork resolves; ggml is unreachable so the fork CPU bundle wins.
         return (tag, fork_assets) if releases_api == llama_cpp.LLAMA_CPP_PUBLISHED_RELEASES_API else None
     monkeypatch.setattr(llama_cpp, "_resolve_llama_cpp_release", fake_resolve)
     source_sha = llama_cpp._sha256_file(str(source))

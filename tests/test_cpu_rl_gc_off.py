@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""CPU route: use_gradient_checkpointing = False must hold for DPO / KTO / GRPO / RLOO too. TRL's configs default
-gradient_checkpointing to True. "unsloth" turns it off when the activations fit in RAM."""
-
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -26,7 +23,7 @@ def _tiny(tmp_path):
     backend.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
     tok = transformers.PreTrainedTokenizerFast(tokenizer_object = backend, pad_token = "<pad>", bos_token = "<s>",
                                                eos_token = "</s>", unk_token = "<unk>")
-    # A real checkpoint path: TRL builds the implicit reference model from config._name_or_path.
+    # A real checkpoint path: TRL builds the implicit reference from config._name_or_path.
     model.save_pretrained(tmp_path / "fixture")
     tok.save_pretrained(tmp_path / "fixture")
     return transformers.LlamaForCausalLM.from_pretrained(tmp_path / "fixture"), tok
@@ -40,7 +37,6 @@ def test_dpo_honours_gradient_checkpointing_choice(tmp_path, choice, expected):
 
     install_cpu_training_defaults()
     model, tok = _tiny(tmp_path)
-    # What the CPU loader / get_peft_model record for the user's use_gradient_checkpointing.
     model._unsloth_cpu_gradient_checkpointing = choice
     rows = Dataset.from_list(
         [{"prompt": f"w{5 + i} w6", "chosen": f" w{20 + i} </s>", "rejected": f" w{40 + i} </s>"} for i in range(4)]
@@ -63,7 +59,7 @@ def test_newest_choice_on_wrapper_wins(tmp_path, outer, inner, expected):
 
     install_cpu_training_defaults()
     model, tok = _tiny(tmp_path)
-    # Load-time choice on the inner model; for_training on the PeftModel records a newer one on the wrapper.
+    # for_training on the PeftModel records a newer choice on the wrapper than the inner load-time one.
     model._unsloth_cpu_gradient_checkpointing = inner
     model = peft.get_peft_model(model, peft.LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"]))
     if outer is not None:

@@ -1,22 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Grouped QLoRA for gpt-oss NF4 experts: stacked dequant equals bitsandbytes; grouped forward matches the
-UNSLOTH_GPTOSS_GROUPED=0 loop in output and grads with no host sync; unsupported adapters and fp16 inputs to bf16
-experts keep the loop; fp16 experts use moe_grouped_fp16 Triton GEMMs."""
 import os
 
 import pytest
@@ -38,7 +22,6 @@ from unsloth_zoo.temporary_patches.moe_utils import _check_torch_grouped_mm_supp
 DT = torch.bfloat16
 E, TOP_K, H, I = 8, 4, 256, 192
 
-# The stacked Triton dequant is CUDA-only; elsewhere the grouped path uses bitsandbytes.
 STACKED = gq.stacked_dequant_available(torch.device("cuda", torch.cuda.current_device()))
 needs_stacked = pytest.mark.skipif(not STACKED, reason = "stacked NF4 dequant kernel is CUDA-only")
 
@@ -108,7 +91,7 @@ def test_stacked_dequant_bit_exact(nested, dtype, blocksize, subnormal):
         pytest.skip("no bf16")
     projs = torch.nn.ModuleList([_linear4bit(H, 2 * I, nested, e, dtype, blocksize) for e in range(E)])
     if subnormal:
-        # Products land below FLT_MIN; bitsandbytes (fast-math) flushes them to zero.
+        # bitsandbytes is fast-math and flushes these subnormal products to zero.
         for p in projs:
             qs = p.weight.quant_state
             if nested:
@@ -127,7 +110,6 @@ def test_stacked_dequant_bit_exact(nested, dtype, blocksize, subnormal):
 
 @needs_stacked
 def test_stacked_dequant_negative_control():
-    # A scale off by one bf16 ulp must be caught by the torch.equal comparison above.
     projs = torch.nn.ModuleList([_linear4bit(H, 2 * I, True, e) for e in range(E)])
     tb = _build_table(projs, projs[0].weight.device)
     out = gq.nf4_dequant_expert_stack(tb, DT) * (1 + 2 ** -7)
@@ -359,7 +341,6 @@ def test_kill_switch_triton_falls_back_to_bnb(monkeypatch):
     finally:
         torch.use_deterministic_algorithms(prev)
     assert calls["stacked_dequant"] == 0 and calls["bnb_fallback_dequant"] >= 2
-    # Same dequantized weights either way, so the whole step is bit-identical.
     assert torch.equal(out_t, out_b)
     for n in g_t:
         assert torch.equal(g_t[n], g_b[n]), n
@@ -440,13 +421,12 @@ def test_in_place_quant_edit_is_not_stale(kernel, edit, fast, monkeypatch):
             qs.offset.add_(0.05)
         else:
             qs.code = qs.code.flip(0)
-    # A hook-less edit of one interior expert is seen per call with UNSLOTH_MOE_FAST_READY=0, else at the next bump;
-    # in-place absmax edits need neither, as the tables read them live.
+    # With FAST_READY=1, hook-less offset/code edits are seen only at the next epoch bump.
     if fast == "1" and edit in ("offset", "code"):
         moe_ready_epoch.bump()
     out, _, delta = _run(ex, x, idx, w, True, monkeypatch)
     ref, _, _ = _run(ex, x, idx, w, False, monkeypatch)
-    # A codebook differing from the other experts' must send the layer back to the loop.
+    # A codebook differing between experts must send the layer back to the loop.
     assert delta["forward"] == (0 if edit == "code" else 1) and _rel(out, ref) < 2e-2
 
 
@@ -483,12 +463,12 @@ def test_checkpoint_control_flow_is_not_swallowed(forward, monkeypatch):
         raise RuntimeError("grouped path failed")
 
     monkeypatch.setattr(ex, "_forward_grouped_bnb4bit", broken)
-    assert ex(x, idx, w).shape[-1] == H   # other errors fall back to the per-expert loop
+    assert ex(x, idx, w).shape[-1] == H
 
 
 @needs_grouped_mm
 def test_grouped_forward_is_run_to_run_deterministic(monkeypatch):
-    # An index_add_ combine over repeated tokens is atomic and not reproducible.
+    # index_add_ over repeated tokens is atomic and not reproducible.
     ex = _Experts(True).train()
     T = 4096
     x = torch.randn(1, T, H, device = "cuda", dtype = DT)
@@ -547,8 +527,6 @@ def test_replaced_middle_expert_rebuilds_tables(proj, monkeypatch):
 @pytest.mark.parametrize("change", ["dropout", "dropout_p", "merge", "disable", "dora_flag", "unwrap"])
 @pytest.mark.parametrize("fast", ["1", "0"])
 def test_ready_cache_sees_a_middle_expert(change, fast, monkeypatch):
-    # A direct edit of a middle expert must re-run the check: per call with UNSLOTH_MOE_FAST_READY=0, else via hooks or
-    # dropout compare, or at the next bump for hook-less edits such as merged_adapters or use_dora written directly.
     monkeypatch.setenv("UNSLOTH_MOE_FAST_READY", fast)
     monkeypatch.delenv("UNSLOTH_GPTOSS_GROUPED", raising = False)
     monkeypatch.delenv("UNSLOTH_COMPILE_DISABLE", raising = False)
@@ -599,10 +577,6 @@ def test_unrouted_expert_gets_zero_lora_grads(monkeypatch):
     assert len(routed) == 4 * (E - 1) and all(_rel(grads[n], ref_g[n]) <= 0.05 for n in routed)
 
 
-# ---------------------------------------------------------------------------------------------
-# float16 (T4): gate_up in fp16, down kept fp32 by the loader (_pre_set_compute_dtype), adapters via Unsloth's
-# forced-float32 LoRA forward; moe_grouped_fp16 Triton GEMMs.
-# ---------------------------------------------------------------------------------------------
 import types
 
 from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
@@ -613,11 +587,9 @@ needs_fp16_grouped = pytest.mark.skipif(not FP16_OK, reason = "fp16 grouped GEMM
 
 
 def _fp16_experts(nested = True, rule = True, down_scale = None):
-    """gpt-oss NF4 on float16 as the loader leaves it: gate_up fp16; down's quant_state.dtype, compute_dtype, _pre_set_compute_dtype and bias in fp32 (loader rule)."""
     ex = _Experts(nested, dtype = F16)
     for p in list(ex.gate_up_projs) + list(ex.down_projs):
-        # bitsandbytes < 0.46 adopts an fp32 input's dtype on the first call unless told the compute dtype is final; >=
-        # 0.46 sets this whenever compute_dtype is passed.
+        # bitsandbytes < 0.46 adopts an fp32 input's dtype unless compute_type_is_set.
         p.compute_type_is_set = True
     for p in ex.down_projs:
         if down_scale is not None:
@@ -641,7 +613,7 @@ def _forced_fp32_lora_forward():
 
 
 def _use_unsloth_fp16_lora_forward(ex):
-    # patch_lora_forwards under UNSLOTH_FORCE_FLOAT32: lora_forward(result, ...).to(result.dtype).
+    # Mimics patch_lora_forwards under UNSLOTH_FORCE_FLOAT32.
     lora_forward = _forced_fp32_lora_forward()
 
     def forward(self, x, *args, **kwargs):
@@ -669,7 +641,6 @@ def _routing32(T, seed = 0):
 
 
 def _oracle_layer(ex, x, idx, w, upstream):
-    """fp64 per-expert loop over the bitsandbytes-dequantized weights: output and LoRA grads."""
     out = torch.zeros(x.shape[1], H, dtype = torch.float64, device = "cuda")
     x0 = x[0].detach().double().requires_grad_(True)
     xx = x0
@@ -743,18 +714,16 @@ def test_fp16_grouped_matches_loop_and_oracle(r, x_dtype, rule, grad_scale, gemm
     assert bool(torch.isfinite(out).all())
     assert set(ref_g) == set(gr) and len([n for n in gr if "lora_" in n]) == 4 * E
     assert _rel(out, ref_out) < 2e-2, _rel(out, ref_out)
-    assert all(_rel(aa_g[n], ref_g[n]) == 0 for n in ref_g)   # A/A: the loop is run-to-run exact here
+    assert all(_rel(aa_g[n], ref_g[n]) == 0 for n in ref_g)
     o_out, o_g = _oracle_layer(ex, x, idx, w, upstream)
     for n in ref_g:
         close = _rel(gr[n], ref_g[n]) <= 0.05
         if grad_scale == 1.0:
             assert close, (n, _rel(gr[n], ref_g[n]))
         else:
-            # Unscaled 1e-6 grads sit in fp16's subnormal range on the loop's own fp16 paths (gate_up and its LoRA,
-            # down's xA, dX), so the fp64 oracle is the reference, not the loop.
+            # Unscaled 1e-6 grads are fp16 subnormals in the loop, so the fp64 oracle may judge.
             assert close or _rel(gr[n], o_g[n]) <= 1.25 * _rel(ref_g[n], o_g[n]) + 1e-3, (
                 n, _rel(gr[n], ref_g[n]), _rel(gr[n], o_g[n]), _rel(ref_g[n], o_g[n]))
-    # fp64 oracle: the grouped path is no less accurate than the loop (aggregate over LoRA grads).
     names = [n for n in o_g if n != "<input>"]
     err = lambda gg: sum(float((gg[n].double() - o_g[n]).norm() ** 2) for n in names) ** 0.5 / sum(
         float(o_g[n].norm() ** 2) for n in names) ** 0.5
@@ -766,7 +735,6 @@ def test_fp16_grouped_matches_loop_and_oracle(r, x_dtype, rule, grad_scale, gemm
 @pytest.mark.parametrize("gemm", ["triton", "cublas"])
 def test_fp16_down_output_above_fp16_max_stays_finite(gemm, monkeypatch):
     monkeypatch.setenv("UNSLOTH_GPTOSS_FP16_GEMM", gemm)
-    # Under the loader rule down outputs past 65504 are fine in the loop; grouped must match.
     ex = _fp16_lora(_fp16_experts(rule = True, down_scale = 60000.0))
     T = 64
     x = torch.randn(1, T, H, device = "cuda", dtype = F16) * 4
@@ -782,7 +750,7 @@ def test_fp16_down_output_above_fp16_max_stays_finite(gemm, monkeypatch):
     for n in ref_g:
         if _rel(gr[n], ref_g[n]) <= 0.05:
             continue
-        # Gate and linear values sit on the swiglu clamp edges, so one fp16 ulp in gate_up flips a clamp mask in either arm on A100 cuBLAS; judge by fp64.
+        # One fp16 ulp can flip a swiglu clamp mask on A100 cuBLAS, so judge by fp64.
         if o_g is None:
             _, o_g = _oracle_layer(ex, x, idx, w, upstream)
         assert _rel(gr[n], o_g[n]) <= 1.25 * _rel(ref_g[n], o_g[n]) + 1e-3, (
@@ -792,8 +760,7 @@ def test_fp16_down_output_above_fp16_max_stays_finite(gemm, monkeypatch):
 @needs_fp16_grouped
 @pytest.mark.parametrize("gemm", ["triton", "cublas"])
 def test_fp16_lora_scaled_before_rounding(gemm, monkeypatch):
-    # Unscaled x @ A.T @ B.T exceeds 65504 but is finite once scaled: the forced-float32 LoRA forward adds scaling *
-    # product in one addmm, so grouped must not round it first.
+    # LoRA product overflows fp16 unless scaled before rounding.
     monkeypatch.setenv("UNSLOTH_GPTOSS_FP16_GEMM", gemm)
     ex = _fp16_lora(_fp16_experts(rule = True))
     g = torch.Generator(device = "cuda").manual_seed(5)
@@ -806,7 +773,7 @@ def test_fp16_lora_scaled_before_rounding(gemm, monkeypatch):
     idx, w = _routing32(T)
     upstream = torch.randn(1, T, H, device = "cuda", generator = g) * 1e-6
     xa = x[0].float() @ ex.gate_up_projs[0].lora_A["default"].weight.float().T
-    assert float((xa.abs().sum(-1) * 30000.0).max()) > 65504   # the unscaled product overflows fp16
+    assert float((xa.abs().sum(-1) * 30000.0).max()) > 65504
     ref_out, _, _ = _run_up(ex, x, idx, w, False, monkeypatch, upstream)
     out, gr, calls = _run_up(ex, x, idx, w, True, monkeypatch, upstream)
     assert calls["forward_fp16_lora"] == 1
@@ -819,8 +786,7 @@ def test_fp16_lora_scaled_before_rounding(gemm, monkeypatch):
 @pytest.mark.parametrize("mm_out_dtype", [True, False])
 @pytest.mark.parametrize("down_operand", ["fp16", "fp32"])
 def test_fp16_cublas_down_stays_fp32_under_autocast(mm_out_dtype, down_operand, monkeypatch):
-    # fp16 autocast must not narrow the cuBLAS down GEMM (fp32 fallback for torch.mm without out_dtype, or fp32
-    # operands) to fp16; down outputs past 65504 must stay finite.
+    # fp16 autocast must not narrow the cuBLAS down GEMM to fp16.
     monkeypatch.setenv("UNSLOTH_GPTOSS_FP16_GEMM", "cublas")
     monkeypatch.setenv("UNSLOTH_GPTOSS_FP16_DOWN_OPERAND", down_operand)
     monkeypatch.setitem(mg._MM_OUT_DTYPE, F16, None if mm_out_dtype else False)
@@ -892,13 +858,12 @@ def test_fp16_lora_free_and_expert_windows(gemm, monkeypatch):
     assert c["forward_fp16"] == 1 and c["forward_fp16_lora"] == 0
     _assert_dequant_path(c, 4)
     assert _rel(full, ref) < 2e-2 and _rel(g_full["<input>"], ref_g["<input>"]) < 0.05
-    # Windows change only which experts each launch covers: bit-identical.
     assert torch.equal(full, win) and torch.equal(g_full["<input>"], g_win["<input>"])
 
 
 @needs_fp16_grouped
 def test_fp16_stack_is_bnb_rounded_once(monkeypatch):
-    # fp32 quant state (loader rule) -> fp16 stack: exactly bitsandbytes' fp32 dequant rounded to fp16.
+    # The fp16 stack must equal bitsandbytes' fp32 dequant rounded once to fp16.
     ex = _fp16_experts()
     state = gq._tables(ex, F16)
     assert state is not None and state["down"]["dtype"] is torch.float32
@@ -937,8 +902,7 @@ def test_fp16_grouped_no_host_sync(monkeypatch):
 @needs_fp16_grouped
 @pytest.mark.parametrize("gemm", ["triton", "cublas"])
 def test_fp32_down_operands_match_the_loop_down_exactly_enough(gemm, monkeypatch):
-    # fp32 operand mode matches the loop's fp32 down math: fp32 dequant stack (bit-exact bnb), fp32 x and dY, IEEE
-    # accumulate; only summation order differs from per-expert matmuls.
+    # fp32 operand mode differs from per-expert matmuls only in summation order.
     from unsloth_zoo.temporary_patches.moe_grouped_fp16 import Groups, grouped_frozen_linear
     monkeypatch.setenv("UNSLOTH_GPTOSS_FP16_GEMM", gemm)
     ex = _fp16_experts()
@@ -963,13 +927,9 @@ def test_fp32_down_operands_match_the_loop_down_exactly_enough(gemm, monkeypatch
     assert _rel(y.detach(), ref) < 1e-6 and _rel(x.grad, dref) < 1e-6, (_rel(y.detach(), ref), _rel(x.grad, dref))
 
 
-# ---------------------------------------------------------------------------------------------
-# FSDP2 re-gathers experts before backward, possibly at another address (marked _unsloth_fsdp2_gathered), so the
-# backward recompute of both grouped paths (bf16 _StackProvider, fp16 _Fp16StackProvider) must dequantize current
-# weights, not the forward pointer table.
-# ---------------------------------------------------------------------------------------------
+# FSDP2 may move experts before backward, so the recompute must dequantize current weights.
 def _regather_elsewhere(ex):
-    # Mimics FSDP2's re-gather: weights move to new storage and the old storage is overwritten with NF4 code 0 (-1.0 * absmax everywhere).
+    # Mimics FSDP2's re-gather; zeroed old storage decodes as -absmax everywhere.
     for p in list(ex.gate_up_projs) + list(ex.down_projs):
         old = p.weight.data
         p.weight.data = old.clone()
@@ -990,7 +950,7 @@ def test_fsdp2_gathered_backward_reads_current_weights(mode, marked, monkeypatch
     monkeypatch.setenv("UNSLOTH_GPTOSS_GROUPED", "1")
     monkeypatch.setenv("UNSLOTH_MOE_RECOMPUTE", "1")
     ex = (_Experts(dtype = DT) if mode == "bf16" else _fp16_experts()).train()
-    # down_only: FSDP2 wrapping a subset of the experts still marks only those weights.
+    # FSDP2 wrapping only some experts marks only those weights.
     marked_projs = list(ex.down_projs) if marked == "down_only" else list(ex.gate_up_projs) + list(ex.down_projs)
     for p in marked_projs:
         setattr(p.weight, moe_ready_epoch.FSDP2_GATHERED, True)
@@ -1041,9 +1001,7 @@ def _run_glue(ex, x, idx, w, up, monkeypatch, env):
 @pytest.mark.parametrize("lora", [True, False])
 @pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float32])
 def test_fused_glue_reproduces_the_eager_chain(lora, x_dtype, monkeypatch):
-    """Fused bias + LoRA + clamped SwiGLU and down epilogues equal the eager chain bit for bit (the shipped SwiGLU
-    uncompiled: Inductor's fp32 sigmoid can differ by an ulp); the fused combine changes only the routing-weight grad's
-    fp32 summation order; each kill switch restores the eager path."""
+    """Uncompiled SwiGLU: Inductor's fp32 sigmoid can differ by an ulp."""
     import inspect
     from unsloth_zoo.temporary_patches import gpt_oss
     monkeypatch.setattr(gpt_oss, "swiglu_torch_forward", inspect.unwrap(gpt_oss.swiglu_torch_forward))
