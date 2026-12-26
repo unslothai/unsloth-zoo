@@ -1497,6 +1497,8 @@ class DraftController:
 
 
 class TreeBudget:
+    calibration: TreeCalibration | None = None
+    sampled: TreeBudget | None = None
 
     MIN_SAMPLES = 24
     PROBE_SETTLED_EVERY, PROBE_SETTLED_RATE = 64, 0.95
@@ -1644,6 +1646,8 @@ _WIDE_ROUND_PRICE = 1.125
 
 
 class SizedTreeBudget:
+    calibration: TreeCalibration | None = None
+    sampled: SizedTreeBudget | None = None
 
     COST_ALPHA = 1 / 8
     PRICE_SAMPLES, PRICE_CHANGE = 32, 0.05
@@ -2224,9 +2228,7 @@ def _tree_outgrows(budget, rows: int, remaining: int | None) -> bool:
 def _initial_tree_rows(model, controller, drafter, row):
     from .inference import tree_verify_fits
 
-    if isinstance(drafter, ContextDrafter):
-        drafter.learn_from(row.sampling.temperature != 0)
-    if (not isinstance(drafter, ContextDrafter) or (budget := getattr(drafter, "tree_budget", None)) is None
+    if (not isinstance(drafter, ContextDrafter) or (budget := drafter.budget_for(row.sampling.temperature != 0)) is None
             or getattr(budget, "compare_chain", False)
             or not row.drafts
             or not _history_only(row.processors)
@@ -2537,9 +2539,7 @@ class SpeculativeEngine:
         try:
             self._step_started, self._step_resumed, self._step_work = started, None, first_use_work()
             allowed = self._rounds_allowed()
-            if len(self._rows) == 1 and isinstance(self.drafter, ContextDrafter):
-                self.drafter.learn_from(self._rows[0].sample.temperature != 0)
-            tree_budget = getattr(self.drafter, "tree_budget", None)
+            tree_budget = self._tree_budget()
             compare_chain = getattr(tree_budget, "compare_chain", False)
             direct = allowed and type(self.controller).plan is DraftController.plan and "plan" not in self.controller.__dict__
             skip_copy = direct and not compare_chain
@@ -2698,8 +2698,13 @@ class SpeculativeEngine:
             return plan
         return replace(plan, rows = (RowPlan("draft", depth),), controller_depth = trained, trim = trims)
 
+    def _tree_budget(self) -> TreeBudget | SizedTreeBudget | None:
+        if isinstance(self.drafter, ContextDrafter) and len(self._rows) == 1:
+            return self.drafter.budget_for(self._rows[0].sample.temperature != 0)
+        return getattr(self.drafter, "tree_budget", None)
+
     def _direct_tree_plan(self, states: list[RowState]) -> RoundPlan | None:
-        budget = getattr(self.drafter, "tree_budget", None)
+        budget = self._tree_budget()
         if budget is None or len(states) != 1 or not states[0].can_draft:
             for row in self._rows:
                 if row.draft is not None:
@@ -2713,7 +2718,7 @@ class SpeculativeEngine:
     def _tree_plan(self, plan: RoundPlan, states: list[RowState]) -> RoundPlan:
         from .inference import attention_tree_fits, split_tree_widths, tree_verify_fits
 
-        budget = getattr(self.drafter, "tree_budget", None)
+        budget = self._tree_budget()
         compare_chain = getattr(budget, "compare_chain", False)
         yields = getattr(budget, "yields_to_controller", None)
         if budget is not None and getattr(self.drafter, "attention_tree", False):
@@ -2816,7 +2821,7 @@ class SpeculativeEngine:
     def _short_tree_predraft(self, rows: int, verified: int, hidden: mx.array) -> bool:
         remaining = self._rows[0].remaining
         return (1 < rows <= self.drafter.trained_depth
-                and (remaining is None or min(self.drafter.tree_budget.prior_work) <= remaining - verified)
+                and (remaining is None or min(self._tree_budget().prior_work) <= remaining - verified)
                 and self.drafter._draft.head_shape(1, rows - 1, None, hidden) is not None)
 
     def _observe_extension(self, plan: RoundPlan, states: list[RowState], accepted: Sequence[int]) -> None:
@@ -2907,7 +2912,7 @@ class SpeculativeEngine:
                 return self._verify(inputs)
         if size is not None:
             width = size()
-            if getattr(getattr(self.drafter, "tree_budget", None), "compare_chain", False):
+            if getattr(self._tree_budget(), "compare_chain", False):
                 from mlx_vlm.speculative.common import DECODE_BLOCK_SIZE
 
                 if width <= DECODE_BLOCK_SIZE and block.depth.tolist()[width - 1] == width - 1:
@@ -2930,7 +2935,7 @@ class SpeculativeEngine:
         from .inference import _fast_verify_decision, attention_tree_fits, split_tree_widths
 
         if batch == 1:
-            budget = getattr(self.drafter, "tree_budget", None)
+            budget = self._tree_budget()
             if isinstance(budget, SizedTreeBudget) and budget.one_pass(width):
                 return True
             fits = not _fast_verify_decision(self.lm) and attention_tree_fits(self.lm, self._cache)
@@ -3053,7 +3058,7 @@ class SpeculativeEngine:
         start, work = time.perf_counter(), first_use_work()
         with mx.stream(self._stream):
             tree = drafted = self.drafter.tree(draft, plan.tree)
-            budget, calibration = self.drafter.tree_budget, self.drafter.tree_calibration
+            budget = self._tree_budget()
             sizes, sized = isinstance(budget, SizedTreeBudget), []
             # The drafted tokens the reply has room for.
             room = plan.tree if states[0].remaining is None else states[0].remaining - 1
@@ -3174,7 +3179,7 @@ class SpeculativeEngine:
             ranks = drafted.rank.tolist()
             first_children = next((i for i in range(1, len(rows)) if rows[i] != rows[i - 1] + 1), len(rows)) - 1
             budget.observe(tree.tokens.size, [ranks[r] for r in rows[1:]], first_children, None if first_use else seconds)
-        if calibration is not None:
+        if (calibration := getattr(budget, "calibration", None)) is not None:
             # Off the drafted arrays, whose first rows the verified ones are: a slice would be a new op to wait on.
             verified = (values.tolist()[: tree.tokens.size] for values in (drafted.block.depth, drafted.parent, drafted.logq))
             calibration.observe(*verified, rows)
@@ -3383,7 +3388,7 @@ class SpeculativeEngine:
         committed = [_committed_eval_state(entry, deferred) for entry in [*self._cache, *(self.draft_cache or [])]]
         mx.async_eval(committed)
         seconds, first_use = time.perf_counter() - start, first_use_work() != work
-        budget = getattr(self.drafter, "tree_budget", None)
+        budget = self._tree_budget()
         if isinstance(budget, TreeBudget) and not first_use and len(rows) == 1 and plan.rows[0].source == "draft":
             budget.observe_chain(width, seconds)
         self.controller.record_round(
@@ -4453,8 +4458,6 @@ class ContextDrafter:
     # How much of the target's own noise a sampled reply's draft scores take on.
     tree_noise_share = 0.25
     _vocab_size = 0
-    # Sampled drafts are accepted at other rates than greedy ones: each kind keeps its own budget and calibration.
-    _learns_sampled, _other_learning = False, None
 
     def __init__(self, model: nn.Module, target: nn.Module, max_lag: int = 512):
         from mlx_vlm.speculative.drafters import DFlashDraftModel
@@ -4502,13 +4505,15 @@ class ContextDrafter:
         self.tree_budget: TreeBudget | SizedTreeBudget | None = None
         self.tree_widths: tuple[int, ...] = ()
         self.sized_trees = self.attention_tree = False
-        self.tree_calibration: TreeCalibration | None = None
 
-    def learn_from(self, sampled: bool) -> None:
-        """Size trees from the rounds of sampled replies, or of greedy ones."""
-        if sampled != self._learns_sampled and self._other_learning is not None:
-            current, self._learns_sampled = (self.tree_budget, self.tree_calibration), sampled
-            (self.tree_budget, self.tree_calibration), self._other_learning = self._other_learning, current
+    def budget_for(self, sampled: bool) -> TreeBudget | SizedTreeBudget | None:
+        budget = self.tree_budget
+        return budget.sampled if sampled and getattr(budget, "sampled", None) is not None else budget
+
+    def _tree_parameters(self, row: ContextRow | None):
+        budget = self.budget_for(row is not None and row.tree_sampling is not None)
+        calibration = getattr(budget, "calibration", None)
+        return None if calibration is None else calibration.parameters
 
     @property
     def config(self):
@@ -4576,7 +4581,7 @@ class ContextDrafter:
         return row.cache
 
     def _retain_lattice(self, row):
-        if row is not None and getattr(self.tree_budget, "compare_chain", False):
+        if row is not None and getattr(self.budget_for(row.tree_sampling is not None), "compare_chain", False):
             row.lattice = None
             return {"retain": lambda lattice: setattr(row, "lattice", lattice)}
         return {}
@@ -4648,10 +4653,9 @@ class ContextDrafter:
         if (not row.features and (lattice := getattr(row, "lattice", None)) is not None
                 and lattice.hidden.shape[1] == self.trained_depth >= rows - 1):
             row.lattice = None
-            calibration = self.tree_calibration
             noise = self._tree_noise(row)
             return lattice.tree(self._draft.selector, rows, True,
-                                None if calibration is None else calibration.parameters, True,
+                                self._tree_parameters(row), True,
                                 **({} if noise is None else {"noise": noise}))
         return self._tree(row.pending, self._context(row), row.cache, rows, row.scan, row = row)
 
@@ -4661,14 +4665,13 @@ class ContextDrafter:
         if short:
             depth = rows - 1
         # A sized round verifies the first rows of its tree, so its rows go out in the order they were taken.
-        calibration = self.tree_calibration
         extras = {"attention_only": True} if getattr(self, "attention_tree", False) else {}
         if noise is None:
             noise = self._tree_noise(row)
         if noise is not None:
             extras["noise"] = noise
         return self._draft.tree(anchor, context, cache, depth + 1, rows, scan, self.sized_trees,
-                                None if calibration is None else calibration.parameters, **extras, **self._retain_lattice(row))
+                                self._tree_parameters(row), **extras, **self._retain_lattice(row))
 
     def extension_serves(self, row: ContextRow, depth: int) -> bool:
         """Deeper blocks run only on the sparse producer, under Fast Verify's cost model."""
@@ -4954,12 +4957,23 @@ def _warm_tree_transitions(engine: SpeculativeEngine, widths: tuple[int, ...], s
         engine._materialize_deferred()
 
 
+def _tree_budgets(kind, work, **options):
+    # Restoring tree_budget after cold replies must restore both fits and their observations.
+    greedy = kind(work, **options)
+    greedy.sampled = kind(work, **options)
+    for budget in (greedy, greedy.sampled):
+        budget.calibration = TreeCalibration(max(work) - 1)
+    return greedy
+
+
 def _offer_wide_tree(engine: SpeculativeEngine, drafter: ContextDrafter, wide: int, narrow_seconds: float) -> None:
     """Adds `wide` to the warmed budget at its measured price; too dear or failed, it leaves the narrow setup alone."""
     from .inference import _unless_failed_buffer
 
-    row, budget, calibration = engine._rows[0], drafter.tree_budget, drafter.tree_calibration
-    drafter.tree_budget, drafter.tree_calibration = SizedTreeBudget({wide: 1.0}, compare_chain = True), TreeCalibration(wide - 1)
+    row, budget = engine._rows[0], drafter.tree_budget
+    trial = SizedTreeBudget({wide: 1.0}, compare_chain = True)
+    trial.calibration = TreeCalibration(wide - 1)
+    drafter.tree_budget = trial
     row.draft.tree_rows = wide
     plan = RoundPlan("round", rows = (RowPlan("draft", wide - 1),), tree = wide)
     try:
@@ -4970,16 +4984,15 @@ def _offer_wide_tree(engine: SpeculativeEngine, drafter: ContextDrafter, wide: i
             mx.synchronize(engine._stream)
             price = (time.perf_counter() - started) / narrow_seconds
             if attempt:
-                budget.wide_price = min(price, budget.wide_price or price)
+                budget.wide_price = budget.sampled.wide_price = min(price, budget.wide_price or price)
             if attempt and price <= _WIDE_ROUND_PRICE:
                 work = {**budget.prior_work, wide: budget.prior_work[budget.widest] * price}
-                budget = SizedTreeBudget(work, frontier = True, plain_prior = budget._plain_prior, compare_chain = True)
-                calibration = TreeCalibration(wide - 1)
+                budget = _tree_budgets(SizedTreeBudget, work, frontier = True, plain_prior = budget._plain_prior, compare_chain = True)
                 return
     except RuntimeError as error:
         _unless_failed_buffer(error)
     finally:
-        row.draft.tree_rows, drafter.tree_budget, drafter.tree_calibration = 0, budget, calibration
+        row.draft.tree_rows, drafter.tree_budget = 0, budget
 
 
 def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callable[[int], float]) -> None:
@@ -5010,11 +5023,16 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
         if not widths:
             return
     row = engine._rows[0]
-    depths = max(widths) - 1
-    drafter.tree_calibration = TreeCalibration(depths)
+    prior_work = {n: work(n) for n in widths}
     if drafter.sized_trees:
-        prior_work = {n: work(n) for n in widths}
-        drafter.tree_budget = pinned = SizedTreeBudget(prior_work)
+        pinned = SizedTreeBudget(prior_work)
+    else:
+        trained = drafter.trained_depth
+        chains = range(2, trained + 2) if engine._invariant else (trained + 1,)
+        chain_work = {n: work(n) for n in chains}
+        pinned = TreeBudget(prior_work, chain_work, trained + 1)
+    pinned.calibration = TreeCalibration(max(widths) - 1)
+    drafter.tree_budget = pinned
 
     seconds = []
     try:
@@ -5038,7 +5056,6 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
         return
     finally:
         row.draft.tree_rows, drafter.tree_budget = 0, None
-    trained, drafter.tree_calibration = drafter.trained_depth, TreeCalibration(depths)
     if drafter.sized_trees:
         plain_prior = None
         if drafter.fast_verify or attention_only:
@@ -5050,14 +5067,12 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
                 _unless_failed_buffer(error)
         if attention_only and plain_prior is None:
             return
-        drafter.tree_budget = SizedTreeBudget(prior_work, frontier = True, settle_each_reply = not attention_only,
-                                             plain_prior = plain_prior, compare_chain = attention_only)
+        drafter.tree_budget = _tree_budgets(SizedTreeBudget, prior_work, frontier = True, settle_each_reply = not attention_only,
+                                            plain_prior = plain_prior, compare_chain = attention_only)
         if widest > max(widths):
             _offer_wide_tree(engine, drafter, widest, min(seconds))
     else:
-        chains = range(2, trained + 2) if engine._invariant else (trained + 1,)
-        drafter.tree_budget = TreeBudget({n: work(n) for n in widths}, {n: work(n) for n in chains}, trained + 1)
-    drafter._other_learning = copy.deepcopy(drafter.tree_budget), TreeCalibration(drafter.tree_calibration.alpha.size)
+        drafter.tree_budget = _tree_budgets(TreeBudget, prior_work, chain_work = chain_work, trained_rows = trained + 1)
 
 
 def _warm_draft_depths(drafter: ContextDrafter, prompt: list[int], hidden: mx.array, pending: int,
@@ -5083,8 +5098,7 @@ def warm_speculative_rounds(model) -> None:
     drafter = reference() if reference is not None else None
     if drafter is None or not (getattr(drafter, "attention_tree", False) or fast_verify_enabled(model)):
         return
-    drafter.tree_budget = drafter.copy_work = drafter.deepened_work = drafter._other_learning = None
-    drafter._learns_sampled = False
+    drafter.tree_budget = drafter.copy_work = drafter.deepened_work = None
     engine = SpeculativeEngine(model, DraftController(max_depth = drafter.max_depth), drafter)
     if not (engine._exact or drafter.tree_widths):
         return

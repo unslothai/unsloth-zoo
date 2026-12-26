@@ -1391,6 +1391,33 @@ def test_int8_prefill_keeps_engine_admission_and_one_token_steps_stock(monkeypat
     assert run(True, verify = 1) == 0
 
 
+def test_resident_warmup_restores_both_tree_budgets_and_fits(qwen_4bit, monkeypatch):
+    from unsloth_zoo.mlx import speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+
+    model, ids, _ = qwen_4bit
+    with _tree_mode(model, monkeypatch):
+        _warm_tree_widths(model.language_model, _prefill(model.language_model, ids[0], SamplingParams())[0], ids[1][:6])
+        engine, _, commits = _tree_engine(model, monkeypatch, cycle = (("draft", 4),))
+        drafter = engine.drafter
+        drafter.sized_trees = True
+        drafter.tree_budget = saved = S._tree_budgets(S.SizedTreeBudget, {6: 1.0})
+        monkeypatch.setattr(S.SizedTreeBudget, "yields_to_controller", lambda *_: False)
+        original = [drafter.budget_for(sampled) for sampled in (False, True)]
+        drafter.tree_budget = warm = copy.deepcopy(saved)
+        for temperature in (0.0, 0.0, 0.7):
+            commits.clear()
+            params = SamplingParams(temperature = temperature, seed = 5)
+            active = warm.sampled if temperature else warm
+            before = active._rounds
+            _scored_reply(model, ids, engine, 16, sampling = params)
+            assert commits and active._rounds == active.calibration._rounds == before + len(commits)
+        drafter.tree_budget = saved
+        for sampled, budget in enumerate(original):
+            assert drafter.budget_for(sampled) is budget and budget._rounds == budget.calibration._rounds == 0
+            assert not any(budget.samples.values()) and not any(budget.calibration._seen)
+
+
 def test_a_lone_greedy_row_verifies_draft_trees_and_keeps_its_tokens_and_scores(qwen_4bit, monkeypatch):
     from unsloth_zoo.mlx import speculative as S
     from unsloth_zoo.mlx.generate import SamplingParams
@@ -1416,16 +1443,15 @@ def test_a_lone_greedy_row_verifies_draft_trees_and_keeps_its_tokens_and_scores(
             sampled_expected = _solo(model, ids[0], 32, sample_params, shown)
             sampled, reference, commits = _tree_engine(model, monkeypatch)
             reference += sampled_expected
-            greedy = SimpleNamespace(choose = lambda: 0), sampled.drafter.tree_calibration
-            (sampled.drafter.tree_budget, sampled.drafter.tree_calibration), sampled.drafter._other_learning = greedy, (
-                sampled.drafter.tree_budget, sampled.drafter.tree_calibration)
+            sampled.drafter.tree_budget = greedy = S._tree_budgets(S.TreeBudget, {6: 1.0}, chain_work = {5: 1.0})
+            greedy.sampled.yields_to_controller = lambda *_: False
             sampled_chain, _, _ = _tree_engine(model, monkeypatch)
             sampled_chain.drafter.tree_budget = None
             sampled_replies = [_scored_reply(model, ids, run, 32, sampling = sample_params, processors = shown)
                                for run in (sampled_chain, sampled)]
         assert commits and sampled_replies[0][0] == sampled_expected == sampled_replies[1][0]
         assert mx.allclose(mx.array(sampled_replies[0][1]), mx.array(sampled_replies[1][1])).item()
-        assert sampled.drafter._learns_sampled and sampled.drafter._other_learning[0] is greedy[0]
+        assert greedy.sampled.trees[6].count == len(commits) and not greedy.trees[6].count
     with _tree_mode(model, monkeypatch):   # so does one with a processor that is not history-only
         mixed, _, commits = _tree_engine(model, monkeypatch)
         _scored_reply(model, ids, mixed, 16, processors = [_presence(), _parity()])
@@ -1634,7 +1660,7 @@ def test_a_tree_round_verifies_the_width_its_budget_sizes_from_its_lattice_and_k
         engine.controller.record_round = lambda plan, *args, **kwargs: drafted.append(plan.rows[0].length) or record(plan, *args, **kwargs)
         budget.yields_to_controller = lambda *args: False   # the script's stats stop short of the raised depth
         engine.drafter.tree_budget, engine.drafter.sized_trees, fits = budget, True, []
-        engine.drafter.tree_calibration = SimpleNamespace(observe = lambda *args: fits.append(args))
+        budget.calibration = SimpleNamespace(observe = lambda *args: fits.append(args))
         reply, _ = _scored_reply(model, ids, engine, 72, processors = processors)
     assert reply == expected and len(commits) >= 4 and {3, 4, 5, 6} <= set(chosen)
     assert len(replies) == len(observed) and all(reply is replies[0] for reply in replies)
@@ -1685,7 +1711,7 @@ def test_sized_trees_verify_a_replys_last_tokens_and_stop_at_its_limit(qwen_4bit
         engine._verify = verifying
         engine.controller.record_round = lambda plan, states, counts, **kwargs: planned.append((plan.rows[0].length, counts[0])) or record(plan, states, counts, **kwargs)
         engine.drafter.tree_budget, engine.drafter.sized_trees = budget, True
-        engine.drafter.tree_calibration = SimpleNamespace(observe = lambda *args: fits.append(args[-1]))
+        budget.calibration = SimpleNamespace(observe = lambda *args: fits.append(args[-1]))
         reply, scores = _scored_reply(model, ids, engine, n)
     assert reply == expected[:n]
     left, scored = n - 1, []
@@ -1757,7 +1783,7 @@ def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwe
     # A chain round after a block drafted ahead as a tree, as these are, still proposes.
     assert budget and drafts and all(mx.any(block != 0).item() for block in drafts)
     assert list(budget.tree_work) == list(budget.chain_work) == [8] and min(budget.tree_work[8], budget.chain_work[8]) > 0
-    fit = drafter.tree_calibration
+    fit = budget.calibration
     assert fit.parameters.shape == (2, 7) and fit._rounds == 0 and not any(fit._seen)
     drafter.tree_budget, drafter.sized_trees, drafter.tree_widths = None, True, (4, 8)
     warmed, observe = [], S.SizedTreeBudget.observe
@@ -2292,7 +2318,7 @@ def test_pathsum_tree_budget_keeps_the_widths_that_match(pathsum_engine, monkeyp
         assert I._VERIFY_STATE.tree.depth.tolist() == rows
         return S.SpeculativeEngine._verify(pathsum_engine, inputs)
     pathsum_engine._verify, row.draw = verified, lambda *_: (mx.arange(1, 9), None)
-    observe = drafter.tree_calibration.observe = Mock(wraps = drafter.tree_calibration.observe)
+    observe = drafter.tree_budget.calibration.observe = Mock(wraps = drafter.tree_budget.calibration.observe)
     monkeypatch.setattr(I, "tree_commit", commit := Mock(wraps = I.tree_commit))
     assert draft.prefetched_tree.tokens.size == 16 and (admitted := scheduled()).tree == 8
     pathsum_engine._round(admitted, pathsum_engine._states())
@@ -6381,7 +6407,7 @@ def test_sparse_draft_head_shortlists_from_the_blocks_a_reply_has_seen(monkeypat
 
 def test_context_rows_pass_their_reply_tokens_to_the_head_scan():
     import mlx.nn as nn
-    from unsloth_zoo.mlx.speculative import ContextDrafter
+    from unsloth_zoo.mlx.speculative import ContextDrafter, SizedTreeBudget
     seen, scans, taken = [], [], []
     class Scan:
         def __init__(self, tokens):
@@ -6423,14 +6449,18 @@ def test_context_rows_pass_their_reply_tokens_to_the_head_scan():
     row.tree_rows = 8
     drafter.push(row, [7], hidden[0, :1])
     drafter.sized_trees = True
-    drafter.tree_calibration = SimpleNamespace(parameters = "fit")
+    drafter.tree_budget = SizedTreeBudget({8: 1.0})
+    drafter.tree_budget.sampled = SizedTreeBudget({8: 1.0})
+    drafter.tree_budget.calibration = SimpleNamespace(parameters = "fit")
+    drafter.tree_budget.sampled.calibration = SimpleNamespace(parameters = "sampled")
     drafter.prefetch([row])
+    row.tree_sampling = (1, 2.0)
     drafter.predraft_rows = 8
     for row.tree_rows in (8, 0):
         row.prefetched_tree = None
         assert drafter.predraft(row, hidden[0], mx.array(1), mx.array(5))
     assert seen[1:] == [row.scan] * 5 and row.scan.tokens == [1, 2, 3, 4, 5, 6, 7]
-    assert taken == [(False, None), (True, "fit"), (True, "fit")]
+    assert taken == [(False, None), (True, "fit"), (True, "sampled")]
 
 
 def test_sparse_draft_selection_preserves_canonical_ties_and_call_ownership():
@@ -7732,7 +7762,7 @@ def test_sampled_tree_round_uses_depth_keys_and_matches_categorical(monkeypatch)
         eval_before_predraft, predrafted = [], []
         real_eval = mx.eval
         drafter = SimpleNamespace(
-            trained_depth = 7, tree_budget = None, tree_calibration = None,
+            trained_depth = 7, tree_budget = None,
             tree = lambda d, n: tree, push = lambda *a: None, prefetch = lambda *a: None,
             predraft = lambda *a, **kw: predrafted.append((len(eval_before_predraft), kw["emitted"].item())),
         )
