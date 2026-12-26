@@ -2367,6 +2367,7 @@ from .moe_utils import (
     _TORCH_GROUPED_MM_AVAILABLE,
     native_moe_grouped_mm,
     _get_moe_lora_weights,
+    _moe_uses_new_packed_expert_weights,
     _apply_lora_grouped_mm,
     _get_lora_wrapper_for_param,
     select_moe_backend_for_interleaved_gate_up,
@@ -2413,6 +2414,9 @@ def patch_gpt_oss_moe_for_lora():
     def forward(self, hidden_states, router_indices = None, routing_weights = None):
         # The routing hook goes here, not inside the backends: forward_moe_backend already applies it itself.
         router_indices, routing_weights = _checkpoint_routing(self, router_indices, routing_weights)
+        # The loop indexes dense weights. Packed experts decode in the grouped path even without torch._grouped_mm.
+        if backend != "grouped_mm" and _moe_uses_new_packed_expert_weights(self):
+            return forward_native_grouped_mm(self, hidden_states, router_indices, routing_weights)
         return backend_forward(self, hidden_states, router_indices, routing_weights)
 
     forward.__wrapped__ = backend_forward
