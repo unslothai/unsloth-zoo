@@ -4662,7 +4662,8 @@ def _config_get(config, name, default = None):
 
 
 # Same table as unsloth's _residual_width.py. A lone hc_count may mean something else in unlisted families.
-_STREAM_FAMILIES = (("qwen4", "hc_count"), ("deepseek_v41", "hc_mult"), ("glm5_next", "hc_mult"))
+_STREAM_FAMILIES = (("qwen4", "hc_count"), ("deepseek_v41", "hc_mult"), ("glm5_next", "hc_mult"),
+                    ("nemochonk", "num_residual_streams"))
 _HYPER_CONNECTION_MARKERS = ("hc_eps", "hc_sinkhorn_iters", "hc_lowrank")
 
 
