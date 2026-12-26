@@ -63,3 +63,22 @@ def test_processor_without_audio_is_untouched():
     processor = _Processor()
     processor.feature_extractor = None
     assert not _template_drops_audio(processor)
+
+
+def test_template_that_skips_lists_gets_the_token_in_text():
+    """Like Qwen3's own template: a list gives an empty turn. Unsloth rewrites a chat of only text for it."""
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    from unsloth_zoo.vision_utils import _patch_string_content_chat_template
+
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = Tokenizer(models.WordLevel({"x": 0})))
+    tokenizer.chat_template = (
+        "{% for m in messages %}<{{ m['role'] }}>{% if m['content'] is string %}{{ m['content'] }}{% endif %}{% endfor %}"
+    )
+    processor = _Processor()
+    processor.apply_chat_template = tokenizer.apply_chat_template
+    assert _patch_string_content_chat_template(processor)
+    rendered = processor.apply_chat_template(
+        [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "Transcribe."}]}], tokenize = False
+    )
+    assert rendered == "<user><|audio|>\nTranscribe."

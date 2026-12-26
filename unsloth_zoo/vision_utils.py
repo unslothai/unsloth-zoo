@@ -1670,6 +1670,11 @@ def _flatten_message_content(messages, placeholders):
 pass
 
 
+# Unsloth gives a template that reads only strings a string when a chat is only text (unsloth#26857), but not when it has
+# media. The extra field keeps the list, so a probe sees what a row with media sees.
+_LIST_PROBE_TEXT = {"type": "text", "text": "Hello!", "keep_list": True}
+
+
 def _template_drops_audio(processor) -> bool:
     """Granite Speech templates drop audio parts or print their repr; the audio token must be in a string turn."""
     token = getattr(processor, "audio_token", None)
@@ -1680,7 +1685,7 @@ def _template_drops_audio(processor) -> bool:
             [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "Hello!"}]}], tokenize = False,
         )
         text_only = processor.apply_chat_template(
-            [{"role": "user", "content": [{"type": "text", "text": "Hello!"}]}], tokenize = False,
+            [{"role": "user", "content": [_LIST_PROBE_TEXT]}], tokenize = False,
         )
         as_string = processor.apply_chat_template(
             [{"role": "user", "content": f"{token}\nHello!"}], tokenize = False,
@@ -1694,11 +1699,8 @@ pass
 
 
 def _template_needs_string_content(processor) -> bool:
-    # Unsloth gives such a template a string when a chat is only text (unsloth#26857), but not when it has a picture. The
-    # extra field keeps the list, so this sees what a row with a picture sees.
-    text = {"type": "text", "text": "Hello!", "keep_list": True}
     try:
-        processor.apply_chat_template([{"role": "user", "content": [text]}], tokenize = False)
+        processor.apply_chat_template([{"role": "user", "content": [_LIST_PROBE_TEXT]}], tokenize = False)
         return _template_drops_audio(processor)
     except TypeError:
         pass
