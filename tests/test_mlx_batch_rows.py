@@ -419,6 +419,21 @@ def test_an_unread_ngram_table_is_read_when_it_fits(hashed, monkeypatch, setting
     assert mx.array_equal(model.language_model.model(TOKENS, None), kept.language_model.model(TOKENS, None)).item()
 
 
+# GB of Qwen4-35B-A3B 4-bit on an M5 Max: loaded with adapters on the experts, or on the attention only (20.0, almost nothing trained).
+@pytest.mark.parametrize("mac, held, trained, stays", [
+    (128, 25.0, 15.7, False), (96, 25.0, 15.7, False), (64, 25.0, 15.7, True), (64, 20.0, 0.3, False), (48, 20.0, 0.3, True), (36, 20.0, 0.3, True)])
+def test_the_choice_counts_what_a_run_adds(monkeypatch, mac, held, trained, stays):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "auto")
+    monkeypatch.setattr(batch_rows, "_has_metal", lambda: True)
+    monkeypatch.setattr(batch_rows, "_bytes", lambda module: 11.52 * GB)
+    monkeypatch.setattr(mx, "device_info", lambda *_: {"max_recommended_working_set_size": 0.75 * mac * 2 ** 30})
+    monkeypatch.setattr(mx, "get_active_memory", lambda: held * GB)
+    table = SimpleNamespace(_unsloth_unread = {"read": False})
+    assert batch_rows._stays_on_disk([table], batch_rows._STEP_SHARE, trained * GB) is stays
+
+
 def test_a_probe_before_the_run_does_not_bring_the_table_into_memory(hashed, monkeypatch):
     model, kept, size = hashed
     monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "auto")

@@ -36,7 +36,7 @@ _COMPARED_BYTES = 64 << 20
 _HELD_ROWS = 8192  # 41 MB for Gemma 4 E2B in 4-bit
 _HELD_NGRAMS = 1 << 17  # 9 MB for Qwen4-35B-A3B in 4-bit: 16 rows a token
 _NO_ROW = np.iinfo(np.int64).max
-_STEP_SHARE = 0.7  # of the trainer's memory limit for the weights: the rest is for activations, gradients and buffers
+_STEP_SHARE = 0.9  # of the trainer's memory limit, for the weights, their gradients and the optimizer: the rest is for activations
 _PROBED_ROWS = 1024  # 64 tokens of Qwen4
 _SWAPPED_SHARE = 0.2  # of the tables' size, in one step
 _READ_SHARE, _READ_SECONDS = 0.1, 1.0  # a disk that takes more of the training time, and at least this long, is too slow
@@ -341,14 +341,19 @@ def _setting():
     return {"0": "off", "1": "on"}.get(setting, setting)
 
 
-def _stays_on_disk(tables, share):
-    """Whether tables that the load left unread do so further on: on request, or when they would take the memory in use
-    over `share` of what the trainer allows itself."""
+def _stays_on_disk(tables, share, more=0):
+    """Whether tables that the load left unread do so further on: on request, or when they would take the memory in use,
+    and the `more` that a run adds to it, over `share` of what the trainer allows itself."""
     setting, size = _setting(), sum(_bytes(module) for module in tables if not module.__dict__["_unsloth_unread"]["read"])
     if setting in ("on", "off") or not size or not _has_metal():
         return setting == "on"
     limit = 0.85 * mx.device_info(mx.gpu)["max_recommended_working_set_size"]
-    return mx.get_active_memory() + size > share * limit
+    return mx.get_active_memory() + size + more > share * limit
+
+
+def _run_bytes(model):
+    """Gradients and Adam's two float32 moments of what trains."""
+    return sum(value.size * (value.itemsize + 8) for _, value in tree_flatten(model.trainable_parameters()))
 
 
 def _is_traced(ids):
@@ -451,7 +456,7 @@ def tables_on_disk(model, report=print, generates=False):
     unread = getattr(model, "_unsloth_unread_tables", ())
     tables = [(path, module) for path, module in _ngram_tables(model) if path in unread] if unread else []
     if tables and (any(tree_flatten(module.trainable_parameters()) for _, module in tables)
-                   or not _stays_on_disk([module for _, module in tables], _STEP_SHARE)):
+                   or not _stays_on_disk([module for _, module in tables], _STEP_SHARE, _run_bytes(model))):
         read_ngram_tables(model)
         tables = []
     sites = []
