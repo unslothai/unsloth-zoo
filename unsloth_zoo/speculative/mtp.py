@@ -416,6 +416,14 @@ def build_mtp_head(target_model_or_config, state_dict = None, dtype = None, devi
     if state_dict is None:
         _init_unset_parameters(head, getattr(config, "initializer_range", 0.02))
     else:
+        # Materialize large MoE stacks in their final dtype. RoPE is rebuilt below in fp32.
+        # Keep the original two casts when an intermediate conversion could change rounding.
+        if (
+            dtype in (torch.bfloat16, torch.float16)
+            and torch.get_default_dtype() == torch.float32
+            and all(getattr(t, "dtype", None) in (torch.float32, torch.bfloat16, torch.float16) for t in state_dict.values())
+        ):
+            head.to(dtype = dtype)
         head = head.to_empty(device = device or "cpu")
         # to_empty leaves non-persistent rope buffers uninitialised.
         head.rotary_emb = type(head.rotary_emb)(head.config).to(device or "cpu")
