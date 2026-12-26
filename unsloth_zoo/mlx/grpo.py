@@ -205,43 +205,54 @@ def calculate_rewards(
         details = {key: values[row] for key, values in kwargs.items() if key != "trainer_state"}
         warnings.warn(
             "Unsloth MLX GRPO: every reward function returned None for the "
-            f"completion with {details}; it scores 0.",
+            f"completion with {details}; it gets no advantage.",
             stacklevel=2,
         )
     return rewards
 
 
-def group_advantages(rewards_per_func, reward_weights, num_generations, scale_rewards):
-    """Advantages and the reward statistics TRL logs for one generation batch."""
+def weighted_rewards(rewards_per_func, reward_weights):
+    """Each completion's weighted reward sum, NaN where no reward function scored it: a sum of nothing is not a reward of 0."""
     rewards = np.nansum(
         rewards_per_func * np.asarray(reward_weights, dtype=np.float32)[None, :], axis=1,
     ).astype(np.float32)
+    rewards[np.isnan(rewards_per_func).all(axis=1)] = np.nan
+    return rewards
+
+
+def group_advantages(rewards_per_func, reward_weights, num_generations, scale_rewards):
+    """Advantages and TRL's reward statistics. As in TRL 1.6+, an unscored completion stays out and gets no advantage."""
+    rewards = weighted_rewards(rewards_per_func, reward_weights)
     groups = rewards.reshape(-1, num_generations)
-    mean = np.repeat(groups.mean(axis=1), num_generations)
-    advantages = rewards - mean
-    if scale_rewards in ("group", "none"):
-        std = np.repeat(groups.std(axis=1, ddof=1), num_generations)
-    elif scale_rewards == "batch":
-        std = np.full_like(rewards, rewards.std(ddof=1))
-    else:
-        raise ValueError(
-            f"Unsloth MLX GRPO: scale_rewards must be one of "
-            f"{', '.join(GRPO_SCALE_REWARDS)}, got {scale_rewards!r}."
-        )
-    std = std.astype(np.float32)
-    if scale_rewards != "none":
-        advantages = advantages / (std + np.float32(1e-4))
-    return advantages.astype(np.float32), {
-        "reward": float(mean.mean()),
-        "reward_std": float(std.mean()),
-        "frac_reward_zero_std": float(np.isclose(std, 0.0, rtol=1e-5, atol=1e-8).mean()),
-    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # a group with no scored completion, or with one
+        mean = np.repeat(np.nanmean(groups, axis=1), num_generations)
+        if scale_rewards in ("group", "none"):
+            std = np.repeat(np.nanstd(groups, axis=1, ddof=1), num_generations)
+        elif scale_rewards == "batch":
+            std = np.full_like(rewards, np.nanstd(rewards, ddof=1))
+        else:
+            raise ValueError(
+                f"Unsloth MLX GRPO: scale_rewards must be one of "
+                f"{', '.join(GRPO_SCALE_REWARDS)}, got {scale_rewards!r}."
+            )
+        std = std.astype(np.float32)
+        advantages = rewards - mean
+        if scale_rewards != "none":
+            advantages = advantages / (std + np.float32(1e-4))
+        return np.nan_to_num(advantages.astype(np.float32), nan=0.0), {
+            "reward": float(np.nanmean(rewards)),
+            "reward_std": float(np.nanmean(std)),
+            "frac_reward_zero_std": float(np.isclose(std, 0.0, rtol=1e-5, atol=1e-8).mean()),
+        }
 
 
 def scalerl_sample_weights(rewards, num_generations, lengths, exclude, prompt_level):
     """ScaleRL weights: exclude drops zero-variance groups from both the loss and the token count."""
     groups = rewards.reshape(-1, num_generations)
-    keep = ~np.isclose(groups.std(axis=1, ddof=1), 0.0) if exclude else np.ones(len(groups), dtype=bool)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # fewer than two scored completions: no variance, so not zero
+        keep = ~np.isclose(np.nanstd(groups, axis=1, ddof=1), 0.0) if exclude else np.ones(len(groups), dtype=bool)
     rows = np.repeat(keep, num_generations).astype(np.float64)
     tokens = (lengths * rows).reshape(-1, num_generations).sum(axis=1)
     if prompt_level:
@@ -1087,8 +1098,11 @@ class GRPOBatchPlan:
         return drift
 
     def pop_metrics(self):
-        """Generation-side metrics recorded since the last call, each averaged."""
-        values = {name: float(np.mean(recorded)) for name, recorded in self._metrics.items()}
+        """Generation-side metrics recorded since the last call, each averaged over the generations that have it."""
+        values = {
+            name: float(np.mean([value for value in recorded if not math.isnan(value)] or recorded))
+            for name, recorded in self._metrics.items()
+        }
         self._metrics = {}
         return values
 
@@ -1370,9 +1384,8 @@ class GRPOBatchPlan:
         kept = ~truncated if self.mask_truncated_completions else np.ones_like(truncated)
         weights = None
         if self.sample_weighting is not None:
-            combined = np.nansum(rewards * np.asarray(self._reward_weights, dtype=np.float32)[None, :], axis=1)
             weights, excluded = scalerl_sample_weights(
-                combined.astype(np.float32), self.num_generations, lengths * kept, *self.sample_weighting,
+                weighted_rewards(rewards, self._reward_weights), self.num_generations, lengths * kept, *self.sample_weighting,
             )
             self._record("frac_reward_zero_std_excluded", excluded)
         if self._keep_completions:
