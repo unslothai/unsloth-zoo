@@ -531,7 +531,6 @@ def test_interleaved_experts_verify_each_byte_once(tmp_path, split, monkeypatch)
     experts = _experts(n_experts = 16)
     tensors = _expert_tensors(experts)
     tensors.pop("blk.0.ffn_down_exps.weight")
-    # Even when both prefixes are the same, the complete slices must match.
     experts["up"][0, 0, :16] = experts["gate"][0, 0, :16]
     groups = [{k: v} for k, v in tensors.items()] if split else [tensors]
     paths = []

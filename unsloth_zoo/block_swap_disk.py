@@ -1521,7 +1521,6 @@ class CheckpointIndex:
         return out
 
     def _match_expert_halves(self, data):
-        """Try [expert, gate then up, bytes] against two separate GGUF stacks. Verify every byte."""
         experts, rows, width = data.shape
         part = rows // 2 * width
         if experts < 2 or rows % 2 or part < _FP_BYTES:
