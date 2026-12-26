@@ -50,7 +50,7 @@ def exact_merge_available(device, dtype = torch.bfloat16):
         except Exception as error:
             from .utils import _is_out_of_memory
             if _is_out_of_memory(error):
-                return False  # no verdict on out of memory: the next call checks again
+                return False  # no verdict on out of memory: the next call rechecks
             _SELF_CHECK[key] = repr(error)
     return _SELF_CHECK[key] is True
 pass
@@ -289,7 +289,7 @@ if triton is not None:
         bb = back.to(tl.int16, bitcast = True).to(tl.int32)
         n_words = tl.load(wcnt + g).to(tl.int32)
         if n_words == 0:
-            # Tile without codes: back is the original everywhere (escapes apply after the kernel).
+            # No codes in tile: back is the original everywhere (escapes apply after the kernel).
             tl.store(ptrs, back, mask = mask)
             tl.atomic_add(checksum, tl.sum(tl.sum(tl.where(mask, bb, 0), 1), 0).to(tl.int64))
         else:
@@ -589,7 +589,7 @@ def exact_fold(targets, stream = None):
                 with _device_ctx(s.device):
                     s.fold()
         except BaseException:
-            # Stores with no folded target return to the arena now, the others at their unfold.
+            # Stores with no folded target return to the arena now, others at their unfold.
             for s in stores:
                 if not s.live: s.release()
             raise
@@ -681,7 +681,7 @@ class _HostArena:
 
     def _new(self, nbytes):
         self.allocations += 1
-        # Reused across calls: an inference tensor could not be written later.
+        # Reused across calls: an inference tensor cannot be written later.
         with torch.inference_mode(False):
             return torch.empty(nbytes, dtype = torch.uint8, pin_memory = self.pinned)
 
@@ -781,7 +781,7 @@ pass
 def _escape_slice(t, start, n, idx, val, after, wrong, wrong_sum, flat):
     w = t.w
     idx, val = idx[start:start + n], val[start:start + n]
-    # The saved bits count now; the write subtracts the ones it overwrites.
+    # The saved bits count now; the write subtracts those it overwrites.
     after[t.slot].add_(val.sum(dtype = torch.int64))
     if w.is_contiguous():
         flat = flat[:n]
@@ -894,7 +894,7 @@ def exact_unfold(targets, stream = None):
             for write, args in esc: write(*args)
     checks = [check for _, _, _, _, _, _, check, _ in plans]
     del plans
-    # If this readback raises, the targets stay restoring: no checksum was compared.
+    # If this readback raises, targets stay restoring: no checksum was compared.
     pairs = [list(zip(*c.tolist())) for c in checks]
     bad = _unfolded(stores, members, pairs)
     if bad:

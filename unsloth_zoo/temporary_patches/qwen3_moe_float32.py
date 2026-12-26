@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-# With UNSLOTH_FORCE_FLOAT32=1, keeps the residual stream in float32: fp16 gradients overflow in backward.
+# UNSLOTH_FORCE_FLOAT32=1 keeps the residual stream in float32: fp16 gradients overflow in backward.
 
 import os
 import sys
@@ -39,7 +39,7 @@ def _skip_or_undo(class_name):
     """True if the forced patch must not install; a flag "0" load of this family undoes it first."""
     if other_family_load(_QWEN3_MOE_FAMILY): return True
     if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") != "0": return False
-    # Not imported means never patched; do not import qwen3_moe for this.
+    # Not imported means never patched; don't import qwen3_moe for this.
     modeling = sys.modules.get("transformers.models.qwen3_moe.modeling_qwen3_moe")
     undo_forced_float32(getattr(modeling, class_name, None), "forward")
     return True
@@ -71,12 +71,12 @@ def patch_Qwen3MoeDecoderLayer_float32():
         position_embeddings = None,
         **kwargs,
     ):
-        # Every later Qwen3-MoE RMSNorm, including the final norm, reads this; None is the fp16 path.
+        # Every later Qwen3-MoE RMSNorm, even the final norm, reads this; None is the fp16 path.
         _QWEN3_MOE_BOUNDARY.dtype = (
             None if torch.is_autocast_enabled(hidden_states.device.type)
             else _linear_boundary_dtype(self.self_attn, "q_proj")
         )
-        # float32 residual highway: Qwen3 embedding is unscaled, so upcast here.
+        # float32 residual: Qwen3 embedding is unscaled, so upcast here.
         residual = hidden_states.to(torch.float32)
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states, _ = self.self_attn(
@@ -108,7 +108,7 @@ pass
 TEMPORARY_PATCHES.append(patch_Qwen3MoeDecoderLayer_float32)
 
 
-# Clamp to the fp16 max so the cast back never gives inf; module-level keeps torch.finfo out of the graph.
+# Clamp to fp16 max so the cast back never gives inf; module-level keeps torch.finfo out of the graph.
 _QWEN3_MOE_FP16_MAX = float(torch.finfo(torch.float16).max)
 
 
@@ -128,7 +128,7 @@ def _qwen3_moe_rms_norm_float32(hidden_states_2d, weight_1d, variance_epsilon):
     return x_fp32 * torch.rsqrt(variance + variance_epsilon) * weight_1d.to(torch.float32)
 pass
 
-# Under fullgraph = True cache exhaustion raises; this wrapper's eager fallback keeps the run alive.
+# Under fullgraph = True cache exhaustion raises; this eager fallback keeps the run alive.
 _qwen3_moe_rms_norm = compile_with_eager_fallback(_qwen3_moe_rms_norm, "Qwen3MoeRMSNorm.forward")
 _qwen3_moe_rms_norm_float32 = compile_with_eager_fallback(_qwen3_moe_rms_norm_float32, "Qwen3MoeRMSNorm.forward")
 
@@ -151,7 +151,7 @@ def patch_Qwen3MoeRMSNorm_float32():
     )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # Qwen3 scales by `weight` directly (no 1.0 + weight); `self` stays out of the kernel's guards.
+        # Qwen3 scales by `weight`, not 1.0 + weight; `self` stays out of the kernel's guards.
         hidden_states_2d, shape = flatten_for_elementwise_norm(hidden_states)
         kernel = _qwen3_moe_rms_norm
         if getattr(_QWEN3_MOE_BOUNDARY, "dtype", None) == torch.float32 and not torch.is_autocast_enabled(hidden_states.device.type):

@@ -98,7 +98,7 @@ def _bundled_cuda_lib_dirs():
     import sysconfig
 
     roots, dirs = [], []
-    # Both roots are needed for non-standard-prefix and editable installs.
+    # Non-standard-prefix and editable installs need both roots.
     roots.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     try:
         roots.append(sysconfig.get_paths()["purelib"])
@@ -219,7 +219,7 @@ class VisualServer:
             self._spawn()
             self.restart_limit = max(RESTART_LIMIT_S, 3 * (time.monotonic() - started))
         except BaseException:
-            # close() never runs when __init__ fails: remove the request dir here or every retry leaks it.
+            # close() never runs if __init__ fails: remove the request dir here or every retry leaks it.
             if self._req_dir is not None:
                 shutil.rmtree(self._req_dir, ignore_errors = True)
                 self._req_dir = None
@@ -234,7 +234,7 @@ class VisualServer:
 
     def _spawn(self, limit=None):
         self.mid_reply = False
-        # PR_SET_PDEATHSIG fires when the spawning thread ends, so never spawn from a request's thread.
+        # PR_SET_PDEATHSIG fires when the spawning thread ends, so never spawn from a request thread.
         self._launcher.submit(self._launch).result()
         # Only stdout is UTF-8: the server fopen()s the stdin request path, which is ANSI on Windows.
         self.p.stdout = io.TextIOWrapper(self.p.stdout.detach(), encoding="utf-8")
@@ -440,7 +440,7 @@ def _generate_visual_once(server, messages, seed, max_blocks, on_frame, on_commi
             if on_frame is not None:
                 on_frame(block, step, total, json.loads(parts[4]))
         elif line[:1] == "C":
-            parts = line.split(" ", 2)            # C <block> <json-string> (cumulative answer)
+            parts = line.split(" ", 2)            # C <block> <json-string>: cumulative answer
             if len(parts) < 3:
                 continue
             full_text = json.loads(parts[2])
