@@ -39,6 +39,7 @@ import mlx.nn as nn
 from mlx.utils import tree_map as mlx_tree_map
 
 from unsloth_zoo.mlx.utils import (
+    _cast_merged_model_to_config_dtype,
     _get_model_config,
     _model_has_quantized_module,
     _quantize_merged_model_for_save,
@@ -219,6 +220,65 @@ def test_quantize_for_save_leaves_dtype_alone_when_config_says_nothing():
     _quantize_merged_model_for_save(model)
 
     assert model.model.norm.weight.dtype == mx.float32
+
+
+def _loader_cast(model, dtype="bfloat16"):
+    from unsloth_zoo.mlx.loader import _convert_mlx_dtype
+    _convert_mlx_dtype(model, getattr(mx, dtype))
+
+
+def _merged_save_cast(model, dtype="bfloat16"):
+    _cast_merged_model_to_config_dtype(model, {"torch_dtype": dtype})
+
+
+@pytest.mark.parametrize("cast", [_loader_cast, _merged_save_cast])
+def test_casts_keep_the_routes_of_a_router_with_a_large_common_bias(cast):
+    """GLM-4.5V's published biases all lie in about 27.0 to 27.4, where bfloat16 has 4 values: only float32 orders the experts."""
+    from types import SimpleNamespace
+    language = pytest.importorskip("mlx_vlm.models.glm4v_moe.language")
+
+    mx.random.seed(0)
+    gate = language.MoEGate(SimpleNamespace(
+        num_experts_per_tok=8, norm_topk_prob=True, n_routed_experts=128, routed_scaling_factor=1.0,
+        n_group=1, topk_group=1, hidden_size=DIMS, topk_method="noaux_tc"))
+    gate.weight = (mx.random.normal(gate.weight.shape) * 0.05).astype(mx.bfloat16)
+    gate.e_score_correction_bias = 27.0 + 0.4 * mx.random.uniform(shape=(128,))
+    model = _Stack(gate, _linear())
+    x = mx.random.normal((64, DIMS)).astype(mx.bfloat16)
+    routes, scores = gate(x)
+    mx.eval(routes, scores)
+
+    cast(model)
+    assert model.layers[1].weight.dtype == mx.bfloat16
+    after, after_scores = gate(x)
+    assert mx.array_equal(mx.sort(after, axis=-1), mx.sort(routes, axis=-1))
+    assert after_scores.dtype == scores.dtype
+
+
+@pytest.mark.parametrize("cast", [_loader_cast, _merged_save_cast])
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
+@pytest.mark.parametrize("stored", ["float16", "bfloat16", "float32"])
+@pytest.mark.parametrize("own_predicate", [False, True])
+def test_casts_give_every_router_bias_float32(cast, dtype, stored, own_predicate):
+    """Also one stored in 16 bits: its gradient is 0 and Adam's epsilon is 0 in float16, so full finetuning made it NaN."""
+    names = {"e_score_correction_bias", "e_score_correction_bias_1", "expert_bias", "router_bias", "router_biases",
+             "balancing_biases", "bias", "bias_vl"}
+    model = nn.Module()
+    model.mlp, model.proj = nn.Module(), nn.Linear(4, 4)
+    model.mlp.gate = nn.Module()
+    for name in names | {"weight", "scales", "biases", "A_log"}:
+        model.mlp.gate[name] = mx.zeros(4, getattr(mx, stored))
+    if own_predicate:
+        model.cast_predicate = lambda name: "A_log" not in name and "score_correction_bias" not in name
+
+    cast(model, dtype)
+    kept = {"A_log"} if own_predicate else set()
+    assert {name: value.dtype for name, value in model.mlp.gate.items()} == {
+        **dict.fromkeys(names, mx.float32),
+        **dict.fromkeys({"weight", "scales", "biases", "A_log"} - kept, getattr(mx, dtype)),
+        **dict.fromkeys(kept, getattr(mx, stored)),
+    }
+    assert model.proj.weight.dtype == model.proj.bias.dtype == getattr(mx, dtype)
 
 
 def test_quantize_for_save_does_not_claim_a_grid_it_could_not_apply():

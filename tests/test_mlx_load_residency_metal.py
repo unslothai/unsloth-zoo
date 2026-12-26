@@ -448,7 +448,7 @@ def test_a_mistral5_oq_quant_loads_as_mlx_vlms_own_layout(tmp_path, monkeypatch,
     from mlx_vlm.speculative.drafters import mistral5_mtp
     from unsloth_zoo.mlx import speculative
     from unsloth_zoo.mlx.utils import save_merged_model
-    from unsloth_zoo.mlx.loader import _ensure_omlx_layout, _ensure_vlm_checkpoint_quantization, _keep_mistral5_router_biases, _mlx_lora_from_base, _mlx_lora_type_specs, _resolve_lora_keys, _mistral5_params_config, _mlx_vlm_config_override_data
+    from unsloth_zoo.mlx.loader import _ensure_omlx_layout, _ensure_vlm_checkpoint_quantization, _mlx_lora_from_base, _mlx_lora_type_specs, _resolve_lora_keys, _mistral5_params_config, _mlx_vlm_config_override_data
 
     monkeypatch.setattr(mistral5.Model, "sanitize", mistral5.Model.sanitize)
     for name in ("load_model_weights", "replace_scaled_quantized_linears"):
@@ -503,7 +503,6 @@ def test_a_mistral5_oq_quant_loads_as_mlx_vlms_own_layout(tmp_path, monkeypatch,
 
     monkeypatch.setattr(mistral5.Model, "cast_predicate", None, raising = False)
     monkeypatch.delattr(mistral5.Model, "cast_predicate")
-    _keep_mistral5_router_biases("mistral5")
     _convert_mlx_dtype(model, mx.bfloat16)
     assert {key.rpartition(".")[2] for key, value in tree_flatten(model.parameters()) if value.dtype == mx.float32} == {"router_biases"}
 
