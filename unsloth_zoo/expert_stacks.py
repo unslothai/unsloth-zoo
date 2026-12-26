@@ -154,6 +154,17 @@ def stacked_layout(header, model, other_keys = ()):
     return out_header, offsets, end
 
 
+def has_single_experts(paths, model):
+    """True if the files at `paths` (packed or not) keep one tensor per expert where `model` has stacks and Transformers
+    would not make them."""
+    for path in paths:
+        for key in _header(path)[0]:
+            match = _KEY.match(key)
+            if match is not None:
+                return bool(_live_stacks(model)) and not _transformers_stacks_them(model, [match[0]])
+    return False
+
+
 def shards_left_to_the_second_pass(headers, model):
     """Files of `headers` ({file: its safetensors header, 16-bit entries}) that cannot take their stacks right away."""
     keys = {name: [key for key in header if _KEY.fullmatch(key)] for name, header in headers.items()}
