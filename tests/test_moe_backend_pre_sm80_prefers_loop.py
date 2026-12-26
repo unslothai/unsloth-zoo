@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Without grouped_mm, auto MoE selection picks the loop on CUDA below sm80; sm80+ / ROCm keep unsloth_triton."""
 
 import importlib.util
 import itertools
@@ -38,8 +23,7 @@ def _patch(module, monkeypatch, platform, capability, grouped_mm, env):
     monkeypatch.setattr(module, "_check_torch_grouped_mm_supported", lambda *a, **k: grouped_mm)
     monkeypatch.setattr(module, "_check_grouped_gemm_available", lambda: on_gpu)
     monkeypatch.setattr(module, "_grouped_mm_triton_standin_available", lambda device: False, raising = False)
-    # The faked platforms are generic cards: keep a real gfx1151 under a ROCm wheel (torch.__version__ "+rocm")
-    # from taking its unsloth_triton preference.
+    # Keep a real gfx1151 under a ROCm wheel from taking its unsloth_triton preference.
     monkeypatch.setattr(module, "_rocm_arch_prefers_unsloth_triton", lambda: False, raising = False)
     monkeypatch.setattr(torch.version, "hip", "6.3" if platform == "hip" else None)
 

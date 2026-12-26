@@ -1,5 +1,4 @@
-"""Edge cases for MLX save and GGUF export beyond the regression suite: tensor-match ranks, sanitizer replay, shard
-rewrite, sidecars, concurrent exports; runs on the tests/mlx_simulation shim."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -13,8 +12,7 @@ import types
 import warnings
 from pathlib import Path, PureWindowsPath
 
-# os.geteuid is POSIX-only and these decorators run at collection, so a bare call takes the whole module out on Windows;
-# IS_POSIX is the guard, as in tests/test_llama_cpp_prebuilt.py.
+# os.geteuid is POSIX-only and decorators run at collection, so guard with IS_POSIX.
 IS_POSIX = os.name == "posix"
 
 
@@ -1026,8 +1024,6 @@ def test_merged_save_keeps_quantization_when_not_dequantizing(
 def _gguf_export_scaffold(
     monkeypatch, tmp_path, shards=1, mmproj=False, mmproj_shards=1
 ):
-    """Fakes the GGUF toolchain around real save_pretrained_gguf; shards > 1 makes the converter write llama.cpp shard
-    names instead of --outfile (past --split-max-size); mmproj_shards does the same."""
     import unsloth_zoo.llama_cpp as llama_cpp
     import unsloth_zoo.mlx.utils as mutils
 
@@ -1053,8 +1049,7 @@ def _gguf_export_scaffold(
     def fake_convert_to_gguf(**kwargs):
         calls["convert_kwargs"] = kwargs
         calls["convert_count"] = calls.get("convert_count", 0) + 1
-        # Mirror convert_to_gguf naming: a model_name already ending in .gguf is the --outfile verbatim, and the
-        # projector hangs off the name with that suffix stripped.
+        # Mirrors convert_to_gguf naming, including a model_name already ending in .gguf.
         name = kwargs["model_name"]
         if name.endswith(".gguf"):
             stem = name[: -len(".gguf")]

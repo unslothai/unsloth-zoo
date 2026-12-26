@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """The rows a later batch looks up in a frozen table are read in the background, ahead of the lookup. CPU only."""
 
@@ -253,8 +240,7 @@ def test_the_background_thread_compiles_nothing(tmp_path, compiling):
 
 
 def test_reading_ahead_does_not_change_how_a_training_step_runs(tmp_path, compiling):
-    """torch >= 2.13: while a thread compiles, every thread sees is_compiling(). A forward that ran uncompiled for that
-    long and a recompute that ran compiled saved other tensors (CheckpointError)."""
+    """torch>=2.13 shows is_compiling() to all threads during a compile."""
     from torch._dynamo.backends.registry import lookup_backend
     from torch.utils.checkpoint import checkpoint
 

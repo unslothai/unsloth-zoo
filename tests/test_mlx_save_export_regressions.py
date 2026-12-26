@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Fast regressions for MLX save/export parity: the contracts behind real save and GGUF export bugs, checked without downloading or converting models."""
 
 from __future__ import annotations
 
@@ -49,7 +34,7 @@ def _install_mlx_torch_shim():
 
 @pytest.fixture(autouse=True)
 def _no_llama_cpp_release_lookup(monkeypatch):
-    # The macOS source build first asks for the fork release's source archive: no network here, so it clones.
+    # No network here: the macOS source build then clones.
     import unsloth_zoo.llama_cpp as lcpp
 
     monkeypatch.setattr(lcpp, "_source_build_release", lambda: None, raising=False)
@@ -359,10 +344,7 @@ def test_mlx_generate_output_numpy_fallback_without_torch(monkeypatch):
     import numpy as np
     import unsloth_zoo.mlx.loader as loader
 
-    # torch is installed here (the sim needs it), so force `import torch` to fail
-    # inside _mlx_generate_output to cover the numpy int64 fallback branch. Test
-    # both a missing torch (ImportError) and an installed-but-broken torch
-    # (OSError) -- the broadened except must degrade to numpy in both cases.
+    # torch is installed, so force `import torch` to fail to reach the numpy fallback.
     real_import = builtins.__import__
 
     def failing_import(exc):
@@ -457,7 +439,7 @@ def test_tokenizer_wrapper_takes_images_through_an_mlx_lm_image_processor():
     positional = tokenizer(image, "<s>aP")
     assert positional["input_ids"] == [[60, 115, 62, 97, 80, 80]]
     assert tokenizer("a", "b") == ("text", ("a", "b"), {})
-    # A [0, 1] float array reaches the processor's uint8 check instead of being cast to near-black.
+    # A [0, 1] float array must reach the uint8 check, not be cast to near-black.
     with pytest.raises(AssertionError):
         tokenizer(images=[np.full((2, 3, 3), 0.5, np.float32)], text="aP")
 
@@ -514,12 +496,6 @@ def test_vlm_prompt_patch_preserves_model_specific_media_markers(monkeypatch):
 
 
 def test_vlm_prompt_patch_rebinds_every_loaded_mlx_vlm_alias(monkeypatch):
-    """No loaded mlx-vlm module may keep the original chat-template callable.
-
-    The hard-coded list only force-imports mlx-vlm's entry points, so aliases in
-    modules that are already loaded -- `mlx_vlm` itself re-exports this one --
-    survive the patch and render multi-turn prompts the old way.
-    """
     import mlx_vlm.prompt_utils as prompt_utils
     import unsloth_zoo.mlx.loader as loader
 
@@ -530,15 +506,13 @@ def test_vlm_prompt_patch_rebinds_every_loaded_mlx_vlm_alias(monkeypatch):
     monkeypatch.setattr(loader, "_vlm_prompt_utils_patched", False)
     monkeypatch.setattr(loader, "_original_vlm_apply_chat_template", None)
 
-    # Aliases mlx-vlm really holds: the package re-export and a submodule that
-    # any `import mlx_vlm` already pulls in through mlx_vlm/trainer/__init__.py.
+    # Aliases mlx-vlm really holds; `import mlx_vlm` already loads the trainer submodule.
     aliased = ("mlx_vlm", "mlx_vlm.trainer.datasets")
     for name in aliased:
         module = sys.modules.get(name) or types.ModuleType(name)
         monkeypatch.setitem(sys.modules, name, module)
         monkeypatch.setattr(module, "apply_chat_template", original, raising=False)
 
-    # A same-named alias outside mlx-vlm must stay untouched.
     outsider = types.ModuleType("mlx_vlm_extension")
     outsider.apply_chat_template = original
     monkeypatch.setitem(sys.modules, outsider.__name__, outsider)
@@ -944,8 +918,7 @@ def test_adapter_bnb_base_remap_defaults_to_mlx_4bit_quantization(
     class StopAdapterLoad(RuntimeError):
         pass
 
-    # Accept allow_patterns: from_pretrained's config download now forwards it,
-    # so the shim must match the real _download signature.
+    # from_pretrained's config download forwards allow_patterns to _download.
     def fake_download(model_name, revision=None, allow_patterns=None):
         assert model_name == str(adapter_dir)
         return adapter_dir
@@ -1055,9 +1028,7 @@ def _patch_mlx_tensor_helpers_for_torch(monkeypatch, mutils):
         ("vision_tower.weight", "model.vision_tower.weight"),
         ("embed_audio.weight", "model.embed_audio.weight"),
         ("embed_vision.weight", "model.embed_vision.weight"),
-        # The projector shares the encoder's namespace; a converter that takes only the
-        # canonical name drops it, and the mmproj it writes then holds the encoder alone
-        # and is refused at load for the missing projector tensor.
+        # The projector shares the encoder's namespace; canonical-only matching drops it.
         ("vision_adapter.fc1.weight", "model.vision_adapter.fc1.weight"),
         ("vision_adapter.fc2.weight", "model.vision_adapter.fc2.weight"),
         ("vision_projection.weight", "model.vision_projection.weight"),
@@ -1146,8 +1117,7 @@ _MTP_SHIFTED_KEYS = (
 
 
 class _MtpGatedNormSanitizer:
-    """Shaped like the MTP families': an MTP shard or a still-unsanitized
-    conv1d marks the source as HF convention, which one tensor cannot show."""
+    """Like MTP families: an MTP shard or unsanitized conv1d marks the source as HF convention."""
 
     def __init__(self, src_path):
         self._src_path = str(src_path)
@@ -1170,7 +1140,6 @@ class _MtpGatedNormSanitizer:
 
 
 def _mtp_source_weights(mx, *, gate):
-    """``gate`` selects what puts the source in HF convention, if anything."""
     weights = {key: mx.array([0.5, 0.25]) for key in _MTP_SHIFTED_KEYS}
     weights.update({
         # Norm-named but unshifted: catches a correction keyed on the name.
@@ -1242,8 +1211,6 @@ def test_gguf_export_does_not_subtract_a_replayed_offset_twice(tmp_path):
     mx = mutils.mx
 
     class RenamingNormSanitizer:
-        """Renames and shifts, so the single-tensor replay recovers the value
-        on its own and the measured offset must not be applied again."""
 
         def __init__(self, src_path):
             self._src_path = str(src_path)
@@ -1283,12 +1250,7 @@ def test_gguf_export_does_not_subtract_a_replayed_offset_twice(tmp_path):
 
 
 class _KeyGatedNormSanitizer:
-    """Shaped like the Qwen3.5 family's: the RMSNorm shift is decided by the
-    pre-sanitize key, so it survives a checkpoint that was already converted.
-
-    ``shift`` is parametrized rather than fixed at 1.0 so the tests can tell a
-    measured offset apart from the 1.0 the export falls back to.
-    """
+    """Qwen3.5-like: the pre-sanitize key gates the shift, so converted checkpoints shift again."""
 
     def __init__(self, src_path, shift=1.0):
         self._src_path = str(src_path)
@@ -1326,8 +1288,7 @@ def test_gguf_export_unshifts_an_already_converted_source(tmp_path, source_conve
     if source_convention == "hf":
         _write_weights(mx, src, hf_weights)
     else:
-        # An mlx-community style checkpoint: already sanitized, so reloading it
-        # shifts nothing and the measurement comes back bare.
+        # Already sanitized, as mlx-community checkpoints are, so the measurement is empty.
         _write_weights(mx, src, model_of(src).sanitize(dict(hf_weights)))
     model = model_of(src)
 
@@ -1347,10 +1308,7 @@ def test_gguf_export_unshifts_an_already_converted_source(tmp_path, source_conve
 
 
 def test_gguf_export_removes_a_measured_offset_that_is_not_one(tmp_path):
-    # The export threads the MEASURED offset into the replay candidates, and a
-    # hardcoded ``- 1`` reproduces every 1.0 case. Pin a shift that is not 1.0:
-    # there the wrong constant makes no candidate round-trip, so the tensor
-    # keeps its MLX name and never reaches the export.
+    # A shift other than 1.0 catches a hardcoded `- 1` in the replay candidates.
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -1380,10 +1338,7 @@ def test_gguf_export_removes_a_measured_offset_that_is_not_one(tmp_path):
 
 
 class _SynthesizedScaleSanitizer:
-    """Shaped like mlx-vlm's Inkling: the sanitizer CREATES 1-D scale vectors
-    that the source checkpoint never held, filled with ones, under names that
-    are real model parameters. They are constant and non-zero, so a measurement
-    that only looks at its own output reads them as an added offset."""
+    """Like mlx-vlm's Inkling: creates ones-filled scale vectors absent from the source."""
 
     def __init__(self, src_path):
         self._src_path = str(src_path)
@@ -1404,8 +1359,6 @@ _SWITCH_MLP = "language_model.model.layers.0.mlp.switch_mlp."
 
 
 def test_norm_offsets_ignore_a_sanitizer_created_constant(tmp_path):
-    # A created tensor is not an offset: nothing in the source was shifted to
-    # produce it, so subtracting it annihilates a real parameter.
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -1443,8 +1396,7 @@ def test_gguf_export_keeps_sanitizer_created_scales(tmp_path, replay_sanitizers)
 
 
 def test_norm_offsets_ignore_a_non_additive_transform(tmp_path):
-    # ``A_log = -exp(A_log)`` maps a zeroed probe to a constant -1.0. Reading
-    # that as an offset would shift a real state-space parameter by +1.
+    # `A_log = -exp(A_log)` maps the zero probe to -1.0, which is not an offset.
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -1469,10 +1421,7 @@ def test_norm_offsets_ignore_a_non_additive_transform(tmp_path):
 
 
 def test_norm_offsets_do_not_mutate_the_model(tmp_path):
-    # Real sanitizers write to ``self``: mlx-vlm's phi4mm caches its LoRA
-    # weights, and mlx-lm's gemma3_text drops the lm_head submodule for a tied
-    # checkpoint. Measuring must not leave the caller holding a model rebuilt
-    # from the all-zero probe.
+    # Real sanitizers mutate `self` (phi4mm, gemma3_text), so measuring must not touch the model.
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -1503,17 +1452,7 @@ def test_norm_offsets_do_not_mutate_the_model(tmp_path):
 
 @pytest.mark.parametrize("dtype_name", ["bfloat16", "float16", "float32"])
 def test_already_converted_recovery_is_exact_in_low_precision(tmp_path, dtype_name):
-    # The recovery accepts ``tensor - 1.0`` only if replaying the sanitizer
-    # reproduces the stored tensor EXACTLY. ``(t - c) + c == t`` is not a
-    # floating-point identity, but the stored tensor is itself ``source + c`` in
-    # this dtype, and across every finite bfloat16 and float16 value the only
-    # sources that fail are |source| = 258 and 2050. So the exact check is right
-    # and must not be loosened into a tolerance.
-    #
-    # These values span the range the shifting families occupy (the published
-    # Qwen3-Next input_layernorm runs -0.154 to 0.781). Above |source| = 1 the
-    # low bit is gone before Unsloth sees the checkpoint, so the recovery
-    # returns what mlx-lm's load left, which is what inference runs on too.
+    # Replay recovery must stay an exact match; do not loosen it into a tolerance.
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -1522,8 +1461,6 @@ def test_already_converted_recovery_is_exact_in_low_precision(tmp_path, dtype_na
     hf_weights = {"model.language_model.norm.weight": source}
 
     src = tmp_path / "src"
-    # An mlx-community style checkpoint: already sanitized on disk, so the
-    # measurement is empty and only the replay can recover the shift.
     _write_weights(mx, src, _KeyGatedNormSanitizer(src).sanitize(dict(hf_weights)))
     model = _KeyGatedNormSanitizer(src)
     assert mutils._mlx_sanitizer_norm_offsets(model) == {}
@@ -1541,10 +1478,7 @@ def test_already_converted_recovery_is_exact_in_low_precision(tmp_path, dtype_na
 
 @pytest.mark.parametrize("bad", ["nan", "inf"])
 def test_norm_offsets_reject_a_non_finite_constant(tmp_path, bad):
-    # The probe hands zeros to a third-party sanitizer, so a division by a
-    # weight it zeroed comes back inf or NaN. NaN fails every comparison, so an
-    # unguarded spread check reads it as a constant and the export writes it
-    # into the real tensor.
+    # NaN fails every comparison, so an unguarded spread check reads it as a constant.
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -1584,9 +1518,7 @@ def test_norm_offsets_reject_a_non_finite_constant(tmp_path, bad):
 
 
 def test_norm_offsets_fail_closed_when_the_model_cannot_be_copied(tmp_path):
-    # Falling back to the live instance would sanitize the model this exists to
-    # protect. Unmeasurable is the safe answer: it is what the export did before
-    # any of this landed.
+    # Never fall back to sanitizing the live model; unmeasurable is the safe answer.
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -1615,8 +1547,7 @@ def test_norm_offsets_fail_closed_when_the_model_cannot_be_copied(tmp_path):
 
 
 def test_norm_offsets_survive_a_zero_length_tensor(tmp_path):
-    # mx.min refuses a zero-size reduce. Letting that raise would discard every
-    # offset measured alongside it and silently drop the whole correction.
+    # mx.min refuses a zero-size reduce; raising would discard every measured offset.
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -1643,9 +1574,7 @@ def test_norm_offsets_survive_a_zero_length_tensor(tmp_path):
 
 
 def test_norm_offsets_replay_once_when_nothing_is_shifted(tmp_path):
-    # The confirming replay only runs when the first one found something to
-    # confirm. Sanitizers that shift nothing are the common case, and some of
-    # them dequantize the whole checkpoint on the way through.
+    # Replay only to confirm a found shift: some sanitizers dequantize the whole checkpoint.
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -1688,7 +1617,7 @@ def test_gguf_save_prepares_the_export_directory_for_every_model(
 
     def fake_moe_prepare(path, model=None, source_norm_offsets=None,
                          source_layouts=()):
-        # Raising here, not above, is what makes this test reach the MoE pass.
+        # Raising here, not above, makes this test reach the MoE pass.
         calls["moe_model"] = model
         calls["source_layouts"] = source_layouts
         raise _StopAfterExportPrep
@@ -1708,8 +1637,7 @@ def test_gguf_save_prepares_the_export_directory_for_every_model(
     assert calls["model"] is model
     assert calls["replay_sanitizers"] is is_vlm
     assert calls["moe_model"] is model
-    # The names the first pass re-laid-out reach the second, or it moves those axes
-    # a second time: an adjacent-axis move is its own inverse, so the replay accepts it.
+    # An adjacent-axis move is its own inverse, so a second move would pass the replay.
     assert calls["relaid_out"] is calls["source_layouts"]
 
 
@@ -2353,7 +2281,6 @@ def test_a_config_symlink_out_of_the_model_is_not_recovered(tmp_path):
 
 
 def test_a_config_override_dir_falls_back_to_the_snapshot_config(tmp_path):
-    # The VLM config override dir links unpatched files back to the snapshot.
     from unsloth_zoo.mlx.utils import _save_vlm_processor_assets
 
     repo = tmp_path / "models--org--name"
@@ -2487,7 +2414,6 @@ def test_save_pretrained_gguf_anchors_patcher_to_checked_llama_cpp_root(
 
 
 def _write_single_gguf(path):
-    """An unsplit conversion, in convert_to_gguf's (files, is_vlm) return shape."""
     Path(path).write_bytes(b"GGUF")
     return [str(path)], False
 
@@ -2495,18 +2421,14 @@ def _write_single_gguf(path):
 @pytest.mark.parametrize(
     "platform_name, install_behavior, expect_macos_helper",
     [
-        ("darwin", "prebuilt_ok", False),    # prebuilt-first: no clone/compile
-        ("darwin", "apt_get_error", True),   # prebuilt unavailable -> macOS cmake+Metal helper
-        ("linux", "prebuilt_ok", False),     # unchanged Linux path
+        ("darwin", "prebuilt_ok", False),
+        ("darwin", "apt_get_error", True),
+        ("linux", "prebuilt_ok", False),
     ],
 )
 def test_gguf_install_fallback_prefers_prebuilt_then_macos_helper(
     monkeypatch, tmp_path, platform_name, install_behavior, expect_macos_helper
 ):
-    """When llama.cpp is missing, the install fallback must try the shared
-    install_llama_cpp() (prebuilt-first) on every platform, and only drop to the
-    macOS cmake+Metal source helper when that prebuilt path hit the apt-get
-    failure that is macOS-specific."""
     import unsloth_zoo.llama_cpp as llama_cpp
     import unsloth_zoo.mlx.utils as mutils
 
@@ -2526,8 +2448,6 @@ def test_gguf_install_fallback_prefers_prebuilt_then_macos_helper(
     gpu_support_seen = {"value": None}
 
     def fake_check(folder):
-        # First probe fails (forces the install fallback); the re-probe after the
-        # macOS helper succeeds.
         check_state["n"] += 1
         calls.append("check")
         if check_state["n"] == 1:
@@ -2539,7 +2459,6 @@ def test_gguf_install_fallback_prefers_prebuilt_then_macos_helper(
         gpu_support_seen["value"] = gpu_support
         if install_behavior == "prebuilt_ok":
             return (str(quantizer), str(converter))
-        # Mirror the real macOS-only source-build failure (no apt-get).
         raise RuntimeError(
             "[FAIL] Unsloth: apt-get does not exist? Is this NOT a Linux / Mac based computer?"
         )
@@ -2578,17 +2497,12 @@ def test_gguf_install_fallback_prefers_prebuilt_then_macos_helper(
     )
 
     assert "install_llama_cpp" in calls
-    # Export only needs the CPU-only llama-quantize, so gpu_support=False on every
-    # platform. On macOS this still resolves the universal unslothai/llama.cpp
-    # Metal bundle (same archive from the CPU selector), and the Metal source build
-    # is handled by the macOS helper below, not by this flag.
+    # Export needs only CPU llama-quantize, so gpu_support=False on every platform.
     assert gpu_support_seen["value"] is False
     assert ("_install_llama_cpp_macos" in calls) == expect_macos_helper
 
 
 def test_gguf_install_fallback_reraises_non_aptget_runtimeerror(monkeypatch, tmp_path):
-    """A non-apt-get RuntimeError from install_llama_cpp must propagate, not get
-    silently swallowed into the macOS source build."""
     import unsloth_zoo.llama_cpp as llama_cpp
     import unsloth_zoo.mlx.utils as mutils
 
@@ -2703,17 +2617,13 @@ def test_push_to_hub_gguf_forwards_export_options(monkeypatch, tmp_path):
 
 
 def test_macos_helper_reclones_non_source_dir(monkeypatch, tmp_path):
-    # A stale prebuilt install (binaries + marker, no CMakeLists.txt) left in the
-    # llama.cpp folder must be replaced before the macOS source build, or cmake runs
-    # against a directory with no CMakeLists.txt and the source fallback fails. The
-    # prebuilt-first export path reaches this helper exactly that way on macOS.
+    # A stale prebuilt install without CMakeLists.txt must be replaced before the source build.
     import subprocess
     import unsloth_zoo.mlx.utils as mutils
 
     import unsloth_zoo.llama_cpp as lcpp
 
-    # The helper only deletes a recognised managed prebuilt install (marker present)
-    # that lives in a safe-to-delete location, so anchor UNSLOTH_HOME at tmp_path.
+    # The helper deletes only marked prebuilt installs in safe locations, hence UNSLOTH_HOME.
     monkeypatch.setattr(lcpp, "UNSLOTH_HOME", str(tmp_path), raising=False)
 
     folder = tmp_path / "llama.cpp"
@@ -2742,11 +2652,7 @@ def test_macos_helper_reclones_non_source_dir(monkeypatch, tmp_path):
 
 
 def test_macos_helper_refuses_unmanaged_non_source_dir(monkeypatch, tmp_path):
-    # A non-source directory that is NOT a recognised Unsloth prebuilt install
-    # (no UNSLOTH_PREBUILT_INFO.json marker) must never be deleted -- a caller may
-    # point UNSLOTH_LLAMA_CPP_PATH at a directory full of their own files. The
-    # helper must raise instead of wiping it, mirroring the generic installer's
-    # _is_safe_to_delete / prebuilt-marker guard.
+    # Never delete an unmarked directory: UNSLOTH_LLAMA_CPP_PATH may hold user files.
     import subprocess
     import unsloth_zoo.mlx.utils as mutils
     import unsloth_zoo.llama_cpp as lcpp
@@ -2755,7 +2661,7 @@ def test_macos_helper_refuses_unmanaged_non_source_dir(monkeypatch, tmp_path):
 
     folder = tmp_path / "user_data"
     folder.mkdir()
-    (folder / "important.txt").write_text("precious user file")  # no marker, no CMakeLists
+    (folder / "important.txt").write_text("precious user file")
 
     def fake_run(cmd, *a, **k):
         if list(cmd[:2]) == ["git", "clone"]:
@@ -2773,8 +2679,6 @@ def test_macos_helper_refuses_unmanaged_non_source_dir(monkeypatch, tmp_path):
 
 
 def test_macos_helper_keeps_existing_source_tree(monkeypatch, tmp_path):
-    # A real source checkout (CMakeLists.txt present) is kept and rebuilt, never
-    # re-cloned -- only non-source dirs are replaced.
     import subprocess
     import unsloth_zoo.mlx.utils as mutils
 
@@ -2798,8 +2702,6 @@ def test_macos_helper_keeps_existing_source_tree(monkeypatch, tmp_path):
 
 
 def _stub_gguf_export(monkeypatch, tmp_path):
-    """Stub llama.cpp and the merge so save_pretrained_gguf runs with no model or binaries, and
-    record "merged", "quantize" (llama-quantize's kwargs) and "imatrix_bytes" into the result."""
     import unsloth_zoo.llama_cpp as llama_cpp
     import unsloth_zoo.mlx.utils as mutils
 
@@ -2852,14 +2754,13 @@ def _export(save_directory, **kwargs):
     model = types.SimpleNamespace(_hf_repo="unsloth/TestModel")
     mutils.save_pretrained_gguf(model, object(), save_directory, **kwargs)
 
-# Both export paths glob save_directory/*.gguf, so a copy left there would be uploaded and
-# reported as an exported model.
+# Both export paths glob save_directory/*.gguf, so a copy there would be uploaded.
 @pytest.mark.parametrize(
     "source_name, resolved_name, inside",
     [
         ("imatrix_unsloth.dat", "imatrix_unsloth.dat", False),
         ("imatrix_unsloth.gguf_file", "imatrix_unsloth.gguf", False),  # llama.cpp rejects .gguf_file
-        ("imatrix_unsloth.gguf", "imatrix_unsloth.gguf", True),  # already .gguf, and in the way
+        ("imatrix_unsloth.gguf", "imatrix_unsloth.gguf", True),
     ],
 )
 def test_the_imatrix_copy_lands_outside_the_export_directory(monkeypatch, tmp_path, source_name,
@@ -2882,9 +2783,7 @@ def test_the_imatrix_copy_lands_outside_the_export_directory(monkeypatch, tmp_pa
     assert sorted(p.name for p in out.rglob("*.gguf")) == sorted(["TestModel.IQ2_XXS.gguf"] + left_behind)
 
 
-# The caller's own imatrix may sit in save_directory; we must not delete it, but both the
-# completion summary and push_to_hub_gguf glob save_directory/*.gguf, so it must not be
-# reported or uploaded as though this export had produced it.
+# Never delete the caller's imatrix, nor report or upload it as an export.
 def test_an_imatrix_inside_the_export_directory_is_not_reported_or_uploaded(monkeypatch, tmp_path):
     import unsloth_zoo.mlx.utils as mutils
 
@@ -2901,9 +2800,7 @@ def test_an_imatrix_inside_the_export_directory_is_not_reported_or_uploaded(monk
     assert source.exists(), "the caller's file must never be deleted"
 
 
-# An imatrix named like a file the export writes is destroyed by it: convert_to_gguf and
-# llama-quantize overwrite by name, and the intermediate is deleted afterwards. Resolution copies
-# it out first, so without this guard the export SUCCEEDS while eating the caller's input.
+# An imatrix named like an export output would be destroyed while the export succeeds.
 @pytest.mark.parametrize("source_name", ["TestModel.IQ2_XXS.gguf", "TestModel.BF16.gguf"])
 def test_an_imatrix_named_like_an_output_is_refused_before_anything_is_written(
     monkeypatch, tmp_path, source_name
@@ -2928,13 +2825,11 @@ def test_exported_gguf_files_without_an_imatrix_lists_everything(tmp_path):
     (tmp_path / "b.gguf").write_bytes(b"B")
 
     assert [f.name for f in mutils._exported_gguf_files(tmp_path)] == ["a.gguf", "b.gguf"]
-    # A path that no longer exists must not crash the listing -- samefile raises on a dead path.
     assert [f.name for f in mutils._exported_gguf_files(tmp_path, str(tmp_path / "gone.gguf"))] == \
         ["a.gguf", "b.gguf"]
 
 
 def test_is_same_file_asks_the_filesystem_then_falls_back(tmp_path):
-    """The identity test must survive a path the filesystem spells differently, or one now gone."""
     import unsloth_zoo.mlx.utils as mutils
 
     real = tmp_path / "imatrix.gguf"
@@ -2943,8 +2838,7 @@ def test_is_same_file_asks_the_filesystem_then_falls_back(tmp_path):
     other.write_bytes(b"Q")
 
     assert mutils._is_same_file(real, str(real))
-    # One file, two names: only the filesystem knows. Comparing the strings would miss it, and
-    # the imatrix would be uploaded as a model.
+    # Only the filesystem knows a symlink is the same file; else the imatrix is uploaded as a model.
     link = tmp_path / "linked.gguf"
     link.symlink_to(real)
     assert mutils._is_same_file(link, str(real))
@@ -2955,7 +2849,6 @@ def test_is_same_file_asks_the_filesystem_then_falls_back(tmp_path):
     assert not mutils._is_same_file(gone, tmp_path / "also-gone.gguf")
 
 
-# "BF16" is spelled either way: the converter lowercases, so these checks have to as well.
 @pytest.mark.parametrize("quantization_method", ["not_quantized", "bf16", "BF16"])
 def test_a_direct_conversion_drops_the_imatrix_instead_of_resolving_it(
     monkeypatch, tmp_path, quantization_method
@@ -2972,17 +2865,12 @@ def test_a_direct_conversion_drops_the_imatrix_instead_of_resolving_it(
     with pytest.warns(UserWarning, match="ignoring imatrix_file"):
         _export(tmp_path / "out", quantization_method=quantization_method, imatrix_file=True)
 
-    # Resolution was reached with None, so no repo lookup happened. quant_type is normalized before
-    # either comparison, so "BF16" is a direct conversion like the others and llama-quantize is not
-    # reached at all -- it no longer degenerates into a BF16 -> BF16 requantize.
     assert seen["arg"] is None
     assert "quantize" not in calls
     assert calls.get("quantize", {}).get("imatrix") is None
 
 
-# The drop guard predicts whether llama-quantize will run. It has to agree with the condition that
-# actually gates it, or the imatrix is discarded from a run that then goes ahead without one. These
-# spellings differ only in case/whitespace from the intermediate, which llama-quantize accepts.
+# The imatrix drop guard must agree with the condition that actually gates llama-quantize.
 @pytest.mark.parametrize("first_conversion", ["Q4_K_M", " q4_k_m ", "q4_k_m"])
 def test_a_case_variant_intermediate_does_not_silently_discard_the_imatrix(
     monkeypatch, tmp_path, first_conversion
@@ -3001,19 +2889,10 @@ def test_a_case_variant_intermediate_does_not_silently_discard_the_imatrix(
             first_conversion=first_conversion, imatrix_file=True,
         )
 
-    # Target and intermediate are the same quant however it is spelled, so the warning is honest:
-    # llama-quantize really is skipped. It must not be reached with the imatrix thrown away.
     assert "quantize" not in calls
 
 
-# Left: needs an imatrix. Right: quantizes without one. Measured, not read off the ftype defaults:
-# `llama-quantize --dry-run <bf16.gguf> /dev/null <quant>` on a real Llama-3.2-1B prints
-# "will require an imatrix!" for exactly the left column.
-#
-# iq3_xs is on the LEFT despite its ftype defaulting to IQ3_S, because the attention Q/K overrides
-# in llama_tensor_get_type_impl promote to IQ3_XXS with no has_imatrix check. A real export fails on
-# blk.0.attn_k.weight -- the first block -- so leaving it off the list buys nothing and costs the
-# user the whole merge and BF16 conversion first, which is the failure this guard exists to prevent.
+# iq3_xs needs an imatrix despite its IQ3_S ftype: attention Q/K overrides promote to IQ3_XXS.
 @pytest.mark.parametrize(
     "quant, required",
     [(q, True) for q in (
@@ -3031,7 +2910,7 @@ def test_quant_requires_imatrix_matches_llama_cpp(quant, required):
     assert llama_cpp.quant_requires_imatrix(quant.upper()) is required
 
 
-# llama.cpp's tensor_requires_imatrix rejects every one of these outright (src/llama-quant.cpp).
+# llama.cpp's tensor_requires_imatrix (src/llama-quant.cpp) rejects all of these.
 @pytest.mark.parametrize("quant", ["iq1_s", "iq2_xxs", "iq2_m", "iq3_xxs", "iq3_xs", "q2_k_s"])
 def test_imatrix_only_quants_are_refused_before_the_merge(monkeypatch, tmp_path, quant):
     calls = _stub_gguf_export(monkeypatch, tmp_path)
@@ -3043,8 +2922,6 @@ def test_imatrix_only_quants_are_refused_before_the_merge(monkeypatch, tmp_path,
     assert not (tmp_path / "out").exists(), "a refused export must not leave a directory behind"
 
 
-# The counterpart: each of these quantizes without an imatrix, so the export must run rather than
-# be refused. llama.cpp may still warn that quality suffers -- that is its call to make, not ours.
 @pytest.mark.parametrize("quant", ["iq4_xs", "iq4_nl", "iq3_s", "iq3_m", "q2_k", "q4_k_m"])
 def test_quants_not_refused_up_front(monkeypatch, tmp_path, quant):
     calls = _stub_gguf_export(monkeypatch, tmp_path)
@@ -3056,7 +2933,6 @@ def test_quants_not_refused_up_front(monkeypatch, tmp_path, quant):
 
 
 def _fake_hub(monkeypatch, tmp_path, upstream_name, hosted_by="unsloth/TestModel-GGUF"):
-    """Stand in for the Hub: only `hosted_by` exists, and only it ships `upstream_name`."""
     cached = tmp_path / "cache" / upstream_name
     cached.parent.mkdir(exist_ok=True)
     cached.write_bytes(b"UPSTREAM")
@@ -3083,15 +2959,12 @@ def _fake_hub(monkeypatch, tmp_path, upstream_name, hosted_by="unsloth/TestModel
     return seen
 
 
-# Both upstream spellings must resolve: .dat is the classic llama.cpp format, .gguf_file the
-# GGUF one the Hub would otherwise list as a model.
 @pytest.mark.parametrize(
     "upstream_name, expected_local",
     [
         ("imatrix_unsloth.dat", "imatrix_unsloth.dat"),
         ("imatrix_unsloth.gguf_file", "imatrix_unsloth.gguf"),
-        # Some repos publish the GGUF imatrix under its plain name, without the .gguf_file guard
-        # (unsloth/Qwen3.8-27B-GGUF does). llama-quantize --imatrix reads it just the same.
+        # Some repos publish the GGUF imatrix as plain .gguf, without the .gguf_file guard.
         ("imatrix_unsloth.gguf", "imatrix_unsloth.gguf"),
     ],
 )
@@ -3116,7 +2989,6 @@ def test_imatrix_file_true_resolves_the_upstream_gguf_repo(monkeypatch, tmp_path
 
 
 def test_gguf_export_resolves_the_imatrix_from_the_models_own_repo(monkeypatch, tmp_path):
-    """The automatic path end to end: model -> candidate repos -> download -> llama-quantize."""
     import unsloth_zoo.mlx.utils as mutils
 
     calls = _stub_gguf_export(monkeypatch, tmp_path)
@@ -3127,7 +2999,6 @@ def test_gguf_export_resolves_the_imatrix_from_the_models_own_repo(monkeypatch, 
         quantization_method="iq2_xxs", imatrix_file=True, token="hf_token",
     )
 
-    # The 4bit repackaging is tried first, then the base model it was quantized from.
     assert seen["looked_up"] == ["unsloth/TestModel-4bit-GGUF", "unsloth/TestModel-GGUF"]
     assert seen["token"] == "hf_token"
     assert seen["downloaded"]["repo_id"] == "unsloth/TestModel-GGUF"
@@ -3143,9 +3014,8 @@ def _unauthorized(self, repo_id):
 @pytest.mark.parametrize(
     "list_repo_files, expected",
     [
-        # Nothing upstream: the error has to name the repo it looked in.
         (lambda self, repo_id: ["config.json"], "unsloth/TestModel-GGUF"),
-        # A bad token or an outage must not read as "this model has no imatrix".
+        # A bad token or outage must not read as "this model has no imatrix".
         (_unauthorized, "401 Unauthorized"),
     ],
 )
@@ -3172,8 +3042,7 @@ def test_missing_imatrix_path_is_rejected(tmp_path):
         llama_cpp.resolve_imatrix_file(str(tmp_path / "absent.dat"), dest_dir=str(tmp_path))
 
 
-# resolve_imatrix_file is exported, so a caller may hand it a dest_dir that already holds the file
-# -- Studio does. shutil.copyfile raises SameFileError on that; there is simply nothing to copy.
+# An exported API: dest_dir may already hold the file, and shutil.copyfile raises SameFileError.
 def test_an_imatrix_already_in_dest_dir_is_used_in_place(tmp_path):
     import unsloth_zoo.llama_cpp as llama_cpp
 
@@ -3193,8 +3062,7 @@ def test_an_imatrix_already_in_dest_dir_is_used_in_place(tmp_path):
         ("Qwen/Qwen3.5-0.8B", ["unsloth/Qwen3.5-0.8B-GGUF"]),
         ("unsloth/Qwen3.5-0.8B-GGUF", ["unsloth/Qwen3.5-0.8B-GGUF"]),
         (None, []),
-        # A repackaged repo is tried verbatim first, then peeled one marker at a time down to the
-        # base the imatrix is published against. -MTP survives: it names a different model.
+        # -MTP is never peeled from a repo name: it names a different model.
         ("mlx-community/Llama-3.2-1B-Instruct-4bit",
          ["unsloth/Llama-3.2-1B-Instruct-4bit-GGUF", "unsloth/Llama-3.2-1B-Instruct-GGUF"]),
         ("mlx-community/Qwen3.5-2B-MLX-8bit",
@@ -3210,8 +3078,7 @@ def test_an_imatrix_already_in_dest_dir_is_used_in_place(tmp_path):
         ("unsloth/Qwen3-8B-unsloth-bnb-4bit",
          ["unsloth/Qwen3-8B-unsloth-bnb-4bit-GGUF", "unsloth/Qwen3-8B-unsloth-bnb-GGUF",
           "unsloth/Qwen3-8B-unsloth-GGUF", "unsloth/Qwen3-8B-GGUF"]),
-        # mlx-community publishes the bit width both ways; -4-bit is as common as -4bit and is
-        # what this exporter sees most (e.g. mlx-community/Mistral-7B-Instruct-v0.2-4-bit).
+        # mlx-community writes the bit width both as -4bit and -4-bit.
         ("mlx-community/Mistral-7B-Instruct-v0.2-4-bit",
          ["unsloth/Mistral-7B-Instruct-v0.2-4-bit-GGUF", "unsloth/Mistral-7B-Instruct-v0.2-GGUF"]),
         ("mlx-community/Llama-3.2-3B-Instruct-8-bit",
@@ -3229,7 +3096,6 @@ def test_imatrix_repo_candidates_map_onto_the_unsloth_gguf_namespace(repo, expec
 def test_imatrix_repo_candidates_fall_back_to_the_config_name(tmp_path):
     import unsloth_zoo.mlx.utils as mutils
 
-    # A local checkpoint on its own names no upstream repo.
     assert mutils._gguf_imatrix_repo_candidates(types.SimpleNamespace(_hf_repo=str(tmp_path))) == []
 
     model = types.SimpleNamespace(
@@ -3237,7 +3103,6 @@ def test_imatrix_repo_candidates_fall_back_to_the_config_name(tmp_path):
     )
     assert mutils._gguf_imatrix_repo_candidates(model) == ["unsloth/Qwen3.5-0.8B-GGUF"]
 
-    # Both sources contribute, in order, without duplicates.
     model = types.SimpleNamespace(
         _hf_repo="mlx-community/Qwen3.5-0.8B-4bit",
         config=types.SimpleNamespace(_name_or_path="Qwen/Qwen3.5-0.8B"),
@@ -3246,8 +3111,7 @@ def test_imatrix_repo_candidates_fall_back_to_the_config_name(tmp_path):
         "unsloth/Qwen3.5-0.8B-4bit-GGUF", "unsloth/Qwen3.5-0.8B-GGUF",
     ]
 
-    # A local directory skips _hf_repo, and MLX keeps a text config as a dict, so _config is the
-    # only route left to the upstream repo.
+    # MLX keeps a text config as a dict, so _config is the only route to the upstream repo here.
     model = types.SimpleNamespace(
         _hf_repo=str(tmp_path), _config={"_name_or_path": "Qwen/Qwen3.5-0.8B"}
     )
@@ -3257,7 +3121,6 @@ def test_imatrix_repo_candidates_fall_back_to_the_config_name(tmp_path):
 @pytest.mark.parametrize(
     "binding, target, destination, forwarded",
     [
-        # The credential travels with the imatrix: resolving one reads a Hub repo.
         ("_mlx_save_pretrained_gguf", "save_pretrained_gguf", "out",
          {"imatrix_file": True, "token": "hf_token"}),
         ("_mlx_push_to_hub_gguf", "push_to_hub_gguf", "org/model",
@@ -3283,7 +3146,6 @@ def test_bound_gguf_apis_forward_imatrix_file(monkeypatch, tmp_path, binding, ta
     assert calls == forwarded
 
 
-# Every binding that filters kwargs must name what it dropped, not just the GGUF save path.
 @pytest.mark.parametrize(
     "binding, target, args",
     [
@@ -3305,7 +3167,6 @@ def test_dropped_kwargs_are_announced(monkeypatch, tmp_path, binding, target, ar
     with pytest.warns(UserWarning, match="maximum_memory_usage"):
         getattr(loader, binding)(model, *args, maximum_memory_usage=0.5)
 def _run_macos_helper_capturing_pip(monkeypatch, folder):
-    """Run the macOS helper against a ready source tree, returning the pip argv."""
     import subprocess
     import unsloth_zoo.mlx.utils as mutils
 
@@ -3329,10 +3190,7 @@ def _make_source_tree_with_gguf_py(folder):
 
 
 def test_macos_helper_refuses_pip_install_from_untrusted_checkout(monkeypatch, tmp_path):
-    # `pip install <dir>` runs that directory's build backend, so a checkout we
-    # neither manage nor were pointed at must never be installed from. gguf comes
-    # from the package index instead; conversion itself is unaffected either way,
-    # since the converter loads its own sibling gguf-py.
+    # `pip install <dir>` runs its build backend, so untrusted checkouts must never be installed.
     import unsloth_zoo.llama_cpp as lcpp
 
     monkeypatch.setattr(lcpp, "UNSLOTH_HOME", str(tmp_path / "unsloth_home"), raising=False)
@@ -3351,8 +3209,6 @@ def test_macos_helper_refuses_pip_install_from_untrusted_checkout(monkeypatch, t
 
 
 def test_macos_helper_installs_gguf_py_from_managed_checkout(monkeypatch, tmp_path):
-    # The normal path is unchanged: the managed ~/.unsloth checkout still gets its
-    # in-tree gguf-py installed so gguf stays in sync with llama.cpp.
     import unsloth_zoo.llama_cpp as lcpp
 
     home = tmp_path / "unsloth_home"
@@ -3369,8 +3225,6 @@ def test_macos_helper_installs_gguf_py_from_managed_checkout(monkeypatch, tmp_pa
 
 
 def test_macos_helper_installs_gguf_py_from_operator_named_checkout(monkeypatch, tmp_path):
-    # An operator who explicitly points UNSLOTH_LLAMA_CPP_PATH at their own
-    # checkout has vouched for it, so the in-tree gguf-py is still used.
     import unsloth_zoo.llama_cpp as lcpp
 
     monkeypatch.setattr(lcpp, "UNSLOTH_HOME", str(tmp_path / "unsloth_home"), raising=False)
@@ -3384,10 +3238,6 @@ def test_macos_helper_installs_gguf_py_from_operator_named_checkout(monkeypatch,
     assert pip_cmds, "expected the helper to install converter deps"
     assert any(str(folder / "gguf-py") in arg for arg in pip_cmds[0]), pip_cmds[0]
 
-
-# `pip install <dir>` runs that directory's build backend, so the containment
-# check that guards it has to be exact. These cover the ways a naive prefix
-# comparison goes wrong.
 
 def _trusted(monkeypatch, folder, home, env_value=None):
     import unsloth_zoo.mlx.utils as mutils
@@ -3408,8 +3258,6 @@ def test_trusted_dir_accepts_managed_checkout(monkeypatch, tmp_path):
 
 
 def test_trusted_dir_rejects_prefix_sibling(monkeypatch, tmp_path):
-    # "~/.unsloth-evil" shares a string prefix with "~/.unsloth" but is not inside
-    # it. A startswith() without the separator would trust it.
     home = tmp_path / ".unsloth"
     evil = tmp_path / ".unsloth-evil"
     evil.mkdir(parents=True)
@@ -3418,8 +3266,6 @@ def test_trusted_dir_rejects_prefix_sibling(monkeypatch, tmp_path):
 
 
 def test_trusted_dir_rejects_symlink_escaping_the_managed_root(monkeypatch, tmp_path):
-    # A symlink sitting inside ~/.unsloth that points out of it must not launder
-    # an untrusted directory into the trusted set.
     home = tmp_path / ".unsloth"
     home.mkdir(parents=True)
     outside = tmp_path / "outside"
@@ -3430,8 +3276,6 @@ def test_trusted_dir_rejects_symlink_escaping_the_managed_root(monkeypatch, tmp_
 
 
 def test_trusted_dir_rejects_cwd_relative_checkout(monkeypatch, tmp_path):
-    # The case the whole guard exists for: a llama.cpp that just happens to be in
-    # the working directory is not something anyone vouched for.
     home = tmp_path / ".unsloth"
     home.mkdir(parents=True)
     cwd = tmp_path / "cwd"
@@ -3443,21 +3287,19 @@ def test_trusted_dir_rejects_cwd_relative_checkout(monkeypatch, tmp_path):
 
 
 def test_trusted_dir_accepts_operator_named_checkout(monkeypatch, tmp_path):
-    # How Unsloth Studio configures this: it exports UNSLOTH_LLAMA_CPP_PATH.
+    # Unsloth Studio configures this by exporting UNSLOTH_LLAMA_CPP_PATH.
     home = tmp_path / ".unsloth"
     studio = tmp_path / "StudioHome" / "llama.cpp"
     studio.mkdir(parents=True)
     assert _trusted(monkeypatch, studio, home, env_value=studio) is True
     assert _trusted(monkeypatch, studio / "gguf-py", home, env_value=studio) is True
-    # Whitespace is stripped, matching how Studio itself reads the variable.
     assert _trusted(monkeypatch, studio, home, env_value=f"  {studio}  ") is True
     assert _trusted(monkeypatch, tmp_path / "other", home, env_value="") is False
     assert _trusted(monkeypatch, tmp_path / "other", home, env_value="   ") is False
 
 
 def test_trusted_dir_handles_a_root_trusted_path(monkeypatch, tmp_path):
-    # os.path.join(parent, "") keeps a root parent as "/" rather than "//", which
-    # a bare parent + os.sep would produce and never match.
+    # os.path.join(parent, "") keeps a root parent as "/"; parent + os.sep would give "//".
     home = tmp_path / ".unsloth"
     folder = tmp_path / "anywhere"
     # Drive-qualified on Windows: a bare "\\" never contains C:\...
@@ -3466,8 +3308,6 @@ def test_trusted_dir_handles_a_root_trusted_path(monkeypatch, tmp_path):
 
 
 def test_trusted_dir_is_case_insensitive_on_windows_style_paths(monkeypatch):
-    # Only reached on macOS today, but the comparison should not quietly depend on
-    # that. Drive letter and directory case must not change the verdict.
     import ntpath
     import types
     import unsloth_zoo.mlx.utils as mutils
@@ -3492,16 +3332,12 @@ def test_trusted_dir_is_case_insensitive_on_windows_style_paths(monkeypatch):
 
 
 def test_trusted_dir_never_raises_on_bad_input(monkeypatch, tmp_path):
-    # A bad path must degrade to "untrusted" (which still installs gguf from the
-    # index), never take down an export with an unexpected exception.
     home = tmp_path / ".unsloth"
     for bad in ("", None, "/tmp/a\x00b"):
         assert _trusted(monkeypatch, bad, home) is False
 
 
 def test_macos_helper_defaults_to_the_managed_checkout(monkeypatch, tmp_path):
-    # The default used to be a CWD-relative "llama.cpp", so a no-arg call built and
-    # pip installed out of the process working directory.
     import subprocess
     import unsloth_zoo.mlx.utils as mutils
     import unsloth_zoo.llama_cpp as lcpp
@@ -3535,14 +3371,13 @@ def test_macos_helper_defaults_to_the_managed_checkout(monkeypatch, tmp_path):
 
 
 def test_trusted_dir_matches_every_llama_cpp_default_dir_spelling(monkeypatch, tmp_path):
-    # save_pretrained_gguf passes only LLAMA_CPP_DEFAULT_DIR, so each spelling must read as trusted.
     home = tmp_path / ".unsloth"
     home.mkdir(parents=True)
     custom = tmp_path / "custom" / "llama.cpp"
     custom.mkdir(parents=True)
 
     spellings = [
-        None,                                   # unset
+        None,
         str(custom),
         str(custom) + os.sep,
         f"  {custom}  ",                        # LLAMA_CPP_DEFAULT_DIR does not strip
@@ -3557,7 +3392,7 @@ def test_trusted_dir_matches_every_llama_cpp_default_dir_spelling(monkeypatch, t
             folder = str(home / "llama.cpp")
         else:
             monkeypatch.setenv("UNSLOTH_LLAMA_CPP_PATH", value)
-            folder = value  # exactly what LLAMA_CPP_DEFAULT_DIR would hold
+            folder = value
         assert _trusted(monkeypatch, folder, home, env_value=value) is True, \
             f"UNSLOTH_LLAMA_CPP_PATH={value!r} should stay trusted"
 
@@ -3565,7 +3400,6 @@ def _make_moe_model(container="switch_mlp", group="experts", leaf_alias=None,
                     wrap_in_lora=False, reverse_experts=False, stacks=True,
                     with_bias=False, rename_leaves=None, hf_parent="mlp",
                     num_experts=3, num_layers=2, alters_a_sibling_once_split=False):
-    """A tiny model whose sanitize stacks per-expert tensors, as mlx-lm's do."""
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -3714,7 +3548,6 @@ def test_moe_gguf_export_splits_stacked_experts_into_hf_tensors(tmp_path):
 
 def _make_quirky_moe_model(quirk=None, leaves=("mlp.switch_mlp.gate_proj",),
                            extra=(), width=1, num_layers=2, readable=True):
-    """A model whose sanitize also shifts or moves what it renames."""
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -3779,7 +3612,6 @@ def _make_quirky_moe_model(quirk=None, leaves=("mlp.switch_mlp.gate_proj",),
 
     model = Model()
     if not readable:
-        # A sanitize with no reachable constants must leave the checkpoint alone.
         model.sanitize = lambda weights: dict(weights)
         type(model).sanitize = None
     return model
@@ -3823,7 +3655,6 @@ RENAMED_LEAVES = ("mlp.switch_mlp.gate_proj", "mlp.gate.router_bias",
 
 
 def _make_one_family_moe_model(family):
-    """A checkpoint one family alone can restore, for measuring what a pass costs."""
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -3886,7 +3717,6 @@ def test_moe_gguf_export_restores_an_axis_a_sanitizer_moved(tmp_path):
 
 
 def _make_composed_moe_model():
-    """Model whose expert tensors only the outer and inner sanitizers reproduce together; neither alone."""
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -3907,7 +3737,7 @@ def _make_composed_moe_model():
             self.checkpoint = {
                 "outer.inner.layers.0.mlp.experts.gate_up_proj":
                     mx.arange(24, dtype=mx.float32).reshape(2, 3, 4),
-                # Untouched by both, else a fragment every name carries would read as the checkpoint's own shape.
+                # Untouched by both, else a fragment every name carries reads as the checkpoint's own shape.
                 "vision.blocks.0.attn.proj": mx.arange(4, dtype=mx.float32).reshape(2, 2),
                 "vision.blocks.1.attn.proj": mx.arange(4, dtype=mx.float32).reshape(2, 2),
             }
@@ -3921,7 +3751,6 @@ def _make_composed_moe_model():
         def sanitize(self, weights):
             out = {}
             for name, tensor in weights.items():
-                # Both live under the checkpoint namespace; the split is how the relocated block is stored.
                 if "outer.inner" in name:
                     name = name.replace("outer.inner", "inner.outer")
                     if "gate_up_proj" in name:
@@ -3952,7 +3781,7 @@ def test_moe_gguf_export_replays_the_sanitizers_a_model_composes(tmp_path):
 
 def test_moe_gguf_export_leaves_a_sanitizer_that_writes_to_itself_as_it_found_it(
         tmp_path):
-    """Planned model stays unchanged: Gemma 3 drops lm_head when handed weights without lm_head.weight."""
+    """Gemma 3 sanitize drops its lm_head when handed weights without lm_head.weight."""
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -3991,7 +3820,6 @@ def test_moe_gguf_export_leaves_a_sanitizer_that_writes_to_itself_as_it_found_it
 
 
 def _relocated(name):
-    """A rename spelled outside the sanitizer, as mlx-vlm's qwen4_exp spells its own."""
     if name.startswith("outer.inner."):
         return "inner.outer." + name[len("outer.inner."):]
     return name
@@ -4007,7 +3835,6 @@ def _relocate_inside(self, weights):
 
 
 def _relocating_model(mx, sanitize, others):
-    """A checkpoint one namespace move restores, with `others` names outside it."""
     class Model:
         def __init__(self):
             self.checkpoint = {
@@ -4045,7 +3872,6 @@ def test_moe_gguf_export_reads_the_names_a_sanitizer_spells_in_what_it_calls(tmp
 
 
 def test_moe_gguf_export_relocates_a_namespace_every_tensor_carries(tmp_path):
-    """A fragment past the ubiquity limit, admitted because every name starts with it."""
     import unsloth_zoo.mlx.utils as mutils
     mx = mutils.mx
     model = _relocating_model(mx, _relocate_inside, others=0)
@@ -4058,7 +3884,6 @@ def test_moe_gguf_export_relocates_a_namespace_every_tensor_carries(tmp_path):
 
 @pytest.mark.parametrize("added,rewrites", (("namespace", 0), ("reordered", 7), ("root", 7), ("container", 2), ("always", 7)))
 def test_moe_gguf_export_keeps_a_namespace_a_sanitizer_adds_back(added, rewrites, tmp_path):
-    """A namespace mlx-vlm's Gemma models add back replays either way, so the tower keeps the checkpoint's own spelling."""
     import unsloth_zoo.mlx.utils as mutils
     mx = mutils.mx
     tensor = lambda n: mx.arange(8, dtype=mx.float32).reshape(2, 4) + n
@@ -4066,7 +3891,7 @@ def test_moe_gguf_export_keeps_a_namespace_a_sanitizer_adds_back(added, rewrites
               "root": "", "container": "model.", "always": "language_model."}[added]
 
     class Model:
-        # Outside the tower, fragments stay under the ubiquity limit; no leaf is one the converter reads.
+        # Outside the tower, fragments stay under the ubiquity limit; the converter reads no leaf.
         checkpoint = {f"{prefix}layers.0.self_attn.{leaf}.weight": tensor(i)
                       for i, leaf in enumerate(("q_norm", "k_norm", "sinks", "gate", "bias"))}
         checkpoint.update((f"{prefix}layers.0.mlp.experts.{leaf}.weight", tensor(i))
@@ -4079,7 +3904,7 @@ def test_moe_gguf_export_keeps_a_namespace_a_sanitizer_adds_back(added, rewrites
         def sanitize(self, weights):
             out = {}
             for name, value in weights.items():
-                # "always" is the sanitizer the staged names do not replay through.
+                # The staged names do not replay through the "always" sanitizer.
                 if added == "always":
                     name = name.replace("language_model.", "language_model.model.")
                 elif added == "namespace" and "language_model.model" not in name:
@@ -4101,7 +3926,6 @@ def test_moe_gguf_export_keeps_a_namespace_a_sanitizer_adds_back(added, rewrites
 
 
 def test_moe_gguf_export_refuses_a_rename_onto_a_name_the_split_rebuilds():
-    """Two names reaching the replay as one hide the loss, so the split's names count too."""
     import unsloth_zoo.mlx.utils as mutils
     mx = mutils.mx
 
@@ -4116,13 +3940,12 @@ def test_moe_gguf_export_refuses_a_rename_onto_a_name_the_split_rebuilds():
         "a.b.new.w": mx.arange(4, dtype=mx.float32).reshape(1, 4),
         "a.b.experts.w": mx.arange(8, dtype=mx.float32).reshape(2, 4),
     }
-    # The colliding name is the second the split rebuilds, so reading only the first misses it.
+    # The colliding name is the split's second, so reading only the first misses it.
     split_plan = {"a.b.experts.w": ["a.b.other.w", "a.b.old.w"]}
     assert mutils._build_mlx_moe_rename_plan(Model(), staged, split_plan)[0] == {}
 
 
 def test_moe_gguf_export_keeps_a_container_drop_when_the_namespace_goes_back(tmp_path):
-    """Reading the namespace back must not bring the container with it."""
     import unsloth_zoo.mlx.utils as mutils
     mx = mutils.mx
     tensor = lambda n: mx.arange(8, dtype=mx.float32).reshape(2, 4) + n
@@ -4154,7 +3977,6 @@ def test_moe_gguf_export_keeps_a_container_drop_when_the_namespace_goes_back(tmp
 
 
 def test_moe_gguf_export_reads_a_namespace_back_only_onto_the_names_that_left_it():
-    """One left it, one never left it, one arrived from outside, one left the tower entirely."""
     import unsloth_zoo.mlx.utils as mutils
 
     left = {
@@ -4173,7 +3995,7 @@ def test_moe_gguf_export_reads_a_namespace_back_only_onto_the_names_that_left_it
 
 
 def test_moe_gguf_export_stacks_experts_a_sanitizer_split_one_per_expert(tmp_path):
-    """DBRX splits per expert by index; only w2 is also transposed, so one leaf can't stand for both."""
+    """DBRX splits experts by index; only w2 is also transposed, so one leaf can't stand for both."""
     import unsloth_zoo.mlx.utils as mutils
 
     mx = mutils.mx
@@ -4215,7 +4037,6 @@ def test_moe_gguf_export_stacks_experts_a_sanitizer_split_one_per_expert(tmp_pat
 
 
 def test_moe_gguf_export_splits_a_tensor_a_sanitizer_fused_from_a_named_group(tmp_path):
-    """Parts fused into one staged tensor, named and ordered by the sanitizer's tuple."""
     import unsloth_zoo.mlx.utils as mutils
     mx = mutils.mx
     class Model:
@@ -4259,7 +4080,7 @@ def test_moe_gguf_export_splits_a_tensor_a_sanitizer_fused_from_a_named_group(tm
 
 
 def test_tokenizer_load_bypasses_model_config_and_preserves_sidecars(monkeypatch, tmp_path):
-    """transformers 5.x catches only ValueError/OSError from config, so other errors break tokenizer load."""
+    """transformers 5.x catches only ValueError/OSError from config; others break tokenizer load."""
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import AutoConfig, PreTrainedTokenizerFast
     import unsloth_zoo.mlx.loader as loader
@@ -4290,12 +4111,11 @@ def test_tokenizer_load_bypasses_model_config_and_preserves_sidecars(monkeypatch
 
 
 def test_tokenizer_without_declared_class_keeps_class_default_specials(tmp_path):
-    """No tokenizer_class: bos/eos/unk must come from class defaults; a None eos leaves no stop token."""
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
     import unsloth_zoo.mlx.loader as loader
 
-    # gpt2's shape, built locally: downloading fails offline and this file gates the CPU test lane.
+    # Built locally: downloading fails offline and this file gates the CPU test lane.
     vocab = {"<|endoftext|>": 0, "hello": 1, "Ġworld": 2}
     backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
@@ -4304,7 +4124,6 @@ def test_tokenizer_without_declared_class_keeps_class_default_specials(tmp_path)
     (tmp_path / "tokenizer_config.json").write_text(json.dumps({"model_max_length": 1024}))
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "gpt2"}))
 
-    # What the fast-file branch used to return: no class defaults to fall back on.
     bare = PreTrainedTokenizerFast.from_pretrained(tmp_path)
     assert bare.eos_token is None
 
@@ -4325,8 +4144,7 @@ def test_tokenizer_without_declared_class_keeps_class_default_specials(tmp_path)
 def test_tokenizer_class_disagreeing_with_model_type_keeps_tokenizer_json(
     monkeypatch, tmp_path, model_type, declared, expected, expected_before_5_7, hub_class_known_wrong,
 ):
-    """Tekken repos declare LlamaTokenizerFast over a ByteLevel tokenizer.json; LlamaTokenizer
-    would decode raw 'Ġ'/'Ċ' pieces. Mirrors AutoTokenizer's class choice, pre- and post-5.7."""
+    """Tekken repos declare LlamaTokenizerFast over ByteLevel; it would decode raw 'Ġ'/'Ċ' pieces."""
     import transformers
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
     from transformers.models.auto import tokenization_auto
@@ -4339,7 +4157,7 @@ def test_tokenizer_class_disagreeing_with_model_type_keeps_tokenizer_json(
     if Version(transformers.__version__) < Version("5.7.0"):
         expected = expected_before_5_7
     elif hub_class_known_wrong:
-        # 5.17 lists qwen2 and others with a specialized class; 5.5's list has none.
+        # transformers 5.5 has no qwen2 in the incorrect-class list that 5.17 has.
         monkeypatch.setattr(tokenization_auto, "MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS", {model_type})
     text = "Hello world.\nNext line"
     backend = Tokenizer(models.BPE())
@@ -4368,8 +4186,6 @@ def test_tokenizer_class_disagreeing_with_model_type_keeps_tokenizer_json(
     ("mistral", {"fix_mistral_regex": False}, ["123", "45"]),
 ])
 def test_mistral_tokenizer_with_llama3_split_gets_tekken_split(tmp_path, model_type, kwargs, digits):
-    """Tekken tokenizer.json conversions open with Llama-3's split, so digits group in
-    threes where mistral-common splits them one by one; Llama-3 itself keeps it."""
     from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
     import unsloth_zoo.mlx.loader as loader
 
@@ -4398,7 +4214,6 @@ def test_mistral_tokenizer_with_llama3_split_gets_tekken_split(tmp_path, model_t
 
 
 def test_sentencepiece_mistral_tokenizer_keeps_its_pre_tokenizer(tmp_path):
-    """Mistral 7B v0.1-v0.3 ship a Metaspace tokenizer.json; the Tekken split is not theirs."""
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
     import unsloth_zoo.mlx.loader as loader
 
@@ -4419,7 +4234,6 @@ def test_sentencepiece_mistral_tokenizer_keeps_its_pre_tokenizer(tmp_path):
 
 
 def test_model_type_lookup_never_builds_a_model_config(monkeypatch, tmp_path):
-    """The recovery above must not reintroduce the validation this fix removes."""
     import transformers
     import unsloth_zoo.mlx.loader as loader
 
@@ -4432,8 +4246,8 @@ def test_model_type_lookup_never_builds_a_model_config(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("bad", [
-    {},                                  # no model_type at all
-    {"model_type": "not_a_real_model"},  # unknown to transformers
+    {},
+    {"model_type": "not_a_real_model"},
 ])
 def test_model_type_lookup_returns_none_when_unresolvable(tmp_path, bad):
     import unsloth_zoo.mlx.loader as loader
@@ -4449,7 +4263,6 @@ def test_model_type_lookup_tolerates_missing_config(tmp_path):
 
 
 def test_tokenizer_scope_routes_mlx_lm_and_restores(tmp_path):
-    """Only scope reaches mlx_lm from_pretrained; restore on exit and after errors; spare other threads."""
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from transformers import AutoTokenizer
@@ -4458,7 +4271,6 @@ def test_tokenizer_scope_routes_mlx_lm_and_restores(tmp_path):
     pristine = AutoTokenizer.__dict__["from_pretrained"]
     with loader._mlx_tokenizer_loading_scope():
         assert AutoTokenizer.__dict__["from_pretrained"] is not pristine
-        # A thread that never entered the scope keeps ordinary behaviour.
         with ThreadPoolExecutor(max_workers=1) as pool:
             assert pool.submit(
                 lambda: getattr(loader._TOKENIZER_LOAD_STATE, "active", False)
@@ -4478,7 +4290,6 @@ def test_tokenizer_scope_routes_mlx_lm_and_restores(tmp_path):
         assert AutoTokenizer.__dict__["from_pretrained"] is not pristine
     assert AutoTokenizer.__dict__["from_pretrained"] is pristine
 
-    # Concurrent scopes must not capture each other's patch as the original.
     errors = []
 
     def worker():
@@ -4499,7 +4310,7 @@ def test_tokenizer_scope_routes_mlx_lm_and_restores(tmp_path):
 
 
 def test_tokenizer_load_never_prompts_for_remote_code(monkeypatch, tmp_path):
-    """Missing trust_remote_code reads as None and blocks on a stdin prompt; pass an explicit value."""
+    """A missing trust_remote_code reads as None and blocks on a stdin prompt."""
     import unsloth_zoo.mlx.loader as loader
 
     (tmp_path / "tokenizer_config.json").write_text(json.dumps({
@@ -4508,7 +4319,7 @@ def test_tokenizer_load_never_prompts_for_remote_code(monkeypatch, tmp_path):
     }))
     (tmp_path / "tokenization_custom.py").write_text("class RemoteTokenizer: pass\n")
 
-    # Record, never raise: resolve_trust_remote_code catches Exception and rewrites it into ValueError.
+    # Never raise here: resolve_trust_remote_code turns any Exception into ValueError.
     prompts = []
 
     def fake_input(*args, **kwargs):
@@ -4672,7 +4483,6 @@ def test_image_processor_builder_forwards_trust(monkeypatch, tmp_path, trust):
 def test_swallowed_processor_refusal_is_not_returned_as_a_half_processor(
     monkeypatch, tmp_path, native_tokenizer,
 ):
-    """A swallowed refusal returns successfully with the image-processor half."""
     from transformers import AutoTokenizer
     import unsloth_zoo.mlx.loader as loader
 
@@ -4854,7 +4664,7 @@ def test_processor_saves_skip_mlx_vlms_uncopyable_detokenizer(tmp_path):
     import copy
     from unsloth_zoo.mlx.utils import _save_tokenizer, _save_vlm_processor_assets
 
-    class Detokenizer:   # mlx-vlm's naive streaming detokenizer refuses a deep copy
+    class Detokenizer:
         def __deepcopy__(self, memo):
             raise AttributeError("property 'text' of 'NaiveStreamingDetokenizer' object has no setter")
 

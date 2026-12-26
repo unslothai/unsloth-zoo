@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Hub cache fallback must not sit in a group-writable, non-sticky dir owned by another account,
-where members could swap our folder; Path.stat is patched since a real owner needs root."""
+"""Path.stat is patched: a real foreign owner needs root."""
 
 import os
 import pathlib
@@ -71,13 +57,13 @@ def test_world_writable_existing_leaf_parent_refused(tmp_path, monkeypatch):
 
 
 def test_sticky_shared_tmp_still_accepted(tmp_path, monkeypatch):
-    # /tmp (1777, root) and a sticky group scratch keep working: the default fallback is unchanged.
+    # /tmp and sticky group scratch must keep working.
     scratch = _scratch(tmp_path, 0o1777)
     _foreign(monkeypatch, scratch)
     leaf = scratch / "huggingface_user"
     assert hf_cache._is_safe_private_dir(leaf)
     assert stat.S_IMODE(os.stat(leaf).st_mode) == 0o700
-    assert hf_cache._is_safe_private_dir(leaf)  # idempotent on reuse
+    assert hf_cache._is_safe_private_dir(leaf)
 
 
 def test_own_group_writable_parent_accepted(tmp_path):

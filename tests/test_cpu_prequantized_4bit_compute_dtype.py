@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A pre-quantized bitsandbytes checkpoint (-bnb-4bit) stores bfloat16 as its compute dtype. On a CPU without native
-bf16 the load must still compute in float32: every matmul was emulated there (Qwen3-0.6B LoRA: 405 s per step on an
-EPYC 7763)."""
+"""Without native bf16, a -bnb-4bit load must compute in float32; bf16 matmuls are emulated."""
 
 import types
 
@@ -35,7 +20,6 @@ class _Tok:
 
 
 class _Matmuls(TorchDispatchMode):
-    """Dtypes of every matmul / attention input."""
 
     def __init__(self):
         super().__init__()
@@ -77,7 +61,7 @@ def _load(monkeypatch, path, native, dtype = None):
     monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: native)
     monkeypatch.setattr(loader, "cpu_fp16_supported", lambda: False, raising = False)
     monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
-    # Too little for a float32 copy of the whole model: 4-bit weights stay packed, so that must not matter.
+    # Too little RAM for a float32 model copy: packed 4-bit weights must not need one.
     monkeypatch.setattr(loader, "available_ram", lambda: 1 << 19)
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tok())
     model, _ = loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = dtype)
@@ -104,7 +88,7 @@ def test_prequantized_4bit_trains_in_float32_without_native_bf16(bnb, monkeypatc
 
 @pytest.mark.parametrize("compute_dtype", [torch.bfloat16, torch.float32], ids = str)
 def test_backward_uses_the_forward_weights(bnb, monkeypatch, tmp_path, compute_dtype):
-    """The backward decodes in quant_state.dtype: bfloat16 there rounded the weights the float32 forward used."""
+    """Backward decodes in quant_state.dtype, which must match the float32 forward's weights."""
     _, _, layers = _load(monkeypatch, _checkpoint(tmp_path, compute_dtype), False)
     x = torch.eye(128).requires_grad_()
     out = layers[0](x)
@@ -149,7 +133,6 @@ def test_tied_lm_head_stays_tied(bnb, monkeypatch, tmp_path, dtype):
 
 
 def test_requested_bfloat16_stays_when_forced(monkeypatch):
-    """UNSLOTH_CPU_BF16=1 counts bfloat16 as native: nothing is changed."""
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: True)
     layer = types.new_class("Linear4bit", (torch.nn.Linear,))(4, 4, dtype = torch.bfloat16)

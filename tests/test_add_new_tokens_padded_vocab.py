@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Regression for issue 121: add_new_tokens must not shrink a padded embedding (Gemma3: 262208 rows vs 262145 tokens)
-since shrinking silently destroyed trained rows; new rows get the trained mean; ties stay tied; config.vocab_size
-equals the real row count so save and reload round-trip."""
+"""Issue 121: add_new_tokens must not shrink a padded embedding, which destroys trained rows."""
 
 import tempfile
 
@@ -21,8 +19,8 @@ from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
 from unsloth_zoo.tokenizer_utils import add_new_tokens, fix_untrained_tokens
 
-VOCAB_TOK = 100  # real tokens in the tokenizer
-PADDED = 128     # embedding rows shipped by the model (padding = [100, 128))
+VOCAB_TOK = 100
+PADDED = 128     # padding rows are [100, 128)
 
 
 def _build(vocab_tok, padded):
@@ -47,7 +45,7 @@ def test_padded_embedding_preserves_trained_rows_and_places_new_tokens():
     model, tokenizer = _build(VOCAB_TOK, PADDED)
     emb = model.get_input_embeddings().weight
 
-    # Snapshot what the fix must preserve, and mark alignment padding rows [VOCAB_TOK, PADDED) with a sentinel so a new token resolving to one is detectable.
+    # A sentinel in the padding rows exposes a new token resolving to one.
     trained_rows = emb.detach()[:VOCAB_TOK].clone()
     with torch.no_grad():
         emb[VOCAB_TOK:PADDED] = 7.0
@@ -71,10 +69,8 @@ def test_padded_embedding_preserves_trained_rows_and_places_new_tokens():
         row = emb2[tid]
         assert not torch.allclose(row, torch.full_like(row, 7.0)), \
             "new token resolved to a leftover padding row"
-        # Row is real (finite, non-zero), i.e. mean-initialised.
         assert torch.isfinite(row).all() and row.abs().sum() > 0
 
-    # Mean-init touches ONLY the genuinely-new rows; leftover padding beyond the new tokens stays exactly as shipped.
     assert torch.equal(emb2[new_len:PADDED], sentinel_rows[new_len - VOCAB_TOK:]), \
         "alignment padding rows were overwritten"
 
@@ -94,7 +90,6 @@ def test_padded_embedding_preserves_trained_rows_and_places_new_tokens():
 
 
 def test_non_padded_embedding_still_grows_normally():
-    # embedding == tokenizer length: the ordinary case must be unaffected.
     model, tokenizer = _build(VOCAB_TOK, VOCAB_TOK)
     trained_rows = model.get_input_embeddings().weight.detach()[:VOCAB_TOK].clone()
 
@@ -178,14 +173,13 @@ def test_interpolation_token_with_no_pieces_gets_the_trained_mean():
 
 
 class _Processor:
-    """Stands in for a vision processor: no add_tokens, the tokenizer is an attribute."""
 
     def __init__(self, tokenizer):
         self.tokenizer = tokenizer
 
 
 def test_processor_and_composite_config():
-    # Gemma 3 vision loads as a processor + Gemma3Config, whose vocab_size lives on text_config.
+    # Gemma 3 vision loads as a processor; its vocab_size lives on text_config.
     from transformers import Gemma3Config, Gemma3ForConditionalGeneration
 
     _, tokenizer = _build(VOCAB_TOK, PADDED)
@@ -244,7 +238,7 @@ def test_add_new_tokens_to_reward_model(method, rows):
 
 
 def test_a_composite_config_without_tie_word_embeddings_grows_untied():
-    """The top config of Inkling-2 has no `tie_word_embeddings`: adding a token stopped with AttributeError."""
+    """Inkling-2's top config has no tie_word_embeddings."""
     model, tokenizer = _build(VOCAB_TOK, VOCAB_TOK)
     text_config = LlamaConfig(**{**model.config.to_dict(), "tie_word_embeddings": False})
     model = LlamaForCausalLM(text_config).eval()
@@ -276,7 +270,7 @@ def test_a_composite_config_without_tie_word_embeddings_grows_untied():
     (PADDED, PADDED, VOCAB_TOK + 1),
 ])
 def test_unpadded_vocab_size_covers_the_new_token(rows, head_rows, expected):
-    """A stale value reloads a random lm_head (Inkling-2) or cuts off the new token's logit (Inkling)."""
+    """A stale value reloads a random lm_head (Inkling-2) or cuts off the new logit (Inkling)."""
     model, tokenizer = _build(VOCAB_TOK, rows)
     model.config.tie_word_embeddings = False
     model.lm_head = torch.nn.Linear(model.config.hidden_size, head_rows, bias=False)

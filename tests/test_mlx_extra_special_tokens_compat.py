@@ -1,5 +1,4 @@
-# Unsloth Zoo - Utilities for Unsloth
-# Coerce list extra_special_tokens only when transformers would otherwise crash.
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 

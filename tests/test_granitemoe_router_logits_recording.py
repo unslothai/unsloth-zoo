@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Granite MoE CausalLMs return a real router aux loss under output_router_logits=True (transformers 5.x)."""
 
 from __future__ import annotations
 
@@ -40,11 +25,11 @@ _CASES = {
 def _build(config_name):
     config_cls = getattr(transformers, config_name, None)
     if config_cls is None:
-        pytest.skip(f"{config_name} not in this transformers")  # reason: older 5.x ship fewer Granite MoE classes and the patch only touches classes that exist
+        pytest.skip(f"{config_name} not in this transformers")
     kwargs = {**_BASE, **_CASES[config_name]}
     try:
         config = config_cls(**kwargs)
-    except Exception:  # layer_types spelling differs across 5.x
+    except Exception:  # layer_types names differ across 5.x
         kwargs["layer_types"] = ["linear_attention", "full_attention"]
         config = config_cls(**kwargs)
     torch.manual_seed(0)
@@ -55,7 +40,7 @@ def _build(config_name):
 def test_granite_moe_aux_loss_is_a_tensor_added_to_the_loss(config_name):
     patch_granitemoe_router_logits_recording()
     model = _build(config_name)
-    # The inner model reads output_router_logits from the config, which TRL >= 1.7 sets.
+    # The inner model reads the config flag, which TRL >= 1.7 sets.
     model.config.output_router_logits = True
     ids = torch.randint(0, 64, (2, 7))
     with torch.no_grad():

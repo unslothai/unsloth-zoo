@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""NVFP4/MXFP8 packed expert stacks: decode, RTN, forward and dX bitwise vs dense dequantized."""
 
 import copy
 import pickle
@@ -25,8 +24,7 @@ from unsloth_zoo.packed_experts import (
 
 @pytest.fixture(autouse = True)
 def _dequantize_path(monkeypatch):
-    # These pin the dequantize + grouped GEMM path bitwise; the fused decode-in-GEMM path is covered by
-    # test_packed_experts_fused.py.
+    # Pin the dequantize path; test_packed_experts_fused.py covers the fused one.
     monkeypatch.setenv("UNSLOTH_PACKED_EXPERTS_FUSED", "0")
 
 
@@ -36,7 +34,7 @@ _E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
 
 
 def _ref_nvfp4(codes, scales, glob, dtype, multiply = False):
-    # Independent per-element reference: e2m1 * (scale / global) in fp32, one cast; global per (expert, part).
+    # Independent reference: fp32 then one cast; global is per (expert, part).
     codes, scales, glob = codes.cpu(), scales.cpu(), glob.cpu()
     E, N, half = codes.shape
     lut = torch.tensor(_E2M1 + [-v for v in _E2M1])
@@ -75,8 +73,7 @@ def _random_mxfp8(E, N, K, seed = 0, device = "cpu"):
 
 
 def _same_decode(out, want):
-    """bf16/fp32 bitwise; fp16 bitwise with zeros where the reference is zero, sign of zero aside on
-    gfx1151 (ROCm): fused kernels store -0.0 as +0.0 (multiply and fp16 conversion fuse)."""
+    """fp16 ignores the sign of zero: fused kernels on gfx1151 (ROCm) store -0.0 as +0.0."""
     want = want.contiguous()
     if out.dtype == torch.float16:
         nz = want != 0
@@ -88,12 +85,12 @@ def _same_decode(out, want):
 def test_same_decode_rejects_a_wrong_decode():
     want = torch.tensor([0.0, -0.0, 6.1e-05, -3.0, 1.5e-07, 448.0]).to(torch.float16)
     assert _same_decode(want.clone(), want)
-    for i in (2, 3, 4, 5):  # one ulp on a normal / subnormal value, either sign
+    for i in (2, 3, 4, 5):
         for d in (1, -1):
             bad = want.clone().view(torch.int16)
             bad[i] += d
             assert not _same_decode(bad.view(torch.float16), want)
-    assert not _same_decode(-want, want)  # sign of a non-zero value
+    assert not _same_decode(-want, want)
     assert not _same_decode(torch.where(want == 0, torch.tensor(2.0 ** -24, dtype = torch.float16), want), want)
     assert not _same_decode(torch.zeros_like(want), want)
 
@@ -116,7 +113,6 @@ def test_nvfp4_decode_bitwise(device, dtype, parts, multiply):
 
 @needs_cuda
 def test_nvfp4_triton_matches_unsloth_2d_reference():
-    # One expert, one global scale: the 2-D compressed-tensors decode of unsloth (if importable) on the same bytes.
     nvfp4 = pytest.importorskip("unsloth.kernels.nvfp4")
     codes, scales, glob = _random_nvfp4(4, 64, 128, device = "cuda")
     stack = nvfp4_experts_dequantize(codes, scales, glob, torch.bfloat16)
@@ -160,14 +156,12 @@ def test_rtn_quantizers_round_trip(fmt, tol):
     assert tuple(q._original_shape) == tuple(w.shape) == tuple(deq.shape)
     rel = float((deq - w).norm() / w.norm())
     assert rel < tol, rel
-    # Re-quantizing the decoded stack is a fixed point (codes land exactly on the grid).
     if fmt == "mxfp8":
         assert torch.equal(quantize_experts_mxfp8(deq).data, q.data)
 
 
 def test_nvfp4_rtn_picks_nearest_code():
-    # A single block whose values sit on the grid after scaling: RTN must reproduce them exactly.
-    vals = torch.tensor(_E2M1 + [-v for v in _E2M1[1:]] + [0.0], dtype = torch.float32)  # 16 values, max 6
+    vals = torch.tensor(_E2M1 + [-v for v in _E2M1[1:]] + [0.0], dtype = torch.float32)
     w = vals.view(1, 1, 16).repeat(2, 3, 2) * 0.125
     q = quantize_experts_nvfp4(w, torch.float32)
     torch.testing.assert_close(q.dequantize(torch.float32), w, rtol = 0, atol = 0)
@@ -182,7 +176,7 @@ def test_grouped_forward_and_dx_bitwise_vs_dense(fmt, transpose_b, device):
     w = _rtn_stack(E, N, K).to(device)
     param = (quantize_experts_nvfp4 if fmt == "nvfp4" else quantize_experts_mxfp8)(w, dtype)
     dense = param.dequantize(dtype, transpose = False)  # (E, N, K) packed rows
-    weight = dense.transpose(-1, -2) if transpose_b else dense  # what x @ W multiplies
+    weight = dense.transpose(-1, -2) if transpose_b else dense
     in_dim = weight.shape[1]
     counts = torch.tensor([5, 0, 7, 3], device = device)
     x = torch.randn((int(counts.sum()), in_dim), device = device, dtype = dtype, requires_grad = True)
@@ -190,7 +184,6 @@ def test_grouped_forward_and_dx_bitwise_vs_dense(fmt, transpose_b, device):
     out = packed_expert_grouped_linear(x, param, counts, transpose_b)
     from unsloth_zoo.mxfp4_stacked_experts import _grouped_mm
     offsets = torch.cumsum(counts, 0, dtype = torch.int32)
-    # The 16-bit path multiplies the module's (E, N, K) stack through a transposed view: same layout here.
     ref = _grouped_mm(x2, weight, offsets)
     assert torch.equal(out, ref)
     g = torch.randn_like(out)
@@ -217,7 +210,7 @@ def test_grouped_multi_chunk_matches_single_chunk(monkeypatch):
 def test_param_contract_device_copy_pickle():
     param = quantize_experts_nvfp4(_rtn_stack(2, 32, 32), torch.bfloat16, transposed = True)
     assert tuple(param._original_shape) == (2, 32, 32) and param.packed_transposed
-    assert param.to(torch.float16) is param  # a dtype cast never touches the packed bytes
+    assert param.to(torch.float16) is param
     clone = copy.deepcopy(param)
     assert type(clone) is Nvfp4ExpertParam and torch.equal(clone.data, param.data)
     assert clone.packed_scales.data_ptr() != param.packed_scales.data_ptr()
@@ -285,7 +278,7 @@ def test_compiled_caller_traces_one_opaque_op(fmt):
 
 
 def test_accelerate_style_rebuild_keeps_the_scales():
-    # accelerate's set_module_tensor_to_device: param_cls(value.to(device), requires_grad = old.requires_grad)
+    # accelerate rebuilds params as param_cls(value.to(device), requires_grad=...).
     for quantize in (quantize_experts_nvfp4, quantize_experts_mxfp8):
         param = quantize(_rtn_stack(2, 32, 64), torch.bfloat16)
         rebuilt = type(param)(param.to("cpu"), requires_grad = False)

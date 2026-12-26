@@ -1,31 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Compilable Sinkhorn-Knopp for the DeepSeek-V4 / V4.1 and GLM-5.3-Flash mHC mixers (see `mhc_fast_mode`).
-
-`unsloth_sinkhorn_knopp` unrolls each token's n x n matrix into n * n pointwise tensors so Inductor
-fuses the chain instead of emitting one reduction kernel per normalisation. Its backward
-recomputes the iterates and uses `gx = (gy - sum(gy * y)) / d` per step (no `x / d / d` term).
-Eager runs transformers' own loop, so it stays bitwise identical to the stock module.
-
-`unsloth_mhc_projection` replaces the mixer's FP32 norm + projection outside torch.compile: plain
-autograd keeps the FP32 upcast of the `[tokens, hc_mult * hidden]` input for backward (twice the
-bytes of the bf16 streams, per mixer site); this saves only the bf16 input and reruns the cast,
-norm and projection in backward, bitwise identical. Compiled blocks keep the stock math.
-"""
+"""Compilable Sinkhorn-Knopp and projection for the DeepSeek-V4 / V4.1 and GLM-5.3-Flash mHC mixers."""
 
 import os
 
@@ -59,9 +35,7 @@ def _torch_at_least(major, minor):
 
 
 def mhc_fast_mode():
-    """`UNSLOTH_DSV4_MHC_FAST`: `0` eager, `stock` compile as is, `unrolled` via `unsloth_sinkhorn_knopp`
-    (slower to compile, not run-to-run reproducible without TORCHINDUCTOR_DETERMINISTIC=1).
-    Unset: `stock` on torch >= 2.13 (checked finite there), else eager."""
+    """`unrolled` is not run-to-run reproducible without TORCHINDUCTOR_DETERMINISTIC=1."""
     value = os.environ.get("UNSLOTH_DSV4_MHC_FAST", "").strip().lower()
     if value in ("0", "false", "off", "no", "eager"):
         return None
@@ -92,7 +66,7 @@ MHC_PROJECTION_REPLACEMENT = (
     "        )\n"
 )
 
-# transformers 5.21+ layout of the same projection (view instead of flatten, one statement per step).
+# transformers 5.21+ layout of the projection.
 MHC_PROJECTION_SOURCE_VIEW = (
     "        flattened = hidden_streams.view(batch_size, seq_len, -1).float()\n"
     "        flattened = self.input_norm(flattened)\n"
@@ -102,7 +76,7 @@ MHC_PROJECTION_SOURCE_VIEW = (
     "        pre_w, post_w, comb_w = flattened.split([hc, hc, hc * hc], dim=-1)\n"
 )
 
-# transformers 5.27 layout: the view layout with its comments reworded.
+# transformers 5.27 layout of the projection.
 MHC_PROJECTION_SOURCE_VIEW_527 = (
     "        flattened = hidden_streams.view(batch_size, seq_len, -1).float()\n"
     "        flattened = self.input_norm(flattened)\n"
@@ -281,7 +255,7 @@ class _SinkhornKnopp(torch.autograd.Function):
 
 
 def unsloth_sinkhorn_knopp(comb, iters, eps):
-    """transformers' Sinkhorn-Knopp schedule; the unrolled chain only under torch.compile for square n <= 8."""
+    """The chain is unrolled only under torch.compile for square n <= 8."""
     n = comb.shape[-1]
     if (
         torch.compiler.is_compiling()

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 import sys
 import textwrap
 import importlib.util
@@ -15,7 +16,6 @@ def _load_llama_cpp_module():
 
 
 def test_converter_is_parsed_not_imported(tmp_path):
-    """The converter is AST-parsed, not imported, so unresolvable sibling imports and top-level side effects never run; architectures are still read."""
     llama_cpp = _load_llama_cpp_module()
     marker = tmp_path / "executed"
     source = textwrap.dedent(

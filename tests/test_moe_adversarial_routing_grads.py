@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import zlib
 
@@ -85,7 +72,6 @@ class GptOssExperts(nn.Module):
 
 
 def _expert_fp64(gptoss, p, e, h, lora):
-    """One expert on fp64 rows h: HF eager semantics per layout, plus the expert LoRA."""
     mm1 = h @ (p["gate_up_proj"][e] if gptoss else p["gate_up_proj"][e].t())
     if lora is not None:
         mm1 = mm1 + SCALE * (h @ lora[0][e]) @ lora[1][e]
@@ -176,7 +162,7 @@ ROUTINGS = [
 
 
 def _grouped_on_cpu(monkeypatch):
-    # No torch._grouped_mm verdict on CPU: run forward_native_grouped_mm over its per-group fallback (_ManualGroupedMM).
+    # No torch._grouped_mm verdict on CPU, so force its per-group fallback (_ManualGroupedMM).
     monkeypatch.setattr(MU, "_GROUPED_MM_RUNTIME_LATCHED", [True])
 
 
@@ -224,8 +210,7 @@ def _setup(device, monkeypatch, backend):
     if extra == "cpu_latch" and device == "cpu":
         _grouped_on_cpu(monkeypatch)
     if backend == "grouped_recompute":
-        # _base_is_recomputable also needs torch._grouped_mm (absent on CPU and T4); waive only that check, and
-        # count the recompute backward so a silent fallback to the pinned path fails.
+        # Waive only the torch._grouped_mm check (absent on CPU and T4); count backwards to catch fallback.
         plain_recomputable, plain_backward = MU._base_is_recomputable, MU._GroupedMMRecompute.backward
 
         def recomputable(source):
@@ -239,7 +224,7 @@ def _setup(device, monkeypatch, backend):
         monkeypatch.setattr(MU, "_base_is_recomputable", recomputable)
         monkeypatch.setattr(MU._GroupedMMRecompute, "backward", staticmethod(backward))
     if extra == "det_gather":
-        # gather_routed_rows takes _RoutedRowGather only under torch.compile; force it eagerly so its backward runs.
+        # gather_routed_rows uses _RoutedRowGather only under torch.compile, so force it eagerly.
         plain = MU.gather_routed_rows
 
         def gather(hidden_states, sorted_indices, top_k):
@@ -261,7 +246,7 @@ ENGAGED = {}
 
 
 def _engaged(monkeypatch, backend, fwd):
-    """Counts calls into the named kernel, so a path that silently declines is not reported as run."""
+    """Counts kernel calls so a path that silently declines is not reported as run."""
     ENGAGED.clear()
 
     def count(module, name, key):
@@ -289,7 +274,7 @@ def _require_engaged(backend, mode = "lora"):
         if not ENGAGED.get("triton"):
             pytest.skip(f"{backend}: the Triton kernel declined on this card (not run)")
     if backend == "grouped_triton":
-        # The fold defaults on, so this case pins it off to keep the separated LoRA backward covered.
+        # The fold defaults on, so this case pins it off to cover the separated LoRA backward.
         from unsloth_zoo.temporary_patches import moe_lora_fold as LF
         assert not (LF.LORA_FOLD_STATS.get("fold") or LF.LORA_FOLD_STATS.get("accumulate")), LF.LORA_FOLD_STATS
     if backend == "grouped_triton_fold":
@@ -322,12 +307,12 @@ def _rel(a, ref):
 
 def _check(device, monkeypatch, backend, layout, mode, routing, dtype, tol):
     fwd = _setup(device, monkeypatch, backend)
-    # crc32, not hash(): str hashing is salted per process, so hash() would change the data every run.
+    # crc32, not hash(): str hashing is salted per process.
     g = torch.Generator().manual_seed(zlib.crc32(f"{layout}/{mode}/{routing}".encode()) % 1000)
     global H, I
     dims = (H, I)
     if BACKENDS[backend][4] == "big_dims":
-        # The Triton grouped GEMM tiles need hidden / intermediate sizes of at least one tile.
+        # The Triton grouped GEMM needs hidden and intermediate sizes of at least one tile.
         H, I = 128, 64
     try:
         T = 1 if routing == "single_token" else 37
@@ -345,7 +330,7 @@ def _check(device, monkeypatch, backend, layout, mode, routing, dtype, tol):
                 torch.randn(E, R, H, generator = g) * 0.5,
             ]
         gy = torch.randn(T, H, generator = g)
-        # The oracle reads the module's own (rounded) weights, so only the kernel's arithmetic differs.
+        # The oracle reads the module's rounded weights, so only the kernel's arithmetic differs.
         ref = _oracle(mod, x0.to(dtype), idx, w0.to(dtype), lora0, gy)
         got = _run(fwd, mod, x0.to(device), idx.to(device), w0.to(device),
                    None if lora0 is None else [p.to(device) for p in lora0], gy, dtype)

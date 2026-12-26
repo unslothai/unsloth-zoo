@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""compile_tile: a tile body is fully compiled or eager, and its recompute takes its forward's side (qwen3_moe CheckpointError)."""
 
 import copy
 import os
@@ -30,7 +15,6 @@ from unsloth_zoo import sequence_tiling as ST  # noqa: E402
 
 
 class _BreakingMLP(GatedMLP):
-    """Graph break mid-body, like a PEFT ParamWrapper."""
 
     def forward(self, x):
         torch._dynamo.graph_break()
@@ -38,7 +22,7 @@ class _BreakingMLP(GatedMLP):
 
 
 def _trace_saves(monkeypatch):
-    """Per checkpoint frame: (frame, forward packs, recompute packs), each True if packed by an AOT graph."""
+    """In each pack list, True means an AOT graph packed it."""
     import traceback
     frames = []
 
@@ -129,7 +113,6 @@ def test_a_body_that_traces_whole_stays_one_compiled_graph(monkeypatch):
 
 
 def test_a_checkpointed_tile_keeps_its_side_when_the_body_falls_back_later(monkeypatch):
-    # A later compile failure turns the body eager; already-compiled forwards still recompute compiled.
     monkeypatch.setenv("UNSLOTH_TILED_COMPILE", "compile_tile")
     torch._dynamo.reset()
     ST._COMPILED_TILES.clear()
@@ -155,7 +138,6 @@ def test_a_checkpointed_tile_keeps_its_side_when_the_body_falls_back_later(monke
 
 
 class _InlineFlagMLP(GatedMLP):
-    """Branches on UNSLOTH_DECODE_COMPILE like the bnb 4-bit expert forwards."""
 
     def forward(self, x):
         from unsloth_zoo.temporary_patches.utils import UNSLOTH_DECODE_COMPILE
@@ -165,7 +147,7 @@ class _InlineFlagMLP(GatedMLP):
 
 
 def test_a_tile_checkpointed_inside_a_block_recomputes_with_the_blocks_inline_flag():
-    # Recompute runs after the block reset the flag; unpinned it took the other branch (OLMoE-1B-7B 4-bit CheckpointError).
+    # Recompute runs after the block reset the flag, so the flag must be pinned.
     from unsloth_zoo.temporary_patches.utils import UNSLOTH_DECODE_COMPILE
     torch.manual_seed(0)
     mlp = _InlineFlagMLP()
@@ -190,7 +172,7 @@ _CHURN = [0]
 
 
 class _GuardChurnMLP(GatedMLP):
-    """Reads a global Dynamo guards on: every new value recompiles the tile frame."""
+    """Reads a Dynamo-guarded global: each new value recompiles the tile frame."""
 
     def forward(self, x):
         return super().forward(x) * (1.0 + 0.0 * _CHURN[0])
@@ -198,7 +180,7 @@ class _GuardChurnMLP(GatedMLP):
 
 @pytest.mark.parametrize("train", [True, False])
 def test_a_tile_frame_past_the_recompile_limit_runs_eager(monkeypatch, train):
-    # fullgraph=True raises FailOnRecompileLimitHit (not a TorchDynamoException); the tile must run eagerly.
+    # fullgraph=True raises FailOnRecompileLimitHit, not a TorchDynamoException.
     monkeypatch.setenv("UNSLOTH_TILED_COMPILE", "compile_tile")
     limit = "recompile_limit" if "recompile_limit" in torch._dynamo.config._config else "cache_size_limit"  # torch 2.6
     with torch._dynamo.config.patch(**{limit: 2}):
@@ -232,7 +214,6 @@ def _past_the_recompile_limit(train):
 
 
 class _RefuseTemporaryPatches:
-    """A meta path finder recording (and refusing) any import of unsloth_zoo.temporary_patches.*."""
 
     def __init__(self):
         self.seen = []
@@ -245,7 +226,7 @@ class _RefuseTemporaryPatches:
 
 
 def test_a_tile_does_not_import_temporary_patches(monkeypatch):
-    # Importing temporary_patches mid-tile patches between forward and recompute: CheckpointError on CPU.
+    # Importing temporary_patches mid-tile patches between forward and recompute: CheckpointError
     for name in [m for m in sys.modules if m.startswith("unsloth_zoo.temporary_patches")]:
         monkeypatch.delitem(sys.modules, name)
     finder = _RefuseTemporaryPatches()

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""FP8 / bnb 4-bit experts train as W8A16 / W4A16, never in a float32 activation's dtype."""
 
 import pytest
 import torch
@@ -32,8 +17,7 @@ needs_cuda_bf16 = pytest.mark.skipif(
 
 @pytest.fixture(autouse = True)
 def _native_bf16_cpu():
-    # The 16-bit contract as on a CPU with native bf16; one without it computes in float32
-    # (test_moe_cpu_float32_experts.py). moe_utils holds this list itself: set and restore it in place.
+    # Forces native-bf16 CPU behaviour; moe_utils holds this list too, so mutate it in place.
     cached = packed_experts.CPU_BF16_NATIVE[0]
     packed_experts.CPU_BF16_NATIVE[0] = True
     yield
@@ -90,7 +74,7 @@ def _fp8_experts(device):
 
 def _run_fp8(device, monkeypatch, backend, autocast, fused = "0"):
     monkeypatch.setenv("UNSLOTH_MOE_BACKEND", backend)
-    # "0": the whole-stack dequant path these checks spy on; "auto": the W8A16 grouped GEMM where it engages.
+    # FP8_FUSED "0" is the dequant path spied on here; "auto" uses the W8A16 grouped GEMM where it engages.
     monkeypatch.setenv("UNSLOTH_MOE_FP8_FUSED", fused)
     # select_moe_backend is lru_cached.
     moe_utils.select_moe_backend.cache_clear()
@@ -141,7 +125,7 @@ def _run_fp8_checks(device, monkeypatch, autocast):
 
 @pytest.mark.parametrize("autocast", [True, False])
 def test_fp8_experts_dequantize_to_bf16_for_float32_activations_cpu(monkeypatch, autocast):
-    # The Triton dequant needs a GPU driver; the vectorized torch dequant is the CPU path.
+    # The Triton dequant needs a GPU driver; CPU uses the vectorized torch dequant.
     monkeypatch.setattr(moe_utils_fp8, "_dequantize_full_expert_weights_unsloth", lambda *a, **k: None)
     _run_fp8("cpu", monkeypatch, "native_torch", autocast)
 
@@ -154,8 +138,7 @@ def test_fp8_experts_take_the_fused_gemm_in_bf16_for_float32_activations(monkeyp
 
 
 def _grouped_product_dtypes(monkeypatch, triton):
-    """The operand dtypes of every grouped product, whichever kernel runs it. triton: "0" keeps torch._grouped_mm, "1" asks for
-    Unsloth's Triton kernel."""
+    """triton "0" keeps torch._grouped_mm; "1" asks for Unsloth's Triton kernel."""
     from unsloth_zoo.temporary_patches import moe_grouped_fp16
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", triton)
     moe_grouped_fp16.triton_grouped_available(torch.device("cuda", torch.cuda.current_device()))     # its self-check runs fp16 too
@@ -270,7 +253,7 @@ def test_qwen4_exp_ple_keeps_bf16_under_cuda_autocast():
 @needs_cuda_bf16
 @pytest.mark.parametrize("triton", ["0", "1"])
 def test_half_stack_float32_activation_keeps_the_stack_dtype(monkeypatch, triton):
-    # Plain half stacks are not cast by the provider: fp16 weights under bf16 autocast need fp16 inputs.
+    # Plain half stacks are not cast: fp16 weights under bf16 autocast need fp16 inputs.
     if not moe_utils._check_torch_grouped_mm_supported():
         pytest.skip(reason = "torch._grouped_mm needs sm >= 8.0 and torch >= 2.8")
     from transformers import Qwen3MoeConfig
