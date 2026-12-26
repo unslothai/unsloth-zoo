@@ -31,6 +31,7 @@ import datasets
 import re
 
 from .log import logger
+from . import rocm_gemm_tables
 from ._gc_passes import collect_garbage
 
 __all__ = [
@@ -990,6 +991,9 @@ def patch_tokenizer(model, tokenizer):
         Fixes https://github.com/unslothai/unsloth/issues/5
     """
     # All Unsloth Zoo code licensed under LGPLv3
+    # Every loader ends here, with the model on its card (see rocm_gemm_tables.py: nothing to do on other cards).
+    if model is not None:
+        rocm_gemm_tables.settle(torch, model)
 
     # Guard against None tokenizer (e.g., some VLM processors without tokenizer)
     if tokenizer is None:

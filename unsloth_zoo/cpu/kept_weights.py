@@ -29,7 +29,8 @@ import torch
 import torch.nn.functional as F
 
 from .dense_decode import (
-    _COMPUTE_DTYPES, _TRAINING_BYTES, _autocast_dtype, _decode, _is_current, _kept_room, _key, _kind, _packed, release_kept_packs,
+    _COMPUTE_DTYPES, _TRAINING, _TRAINING_BYTES, _autocast_dtype, _decode, _is_current, _kept_room, _key, _kind, _packed,
+    release_answer_weights, release_kept_packs,
 )
 
 __all__ = ["kept_training_weights", "ENGAGED"]
@@ -178,6 +179,8 @@ class kept_training_weights:
                 _drop(kept)
 
     def __enter__(self):
+        release_answer_weights()
+        _TRAINING[0] += 1
         if isinstance(self.model, torch.nn.Module):
             for module in self.model.modules():
                 kind = _kind(module)
@@ -193,6 +196,7 @@ class kept_training_weights:
         return self
 
     def __exit__(self, *exc):
+        _TRAINING[0] -= 1
         self._room.close()
         from .runtime import kept_beside_steps
         kept_beside_steps.reset()
