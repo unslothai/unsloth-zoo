@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""patch_torch_compile lets compiled graphs holding a custom autograd.Function use the AOTAutograd
-cache: a second process hits it, and editing the Function's backward between processes misses and
-runs the new backward. A user's TORCHINDUCTOR_AUTOGRAD_CACHE_ALLOW_CUSTOM_AUTOGRAD=0 keeps it off."""
+"""A user's TORCHINDUCTOR_AUTOGRAD_CACHE_ALLOW_CUSTOM_AUTOGRAD=0 must keep the cache off."""
 
 import json
 import os
@@ -85,7 +83,6 @@ def test_custom_function_graph_is_cached_and_edit_misses(tmp_path):
     assert cold["aot"].get("autograd_cache_bypass", 0) == 0, cold
     warm = _run(tmp_path, 1.0)
     assert warm["grad_ok"] and warm["aot"].get("autograd_cache_hit", 0) == 1, warm
-    # The edited backward must not be served from the warm cache.
     edited = _run(tmp_path, 3.0)
     assert edited["grad_ok"], edited
     assert edited["aot"].get("autograd_cache_hit", 0) == 0, edited

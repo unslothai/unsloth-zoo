@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 import concurrent.futures
 import contextlib
 import contextvars
@@ -14,7 +15,7 @@ import weakref
 from dataclasses import make_dataclass
 import pytest
 
-# Logic tests, but some cross into mlx.core and mlx_vlm, so off Apple Silicon they run against the torch-backed shim.
+# Some tests import mlx.core and mlx_vlm, so without MLX they use the torch shim.
 if importlib.util.find_spec("mlx") is None:
     from mlx_simulation import simulate_mlx_on_torch
     simulate_mlx_on_torch()
@@ -31,8 +32,7 @@ from unsloth_zoo.mlx.generate import (  # noqa: E402
 
 @pytest.fixture(autouse = True)
 def _no_simulated_mlx_vlm_model_module_outlives_its_test():
-    """A leftover mlx_vlm.models.* placeholder in sys.modules makes later probes see shims, not
-    classes; skip the test under the shim or import through monkeypatch.setitem."""
+    """A leftover shim mlx_vlm.models.* in sys.modules breaks later probes; use monkeypatch.setitem."""
     before = set(sys.modules)
     yield
     leaked = sorted(
@@ -177,7 +177,7 @@ def test_a_batch_generators_model_scopes_each_forward_by_its_tokens_per_row():
     rows = lambda width: types.SimpleNamespace(shape = (32, width))
     assert model(rows(1), cache = None) == "logits"
     model(rows(7), cache = None)
-    model(rows(0), inputs_embeds = rows(1))   # image features spliced in: more positions than ids
+    model(rows(0), inputs_embeds = rows(1))
     assert model.fused_greedy_decode(rows(1), cache = None) == "tokens"
     assert model.speculative_argmax_from_hidden(rows(1)) == "argmax"
     assert seen == [True, False, True, True, True] and model.make_cache() == "cache"
@@ -262,7 +262,6 @@ def _fake_stream_module(monkeypatch, name, stream):
     monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(generation_stream=stream))
 
 def test_the_speculative_decoding_stream_is_drained_too(monkeypatch):
-    # Created on import and never routed through wired_limit: nothing else drains it.
     events = _record_cache_calls(monkeypatch)
     _fake_stream_module(monkeypatch, "mlx_vlm.speculative.common", "stream<speculative>")
 
@@ -384,7 +383,7 @@ def test_adapter_removes_stop_matches_and_closes_on_failure():
         adapter.defaults = GenerationDefaults(stop_token_ids=chosen)
         _results(adapter.stream([GenerationRequest(prompt_token_ids=[9])]))
         assert Generator.instances[-1].kwargs["stop_tokens"] == stops
-        assert "prefill_step_size" not in Generator.instances[-1].kwargs  # the runtime's own step
+        assert "prefill_step_size" not in Generator.instances[-1].kwargs
     assert GenerationDefaults(256, SamplingParams(), (), 2, 3, 16).max_kv_size == 16
     for bad in ([True], [-1], [1.5]):
         with pytest.raises(ValueError, match="non-negative integer"):
@@ -418,7 +417,7 @@ def test_token_ids_only_rows_skip_text_and_host_reads_and_keep_logprobs_on_devic
     monkeypatch.setattr(engine, "_sampled_logprob", lambda _: pytest.fail("read on the host"))
     monkeypatch.setattr(_CharTokenizer, "detokenizer", property(lambda _: pytest.fail("detokenized")))
     ids_only = rows(token_ids_only=True, logprob_arrays=True)
-    for scale, (ids, text) in enumerate(zip(ids_only, plain), 1):  # each row its own log-probs, a stopping id's too
+    for scale, (ids, text) in enumerate(zip(ids_only, plain), 1):
         assert (ids.token_ids, ids.text, ids.logprobs, len(text.logprobs), ids.logprob_array.tolist()) == (text.token_ids, "", [], 3 - (finish == "stop"), pytest.approx([-0.1 * scale, -0.2 * scale, -0.3 * scale]))  # noqa: E501
     with pytest.raises(ValueError, match="token_ids_only"): GenerationDefaults(token_ids_only=True, stop_strings=("x",))  # noqa: E701
 
@@ -455,7 +454,7 @@ def test_generation_mode_releases_lock_when_limit_restore_raises(monkeypatch):
     model.named_modules = lambda: [("", model)]
     model.eval = lambda: setattr(model, "training", False)
 
-    # Patch the loaded module: a string target reimports unsloth_zoo, whose install guard fires on a CPU checkout without the unsloth package.
+    # A string target reimports unsloth_zoo, whose install guard fires without the unsloth package.
     from unsloth_zoo.mlx import generate as generate_module
     monkeypatch.setattr(generate_module, "_snapshot_metal_limits", lambda: {"memory": 1})
     monkeypatch.setattr(
@@ -498,7 +497,6 @@ def test_fast_generate_binds_text_and_vision_models_and_maps_shared_controls(mon
     # A vLLM prompt dict iterates to its keys, so it must be refused by type.
     with pytest.raises(TypeError, match="not vLLM prompt dicts"):
         model.fast_generate({"prompt": "hi", "multi_modal_data": {}})
-    # KV-cache quantisation is never forwarded, so it is not a parameter.
     for control in ("kv_bits", "kv_group_size"):
         with pytest.raises(TypeError):
             model.fast_generate(["one"], **{control: 4})
@@ -524,7 +522,6 @@ def _wired_ctx(order):
 
 
 def _vlm_stub(*, events):
-    """BatchGenerator stand-in: GenerationBatch.Response carries a scalar token_logprob."""
     class _Response:
         __dataclass_fields__ = dict.fromkeys(("uid", "token", "finish_reason", "token_logprob"))
         def __init__(self, uid, token, finish_reason):
@@ -578,7 +575,6 @@ def test_inverted_batch_sizes_are_rejected_for_vision_but_kept_for_text():
 
 
 def test_vlm_requests_accept_stop_strings():
-    # Reinstating the old blanket rejection left every _drive-level test green.
     from unsloth_zoo.mlx.generate import _validate_vlm_requests
     assert _validate_vlm_requests([GenerationRequest(prompt="a")],
                                   GenerationDefaults(stop_strings=("STOP",)))
@@ -593,19 +589,16 @@ def test_vlm_requests_reject_token_ids_with_media_and_unsupported_controls():
         (GenerationRequest(prompt="a", vision_inputs={}), GenerationDefaults(), "given as prompt_token_ids"),
         (GenerationRequest(prompt=""), GenerationDefaults(), "must not be empty"),
         (GenerationRequest(prompt="a"), GenerationDefaults(max_kv_size=64), "max_kv_size is not supported"),
-        # Settings that mlx-vlm would drop rather than apply are refused: an inert start or bogus scheme, a group size
-        # on a turboquant cache, an explicit scheme that fractional bits override.
+        # Settings mlx-vlm would silently drop are refused.
         *((GenerationRequest(prompt="a"), GenerationDefaults(**kw), f"{name} would be dropped")
           for kw, name in (({"kv_bits": 4, "quantized_kv_start": 100}, "quantized_kv_start"), ({"kv_bits": 4, "kv_quant_scheme": "bogus"}, "kv_quant_scheme"), ({"kv_bits": 4, "kv_quant_scheme": "turboquant", "kv_group_size": 32}, "kv_group_size"), ({"kv_bits": 4.5, "kv_quant_scheme": "uniform"}, "kv_quant_scheme"))))  # noqa: E501
     for request, defaults, message in cases:
         with pytest.raises(ValueError, match=message):
             _validate_vlm_requests([request], defaults)
-    # Forwarded, not refused: mlx-vlm's cache builder applies these.
     accepted = ({"kv_group_size": 32}, {"kv_quant_scheme": "uniform"}, {"kv_quant_scheme": "turboquant"}, {"kv_bits": 4.5}, {"kv_bits": 4.5, "quantized_kv_start": 9})  # noqa: E501
     assert all(_validate_vlm_requests([GenerationRequest(prompt="a")], GenerationDefaults(**{"kv_bits": 4, **kw})) for kw in accepted)  # noqa: E501
-    # Path images normalize to str once: mlx-vlm's loader opens only str, and grouping and preprocessing must see the same value.
+    # mlx-vlm's loader opens only str, so path images are normalized once.
     assert _validate_vlm_requests([GenerationRequest(prompt="a", image=pathlib.Path("/tmp/i.png"))], GenerationDefaults())[0].image == "/tmp/i.png"  # noqa: E501
-    # A prepared prompt (generate_batch / stream_batch) groups only with rows its vision inputs concatenate with.
     import numpy as np
     from dataclasses import replace
     from unsloth_zoo.mlx.generate import _VLMBatchAdapter, _stream_batch
@@ -656,7 +649,7 @@ def test_a_text_row_hears_each_prompt_chunk_past_what_it_did_not_hear_prefilled(
     with pytest.raises(TypeError, match="must be callable"):
         GenerationRequest(prompt="a", prompt_progress=object())
 
-    class Generator(_OpenBatchGenerator):  # mlx-lm: chunks of 2 over all but the last token, then the split
+    class Generator(_OpenBatchGenerator):
         def insert(self, prompts, max_tokens=None, samplers=None, logits_processors=None, caches=None, all_tokens=None):
             uids = super().insert(prompts, max_tokens, samplers, logits_processors)
             self.prompts = {**getattr(self, "prompts", {}), **{uid: [0, len(ids)] for uid, ids in zip(uids, prompts)}}
@@ -708,7 +701,7 @@ def test_a_text_row_hears_each_prompt_chunk_past_what_it_did_not_hear_prefilled(
     _report_row_prefill(rows, _queued_row_prefill(rows, None, [batch, batch]))
     _report_row_prefill(rows, _queued_row_prefill(rows, None, [batch]))
     batch._unsloth_prefilled = 6
-    queued, batch._unsloth_prefilled = _queued_row_prefill(rows, None, [batch]), 4   # rolled back before its report
+    queued, batch._unsloth_prefilled = _queued_row_prefill(rows, None, [batch]), 4
     _report_row_prefill(rows, queued)
     assert heard[5] == heard[7] == [(4, 9, 2)] and 3 not in heard
     assert _queued_row_prefill(rows, None, [types.SimpleNamespace(uids=[5], prompt_cache=[])]) == ()
@@ -716,7 +709,6 @@ def test_a_text_row_hears_each_prompt_chunk_past_what_it_did_not_hear_prefilled(
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert failing(1, 2, 0) is False and failing.callback is None
-    # A row's callback holds its stream weakly, so dropping the stream releases it (and its lock) at once.
     dropped = _open_stream(monkeypatch, max_tokens=2)
     dropped.add(GenerationRequest(prompt_token_ids=[9], prompt_progress=print))
     ref = weakref.ref(dropped)
@@ -733,7 +725,7 @@ def test_a_text_row_hears_each_prompt_chunk_past_what_it_did_not_hear_prefilled(
 def test_a_prefill_bar_tells_the_open_callback_each_chunk(monkeypatch):
     from unsloth_zoo.mlx import generate
 
-    class Bar:  # the tqdm surface generate_step uses
+    class Bar:
         def __init__(self, *args, **kwargs): self.n = 0
         def __enter__(self): return self
         def __exit__(self, *exc): return False
@@ -756,7 +748,7 @@ def test_a_prefill_bar_tells_the_open_callback_each_chunk(monkeypatch):
     with generate.vlm_prefill_progress(print):
         assert module.tqdm is installed
 
-    def held(sink=heard):  # a reply generator closed from another context than the one that opened it
+    def held(sink=heard):
         with generate.vlm_prefill_progress(lambda *progress: sink.append(progress)):
             yield
     opened, reply = contextvars.copy_context(), held()
@@ -773,7 +765,7 @@ def test_a_prefill_bar_tells_the_open_callback_each_chunk(monkeypatch):
             bar.update(1)
         assert prefill() == 9 and outer == [(4, 10), (9, 10)] and heard[2:] == [(1, 10)]
     inner = []
-    first, second = held(), held(inner)  # closed out of order in one context
+    first, second = held(), held(inner)
     next(first), next(second), first.close()
     assert prefill() == 9 and inner == [(4, 10), (9, 10)] and len(heard) == 3
     second.close()
@@ -782,7 +774,7 @@ def test_a_prefill_bar_tells_the_open_callback_each_chunk(monkeypatch):
         opened.run(next, reply)
         contextvars.copy_context().run(reply.close)
     assert opened.run(generate._PREFILL_PROGRESS.get)[1] is None
-    replies = [held() for _ in range(4)]  # each opened before the one before it closes
+    replies = [held() for _ in range(4)]
     for previous, reply in zip([None, *replies], replies):
         opened.run(next, reply)
         if previous is not None:
@@ -815,7 +807,6 @@ def test_vlm_adapter_drives_the_generator_until_every_row_finishes():
 
 
 def test_vlm_adapter_isolates_detokenizers_and_reads_scalar_logprobs():
-    # A shared-detokenizer processor must not interleave sequences into one buffer.
     from unsloth_zoo.mlx.generate import _VLMBatchAdapter
     class SharedDetokenizerTokenizer(_CharTokenizer):
         def __init__(self):
@@ -831,7 +822,6 @@ def test_vlm_adapter_isolates_detokenizers_and_reads_scalar_logprobs():
         [(0, 1, None), (1, 4, None)], [(0, 3, "stop"), (1, 3, "stop")]])(
         object(), object())
     results = _results(adapter._drive(generator, [0, 1], [0, 1], prompt_token_count=37))
-    # Distinct buffers: a shared one concatenates both sequences into the first.
     assert [(r.token_ids, r.text) for r in results] == [
         ([1], "hello "), ([4], "tailSTOPsuffix")] and results[0].logprobs == [-0.5]
     assert [r.prompt_token_count for r in results] == [37, 37]
@@ -862,7 +852,7 @@ def test_vlm_rows_given_one_prompt_embed_it_once_and_fan_it_out(monkeypatch):
     assert seen["embed"] == ([[1, 2], [1, 2]], [[7, 7], [8, 8]]) and seen["insert"][0] == [[1, 2]] * 3
     assert seen["insert"][1] == [{"row": 0}, {"row": 1}, {"row": 0}] and seen["insert"][1][0] is not seen["insert"][1][2]
     assert seen["ctor"]["compute_logprobs"] is False and seen["sampler"]._warp is warp and seen["sampler"]._keys is not None
-    seen["sampler"]._keys.draw = lambda uids, logprobs: (uids, logprobs)  # the keyed draw itself is covered on Metal
+    seen["sampler"]._keys.draw = lambda uids, logprobs: (uids, logprobs)
     uids, drawn = seen["sampler"](np.zeros((3, 4)))
     assert uids == [0, 1, 2] and (drawn == 1).all()
 
@@ -910,20 +900,15 @@ def test_vlm_run_chunk_builds_the_generator_after_embeddings():
     assert order == ["wired", "embed", "policy", "construct"]
     assert seen["policy"]["prefill_kwargs"]["inputs_embeds"] == "E"
     assert seen["kwargs"]["extra"] == "D"
-    # A None embedding field must not overwrite a valid preprocessing value.
     assert seen["kwargs"]["position_ids"] == "P"
-    # The KV-quant controls reach the constructor that builds the cache, turboquant from token one.
     assert [seen["ctor"][n] for n in ("kv_bits", "kv_quant_scheme", "quantized_kv_start")] == [4, "turboquant", 0]
-    # Per-row keeps configured sizes; EOS stays with the processor.
     assert (seen["ctor"]["prefill_batch_size"], seen["ctor"]["completion_batch_size"]) == (8, 32)
     assert "stop_tokens" not in seen["ctor"]
     assert [seen["stops"](token) for token in (3, 5)] == [False, True] and adapter.processor.tokenizer.stopping_criteria(3)
     assert seen["ctor"]["prefill_step_size"] == 8192
-    # A model that must not chunk its prefill still prefills whole.
     adapter._chunked_prefill_kwargs = lambda **kw: {"prefill_step_size": None}
     list(adapter._run_chunk([GenerationRequest(prompt = "p")] * 2, [0, 1]))
     assert seen["ctor"]["prefill_step_size"] is None
-    # A prepared chunk prefills its own ids and vision inputs, never re-encoded.
     import numpy as np
     adapter.prepare_inputs = None
     adapter.model.get_input_embeddings = lambda ids, pixels, mask, **k: (seen.update(embed=(ids.tolist(), pixels.tolist(), mask.tolist(), k)), embeds)[1]
@@ -981,8 +966,7 @@ def test_vlm_images_are_decoded_once_and_flow_to_preprocessing():
 
 
 def test_vlm_adapter_initializes_against_newer_module_layout(monkeypatch):
-    # Newer layout: the package re-exports BatchGenerator while helpers and the event class live on the defining module;
-    # __getattr__ delegation is omitted so only that binding is proven.
+    # __getattr__ delegation is omitted so only the defining-module binding is proven.
     import sys
     import mlx_vlm.utils  # noqa: F401  (cache the real module before shadowing)
     from unsloth_zoo.mlx import generate as engine
@@ -1011,7 +995,6 @@ def test_vlm_adapter_initializes_against_newer_module_layout(monkeypatch):
     monkeypatch.setitem(sys.modules, "mlx_vlm.generate", bare)
     monkeypatch.setitem(sys.modules, "mlx_vlm.generate.ar", ar)
     adapter = engine._VLMBatchAdapter(object(), _CharTokenizer(), GenerationDefaults())
-    # Binds the DEFINING module although the re-exporting one matched first.
     assert adapter.batch_module is ar and adapter.padded_prompt_kwargs == {"inputs_embeds", "position_ids"}
     assert adapter._split_prompt_kwargs({}, 3) == [{}, {}, {}]
     assert adapter._chunked_prefill_kwargs(input_ids=None, prefill_kwargs={}) == {}
@@ -1022,7 +1005,6 @@ def test_vlm_adapter_initializes_against_newer_module_layout(monkeypatch):
 
 
 def test_module_resolution_separates_an_absent_release_from_a_broken_install(monkeypatch):
-    # A missing dependency of a candidate must not be reported as an old release.
     import importlib as importlib_module
     from unsloth_zoo.mlx.generate import _resolve_module_attr
     missing = {"mlx_vlm.generate": "timm", "mlx_vlm.generate.ar": "mlx_vlm.generate.ar"}
@@ -1079,13 +1061,11 @@ def test_vlm_stop_strings_trim_and_cancel_the_stopped_row():
     adapter.defaults = GenerationDefaults(stop_strings=("STOP",))
     adapter.processor = types.SimpleNamespace(tokenizer=_CharTokenizer())
     result = _results(adapter._drive(Generator(object(), object()), [0], [0]))[0]
-    # "<ST" + "OP>" completes the stop string: trimmed back to the boundary.
     assert (result.token_ids, result.finish_reason, result.stop_match) == ([], "stop_string", "STOP")
     assert cancelled == [[0]]
 
 
 def test_generation_mode_serializes_threads_and_rejects_overlapping_tasks():
-    # Process-global MLX state is shared by neither threads nor async tasks.
     import asyncio
     import concurrent.futures
     import threading
@@ -1096,7 +1076,7 @@ def test_generation_mode_serializes_threads_and_rejects_overlapping_tasks():
     def hold():
         with generation_mode(model):
             held.set()
-            release.wait(5)  # held open until the probe has run: no timing race
+            release.wait(5)
     with concurrent.futures.ThreadPoolExecutor() as pool:
         task = pool.submit(hold)
         try:
@@ -1119,7 +1099,6 @@ def test_generation_mode_serializes_threads_and_rejects_overlapping_tasks():
 
 
 def test_detokenizer_buffers_partial_characters_and_emits_once():
-    # A replacement character marks an incomplete sequence: it contributes nothing until resolved, then appears exactly once.
     from unsloth_zoo.mlx.generate import _PendingResult, _StopStringScanner
     tokenizer = _TableTokenizer({(1,): "hi ", (1, 2): "hi \ufffd", (1, 2, 3): "hi ok"})
     state = _PendingResult(detokenizer=_new_detokenizer(tokenizer),
@@ -1145,7 +1124,6 @@ class _EosTokenizer(_CharTokenizer):
     eos_token_id = 3
 
 def _sample_utils():
-    """The release's filtering stages, as a seeded sampler reaches for them."""
     return types.SimpleNamespace(
         apply_top_p=lambda x, p: x, apply_min_p=lambda x, p, n: x,
         apply_top_k=lambda x, k: x,
@@ -1160,8 +1138,7 @@ def _results(events):
 
 
 def _audio_events(*specs):
-    """Sequential events; an omitted finish models a release carrying no reason; each distinct logprob exposes a
-    successor's value committed against its predecessor's token."""
+    """Distinct logprobs expose a successor's value committed against its predecessor's token."""
     made = []
     for position, (token, finish) in enumerate(specs):
         fields = {
@@ -1190,7 +1167,7 @@ def _audio_adapter(events, tokenizer=None, stops=()):
     def stream(*args, **kwargs):
         from unsloth_zoo.mlx.generate import _open_prefill_scope
         adapter.stream_calls.append((args, kwargs))
-        scope = _open_prefill_scope()  # as mlx-vlm's Prefill bar reports, before the first event
+        scope = _open_prefill_scope()
         if scope is not None:
             scope[0](3, 5)
         yield from events
@@ -1199,7 +1176,6 @@ def _audio_adapter(events, tokenizer=None, stops=()):
 
 
 def _audio_row(adapter, request):
-    """The one row an audio request produces, and the deltas it streamed."""
     events = list(adapter._stream_sequentially(0, request))
     assert all(event.index == 0 for event in events)
     return events[-1].result, "".join(event.delta for event in events)
@@ -1214,11 +1190,8 @@ class _CriteriaTokenizer(_CharTokenizer):
 @pytest.mark.parametrize("specs,tokenizer,expected", [
     # The terminal event repeats the last token; committing it would duplicate.
     (((1, None), (2, None), (2, None)), None, ([1, 2], "length")),
-    # No finish reason on the terminal event, but its token is end-of-sequence.
     (((1, None), (3, None)), _EosTokenizer(), ([1], "stop")),
-    # The release stops through criteria the tokenizer's eos id does not list.
     (((1, None), (3, None)), _CriteriaTokenizer(), ([1], "stop")),
-    # ... and that same authority reports an ordinary token as a length cut-off.
     (((1, None), (2, None), (2, None)), _CriteriaTokenizer(), ([1, 2], "length")),
     (((1, None), (2, "stop")), None, ([1], "stop")),
     (((1, None), (3, "length")), _CriteriaTokenizer(), ([1], "length")),
@@ -1237,13 +1210,12 @@ def test_audio_fallback_keeps_the_batched_result_contract(monkeypatch, specs, to
     assert watched == (result, streamed) and heard == [(3, 5, 0)]
     assert (result.token_ids, result.finish_reason) == expected
     assert streamed == result.text
-    # Logprobs must belong to the tokens they sit beside, not to their successors.
     assert result.logprobs == [-0.5 - n for n in range(len(result.token_ids))]
     assert result.text == "".join(_CharTokenizer.pieces[t] for t in result.token_ids)
 
 
 def test_audio_terminal_event_flushes_text_held_back_during_streaming():
-    # Cleanup withholds a trailing space until finalize; losing it truncates.
+    # Cleanup withholds a trailing space until finalize.
     tokenizer = _TableTokenizer({(1,): "a ", (1, 2): "a b "}, clean=True)
     result, streamed = _audio_row(
         _audio_adapter(_audio_events((1, None), (2, None), (2, None)), tokenizer),
@@ -1259,7 +1231,6 @@ def _shows(processor, ids):
 
 
 def _pin(token_id, shown = None):
-    """A processor with a visible effect, recording the history it was shown."""
     def _processor(tokens, logits):
         if shown is not None:
             shown.append(tokens.tolist())
@@ -1268,14 +1239,13 @@ def _pin(token_id, shown = None):
 
 
 def test_audio_fallback_forwards_the_request_to_the_stream():
-    # A dropped audio payload or ignored control shows up in the stream call.
     adapter = _audio_adapter(_audio_events((1, None), (2, "length")))
     result, _ = _audio_row(adapter, GenerationRequest(
         prompt="p", audio="a.wav", max_tokens=9,
         sampling=SamplingParams(temperature=0.25, top_k=7)))
     assert result.prompt_token_count == 40
     args, kwargs = adapter.stream_calls[0]
-    assert args[2] == "p"  # the rendered prompt, after model and processor
+    assert args[2] == "p"
     assert (kwargs["audio"], kwargs["max_tokens"]) == ("a.wav", 9)
     assert kwargs["sampler"] is adapter.sampler
     assert (adapter.sampler_kwargs["temp"], adapter.sampler_kwargs["top_k"]) == (0.25, 7)
@@ -1283,19 +1253,17 @@ def test_audio_fallback_forwards_the_request_to_the_stream():
     adapter.defaults = GenerationDefaults(prefill_step_size=8192)
     _audio_row(adapter, GenerationRequest(prompt="p", audio="a.wav"))
     assert adapter.stream_calls.pop()[1]["prefill_step_size"] == 8192
-    # Decoding alone is not a reason to drop what the request asked for.
     shown = []
     _result, _ = _audio_row(adapter, GenerationRequest(
         prompt="p", audio="a.wav", logits_processors=[_pin(7, shown)]))
     audio = adapter.stream_calls[1][1]["logits_processors"]
     assert [_shows(f, [4, 5, 6]) for f in audio] == [7]
-    # An audio row starts its history where every other row does.
     assert shown == [[6]]
 
 
 def test_an_audio_row_decodes_with_the_quantization_the_batch_was_given():
     from unsloth_zoo.mlx.generate import _KV_QUANT_CONTROLS, _validate_vlm_requests
-    # Each one validation accepts, as given: a sequential turboquant row keeps mlx-vlm's own start.
+    # A sequential turboquant row keeps mlx-vlm's own quantized_kv_start.
     for kw in ({"kv_bits": 4, "kv_group_size": 32, "kv_quant_scheme": "uniform"}, {"kv_bits": 4, "kv_quant_scheme": "turboquant", "quantized_kv_start": 9}, {"kv_bits": 4.5}):  # noqa: E501
         adapter = _audio_adapter(_audio_events((1, None), (2, "length")))
         adapter.defaults = GenerationDefaults(**kw)
@@ -1312,7 +1280,6 @@ def test_a_turboquant_batch_without_a_start_quantizes_from_the_first_token():
 
 
 def test_audio_fallback_honours_stop_strings():
-    # Audio reaches the same scanner: "<ST" + "OP>" completes the stop string.
     result, _streamed = _audio_row(
         _audio_adapter(_audio_events((2, None), (3, None), (3, "length")),
                        stops=("STOP",)),
@@ -1322,8 +1289,6 @@ def test_audio_fallback_honours_stop_strings():
 
 
 def test_audio_requests_reach_the_fallback_through_the_public_entry_point(monkeypatch):
-    # The tests above drive the adapter directly and would stay green if the old blanket audio rejection came back; this
-    # test goes through the public entry point.
     from unsloth_zoo.mlx import generate as engine
     seen = []
     monkeypatch.setattr(engine._VLMBatchAdapter, "_decode_image", lambda self, r: r)
@@ -1342,7 +1307,6 @@ def test_audio_requests_reach_the_fallback_through_the_public_entry_point(monkey
     with pytest.warns(RuntimeWarning, match="decode one at a time") as collected:
         _results(engine.stream_batch(model, object(), request))
     assert collected[0].filename == __file__
-    # The at-most-one-media invariant has to survive audio becoming supported.
     with pytest.raises(ValueError, match="audio with other media"):
         engine.generate_batch(model, object(),
                               [GenerationRequest(prompt="p", image=object(), audio="a.wav")])
@@ -1368,7 +1332,7 @@ def test_audio_requests_decode_alone_while_the_rest_of_the_batch_still_batches()
 
 @pytest.mark.parametrize("audio", [None, [0.0, 0.1]])
 def test_vision_generation_resolves_the_saved_processor(monkeypatch, audio):
-    # A text-only multimodal load publishes its inner tokenizer, so the typed core resolves the saved processor for both it and fast_generate.
+    # A text-only multimodal load publishes its inner tokenizer.
     from unsloth_zoo.mlx.generate import generate_batch as engine_generate_batch
     from unsloth_zoo.mlx import generate as engine
     seen = {}
@@ -1404,7 +1368,6 @@ def _warm(temps):
 
 
 def test_a_per_row_sampler_places_each_row_by_the_batch_and_builds_its_own_knobs():
-    """The batch's own row order decides placement, and every knob reaches its row."""
     import mlx.core as mx
     sampler = _PerRowSampler(
         _warm([0.1, 0.2, 0.3]),
@@ -1445,7 +1408,6 @@ exec(compile(
 
 
 def test_a_row_is_reported_as_it_goes_and_says_what_it_consumed_and_produced():
-    """Deltas as they settle then the result once, with running counts on every event."""
     from unsloth_zoo.mlx.generate import _VLMBatchAdapter
 
     adapter = _VLMBatchAdapter.__new__(_VLMBatchAdapter)
@@ -1465,7 +1427,6 @@ def test_a_row_is_reported_as_it_goes_and_says_what_it_consumed_and_produced():
     assert any(index < finished[0] for index in nine)
     assert any(index > finished[0] for index in nine)
     assert [event.prompt_tokens for event in events] == [5] * len(events)
-    # The exact running count: a fixed one would answer every stop the same way.
     assert [event.generated_tokens for event in events if event.index == 7] == [1, 2]
     assert [event.generated_tokens for event in events if event.index == 9] == [1, 2, 3]
     for index in (7, 9):
@@ -1475,7 +1436,6 @@ def test_a_row_is_reported_as_it_goes_and_says_what_it_consumed_and_produced():
 
 
 class _OpenBatchGenerator:
-    """A BatchGenerator reporting one token per row per step, while it has tokens left."""
 
     def __init__(self, *_args, **_kwargs):
         self.rows: dict[int, int] = {}
@@ -1513,7 +1473,6 @@ class _OpenBatchGenerator:
 
 
 def _open_stream(monkeypatch, generator_type=_OpenBatchGenerator, **defaults):
-    """A BatchStream over a fake generator, with the generation lock stubbed out."""
     from unsloth_zoo.mlx import generate as module
     from unsloth_zoo.mlx.generate import BatchStream
 
@@ -1536,7 +1495,6 @@ def _open_stream(monkeypatch, generator_type=_OpenBatchGenerator, **defaults):
 
 
 def test_a_batch_left_open_patches_the_cache_before_it_decodes(monkeypatch):
-    """mlx-lm's ArraysCache.advance strands a Metal buffer per token until patched."""
     from unsloth_zoo.mlx import generate as engine
 
     installed = []
@@ -1550,7 +1508,6 @@ def test_a_batch_left_open_patches_the_cache_before_it_decodes(monkeypatch):
 
 
 def test_rows_join_and_leave_a_batch_while_the_rest_of_it_runs_on(monkeypatch):
-    """A later request joins the batch already running, and a cancelled row leaves it."""
     stream = _open_stream(monkeypatch, max_tokens=8)
     try:
         stream.add(GenerationRequest(prompt_token_ids=[9], max_tokens=8))
@@ -1572,7 +1529,6 @@ def test_rows_join_and_leave_a_batch_while_the_rest_of_it_runs_on(monkeypatch):
 
 
 class _OpenVLMGenerator:
-    """mlx-vlm's open-batch surface: insert answers with uids, next reports."""
 
     def __init__(self, *args, **kwargs):
         self.args, self.kwargs = args, kwargs
@@ -1606,7 +1562,6 @@ class _OpenVLMGenerator:
 
 
 def _vlm_adapter(generator_type = None):
-    """The release surface a vision session actually uses, over fakes."""
     from unsloth_zoo.mlx.generate import _VLMBatchAdapter
 
     def keeps_nothing(input_ids, *a, **k):
@@ -1835,8 +1790,7 @@ def test_plain_decode_fusions_follow_the_tensor_units_not_a_chip(monkeypatch):
 def test_a_qwen4_moe_block_without_norm_topk_prob_reaches_the_plan(monkeypatch):
     from mlx_simulation import mlx_is_simulated
 
-    # Under the shim the import below would succeed with a placeholder module that stays in sys.modules, and every
-    # later test here would then find a fake Qwen4-Exp language module (see the fixture at the top of this file).
+    # Under the shim this import leaves a placeholder module in sys.modules for later tests.
     if mlx_is_simulated():
         pytest.skip("needs real mlx-vlm's qwen4_exp.language")
     inference = pytest.importorskip("unsloth_zoo.mlx.inference")
@@ -1884,7 +1838,6 @@ def test_verifier_code_names_hold_without_co_qualname():
 
 
 def test_a_model_keeping_state_is_seen_to_keep_it_however_it_says_so():
-    """A model may do the assignment in a helper, or spell it as something other than a name."""
     from unsloth_zoo.mlx.generate import _keeps_what_it_prepared
 
     class Submodule:
@@ -1939,7 +1892,6 @@ def test_a_method_is_read_once_and_never_outlives_its_model(monkeypatch):
     assert reads == [Model.get_input_embeddings, Model._measure, Model._measure]
     assert generate._binds_self(Model._measure) is generate._binds_self(Model._measure)
 
-    # A method a model defines around itself is remembered only while that model lives.
     model = Model()
     def measure(ids, model = model): return len(ids) + len(vars(model))
     model._measure = measure
@@ -2007,7 +1959,7 @@ def test_a_row_cache_seam_is_read_where_the_release_admits_prompts(tmp_path, met
 
 
 @pytest.mark.parametrize("steps, chunks", [
-    ((2048, 2048, 2048), [2048, 952]),  # chunks on the checkpoint grid are left alone
+    ((2048, 2048, 2048), [2048, 952]),
     ((256, 2048, 2048), [256, 1792, 952]),  # mlx-vlm 0.7.12 lifts its 256 cap once peers stop decoding
     ((4096, 4096), [2048, 952]),
 ])
@@ -2182,7 +2134,7 @@ def test_a_vision_stream_runs_the_prefill_with_the_fewest_tokens_left():
     for _ in range(3):
         session._schedule_prefill()
         assert (gen._prompt_batch, session._parked) == (None, [long])
-        gen._unprocessed_sequences = []  # admitted and prefilled
+        gen._unprocessed_sequences = []
         session._schedule_prefill()
         assert gen._prompt_batch is long
         gen._unprocessed_sequences = [queued(1, 100)]
@@ -2215,7 +2167,7 @@ def test_a_vision_row_hands_its_own_cache_back_as_it_leaves(monkeypatch):
     session.generator._generation_batch = batch = Batch(range(4))
     session._hand_back_rows()
     batch.filter([0, 2])
-    assert handed == [[1, "own"]] and batch.uids == [0, 2]  # each row by its own index, once
+    assert handed == [[1, "own"]] and batch.uids == [0, 2]
     session.generator._generation_batch = batch = Batch([0, 2])  # mlx-vlm replaced it
     assert session._withdraw(0) is True and session.generator.removed[-1] == 0
     batch.filter([1])
@@ -2240,7 +2192,7 @@ def test_a_resumed_vision_row_is_freed_without_the_cycle_collector(monkeypatch):
         def __init__(self, prompt_kwargs, uids, warm_cache = None): pass
 
     generate._row_prefill_batch_class(Prompt)(prompt_kwargs = {generate._ROW_PREFILL_KEY: row}, uids = [0])
-    assert reopened[0][-2] is row  # the hook is handed the row it reopens
+    assert reopened[0][-2] is row
     ref = weakref.ref(row)
     reopened.clear()
     collecting = gc.isenabled()
@@ -2281,7 +2233,7 @@ def test_a_batch_s_last_leaving_row_is_handed_views_of_its_own_buffers(monkeypat
     (view,) = _row_cache([batch], 0)
     assert type(view) is KVCache and view.offset == 7
     assert np.shares_memory(view.keys, buffer) and (view.keys == buffer[:, :, 2:9]).all()
-    # With rows staying behind, a view would pin the whole batch buffer after filter reallocates theirs.
+    # A view would pin the whole batch buffer once filter reallocates the remaining rows.
     batch.keys = batch.values = np.concatenate([buffer, buffer])
     batch.left_padding = np.array([2, 0])
     with pytest.raises(AssertionError, match="extract copies"):
@@ -2346,7 +2298,7 @@ def test_a_vision_row_hears_each_prefill_chunk_once_it_has_run(monkeypatch):
     assert session._progress == {} and session._prefilling == ()
     cancelled = session.add(GenerationRequest(prompt="ef", prompt_progress=lambda *progress: order.append(progress)))
     assert list(session.step()) == [] and session._prefilling
-    # A failing step still tells the last chunk; an unread int8 chunk is rolled back as its row fails or leaves.
+    # A failing step still reports the last chunk; an unread int8 chunk rolls back on row failure or exit.
     monkeypatch.setattr(generate, "_roll_back_int8", lambda *held: order.append(held[2]))
     held = lambda: setattr(session.generator._prompt_batch, "_unsloth_int8_held", ("checks", [], "state", {}))
     with monkeypatch.context() as failing, pytest.raises(ZeroDivisionError):
@@ -2358,7 +2310,6 @@ def test_a_vision_row_hears_each_prefill_chunk_once_it_has_run(monkeypatch):
 
 
 def test_a_vision_request_preparing_unlike_the_batch_s_others_cannot_join():
-    """A key only some rows carry cannot be merged into a batch-wide keyword."""
     session = _vlm_session()
     plain = session.adapter.model.get_input_embeddings
     assert session.add(GenerationRequest(prompt = "abc")) == 0
@@ -2376,7 +2327,6 @@ def test_a_vision_request_preparing_unlike_the_batch_s_others_cannot_join():
 
 @pytest.mark.parametrize("last, reason, kept", [(2, "stop", [1, 3]), (4, "length", [1, 3, 4])])
 def test_a_vision_row_s_events_report_each_sampled_id_once(last, reason, kept):
-    """Including a stop id, which can close the reply's markup for a caller decoding ids itself."""
     session = _vlm_session()
     session.add(GenerationRequest(prompt = "ab"))
     sampled = [(1, None), (3, None), (last, reason)]
@@ -2387,7 +2337,6 @@ def test_a_vision_row_s_events_report_each_sampled_id_once(last, reason, kept):
 
 
 def _splicing_embeddings(spliced):
-    """An embedding that, as FastVLM does, fills ``spliced`` more columns than its ids."""
     def embed(input_ids, *a, **k):
         rows = input_ids.tolist()
         embeds = types.SimpleNamespace(shape = (len(rows), len(rows[0]) + spliced, 4))
@@ -2432,7 +2381,6 @@ def test_a_prefill_chunk_charges_the_columns_its_media_was_spliced_into(spliced)
     assert [event.result for event in adapter._run_chunk([GenerationRequest(prompt = "p")], [0])] == [3 + spliced]
     del inputs["attention_mask"]
     assert [event.result for event in adapter._run_chunk([GenerationRequest(prompt = "p")], [0])] == [3 + spliced]
-    # One shared prefill serves every reply to the same prompt, and each is charged its columns.
     adapter.defaults, shared = GenerationDefaults(share_prompt_prefill = True), {}
     replies = [GenerationRequest(prompt_token_ids = (1, 2, 3), vision_inputs = shared)] * 2
     events = adapter._run_chunk(replies, [0, 1])
@@ -2449,7 +2397,7 @@ def test_a_prefill_chunk_charges_the_columns_its_media_was_spliced_into(spliced)
                   attention_mask = types.SimpleNamespace(sum = lambda axis: np.array([2, 3])))
     events = adapter._run_chunk([GenerationRequest(prompt = "p")] * 2, [0, 1])
     assert [event.result for event in events] == [2, 3]
-    # Unpadded rows holding as many placeholders each fill the embedded width; rows that differ keep their ids.
+    # Unpadded rows with equal placeholder counts fill the embedded width; differing rows keep id counts.
     def pair(ids):
         inputs.update(input_ids = np.array(ids), attention_mask = types.SimpleNamespace(sum = lambda axis: np.array([3, 3])))
         return [event.result for event in adapter._run_chunk([GenerationRequest(prompt = "p")] * 2, [0, 1])]
@@ -2553,7 +2501,6 @@ def test_a_vision_row_s_clips_are_refused_where_no_batch_can_read_them(request_,
 
 
 def test_a_processor_is_shown_its_own_row_s_history_from_its_own_offset():
-    """Rows rarely share a prompt length, so each latches its own offset."""
     from unsloth_zoo.mlx.generate import _row_processors
 
     adapter = _vlm_adapter()
@@ -2570,7 +2517,6 @@ def test_a_processor_is_shown_its_own_row_s_history_from_its_own_offset():
     processor, = _row_processors(
         GenerationRequest(prompt = "p", logits_processors = [_pin(7, alone)])
     )
-    # A prompt of five, then one sampled token, then a second.
     for history in ([1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6, 7]):
         _shows(processor, history)
     assert alone == [[5], [5, 6], [5, 6, 7]]
@@ -2578,7 +2524,6 @@ def test_a_processor_is_shown_its_own_row_s_history_from_its_own_offset():
 
 @pytest.mark.parametrize("carrying", (0, 1))
 def test_a_text_row_carries_its_own_logits_processors_into_the_batch(monkeypatch, carrying):
-    """The text path admits rows one at a time too, and each keeps its own list."""
     seen = []
 
     class _Recording(_OpenBatchGenerator):
@@ -2645,7 +2590,7 @@ def test_a_cache_with_model_specific_state_refuses_a_quantized_batch_before_it_s
     model = types.SimpleNamespace(_is_vlm_model = True, language_model = types.SimpleNamespace(make_cache = lambda: list(caches)))  # noqa: E501
     gap = lambda **kw: stream_unavailable_reason(model, object(), defaults = GenerationDefaults(kv_bits = 8, **kw)) or ""  # noqa: E501,E731
     assert "cannot quantize across a batch" in gap()
-    assert "kv_quant_scheme would be dropped" in gap(kv_quant_scheme = "bogus")  # refused before the cache is looked at
+    assert "kv_quant_scheme would be dropped" in gap(kv_quant_scheme = "bogus")
     caches[1], caches[2] = caches[2], caches[1]  # only in the last layer, which stays unquantized
     assert "cannot quantize" not in gap()
 
@@ -2663,7 +2608,7 @@ def test_a_prefill_batch_charges_each_row_its_own_prompt_and_not_the_padded_widt
 
 
 def test_the_fusion_scopes_tolerate_whatever_named_modules_yields():
-    # Non-Module stand-ins: the decode scope must skip them, since reading their dict raises TypeError.
+    # The decode scope must skip non-Module stand-ins, since reading their dict raises TypeError.
     from unsloth_zoo.mlx.inference import (exact_batch_invariant_decode, exact_dilated_depthwise_conv,
                                            exact_padded_row_decode, exact_ple_row_reads, exact_qsa_trim,
                                            exact_speculative_verify,
@@ -2671,7 +2616,7 @@ def test_the_fusion_scopes_tolerate_whatever_named_modules_yields():
                                            fused_moe_router, fused_packed_gated_delta, fused_qwen4_decode,
                                            fused_qwen4_prefill, fused_residual_norm, fused_residual_norm_handoff,
                                            fused_verify_attention)
-    # _snapshot_training_flags tolerates an entry lacking `training`; a scope that reads it first raises.
+    # A scope that reads `training` before _snapshot_training_flags raises on an entry lacking it.
     for stub in (types.SimpleNamespace(training = False), types.SimpleNamespace()):
         model = types.SimpleNamespace(
             training = False,
@@ -2723,7 +2668,6 @@ def test_target_head_precision_scope_preserves_shared_heads_training_and_ownersh
 
 
 def test_every_inference_scope_is_registered_and_every_generation_path_enters_the_registry(monkeypatch):
-    # A scope missing from the registry silently leaves every path native.
     import ast
 
     from unsloth_zoo.mlx import generate as generate_module, inference, loader
@@ -2749,7 +2693,7 @@ def _recording_scopes(monkeypatch, entered, *scopes):
     def scope(name, fails = False):
         @contextlib.contextmanager
         def enter(model, *args, _modules):
-            assert type(_modules) is tuple   # the one walk every scope shares
+            assert type(_modules) is tuple
             if fails:
                 raise RuntimeError(name)
             entered.append((name, args))
@@ -3219,7 +3163,6 @@ def test_single_row_decode_skips_the_shortcut_only_for_an_unpadded_decode_step()
         inner(step, cache = [row(0)])
         assert inner.seen[-1] is True
     assert type(inner) is Model and "_unsloth_single_row_scopes" not in vars(inner)
-    # The stand-in predicate answers as mlx-vlm's own outside a skipped call.
     assert namespace["_is_single_row_batch_cache"]._unsloth_native is native
     assert namespace["_is_single_row_batch_cache"](row(0)) is True
 
@@ -3246,7 +3189,7 @@ def test_target_head_runs_more_rows_than_one_lane_launch_in_fp32_launches(monkey
     monkeypatch.setattr(inference, "_bindings_intact", lambda bindings: True)
     w, scales, biases = head["weight"], head["scales"], head["biases"]
     signature = (mx.bfloat16, w.dtype, w.shape, scales.dtype, scales.shape, biases.dtype, biases.shape, 64, 4, head.mode)
-    # A dict attribute on an mlx Module lands in its state, not __dict__, where the head reads admissions.
+    # An mlx Module puts a dict attribute in its state, but the head reads admissions from __dict__.
     key = lambda rows: inference._lane_ready_shape((1, rows, 64))
     head.__dict__["_unsloth_lane_qmm_ready"] = {key(rows): (None, signature) for rows in (32, 8)}
     fp32 = inference._TargetHeadFP32(head, ())
@@ -3351,7 +3294,7 @@ def test_batched_draws_match_per_row_samplers_on_either_reduction_route(monkeypa
 
 
 def test_overlapped_prefill_leaves_an_mlx_vlm_without_ar_generate_step_alone(monkeypatch):
-    # A generate.ar without generate_step (the Linux mlx simulation's stub) must leave dispatch alone, not raise on load.
+    # A generate.ar without generate_step (Linux mlx simulation stub) must not raise on load.
     from unsloth_zoo.mlx import generate as zoo_generate
 
     own_step = object()

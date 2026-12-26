@@ -1,26 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A model kept on the CPU of a GPU host must not send CPU tensors into fla's Triton kernels.
-
-The vendored fla makes fla importable on every GPU host and transformers picks fla over its torch path once per
-import, not per device, so a CPU model (device_map="cpu", a CPU eval or merge, the tiny test models) called the
-Triton kernels with CPU tensors: "Pointer argument cannot be accessed from Triton (cpu tensor?)". These tests run
-patch_vendor_fla's routing step against a fake fla whose kernels fail the same way on CPU tensors.
-"""
+"""A CPU model on a GPU host must not send CPU tensors into fla's Triton kernels."""
 
 import os
 import sys
@@ -67,7 +48,6 @@ def _inputs(B, T, H, HV, K, V, seed = 0):
 
 
 def _install_fake_fla(monkeypatch):
-    """fla's two gated-delta entry points with its signatures; CPU tensors fail the way Triton's launcher does."""
     calls = []
 
     def _launch(name, q):
@@ -97,7 +77,6 @@ def _install_fake_fla(monkeypatch):
     recurrent = types.ModuleType("fla.ops.gated_delta_rule.fused_recurrent")
     package.chunk_gated_delta_rule = chunk.chunk_gated_delta_rule = chunk_gated_delta_rule
     package.fused_recurrent_gated_delta_rule = recurrent.fused_recurrent_gated_delta_rule = fused_recurrent_gated_delta_rule
-    # An older transformers modeling module that bound fla's functions at import.
     modeling = types.ModuleType("transformers.models.qwen3_next.modeling_qwen3_next_fake")
     modeling.chunk_gated_delta_rule = chunk_gated_delta_rule
     modeling.fused_recurrent_gated_delta_rule = fused_recurrent_gated_delta_rule
@@ -108,7 +87,6 @@ def _install_fake_fla(monkeypatch):
 
 
 def _run_patch_vendor_fla(monkeypatch):
-    """patch_vendor_fla with the vendored injection off and the steps unrelated to device routing stubbed out."""
     monkeypatch.setenv("UNSLOTH_DISABLE_VENDORED_FLA", "1")
     monkeypatch.setenv("FLA_FLASH_QLA", "0")
     for name in ("_patch_l2norm_fp32_on_torch_path", "_alias_missing_gated_delta_names", "_install_fp32_ieee_dots",
@@ -145,7 +123,7 @@ def test_cpu_tensors_take_the_torch_path_and_match_fp64(monkeypatch):
 def test_gpu_tensors_still_reach_fla(monkeypatch):
     package, chunk, recurrent, modeling, calls = _install_fake_fla(monkeypatch)
     _run_patch_vendor_fla(monkeypatch)
-    _run_patch_vendor_fla(monkeypatch)  # idempotent: one wrapper, not two
+    _run_patch_vendor_fla(monkeypatch)
     wrapped = package.chunk_gated_delta_rule
     assert getattr(wrapped, fla_vendor._CPU_TORCH_MARK, None) == "torch"
     assert getattr(wrapped.__wrapped__, fla_vendor._CPU_TORCH_MARK, None) is None
@@ -160,7 +138,6 @@ def test_gpu_tensors_still_reach_fla(monkeypatch):
 
 
 def test_cpu_path_compiles_without_a_graph_break(monkeypatch):
-    """The stock torch path compiles whole on a CPU-only host; a GPU host must not turn it into a break."""
     package, chunk, recurrent, modeling, calls = _install_fake_fla(monkeypatch)
     _run_patch_vendor_fla(monkeypatch)
     q, k, v, g, beta = _inputs(1, 8, 2, 2, 8, 8)
@@ -179,8 +156,7 @@ def test_cpu_path_compiles_without_a_graph_break(monkeypatch):
 
 
 def test_cpu_path_repeated_compiled_calls_reuse_one_graph(monkeypatch):
-    """A diagnostic call counter bumped inside the traced CPU wrapper is a guarded global: every call recompiled
-    and fullgraph=True hit FailOnRecompileLimitHit on call nine. Same shapes must keep one graph."""
+    """A call counter bumped in the traced CPU wrapper is a guarded global that recompiles every call."""
     from torch._dynamo.testing import CompileCounter
 
     package, chunk, recurrent, modeling, calls = _install_fake_fla(monkeypatch)
@@ -205,8 +181,6 @@ def test_cpu_path_repeated_compiled_calls_reuse_one_graph(monkeypatch):
 
 
 def _bind_every_alias(monkeypatch, package, chunk, recurrent):
-    """Installed fla's and the vendored tree's other spellings: chunk_gdn / fused_recurrent_gdn in the kernel
-    submodules and the package, the fla.ops re-exports and the decode alias (recurrent_gated_delta_rule)."""
     ops = types.ModuleType("fla.ops")
     ops.gated_delta_rule = package
     root = types.ModuleType("fla")
@@ -235,7 +209,7 @@ def test_every_gated_delta_spelling_takes_the_cpu_path(monkeypatch, where, name)
     package, chunk, recurrent, modeling, calls = _install_fake_fla(monkeypatch)
     ops = _bind_every_alias(monkeypatch, package, chunk, recurrent)
     _run_patch_vendor_fla(monkeypatch)
-    _run_patch_vendor_fla(monkeypatch)  # a second install keeps every spelling on the one wrapper
+    _run_patch_vendor_fla(monkeypatch)
     fn = getattr({"package": package, "chunk": chunk, "recurrent": recurrent, "ops": ops}[where], name)
     assert getattr(fn, fla_vendor._CPU_TORCH_MARK, None) == "torch"
     B, T = 1, (6 if (where, name) in _CHUNK_SPELLINGS else 1)
@@ -327,8 +301,7 @@ def test_cold_reference_cache_compiles_one_graph(monkeypatch):
 
 
 def test_olmo_hybrid_bound_before_the_patch_takes_the_cpu_path(monkeypatch):
-    """olmo_hybrid is left out of the general kernel-hub repair; a closure that captured the raw kernel the
-    CPU wrapper now wraps is still re-resolved, so CPU decode never reaches Triton."""
+    """olmo_hybrid skips the general kernel-hub repair, yet its captured raw kernel must still be re-resolved."""
     hub = pytest.importorskip("transformers.integrations.hub_kernels")
     decorate = getattr(hub, "use_kernel_func_from_hub_with_fallback", None)
     if decorate is None:
@@ -380,8 +353,7 @@ def fresh_dynamo_modules():
 
 @pytest.mark.parametrize("entry", ["chunk_gated_delta_rule", "fused_recurrent_gated_delta_rule"])
 def test_gpu_host_cold_reference_first_call_compiles_fullgraph(fresh_dynamo_modules, monkeypatch, entry):
-    """A GPU host defers the reference to the first CPU call. When that first call is a fullgraph compile and no
-    Qwen modeling module is imported, resolving it must not call importlib.import_module, which Dynamo refuses."""
+    """Resolving the reference during a fullgraph compile must not call importlib.import_module."""
     package, chunk, recurrent, modeling, calls = _install_fake_fla(monkeypatch)
     for key in ("reference", "recurrent_reference"):
         monkeypatch.setitem(fla_vendor._rocm_fp32_state, key, None)
@@ -411,8 +383,6 @@ def test_gpu_host_cold_reference_first_call_compiles_fullgraph(fresh_dynamo_modu
 
 @pytest.mark.parametrize("has_gpu", [True, False])
 def test_install_imports_no_modeling_module_on_a_gpu_host(monkeypatch, has_gpu):
-    """Live fla at `import unsloth` must not import Qwen3-Next modeling on GPU hosts; they use an
-    imported module or first CPU call; no-GPU hosts resolve at install, outside any trace."""
     import importlib
 
     package, chunk, recurrent, modeling, calls = _install_fake_fla(monkeypatch)
@@ -441,7 +411,6 @@ def test_install_imports_no_modeling_module_on_a_gpu_host(monkeypatch, has_gpu):
     else:
         assert "transformers.models.qwen3_next.modeling_qwen3_next" in modeling_imports
         assert fla_vendor._rocm_fp32_state["reference"] is not None
-    # The first CPU call resolves it and runs the torch path.
     q, k, v, g, beta = _inputs(1, 6, 2, 2, 8, 8)
     out, _ = package.chunk_gated_delta_rule(q, k, v, g = g, beta = beta, use_qk_l2norm_in_kernel = True)
     want, _ = _recurrent_fp64(q, k, v, g, beta, 8 ** -0.5)
@@ -466,7 +435,7 @@ def test_cpu_decode_with_half_qk_and_float_v_keeps_values_past_half_range(monkey
     assert o.dtype == torch.float32
     torch.testing.assert_close(o, torch.full_like(o, 100000.0))
     assert ht.dtype == torch.float32 and torch.isfinite(ht).all()
-    # The chunk entry point returns q's dtype, as fla's chunk does (o.to(q.dtype)).
+    # The chunk entry point returns q's dtype, as fla's chunk does.
     o, _ = package.chunk_gated_delta_rule(q, k, v, g = g, beta = beta, scale = 1 / 16)
     assert o.dtype == torch.float16
     assert calls == []

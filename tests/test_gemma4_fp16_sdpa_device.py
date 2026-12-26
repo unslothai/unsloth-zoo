@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""The Gemma-4 float16 SDPA choice follows the card the operands sit on, not the current device."""
 
 import ast
 import inspect
@@ -36,7 +35,7 @@ def test_native_bf16_reads_the_given_card(monkeypatch):
 def test_forward_picks_float16_by_the_query_device():
     source = inspect.getsource(patches._patch_gemma4_text_attention)
     tree = ast.parse(source.lstrip())
-    # The per-card table is built from every visible card, and the forward indexes it by the query's device.
+    # Index cards by the query's device.
     assert "_gemma4_native_bf16(index)" in source
     subscripts = [ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Subscript)]
     assert "fp16_sdpa_cards[query_states.device.index]" in subscripts

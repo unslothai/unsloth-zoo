@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A weight passed into a non-reentrant checkpoint (a chunked loss's lm_head weight under full finetuning) stays on
-the device: its module keeps it there anyway, so a host copy per chunk only costs PCIe and pinned memory."""
 import contextlib
 
 import pytest
@@ -56,7 +41,6 @@ def G(monkeypatch):
 
 def _offloader(G, stream_mode = False):
     class Fake(G.NonReentrantActivationOffloader):
-        """CPU tensors play the device; records which tensors were copied to the "host"."""
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.copied = []
@@ -77,7 +61,7 @@ def _offloader(G, stream_mode = False):
         def _empty_on_device(self, host, device): return torch.empty_like(host)
 
     off = Fake(stream_mode = stream_mode)
-    off.snapshot = False  # `copied` records which tensors were offloaded, not their side-stream snapshots
+    off.snapshot = False  # `copied` records offloaded tensors, not side-stream snapshots
     return off
 
 
@@ -121,7 +105,6 @@ def test_parameter_inputs_stay_on_device(G, transpose, stream_mode):
     assert copied == [], f"{len(copied)} parameter-backed saved tensors were copied to the host"
     stats = offloader.stats
     assert stats["kept_param"] == 4 and stats["kept_param_bytes"] == 4 * weight_bytes
-    # The activations still go: the 4 hidden chunks.
     assert stats["offloaded"] + stats["kept"] == 4
     for a, b in zip(grads, reference):
         assert torch.equal(a, b)
@@ -129,8 +112,7 @@ def test_parameter_inputs_stay_on_device(G, transpose, stream_mode):
 
 @pytest.mark.parametrize("keep_last", [1, 2, 3])
 def test_stream_kept_parameter_still_advances_keep_last(G, monkeypatch, keep_last):
-    """Stream mode: the weight used to take a keep-last slot and push the hidden chunk before it to the host. Kept
-    on the device, it still must, else the last chunk view pins the whole hidden state until backward."""
+    """A device-kept weight must take a keep-last slot, else hidden stays pinned."""
     monkeypatch.setenv("UNSLOTH_GC_STREAM_KEEP_LAST", str(keep_last))
     hidden = torch.randn(16, 16, requires_grad = True) * 2
     weight = torch.nn.Parameter(torch.randn(8, 16))
@@ -145,12 +127,11 @@ def test_stream_kept_parameter_still_advances_keep_last(G, monkeypatch, keep_las
     kept = chunks_on_device(_offloader(G, stream_mode = True))
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_PARAMS", "1")
     copied = chunks_on_device(_offloader(G, stream_mode = True))
-    # Copied, the window's last keep_last slots alternate weight, chunk, weight, ...: keep_last // 2 chunks stay.
+    # Copied, last slots alternate weight and chunk: keep_last // 2 chunks stay.
     assert kept == copied and len(kept) == keep_last // 2
 
 
 def test_parameter_only_checkpoints_keep_bounded_state(G):
-    """Weight-only checkpoints: each backward ends its forward, so the order never grows across steps."""
     offloader = _offloader(G, stream_mode = True)
     weight = torch.nn.Parameter(torch.randn(8, 16))
     for _ in range(1024):
@@ -163,7 +144,6 @@ def test_parameter_only_checkpoints_keep_bounded_state(G):
 
 
 def test_expanded_parameter_view_stays_expanded(G):
-    """A broadcast weight (scale.expand_as(x)) keeps its expanded classification: no keep-last slot, no eviction."""
     offloader = _offloader(G, stream_mode = True)
     scale = torch.nn.Parameter(torch.randn(1, 16))
     hidden = torch.randn(8, 16, requires_grad = True) * 2
@@ -175,8 +155,6 @@ def test_expanded_parameter_view_stays_expanded(G):
 
 @pytest.mark.parametrize("stream_mode", [False, True], ids = ["default", "stream"])
 def test_kept_parameter_unpack_closes_its_forward(G, stream_mode):
-    """Backward through a weight-only checkpoint marks its forward as in backward, as the copied record did: the
-    next checkpoint starts a new forward instead of evicting into the old one."""
     offloader = _offloader(G, stream_mode = stream_mode)
     weight = torch.nn.Parameter(torch.randn(8, 16))
     for step in range(3):
@@ -191,8 +169,6 @@ def test_kept_parameter_unpack_closes_its_forward(G, stream_mode):
 
 
 def test_weight_only_checkpoint_still_prefetches(G):
-    """Stream mode: a weight-only checkpoint after an activation checkpoint pushes that activation to the host (its
-    keep-last slot), so its unpack must queue the activation's reload, as the copied weight's record did."""
     offloader = _offloader(G, stream_mode = True)
     weight = torch.nn.Parameter(torch.randn(8, 16))
     x = torch.randn(8, 16, requires_grad = True)
@@ -205,8 +181,6 @@ def test_weight_only_checkpoint_still_prefetches(G):
 
 
 def _reload_trace(G, monkeypatch, copy_params, scenario = "weights_after_activation"):
-    """Stream mode, keep_last 1, one hooks() context around (activation, weight, weight) checkpoints: when (in
-    unpacks done) the activation comes back to the device during backward."""
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_PARAMS", "1" if copy_params else "0")
     offloader = _offloader(G, stream_mode = True)
     events, unpacks = [], [0]
@@ -234,7 +208,7 @@ def _reload_trace(G, monkeypatch, copy_params, scenario = "weights_after_activat
             r2 = ckpt.checkpoint(lambda w: w.cos().sum(), w2, use_reentrant = False)
         (h.sum() + r1 + r2).backward()
     else:
-        # A chunked loss: one hooks() per checkpoint (as vision.py wraps them), each saving (hidden chunk, weight).
+        # One hooks() per checkpoint, as vision.py wraps them.
         head = torch.nn.Linear(16, 4, bias = False)
         hidden = torch.randn(32, 16, requires_grad = True) * 2
         loss = 0
@@ -248,17 +222,14 @@ def _reload_trace(G, monkeypatch, copy_params, scenario = "weights_after_activat
 
 @pytest.mark.parametrize("scenario", ["weights_after_activation", "chunked_loss"])
 def test_activation_reload_timing_matches_copied_parameters(G, monkeypatch, scenario):
-    """A kept weight sits in the order where its copy did, so activations reload when they did then: never early
-    (a reload ahead of a later checkpoint's recompute can push it out of memory), never late (a chunked loss's
-    chunks still prefetch instead of reloading on the compute stream right before use)."""
+    """A kept weight holds its copy's place, so activations reload at the same time."""
     kept, copied = _reload_trace(G, monkeypatch, False, scenario), _reload_trace(G, monkeypatch, True, scenario)
     assert kept == copied
     if scenario == "chunked_loss": assert sum(kind == "prefetch" for kind, _ in kept) == 3
 
 
 def test_live_kept_parameter_keeps_its_forward(G):
-    """Unowned offloader: a forward ends when its newest record dies. A live kept weight is the newest record, so
-    dropping an earlier auxiliary checkpoint's record does not start a new forward (which would split sharing)."""
+    """A live kept weight is the newest record, so its forward must not end."""
     offloader = _offloader(G)
     aux = offloader.pack(torch.randn(8, 16, requires_grad = True) * 2)
     weight = offloader.pack(torch.nn.Parameter(torch.randn(8, 16)))
@@ -280,7 +251,7 @@ def test_kill_switch_offloads_parameters(G, monkeypatch):
 
 
 def test_distributed_offloads_parameters(G, monkeypatch):
-    """FSDP2 / ZeRO-3 can free a parameter's storage before backward: under torch.distributed it is copied."""
+    """FSDP2/ZeRO-3 can free param storage before backward, so distributed copies."""
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     reference, _, _ = _run(G, None, False)
     offloader = _offloader(G)
@@ -292,7 +263,6 @@ def test_distributed_offloads_parameters(G, monkeypatch):
 
 
 def test_layer_checkpoint_never_sees_weights(G):
-    """The layer path (weights captured by the module, not passed in) saves only the layer input: unchanged."""
     offloader = _offloader(G)
     _, _, _ = _run(G, offloader, False)
     assert offloader.stats["offloaded"] == 4 and offloader.stats["kept_param"] == 4

@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Whole-batch, GA and steps_per_generation gradients agree in float64 for global-normaliser losses; bnpo (micro-batch mean) does not."""
+"""bnpo is a micro-batch mean, so unlike global-normaliser losses it varies with GA."""
 
 import inspect
 from collections import defaultdict
@@ -39,7 +26,6 @@ ADV = torch.randn(N, generator = g, dtype = torch.float64)
 OLD = 0.3 * torch.randn(N, T, generator = g, dtype = torch.float64)
 REF = 0.2 * torch.randn(N, T, generator = g, dtype = torch.float64)
 W0 = 0.5 * torch.randn(V, H, generator = g, dtype = torch.float64)
-# ScaleRL-style per-row sample weights: 1 / kept generation-batch tokens; row 2 excluded.
 _KEPT = MASK.clone(); _KEPT[2] = 0
 SAMPLE_WEIGHT = torch.where(torch.arange(N) == 2, 0.0, 1.0 / _KEPT.sum()).double()
 
@@ -116,7 +102,7 @@ def _layouts(loss_type, extra):
 def test_ga_and_steps_per_generation_match_the_whole_batch(case):
     loss_type, extra = CASES[case]
     whole, ga, spg = _layouts(loss_type, extra)
-    assert whole.abs().max() > 1e-3  # non-zero, else the match is vacuous
+    assert whole.abs().max() > 1e-3
     torch.testing.assert_close(ga, whole, rtol = 1e-12, atol = 1e-14)
     torch.testing.assert_close(spg, whole, rtol = 1e-12, atol = 1e-14)
 
@@ -143,7 +129,7 @@ def test_fused_route_weights_match_grpo_compute_loss(loss_type, accumulation, st
         current_gradient_accumulation_steps = accumulation, steps_per_generation = steps_per_generation,
     )
     w = grpo_loss_token_weights(MASK[rows], kw).double()
-    # beta 0, pi_old = pi, A = 1: d(loss)/d(logp) = -1 (sapo's gate and cispo's weight are 1 at ratio 1), so probe.grad = -w.
+    # beta 0, pi_old = pi, A = 1 gives d(loss)/d(logp) = -1, so probe.grad = -w.
     probe = torch.zeros(len(rows), T, dtype = torch.float64, requires_grad = True)
     loss, *_ = grpo_compute_loss(
         None, probe, None, None, IDS[rows], MASK[rows], 0.0, torch.ones(len(rows), dtype = torch.float64),
@@ -162,8 +148,7 @@ def _trl_supported():
     return [t for t in ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "luspo") if f'"{t}"' in src]
 
 
-# TRL before 1.10 scaled luspo's (B, T) per-token loss by each row's length without masking it, so padded
-# tokens counted; Unsloth follows the fixed formula. The two agree exactly when no row is padded.
+# TRL < 1.10 left luspo's per-token loss unmasked; Unsloth follows the fixed formula.
 _TRL_UNMASKED_LUSPO = "loss = (per_token_loss * mask.sum(1, keepdim=True)).mean()"
 
 
@@ -209,7 +194,7 @@ def test_matches_installed_trl_per_micro_batch(loss_type):
     eps_high = 5.0 if loss_type == "cispo" else 0.2
     mask = MASK
     if loss_type == "luspo" and _TRL_UNMASKED_LUSPO in inspect.getsource(_GRPOTrainer._compute_loss):
-        mask = torch.ones_like(MASK)  # only padding separates the two formulas; pinned below
+        mask = torch.ones_like(MASK)
     for rows, accumulation in [(list(range(N)), 1)] + [(_micro(m), MICRO) for m in range(MICRO)]:
         w_ours, w_trl = torch.nn.Parameter(W0.clone()), torch.nn.Parameter(W0.clone())
         ours = _loss(w_ours, rows, loss_type, {"epsilon_high": eps_high}, accumulation, accumulation, mask = mask)
@@ -220,7 +205,6 @@ def test_matches_installed_trl_per_micro_batch(loss_type):
 
 
 def test_old_trl_luspo_differs_only_on_padded_rows():
-    """On a TRL with the unmasked luspo formula, the padded batch must still disagree, else the fallback hides a real change."""
     if _GRPOTrainer is None or _TRL_UNMASKED_LUSPO not in inspect.getsource(_GRPOTrainer._compute_loss):
         pytest.skip("installed TRL masks luspo's per-token loss; the parity test runs on the padded batch")
     w_ours, w_trl = torch.nn.Parameter(W0.clone()), torch.nn.Parameter(W0.clone())

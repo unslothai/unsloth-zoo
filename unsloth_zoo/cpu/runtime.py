@@ -1,21 +1,9 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 __all__ = [
     "cpu_flags",
+    "cpu_bf16_crashes",
     "cpu_bf16_supported",
     "cpu_fp16_supported",
     "cpu_autocast_dtype",
@@ -64,7 +52,6 @@ def cpu_machine():
 
 @functools.cache
 def cpu_flags():
-    """Lower-cased ISA feature flags of the host CPU (empty when unreadable)."""
     flags = set()
     try:
         with open("/proc/cpuinfo", "r", encoding = "utf-8", errors = "ignore") as f:
@@ -90,11 +77,7 @@ def cpu_flags():
 
 @functools.cache
 def cpu_bf16_supported():
-    """bfloat16 compute in hardware: AMX / AVX512-BF16 on x86, the BF16 extension on Arm.
-
-    Without it torch emulates bf16 matmuls and bf16 training is several times slower than fp32,
-    so this is the answer to "should CPU training default to bf16". UNSLOTH_CPU_BF16=0/1 overrides.
-    """
+    """Without native bf16, torch emulates it far slower than fp32. UNSLOTH_CPU_BF16=0/1 overrides."""
     override = os.environ.get("UNSLOTH_CPU_BF16", "").strip().lower()
     if override in ("0", "false", "no", "off"):
         return False
@@ -116,6 +99,13 @@ def cpu_bf16_supported():
     return native
 
 
+def cpu_bf16_crashes():
+    """The bf16 probe died with an illegal instruction, so not even emulated bf16 may run. False under
+    UNSLOTH_CPU_BF16, which skips the probe."""
+    return not cpu_bf16_supported() and _BF16_CRASHES[0]
+
+
+_BF16_CRASHES = [False]
 _ONEDNN_ISA_CAP_VARS = ("ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA")
 
 
@@ -146,7 +136,7 @@ ratio = best(torch.bfloat16) / max(best(None), 1e-9)
 print("UNSLOTH_BF16_RATIO=%.4f" % ratio)
 print("UNSLOTH_BF16_FAST=" + str(int(ratio < 1.5)))
 """
-# Native bf16 measures 0.25-0.5x fp32, the fallback 30-200x: a ratio between these bounds is noise and is not cached.
+# A bf16 / fp32 time ratio between these bounds is noise and is not cached.
 _PROBE_CACHE_RATIO_BOUNDS = (1.0, 3.0)
 _BF16_PROBE_TIMEOUT = 180
 _ILLEGAL_INSTRUCTION_CODES = (132, -4, 0xC000001D, -1073741795)
@@ -163,7 +153,7 @@ def _probe_cache_path():
     root = os.path.expanduser(os.environ.get("UNSLOTH_CPU_PROBE_CACHE_DIR", "").strip())
     if root == "":
         home = os.path.expanduser("~")
-        # No resolvable home (restricted containers): skip the cache rather than write a literal ~ into the CWD.
+        # No resolvable home: skip the cache rather than write a literal ~ into the CWD.
         if home == "~" or not os.path.isdir(home):
             return None
         root = os.path.join(home, ".cache", "unsloth")
@@ -194,13 +184,12 @@ def _probe_cache_key():
             ).stdout.strip()
         except Exception:
             pass
-    # The child inherits the environment, and oneDNN / ATen read these to pick (or cap) the bf16 kernels:
-    # ONEDNN_MAX_CPU_ISA=AVX2 on an AMX CPU turns a 0.4x bf16 matmul into an 85x one.
+    # The child inherits these variables, and oneDNN / ATen read them to pick or cap the bf16 kernels.
     dispatch_env = sorted(
         (name, value) for name, value in os.environ.items()
         if name.startswith(("ONEDNN_", "DNNL_", "TORCH_MKLDNN_")) or name == "ATEN_CPU_CAPABILITY"
     )
-    # Same version string, different build (a reinstall, conda vs pip variants): torch rewrites version.py on install.
+    # A reinstall can keep the version string but change the build; torch rewrites version.py on install.
     torch_stamp = None
     try:
         import importlib.util
@@ -263,10 +252,7 @@ def _probe_cache_store(path, key, fast, illegal_instruction):
 
 
 def _bf16_autocast_is_fast():
-    """Probes bf16 autocast matmul vs fp32: native bf16 (AVX512-BF16, AMX, Arm BF16 via oneDNN or ACL) runs 2-3x faster,
-    the reference fallback 30-200x slower; a 1.5x threshold separates them. Only reached where /proc/cpuinfo is
-    unreadable, or under a oneDNN ISA cap. Any probe failure means not fast (fp32); settled answers are kept on disk
-    across processes (UNSLOTH_CPU_PROBE_CACHE=0 disables, UNSLOTH_CPU_PROBE_CACHE_DIR moves it)."""
+    """Times bf16 autocast against fp32 in a child process; any probe failure means not fast (fp32)."""
     try:
         path = _probe_cache_path()
         key = _probe_cache_key() if path is not None else None
@@ -276,6 +262,7 @@ def _bf16_autocast_is_fast():
         cached = _probe_cache_lookup(path, key)
         if cached is not None:
             fast, illegal_instruction = cached
+            _BF16_CRASHES[0] = illegal_instruction
             if illegal_instruction:
                 warnings.warn(_ILLEGAL_INSTRUCTION_WARNING)
             return fast
@@ -283,6 +270,7 @@ def _bf16_autocast_is_fast():
     if verdict is None:
         return False
     fast, illegal_instruction, settled = verdict
+    _BF16_CRASHES[0] = illegal_instruction
     if settled and path is not None:
         _probe_cache_store(path, key, fast, illegal_instruction)
     return fast
@@ -330,22 +318,17 @@ def _run_bf16_probe():
 
 @functools.cache
 def cpu_fp16_supported():
-    """float16 matmuls in hardware fast enough to train with fp16 autocast: AMX-FP16 (Granite Rapids).
-    Measured fp16 autocast vs fp32 for a LoRA MLP fwd+bwd: AVX512-FP16 without AMX-FP16 1.1-1.2x
-    (those CPUs have AMX-BF16 at 1.9-2.7x), Arm Neoverse N2 FP16 0.91x, AVX2 / Zen 4 / Windows on Arm
-    50-200x slower. Only consulted when bf16 is not native. UNSLOTH_CPU_FP16=0/1 overrides.
-    """
+    """AMX-FP16 only: AVX512-FP16 gains little over fp32 and Arm FP16 is slower. UNSLOTH_CPU_FP16=0/1 overrides."""
     override = os.environ.get("UNSLOTH_CPU_FP16", "").strip().lower()
     if override in ("0", "false", "no", "off"):
         return False
     if override in ("1", "true", "yes", "on"):
         return True
-    # No fp16 probe: under a oneDNN ISA cap AMX-FP16 may be excluded and fp16 emulated, so stay fp32.
+    # Under a oneDNN ISA cap AMX-FP16 may be excluded and fp16 emulated, so stay fp32.
     return "amx_fp16" in cpu_flags() and not _onednn_isa_capped()
 
 
 def cpu_autocast_dtype():
-    """Mixed-precision dtype for CPU training: bf16 when native, else fp16 when native, else None (fp32)."""
     import torch
     if cpu_bf16_supported():
         return torch.bfloat16
@@ -359,14 +342,13 @@ _BNB_CPU_DEQUANT_4BIT = {
     f"cdequantize_blockwise_cpu_{quant}_{dtype}": size
     for quant in ("nf4", "fp4") for dtype, size in (("fp32", 4), ("bf16", 2), ("fp16", 2))
 }
-# First bitsandbytes release whose CPU 4-bit dequant is right for any width (0.50.2 is the last bad one).
+# First bitsandbytes release whose CPU 4-bit dequant is right for any width.
 _BNB_CPU_DEQUANT_FIXED = (0, 50, 3)
 # Values per flat dequant call: the native loops count packed bytes in 32-bit ints.
 _FLAT_DEQUANT_CHUNK = 1 << 28
 
 
 def _bnb_release(version):
-    """Release tuple of a bitsandbytes version string, None when unparsable (a dev build counts as its release)."""
     try:
         from packaging.version import Version
         return tuple(Version(str(version)).release)
@@ -375,15 +357,7 @@ def _bnb_release(version):
 
 
 def _flat_dequant_4bit(native, element_size):
-    """Wrap one native CPU 4-bit dequant symbol so it always runs on a single flat row.
-
-    bitsandbytes <= 0.50.2 takes absmax per row (``row * (n / blocksize) + col / blocksize``) on
-    its AVX512 (and NEON) path, which is wrong once a row is not a whole number of blocks:
-    in_features % blocksize != 0 (80, 1040, 4304 wide with blocksize 64) dequantizes with
-    another block's scale. Quantization blocks, packed bytes and the output are all flat, so the
-    same call over rows of ``n = m * n`` values is exact: the vector path then sees whole blocks,
-    and bnb's scalar loop takes a tail block. Calls go in chunks of whole blocks so the
-    kernel's 32-bit loop counters never overflow."""
+    """bitsandbytes <= 0.50.2 AVX512 / NEON paths misindex absmax when n % blocksize != 0; one flat row is exact."""
     import ctypes as ct
 
     def call(*args):
@@ -412,7 +386,6 @@ def _flat_dequant_4bit(native, element_size):
 
 
 class _FlatDequantLib:
-    """bitsandbytes' native library with its CPU 4-bit dequant symbols routed through _flat_dequant_4bit."""
 
     def __init__(self, lib):
         self._unsloth_lib = lib
@@ -430,10 +403,7 @@ class _FlatDequantLib:
 
 
 def patch_bnb_cpu_dequant_4bit():
-    """Make bitsandbytes' CPU NF4 / FP4 dequant exact for in_features % blocksize != 0 on releases
-    before 0.50.3. Every CPU 4-bit matmul (QLoRA forward, backward, no-grad gemm) dequantizes
-    through these symbols, so the wrong scale lands in every such layer (relative weight error
-    0.34-0.75 instead of NF4's 0.09). Returns True when the fix is (now) installed."""
+    """Fix wrong-scale CPU NF4 / FP4 dequant before bitsandbytes 0.50.3; True when the fix is installed."""
     try:
         import bitsandbytes as bnb
         from bitsandbytes.backends.cpu import ops as cpu_ops
@@ -465,8 +435,7 @@ def _nf4_reference_dequant(packed, absmax, blocksize, shape, torch):
 
 
 def _bnb_cpu_dequant_4bit_correct(torch, bnb, dtype):
-    """A Linear4bit whose rows are not whole blocks (80 = 64 + 16 wide) must match a torch dequant of
-    its own packed weight: the width-128 probe below cannot see a per-row absmax mistake."""
+    """Uses rows that are not whole blocks (80 = 64 + 16): a width-128 probe cannot see a per-row absmax mistake."""
     in_features, out_features = 80, 32
     generator = torch.Generator().manual_seed(0)
     weight = torch.randn(out_features, in_features, generator = generator) * torch.linspace(0.05, 2.0, in_features)
@@ -488,10 +457,7 @@ def _bnb_cpu_dequant_4bit_correct(torch, bnb, dtype):
 
 @functools.cache
 def cpu_bnb_4bit_supported():
-    """A real NF4 Linear4bit forward + backward on CPU, not an import check: bitsandbytes resolves
-    every native symbol to a raising stub when its library is dead, so only a call proves it.
-    A second, 80-wide layer is checked against a torch dequant of its packed weight, after the
-    bitsandbytes <= 0.50.2 dequant fix is installed, so a wrong-scale dequant falls back to 16-bit."""
+    """Runs a real layer: with a dead native library bitsandbytes still imports, and its stubs raise when called."""
     if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("0", "false", "no", "off"):
         return False
     try:
@@ -528,7 +494,6 @@ def _probe_cpu_bnb_4bit(torch):
 
 
 def _linux_physical_cores(cpus, root = "/sys/devices/system/cpu"):
-    """Distinct (package, core) pairs among ``cpus``; None when sysfs topology is unreadable."""
     cores = set()
     try:
         for cpu in cpus:
@@ -547,7 +512,8 @@ def _linux_physical_cores(cpus, root = "/sys/devices/system/cpu"):
 
 
 def _cgroup_cpu_limit(proc_cgroup = "/proc/self/cgroup", root = "/sys/fs/cgroup"):
-    """CPUs the cgroup quota allows (cgroup v2 cpu.max up the hierarchy, else v1 cfs), None when unlimited."""
+    from unsloth_zoo_downloads.hf_xet_tuning import cgroup_path_in_mount
+
     limits = []
     try:
         with open(proc_cgroup) as f:
@@ -557,8 +523,8 @@ def _cgroup_cpu_limit(proc_cgroup = "/proc/self/cgroup", root = "/sys/fs/cgroup"
     for line in lines:
         hierarchy, _, path = line.partition(":")[2].partition(":")
         # Own cgroup and ancestors up to the mount root bound it; absent paths are skipped.
-        parts = [p for p in path.split("/") if p]
         if hierarchy == "":  # v2 unified
+            parts = [p for p in cgroup_path_in_mount(root, path).split("/") if p]
             for depth in range(len(parts), -1, -1):
                 try:
                     with open(os.path.join(root, *parts[:depth], "cpu.max")) as f:
@@ -571,6 +537,7 @@ def _cgroup_cpu_limit(proc_cgroup = "/proc/self/cgroup", root = "/sys/fs/cgroup"
             for v1 in (f"{root}/cpu,cpuacct", f"{root}/cpu"):
                 if not os.path.isdir(v1):
                     continue
+                parts = [p for p in cgroup_path_in_mount(v1, path).split("/") if p]
                 for depth in range(len(parts), -1, -1):
                     try:
                         with open(os.path.join(v1, *parts[:depth], "cpu.cfs_quota_us")) as f:
@@ -588,9 +555,7 @@ def _cgroup_cpu_limit(proc_cgroup = "/proc/self/cgroup", root = "/sys/fs/cgroup"
     return max(1, math.ceil(min(limits)))
 
 
-# OpenMP thread binding. With any of these set, the OpenMP runtime binds the main thread to its first place when torch
-# loads (OMP_PLACES=cores: one core and its SMT sibling), so the main thread's affinity no longer shows the CPUs the
-# process was given; the pool's worker threads hold the other places.
+# With any of these set, OpenMP may bind the main thread to one place, so its affinity hides the other CPUs.
 _OMP_BIND_ENV = ("OMP_PROC_BIND", "OMP_PLACES", "GOMP_CPU_AFFINITY", "KMP_AFFINITY")
 
 
@@ -608,8 +573,7 @@ _OMP_SONAMES = ("libgomp.so.1", "libiomp5.so", "libomp.so", "libomp.so.5")
 
 
 def _torch_omp_runtime(paths):
-    """The loaded OpenMP runtime that is torch's own, or None when that is ambiguous. Another wheel can bundle its own
-    copy (auditwheel renames it libgomp-<hash>.so.1 under <package>.libs); its place list is not torch's."""
+    """None when ambiguous: another wheel can bundle its own OpenMP copy, whose place list is not torch's."""
     if len(paths) == 1:
         return paths[0]
     try:
@@ -627,8 +591,7 @@ def _torch_omp_runtime(paths):
 
 
 def _omp_place_cpus():
-    """CPUs in the place list of torch's OpenMP runtime, which it built from the process mask before binding the main
-    thread (OMP_PLACES / GOMP_CPU_AFFINITY narrow it to what the user listed). Empty when unknown."""
+    """The OpenMP runtime built this place list before binding the main thread. Empty when unknown."""
     import ctypes
     try:
         with open("/proc/self/maps") as f:
@@ -655,9 +618,7 @@ def _omp_place_cpus():
 
 
 def _process_affinity():
-    """CPUs this process may run on. Under OpenMP binding the main thread's mask is only its own place, so the place
-    list of torch's OpenMP runtime is used; when that runtime is ambiguous, the union of every thread's mask after one
-    small op has started torch's pool (never wider than where the pool runs)."""
+    """Under OpenMP binding the main thread's mask is only its own place, so places or all threads' masks are used."""
     cpus = set(os.sched_getaffinity(0))
     if not _omp_binding_requested():
         return cpus
@@ -680,7 +641,7 @@ def _process_affinity():
 
 
 def _binding_narrowed_default(current):
-    """torch sized its default pool from the main thread's bound mask (aarch64 wheels: 1 thread under OMP_PROC_BIND)."""
+    """Under OpenMP binding, torch may size its default pool from the main thread's narrowed mask."""
     if not sys.platform.startswith("linux") or not _omp_binding_requested():
         return False
     try:
@@ -690,7 +651,7 @@ def _binding_narrowed_default(current):
 
 
 def cpu_compute_cores():
-    """Physical cores (SMT siblings share units), affinity mask, quota-capped; None off Linux."""
+    """Physical cores in the affinity mask, capped by the cgroup quota; None off Linux."""
     if not sys.platform.startswith("linux"):
         return None
     try:
@@ -707,13 +668,11 @@ def cpu_compute_cores():
     return max(1, min(cores, quota) if quota else cores)
 
 
-# Hybrid CPUs: torch's default pool counts every core type (only its Apple build reads hw.perflevel0), so each OpenMP
-# barrier waits on the efficiency cores. Default on for non-x86 only: x86 hybrids (many E cores) are unmeasured, opt in
-# with UNSLOTH_CPU_HYBRID_THREADS=1; =0 turns it off everywhere.
+# On hybrid CPUs each OpenMP barrier waits on the slow cores. x86 is opt-in (=1) as unmeasured; =0 disables.
 _HYBRID_ENV = "UNSLOTH_CPU_HYBRID_THREADS"
 # Prime and big Arm cores group together at >= 0.8 of the top capacity / frequency; little cores do not.
 _FAST_CORE_RATIO = 0.8
-# Below this many fast cores (2 P + 8 E laptops) the slow cores add more than their barrier waits cost.
+# Below this many fast cores the slow cores add more than their barrier waits cost.
 _MIN_FAST_CORES = 4
 _X86_MACHINES = ("x86_64", "amd64", "i386", "i686", "x86")
 
@@ -727,7 +686,6 @@ def _hybrid_threads_forced():
 
 
 def _parse_cpu_list(text):
-    """'0-3,8,10-11' -> {0, 1, 2, 3, 8, 10, 11}; empty set when unparseable."""
     cpus = set()
     try:
         for part in text.strip().split(","):
@@ -741,7 +699,6 @@ def _parse_cpu_list(text):
 
 
 def _fast_tier(values):
-    """CPUs whose value is within _FAST_CORE_RATIO of the largest, or None when every CPU is in that tier."""
     if not values:
         return None
     top = max(values.values())
@@ -766,10 +723,7 @@ _SYSFS_CPU, _SYSFS_DEVICES = "/sys/devices/system/cpu", "/sys/devices"
 
 
 def _linux_fast_cpus(cpus, root = None, pmu_root = None, machine = None):
-    """The fast CPUs among ``cpus`` on a hybrid Linux host, None when they are all one class or the topology is
-    unknown. Arm / RISC-V: the scheduler's cpu_capacity. Intel hybrid: the cpu_core PMU's CPUs (E cores are on
-    cpu_atom). Other non-x86: cpufreq max-frequency tiers (not on x86, where Turbo Boost Max favoured cores of a
-    one-class part also read higher)."""
+    """No frequency tiers on x86: Turbo Boost Max favoured cores of a one-class part also read higher."""
     root, pmu_root = root or _SYSFS_CPU, pmu_root or _SYSFS_DEVICES
     cpus = set(cpus)
     if not cpus:
@@ -793,12 +747,11 @@ def _linux_fast_cpus(cpus, root = None, pmu_root = None, machine = None):
     return _fast_tier(_read_per_cpu(cpus, root, "cpufreq/cpuinfo_max_freq"))
 
 
-# One PROCESSOR_RELATIONSHIP per physical core; byte 9 is EfficiencyClass (higher = faster, all 0 on one-class CPUs).
+# One record per physical core; byte 9 is EfficiencyClass (higher = faster, all 0 on one-class CPUs).
 _RELATION_PROCESSOR_CORE = 0
 
 
 def _parse_windows_core_classes(buf):
-    """EfficiencyClass of each physical core in a RelationProcessorCore buffer; None when malformed."""
     import struct
     offset, classes = 0, []
     while offset + 10 <= len(buf):
@@ -836,8 +789,7 @@ def _darwin_sysctl_int(name):
 
 
 def cpu_performance_cores():
-    """Physical performance cores on a hybrid CPU, None on a one-class CPU, unknown topology, below _MIN_FAST_CORES,
-    x86 Linux / Windows unless UNSLOTH_CPU_HYBRID_THREADS=1, or with it =0. Linux counts only the affinity mask."""
+    """None if one-class, unknown, too few fast cores, UNSLOTH_CPU_HYBRID_THREADS=0, or x86 Linux/Windows unless =1."""
     if not _hybrid_threads_enabled():
         return None
     try:
@@ -876,7 +828,7 @@ def _affinity_split_per_rank(ranks):
 
 
 def _local_world_size():
-    # The variables Accelerate's get_cpu_distributed_information reads (torchrun, Intel MPI, Open MPI, MVAPICH).
+    # The variables Accelerate's get_cpu_distributed_information reads.
     for name in ("LOCAL_WORLD_SIZE", "MPI_LOCALNRANKS", "OMPI_COMM_WORLD_LOCAL_SIZE", "MV2_COMM_WORLD_LOCAL_SIZE"):
         try:
             value = int(os.environ.get(name, ""))
@@ -888,8 +840,7 @@ def _local_world_size():
 
 
 def _launcher_set_one_thread():
-    """torchrun (nproc > 1) and accelerate launch export OMP_NUM_THREADS=1 when the user did not set it, so CPU ranks
-    run single-threaded; a 1 next to their markers is the launcher's, not the user's (UNSLOTH_CPU_THREADS=1 keeps 1)."""
+    """torchrun (nproc > 1) and accelerate launch export OMP_NUM_THREADS=1 when the user did not set it."""
     if os.environ.get("OMP_NUM_THREADS", "").strip() != "1":
         return False
     if os.environ.get("TORCHELASTIC_RUN_ID") and _local_world_size() > 1:
@@ -907,12 +858,7 @@ _DEFAULT_THREAD_CAP = 16
 
 
 def fit_cpu_threads():
-    """Sizes torch's intra-op pool for CPU training. Idempotent; returns (threads, reason).
-    UNSLOTH_CPU_THREADS wins; a user's OMP_NUM_THREADS / MKL_NUM_THREADS is kept; otherwise one thread per physical
-    core in the affinity mask / cgroup quota (only the performance cores of a non-x86 hybrid CPU), split across the
-    local ranks of torchrun / accelerate, and at most _DEFAULT_THREAD_CAP. Never raises the count above torch's
-    default except to undo a launcher's OMP_NUM_THREADS=1
-    or an OpenMP binding (OMP_PROC_BIND / OMP_PLACES) that sized torch's default from the main thread's one place."""
+    """Sizes torch's thread pool once. UNSLOTH_CPU_THREADS wins, then the user's OMP_NUM_THREADS / MKL_NUM_THREADS."""
     global _THREADS_FITTED
     import torch
     if _THREADS_FITTED is not None:
@@ -987,20 +933,20 @@ def fit_cpu_threads():
 _ALLOCATOR_FITTED = None
 _ALLOCATOR_ELIGIBLE = None
 _M_TRIM_THRESHOLD, _M_MMAP_MAX = -1, -4  # glibc mallopt parameter numbers (malloc.h)
-# glibc's own values (malloc.h: DEFAULT_TRIM_THRESHOLD, DEFAULT_MMAP_MAX), restored when a scope ends.
+# glibc's own defaults (malloc.h), restored when a scope ends.
 _GLIBC_TRIM_THRESHOLD, _GLIBC_MMAP_MAX = 128 * 1024, 65536
-# Another allocator preloaded: glibc's mallopt would tune a heap nothing allocates from.
+# With another allocator preloaded, mallopt would tune a heap nothing allocates from.
 _PRELOADED_ALLOCATORS = ("jemalloc", "tcmalloc", "mimalloc", "hoard", "snmalloc")
 _GLIBC_MALLOC_ENV = ("MALLOC_MMAP_MAX_", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_", "MALLOC_TOP_PAD_")
 _HEAP_REUSE_LOCK = threading.Lock()
+# Two threads wrapping the same layer at once would leave it wrapped, its unpacked weight in RAM.
+WRAP_LOCK = threading.Lock()
 _ELIGIBLE_LOCK = threading.Lock()
 _HEAP_REUSE_DEPTH = 0
 
 
 def _heap_reuse_eligible():
-    """(libc handle or None, reason): whether glibc heap reuse may be applied in this process. Cached; computed
-    once under a lock and published only when complete, so a thread entering its first scope while another is
-    still probing never reads a provisional answer."""
+    """Published only when complete, so a thread never reads a provisional answer from another's probe."""
     global _ALLOCATOR_ELIGIBLE
     cached = _ALLOCATOR_ELIGIBLE
     if cached is not None:
@@ -1040,29 +986,13 @@ def _engage_heap_reuse(libc):
 
 
 def _restore_glibc_defaults(libc):
-    # The mmap threshold stays where it was (glibc stops adjusting it once any of these is set), so large blocks
-    # are mmapped and unmapped on free again, and a freed heap top above 128 KB is trimmed.
+    # glibc stops adjusting the mmap threshold once any of these is set, so large blocks are mmapped again.
     libc.mallopt(_M_MMAP_MAX, _GLIBC_MMAP_MAX)
     libc.mallopt(_M_TRIM_THRESHOLD, _GLIBC_TRIM_THRESHOLD)
 
 
 def fit_cpu_allocator():
-    """Linux glibc: keep freed CPU tensor memory in the heap for the rest of the process. Idempotent; returns
-    (engaged, reason).
-
-    glibc serves every allocation above its mmap threshold (at most 32 MB) with a fresh mmap and unmaps it on free.
-    A training step allocates and frees the same large buffers every step (weight gradients, the [V, H] head
-    gradient, its bf16 cast, logit chunks, autocast weight casts), so each one comes back as fresh pages that the
-    kernel faults in and zero fills on first touch: hundreds of thousands of page faults per step. M_MMAP_MAX = 0
-    serves them from the heap instead, and M_TRIM_THRESHOLD = -1 (no trimming) keeps the freed top of the heap
-    mapped whatever its size, so a buffer freed in one step is the next step's buffer.
-
-    Process-wide and permanent: memory freed after the peak never goes back to the OS, so everything the process
-    does afterwards (evaluation, export, another model, the next test in a pytest worker) keeps the training peak
-    resident. The CPU trainer does not call this; it scopes the same settings to Trainer.train with
-    cpu_heap_reuse(). Call it only for a process that does nothing but train. UNSLOTH_CPU_HEAP_REUSE=0 keeps
-    glibc's defaults. Skipped when the user tuned glibc malloc (MALLOC_*_ / GLIBC_TUNABLES) or preloaded another
-    allocator."""
+    """Permanent, process-wide glibc heap reuse: the peak stays resident. Only for processes that just train."""
     global _ALLOCATOR_FITTED
     if _ALLOCATOR_FITTED is not None:
         return _ALLOCATOR_FITTED
@@ -1070,8 +1000,7 @@ def fit_cpu_allocator():
     if libc is None:
         _ALLOCATOR_FITTED = (False, reason)
         return _ALLOCATOR_FITTED
-    # Published under the lock: a scope ending in another thread then either restores before this engages, or
-    # sees the permanent opt-in and leaves it alone.
+    # Published under the lock, so a scope ending in another thread cannot undo the permanent opt-in.
     with _HEAP_REUSE_LOCK:
         if _ALLOCATOR_FITTED is None:
             ok = _engage_heap_reuse(libc)
@@ -1081,12 +1010,7 @@ def fit_cpu_allocator():
 
 @contextlib.contextmanager
 def cpu_heap_reuse():
-    """Linux glibc heap reuse (see fit_cpu_allocator) for the duration of the block only. Yields (engaged, reason).
-
-    On exit of the outermost block glibc's default mmap count and trim threshold come back and malloc_trim(0)
-    returns the heap's free pages to the OS, so the training peak does not stay resident for whatever the process
-    does next. Blocks nest and may be entered from several threads: settings change only at the outermost entry
-    and exit. A no-op when fit_cpu_allocator() made reuse permanent, or reuse is not eligible."""
+    """glibc heap reuse for the block only; nests across threads, the outermost exit restores and trims."""
     global _HEAP_REUSE_DEPTH
     libc, reason = _heap_reuse_eligible()
     if libc is None:
@@ -1125,7 +1049,6 @@ _GC_TRIM_LAST = 0.0
 
 
 def _trim_if_idle():
-    """malloc_trim(0), unless a heap reuse scope is open (its steps reuse that memory) or reuse is permanent."""
     global _TRIM_PENDING
     _TRIM_PENDING = False
     libc, _ = _heap_reuse_eligible()
@@ -1137,9 +1060,27 @@ def _trim_if_idle():
         libc.malloc_trim(0)
 
 
+_TRIM_ALLOWED = [True]
+
+
+def allow_heap_trim():
+    """Call at the start of a rollout or a training step: each may trim once."""
+    _TRIM_ALLOWED[0] = not kept_beside_steps.as_before
+
+
+def _trim_reused_heap():
+    libc, _ = _heap_reuse_eligible()
+    if libc is None or not _TRIM_ALLOWED[0]:
+        return False
+    with _HEAP_REUSE_LOCK:
+        if _HEAP_REUSE_DEPTH == 0 and not (_ALLOCATOR_FITTED is not None and _ALLOCATOR_FITTED[0]):
+            return False
+        _TRIM_ALLOWED[0] = False
+        return libc.malloc_trim(0) == 1
+
+
 def _schedule_heap_trim():
-    # Weakref callback, run mid-dealloc, maybe from gc under _HEAP_REUSE_LOCK: take no lock, trim later on a timer.
-    # Never at interpreter shutdown (its last gc runs _gc_trim): Python 3.10 / 3.11 wait forever for the thread to start.
+    # May run from gc under _HEAP_REUSE_LOCK: take no lock. Python 3.10 / 3.11 hang starting a thread at shutdown.
     global _TRIM_PENDING
     if _TRIM_PENDING or sys.is_finalizing():
         return
@@ -1177,7 +1118,7 @@ def _install_gc_trim():
 
 
 def trim_heap_when_freed(obj):
-    """Return memory freed after a reuse scope to the OS once obj is freed; free() alone only trims the heap top."""
+    """Trims the heap once obj is freed, since free() alone only trims the heap top."""
     if obj is None or not _trim_enabled():
         return
     if _heap_reuse_eligible()[0] is None or getattr(obj, "_unsloth_heap_trim", False):
@@ -1193,15 +1134,13 @@ def trim_heap_when_freed(obj):
 
 
 def _pin_omp_env(threads):
-    """Exports the fitted count as OMP_NUM_THREADS, since Accelerate's PartialState sets torch
-    threads when unset (mpirun), undoing this fit and UNSLOTH_CPU_THREADS; workers inherit it."""
+    """Under mpirun, Accelerate's PartialState resets torch threads if OMP_NUM_THREADS is unset, undoing this fit."""
     if not os.environ.get("OMP_NUM_THREADS", "").strip():
         os.environ["OMP_NUM_THREADS"] = str(max(1, int(threads)))
 
 
 @functools.cache
 def _cpu_vendor():
-    """Lower-cased CPU vendor string ("authenticamd", "genuineintel", ...; "" when unknown)."""
     try:
         with open("/proc/cpuinfo", "r", encoding = "utf-8", errors = "ignore") as f:
             for line in f:
@@ -1216,7 +1155,6 @@ def _cpu_vendor():
 
 @functools.cache
 def _cpu_family_model():
-    """(x86 family, model) from /proc/cpuinfo or the Windows processor string; None when unknown."""
     family = model = None
     try:
         with open("/proc/cpuinfo", "r", encoding = "utf-8", errors = "ignore") as f:
@@ -1236,21 +1174,17 @@ def _cpu_family_model():
     return (int(found.group(1)), int(found.group(2))) if found else None
 
 
-# Zen 4 models of family 25 (Genoa / Raphael / Phoenix / Bergamo / Siena): kept at the training count like Zen 5
-# (family 26, EPYC 9V45), whose siblings slowed decode by 4-13%; Zen 4 itself was not measured.
+# Zen 4 models of family 25 (Genoa, Raphael, Phoenix, Bergamo, Siena).
 _ZEN4_MODELS = (range(0x10, 0x20), range(0x60, 0x80), range(0xA0, 0xB0))
 
 
 def _zen3():
-    """Family 25 outside the Zen 4 models (Milan, Vermeer, Cezanne, Rembrandt): the class the decode SMT gain was
-    measured on. A cloud VM can hide a Zen 4 part's AVX-512 / bf16 (an EPYC 9V74 runner exposing only AVX2), so the
-    family / model decides, not the flags."""
+    """Decided by family / model, not flags: a cloud VM can hide a Zen 4 part's AVX-512 / bf16."""
     fm = _cpu_family_model()
     return fm is not None and fm[0] == 25 and not any(fm[1] in r for r in _ZEN4_MODELS)
 
 
 def _logical_cpus():
-    """Logical CPUs (SMT siblings counted) in the affinity mask, quota-capped on Linux; os.cpu_count() elsewhere."""
     if sys.platform.startswith("linux"):
         try:
             cpus = len(_process_affinity())
@@ -1269,13 +1203,7 @@ _ROLLOUT_WIDEN_REASONS = ("default", "physical cores")
 
 
 def rollout_threads():
-    """torch threads for CPU generate (decode, GRPO rollouts), or None to keep the training count.
-
-    Training uses one thread per physical core (SMT siblings made SFT and GRPO 13-20% slower). Decoding is batched
-    GEMVs that stream every weight per token, and on AMD Zen 3 without native bf16 (EPYC 7763) the siblings help it:
-    2-core x 2-SMT EPYC 7763 runners decoded Qwen3-0.6B GRPO rollouts about 35% faster on 4 threads with training
-    left at 2 (step -19 to -21% on Windows, -10% on Linux), while Zen 5 (EPYC 9V45) was 4-13% slower and Intel and
-    Zen 4 were not measured, so only Zen 3 widens. UNSLOTH_CPU_ROLLOUT_THREADS=N sets the count for every host, 0 keeps the training count."""
+    """Thread count for CPU generate, or None to keep the training count; SMT helps decode on Zen 3."""
     import torch
     explicit = os.environ.get("UNSLOTH_CPU_ROLLOUT_THREADS", "").strip().lower()
     current = torch.get_num_threads()
@@ -1304,7 +1232,7 @@ _PROC_SELF_CGROUP = "/proc/self/cgroup"
 
 
 def _cgroup_memory_headroom():
-    """Min memory.max - memory.current over cgroup v2 and ancestors; None if no finite limit."""
+    """Min headroom over cgroup v2 ancestors; inactive_file is reclaimable, so it does not count as used."""
     try:
         with open(_PROC_SELF_CGROUP) as f:
             path = next((line.split(":", 2)[2].strip() for line in f if line.startswith("0::")), None)
@@ -1312,8 +1240,10 @@ def _cgroup_memory_headroom():
         return None
     if path is None:
         return None
+    from unsloth_zoo_downloads.hf_xet_tuning import cgroup_path_in_mount
+
     headroom = None
-    parts = [part for part in path.strip("/").split("/") if part]
+    parts = [part for part in cgroup_path_in_mount(_CGROUP_ROOT, path).split("/") if part]
     for depth in range(len(parts), -1, -1):
         base = os.path.join(_CGROUP_ROOT, *parts[:depth])
         try:
@@ -1323,16 +1253,19 @@ def _cgroup_memory_headroom():
                 continue
             with open(os.path.join(base, "memory.current")) as f:
                 used = int(f.read())
-            room = max(0, int(limit) - used)
+            try:
+                with open(os.path.join(base, "memory.stat")) as f:
+                    used -= next((int(line.split()[1]) for line in f if line.startswith("inactive_file ")), 0)
+            except OSError:
+                pass
+            room = max(0, int(limit) - max(0, used))
         except (OSError, ValueError):
-            continue  # not mounted here (container without a cgroup namespace) or the root, which has no limit
+            continue  # not mounted here, or the root, which has no limit
         headroom = room if headroom is None else min(headroom, room)
     return headroom
 
 
 def available_ram():
-    """Bytes of RAM still available to this process, or None: MemAvailable capped by the cgroup v2 memory.max headroom
-    of its cgroup and every ancestor, and by memory_budget's reading (cgroup v1, memory.high), whichever is lower."""
     available = None
     try:
         with open("/proc/meminfo") as f:
@@ -1352,7 +1285,7 @@ def available_ram():
         headroom = None
     if headroom is not None:
         available = min(available or 1 << 62, headroom)
-    # memory_budget reads cgroup v1 and memory.high (v1 sees host MemAvailable); stricter wins.
+    # memory_budget also reads cgroup v1 and memory.high; the stricter reading wins.
     try:
         from unsloth_zoo.memory_budget import host_memory_bytes
         budget = host_memory_bytes()[1]
@@ -1361,6 +1294,188 @@ def available_ram():
     except Exception:
         pass
     return available
+
+
+_COPY_RESERVE_MAX, _TRAINING_RESERVE_MAX, _COPY_RESERVE_MIN, _COPY_RESERVE_SHARE = 2 << 30, 3 << 30, 1 << 30, 0.2
+_COPY_GIVE_BACK = 3 << 29  # 1.5 GB
+_FEW_COPIES = 0.1  # of the wanted bytes
+
+
+def _usable_ram():
+    from unsloth_zoo.memory_budget import host_memory_bytes
+    return host_memory_bytes()[0]
+
+
+def _reserve(most):
+    try:
+        return int(min(most, max(_COPY_RESERVE_MIN, _COPY_RESERVE_SHARE * _usable_ram())))
+    except Exception:
+        return most
+
+
+def copy_ram_reserve():
+    """Bytes rollout copies leave free; the temporary float32 copy that replaces them is twice as large."""
+    return _reserve(_COPY_RESERVE_MAX)
+
+
+def training_ram_reserve():
+    """Bytes that weights kept for training leave free at the peak of a step."""
+    return _reserve(_TRAINING_RESERVE_MAX)
+
+
+def room_for_copies(share, held = 0, available = None, temporary = False):
+    """Bytes for second copies of frozen weights; a temporary one, gone after the rollout, may leave less free."""
+    available = available_ram() if available is None else available
+    if available is None:
+        return 0
+    world = _local_world_size()  # every training process on this host reads the same free RAM
+    reserve = min(_COPY_RESERVE_MIN, copy_ram_reserve()) if temporary else copy_ram_reserve()
+    return max(0, min(share * (available / world + held) - held, (available - reserve) / world))
+
+
+def room_for(wanted, read):
+    room = read()
+    return read() if room < wanted and _trim_reused_heap() else room
+
+
+def _step_leaves():
+    return copy_ram_reserve() // 2
+
+
+class _KeptBesideSteps:
+    """Sizes the next rollout's copies by the lowest free RAM of past steps; as_before turns this off."""
+
+    def __init__(self):
+        self.watcher = None
+        self.reset()
+
+    def reset(self, training = False):
+        self._stop()
+        self.training = training
+        self.low, self.new, self.partial, self.in_step = None, True, False, False
+        self.expected, self.futile = None, False
+        self.rollout_low, self.unpacked, self.depth, self.as_before = None, 0, 0, False
+
+    def _stop(self):
+        watcher, self.watcher = self.watcher, None
+        if watcher is not None:
+            watcher.close()
+        return watcher
+
+    def _watch_if_tight(self, every = 0.05):
+        if self.as_before:
+            return False
+        available = None if self.partial else available_ram()
+        if self.partial or available is not None and available < 2 * copy_ram_reserve():
+            _trim_reused_heap()  # the rollout's freed copies would count as used in the readings
+            from .kept_weights import _Room
+            self.watcher = _Room(every)
+            self.watcher.watch()
+        return self.watcher is not None
+
+    def start_step(self):
+        self._stop()
+        self.in_step = True
+        self._watch_step()
+
+    def _watch_step(self):
+        if not self._watch_if_tight() and self.new:
+            self.low = None
+
+    def end_step(self):
+        self.in_step, watcher = False, self._stop()
+        if watcher is not None:
+            self.note(watcher.low)
+
+    def start_rollout(self):
+        self.depth += 1
+        if self.depth > 1:  # PEFT's generate calls the model's
+            return
+        self._stop()
+        self.as_before &= self.training
+        if self.in_step:
+            self._watch_if_tight(0.25)  # what a rollout unpacks stays until its end
+        self.new, self.partial = True, False
+
+    def end_rollout(self):
+        self.depth = max(0, self.depth - 1)
+        if self.depth:
+            return
+        watcher = self._stop()
+        self.rollout_low = None if watcher is None else watcher.low
+        if self.in_step:
+            allow_heap_trim()
+            self._watch_step()
+
+    def temporary_room(self, room):
+        if self.rollout_low is None:
+            return room
+        return max(0, min(room, self.unpacked + (self.rollout_low - _step_leaves()) / _local_world_size()))
+
+    def note(self, low):  # gradient accumulation: several steps between two rollouts
+        self.low = low if self.new else min(self.low, low)
+        self.new = False
+        if self.expected is not None and low < self.expected:
+            self.futile = True  # something else took the RAM of the dropped copies: dropping more only costs time
+        self.expected = None
+
+    def changed(self, size):
+        """size is per local process, negative when copies were dropped."""
+        size *= _local_world_size()
+        if self.low is not None:
+            self.low -= size
+        if self.rollout_low is not None:
+            self.rollout_low -= size
+
+    def room(self, room):
+        return room if self.low is None else max(0, min(room, (self.low - _step_leaves()) / _local_world_size()))
+
+    def fitting(self, missing, held, room, partly = True, partly_before = False):
+        """Layers of missing, (layer, bytes), that get a copy beside held bytes; all or none if not partly."""
+        wanted = sum(size for _, size in missing)
+
+        def fit(left, partly):
+            found = set()
+            for layer, size in missing if partly or wanted <= left else ():
+                if size <= left:
+                    left -= size
+                    found.add(layer)
+            return found, sum(size for layer, size in missing if layer in found)
+        if not self.as_before:
+            found, made = fit(self.room(room_for(wanted, lambda: room(False))), partly)
+            self.partial |= made < wanted
+            # A single one, the output layer, decides only before the first measured step: it is also dropped first.
+            if held + made < _FEW_COPIES * (held + wanted) and \
+                    (len(missing) > 1 or self.low is None and wanted <= room(True)):
+                self._stop()
+                self.as_before, self.low, self.rollout_low, _TRIM_ALLOWED[0] = True, None, None, False
+        if self.as_before:
+            found, made = fit(room(True), partly and partly_before)
+        self.changed(made)
+        return found
+
+    def shrink(self, modules, drop):
+        """Drops copies, the last layer first, until the last step would have left enough."""
+        if self.low is None or self.futile:
+            return
+        before = self.low
+        for module in reversed(modules):
+            if self.low >= _step_leaves():
+                break
+            self.changed(-drop(module))
+        if self.low > before:
+            self.expected = (before + self.low) / 2
+
+
+kept_beside_steps = _KeptBesideSteps()
+
+
+def ram_is_short():
+    """True if free RAM fell so low that copies are given back; line stays under the copy reserve, or they churn."""
+    if kept_beside_steps.as_before:
+        return False
+    line = min(_COPY_GIVE_BACK, 0.9 * copy_ram_reserve())
+    return room_for(line, lambda: line if (available := available_ram()) is None else available) < line
 
 
 def cpu_capabilities():
@@ -1376,8 +1491,7 @@ def cpu_capabilities():
 
 
 def apply_cpu_security_patches():
-    """Installs device-independent security guards from temporary_patches; each guard file loads alone, with a private
-    TEMPORARY_PATCHES list standing in for .common, since the package also pulls GPU kernels. Idempotent."""
+    """Loads each guard file alone, since the temporary_patches package also pulls GPU kernels."""
     import importlib.util
     import sys
     import types
@@ -1385,10 +1499,13 @@ def apply_cpu_security_patches():
     root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "temporary_patches")
     applied = []
     # Guards: deepseek_v41 (DeepSeek-V4.1 port fixes; no-op without it), fp8_partial_block_dequant
-    # and hybrid_sliding_masks, fp8_unscaled_guard (only once modeling_utils is imported: it patches it).
-    names = ["datasets_folder_metadata", "deepseek_v41", "fp8_partial_block_dequant", "hybrid_sliding_masks"]
+    # and hybrid_sliding_masks, fp8_unscaled_guard, nvfp4_expert_global_scale and gemma3_text_rows (only once the module
+    # they patch, or import, is imported).
+    names = ["datasets_folder_metadata", "datasets_same_rows", "datasets_batched_tokenize", "datasets_token_columns", "deepseek_v41", "fp8_partial_block_dequant", "hybrid_sliding_masks"]
     if "transformers.modeling_utils" in sys.modules:
-        names.append("fp8_unscaled_guard")
+        names += ["fp8_unscaled_guard", "nvfp4_expert_global_scale"]
+    if "transformers.models.gemma3.modeling_gemma3" in sys.modules:
+        names.append("gemma3_text_rows")
     for name in names:
         module_name = f"{__package__}._guard_{name}"
         module = sys.modules.get(module_name)
@@ -1432,8 +1549,7 @@ _PAGE_FILE = 1 << 61
 
 
 def _checkpoint_mappings(starts):
-    """Linux: the non-executable file mappings that hold one of ``starts`` (tensor storage addresses), as
-    (start, end). torch maps safetensors files private and writable."""
+    """Non-executable file mappings holding one of starts; torch maps safetensors private and writable."""
     found = []
     with open("/proc/self/maps") as maps:
         for line in maps:
@@ -1447,8 +1563,7 @@ def _checkpoint_mappings(starts):
 
 
 def _file_page_runs(pagemap, start, end, page):
-    """Runs of pages in [start, end) holding no copy-on-write copy (resident or swapped out): MADV_DONTNEED on
-    them is lossless, the next read faults the file's bytes back in."""
+    """Runs of pages without a copy-on-write copy: MADV_DONTNEED on them is lossless."""
     import array
     pagemap.seek(start // page * 8)
     entries = array.array("Q")
@@ -1465,10 +1580,48 @@ def _file_page_runs(pagemap, start, end, page):
         yield run, end
 
 
+def _release_mapped_files_windows(pointers):
+    """VirtualUnlock drops the pages from the working set; its ERROR_NOT_LOCKED failure is expected."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Region(ctypes.Structure):
+        _fields_ = [("base", ctypes.c_void_p), ("allocation", ctypes.c_void_p), ("allocation_protect", wintypes.DWORD),
+                    ("partition", wintypes.WORD), ("size", ctypes.c_size_t), ("state", wintypes.DWORD),
+                    ("protect", wintypes.DWORD), ("type", wintypes.DWORD)]
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.VirtualQuery.argtypes = (ctypes.c_void_p, ctypes.POINTER(Region), ctypes.c_size_t)
+    kernel32.VirtualQuery.restype = ctypes.c_size_t
+    kernel32.VirtualUnlock.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+
+    def query(address):
+        region = Region()
+        return region if kernel32.VirtualQuery(address, ctypes.byref(region), ctypes.sizeof(region)) else None
+    committed, mapped, released = 0x1000, 0x40000, 0
+    files = set()
+    for pointer in pointers:
+        region = query(pointer)
+        if region is not None and region.type == mapped:
+            files.add(region.allocation)
+    for start in files:
+        region = query(start)
+        while region is not None and region.allocation == start:
+            if region.state == committed:
+                kernel32.VirtualUnlock(region.base, region.size)
+                released += region.size
+            region = query(region.base + region.size)
+    return released
+
+
 def release_checkpoint_pages(model):
-    """Linux: MADV_DONTNEED the clean safetensors mmap pages no tensor of ``model`` still covers; returns the bytes
-    released. A 4-bit load reads the whole file to quantize it, and the 16-bit embeddings keep the mapping alive.
-    Copy-on-write pages are skipped, so no reader of the mapping sees different bytes."""
+    """Linux: drops clean checkpoint mmap pages that no tensor of model covers; returns the bytes released."""
+    if sys.platform == "win32":
+        try:
+            return _release_mapped_files_windows({
+                tensor.untyped_storage().data_ptr() for tensor in itertools.chain(model.parameters(), model.buffers())
+                if tensor.device.type == "cpu" and tensor.numel()})
+        except Exception:
+            return 0
     if not sys.platform.startswith("linux"):
         return 0
     try:
@@ -1485,8 +1638,7 @@ def release_checkpoint_pages(model):
         mappings = _checkpoint_mappings(list(spans)) if spans else []
         if not mappings:
             return 0
-        # Small tensors (norms, biases) between quantized weights would each keep the kernel's fault-around window
-        # of neighbouring pages mapped: copy them out, so only the large 16-bit tensors (embeddings) stay mapped.
+        # Small mapped tensors would each keep the kernel's fault-around window mapped, so copy them out.
         import torch
         with torch.no_grad():
             for pointer, users in spans.items():

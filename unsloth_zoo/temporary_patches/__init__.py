@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
 from .common import *
@@ -20,6 +7,7 @@ from .fla_vendor import *
 from .hub_kernel_export_check import *
 from .gdn_causal_conv1d import *
 from .gemma import *
+from .gemma3_text_rows import *
 from .misc import *
 from .t5 import *
 from .granitemoehybrid import *
@@ -76,10 +64,13 @@ from .moe_utils_fp8 import *
 from .fp8_uncontained_weights import *
 from .fp8_partial_block_dequant import *
 from .fp8_unscaled_guard import *
+from .nvfp4_expert_global_scale import *
 from .flex_attention_bwd import *
 from .inductor_stride_guard import *
 from .grouped_mm_fallback_backward import *
 from .inductor_nonowning_inplace import *
+from unsloth_zoo.inductor_thread_compile import patch_inductor_threaded_kernels
+from unsloth_zoo.inductor_partition_outputs import patch_inductor_partition_outputs
 from .remote_code_vlm import *
 from .vl_video_rope_index import *
 # Eager fallback for backward in checkpointing; imported by name as utils exports extra names.
@@ -89,3 +80,6 @@ from .utils import (
     apply_pending_eager_fallbacks,
 )
 from .datasets_folder_metadata import *
+from .datasets_same_rows import *
+from .datasets_batched_tokenize import *
+from .datasets_token_columns import *

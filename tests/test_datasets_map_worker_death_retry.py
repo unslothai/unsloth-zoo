@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests patch_datasets_map_worker_death_retry: only OOM-killed worker map errors are retried."""
 
 import ast
 import inspect
@@ -44,7 +29,6 @@ patch = _load()
 
 
 def _make_fake_datasets(map_impl):
-    """Install a fake `datasets` module whose Dataset.map is `map_impl`."""
     class Dataset:
         pass
     Dataset.map = map_impl
@@ -108,7 +92,6 @@ def test_unrelated_runtime_error_is_untouched():
 
 
 def test_real_exception_from_map_fn_still_propagates():
-    # The whole point: a genuine bug must not be retried into silence.
     def original(self, fn, num_proc = None, **kw):
         raise ValueError("tokenizer exploded")
 
@@ -147,7 +130,7 @@ def test_positional_num_proc_is_retried():
 
 
 def test_the_retry_disables_multiprocessing_rather_than_asking_for_one_worker():
-    """datasets >= 4.1 pools num_proc >= 1, so retry with None: 1 forks a killable worker."""
+    """datasets >= 4.1 pools num_proc >= 1, so the retry must pass None."""
     calls = []
 
     def original(self, fn, num_proc = None, **kw):
@@ -163,7 +146,7 @@ def test_the_retry_disables_multiprocessing_rather_than_asking_for_one_worker():
 
 
 def test_a_worker_death_at_num_proc_one_is_still_retried():
-    """dataset_utils.py picks num_proc = 1 when under 2 GB of RAM is free, so refusing to retry at num_proc 1 would skip the low-memory machine the guard is for."""
+    """dataset_utils.py picks num_proc = 1 under 2 GB free RAM, so 1 must be retried too."""
     calls = []
 
     def original(self, fn, num_proc = None, **kw):
