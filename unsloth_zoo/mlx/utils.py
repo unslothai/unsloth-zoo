@@ -17066,6 +17066,13 @@ def _rewrite_mlx_vlm_tensor_for_gguf(name, tensor, sanitize_steps, norm_offset=1
     if not _has_vlm_gguf_rewrite_candidate(name, tensor):
         return name, tensor, False
 
+    if len(getattr(tensor, "shape", ())) == 2 and tensor.nbytes > _SAVED_AT_ONCE:
+        # Probe with a few rows: a whole table can exceed Metal's largest buffer.
+        rows = mx.random.normal((8, tensor.shape[1]), key=mx.random.key(0)).astype(tensor.dtype)
+        new_name, _, changed = _rewrite_mlx_vlm_tensor_for_gguf(name, rows, sanitize_steps, norm_offset)
+        if changed:
+            return new_name, tensor, True
+
     for candidate_name in _vlm_gguf_name_candidates(name):
         for candidate_tensor in _vlm_gguf_tensor_candidates(
             name, tensor, norm_offset
@@ -17411,10 +17418,11 @@ def _prepare_mlx_gguf_export_directory(
     # Left for the MoE pass, which finds them by the model's own names.
     held = (_mlx_experts_to_split(model, files) if sanitize_steps else None) or ()
     for file in files:
-        tensors = mx.load(str(file))
-        updated = {}
+        tensors, unread = mx.load(str(file)), mx.load(str(file))
+        updated, copied = {}, []
         file_rewritten = 0
-        for name, tensor in tensors.items():
+        for name in list(tensors):
+            tensor = tensors.pop(name)
             if name in held or _NGRAM_PARTS in name:
                 updated[name] = tensor
                 continue
@@ -17444,14 +17452,17 @@ def _prepare_mlx_gguf_export_directory(
                 for candidate in _vlm_gguf_layout_candidates(name, original_tensor)
             ):
                 relaid_out.add(new_name)
+            if tensor is original_tensor:
+                tensor = unread[name]  # the comparisons above read the other one
+                copied.append(name)
             updated[new_name] = tensor
             name_map[name] = new_name
             file_rewritten += int(changed)
         if file_rewritten:
-            # mx.load() arrays may be file-backed; saving over the source can truncate them before they materialize, so write beside and replace.
-            mx.eval(*updated.values())
             tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
-            mx.save_safetensors(str(tmp_file), updated, metadata={"format": "mlx"})
+            unread.clear()
+            copies = _copied_tensors(file, copied)
+            _write_safetensors(tmp_file, updated, {name_map[name]: copy for name, copy in copies.items()})
             os.replace(tmp_file, file)
             rewritten += file_rewritten
 
@@ -18952,12 +18963,13 @@ def _prepare_moe_gguf_export_directory(
                 for expert, expert_name in enumerate(expert_names):
                     updated[expert_name] = tensor[expert]
             name_map[name] = expert_names
-        # mx.load() arrays may be file-backed: write beside the source and replace.
-        mx.eval(*updated.values())
         tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
-        mx.save_safetensors(str(tmp_file), updated, metadata={"format": "mlx"})
+        held = {id(value): name for name, value in tensors.items()}
+        kept = {name: held[id(value)] for name, value in updated.items() if id(value) in held}
+        copies = _copied_tensors(file, kept.values())
+        tensors.clear()
+        _write_safetensors(tmp_file, updated, {name: copies[source] for name, source in kept.items()})
         os.replace(tmp_file, file)
-        del updated, tensors
 
     index_path = path / "model.safetensors.index.json"
     if name_map and index_path.exists():
@@ -19528,39 +19540,91 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
 _SAVED_AT_ONCE = 128 << 20  # bytes
 
 
-def _save_model_files(path, model):
+def _write_safetensors(path, tensors, blocks=None):
+    """Empties `tensors`, evaluating a few at a time. `blocks`: name to a function that yields its rows or bytes in pieces."""
+    names = {mx.bool_: "BOOL", mx.float16: "F16", mx.bfloat16: "BF16", mx.float32: "F32", mx.uint8: "U8", mx.uint16: "U16",
+             mx.uint32: "U32", mx.uint64: "U64", mx.int8: "I8", mx.int16: "I16", mx.int32: "I32", mx.int64: "I64", mx.complex64: "C64"}
+    header, end, batch, blocks = {"__metadata__": {"format": "mlx"}}, 0, [], blocks or {}
+    for name, value in tensors.items():
+        header[name] = {"dtype": names[value.dtype], "shape": list(value.shape), "data_offsets": [end, end := end + value.nbytes]}
+    text = json.dumps(header).encode()
+    text += b" " * (-len(text) % 8)
+
+    def write(value):
+        if value.size:
+            # Not flat: a dimension is an int32, and one tensor can be over 2 GB.
+            stream.write(np.asarray(mx.contiguous(value if value.ndim else value.reshape(1)).view(mx.uint8)))
+
+    def flush():
+        mx.eval(batch)
+        for value in batch:
+            write(value)
+        batch.clear()
+
+    with open(path, "wb") as stream:
+        stream.write(len(text).to_bytes(8, "little") + text)
+        for name in list(tensors):
+            value = tensors.pop(name)
+            if name in blocks:
+                flush()
+                del value
+                for part in blocks[name]():
+                    stream.write(part) if isinstance(part, (bytes, bytearray, memoryview)) else write(part)
+                continue
+            batch.append(value)
+            if sum(held.nbytes for held in batch) >= _SAVED_AT_ONCE:
+                del value
+                flush()
+        flush()
+        if stream.tell() != 8 + len(text) + end:
+            raise RuntimeError(f"Unsloth: {path} was not written completely.")
+
+
+def _quantized_rows(module):
+    def rows():
+        weight, scales, biases = (module.get(name) for name in ("weight", "scales", "biases"))
+        step = max(1, _SAVED_AT_ONCE // (2 * module.dims))
+        for start in range(0, weight.shape[0], step):
+            part = mx.dequantize(weight[start:start + step], scales[start:start + step],
+                                 None if biases is None else biases[start:start + step], module.group_size, module.bits, module.mode)
+            mx.eval(part)
+            yield part
+    return rows
+
+
+def _copied_tensors(path, names):
+    with open(path, "rb") as stream:
+        start = int.from_bytes(stream.read(8), "little")
+        header = json.loads(stream.read(start))
+
+    def copy(entry):
+        def parts():
+            begin, end = entry["data_offsets"]
+            with open(path, "rb") as stream:
+                stream.seek(8 + start + begin)
+                while begin < end:
+                    part = stream.read(min(end - begin, 16 << 20))
+                    if not part:
+                        raise RuntimeError(f"Unsloth: {path} ended early.")
+                    begin += len(part)
+                    yield part
+        return parts
+    return {name: copy(header[name]) for name in names}
+
+
+def _save_model_files(path, model, blocks=None):
     """mlx-lm's save_model, computing a few layers at a time instead of a 5 GB file. Takes the arrays out of `model`."""
     from mlx_lm.utils import get_total_parameters, make_shards
 
-    names = {mx.bool_: "BOOL", mx.float16: "F16", mx.bfloat16: "BF16", mx.float32: "F32", mx.uint8: "U8", mx.uint16: "U16",
-             mx.uint32: "U32", mx.uint64: "U64", mx.int8: "I8", mx.int16: "I16", mx.int32: "I32", mx.int64: "I64"}
     path, weights = Path(path), dict(mlx.utils.tree_flatten(model.parameters()))
     size, count = sum(value.nbytes for value in weights.values()), get_total_parameters(model)
     model.update(mlx.utils.tree_map(lambda _: mx.array([]), model.parameters()))
     shards, weight_map = make_shards(weights), {}
     weights.clear()
-    for index in range(len(shards)):
-        shard, shards[index] = shards[index], None
+    for index, shard in enumerate(shards):
         file = f"model-{index + 1:05d}-of-{len(shards):05d}.safetensors" if len(shards) > 1 else "model.safetensors"
-        header, end = {"__metadata__": {"format": "mlx"}}, 0
-        for name, value in shard.items():
-            header[name] = {"dtype": names[value.dtype], "shape": list(value.shape), "data_offsets": [end, end := end + value.nbytes]}
         weight_map.update(dict.fromkeys(shard, file))
-        header = json.dumps(header).encode()
-        header += b" " * (-len(header) % 8)
-        with open(path / file, "wb") as stream:
-            stream.write(len(header).to_bytes(8, "little") + header)
-            batch = []
-            for name in list(shard):
-                batch.append(shard.pop(name))
-                if shard and sum(value.nbytes for value in batch) < _SAVED_AT_ONCE:
-                    continue
-                mx.eval(batch)
-                for value in batch:
-                    if value.size:
-                        # Not flat: a dimension is an int32, and one tensor can be over 2 GB.
-                        stream.write(memoryview(mx.contiguous(mx.atleast_1d(value)).view(mx.uint8)))
-                batch, value = [], None
+        _write_safetensors(path / file, shard, blocks)
     index = {"metadata": {"total_size": size, "total_parameters": count}, "weight_map": dict(sorted(weight_map.items()))}
     (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))
 
@@ -19598,9 +19662,13 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
     if fused_linears:
         model.update_modules(tree_unflatten(fused_linears))
 
+    blocks = {}
     if dequantize:
         unpacked = _unpack_hadamard_modules(model)
         _dense_quantized_modules_mlx_lm_skips(model)
+        blocks = {f"{name}.weight": _quantized_rows(module) for name, module in model.named_modules()
+                  if type(module) is nn.QuantizedEmbedding and 2 * module.num_embeddings * module.dims > _SAVED_AT_ONCE
+                  and module.scales.dtype in (mx.float16, mx.bfloat16)}
         model = dequantize_model(model)
         # Rewrite what is saved: it may resolve from `model.config` or `model.args`.
         cfg = _get_model_config(model)
@@ -19629,7 +19697,7 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         if (dtype := getattr(m, "_unsloth_full_module_dtype", None)) is not None:
             m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
-    _save_model_files(path, model)
+    _save_model_files(path, model, blocks)
     config = _get_model_config(model)
 
     if config:
