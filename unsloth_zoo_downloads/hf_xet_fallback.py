@@ -56,6 +56,7 @@ import logging
 import os
 import stat
 import queue
+import random
 import re
 import signal
 import sys
@@ -2097,6 +2098,41 @@ def _ask_the_hub_again_while_silent() -> None:
         file_download._get_metadata_or_catch_error = _get_metadata_or_catch_error
 
 
+_REF_PAUSES = (0.02, 0.05, 0.1, 0.2, 0.4, 0.8, 1.0)
+
+
+def _share_the_ref_on_windows() -> None:
+    """In the child: files of one repo that start together on an empty cache all replace refs/main, and Windows refuses
+    that while another process has it open. A folder that cannot be written still ends with its error."""
+    if sys.platform != "win32":
+        return
+    try:
+        from huggingface_hub import file_download
+        write = file_download._cache_commit_hash_for_specific_revision
+    except Exception:
+        return
+
+    def _cache_commit_hash_for_specific_revision(storage_folder, revision, commit_hash):
+        ref = Path(storage_folder) / "refs" / revision
+        for pause in (*_REF_PAUSES, None):
+            try:
+                return write(storage_folder, revision, commit_hash)
+            except PermissionError as refused:
+                left_over = Path(refused.filename or "")
+                if left_over.parent == ref.parent and left_over.name.endswith(".tmp"):
+                    left_over.unlink(missing_ok = True)
+                try:
+                    if ref.read_text() == commit_hash:
+                        return None
+                except OSError:
+                    pass
+                if pause is None:
+                    raise
+            time.sleep(pause * random.uniform(0.5, 1.5))
+
+    file_download._cache_commit_hash_for_specific_revision = _cache_commit_hash_for_specific_revision
+
+
 def _download_child_entry(
     *,
     kind: str,
@@ -2163,6 +2199,7 @@ def _download_child_entry(
             time.sleep(3600)
 
     _ask_the_hub_again_while_silent()
+    _share_the_ref_on_windows()
     try:
         path = _child_download(kind = kind, params = params, token = token, repo_type = repo_type)
         result_queue.put({"ok": True, "path": path})
