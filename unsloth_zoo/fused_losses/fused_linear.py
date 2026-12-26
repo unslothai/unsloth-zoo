@@ -655,8 +655,8 @@ if _HAS_TRITON:
     def _fl_flash_tile_kernel(
         x_ptr, x_stride, p_ptr, p_stride, n_cols, n_rows, col0, split0, stride_k, part_ptr, tgt_ptr,
         m_ptr, acc_ptr, acc_stride, H, inv_t, gscale,
-        WANT_ENT: tl.constexpr,
-        BLOCK: tl.constexpr, BLOCK_H: tl.constexpr,
+        WANT_ENT: tl.constexpr,  # metric entropy in addition to log p
+        BLOCK: tl.constexpr, BLOCK_H: tl.constexpr,  # same reduction width as partial, hidden rescale tile
     ):
         # One full 16K split. Keep its eight groups of logits until the row max is known.
         row = tl.program_id(0).to(tl.int64)
@@ -672,6 +672,7 @@ if _HAS_TRITON:
         for j in tl.static_range(8):
             x = tl.load(x_row + j * BLOCK + cols).to(tl.float32)
             values += (x,)
+            # Always true here: the mask keeps partial's multiply rounding when temperature != 1.
             ok = j * BLOCK + cols < n_cols
             z = tl.where(ok, x * inv_t, -float("inf"))
             m_new = tl.maximum(m, tl.max(z, axis = 0))
@@ -715,6 +716,7 @@ if _HAS_TRITON:
             offs = j * BLOCK + cols
             # Retain flash_p's fused subtraction even if the compiler reuses the rounded z from above.
             e = tl.exp(tl.fma(values[j], inv_t, -m_run)) * c
+            # Four-wide stores keep partial's reduction layout, so the sums match bit for bit.
             tl.store(tl.max_contiguous(p_row + offs, 4), tl.where(offs == tgt, 0.0, e).to(p_ptr.dtype.element_ty))
 
     @triton.jit(do_not_specialize = ("n_rows", "split0", "stride_k",))
