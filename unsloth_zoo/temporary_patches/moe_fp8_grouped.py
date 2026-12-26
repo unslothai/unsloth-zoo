@@ -431,7 +431,6 @@ def fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = Non
 
 
 def _register_fold_op():
-    """The folded kernel as one opaque op: a compiled layer launches it as eager code does, fallback included."""
     if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
         return None
     if os.environ.get("UNSLOTH_MOE_FP8_COMPILE", "1").strip().lower() in ("0", "false", "off", "no"):
@@ -461,7 +460,6 @@ _FOLD_OP = _register_fold_op()
 
 
 def fp8_fold_traces() -> bool:
-    """Whether a compiled layer can hold the FP8 experts and their LoRA without a graph break."""
     return _FOLD_OP is not None and _OP is not None
 
 

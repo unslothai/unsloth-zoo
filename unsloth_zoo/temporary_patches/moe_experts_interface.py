@@ -240,8 +240,7 @@ def _holds_fp8_block_stacks(module) -> bool:
 
 
 def _fp8_experts_run_fused(module) -> bool:
-    """Frozen block-FP8 experts whose kernel reads the codes: a trace has no dequantized stack to save.
-    Called before a layer is compiled, as it may probe the kernel; the forward reads the answer it leaves."""
+    """Records whether block-FP8 experts run fused for the forward; call before the layer compiles, as it may probe the kernel."""
     ready = False
     if (
         os.environ.get("UNSLOTH_MOE_FP8_COMPILE", "1").strip().lower() not in ("0", "false", "off", "no")
@@ -260,7 +259,7 @@ def _fp8_experts_run_fused(module) -> bool:
     if module.__dict__.get("_unsloth_fp8_experts_fused", False) != ready:
         module.__dict__["_unsloth_fp8_experts_fused"] = ready
     if ready:
-        # Only here: the experts of Qwen4 were compiled before, with the LoRA beside the kernel, and stay as they were.
+        # Only here: Qwen4's experts were compiled earlier with the LoRA beside the kernel and stay that way.
         for name in _FP8_STACK_NAMES:
             module._parameters[name]._unsloth_fold_in_trace = True
     return ready

@@ -618,7 +618,7 @@ def test_fused_fp8_experts_are_traced_and_others_are_not(monkeypatch):
     m.gate_up_proj, m.down_proj = fp8_stack(2, 8, 4), fp8_stack(2, 4, 4)
     monkeypatch.delenv("UNSLOTH_MOE_FP8_COMPILE", raising = False)
     monkeypatch.setattr(fp8, "fp8_fused_enabled", lambda device: True)
-    assert mei.interface_route_reads_stash(m) is False  # on the CPU the stacks are dequantized
+    assert mei.interface_route_reads_stash(m) is False
     monkeypatch.setattr(mei, "_holds_fp8_block_stacks", lambda module: True)
     assert not hasattr(m.gate_up_proj, "_unsloth_fold_in_trace")
     assert mei.interface_route_reads_stash(m) is True
@@ -633,7 +633,7 @@ def test_fused_fp8_experts_are_traced_and_others_are_not(monkeypatch):
     assert mei.interface_route_reads_stash(m) is False
     call()
     monkeypatch.delenv("UNSLOTH_MOE_FP8_COMPILE")
-    monkeypatch.setattr(fp8, "fp8_fused_enabled", lambda device: False)  # no kernel: every call would dequantize
+    monkeypatch.setattr(fp8, "fp8_fused_enabled", lambda device: False)
     assert mei.interface_route_reads_stash(m) is False
     call()
     assert routes == ["traced", "eager", "eager"]
