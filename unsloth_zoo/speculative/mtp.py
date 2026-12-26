@@ -35,7 +35,12 @@ def _weight_map(source, revision = None):
         index = path / "model.safetensors.index.json"
         if index.is_file():
             with index.open("r", encoding = "utf-8") as f:
-                return dict(json.load(f)["weight_map"]), path
+                weight_map = dict(json.load(f)["weight_map"])
+            from unsloth_zoo.saving_utils import _shard_name_stays_inside
+            outside = sorted({str(v) for v in weight_map.values() if not _shard_name_stays_inside(v)})
+            if outside:
+                raise FileNotFoundError(f"Unsloth: {index} names shards outside the folder: {outside[:3]}")
+            return weight_map, path
         from safetensors import safe_open
         weight_map = {}
         for shard in sorted(path.glob("*.safetensors")):

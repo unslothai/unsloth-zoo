@@ -1872,7 +1872,8 @@ def _resolve_safetensors_index(model_path, revision = None, cache_dir = None):
         index = get("model.safetensors.index.json")
         if index is not None:
             with open(index) as f: weight_map = json.load(f)["weight_map"]
-            files = {name: get(name) for name in set(weight_map.values())}
+            from .saving_utils import _shard_name_stays_inside
+            files = {name: get(name) if _shard_name_stays_inside(name) else None for name in set(weight_map.values())}
             if any(v is None for v in files.values()): return None
             return {k: files[v] for k, v in weight_map.items()}
         single = get("model.safetensors")
