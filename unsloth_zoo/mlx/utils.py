@@ -1085,7 +1085,8 @@ def _add_lora():
     return mx.compile(lambda y, z, scale: y + (scale * z).astype(y.dtype), shapeless=True)
 
 
-# One threadgroup per row: its threads sum x @ A, then each writes its share of y + scale * (z @ B).
+# One threadgroup per row: its threads sum x @ A, then each writes its share of scale * (z @ B). It does not read the
+# layer's output, so Metal runs it beside the layer; _add_lora then adds the two.
 _LORA_SOURCE = """
     uint t = thread_position_in_threadgroup.x, row = threadgroup_position_in_grid.y;
     device const T* values = x + row * D;
@@ -1105,7 +1106,7 @@ _LORA_SOURCE = """
     for (uint n = t; n < N; n += THREADS) {
         float delta = 0;
         for (uint k = 0; k < R; k++) delta = fma(z[k], b[k * N + n], delta);
-        out[row * N + n] = T(float(y[row * N + n]) + float(T(scale[0] * delta)));
+        out[row * N + n] = scale[0] * delta;
     }
 """
 _LORA_THREADS, _LORA_ROWS, _LORA_MAX_RANK = 256, range(2, 65), 64  # mx.matmul is as fast on a single row
@@ -1114,17 +1115,18 @@ _LORA_DRAFTING = [0]  # open contexts that draft tokens: a nested one also stops
 
 @functools.lru_cache(maxsize=None)
 def _lora_kernel():
-    return mx.fast.metal_kernel(name="unsloth_lora_decode", input_names=["x", "y", "a", "b", "scale"],
+    return mx.fast.metal_kernel(name="unsloth_lora_beside", input_names=["x", "a", "b", "scale"],
                                 output_names=["out"], source=_LORA_SOURCE)
 
 
 def _lora_launch(x, y, a, b, scale):
     (width, rank), outputs = a.shape, y.shape[-1]
-    return _lora_kernel()(
-        inputs=[x, y, a, b, mx.array([scale], mx.float32)],
-        template=[("T", y.dtype), ("D", width), ("N", outputs), ("R", rank), ("THREADS", _LORA_THREADS)],
+    delta = _lora_kernel()(
+        inputs=[x, a, b, mx.array([scale], mx.float32)],
+        template=[("T", x.dtype), ("D", width), ("N", outputs), ("R", rank), ("THREADS", _LORA_THREADS)],
         grid=(_LORA_THREADS, x.size // width, 1), threadgroup=(_LORA_THREADS, 1, 1),
-        output_shapes=[y.shape], output_dtypes=[y.dtype])[0]
+        output_shapes=[y.shape], output_dtypes=[mx.float32])[0]
+    return _add_lora()(y, delta, 1.0)
 
 
 @functools.lru_cache(maxsize=None)
@@ -1145,8 +1147,8 @@ def _lora_launch_works(dtype, rank):
 @contextlib.contextmanager
 def lean_lora_calls(call=None):
     """Run mlx-lm's LoRALinear with fewer Metal launches: each one waits for the one before, and on a few rows those
-    waits take longer than the arithmetic. One-token steps of 2 to 64 rows apply the adapter in one launch (`_LORA_SOURCE`), which
-    rounds differently from mx.matmul but not worse; UNSLOTH_MLX_LORA_KERNEL=0 turns that off. Elsewhere, and where
+    waits take longer than the arithmetic. One-token steps of 2 to 64 rows run the adapter in one launch beside the layer
+    (`_LORA_SOURCE`), which rounds differently from mx.matmul but not worse; UNSLOTH_MLX_LORA_KERNEL=0 turns that off. Elsewhere, and where
     `call` drafts tokens and needs every block width to agree, the bits are mlx-lm's own: the scale, cast and sum fuse
     into one, and projections that share an input (q / k / v, gate / up) share its cast to float32. Layers in training,
     which draw dropout, run mlx-lm's own call. UNSLOTH_MLX_LEAN_LORA=0 turns all of this off. The caller holds the
