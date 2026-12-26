@@ -1520,6 +1520,32 @@ class CheckpointIndex:
             tails.extend(matched_tails)
         return out
 
+    def _match_expert_halves(self, data):
+        """Try [expert, gate then up, bytes] against two separate GGUF stacks. Verify every byte."""
+        experts, rows, width = data.shape
+        part = rows // 2 * width
+        if experts < 2 or rows % 2 or part < _FP_BYTES:
+            return None
+        flat = data.detach().view(-1)
+        fp = self._fingerprints()
+        pieces = [None] * (2 * experts)
+        for half in range(2):
+            key = flat[half * part:half * part + _FP_BYTES].cpu().numpy().tobytes()
+            for f, start, size in fp.get(key, ())[:_MAX_CANDIDATES]:
+                if size != part * experts:
+                    continue
+                for i in range(experts):
+                    pos = (2 * i + half) * part
+                    off = start + i * part
+                    if not self._equal(f, off, flat[pos:pos + part]):
+                        break
+                    pieces[2 * i + half] = (f, off, part, pos)
+                else:
+                    break
+            else:
+                return None
+        return pieces
+
     def _common_rows(self, f, offset, flat, row):
         if self._scratch is None:
             self._scratch = (torch.empty(_VERIFY_CHUNK, dtype = torch.uint8),
@@ -1715,7 +1741,11 @@ def inplace_region(index, params, layout, region_bytes):
         ext = None
         if data.numel() and data.is_contiguous() and data.device.type != "meta":
             flat = data.detach().reshape(-1).view(torch.uint8)
-            ext = index.match(flat, tails = tails)
+            if (getattr(index, "gguf", False) and data.dtype == torch.uint8 and data.dim() == 3
+                    and os.environ.get("UNSLOTH_GGUF_EXPERT_MATCH", "1") != "0"):
+                ext = index._match_expert_halves(data)
+            if ext is None:
+                ext = index.match(flat, tails = tails)
             if ext is None and getattr(index, "gguf", False) and data.dtype == torch.uint8 and data.dim() >= 2:
                 # Packed GGUF blocks the load reassembled by rows (gate and up fused per expert): still in the file.
                 ext = index.match_rows(flat, data.shape[-1])

@@ -526,6 +526,35 @@ def _expert_tensors(experts):
 
 
 @_tier
+@pytest.mark.parametrize("split", [False, True])
+def test_interleaved_experts_verify_each_byte_once(tmp_path, split, monkeypatch):
+    experts = _experts(n_experts = 16)
+    tensors = _expert_tensors(experts)
+    tensors.pop("blk.0.ffn_down_exps.weight")
+    # Even when both prefixes are the same, the complete slices must match.
+    experts["up"][0, 0, :16] = experts["gate"][0, 0, :16]
+    groups = [{k: v} for k, v in tensors.items()] if split else [tensors]
+    paths = []
+    for i, group in enumerate(groups):
+        paths.append(str(tmp_path / f"{i}.gguf"))
+        _write_gguf(paths[-1], group)
+    fused = torch.cat([experts["gate"], experts["up"]], dim = 1)
+    params = [nn.Parameter(fused, requires_grad = False)]
+    layout, size = _layout(params)
+    monkeypatch.delenv("UNSLOTH_GGUF_EXPERT_MATCH", raising = False)
+    index = _disk.CheckpointIndex(paths)
+    region = _disk.inplace_region(index, params, layout, size)
+    _check_region(region, params, layout)
+    assert region.ckpt_bytes == fused.numel() and region.written == 0
+    # One extra half-expert may be tried because the prefixes collide.
+    assert index.verified_bytes <= fused.numel() + experts["gate"][0].numel()
+    monkeypatch.setenv("UNSLOTH_GGUF_EXPERT_MATCH", "0")
+    legacy = _disk.CheckpointIndex(paths)
+    _check_region(_disk.inplace_region(legacy, params, layout, size), params, layout)
+    assert legacy.verified_bytes > index.verified_bytes
+
+
+@_tier
 def test_expert_stacks_fused_by_rows_are_read_in_place(tmp_path):
     experts = _experts()
     _write_gguf(str(tmp_path / "m.gguf"), _expert_tensors(experts))
