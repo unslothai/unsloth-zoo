@@ -2756,7 +2756,7 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
         actual = layer(x, cache = cache)
         assert (len(case.delegates), len(fused)) == (delegated, launched)
         assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
-        return x
+        return x, actual
 
     layer.sliding = 4
     with inference.proven_banded_attention(layer):
@@ -2776,8 +2776,15 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
                 assert not inference._RELATIVE_VERDICTS
             patch.setattr(inference, "_RELATIVE_PROBE_BYTES", fits)
             run(2, 2, tokens = 40, size = 70)
-            patch.setattr(case.language, "_ATTENTION_TILE_BYTES", 20 * 2 * 2 * 71 * 2)  # two tiles at their own offsets
-            run(0, 2, tokens = 40, size = 70)
+            patch.setattr(case.language, "_ATTENTION_TILE_BYTES", 20 * 2 * 2 * 71 * 2)
+            geometry = dict(tokens = 40, size = 70, batch = 2, padding = (32, 0))
+            attend = inference._relative_attend
+            with monkeypatch.context() as split:
+                split.setattr(inference, "_relative_attend", lambda *args, split_step = None:
+                              None if split_step is not None else attend(*args))
+                _, tiled = run(0, 2, **geometry)
+            _, whole = run(0, 1, **geometry)
+            assert mx.array_equal(whole.view(mx.uint8), tiled.view(mx.uint8)).item()
         run(0, 1, tokens = 40, size = 70)
         run(2, 2, tokens = 40, size = 70, padding = None)
         base = nn.Linear(case.inputs()[0].shape[-1], 2)
@@ -2810,7 +2817,7 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
                 inference._SCOPED_MOE_TRACE.reset(trace)
         with mx.config.scoped_update(MLX_SDPA_VJP_FALLBACK = 1):
             run(1, 0, tokens = 33, size = 60)
-        x = run(0, 1, tokens = 33, size = 60)
+        x, _ = run(0, 1, tokens = 33, size = 60)
         _, cache = case.inputs(tokens = 33, size = 60)
         fused.clear()
         compiled = mx.compile(lambda a: layer(a, cache = cache))(x)
@@ -2854,6 +2861,142 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
         run(0, 0, tokens = 33, size = 60)
         layer.eval()
     run(0, 0, tokens = 33, size = 60)
+
+
+@pytest.mark.parametrize("banded_case", [128], indirect = True)
+def test_verified_relative_attention_skips_the_split_and_bounds_fallback(banded_case, monkeypatch):
+    case = banded_case
+    layer, inference, attention = case.layer, case.inference, case.attention
+    monkeypatch.delenv("UNSLOTH_MLX_INKLING2_ATTN")
+    case.install()
+    tokens, step = 144, 73
+    q, k, v, rel, proj, sinks, _, _, _ = _relative_operands(tokens, 30, 4, 8, heads = 2, kv_heads = 1, d_rel = 4)
+    mask_row_bytes = q.shape[1] * k.shape[2] * q.itemsize
+    layer.sliding, layer.rel_proj = 4, proj
+    args = (q, k[:, :, :-1], v[:, :, :-1], rel, sinks, None)
+    mx.eval(args)
+    launch, evaluate, attend = attention.relative_attention, mx.eval, inference._relative_attend
+    rows, evals = [], []
+
+    def counted(route, queries, *args):
+        rows.append(queries.shape[2])
+        return launch(route, queries, *args)
+
+    def run(expected_rows, expected_evals):
+        rows.clear()
+        evals.clear()
+        out = layer._attention(*args)
+        assert rows == expected_rows and len(evals) == expected_evals
+        return out.view(mx.uint16)
+
+    with inference.proven_banded_attention(layer):
+        expected = layer._attention(*args)
+        mx.eval(expected)
+        if not any(inference._RELATIVE_VERDICTS.values()):
+            pytest.skip("the installed relative kernel failed its first-use probe")
+        monkeypatch.setattr(attention, "relative_attention", counted)
+        monkeypatch.setattr(mx, "eval", lambda *args: evals.append(1) or evaluate(*args))
+        monkeypatch.setattr(case.language, "_ATTENTION_TILE_BYTES", step * mask_row_bytes)
+        actual = run([tokens], 0)
+        with monkeypatch.context() as split:
+            split.setattr(inference, "_relative_attend", lambda *args, split_step = None:
+                          None if split_step is not None else attend(*args))
+            before = run([step, tokens - step], 3)
+        assert mx.array_equal(actual, before).item()
+        assert mx.array_equal(actual, expected.view(mx.uint16)).item()
+        with monkeypatch.context() as refusal:
+            refusal.setattr(attention, "relative_attention", lambda route, q, *args:
+                            (rows.append(tokens) or None) if q.shape[2] == tokens else counted(route, q, *args))
+            assert mx.array_equal(run([tokens, step, tokens - step], 3), before).item()
+        rows.clear()
+        with pytest.raises(ValueError, match = "transformation"):
+            mx.compile(lambda relative: layer._attention(*args[:3], relative, sinks, None))(rel)
+        assert not rows
+
+        route = attention.relative_attention_route(q, k, v, rel, proj, sinks, 4, layer.rel_extent, None)
+        dispatch = attention._unmasked_rows_dispatch(mx.fast.scaled_dot_product_attention)
+        prefix = tokens - route.block_q
+        monkeypatch.setattr(case.language, "_ATTENTION_TILE_BYTES", prefix * mask_row_bytes)
+        monkeypatch.setitem(inference._RELATIVE_VERDICTS, (route._replace(align_q = True), dispatch), False)
+        run([prefix], 3)
+
+        monkeypatch.setattr(case.language, "_ATTENTION_TILE_BYTES", (tokens - 6) * mask_row_bytes)
+        run([tokens - 6], 3)
+
+
+@pytest.mark.parametrize("banded_case", [128], indirect = True)
+@pytest.mark.parametrize("failure", [None, "class", "sample", "budget"])
+def test_relative_attention_probes_an_unseen_whole_query_class(banded_case, monkeypatch, failure):
+    case = banded_case
+    layer, inference, attention = case.layer, case.inference, case.attention
+    monkeypatch.delenv("UNSLOTH_MLX_INKLING2_ATTN")
+    case.install()
+    q, k, v, rel, proj, sinks, _, _, _ = _relative_operands(128, 30, 4, 8, heads = 2, kv_heads = 1, d_rel = 4)
+    layer.sliding, layer.rel_proj = 4, proj
+    args = (q, k[:, :, :-1], v[:, :, :-1], rel, sinks, None)
+    route = attention.relative_attention_route(q, k, v, rel, proj, sinks, 4, layer.rel_extent, None)
+    step = route.block_q - 5 if failure == "budget" else 65
+    monkeypatch.setattr(case.language, "_ATTENTION_TILE_BYTES", step * 2 * k.shape[2] * q.itemsize)
+    original = type(layer)._attention
+    launch, probe = attention.relative_attention, attention.relative_attention_probe
+    reference = inference._relative_reference
+    launches, probes, references = [], [], []
+
+    def counted(route, query, *operands):
+        launches.append(query.shape[2])
+        out = launch(route, query, *operands)
+        if failure == "sample" and route.align_q and query.shape[2] < q.shape[2]:
+            return out.at[0, -1, -1].add(1)
+        return out
+
+    def checked(route, *args):
+        probes.append(route)
+        if failure == "class":
+            return False
+        with monkeypatch.context() as own:  # count only the calls outside the self-check
+            own.setattr(attention, "relative_attention", launch)
+            return probe(route, *args)
+
+    def recorded(*args):
+        native = reference(*args)
+
+        def run(query, keys, *operands):
+            references.append((query.shape[2], keys.shape[2]))
+            return native(query, keys, *operands)
+
+        return run
+
+    attend = inference._relative_attend
+    with inference.proven_banded_attention(layer):
+        with monkeypatch.context() as split:
+            split.setattr(inference, "_relative_attend", lambda *args, split_step = None:
+                          None if split_step is not None else attend(*args))
+            expected = layer._attention(*args)
+            mx.eval(expected)
+        dispatch = attention._unmasked_rows_dispatch(mx.fast.scaled_dot_product_attention)
+        if not inference._RELATIVE_VERDICTS.get((route._replace(align_q = False), dispatch)):
+            pytest.skip("the installed split kernel failed its first-use probe")
+        assert (route, dispatch) not in inference._RELATIVE_VERDICTS
+        monkeypatch.setattr(attention, "relative_attention", counted)
+        monkeypatch.setattr(attention, "relative_attention_probe", checked)
+        monkeypatch.setattr(inference, "_relative_reference", recorded)
+        if failure == "budget":
+            tiles, tail = divmod(q.shape[2], step)
+            assert route.align_q and attention._RELATIVE_MIN_ROWS <= tail < step < route.block_q
+            expected = original(layer, *args)
+            actual = layer._attention(*args)
+            assert launches == [step] * tiles + [tail]
+            assert not probes and (route, dispatch) not in inference._RELATIVE_VERDICTS
+            assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+            return
+        for _ in range(2):
+            launches.clear()
+            actual = layer._attention(*args)
+            assert (128 in launches) == (failure is None)
+            assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+        assert probes == [route]
+        assert (128, k.shape[2]) not in references
+        assert inference._RELATIVE_VERDICTS[route, dispatch] is (failure is None)
 
 
 @pytest.mark.parametrize("banded_case", [128], indirect = True)
