@@ -19507,6 +19507,22 @@ def _gguf_shard_family(first_file, produced_files):
     return [f for f in produced_files if shard_stem(f) == stem]
 
 
+_MMPROJ_SUFFIX = re.compile(r"-mmproj(-\d{5}-of-\d{5})?\.gguf$", re.IGNORECASE)
+
+
+def _prefix_mmproj_names(files):
+    """X-mmproj.gguf -> mmproj-X.gguf: LM Studio only pairs a projector whose name starts with mmproj."""
+    renamed = []
+    for path in files:
+        head, name = os.path.split(path)
+        if _MMPROJ_SUFFIX.search(name) and os.path.isfile(path):
+            dst = os.path.join(head, "mmproj-" + _MMPROJ_SUFFIX.sub(r"\1.gguf", name))
+            os.replace(path, dst)
+            path = dst
+        renamed.append(path)
+    return renamed
+
+
 _GGUF_FULL_PRECISION_TYPES = ("bf16", "f16", "f32")
 _GGUF_QUANT_ALIASES = {
     "not_quantized": "bf16",
@@ -19753,7 +19769,7 @@ def save_pretrained_gguf(
         # Only a load that approved remote code lets the converter import auto_map code.
         try:
             with converter_remote_code_guard(loaded_remote_code(model, tokenizer)):
-                produced_files, _ = convert_to_gguf(**kwargs)
+                produced_files, has_mmproj = convert_to_gguf(**kwargs)
         finally:
             if has_local_gguf:
                 if original_pythonpath is None:
@@ -19790,6 +19806,10 @@ def save_pretrained_gguf(
                         continue
                     os.remove(stale)
                     print(f"Unsloth: Removed intermediate {Path(stale).name}")
+
+    if has_mmproj:
+        text_files = _gguf_shard_family(produced_files[0], produced_files)
+        produced_files = text_files + _prefix_mmproj_names([f for f in produced_files if f not in text_files])
 
     # Only files this export wrote, not an earlier export's; push_to_hub_gguf publishes this list.
     written = {os.path.abspath(f) for f in (*produced_files, *final_ggufs) if os.path.isfile(f)}
