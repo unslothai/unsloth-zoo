@@ -1037,9 +1037,7 @@ class _BiasCorrectedAdamax(optim.Adamax):
 
 
 class _PerExpertMuon(optim.Muon):
-    """MoE experts train as one [experts, out, in] array. mx.optim.Muon flattens it to one row per expert, which
-    orthogonalizes the experts against each other. Step every expert as its own matrix, as CUDA's Muon does.
-    Other 3-D weights, such as Conv1d kernels, keep the flattened step."""
+    """mx.optim.Muon flattens stacked MoE experts to one row each: step every expert as its own matrix, as CUDA does."""
 
     def apply_gradients(self, gradients, parameters):
         # update() passes the model. Its switch layers and their LoRA wrappers declare num_experts.
