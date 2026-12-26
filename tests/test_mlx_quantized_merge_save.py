@@ -422,6 +422,7 @@ def test_merged_files_are_what_mlx_writes(tmp_path):
     nn.quantize(model.model.layers[0], group_size=64, bits=4)
     model.set_dtype(mx.bfloat16, lambda dtype: dtype == mx.float16)
     model.scalar, model.none, model.turned = mx.array(3.0), mx.zeros((0, 4)), mx.arange(12).reshape(3, 4).T
+    model.angles = mx.array([1 + 2j, 3 - 4j])
     for folder in ("mlx", "ours"):
         (tmp_path / folder).mkdir()
     mlx_lm.utils.save_model(tmp_path / "mlx", model)
