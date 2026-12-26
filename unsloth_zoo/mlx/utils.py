@@ -18910,7 +18910,13 @@ def _save_model_files(path, model, blocks=None):
     weights.clear()
     # A table still read from the checkpoint may be read from the very file this writes: that one is replaced at the end.
     unread, replaced = bool(getattr(model, "_unsloth_unread_tables", ())), {}
-    earlier = sorted([*path.glob("model.safetensors"), *path.glob("model-*-of-*.safetensors")])
+    try:
+        current = set(json.loads((path / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"].values())
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        current = set()
+    # Shards of older exports stay in the folder: the files the index names come first.
+    earlier = sorted([*path.glob("model.safetensors"), *path.glob("model-*-of-*.safetensors")],
+                     key=lambda file: (file.name not in current, file.name))
     for index, shard in enumerate(shards):
         file = f"model-{index + 1:05d}-of-{len(shards):05d}.safetensors" if len(shards) > 1 else "model.safetensors"
         weight_map.update(dict.fromkeys(shard, file))

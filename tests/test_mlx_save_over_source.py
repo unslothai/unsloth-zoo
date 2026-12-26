@@ -231,3 +231,34 @@ def test_replacing_merged_weights_keeps_them_private_while_written(tmp_path, mon
     mlx_utils._save_model_files(tmp_path, model())
     assert written == [("model.tmp.safetensors", 0o600)]
     assert _mode(tmp_path / "model.safetensors") == 0o600
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_new_shards_take_the_permissions_of_the_current_export_not_of_a_stale_one(tmp_path, monkeypatch):
+    import mlx.nn as nn
+    import mlx_lm.utils
+
+    from unsloth_zoo.mlx import utils as mlx_utils
+
+    monkeypatch.setattr(mlx_lm.utils, "make_shards", lambda weights: [{name: value} for name, value in weights.items()])
+
+    def save(count):
+        model = nn.Module()
+        for index in range(count):
+            setattr(model, f"w{index}", mx.ones((4, 4)))
+        mlx_utils._save_model_files(tmp_path, model)
+
+    save(2)
+    save(1)
+    for path in tmp_path.glob("model-*.safetensors"):
+        os.chmod(path, 0o644)
+    os.chmod(tmp_path / "model.safetensors", 0o600)
+    save(3)
+    assert {_mode(path) for path in tmp_path.glob("model-*-of-00003.safetensors")} == {0o600}
+
+    # Without a readable index any earlier weights decide.
+    for path in tmp_path.glob("model*.safetensors"):
+        os.chmod(path, 0o600)
+    (tmp_path / "model.safetensors.index.json").write_text("[]")
+    save(4)
+    assert {_mode(path) for path in tmp_path.glob("model-*-of-00004.safetensors")} == {0o600}
