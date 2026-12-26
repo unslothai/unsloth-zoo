@@ -4036,14 +4036,46 @@ def test_exact_inkling2_message_controller_edge_cases_and_fallbacks(monkeypatch)
             _equal(sl_layer(x, list(blks), messages = msgs), ref_half)
 
 
-def test_exact_inkling2_message_controller_fast_verify_blocks_keep_stock(monkeypatch):
-    _, _, model = _inkling2_mc_model()
-    calls = [mx.array([[4]], mx.int32), mx.array([[2, 6, 8, 10]], mx.int32)]
-    refs = [model(ids) for ids in calls]
-    mx.eval(refs)
-    with decode.inference_scopes(model):   # first-use kernel checks launch too: run them before counting
-        mx.eval([model(ids) for ids in calls])
+def test_exact_inkling2_message_controller_fuses_fast_verify_blocks(monkeypatch):
+    from unsloth_zoo.mlx import speculative
+    ink, cfg, model = _inkling2_mc_model()
+    verify_forward = getattr(pytest.importorskip("mlx_vlm.speculative.common"), "verify_forward", None)
+    if verify_forward is None:
+        pytest.skip("mlx-vlm has no chunked verify_forward")
+    lm = ink.LanguageModel(cfg)
+    lm.model = model
+    lm.eval()
+    calls = [mx.array([[4]], mx.int32), mx.array([[2, 6, 8, 10]], mx.int32), mx.array([[3, 9, 1, 7, 5, 11, 2, 6]], mx.int32)]
+    wide = mx.array([[2, 6, 8, 10, 3, 9, 1, 7, 5, 11, 2, 6]], mx.int32)
     seen, fused = [], {}
+    def plain(ids, verify):
+        with decode.verify_block_attention() if verify else contextlib.nullcontext():
+            return model(ids)
+    def engine_verify(ids, marked, target = lm):
+        # As SpeculativeEngine._verify: marked-width blocks pass speculative_verify, wider ones take verify_forward.
+        cache = lm.make_cache()
+        mx.eval(lm(mx.array([[1, 5, 7]], mx.int32), cache = cache).logits)
+        seen.clear()
+        with speculative._verify_buffer_budget(), decode.forward_tokens(ids.shape[1]), decode.verify_block_attention():
+            if marked:
+                out = lm(ids, cache = cache, speculative_verify = True)
+                transaction = out.gdn_states
+            else:
+                out, transaction = verify_forward(target, ids, cache)
+            mx.eval(out.logits)
+        transaction.abort()
+        return out.logits
+    shapes = {False: [lambda ids: plain(ids, False)],
+              True: [lambda ids: plain(ids, True), lambda ids: engine_verify(ids, True), lambda ids: engine_verify(ids, False)]}
+    refs = {verify: [[shape(ids) for shape in fns] for ids in calls] for verify, fns in shapes.items()}
+    chunked = lambda inputs, **kwargs: seen.append(("chunk", inputs.shape[1])) or lm(inputs, **kwargs)
+    ref_wide = engine_verify(wide, False)
+    mc = model.layers[2].controllers["attn"]
+    x, m = mx.random.normal((1, 1, 256)), mx.random.normal((1, 1, 256))
+    ref_mc = mc(x, m)
+    mx.eval(refs, ref_mc, ref_wide)
+    with decode.inference_scopes(model):   # first-use kernel checks launch too: run them before counting
+        mx.eval([shape(ids) for fns in shapes.values() for shape in fns for ids in calls], mc(x, m), engine_verify(wide, False))
     for name in ("_mc_t1_launch", "_mc_pre_post_launch", "_attn_res_launch"):
         launch = getattr(decode, name)
         monkeypatch.setattr(decode, name, lambda *a, f = launch, n = name: seen.append((n, len(a[0]))) or f(*a))
@@ -4053,17 +4085,84 @@ def test_exact_inkling2_message_controller_fast_verify_blocks_keep_stock(monkeyp
         for fast_verify in (True, False, True):
             for verify in (False, True):
                 with decode.inference_scopes(model, fast_verify = fast_verify):
-                    with decode.verify_block_attention() if verify else contextlib.nullcontext():
-                        for i, (ids, ref) in enumerate(zip(calls, refs)):
+                    for i, ids in enumerate(calls):
+                        for shape, ref in zip(shapes[verify], refs[verify][i]):
                             seen.clear()
-                            _equal(model(ids), ref)
-                            # Every other call fuses each controller group as plain decode does; the attention-residual fusion stays.
+                            _equal(shape(ids), ref)
                             baseline = fused.setdefault(i, list(seen))
                             assert any(n != "_attn_res_launch" for n, _ in baseline)
-                            assert seen == ([s for s in baseline if s[0] == "_attn_res_launch"]
-                                            if fast_verify and verify else baseline)
+                            assert seen == baseline
+                    if verify:
+                        _equal(engine_verify(wide, False, chunked), ref_wide)
+                        chunks = []
+                        for entry in seen:
+                            if entry[0] == "chunk":
+                                chunks.append((entry[1], []))
+                            else:
+                                chunks[-1][1].append(entry)
+                        assert chunks == [(8, fused[2]), (4, fused[1])]
+                    seen.clear()
+                    with decode.verify_block_attention() if verify else contextlib.nullcontext():
+                        _equal(mc(x, m), ref_mc)
+                    assert seen == [("_mc_t1_launch", 1)]
     decode.release_inference_only(model)
     assert not any(k.startswith("_unsloth_mc_") for _, m in model.named_modules() for k in vars(m))
+
+
+def test_exact_inkling2_message_controller_fuses_engine_fast_verify_blocks(monkeypatch):
+    from contextlib import ExitStack
+    from unsloth_zoo.mlx import speculative
+    from unsloth_zoo.mlx.generate import generation_mode
+    ink, cfg, model = _inkling2_mc_model()
+    lm = ink.LanguageModel(cfg)
+    lm.model = model
+    lm.set_dtype(mx.bfloat16)
+    nn.quantize(lm, bits = 4, group_size = 64)
+    lm.eval()
+    mx.eval(lm.parameters())
+    status = decode.fast_verify_available(lm)
+    if not status.available:
+        pytest.skip(f"Fast Verify lanes are unavailable for this model here: {status.reason}")
+    prompt, draft, seen = [1, 5, 7, 9, 3, 2, 8, 6], [4, 2, 6, 8, 10, 3, 9, 1, 7, 5, 11, 2], []
+    def verify(width):
+        # A round as SpeculativeEngine.step runs it: the round budget sized to the verify's rows, then `_verify`.
+        cache = lm.make_cache()
+        mx.eval(lm(mx.array([prompt], mx.int32), cache = cache).logits)
+        engine = speculative.SpeculativeEngine(lm, speculative.DraftController(max_depth = 15, max_copy = 16))
+        engine.add(speculative.EngineRow(cache, draft[0], prompt))
+        seen.clear()
+        with mx.stream(engine._stream), ExitStack() as budget:
+            engine._round_budget = budget
+            engine._size_round_budget(width)
+            logits, _, transaction = engine._verify(mx.array([draft[:width]], mx.int32))
+            mx.eval(logits)
+        transaction.abort()
+        return logits, list(seen)
+    for name in ("_mc_t1_launch", "_mc_pre_post_launch"):
+        launch = getattr(decode, name)
+        monkeypatch.setattr(decode, name, lambda *a, f = launch, n = name: seen.append((n, len(a[0]))) or f(*a))
+    plain = {}
+    with decode.inference_scopes(lm):
+        for width in (4, 8):
+            ids = mx.array([draft[:width]], mx.int32)
+            mx.eval(lm(ids).logits)
+            seen.clear()
+            mx.eval(lm(ids).logits)
+            plain[width] = list(seen)
+    assert plain[4] and plain[8]
+    with monkeypatch.context() as mp:
+        mp.setenv("UNSLOTH_MLX_INKLING2_MESSAGE_CTRL", "0")
+        with generation_mode(lm, call = ("batch", "speculative"), fast_verify = True):
+            refs = {width: verify(width) for width in (4, 12)}
+    assert not any(launches for _, launches in refs.values())
+    with generation_mode(lm, call = ("batch", "speculative"), fast_verify = True):
+        assert decode._fast_verify_held(lm) and lm._unsloth_lane_verify_scopes
+        assert any(vars(m).get("_unsloth_lane_qmm") for _, m in lm.named_modules())
+        mx.eval([verify(width)[0] for width in (4, 12)])
+        for width, expected in ((4, plain[4]), (12, plain[8] + plain[4])):
+            logits, launches = verify(width)
+            _equal(logits, refs[width][0])
+            assert launches == expected
 
 
 def _inkling2_submit_lm(looped = True):
