@@ -11,6 +11,8 @@ import os
 
 import torch
 
+from unsloth_zoo.rocm_build import is_rocm_torch
+
 try:
     import triton
     HAS_TRITON = True
@@ -29,11 +31,12 @@ def _launcher_verified():
     return (major, minor) >= (3, 6)
 
 
+_HIP = is_rocm_torch(torch)
+_INT32 = 1 << 31
 _ENABLED = (
     HAS_TRITON
     and _raw_stream is not None
     and _current_device is not None
-    and torch.version.hip is None
     and os.environ.get("TRITON_INTERPRET") != "1"
     and os.environ.get("UNSLOTH_TRITON_FAST_LAUNCH", "1") != "0"
     and _launcher_verified()
@@ -93,6 +96,10 @@ def _spec(arg):
     if arg is None:
         return None
     if isinstance(arg, _Tensor):
+        if _HIP:
+            # Triton on ROCm compiles 32 bit offsets for a storage below 2 GiB (the limit moved by one byte after 3.9).
+            size = arg.untyped_storage().nbytes()
+            return (arg.dtype, not (_Tensor.data_ptr(arg) & 15), (size < _INT32 - 1) + (size < _INT32))
         return (arg.dtype, not (_Tensor.data_ptr(arg) & 15))
     return (kind, arg)
 
