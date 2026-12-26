@@ -2,9 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
 
-"""The last norm of a model runs outside the decoder layers and is compiled on its own. Inductor may offer two block
-sizes for its sum and time them, once per graph, so the policy and the reference of DPO could round apart in it. The
-generated class passes the option that keeps one size."""
+"""One norm block size, or DPO's policy and reference could round apart."""
 
 import ast
 import importlib.util
@@ -47,7 +45,6 @@ def options(tmp_path, monkeypatch):
     monkeypatch.setattr(compiler, "fake_norm_pkg", types.SimpleNamespace(mod = module), raising = False)
 
     def of(name):
-        """The options the generated decorator of `name` compiles with."""
         tree = ast.parse(compiler.create_standalone_class(name, "fake_norm_pkg.mod", [], fullgraph = True))
         (function,) = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
         (value,) = [k.value for d in function.decorator_list for k in d.keywords if k.arg == "options"]
@@ -58,7 +55,7 @@ def options(tmp_path, monkeypatch):
 
 def test_a_norm_is_compiled_with_one_block_size(options, monkeypatch):
     monkeypatch.delenv("UNSLOTH_BLOCK_FIXED_SUM_BLOCKS", raising = False)
-    assert hasattr(torch._inductor.config, "dynamic_scale_rblock")   # a torch that renames it must fail here
+    assert hasattr(torch._inductor.config, "dynamic_scale_rblock")
     assert options("FakeRMSNorm") == {"shape_padding": True, "dynamic_scale_rblock": False}
 
 

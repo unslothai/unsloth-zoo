@@ -93,6 +93,7 @@ from unsloth_zoo.temporary_patches.common import (
     UNSLOTH_ENABLE_LOGGING,
 )
 from .log import logger
+from unsloth_zoo_downloads import vllm_lora_add
 from .private_staging import keep_mode
 from .device_type import DEVICE_TYPE, is_hip, device_is_bf16_supported
 global LORA_REQUEST_ID
@@ -3157,6 +3158,7 @@ def patch_vllm(debug = True):
         patch_vllm_reset_caches_on_sleep()
         patch_vllm_standby_keep_awake()
     patch_vllm_graph_capture()
+    vllm_lora_add.install()
     patch_vllm_dense_single_lora()
     patch_vllm_processed_logprobs_fast_path()
     global LORA_REQUEST_ID
@@ -7569,8 +7571,7 @@ def load_vllm(
     if is_fp8 and DEVICE_TYPE == "cuda":
         major_version, minor_version = torch.cuda.get_device_capability(get_target_device())
         if major_version == 10:
-            # DeepGEMM is generally slower than triton for vLLM on compute capability 10.x.
-            # https://x.com/TheZachMueller/status/2024619480580510117
+            # DeepGEMM is generally slower than triton for vLLM on 10.x: https://x.com/TheZachMueller/status/2024619480580510117
             os.environ['VLLM_USE_DEEP_GEMM'] = '0'
 
     assert not (use_bitsandbytes and is_fp8), f'`load_in_4bit` and `load_in_8bit` should be set to false for loading FP8 quantized models with fast inference'
@@ -7751,7 +7752,7 @@ def load_vllm(
     # The patch is process wide: every exit must restore it, or a later load gets a stale dtype.
     try:
 
-        # Keep the block while an engine built under it lives: it still imports FlashInfer lazily at run time.
+        # Keep the block while an engine built under it lives; it imports FlashInfer lazily:
         # https://docs.vllm.ai/en/latest/configuration/env_vars/
         _no_flashinfer = os.environ.get("UNSLOTH_VLLM_NO_FLASHINFER", "0") != "0"
         if not _no_flashinfer and _UNSLOTH_FLASHINFER_BLOCK_OWNERS == 0:
@@ -10285,16 +10286,14 @@ _MERGED_ROLLOUT_FOLD_CHUNK_BYTES = 64 << 20
 
 
 def _merged_rollout_by_chance():
-    """Folds round by chance, so updates below half a 16-bit step reach the rollout on average (to nearest they are
-    dropped until they have grown). UNSLOTH_MERGE_ROUNDING=nearest, the switch of the 16-bit exports, turns it off."""
+    """Folds round by chance to keep sub-half-step 16-bit updates on average; UNSLOTH_MERGE_ROUNDING=nearest: off."""
     from .saving_utils import _merge_rounding_mode
     return _merge_rounding_mode() != "nearest"
 pass
 
 
 def _merged_rollout_keys(state):
-    """The draw of each folded weight: a function of the weight's place in the model and the trainer's step (0 outside
-    one), so a repeated or resumed run and every rank that folds a copy round alike. None: to nearest."""
+    """Draw keys from weight position and trainer step (0 outside), so reruns and ranks match; None: to nearest."""
     if not _merged_rollout_by_chance(): return [None] * len(state.entries)
     import zlib
     trainer = getattr(state.model_ref(), "_unsloth_rollout_trainer", None)
@@ -10305,11 +10304,33 @@ pass
 
 
 def merged_rollout_keeps_lora(model):
-    """True when every LoRA layer of this model is folded for its vLLM rollouts, and by chance rounding: the policy vLLM
-    samples then carries the whole update, so the trainer should not round its own away."""
+    """True if all LoRA layers are folded with chance rounding: vLLM samples the whole update; don't round it away."""
     if not _merged_rollout_by_chance(): return False
     state = prepare_merged_rollout(model)
-    return state is not None and not state.rest
+    if state is not None and not state.rest: return True
+    return _vllm_lora_keeps_updates(model)
+pass
+
+
+def _vllm_lora_keeps_updates(model):
+    """The same where vLLM adds the LoRA itself: every layer has to end in the kernel of vllm_lora_add."""
+    if not vllm_lora_add.wanted(): return False
+    if not vllm_lora_add.installed():
+        vllm_lora_add.say_not_installed()
+        return False
+    try:
+        if os.environ.get("UNSLOTH_VLLM_DENSE_LORA", "auto").strip().lower() in ("1", "true", "on", "yes"): return False
+        manager = _get_vllm_lora_manager(model)
+        runner = _get_vllm_model_runner(model)
+        if manager is None or runner.model_config.dtype is not torch.bfloat16: return False
+        # Two streams (a switch up to vLLM 0.36, the default after it) add the finished LoRA outside the kernel, unless it is patched.
+        if not vllm_lora_add.adds_on_two_streams() and any(getattr(module, "_enable_aux_cuda_stream", False) for module in manager.modules.values()): return False
+        # Fused experts have a LoRA kernel of their own; every other layer adds through lora_expand.
+        if any("MoE" in type(module).__name__ for module in manager.modules.values()):
+            if any("expert" in name for name, module in model.named_modules() if hasattr(module, "lora_A")): return False
+    except Exception:
+        return False
+    return True
 pass
 
 

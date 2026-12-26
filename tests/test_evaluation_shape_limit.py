@@ -64,7 +64,7 @@ def evaluate(block, forward):
 RECOMPILE_LIMIT = "recompile_limit" if hasattr(torch._dynamo.config, "recompile_limit") else "cache_size_limit"  # torch 2.6
 
 
-# monkeypatch does not give torch._dynamo.config back on torch 2.15.
+# monkeypatch does not restore torch._dynamo.config on torch 2.15.
 @torch._dynamo.config.patch(
     **{"capture_scalar_outputs": True, "capture_dynamic_output_shape_ops": True, RECOMPILE_LIMIT: 1024}
 )
@@ -116,7 +116,7 @@ def test_training_and_its_no_grad_pass_stay_compiled(monkeypatch):
     with torch.no_grad():
         for n in range(40):
             c.forward(block, torch.ones(n))
-    assert (c.compiled, c.eager) == (97, 23)  # 17 shapes, then without torch.compile
+    assert (c.compiled, c.eager) == (97, 23)  # 17 shapes, then no torch.compile
     c.forward(block.train(), torch.ones(3))
     assert c.compiled == 98
 

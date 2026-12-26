@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """Drives llama-diffusion-gemma-visual-server over stdin/stdout; the GGUF embeds the tokenizer."""
-import ctypes
 import io
 import json
 import os
 import shutil
-import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -21,7 +20,7 @@ EXIT_LIMIT_S = 60
 
 
 class ContextOverflow(RuntimeError):
-    """needed is the token count the request requires, budget the server's resolved MAXTOK."""
+    """budget is the server's resolved MAXTOK."""
 
     def __init__(self, needed, budget):
         self.needed = int(needed)
@@ -39,13 +38,29 @@ class DecodeFailed(RuntimeError):
     """The visual server could not run the model (`ERR gen`), in practice GPU out of memory."""
 
 
-def _set_pdeathsig():
-    """Linux: SIGTERM this child when the parent dies, so a killed shim never orphans a GPU process."""
-    try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
-    except Exception:
-        pass
+# Runs in the new process, then becomes the server: a preexec_fn makes Popen fork with every library's fork
+# hooks, which can crash or hang the child of a process with many threads. exec keeps SIG_IGN, which Python sets.
+_DIE_WITH_PARENT = """
+import os, signal, sys
+try:
+    import ctypes
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+except Exception:
+    pass
+if os.getppid() != int(sys.argv[1]): sys.exit("the parent process is gone")
+for name in ("SIGPIPE", "SIGXFSZ"): signal.signal(getattr(signal, name), signal.SIG_DFL)
+try:
+    os.execv(sys.argv[2], sys.argv[2:])
+except OSError as error:
+    sys.exit(f"cannot run {sys.argv[2]!r}: {error}")
+"""
+
+
+def _server_command(cmd):
+    """Linux: SIGTERM the server when the parent dies, so a killed shim never orphans a GPU process."""
+    if not sys.platform.startswith("linux") or not sys.executable or getattr(sys, "frozen", False):
+        return cmd
+    return [sys.executable, "-I", "-S", "-c", _DIE_WITH_PARENT, str(os.getpid()), *cmd]
 
 
 def _resolve_bin(server_bin=None):
@@ -213,9 +228,8 @@ class VisualServer:
         with self._launch_lock:
             if self.closed:
                 raise RuntimeError("visual server is closed")
-            self.p = subprocess.Popen([self.server_bin, self.gguf], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      env=self.env, bufsize=1, text=True,
-                                      preexec_fn=_set_pdeathsig if os.name == "posix" else None)
+            self.p = subprocess.Popen(_server_command([self.server_bin, self.gguf]), stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, env=self.env, bufsize=1, text=True)
 
     def _spawn(self, limit=None):
         self.mid_reply = False
@@ -233,8 +247,12 @@ class VisualServer:
             if watchdog is not None:
                 watchdog.cancel()
         if not line.startswith("READY"):
+            try:
+                code = self.p.wait(timeout=5) if not line else self.p.poll()
+            except subprocess.TimeoutExpired:
+                code = None
             self.p.kill()
-            raise RuntimeError(f"visual server failed to start: {line!r}")
+            raise RuntimeError(f"visual server failed to start: {line!r}, exit code {code}")
         # READY <n_vocab> <maxtok>: maxtok auto-fit to VRAM when MAXTOK=0; old servers omit it.
         parts = line.split()
         self.n_vocab = int(parts[1]) if len(parts) > 1 else 0
@@ -252,8 +270,7 @@ class VisualServer:
         self._spawn(self.restart_limit if limit is None else limit)
 
     def recover(self, deadline):
-        """Respawns after a failed decode (Metal fails every later one), at a smaller context
-        unless this one already worked; False once there is nothing smaller, or no time, to try."""
+        """Respawn after failed decode (Metal fails all later ones), smaller if none had worked; False: no size/time left"""
         left = deadline - time.monotonic()
         if left <= 0:
             return False
@@ -300,7 +317,6 @@ class VisualServer:
             self.p.stdin.write(self.req + "\n")
             self.p.stdin.flush()
         except (BrokenPipeError, OSError):
-            # Died between the poll above and the write: respawn once and retry the send.
             self.restart()
             self.p.stdin.write(self.req + "\n")
             self.p.stdin.flush()
@@ -335,8 +351,7 @@ def _parse_stats(line):
 
 
 def generate_visual(server, messages, seed=3407, max_blocks=8, on_frame=None, on_commit=None, on_stats=None, tools=None):
-    """Returns the reply; crash before any frame is retried once; ContextOverflow past budget.
-    A failed decode is retried at smaller contexts: it commits no text, so nothing repeats."""
+    """Returns reply; retries a pre-frame crash once, failed decodes at smaller contexts; ContextOverflow past budget."""
     progressed = {"emitted": False, "committed": False}
 
     def _frame(b, s, t, x):
@@ -377,8 +392,7 @@ def generate_visual(server, messages, seed=3407, max_blocks=8, on_frame=None, on
 
 
 def _finish_reply(server):
-    """`ERR toolong` is still followed by DONE: left unread, it ends the next request and every later
-    reply answers the message before it."""
+    """`ERR toolong` is still followed by DONE: left unread, it ends the next request."""
     for line in iter(server.p.stdout.readline, ""):
         if line.rstrip("\n") == "DONE":
             server.mid_reply = False

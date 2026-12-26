@@ -217,7 +217,6 @@ def test_compile_fullgraph(dynamic):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason = "needs 2 GPUs")
 def test_operand_on_second_gpu():
-    """Weights and x on cuda:1 while cuda:0 is current."""
     torch.cuda.set_device(0)
     weight = _layer(SHARDS["qkv"], True, torch.bfloat16, device = "cuda:1")
     for M in (1, 4, 16):

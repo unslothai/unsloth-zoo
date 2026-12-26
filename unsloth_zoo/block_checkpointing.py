@@ -99,7 +99,6 @@ def every_n_checkpoint_function(every_n_blocks = 1, use_reentrant = False, check
 
 
 def find_repeated_blocks(model):
-    """Blocks whose class is in _repeated_blocks or _no_split_modules, else the ModuleList with the most parameters."""
     for attr in ("_repeated_blocks", "_no_split_modules"):
         names = set(getattr(model, attr, None) or ())
         if names:
@@ -205,7 +204,7 @@ def _unwrap(block):
 
 
 def _wrap_blocks(model, every_n_blocks, use_reentrant, checkpoint_function):
-    # A weight-shared block listed twice is one caller: a later alias must not undo the first one's wrapper.
+    # A block listed twice is one caller: a later alias must not undo the first one's wrapper.
     blocks = list({id(block): block for block in find_repeated_blocks(model)}.values())
     if not blocks:
         raise ValueError(f"{type(model).__name__} has no repeated blocks to checkpoint.")

@@ -190,6 +190,7 @@ def test_device_chunk_row_caps(cap, monkeypatch):
     monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", None)
     monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: cap)
+    monkeypatch.setenv("UNSLOTH_GGUF_SMALL_BLOCK_ROWS", "0")
     table = gguf_ops._GROUPED_CAP_DEVICE.get(cap)
     types = (T.Q4_K, T.Q2_K, T.Q6_K, T.Q8_0, T.Q5_1, T.IQ4_NL, T.IQ2_XXS, T.IQ4_XS, T.IQ1_M)
     for trans_b in (True, False):
@@ -210,6 +211,27 @@ def test_device_chunk_row_caps(cap, monkeypatch):
     monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", None)
     monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: True)
     assert gguf_ops._device_chunk_row_cap(torch.device("cuda", 0), T.Q4_K, False) is None
+
+
+@pytest.mark.parametrize("cap", [(8, 0), (8, 6), (8, 9), (12, 0), (12, 1)])
+def test_small_block_row_caps(cap, monkeypatch):
+    monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", None)
+    monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: cap)
+    types = (T.Q5_1, T.Q5_0, T.Q4_0, T.IQ4_NL, T.Q8_0, T.Q4_K, T.Q6_K, T.IQ3_XXS)
+    caps = {}
+    for switch in ("0", "1"):
+        monkeypatch.setenv("UNSLOTH_GGUF_SMALL_BLOCK_ROWS", switch)
+        monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNK_ROW_CAPS", {})
+        caps[switch] = {(t, b): gguf_ops._device_chunk_row_cap(torch.device("cuda", 0), t, b) for t in types for b in (True, False)}
+    own = gguf_ops._GROUPED_CAP_SMALL_BLOCKS.get(cap, {})
+    for (t, trans_b), value in caps["1"].items():
+        before = caps["0"][t, trans_b]
+        if t in own:
+            assert value == own[t][0 if trans_b else 1] <= before
+        else:
+            assert value == before
+    assert bool(own) == (cap in ((8, 6), (8, 9), (12, 0)))
 
 
 @cuda

@@ -156,7 +156,7 @@ def test_autocast_matches_eager_tiles(in_unsloth_block, monkeypatch):
     with torch.autocast("cpu", dtype = torch.bfloat16):
         y, breaks = _run(block, x)
         yr = _ref(ref, xr)
-    # Compiled graphs run autocast-off; the tile body must see the caller's autocast.
+    # Compiled graphs run autocast-off; tiles must see the caller's autocast.
     assert seen and all(seen)
     assert breaks == 0 and y.dtype == yr.dtype
     # Allow a few bf16 ulps (eps 7.8e-3).

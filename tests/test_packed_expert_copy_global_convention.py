@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Packed NVFP4 copy_ must refuse another global scale mode or shape."""
+"""Packed NVFP4 copy_ refuses another global scale mode or shape."""
 
 import pytest
 import torch

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""monkeypatch.setattr on a torch config key puts the old value back: pytest >= 9.2 deleted the key instead, and every
-later torch.compile in the same process failed (see _record_torch_config_values in conftest.py)."""
+"""pytest >= 9.2 deleted torch config keys on undo, breaking later torch.compile calls."""
 
 import pytest
 

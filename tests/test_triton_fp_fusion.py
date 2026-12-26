@@ -21,6 +21,7 @@ _NOT_LAUNCHES = {
     "temporary_patches/moe_utils_sonic.py": {"_pinned_ops()", "hit"},
     "block_swap.py": {"tensors"},
     "routing_replay.py": {"_formulas()"},
+    "gguf_kernels/ops.py": {"kernel", "ONE_LAUNCH[0]"},
     # cpu/ops.py is scanned for mentioning `_use_triton` but launches no kernel.
     "cpu/ops.py": {"ACT2FN", "_HEAD_METRICS", "self.lora_dropout", "self.lora_B"},
 }
@@ -53,6 +54,8 @@ _DELIBERATE_FALSE = {
     # Mirrors gguf_kernels/reference.py op for op, checked bitwise.
     "gguf_kernels/ops.py:_tk.dequantize_kernel",
     "gguf_kernels/ops.py:_tk.dequantize_experts_kernel",
+    # Copies int64 words, no float arithmetic.
+    "offloaded_experts.py:_expert_cache_copy_kernel",
 }
 
 
@@ -392,7 +395,7 @@ def test_compiled_kernels_keep_fp_fusion(tmp_path, default):
     expected = ["gdn_causal_conv1d.fwd", "gdn_causal_conv1d.bwd_g", "gdn_causal_conv1d.bwd_dxdw"]
     import torch
 
-    # On ROCm the generic grouped GEMM is off by design and never compiles.
+    # On ROCm the generic grouped GEMM is off by design.
     if _triton_at_least(3, 3) and torch.version.hip is None:
         expected += ["moe_grouped_fp16._grouped_gemm_kernel", "moe_grouped_fp16._grouped_wgrad_kernel"]
     if _has_bf16():

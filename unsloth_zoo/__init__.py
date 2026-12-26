@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-# Keeps `str | Path` annotations unevaluated: evaluating them is a TypeError on Python 3.9.
+# Evaluating `str | Path` annotations is a TypeError on Python 3.9.
 from __future__ import annotations
 
 __version__ = "2026.12.13"
@@ -106,7 +106,7 @@ if _offline_env:
         os.environ[_v] = "1"
 del _OFFLINE_TRUE, _offline_env
 
-# A 429 means the account is the bottleneck, so it lowers the stream ceiling, not the memory caps.
+# A 429 is an account limit, so it lowers the stream ceiling, not the memory caps.
 from pathlib import Path
 def has_429_exact_full_read(log_dir: str | Path) -> bool:
     log_dir = Path(log_dir).expanduser()
@@ -609,7 +609,7 @@ if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
     )
 
     try:
-        # Pydantic warns that frozen=True has no effect inside type-statement aliases or union members.
+        # Pydantic warns that frozen=True has no effect in type-statement aliases or union members.
         from pydantic.warnings import UnsupportedFieldAttributeWarning
         warnings.filterwarnings(action = "ignore", category = UnsupportedFieldAttributeWarning)
         del UnsupportedFieldAttributeWarning

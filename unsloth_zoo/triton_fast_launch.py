@@ -42,9 +42,9 @@ _ENABLED = (
     and _launcher_verified()
 )
 FAST_LAUNCH_STATS = {"fast": 0, "full": 0}
-_PLANS = {}  # keyed by id(kernel): the kernels are module globals, never freed
+_PLANS = {}  # id(kernel) is safe: kernels are module globals, never freed
 _PLANS_MAX = 4096
-_KERNEL_OK = {}  # id(kernel) -> True after its bitwise self-check, False when it failed
+_KERNEL_OK = {}
 _runtime_hooks = None
 
 
@@ -97,7 +97,7 @@ def _spec(arg):
         return None
     if isinstance(arg, _Tensor):
         if _HIP:
-            # Triton on ROCm compiles 32 bit offsets for a storage below 2 GiB (the limit moved by one byte after 3.9).
+            # ROCm Triton uses 32 bit offsets below 2 GiB of storage (limit moved one byte after 3.9).
             size = arg.untyped_storage().nbytes()
             return (arg.dtype, not (_Tensor.data_ptr(arg) & 15), (size < _INT32 - 1) + (size < _INT32))
         return (arg.dtype, not (_Tensor.data_ptr(arg) & 15))
@@ -153,7 +153,7 @@ def launch(kernel, grid, args, constexprs, device, outs, **options):
         or getattr(kernel, "pre_run_hooks", None) or _knobs_set()
     ):
         return _full_on(kernel, grid, args, constexprs, options, device)
-    # id: JITFunction hashes its source cache key (a Python property) on every hash.
+    # id(), as hashing a JITFunction recomputes its source cache key.
     key = (id(kernel), device, *constexprs.values(), *options.items(), *map(_spec, args))
     entry = _PLANS.get(key)
     if entry is None:
@@ -173,7 +173,7 @@ def launch(kernel, grid, args, constexprs, device, outs, **options):
         try:
             refs = [t.clone() for t in outs]
         except torch.cuda.OutOfMemoryError:
-            return compiled  # outs already hold the full launch's result; check on a later call
+            return compiled  # outs are already valid; check on a later call
         for t in outs:  # flip bits so an unwritten element cannot match
             _poison(t)
         try:
@@ -199,7 +199,7 @@ def launch(kernel, grid, args, constexprs, device, outs, **options):
     except torch.cuda.OutOfMemoryError:
         return _full(kernel, grid, args, constexprs, options)  # transient: keep fast launch on
     except Exception:
-        # Incompatible launcher signature (raises before launching): disable globally.
+        # An incompatible launcher signature raises before launching.
         _ENABLED = False
         _PLANS.clear()
         return _full(kernel, grid, args, constexprs, options)

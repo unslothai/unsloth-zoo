@@ -403,9 +403,7 @@ def _out_of_resources(err):
     return type(err).__name__ == "OutOfResources"
 
 
-# Grouped x @ W above 32 rows per expert, 256-value blocks: 64-row tiles with 4 warps on these cards, else the tiles below.
-# RTX 3090 and 5060 Ti, 40 to 64 rows: IQ2_XXS 1.2 to 1.3 times as fast, IQ4_XS and Q4_K 1.4 to 1.6 times, the same output
-# bit for bit. At 32 rows and fewer the smaller tiles below are often faster. Other cards are not measured.
+# Cards where 64-row, 4-warp tiles win for grouped x @ W, 256-value blocks, above 32 rows per expert.
 _DX_FOUR_WARPS_ARCHS = frozenset(((8, 6), (12, 0)))
 
 
@@ -485,7 +483,7 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         x2 if sched is None else sched, _table(x2.device),
         M, N, K, E, R, row_bytes, x2.stride(0), out.stride(0),
         TYPE = ggml_type, QK = qk, BS = bs, TRANS_B = trans_b, GROUPED = grouped,
-        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = bias is not None, HOST_SCHED = host_sched,
+        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = _bias_kind(bias), HOST_SCHED = host_sched,
         BLOCK_M = BLOCK_M, BLOCK_N = BLOCK_N, BLOCK_K = BLOCK_K, SPLIT = ggml_type in _SPLIT_MM,
         PAIR_Q4_K = pair_q4_k, IQ_GROUPS = iq_groups,
         num_warps = warps, num_stages = stages, enable_fp_fusion = True,
@@ -541,11 +539,16 @@ def _gemv_rows_launch(x2, packed, ggml_type, out, bias, M, N, K):
     _tk.gemv_rows_kernel[grid](
         x2, packed, out, x2 if bias is None else bias, _table(x2.device), M, N, K, ggml_row_bytes(ggml_type, K),
         x2.stride(0), out.stride(0),
-        TYPE = ggml_type, QK = qk, BS = bs, HAS_BIAS = bias is not None,
+        TYPE = ggml_type, QK = qk, BS = bs, HAS_BIAS = _bias_kind(bias),
         ROWS = ROWS, BLOCK_N = BLOCK_N, NB = max(1, values // qk), SPLIT = _gemv_split(ggml_type), num_warps = warps,
         enable_fp_fusion = True,
     )
     return out
+
+
+def _bias_kind(bias):
+    """HAS_BIAS of the multi-row kernels: one value per output column (N,), or one per value of the output (M, N)."""
+    return 0 if bias is None else bias.dim()
 
 
 def _bias_like(bias, x):
@@ -574,21 +577,41 @@ def _autocast_off(t):
         return contextlib.nullcontext()
 
 
+# Unsloth's kernel for a few rows in one launch, set by unsloth: (rows it takes for (device index, ggml type, N, K),
+# the product or None for (x [M, K], packed, ggml type, N, bias)).
+ONE_LAUNCH = [None]
+
+
+@torch.compiler.assume_constant_result
+def _one_launch_rows(index, ggml_type, N, K):
+    kernel = ONE_LAUNCH[0]
+    return 0 if kernel is None else kernel[0](index, ggml_type, N, K)
+
+
 def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     """trans_b: y = x @ W^T (+ bias), W = (N, K). Else: y = x @ W."""
     N, K = shape
+    if trans_b and ONE_LAUNCH[0] is not None and x.is_cuda and x.dtype != torch.float32 and x.numel():
+        if x.numel() <= K * _one_launch_rows(x.device.index or 0, ggml_type, N, K):
+            y = ONE_LAUNCH[0][1](x.reshape(-1, K), packed, ggml_type, N, _bias_like(bias, x))
+            if y is not None:
+                return y.reshape(*x.shape[:-1], N)
     inner, outer = (K, N) if trans_b else (N, K)
     lead = x.shape[:-1]
     x2 = x.reshape(-1, inner)
     M = x2.shape[0]
     gemv = M == 1 and trans_b
-    # Kernels add one bias element per output column; a scalar or per-row bias broadcasts through F.linear.
+    # Kernels add a bias per output column, or per output value (a LoRA's part: one rounding); other shapes broadcast through F.linear.
     if (
         bias is not None and 1 < bias.dim() <= x.dim()
         and bias.shape[-1] == outer and bias.numel() == outer
     ):
         bias = bias.reshape(outer)
-    fused = M > 0 and (bias is None or (bias.dim() == 1 and bias.numel() == outer)) and _fused_ok(x, ggml_type)
+    per_value = bias is not None and trans_b and M > 1 and bias.shape == (*lead, outer)
+    if per_value:
+        bias = bias.reshape(M, outer)
+    fits = bias is None or per_value or (bias.dim() == 1 and bias.numel() == outer)
+    fused = M > 0 and fits and _fused_ok(x, ggml_type)
     half = x.dtype != torch.float32
     if fused and not gemv:
         fused = half and M <= (_linear_fused_rows(x, ggml_type, shape) if trans_b else _fused_max_rows(x.device, ggml_type))
@@ -613,7 +636,9 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
                 raise
             _warn_fallback("fused GEMM", err)
     w = _dequantize_impl(packed, ggml_type, (N, K), x.dtype)
-    if trans_b:
+    if per_value:
+        y = torch.nn.functional.linear(x2, w, _bias_like(bias, x)).reshape(*lead, outer)
+    elif trans_b:
         y = torch.nn.functional.linear(x, w, _bias_like(bias, x))
     else:
         y = x @ w
@@ -633,6 +658,9 @@ def _traced_linear_ok(x, packed, ggml_type, shape, bias, trans_b):
         M = M * d
     if M == 1:
         return False
+    one_launch = _one_launch_rows(x.device.index or 0, ggml_type, int(shape[0]), int(shape[1]))
+    if one_launch and x.dtype != torch.float32:
+        return not M <= max(one_launch, _linear_fused_rows(x, ggml_type, shape, compiled = True))
     return not M <= _linear_fused_rows(x, ggml_type, shape, compiled = True)
 
 
@@ -681,6 +709,10 @@ def _linear_backward(ctx, grad):
 
 
 torch.library.register_autograd("unsloth_zoo::gguf_linear", _linear_backward, setup_context = _linear_setup)
+
+
+# gguf_linear's kernels take a bias as large as the output: base + LoRA with one rounding, at no extra launch.
+FUSED_BIAS_PER_VALUE = True
 
 
 def gguf_linear(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -738,8 +770,7 @@ def _no_host_sync(device):
 
 
 def _few_rows_pay_on_rocm(device):
-    """RX 9000 and R9700 cards, recorded decode steps: a token of gpt-oss 20B takes half the time, of Gemma 4 26B 26% less.
-    An eager step waits for the CPU instead, and the launch costs it 3%."""
+    """RX 9000 / R9700 (major 12): pays off in recorded decode steps; eager ones wait for the CPU and lose 3%."""
     if not is_rocm_torch() or not _no_host_sync(device):
         return False
     return tuple(torch.cuda.get_device_capability(device.index or 0))[0] == 12
@@ -864,6 +895,21 @@ _DEVICE_CHUNK_ARCHS = frozenset(((8, 0), (8, 6), (8, 9)))
 _DEVICE_CHUNKS_FAILED = set()
 _DEVICE_CHUNKS_DEFAULT = {}
 GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
+# Row caps (x @ W^T, x @ W) for 32-value-block types, measured on RTX 3090, 4060 Ti, 4090 and 5060 Ti.
+_GROUPED_CAP_SMALL_BLOCKS = {
+    (8, 6): {T.Q5_1: (16, 32), T.Q5_0: (16, 48), T.Q4_0: (16, 64), T.IQ4_NL: (32, 48)},
+    (8, 9): {T.Q5_1: (96, 64), T.Q5_0: (64, 112), T.Q4_0: (96, 112)},
+    (12, 0): {T.Q5_1: (64, 32), T.Q5_0: (32, 64), T.Q4_0: (32, 64), T.IQ4_NL: (64, 64), T.Q8_0: (64, 96)},
+}
+
+
+def _small_block_cap(arch, ggml_type, trans_b):
+    if not _env_on("UNSLOTH_GGUF_SMALL_BLOCK_ROWS"):
+        return None
+    caps = _GROUPED_CAP_SMALL_BLOCKS.get(arch, {}).get(ggml_type)
+    return None if caps is None else caps[0 if trans_b else 1]
+
+
 # {trans_b: row caps for (other 256-value blocks, Q6_K, smaller blocks, 256-value i-quants)}
 _GROUPED_CAP_DEVICE = {
     (8, 0): {True: (40, 8, 48, 16), False: (80, 24, 48, 40)},
@@ -871,8 +917,7 @@ _GROUPED_CAP_DEVICE = {
     (8, 9): {True: (96, 64, 128, 80), False: (320, 160, 112, 256)},
     (12, 0): {True: (96, 64, 96, 64), False: (224, 96, 96, 224)},
 }
-# x @ W^T of IQ2_XXS: from 33 rows on, where the tiles grow to 64 rows, decoding first is faster. At 40 rows 1.1 to 1.3 times
-# on an RTX 3090 and 1.0 to 1.3 times on an RTX 5060 Ti, at 48 rows 1.3 to 1.4 times on both.
+# x @ W^T of IQ2_XXS: above 32 rows, decoding first is faster on these cards.
 _GROUPED_CAP_DEVICE_IQ2_XXS = {(8, 6): 32, (12, 0): 32}
 _I_QUANTS_256 = frozenset((T.IQ1_S, T.IQ1_M, T.IQ2_XXS, T.IQ2_XS, T.IQ2_S, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS))
 _DEVICE_CHUNK_ROW_CAPS = {}
@@ -884,6 +929,10 @@ def _device_chunk_row_cap(device, ggml_type, trans_b):
     key = (device.index or 0, ggml_type, bool(trans_b))
     if key not in _DEVICE_CHUNK_ROW_CAPS:
         arch = tuple(torch.cuda.get_device_capability(key[0]))
+        small = _small_block_cap(arch, ggml_type, trans_b)
+        if small is not None:
+            _DEVICE_CHUNK_ROW_CAPS[key] = small
+            return small
         caps = _GROUPED_CAP_DEVICE.get(arch)
         if caps is not None:
             caps = caps[key[2]]

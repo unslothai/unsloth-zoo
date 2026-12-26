@@ -36,7 +36,7 @@ def test_unparseable_version_defaults_to_modern_stock():
 
 def test_all_conventions_produce_identical_gpt_oss_layout():
     torch.manual_seed(0)
-    E, D, N = 4, 6, 8  # [experts, rows, cols] of the un-transposed dequant `out`
+    E, D, N = 4, 6, 8  # [experts, rows, cols] of un-transposed dequant `out`
     out = torch.randn(E, D, N)
     ground_truth = out.transpose(1, 2).contiguous()
 

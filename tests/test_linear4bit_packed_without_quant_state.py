@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-# A bare torch import on a torch-less runner aborts the session.
+# A bare torch import aborts the session on torch-less runners.
 torch = pytest.importorskip("torch")
 
 from unsloth_zoo.temporary_patches import bitsandbytes as bnb_patch
@@ -30,7 +30,7 @@ def _packed_weight(n_bytes = 8192):
 
 
 def _real_bitsandbytes():
-    """zoo's stub bitsandbytes passes importorskip but cannot be patched."""
+    """zoo's bitsandbytes stub passes importorskip but can't be patched."""
     bitsandbytes = pytest.importorskip("bitsandbytes")
     from unsloth_zoo.stubs.bitsandbytes_stub import real_bitsandbytes_available
     if not real_bitsandbytes_available():
@@ -177,7 +177,6 @@ def test_unquantized_linear4bit_with_one_input_feature_is_not_accused():
     bnb = _real_bitsandbytes()
     bnb_patch.patch_bitsandbytes_linear4bit_forward()
     module = bnb.nn.Linear4bit(1, 16)
-    # Fails loudly if bnb quantizes on CPU.
     assert getattr(module.weight, "quant_state", None) is None
     out = module(torch.randn(4, 1))
     assert tuple(out.shape) == (4, 16)

@@ -14,7 +14,7 @@ _TRANSFORMERS_MATCHING = contextvars.ContextVar("unsloth_transformers_skip_match
 
 @contextlib.contextmanager
 def transformers_skip_matching(enabled = True):
-    """Inside, the patched function answers as transformers itself."""
+    """Here the patched function answers as transformers."""
     token = _TRANSFORMERS_MATCHING.set(enabled)
     try:
         yield

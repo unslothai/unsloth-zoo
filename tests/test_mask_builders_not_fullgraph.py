@@ -130,7 +130,7 @@ def test_a_mask_builder_really_is_uncapturable_fullgraph():
         block_sequence_ids=block_sequence_ids,
     )
 
-    # Flex compiles create_block_mask and fails without triton, so skip.
+    # Flex compiles create_block_mask, which fails without triton.
     try:
         eager = builder(**kwargs)
     except Exception as exception:
@@ -185,7 +185,7 @@ def test_ordinary_lifted_functions_still_compile(name):
         pytest.skip(f"transformers has no gemma3.{name}")
 
     if isinstance(function, torch.nn.Module):
-        # transformers 5.25+ with `kernels`: a hub `Func` module around the plain function.
+        # transformers 5.25+ with `kernels` wraps the function in a hub `Func` module.
         function = inspect.getclosurevars(type(function).forward).nonlocals.get("func", function)
     assert calls_mask_creation_function(inspect.getsource(function)) == []
 

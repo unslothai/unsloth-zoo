@@ -91,7 +91,7 @@ def _check_cycle(W, A, B, scale, d = None):
         kept = torch.zeros(W0.numel(), dtype = torch.bool)
         kept[store] = True
         kept = kept.view(W0.shape)
-        # NaN payloads may be canonicalised by the device conversion.
+        # The device conversion may canonicalise NaN payloads.
         assert int(bad[~nan].sum()) <= stats["bad"] <= int(bad[~nan].sum()) + int(nan.sum())
         if indexed:
             assert words.numel() == 0 and torch.equal(kept[~nan], bad[~nan]), "indexed store is not the inexact set"

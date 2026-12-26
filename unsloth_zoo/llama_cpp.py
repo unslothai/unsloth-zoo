@@ -216,7 +216,14 @@ IS_KAGGLE_ENVIRONMENT = _is_kaggle_environment()
 IS_WINDOWS = sys.platform == "win32"
 
 
-def _full_speed_for_children(stop, started):
+def _children():
+    try:
+        return psutil.Process().children(recursive = True)
+    except psutil.Error:
+        return []
+
+
+def _full_speed_for_children(stop, before):
     """llama-quantize is a grandchild (cmd.exe starts it); power throttling is per process."""
     try:
         # find_spec, not import: importing would run a user's own studio.py.
@@ -226,24 +233,23 @@ def _full_speed_for_children(stop, started):
         from studio.backend.utils.windows_power import full_speed_without_window
     except Exception:
         return
-    seen = set()
+    seen = set(before)
     for wait in (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2):
         if stop.wait(wait):
             return
-        try:
-            for child in psutil.Process().children(recursive = True):
-                if child.pid not in seen and child.create_time() >= started:
-                    seen.add(child.pid)
-                    full_speed_without_window(child.pid)
-        except psutil.Error:
-            pass
+        for child in _children():
+            if child not in seen:
+                seen.add(child)
+                full_speed_without_window(child.pid)
 
 
 def _run_at_full_speed(command, **kwargs):
     if not IS_WINDOWS:
         return subprocess.run(command, **kwargs)
     stop = threading.Event()
-    threading.Thread(target = _full_speed_for_children, args = (stop, time.time() - 1), daemon = True).start()
+    # The programs of now, not a start time: Linux rounds those by up to a second.
+    args = (stop, _children())
+    threading.Thread(target = _full_speed_for_children, args = args, daemon = True).start()
     try:
         return subprocess.run(command, **kwargs)
     finally:

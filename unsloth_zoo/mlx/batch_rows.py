@@ -306,8 +306,7 @@ def _lazy(parts, store):
 
 
 def _too_large(module):
-    """Whether Metal cannot hold a tensor of `module` in one buffer: Gemma 4 E2B's per-layer table takes 4.7 GB in 16-bit,
-    and a Mac with 8 GB allows 3.8. Such a table is only ever read by rows."""
+    """True if a tensor of `module` exceeds Metal's buffer limit (Gemma 4 E2B on 8 GB Macs); read such by rows."""
     limit = mx.device_info(mx.gpu).get("max_buffer_length") if _has_metal() else None
     return bool(limit) and any(value.nbytes > limit for _, value in tree_flatten(module.parameters()))
 
