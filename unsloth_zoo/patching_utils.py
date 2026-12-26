@@ -397,6 +397,8 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     # Must run after the writes above.
     from unsloth_zoo.temporary_patches.common import apply_inductor_correctness_workarounds
     apply_inductor_correctness_workarounds()
+    from unsloth_zoo.inductor_partition_outputs import patch_inductor_partition_outputs
+    patch_inductor_partition_outputs()  # memory_planning, turned on above, is wrong for graphs in pieces without it
     # Must happen before anything compiles.
     stop_compiling_weak_dictionary_writes()
 pass
