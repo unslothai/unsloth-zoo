@@ -17407,11 +17407,17 @@ def _prepare_mlx_gguf_export_directory(
 
     rewritten = 0
     name_map = {}
-    for file in sorted(path.glob("*.safetensors")):
+    files = sorted(path.glob("*.safetensors"))
+    # Left for the MoE pass, which finds them by the model's own names.
+    held = (_mlx_experts_to_split(model, files) if sanitize_steps else None) or ()
+    for file in files:
         tensors = mx.load(str(file))
         updated = {}
         file_rewritten = 0
         for name, tensor in tensors.items():
+            if name in held or _NGRAM_PARTS in name:
+                updated[name] = tensor
+                continue
             original_tensor = tensor
             # An empty measurement is ambiguous: an already-converted MLX source shifts nothing at load yet still holds shifted norms.
             offset = 1.0 if not norm_offsets else norm_offsets.get(name, 0.0)
@@ -17515,20 +17521,21 @@ def _mlx_stacked_expert_tensor_names(model, tensor_names):
 
 @contextlib.contextmanager
 def _mlx_module_state_restored(modules):
-    """Restores each mlx module's dict entries (parameters, children and the lists that hold them) and plain attributes
-    on exit; state inside plain objects it merely references is not reached."""
+    """Restores each mlx module's dict entries (also inside plain lists and dicts) and plain attributes on exit; state
+    inside plain objects it merely references is not reached."""
     state = [(module, dict(module) if isinstance(module, dict) else None,
               dict(vars(module))) for module in modules]
-    pending, lists = [value for _, items, _ in state for value in (items or {}).values()], []
+    pending, held = [value for _, items, _ in state for value in (items or {}).values()], []
     while pending:
-        if isinstance(value := pending.pop(), list):
-            lists.append((value, list(value)))
-            pending += value
+        if isinstance(value := pending.pop(), list) or type(value) is dict:  # a Module is a dict too
+            held.append((value, value.copy()))
+            pending += value.values() if type(value) is dict else value
     try:
         yield
     finally:
-        for value, items in lists:
-            value[:] = items
+        for value, items in held:
+            value.clear()
+            (value.update if type(value) is dict else value.extend)(items)
         for module, items, attributes in state:
             if items is not None:
                 # Through `dict`: `Module.update` reads a nested parameter tree.
@@ -17615,6 +17622,8 @@ def _mlx_moe_expert_names(name, num_experts, group, leaf_alias, parent=("", ""))
 
 
 _GGUF_TEXT_TOWER_NAMESPACE = "language_model.model"
+_GGUF_TEXT_TOWER_ON_THE_HUB = (f"{_GGUF_TEXT_TOWER_NAMESPACE}.", "model.language_model.")
+_NGRAM_PARTS, _NGRAM_PARTS_ON_THE_HUB = ".ngram_embedding.shards.", ".ngram_embedding.shard_"
 
 
 def _mlx_moe_dropped_the_gguf_namespace_in_the_tower(name, renamed):
@@ -18808,6 +18817,13 @@ def _mlx_staged_tensor_stubs(files):
     return staged
 
 
+def _mlx_experts_to_split(model, files):
+    staged = _mlx_staged_tensor_stubs(files)
+    stacked = _mlx_stacked_expert_tensor_names(model, staged)
+    return _build_mlx_moe_expert_unstack_plan(
+        model, stacked, staged, [_GGUF_TEXT_TOWER_ON_THE_HUB]) if stacked else None
+
+
 def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
                                source_layouts=()):
     staged = _mlx_staged_tensor_stubs(files)
@@ -18816,6 +18832,8 @@ def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
     parents = _mlx_moe_parent_substitutions(
         _build_mlx_moe_rename_plan(model, staged, None, exclude=stacked)[0]
     )
+    # The pass before named everything else the Hub's way, so no rename marks where experts go.
+    parents = [*parents, *({_GGUF_TEXT_TOWER_ON_THE_HUB} - set(parents))]
     # Architectures llama.cpp already maps stacked (Llama 4) have no names to recover.
     split = (
         _build_mlx_moe_expert_unstack_plan(model, stacked, staged, parents)
@@ -18829,6 +18847,10 @@ def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
     renames, offsets, layouts = _build_mlx_moe_rename_plan(
         model, staged, split, exclude=consumed
     )
+    for name in staged:
+        if _NGRAM_PARTS in name:
+            renames[name] = renames.get(name, name).replace(_NGRAM_PARTS, _NGRAM_PARTS_ON_THE_HUB).replace(
+                *_GGUF_TEXT_TOWER_ON_THE_HUB)
     # Splitting plus relocating needs the relocation proved first.
     late = _build_mlx_moe_renamed_merge_plan(model, staged, renames)
     # A part enters its merge as the checkpoint holds it, so drop its own rename.
@@ -18951,6 +18973,17 @@ def _prepare_moe_gguf_export_directory(
         index_data["weight_map"] = dict(sorted(weight_map.items()))
         with open(index_path, "w") as f:
             json.dump(index_data, f, indent=4)
+
+    # Some repos hold fewer parts per table than their config says, and the converter counts them.
+    parts = len({name.partition(_NGRAM_PARTS_ON_THE_HUB)[2] for names in name_map.values() for name in names
+                 if _NGRAM_PARTS_ON_THE_HUB in name})
+    config_path = path / "config.json"
+    if parts and config_path.exists():
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        text = config.get("text_config") or config
+        if text.get("split_ngram_parts") not in (None, parts):
+            text["split_ngram_parts"] = parts
+            config_path.write_text(json.dumps(config, indent=4), encoding="utf-8")
 
     return len(name_map)
 
@@ -19495,7 +19528,7 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
         model._unsloth_batch_rows.put_back()
 
 
-_SAVED_AT_ONCE = 128 << 20  # bytes of a merged save that are computed, written and let go together
+_SAVED_AT_ONCE = 128 << 20  # bytes
 
 
 def _write_safetensors(path, tensors, blocks=None):
@@ -19511,7 +19544,8 @@ def _write_safetensors(path, tensors, blocks=None):
 
     def write(value):
         if value.size:
-            stream.write(np.asarray(value.reshape(-1).view(mx.uint8)))
+            # Not flat: a dimension is an int32, and one tensor can be over 2 GB.
+            stream.write(np.asarray(mx.contiguous(value if value.ndim else value.reshape(1)).view(mx.uint8)))
 
     def flush():
         mx.eval(batch)
@@ -19573,8 +19607,7 @@ def _copied_tensors(path, names):
 
 
 def _save_model_files(path, model, blocks=None):
-    """mlx-lm's save_model for a model that is only written: it computes a whole file of 5 GB at a time, with the float32
-    merges of all its layers, and here a few layers are in memory. Takes the arrays out of `model`."""
+    """mlx-lm's save_model, computing a few layers at a time instead of a 5 GB file. Takes the arrays out of `model`."""
     from mlx_lm.utils import get_total_parameters, make_shards
 
     path, weights = Path(path), dict(mlx.utils.tree_flatten(model.parameters()))
@@ -19594,8 +19627,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False):
     """Fuse LoRA and save an HF-style merged dir (sharded safetensors, config, tokenizer, card); dequantize=True writes
     fp16/bf16 for GGUF; quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False
-    (push_to_hub_merged's default, which must keep precision). The caller's model comes back as it was, with its adapters
-    and its quantization, so a later save or more training starts from the same weights."""
+    (push_to_hub_merged's default, which must keep precision). The caller's model keeps its adapters and quantization."""
     refuse_released_vision(model, "saving")
     if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
         repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
