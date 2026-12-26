@@ -381,7 +381,6 @@ if _HAS_TRITON:
 
     @triton.jit
     def _e2m1_pair_scaled(byte):
-        """Both FP4 values of a byte, times 2^-14."""
         low = ((byte & 7) << 9) | ((byte & 8) << 12)
         high = ((byte & 0x70) << 5) | ((byte & 0x80) << 8)
         both = tl.join(low, high).to(tl.int16)
@@ -390,7 +389,7 @@ if _HAS_TRITON:
     @triton.jit
     def _decode_packed_tile(
         codes_ptr, scales_ptr, glob_ptr, e64, rows, col0, NR, KC, ROWS_PER_PART, PARTS,
-        ROWS: tl.constexpr, COLS: tl.constexpr, FMT: tl.constexpr, MULTIPLY: tl.constexpr, HALF_DECODE: tl.constexpr,  # tile rows / decoded cols (% 32) / 0 NVFP4, 1 MXFP8 / global multiplies
+        ROWS: tl.constexpr, COLS: tl.constexpr, FMT: tl.constexpr, MULTIPLY: tl.constexpr, HALF_DECODE: tl.constexpr,
     ):
         """fp32 values of packed rows ``rows``, decoded columns ``col0 .. col0 + COLS``; out of range reads 0."""
         mask_r = rows < NR
@@ -444,7 +443,7 @@ if _HAS_TRITON:
         TRANS_B: tl.constexpr, E_POW2: tl.constexpr,  # x @ W[e]^T (W packed (E, NR, KC)) / num experts pow2
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M rows / N cols / K reduction
         FMT: tl.constexpr, MULTIPLY: tl.constexpr,  # 0 NVFP4, 1 MXFP8 / NVFP4 global multiplies (else divides)
-        HALF_DECODE: tl.constexpr,  # NVFP4 codes through fp16 bits
+        HALF_DECODE: tl.constexpr,
     ):
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
@@ -1110,15 +1109,14 @@ def _pick_packed_config(M, E, transpose_b):
 
 
 def _half_decode_pays(device, transpose_b, BM, NR, KC):
-    """Where unpacking both NVFP4 values of a byte at once measured faster (the bits are the same everywhere)."""
     if not _HALF_DECODE:
         return False
     if device.type != "cuda":
         return True
     card = tuple(torch.cuda.get_device_capability(device))
-    if card in ((8, 6), (12, 0)):  # RTX 3090, 5060 Ti; the smallest backward tile lost 3.5% on the 3090
+    if card in ((8, 6), (12, 0)):  # RTX 3090, 5060 Ti; a 16-row backward tile lost 3.5% on the 3090
         return bool(transpose_b) or BM > 16
-    # RTX 4090: 12 to 34% faster for a short packed row, up to 10% slower for a long one and in the backward.
+    # RTX 4090: 12-34% faster when KC < NR (forward); up to 10% slower otherwise.
     return card == (8, 9) and bool(transpose_b) and KC < NR
 
 
