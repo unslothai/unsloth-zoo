@@ -36,7 +36,7 @@ if not _real_mlx_runtime():
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.utils import tree_map as mlx_tree_map
+from mlx.utils import tree_flatten as mlx_tree_flatten, tree_map as mlx_tree_map
 
 from unsloth_zoo.mlx.utils import (
     _get_model_config,
@@ -437,3 +437,51 @@ def test_merged_files_are_what_mlx_writes(tmp_path):
         assert value.dtype == got[0][name].dtype and value.shape == got[0][name].shape
         assert mx.array_equal(value, got[0][name]).item(), name
     assert (tmp_path / "mlx/model.safetensors.index.json").read_text() == (tmp_path / "ours/model.safetensors.index.json").read_text()
+
+
+def test_a_large_quantized_table_is_written_by_rows(tmp_path, monkeypatch):
+    """Metal limits the size of one array: 3.8 GB on an 8 GB Mac, where Gemma 4 E2B's per-layer table takes 4.7 GB in 16-bit."""
+    from unsloth_zoo.mlx import utils
+
+    model = _tiny_llama(mx.bfloat16)
+    model._config = _tiny_llama_config()
+    nn.quantize(model, group_size=64, bits=4)
+    table = model.model.embed_tokens
+    want = mx.dequantize(table.weight, table.scales, table.biases, 64, 4)
+    monkeypatch.setattr(utils, "_SAVED_AT_ONCE", want.nbytes // 5)
+    largest, real = [], mx.eval
+
+    def evaluated(*args):
+        largest.extend(value.nbytes for _, value in mlx_tree_flatten(args))
+        return real(*args)
+
+    monkeypatch.setattr(mx, "eval", evaluated)
+    utils.save_merged_model(model, _StubTokenizer(), tmp_path / "merged", dequantize=True)
+    monkeypatch.undo()
+    assert max(largest) < want.nbytes
+    saved = mx.load(str(tmp_path / "merged" / "model.safetensors"))["model.embed_tokens.weight"]
+    assert saved.dtype == want.dtype and mx.array_equal(saved, want)
+
+
+def test_a_renamed_tensor_is_copied_and_not_loaded(tmp_path, monkeypatch):
+    """The GGUF export renames every tensor of a vision model: that needs none of them in memory."""
+    from unsloth_zoo.mlx import utils
+
+    table, moved = mx.random.normal((64, 32)).astype(mx.bfloat16), mx.random.normal((2, 3, 4, 5, 6))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {"language_model.model.embed.weight": table, "vision_tower.patch.weight": moved})
+    (tmp_path / "config.json").write_text("{}")
+
+    def sanitize(weights):
+        return {name.replace("model.language_model.", "language_model.model.").replace("model.visual.", "vision_tower."):
+                value.transpose(0, 2, 3, 4, 1) if value.ndim == 5 else value for name, value in weights.items()}
+
+    monkeypatch.setattr(utils, "_build_mlx_vlm_sanitize_pipelines", lambda *args, **kwargs: [[("model", sanitize)]])
+    monkeypatch.setattr(utils, "_apply_mlx_vlm_sanitizers", lambda pipeline, weights: sanitize(weights))
+    copied, real = [], utils._copied_tensors
+    monkeypatch.setattr(utils, "_copied_tensors", lambda path, names: (copied.extend(names), real(path, names))[1])
+    utils._prepare_mlx_gguf_export_directory(tmp_path, norm_offsets={})
+    assert copied == ["language_model.model.embed.weight"]
+    saved = mx.load(str(tmp_path / "model.safetensors"))
+    assert saved.keys() == {"model.language_model.embed.weight", "model.visual.patch.weight"}
+    assert mx.array_equal(saved["model.language_model.embed.weight"], table)
+    assert mx.array_equal(saved["model.visual.patch.weight"], moved.transpose(0, 4, 1, 2, 3))

@@ -533,7 +533,7 @@ def test_switch_adapter_public_lifecycle(
         )
     if not quantized:
         merged = []
-        def look(path, model, **kwargs):
+        def look(path, model, blocks):
             assert not hasattr(model.layers[0].proj, "lora_a")
             merged.append(model.layers[0].proj(x, indices))
         monkeypatch.setattr("unsloth_zoo.mlx.utils._save_model_files", look)

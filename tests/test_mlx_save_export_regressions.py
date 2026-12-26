@@ -123,7 +123,7 @@ def test_merged_16bit_save_fully_dequantizes_model(monkeypatch, tmp_path):
         calls["dequantize"] += 1
         return model
 
-    def fake_save_model(path, model):
+    def fake_save_model(path, model, blocks):
         calls["saved"] = Path(path)
 
     def fake_save_config(config, path):
@@ -2134,7 +2134,7 @@ def test_save_merged_model_detects_nested_vlm_config(monkeypatch, tmp_path):
 
     fake_mlx_lm_utils = types.ModuleType("mlx_lm.utils")
     fake_mlx_lm_utils.dequantize_model = lambda model: model
-    monkeypatch.setattr(mutils, "_save_model_files", lambda path, model: None)
+    monkeypatch.setattr(mutils, "_save_model_files", lambda path, model, blocks: None)
     fake_mlx_lm_utils.create_model_card = lambda path, hf_repo: None
     fake_mlx_lm_utils.save_config = lambda config, path: pytest.fail(
         "text save_config should not run"
