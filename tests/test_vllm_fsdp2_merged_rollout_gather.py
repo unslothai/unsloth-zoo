@@ -245,6 +245,7 @@ DTensor.full_tensor = orig
 dist.barrier()
 dist.destroy_process_group()
 print(f"[rank {rank}] ALL PASS", flush=True)
+os._exit(0)  # a C++ thread still running at interpreter exit can abort a rank after all checks passed
 '''
 
 
