@@ -28,7 +28,7 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.4.0,<2.17.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
-    # PyTorch's index lacks current torchao for Windows and Linux ARM64; uv --torch-backend picked old Unsloth.
+    # PyTorch's index lacks current Windows and Linux ARM64 torchao; uv --torch-backend picked old Unsloth.
     "torchao>=0.13.0 ; sys_platform != 'win32' and (sys_platform != 'darwin' or platform_machine != 'arm64') and (sys_platform != 'linux' or platform_machine != 'aarch64')",
     "triton>=3.0.0 ; ('linux' in sys_platform)",
     "accelerate>=0.34.1 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
@@ -42,7 +42,7 @@ dependencies = [
     "mlx-lm>=0.31.3,<=0.32.2 ; (sys_platform == 'darwin' and platform_machine == 'arm64')",
     "mlx-vlm>=0.6.4,<=0.8.6 ; (sys_platform == 'darwin' and platform_machine == 'arm64')",
     "packaging>=24.1",
-    # peft 0.18.0 needs 4.52+, else `import unsloth_zoo.saving_utils` fails.
+    # peft 0.18.0 needs 4.52+ or `import unsloth_zoo.saving_utils` fails.
     "transformers>=4.52.4,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.27.1",
     "datasets>=3.4.1,!=4.0.*,!=4.1.0,!=4.4.*,!=4.5.0,<=5.2.0",
     "sentencepiece>=0.2.0",
@@ -83,7 +83,7 @@ exclude = ["images*", "tests*", "scripts*"]
 
 [project.optional-dependencies]
 mlx = [
-    # Sync with MLX pins above.
+    # Match MLX pins above.
     "mlx==0.33.0 ; python_version >= '3.11' and (sys_platform != 'darwin' or '23.' not in platform_release)",
     "mlx==0.32.5 ; python_version < '3.11' or sys_platform == 'darwin' and '23.' in platform_release",
     "mlx-lm>=0.31.3,<=0.32.2",

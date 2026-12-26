@@ -22,7 +22,7 @@ _NOT_LAUNCHES = {
     "block_swap.py": {"tensors"},
     "routing_replay.py": {"_formulas()"},
     "gguf_kernels/ops.py": {"kernel", "ONE_LAUNCH[0]"},
-    # cpu/ops.py is scanned for mentioning `_use_triton` but launches no kernel.
+    # cpu/ops.py launches no kernel; mentioning `_use_triton` gets it scanned.
     "cpu/ops.py": {"ACT2FN", "_HEAD_METRICS", "self.lora_dropout", "self.lora_B"},
 }
 # PEFT adapter ModuleDict calls run nn.Modules, not kernels.
@@ -30,7 +30,7 @@ _PEFT_ADAPTER_DICTS = {
     "self.lora_A", "self.lora_B", "self.lora_dropout", "self.lora_embedding_A", "self.lora_embedding_B",
     "self.lora_magnitude_vector",
 }
-# These disable contraction to match an eager reference bit for bit.
+# No contraction here, to match an eager reference bit for bit.
 _DELIBERATE_FALSE = {
     "merged_rollout_exact.py:_exact_merge_kernel",
     "temporary_patches/gpt_oss_grouped_qlora.py:_nf4_dequant_stack_kernel",
@@ -145,7 +145,7 @@ def _forwards_options(node, func, options):
 
 
 def _interpreter_only(tests):
-    # TRITON_INTERPRET compiles nothing, so there is no fusion to state.
+    # TRITON_INTERPRET compiles nothing: no fusion to state.
     return any(isinstance(t, ast.Name) and "INTERPRET" in t.id for t in tests)
 
 
@@ -207,7 +207,7 @@ def _launch_sites():
                 name = ast.get_source_segment(src, node.func.value)
                 if name in _NOT_LAUNCHES.get(rel, ()) or name in _PEFT_ADAPTER_DICTS:
                     continue
-                # A launch passes tensors; an empty call like `ref[2]()` is a weakref read.
+                # Launches pass tensors; empty calls like `ref[2]()` are weakref reads.
                 if not node.args and not node.keywords:
                     continue
                 if _forwards_options(node, func_of.get(id(node)), options) or _interpreter_only(
@@ -252,7 +252,7 @@ def test_every_launch_states_fp_fusion():
 
 
 @pytest.mark.parametrize("mutation, rejected", [
-    # values[0] is right here, so a guard reading only it would pass vacuously.
+    # values[0] is right here: a guard reading only it would pass vacuously.
     ('{"enable_fp_fusion": False} if _INTERPRET else {"enable_fp_fusion": True}', True),
     ('{"enable_fp_fusion": True} if not _INTERPRET else {"enable_fp_fusion": False}', True),
     ('{"enable_fp_fusion": False} if not _INTERPRET else {"enable_fp_fusion": True}', False),
@@ -395,7 +395,7 @@ def test_compiled_kernels_keep_fp_fusion(tmp_path, default):
     expected = ["gdn_causal_conv1d.fwd", "gdn_causal_conv1d.bwd_g", "gdn_causal_conv1d.bwd_dxdw"]
     import torch
 
-    # On ROCm the generic grouped GEMM is off by design.
+    # ROCm disables the generic grouped GEMM by design.
     if _triton_at_least(3, 3) and torch.version.hip is None:
         expected += ["moe_grouped_fp16._grouped_gemm_kernel", "moe_grouped_fp16._grouped_wgrad_kernel"]
     if _has_bf16():

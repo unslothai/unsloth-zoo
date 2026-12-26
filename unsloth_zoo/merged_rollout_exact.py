@@ -26,11 +26,11 @@ except Exception:
 
 _COUNT, _FOLD, _UNFOLD = 0, 1, 2
 _BLOCK_N, _BLOCK_K = 32, 128
-# 4 warps spill registers in the fold / unfold passes on sm75.
+# 4 warps spill registers in fold / unfold on sm75.
 _NUM_WARPS = 8
 # Max inexact elements per coded tile for the indexed form; -1 forces the stream everywhere.
 _INDEXED_PER_TILE = 128
-# Widest code: r + 1 bits for an exponent gap r <= 7, so a code spans at most two 32-bit words.
+# Widest code: r + 1 bits for an exponent gap r <= 7, so it spans at most two 32-bit words.
 _MAX_GAP = 7
 
 
@@ -50,7 +50,7 @@ def exact_merge_available(device, dtype = torch.bfloat16):
         except Exception as error:
             from .utils import _is_out_of_memory
             if _is_out_of_memory(error):
-                return False  # no verdict on out of memory: checked again on the next call
+                return False  # no verdict on out of memory: the next call checks again
             _SELF_CHECK[key] = repr(error)
     return _SELF_CHECK[key] is True
 pass
@@ -142,8 +142,8 @@ if triton is not None:
     ):
         x = new.to(tl.float32)
         if CHANCE:
-            # The step of new is W's unless the update crossed a power of two: take it again from the weight that gives;
-            # what is still wrong goes to the store.
+            # new has W's step unless the update crossed a power of two: take it again from the
+            # weight that gives; remaining errors go to the store.
             back = (x - _whole_steps(new, d, r, MANT, EXPM)).to(new.dtype)
             d = _whole_steps(back, d, r, MANT, EXPM)
         return (x - d).to(new.dtype)
@@ -178,7 +178,7 @@ if triton is not None:
         g = tile0 + (e * tl.num_programs(0) + pid_n) * tl.num_programs(1) + pid_k
         rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         rk = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
-        # Row/column products need 64-bit: rn * sWn passes 2**31 on one matrix of 2**31+ elements (even e = 0).
+        # Row/column products need 64-bit: rn * sWn passes 2**31 on a matrix of 2**31+ elements (even e = 0).
         rn64 = rn.to(tl.int64)
         rk64 = rk.to(tl.int64)
         mn = rn < N
@@ -196,7 +196,7 @@ if triton is not None:
 
         ptrs = W + e64 * sWe + rn64[:, None] * sWn + rk64[None, :] * sWk
         w = tl.load(ptrs, mask = mask, other = 0.0)
-        # Each mode has its own helper: a runtime branch must not leave differently typed names behind.
+        # One helper per mode: a runtime branch must not leave differently typed names behind.
         if mode == 2:
             _unfold_tile(
                 w, d, r, ptrs, mask, g, woff, wcnt, words, checksum + slot, BLOCK_N, BLOCK_K, MANT, EXPM, MAX_GAP, CHANCE,
@@ -269,12 +269,12 @@ if triton is not None:
             hi = tl.where(shift > 0, code >> ((32 - shift) & 31).to(tl.uint32), 0).to(tl.int32, bitcast = True)
             tl.atomic_or(base + word, lo, mask = put, sem = "relaxed")
             tl.atomic_or(base + word + 1, hi, mask = put & (shift + k > 32), sem = "relaxed")
-        # Escapes can sit in a tile without codes; counts is the per-tile escape count here.
+        # Escapes can sit in a tile without codes; here counts holds escapes per tile.
         if tl.load(counts + g) > 0:
             pos = tl.load(eoff + g) + _prefix(esc.to(tl.int32))
             flat_idx = (e.to(tl.int64) * N + rn[:, None].to(tl.int64)) * K + rk[None, :].to(tl.int64)
             tl.store(idx_out + pos, flat_idx, mask = esc)
-            # Original bits as int16: one store holds fp16 and bf16 weights alike.
+            # Original bits as int16: one store holds fp16 and bf16 weights.
             tl.store(val_out + pos, w.to(tl.int16, bitcast = True), mask = esc)
 
     @triton.jit
@@ -289,7 +289,7 @@ if triton is not None:
         bb = back.to(tl.int16, bitcast = True).to(tl.int32)
         n_words = tl.load(wcnt + g).to(tl.int32)
         if n_words == 0:
-            # No codes in this tile: back is the original everywhere (escapes are applied after the kernel).
+            # Tile without codes: back is the original everywhere (escapes apply after the kernel).
             tl.store(ptrs, back, mask = mask)
             tl.atomic_add(checksum, tl.sum(tl.sum(tl.where(mask, bb, 0), 1), 0).to(tl.int64))
         else:
@@ -428,7 +428,7 @@ class _Store:
         x[1] = (x[1] + 31) // 32
         x = torch.cat([x, (x[1:2] > 0).to(torch.int64)])
         self.counts = x
-        # Inclusive sums at every target boundary (a zero first): one row per target plus one.
+        # Inclusive sums at each target boundary (zero first): one row per target plus one.
         zero = torch.zeros(1, dtype = torch.int64, device = self.device)
         cs0 = torch.stack([torch.cat([zero, torch.cumsum(row, 0)]) for row in x])
         return cs0[:, self.tile0 + [n_tiles]].t()
@@ -513,7 +513,7 @@ def _launch(t, mode, counts = None, woff = None, wcnt = None, words = None, idx 
     w, a, b, s = t.w, t.a, t.b, t.store
     dev = w.device
     fp16 = w.dtype == torch.float16
-    # Unused buffers get stand-ins of the same dtypes, so each mode compiles once per weight dtype.
+    # Unused buffers get same-dtype stand-ins, so each mode compiles once per weight dtype.
     _exact_merge_kernel[t.grid()](
         w, a, b,
         counts if counts is not None else _dummy(dev, torch.int32),
@@ -589,7 +589,7 @@ def exact_fold(targets, stream = None):
                 with _device_ctx(s.device):
                     s.fold()
         except BaseException:
-            # Stores with no folded target go back to the arena now; the others go back at their unfold.
+            # Stores with no folded target return to the arena now, the others at their unfold.
             for s in stores:
                 if not s.live: s.release()
             raise
@@ -669,7 +669,7 @@ pass
 
 
 class _HostArena:
-    """Reused host memory for fold stores; it rewinds when the last lease returns, and live stores never move."""
+    """Reused host memory for fold stores: rewinds when the last lease returns; live stores never move."""
 
     def __init__(self, pinned):
         self.pinned = pinned
@@ -714,7 +714,7 @@ class _HostArena:
             self.used = [0] * len(self.chunks)
             if len(self.chunks) > 1:
                 total = self.capacity()
-                # Drop the old chunks first (room for the new one); both lists stay consistent if it fails.
+                # Drop old chunks first (room for the new one); both lists stay consistent if it fails.
                 self.chunks, self.used = [], []
                 self.chunks, self.used = [self._new(total)], [0]
 
@@ -766,7 +766,7 @@ pass
 
 
 def _escape_slices(s, group, idx, val, after):
-    # Allocate before the unfold kernels; targets share the scratch as they run one after another.
+    # Allocate before the unfold kernels; targets share the scratch as they run in turn.
     group = [t for t in group if s.escs[t.slot][1]]
     if not group:
         return []
@@ -791,7 +791,7 @@ def _escape_slice(t, start, n, idx, val, after, wrong, wrong_sum, flat):
         e, rem = flat // (N * K), flat % (N * K)
         flat = e * w.stride(0) + (rem // K) * w.stride(1) + (rem % K) * w.stride(2)
         idx = None
-    # W as one strided run of its storage; detached because out= rejects a grad-enabled view.
+    # W as one strided run of its storage; detached as out= rejects a grad-enabled view.
     span = 1 + sum((size - 1) * st for size, st in zip(w.shape, w.stride()))
     run = w.detach().as_strided((span,), (1,))
     return _write_escape_slice, (run, flat, idx, val.view(w.dtype), wrong[:n].view(w.dtype), wrong_sum, after[t.slot])
@@ -809,7 +809,7 @@ pass
 
 
 def _escape_table(s, group, idx, val, after):
-    # Only when all of the store's targets are being unfolded: every escape in one launch.
+    # Only when unfolding all the store's targets: every escape in one launch.
     n_esc = s.shapes[2][0]
     if not n_esc:
         return []
@@ -914,14 +914,14 @@ def _unfolded(stores, members, pairs):
             t.restoring = False
             t.store = None
             s.live -= 1
-        # The checksum readback synchronised the device: every copy out of the store has landed.
+        # The checksum readback synced the device: every copy out of the store has landed.
         if s.live <= 0: s.release()
     return bad
 pass
 
 
 def _status(rows, device):
-    # Runs after the fold, so it must not fail when pinning is refused.
+    # Runs after the fold, so must not fail when pinning is refused.
     out = torch.tensor(rows, dtype = torch.int64)
     if device.type != "cuda":
         return out

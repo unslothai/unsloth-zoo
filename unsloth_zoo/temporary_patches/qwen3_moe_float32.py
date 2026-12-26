@@ -24,6 +24,7 @@ from .utils import (
 from .gemma import _linear_boundary_dtype, _to_boundary_dtype, _to_forced_output_dtype
 
 # Mirrors gemma.py: flex dispatch can be turned off globally.
+# Mirrors gemma.py: flex dispatch can be disabled globally.
 _UNSLOTH_FLEX_ATTENTION_DISABLED = os.environ.get("UNSLOTH_ENABLE_FLEX_ATTENTION", "1") == "0"
 
 
@@ -35,7 +36,7 @@ _QWEN3_MOE_FAMILY = r"(?<![a-z0-9])qwen3_moe(?![a-z0-9])"
 
 
 def _skip_or_undo(class_name):
-    """True when the forced patch must not install; a flag "0" load of this family undoes it first."""
+    """True if the forced patch must not install; a flag "0" load of this family undoes it first."""
     if other_family_load(_QWEN3_MOE_FAMILY): return True
     if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") != "0": return False
     # Not imported means never patched; do not import qwen3_moe for this.
@@ -51,7 +52,7 @@ def patch_Qwen3MoeDecoderLayer_float32():
         transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeDecoderLayer
     except Exception as e:
         return raise_error("Qwen3MoeDecoderLayer.forward", e)
-    # Compiled copies are rebuilt from source and read free names from the modeling module.
+    # Compiled copies, rebuilt from source, read free names from the modeling module.
     publish_to_modeling_module(
         transformers.models.qwen3_moe.modeling_qwen3_moe,
         _linear_boundary_dtype  = _linear_boundary_dtype,
@@ -70,12 +71,12 @@ def patch_Qwen3MoeDecoderLayer_float32():
         position_embeddings = None,
         **kwargs,
     ):
-        # Every Qwen3-MoE RMSNorm after this point reads this, including the final norm; None is the fp16 path.
+        # Every later Qwen3-MoE RMSNorm, including the final norm, reads this; None is the fp16 path.
         _QWEN3_MOE_BOUNDARY.dtype = (
             None if torch.is_autocast_enabled(hidden_states.device.type)
             else _linear_boundary_dtype(self.self_attn, "q_proj")
         )
-        # float32 residual highway: the Qwen3 embedding is unscaled, so upcast here.
+        # float32 residual highway: Qwen3 embedding is unscaled, so upcast here.
         residual = hidden_states.to(torch.float32)
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states, _ = self.self_attn(
@@ -101,7 +102,7 @@ def patch_Qwen3MoeDecoderLayer_float32():
         hidden_states = residual + hidden_states
         return hidden_states
     pass
-    # force = True: this forward must win even if a wrapper is pre-installed.
+    # force = True: this forward must beat any pre-installed wrapper.
     patch_forced_float32(transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeDecoderLayer, "forward", forward, force = True, match_level = "relaxed")
 pass
 TEMPORARY_PATCHES.append(patch_Qwen3MoeDecoderLayer_float32)
@@ -121,13 +122,13 @@ def _qwen3_moe_rms_norm(hidden_states_2d, weight_1d, variance_epsilon):
 pass
 
 def _qwen3_moe_rms_norm_float32(hidden_states_2d, weight_1d, variance_epsilon):
-    # Full finetuning in float32: the consumers are float32, so no fp16 clamp / cast.
+    # Full float32 finetuning: consumers are float32, so no fp16 clamp / cast.
     x_fp32 = hidden_states_2d.to(torch.float32)
     variance = x_fp32.pow(2).mean(-1, keepdim = True)
     return x_fp32 * torch.rsqrt(variance + variance_epsilon) * weight_1d.to(torch.float32)
 pass
 
-# Under fullgraph = True cache exhaustion raises; this wrapper falls back to eager, so the run survives.
+# Under fullgraph = True cache exhaustion raises; this wrapper's eager fallback keeps the run alive.
 _qwen3_moe_rms_norm = compile_with_eager_fallback(_qwen3_moe_rms_norm, "Qwen3MoeRMSNorm.forward")
 _qwen3_moe_rms_norm_float32 = compile_with_eager_fallback(_qwen3_moe_rms_norm_float32, "Qwen3MoeRMSNorm.forward")
 
@@ -239,7 +240,7 @@ def patch_Qwen3MoeAttention_float32():
             )
             attn_output = torch.matmul(attn_weights, v_r).transpose(1, 2)
         elif attention_interface is not None:
-            # Flash kernels need fp16 inputs and accumulate in float32; pass the mask as upstream prepared it.
+            # Flash kernels need fp16 inputs and accumulate in float32; pass upstream's mask unchanged.
             q, k, v = query_states, key_states, value_states
             if attn_impl != "flex_attention":
                 q, k, v = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)

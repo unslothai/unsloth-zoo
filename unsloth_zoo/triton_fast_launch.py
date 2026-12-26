@@ -146,7 +146,7 @@ def _run(entry, grid, device, args):
 
 
 def launch(kernel, grid, args, constexprs, device, outs, **options):
-    """constexprs must be the signature arguments after args, in order; outs are written but never read."""
+    """constexprs must be the signature arguments after args, in order; outs are written, never read."""
     global _ENABLED
     if (
         not _ENABLED or device < 0 or device != _current_device() or _hooks_set()
@@ -183,7 +183,7 @@ def launch(kernel, grid, args, constexprs, device, outs, **options):
             for t, r in zip(outs, refs):
                 t.copy_(r)
             if isinstance(exc, torch.cuda.OutOfMemoryError):
-                return compiled  # Out of memory is transient: record no verdict and keep fast launch enabled.
+                return compiled  # Out of memory is transient: record no verdict and keep fast launch on.
             _ENABLED = False
             _PLANS.clear()
             return compiled
