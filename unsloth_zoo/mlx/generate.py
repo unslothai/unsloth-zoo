@@ -2228,8 +2228,7 @@ class _TextBatchSession:
         return self.prefill_prompts([(ids, progress)])[0]
 
     def prefill_prompts(self, rows) -> list:
-        """``(last token, prompt before it, cache holding that prompt)`` per ``(ids, progress)``. The rows step together
-        and each leaves where its prompt ends, so none is padded."""
+        """``(last token, prompt before it, its cache)`` per ``(ids, progress)``: a row leaves where its prompt ends, unpadded."""
         import mlx.core as mx
         from mlx_lm.models.cache import make_prompt_cache
 
