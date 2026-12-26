@@ -142,6 +142,9 @@ if not _has_real_accelerator():
         _install_device_type_stub("unsloth_zoo.device_type")
     # Do not stub unsloth.device_type: import unsloth would wrap TRL.
     _patch_torch_cuda_for_import()
+elif sys.platform == "darwin" and os.environ.get("UNSLOTH_FORCE_GPU_PATH", "0") == "1":
+    # A Mac has an accelerator (MPS), but on the GPU path without MLX these tests run as "cuda" (UNSLOTH_ALLOW_CPU below).
+    _patch_torch_cuda_for_import()
 
 
 _TESTS_DIR = pathlib.Path(__file__).resolve().parent

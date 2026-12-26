@@ -1604,6 +1604,23 @@ def test_trainer_applies_memory_limits_for_the_run_only(checkpoint):
     assert _metal_limits() == before
 
 
+def test_trainer_above_the_default_limit_gets_the_earlier_one(checkpoint, monkeypatch, capsys):
+    from unsloth_zoo.mlx import _keep_layers
+
+    model, recommended = load_trainable_decision_model(checkpoint[1]), mx.device_info()["max_recommended_working_set_size"]
+    earlier, seen = 2 * recommended, []
+    before = mx.set_memory_limit(earlier)
+    try:
+        monkeypatch.setattr(type(_keep_layers._PEAK), "since_mark", lambda self: recommended + 1)
+        trainer = MLXDecisionTrainer(model, _config(max_steps = 2), _items())
+        trainer._event = lambda *args, **kwargs: seen.append(_metal_limits()[0])
+        trainer.train()
+        assert seen[0] < recommended and seen[-1] == earlier == _metal_limits()[0]
+        assert capsys.readouterr().out.count("macOS recommends at most") == 1
+    finally:
+        mx.set_memory_limit(before)
+
+
 def test_trainer_reports_its_logs_to_tensorboard(checkpoint, monkeypatch, tmp_path):
     written = []
     writer = SimpleNamespace(add_scalar = lambda *row: written.append(row), close = lambda: written.append("closed"))

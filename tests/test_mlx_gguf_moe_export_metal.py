@@ -359,3 +359,51 @@ def test_inkling2_save_pretrained_gguf_hands_the_converter_dense_source_tensors(
     assert not [k for k, v in seen.items() if v.dtype == mx.uint32 or k.endswith((".scales", ".biases"))]
     restored = model.sanitize(seen)
     assert {k: v.shape for k, v in restored.items()} == shapes
+
+
+QWEN4 = dict(
+    model_type="qwen4_moe_text", hidden_size=64, num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1, head_dim=32,
+    linear_num_value_heads=4, linear_num_key_heads=2, linear_key_head_dim=16, linear_value_head_dim=16, linear_conv_kernel_dim=4,
+    num_experts=4, num_experts_per_tok=2, shared_expert_intermediate_size=32, moe_intermediate_size=32, rms_norm_eps=1e-6,
+    vocab_size=128, max_position_embeddings=512, hc_lowrank=8, ple_layer_ids=[2, 3], heads_per_ngram=2, ngram_vocab_size_base=200,
+    make_ngram_vocab_size_divisible_by=8, split_ngram_parts=4, indexer_n_heads=2, indexer_head_dim=16, eos_token_id=0,
+    rope_parameters={"type": "default", "mrope_section": [2, 1, 1], "rope_theta": 1e7, "partial_rotary_factor": 0.25},
+)
+QWEN4_VISION = dict(depth=1, hidden_size=32, intermediate_size=64, out_hidden_size=64, num_heads=2, patch_size=16,
+                    spatial_merge_size=2, temporal_patch_size=2, num_position_embeddings=16, deepstack_visual_indexes=[])
+
+
+@pytest.mark.parametrize("stated_parts", [4, 128])
+@pytest.mark.parametrize("text_only", [False, True])
+def test_qwen4_export_has_the_names_the_converter_reads(tmp_path, stated_parts, text_only):
+    from mlx_simulation import mlx_is_simulated
+    if mlx_is_simulated():
+        pytest.skip(reason="the simulated mlx has no real sanitize to replay")
+    qwen4 = pytest.importorskip("mlx_vlm.models.qwen4_moe")
+    from unsloth_zoo.mlx import loader, utils
+
+    loader._keep_qwen4_ngram_tables_resident("qwen4_moe")
+    loader._ensure_qwen4_mlx_lm_layout("qwen4_moe")
+    config = qwen4.ModelConfig(text_config=qwen4.TextConfig(**QWEN4), vision_config=qwen4.VisionConfig(**QWEN4_VISION), model_type="qwen4_moe")
+    model = qwen4.Model(config)
+    model._unsloth_text_only_vlm = text_only
+    params = {name: mx.random.normal(value.shape) if value.dtype == mx.float32 else value
+              for name, value in tree_flatten(model.parameters()) if not (text_only and name.startswith("vision_tower."))}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), params)
+    model._config = dict(model_type="qwen4_moe", text_config=dict(QWEN4, split_ngram_parts=stated_parts), vision_config=QWEN4_VISION)
+    (tmp_path / "config.json").write_text(json.dumps(model._config))
+
+    moved = set()
+    utils._prepare_mlx_gguf_export_directory(tmp_path, model=model, replay_sanitizers=utils._is_vlm_model(model), norm_offsets={}, relaid_out=moved)
+    utils._prepare_moe_gguf_export_directory(tmp_path, model=model, source_norm_offsets={}, source_layouts=moved)
+    exported = mx.load(str(tmp_path / "model.safetensors"))
+    assert not [name for name in exported if "switch_mlp" in name or ".shards." in name]
+    layer = "model.language_model.layers."
+    for expert in range(4):
+        assert mx.array_equal(exported[f"{layer}2.mlp.experts.{expert}.up_proj.weight"],
+                              params["language_model.model.layers.2.mlp.switch_mlp.up_proj.weight"][expert]).item()
+    parts = [name for name in exported if name.startswith(f"{layer}1.ple.ple_embedding.ngram_embedding.shard_")]
+    assert len(parts) == 4 == json.loads((tmp_path / "config.json").read_text())["text_config"]["split_ngram_parts"]
+    restored = model.sanitize(exported)
+    assert restored.keys() == params.keys()
+    assert all(mx.array_equal(restored[name], value).item() for name, value in params.items())

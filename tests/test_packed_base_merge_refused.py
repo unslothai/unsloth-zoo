@@ -55,17 +55,22 @@ def _merge(peft_model, folder, out, method, **kwargs):
 
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("shards", [1, 2])
-@pytest.mark.parametrize("method", ["gptq", "awq"])
-def test_a_packed_checkpoint_is_refused_before_anything_is_written(tmp_path, method, shards, nested):
-    peft_model, folder = _checkpoint(tmp_path, {"quant_method": method, "bits": 4}, shards, nested)
+@pytest.mark.parametrize("quant, why", [
+    ({"quant_method": "gptq", "bits": 4, "checkpoint_format": "marlin"}, "marlin"),
+    ({"quant_method": "gptq", "bits": 4, "rotation": "hadamard"}, "rotated"),
+    ({"quant_method": "awq", "bits": 4, "version": "gemv"}, "gemv"),
+    ({"quant_method": "eetq"}, "EETQ"),
+], ids = ["marlin", "rotated", "gemv", "eetq"])
+def test_a_layout_it_cannot_decode_is_refused_before_anything_is_written(tmp_path, quant, why, shards, nested):
+    peft_model, folder = _checkpoint(tmp_path, quant, shards, nested)
     out = tmp_path / "out"
-    with pytest.raises(RuntimeError, match = f"is a checkpoint packed with {method.upper()}.*Nothing was written.*save_pretrained.*16-bit model"):
+    with pytest.raises(RuntimeError, match = f"(?s)is a checkpoint packed with.*{why if why.islower() else ''}.*Nothing was written.*save_pretrained.*16-bit model"):
         _merge(peft_model, folder, str(out), "merged_16bit")
     assert not out.exists()
 
 
-@pytest.mark.parametrize("method", sorted(saving_utils._PACKED_QUANT_METHODS))
-def test_every_packed_method_is_refused(method):
+@pytest.mark.parametrize("method", sorted(saving_utils._PACKED_QUANT_METHODS - {"gptq", "awq"}))
+def test_every_other_packed_method_is_refused(method):
     spellings = {method, method.upper(), method.replace("-", "_"), f"intel/{method}"}
     for quant in [{"quant_method": name} for name in spellings]:
         with pytest.raises(RuntimeError, match = "cannot be merged"):
@@ -98,7 +103,7 @@ def test_a_config_object_is_read_like_its_dict():
 
 
 def test_a_push_creates_no_repository(tmp_path, monkeypatch):
-    peft_model, folder = _checkpoint(tmp_path, {"quant_method": "gptq", "bits": 4})
+    peft_model, folder = _checkpoint(tmp_path, {"quant_method": "eetq"})
     monkeypatch.setattr(saving_utils, "create_huggingface_repo", lambda *a, **k: pytest.fail("the repository was created"))
     with pytest.raises(RuntimeError, match = "Nothing was written"):
         _merge(peft_model, folder, "someone/merged", "merged_16bit", push_to_hub = True, token = "x")
@@ -120,7 +125,7 @@ def test_the_in_place_4bit_merge_is_refused_too(tmp_path, method, save_method):
     peft_model, folder = _checkpoint(tmp_path, quant)
     peft_model.config.quantization_config = quant
     out = tmp_path / "out"
-    with pytest.raises(RuntimeError, match = f"is a checkpoint packed with {method.upper()}"):
+    with pytest.raises(RuntimeError, match = f"is a checkpoint packed with {method.upper()}.*merged_16bit"):
         _merge(peft_model, folder, str(out), save_method)
     assert not out.exists()
 
@@ -129,11 +134,11 @@ def test_the_in_place_4bit_merge_is_refused_too(tmp_path, method, save_method):
 def test_the_cpu_exports_name_the_format(tmp_path, monkeypatch, save):
     from unsloth_zoo.cpu import loader
 
-    quant = {"quant_method": "gptq", "bits": 4}
+    quant = {"quant_method": "eetq"}
     peft_model, _ = _checkpoint(tmp_path, quant)
     peft_model.config.quantization_config = quant
     monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a: None)
     out = tmp_path / "out"
-    with pytest.raises(NotImplementedError, match = "gptq checkpoint.*Nothing was"):
+    with pytest.raises(NotImplementedError, match = "eetq checkpoint.*Nothing was"):
         getattr(loader, save)(peft_model, str(out) if save != "push_to_hub_merged" else "someone/merged", None)
     assert not out.exists() or not [f for _, _, files in os.walk(out) for f in files]

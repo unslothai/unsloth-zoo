@@ -516,12 +516,16 @@ def test_switch_adapter_public_lifecycle(
             expected_trainable
         )
     if not quantized:
-        monkeypatch.setattr(mlx_lm_utils, "save_model", lambda *args, **kwargs: None)
+        merged = []
+        def look(path, model, **kwargs):
+            assert not hasattr(model.layers[0].proj, "lora_a")
+            merged.append(model.layers[0].proj(x, indices))
+        monkeypatch.setitem(save_merged_model.__globals__, "_save_model_files", look)
         monkeypatch.setattr(mlx_lm_utils, "create_model_card", lambda *args, **kwargs: None)
         tokenizer.save_pretrained = lambda *args, **kwargs: None
         save_merged_model(loaded, tokenizer, tmp_path / f"merged-{backend}")
-        assert not hasattr(loaded.layers[0].proj, "lora_a")
-        assert bool(mx.allclose(loaded.layers[0].proj(x, indices), expected, atol=1e-5))
+        assert hasattr(loaded.layers[0].proj, "lora_a")  # the caller keeps its adapters
+        assert bool(mx.allclose(merged[0], expected, atol=1e-5))
 
 
 def test_legacy_switch_rank_layout(tmp_path):

@@ -512,9 +512,12 @@ def test_a_mistral5_oq_quant_loads_as_mlx_vlms_own_layout(tmp_path, monkeypatch,
     experts.fc1.lora_b, before = mx.ones_like(experts.fc1.lora_b), experts.fc1.linear.weight
     model._config = translated
     save_merged_model(model, type("Tokenizer", (), {"save_pretrained": lambda self, path: None})(), tmp_path / "merged", dequantize = True)
-    saved, again = (dict(tree_flatten(found.parameters())) for found in (model, vlm_utils.load_model(tmp_path / "merged")))
+    again = dict(tree_flatten(vlm_utils.load_model(tmp_path / "merged").parameters()))
+    saved = {key: value for file in (tmp_path / "merged").glob("*.safetensors") for key, value in mx.load(str(file)).items()}
     assert again.keys() == saved.keys() and all(mx.array_equal(value, again[key]) for key, value in saved.items())
-    assert {key.split(".")[-3] for key in saved if key.endswith(".scales")} == {"experts"} and not mx.array_equal(experts.fc1.weight, before)
+    assert {key.split(".")[-3] for key in saved if key.endswith(".scales")} == {"experts"}
+    assert mx.array_equal(experts.fc1.linear.weight, before)  # the model keeps its own
+    assert not mx.array_equal(next(value for key, value in saved.items() if key.endswith("experts.fc1.weight")), before)
 
     (tmp_path / "release").mkdir()
     (tmp_path / "release" / "params.json").write_text(json.dumps(params))

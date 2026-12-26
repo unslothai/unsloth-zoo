@@ -166,10 +166,10 @@ def test_packs_and_training_weights_share_the_room(monkeypatch):
         dd._kept_packs([(m, "gguf") for m in layers], "fbgemm", 2)
         assert 0 < sum(2 * m.in_features * m.out_features for m in built) <= total + 2
     assert dd._TRAINING_BYTES[0] == 0
-    for m in layers:
-        monkeypatch.setitem(dd._KEPT, m, (None, "fbgemm", object()))
     held["packs"] = 2 * total
-    with kw.kept_training_weights(model):
+    with kw.kept_training_weights(model):  # packs from before the training are gone now
+        for m in layers:
+            monkeypatch.setitem(dd._KEPT, m, (None, "fbgemm", object()))
         _steps(model, adapters)
         assert 0 < dd._TRAINING_BYTES[0] <= 3 * total
     assert dd._TRAINING_BYTES[0] == 0

@@ -881,15 +881,13 @@ def _install_fake_lm_save(monkeypatch):
         calls["dequantize"] += 1
         return model
 
-    def fake_save_model(path, model, donate_model=False):
-        Path(path).mkdir(parents=True, exist_ok=True)
-
     def fake_save_config(config, path):
         calls["saved_config"] = config
         Path(path).write_text(json.dumps(config), encoding="utf-8")
 
     fake_mlx_lm_utils.dequantize_model = fake_dequantize_model
-    fake_mlx_lm_utils.save_model = fake_save_model
+    import unsloth_zoo.mlx.utils as mutils
+    monkeypatch.setattr(mutils, "_save_model_files", lambda path, model: None)
     fake_mlx_lm_utils.save_config = fake_save_config
     fake_mlx_lm_utils.create_model_card = lambda path, hf_repo: None
     monkeypatch.setitem(sys.modules, "mlx_lm.utils", fake_mlx_lm_utils)

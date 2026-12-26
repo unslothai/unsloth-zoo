@@ -278,7 +278,9 @@ def test_warm_layout_skips_an_untraceable_registered_preprocessor_under_fullgrap
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
-def test_merge_and_unmerge(grouped_mm_device, fmt):
+def test_merge_and_unmerge(monkeypatch, grouped_mm_device, fmt):
+    # With unsloth loaded, the default merges the exact float32 weights; the dense twin starts from rounded ones.
+    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest")
     packed_model, dense_model = _pair(fmt, grouped_mm_device)
     base = _base(packed_model)
     packed = {n: getattr(base, n) for n in ("gate_up_proj", "down_proj")}
