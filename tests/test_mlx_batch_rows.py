@@ -358,19 +358,22 @@ def hashed(request, tmp_path, monkeypatch):
 TOKENS = mx.array([[3, 9, 9, 250, 7], [1, 0, 77, 4000, 12]])
 
 
+def _compiled_lookup(model):
+    return mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state])
+
+
 def test_an_ngram_table_trains_without_ever_being_in_memory(hashed):
     model, kept, size = hashed
-    want = kept.language_model.model(TOKENS, None)
+    want, compiled = kept.language_model.model(TOKENS, None), _compiled_lookup(kept)
     mx.eval(want)
     gc.collect()
     before = mx.get_active_memory()
     with batch_rows.tables_on_disk(model, lambda *_: None) as tables:
-        step = batch_rows.reads_batch_rows(model, mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state]))
-        for tokens, expected in ((TOKENS, want), (TOKENS[:, ::-1], None), (TOKENS, want)):
-            got = step(tokens)
-            assert mx.array_equal(got, kept.language_model.model(tokens, None) if expected is None else expected).item()
+        step = batch_rows.reads_batch_rows(model, _compiled_lookup(model))
+        for tokens in (TOKENS, TOKENS[:, ::-1], TOKENS):
+            assert mx.array_equal(step(tokens), compiled(tokens)).item()
         assert mx.array_equal(model.language_model.model(TOKENS, None), want).item()
-        unread = mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state])
+        unread = _compiled_lookup(model)
         assert mx.isnan(unread(TOKENS + 400)).any().item()
         assert len(tables.on_disk()) == 1 and mx.get_active_memory() - before < 0.6 * size
     assert model._unsloth_unread_tables and mx.get_active_memory() - before < 0.6 * size
@@ -378,12 +381,13 @@ def test_an_ngram_table_trains_without_ever_being_in_memory(hashed):
 
 def test_more_ngram_rows_than_are_kept_leave_those_of_the_batch(hashed, monkeypatch):
     model, kept, _ = hashed
+    compiled = _compiled_lookup(kept)
     monkeypatch.setattr(batch_rows, "_HELD_NGRAMS", 1024)
     with batch_rows.tables_on_disk(model, lambda *_: None):
-        step = batch_rows.reads_batch_rows(model, mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state]))
+        step = batch_rows.reads_batch_rows(model, _compiled_lookup(model))
         for key in range(12):
             tokens = mx.random.randint(0, 5000, (2, 60), key = mx.random.key(key))
-            assert mx.array_equal(step(tokens), kept.language_model.model(tokens, None)).item()
+            assert mx.array_equal(step(tokens), compiled(tokens)).item()
         assert model.language_model.model.ngram_embedding.held.size <= 1024
 
 
@@ -477,7 +481,7 @@ def test_after_a_whole_model_save_the_table_is_out_of_memory_again(hashed, tmp_p
     gc.collect()
     before = mx.get_active_memory()
     with batch_rows.tables_on_disk(model, lambda *_: None) as run:
-        step = batch_rows.reads_batch_rows(model, mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state]))
+        step = batch_rows.reads_batch_rows(model, _compiled_lookup(model))
         written = []
 
         def write(model, *_):
@@ -489,7 +493,7 @@ def test_after_a_whole_model_save_the_table_is_out_of_memory_again(hashed, tmp_p
         utils.save_merged_model(model, None, tmp_path if same_folder else tmp_path / "other", dequantize)
         assert written == [True]
         assert bool(run.on_disk()) is bool(model._unsloth_unread_tables) is not same_folder
-        assert mx.array_equal(step(TOKENS), kept.language_model.model(TOKENS, None)).item()
+        assert mx.array_equal(step(TOKENS), _compiled_lookup(kept)(TOKENS)).item()
         gc.collect()
         assert (mx.get_active_memory() - before < 0.6 * size) is not same_folder
 
@@ -501,12 +505,12 @@ def test_an_unread_table_follows_the_dtype_the_load_converts_to(hashed, tmp_path
     want = kept.language_model.model(TOKENS, None)
     assert mx.array_equal(model.language_model.model(TOKENS, None), want).item() and model._unsloth_unread_tables
     with batch_rows.tables_on_disk(model, lambda *_: None) as run:
-        step = batch_rows.reads_batch_rows(model, mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state]))
-        got = step(TOKENS)
-        assert run.on_disk() and got.dtype == want.dtype == mx.float16 and mx.array_equal(got, want).item()
+        step = batch_rows.reads_batch_rows(model, _compiled_lookup(model))
+        got, compiled = step(TOKENS), _compiled_lookup(kept)(TOKENS)
+        assert run.on_disk() and got.dtype == want.dtype == mx.float16 and mx.array_equal(got, compiled).item()
         monkeypatch.setattr(utils, "_write_merged_model", lambda *_: None)
         utils.save_merged_model(model, None, tmp_path / "other")
-        assert run.on_disk() and mx.array_equal(step(TOKENS), want).item()
+        assert run.on_disk() and mx.array_equal(step(TOKENS), compiled).item()
     for (_, value), (_, expected) in zip(tree_flatten(model.parameters()), tree_flatten(kept.parameters())):
         assert value.dtype == expected.dtype and mx.array_equal(value, expected).item()
 
