@@ -20,6 +20,7 @@ from ._keep_layers import _PEAK
 
 _MIN_TABLE_BYTES = 256 << 20
 _COMPARED_BYTES = 64 << 20
+_COPIED_BYTES = 64 << 20
 _HELD_ROWS = 8192
 _HELD_NGRAMS = 1 << 17
 _NO_ROW = np.iinfo(np.int64).max
@@ -252,7 +253,8 @@ class BatchRowTables:
             mx.reset_peak_memory()  # the trainer sizes its cache by the peak, which had the tables in it
             self.read_s, self.train_s, self.steps = 0.0, 0.0, 0
             size = sum(value.nbytes for _, module, *_ in self.moved for _, value in tree_flatten(module.parameters()))
-            why = ("as UNSLOTH_MLX_TRAIN_PLE_FROM_DISK=1 asks." if self.forced else
+            why = ("because Metal cannot hold one of them in a single buffer on this Mac." if any(_too_large(module) for _, module, *_ in self.moved)
+                   else "as UNSLOTH_MLX_TRAIN_PLE_FROM_DISK=1 asks." if self.forced else
                    "because this Mac is short of memory for this run. UNSLOTH_MLX_TRAIN_PLE_FROM_DISK=0 keeps them in memory.")
             self.report(f"Unsloth: {size / 1e9:.2f} GB of embedding tables are now read from disk, a batch's rows at a time, {why}")
 
@@ -289,7 +291,7 @@ def _stored_parts(folder, path, module):
     store = CheckpointTensors(folder)
     parts, quantization, reason = _ple_parts(
         store, path, module, lambda _, dtype: dtype if mx.issubdtype(dtype, mx.floating) else None,
-        converted=type(module).__name__ == "ShardedEmbedding")  # the load converts a table after it left it unread
+        converted=_left_unread(module))  # the load converts a table after it left it unread
     return (parts, quantization, store) if reason is None else (None, None, None)
 
 
@@ -303,10 +305,26 @@ def _lazy(parts, store):
                 for part, field, value in found]
 
 
-def _ngram_tables(model):
+def _too_large(module):
+    """Whether Metal cannot hold a tensor of `module` in one buffer: Gemma 4 E2B's per-layer table takes 4.7 GB in 16-bit,
+    and a Mac with 8 GB allows 3.8. Such a table is only ever read by rows."""
+    limit = mx.device_info(mx.gpu).get("max_buffer_length") if _has_metal() else None
+    return bool(limit) and any(value.nbytes > limit for _, value in tree_flatten(module.parameters()))
+
+
+def tables_over_the_buffer_limit(model):
+    return [path for path, module in _left_tables(model) if _too_large(module)] if isinstance(model, nn.Module) else []
+
+
+def _left_unread(module):
+    """Whether a load may leave `module` in the checkpoint: an n-gram table, or one too large to be read."""
+    return type(module).__name__ == "ShardedEmbedding" or "_unsloth_unread" in module.__dict__ or _too_large(module)
+
+
+def _left_tables(model):
     from .offload import ple_sites
 
-    return [(path, module) for path, module in ple_sites(model) if type(module).__name__ == "ShardedEmbedding"]
+    return [(path, module) for path, module in ple_sites(model) if _left_unread(module)]
 
 
 def _bytes(module):
@@ -319,6 +337,9 @@ def _setting():
 
 
 def _stays_on_disk(tables, share, more=0):
+    tables = list(tables)
+    if any(_too_large(module) for module in tables):
+        return True
     setting, size = _setting(), sum(_bytes(module) for module in tables if not module.__dict__["_unsloth_unread"]["read"])
     if setting in ("on", "off") or not size or not _has_metal():
         return setting == "on"
@@ -351,7 +372,9 @@ def _rows_until_read(native):
             parts, quantization, store = _stored_parts(unread["folder"], unread["path"], self)
             if parts is not None:
                 tables = [_RowTable(store, names, 0, casts) for _, (names, casts) in parts]
-                unread["disk"] = DiskEmbedding(tables, quantization, self.dims, normalize_zero=True)
+                hashed = native.__name__ == "ShardedEmbedding"
+                dims = self.dims if hashed or quantization is not None else self["weight"].shape[-1]
+                unread["disk"] = DiskEmbedding(tables, quantization, dims, normalize_zero=hashed)
         if unread["disk"] is not None and (few or _stays_on_disk([self], 1)) and not _is_traced(ids):
             return unread["disk"](ids)
         read_ngram_tables(unread["model"]())
@@ -363,7 +386,7 @@ def _rows_until_read(native):
 
 def leave_ngram_tables(model, folder):
     paths = set()
-    for path, module in _ngram_tables(model) if isinstance(model, nn.Module) else ():
+    for path, module in _left_tables(model) if isinstance(model, nn.Module) else ():
         if "_unsloth_native" not in vars(type(module)) and _bytes(module) >= _MIN_TABLE_BYTES and _stored_parts(str(folder), path, module)[0] is not None:
             # A dict: a forward that is undone afterwards (`_call_restoring_module_state`) does not undo what it read.
             object.__setattr__(module, "_unsloth_unread", {
@@ -375,7 +398,7 @@ def leave_ngram_tables(model, folder):
 
 def read_ngram_tables(model, share=None):
     unread = getattr(model, "_unsloth_unread_tables", ())
-    found = {path: module for path, module in _ngram_tables(model) if path in unread} if unread else {}
+    found = {path: module for path, module in _left_tables(model) if path in unread and not _too_large(module)} if unread else {}
     if not found or share is not None and _stays_on_disk(found.values(), share):
         return
     from .loader import _read_modules
@@ -387,10 +410,36 @@ def read_ngram_tables(model, share=None):
     model._unsloth_unread_tables = frozenset(unread) - found.keys()
 
 
+def rows_to_save(model, dequantize=False):
+    """`{name: function}` for `_write_safetensors`, for the tables of `model` that are too large to be read."""
+    from .offload import _RowTable
+
+    unread, found = getattr(model, "_unsloth_unread_tables", ()), {}
+    for path, module in _left_tables(model) if unread else ():
+        if path not in unread or not _too_large(module):
+            continue
+        parts, quantization, store = _stored_parts(module.__dict__["_unsloth_unread"]["folder"], path, module)
+        for index, (_, (names, casts)) in enumerate(parts or ()):
+            name = f"{path}.shards.{index}" if type(module).__name__ == "ShardedEmbedding" else path
+            fields = _RowTable(store, names, 0, casts).fields
+            dense = dequantize and quantization is not None
+            for used in [fields] if dense else [[field] for field in fields]:
+                def rows(used=used, quantization=quantization if dense else None):
+                    step = max(1, _COPIED_BYTES // (used[0].row_bytes * (1 if quantization is None else 16 // quantization[1])))
+                    for start in range(0, used[0].map.shape[0], step):
+                        value, *scales = (field.to_mx(field.map[start:start + step]) for field in used)
+                        if quantization is not None:
+                            value = mx.dequantize(value, *scales, *([None] * (2 - len(scales))), *quantization)
+                        mx.eval(value)
+                        yield value
+                found[f"{name}.{used[0].name}"] = rows
+    return found
+
+
 def forget_ngram_tables(model, saved_to):
     """After a save that read tables the load had left unread: leave them again, unless it wrote into their folder."""
     paths, model._unsloth_tables_read_to_save = getattr(model, "_unsloth_tables_read_to_save", ()), ()
-    for path, module in _ngram_tables(model) if paths else ():
+    for path, module in _left_tables(model) if paths else ():
         folder = module.__dict__.get("_unsloth_unread", {}).get("folder")
         if path not in paths or os.path.realpath(folder) == os.path.realpath(saved_to):
             continue
@@ -424,7 +473,7 @@ def tables_on_disk(model, report=print, generates=False):
     setting = _setting()
     forced, folder = setting == "on", getattr(model, "_src_path", None)
     unread = getattr(model, "_unsloth_unread_tables", ())
-    tables = [(path, module) for path, module in _ngram_tables(model) if path in unread] if unread else []
+    tables = [(path, module) for path, module in _left_tables(model) if path in unread] if unread else []
     if tables and (any(tree_flatten(module.trainable_parameters()) for _, module in tables)
                    or not _stays_on_disk([module for _, module in tables], _STEP_SHARE, _run_bytes(model))):
         read_ngram_tables(model)

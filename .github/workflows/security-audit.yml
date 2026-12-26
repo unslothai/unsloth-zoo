@@ -148,6 +148,7 @@ jobs:
               print(spec)
           PY
 
+      # Downloads and scans without installing, so a malicious wheel cannot run.
       - name: scan-packages (with deps)
         continue-on-error: true
         run: python3 scripts/scan_packages.py --requirements audit-reqs/zoo-deps.txt --with-deps

@@ -50,6 +50,7 @@ _DELIBERATE_FALSE = {
     "gpt_oss_decode_fused.py:_add_rms_norm_kernel",
     "gpt_oss_decode_fused.py:_sink_scale_kernel",
     "gpt_oss_decode_fused.py:_rope_decode_kernel",
+    # Mirrors gguf_kernels/reference.py op for op, checked bitwise.
     "gguf_kernels/ops.py:_tk.dequantize_kernel",
     "gguf_kernels/ops.py:_tk.dequantize_experts_kernel",
 }
