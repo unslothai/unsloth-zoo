@@ -1900,7 +1900,7 @@ def create_kto_batch_plan(
     image_size=None,
     images_from=None,
 ):
-    """torch_randperm reorders whole batches, keeping KL pairs together in kl_batch_size chunks."""
+    """Rows are mixed once with `seed`; torch_randperm also reorders whole batches, keeping KL pairs together."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
         image_reader = _dataset_image_reader(
@@ -1982,12 +1982,16 @@ def create_kto_batch_plan(
     order_mode = "sequential" if preserve_dataset_order else dataset_order
     if order_mode not in ("default", "sequential", "torch_randperm"):
         raise ValueError(f"Unsloth MLX KTO: unsupported dataset_order {order_mode!r}.")
+    order = list(range(len(tokenized)))
+    if order_mode != "sequential":
+        # Pairs arrive as good answers, then their bad ones: mix them before cutting KL pairs, as TRL's shuffle(seed) does.
+        order = np.random.default_rng(_normalize_seed(seed)).permutation(len(order)).tolist()
     # TRL's vision collator rolls completions within the batch it collates.
     kl_size = batch_size if vision else kl_batch_size
     row_type = TokenizedKTORow if processor is None else VisionKTORow
     rows = []
-    for start in range(0, len(tokenized), kl_size):
-        chunk = tokenized[start:start + kl_size]
+    for start in range(0, len(order), kl_size):
+        chunk = [tokenized[index] for index in order[start:start + kl_size]]
         for offset, (prompt, answer, _, label, fields) in enumerate(chunk):
             kl_prompt = kl_answer = ()
             if with_kl and vision:
@@ -2004,7 +2008,7 @@ def create_kto_batch_plan(
                 except ValueError as exc:
                     raise ValueError(
                         f"Unsloth MLX KTO: the KL pair of unpaired row "
-                        f"{start + offset} could not be formed. {exc}"
+                        f"{order[start + offset]} could not be formed. {exc}"
                     ) from exc
             rows.append(row_type(prompt, answer, label, kl_prompt, kl_answer, **fields))
     batches = [
