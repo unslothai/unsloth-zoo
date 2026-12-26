@@ -102,6 +102,32 @@ def test_oracle_rows(kind, nested, dtype):
             assert mean <= 1.15 * ideal + 1e-7, (kind, nested, dtype, seed, M, mean, ideal)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("nested", [True, False])
+@pytest.mark.parametrize("kind", list(SHARDS))
+def test_the_base_in_one_launch(kind, nested, dtype, monkeypatch):
+    """The route of a T4 and an RTX 50: 1 to 32 rows, each rounded once; more rows stay with bitsandbytes."""
+    if not vllm_nf4._base_linear(): pytest.skip("this unsloth has no nf4_base_linear")
+    if dtype is torch.bfloat16 and not torch.cuda.is_bf16_supported(including_emulation = False): pytest.skip("no bf16")
+    monkeypatch.setenv("UNSLOTH_VLLM_NF4_KERNELS", "auto")
+    monkeypatch.setattr(vllm_nf4, "_ARCH_ROUTES", {})
+    monkeypatch.setattr(vllm_nf4, "_card_route", lambda name: vllm_nf4._one_launch_route)
+    vllm_nf4._reset()
+    weight = _layer(SHARDS[kind], nested, dtype)
+    for M in ROWS:
+        x = torch.randn(M, SHARDS[kind][0][1], device = "cuda", dtype = dtype, generator = torch.Generator("cuda").manual_seed(M))
+        before = dict(vllm_nf4.STATS)
+        ours = _ours(x, weight)
+        ran = {k: v - before[k] for k, v in vllm_nf4.STATS.items() if v != before[k]}
+        assert ran == {"one_launch" if M <= 32 else "bnb": len(SHARDS[kind])}
+        if M <= 32:
+            ref = _ref(x, weight, rounded = False)
+            error, once = ((t.double() - ref).norm() for t in (ours, ref.to(dtype)))
+            assert error < 1.25 * once and error < 1.02 * (_bnb_apply(x, weight).double() - ref).norm(), M
+        else:
+            assert torch.equal(ours, _bnb_apply(x, weight))
+
+
 def test_negative_control_fails():
     dtype = torch.bfloat16
     weight = _layer(SHARDS["qkv"], True, dtype)
