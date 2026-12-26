@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
 import sys, os, types
@@ -118,7 +105,7 @@ def _tiny_nemotron_h(monkeypatch, vocab_size = 64, moe_latent_size = None):
     return hf, config
 
 
-# vocab 60: vLLM's padded rows must be trimmed; moe_latent_size: Super / Ultra experts run at the latent width
+# vocab 60: padded rows get trimmed; moe_latent_size: Super / Ultra expert width
 @pytest.mark.parametrize("vocab_size, moe_latent_size", [(64, None), (60, None), (64, 12)])
 def test_nemotron_h_vllm_state_dict_matches_hf(monkeypatch, vocab_size, moe_latent_size):
     from unsloth_zoo import vllm_utils

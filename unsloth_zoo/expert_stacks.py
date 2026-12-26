@@ -1,25 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Per-expert tensors (experts.0.gate_proj.weight) of a merged save written as the stacks its model reads.
-
-Quantized repositories store every expert on its own. Most models have a Transformers converter that stacks them at
-load. Gemma 4 has none: its 16-bit repositories hold experts.gate_up_proj and experts.down_proj, and with other names
-Transformers only warns and leaves every expert with random weights.
-"""
+"""Transformers has no converter for Gemma 4's per-expert tensors and would leave its experts random."""
 
 import json
 import os
@@ -47,7 +29,6 @@ def _header(path):
 
 
 def _live_stacks(model):
-    """The expert modules of `model` that hold their weights as stacks."""
     return [m for m in model.modules() if all(m._parameters.get(stack) is not None for stack in _STACKS)]
 
 
@@ -57,7 +38,6 @@ def _shape(module, stack):
 
 
 def _transformers_stacks_them(model, keys):
-    """Whether a Transformers converter of this model, or of a part of it, reads these per-expert names."""
     try:
         from transformers.conversion_mapping import get_checkpoint_conversion_mapping
     except ImportError:
@@ -135,20 +115,59 @@ def _copy(source, start, stop, out):
         start += len(block)
 
 
-def _write(save_directory, filename, headers, stacks, handles):
-    """`filename` again, with `stacks` instead of the per-expert tensors, in a temporary file beside it."""
-    header, _ = headers[filename]
+def _stacked(header, stacks):
+    """Returns (items to write, header, bytes of data) once `stacks` replaced its per-expert tensors."""
     items = [(key, entry["dtype"], entry["shape"], None) for key, entry in header.items() if not _KEY.fullmatch(key)]
     items += [(name, dtype, shape, (transposed, sources)) for name, (_, dtype, shape, transposed, sources) in stacks]
-    out_header, offset, sizes = {"__metadata__": {"format": "pt"}}, 0, {}
+    out_header, offset = {"__metadata__": {"format": "pt"}}, 0
     for key, dtype, shape, stack in items:
         if stack is None:
             start, stop = header[key]["data_offsets"]
-            sizes[key] = stop - start
+            size = stop - start
         else:
-            sizes[key] = torch.Size(shape).numel() * _DTYPES[dtype].itemsize
-        out_header[key] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + sizes[key]]}
-        offset += sizes[key]
+            size = torch.Size(shape).numel() * _DTYPES[dtype].itemsize
+        out_header[key] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + size]}
+        offset += size
+    return items, out_header, offset
+
+
+def stacked_layout(header, model, other_keys = ()):
+    """Returns (header, {tensor: data offset}, data bytes), or None unless parts can be written in sequence."""
+    header = {key: entry for key, entry in header.items() if key != "__metadata__"}
+    prefixes = {match["prefix"] for match in map(_KEY.fullmatch, header) if match is not None}
+    if not prefixes or any(key.partition(".experts.")[0] + ".experts" in prefixes for key in other_keys):
+        return None
+    try:
+        plan = _plan({"": (header, 0)}, model)
+    except RuntimeError:
+        return None
+    if not plan or any(transposed for _, _, _, transposed, _ in plan.values()):
+        return None
+    _, out_header, end = _stacked(header, plan.items())
+    offsets = {key: out_header[key]["data_offsets"][0] for key in header if key in out_header}
+    for name, (_, _, _, _, sources) in plan.items():
+        offset = out_header[name]["data_offsets"][0]
+        for _, key in sources:
+            offsets[key] = offset
+            start, stop = header[key]["data_offsets"]
+            offset += stop - start
+    return out_header, offsets, end
+
+
+def shards_left_to_the_second_pass(headers, model):
+    """Files of `headers` ({file: its safetensors header, 16-bit entries}) that cannot take their stacks right away."""
+    keys = {name: [key for key in header if _KEY.fullmatch(key)] for name, header in headers.items()}
+    some = next((found for found in keys.values() if found), None)
+    if some is None or not _live_stacks(model) or _transformers_stacks_them(model, some[:3]):
+        return set()
+    others = {name: [key for other in headers if other != name for key in headers[other]] for name in headers}
+    return {name for name, found in keys.items() if found and stacked_layout(headers[name], model, others[name]) is None}
+
+
+def _write(save_directory, filename, headers, stacks, handles):
+    """Writes `filename` with `stacks` replacing its per-expert tensors, to a temporary file beside it."""
+    header, _ = headers[filename]
+    items, out_header, _ = _stacked(header, stacks)
     encoded = json.dumps(out_header, separators = (",", ":")).encode()
     encoded += b" " * (-len(encoded) % 8)
 
@@ -201,10 +220,7 @@ def _update_index(save_directory, plan):
 
 
 def stack_per_expert_weights(save_directory, filenames, model):
-    """Rewrite the shards `filenames` of a 16-bit save so that per-expert tensors are the stacks `model` loads.
-
-    Does nothing when the model reads per-expert names itself. Bytes are copied, so it needs almost no RAM, and disk
-    for one more shard. Returns {filename: its keys} of the rewritten shards."""
+    """Returns {filename: its keys} of the rewritten shards; needs disk for one more shard."""
     headers = {f: _header(os.path.join(save_directory, f)) for f in filenames
                if os.path.exists(os.path.join(save_directory, f))}
     plan = _plan(headers, model)

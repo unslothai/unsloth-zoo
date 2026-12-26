@@ -1,24 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""One op for a MoE layer's frozen packed experts under gradient checkpointing.
-
-Backward needs only the layer's input, its routing and the gate_up output, so a compiled layer saves just the first two,
-and a replay can take the outputs the first pass left in host RAM (kept_outputs). Values are those of
-forward_native_grouped_mm's eager path. UNSLOTH_MOE_FROZEN_EXPERTS_OP=0 turns it off, =1 on where
-it is off by default (kept_outputs.measured_platform)."""
+"""One op for a MoE layer's frozen packed experts, so a compiled layer saves only its input and routing."""
 
 __all__ = ["FROZEN_EXPERTS_STATS", "frozen_experts"]
 

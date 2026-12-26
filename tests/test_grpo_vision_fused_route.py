@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen2-VL-shaped GRPO: fused_linear_grpo_loss must match the log-prob route and float64 reference."""
 import os
 import types
 
@@ -27,7 +13,7 @@ import unsloth_zoo.rl_replacements as rr
 
 H, V, P, LTK, IMG = 8, 13, 6, 4, 1
 DEVICE = torch.device(os.environ.get("GRPO_FUSED_ROUTE_DEVICE", "cpu"))
-# Prompt 4 (IMG = 1 marks an image slot) + completion 4, pad 0; rows 1 and 3 left padded, rows 0 and 2 end early.
+# Prompt 4 + completion 4; IMG = 1 marks an image slot, pad 0.
 INPUT_IDS = torch.tensor([
     [4, IMG, 6, 7, 8, 9, 3, 0],
     [0, IMG, IMG, 2, 10, 11, 12, 7],
@@ -36,13 +22,12 @@ INPUT_IDS = torch.tensor([
     [IMG, 5, 6, 2, 3, 5, 8, 6],
 ])
 ROWS = INPUT_IDS.shape[0]
-NUM_IMAGES = (INPUT_IDS == IMG).sum(1).tolist()  # [1, 2, 0, 1, 1]
-GRID = torch.tensor([[1, 2, 2], [1, 1, 2], [1, 2, 3], [1, 1, 1], [1, 2, 1]])  # rows per image 4, 2, 6, 1, 2
+NUM_IMAGES = (INPUT_IDS == IMG).sum(1).tolist()
+GRID = torch.tensor([[1, 2, 2], [1, 1, 2], [1, 2, 3], [1, 1, 1], [1, 2, 1]])
 PIXELS = torch.randn(int(GRID.prod(-1).sum()), P, generator = torch.Generator().manual_seed(3))
 
 
 class _VLM(torch.nn.Module):
-    """Images enter at IMG slots via a projector; a causal running mean keeps rows independent."""
 
     def __init__(self, dtype = torch.float32):
         super().__init__()
@@ -64,7 +49,6 @@ class _VLM(torch.nn.Module):
         x = self.emb(input_ids)
         slots = (input_ids == IMG).nonzero()
         n_img = 0 if image_grid_thw is None else image_grid_thw.shape[0]
-        # A chunk must carry exactly its own rows' images, in order
         assert n_img == slots.shape[0], (n_img, slots.shape[0])
         self.forwards.append(n_img)
         if n_img:
@@ -98,7 +82,6 @@ def _trainer(model, mini_batch, beta, entropy_coef):
 
 
 def _reference_logps(dtype = torch.float64):
-    """Each row on its own, in float64: [rows, LTK] completion log-probs."""
     model = _VLM(dtype)
     out = torch.zeros(ROWS, LTK, dtype = dtype)
     offsets = torch.tensor([0] + NUM_IMAGES).cumsum(0)
@@ -164,7 +147,7 @@ def test_vision_batch_takes_the_fused_route_and_matches_the_log_prob_route(monke
     a, ga, n_fused, fwd_a = _run(True, monkeypatch, loss_type = loss_type, beta = beta, entropy_coef = entropy_coef)
     b, gb, n_base, fwd_b = _run(False, monkeypatch, loss_type = loss_type, beta = beta, entropy_coef = entropy_coef)
     assert n_fused == 1 and n_base == 0
-    # mini_batch 2 over 5 rows: chunks [0:3] and [3:5], an uneven tail, images 3 then 2
+    # mini_batch 2 over 5 rows: chunks [0:3] and [3:5], images 3 then 2
     assert fwd_a == fwd_b == [3, 2]
     for x, y in zip(a, b):
         if x is None or y is None:
@@ -189,7 +172,6 @@ def test_uneven_chunks_match_one_chunk_and_the_per_row_reference(monkeypatch, fu
         _close(out[5], one[5])  # coef_1 = exp(new - old) per token
         for name in g1:
             torch.testing.assert_close(g[name], g1[name], rtol = 1e-4, atol = 1e-6, msg = f"{mb}:{name}")
-    # The per-token ratios are those of each row run on its own images, in float64
     mask = INPUT_IDS[:, -LTK:] != 0
     new = torch.log(one[5].detach().double().cpu()) + OLD.double()
     torch.testing.assert_close(new[mask], REF_LOGPS[mask], rtol = 1e-4, atol = 1e-5)

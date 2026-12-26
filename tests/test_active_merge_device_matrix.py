@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests _active_merge_device() cuda (ROCm) -> xpu -> mps -> cpu; LoRA merge fix (PR 620)."""
 
 from __future__ import annotations
 
@@ -31,10 +16,10 @@ import torch
 @dataclass
 class AcceleratorProfile:
     name: str
-    cuda_available: bool          # torch.cuda.is_available()
+    cuda_available: bool
     hip_version: Optional[str]    # torch.version.hip; None on NVIDIA
-    xpu_available: bool           # torch.xpu.is_available()
-    mps_available: bool           # torch.backends.mps.is_available()
+    xpu_available: bool
+    mps_available: bool
     expect_device: str            # _active_merge_device() return value
     notes: str = ""
 
@@ -82,7 +67,7 @@ PROFILE_IDS = [p.name for p in PROFILES]
 
 @pytest.fixture
 def spoof_accelerator(monkeypatch):
-    """Apply an AcceleratorProfile to torch in-process; clear the _active_merge_device lru_cache(maxsize=1) before and after each test so no stale answer leaks."""
+    """Clear the _active_merge_device lru_cache around each test so no stale answer leaks."""
     from unsloth_zoo.saving_utils import _active_merge_device
 
     _active_merge_device.cache_clear()
@@ -115,7 +100,6 @@ def spoof_accelerator(monkeypatch):
 
 @pytest.mark.parametrize("profile", PROFILES, ids=PROFILE_IDS)
 def test_active_merge_device_cascade(profile, spoof_accelerator):
-    """_active_merge_device() returns the right backend per profile."""
     from unsloth_zoo.saving_utils import _active_merge_device
     spoof_accelerator(profile)
     actual = _active_merge_device()
@@ -126,14 +110,13 @@ def test_active_merge_device_cascade(profile, spoof_accelerator):
 
 
 def test_active_merge_device_takes_no_args(spoof_accelerator):
-    """_active_merge_device() takes no args: the pre-fix _active_merge_device(W) silently dropped MPS and propagated a foreign device.index across families."""
+    """The pre-fix _active_merge_device(W) silently dropped MPS, so it takes no args."""
     from unsloth_zoo.saving_utils import _active_merge_device
     spoof_accelerator(PROFILES[0])
-    _active_merge_device()  # must not raise
+    _active_merge_device()
 
 
 def test_cuda_takes_priority_over_xpu_mps(spoof_accelerator):
-    """If CUDA + XPU + MPS are all available, cuda wins."""
     from unsloth_zoo.saving_utils import _active_merge_device
     profile = AcceleratorProfile(
         name="cuda_plus_xpu_plus_mps",
@@ -146,7 +129,6 @@ def test_cuda_takes_priority_over_xpu_mps(spoof_accelerator):
 
 
 def test_xpu_takes_priority_over_mps(spoof_accelerator):
-    """If XPU + MPS are both available (no CUDA), xpu wins."""
     from unsloth_zoo.saving_utils import _active_merge_device
     profile = AcceleratorProfile(
         name="xpu_plus_mps",
@@ -159,10 +141,9 @@ def test_xpu_takes_priority_over_mps(spoof_accelerator):
 
 
 def test_lru_cache_freezes_first_result(spoof_accelerator):
-    """_active_merge_device() is lru_cache(maxsize=1), so later calls under different spoofs return the cached value until cache_clear() is called."""
     from unsloth_zoo.saving_utils import _active_merge_device
 
-    spoof_accelerator(PROFILES[0])  # nvidia_cuda
+    spoof_accelerator(PROFILES[0])
     first = _active_merge_device()
     assert first == "cuda"
 

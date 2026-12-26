@@ -1,24 +1,9 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Merged 4bit exports need vLLM-matchable skip names (unslothai/unsloth issues 1886, 464)."""
 
 import pytest
 
-# Bare except ImportError would fail 21 tests on torch-less runners; import first and skip the file.
+# Skip the whole file when the import fails, or torch-less runners fail its tests.
 try:
     import unsloth_zoo.saving_utils as _saving_utils
 except ImportError as _e:
@@ -30,13 +15,13 @@ except ImportError as _e:
 
 add_vllm_fused_skip_module_aliases = getattr(
     _saving_utils, "add_vllm_fused_skip_module_aliases",
-    # Pre-fix tree: the merged 4bit save wrote the leaf list through untouched, so identity is exactly the old behaviour.
+    # Pre-fix tree: identity reproduces the old behaviour.
     lambda skipped_modules: skipped_modules,
 )
 
 
 def is_layer_skipped_bnb(prefix, llm_int8_skip_modules):
-    """Verbatim copy of vLLM bitsandbytes.py is_layer_skipped_bnb; same in 0.11.2 and 0.29.0."""
+    """Verbatim copy of vLLM bitsandbytes.py is_layer_skipped_bnb (0.11.2 and 0.29.0)."""
     components = prefix.split(".")
     substr_check = any(m in components for m in llm_int8_skip_modules)
     set_components = set(".".join(components[: i + 1]) for i in range(len(components)))
@@ -44,7 +29,6 @@ def is_layer_skipped_bnb(prefix, llm_int8_skip_modules):
     return substr_check or prefix_check
 
 
-# A merged dynamic 4bit save of Qwen2.5-0.5B-Instruct-unsloth-bnb-4bit currently records only leaf projections.
 MERGED_LEAF_SKIP_MODULES = [
     "model.layers.0.self_attn.q_proj",
     "model.layers.0.self_attn.k_proj",
@@ -67,7 +51,6 @@ VLLM_FUSED_PREFIXES = [
 
 
 def test_raw_leaf_skip_list_is_invisible_to_vllm():
-    """Documents the defect: this is why the assertion fires."""
     for prefix in VLLM_FUSED_PREFIXES:
         assert not is_layer_skipped_bnb(prefix, MERGED_LEAF_SKIP_MODULES)
 
@@ -104,7 +87,6 @@ def test_unfused_skipped_modules_still_match(prefix):
     ],
 )
 def test_quantized_modules_are_not_skipped(prefix):
-    """The aliases must not widen the skip set onto quantized layers."""
     aliased = add_vllm_fused_skip_module_aliases(MERGED_LEAF_SKIP_MODULES)
     assert not is_layer_skipped_bnb(prefix, aliased)
 
@@ -120,7 +102,7 @@ def test_aliases_are_additive_only():
 
 
 def test_partially_skipped_fused_module_gets_no_alias():
-    """Only gate_proj skipped (up_proj quantized) cannot be expressed in vLLM: an alias would leave up_proj dense too, so better unmatched than corrupt."""
+    """An alias for a partly skipped fused module would leave its quantized half dense too."""
     partial = ["model.layers.7.mlp.gate_proj"]
     assert add_vllm_fused_skip_module_aliases(partial) == partial
 
@@ -129,7 +111,6 @@ def test_partially_skipped_fused_module_gets_no_alias():
 
 
 def test_parent_module_form_is_left_alone():
-    """The published-Hub form already works; do not churn it."""
     parent_form = ["lm_head", "model.layers.0.self_attn", "model.layers.0.mlp"]
     assert add_vllm_fused_skip_module_aliases(parent_form) == parent_form
     for prefix in ("model.layers.0.self_attn.qkv_proj", "model.layers.0.mlp.gate_up_proj"):
@@ -145,8 +126,6 @@ def test_idempotent():
     once = add_vllm_fused_skip_module_aliases(MERGED_LEAF_SKIP_MODULES)
     assert add_vllm_fused_skip_module_aliases(once) == once
 
-
-# Transformers >= 4.52 nesting: the Qwen3-VL bnb-4bit export mismatches vLLM 0.11.2 module names.
 
 vllm_compatible_skip_modules = getattr(
     _saving_utils, "vllm_compatible_skip_modules", add_vllm_fused_skip_module_aliases,
@@ -198,7 +177,6 @@ def test_combined_is_additive_and_idempotent():
 
 
 def test_merge_path_actually_writes_the_vllm_compatible_names():
-    """Source-asserts (full merge needs a GPU); reverting only the wiring is otherwise silent."""
     import inspect
     from unsloth_zoo import saving_utils
 
@@ -213,7 +191,6 @@ def test_merge_path_actually_writes_the_vllm_compatible_names():
             f"llm_int8_skip_modules written without the vLLM aliases: {line}"
         )
 
-    # And the continuation form, which is what the writer currently uses.
     idx = source.index(marker)
     window = source[idx : idx + 200]
     assert "vllm_compatible_skip_modules" in window, (
@@ -228,14 +205,11 @@ def test_namespace_alias_never_emits_a_bare_namespace_root():
 
     for entry in ("model.language_model.", "model.", "language_model.model."):
         out = vllm_compatible_skip_modules([entry])
-        # The caller's own entries are passed through untouched; only the names this helper adds are its responsibility.
         added = [name for name in out if name != entry]
         for name in added:
             assert name.strip(), f"empty alias from {entry!r}"
             assert not name.endswith("."), f"bare namespace root {name!r} from {entry!r}"
 
-
-# Aliases can widen the skip by prefix/suffix; an alias suffix can keep a real Linear 16-bit.
 
 MODULE_TREES = {
     "qwen2": [
@@ -244,7 +218,6 @@ MODULE_TREES = {
         for rest in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
                      "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
     ] + ["lm_head"],
-    # multimodal: SigLIP-style tower, `encoder.layers.N` under `model.vision_tower`
     "gemma3": [
         f"model.language_model.layers.{i}.{rest}"
         for i in range(4)
@@ -256,7 +229,6 @@ MODULE_TREES = {
         for rest in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
                      "self_attn.out_proj", "mlp.fc1", "mlp.fc2")
     ] + ["model.multi_modal_projector.linear", "lm_head"],
-    # multimodal: ViT-style tower with pre-fused qkv, `blocks.N` under `model.visual`
     "qwen3_vl": [
         f"model.language_model.layers.{i}.{rest}"
         for i in range(4)
@@ -267,7 +239,6 @@ MODULE_TREES = {
         for i in range(2)
         for rest in ("attn.qkv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2")
     ] + ["lm_head"],
-    # a tower deliberately repeating the text stack's own suffixes
     "adversarial_suffix": [
         f"model.language_model.layers.{i}.{rest}"
         for i in range(2)
@@ -293,7 +264,6 @@ def _text_layer_prefixes(tree):
 
 
 def _skip_lists(tree):
-    """The two shapes that reach `llm_int8_skip_modules` in practice."""
     layers = _text_layer_prefixes(tree)
     leaf = sorted({n for n in tree if any(n.startswith(p + ".") for p in layers)}
                   | {n for n in tree if n.endswith("lm_head")})
@@ -303,8 +273,7 @@ def _skip_lists(tree):
 
 
 def _should_convert_module():
-    """Uses transformers should_convert_module or skips where the release lacks it (absent in
-    4.57.6); importorskip on the module alone fails on the attribute instead of skipping."""
+    """importorskip on the module alone would not skip when the function is absent (4.57.6)."""
     utils = pytest.importorskip(
         "transformers.quantizers.quantizers_utils",
         reason = "needs a transformers exposing should_convert_module",
@@ -318,7 +287,6 @@ def _should_convert_module():
 @pytest.mark.parametrize("arch", sorted(MODULE_TREES))
 @pytest.mark.parametrize("shape", ["leaf", "parent"])
 def test_aliases_do_not_widen_the_transformers_skip_set(arch, shape):
-    """No alias may change whether Transformers quantizes a real Linear."""
     should_convert_module = _should_convert_module()
     from unsloth_zoo.saving_utils import vllm_compatible_skip_modules
 
@@ -334,7 +302,6 @@ def test_aliases_do_not_widen_the_transformers_skip_set(arch, shape):
         f"{arch}/{shape}: aliases changed the Transformers conversion decision for "
         f"{changed}. Added names were {[a for a in aliased if a not in set(skip)]}"
     )
-    # The guard must drop only what it has to: every architecture here still gets the fused aliases that are the point of the change.
     added = [a for a in aliased if a not in set(skip)]
     if shape == "leaf":
         assert any(a.endswith(".gate_up_proj") for a in added), (
@@ -343,7 +310,7 @@ def test_aliases_do_not_widen_the_transformers_skip_set(arch, shape):
 
 
 def test_the_guard_is_what_keeps_the_adversarial_tower_safe():
-    """Without the live tree the `model.` alias does reach the tower, which is why the merge writer supplies it."""
+    """The merge writer supplies the live tree, or the `model.` alias reaches the tower."""
     should_convert_module = _should_convert_module()
     from unsloth_zoo.saving_utils import vllm_compatible_skip_modules
 
@@ -366,12 +333,11 @@ def test_the_guard_is_what_keeps_the_adversarial_tower_safe():
 
 
 def test_the_widening_probe_can_actually_detect_widening():
-    """Guard the guard: a deliberately over-broad entry must trip the assertion."""
     should_convert_module = _should_convert_module()
 
     tree = MODULE_TREES["adversarial_suffix"]
     skip = _skip_lists(tree)["leaf"]
-    over_broad = list(skip) + ["mlp.gate_proj"]  # bare leaf, matches every tower
+    over_broad = list(skip) + ["mlp.gate_proj"]
     changed = [
         name for name in tree
         if should_convert_module(name, skip) != should_convert_module(name, over_broad)
@@ -380,7 +346,7 @@ def test_the_widening_probe_can_actually_detect_widening():
 
 
 def test_transformers_5x_skip_matcher_matches_the_stock_transformers_clauses():
-    """Uses literal clauses; patching_utils replaces live should_convert_module at import time."""
+    """Literal clauses: patching_utils replaces the live should_convert_module at import time."""
     import random
     import re as _re
 
@@ -411,17 +377,16 @@ def test_transformers_5x_skip_matcher_matches_the_stock_transformers_clauses():
 
 
 def test_guard_is_inert_when_no_module_names_are_given():
-    """Callers that cannot supply the tree keep exactly the previous behaviour."""
     from unsloth_zoo.saving_utils import vllm_compatible_skip_modules
 
     assert (vllm_compatible_skip_modules(MERGED_LEAF_SKIP_MODULES) ==
             vllm_compatible_skip_modules(MERGED_LEAF_SKIP_MODULES, module_names = None))
 
 
-# A checkpoint is written by one transformers and loaded by another; 4.x and 5.x match differently and neither is a subset of the other.
+# A checkpoint may load on another transformers; 4.x and 5.x matching are not subsets.
 
 def test_transformers_4x_skip_matcher_matches_the_literal_4_57_expression():
-    """Pins the 4.57.6 bitsandbytes.py:167-172 skip clause: key+'.' in name, or key == name."""
+    """Pins the 4.57.6 bitsandbytes.py:167-172 skip clause."""
     import random
 
     from unsloth_zoo.saving_utils import _transformers_4x_skip_matcher
@@ -450,7 +415,6 @@ def test_transformers_4x_skip_matcher_matches_the_literal_4_57_expression():
 
 
 def test_guard_covers_the_4x_only_widening_vector():
-    """Parent-form alias reaches the tower on transformers 4.x only (save 5.x, reload 4.57.6)."""
     from unsloth_zoo.saving_utils import (
         _transformers_4x_skip_matcher, _transformers_5x_skip_matcher,
         vllm_compatible_skip_modules,
@@ -484,7 +448,6 @@ def test_guard_covers_the_4x_only_widening_vector():
 @pytest.mark.parametrize("arch", sorted(MODULE_TREES))
 @pytest.mark.parametrize("shape", ["leaf", "parent"])
 def test_no_widening_under_any_transformers_generation(arch, shape):
-    """The per-architecture check, run against all three matchers."""
     from unsloth_zoo.saving_utils import _SKIP_MATCHERS, vllm_compatible_skip_modules
 
     tree = MODULE_TREES[arch]

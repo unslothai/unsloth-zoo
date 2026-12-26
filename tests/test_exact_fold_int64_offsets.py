@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""No i32 multiply may take a weight or adapter stride (wraps past 2**31 elements). CPU: lowered to sm90 TTIR."""
 
 import os
 import re
@@ -72,8 +57,7 @@ def test_expert_offsets_are_int64(mode):
 
 @pytest.mark.parametrize("mode", [0, 1, 2])
 def test_row_and_column_offsets_are_int64(mode):
-    # rn * sWn reaches 2**31 on one [N, K] matrix of 2**31+ elements (N = 65568, K = 32768: row 65536), expert 0 too.
-    # A tile offset times a stride is splatted first, so follow the splat into the multiply.
+    # Follow each splatted stride into the multiply.
     ttir = _ttir(mode)
     splat = re.compile(r"(%[\w.]+) = tt\.splat %s[WAB][nkr]\b.*-> tensor<[^>]*xi32>")
     strides = {g.group(1) for g in map(splat.search, ttir.splitlines()) if g}

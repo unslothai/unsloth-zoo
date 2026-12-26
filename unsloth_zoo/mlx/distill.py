@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Off-policy knowledge distillation (GKD) for the MLX trainer: a frozen teacher scores the student's batch and the student trains on TRL's generalized JSD."""
 
@@ -111,8 +98,7 @@ def _jsd_chunk_kernel(beta, temperature):
             r = student_log_probs - mixture_log_probs
             grad = (1 - beta) * p * (r - (p * r).sum(axis=-1, keepdims=True))
         value = (per_token.sum(axis=-1) * weights).sum()
-        # Most entries times weights / temperature are below float16's smallest step (6e-8), so there _scale_grad applies
-        # both in the vjp, together with the loss scale that lifts them.
+        # In float16 this product can underflow, so _scale_grad applies it with the loss scale.
         if student_logits.dtype != mx.float16:
             grad = grad * (weights.astype(mx.float32) / temperature)[..., None]
         return value, grad.astype(student_logits.dtype)
@@ -306,9 +292,7 @@ def generalized_jsd_loss(
     temperature = 1.0,
     chunk_size = DEFAULT_CHUNK_SIZE,
 ):
-    """MLX port of TRL's GKDTrainer.generalized_jsd_loss: beta 0 is forward KL, 1 reverse KL; mean over non -100
-    positions (TRL's labels=None batchmean divides by batch size); chunk_size positions at a time (0 is unchunked);
-    teacher logits are constants."""
+    """TRL's generalized_jsd_loss in MLX: beta 0 is forward KL, 1 reverse; unlike TRL, labels=None averages positions."""
     if labels is None:
         mask = mx.ones(student_logits.shape[:2])
     else:
@@ -362,8 +346,6 @@ def assert_tokenizers_compatible(student_tokenizer, teacher_tokenizer,
 
 
 def _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer):
-    """Every token must map to the same id: the divergence compares every vocab column, so even an added token absent
-    from the data (Qwen3's <think> vs a Qwen2.5 teacher) moves targets; tokenizers without get_vocab skip this."""
     try:
         student_vocab = student_tokenizer.get_vocab()
         teacher_vocab = teacher_tokenizer.get_vocab()

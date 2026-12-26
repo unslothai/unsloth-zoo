@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Granite-4 hybrid: float32 norm weights must not feed float32 into 16-bit Linears (mamba in_proj)."""
 
 import inspect
 
@@ -45,7 +30,7 @@ def _apply_granite_patches(monkeypatch):
 
 
 def _norm(cls, hidden_size):
-    # transformers 5.23 gated norm needs group_size; two groups per row, so keep grouping.
+    # transformers 5.23 gated norm needs group_size; two groups per row keeps grouping.
     if "group_size" in inspect.signature(cls.__init__).parameters:
         return cls(hidden_size, group_size = hidden_size // 2)
     return cls(hidden_size)
@@ -136,7 +121,7 @@ def test_float32_model_unchanged(float32_norms, monkeypatch):
 
 @pytest.mark.parametrize("name", NORMS)
 def test_compiler_reads_the_patched_source(name, monkeypatch):
-    # create_standalone_class copies inspect.getsource(_unwrap_undecorated_method(cls.forward)) into the compiled module.
+    # create_standalone_class compiles the inspect.getsource of the unwrapped cls.forward.
     from unsloth_zoo.compiler import _unwrap_undecorated_method
     _apply_granite_patches(monkeypatch)
     cls = getattr(gm, name)

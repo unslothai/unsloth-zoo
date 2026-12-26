@@ -1,26 +1,21 @@
-"""Notebook auto-detection sweep: masks must be content-exact on plain, reasoning and boundary chats; models from
-UNSLOTH_NOTEBOOKS_DIR or a clone plus notebook_models.json (coverage never shrinks); off unless
-UNSLOTH_TEST_NOTEBOOK_MODELS=1; cache UNSLOTH_NOTEBOOK_TOK_CACHE; 404/gated models skip."""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Off unless UNSLOTH_TEST_NOTEBOOK_MODELS=1; 404 and gated models skip."""
 import os, sys, json, re, glob, tempfile, subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))  # import the in-tree unsloth_zoo
-# Import unsloth_zoo lazily inside _check / _content_leak_free: a module-scope import runs __init__.py, which raises ImportError without the unsloth package.
+sys.path.insert(0, os.path.dirname(HERE))
+# Lazy unsloth_zoo import: its __init__.py raises without unsloth.
 
 ENABLED = os.environ.get("UNSLOTH_TEST_NOTEBOOK_MODELS", "") not in ("", "0", "false")
 
-# A ValueError from get_chat_template_parts on notebook models is a regression that fails the sweep; only templates with
-# no atomic role markers (e.g. zephyr-sft, multi-piece <|assistant|>) are listed in KNOWN_NON_ATOMIC (substring match)
-# so regressions cannot hide as SKIP.
+# Only templates without atomic role markers, so regressions cannot hide as SKIP.
 KNOWN_NON_ATOMIC = ("zephyr-sft",)
-# ERNIE's role markers share no token prefix and <|end_of_sentence|> is not eos_token_id; packed
-# rows have no stop, so role-based labels are the answer; listed so regressions cannot hide.
+# ERNIE role markers share no token prefix and its end marker is not eos.
 KNOWN_NO_BOUNDARY = ("ernie-4.5",)
 CACHE = os.environ.get("UNSLOTH_NOTEBOOK_TOK_CACHE", os.path.join(tempfile.gettempdir(), "unsloth_nb_tok"))
 ALLOW_PATTERNS = ["*.json", "*.model", "tokenizer*", "merges*", "vocab*", "*.jinja", "*.txt"]
 NOTEBOOKS_REPO = "https://github.com/unslothai/notebooks"
 
-# Discover every model named in the notebooks so new ones are covered automatically; templated names and non-conversational repos are intentionally dropped.
 _MODEL_RE = re.compile(r"""(?:model_name\s*=\s*|from_pretrained\(\s*)["']([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)["']""")
 _SUFFIX = ["-unsloth-bnb-4bit", "-bnb-4bit", "-unsloth", "-FP8-Block", "-FP8", "-BF16", "-GGUF"]
 _DROP = ("embedding", "minilm", "mpnet", "bge-", "modernbert", "whisper", "outetts", "llasa",
@@ -56,7 +51,6 @@ def _scan_notebooks(root):
 
 
 def _models():
-    """Extract model names from a notebooks checkout, unioned with the pinned fixture so coverage never shrinks and new notebooks are auto-covered."""
     fixture = set(json.load(open(os.path.join(HERE, "notebook_models.json"))))
     discovered = set()
     env_dir = os.environ.get("UNSLOTH_NOTEBOOKS_DIR")
@@ -81,7 +75,6 @@ PLAIN = [{"role": "user", "content": USERS[0]}, {"role": "assistant", "content":
          {"role": "user", "content": USERS[1]}, {"role": "assistant", "content": ASSTS[1]}]
 REASON = [{"role": "user", "content": "Reason user one"},
           {"role": "assistant", "content": "<think>HIDDENREASON</think>VISIBLEANSWER"}]
-# Packing stand-in that opens with a system message (old scan ran its last span into it).
 NEXT_SYS, NEXT_USER, NEXT_ASST = "Ibex directive golf", "Ocelot question charlie", "Macaw answer foxtrot"
 NEXT = [{"role": "system", "content": NEXT_SYS},
         {"role": "user", "content": NEXT_USER},
@@ -98,7 +91,6 @@ def _download(repo):
 
 
 def _content_leak_free(t, ins, res, convo, asst_texts, user_texts):
-    """True iff every assistant-content token present is trained and no user-content token is trained; pieces the template drops are ignored."""
     from unsloth_zoo.dataset_utils import train_on_responses_only
     text = t.apply_chat_template(convo, tokenize=False, add_generation_prompt=False)
     enc = t(text, add_special_tokens=False, return_offsets_mapping=True)
@@ -108,7 +100,7 @@ def _content_leak_free(t, ins, res, convo, asst_texts, user_texts):
     un = set(i for i in range(len(ids)) if labels[i] != -100)
 
     def tok_idx(sub):
-        if sub not in text: return None  # template transformed/dropped it
+        if sub not in text: return None
         i = text.index(sub); s, e = i, i + len(sub)
         return [k for k, (a, b) in enumerate(offs) if b > a and a < e and b > s]
 
@@ -124,7 +116,6 @@ def _content_leak_free(t, ins, res, convo, asst_texts, user_texts):
 
 
 def _piece_index(t, text):
-    """Returns (token ids, idx) where idx(sub) gives the covering token indices, or None if the template dropped it."""
     enc = t(text, add_special_tokens=False, return_offsets_mapping=True)
     offs = enc["offset_mapping"]
 
@@ -143,14 +134,11 @@ def _mask(t, ins, res, ids, **kw):
 
 
 def _all_trained(labels, idx):
-    """True if every token carries a target, False if none do, None if mixed."""
     on = [labels[k] != -100 for k in idx]
     return True if all(on) else (False if not any(on) else None)
 
 
 def _boundary_arms(t, repo, ins, res):
-    """Arms the plain content check cannot reach: last_response_only, force_match off, EOS-id padding, a packed second
-    sample; every arm runs and every failure is reported."""
     text = t.apply_chat_template(PLAIN, tokenize=False, add_generation_prompt=False)
     ids, idx = _piece_index(t, text)
     bad = []
@@ -166,7 +154,7 @@ def _boundary_arms(t, repo, ins, res):
     try:
         labels = _mask(t, ins, res, ids, force_match=False)
     except ValueError:
-        labels = None          # no stable core without force_match; the guard's own job
+        labels = None
     if labels is not None:
         for sub in ASSTS:
             i = idx(sub)
@@ -177,7 +165,7 @@ def _boundary_arms(t, repo, ins, res):
             if i and _all_trained(labels, i) is True:
                 bad.append(f"force_match=False leaked {sub!r}")
 
-    # Padding that reuses the EOS id: one eos may stay as the answer's own target; the rest of the pad run must not be trained.
+    # One trained eos pad may be the answer's own target.
     eos = getattr(t, "eos_token_id", None)
     if eos is not None:
         labels = _mask(t, ins, res, list(ids) + [eos] * 6)
@@ -187,7 +175,7 @@ def _boundary_arms(t, repo, ins, res):
 
     if not any(k in repo.lower() for k in KNOWN_NO_BOUNDARY):
         try:
-            # Templates that reject a system role skip only this arm; letting the exception escape would demote an otherwise checkable model to SKIP.
+            # A rejected system role skips only this arm, not the whole model.
             tail = t.apply_chat_template(NEXT, tokenize=False, add_generation_prompt=False)
         except Exception:
             return (not bad), "; ".join(bad)
