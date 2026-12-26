@@ -444,8 +444,9 @@ def _env_triton_38(name):
 
 
 _PAIR_Q4_K = _env_triton_38("UNSLOTH_GGUF_Q4_K_PAIRS")
+_PAIR_Q5_K = _env_triton_38("UNSLOTH_GGUF_Q5_K_PAIRS")
 _IQ_GROUPS = _env_triton_38("UNSLOTH_GGUF_IQ_GROUPS")
-_PAIR_Q4_K_ARCHS = frozenset(((8, 6), (12, 0)))
+_PAIR_ARCHS = {T.Q4_K: frozenset(((8, 6), (12, 0))), T.Q5_K: frozenset(((8, 6), (8, 9), (12, 0)))}
 # {card: {type: (x @ W^T, x @ W)}} per 16/32/64/128-row tile: 0 general, 1 reads what a group shares once, 2 (IQ3_XXS) also grid rows as words.
 # Fastest on RTX 3090, 4060 Ti, 4090, 5060 Ti; sm89 keeps only what won on both RTX 40 cards and in training.
 _IQ_DECODERS = {
@@ -481,13 +482,14 @@ _IQ_TYPES = frozenset(t for types in _IQ_DECODERS.values() for t in types)
 
 
 def _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, device):
-    """(PAIR_Q4_K, IQ_GROUPS) of a grouped tile: same values, fewer reads per block. Only where it measured faster."""
-    pair, groups = _PAIR_Q4_K and ggml_type == T.Q4_K, _IQ_GROUPS and ggml_type in _IQ_TYPES
+    """(PAIR_Q4_K (also for Q5_K), IQ_GROUPS) of a grouped tile: same values, fewer reads per block. Only where it measured faster."""
+    pair = (_PAIR_Q4_K and ggml_type == T.Q4_K) or (_PAIR_Q5_K and ggml_type == T.Q5_K)
+    groups = _IQ_GROUPS and ggml_type in _IQ_TYPES
     if not grouped or not (pair or groups):
         return False, 0
     arch = tuple(torch.cuda.get_device_capability(device.index or 0))
     if pair:
-        return arch in _PAIR_Q4_K_ARCHS and BLOCK_M <= 32, 0
+        return arch in _PAIR_ARCHS[ggml_type] and BLOCK_M <= 32, 0
     decoders = _IQ_DECODERS.get(arch, {}).get(ggml_type)
     return False, 0 if decoders is None else decoders[0 if trans_b else 1][BLOCK_M.bit_length() - 5]
 
