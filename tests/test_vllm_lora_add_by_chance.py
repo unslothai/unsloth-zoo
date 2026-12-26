@@ -237,15 +237,15 @@ def test_a_small_update_arrives_on_average(size):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
 @pytest.mark.parametrize("widths", [[2560], [1024, 256, 256], [1000, 1000, 1000]])
 @pytest.mark.parametrize("rows", [1, 5, 64, 700, 4096])
-@pytest.mark.parametrize("adapters", [1, 3])
-def test_vllms_kernel_with_several_loras(add, monkeypatch, widths, rows, adapters):
+@pytest.mark.parametrize("adapters, rank", [(1, 16), (3, 16), (1, 64)])
+def test_vllms_kernel_with_several_loras(add, monkeypatch, widths, rows, adapters, rank):
     op = pytest.importorskip("vllm.lora.ops.triton_ops.lora_expand_op")
     original = op._lora_expand_kernel
     monkeypatch.setattr(op, "_lora_expand_kernel", getattr(original, "original", original))
     assert add.install(), add._state["problem"]
     g = torch.Generator("cuda").manual_seed(rows)
     rand = lambda *shape: torch.randn(*shape, device = "cuda", generator = g)
-    slots, rank, total = 4, 16, sum(widths)
+    slots, total = 4, sum(widths)
     B = [(rand(slots, n, rank) * 1e-3).to(BF16) for n in widths]
     x = rand(len(widths), rows, rank) * 0.1
     # One row in seven has no LoRA; the others are dealt to the adapters.
