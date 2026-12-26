@@ -4486,6 +4486,80 @@ def test_checkpointing_keeps_cacheless_kv_shared_gradients():
         assert mx.allclose(got, want, rtol=1e-5, atol=1e-7).item(), name
 
 
+def _tiny_fastvlm(monkeypatch, **options):
+    from mlx_vlm.models.fastvlm import config, fastvlm
+    from unsloth_zoo.mlx.loader import _VLM_MODEL_FIXUPS
+
+    monkeypatch.setattr(config.VisionConfig, "layers", [1, 1, 1, 1, 1])
+    monkeypatch.setattr(config.VisionConfig, "embed_dims", [8, 16, 32, 64, 128])
+    text = config.TextConfig(model_type="llava_qwen2", hidden_size=32, num_hidden_layers=2, intermediate_size=64,
+                             num_attention_heads=2, num_key_value_heads=1, vocab_size=64)
+    mx.random.seed(0)
+    model = fastvlm.Model(config.ModelConfig(text, config.VisionConfig(), mm_hidden_size=256, **options))
+    model.eval()
+    for fixup in _VLM_MODEL_FIXUPS:
+        fixup(model)
+    return model
+
+
+@metal_only
+def test_fastvlm_embeds_whole_rows_with_their_own_pictures(monkeypatch):
+    model = _tiny_fastvlm(monkeypatch, tokenizer_model_max_length=3)
+    model.language_model.model.embed_tokens.weight = mx.broadcast_to(mx.arange(64.0)[:, None], (64, 32))
+    ids = mx.array([[5, 6, 7], [8, -200, 9], [10, -200, 11]])
+
+    def embed(*pictures):
+        features = mx.stack([mx.full((2, 32), float(picture)) for picture in pictures])
+        return model.prepare_inputs_for_multimodal(features, ids, mx.ones_like(ids))[..., 0].tolist()
+
+    own = [[5, 6, 7, 0], [8, -1, -1, 9], [10, -2, -2, 11]]
+    assert embed(-1, -2) == own
+    assert embed(-9, -1, -2) == own  # LLaVA's batches bring a dummy for the text row.
+
+
+@metal_only
+@pytest.mark.parametrize("padding", ["right", "left"])
+def test_fastvlm_rows_score_in_a_batch_as_they_do_alone(monkeypatch, padding):
+    """An image id fills 4 columns, so answers sit 3 further right; frozen BatchNorms must not see the other pictures."""
+    model = _tiny_fastvlm(monkeypatch)
+    rows = [[7, 8, 9, 10, 11], [1, -200, 2, 3, 4, 5, 6], [12, 13, -200, 14, 15, 16]]
+    pictures = mx.random.uniform(shape=(2, 3, 128, 100))
+    nll = []
+    for ids, picture in zip(rows, (None, pictures[:1], pictures[1:])):
+        alone, patches = mx.array([ids]), 4 if picture is not None else 1
+        logits = model(alone, picture, mask=mx.ones_like(alone)).logits[0]
+        nll += [nn.losses.cross_entropy(logits[i + patches - 2], mx.array(ids[i])) for i in range(len(ids) - 2, len(ids))]
+
+    def padded(row, fill):
+        pads = [fill] * (7 - len(row))
+        return row + pads if padding == "right" else pads + row
+
+    model.freeze()
+    model.train()
+    batch = {"input_ids": mx.array([padded(ids, 0) for ids in rows]), "pixel_values": pictures,
+             "attention_mask": mx.array([padded([1] * len(ids), 0) for ids in rows]),
+             "labels": mx.array([padded([-100] * (len(ids) - 2) + ids[-2:], -100) for ids in rows])}
+    for make in (mlx_utils.make_vlm_cce_loss_fn, mlx_utils.make_vlm_baseline_loss_fn):
+        loss, tokens = make(model)(model, batch)[:2]
+        assert tokens.item() == 6
+        assert mx.allclose(loss, mx.stack(nll).mean(), rtol=0, atol=1e-4), make.__name__
+
+
+@metal_only
+def test_a_batch_norm_follows_the_batch_only_while_it_trains():
+    from unsloth_zoo.mlx.loader import _fix_frozen_batch_norms
+
+    model = nn.Sequential(nn.BatchNorm(4))
+    _fix_frozen_batch_norms(model)
+    x = mx.random.normal((2, 8, 4)) + 3
+    model.freeze()
+    model.train()
+    # Its statistics stay at mean 0 and variance 1.
+    assert mx.allclose(model(x), x, atol=1e-3) and mx.allclose(model(x), x, atol=1e-3)
+    model.unfreeze()
+    assert mx.allclose(model(x).mean(axis=(0, 1)), mx.zeros(4), atol=1e-3)
+
+
 @metal_only
 def test_gemma3n_compile_patches_recognise_the_installed_language_call():
     from mlx_vlm.models.gemma3n.language import Gemma3Model

@@ -3786,6 +3786,47 @@ def _fix_paligemma_multimodal_causal_mask(model=None):
         return False
 
 
+def _fix_fastvlm_embedder(model):
+    """FastVLM's embedder skips one picture per text-only row, where LLaVA batches hold a dummy: add those dummies."""
+    model_cls = type(model)
+    if model_cls.__module__ != "mlx_vlm.models.fastvlm.fastvlm":
+        return
+    # It also cut every row at 8192 columns, taking the end of the answer; max_seq_length already bounds the rows.
+    model.config.tokenizer_model_max_length = None
+    if getattr(model_cls, "_unsloth_text_rows_patched", False):
+        return
+    merge = model_cls.prepare_inputs_for_multimodal
+
+    @wraps(merge)
+    def prepare_inputs_for_multimodal(self, image_features, input_ids, mask):
+        import mlx.core as mx
+        counts = (input_ids == self.config.image_token_index).sum(axis=1).tolist()
+        if 0 in counts and sum(counts) == image_features.shape[0]:
+            picks, start = [], 0
+            for count in counts:
+                picks += range(start, start + count) if count else [0]
+                start += count
+            image_features = image_features[mx.array(picks)]
+        return merge(self, image_features, input_ids, mask)
+
+    model_cls.prepare_inputs_for_multimodal = prepare_inputs_for_multimodal
+    model_cls._unsloth_text_rows_patched = True
+
+
+def _fix_frozen_batch_norms(model):
+    """Keeps a frozen BatchNorm on its running statistics, as on CUDA: new ones are in no adapter."""
+    if os.environ.get("UNSLOTH_FREEZE_NORM_RUNNING_STATS", "1") == "0":
+        return
+    import mlx.nn as nn
+
+    class BatchNorm(nn.BatchNorm):
+        training = property(lambda self: self._training and ("weight" not in self or bool(self.trainable_parameters())))
+
+    for _, module in model.named_modules():
+        if type(module) is nn.BatchNorm:
+            module.__class__ = BatchNorm
+
+
 # Upstream corrections applied to every VLM as it loads, in order.
 _VLM_MODEL_FIXUPS = (
     _fix_gemma4_kv_sharing,
@@ -3798,6 +3839,8 @@ _VLM_MODEL_FIXUPS = (
     _fix_gemma3_language_mlp_fp32_activation,
     _fix_gemma3_multimodal_image_feature_scale,
     _fix_paligemma_multimodal_causal_mask,
+    _fix_fastvlm_embedder,
+    _fix_frozen_batch_norms,
 )
 
 
