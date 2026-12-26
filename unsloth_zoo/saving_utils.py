@@ -6451,7 +6451,7 @@ def merge_and_overwrite_lora(
             _refuse_packed_quant_base(_find_quantization_config(_source_config), model_name, save_method)
         # Only a base Unsloth wrote for this merge: running out of disk in a user's own folder would damage it.
         _merges_in_place = (
-            getattr(get_model_name, "is_temporary_copy", False)
+            not push_to_hub and getattr(get_model_name, "is_temporary_copy", False)
             and os.path.isdir(save_directory) and os.path.samefile(model_name, save_directory)
         )
 
