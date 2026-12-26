@@ -330,8 +330,8 @@ _DOCUMENTS = [None, -1, None, None]
 
 @torch.compiler.disable
 def packed_documents(packed_seq_lengths, bsz, q_len, device):
-    if bsz != 1 and packed_seq_lengths.numel() <= bsz:
-        return None   # one length per row: an ordinary padded batch
+    if packed_seq_lengths.numel() <= bsz:
+        return None   # one length per row: an ordinary batch, its padding mask counts
     ref, version, key, result = _DOCUMENTS
     cacheable = not packed_seq_lengths.is_inference() and not torch.is_inference_mode_enabled()
     if cacheable and ref is not None and ref() is packed_seq_lengths and version == packed_seq_lengths._version \

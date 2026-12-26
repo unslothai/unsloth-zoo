@@ -107,7 +107,8 @@ def test_a_padded_tail_is_a_document_of_its_own_and_empty_ones_are_dropped():
 
 
 def test_one_length_per_row_is_an_ordinary_batch():
-    assert _flash_sink().packed_documents(torch.tensor([8, 5]), 2, 8, torch.device("cpu")) is None
+    for lengths in ([8, 5], [4]):
+        assert _flash_sink().packed_documents(torch.tensor(lengths), len(lengths), 8, torch.device("cpu")) is None
 
 
 def test_lengths_that_do_not_fit_the_row_are_refused():
