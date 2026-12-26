@@ -432,9 +432,37 @@ def _mm_launch(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b,
             _MM_BLOCK_M_CAP[key] = BLOCK_M
 
 
+def _env_triton_38(name):
+    if not _HAS_TRITON or is_rocm_torch() or not _env_on(name):
+        return False
+    try:
+        return tuple(int(v) for v in triton.__version__.split(".")[:2]) >= (3, 8)
+    except (AttributeError, ValueError):
+        return False
+
+
+_PAIR_Q4_K = _env_triton_38("UNSLOTH_GGUF_Q4_K_PAIRS")
+_IQ_GROUPS = _env_triton_38("UNSLOTH_GGUF_IQ_GROUPS")
+_UNPACK_ARCHS = frozenset(((8, 6), (12, 0)))  # measured: RTX 3090 and 5060 Ti
+
+
+def _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, device):
+    """(PAIR_Q4_K, IQ_GROUPS) of a grouped tile: same values, fewer reads per block. Only where it measured faster."""
+    if not grouped or not (_PAIR_Q4_K or _IQ_GROUPS) or ggml_type not in (T.Q4_K, T.IQ2_XXS, T.IQ3_XXS):
+        return False, False
+    arch = tuple(torch.cuda.get_device_capability(device.index or 0))
+    if arch not in _UNPACK_ARCHS:
+        return False, False
+    if ggml_type == T.Q4_K:
+        return _PAIR_Q4_K and BLOCK_M <= 32, False  # larger tiles were equal
+    # RTX 3090: the IQ3_XXS forward lost 11%, its backward gained 17 to 20%.
+    return False, _IQ_GROUPS and ggml_type in _SPLIT_MM and not (ggml_type == T.IQ3_XXS and trans_b and arch == (8, 6))
+
+
 def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M, num_warps = None):
     qk, bs = GGML_BLOCK[ggml_type]
     row_bytes = ggml_row_bytes(ggml_type, K if trans_b else N)
+    pair_q4_k, iq_groups = _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, x2.device)
     # Tile configs from an L4 sweep; the value axis must hold whole blocks.
     if BLOCK_M <= 32:
         packed_rows, values, warps, stages = 32, 256, 4, (3 if qk <= 64 else 2)
@@ -457,6 +485,7 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         TYPE = ggml_type, QK = qk, BS = bs, TRANS_B = trans_b, GROUPED = grouped,
         E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = bias is not None, HOST_SCHED = host_sched,
         BLOCK_M = BLOCK_M, BLOCK_N = BLOCK_N, BLOCK_K = BLOCK_K, SPLIT = ggml_type in _SPLIT_MM,
+        PAIR_Q4_K = pair_q4_k, IQ_GROUPS = iq_groups,
         num_warps = warps, num_stages = stages, enable_fp_fusion = True,
     )
     return out

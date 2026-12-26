@@ -428,9 +428,14 @@ def _unwrapped_forward(mod):
 _NO_COMPILE_MESSAGE = "torch.compile stance is 'fail_on_recompile'"
 
 
+def compile_refused(error):
+    """A window refused a new graph and its standard retry compiles it: callers re-raise, never latch a fallback."""
+    return isinstance(error, RuntimeError) and _NO_COMPILE_MESSAGE in str(error)
+
+
 def _recompile_limit(error):
     """True for a compile the window must not do: it rolls back and the caller's standard step compiles."""
-    if isinstance(error, RuntimeError) and _NO_COMPILE_MESSAGE in str(error):
+    if compile_refused(error):
         return True
     exc = sys.modules.get("torch._dynamo.exc")
     kinds = tuple(cls for name in ("FailOnRecompileLimitHit", "RecompileLimitExceeded", "CacheLimitExceeded")
