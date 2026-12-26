@@ -3311,8 +3311,7 @@ def _trim_sequence_aligned_vlm_kwargs(extra_kwargs, seq_len):
 
 
 def _one_column_per_id(model, batch_dict, states):
-    """FastVLM's embedder replaces an image's one id with all its patches, so every later id sits columns to the right of
-    its label. Keeps each id's last column, the one that predicts the next id, dropping the padding the embedder moved."""
+    """FastVLM's embedder turns an image's one id into all its patches: keep each id's last column, which predicts the next."""
     ids, pixels = batch_dict["input_ids"], batch_dict.get("pixel_values")
     config = getattr(model, "config", None)
     if pixels is None or _mlx_vlm_canonical_model_type(_config_get(config, "model_type")) != "fastvlm":

@@ -4520,8 +4520,7 @@ def test_fastvlm_embeds_whole_rows_with_their_own_pictures(monkeypatch):
 @metal_only
 @pytest.mark.parametrize("padding", ["right", "left"])
 def test_fastvlm_rows_score_in_a_batch_as_they_do_alone(monkeypatch, padding):
-    """An image id fills 4 columns, so answers sit 3 further right, a text row carries no picture, and the frozen tower's
-    BatchNorms must not look at the other pictures."""
+    """An image id fills 4 columns, so answers sit 3 further right; frozen BatchNorms must not see the other pictures."""
     model = _tiny_fastvlm(monkeypatch)
     rows = [[7, 8, 9, 10, 11], [1, -200, 2, 3, 4, 5, 6], [12, 13, -200, 14, 15, 16]]
     pictures = mx.random.uniform(shape=(2, 3, 128, 100))

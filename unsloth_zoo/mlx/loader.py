@@ -3787,8 +3787,7 @@ def _fix_paligemma_multimodal_causal_mask(model=None):
 
 
 def _fix_fastvlm_embedder(model):
-    """FastVLM's embedder passes over one picture for each text-only row, as LLaVA batches pad those rows with a dummy.
-    Ours do not, so later rows took the next row's picture and the last read past the end. Adds the dummies."""
+    """FastVLM's embedder skips one picture per text-only row, where LLaVA batches hold a dummy: add those dummies."""
     model_cls = type(model)
     if model_cls.__module__ != "mlx_vlm.models.fastvlm.fastvlm":
         return
@@ -3815,8 +3814,7 @@ def _fix_fastvlm_embedder(model):
 
 
 def _fix_frozen_batch_norms(model):
-    """Keeps a frozen BatchNorm on its running statistics in training mode, as the CUDA backend does. It normalised by the
-    batch, which inference never does, and overwrote statistics that no adapter saves."""
+    """Keeps a frozen BatchNorm on its running statistics, as on CUDA: new ones are in no adapter."""
     if os.environ.get("UNSLOTH_FREEZE_NORM_RUNNING_STATS", "1") == "0":
         return
     import mlx.nn as nn
