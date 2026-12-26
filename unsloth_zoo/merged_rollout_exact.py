@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Exact in-place LoRA fold/unfold: d = s * B @ A must be bit-identical in both, so no fp fusion."""
+"""Exact in-place LoRA fold/unfold: d = s * B @ A must be bit-identical in both, so no fp fusion.
+
+round(W + d) drops every update below half a step of W, which is most of a young adapter. With chance rounding W moves by
+floor(d / step + r) whole steps instead, r in [0, 1) from a hash of (key, row, column), so the expected value is W + d.
+Unfold draws the same r, takes the step of new, and once more the step of the weight that gives: the step differs only
+where the update crossed a power of two, and what is still wrong there goes to the store."""
 
 __all__ = [
     "exact_merge_available",
@@ -44,7 +49,9 @@ def exact_merge_available(device, dtype = torch.bfloat16):
     key = (torch.device(device).index if torch.device(device).index is not None else torch.cuda.current_device(), dtype)
     if key not in _SELF_CHECK:
         try:
-            _SELF_CHECK[key] = _self_check(torch.device("cuda", key[0]), dtype)
+            for draw in (None, 1):
+                _SELF_CHECK[key] = _self_check(torch.device("cuda", key[0]), dtype, draw)
+                if _SELF_CHECK[key] is not True: break
         except Exception as error:
             from .utils import _is_out_of_memory
             if _is_out_of_memory(error):
@@ -62,8 +69,8 @@ def exact_merge_failure(device, dtype = torch.bfloat16):
 pass
 
 
-def _self_check(device, dtype):
-    # -0.0 under a zero delta row must also restore bit-exactly.
+def _self_check(device, dtype, draw = None):
+    # -0.0 under a zero delta row must also restore bit-exactly. draw: the chance rounding, for updates smaller than W.
     g = torch.Generator(device = device).manual_seed(0)
     W = (torch.randn(80, 300, device = device, generator = g) * 0.02).to(dtype)
     A = torch.randn(1, 4, 300, device = device, generator = g).to(dtype)
@@ -71,13 +78,18 @@ def _self_check(device, dtype):
     B[0, 0] = 0
     W[0, :16] = -0.0
     W0 = W.clone()
-    t = ExactFoldTarget(W.unsqueeze(0), A, B, 0.37)
+    scale = 0.37 if draw is None else 0.0037
+    t = ExactFoldTarget(W.unsqueeze(0), A, B, scale, draw)
     with torch.cuda.device(device):
         exact_fold([t])
-        want = (W0.float() + (B[0].double() @ A[0].double() * 0.37).float()).to(dtype)
-        ulps = (W.view(torch.int16).int() - want.view(torch.int16).int()).abs().max().item()
+        want = (W0.float() + (B[0].double() @ A[0].double() * scale).float())
+        if draw is None:
+            ulps = (W.view(torch.int16).int() - want.to(dtype).view(torch.int16).int()).abs().max().item()
+        else:
+            step = torch.maximum(W0.float().abs(), want.abs()) * torch.finfo(dtype).eps
+            ulps = ((W.float() - want).abs() / step.clamp_min(torch.finfo(dtype).tiny * torch.finfo(dtype).eps)).max().item()
         exact_unfold([t])
-    if ulps > 1: return f"fold is {ulps} ulp from the reference"
+    if not ulps <= 1: return f"fold is {ulps} ulp from the reference"
     if not torch.equal(W.view(torch.int16), W0.view(torch.int16)): return "unfold is not bit exact"
     return True
 pass
@@ -88,6 +100,56 @@ if triton is not None:
     def _ord(b):
         # int16 bit pattern (as int32) -> position in the real order (-0.0 just below +0.0); its own inverse.
         return tl.where(b < 0, -b - 32769, b)
+
+    @triton.jit
+    def _draw(
+        e, rn, rk, key,
+        BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile over out rows / tile over in cols
+    ):
+        # One number in [0, 1) per element: rows and columns are mixed once each, their sum twice.
+        r = (rn + e * 40503 + 1) * -1640531527 + key
+        c = (rk + 1) * -2048144789
+        r = (r.to(tl.uint32) ^ (r.to(tl.uint32) >> 15)).to(tl.int32) * -1028477387
+        c = (c.to(tl.uint32) ^ (c.to(tl.uint32) >> 13)).to(tl.int32) * 668265263
+        x = r[:, None] + c[None, :]
+        x = (x.to(tl.uint32) ^ (x.to(tl.uint32) >> 15)).to(tl.int32) * -2048144777
+        x = x.to(tl.uint32) ^ (x.to(tl.uint32) >> 16)
+        return ((x >> 9) | 0x3F800000).to(tl.float32, bitcast = True) - 1.0
+
+    @triton.jit
+    def _whole_steps(
+        w, d, r,
+        MANT: tl.constexpr, EXPM: tl.constexpr,  # W's dtype: mantissa bits / exponent mask
+    ):
+        # floor(d / step + r) * step, step = one unit in the last place of w. Updates of 2^MANT steps and more, and
+        # steps below the fp32 range, keep d (rounded to nearest).
+        exp = tl.maximum((w.to(tl.int16, bitcast = True).to(tl.int32) >> MANT) & EXPM, 1) + 127 - (EXPM >> 1) - MANT
+        ok = exp > 0
+        exp = tl.where(ok, exp, 1)
+        q = d * ((254 - exp) << 23).to(tl.float32, bitcast = True)
+        steps = tl.floor(q + r) * (exp << 23).to(tl.float32, bitcast = True)
+        return tl.where(ok & (tl.abs(q) < (1 << MANT)), steps, d)
+
+    @triton.jit
+    def _forward(
+        w, d, r,
+        MANT: tl.constexpr, EXPM: tl.constexpr,  # W's dtype: mantissa bits / exponent mask
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
+    ):
+        if CHANCE: d = _whole_steps(w, d, r, MANT, EXPM)
+        return (w.to(tl.float32) + d).to(w.dtype)
+
+    @triton.jit
+    def _backward(
+        new, d, r,
+        MANT: tl.constexpr, EXPM: tl.constexpr,  # W's dtype: mantissa bits / exponent mask
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
+    ):
+        x = new.to(tl.float32)
+        if CHANCE:
+            back = (x - _whole_steps(new, d, r, MANT, EXPM)).to(new.dtype)
+            d = _whole_steps(back, d, r, MANT, EXPM)
+        return (x - d).to(new.dtype)
 
     @triton.jit
     def _width(
@@ -101,13 +163,14 @@ if triton is not None:
         return tl.where((r >= 1) & (r <= MAX_GAP), r + 1, 0)
 
     # mode is constexpr so each pass keeps only its own registers: one variant for all modes spilled on sm75.
-    @triton.jit(do_not_specialize = ["tile0", "slot", "indexed"])
+    @triton.jit(do_not_specialize = ["tile0", "slot", "indexed", "key"])
     def _exact_merge_kernel(
-        W, A, B, counts, woff, wcnt, words, idx_out, val_out, eoff, checksum, tile0, slot, indexed,
+        W, A, B, counts, woff, wcnt, words, idx_out, val_out, eoff, checksum, tile0, slot, indexed, key,
         N, K,
         sWe, sWn, sWk, sAe, sAr, sAk, sBe, sBn, sBr,
         scale,
         mode: tl.constexpr,  # _COUNT / _FOLD / _UNFOLD: one compiled variant per pass
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
         R: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # LoRA rank / tile over out rows / tile over in cols
         MANT: tl.constexpr, EXPM: tl.constexpr, MAX_GAP: tl.constexpr,  # W's dtype: mantissa bits / exponent mask / widest gap
     ):
@@ -131,28 +194,33 @@ if triton is not None:
             a = tl.load(A + e64 * sAe + j * sAr + rk64 * sAk, mask = mk, other = 0.0).to(tl.float32)
             acc = tl.fma(b[:, None], a[None, :], acc)
         d = acc * scale
+        r = d
+        if CHANCE: r = _draw(e, rn, rk, key, BLOCK_N, BLOCK_K)
 
         ptrs = W + e64 * sWe + rn64[:, None] * sWn + rk64[None, :] * sWk
         w = tl.load(ptrs, mask = mask, other = 0.0)
         # Each mode has its own helper: a runtime branch must not leave differently typed names behind.
         if mode == 2:
-            _unfold_tile(w, d, ptrs, mask, g, woff, wcnt, words, checksum + slot, BLOCK_N, BLOCK_K, MANT, EXPM, MAX_GAP)
+            _unfold_tile(
+                w, d, r, ptrs, mask, g, woff, wcnt, words, checksum + slot, BLOCK_N, BLOCK_K, MANT, EXPM, MAX_GAP, CHANCE,
+            )
         elif mode == 0:
-            _count_tile(w, d, mask, g, counts, checksum + slot, MANT, EXPM, MAX_GAP)
+            _count_tile(w, d, r, mask, g, counts, checksum + slot, MANT, EXPM, MAX_GAP, CHANCE)
         else:
             _fold_tile(
-                w, d, ptrs, mask, g, e, rn, rk, N, K, counts, woff, wcnt, words, idx_out, val_out, eoff, indexed,
-                BLOCK_N, BLOCK_K, MANT, EXPM, MAX_GAP,
+                w, d, r, ptrs, mask, g, e, rn, rk, N, K, counts, woff, wcnt, words, idx_out, val_out, eoff, indexed,
+                BLOCK_N, BLOCK_K, MANT, EXPM, MAX_GAP, CHANCE,
             )
 
     @triton.jit
     def _classify(
-        w, d, mask,
+        w, d, r, mask,
         MANT: tl.constexpr, EXPM: tl.constexpr, MAX_GAP: tl.constexpr,  # W's dtype: mantissa bits / exponent mask / widest gap
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
     ):
         # (folded value, original bits, code width, correction, inexact, escape) of each element.
-        new = (w.to(tl.float32) + d).to(w.dtype)
-        back = (new.to(tl.float32) - d).to(w.dtype)
+        new = _forward(w, d, r, MANT, EXPM, CHANCE)
+        back = _backward(new, d, r, MANT, EXPM, CHANCE)
         wb = w.to(tl.int16, bitcast = True).to(tl.int32)
         nb = new.to(tl.int16, bitcast = True).to(tl.int32)
         bb = back.to(tl.int16, bitcast = True).to(tl.int32)
@@ -165,10 +233,11 @@ if triton is not None:
 
     @triton.jit
     def _count_tile(
-        w, d, mask, g, counts, checksum,
+        w, d, r, mask, g, counts, checksum,
         MANT: tl.constexpr, EXPM: tl.constexpr, MAX_GAP: tl.constexpr,  # W's dtype: mantissa bits / exponent mask / widest gap
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
     ):
-        new, wb, k, c, bad, esc = _classify(w, d, mask, MANT, EXPM, MAX_GAP)
+        new, wb, k, c, bad, esc = _classify(w, d, r, mask, MANT, EXPM, MAX_GAP, CHANCE)
         tl.store(counts + g * 3 + 0, tl.sum(tl.sum(bad.to(tl.int32), 1), 0))
         tl.store(counts + g * 3 + 1, tl.sum(tl.sum(k, 1), 0))
         tl.store(counts + g * 3 + 2, tl.sum(tl.sum(esc.to(tl.int32), 1), 0))
@@ -183,11 +252,12 @@ if triton is not None:
 
     @triton.jit
     def _fold_tile(
-        w, d, ptrs, mask, g, e, rn, rk, N, K, counts, woff, wcnt, words, idx_out, val_out, eoff, indexed,
+        w, d, r, ptrs, mask, g, e, rn, rk, N, K, counts, woff, wcnt, words, idx_out, val_out, eoff, indexed,
         BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile over out rows / tile over in cols
         MANT: tl.constexpr, EXPM: tl.constexpr, MAX_GAP: tl.constexpr,  # W's dtype: mantissa bits / exponent mask / widest gap
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
     ):
-        new, wb, k, c, bad, esc = _classify(w, d, mask, MANT, EXPM, MAX_GAP)
+        new, wb, k, c, bad, esc = _classify(w, d, r, mask, MANT, EXPM, MAX_GAP, CHANCE)
         esc = tl.where(indexed != 0, bad, esc)
         tl.store(ptrs, new, mask = mask)
         # No codes in this tile: skip the scan and the atomics.
@@ -213,12 +283,13 @@ if triton is not None:
 
     @triton.jit
     def _unfold_tile(
-        w, d, ptrs, mask, g, woff, wcnt, words, checksum,
+        w, d, r, ptrs, mask, g, woff, wcnt, words, checksum,
         BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile over out rows / tile over in cols
         MANT: tl.constexpr, EXPM: tl.constexpr, MAX_GAP: tl.constexpr,  # W's dtype: mantissa bits / exponent mask / widest gap
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
     ):
-        # w is the folded value: back = round(w - d), plus the stored correction where the stream has one.
-        back = (w.to(tl.float32) - d).to(w.dtype)
+        # w is the folded value: back undoes d, plus the stored correction where the stream has one.
+        back = _backward(w, d, r, MANT, EXPM, CHANCE)
         bb = back.to(tl.int16, bitcast = True).to(tl.int32)
         n_words = tl.load(wcnt + g).to(tl.int32)
         if n_words == 0:
@@ -285,16 +356,18 @@ _STORE = ("words", "wcnt", "idx", "val")
 
 
 class ExactFoldTarget:
-    """One weight to fold: w_view is a strided [E, N, K] view (E=1 for dense), a [E, R, K], b [E, N, R]."""
+    """One weight to fold: w_view is a strided [E, N, K] view (E=1 for dense), a [E, R, K], b [E, N, R].
+    key: None rounds to nearest; an int rounds by chance, the same way for the same key."""
     # All Unsloth Zoo code licensed under LGPLv3
-    __slots__ = ("w", "a", "b", "scale", "store", "slot", "folded", "bad", "restoring")
+    __slots__ = ("w", "a", "b", "scale", "key", "store", "slot", "folded", "bad", "restoring")
 
-    def __init__(self, w_view, a, b, scale):
+    def __init__(self, w_view, a, b, scale, key = None):
         assert w_view.dim() == 3 and a.dim() == 3 and b.dim() == 3
         E, N, K = w_view.shape
         assert a.shape == (E, a.shape[1], K) and b.shape == (E, N, a.shape[1]), (w_view.shape, a.shape, b.shape)
         assert w_view.dtype in (torch.bfloat16, torch.float16)
         self.w, self.a, self.b, self.scale = w_view, a, b, float(scale)
+        self.key = None if key is None else int(key) & 0x7FFFFFFF
         self.store = None
         self.slot = 0
         self.folded = False
@@ -458,12 +531,12 @@ def _launch(t, mode, counts = None, woff = None, wcnt = None, words = None, idx 
         val if val is not None else _dummy(dev, torch.int16),
         eoff if eoff is not None else _dummy(dev, torch.int64),
         checksum if checksum is not None else s.checksum,
-        s.tile0[t.slot], t.slot, indexed,
+        s.tile0[t.slot], t.slot, indexed, t.key or 0,
         N, K,
         w.stride(0), w.stride(1), w.stride(2),
         a.stride(0), a.stride(1), a.stride(2),
         b.stride(0), b.stride(1), b.stride(2),
-        t.scale, mode,
+        t.scale, mode, t.key is not None,
         R = a.shape[1], BLOCK_N = _BLOCK_N, BLOCK_K = _BLOCK_K,
         MANT = 10 if fp16 else 7, EXPM = 31 if fp16 else 255, MAX_GAP = _MAX_GAP,
         num_warps = _NUM_WARPS, enable_fp_fusion = False,

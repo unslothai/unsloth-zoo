@@ -3253,8 +3253,14 @@ def swap_moe_weights_for_call(experts_module, gate_up_proj, down_proj, forward_f
                 instance_dict.pop(name, None)
 
 
+def is_ungated_experts(module) -> bool:
+    params = module._parameters
+    return "up_proj" in params and "down_proj" in params and "gate_proj" not in params
+
+
 def _moe_uses_new_packed_expert_weights(module) -> bool:
-    for name in ("gate_up_proj", "down_proj"):
+    up = "up_proj" if "up_proj" in getattr(module, "_parameters", ()) else "gate_up_proj"
+    for name in (up, "down_proj"):
         param = getattr(module, name, None)
         while param is not None and hasattr(param, "base_layer"):
             param = param.base_layer
@@ -4682,6 +4688,9 @@ def _is_moe_experts_module(module) -> bool:
         if isinstance(param, (nn.Parameter, torch.Tensor)) and param.ndim in (2, 3):
             return True
 
+    if is_ungated_experts(module):
+        return _moe_uses_new_packed_expert_weights(module)
+
     if hasattr(module, "w1") and hasattr(module, "w2"):
         w1 = module.w1
         if isinstance(w1, (nn.Parameter, torch.Tensor)) and w1.ndim in (2, 3):
@@ -4712,8 +4721,8 @@ def _legacy_lora_b_layout_requested() -> bool:
     """Reads the raw env: only an explicit provenance claim may redirect PEFT's get_delta_weight."""
     return os.environ.get("UNSLOTH_MOE_LORA_B_LAYOUT") == LORA_B_LAYOUT_GROUPED_BY_EXPERT
 
-# Other expert parameters, such as NemotronH's gate_proj / up_proj, stay on PEFT's forward and packing.
-_SEPARATED_MOE_LORA_PARAMETER_NAMES = ("gate_up_proj", "down_proj")
+# up_proj only for experts without a gate; other expert parameters stay on PEFT's forward and packing.
+_SEPARATED_MOE_LORA_PARAMETER_NAMES = ("gate_up_proj", "down_proj", "up_proj")
 
 
 def _wrapper_uses_separated_moe_lora(wrapper, experts_module = None) -> bool:
@@ -6534,7 +6543,7 @@ def _loop_expert_weight(param, expert_idx, dtype):
 
 
 def _frozen_experts(module, hidden_states, top_k_index, top_k_weights, model_type):
-    if _FROZEN_EXPERTS is None or not _moe_uses_new_packed_expert_weights(module):
+    if _FROZEN_EXPERTS is None or is_ungated_experts(module) or not _moe_uses_new_packed_expert_weights(module):
         return None
     return _FROZEN_EXPERTS(module, hidden_states, top_k_index, top_k_weights, model_type)
 
@@ -6561,6 +6570,9 @@ def forward_native_grouped_mm(
             f"Set UNSLOTH_MOE_BACKEND='unsloth_triton' or 'native_torch' to use a compatible backend."
         )
 
+    ungated = is_ungated_experts(self)
+    gate_up_name = "up_proj" if ungated else "gate_up_proj"
+
     is_2d_input = hidden_states.dim() == 2
     if is_2d_input:
         sequence_length, hidden_dim = hidden_states.shape
@@ -6571,7 +6583,7 @@ def forward_native_grouped_mm(
     hidden_states = hidden_states.view(-1, hidden_dim)
     # torch._grouped_mm is not autocast-cast, and float32 operands hit its slow per-group fallback.
     if hidden_states.dtype == torch.float32:
-        _stack = self._parameters.get("gate_up_proj", self._parameters.get("gate_proj"))
+        _stack = self._parameters.get(gate_up_name, self._parameters.get("gate_proj"))
         if _stack is not None and _stack.dtype in (torch.float16, torch.bfloat16):
             hidden_states = hidden_states.to(_stack.dtype)
         elif _stack is not None and _stack.dtype != torch.float32:
@@ -6592,28 +6604,28 @@ def forward_native_grouped_mm(
     use_separated_lora = _should_use_separated_lora()
     gate_up_lora = None
 
-    _stashed_gate_up_lora = take_moe_lora_stash(self, "gate_up_proj")
+    _stashed_gate_up_lora = take_moe_lora_stash(self, gate_up_name)
     routed_experts = None
-    if _lora_by_routed_rows(_stashed_gate_up_lora, permuted_input.shape[0], self, "gate_up_proj", checkpoint_call):
+    if _lora_by_routed_rows(_stashed_gate_up_lora, permuted_input.shape[0], self, gate_up_name, checkpoint_call):
         routed_experts = flat_top_k[sorted_indices]
     elif _stashed_gate_up_lora is not None:
         gate_up_lora = _stashed_gate_up_lora[:3]  # (first, second, scaling)
     elif (
         use_separated_lora
-        and hasattr(self, "gate_up_proj")
-        and _has_lora_adapters(self.gate_up_proj)
+        and hasattr(self, gate_up_name)
+        and _has_lora_adapters(getattr(self, gate_up_name))
     ):
         gate_up_lora = _extract_lora_weights(
-            self.gate_up_proj, num_experts=self.num_experts, experts_module=self
+            getattr(self, gate_up_name), num_experts=self.num_experts, experts_module=self
         )
 
     own_gate_up = None
     fused_inter = None
     selective_plan = None
     mm1_out_fused = False
-    if hasattr(self, "gate_up_proj"):
+    if hasattr(self, gate_up_name):
         model_type = getattr(self, "_unsloth_model_type", None)
-        _gate_up_src = self.gate_up_proj
+        _gate_up_src = getattr(self, gate_up_name)
 
         # Re-derives the base weight on demand so backward can recompute it rather than pin it.
         def _gate_up_provider(experts=None, _src=_gate_up_src, _mt=model_type, _h=hidden_dim, _dt=hidden_states.dtype, _mod=self, _n=num_tokens_per_expert):
@@ -6707,14 +6719,16 @@ def forward_native_grouped_mm(
             sorted_expert_ids = flat_top_k[sorted_indices]
             mm1_out = _add_expert_bias(mm1_out, self.gate_up_proj_bias, sorted_expert_ids)
 
-        _interleaved = _gate_up_is_interleaved(self)
-        if _interleaved:
+        _interleaved = not ungated and _gate_up_is_interleaved(self)
+        if ungated:
+            fused_inter = self.act_fn(mm1_out)
+        elif _interleaved:
             gate = mm1_out[..., ::2]
             up = mm1_out[..., 1::2]
         else:
             gate, up = mm1_out.chunk(2, dim=-1)
         own_gate_up = mm1_out if _uses_own_apply_gate(self) else None
-        if own_gate_up is None:
+        if own_gate_up is None and not ungated:
             fused_inter = _fused_moe_activation(self, mm1_out, _interleaved)
 
     elif hasattr(self, "w1") and hasattr(self, "w3"):
