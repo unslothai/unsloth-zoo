@@ -26,6 +26,7 @@ import random
 import re
 import sys
 import shutil
+import stat
 import struct
 import tempfile
 import queue as _queue_module
@@ -46,7 +47,7 @@ from packaging.version import Version as _Version
 
 
 from unsloth_zoo.mlx.cce import _get_runtime_cce
-from unsloth_zoo.private_staging import precreate_private_temp
+from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
 from unsloth_zoo.mlx.cce.runtime_cce import _normalize_label_smoothing
 
 
@@ -5342,9 +5343,10 @@ def _processor_accepts_assistant_list_content(processor):
     if cached is not None:
         return not cached
 
+    # "keep_list": see _mark_vlm_image_parts.
     probe = [
-        {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
-        {"role": "assistant", "content": [{"type": "text", "text": "Hello"}]},
+        {"role": "user", "content": [{"type": "text", "text": "Hi", "keep_list": True}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "Hello", "keep_list": True}]},
     ]
     try:
         processor.apply_chat_template(probe, tokenize=False, add_generation_prompt=False)
@@ -5408,7 +5410,8 @@ def _vlm_token_messages(processor, messages):
 
 
 def _mark_vlm_image_parts(messages, image_token):
-    """Copies shallowly, since deepcopy would duplicate the row's PIL images on every render."""
+    """Copies shallowly, since deepcopy would duplicate the row's PIL images on every render.
+    Without keep_list, Unsloth would join the blocks of such a row with line breaks (unsloth#26857)."""
     if not image_token:
         return messages
     marked = []
@@ -5416,7 +5419,7 @@ def _mark_vlm_image_parts(messages, image_token):
         content = message.get("content", "")
         if isinstance(content, list):
             message = {**message, "content": [
-                {"type": "text", "text": image_token}
+                {"type": "text", "text": image_token, "keep_list": True}
                 if isinstance(part, dict) and part.get("type") == "image" else part
                 for part in content
             ]}
@@ -18741,6 +18744,68 @@ def live_state(model):
     return {name: child for name, child in model.state.items() if name not in unread}
 
 
+def _array_names(tree, names=None):
+    """The keys on the way to each array of `tree`, in the order MLX walks it, as one flat list."""
+    names = [] if names is None else names
+    for key, value in tree.items() if isinstance(tree, dict) else enumerate(tree):
+        if isinstance(value, mx.array):
+            names.append(key)
+        elif isinstance(value, (dict, list, tuple)) and value:
+            names.append((key,))
+            _array_names(value, names)
+            names.append(None)
+    return names
+
+
+def compile_step(step, model, inputs, outputs):
+    """`mx.compile` for a step that captures `model`. MLX writes a step's results into `outputs` by position, without a
+    look at their number or names, so a state that gained or lost an array since the trace gets them in wrong places or
+    crashes. Each set of names gets its own trace; one that changes the names while it runs is traced every time."""
+    # The positions Qwen-like models keep from their last forward or generation: dropped, so that they cost no trace.
+    kept = [(module, name) for _, module in (model.named_modules() if isinstance(model, nn.Module) else ())
+            for name in ("_position_ids", "_rope_deltas") if hasattr(module, name)]
+    changes = []  # what each trace that did so added or dropped
+
+    def forget():
+        for module, name in kept:
+            if getattr(module, name, None) is not None:
+                setattr(module, name, None)
+
+    @functools.wraps(step)
+    def traced(*args, **kwargs):
+        before = _array_names(outputs)
+        try:
+            result = step(*args, **kwargs)
+        finally:
+            forget()
+        after = _array_names(outputs)
+        if after != before:
+            changes.append(sorted({str(name) for name in {*before} ^ {*after}}))
+        return result
+
+    def build():  # MLX keeps its traces by function, so each set of names needs its own
+        return mx.compile(functools.wraps(step)(lambda *args, **kwargs: traced(*args, **kwargs)), inputs=inputs, outputs=outputs)
+
+    forget()
+    compiled = {hash(tuple(_array_names(inputs))): build()}
+
+    @functools.wraps(step)
+    def call(*args, **kwargs):
+        forget()
+        names, seen = hash(tuple(_array_names(inputs))), len(changes)
+        if names not in compiled:
+            compiled[names] = build()
+        try:
+            return compiled[names](*args, **kwargs)
+        finally:
+            if len(changes) > seen:
+                del compiled[names]
+                if len(changes) == 3:
+                    warnings.warn(f"Unsloth: the training step adds or drops {', '.join(changes[-1]) or 'arrays'} in the "
+                                  "model's state, so MLX compiles it again every time.", RuntimeWarning, stacklevel=2)
+    return call
+
+
 def refuse_released_vision(model, action, *, whole_model=True) -> None:
     adapter_state = getattr(model, "_unsloth_released_adapter_state", False)
     if getattr(model, "_unsloth_vision_released", False) and (whole_model or adapter_state):
@@ -18756,7 +18821,7 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
         tables = getattr(model, "_unsloth_unread_tables", ())
         read_unread_weights(model)
         if tables:
-            model._unsloth_tables_read_to_save = tables
+            model._unsloth_tables_read_to_save = tables - getattr(model, "_unsloth_unread_tables", frozenset())
 
 
 _SAVED_AT_ONCE = 128 << 20  # bytes
@@ -18843,10 +18908,36 @@ def _save_model_files(path, model, blocks=None):
     model.update(mlx.utils.tree_map(lambda _: mx.array([]), model.parameters()))
     shards, weight_map = make_shards(weights), {}
     weights.clear()
+    # A table still read from the checkpoint may be read from the very file this writes: that one is replaced at the end.
+    unread, replaced = bool(getattr(model, "_unsloth_unread_tables", ())), {}
+    try:
+        current = set(json.loads((path / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"].values())
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        current = set()
+    # Shards of older exports stay in the folder, so the index's files come first.
+    earlier = sorted([*path.glob("model.safetensors"), *path.glob("model-*-of-*.safetensors")],
+                     key=lambda file: (file.name not in current, file.name))
     for index, shard in enumerate(shards):
         file = f"model-{index + 1:05d}-of-{len(shards):05d}.safetensors" if len(shards) > 1 else "model.safetensors"
         weight_map.update(dict.fromkeys(shard, file))
-        _write_safetensors(path / file, shard, blocks)
+        target = path / file
+        if unread and target.exists():
+            replaced[target] = target = target.with_name(f"{target.stem}.tmp{target.suffix}")
+            precreate_private_temp(target, path / file)
+        elif earlier and not target.exists():
+            # Set mode and group before writing, so the weights never land in a default-permission file.
+            precreate_private_temp(target, earlier[0])
+            _inherit_target_permissions(target, earlier[0])
+            keep_mode(target, earlier[0], add=stat.S_IWUSR)
+        try:
+            _write_safetensors(target, shard, blocks)
+        except BaseException:
+            for tmp_file in replaced.values():
+                tmp_file.unlink(missing_ok=True)
+            raise
+    for target, tmp_file in replaced.items():
+        _inherit_target_permissions(tmp_file, target)
+        os.replace(tmp_file, target)
     index = {"metadata": {"total_size": size, "total_parameters": count}, "weight_map": dict(sorted(weight_map.items()))}
     (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))
 
@@ -18862,7 +18953,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
             _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
     finally:
-        if getattr(model, "_unsloth_tables_read_to_save", ()):
+        if getattr(model, "_unsloth_tables_read_to_save", ()) or getattr(model, "_unsloth_unread_tables", ()):
             from .batch_rows import forget_ngram_tables
             forget_ngram_tables(model, path)
         mx.clear_cache()
@@ -18886,12 +18977,15 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         model.update_modules(tree_unflatten(fused_linears))
 
     blocks = {}
+    if getattr(model, "_unsloth_unread_tables", ()):
+        from .batch_rows import rows_to_save
+        blocks = rows_to_save(model, dequantize)
     if dequantize:
         unpacked = _unpack_hadamard_modules(model)
         _dense_quantized_modules_mlx_lm_skips(model)
         blocks = {f"{name}.weight": _quantized_rows(module) for name, module in model.named_modules()
                   if type(module) is nn.QuantizedEmbedding and 2 * module.num_embeddings * module.dims > _SAVED_AT_ONCE
-                  and module.scales.dtype in (mx.float16, mx.bfloat16)}
+                  and module.scales.dtype in (mx.float16, mx.bfloat16)} | blocks
         model = dequantize_model(model)
         # Rewrite what is saved: it may resolve from `model.config` or `model.args`.
         cfg = _get_model_config(model)
@@ -19413,6 +19507,22 @@ def _gguf_shard_family(first_file, produced_files):
     return [f for f in produced_files if shard_stem(f) == stem]
 
 
+_MMPROJ_SUFFIX = re.compile(r"-mmproj(-\d{5}-of-\d{5})?\.gguf$", re.IGNORECASE)
+
+
+def _prefix_mmproj_names(files):
+    """X-mmproj.gguf -> mmproj-X.gguf: LM Studio only pairs a projector whose name starts with mmproj."""
+    renamed = []
+    for path in files:
+        head, name = os.path.split(path)
+        if _MMPROJ_SUFFIX.search(name) and os.path.isfile(path):
+            dst = os.path.join(head, "mmproj-" + _MMPROJ_SUFFIX.sub(r"\1.gguf", name))
+            os.replace(path, dst)
+            path = dst
+        renamed.append(path)
+    return renamed
+
+
 _GGUF_FULL_PRECISION_TYPES = ("bf16", "f16", "f32")
 _GGUF_QUANT_ALIASES = {
     "not_quantized": "bf16",
@@ -19659,7 +19769,7 @@ def save_pretrained_gguf(
         # Only a load that approved remote code lets the converter import auto_map code.
         try:
             with converter_remote_code_guard(loaded_remote_code(model, tokenizer)):
-                produced_files, _ = convert_to_gguf(**kwargs)
+                produced_files, has_mmproj = convert_to_gguf(**kwargs)
         finally:
             if has_local_gguf:
                 if original_pythonpath is None:
@@ -19696,6 +19806,10 @@ def save_pretrained_gguf(
                         continue
                     os.remove(stale)
                     print(f"Unsloth: Removed intermediate {Path(stale).name}")
+
+    if has_mmproj:
+        text_files = _gguf_shard_family(produced_files[0], produced_files)
+        produced_files = text_files + _prefix_mmproj_names([f for f in produced_files if f not in text_files])
 
     # Only files this export wrote, not an earlier export's; push_to_hub_gguf publishes this list.
     written = {os.path.abspath(f) for f in (*produced_files, *final_ggufs) if os.path.isfile(f)}

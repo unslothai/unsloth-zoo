@@ -742,8 +742,16 @@ def _no_host_sync(device):
     return False
 
 
+def _few_rows_pay_on_rocm(device):
+    """RX 9000 and R9700 cards, recorded decode steps: a token of gpt-oss 20B takes half the time, of Gemma 4 26B 26% less.
+    An eager step waits for the CPU instead, and the launch costs it 3%."""
+    if not is_rocm_torch() or not _no_host_sync(device):
+        return False
+    return tuple(torch.cuda.get_device_capability(device.index or 0))[0] == 12
+
+
 def _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
-    """Decode with at most one row per two experts; by default below sm80 only, where tl.dot is FMA."""
+    """Decode with at most one row per two experts: below sm80, where tl.dot is FMA, and see _few_rows_pay_on_rocm."""
     if not (trans_b and 2 * M <= E):
         return False
     mode = os.environ.get("UNSLOTH_GGUF_GROUPED_GEMV", "auto").strip().lower()
@@ -751,7 +759,7 @@ def _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
         return False
     if not _fused_ok(x, ggml_type):
         return False
-    return mode in ("1", "true", "yes", "on") or _fma_dot(x.device)
+    return mode in ("1", "true", "yes", "on") or _fma_dot(x.device) or _few_rows_pay_on_rocm(x.device)
 
 
 def _gemv_grouped_launch(x2, packed, ggml_type, out, counts, M, N, K, E):

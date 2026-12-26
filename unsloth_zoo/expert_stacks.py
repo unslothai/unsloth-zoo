@@ -14,6 +14,7 @@ import torch
 __all__ = ["stack_per_expert_weights"]
 
 _KEY = re.compile(r"(?P<prefix>.+\.experts)\.(?P<expert>\d+)\.(?P<proj>gate_proj|up_proj|down_proj)\.weight")
+_STORED_KEY = re.compile(_KEY.pattern.replace("weight", "q?weight"))  # GPTQ and AWQ: qweight
 _STACKS = {"gate_up_proj": ("gate_proj", "up_proj"), "down_proj": ("down_proj",)}
 _STACK_NAME = re.compile(r"experts\\?\.(gate_up_proj|down_proj)")
 _DTYPES = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "F64": torch.float64}
@@ -152,6 +153,17 @@ def stacked_layout(header, model, other_keys = ()):
             start, stop = header[key]["data_offsets"]
             offset += stop - start
     return out_header, offsets, end
+
+
+def has_single_experts(paths, model):
+    """True if the files at `paths` (packed or not) keep one tensor per expert where `model` has stacks that Transformers would not make."""
+    for path in paths:
+        for key in _header(path)[0]:
+            match = _STORED_KEY.match(key)
+            if match is not None:
+                name = match[0].replace(".qweight", ".weight")
+                return bool(_live_stacks(model)) and not _transformers_stacks_them(model, [name])
+    return False
 
 
 def shards_left_to_the_second_pass(headers, model):
