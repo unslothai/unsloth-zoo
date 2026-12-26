@@ -414,8 +414,6 @@ def test_a_merged_save_holds_a_few_tensors_at_a_time(tmp_path, monkeypatch):
 
 
 def test_merged_files_are_what_mlx_writes(tmp_path):
-    from mlx.utils import tree_flatten
-
     import mlx_lm.utils
 
     from unsloth_zoo.mlx.utils import _save_model_files
