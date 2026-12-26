@@ -278,7 +278,7 @@ def test_doc_flex_retries_after_a_layer_major_cache_miss(patched, monkeypatch, l
     from torch._dynamo.testing import CompileCounter
     from unsloth_zoo import block_swap_layer_major as lm, sparse_attention
 
-    # Exercise the real Dynamo guards and FlexAttention on CPU. Reentrant recompute uses dense CPU backward.
+    # Reentrant recompute uses dense CPU backward.
     monkeypatch.delenv("UNSLOTH_QWEN4_QSA_DOC_FLEX", raising = False)
     monkeypatch.setattr(zoo, "_DOC_FLEX_FAILED", {})
     monkeypatch.setattr(zoo, "QWEN4_QSA_DOC_FLEX_STATS", dict.fromkeys(zoo.QWEN4_QSA_DOC_FLEX_STATS, 0))
