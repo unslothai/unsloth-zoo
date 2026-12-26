@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""NemotronH's packed experts (no gate) give the outputs and gradients of transformers' forward over the decoded ones."""
 
 import pytest
 import torch
@@ -90,7 +89,7 @@ def _lora(model, dtype = torch.float32, stacks = ("up_proj", "down_proj")):
 @pytest.mark.parametrize("lora", (False, True))
 @pytest.mark.parametrize("fmt", sorted(QUANTIZE))
 def test_a_step_is_that_of_the_decoded_experts(fmt, lora, latent, monkeypatch):
-    # A CPU without native bfloat16 computes the experts in float32: compare the products, not bfloat16 rounding.
+    # A CPU without native bfloat16 computes in float32, so compare products, not bf16 rounding.
     monkeypatch.setattr(mu, "moe_compute_dtype", lambda hidden: hidden.dtype)
     packed, dense, width = _pair(fmt, latent)
     if lora:
@@ -145,7 +144,7 @@ def test_every_layer_of_a_chain_runs_packed(compiled, monkeypatch):
     for side in zip(*pairs):
         blocks = [_lora(block) for block in side]
         run = [torch.compile(b, backend = "aot_eager") for b in blocks] if compiled else blocks
-        for _ in range(2):   # the first call also measures that the forward reads the LoRA
+        for _ in range(2):   # the first call warms up; ran holds the second call's forwards
             ran.clear()
             out = hidden
             for block in run:

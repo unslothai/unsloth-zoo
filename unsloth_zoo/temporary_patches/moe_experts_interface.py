@@ -64,7 +64,7 @@ def expert_forward_is_handled(module: nn.Module) -> bool:
 
 
 def runs_packed_ungated_experts(module) -> bool:
-    """Experts without a gate (NemotronH) whose forward comes here, so their stacks may stay packed (NVFP4 / FP8)."""
+    """Ungated experts routed through unsloth's forward: their packed stacks (NVFP4 / FP8) may stay packed."""
     return (
         hasattr(getattr(type(module), "forward", None), "__wrapped__")
         and getattr(module, "has_gate", True) is False

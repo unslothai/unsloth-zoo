@@ -570,7 +570,6 @@ def _packed_loader_installed() -> bool:
 
 
 def _keeps_ungated_experts(module) -> bool:
-    """The experts have no gate (NemotronH) and this unsloth's loader keeps them packed."""
     loader = sys.modules.get("unsloth.models.packed_expert_loader")
     if not hasattr(loader, "_runs_packed"):
         return False
@@ -579,7 +578,7 @@ def _keeps_ungated_experts(module) -> bool:
 
 
 def _transformers_decodes_fp8_rows(model: nn.Module, stack: str) -> bool:
-    """unsloth's loader leaves FP8 with a scale per row to transformers, in 16 bit, where that can join the experts."""
+    """Whether transformers joins FP8 per-row experts in 16 bit, as unsloth's loader leaves them to it."""
     joins = getattr(sys.modules.get("unsloth.models.packed_expert_loader"), "_transformers_joins_experts", None)
     return joins is None or joins(model, stack)
 

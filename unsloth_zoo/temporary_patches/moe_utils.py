@@ -3252,7 +3252,6 @@ def swap_moe_weights_for_call(experts_module, gate_up_proj, down_proj, forward_f
 
 
 def is_ungated_experts(module) -> bool:
-    """Two stacks, up_proj and down_proj, and no gate (NemotronH): down(act(up(x)))."""
     params = module._parameters
     return "up_proj" in params and "down_proj" in params and "gate_proj" not in params
 
@@ -4687,7 +4686,6 @@ def _is_moe_experts_module(module) -> bool:
         if isinstance(param, (nn.Parameter, torch.Tensor)) and param.ndim in (2, 3):
             return True
 
-    # Without a gate only packed stacks take the grouped forward; others keep transformers' own.
     if is_ungated_experts(module):
         return _moe_uses_new_packed_expert_weights(module)
 

@@ -170,7 +170,7 @@ def test_experts_without_a_gate_are_charged_packed_when_the_loader_keeps_them(mo
         model = transformers.NemotronHForCausalLM(config)
     model.config._experts_implementation = "unsloth" if handled else "grouped_mm"
     entries = []
-    for prefix in ("backbone.layers.1", "mtp.layers.1"):   # the prediction layers count from 0 again
+    for prefix in ("backbone.layers.1", "mtp.layers.1"):   # MTP layers count from 0 again
         for e in range(E):
             for proj, (n, k) in (("up_proj", (FF, H)), ("down_proj", (H, FF))):
                 key = f"{prefix}.mixer.experts.{e}.{proj}"
@@ -181,7 +181,7 @@ def test_experts_without_a_gate_are_charged_packed_when_the_loader_keeps_them(mo
                                 (f"{key}.weight_scale_2", "F32", ())]
     quantizer = type("CompressedTensorsHfQuantizer", (), {"quantization_config": None})()
     stacks = planner.packed_expert_stack_bytes(model, quantizer, entries)
-    if not handled or (fmt == "fp8_row" and joins is not False):   # transformers joins the FP8 experts in 16 bit
+    if not handled or (fmt == "fp8_row" and joins is not False):
         return pytest.fail("counted packed") if stacks else None
     codes = E * 2 * FF * H // (1 if fmt == "fp8_row" else 2)
     scales = E * (FF + H) * 4 if fmt == "fp8_row" else E * 2 * FF * H // 16 + E * 2 * 4
