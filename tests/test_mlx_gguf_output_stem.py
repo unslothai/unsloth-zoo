@@ -92,7 +92,6 @@ def test_imatrix_that_the_export_would_overwrite_is_still_refused(monkeypatch, t
 @pytest.mark.parametrize("folder, fails", [("My-Model-7B", False), ("My-Model-7B", True), ("imatrix", False)])
 @pytest.mark.parametrize("push", [False, True])
 def test_the_converter_reads_a_folder_with_the_save_or_repo_name(monkeypatch, tmp_path, folder, fails, push):
-    # llama.cpp writes that folder's name as general.name, which LM Studio and Ollama show.
     import tempfile
     import huggingface_hub
     import test_mlx_save_export_regressions as regressions
