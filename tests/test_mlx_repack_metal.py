@@ -327,8 +327,7 @@ def test_repack_record_layout_places_split_tails_after_the_codes(bits, group_siz
 
 @nax_only
 def test_inline_guard_refines_cancelling_rows_but_not_all_zero_rows(monkeypatch):
-    # A refined output reads as a marker; renaming keeps the marked kernels apart from the real ones.
-    # Only the first simdgroup's share reads nonzero, so the threadgroup's shares add to the marker exactly.
+    # Only the first simdgroup's share is nonzero, so the shares add to the marker exactly.
     kernel = mx.fast.metal_kernel
     monkeypatch.setattr(repack, "_REFINE_PART", repack._REFINE_PART.replace(
         "return float2(simd_shuffle(hi, 0), simd_shuffle(lo, 0));", "return float2(t < 32 ? 4096.0f : 0.0f, 0.0f);"))
@@ -353,9 +352,7 @@ def test_inline_guard_refines_cancelling_rows_but_not_all_zero_rows(monkeypatch)
 @pytest.mark.parametrize("route", [(4, "contiguous"), (8, "interleave")])
 @pytest.mark.parametrize("rows,columns", [(16, 32), (12, 32), (8, 16)])
 def test_inline_guard_refines_every_cancelled_output_exactly(bits, route, rows, columns):
-    # The second half repeats the weights against the negated input, except for a tiny last input group, so every
-    # output cancels to a distinct small value that reads all of that group's codes. An odd half of 65 groups keeps
-    # mirrored groups on different simdgroups, and 130 groups give every simdgroup a share of the refinement.
+    # Outputs cancel; the odd 65-group half keeps mirrored groups on different simdgroups.
     half, n = 65 * 64, 64
     w = mx.random.normal((n, half), key=mx.random.key(bits)).astype(mx.bfloat16)
     stock = tuple(mx.concatenate([a, a], 1) for a in mx.quantize(w, group_size=64, bits=bits))

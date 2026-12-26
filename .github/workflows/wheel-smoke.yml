@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-# Build PyPI wheel + sdist, verify content sanity, import-smoke in a clean venv.
-# Adapted from unsloth's wheel-smoke.yml; zoo's content checks: package present,
-# no tests/ shipped, no stray .pyc, real version string, import smoke succeeds.
+# Adapted from unsloth's wheel-smoke.yml; zoo has its own content checks.
 
 name: Wheel CI
 
@@ -14,26 +12,15 @@ on:
       - 'unsloth_zoo/**'
       - 'unsloth_zoo_downloads/**'
       - 'tests/**'
-      # pyproject declares `readme = "README.md"`, so the build below reads it: deleting
-      # or renaming it fails `python -m build`, and an ordinary edit changes the packaged
-      # metadata. The unfiltered push used to be what caught that after merge.
+      # pyproject declares `readme = "README.md"`.
       - 'README.md'
-      # setuptools.build_meta reads these when present, so adding one changes the build
-      # this job runs while matching nothing else in the list. None exist today, so they
-      # trigger nothing now and only close the case where a packaging file arrives with
-      # no CI attached to it.
       - 'setup.py'
       - 'setup.cfg'
       - 'MANIFEST.in'
       - '.github/workflows/wheel-smoke.yml'
   push:
     branches: [main]
-    # Same list as the pull_request trigger above. The two are one question asked twice
-    # ("could this commit break the wheel"), so an unfiltered push here only differs by
-    # running the job for commits that cannot: a docs-only or workflow-only merge held a
-    # runner for a build whose inputs had not moved. This repo's jobs measured a 143 minute
-    # median queue against 5.7 minutes of work, so post-merge work that cannot change a
-    # verdict is paid for twice -- as the slot it holds, and as the queue behind it.
+    # Same as pull_request: "could this commit break the wheel".
     paths:
       - 'pyproject.toml'
       - 'unsloth_zoo/**'
@@ -47,9 +34,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Latest-only on branches, never on main. Pushes to main land in bursts, so
-  # cancelling superseded runs there throws away the run that would have
-  # reported a regression, and the run that writes the shared caches.
+  # Never cancel on main: its regression report or cache writes get lost.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -134,7 +119,6 @@ jobs:
           python -m venv /tmp/v
           /tmp/v/bin/pip install --upgrade pip
           /tmp/v/bin/pip install dist/unsloth_zoo-*.whl
-          # Read version from dist-info METADATA via importlib.metadata.
           WHEEL_VERSION=$(/tmp/v/bin/python -c "
           from importlib.metadata import version
           print(version('unsloth_zoo'))

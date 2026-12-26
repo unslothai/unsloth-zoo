@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""GRPO text path: prompt tokens sharing the pad id (Qwen <|im_end|>) stay in prompt, since the id
-rule let left_pack_padding drop them; padding comes from TRL's attention mask on disagreement;
-policy sees TRL prompt+completion, loss mask is TRL's completion_mask; composes with EOS sharing
-pad id."""
-
 import os
 import inspect
 from types import SimpleNamespace
@@ -25,7 +20,6 @@ DISTINCT_PAD = 0
 
 
 class _CausalModel(torch.nn.Module):
-    """Hidden state = tanh(running mean of attended embeddings); honours attention_mask and packing."""
 
     def __init__(self, seed = 0):
         super().__init__()
@@ -61,14 +55,13 @@ class _CausalModel(torch.nn.Module):
 
 
 def _batch(pad):
-    # Prompts left padded; EOS inside the prompt is a real chat turn end (TRL's prompt_mask = 1).
+    # Left-padded prompts; an EOS inside a prompt is a real chat turn end with prompt_mask 1.
     prompts = [[pad, pad, 5, EOS, 6, 7], [8, EOS, 9, EOS, 10, 11], [pad, 12, 13, 14, EOS, 15]]
     prompt_mask = [[0, 0, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1], [0, 1, 1, 1, 1, 1]]
     comps = [[16, 17, EOS, pad], [18, 19, 20, 21], [22, EOS, pad, pad]]
     ids = torch.tensor([p + c for p, c in zip(prompts, comps)])
     cmask = torch.tensor([[1, 1, 1, 0], [1, 1, 1, 1], [1, 1, 0, 0]])
     if pad != EOS:
-        # pad != eos: prompt EOS keeps its id, and only real pads are masked.
         prompt_mask = [[int(t != pad) for t in p] for p in prompts]
     att = torch.cat([torch.tensor(prompt_mask), cmask], 1)
     return ids, att, cmask
@@ -110,7 +103,7 @@ def _loss_inputs(trainer, ids, att, cmask, old = None, ref = None, **kwargs):
 
 
 def _intended(ids, att, pad, cmask = None):
-    # TRL's prompt tokens + the completion: TRL's completion_mask when given (EOS kept), else the id rule.
+    # TRL's prompt tokens plus its completion_mask tokens (EOS kept), else the id rule.
     out = []
     for r in range(ids.shape[0]):
         prompt = ids[r, :-KEEP][att[r, :-KEEP].bool()].tolist()
@@ -122,7 +115,6 @@ def _intended(ids, att, pad, cmask = None):
 
 
 def _reference_logps(model, rows):
-    """Unpacked per-row logprob of each completion token, right-aligned per row."""
     out = []
     with torch.no_grad():
         for row in rows:
@@ -143,12 +135,9 @@ def test_prompt_eos_is_seen_and_scored(packing, monkeypatch):
     ids, att, cmask = _batch(EOS)
     model = _CausalModel()
     seen = _loss_inputs(_trainer(EOS, model), ids, att, cmask)
-    # <|im_end|>-style id: pad, every prompt turn end, and the completion EOS (rows 0 and 2).
     intended = _intended(ids, att, EOS, cmask)
     assert model.seen[0] == intended, "the policy forward did not see TRL's prompt + completion"
-    # The loss mask is TRL's completion_mask: same tokens, EOS included.
     assert _at_mask(seen["ids"], seen["mask"]) == _at_mask(ids[:, -KEEP:], cmask)
-    # Completion logps equal an unpacked per-row forward over the intended tokens.
     ref = _reference_logps(model, intended)
     got = _at_mask(seen["new"], seen["mask"])
     for r, row in enumerate(got):
@@ -163,10 +152,9 @@ def test_prompt_real_mask_is_none_without_a_real_pad_id_prompt_token():
     got = rl.grpo_prompt_real_mask(ids, att, KEEP, EOS)
     assert got is not None
     assert torch.equal(got[:, :-KEEP], att[:, :-KEEP].bool())
-    # Completion section: TRL's completion_mask keeps each completion's EOS.
     assert torch.equal(got[:, -KEEP:], att[:, -KEEP:].bool() | (ids[:, -KEEP:] != EOS))
     assert rl.grpo_prompt_real_mask(ids, None, KEEP, EOS) is None
-    # Only when the pad id is an EOS id: an uninformative all-ones mask over real pads changes nothing.
+    # The all-ones mask over real pads is uninformative only when the pad id is an EOS id.
     assert rl.grpo_prompt_real_mask(ids, att, KEEP, EOS, eos_token_ids = {EOS}) is not None
     assert rl.grpo_prompt_real_mask(ids, att, KEEP, EOS, eos_token_ids = {7}) is None
     ids, _att, _ = _batch(DISTINCT_PAD)
@@ -192,7 +180,6 @@ def test_non_eos_pad_inside_completion_is_scored(packing, monkeypatch):
             ids, att, KEEP, DISTINCT_PAD, eos_token_ids = {EOS}, host_read = host_read,
         )
         assert torch.equal(real, att.bool())
-        # Even an uninformative mask must not turn right padding into loss tokens.
         real = rl.grpo_prompt_real_mask(
             ids, torch.ones_like(att), KEEP, DISTINCT_PAD, eos_token_ids = {EOS}, host_read = host_read,
         )
@@ -222,7 +209,6 @@ def test_non_eos_pad_inside_completion_is_scored_with_old_and_ref_logps(packing,
 
 
 class _HostReads:
-    """Counts tensor -> host reads (item / tolist / bool) while active."""
     def __init__(self, monkeypatch):
         self.n = 0
         for name in ("item", "tolist", "__bool__"):
@@ -235,8 +221,7 @@ class _HostReads:
 
 @pytest.mark.parametrize("with_old_ref", [False, True])
 def test_non_eos_pad_check_adds_no_host_read(with_old_ref, monkeypatch):
-    # Distinct pad id: the interior pad check must ride the existing max_left_pad read (or need
-    # none with old / ref logps), so the loss makes exactly as many host reads as before.
+    # The interior pad check must add no host read.
     monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "1")
     ids, att, cmask = _batch(DISTINCT_PAD)
     kw = {}
@@ -302,7 +287,6 @@ def test_old_or_ref_logps_without_the_promise_keep_the_id_layout(monkeypatch):
     assert torch.equal(got["new"], base["new"]) and torch.equal(got["mask"], base["mask"])
     assert model.seen[0] == base_model.seen[0]
 
-    # With the scorer's promise the real-token layout is used with old / ref logps too.
     real = rl.grpo_prompt_real_mask(ids, att, KEEP, EOS)
     width = KEEP + int((~real[:, :-KEEP]).sum(1).max())
     old = torch.zeros(ids.shape[0], width)
@@ -321,21 +305,18 @@ def test_stored_old_logps_keep_the_prompt_layout_on_later_iterations(monkeypatch
     stored = trainer._unsloth_grpo_stored_old_logps
     assert stored._unsloth_grpo_prompt_from_mask is True
     assert not getattr(trainer, "_unsloth_grpo_logps_prompt_from_mask", False)
-    # The next num_iterations pass gets them back as old_logps and keeps the same layout.
     trainer.model = _CausalModel()
     again = _loss_inputs(trainer, ids, att, cmask, old = stored)
     assert trainer.model.seen[0] == _intended(ids, att, EOS, cmask)
     assert _at_mask(again["ids"], again["mask"]) == _at_mask(ids[:, -KEEP:], cmask)
     assert torch.equal(again["new"], stored)
-    # An unmarked copy (external old logps) keeps the previous layout.
     trainer.model = _CausalModel()
     _loss_inputs(trainer, ids, att, cmask, old = stored.clone())
     assert trainer.model.seen[0] != _intended(ids, att, EOS)
 
 
 def _multi_turn_batch(pad):
-    # Tool-calling completions: assistant turn, EOS, tool result (tool_mask 0), EOS, assistant turn, EOS.
-    # TRL's completion_mask is 1 over every sampled and tool token; the inner EOS tokens are real.
+    # TRL's completion_mask covers sampled and tool tokens, inner EOS included; tool_mask is 0 on tool results.
     prompts = [[pad, pad, 5, EOS, 6, 7], [8, EOS, 9, EOS, 10, 11]]
     prompt_mask = [[0, 0, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1]]
     comps = [[16, EOS, 3, 4, EOS, 17, EOS, pad], [18, 19, EOS, 3, EOS, 20, EOS, pad]]
@@ -349,7 +330,6 @@ def _multi_turn_batch(pad):
 @pytest.mark.parametrize("packing", [True, False])
 @pytest.mark.parametrize("beta", [0.0, 0.04])
 def test_multi_turn_inner_eos_stays_in_place(packing, beta, monkeypatch):
-    # pad == eos == the turn end: the EOS tokens inside a multi-turn completion are real tokens TRL trains on.
     monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "1" if packing else "0")
     ids, att, cmask, tool = _multi_turn_batch(EOS)
     keep = ids.shape[1] - 6
@@ -378,10 +358,8 @@ def test_multi_turn_inner_eos_stays_in_place(packing, beta, monkeypatch):
     monkeypatch.setattr(fg, "GRPO_FWD_GRAD", False)
     rl.grpo_accumulated_loss(trainer, ids, att, keep, cmask, torch.zeros(ids.shape[0]), old, ref,
                              loss_type = "dapo", num_items_in_batch = int((cmask * tool).sum()), tool_mask = tool)
-    # The forward sees TRL's tokens in order: prompt turn ends and every completion EOS.
     intended = [ids[r][att[r].bool()].tolist() for r in range(ids.shape[0])]
     assert model.seen[0] == intended
-    # The loss trains on exactly TRL's completion_mask * tool_mask tokens, in order.
     want = [ids[r, -keep:][(cmask[r] * tool[r]).bool()].tolist() for r in range(ids.shape[0])]
     assert _at_mask(seen["ids"], seen["mask"]) == want
     ref_lp = _reference_logps(model, intended)

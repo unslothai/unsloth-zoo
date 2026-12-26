@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A checkpoint entered with grad off runs the block directly (no Function, saved inputs, offload slot or counter step)."""
 
 import pytest
 import torch
@@ -96,7 +81,7 @@ def test_grad_on_still_checkpoints(gc_module, monkeypatch, shim):
 
 
 def test_grad_off_scopes_out_routing_frame(gc_module):
-    """As the checkpoint's own first pass: an outer frame is not visible inside the block."""
+    """As in the checkpoint's first pass, the block must not see an outer frame."""
     seen = []
 
     def block(hidden):
@@ -109,7 +94,6 @@ def test_grad_off_scopes_out_routing_frame(gc_module):
 
 
 def test_torch_reentrant_checkpoint_routed_to_unsloth_function(gc_module, monkeypatch):
-    """A pre-bound torch checkpoint reaches UnslothCheckpointFunction via CheckpointFunction: grad off runs directly."""
     pristine = getattr(torch.utils.checkpoint, "_unsloth_pristine_checkpoint", None)
     if pristine is None:
         pristine = torch.utils.checkpoint.checkpoint

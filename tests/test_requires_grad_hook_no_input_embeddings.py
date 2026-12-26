@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Towers whose `get_input_embeddings` raises NotImplementedError take the pre-forward hook quietly."""
 
 import logging
 
@@ -86,7 +71,7 @@ def test_unexpected_failure_still_warns(caplog):
 
 
 def test_a_failed_registration_still_warns_and_hooks_the_tower(caplog, monkeypatch):
-    # Raised while registering, not by the getter: warn, and hook the tower, not the embedding.
+    # Raised while registering, not by the getter.
     class _Embedding(nn.Linear):
         def register_forward_hook(self, *args, **kwargs):
             raise NotImplementedError("cannot hook this embedding")

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Eager mHC mixer saves bf16, not FP32; unsloth_mhc_projection reruns norm and fn in backward."""
 
 import importlib
 import textwrap
@@ -53,7 +38,6 @@ def _mixer(model_type, cls_name, config_type):
     modeling = _modeling(model_type)
     cls = getattr(modeling, cls_name, None)
     if cls is None:
-        # Skip because this transformers predates the mixer class (capability check, not a layout check).
         pytest.skip(f"transformers has no {cls_name}")
     config = transformers.AutoConfig.for_model(config_type, hidden_size = 64, hc_mult = 4, hc_sinkhorn_iters = 20)
     torch.manual_seed(0)
@@ -91,7 +75,6 @@ def test_registry_rewrite_applies_and_keeps_the_sinkhorn_rewrite(model_type, cls
     if cls_name not in MODULE_FORWARD_EAGER_REWRITES.get(model_type, {}):
         pytest.fail(f"{cls_name} missing from MODULE_FORWARD_EAGER_REWRITES")
     if getattr(modeling, cls_name, None) is None:
-        # Skip because this transformers predates the mixer class (capability check, not a layout check).
         pytest.skip(f"transformers has no {cls_name}")
     # A transformers layout no rewrite matches must fail here, not skip.
     source = module_forward_eager_rewrites(modeling, model_type).get(cls_name)

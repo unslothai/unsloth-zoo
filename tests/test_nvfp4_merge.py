@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""16bit merge of a compressed-tensors NVFP4 (and mixed NVFP4 + FP8) base: weight_packed is dequantized, LoRA folded in."""
 from __future__ import annotations
 
 import json
@@ -118,7 +104,7 @@ def test_mixed_nvfp4_and_fp8_merge_with_lora(tmp_path):
     lora["model.layers.0.self_attn.q_proj"] = _FakeLoraStats(lora_A=A2, lora_B=B2, alpha=1.0)
     count, out = _merge(tmp_path, [shard], lora, [shard.name])
     assert count == 2
-    # The Step-7 sanity check counts LoRAs backed by the merged keys; a NVFP4 layer must count once.
+    # An NVFP4 layer must count once in the Step-7 LoRA count.
     from unsloth_zoo.saving_utils import _count_backed_lora_modules
     assert _count_backed_lora_modules(lora, _merge.seen, "Qwen3ForCausalLM", False) == 2
     assert set(out) == {"model.layers.0.mlp.gate_proj.weight", "model.layers.0.self_attn.q_proj.weight", "model.norm.weight"}
@@ -155,7 +141,6 @@ def test_nvfp4_checkpoints_are_detected_for_dequant(tmp_path, fmt):
 
 @pytest.mark.parametrize("global_shape", [(1,), (3,), (3, 1)])
 def test_fused_expert_nvfp4_merges_per_expert(tmp_path, global_shape):
-    # 3-D (E, rows, cols/2) weight_packed merges per expert; global scales and LoRA optional.
     from unsloth_zoo.saving_utils import _nvfp4_dequantize
 
     experts = [_nvfp4(32, 64, seed) for seed in range(3)]
@@ -190,7 +175,7 @@ def test_non_nvfp4_packed_weights_are_refused():
     from unsloth_zoo.saving_utils import _nvfp4_dequantize
 
     packed, scale, gs = _nvfp4(32, 64, 0)
-    # int4 pack-quantized: int32 packs and a bf16 group scale under the same weight_packed name.
+    # int4 packs use the same weight_packed name.
     with pytest.raises(RuntimeError, match="is not NVFP4"):
         _nvfp4_dequantize(torch.zeros(32, 8, dtype=torch.int32), torch.ones(32, 1, dtype=torch.bfloat16), gs)
     # A (N, 1) scale against a (1, N) packed row would broadcast to (1, N, 2N) instead of failing.
@@ -223,7 +208,6 @@ def test_modules_to_save_on_an_nvfp4_layer_is_not_seeded_twice(tmp_path):
     keys = {"model.layers.0.mlp.gate_proj.weight_packed", "model.layers.0.mlp.gate_proj.weight_scale"}
     assert _unbacked_trained_tensors(lora, keys, "Qwen3ForCausalLM") == {}
 
-    # The rewrite then writes the trained weight under <base>.weight.
     packed, scale, gs = _nvfp4(32, 64, 0)
     shard = tmp_path / "model.safetensors"
     save_file({

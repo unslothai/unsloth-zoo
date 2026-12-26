@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Card memory to ordinary RAM through one small page-locked buffer.
-
-The card fills some parts while others are emptied into a file (`Parts`) or into RAM (`to_ram`), by a few threads of our
-own: with torch's, on a busy machine with many cores, every part would wait for the slowest."""
+"""Copies card memory to RAM through a small page-locked buffer; own threads, as torch's wait for the slowest."""
 
 import os
 import threading
@@ -43,7 +27,7 @@ _BUFFER = None  # (page-locked bytes, registration, threads), or False once refu
 
 @contextmanager
 def fast_copies_to_ram():
-    """The shared buffer may be used inside: made at the first large copy, freed by the last user."""
+    """The shared buffer is made at the first large copy and freed by the last user."""
     global _USERS, _BUFFER
     with _LOCK:
         _USERS += 1
@@ -84,8 +68,7 @@ def _lock_pages():
 
 
 def _fill(src, pages, event):
-    """(offset, part, done) for every part of the bytes `src`, in order. A part is filled again when the next but
-    `_PARTS` is asked for: until then its user must be finished with it."""
+    """Yields (offset, part, done); a part is refilled `_PARTS` parts later, so its user must be finished by then."""
     size = pages.numel() // _PARTS
     for i, start in enumerate(range(0, src.numel(), size)):
         piece = src[start:start + size]
@@ -97,7 +80,6 @@ def _fill(src, pages, event):
 
 
 def _copy_in_parts(out, src, held, event):
-    """Bytes of `src` into `out`, each part by one thread."""
     pages, _, threads = held
     out, working = out.numpy(), []
 
@@ -130,7 +112,7 @@ def _takes_the_buffer(t):
 
 
 class Parts:
-    """The bytes of a contiguous tensor for a file: (offset, numpy bytes) in order, each valid until the next one."""
+    """Yields (offset, numpy bytes) in order, each valid only until the next one."""
 
     def __init__(self, t):
         self.t = t.detach()
@@ -165,7 +147,7 @@ class Parts:
 
 
 def to_ram(t, out = None):
-    """`t` in ordinary RAM (in `out` when given): `t.to("cpu")` or `out.copy_(t)`, faster where that is possible."""
+    """`t` in ordinary RAM (in `out` when given), through the shared buffer where possible."""
     def plain():
         return t.to("cpu") if out is None else out.copy_(t)
     if (not _takes_the_buffer(t)
@@ -188,7 +170,7 @@ def to_ram(t, out = None):
 
 
 class _MovesThroughBuffer(TorchDispatchMode):
-    """Every `.to("cpu")` below it takes `to_ram`: quantized parameters rebuild themselves around that call."""
+    """Quantized parameters rebuild themselves around `.to("cpu")`, so that call is redirected to `to_ram`."""
 
     def __torch_dispatch__(self, func, types, args = (), kwargs = None):
         kwargs = kwargs or {}
@@ -205,7 +187,6 @@ class _MovesThroughBuffer(TorchDispatchMode):
 
 
 def model_to_ram(model):
-    """`model.to("cpu")`."""
     with fast_copies_to_ram():
         if _buffer() is None:
             return model.to("cpu")

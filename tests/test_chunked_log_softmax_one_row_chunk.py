@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A trainable head needs correct gradients when a chunk holds one row (49 tokens in 16 chunks: 12 of 4, then 1);
-inductor mis-lowered it to illegal access or wrong grads; one process per case since the CUDA context is poisoned."""
+"""One process per case: a failure poisons the CUDA context."""
 import json
 import subprocess
 import sys
@@ -61,7 +47,7 @@ CHILD = textwrap.dedent(
 @pytest.mark.parametrize(
     "rows, head_grad, cap",
     [(rows, head_grad, 0) for rows in (8, 13, 17, 24, 25, 49) for head_grad in (True, False)]
-    # A row cap: the one-row tail is re-split with the chunk before it (49 / 2, 100 / 3).
+    # A row cap re-splits the one-row tail with the chunk before it.
     + [(49, True, 2), (100, True, 3)],
 )
 def test_one_row_chunk_matches_eager(rows, head_grad, cap):

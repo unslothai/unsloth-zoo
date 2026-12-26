@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fast_inference on compressed-tensors NVFP4: W4A16 vLLM config and shared compressed-tensors tensors."""
 
 import copy
 import sys
@@ -84,7 +69,6 @@ def test_nothing_to_rewrite(monkeypatch, config):
 def test_nvfp4_group_detection():
     assert list(vu._ct_nvfp4_groups(_ct_config())) == ["group_0"]
     assert vu._ct_nvfp4_groups(_ct_config(weights = FP8_WEIGHTS)) == {}
-    # A QuantizationConfig object (not a dict) is read through to_dict().
     obj = SimpleNamespace(quantization_config = SimpleNamespace(to_dict = lambda: _ct_config().quantization_config))
     assert list(vu._ct_nvfp4_groups(obj)) == ["group_0"]
     assert not vu._is_ct_nvfp4_args(_nvfp4_args(group_size = 32))
@@ -177,7 +161,7 @@ def test_load_hook_keeps_copies_only_while_flagged(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm.model_executor.parameter",
                         types.SimpleNamespace(PerTensorScaleParameter = PerTensorScaleParameter))
     assert vu._patch_vllm_nvfp4_keep_compressed_tensors_weights()
-    assert vu._patch_vllm_nvfp4_keep_compressed_tensors_weights()  # idempotent
+    assert vu._patch_vllm_nvfp4_keep_compressed_tensors_weights()
     assert CompressedTensorsW4A4Fp4.process_weights_after_loading._unsloth_keeps_ct_weights
 
     def load(scheme):
@@ -194,19 +178,16 @@ def test_load_hook_keeps_copies_only_while_flagged(monkeypatch):
     monkeypatch.setattr(vu, "_UNSLOTH_KEEP_NVFP4_CT_WEIGHTS", True)
     monkeypatch.setattr(vu, "_UNSLOTH_NVFP4_DROP_INPUT_SCALES", True)
     kept, registered = load(CompressedTensorsW4A4Fp4(use_a16 = True))
-    # The checkpoint's input_global_scale had a place to load into, then it is gone.
     assert registered and not hasattr(kept, "input_global_scale")
     packed, scale, glob = kept._unsloth_nvfp4_ct
     assert torch.all(packed == 7) and glob.tolist() == [4.0, 2.0]  # the pre-conversion values
     assert torch.all(kept.weight_packed == 0)
-    # W4A4 (kill switch) keeps its own input scales untouched.
     w4a4, registered = load(CompressedTensorsW4A4Fp4(use_a16 = False))
     assert not registered and torch.equal(w4a4.input_global_scale, torch.ones(2))
 
 
 def test_return_args_skips_the_in_process_nvfp4_rewrite():
-    # return_args hands the args to a separate `vllm serve` and use_async spawns the engine core, where the input_global_scale hook is not installed:
-    # the A16 rewrite and its load flags must only apply to engines built in this process.
+    # return_args and use_async engines lack the input_global_scale hook, so no A16 rewrite there.
     import inspect
     from unsloth_zoo import vllm_utils
     source = inspect.getsource(vllm_utils.load_vllm)

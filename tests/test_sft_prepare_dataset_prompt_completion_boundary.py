@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A prompt ending in whitespace merges into the completion's first token; the completion must start where the tokenizations diverge.
-GPT-OSS deletes the analysis of tool-calling turns once a final answer follows; those spans are skipped so tool history stays masked."""
 
 import pytest
 from datasets import Dataset, IterableDataset
@@ -30,24 +14,21 @@ from unsloth_zoo.dataset_utils import _prompt_completion_boundary, sft_prepare_d
 
 @pytest.fixture(autouse = True)
 def _keep_completion_mask(monkeypatch):
-    # Keep completion_mask rather than folding it into labels, which depends on the installed TRL.
     monkeypatch.setattr(dataset_utils, "trl_collator_applies_masks", lambda: True)
 
 
-# Qwen2 / Qwen3 pre-tokenizer: a leading space stays attached to the following letters.
+# A leading space stays attached to the following letters in this pre-tokenizer.
 QWEN2_SPLIT = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*"
     r"|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
 EOS = "<|im_end|>"
-# ChatML without trimming, like Qwen2.5 / Typhoon 2.5: the generation prompt ends in "\n".
 CHATML = (
     "{% for m in messages %}{{ '<|im_start|>' + m['role'] + '\\n' + m['content'] + '<|im_end|>\\n' }}{% endfor %}"
     "{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}"
 )
 
 ROWS = [
-    # The prompt's trailing space merges with the answer: " two", " สอง".
     {"prompt": "Question: one plus one? Answer: ", "completion": "two"},
     {"prompt": "คำถาม: หนึ่งบวกหนึ่ง คำตอบ: ", "completion": "สอง"},
     {"prompt": "Question: one plus one? Answer:", "completion": " two"},
@@ -124,7 +105,7 @@ def test_boundary_unchanged_when_prompt_is_a_prefix():
 
 
 def test_boundary_is_where_tokenizations_diverge():
-    # [.., 7] is the prompt's lone trailing space; [.., 9] is " two" in the joined ids.
+    # 7 is a lone trailing space; 9 is " two".
     assert _prompt_completion_boundary([1, 2, 7], [1, 2, 9, 5]) == 2
     assert _prompt_completion_boundary([1, 2, 7], [3, 9]) == 0
 
@@ -141,13 +122,10 @@ def test_conversational_rows_keep_the_answer_and_mask_the_prompt(tokenizer):
 
 
 def test_boundary_skips_spans_the_template_deleted_from_the_prompt():
-    # The prompt alone renders [8, 9] that the joined ids drop; the rest of the prompt still follows.
     assert _prompt_completion_boundary([1, 2, 8, 9, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6, 7, 8]) == 6
-    # Two deleted spans (two tool-calling turns): [8] and [9, 9].
     assert _prompt_completion_boundary(
         [1, 2, 8, 3, 4, 5, 6, 9, 9, 10, 11, 12, 13, 14], [1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 20],
     ) == 11
-    # A deleted span, then the prompt's last token merges with the completion.
     assert _prompt_completion_boundary([1, 2, 8, 9, 3, 4, 5, 6, 7], [1, 2, 3, 4, 5, 6, 10, 11]) == 6
     assert _prompt_completion_boundary(
         [21, 28, 22, 12, 19, 2, 8, 20, 10, 11, 34, 2, 3, 1, 11, 38, 14, 4, 2, 3, 1],
@@ -174,24 +152,18 @@ def test_boundary_skips_spans_the_template_deleted_from_the_prompt():
 
 
 def test_boundary_keeps_the_divergence_for_prompt_only_closing_tokens():
-    # Gemma 4's "<turn|>\n" at the end of the prompt only.
     assert _prompt_completion_boundary([1, 2, 8, 9], [1, 2, 5, 6]) == 2
-    # A completion starting with the prompt's last token is not a deleted span.
     assert _prompt_completion_boundary([1, 2, 8, 9], [1, 2, 9, 6]) == 2
-    # DeepSeek-R1: the prompt ends "<think>", "\n", the joined ids drop "<think>"; the completion's "\n" stays trained.
+    # DeepSeek-R1: the joined ids drop "<think>"; the completion's " " stays trained.
     assert _prompt_completion_boundary([1, 2, 30, 31, 32, 33, 40, 41], [1, 2, 30, 31, 32, 33, 41, 50, 60]) == 6
 
 
 def test_boundary_starts_after_the_prompt_tail_when_it_cannot_line_up():
-    # [8, 8] became [9, 9] and the prompt's last ids reappear later: start after them.
     assert _prompt_completion_boundary([1, 2, 8, 8, 3, 4, 5, 6], [1, 2, 9, 9, 3, 4, 5, 6, 20]) == 8
-    # Deleted spans too close together to anchor: the answer [20, 21] is still trained whole.
     assert _prompt_completion_boundary([1, 2, 8, 3, 4, 9, 10, 5, 6, 7, 11], [1, 2, 3, 4, 5, 6, 7, 11, 20, 21]) == 8
-    # Mistral v0.3: the joined ids drop the system text [30, 31, 32] and "Cap" "ital" becomes "▁Capital" [41].
+    # Mistral v0.3: joined ids drop the system text and merge "Cap" "ital" into one token.
     assert _prompt_completion_boundary([1, 2, 30, 31, 32, 40, 42, 5, 6, 7, 9], [1, 2, 41, 5, 6, 7, 9, 50, 51]) == 7
-    # A completion that echoes the prompt's last ids [5, 6, 7, 9] stays trained.
     assert _prompt_completion_boundary([1, 2, 30, 31, 32, 40, 42, 5, 6, 7, 9], [1, 2, 41, 5, 6, 7, 9, 5, 6, 7, 9, 50]) == 7
-    # An echo after a repeated tail id still loses to the match within the prompt's length.
     assert _prompt_completion_boundary([1, 2, 3, 8, 5, 6, 7, 8], [10, 5, 6, 7, 8, 5, 6, 7, 8, 99]) == 5
     assert _prompt_completion_boundary(
         [1, 7, 3, 10, 10, 11, 2, 3, 1, 4, 3, 16, 2, 3, 1, 5, 3, 15, 2, 3, 1, 5, 3],
@@ -200,7 +172,6 @@ def test_boundary_starts_after_the_prompt_tail_when_it_cannot_line_up():
     assert _prompt_completion_boundary(
         [1, 2, 3, 50, 51, 52, 53, 4, 50, 51, 52, 53], [1, 2, 30, 31, 50, 51, 52, 53, 4, 50, 51, 52, 53, 99],
     ) == 13
-    # An earlier turn ending like the prompt [11, 5, 6, 7, 9] is not taken for the prompt's end.
     assert _prompt_completion_boundary([1, 2, 30, 31, 3, 5, 6, 7, 9, 4, 8, 12, 5, 6, 7, 9], [1, 2, 33, 3, 5, 6, 7, 9, 4, 8, 12, 5, 6, 7, 9, 50]) == 15
     assert _prompt_completion_boundary([1, 8, 9] + [0] * 8000 + [1] * 8000, [1] + [0] * 8000 + [2]) == 8001
     assert _prompt_completion_boundary([1] + [0] * 10000, [2] + [0] * 10000 + [9]) == 10001
@@ -239,7 +210,7 @@ GPT_OSS_ANSWER = "The instrument read 92 degrees Celsius at noon."
 
 
 def _gpt_oss_row(*turns, field = "content"):
-    # chat_template.jinja drops "content" / "thinking" of tool-calling turns before a final answer.
+    # GPT-OSS's template drops content/thinking of tool-calling turns before a final answer.
     prompt = [{"role": "user", "content": "What did the meter read at noon?"}]
     for text, name, result in turns:
         call = {"type": "function", "function": {"name": name, "arguments": {}}}
@@ -250,7 +221,7 @@ def _gpt_oss_row(*turns, field = "content"):
 
 
 GPT_OSS_ROWS = {
-    # Rebuilt from the row described on unslothai/unsloth-zoo#2402 (its user question was not posted).
+    # Rebuilt from unslothai/unsloth-zoo#2402.
     "one_tool_call": _gpt_oss_row(("Read it.", "read_meter", "METER_RESULT_176208")),
     "two_tool_calls": _gpt_oss_row(
         ("Read it.", "read_meter", "METER_RESULT_176208"), ("Check units.", "read_units", "UNITS_RESULT_2"),
@@ -324,7 +295,6 @@ def test_gpt_oss_tool_history_stays_masked(gpt_oss_tokenizer, monkeypatch, name,
 
 @pytest.mark.parametrize("streaming", [False, True], ids = ["batched", "row_by_row"])
 def test_gpt_oss_tool_history_stays_masked_with_keep_end(gpt_oss_tokenizer, monkeypatch, streaming):
-    # The boundary is found on the full row, then keep_end cuts every column alike.
     tok, example = gpt_oss_tokenizer, GPT_OSS_ROWS["two_tool_calls"]
     full, _ = _gpt_oss_trained(tok, example, monkeypatch, streaming)
     ids, trained = _gpt_oss_trained(tok, example, monkeypatch, streaming, max_length = 96, truncation_mode = "keep_end")
@@ -335,7 +305,6 @@ def test_gpt_oss_tool_history_stays_masked_with_keep_end(gpt_oss_tokenizer, monk
 
 
 def test_plain_string_rows_keep_the_first_divergence(tokenizer, monkeypatch, tmp_path):
-    # No template to realign: a prompt tail re-found inside the answer must not mask answer ids.
     assert _prompt_completion_boundary([1, 2, 3, 4, 5, 6], [1, 2, 9, 3, 4, 5, 6, 10], realign = False) == 2
     assert _prompt_completion_boundary([1, 2, 3, 4, 5, 6], [1, 2, 9, 3, 4, 5, 6, 10]) == 7
     log = tmp_path / "realign.txt"  # map() may run in worker processes
@@ -353,9 +322,7 @@ def test_plain_string_rows_keep_the_first_divergence(tokenizer, monkeypatch, tmp
 
 def test_boundary_on_long_rows_crosses_the_chunked_compare():
     head, kept, tail = list(range(100, 400)), list(range(1000, 1300)), list(range(2000, 2200))
-    # 300 shared ids, a deleted 70-id span, 300 + 200 ids that line up again, then the answer.
     assert _prompt_completion_boundary(head + list(range(500, 570)) + kept + tail, head + kept + tail + [7, 8]) == 800
-    # Rewritten (not deleted) span: the long prompt tail is found again and the answer starts after it.
     assert _prompt_completion_boundary(head + [1, 2, 3, 4, 5] + kept, head + [6, 6] + kept + [7]) == 602
 
 
@@ -363,6 +330,5 @@ def test_boundary_stays_linear_on_repetitive_rewritten_prompts():
     import time
     n = 32000
     start = time.perf_counter()
-    # Rewritten first id, then a run whose last 4 ids occur at every offset of pc_ids.
     assert _prompt_completion_boundary([1] + [0] * n, [2] + [0] * n + [3]) == n + 1
     assert time.perf_counter() - start < 5, "tail scoring went quadratic"

@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""merged_16bit of an NVIDIA ModelOpt FP8 checkpoint laid out as nvidia/Llama-3.1-8B-Instruct-FP8: per tensor scales, KV
-cache scales in another shard than their projection, and the format declared only in hf_quant_config.json."""
+"""Mimics nvidia/Llama-3.1-8B-Instruct-FP8: format declared only in hf_quant_config.json."""
 from __future__ import annotations
 
 import json
@@ -38,7 +24,7 @@ _SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors
 
 
 def _checkpoint(root, spec, standalone, kv_on_parent):
-    """(FP8 folder, {key: decoded bf16 tensor}, folder holding that decoded checkpoint)."""
+    """Returns (FP8 folder, {key: decoded bf16 tensor}, decoded checkpoint folder)."""
     plain, packed, decoded_dir = (os.path.join(root, n) for n in ("plain", "tiny-FP8", "decoded"))
     H.set_offline_cpu_env()
     H.build_and_save_base(spec, plain, dtype = torch.bfloat16)
@@ -116,7 +102,7 @@ def test_only_16bit_weights_are_left(standalone, kv_on_parent, in_place, tmp_pat
     peft = _lora_on(spec, packed, decoded_dir, monkeypatch)
     adapted = H.extract_adapted(peft)
     out = packed if in_place else str(tmp_path / "out")
-    if not in_place:  # an earlier copy of the quantized checkpoint
+    if not in_place:
         os.makedirs(out)
         shutil.copy(os.path.join(packed, "hf_quant_config.json"), out)
     H.run_merge(peft, packed, out, save_dtype = torch.bfloat16)

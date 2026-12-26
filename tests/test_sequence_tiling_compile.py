@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import copy
 import functools
@@ -33,8 +20,7 @@ from unsloth_zoo.tiling_registry import _bucket  # noqa: E402
 TILE_ROWS = 1024
 SEQS = [1000, 1024, 1500, 2048, 3000, 4096, 5000, 8192, 12000, 16384, 20000, 32768]
 N_BUCKETS = len({_bucket(s, TILE_ROWS) for s in SEQS})
-# Inductor builds C++ for every bucket, up to 32 tiles at 32768 rows: minutes per test on a CPU runner. Its
-# recompile, break and hop counts come from the same Dynamo graph as aot_eager's, which sweeps all of SEQS.
+# Inductor is slow per bucket on CPU; aot_eager sweeps all SEQS.
 INDUCTOR_SEQS = SEQS[:6]
 
 

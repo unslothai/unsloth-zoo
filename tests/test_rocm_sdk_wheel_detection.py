@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""AMD SDK / Radeon wheels (torch 2.11.0+rocm7.14.0 from repo.amd.com) leave torch.version.hip
-unset and carry the ROCm tag only in torch.__version__. Every ROCm gate in the files below
-must still see ROCm there. CPU only: the SDK wheel is faked."""
+"""aten::mm.dtype is used on CUDA only."""
 
 import ast
 import json
@@ -101,7 +86,7 @@ def test_flex_static_and_fp32_out_gemm_gates_see_an_sdk_wheel(sdk_wheel, monkeyp
     assert moe_utils._mm_fp32_out_ok(grad) is False
     assert moe_utils._unsloth_triton_beats_loop() is True
 
-    # The fp32-out GEMM is skipped, so its per-device verdict is never written.
+    # aten::mm.dtype is used on CUDA only.
     monkeypatch.setattr(preference_loss, "_MM_OUT_DTYPE_OK", {})
     hidden, weight = torch.randn(2, 4, dtype = torch.bfloat16), torch.randn(3, 4, dtype = torch.bfloat16)
     preference_loss._linear_float32(hidden, weight, None)
@@ -147,7 +132,7 @@ def _import_flags(local_tag):
 
 
 def test_import_time_rocm_flags_on_an_sdk_wheel():
-    # aten::mm.dtype (float32-out 16-bit GEMM) is used on CUDA only, so it is on for a CUDA build whose torch has it.
+    # aten::mm.dtype is used on CUDA only.
     mm_dtype_op = hasattr(torch.ops.aten, "mm") and hasattr(torch.ops.aten.mm, "dtype")
     assert _import_flags("+rocm7.14.0") == {
         "fp32_out_gemm": False, "mm_out_dtype": False, "hip_tiles": True, "is_hip": True, "bwd_rows": 1024,
@@ -159,8 +144,7 @@ def test_import_time_rocm_flags_on_an_sdk_wheel():
     }
 
 
-# Files whose ROCm gates go through is_rocm_torch; a raw torch.version.hip read here is a regression.
-# Every non-vendored @triton.jit file is listed (test_every_kernel_file_is_guarded keeps it that way).
+# ROCm gates in these files use is_rocm_torch; every non-vendored @triton.jit file is listed.
 _GUARDED = (
     "unsloth_zoo/block_swap_codec.py",
     "unsloth_zoo/block_swap_disk.py",
@@ -243,7 +227,6 @@ def _score_centering_head_mode(monkeypatch):
     monkeypatch.delenv("UNSLOTH_VLLM_FP32_LM_HEAD", raising = False)
     monkeypatch.delenv("UNSLOTH_LOGPROB_FP32_LOGITS", raising = False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    # A 16-bit CUDA head on CPU: the auto default's scope, and no float32-out GEMM (as on every ROCm build).
     monkeypatch.setattr(chunked_logprob, "fp32_lm_head_auto_ok", lambda weight: True)
     monkeypatch.setattr(chunked_logprob, "fp32_out_linear_ok", lambda weight: False)
     head = torch.zeros(4, 3, dtype = torch.bfloat16)
@@ -253,7 +236,6 @@ def _score_centering_head_mode(monkeypatch):
 
 @pytest.mark.skipif(not hasattr(torch.ops.aten.mm, "dtype"), reason = "the fp32 default needs aten::mm.dtype")
 def test_score_centering_sdk_wheel_keeps_the_head_dtype(sdk_wheel, monkeypatch):
-    # A raw torch.version.hip read took the fp32 CUDA default here, copying the whole head to float32 per call.
     mode, weight = _score_centering_head_mode(monkeypatch)
     assert mode == "plain" and weight.dtype == torch.bfloat16
 
@@ -281,7 +263,7 @@ def test_truncated_support_auto_stays_on_for_a_cuda_wheel(cuda_wheel, monkeypatc
 @pytest.mark.skipif(not hasattr(torch.ops.aten.mm, "dtype"), reason = "the fp32 default needs aten::mm.dtype")
 @pytest.mark.parametrize("wheel, want", [("sdk_wheel", False), ("cuda_wheel", True)])
 def test_grpo_scorer_fp32_defaults_agree_with_score_centering(wheel, want, request, monkeypatch):
-    # Old / new logps and score centering must project the head in the same precision on every wheel.
+    # Old/new logps and score centering must project the head in the same precision.
     import inspect as _inspect
     from unsloth_zoo import rl_replacements
 
@@ -290,7 +272,7 @@ def test_grpo_scorer_fp32_defaults_agree_with_score_centering(wheel, want, reque
     monkeypatch.delenv("UNSLOTH_LOGPROB_FP32_LOGITS", raising = False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     assert rl_replacements.grpo_fp32_lm_head_default(None) is want
-    # The scorers' defaults are evaluated wherever the source is copied (the compiled trainer), with no is_rocm_torch.
+    # Scorer defaults are evaluated where the source is copied (compiled trainer), without is_rocm_torch.
     for fn in (
         rl_replacements.chunked_hidden_states_selective_log_softmax,
         rl_replacements.chunked_hidden_states_selective_log_softmax_recompute,
@@ -305,8 +287,7 @@ def test_grpo_scorer_fp32_defaults_agree_with_score_centering(wheel, want, reque
 
 
 def test_is_rocm_torch_traces_under_fullgraph():
-    # Called from compiled code (mxfp4 / MoE gates): torch.__version__ is a TorchVersion whose C str() Dynamo
-    # cannot trace, so the version-tag fallback must read the plain-str torch.version.__version__.
+    # Dynamo cannot trace str() of torch.__version__, so the fallback must read torch.version.__version__.
     from unsloth_zoo.rocm_build import is_rocm_torch
     torch._dynamo.reset()
 
