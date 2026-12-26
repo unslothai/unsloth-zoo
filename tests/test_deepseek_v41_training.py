@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU tests of DeepSeek-V4.1 training patches against the transformers port and native module."""
 
 import os
 import sys
@@ -53,7 +38,6 @@ def _tiny_model(impl, seed = 0):
     DeepseekV41TextConfig = impl.TextConfig
     DeepseekV41ForCausalLM = impl.modeling.DeepseekV41ForCausalLM
 
-    # Covers the real schedule kinds (sliding-only, ratio-1 and ratio-2 KV and index sources).
     config = DeepseekV41TextConfig(
         vocab_size = 256, hidden_size = 64, num_hidden_layers = 6, num_attention_heads = 2, head_dim = 64,
         qk_rope_head_dim = 16, q_lora_rank = 32, o_groups = 2, o_lora_rank = 16, moe_intermediate_size = 32,
@@ -96,9 +80,9 @@ def test_fake_quant_straight_through(impl):
         reference = fn._unsloth_original(x, *args)
         leaf = x.clone().requires_grad_(True)
         out = fn(leaf, *args)
-        assert torch.equal(out, reference)  # forward values unchanged
+        assert torch.equal(out, reference)
         (out.float() * 1e-4).sum().backward()
-        # Before: the fp8 cast rounded the gradient to e4m3 (all zeros at this scale); fp4 only through the amax.
+        # The fp8 cast must not round the gradient to e4m3, which zeroes it at this scale.
         assert torch.equal(leaf.grad, torch.full_like(leaf.grad, 1e-4))
 
 
@@ -219,7 +203,6 @@ def test_auto_targets_cover_engram_and_skip_indexer(impl, monkeypatch):
     in_attention = {n for n in linears if n.endswith(".q_b_proj")} - in_indexer
     assert in_indexer and in_attention
     assert explicit("q_b_proj") == in_attention
-    # Pointing at the indexer is a choice: it is taken, with a warning that it will not train.
     warnings = []
     monkeypatch.setattr(peft_utils.logger, "warning", lambda message, *a, **k: warnings.append(message))
     assert explicit("indexer.q_b_proj") == in_indexer
@@ -238,7 +221,7 @@ def test_num_experts_alias_and_cpu_runtime_loads_the_patch(impl):
     config = DeepseekV41TextConfig(n_routed_experts = 7, num_hidden_layers = 4, num_nextn_predict_layers = 0)
     assert config.num_experts == 7 == config.num_local_experts
 
-    # The CPU runtime loads the patch file standalone (no GPU kernels), so its imports must stay self-contained.
+    # The CPU runtime loads this patch file standalone, so its imports must stay self-contained.
     import importlib.util
     import os
     import sys
@@ -337,7 +320,7 @@ def test_pooled_compressor_lora_is_applied_and_trains(impl):
     peft_model.train()
     out = peft_model(input_ids = ids, labels = ids, use_cache = False)
     out.loss.backward()
-    # Layer 2 is the ratio-2 KV source (pooled, fp32 branch that reads `.weight`); before, its adapters got no grad.
+    # Layer 2 is the ratio-2 KV source, whose fp32 branch reads `.weight`; its adapters need grad.
     from unsloth_zoo.temporary_patches.deepseek_v41 import REPLAY_STATS
 
     if impl.name == "port":
@@ -353,7 +336,6 @@ def test_pooled_compressor_lora_is_applied_and_trains(impl):
 
 
 def test_gradient_checkpointing_keeps_shared_state_grads_under_a_reentrant_shim(impl, monkeypatch):
-    """Layers stay non-reentrant under the reentrant shim, so shared-KV readers get gradient."""
     _patches()
     import torch.utils.checkpoint as ckpt
 
@@ -376,7 +358,6 @@ def test_gradient_checkpointing_keeps_shared_state_grads_under_a_reentrant_shim(
 
 
 def test_gradient_checkpointing_uses_the_bound_non_reentrant_wrapper(impl, monkeypatch):
-    """Replay must checkpoint through Unsloth's bound non-reentrant wrapper, not around it."""
     _patches()
     import functools
     import torch.utils.checkpoint as ckpt
@@ -413,9 +394,7 @@ def test_gradient_checkpointing_uses_the_bound_non_reentrant_wrapper(impl, monke
 
 @pytest.mark.parametrize("offload", [True, False], ids = ["unsloth", "true"])
 def test_unsloth_gc_offloads_after_the_smart_patch_captured_the_pristine_checkpoint(impl, monkeypatch, offload):
-    """use_gradient_checkpointing="unsloth" at max_seq_length >= 512: Unsloth patches its smart checkpointing first,
-    which captures torch's pristine checkpoint, then forces DeepSeek-V4.1 onto its non-reentrant wrapper (the only
-    entry to the activation-offload hooks). The replaying layer must still offload ("unsloth"), and not for True."""
+    """The wrapper is the only entry to activation offload, even after smart GC captured torch's checkpoint."""
     _patches()
     import functools
     import torch.utils.checkpoint as ckpt

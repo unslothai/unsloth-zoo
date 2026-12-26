@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Disabled checkpoint hook in fullgraph falls back to eager; other graph breaks still raise."""
 
 import sys
 from pathlib import Path
@@ -29,11 +14,11 @@ from unsloth_zoo.temporary_patches import utils as U  # noqa: E402
 
 @pytest.fixture(autouse = True)
 def _clear_latches():
-    """The latch is process-global and keyed by label; every _wrap here reuses TestMod, so a first fallback would leak into later tests."""
+    """The latch is process-global by label; every _wrap reuses TestMod."""
     for _s in (U._LATCHED_EAGER_LABELS, U._PENDING_EAGER_LABELS,
                U._RECENT_EAGER_LABELS, U._COMPILED_OK_LABELS):
         _s.discard("TestMod")
-    # State left by an earlier test file would make the give-up arms read a compiled pack as outstanding, ending the step instead of falling back.
+    # An earlier file's compiled pack would end the step, not fall back.
     _packed = U._PACKED_COMPILED_IN_CHECKPOINT
     U._PACKED_COMPILED_IN_CHECKPOINT = False
     yield
@@ -61,8 +46,7 @@ def test_it_recognises_our_own_disabled_hook():
 _HOOK = ("<function requires_grad_for_gradient_checkpointing.<locals>."
          "requires_grad_pre_hook at 0x7f00>")
 
-# Dynamo refuses to trace a disabled callable, one wording per torch in >=2.4,<2.13: 2.4-2.6 use variables/functions.py
-# _dynamo.disable text, 2.7 unimplemented_v2, 2.8 adds a trailing reason; a missed wording kills the run on that torch.
+# Disabled-callable wording varies in torch >=2.4,<2.13; a miss kills the run.
 _OLD_WORDING = f"call torch._dynamo.disable() wrapped function {_HOOK}"
 _NEW_WORDING = (
     "Skip calling `torch.compiler.disable()`d function\n"
@@ -86,7 +70,6 @@ def test_every_supported_torch_wording_is_recognised(versions, message):
 
 
 def test_an_ordinary_graph_break_is_not_matched():
-    """The whole point. These must keep raising."""
     for text in (
         "Unsupported: call_function BuiltinVariable(print)",
         "Unsupported Tensor.requires_grad_() call",
@@ -97,10 +80,8 @@ def test_an_ordinary_graph_break_is_not_matched():
 
 
 def test_a_mention_of_disable_alone_is_not_enough():
-    """Both halves of the signature are required, so a message that merely mentions torch.compiler.disable does not qualify."""
     assert not U._is_our_own_disabled_hook(
         RuntimeError("consider using torch.compiler.disable here"))
-    # Same for the pre-2.7 wording: the whole literal is required, not the name.
     assert not U._is_our_own_disabled_hook(
         RuntimeError("try torch._dynamo.disable() on this function"))
 
@@ -136,8 +117,7 @@ def test_our_disabled_hook_falls_back_to_eager():
 
 
 def test_the_fallback_latches():
-    """Do not reverse to per-call retry: a checkpoint pack and its recompute run under different guards and can flip
-    either way; latching leaves one inconsistent step, retried via force_eager_fallback, not an unbounded number."""
+    """No per-call retry: a checkpoint pack and recompute could diverge."""
     calls = {"n": 0}
 
     def compiled(*a, **k):
@@ -150,7 +130,6 @@ def test_the_fallback_latches():
 
 
 def test_every_later_call_takes_the_same_path():
-    """Once the switch to eager has happened it must be total: a build sending some calls eager and some compiled aborts the backward."""
     outcomes = iter(["ok", "fail", "ok", "ok"])
     seen = []
 
@@ -163,14 +142,13 @@ def test_every_later_call_takes_the_same_path():
 
     w = _wrap(compiled)
     assert w() == "compiled"
-    assert w() == "eager"   # the call that exhausted the cache
-    assert w() == "eager"   # latched: no second attempt at the compiler
+    assert w() == "eager"
+    assert w() == "eager"
     assert w() == "eager"
     assert seen == ["ok", "fail"]
 
 
 def test_it_warns_once_and_not_per_call(caplog):
-    """The condition repeats every call; the log must not."""
     import logging
 
     def compiled(*a, **k):
@@ -184,7 +162,6 @@ def test_it_warns_once_and_not_per_call(caplog):
 
 
 def test_a_real_graph_break_still_raises():
-    """The property the narrow match exists to protect."""
     def compiled(*a, **k):
         raise _unsupported("Unsupported: call_function on a data-dependent value")
     with pytest.raises(Exception) as ei:
@@ -210,8 +187,6 @@ def test_arguments_reach_the_eager_function():
     assert w(3, y=4) == 7
 
 
-# ---- what must be preserved ----------------------------------------------
-
 def test_the_recompile_limit_fallback_still_works():
     errs = U._recompile_limit_errors()
     if not errs:
@@ -223,7 +198,6 @@ def test_the_recompile_limit_fallback_still_works():
 
 
 def test_the_compiled_callable_stays_reachable():
-    """Anything that unwraps the wrapper must still find it."""
     def compiled(*a, **k):
         return "compiled"
     compiled.get_compiler_config = lambda: {}
@@ -233,8 +207,7 @@ def test_the_compiled_callable_stays_reachable():
 
 
 def test_it_degrades_to_the_compiled_function_when_torch_offers_none_of_them():
-    """When torch offers none of the recompile-limit, graph-break or backend compile exceptions, wrapping must not add a
-    layer; _backend_compile_errors() is non-empty on every supported torch, so all three must be mocked out."""
+    """Supported torch has _backend_compile_errors(), so mock all three."""
     import unittest.mock as mock
     with mock.patch.object(U, "_recompile_limit_errors", lambda: ()), \
          mock.patch.object(U, "_disabled_hook_graph_break_error", lambda: ()), \
@@ -245,7 +218,6 @@ def test_it_degrades_to_the_compiled_function_when_torch_offers_none_of_them():
 
 
 def test_backend_errors_alone_are_enough_to_keep_the_wrapper():
-    """Codegen can refuse with no recompile or graph-break error, so keep the wrapper."""
     import unittest.mock as mock
     if not U._backend_compile_errors():
         pytest.skip("this torch exposes no backend compile exception")

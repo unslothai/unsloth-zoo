@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Capture and rewind of the MLX PRNG key: mlx 0.32.1 refuses item assignment to mx.random.state, so rewind reseeds from
-the two 32-bit key words, exact over the whole uint64 range; kept out of opt-in tests/test_mlx_training_e2e_metal.py
-so the Linux CPU lane gates it"""
 
 import contextlib
 from types import SimpleNamespace
@@ -30,7 +13,7 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
 
-# Other tests' stub defeats importorskip; mlx>=0.32.1 mx.random.state refuses item assignment.
+# Other tests' mlx stub defeats importorskip.
 if "mlx_simulation" in (getattr(mx, "__file__", "") or ""):
     pytest.skip("mlx.core is the tests/mlx_simulation stub, not real MLX",
                 allow_module_level = True)
@@ -49,11 +32,10 @@ _SPLIT_KEY_SEED = 0xFEDCBA9876543210
 
 
 class _NoItemAssignment:
-    """``mx.random.state`` as mlx >= 0.32.1 exposes it: readable, not writable."""
 
     def __init__(self, words = None, dtype = None):
         self._words = words
-        # uint32 is what mlx stores today; a wider dtype is the only way an out-of-range word can reach capture, as a future upstream key layout might use.
+        # mlx stores uint32; a wider dtype lets an out-of-range word reach capture.
         self._dtype = dtype
 
     def __len__(self):
@@ -72,7 +54,7 @@ class _NoItemAssignment:
 
 @pytest.fixture(autouse = True)
 def _forget_reported_key_problems():
-    """The report-once set is process-global; without clearing it, the first test to trip a warning silences that warning for every later test."""
+    """The report-once set is process-global and would silence later tests' warnings."""
     _reported_unrewindable_keys.clear()
     yield
     _reported_unrewindable_keys.clear()
@@ -80,7 +62,7 @@ def _forget_reported_key_problems():
 
 @contextlib.contextmanager
 def _shadowing_random_state(replacement):
-    """Swap in a stand-in, then delete it (mlx serves ``state`` from ``__getattr__``; a set-back attribute would hide that hook) or restore a real attribute."""
+    """mlx serves state via __getattr__; a set-back attribute would hide the hook."""
     sentinel = object()
     original = mx.random.__dict__.get("state", sentinel)
     setattr(mx.random, "state", replacement)
@@ -109,7 +91,6 @@ def _draw_after_seed(seed):
     _SPLIT_KEY_SEED,
 ])
 def test_the_key_packing_is_exactly_invertible(seed):
-    """Half of all real keys have the high bit set, so any signed packing would break those runs; checked, not assumed."""
     words = mx.random.key(seed).tolist()
     assert words == [seed >> 32, seed & 0xFFFFFFFF]
     assert ((int(words[0]) << 32) | int(words[1])) == seed
@@ -143,7 +124,6 @@ def test_restore_works_where_the_state_refuses_item_assignment():
 
 
 def test_capture_reads_nothing_where_the_state_is_not_indexable():
-    # The torch simulation shim's state is a callable: a no-op, not a raise.
     with _shadowing_random_state(lambda: {"counter": 0}):
         assert _mlx_rng_key() is None
 
@@ -162,15 +142,13 @@ def test_shadowing_the_state_does_not_outlive_the_test():
         assert _mlx_rng_key() == (7, 9)
 
     assert _mlx_rng_key() == before
-    mx.random.state[0]              # must not raise AttributeError
+    mx.random.state[0]
     _draw()
 
 
 @pytest.mark.parametrize("words", [(-1, -2), (-2147483648, 5), (0, -1)])
 def test_restore_reinterprets_signed_words(words):
-    """mx.random.seed hard-raises outside uint64; restore is unguarded on purpose since a blanket except would hide
-    failure as a no-op, so word conversion must never raise; a negative word is a two-complement reading of the
-    stored uint32, so reinterpreting it is lossless"""
+    """A negative word is the two's-complement reading of the stored uint32."""
     _restore_mlx_rng_key(words)
     assert _mlx_rng_key() == (words[0] & 0xFFFFFFFF, words[1] & 0xFFFFFFFF)
 
@@ -179,7 +157,7 @@ def test_restore_reinterprets_signed_words(words):
     (2**32, 0), (0, 2**32), (2**62, 1), (-(2**31) - 1, 0), (0, -(2**40)),
 ])
 def test_words_that_are_not_32_bit_are_declined_not_truncated(words):
-    """Declining beats masking: (2**32, 0) masks to (0, 0), a plausible wrong key."""
+    """Masking (2**32, 0) gives (0, 0), a plausible wrong key."""
     _restore_mlx_rng_key((0, 0))
     before = _mlx_rng_key()
 
@@ -187,7 +165,6 @@ def test_words_that_are_not_32_bit_are_declined_not_truncated(words):
         with pytest.warns(RuntimeWarning, match = "not a 32-bit word"):
             assert _mlx_rng_key() is None
 
-    # Bad words warn and no-op, never raise or yield a wrong key; report set cleared first.
     _reported_unrewindable_keys.clear()
     with pytest.warns(RuntimeWarning, match = "not a 32-bit word"):
         _restore_mlx_rng_key(words)
@@ -199,13 +176,12 @@ def test_words_that_are_not_32_bit_are_declined_not_truncated(words):
     ((1, 2, 3), False),
 ])
 def test_warnings_as_errors_does_not_turn_declining_into_raising(state, expect_words):
-    """With PYTHONWARNINGS=error, declining must not raise; callers read it before their try."""
     dtype = mx.int64 if len(state) == 2 else mx.uint32
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
         with _shadowing_random_state(_NoItemAssignment(state, dtype = dtype)):
-            assert _mlx_rng_key() is None            # must not raise
-        _restore_mlx_rng_key(state[:2])              # must not raise either
+            assert _mlx_rng_key() is None
+        _restore_mlx_rng_key(state[:2])
     assert expect_words is False
 
 
@@ -213,13 +189,12 @@ def test_capture_reinterprets_a_state_whose_words_are_not_unsigned():
     with _shadowing_random_state(_NoItemAssignment((0xFFFFFFFF, 0xFFFFFFFE))):
         words = _mlx_rng_key()
     assert words == (0xFFFFFFFF, 0xFFFFFFFE)
-    _restore_mlx_rng_key(words)     # must not raise
+    _restore_mlx_rng_key(words)
     assert _mlx_rng_key() == words
 
 
 @pytest.mark.parametrize("n", [1, 3, 4])
 def test_a_key_that_is_not_two_words_is_reported_rather_than_swallowed(n):
-    """A bare None would silently skip the rewind in every compile fallback, as the old isinstance(state, list) guard did; the key must be reported instead."""
     class _WideKey:
         def __len__(self): return 1
         def __getitem__(self, index): return mx.array([1] * n, dtype = mx.uint32)
@@ -230,7 +205,6 @@ def test_a_key_that_is_not_two_words_is_reported_rather_than_swallowed(n):
 
 
 def test_an_unreadable_state_does_not_warn():
-    """The shim's no-op state is intentional, so it must not warn on every call; that would teach operators to ignore the warning that matters."""
     import warnings
     with _shadowing_random_state(lambda: {"counter": 0}):
         with warnings.catch_warnings():
@@ -294,7 +268,6 @@ class _TinyLM(nn.Module):
 
 
 def test_a_runtime_compile_failure_retries_eagerly_from_the_captured_key(tmp_path, monkeypatch):
-    """Without the rewind, the failed attempt's draws stay in the RNG stream, so a run that falls back diverges from an eager run with the same seed."""
     keys = []
     failed = False
 
@@ -304,7 +277,6 @@ def test_a_runtime_compile_failure_retries_eagerly_from_the_captured_key(tmp_pat
             if not failed:
                 failed = True
                 keys.append(_mlx_rng_key())
-                # What the trainer has to undo.
                 _draw()
                 raise RuntimeError("compile runtime failure")
             return fn(*args)
@@ -362,7 +334,6 @@ def test_a_runtime_compile_failure_retries_eagerly_from_the_captured_key(tmp_pat
 
 
 class _HostSyncLM(_TinyLM):
-    """Reads a value back to the host mid-forward, which a compile trace refuses."""
 
     state = nn.Module.state
 
@@ -374,7 +345,6 @@ class _HostSyncLM(_TinyLM):
 
 
 def test_a_runtime_compile_failure_trains_eagerly_on_the_pre_trace_state(tmp_path):
-    """A failed trace leaves placeholder arrays; the eager retry must not evaluate them."""
     model = _HostSyncLM()
     before = {k: mx.array(v) for k, v in tree_flatten(model.parameters())}
     trainer = MLXTrainer(
@@ -413,7 +383,7 @@ def test_a_runtime_compile_failure_trains_eagerly_on_the_pre_trace_state(tmp_pat
 
 
 def test_every_compile_fallback_rewinds_the_rng_before_retrying_eagerly():
-    """The DDP retry needs a group no unit test can raise, so restores are pinned on the AST."""
+    """No unit test can raise the DDP retry's group, so restores are pinned on the AST."""
     import ast
     import inspect
     import textwrap
@@ -450,7 +420,7 @@ def test_every_compile_fallback_rewinds_the_rng_before_retrying_eagerly():
             node = parents[node]
             yield node
 
-    # Branch type is not pinned: single-process restores inside an except handler, while DDP restores inside an if after the try because it syncs ranks first.
+    # DDP restores in an if after the try, since it syncs ranks first.
     for restore in restores:
         recovery = [a for a in ancestors(restore)
                     if isinstance(a, (ast.ExceptHandler, ast.If))]
@@ -465,7 +435,7 @@ def test_every_compile_fallback_rewinds_the_rng_before_retrying_eagerly():
 
 
 def test_an_unsupported_key_is_reported_once_not_once_per_step():
-    """Dedup is manual: the word in the message defeats the registry; stderr has no registry."""
+    """The word in the message defeats the warnings registry."""
     seen = []
     with warnings.catch_warnings(record = True) as caught:
         warnings.simplefilter("always")
@@ -479,7 +449,6 @@ def test_an_unsupported_key_is_reported_once_not_once_per_step():
     runtime = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert len(runtime) == 1, [str(w.message) for w in runtime]
 
-    # A different kind still gets its own single report.
     with warnings.catch_warnings(record = True) as caught:
         warnings.simplefilter("always")
         for _ in range(5):
@@ -494,7 +463,6 @@ def test_an_unsupported_key_is_reported_once_not_once_per_step():
     (lambda: _hostile_stream(), "stderr.write raises"),
 ])
 def test_an_unreportable_diagnostic_still_does_not_raise(stderr_factory, label):
-    """The diagnostic helper must never raise: callers read the key outside any try, so a throwing stderr fallback would abort the run anyway."""
     _reported_unrewindable_keys.clear()
     original = sys.stderr
     sys.stderr = stderr_factory()
@@ -504,7 +472,7 @@ def test_an_unreportable_diagnostic_still_does_not_raise(stderr_factory, label):
             with _shadowing_random_state(
                 _NoItemAssignment((2**32, 0), dtype = mx.int64)
             ):
-                assert _mlx_rng_key() is None      # must not raise, label: 
+                assert _mlx_rng_key() is None
     finally:
         sys.stderr = original
 

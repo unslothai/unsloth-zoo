@@ -15,7 +15,6 @@ import unsloth_zoo.training_utils as training_utils
 
 
 class _OverflowOnceLM(torch.nn.Module):
-    """float16 model whose first loss is inf; small fixed weights keep later scaled grads finite in fp16."""
 
     def __init__(self):
         super().__init__()
@@ -39,7 +38,7 @@ def _collate(rows):
     return {"input_ids": ids, "labels": ids.clone()}
 
 
-# Fused AdamW is always called and skips inside its kernel, so only the scale shows the skip.
+# Fused AdamW skips inside its kernel, so only the scale shows the skip.
 @pytest.mark.parametrize("optim", ["adamw_torch", "adamw_torch_fused"])
 def test_lr_schedule_does_not_advance_on_a_skipped_scaler_step(monkeypatch, tmp_path, optim):
     monkeypatch.setattr(training_utils, "DEVICE_TYPE", "xpu")

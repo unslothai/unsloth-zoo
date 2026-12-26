@@ -2,9 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""UNSLOTH_MOE_EXPERTS_QUANTIZE: quantize_moe_expert_stacks reports the stacks it left 16 bit and why, and an NF4 stack
-whose forward routing raised is put back to 16 bit and not counted (a 4-bit stack under an unrouted forward)."""
-
 import pytest
 import torch
 import torch.nn as nn

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""_resolve_decode_mode is trace-safe: torch.device('cuda', SymInt) broke fullgraph on sm_75."""
 
 import pytest
 import torch
@@ -50,7 +35,7 @@ def test_a_skipped_caller_frame_does_not_break_fullgraph(monkeypatch, capability
     try:
         assert torch.equal(region(torch.ones(3)), torch.full((3,), 2.0))
     except RuntimeError as error:
-        # torch >= 2.13 rejects a fullgraph call whose every frame was skipped; the region still ran eagerly.
+        # torch >= 2.13 rejects a fullgraph call with every frame skipped, after running it eagerly.
         assert "found no compiled frames" in str(error) and "device" not in str(error), error
     assert mg._ASM_OK[0] == (capability >= (8, 0))
 
@@ -76,12 +61,12 @@ def test_the_resolver_never_builds_a_device(monkeypatch):
     monkeypatch.setattr(mg, "_asm_ok", lambda device, *a, **k: seen.append(device) or real(device, *a, **k))
     assert mg._resolve_decode_mode(0) == 2
     assert seen == [0] and not isinstance(seen[0], torch.device)
-    assert mg._asm_ok(torch.device("cuda", 0)) == 2  # device and index share one cache entry
+    assert mg._asm_ok(torch.device("cuda", 0)) == 2
 
 
 @pytest.mark.parametrize("cvt_env", ["1", "auto"])
 def test_hip_never_probes_the_hardware_convert(monkeypatch, cvt_env):
-    # gfx11 reports capability 11.x, which passed the major >= 10 check and launched the inline-PTX probe.
+    # gfx11 reports capability 11.x, which would pass a major >= 10 check.
     monkeypatch.setattr(torch.version, "hip", "7.0")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (11, 5))
     monkeypatch.setenv("UNSLOTH_MXFP4_CVT", cvt_env)
@@ -92,7 +77,6 @@ def test_hip_never_probes_the_hardware_convert(monkeypatch, cvt_env):
 
 
 def test_capture_on_either_device_defers_the_probe(monkeypatch):
-    # Capturing on the current GPU or on the operand's GPU: both must defer (the probe syncs).
     import contextlib
     monkeypatch.setenv("UNSLOTH_MXFP4_CVT", "1")
     monkeypatch.setattr(torch.version, "hip", None)

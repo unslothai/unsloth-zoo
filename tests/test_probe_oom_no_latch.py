@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""An out-of-memory error in a capability probe or a compiled call records no verdict: the exact-merge self-check,
-the MXFP4 hardware-convert probe, chunked_logprob's compiled kernels and the CPU loader's compiled decoder layers
-must not latch "unsupported" / eager for the process after one transient OOM. CPU only, with mocks."""
 
 import contextlib
 
@@ -29,7 +12,6 @@ def _oom():
 
 
 class _CompileError(Exception):
-    """What Dynamo / Inductor raise around an error hit while compiling (BackendCompilerFailed, InductorError)."""
 
     def __init__(self, inner):
         super().__init__(f"backend compiler failed: {type(inner).__name__}: {inner}")
@@ -73,7 +55,6 @@ def test_exact_merge_self_check_reprobes_after_oom(monkeypatch):
     assert M._SELF_CHECK == {}
     assert M.exact_merge_failure(device) is None
     assert M.exact_merge_available(device) is True
-    # A real failure still latches.
     monkeypatch.setattr(M, "_SELF_CHECK", {})
     monkeypatch.setattr(M, "_self_check", lambda device, dtype: (_ for _ in ()).throw(RuntimeError("bad ptx")))
     assert M.exact_merge_available(device) is False
@@ -85,7 +66,7 @@ def test_mxfp4_convert_probe_gives_no_verdict_on_oom(monkeypatch, error, verdict
     from unsloth_zoo import mxfp4_gemm as G
 
     monkeypatch.setattr(torch.version, "hip", None, raising = False)
-    # A ROCm wheel still reads as ROCm through its +rocm version tag: fake the CUDA card all the way.
+    # A ROCm wheel's +rocm version tag still reads as ROCm, so fake the CUDA card fully.
     monkeypatch.setattr(G, "is_rocm_torch", lambda torch_mod = None: False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: (12, 0))
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -117,7 +98,7 @@ def test_chunked_logprob_does_not_latch_eager_on_a_compile_oom(monkeypatch):
     with pytest.raises(_CompileError):
         C._run("probe", lambda x: x + 2, x)
     assert "probe" not in C._eager
-    assert C._run("probe", lambda x: x + 2, x).item() == 1  # compiled again, not the eager fn
+    assert C._run("probe", lambda x: x + 2, x).item() == 1
 
 
 def test_cpu_loader_compiled_layer_survives_one_oom(monkeypatch, capsys):
@@ -163,7 +144,7 @@ def test_cpu_loader_out_of_memory_in_training_restarts_eagerly_once(monkeypatch,
         layer.zero_grad()
         layer(x * 1).square().sum().backward()  # an activation, freed with the graph, as between real steps
         assert layer.weight.grad is not None
-    assert len(calls) == 2  # the OOM call reran eagerly once, the second step compiled
+    assert len(calls) == 2
     assert "_unsloth_eager_once" not in layer.__dict__
     assert layer._compiled_call_impl is not None
     assert "training eagerly" not in capsys.readouterr().out
@@ -176,8 +157,7 @@ def test_cpu_loader_out_of_memory_retry_recomputes_eagerly_in_its_checkpoint(mon
 
     torch.manual_seed(0)
     block = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.ReLU(), torch.nn.Linear(8, 8))
-    # Stands in for the compiled forward without Dynamo: same values, but an extra op first saves different tensors,
-    # so a checkpoint that recomputes in the other mode raises CheckpointError.
+    # The extra op saves different tensors, so a recompute in the other mode raises CheckpointError.
     scale = torch.ones(())
     compiled_forward = lambda x: block._call_impl(x * scale)
     calls = []
@@ -192,7 +172,7 @@ def test_cpu_loader_out_of_memory_retry_recomputes_eagerly_in_its_checkpoint(mon
     loader._fall_back_to_eager_on_compile_error([block])
     x = torch.randn(4, 8)
     grads = []
-    for _ in range(2):  # the out-of-memory step (eager forward and recompute), then a compiled one
+    for _ in range(2):
         block.zero_grad()
         h = x.clone().requires_grad_(True)
         checkpoint.checkpoint(block, h, use_reentrant = reentrant).square().sum().backward()
@@ -204,15 +184,12 @@ def test_cpu_loader_out_of_memory_retry_recomputes_eagerly_in_its_checkpoint(mon
 
 @pytest.mark.parametrize("eager_first", [True, False])
 def test_cpu_loader_checkpoints_sharing_an_input_after_an_oom_retry(monkeypatch, capsys, eager_first):
-    # Two outstanding checkpoints of one layer on the same input, the first retried eagerly after an OOM: neither may
-    # recompute in the other's mode, whichever is backpropagated first.
     import torch.utils.checkpoint as checkpoint
     from unsloth_zoo.cpu import loader
 
     torch.manual_seed(0)
     block = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.ReLU(), torch.nn.Linear(8, 8))
-    # Stands in for the compiled forward without Dynamo: same values, but an extra op first saves different tensors,
-    # so a checkpoint that recomputes in the other mode raises CheckpointError.
+    # The extra op saves different tensors, so a recompute in the other mode raises CheckpointError.
     scale = torch.ones(())
     compiled_forward = lambda x: block._call_impl(x * scale)
     calls = []
@@ -226,16 +203,15 @@ def test_cpu_loader_checkpoints_sharing_an_input_after_an_oom_retry(monkeypatch,
     block._compiled_call_impl = compiled
     loader._fall_back_to_eager_on_compile_error([block])
     x = torch.randn(4, 8, requires_grad = True)
-    h = x.detach().clone().requires_grad_(True)  # this step's input, freed with it
+    h = x.detach().clone().requires_grad_(True)
     first = checkpoint.checkpoint(block, h, use_reentrant = False)
     second = checkpoint.checkpoint(block, h, use_reentrant = False)
     for out in (first, second) if eager_first else (second, first):
         out.square().sum().backward()
     del h, first, second, out
-    # The step's graph is gone: the layer compiles again on the next step.
     block.zero_grad()
     checkpoint.checkpoint(block, x.detach().clone().requires_grad_(True), use_reentrant = False).square().sum().backward()
-    assert len(calls) == 3  # the OOM, the next step's compiled forward and its compiled recompute
+    assert len(calls) == 3
     assert "training eagerly" not in capsys.readouterr().out
 
 
@@ -256,7 +232,6 @@ def _oom_once_then(block, failures = 1):
         calls.append(1)
         if len(calls) <= failures:
             raise MemoryError()
-        # Stand-in compiled forward: same values, different saved tensors (see above).
         if args:
             return block._call_impl(args[0] * scale)
         return block._call_impl(input = kwargs["input"] * scale)
@@ -281,7 +256,7 @@ def test_cpu_loader_out_of_memory_retry_replays_eagerly_with_retain_graph_and_ke
     loss.backward(retain_graph = True)
     first = [p.grad.clone() for p in block.parameters()]
     block.zero_grad()
-    loss.backward()  # the retained graph recomputes again: still eagerly, as the forward ran
+    loss.backward()
     for a, p in zip(first, block.parameters()):
         torch.testing.assert_close(a, p.grad)
     assert len(calls) == 1
@@ -291,7 +266,7 @@ def test_cpu_loader_out_of_memory_retry_replays_eagerly_with_retain_graph_and_ke
     out = checkpoint.checkpoint(block, input = x, use_reentrant = False) if keyword else \
         checkpoint.checkpoint(block, x, use_reentrant = False)
     out.square().sum().backward()
-    assert len(calls) == 3  # compiled again: the forward and its recompute
+    assert len(calls) == 3
     assert "training eagerly" not in capsys.readouterr().out
 
 
@@ -301,8 +276,7 @@ class _DictBlock(_KeywordBlock):
 
 
 def test_cpu_loader_out_of_memory_retry_with_nested_inputs_and_many_checkpoints(capsys):
-    # A tensor inside a dict argument, and more outstanding checkpoints than the compiled queue keeps (64): each must
-    # still recompute eagerly after the out-of-memory retry.
+    # The compiled queue keeps 64 checkpoints; this test needs more outstanding than that.
     import torch.utils.checkpoint as checkpoint
     from unsloth_zoo.cpu import loader
 
@@ -328,8 +302,6 @@ def test_cpu_loader_out_of_memory_retry_with_nested_inputs_and_many_checkpoints(
 
 
 def test_cpu_loader_reused_input_does_not_hold_the_eager_window_open(capsys):
-    # A plain (not checkpointed) training layer called again and again on one long-lived input after an OOM: the
-    # window closes with each step's output, so compile resumes and nothing accumulates.
     from unsloth_zoo.cpu import loader
 
     layer = torch.nn.Linear(4, 4)
@@ -347,13 +319,12 @@ def test_cpu_loader_reused_input_does_not_hold_the_eager_window_open(capsys):
     for _ in range(100):
         layer.zero_grad()
         layer(x).square().sum().backward()
-    assert len(calls) == 100  # one OOM call rerun eagerly, every later step compiled
+    assert len(calls) == 100
     assert "training eagerly" not in capsys.readouterr().out
 
 
 def test_cpu_loader_retained_checkpoint_replays_eagerly_after_a_later_forward(capsys):
-    # A retained eager checkpoint, then another forward on the same input: the retained graph can still recompute, so
-    # the layer stays eager until it is freed, and its second backward replays eagerly.
+    # The retained graph can still recompute, so the layer must stay eager until it is freed.
     import torch.utils.checkpoint as checkpoint
     from unsloth_zoo.cpu import loader
 
@@ -366,10 +337,10 @@ def test_cpu_loader_retained_checkpoint_replays_eagerly_after_a_later_forward(ca
     loss.backward(retain_graph = True)
     checkpoint.checkpoint(block, h, use_reentrant = False).square().sum().backward()
     loss.backward()
-    assert len(calls) == 1  # nothing compiled while the retained graph lived
+    assert len(calls) == 1
     del loss
     checkpoint.checkpoint(block, h, use_reentrant = False).square().sum().backward()
-    assert len(calls) == 3  # freed: compiled again, forward and recompute
+    assert len(calls) == 3
     assert "training eagerly" not in capsys.readouterr().out
 
 
@@ -383,8 +354,6 @@ class _TwoOutputBlock(torch.nn.Module):
 
 
 def test_cpu_loader_eager_retry_window_covers_every_output():
-    # Two outputs on independent branches: dropping the first must not reopen compile while the second can still be
-    # backpropagated through the eagerly recorded checkpoint.
     import torch.utils.checkpoint as checkpoint
     from unsloth_zoo.cpu import loader
 

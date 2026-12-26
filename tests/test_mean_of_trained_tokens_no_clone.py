@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""mean_of_trained_tokens reads the embeddings in place: no vocab x hidden copies, weights untouched."""
 
 import pytest
 import torch

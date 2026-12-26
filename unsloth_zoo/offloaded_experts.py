@@ -1,26 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Routed experts of offloaded MoE layers for one generate: `offload_layers` keeps every layer's other weights on the
-card, and each forward reads only the experts its tokens are routed to, from a cache in GPU memory or from host RAM.
-
-The layers share two scratch stacks of the full size on the card, by turns, or one where two do not fit. A hook in front
-of each experts module copies the routed rows to their own positions in one, so every backend reads the stack as usual;
-the other rows are stale and no token is routed to them. A forward of many tokens (a prompt) is routed to nearly every
-expert: it takes whole stacks, with two scratch stacks the next layer's while this one runs. A prompt needs the most
-memory, so the cache is made for the first small forward after it, in what is free then."""
+"""Offloaded MoE experts: small forwards copy only routed rows to GPU scratch, prompts take whole stacks."""
 
 import inspect
 import itertools
@@ -31,11 +11,11 @@ import torch
 __all__ = ["OffloadedExperts", "expert_stacks", "plan_scratch"]
 
 _SERIAL = itertools.count(1)
-# Names of the experts forward's (tokens, k) expert ids. An experts module without one keeps whole layers streaming.
+# An experts module without one of these arguments keeps whole layers streaming.
 _ID_ARGS = ("top_k_index", "router_indices", "selected_experts", "topk_indices")
 # Smaller per-expert weights (biases, norms) stay on the card with the rest of the layer.
 _MIN_STACK_BYTES = 1 << 22
-# Pageable host rows are gathered here first: the driver's own staging copies them several times slower.
+# Pageable host rows are staged here first: the driver's own staging is several times slower.
 _STAGING_BYTES = 64 << 20
 # Disk reads at once.
 _READERS = 8
@@ -43,12 +23,11 @@ _READERS = 8
 _CHUNK = 16
 # A forward with this many routed (token, expert) pairs per expert takes whole stacks.
 _WHOLE_ROUTES = 4
-# How fast an expert's use count fades, per forward.
+# Decay of an expert's use count, per forward.
 _DECAY = 0.98
 
 
 def _id_argument(module):
-    """(name, position) of the expert ids in this experts module's forward, else None."""
     try:
         names = list(inspect.signature(module.forward).parameters)
     except (TypeError, ValueError):
@@ -57,7 +36,6 @@ def _id_argument(module):
 
 
 def _spec(block, k):
-    """(shape, dtype, bytes) of weight k as the block stores it."""
     shape, dtype = torch.Size(block.sig[k][0]), block.sig[k][1]
     return shape, dtype, shape.numel() * dtype.itemsize
 
@@ -68,7 +46,7 @@ def _rows_by_expert(p, spec, experts):
     if not experts or nbytes < _MIN_STACK_BYTES or nbytes % experts:
         return False
     if len(stored) > 1 and stored[0] == experts:
-        # A per-expert scale read from the whole stack once (GGUF `.scale`) cannot be built from routed rows.
+        # A per-expert GGUF `.scale`, read once from the whole stack, cannot be built from routed rows.
         return getattr(p, "packed_format", None) != "gguf" or not p.packed_scales.numel()
     shape = getattr(p, "_original_shape", None)
     state = getattr(p, "quant_state", None)
@@ -78,7 +56,7 @@ def _rows_by_expert(p, spec, experts):
 
 
 def expert_stacks(block):
-    """{experts module: [index of its stacks in block.params]}: what one forward can read by routed expert."""
+    """{experts module: [index of its stacks in block.params]}"""
     out = {}
     for m, _, k in block.where:
         experts = getattr(m, "num_experts", None)
@@ -90,9 +68,7 @@ def expert_stacks(block):
 
 
 def plan_scratch(blocks, stacks, room):
-    """({card: scratch stacks}, {card: bytes left for the cache}, {card: bytes of one scratch stack}): two stacks where
-    `room` ({card: bytes}) has them, else one, which only prompts notice: no layer's stacks load ahead of it.
-    None when a card has no room for one."""
+    """({card: 1 or 2 scratch stacks}, {card: cache bytes}, {card: bytes per stack}); None if a card cannot fit one."""
     rest, whole = {}, {}
     for b, s in zip(blocks, stacks):
         taken = {k for ks in s.values() for k in ks}
@@ -106,12 +82,11 @@ def plan_scratch(blocks, stacks, room):
 
 
 def _words(t):
-    """`t` (rows, bytes) in the widest integer its rows allow: gathers copy element by element."""
+    """Widest integer the rows allow: gathers copy element by element."""
     return t.view(torch.int64) if t.shape[1] % 8 == 0 else t
 
 
 class _HostRows:
-    """A stack's rows in host RAM."""
 
     def __init__(self, t, experts):
         self.rows = t.reshape(-1).view(torch.uint8).view(experts, -1)
@@ -132,7 +107,7 @@ class _DiskRows:
         return lo, _disk()._round_up(at - lo + self.row), at - lo
 
     def read(self, lo, buf):
-        # Kept in the page cache where the file system has one: free RAM is a second cache behind the card's.
+        # Rows stay in the page cache where the file system has one: free RAM is a second cache behind the card's.
         self.store.read(lo, buf, drop = False) if self.stays else self.store.read(lo, buf)
 
 
@@ -149,7 +124,6 @@ def _source(block, k, experts):
 
 
 def _whole(block, k):
-    """Weight k on the block's card."""
     if block.disk is None:
         return block.host[k].to(block.home, copy = True, non_blocking = True)
     shape, dtype, nbytes = _spec(block, k)
@@ -186,7 +160,7 @@ class OffloadedExperts:
             for m, ks in s.items():
                 self.per_slot[b.home] = self.per_slot.get(b.home, 0) + sum(
                     _spec(b, k)[2] // m.num_experts for k in ks)
-        # Bytes the cache may take on a card now: the caller replaces it when it knows what else a generate needs.
+        # Bytes the cache may take on a card; the caller replaces it when it knows a generate's other needs.
         self.spare = left.get
         self.slots, self.cached, self.prompt_peak = dict.fromkeys(whole, 0), False, 0
         scratch = {d: [torch.empty(n, dtype = torch.uint8, device = d) for _ in range(self.scratch_stacks[d])]
@@ -233,16 +207,14 @@ class OffloadedExperts:
                 self.hooks.append(e.module.register_forward_pre_hook(self._hook(e), with_kwargs = True))
 
     def many(self, tokens):
-        """Whether a forward of `tokens` is routed to nearly every expert."""
         return tokens * self.top_k >= _WHOLE_ROUTES * max(e.experts for entry in self.layers for e in entry)
 
     def prepare(self, tokens):
-        """Before a generate whose prompt has `tokens` in all rows: a long one gets the cache's memory."""
+        """Call before a generate: a long prompt gets the cache's memory. `tokens` counts all rows."""
         if not self.top_k or self.many(tokens):
             self.drop_cache()
 
     def make_cache(self):
-        """The most used experts of every layer stay on the card from here on, as many as `spare` lets."""
         np = self.np
         self.cached = True
         for d in self.slots:
@@ -292,7 +264,6 @@ class OffloadedExperts:
         return hook
 
     def enter(self, i, x = None):
-        """Before layer i runs on hidden states `x`."""
         entry = self.layers[i]
         for e in entry:
             e.filled = False
@@ -315,7 +286,6 @@ class OffloadedExperts:
             self._fetch_whole(self.following[i])
 
     def _fetch_whole(self, i):
-        """Start copying layer i's whole stacks, beside what the card runs now."""
         device = self.blocks[i].home
         entry = [e for e in self.layers[i] if e.whole is None]
         if not entry:
@@ -334,16 +304,13 @@ class OffloadedExperts:
                 e.whole = stream.record_event()
 
     def served(self, i):
-        """Whether layer i's experts were asked for before they ran."""
         return all(e.filled for e in self.layers[i])
 
     def fill(self, e, ids):
-        """Copy the experts in `ids` to their rows of the scratch stack."""
         cut = self.cut
         if cut is None or not torch.cuda.is_current_stream_capturing():
             return self._fill(e, ids)
-        # A decode step being captured: its graph ends here, and every replay copies the experts it routes to before
-        # the next graph. `ids` stays referenced, so the graphs' memory keeps it.
+        # Graph capture ends here: every replay copies the experts it routes to before the next graph.
         cut(lambda: self._fill(e, ids))
 
     @torch.no_grad()
@@ -362,7 +329,7 @@ class OffloadedExperts:
         slots = e.slot[want]
         hit, miss = want[slots >= 0], want[slots < 0]
         if e.whole is not None:
-            # A prompt says which experts its text uses: how often each was picked, on the scale of the later steps.
+            # Prompt use counts are scaled to match those of later decode steps.
             e.count = e.count * _DECAY + np.minimum(used * (e.experts / max(1, used.sum())), 4.0)
             e.whole, e.filled = None, True
             if len(miss) and len(e.owner):
@@ -387,7 +354,6 @@ class OffloadedExperts:
         s["copy_s"] += time.perf_counter() - read
 
     def _admit(self, e, miss):
-        """Keep the most used of the experts just read, in free slots or in place of less used ones."""
         np = self.np
         miss = miss[np.argsort(-e.count[miss], kind = "stable")]
         order = np.where(e.owner >= 0, e.count[e.owner], -1.0)
@@ -411,7 +377,6 @@ class OffloadedExperts:
                 d.index_copy_(0, pair[0, a:a + _CHUNK], s.index_select(0, pair[1, a:a + _CHUNK]))
 
     def _read(self, e, miss):
-        """The rows of `miss` from RAM or disk into the scratch stacks."""
         np = self.np
         reads = []
         for source, card in zip(e.source, e.scratch):
@@ -419,7 +384,6 @@ class OffloadedExperts:
             if isinstance(source, _DiskRows):
                 reads += [(source, card, x) for x in miss.tolist()]
             elif source.pinned:
-                # Neighbours in one copy.
                 for run in np.split(miss, np.flatnonzero(np.diff(miss) != 1) + 1):
                     a, b = int(run[0]), int(run[-1]) + 1
                     card[a:b].copy_(source.rows[a:b], non_blocking = True)

@@ -1,50 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Unsloth Zoo - Utilities for Unsloth
-# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Lesser General Public License for more details.
-"""
-MLX -> torch simulation stub for Linux/CUDA hosts.
-
-Mirrors the triton_stub.py pattern: install a MetaPathFinder so any
-`import mlx.X.Y.Z` resolves to a permissive stub module, with the
-explicitly-needed symbols routed to torch.
-
-Activation: call `simulate_mlx_on_torch()` from `mlx_simulation.py`
-*before* anything imports mlx (or set UNSLOTH_FORCE_MLX_SIMULATION=1
-in the environment so `unsloth_zoo/__init__.py` does it for you).
-
-Covers `mlx.core` (aliased as `mx`) plus its submodules:
-  - mlx.core.random, mlx.core.linalg, mlx.core.fft
-  - mlx.core.fast (rms_norm/layer_norm/sdpa/rope/metal_kernel/cuda_kernel)
-  - mlx.core.metal, mlx.core.cuda, mlx.core.distributed
-
-`mlx.nn`, `mlx.optimizers`, `mlx.utils`, `mlx_lm`, `mlx_vlm` live in
-sibling stub files.
-"""
+"""Torch simulation of mlx; call simulate_mlx_on_torch() before anything imports mlx."""
 
 from __future__ import annotations
 
@@ -60,30 +17,17 @@ import torch
 
 
 class _PermissiveModule(types.ModuleType):
-    """Module where any missing attribute returns a `_Noop`.
-
-    The Noop raises NotImplementedError on call so missed translations
-    fail loudly instead of silently no-opping.
-    """
+    """Missing attributes become a _Noop, which raises on call so gaps fail loudly."""
     def __getattr__(self, name):
         if name.startswith("__") and name.endswith("__"):
             raise AttributeError(name)
-        # Cached, so a module attribute has stable identity the way a real
-        # module's does. Without this, `getattr(mx, n) is getattr(mx, n)` is
-        # False for anything unimplemented, and code that saves an attribute and
-        # later asserts it was restored can never pass under the shim.
+        # Cached so attribute identity is stable for code that saves and later compares it.
         value = _Noop(f"{self.__name__}.{name}")
         setattr(self, name, value)
         return value
 
 
 class _Noop:
-    """Permissive attribute stub that raises on call.
-
-    Anything mlx actually exercises is implemented explicitly below; if
-    a `_Noop` ever lands as a callable the call raises with the symbol
-    name so we know what to add.
-    """
     __slots__ = ("_name",)
 
     def __init__(self, name="stub"):
@@ -143,7 +87,6 @@ _UNSIMULATED_PACKAGE = "mlx_vlm.speculative"
 
 
 class _MLXFinder(MetaPathFinder):
-    """Intercepts any `import mlx*` or `mlx.X.Y` not already in sys.modules."""
     _loader = _MLXLoader()
 
     def find_spec(self, fullname, path, target=None):
@@ -160,26 +103,11 @@ class _MLXFinder(MetaPathFinder):
         return None
 
 
-# ---------------------------------------------------------------------------
-# Module-level metadata. `mx` is `mlx.core` in user code, so this module
-# IS mlx.core (we register both `mlx` and `mlx.core` to point here).
-# ---------------------------------------------------------------------------
 __version__ = "0.31.2"
-__path__ = []  # makes this module look like a package
+__path__ = []
 
 
 def __getattr__(name):
-    """Module-level __getattr__: any missing attr returns _Noop.
-
-    This is what makes `mx.some_op_we_havent_implemented_yet` not crash
-    at import time but raise with a clear name when actually called.
-
-    The sentinel is cached into the module so repeated lookups return the SAME
-    object, the way a real module's attributes do. Production code that wraps an
-    `mx.*` op and later restores it compares identity to prove the restore
-    happened; with a fresh sentinel per lookup that comparison can never hold and
-    the shim fails such a test no matter how correct the code is.
-    """
     if name.startswith("__") and name.endswith("__"):
         raise AttributeError(name)
     value = _Noop(f"mlx.core.{name}")
@@ -187,9 +115,6 @@ def __getattr__(name):
     return value
 
 
-# ---------------------------------------------------------------------------
-# Dtypes — alias to torch dtypes so .astype(mx.float32) works directly.
-# ---------------------------------------------------------------------------
 float32 = torch.float32
 float16 = torch.float16
 bfloat16 = torch.bfloat16
@@ -205,7 +130,6 @@ uint64 = getattr(torch, "uint64", torch.int64)
 bool_ = torch.bool
 complex64 = torch.complex64
 
-# Dtype "kinds" used for issubdtype checks
 floating = "floating"
 integer = "integer"
 signedinteger = "signedinteger"
@@ -218,11 +142,6 @@ nan = math.nan
 
 
 def issubdtype(dtype, kind):
-    """Approximate mx.issubdtype(dtype, kind).
-
-    MLX uses string-like dtype kinds; we accept either an mlx-style
-    string ('floating', 'integer', etc.) or a torch dtype.
-    """
     floating_dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
     integer_dtypes = (torch.int8, torch.int16, torch.int32, torch.int64,
                       torch.uint8)
@@ -238,7 +157,6 @@ def issubdtype(dtype, kind):
 
 
 def finfo(dtype):
-    """mx.finfo(dtype) -> torch.finfo(dtype)."""
     return torch.finfo(dtype)
 
 
@@ -246,9 +164,6 @@ def iinfo(dtype):
     return torch.iinfo(dtype)
 
 
-# ---------------------------------------------------------------------------
-# Devices / streams — opaque handles. mx.gpu / mx.cpu are constants.
-# ---------------------------------------------------------------------------
 class _Device:
     def __init__(self, name):
         self._name = name
@@ -277,10 +192,6 @@ def set_default_device(device):
     pass
 
 
-# ---------------------------------------------------------------------------
-# Tier 1: PR-B fresh symbols + memory probes. Most are no-ops on a Linux
-# host that's pretending to be Apple Silicon.
-# ---------------------------------------------------------------------------
 def synchronize(*args, **kw):
     if torch.cuda.is_available():
         torch.cuda.synchronize()
@@ -332,7 +243,6 @@ def device_info():
 
 
 def eval(*args):
-    """mx.eval — force-realize lazy graph. No-op in eager torch."""
     return None
 
 
@@ -345,35 +255,20 @@ def stop_gradient(x):
 
 
 def depends(*args):
-    """mx.depends — explicit dependency edge. No-op in eager torch."""
     return None
 
 
 class _ArrayMeta(type):
-    """Metaclass that makes any torch.Tensor an instance of mx.array.
-
-    Lets PR-A code's `isinstance(x, mx.array)` return True without
-    requiring x to be a special subclass, and lets `mx.array | None`
-    PEP 604 type unions work.
-    """
     def __instancecheck__(cls, instance):
         return isinstance(instance, torch.Tensor)
 
 
 class array(metaclass=_ArrayMeta):
-    """mx.array — class for type/isinstance use; __new__ returns torch.Tensor.
-
-    Calling `array(data, dtype=...)` constructs a torch.Tensor.  Used as
-    `mx.array | None` in type annotations (PEP 604).  `isinstance(x,
-    mx.array)` returns True for any torch.Tensor.
-    """
     def __new__(cls, data=None, dtype=None):
         if data is None:
             return torch.tensor([])
         if isinstance(data, torch.Tensor):
-            # A copy, as mlx's own constructor is: `mx.array(a)` builds a fresh array,
-            # so a later `a += b` (which reassigns only a's descriptor) cannot write
-            # through it. Aliasing `data` disarmed every defensive copy under test.
+            # Copy as mlx does: aliasing data would let a later `a += b` write through it.
             out = data.to(dtype) if dtype is not None else data
             return out.clone() if out is data else out
         return torch.tensor(data, dtype=dtype)
@@ -383,7 +278,6 @@ def asarray(data, dtype=None):
     return array(data, dtype=dtype)
 
 
-# Direct trampolines — keep the kwarg surface compatible.
 def add(a, b, **kw): return torch.add(a, b)
 def subtract(a, b, **kw): return torch.subtract(a, b)
 def multiply(a, b, **kw): return torch.multiply(a, b)
@@ -471,7 +365,6 @@ def logical_not(a, **kw): return torch.logical_not(a)
 def where(cond, a, b, **kw): return torch.where(cond, a, b)
 
 
-# Reductions: MLX uses `axis=` and `keepdims=`; torch uses `dim=` and `keepdim=`.
 def _reduce_axis(fn, a, axis=None, keepdims=False, **kw):
     if axis is None:
         return fn(a)
@@ -562,10 +455,8 @@ def squeeze(a, axis=None, **kw):
     if axis is None: return torch.squeeze(a)
     return torch.squeeze(a, dim=axis)
 def expand_dims(a, axis, **kw):
-    """MLX accepts axis as int OR tuple of ints (insert several singleton dims)."""
     if isinstance(axis, (tuple, list)):
-        # MLX inserts dims in the order given, indexing into the *expanded* shape.
-        # Process ascending so each insertion's index is correct after prior ones.
+        # MLX axes index the expanded shape, so insert them in ascending order.
         out = a
         for ax in sorted(int(x) for x in axis):
             out = torch.unsqueeze(out, dim=ax)
@@ -594,8 +485,7 @@ def repeat(a, repeats, axis=None, **kw):
         return a.flatten().repeat_interleave(repeats)
     return torch.repeat_interleave(a, repeats, dim=axis)
 def pad(a, pad_width, mode="constant", constant_values=0, **kw):
-    # MLX: pad_width is per-axis ((before, after), ...) or single int.
-    # torch.nn.functional.pad expects flat (left, right) pairs in REVERSE axis order.
+    # torch pad takes flat (left, right) pairs in REVERSE axis order.
     import torch.nn.functional as F
     if isinstance(pad_width, int):
         pad_width = ((pad_width, pad_width),) * a.ndim
@@ -640,7 +530,6 @@ def left_shift(a, b, **kw): return torch.bitwise_left_shift(a, b)
 def right_shift(a, b, **kw): return torch.bitwise_right_shift(a, b)
 
 
-# Slice update — out-of-place index_put
 def slice_update(arr, update, start_indices, axes=None, **kw):
     out = arr.clone()
     indices = start_indices if not isinstance(start_indices, torch.Tensor) else start_indices.tolist()
@@ -652,14 +541,13 @@ def slice_update(arr, update, start_indices, axes=None, **kw):
 
 
 def slice_(arr, start_indices, axes=None, slice_size=None, **kw):
-    """mx.slice — out-of-place slice (functional)."""
     if isinstance(start_indices, torch.Tensor):
         start_indices = start_indices.tolist()
     if isinstance(slice_size, torch.Tensor):
         slice_size = slice_size.tolist()
     slices = tuple(slice(int(s), int(s) + int(d)) for s, d in zip(start_indices, slice_size))
     return arr[slices]
-# Expose as `slice` on the module (without shadowing the builtin)
+# Set through globals() to avoid shadowing the builtin slice.
 globals()["slice"] = slice_
 
 
@@ -667,7 +555,6 @@ def contiguous(a, **kw):
     return a.contiguous() if hasattr(a, "contiguous") else a
 
 
-# --- mx.random — JAX-style key plumbing on top of torch.Generator ----
 def _rng_seed(s):
     torch.manual_seed(s)
     if torch.cuda.is_available():
@@ -771,7 +658,6 @@ def _fast_sdpa(q, k, v, scale=None, mask=None, **kw):
 
 def _fast_rms_norm(x, weight, eps=1e-5, **kw):
     if hasattr(torch.nn.functional, "rms_norm"):
-        # torch >= 2.4
         return torch.nn.functional.rms_norm(x, weight.shape if weight is not None else x.shape[-1:],
                                             weight=weight, eps=eps)
     rms = torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps).to(x.dtype)
@@ -791,13 +677,6 @@ def _fast_layer_norm(x, weight, bias, eps=1e-5, **kw):
 
 def _fast_metal_kernel(name=None, source=None, input_names=None, output_names=None,
                        header=None, ensure_row_contiguous=True, **kw):
-    """Stub for mx.fast.metal_kernel.
-
-    PR-A's CCE module checks `mx.metal.is_available()` first and falls
-    back to pure-Python paths when False. We never reach this path in
-    the simulation flow. Returning a callable that raises with the
-    kernel name catches any unexpected callsite.
-    """
     def _kernel(*args, **kwargs):
         raise NotImplementedError(
             f"mlx-shim: mx.fast.metal_kernel(name={name!r}) was invoked but "
@@ -819,7 +698,7 @@ fast = _make_module("mlx.core.fast", {
 
 
 def _metal_is_available():
-    return False  # we're pretending to be Apple but with no actual Metal
+    return False
 
 
 def _metal_start_capture(*args, **kw):
@@ -884,8 +763,7 @@ def save_safetensors(path, arrays, metadata=None, **kw):
     from safetensors.torch import save_file
     if not isinstance(arrays, dict):
         raise TypeError("save_safetensors expects a dict of name -> array")
-    # Real MLX has no contiguity constraint and writes each entry by value, so one array may sit
-    # under several keys; safetensors.torch refuses both non-contiguous and shared storage.
+    # safetensors.torch refuses non-contiguous and shared storage; real MLX accepts both.
     seen = set()
     out = {}
     for key, value in arrays.items():
@@ -899,7 +777,6 @@ def save_safetensors(path, arrays, metadata=None, **kw):
 
 
 def load(path, **kw):
-    """Generic mx.load — sniff filetype."""
     if path.endswith(".safetensors"):
         from safetensors.torch import load_file
         return load_file(path)
@@ -932,13 +809,9 @@ def savez_compressed(path, **arrays):
                                  for k, v in arrays.items()})
 
 
-# ---------------------------------------------------------------------------
-# Bodies live in mlx_helpers.compile_passthrough and mlx_helpers.custom_function.
-# ---------------------------------------------------------------------------
 def compile(fn=None, inputs=None, outputs=None, shapeless=False, **kw):
-    """mx.compile — identity decorator (or torch.compile passthrough via env)."""
+    """UNSLOTH_MLX_SIM_TORCH_COMPILE=1 routes through torch.compile."""
     if fn is None:
-        # Used as @mx.compile(...) — return a decorator
         def deco(f):
             if os.environ.get("UNSLOTH_MLX_SIM_TORCH_COMPILE", "0") == "1":
                 return torch.compile(f, dynamic=shapeless)
@@ -956,11 +829,7 @@ def checkpoint(fn):
 
 
 def custom_function(fn):
-    """mx.custom_function — wraps fn as a closure-style differentiable op.
-
-    Concrete implementation in mlx_helpers/custom_function.py (delegated
-    via a late import to avoid circular imports during `simulate_mlx_on_torch`).
-    """
+    """Late import avoids a circular import during simulate_mlx_on_torch."""
     from .mlx_helpers.custom_function import make_custom_function
     return make_custom_function(fn)
 
@@ -990,7 +859,6 @@ def jvp(fn, primals, tangents, **kw):
     return torch.func.jvp(fn, primals, tangents)
 
 
-# Quantization — affine implemented; mxfp4/nvfp4/mxfp8 raise.
 def dequantize(w, scales, biases, group_size=None, bits=None, mode="affine",
                global_scale=None, dtype=None, **kw):
     from .mlx_helpers.quant import dequantize_affine
@@ -1022,7 +890,6 @@ def quantize(*args, **kw):
 
 
 def inject_into_sys_modules():
-    """Install the meta-path finder and register seeded submodules."""
     import builtins
     if not builtins.any(isinstance(f, _MLXFinder) for f in sys.meta_path):
         sys.meta_path.insert(0, _MLXFinder())
@@ -1030,7 +897,7 @@ def inject_into_sys_modules():
     this = sys.modules[__name__]
     sys.modules.update({
         "mlx":                    this,
-        "mlx.core":               this,        # `mx` is imported as `mlx.core`
+        "mlx.core":               this,
         "mlx.core.random":        random,
         "mlx.core.linalg":        linalg,
         "mlx.core.fft":           fft_mod,
@@ -1039,11 +906,7 @@ def inject_into_sys_modules():
         "mlx.core.cuda":          cuda,
         "mlx.core.distributed":   distributed,
     })
-    # `import mlx.core as mx` is equivalent to `import mlx.core; mx = mlx.core`
-    # — the second step is ATTRIBUTE access on the `mlx` module.  We register
-    # `mlx` and `mlx.core` as the same stub module, so `mlx.core` must resolve
-    # to `this` via attribute access.  Without this, module-level __getattr__
-    # would return a `_Noop("mlx.core.core")` instead.
+    # `import mlx.core as mx` reads `mlx.core` as an attribute, so set this.core.
     this.core = this
     this.random = random
     this.linalg = linalg

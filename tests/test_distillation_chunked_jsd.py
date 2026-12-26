@@ -1,13 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-
-"""CPU: distillation_chunked_jsd matches an inline dense reference in value and gradient (objectives
-differ across implementations); also lm_head bias, logit_scale, final_logit_softcapping."""
 
 from __future__ import annotations
 
@@ -37,7 +29,6 @@ def _dense_reference(
     teacher_final_logit_softcapping = 0.0,
     temperature = 1.0,
 ):
-    """Straight-line full-logits JSD. The oracle, deliberately naive."""
     def project(hidden, weight, bias, scale, softcap):
         logits = (hidden @ weight.t()).float()
         if bias is not None:
@@ -102,7 +93,6 @@ def _make(batch = 2, seq = 7, student_hidden = 16, teacher_hidden = 24, vocab = 
     swt = (torch.randn(vocab, student_hidden, generator = generator) * 0.05).requires_grad_(True)
     twt = torch.randn(vocab, teacher_hidden, generator = generator) * 0.05
     mask = torch.ones(batch, seq, dtype = torch.long)
-    # Ragged on purpose so masking is exercised; guarded on the shape so the helper also serves the single-row cases.
     if seq >= 3:
         mask[0, -2:] = 0
     if batch >= 2 and seq >= 2:
@@ -127,7 +117,6 @@ def test_chunked_matches_dense_value(beta, chunk_size):
 
 @pytest.mark.parametrize("beta", BETAS)
 def test_chunked_matches_dense_gradients(beta):
-    """Value parity is not enough: the chunk loop must carry the same gradient."""
     grads = {}
     for name, fn, kwargs in (
         ("chunked", rr.distillation_chunked_jsd, {"chunk_size": 3}),
@@ -143,7 +132,6 @@ def test_chunked_matches_dense_gradients(beta):
 
 @pytest.mark.parametrize("beta", BETAS)
 def test_self_distillation_is_zero(beta):
-    """Identical student and teacher: every divergence is exactly 0."""
     sh, _, swt, _, mask, _, _ = _make(student_hidden = 16, teacher_hidden = 16)
     loss, _, _ = rr.distillation_chunked_jsd(sh, sh, swt, swt, mask, beta = beta, chunk_size = 4)
     assert abs(loss.item()) < 1e-6, f"self-distillation gave {loss.item()}"
@@ -151,7 +139,7 @@ def test_self_distillation_is_zero(beta):
 
 @pytest.mark.parametrize("beta", BETAS)
 def test_fully_masked_batch_is_finite_zero_and_connected(beta):
-    """A fully masked batch must give a graph-connected 0, not 0/0 nan; every trainable parameter still needs a gradient or the collective after backward hangs."""
+    """A fully masked batch needs a graph-connected 0, or the collective after backward hangs."""
     sh, th, swt, twt, mask, _, _ = _make()
     loss, _, n_valid = rr.distillation_chunked_jsd(
         sh, th, swt, twt, torch.zeros_like(mask), beta = beta, chunk_size = 4,
@@ -164,7 +152,7 @@ def test_fully_masked_batch_is_finite_zero_and_connected(beta):
 
 
 def test_endpoints_do_not_degenerate():
-    """beta 0 and 1 need their own branches: the interior mixture expression collapses to exactly zero at either endpoint, which looks like convergence."""
+    """beta 0 and 1 need own branches: the interior expression collapses to zero there."""
     sh, th, swt, twt, mask, _, _ = _make()
     for beta in (0.0, 1.0):
         loss, _, _ = rr.distillation_chunked_jsd(sh, th, swt, twt, mask, beta = beta, chunk_size = 4)
@@ -220,7 +208,6 @@ def test_temperature_applies_without_a_t_squared_rescale():
 
 
 def test_num_items_in_batch_reduction_is_applied_once():
-    """Gradient accumulation is only exact if this divides once, not twice."""
     sh, th, swt, twt, mask, _, _ = _make()
     n_items = 5
     got, _, n_valid = rr.distillation_chunked_jsd(
@@ -243,7 +230,6 @@ def test_num_items_in_batch_accepts_a_tensor():
 
 
 def test_frozen_head_allocates_no_head_gradient():
-    """The LoRA case: a frozen lm_head must not get a dense (vocab, hidden) grad."""
     sh, th, swt, twt, mask, _, _ = _make()
     swt.requires_grad_(False)
     loss, _, _ = rr.distillation_chunked_jsd(sh, th, swt, twt, mask, beta = 0.5, chunk_size = 3)
@@ -253,7 +239,6 @@ def test_frozen_head_allocates_no_head_gradient():
 
 
 def test_teacher_never_receives_a_gradient():
-    """Even when the caller forgot to freeze it."""
     sh, th, swt, twt, mask, _, _ = _make()
     th.requires_grad_(True)
     twt.requires_grad_(True)
@@ -264,7 +249,6 @@ def test_teacher_never_receives_a_gradient():
 
 @pytest.mark.parametrize("widths", [(16, 24), (24, 16), (16, 16)])
 def test_differing_hidden_widths(widths):
-    """Teacher may be wider or narrower; only the vocabulary has to match."""
     student_hidden, teacher_hidden = widths
     sh, th, swt, twt, mask, _, _ = _make(
         student_hidden = student_hidden, teacher_hidden = teacher_hidden,
@@ -275,7 +259,6 @@ def test_differing_hidden_widths(widths):
 
 
 def test_chunking_bounds_peak_logit_memory():
-    """Peak logit memory must not scale with batch: the chunk loop holds one chunk_size x vocab pair of logit tensors at a time; counted, not measured, for CPU CI."""
     vocab = 53
     seen = []
     original = rr._distillation_project_logits
@@ -300,11 +283,8 @@ def test_registered_in_rl_replacements():
     assert rr.RL_REPLACEMENTS["distillation_chunked_jsd"] is rr.distillation_chunked_jsd
 
 
-# Compiles torch.func.grad_and_value in forward, not per-chunk checkpointing; tests pin it.
-
 
 def test_trainable_bias_receives_a_gradient():
-    """The (0, 1, 2) argnums branch: hidden states, head and bias all trained."""
     sh, th, swt, twt, mask, sb, tb = _make(bias = True)
     sb.requires_grad_(True)
     loss, _, _ = rr.distillation_chunked_jsd(
@@ -318,7 +298,6 @@ def test_trainable_bias_receives_a_gradient():
 
 
 def test_frozen_bias_with_trained_head():
-    """(0, 1) argnums branch, frozen bias; _make already freezes it, so the test asserts it."""
     sh, th, swt, twt, mask, sb, tb = _make(bias = True)
     sb.requires_grad_(False)
     assert not sb.requires_grad
@@ -333,7 +312,6 @@ def test_frozen_bias_with_trained_head():
 
 @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
 def test_compile_disabled_gives_the_same_answer(beta, monkeypatch):
-    """UNSLOTH_COMPILE_DISABLE must change speed, never numerics."""
     sh, th, swt, twt, mask, _, _ = _make()
     compiled, _, _ = rr.distillation_chunked_jsd(sh, th, swt, twt, mask, beta = beta, chunk_size = 3)
     compiled.backward()
@@ -355,7 +333,7 @@ def test_compile_disabled_gives_the_same_answer(beta, monkeypatch):
 
 
 def test_hidden_gradient_is_returned_in_the_callers_row_order():
-    """Packing sorts rows, so the hidden gradient must come back in the caller's row order; in packed order it lands on the wrong rows yet still trains plausibly."""
+    """Packing sorts rows; a hidden gradient left in packed order still trains plausibly."""
     sh, th, swt, twt, mask, _, _ = _make()
     loss, _, _ = rr.distillation_chunked_jsd(sh, th, swt, twt, mask, beta = 0.5, chunk_size = 3)
     loss.backward()
@@ -365,7 +343,6 @@ def test_hidden_gradient_is_returned_in_the_callers_row_order():
 
 
 def test_entropy_and_token_count_are_not_differentiable():
-    """Only the loss carries a gradient; the two metrics are reported, not trained."""
     sh, th, swt, twt, mask, _, _ = _make()
     loss, entropy_sum, n_valid = rr.distillation_chunked_jsd(
         sh, th, swt, twt, mask, beta = 0.5, chunk_size = 3,
@@ -377,7 +354,6 @@ def test_entropy_and_token_count_are_not_differentiable():
 
 @pytest.mark.parametrize("batch,seq,chunk_size", [(1, 5, 4), (3, 7, 4), (2, 9, 256), (1, 1, 8)])
 def test_row_count_not_a_multiple_of_chunk_size(batch, seq, chunk_size):
-    """Packed rows are padded to whole chunks so every chunk has the same shape; that padding must not change the answer."""
     sh, th, swt, twt, mask, _, _ = _make(batch = batch, seq = seq)
     got, _, got_n = rr.distillation_chunked_jsd(
         sh, th, swt, twt, mask, beta = 0.5, chunk_size = chunk_size,
@@ -390,7 +366,6 @@ def test_row_count_not_a_multiple_of_chunk_size(batch, seq, chunk_size):
 
 
 def test_padding_rows_do_not_reach_the_gradient():
-    """A padded chunk carries valid = 0, so it must contribute nothing."""
     sh, th, swt, twt, mask, _, _ = _make(batch = 1, seq = 5)
     loss, _, _ = rr.distillation_chunked_jsd(sh, th, swt, twt, mask, beta = 0.5, chunk_size = 4)
     loss.backward()
@@ -399,7 +374,7 @@ def test_padding_rows_do_not_reach_the_gradient():
 
 
 def test_every_chunk_is_the_same_width():
-    """Equal chunk widths let the compiled region trace with static shapes; a ragged tail would add a second width and a second Dynamo trace."""
+    """Equal chunk widths let the compiled region trace once with static shapes."""
     widths = []
     original = rr._distillation_project_logits
 
@@ -421,7 +396,7 @@ def test_every_chunk_is_the_same_width():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("beta", [0.0, 0.25, 0.5, 0.75, 1.0])
 def test_low_precision_inputs_are_scored_in_float32(dtype, beta):
-    """The divergence runs in float32 even for a bf16 or fp16 model: the mixture is a logsumexp of two nearly equal terms that the outer combination subtracts, so the interior betas lose most of their significant digits in the input dtype."""
+    """The interior betas subtract nearly equal terms, losing most digits in bf16 or fp16."""
     torch.manual_seed(0)
     batch, seq, hidden_s, hidden_t, vocab = 1, 64, 32, 48, 4096
     sh = torch.randn(batch, seq, hidden_s, dtype = dtype)
@@ -437,8 +412,7 @@ def test_low_precision_inputs_are_scored_in_float32(dtype, beta):
         sh.double(), th.double(), swt.double(), twt.double(), mask, beta = beta,
     )
     relative_error = (got.double() - reference).abs().item() / reference.abs().item()
-    # 1e-3 separates dropping the float32 upcast (~0.45 bfloat16, up to 0.29 float16 error) at
-    # interior betas from 1e-05 or better with it; old 1e-4 failed on CPU-only runners.
+    # 1e-3 still catches a missing float32 upcast; 1e-4 is too tight for CPU-only runners.
     assert relative_error < 1e-3, (
         f"{dtype} beta={beta} relative error {relative_error:.3e}; the divergence "
         "is no longer being computed in float32"
@@ -457,7 +431,7 @@ def test_low_precision_inputs_are_scored_in_float32(dtype, beta):
     ],
 )
 def test_models_dispatched_across_devices(student_head, teacher_hidden, teacher_head, mask):
-    """The projection co-locates each model with its OWN head, so a dispatch that splits them left the two log-probability tensors on different devices. Placement must not move the answer either, hence the single-device reference."""
+    """Projection follows each model's own head, so a split dispatch puts log-probs on two devices."""
     torch.manual_seed(0)
     batch, seq, hidden, vocab = 1, 16, 8, 64
     sh = torch.randn(batch, seq, hidden)
@@ -481,7 +455,6 @@ def test_models_dispatched_across_devices(student_head, teacher_hidden, teacher_
     got_loss, got_grad, loss_device, grad_device = run(
         student_head, teacher_hidden, student_head, teacher_head, mask,
     )
-    # The student's device owns the reduction: its gradient accumulates there.
     assert loss_device == torch.device(student_head)
     assert grad_device == torch.device(student_head)
     assert abs(got_loss - want_loss) <= 1e-6 * max(abs(want_loss), 1e-30)
@@ -489,9 +462,7 @@ def test_models_dispatched_across_devices(student_head, teacher_hidden, teacher_
 
 
 def test_trained_bias_with_frozen_head():
-    """The (0, 2) argnums branch: bias-only tuning, or LoRA with bias = "all". Enumerating the combinations by hand missed it, so the first forward raised IndexError."""
     sh, th, swt, twt, mask, sb, tb = _make(bias = True)
-    # _make returns a bias that does NOT require grad, so this branch must request it explicitly.
     sb.requires_grad_(True)
     swt.requires_grad_(False)
     loss, _, _ = rr.distillation_chunked_jsd(
@@ -503,7 +474,6 @@ def test_trained_bias_with_frozen_head():
     assert sb.grad is not None and torch.isfinite(sb.grad).all()
     assert sh.grad is not None and torch.isfinite(sh.grad).all()
 
-    # Bias grad must be real, not the tuple slot's; a run with the head trainable must agree.
     sh2, th2, swt2, twt2, mask2, sb2, tb2 = _make(bias = True)
     sb2.requires_grad_(True)
     loss2, _, _ = rr.distillation_chunked_jsd(
@@ -517,7 +487,7 @@ def test_trained_bias_with_frozen_head():
 @pytest.mark.parametrize("supplied", [0, 0.0])
 @pytest.mark.parametrize("as_tensor", [False, True])
 def test_a_supplied_zero_token_count_does_not_produce_nan(supplied, as_tensor):
-    """A fully masked global batch legitimately reports zero items, and only the implicit count was clamped: 0/0 gave a NaN loss AND NaN gradients, which poison the optimizer state rather than costing one step."""
+    """A supplied zero item count must be clamped, or NaN gradients poison the optimizer state."""
     sh, th, swt, twt, mask, _, _ = _make()
     mask = torch.zeros_like(mask)
     count = torch.tensor(float(supplied)) if as_tensor else supplied
@@ -527,18 +497,15 @@ def test_a_supplied_zero_token_count_does_not_produce_nan(supplied, as_tensor):
     assert torch.isfinite(loss), f"loss is {loss}"
     assert loss.item() == 0.0
     loss.backward()
-    # Graph-connected zero, not a detached one: every trainable parameter must still get a gradient or the collective after backward hangs.
     for name, tensor in (("hidden", sh), ("head", swt)):
         assert tensor.grad is not None, f"{name} got no gradient"
         assert torch.isfinite(tensor.grad).all(), f"{name} gradient is not finite"
 
 
 def test_double_backward_is_not_silently_wrong():
-    """The custom Function has no double backward; it must say so, not lie."""
     sh, th, swt, twt, mask, _, _ = _make()
     loss, _, _ = rr.distillation_chunked_jsd(sh, th, swt, twt, mask, beta = 0.5, chunk_size = 3)
     (grad_hidden,) = torch.autograd.grad(loss, sh, create_graph = True)
-    # The saved gradient is constant w.r.t. the inputs, so a second derivative through it is zero rather than a silently wrong value.
     assert grad_hidden.grad_fn is not None or not grad_hidden.requires_grad
 
 
@@ -554,7 +521,7 @@ def _fp16_hidden_grad(scaler, dtype):
     swt = (torch.randn(1024, 32) * 0.02).to(dtype)
     twt = (torch.randn(1024, 48) * 0.02).to(dtype)
     mask = torch.ones(1, 64, dtype = torch.long)
-    # A global token count this large puts every unscaled per-element gradient below fp16's subnormal floor.
+    # This token count puts unscaled per-element gradients below fp16's subnormal floor.
     loss, _, _ = rr.distillation_chunked_jsd(
         sh, th, swt, twt, mask, beta = 0.5, chunk_size = 16, num_items_in_batch = 2**20, scaler = scaler,
     )
@@ -579,9 +546,7 @@ def test_grad_scaler_is_applied_before_the_fp16_gradient_is_saved():
 @pytest.mark.parametrize("beta", [0.0, 0.1, 0.5, 0.9, 1.0])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_identical_student_and_teacher_give_exactly_zero(beta, dtype):
-    """Student == teacher (a fresh LoRA against its adapter-off base): loss and every gradient exactly 0.
-
-    log_softmax backward leaves p * (sum q - 1), ~1e-8, at p = q; Adam turns that into full-size steps."""
+    """log_softmax backward leaves ~1e-8 at p = q, which Adam turns into full-size steps."""
     g = torch.Generator().manual_seed(11)
     h = torch.randn(2, 7, 32, generator = g).to(dtype)
     w = (torch.randn(5000, 32, generator = g) * 0.5).to(dtype)
@@ -594,7 +559,6 @@ def test_identical_student_and_teacher_give_exactly_zero(beta, dtype):
 
 
 def test_fp16_student_large_divisor_keeps_gradient():
-    """An fp16 student with num_items_in_batch = 2**25: the 1 / divisor weight must not underflow to zero."""
     g = torch.Generator().manual_seed(2)
     h = torch.randn(1, 4, 16, generator = g).to(torch.float16)
     th = torch.randn(1, 4, 16, generator = g).to(torch.float16)

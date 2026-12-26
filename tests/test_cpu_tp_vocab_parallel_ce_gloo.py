@@ -1,13 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""CPU SFT with a vocab-parallel tensor parallel lm_head (unsloth's tp_native) scores each rank's vocab rows.
-
-The chunked CE forward (cpu/ops.patch_chunked_causal_lm_loss) only read a plain head weight, so a head sharded by
-vocab rows took the stock forward: its instance forward all-gathered the whole-vocabulary float32 logits on every
-rank each step. The chunked forward now calls unsloth's vocab_parallel_cross_entropy (what the GPU forward calls)
-with recompute=False (each rank keeps its 1/tp logits for backward) and only per-row statistics cross ranks. Loss and gradients equal one process with a replicated head; batches
-with no supervised target keep the stock forward."""
+"""With a vocab-parallel head, each rank scores its vocab rows; only per-row statistics cross ranks."""
 
 import importlib.util
 import json
@@ -127,7 +121,7 @@ def _free_port():
 
 
 def _unsloth_keeps_local_logits():
-    """unsloth's vocab_parallel_cross_entropy takes recompute (else the CPU forward keeps the stock loss)."""
+    """Without a recompute parameter in unsloth, the CPU forward keeps the stock loss."""
     import ast
 
     spec = importlib.util.find_spec("unsloth")
@@ -175,7 +169,7 @@ def test_cpu_sft_vocab_parallel_head_scores_shards_like_one_process(tmp_path):
 
 
 def test_vocab_parallel_ce_needs_the_no_recompute_option(monkeypatch):
-    """Replaying the projection is slower than the gathered stock loss on CPU: without recompute the stock stays."""
+    """Replaying the projection on CPU is slower than the gathered stock loss, so stock stays."""
     import types
 
     from unsloth_zoo.cpu import ops

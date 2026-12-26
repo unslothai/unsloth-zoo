@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 import pytest
 import torch
 
@@ -155,16 +156,15 @@ def test_shared_factory_used_by_qwen3_5_and_next():
 
 
 class _SquareWrapper:
-    """Wrapper for the input_dim == output_dim ambiguity case; sets `_did_swap_in_out_features` as PEFT 0.19 does after the swap so the extractor can disambiguate."""
+    """Square dims are ambiguous; PEFT 0.19 sets _did_swap_in_out_features after its swap."""
     def __init__(self, parameter_name, dim, did_swap):
         self.parameter_name = parameter_name
         self.base_layer = type("_Base", (), {})()
         if parameter_name == "down_proj":
-            # down_proj (E, hidden_dim, intermediate_dim): force in == out
             self.base_layer.intermediate_dim = dim
             self.base_layer.hidden_dim = dim
         elif parameter_name == "gate_up_proj":
-            # gate_up_proj in=hidden_dim, out=2*intermediate_dim: square via intermediate_dim=hidden_dim/2
+            # Square via intermediate_dim = dim/2, since gate_up_proj out is 2*intermediate_dim.
             self.base_layer.hidden_dim = dim
             self.base_layer.intermediate_dim = dim // 2
         self._did_swap_in_out_features = did_swap
@@ -175,7 +175,6 @@ class _SquareWrapper:
 
 @pytest.mark.parametrize("did_swap", [False, True], ids=["peft018", "peft019_swapped"])
 def test_extractor_disambiguates_square_dims_via_did_swap(did_swap):
-    """When input_dim == output_dim both branch predicates match, so the extractor must use `_did_swap_in_out_features` to pick the correct branch."""
     ext = _make_qwen_moe_lora_extractor()
     E, R, dim = 4, 3, 16
     torch.manual_seed(7)
@@ -200,21 +199,19 @@ def test_extractor_disambiguates_square_dims_via_did_swap(did_swap):
 
 
 def test_extractor_fallback_warns_when_dims_mismatch(caplog):
-    """When neither branch matches, the extractor must warn before falling through to the canonical permutation; guards
-    against the silent PR 601 failure mode resurfacing."""
     import logging
 
     ext = _make_qwen_moe_lora_extractor()
     E, R, in_dim, out_dim = 4, 3, 16, 24
     torch.manual_seed(11)
 
-    # Wrapper reports plausible dims but LoRA factors matching neither branch, simulating a future PEFT layout.
+    # LoRA factors match neither branch, simulating a future PEFT layout.
     wrapper = _Wrapper("gate_up_proj", (E, 2 * 16, in_dim))
     weird_dim = 99
     wA = torch.randn(E * R, weird_dim)
     wB = torch.randn(weird_dim, E * R)
 
-    # The warning is gated on UNSLOTH_ENABLE_LOGGING; force-enable for the test.
+    # The warning is gated on UNSLOTH_ENABLE_LOGGING.
     import unsloth_zoo.temporary_patches.qwen3_moe as qwen3_moe_mod
     prev = qwen3_moe_mod.UNSLOTH_ENABLE_LOGGING
     try:

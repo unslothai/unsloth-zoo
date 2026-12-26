@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Makes transformers 5.x keep everything below a llm_int8_skip_modules name in 16-bit, as 4.x does: 5.x matches the start or
-end of the path only, so "router" misses `layers.0.router.proj`. Shared by the GPU and CPU routes: no GPU code here."""
+"""Keeps modules below a skipped name in 16-bit, as transformers 4.x does; 5.x matches only path start or end."""
 
 import contextlib
 import contextvars
@@ -51,7 +37,6 @@ def stored_with_transformers_matching(quantized_modules, patterns):
 
 
 def patch_should_convert_module(bnb_integration = None):
-    """Idempotent; a no-op on transformers 4.x."""
     try:
         import transformers.quantizers.quantizers_utils as quantizers_utils
     except ImportError:
@@ -59,7 +44,7 @@ def patch_should_convert_module(bnb_integration = None):
     original = getattr(quantizers_utils, "should_convert_module", None)
     if original is None:
         return
-    # unsloth wraps the patched function once more, for dynamic 4-bit names.
+    # unsloth wraps the patched function again for dynamic 4-bit names.
     inner = getattr(original, "_original_should_convert_module", original)
     if getattr(inner, "__name__", "") == "_unsloth_should_convert_module":
         return

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The stash probe must still give a verdict when Dynamo compiles its frame alone (fullgraph=False)."""
 
 import importlib.util
 import pathlib
@@ -22,7 +7,7 @@ import pathlib
 import pytest
 import torch
 
-# By path, not `tests.`: that name binds to unsloth's own tests package under its CI.
+# Loaded by path: under unsloth's CI, `tests.` binds to unsloth's own tests package.
 _spec = importlib.util.spec_from_file_location(
     "_moe_stacked_expert_lora_sibling",
     pathlib.Path(__file__).with_name("test_moe_stacked_expert_lora_reaches_forward.py"),
@@ -99,7 +84,7 @@ def test_records_made_before_the_trace_stay_as_they_are(restore_param_wrapper, e
 
 
 def test_a_measured_answer_replaces_the_one_read_from_the_code(restore_param_wrapper, monkeypatch):
-    # The code can hide that a forward applies the LoRA itself; a compiled layer must follow the measurement.
+    # A compiled layer must follow the measured verdict, since the code can mislead.
     assert MU.patch_param_wrapper_for_moe()
     model = _build(_StashReadingExperts)
     _, experts = _wrapper_and_experts(model)
@@ -119,7 +104,7 @@ def test_a_compiled_call_follows_the_record_made_before_the_trace(restore_param_
     plain = model(x).detach()
     MU.prepare_moe_lora_records(model)
     _, experts = _wrapper_and_experts(model)
-    # A wrong measured record: following it would drop the expert LoRA from the output.
+    # Deliberately wrong record: following it would drop the expert LoRA.
     MU._record_moe_lora_forward_verdict(experts, "gate_up_proj", True)
     assert not torch.allclose(model(x), plain)
     torch._dynamo.reset()
