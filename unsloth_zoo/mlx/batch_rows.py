@@ -288,7 +288,8 @@ def _stored_parts(folder, path, module):
         return None, None, None
     store = CheckpointTensors(folder)
     parts, quantization, reason = _ple_parts(
-        store, path, module, lambda _, dtype: dtype if mx.issubdtype(dtype, mx.floating) else None)
+        store, path, module, lambda _, dtype: dtype if mx.issubdtype(dtype, mx.floating) else None,
+        converted=type(module).__name__ == "ShardedEmbedding")  # the load converts a table after it left it unread
     return (parts, quantization, store) if reason is None else (None, None, None)
 
 
@@ -348,8 +349,9 @@ def _rows_until_read(native):
             from .offload import DiskEmbedding, _RowTable
 
             parts, quantization, store = _stored_parts(unread["folder"], unread["path"], self)
-            tables = [_RowTable(store, names, 0, casts) for _, (names, casts) in parts]
-            unread["disk"] = DiskEmbedding(tables, quantization, self.dims, normalize_zero=True)
+            if parts is not None:
+                tables = [_RowTable(store, names, 0, casts) for _, (names, casts) in parts]
+                unread["disk"] = DiskEmbedding(tables, quantization, self.dims, normalize_zero=True)
         if unread["disk"] is not None and (few or _stays_on_disk([self], 1)) and not _is_traced(ids):
             return unread["disk"](ids)
         read_ngram_tables(unread["model"]())

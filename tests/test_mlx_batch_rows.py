@@ -492,3 +492,29 @@ def test_after_a_whole_model_save_the_table_is_out_of_memory_again(hashed, tmp_p
         assert mx.array_equal(step(TOKENS), kept.language_model.model(TOKENS, None)).item()
         gc.collect()
         assert (mx.get_active_memory() - before < 0.6 * size) is not same_folder
+
+
+def test_an_unread_table_follows_the_dtype_the_load_converts_to(hashed, tmp_path, monkeypatch):
+    model, kept, _ = hashed
+    for one in (model, kept):
+        loader._convert_mlx_dtype(one, mx.float16)
+    want = kept.language_model.model(TOKENS, None)
+    assert mx.array_equal(model.language_model.model(TOKENS, None), want).item() and model._unsloth_unread_tables
+    with batch_rows.tables_on_disk(model, lambda *_: None) as run:
+        step = batch_rows.reads_batch_rows(model, mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state]))
+        got = step(TOKENS)
+        assert run.on_disk() and got.dtype == want.dtype == mx.float16 and mx.array_equal(got, want).item()
+        monkeypatch.setattr(utils, "_write_merged_model", lambda *_: None)
+        utils.save_merged_model(model, None, tmp_path / "other")
+        assert run.on_disk() and mx.array_equal(step(TOKENS), want).item()
+    for (_, value), (_, expected) in zip(tree_flatten(model.parameters()), tree_flatten(kept.parameters())):
+        assert value.dtype == expected.dtype and mx.array_equal(value, expected).item()
+
+
+def test_an_unread_table_that_no_longer_matches_its_checkpoint_is_read(hashed):
+    model, kept, _ = hashed
+    for one in (model, kept):
+        for shard in one.language_model.model.ngram_embedding.shards:
+            shard.weight = mx.concatenate([shard.weight, shard.weight[:1]])
+    assert mx.array_equal(model.language_model.model(TOKENS, None), kept.language_model.model(TOKENS, None)).item()
+    assert not model._unsloth_unread_tables
