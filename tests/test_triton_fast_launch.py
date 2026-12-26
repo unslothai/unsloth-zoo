@@ -1,24 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""unsloth_zoo.triton_fast_launch: cached eager Triton launches.
-
-CPU cases drive the cache, the bitwise self-check and the fallbacks with a stand-in kernel; the CUDA
-cases launch real kernels (the gpt-oss decode ones included) both ways and compare bitwise.
-"""
 import pytest
 import torch
 
@@ -49,7 +31,7 @@ class _Compiled:
 
 
 class _Kernel:
-    """kernel(X, OUT, n, scale, flag, BLOCK: constexpr): OUT = X * scale + n."""
+    """OUT = X * scale + n; BLOCK is constexpr."""
     arg_names = ["X", "OUT", "n", "scale", "flag", "BLOCK"]
 
     def __init__(self, fast_mode = "ok"):
@@ -102,7 +84,7 @@ def test_failed_self_check_keeps_triton_path(fake_cuda, mode):
     for _ in range(3):
         out = torch.empty(8)
         _call(k, x, out)
-        assert torch.equal(out, x * 2 + 3)  # restored to the full launch's result
+        assert torch.equal(out, x * 2 + 3)
     assert L._KERNEL_OK[id(k)] is False
     assert len(k.full_calls) == 3 and len(k.fast_calls) == 1 and L.FAST_LAUNCH_STATS["fast"] == 0
 
@@ -116,7 +98,6 @@ def test_launcher_error_on_self_check_disables_everything(fake_cuda):
     _call(k, x, out)
     assert torch.equal(out, x * 2 + 3)
     assert L._ENABLED is False and not L._PLANS and id(k) not in L._KERNEL_OK
-    # Every kernel is back on Triton's path, not only the one that raised.
     n_fast = len(other.fast_calls)
     for _ in range(2):
         _call(other, x, torch.empty(8))
@@ -124,7 +105,7 @@ def test_launcher_error_on_self_check_disables_everything(fake_cuda):
 
 
 def test_oom_on_self_check_keeps_fast_launch(fake_cuda):
-    # A transient OOM is no verdict: base disabled fast launch for every kernel for the rest of the process.
+    # A transient OOM is no verdict and must not disable fast launch.
     k, other = _Kernel("oom"), _Kernel()
     x = torch.arange(8, dtype = torch.float32)
     _call(other, x, torch.empty(8))
@@ -157,7 +138,7 @@ def test_oom_after_check_keeps_fast_launch(fake_cuda):
 
 
 def test_noop_launch_fails_check_on_nan_output(fake_cuda):
-    # A NaN poison would equal a NaN reference bit for bit, so a launch writing nothing would pass.
+    # A NaN poison would equal a NaN reference bit for bit, so a no-op launch would pass.
     k = _Kernel("noop")
     x = torch.full((8,), float("nan"))
     for _ in range(3):
@@ -243,7 +224,6 @@ def test_specialization_changes_miss(fake_cuda):
     _call(k, x, torch.empty(8))
     _call(k, x, torch.empty(8))
     n_full = len(k.full_calls)
-    # Each of these changes the specialization: a new plan.
     _call(k, x, torch.empty(8), n = 4)
     _call(k, x, torch.empty(8), n = True)
     _call(k, x, torch.empty(8), block = 32)

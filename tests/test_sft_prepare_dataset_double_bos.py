@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Double-BOS detection in sft_prepare_dataset; Llama-3 has no literal BOS, so arm A (row[field][0],
-one char) was the only live arm; tests read tokenized output (forked children hide state)."""
 
 import pytest
 from datasets import Dataset
@@ -27,14 +11,13 @@ BOS = "<|begin_of_text|>"
 BOS_ID = 128000
 CONTENT_IDS = [10, 11, 12]
 
-# BOS via a Jinja variable, so the literal is absent and arm B cannot fire.
+# BOS comes via a Jinja variable, so the template check cannot fire.
 JINJA_BOS_TEMPLATE = "{{- bos_token }}\n{%- for m in messages %}{{ m['content'] }}{%- endfor %}"
-# Carries the literal, which arm B is supposed to catch.
 LITERAL_BOS_TEMPLATE = "{{ '" + BOS + "' }}{{ messages }}"
 
 
 class BosStubTokenizer:
-    """Encodes add_special_tokens into the output: one leading BOS id if the text starts with BOS, another if specials are requested; correct gives one, the bug two."""
+    """One BOS id if the text starts with BOS, another if specials are requested."""
 
     def __init__(self, bos_token=BOS, chat_template=JINJA_BOS_TEMPLATE):
         self.bos_token = bos_token
@@ -52,7 +35,6 @@ class BosStubTokenizer:
             texts = [texts]
         rows = []
         for text in texts:
-            # list-valued column arrives as a list of lists under batched=True
             if isinstance(text, (list, tuple)):
                 text = text[0] if len(text) != 0 else ""
             ids = list(CONTENT_IDS)
@@ -72,7 +54,6 @@ class Args:
 
 
 class DummyTrainer:
-    """Stands in for SFTTrainer: only .model is read and .data_collator is set."""
 
     def __init__(self):
         self.model = None
@@ -104,7 +85,6 @@ def _leading_bos_count(ids):
 
 
 def test_text_already_starting_with_bos_is_not_double_bos():
-    """Unpatched, arm A never fires and every row gets two BOS ids."""
     dataset = Dataset.from_dict({"text": [BOS + "hello world", BOS + "second row"]})
 
     rows = _prepare(dataset, BosStubTokenizer())
@@ -117,7 +97,6 @@ def test_text_already_starting_with_bos_is_not_double_bos():
 
 
 def test_text_without_bos_still_gets_exactly_one():
-    """The other direction: text with no BOS must still get one."""
     dataset = Dataset.from_dict({"text": ["hello world", "second row"]})
 
     rows = _prepare(dataset, BosStubTokenizer())
@@ -129,7 +108,6 @@ def test_text_without_bos_still_gets_exactly_one():
 
 
 def test_literal_bos_in_chat_template_still_detected():
-    """Tests arm B alone: the text carries no BOS so arm A cannot fire; with BOS in the text the test would pass even if arm B were deleted."""
     dataset = Dataset.from_dict({"text": ["hello world", "second row"]})
 
     rows = _prepare(dataset, BosStubTokenizer(chat_template=LITERAL_BOS_TEMPLATE))
@@ -141,7 +119,6 @@ def test_literal_bos_in_chat_template_still_detected():
 
 
 def test_list_valued_text_field_is_unwrapped():
-    """A list-valued field: element 0 really is the text, so unwrapping is correct."""
     dataset = Dataset.from_dict({"text": [[BOS + "hello world"], [BOS + "second row"]]})
 
     rows = _prepare(dataset, BosStubTokenizer())
@@ -153,7 +130,6 @@ def test_list_valued_text_field_is_unwrapped():
 
 
 def test_no_bos_token_on_tokenizer_is_a_noop():
-    """No bos_token (Qwen2.5): must not crash, no BOS id may appear."""
     dataset = Dataset.from_dict({"text": ["hello world", "second row"]})
 
     rows = _prepare(dataset, BosStubTokenizer(bos_token=None, chat_template="{{ messages }}"))
@@ -195,7 +171,7 @@ def _mixed(rows, layout, tokenizer, **args):
 PLAIN, RENDERED, TWICE = ("hi ", "there"), ("<s> hi ", "you"), ("<s><s> hi ", "you")
 
 
-# prompt / completion rows get EOS from the completion, so auto_eos only varies for the other layouts.
+# prompt/completion rows get EOS from the completion.
 @pytest.mark.parametrize("layout, auto_eos", [("text", False), ("text", True), ("formatting_func", False),
                                               ("formatting_func", True), ("prompt_completion", False)])
 @pytest.mark.parametrize("order", [(PLAIN, RENDERED, PLAIN, TWICE), (RENDERED, PLAIN, TWICE, PLAIN)], ids = ["plain_first", "rendered_first"])

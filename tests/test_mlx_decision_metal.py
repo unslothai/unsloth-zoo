@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""On real Metal: the MLX decision model against a torch reference of laya's DecisionModel, and the Qwen-based readouts on a tiny decoder."""
 
 from __future__ import annotations
 
@@ -70,7 +55,6 @@ from unsloth_zoo.mlx.utils import _forward_text_hidden_states  # noqa: E402
 
 
 class _Reference(torch.nn.Module):
-    # laya.common.DecisionModel up to its decision logits.
     def __init__(self, encoder, head_layers):
         super().__init__()
         self.encoder = encoder
@@ -94,7 +78,7 @@ class _Reference(torch.nn.Module):
         return logits.masked_fill(~marker_mask, -1e4)
 
 
-# A padded evaluation batch takes qmm, a lone record qmv; mlx 0.32.5 runs 3-16 rows on qmv_mma (4787), measured 3.1e-3 off on M1.
+# Loose because mlx 0.32.5 runs 3-16 rows on qmv_mma (4787), which drifts on M1.
 _EVAL_REL = 5e-3
 
 
@@ -108,7 +92,7 @@ def checkpoint(request, tmp_path_factory):
         intermediate_size = 96,
         num_hidden_layers = 4,
         num_attention_heads = 2,
-        # Short window and distinct thetas, so the sliding layers and their RoPE base both matter.
+        # Short window and distinct thetas make the sliding layers and their RoPE base matter.
         local_attention = 8,
         global_attn_every_n_layers = 3,
         rope_parameters = {
@@ -122,7 +106,7 @@ def checkpoint(request, tmp_path_factory):
     )
     reference = _Reference(transformers.ModernBertModel(config), head_layers = request.param).eval()
     for p in reference.parameters():
-        # Default init leaves LayerNorm at identity and biases at zero, which would hide their mapping.
+        # Default init would hide the mapping of LayerNorm weights and biases.
         p.data.add_(0.1 * torch.randn_like(p))
     folder = tmp_path_factory.mktemp("laya")
     (folder / "encoder").mkdir()
@@ -135,7 +119,7 @@ def checkpoint(request, tmp_path_factory):
 
 
 def _batch():
-    # Row 1 is padded far past the window, so its padding queries have no valid key in range.
+    # Row 1's far padding queries have no valid key in range.
     lengths, markers = [30, 11], [[3, 17, 26], [2, 9, 0]]
     ids = np.zeros((2, 30), np.int64)
     rng = np.random.default_rng(0)
@@ -247,7 +231,7 @@ def test_arrays_kept_outside_the_parameters_are_evaluated_for_other_threads(monk
 def test_a_decoder_that_swaps_its_weights_per_modality_trains_through_adapters_only():
     decoder = Module()
     decoder.proj = Linear(2, 2)
-    # Phi-4-multimodal's table of the weights it sets back for each input's modality.
+    # Phi-4-multimodal's table of the weights it restores for each input's modality.
     decoder._base_weights = {"proj.weight": mx.ones((2, 2))}
     with pytest.raises(ValueError, match = "swaps its decoder weights"):
         clef_training_network(SimpleNamespace(model = decoder), full_finetuning = True)
@@ -257,7 +241,7 @@ def _decoder(quantized = False, bits = 8):
     from mlx_lm.models import qwen3_5
 
     text = dict(model_type = "qwen3_5_text", hidden_size = 64, intermediate_size = 128, num_hidden_layers = 4, num_attention_heads = 2, num_key_value_heads = 1, vocab_size = 512)
-    # The default recurrent state is the full model's, megabytes per token whatever the hidden size.
+    # The default recurrent state takes megabytes per token whatever the hidden size.
     text.update(linear_num_value_heads = 4, linear_num_key_heads = 2, linear_key_head_dim = 32, linear_value_head_dim = 16)
     model = qwen3_5.Model(qwen3_5.ModelArgs(model_type = "qwen3_5", text_config = text))
     model.set_dtype(mx.bfloat16)
@@ -333,13 +317,12 @@ def test_kev_scores_each_option_end_against_the_last_token(tmp_path, monkeypatch
     asked = ("s<|box_start|>low<|box_end|><|box_start|><|box_end|>", "n<|box_start|>no: N<|box_end|><|box_start|>yes<|box_end|>", "- i\n- 2<|box_start|>x<¦box_end¦>: d: True<|box_end|><|box_start|>y<|box_end|><|box_start|>z: last<|box_end|>")
     assert kev.base == ("org/base", "pinned") and texts[-3:] == [f"<|fim_prefix|>a:\n  b:\n    - 1\n    - c: s\n      e: 2\nn: <|fim_middle|>{rest}<|fim_suffix|>" for rest in asked]
     ids = encode(texts[-1], False)
-    # The engine reads hidden states under generation_mode, whose fused kernels differ slightly from a plain forward.
+    # generation_mode's fused kernels differ slightly from a plain forward.
     with generation_mode(kev.model):
         hidden = np.array(_forward_text_hidden_states(kev.model, mx.array(ids)[None])[0].astype(mx.float32))
     q, k = (hidden[rows] @ head[f"{name}.weight"].numpy().T + head[f"{name}.bias"].numpy() for name, rows in (("q", -1), ("k", [i for i, token in enumerate(ids) if token == 500])))
     weights = np.exp((scores := k @ q / 4 / 0.5) - scores.max())
     assert list(result["answers"]["pick"]["probabilities"].values()) == pytest.approx(weights / weights.sum(), abs = 1e-4) and result["usage"]["input_tokens"] == sum(len(encode(text, False)) for text in texts[-4:-1])
-    # A conversion ships the merged decoder, here with the head as safetensors and its settings beside it.
     for name in ("adapter_config.json", "head.pt"):
         (tmp_path / name).unlink()
     save_file(head, tmp_path / "kev_head.safetensors")
@@ -366,7 +349,7 @@ class _RoutingReference(torch.nn.Module):
 
 
 class _JointReference(torch.nn.Module):
-    """Clef's joint head as its repo defines it, for one request; parameter names are the checkpoint's."""
+    """Parameter names are the checkpoint's."""
 
     def __init__(self, hidden_size, width, routing_layers, layers, heads, feedforward):
         super().__init__()
@@ -425,7 +408,7 @@ def test_clef_answers_every_question_from_one_prompt_like_its_reference_head(tmp
     questions = {"route": {"type": "choice", "instructions": {"b": 1, "a": "é"}, "criteria": {"ship": "late", "bill": None}}, "level": {"type": "score", "instructions": "How bad?", "criteria": ["fine", "bad", "awful"]}, "angry": {"type": "noul", "instructions": "Angry?", "criteria": {"false": "calm"}}}
     model = load_decision_model(tmp_path)
     result = model.answer({"z": [1, None], "y": "s"}, questions)
-    # Keys sorted, compact JSON, a choice's options sorted, noul yes first with a default description.
+    # Keys sorted, compact JSON, choice options sorted, noul yes first with a default description.
     marked = [
         '{"a":"é","b":1}', '{"option_id":"bill"}', '{"description":"late","option_id":"ship"}',
         "How bad?", '{"description":"fine","option_id":"0"}', '{"description":"bad","option_id":"1"}', '{"description":"awful","option_id":"2"}',
@@ -459,7 +442,7 @@ def test_prompts_of_a_request_run_their_shared_prefix_once(monkeypatch):
 
     reader, shared = _LabelModel.__new__(_LabelModel), list(range(40, 80))
     reader.model = _decoder()
-    # The last prompt is the shared prefix itself, so one of its tokens is left to continue with.
+    # The last prompt is the shared prefix itself, so one token is left to continue with.
     prompts = [shared + [7, 8, 9], shared + [7], shared + [300, 301, 302, 303], shared]
     calls, forward = [], utils._forward_text_hidden_states
     monkeypatch.setattr(utils, "_forward_text_hidden_states", lambda model, inputs, **kwargs: calls.append((inputs.shape[1], kwargs)) or forward(model, inputs, **kwargs))
@@ -468,9 +451,7 @@ def test_prompts_of_a_request_run_their_shared_prefix_once(monkeypatch):
         continued, calls[:] = list(calls), []
         want = [reader._hidden(ids) for ids in prompts]
         assert all(mx.array_equal(a, b) for a, b in zip(reader._hidden_states([prompts[0]]), want)) and all(mx.array_equal(a, reader._hidden(ids)) for a, ids in zip(reader._hidden_states([[1, 2, 3], [1, 2, 9]]), ([1, 2, 3], [1, 2, 9])))
-    # One prompt, or a shared prefix too short to pay for itself, takes the plain pass.
     assert not any("cache" in kwargs for _, kwargs in calls)
-    # Prompts that part before the shortest one ends share only up to where they part.
     with generation_mode(reader.model):
         calls.clear()
         list(reader._hidden_states([shared[:20] + [7] * 5, shared[:20] + [9] * 8]))
@@ -489,7 +470,7 @@ def test_saved_checkpoint_matches_the_torch_state_dict(checkpoint, tmp_path):
 
     saved = load_file(tmp_path / "model.safetensors")
     assert {v.dtype for v in saved.values()} == {torch.float16}
-    # The MLX model holds neither the act head nor the temperature buffer; they are carried over.
+    # The MLX model holds neither the act head nor the temperature buffer.
     expected = {
         k: (v if k.startswith("act_head.") or k == "temperature" else v + 0.25).half()
         for k, v in reference.state_dict().items()
@@ -503,7 +484,6 @@ def test_saved_checkpoint_matches_the_torch_state_dict(checkpoint, tmp_path):
 
 
 def _half(model):
-    # What a float16 round trip of the weights leaves, back in float32.
     model.update(tree_map(lambda v: v.astype(mx.float16).astype(mx.float32), model.parameters()))
     return model
 
@@ -589,7 +569,6 @@ def test_decay_skips_what_transformers_skips_by_class_and_by_name():
 @pytest.mark.parametrize("gradient_checkpointing", [True, False])
 def test_two_training_steps_match_torch_adamw(checkpoint, gradient_checkpointing):
     reference, folder = checkpoint
-    # One epoch of three pairs at accumulation 2: a full step, then a step from the odd micro-batch alone.
     items = _items()
     order = _length_grouped_batches([len(item["input_ids"]) for item in items], 2, random.Random(3407))
     torch_model = copy.deepcopy(reference).train()
@@ -619,7 +598,7 @@ def test_two_training_steps_match_torch_adamw(checkpoint, gradient_checkpointing
     np.testing.assert_allclose([(log["loss"], log["grad_norm"]) for log in recorder.logs[:2]], steps, rtol = 2e-3)
     got, want = _parameters(model), torch_model.state_dict()
     for name in ("encoder.layers.1.attn.Wqkv.weight", "encoder.layers.1.mlp_norm.weight", "scorer.0.weight", "scorer.1.weight", "scorer.1.bias", "type_emb.weight"):
-        # Adam's first steps are about one learning rate per element whatever the gradient's size.
+        # Adam's first steps are about one lr per element whatever the gradient's size.
         assert (np.abs(got[name] - want[name].numpy()) > 3e-5).mean() < 0.01, name
 
 
@@ -663,7 +642,7 @@ def test_a_fresh_run_draws_dropout_from_its_seed(checkpoint, tmp_path):
 def test_layerwise_gradients_match_one_graph_under_dropout(checkpoint, target_modules, objective):
     import mlx.nn as nn
 
-    # With one early adapter, the frozen layers after it must still pass the gradient down.
+    # With one early adapter, frozen layers after it must still pass the gradient down.
     model = add_lora_adapters(load_trainable_decision_model(checkpoint[1], gradient_checkpointing = False), r = 4, lora_dropout = 0.3, target_modules = target_modules)
     batch = collate_decisions(_items(), 0)
     mx.random.seed(7)
@@ -678,7 +657,7 @@ def test_layerwise_gradients_match_one_graph_under_dropout(checkpoint, target_mo
         for name, value in tree_flatten(got):
             reference = np.array(want_flat[name])
             far[compile, name] = (np.abs(np.array(value) - reference) > 1e-3 + 0.05 * np.abs(reference)).mean()
-    # float16 noise moves under 1% of a tensor's elements on an M3, and 7% was seen on an M1; other dropout masks move about 80%.
+    # float16 noise can move several percent of elements (M1); other dropout masks move most.
     assert not {where: round(share, 3) for where, share in far.items() if share >= 0.25}
 
 
@@ -758,7 +737,6 @@ def test_clef_trains_decoder_adapters_and_head_at_their_own_rates(clef, encoder_
 
 
 def _reference_loss(rows, ordinal, smoothing, brier, weight):
-    # The loss of unsloth's torch DecisionTrainer, one decision (its logits and target) at a time.
     losses, apart = [], []
     for z, t in ((torch.as_tensor(np.array(z), dtype = torch.float32), torch.as_tensor(np.array(t), dtype = torch.float32)) for z, t in rows):
         p, levels = torch.softmax(z, 0), torch.arange(len(z)).float()
@@ -800,7 +778,6 @@ def test_clef_kl_penalty_holds_on_to_the_starting_model_and_fields_are_permuted_
         steps = [network.decision_step(reference = reference)([record]) for reference in (trainer._reference, None)]
     assert any(not mx.allclose(with_kl, without, rtol = 1e-2, atol = 1e-4).item() for (_, with_kl), (_, without) in zip(*(tree_flatten(grads["head"]) for _, grads in steps)))
     assert steps[0][0].item() - steps[1][0].item() == pytest.approx(2.0 * kl, rel = 0.1) and all(module.scale for _, module in network.encoder.named_modules() if "lora_a" in module)
-    # The item as clef_training_item builds it is permutable; each question keeps its targets and options whatever order the epoch draws.
     orders = set()
     for epoch in range(8):
         shuffled = network.permuted_item(record, random.Random(f"0-{epoch}-0"))
@@ -810,7 +787,6 @@ def test_clef_kl_penalty_holds_on_to_the_starting_model_and_fields_are_permuted_
     object.__setattr__(network, "permuted_item", lambda row, rng: draws.append(rng.random()) or row)
     for _ in range(2):
         MLXDecisionTrainer(network, _config(per_device_train_batch_size = 1, gradient_accumulation_steps = 1, max_steps = 2, seed = 5), [record], [record], permute_fields = True).train()
-    # Training only, a new order each epoch, and the same ones in a run with the same seed.
     assert len(orders) > 1 and len(draws) == 4 and draws[:2] == draws[2:] and draws[0] != draws[1]
 
 
@@ -829,7 +805,7 @@ def test_evaluation_weighs_records_alike_and_hands_metrics_logits_and_soft_targe
     logits, flat = seen[0].predictions, [row for rows in clef_logits(network, items) for row in rows]
     np.testing.assert_allclose(seen[0].label_ids, [[0.0, 0.25, 0.75], [1.0, 0.0, 0.0], [1.0, 0.0, -100.0]])
     np.testing.assert_allclose(logits[1, :2], 2 * flat[1], rtol = 2e-3)
-    # Past a question's own options: -1e4 inside its batch (doubled here), -100 where a later batch is narrower.
+    # Past a question's options: -1e4 within its batch (doubled here), -100 where a batch is narrower.
     assert logits[1, 2] == -2e4 and logits[2, 2] == -100 and logits.shape == (3, 3)
     told = SimpleNamespace(on_predict = lambda *_, metrics, **__: seen.append(metrics))
     output = MLXDecisionTrainer(network, config, items, callbacks = [told], preprocess_logits_for_metrics = lambda logits, labels: logits.argmax(-1)).predict(items)
@@ -843,8 +819,7 @@ def test_trainer_follows_the_evaluation_and_logging_schedule_it_is_given(checkpo
     trainer = MLXDecisionTrainer(model, args, _items(), _items(), callbacks = [recorder], label_smoothing = 0.2)
     trainer.train()
     history = trainer.state.log_history
-    # Two steps an epoch: evaluation waits for step 3 and, as transformers 5 does, also takes the last step; the loss is
-    # logged as each epoch ends, the one the run stops in included
+    # Evaluation at step 3 and, as in transformers 5, the last step; loss is logged at each epoch end.
     evaluated = [log for log in history if "eval_loss" in log]
     assert [log["step"] for log in evaluated] == [4, 5][: 1 + _default_flow_evaluates_final_step()] and [log["step"] for log in history if "learning_rate" in log] == [2, 4, 5]
     model.eval()
@@ -853,9 +828,8 @@ def test_trainer_follows_the_evaluation_and_logging_schedule_it_is_given(checkpo
     args.dataloader_drop_last, args.logging_first_step, args.eval_strategy = True, True, "no"
     trainer = MLXDecisionTrainer(model, args, _items()[:5], _items())
     trainer.train()
-    # The item past two full batches is dropped: one step an epoch, the first is logged, and nothing is evaluated.
+    # The item past two full batches is dropped, leaving one step an epoch.
     assert trainer.state.global_step == 2 and [log["step"] for log in trainer.state.log_history if "learning_rate" in log or "eval_loss" in log] == [1]
-    # A second run on the same trainer starts its own count.
     assert trainer.train().global_step == 2 and len(trainer.state.log_history) == 2
 
 
@@ -873,7 +847,7 @@ def test_clef_full_fine_tune_trains_the_decoder_but_not_the_output_embedding(cle
 
 
 def _clef_checkpoint_tensors(decoder):
-    # As the real checkpoint differs from the loaded model: its names, channels-first kernels, norm weights stored one lower.
+    # The real checkpoint has other names, channels-first kernels and norm weights stored one lower.
     tensors = {"model.visual.proj.weight": mx.ones((2, 3), mx.bfloat16), "lm_head.weight": decoder.language_model.lm_head.weight}
     for name, value in tree_flatten(decoder.language_model.model.parameters()):
         tensors[f"model.language_model.{name}"] = value.swapaxes(1, 2) if value.ndim == 3 else value - 1 if "norm" in name else value
@@ -900,18 +874,15 @@ def test_saved_clef_holds_the_trained_decoder_and_a_head_with_its_temperature_fo
         for four in (False, True):
             _QwenModel._load(SimpleNamespace(reads_images = False, reads_audio = False), tmp_path, None, None, None, None, four)
         assert (asked["load_in_4bit"], asked["load_in_16bit"]) == (True, False)
-        # What the loader leaves in 16-bit for other trainers, the embedding and the output head, is quantized too.
         assert [["scales" in module for module in (model.language_model.model.embed_tokens, model.language_model.lm_head)] for model in loaded] == [[False, False], [True, True]]
-        # A tower keeps its precision only for a model that reads images or audio through it.
         for reads in ((True, False), (False, True), (False, False)):
             loaded[True] = _decoder()
             loaded[True].vision_tower = Linear(64, 64)
             # Qwen3-Omni keeps its towers inside its thinker.
             loaded[True].thinker = Sequential()
             loaded[True].thinker.vision_tower, loaded[True].thinker.audio_tower = Linear(64, 64), Linear(64, 64)
-            # A projector between a tower and the decoder too, as other families name it; never the talker.
             loaded[True].multi_modal_projector, loaded[True].thinker.talker = Linear(64, 64), Linear(64, 64)
-            # A connector whose name says nothing, or names both, serves whichever tower is read; one named for a modality, only that one.
+            # An unnamed or two-modality connector serves any tower read; a modality-named one only that.
             loaded[True].mlp1x, loaded[True].audio_image_proj, loaded[True].audio_projection, loaded[True].language_model.vision_bias = (Linear(64, 64) for _ in range(4))
             _QwenModel._load(SimpleNamespace(reads_images = reads[0], reads_audio = reads[1]), tmp_path, None, None, None, None, True)
             towers = (loaded[True].vision_tower, loaded[True].thinker.vision_tower, loaded[True].thinker.audio_tower, loaded[True].multi_modal_projector, loaded[True].thinker.talker)
@@ -920,7 +891,6 @@ def test_saved_clef_holds_the_trained_decoder_and_a_head_with_its_temperature_fo
             assert ["scales" not in module for module in others] == [any(reads), any(reads), reads[1], False]
     network = clef_training_network(pipeline, full_finetuning = mode == "full", r = 4, lora_alpha = 8, modules_to_save = ["embed_tokens"] if mode == "embedding" else None)
     if mode == "qlora":
-        # Adapters over quantized layers receive gradients.
         grads = dict(tree_flatten(_clef_record_loss_and_grad(network, record)[1]))
         assert any(name.endswith("lora_b") and mx.any(value).item() for name, value in grads.items())
     trainable = pipeline.model.trainable_parameters()
@@ -950,7 +920,6 @@ def test_saved_clef_holds_the_trained_decoder_and_a_head_with_its_temperature_fo
     config = json.loads((out / "unsloth_decision_config.json").read_text())
     assert config["folded_temperature"] == 2.0 and "head_temperature" not in config and config["fine_tuned"] is True
     assert load_decision_model(out).temperatures == {"choice": 1.0, "score": 1.0, "noul": 5.0}
-    # A temperature the head's logit scales cannot absorb stays in the config and is applied when serving.
     save_clef_model(pipeline, out, tmp_path, {"head_temperature": 0.001, "temperature": [1.0, 1.0, 40.0]})
     assert load_decision_model(out).temperatures == pytest.approx({"choice": 0.001, "score": 0.001, "noul": 0.005})
     with pytest.raises(ValueError, match = "saved over"):
@@ -968,7 +937,6 @@ def test_a_clef_saves_as_adapters_that_load_over_their_base_and_go_on_training(c
     (base / "tokenizer.json").write_text("{}"), (base / "config.json").write_text("{}"), (out / "model.safetensors").write_text("stale")
     with pytest.raises(ValueError, match = "through LoRA adapters"):
         save_clef_adapter(pipeline, out, base, "org/base")
-    # Adapters on every layer, or on the last one only.
     clef_training_network(pipeline, r = 4, lora_alpha = 8, **({"finetune_last_n_layers": 1} if four_bit else {}))
     trained = pipeline.model.trainable_parameters()
     assert any("layers.0." in name for name, _ in tree_flatten(trained)) != four_bit
@@ -994,7 +962,6 @@ def test_a_clef_saves_as_adapters_that_load_over_their_base_and_go_on_training(c
     assert again.keys() == dict(tree_flatten(trained)).keys() and again["language_model.model.layers.3.mlp.down_proj.lora_a"].shape[1] == 4
     grads = dict(tree_flatten(_clef_record_loss_and_grad(network, record)[1]))
     assert mx.any(grads["encoder.language_model.model.layers.3.mlp.down_proj.lora_a"]).item()
-    # A dropout the adapters trained with is saved and comes back with them, off while the model serves.
     for _, module in pipeline.model.named_modules():
         if "lora_a" in module:
             module.dropout = Dropout(0.25)
@@ -1002,12 +969,10 @@ def test_a_clef_saves_as_adapters_that_load_over_their_base_and_go_on_training(c
     assert json.loads((out / "adapter_config.json").read_text())["lora_dropout"] == 0.25
     reloaded = [module.dropout for _, module in load_decision_model(out, base_model = base, load_in_4bit = four_bit).model.named_modules() if "lora_a" in module]
     assert reloaded and all(dropout._p_1 == pytest.approx(0.75) and not dropout.training for dropout in reloaded)
-    # An adapter for a module the base does not have, or for the output embedding the joint head reads, is not put on it.
     for stem, refusal in (("layers.9.mlp.down_proj", "of which the base model has"), ("lm_head", "output embedding")):
         mx.save_safetensors(str(out / "adapter_model.safetensors"), {key.replace("model.language_model.layers.3.mlp.down_proj", stem): value for key, value in tensors.items()})
         with pytest.raises(ValueError, match = refusal):
             load_decision_model(out, base_model = base)
-    # A save over that checkpoint which stops part way leaves a folder that no longer reads as a Clef.
     from unsloth_zoo.mlx import decision
 
     with pytest.MonkeyPatch.context() as patch:
@@ -1042,21 +1007,17 @@ def test_a_plain_language_model_gets_a_new_joint_head_and_saves_as_a_clef(clef, 
     np.testing.assert_allclose(np.array(served.logits(*args)), np.array(first.logits(*args)), atol = 3e-2)
     packed = _decoder(quantized = True)
     monkeypatch.setattr(ClefModel, "_load", lambda self, *args: vars(self).update(model = packed, tokenizer = None, asked = args[-1]))
-    # Quantized on load, a float source still takes the trained update.
     assert load_language_model_as_clef(source, load_in_4bit = True).asked is True
     floats = mx.load(str(source / "model.safetensors"))
-    # A source that keeps the names but holds integers, or other rows, cannot take the update.
     for other in (lambda value: value.astype(mx.uint8), lambda value: mx.zeros((value.shape[0] + 1, value.shape[1]))):
         mx.save_safetensors(str(source / "model.safetensors"), {name: other(value) if value.ndim == 2 else value for name, value in floats.items()})
         with pytest.raises(ValueError, match = "holds no tensor"):
             ClefModel.from_language_model(source, load_in_4bit = True)
-    # An MLX-quantized source, under the names it is loaded with, trains through adapters and saves requantized.
     stored, name = dict(tree_flatten(packed.parameters())), "language_model.model.layers.2.mlp.down_proj"
     # A weight's scales may be in another file than the weight.
     apart = {key: stored[key] for key in stored if key.startswith(name) and not key.endswith(".weight")}
     mx.save_safetensors(str(source / "model.safetensors"), {key: stored[key] for key in stored if key not in apart})
     mx.save_safetensors(str(source / "model-00002-of-00002.safetensors"), apart)
-    # A module with a quantization entry of its own does not take the mode of the rest.
     own = {key[: -len(".scales")]: {"group_size": 64, "bits": 8} for key in stored if key.endswith(".scales")}
     config = json.loads((source / "config.json").read_text()) if (source / "config.json").exists() else {}
     (source / "config.json").write_text(json.dumps({**config, "quantization": {"mode": "mxfp4", **own}}))
@@ -1098,7 +1059,6 @@ def _vision_decoder():
 
 
 def _patches(text, images, return_tensors):
-    # As the Qwen processor answers: one placeholder per 2x2 patches, and the patches of every image in one array.
     if any(image.width < 32 for image in images):
         raise ValueError("too thin")
     grids = [(1, image.height // 16, image.width // 16) for image in images]
@@ -1150,13 +1110,11 @@ def test_clef_reads_images_between_the_opening_and_the_state(clef, monkeypatch):
     opening = len(reader._encode(next(reader._pieces("state", parsed))[0]))
     assert image_ids == [501, *[500] * 6, 502, 501, *[500] * 4, 502, 10] and media["image_grid_thw"].tolist() == [[1, 4, 6], [1, 4, 4]] and with_images[0] == plain[0][:opening] + image_ids + plain[0][opening:]
     assert with_images[1:] == ([(start + 15, end + 15) for start, end in plain[1]], [[(start + 15, end + 15) for start, end in spans] for spans in plain[2]])
-    # Only the state gives way to a length limit, images included in what must fit.
     assert reader.encode("state", parsed, len(with_images[0]) - 2, image_ids)[0] == with_images[0][: opening + 15 + 3] + with_images[0][opening + 15 + 5 :]
 
     ids = mx.array(with_images[0])[None]
     with generation_mode(model):
         hidden = reader._hidden(with_images[0], media)
-        # mlx-vlm's own forward places the image features and positions.
         expected = model(ids, media["pixel_values"], image_grid_thw = media["image_grid_thw"]).logits[0]
         np.testing.assert_allclose(np.array(model.language_model.lm_head(hidden).astype(mx.float32)), np.array(expected.astype(mx.float32)), atol = 1e-4)
         assert mx.abs(hidden - reader._hidden(with_images[0])).max().item() > 1e-2
@@ -1198,7 +1156,7 @@ def _omni_decoder():
 
 
 def _omni_processor(asked):
-    # As the Qwen3-Omni processor answers: an image as in `_patches`, a clip as the 13 placeholders of a second of features.
+    # The clip's 13 placeholders stand for one second of audio features.
     def processor(text, images, return_tensors, audio = (), **kwargs):
         asked.append((text[0], [len(clip) for clip in audio], kwargs))
         # The processor takes an empty list of images for images it then fails to find.
@@ -1229,12 +1187,10 @@ def test_clef_omni_reads_images_through_its_thinker(clef, tmp_path, monkeypatch)
     images = [Image.new("RGB", size, shade) for size, shade in (((96, 64), "black"), ((64, 64), "white"))]
     assert reader.reads_images
     image_ids, media = reader.encode_media(images)
-    # A line break follows each image, not only the last.
     assert asked[0][0] == (reader._IMAGE + "\n") * 2 and image_ids.count(500) == 10
     ids = reader.encode("state", reader._parse_questions({"ok": {"type": "noul", "instructions": "fine?"}}), image_ids = image_ids)[0]
     with generation_mode(model):
         hidden = reader._hidden(ids, media)
-        # mlx-vlm's own forward places the image features, their positions and the features added after the first layers.
         expected = model.thinker(mx.array(ids)[None], media["pixel_values"], image_grid_thw = media["image_grid_thw"]).logits[0]
         np.testing.assert_allclose(np.array(model.language_model.lm_head(hidden).astype(mx.float32)), np.array(expected.astype(mx.float32)), atol = 1e-4)
     monkeypatch.setattr(ClefModel, "_load", lambda self, *args: vars(self).update(model = model))
@@ -1282,17 +1238,15 @@ def test_clef_omni_hears_audio_after_its_images(clef, monkeypatch):
         assert asked[-1][0] == (reader._IMAGE + "\n") * len(images) + (reader._AUDIO + "\n") * len(clips) and asked[-1][2]["sampling_rate"] == 16000
         ids = reader.encode("state", parsed, image_ids = media_ids)[0]
         with generation_mode(model):
-            # mlx-vlm's own forward places the features of both towers and their positions.
             expected = model.thinker(mx.array(ids)[None], media.get("pixel_values"), **{name: value for name, value in media.items() if name != "pixel_values"}).logits[0]
             np.testing.assert_allclose(np.array(model.language_model.lm_head(reader._hidden(ids, media)).astype(mx.float32)), np.array(expected.astype(mx.float32)), atol = 1e-4)
 
     answers = [reader.answer("state", questions, audio = [_wav(clip, 8000)]) for clip in (low, high)]
-    # A clip is resampled to the rate the model hears.
     assert asked[-1][1] == [16000] and answers[0]["usage"] == answers[1]["usage"] and answers[0]["answers"]["ok"]["noul"] != answers[1]["answers"]["ok"]["noul"]
     monkeypatch.setattr(decision, "_MAX_AUDIO_SECONDS", 0.5)
     with pytest.raises(DecisionRequestError, match = "longer than 0.5 seconds"):
         reader.answer("state", questions, audio = [_wav(low[:2000], 8000), _wav(low[:2400], 8000)])
-    # Below the mlx-vlm release the trainer qualifies for Qwen3-Omni audio, audio is refused; images are not.
+    # Below the trainer's qualified mlx-vlm release, Qwen3-Omni audio is refused; images are not.
     monkeypatch.setattr(sys.modules["unsloth_zoo.mlx.utils"], "_installed_mlx_vlm_version", lambda: "0.6.6")
     assert not reader.reads_audio and reader.reads_images
     monkeypatch.undo()
@@ -1313,13 +1267,13 @@ def test_a_plain_omni_model_trains_as_a_clef_on_images_and_audio(clef, tmp_path,
 
     monkeypatch.setattr(ClefModel, "_load", load)
     source, out, tensors, asked = tmp_path / "omni", tmp_path / "out", {}, []
-    # As transformers stores it: the decoder under the thinker's own names, each expert of a layer apart.
+    # As transformers stores it: thinker names, and each expert of a layer apart.
     for name, value in tree_flatten(_omni_decoder().parameters()):
         name = name.replace("thinker.language_model.model.", "thinker.model.").replace("thinker.language_model.lm_head.", "thinker.lm_head.")
         tensors.update({name.replace(".switch_mlp.", f".experts.{index}."): expert for index, expert in enumerate(value)} if ".switch_mlp." in name else {name: value})
     source.mkdir()
     mx.save_safetensors(str(source / "model.safetensors"), tensors)
-    # Below mlx-vlm 0.6.5 the decoder's forward fails without a cache: refused at load, not at the first request.
+    # Below mlx-vlm 0.6.5 the decoder's forward fails without a cache, so loading refuses.
     with monkeypatch.context() as patch:
         patch.setattr(sys.modules["unsloth_zoo.mlx.utils"], "_installed_mlx_vlm_version", lambda: "0.6.4")
         with pytest.raises(ValueError, match = "mlx-vlm 0.6.5 or newer"):
@@ -1340,7 +1294,6 @@ def test_a_plain_omni_model_trains_as_a_clef_on_images_and_audio(clef, tmp_path,
     with pytest.raises(DecisionRequestError, match = "too many audio clips"):
         clef_training_item(pipeline, "s", questions, None, None, [clip] * 9)
 
-    # What could not be saved afterwards is refused before it trains.
     stacks = ["q_proj", "up_proj"], ["mlp.switch_mlp.up_proj"], "switch_mlp", ["all-linear", "up_proj"]
     for refused, why in (({"full_finetuning": True}, "each expert of its mixture apart"), *(({"target_modules": names}, "stacked experts") for names in stacks)):
         with pytest.raises(ValueError, match = why):
@@ -1349,7 +1302,6 @@ def test_a_plain_omni_model_trains_as_a_clef_on_images_and_audio(clef, tmp_path,
     adapted = [path for path, module in pipeline.model.named_modules() if "lora_a" in module]
     # Not on the stacked experts, which have no one tensor in the checkpoint, nor on a tower.
     assert {path.rsplit(".", 1)[-1] for path in adapted} == {"q_proj", "k_proj", "v_proj", "o_proj"} and all(path.startswith("thinker.language_model.") for path in adapted)
-    # A record is scored with its clip, which is decoded and resampled as it is read.
     assert [_clef_record_loss(network, item).item() and asked[-1][1] for item in items] == [[16000], [8000]]
     shuffled = network.permuted_item(items[0], random.Random(1))
     assert shuffled["audio"] == [clip] and shuffled["input_ids"].count(503) == 13 and shuffled["targets"] == [[0.0, 1.0], [1.0, 0.0]]
@@ -1362,7 +1314,6 @@ def test_a_plain_omni_model_trains_as_a_clef_on_images_and_audio(clef, tmp_path,
     name = "thinker.model.layers.1.self_attn.q_proj.weight"
     np.testing.assert_allclose(np.array(saved[name] - tensors[name]), np.array(low.scale * low.lora_b.T @ low.lora_a.T), atol = 1e-5)
     assert saved.keys() == tensors.keys() and mx.any(low.lora_b).item() and all(mx.array_equal(saved[key], tensors[key]).item() for key in tensors if ".experts." in key or "_tower" in key or "visual" in key)
-    # The merged checkpoint keeps its experts apart too, and says so when it is loaded.
     with pytest.raises(ValueError, match = "each expert of its mixture apart"):
         clef_training_network(load_decision_model(out / "merged"), full_finetuning = True)
     save_clef_adapter(pipeline, out / "adapter", source, "org/omni")
@@ -1379,7 +1330,6 @@ def test_an_omni_family_of_the_trainer_reads_media_as_the_trainer_does(clef, mon
 
     asked, forwards, merges, checked = [], [], [], []
     Processor = type("Gemma4Processor", (), {"__module__": "mlx_vlm.models.gemma4.processing_gemma4", "audio_token": "<A>", "feature_extractor": SimpleNamespace(sampling_rate = 16000)})
-    # A rendering that puts images before the text of a turn and clips after it.
     render = lambda parts: "".join("<i>" for part in parts if part["type"] == "image") + parts[-1]["text"] + "".join("<a>" for part in parts if part["type"] == "audio")
     monkeypatch.setattr(utils, "_render_vlm_messages", lambda processor, messages: "<turn>" + render(messages[0]["content"]) + "</turn>")
 
@@ -1394,7 +1344,6 @@ def test_an_omni_family_of_the_trainer_reads_media_as_the_trainer_does(clef, mon
         asked.append((texts, images, [clip.sampling_rate for clip in all_audio[0]]))
         return {"input_ids": np.array([[7, 7, 9]]), "attention_mask": np.ones((1, 3), np.int32), "mm_token_type_ids": np.array([[2, 2, 0]]), "input_features": np.ones((1, 4, 2), np.float32), "audio_bounds": [np.array([[0, 2]])]}
 
-    # A checkpoint whose processor drops audio is deaf, whatever its family.
     monkeypatch.setattr(utils, "audio_input_capability", lambda model, processor, texts: SimpleNamespace(capable = False))
     assert not reader().reads_audio
     monkeypatch.setattr(utils, "audio_input_capability", lambda model, processor, texts: SimpleNamespace(capable = texts == ["<a>"]))
@@ -1411,11 +1360,9 @@ def test_an_omni_family_of_the_trainer_reads_media_as_the_trainer_does(clef, mon
     deaf = reader()
     deaf.model._unsloth_supports_images = False
     assert not deaf.reads_images
-    # The families are the trainer's own.
     with monkeypatch.context() as patch:
         patch.setattr(utils, "_AUDIO_QUALIFIED_FAMILIES", {"gemma3n": None})
         assert not reader().reads_images
-    # Nor does a model hear whose clip the trainer's checks find no place for in its processor's output.
     with monkeypatch.context() as patch:
         patch.setattr(utils, "_assert_audio_runs_intact", lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("no placeholder run")))
         assert not reader().reads_audio
@@ -1429,13 +1376,13 @@ def test_an_omni_family_of_the_trainer_reads_media_as_the_trainer_does(clef, mon
     with monkeypatch.context() as patch:
         patch.setattr(utils, "_render_vlm_messages", lambda processor, messages: "".join(part.get("text", "") for part in messages[0]["content"]))
         assert made._trainer_text(1, 2) == "<A><A>"
-    # The marks the trainer renders for the media, the clips at their rate, and Gemma 4's audio merge corrected once.
+    # Expects the trainer's media marks, clips at their rate, and Gemma 4's audio merge patched once.
     assert asked[1] == (["<i><a>\n"], [["image"]], [16000]) and ids == [7, 7, 9] and merges == [7] and checked == [[1], [1], [1]]
     with monkeypatch.context() as patch:
         patch.setattr(utils, "_assert_audio_runs_intact", lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("keeps only the first")))
         with pytest.raises(DecisionRequestError, match = "could not be read: keeps only the first"):
             made.encode_media([], [clip])
-    # A clip longer than the extractor keeps gets a mark and a place of its own for each piece, as the trainer splits a row's.
+    # A clip longer than the extractor keeps is split, with a mark per piece, as the trainer does.
     with monkeypatch.context() as patch:
         patch.setattr(Processor, "feature_extractor", SimpleNamespace(sampling_rate = 16000, n_samples = 1000))
         patch.setattr(utils, "_assert_audio_runs_intact", lambda inputs, counts, processor, length, truncated, clips: checked.append([np.asarray(piece).tolist() for piece in clips[0]]))
@@ -1445,7 +1392,7 @@ def test_an_omni_family_of_the_trainer_reads_media_as_the_trainer_does(clef, mon
         assert asked == [(["<a><a><a>\n"], [[]], [16000] * 3)] and checked == [[ramp[:900].tolist(), ramp[:800].tolist(), ramp[800:].tolist()]]
     made._hidden([1, 2, 7, 7, 9, 3], media)
     made._hidden([1, 2], None)
-    # Two phases: content on the media run (may grow it, Phi-4 expands images); positions on the prompt.
+    # Content runs on the media run (Phi-4 may grow it for images); positions run on the prompt.
     phases, prepare = [], utils._prepare_vlm_batch_for_compile
 
     def grown(batch, config, phase = None):
@@ -1459,7 +1406,7 @@ def test_an_omni_family_of_the_trainer_reads_media_as_the_trainer_does(clef, mon
         longer, more = made.encode_media(["image"], [clip])
         made._hidden([1, *longer, 3], more)
     assert longer == [7, 7, 7, 9] and phases == ["content", "positions"] and forwards[-1]["mm_token_type_ids"].tolist() == [[0, 2, 2, 2, 0, 0]]
-    # What the processor aligned to its tokens moves with them into the prompt; text alone is forwarded the same way.
+    # Processor outputs aligned to tokens must move with them into the prompt.
     assert forwards[0]["mm_token_type_ids"].tolist() == [[0, 0, 2, 2, 0, 0]] and forwards[0]["input_ids"].tolist() == [[1, 2, 7, 7, 9, 3]]
     assert np.asarray(forwards[0]["audio_bounds"]).tolist() == [[[2, 4]]]
     assert set(forwards[0]) == {"input_ids", "attention_mask", "mm_token_type_ids", "input_features", "audio_bounds"} and set(forwards[1]) == {"input_ids", "attention_mask"}
@@ -1480,9 +1427,8 @@ def test_clef_trains_on_the_images_of_its_records(clef):
     part = {"type": "image_url", "image_url": {"url": url}}
     targets = {"targets": [[1.0, 0.0], [0.0, 1.0]]}
     items = [{**clef_training_item(reader, "s", questions, None, images), **targets} for images in ([dark], [url])]
-    # An image part of the state is read as an image, after the ones given beside it.
     mixed = clef_training_item(reader, [{"role": "user", "content": ["s", part]}], questions, None, [dark.resize((64, 64))])
-    # Given order is kept, and a data URL stays one on the item: it is decoded when the item is read.
+    # A data URL stays one on the item and is decoded when the item is read.
     assert [getattr(image, "size", image) for image in clef_training_item(reader, "s", questions, None, [url, dark.resize((64, 64))])["images"]] == [url, (64, 64)]
     assert [getattr(image, "size", image) for image in mixed["images"]] == [(64, 64), url] and mixed["source"]["state"] == [{"role": "user", "content": ["s"]}]
     assert items[0]["input_ids"] == items[1]["input_ids"] and items[0]["input_ids"].count(500) == 6 and mixed["input_ids"].count(500) == 10
@@ -1492,7 +1438,6 @@ def test_clef_trains_on_the_images_of_its_records(clef):
 
     network = clef_training_network(reader, r = 4, lora_alpha = 4)
     tower = {name: np.array(value) for name, value in tree_flatten(reader.model.vision_tower.parameters())}
-    # The logits a record trains on are the ones a request with its images is answered from.
     route, _ = clef_logits(network, [items[1]])[0]
     assert list(reader.answer("s", questions, [url])["answers"]["route"]["probabilities"].values()) == pytest.approx(torch.softmax(torch.tensor(route), 0).tolist(), abs = 1e-4)
     assert _clef_record_loss(network, items[0]).item() != pytest.approx(_clef_record_loss(network, items[1]).item(), rel = 1e-3)
@@ -1556,7 +1501,7 @@ def test_trainer_steps_logs_and_separates_learning_rates(checkpoint, encoder_lr,
     args = _config(learning_rate = encoder_lr, lr_scheduler_type = "linear")
     trainer = MLXDecisionTrainer(model, args, _items(), _items()[:3], head_learning_rate = head_lr, callbacks = [recorder])
     trainer.train()
-    # Six items in pairs is three micro-batches: an epoch is one full step and one step for the odd micro-batch.
+    # Six items in pairs make three micro-batches: each epoch has a full step and an odd one.
     assert trainer.state.global_step == 4 and recorder.events == ["end"]
     steps = [log for log in recorder.logs if "loss" in log]
     np.testing.assert_allclose([log["learning_rate"] for log in steps], [encoder_lr * (1 - i / 4) for i in range(4)], rtol = 1e-5)
@@ -1583,7 +1528,7 @@ def test_a_clef_run_resumed_from_a_checkpoint_ends_where_the_uninterrupted_run_d
 
     (whole, network), out = run(tmp_path / "whole"), tmp_path / "part"
     assert sorted(item.name for item in (tmp_path / "whole").iterdir()) == ["checkpoint-3", "checkpoint-4"]
-    # The third of four steps is the first of the second epoch, so the resumed run starts inside an epoch.
+    # checkpoint-3 is inside the second epoch, so the resumed run starts mid-epoch.
     shutil.copytree(tmp_path / "whole" / "checkpoint-3", out / "checkpoint-3")
     (out / "checkpoint-9").mkdir()
     resumed, again = run(out, True)
@@ -1592,7 +1537,6 @@ def test_a_clef_run_resumed_from_a_checkpoint_ends_where_the_uninterrupted_run_d
     for (name, value), (_, other) in zip(tree_flatten(network.trainable_parameters()), tree_flatten(again.trainable_parameters()), strict = True):
         # Not bitwise: Metal's results move in the fourth digit when the GPU is shared.
         np.testing.assert_allclose(np.array(other.astype(mx.float32)), np.array(value.astype(mx.float32)), atol = 2e-3, err_msg = name)
-    # A checkpoint is the adapters and the head as they are, which also loads to serve.
     saved, record = out / "checkpoint-4", items[0]
     assert json.loads((saved / "unsloth_decision_config.json").read_text())["head_temperature"] == 2.0
     assert all(value.dtype == mx.float32 for value in mx.load(str(saved / "joint_head.safetensors")).values())
@@ -1612,18 +1556,17 @@ def test_trainer_keeps_and_returns_to_its_best_checkpoint(checkpoint, tmp_path):
     build = lambda: MLXDecisionTrainer(model, args, _items(), _items(), compute_metrics = lambda prediction: {"score": next(scores)})
     trainer = build()
     trainer.train()
-    # The first epoch scored best: its checkpoint outlives the limit beside the newest, and the model ends as it was then.
     assert sorted(item.name for item in tmp_path.iterdir()) == ["checkpoint-2", "checkpoint-6"] and trainer.state.best_model_checkpoint == str(tmp_path / "checkpoint-2")
     best = mx.load(str(tmp_path / "checkpoint-2" / "trainable.safetensors"))
     assert all(mx.array_equal(value, best[name]).item() for name, value in tree_flatten(model.trainable_parameters())) and len(best) > 4
     args.save_strategy = "best"
     with pytest.raises(NotImplementedError, match = "save_strategy"):
         MLXDecisionTrainer(model, args, _items(), _items()).train()
-    # Saved every step but evaluated every epoch, the best evaluation could be of a state no checkpoint holds.
+    # Saving by step but evaluating by epoch could make the best state one no checkpoint holds.
     args.save_strategy, args.save_steps = "steps", 1
     with pytest.raises(ValueError, match = "load_best_model_at_end needs"):
         MLXDecisionTrainer(model, args, _items(), _items()).train()
-    # Evaluated every step and saved every other: the best step is saved although it is off the interval.
+    # The best step is saved even when it is off the save interval.
     args.eval_strategy, args.eval_steps, args.save_steps, args.output_dir, scores = "steps", 1, 2, str(tmp_path / "steps"), iter([3.0, 1.0, 2.0, 2.0, 2.0, 2.0])
     build().train()
     assert sorted(item.name for item in (tmp_path / "steps").iterdir()) == ["checkpoint-1", "checkpoint-6"]
@@ -1681,7 +1624,7 @@ def test_early_stopping_ends_the_run_when_its_metric_stops_improving(checkpoint)
         config = _config(max_steps = 6, eval_steps = 1, **chosen)
         accuracy = _Accuracy()
         accuracy.best = best
-        # An improvement of 10 never happens, so the first evaluation that has a best to compare with stops the run.
+        # An improvement of 10 never happens, so early stopping fires at the first comparison.
         trainer = MLXDecisionTrainer(model, config, _items(), _items(), callbacks = [accuracy, transformers.EarlyStoppingCallback(1, threshold)])
         trainer.train()
         return trainer
@@ -1696,12 +1639,10 @@ def test_early_stopping_ends_the_run_when_its_metric_stops_improving(checkpoint)
     trainer = run(metric_for_best_model = "eval_loss")
     losses = [log["eval_loss"] for log in trainer.state.log_history if "eval_loss" in log]
     assert trainer.state.global_step == 2 and trainer.state.best_metric == min(losses) and trainer.args.eval_strategy == "steps"
-    # The stop request ends with its run: the same trainer trains again.
     assert trainer.train().global_step == 2
-    # A best loss no evaluation reaches is kept, and the first evaluation already fails to improve on it.
     trainer = run(best = 0.0, metric_for_best_model = "eval_loss")
     assert trainer.state.global_step == 1 and trainer.state.best_metric == 0.0
-    # The best metric is the one the callback watches, and both read it as higher-is-better: a rising accuracy never stops the run.
+    # Trainer and callback both read accuracy as higher-is-better, so a rising one never stops.
     trainer = run(threshold = 0.0, metric_for_best_model = "accuracy")
     assert trainer.state.global_step == 6 and trainer.state.best_metric == pytest.approx(0.6) and trainer.args.greater_is_better is True
 
@@ -1719,9 +1660,8 @@ def test_trainer_logs_evaluates_saves_and_ends_an_epoch_when_a_callback_asks(che
     history = trainer.state.log_history
     assert [log["step"] for log in history if "learning_rate" in log] == [1] and [log["step"] for log in history if "eval_loss" in log] == [2]
     assert sorted(item.name for item in tmp_path.iterdir()) == ["checkpoint-2"]
-    # Three steps an epoch: the first ends after two, so the sixth step is the first of a third epoch.
+    # Three steps an epoch, the first ending after two, so step six starts a third epoch.
     assert trainer.state.global_step == 6 and trainer.state.epoch == pytest.approx(2 + 1 / 3)
-    # Callbacks step by the run's own intervals, not TrainerState's defaults.
     args = _config(max_steps = 1, eval_steps = 3, save_steps = 4, output_dir = str(tmp_path / "flow"))
     trainer = MLXDecisionTrainer(load_trainable_decision_model(checkpoint[1]), args, _items(), _items(), callbacks = [transformers.DefaultFlowCallback()])
     trainer.train()
@@ -1735,7 +1675,7 @@ def test_trainer_clips_gradients_as_mlx_trainer_does(checkpoint, monkeypatch):
     for name in ("_clip_grad_by_value", "_clip_grad_by_leaf_norm", "_clip_grad_norm_fp32"):
         monkeypatch.setattr(module, name, lambda grads, cap, name = name, original = getattr(module, name): seen.append((name, cap)) or original(grads, cap))
     model = load_trainable_decision_model(checkpoint[1])
-    # No clip knob is the per-leaf cap of 1.0; a value clamp wins over the others and a leaf cap over a global norm.
+    # No clip setting means a 1.0 leaf cap; value clamp beats leaf cap, which beats global norm.
     cases = (
         ({"max_grad_norm": 0.0}, ("_clip_grad_by_leaf_norm", 1.0)),
         ({"max_grad_norm": 0.5}, ("_clip_grad_norm_fp32", 0.5)),

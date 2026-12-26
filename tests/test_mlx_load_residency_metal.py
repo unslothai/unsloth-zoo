@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Load residency: finished loads own their weights; offloaded PLE rows and experts stay bit-exact."""
 
 import concurrent.futures
 import contextlib
@@ -67,7 +66,7 @@ def _lazy_model(tmp_path):
 
 
 def test_runtime_quantization_reads_each_weight_before_its_kernel(tmp_path, monkeypatch):
-    """Each weight is read before its quantize kernel runs, or the GPU command buffer waits on disk; by then reading each source must allocate nothing."""
+    """A weight is read before its quantize kernel runs, or the GPU command buffer waits on disk."""
     quantize, evaluate = mx.quantize, mx.eval
     pending, reads = {}, []
 
@@ -90,7 +89,7 @@ def test_runtime_quantization_reads_each_weight_before_its_kernel(tmp_path, monk
     monkeypatch.setattr(mx, "eval", checking_eval)
     spec = _MLXQuantizationSpec(enabled = True, bits = 4, group_size = 64)
     model, _ = _apply_mlx_quantization(model, {}, spec, is_vlm = False)
-    mx.eval(model.parameters())  # as the load branches do after quantizing
+    mx.eval(model.parameters())
     assert len(reads) == len(_SIDES) and not any(reads), reads
 
 
@@ -102,9 +101,9 @@ def test_finish_load_returns_resident_weights(tmp_path):
     assert mx.get_active_memory() - before >= _BYTES
 
 
-def test_tables_mlx_vlm_reads_from_disk_stay_there(tmp_path):  # as it exposes DeepSeek V4.1's Engram
+def test_tables_mlx_vlm_reads_from_disk_stay_there(tmp_path):
     model, before = _lazy_model(tmp_path), mx.get_active_memory()
-    for layer in model.layers[:2]:  # V4.1 has two
+    for layer in model.layers[:2]:
         layer.__class__ = type("OffloadedEngramEmbedding", (nn.Linear,), {})
     _finish_load(_convert_mlx_dtype(model, mx.bfloat16) or model, None)
     assert 0 < mx.get_active_memory() - before < _SIDES[1] ** 2 * 2
@@ -117,7 +116,6 @@ def test_glm5_next_fused_layers_take_their_checkpoint_bits(monkeypatch):
     monkeypatch.delattr(glm.Model, "quantization_path_aliases", raising = False)
     fused = {"mlp.shared_experts.gate_up_proj": "mlp.shared_experts.gate_proj", "self_attn.qkv_proj": "self_attn.q_proj",
              "self_attn.fbg_a_proj": "self_attn.f_a_proj", "self_attn.qkv_a_proj": "self_attn.q_a_proj"}
-    # Bits of their own, as GLM-5.3-Flash-4bit's 6-bit shared experts beside its 4-bit default.
     bits = [{"group_size": 64, "bits": 5 + i} for i in range(len(fused))]
     quantization = {f"model.layers.3.{source}": b for source, b in zip(fused.values(), bits)}
     model = glm.Model.__new__(glm.Model)
@@ -226,7 +224,7 @@ def test_a_glm5_next_oq_quant_loads_as_its_model(tmp_path, monkeypatch):
     nn.quantize(model, class_predicate = quantize)
     params = dict(tree_flatten(model.parameters()))
 
-    # The layout omlx writes: the source's unfused projections, its forget gate module and fused convolution, `vision_model`.
+    # The layout omlx writes: unfused projections, its forget gate module and fused conv, `vision_model`.
     head, rank = 64, 128
     unfused = {"qkv_proj": [("q_proj", 128), ("k_proj", 128), ("v_proj", 128)], "gate_up_proj": [("gate_proj", None), ("up_proj", None)],
                "fbg_a_proj": [("forget_gate.f_a_proj", head), ("b_proj", 2), ("g_a_proj", head)],
@@ -289,7 +287,7 @@ def test_an_inkling2_oq_quant_loads_as_mlx_vlms_own_layout(tmp_path, monkeypatch
     for projection, scale in (("gate_proj", 0.5), ("up_proj", 0.5), ("down_proj", 2.0)):  # gate and up share w13's outer scale
         params[f"{experts}{projection}.weight_scale_2"] = mx.array([scale, 1.0, 4.0, 0.25])
 
-    # The layout omlx writes (the forward map of its patches/inkling2/loader.py), from mlx-vlm's names.
+    # omlx's layout (forward map of its patches/inkling2/loader.py), from mlx-vlm's names.
     stored, hidden = {}, 128
     get = lambda key: params.pop(key)
     leaves = lambda prefix: [leaf for leaf in ("weight", "scales", "biases") if f"{prefix}.{leaf}" in params]
@@ -386,7 +384,7 @@ MISTRAL5_EXPERT_FORMATS = {"mxfp4": dict(group_size = 32, bits = 4, mode = "mxfp
 
 
 def _omlx_mistral5_checkpoint(folder, params, trunk, head, specs):
-    """Write mlx-vlm's Mistral 5 tensors as omlx stores them (the forward map of its patches/mistral_large5/oq.py)."""
+    """Stores mlx-vlm's Mistral 5 tensors as omlx does (forward map of its patches/mistral_large5/oq.py)."""
     fused = {"qkv": "wqkv_gate", "wo_gate": "wqkv_gate", "w_decay": "w_decay_beta", "w_beta": "w_decay_beta", "wq": "qkv_proj", "wk": "qkv_proj", "wv": "qkv_proj"}
     renames = [("attention_norm", "input_layernorm"), ("ffn_norm", "post_attention_layernorm"), ("attention_connection", "attention_wide_residual"),
                ("ffn_connection", "ffn_wide_residual"), ("shortcut_moe_reader", "mlp.shortcut_wide_residual"), ("ffn.shortcut_moe_pre_norm", "mlp.shortcut_norm"),
@@ -540,7 +538,6 @@ def test_a_mixed_fp_checkpoint_with_a_scaled_embedding_loads_as_packed(tmp_path,
     mx.random.seed(0)
     model.update(tree_map(lambda value: mx.random.normal(value.shape) * 0.05, model.parameters()))
     nvfp4, mxfp8 = {"group_size": 16, "bits": 4, "mode": "nvfp4"}, {"group_size": 32, "bits": 8, "mode": "mxfp8"}
-    # Layer 1's MLP and layer 0's attention depart from the default, as Ollama's mixed Gemma4 tags do.
     packed = {path: mxfp8 if ".layers.1.mlp." in path or ".layers.0.self_attn." in path else nvfp4
               for path, module in model.named_modules() if path.startswith("language_model") and hasattr(module, "to_quantized")}
     nn.quantize(model, class_predicate = lambda path, _module: packed.get(path, False))
@@ -569,7 +566,6 @@ def test_a_mixed_fp_checkpoint_with_a_scaled_embedding_loads_as_packed(tmp_path,
 
     from unsloth_zoo.mlx.utils import save_merged_model
 
-    # A dense export folds the scale in rather than saving the packed weight.
     save_merged_model(loaded, type("Tokenizer", (), {"save_pretrained": lambda self, path: None})(), tmp_path / "dense",
                       dequantize = True)
     saved = mx.load(str(next((tmp_path / "dense").glob("*.safetensors"))))
@@ -725,8 +721,6 @@ def test_an_unreadable_weight_reports_but_does_not_fail_the_load(tmp_path, capsy
     assert "cannot read shard" in capsys.readouterr().out
 
 
-# Offload.
-
 def _with_negative_zeros(module):
     weight = module.weight.astype(mx.bfloat16)
     module.weight = mx.where(mx.arange(weight.shape[-1]) % 7 == 3, mx.array(-0.0, mx.bfloat16), weight)
@@ -753,7 +747,6 @@ _MLX_PREFIX, _HF_PREFIX = "language_model.model.", "model.language_model."
 
 
 def _lazy_copy(build, directory, layout = _MLX_PREFIX):
-    """Returns build()'s model with weights lazily mapped from directory, saved once, names under layout."""
     model = build()
     path = os.path.join(directory, "model.safetensors")
     rename = lambda name, a, b: b + name[len(a):] if name.startswith(a) else name
@@ -766,7 +759,7 @@ def _lazy_copy(build, directory, layout = _MLX_PREFIX):
 
 
 def _holder(name, module):
-    """``module`` at ``language_model.model.<name>``, where the VLM families keep their tables."""
+    """VLM families keep their tables at language_model.model.<name>."""
     inner = nn.Module()
     setattr(inner, name, module)
     model = nn.Module()
@@ -793,10 +786,10 @@ def _bits(array):
 @pytest.mark.parametrize("fraction", [1.0, 0.5])
 def test_offloaded_table_matches_stock(tmp_path, kind, fraction):
     name, module = _table(kind)
-    # Checkpoint layouts: Hugging Face's VLM, and a text checkpoint mlx-vlm wraps as its language model.
+    # Hugging Face's VLM names, and a text checkpoint mlx-vlm wraps as its language model.
     layout = {"quantized": _HF_PREFIX, "mxfp4": "model."}.get(kind, _MLX_PREFIX)
     model = _lazy_copy(lambda: _holder(name, module), str(tmp_path), layout)
-    # Repeats, unsorted rows on both sides of the held prefix of several shards; the second lookup mixes rows already read with new ones.
+    # Unsorted repeats on both sides of the held prefix; lookup two mixes read and new rows.
     rng = np.random.default_rng(0)
     first = rng.integers(0, 480, (3, 41))
     lookups = [mx.array(first), mx.array(np.concatenate([first[:, :20], rng.integers(0, 480, (3, 21))], 1))]
@@ -815,14 +808,14 @@ def test_offloaded_table_matches_stock(tmp_path, kind, fraction):
         actual = replacement(ids)
         assert actual.dtype == reference.dtype and actual.shape == reference.shape
         np.testing.assert_array_equal(_bits(actual), _bits(reference))
-    assert sorted(os.listdir(tmp_path)) == listing  # nothing is written next to the checkpoint
+    assert sorted(os.listdir(tmp_path)) == listing
 
 
 @pytest.mark.parametrize("kind", ["dense", "quantized", "sharded_quantized"])
 def test_staged_rows_match_stock_once_filled(tmp_path, kind, monkeypatch):
     name, module = _table(kind)
     model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
-    steps = [mx.array([[7, 401, 7]]), mx.array([[3, 250, 470]])]  # a repeat, then other rows
+    steps = [mx.array([[7, 401, 7]]), mx.array([[3, 250, 470]])]
     expected = [_site(model, name)(ids) for ids in steps]
     offload_ple(model, str(tmp_path), 1.0)
     table, outs, rivals, evaluate = _site(model, name), [], [], mx.eval
@@ -836,7 +829,6 @@ def test_staged_rows_match_stock_once_filled(tmp_path, kind, monkeypatch):
             assert len(fills) == 1
             assert getattr(fills[0], "lookup", None) is (None if kind == "dense" else outs[-1])
             fills.pop()()  # the next lookup reuses these rows: the first result must not read the second's
-            # Another thread stages its own rows, never reading this thread's graph or buffers.
             other = []
             thread = threading.Thread(target = lambda: other.append(table._staged(steps[1])))
             thread.start()
@@ -948,7 +940,7 @@ def _set_vm_pages(monkeypatch, free = 0, files = 0, purgeable = 0, internal = 0,
 
 
 @pytest.mark.parametrize("pages, metal, spare", [
-    (dict(free = 3, files = 14, internal = 10), 0, 7),               # 10 of 27 GiB stay file cache
+    (dict(free = 3, files = 14, internal = 10), 0, 7),
     (dict(free = 3, files = 5, internal = 19), 0, -2),               # free pages the file cache will want are not spare
     (dict(free = 3, files = 14, internal = 10, purgeable = 1), 0, 8),
     (dict(free = 3, files = 14, internal = 10, wire = 20), 5.4, 5),  # our wired buffers raise the floor
@@ -1441,7 +1433,7 @@ def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path,
         shard = int(np.searchsorted(offsets, i, side = "right")) - 1
         owned += [(field.map.ctypes.data, i - int(offsets[shard]), field.row_bytes) for field in table._tables[shard].fields]
     starts = [base + row * size for base, row, size in advised]
-    page = zoo_offload.mmap.PAGESIZE   # each advice covers exactly its row's pages
+    page = zoo_offload.mmap.PAGESIZE
     assert sorted(advised) == sorted(owned) and spans == [
         (start // page * page, start + size - start // page * page) for start, (_, _, size) in zip(starts, advised)]
     monkeypatch.setattr(zoo_offload, "_ROW_CACHE_BYTES", 1)
@@ -1775,7 +1767,7 @@ def test_cold_shard_pipeline_preserves_hits_and_fallback(tmp_path, monkeypatch):
     table._planes.join()
     commands.clear()
 
-    # A read reaching before the shards still being warmed widens the warming; one inside them does not.
+    # A read before the shards being warmed widens the warming; one inside them does not.
     for start, widened in ((2, True), (1, False)):
         table._cache.ids.fill(-1)
         busy = SimpleNamespace(is_alive = lambda: True)
@@ -1919,7 +1911,7 @@ def test_offloaded_floats_get_the_load_cast(tmp_path, cast):
 
 
 def _moe(lib, dims = 512, hidden = 32, scales = mx.bfloat16, eval = True, quantized = True, experts = 64, v41 = False):
-    """64 quantized experts, top-4, from mlx-vlm or mlx-lm SwitchGLU; 512 wide for mlx-vlm decode kernels."""
+    """512 wide for mlx-vlm decode kernels."""
     switch_layers = pytest.importorskip(f"mlx_{lib}.models.switch_layers")
     mx.random.seed(0)
     block = nn.Module()
@@ -1939,16 +1931,13 @@ def _moe(lib, dims = 512, hidden = 32, scales = mx.bfloat16, eval = True, quanti
 
 
 def _routes(shape, seed, among = 64):
-    """Top-4 of 64 experts per position, drawn from the first ``among``."""
     logits = mx.random.normal((*shape, 64), key = mx.random.key(seed))
     logits = mx.where(mx.arange(64) < among, logits + 100, logits)
     return mx.argpartition(logits, kth = -4, axis = -1)[..., -4:]
 
 
 def _moe_calls(dtype):
-    # MoE kernel paths: a disjoint-expert decode block over 8 slots; decode blocks use gather_qmm_rhs once batch x top-k
-    # reaches 64; prefill uses it from exactly 4 routes per expert; prefill among 12 experts uses it in a 16-slot table
-    # but not with 64 experts.
+    # gather_qmm_rhs needs batch x top-k >= 64 in decode blocks and 4 routes per expert in prefill.
     disjoint = mx.arange(12, dtype = mx.uint32).reshape(1, 3, 4)
     calls = [(mx.random.normal((1, 3, 512), key = mx.random.key(99)).astype(dtype), disjoint)]
     shapes = [(1, 1, 64), (8, 1, 64), (1, 4, 64), (64, 2, 64), (1, 20, 64), (1, 64, 64), (2, 300, 64), (1, 30, 12), (8, 2, 64)]
@@ -1962,7 +1951,7 @@ def _moe_calls(dtype):
 
 
 def _verifier_steps(glu, x, indices):
-    """Mirrors mlx-vlm's batch-invariant verifier: unsorted up/gate projections, then a down projection."""
+    """Mirrors mlx-vlm's batch-invariant verifier."""
     x, indices = mx.expand_dims(x.reshape(-1, x.shape[-1]), (-2, -3)), indices.reshape(-1, 4)
     up = glu.up_proj(x, indices, sorted_indices = False)
     gate = glu.gate_proj(x, indices, sorted_indices = False)
@@ -2057,10 +2046,10 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
         monkeypatch.setattr(nax, "gap_open", lambda name: True)
         monkeypatch.setattr(nax, "sorted_gather_qmm", stand_in)
         monkeypatch.setattr(nax, "int8_gather_qmm", stand_in)
-        # The int8 check compares against int8-rounded activations, which the stock stand-in does not use.
+        # The int8 check compares against int8-rounded activations, which the stock stand-in lacks.
         monkeypatch.setattr(inference, "_nax_int8_qmm_matches_native", lambda *args, **kwargs: True)
     stock = _lazy_copy(lambda: _moe("lm", hidden = 128), str(tmp_path))
-    # Within the slots: too few routes per expert for the full table's sorted kernel, then enough; over the slots.
+    # Within the slots: too few routes per expert for the sorted kernel, then enough; then over.
     calls = [(mx.random.normal((1, n, 512), key = mx.random.key(n)).astype(mx.bfloat16), _routes((1, n), n, among))
              for n, among in ((40, 12), (80, 12), (300, 64))]
     expected = [stock.layers[0].switch_mlp(*call) for call in calls]
@@ -2092,14 +2081,11 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
         tables.clear()
         got.append(glu(*calls[2]))
         assert tables == [64] * 3
-    # A table the scope's routes were copied to goes native with the slot table's projections.
     assert len(glu.projections()) == 6
     assert not any(type(p).__name__.startswith("_NaxGather") or "_unsloth_nax_sorted_gather" in vars(p)
                    or "_unsloth_nax_int8_prefill" in vars(p) for p in glu.projections())
     glu._narrow()
-    # Nested scopes over slot, full and read-ahead tables made before both scopes or inside the inner one, exited in
-    # either order: each projection keeps its routes until the last scope holding them exits. The slot gate is left
-    # to train, so the routes skip it and its copies, except a full table's made before the scopes (which evaluates).
+    # The untrained slot gate makes routes skip it and its copies, except pre-scope full tables.
     def make_tables():
         assert glu._wide(read_next = False)
         made, fill = glu._table()
@@ -2129,7 +2115,6 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
         glu._join_ahead()
         assert len(glu.projections()) == 3
     glu._glu.gate_proj.train(False)
-    # A table copied in a scope but attached only after its last exit runs stock; a later scope routes it again.
     with inference.nax_quantized_linear(model, int8):
         escaped, fill = glu._table()
         fill()
@@ -2143,7 +2128,6 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
         assert tables == [64] * 3
     assert not any(routed()) and not flagged()
     glu._narrow()
-    # A copy of a routed table taken between two scopes' entries is held with it until the last of them exits.
     assert glu._wide(read_next = False)
     outer, inner = (inference.nax_quantized_linear(model, int8) for _ in range(2))
     outer.__enter__()
@@ -2157,7 +2141,7 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
     inner.__exit__(None, None, None)
     assert not any(routed()) and not flagged()
     glu._narrow()
-    # A native copy carrying a stale route flag (copied mid-swap on another thread) is decided afresh.
+    # A stale route flag, as copied mid-swap on another thread, must be decided afresh.
     stale, fill = glu._table()
     fill()
     for name in ("gate_proj", "up_proj", "down_proj"):
@@ -2166,7 +2150,7 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
     with inference.nax_quantized_linear(model, False):
         assert all(routed()) and not any("_unsloth_nax_int8_prefill" in vars(p) for p in glu.projections())
     glu._narrow()
-    # A copy taken as the last scope exits keeps the routed class without its owner or flags: the next scope routes it.
+    # A copy taken as the last scope exits keeps the routed class without owner or flags.
     with inference.nax_quantized_linear(model, int8):
         routed_class = type(glu._glu.down_proj)
     torn, fill = glu._table()
@@ -2191,12 +2175,12 @@ def test_decode_blocks_follow_the_installed_mlx_vlm(monkeypatch):
     short = mx.zeros((1, 2, 512), mx.bfloat16)
     monkeypatch.setattr(switch_layers, "DECODE_BLOCK_SIZE", 8, raising = False)  # as from 0.7.1
     assert zoo_offload._decode_block(glu, short)
-    monkeypatch.delattr(switch_layers, "DECODE_BLOCK_SIZE")  # as before mlx-vlm 0.7.1
+    monkeypatch.delattr(switch_layers, "DECODE_BLOCK_SIZE")
     assert not zoo_offload._decode_block(glu, short)
 
 
 def test_offloaded_experts_run_on_another_thread(tmp_path):
-    # Loaded here and generated on a server's request thread, which has its own MLX stream.
+    # A server's request thread has its own MLX stream.
     stock = _lazy_copy(lambda: _moe("lm"), str(tmp_path))
     model = _lazy_copy(lambda: _moe("lm"), str(tmp_path))
     offload_experts(model, str(tmp_path), 1.0)
@@ -2299,12 +2283,12 @@ def _qwen3_moe(mlp_only_layers = (), bits = lambda path: 4):
 
 @pytest.mark.parametrize("apart", [False, True])
 def test_a_wide_prefill_step_runs_layer_by_layer_on_full_tables(tmp_path, monkeypatch, apart):
-    # Runs of adjacent experts read in pieces that end mid-expert.
+    # Small runs make reads of adjacent experts end mid-expert.
     monkeypatch.setattr(zoo_offload, "_RUN_BYTES", 3000)
     cache_module = pytest.importorskip("mlx_lm.models.cache")
     tokens = mx.random.randint(0, 512, (1, 2 * 2048 + 5), key = mx.random.key(3))
     stock = _lazy_copy(_qwen3_moe, str(tmp_path))
-    if apart:  # one tensor per expert, half the experts in each of two shards, with gaps between them
+    if apart:
         stacked = mx.load(str(tmp_path / "model.safetensors"))
         os.remove(tmp_path / "model.safetensors")
         for shard in range(2):
@@ -2328,7 +2312,6 @@ def test_a_wide_prefill_step_runs_layer_by_layer_on_full_tables(tmp_path, monkey
     switches = [layer.mlp.switch_mlp for layer in model.model.layers]
     assert all(isinstance(glu, OffloadSwitchGLU) and (glu._slots.fields[0][2].apart is not None) == apart for glu in switches)
     assert [glu._next for glu in switches] == switches[1:] + [None]
-    # Some experts resident first, which the full tables copy from the slots.
     mx.eval(model(tokens[:, :3], cache = cache_module.make_prompt_cache(model)))
     slots = lambda: [(s.misses, s.calls, s.slot_of.tolist(), s.score.tolist()) for s in (glu._slots for glu in switches)]
     before = slots()
@@ -2345,15 +2328,13 @@ def test_a_wide_prefill_step_runs_layer_by_layer_on_full_tables(tmp_path, monkey
         hidden = model.model(tokens, cache = cache)
         mx.eval(hidden, [c.state for c in cache])
     assert list(captured) == [id(c) for c in cache]
-    # The last layer refilled the first's table, and none is left spare.
+    # The last layer refills the first layer's table.
     assert tables == [False, False, True] and all(glu._spare is None for glu in switches)
-    # Each missing expert read once; adjacent experts of a stacked tensor merged, never those stored apart.
     missing = [(glu._slots.slot_of < 0).sum() for glu in switches]
     rows = [field.row_bytes for _, _, field in switches[0]._slots.fields]
     assert max(reads) <= 3000 and sum(reads) == sum(missing) * sum(rows)
     unmerged = sum(missing) * sum(-(-row // 3000) for row in rows)
     assert len(reads) == unmerged if apart else len(reads) < unmerged
-    # Every expert came from a full table: the slots decode uses were left alone.
     assert slots() == before
     assert all(glu._ahead is None and glu._full is None for glu in switches)
     np.testing.assert_array_equal(_bits(hidden), _bits(mx.concatenate(expected, axis = 1)))
@@ -2363,7 +2344,6 @@ def test_a_wide_prefill_step_runs_layer_by_layer_on_full_tables(tmp_path, monkey
     with zoo_offload.capture_prefill_rows(2048, copy) as narrow:
         np.testing.assert_array_equal(_bits(model(step, cache = cache)), _bits(stock(step, cache = expected_cache)))
     assert not narrow
-    # A call no wider than a step runs whole and fills a request it ends at.
     with zoo_offload.capture_prefill_rows(2048, copy) as short:
         mx.eval(model.model(tokens[:, :2048], cache = cache_module.make_prompt_cache(model)))
     for request, want in ((captured, second), (short, first)):
@@ -2376,13 +2356,13 @@ def test_a_wide_prefill_step_runs_layer_by_layer_on_full_tables(tmp_path, monkey
     full = mx.ones((x.shape[1], x.shape[1]), dtype = mx.bool_)
     monkeypatch.setattr(type(layers[0]), "_wide_masks", (None, "causal"))
     rotating = lambda: cache_module.RotatingKVCache(2048)
-    scores = rotating().make_mask(x.shape[1], return_array = False, window_size = None).astype(mx.float32)  # additive, not kept
+    scores = rotating().make_mask(x.shape[1], return_array = False, window_size = None).astype(mx.float32)  # Additive mask.
     for mask, cache in ((None, cache_module.KVCache), (full, cache_module.KVCache), (full, rotating), (scores, rotating)):
         got, want = (layer(x, mask, cache()) for layer in layers)
         np.testing.assert_array_equal(_bits(got), _bits(want))
     monkeypatch.setattr(model.model.layers[-1], "__class__", type(stock.model.layers[-1]))
     monkeypatch.setattr(model.model.layers[-1], "mlp", stock.model.layers[-1].mlp)
-    assert zoo_offload.wide_prefill_step(model) is None  # an unwidened layer runs a call whole
+    assert zoo_offload.wide_prefill_step(model) is None
 
 
 def test_a_failed_wide_pass_leaves_no_table_behind(tmp_path, monkeypatch):
@@ -2403,7 +2383,6 @@ def test_a_failed_wide_pass_leaves_no_table_behind(tmp_path, monkeypatch):
     monkeypatch.setattr(OffloadSwitchGLU, "_table", fail)
     with pytest.raises(MemoryError):
         switches[0]._wide(read_next = True)
-    # The retry dropped the stale read-ahead, and its failed read-ahead left the first layer on its slots.
     assert switches[2]._ahead is None and switches[0]._full is None
 
 
@@ -2451,13 +2430,12 @@ def test_a_spare_table_of_another_layout_is_gone_before_the_next_is_made(tmp_pat
     monkeypatch.setattr(OffloadSwitchGLU, "_table", spy)
     tokens = mx.random.randint(0, 512, (1, 2 * 2048 + 5), key = mx.random.key(3))
     mx.eval(model.model(tokens, cache = pytest.importorskip("mlx_lm.models.cache").make_prompt_cache(model)))
-    # The 4-bit first layer's table fits neither 8-bit layer: two tables at most, as without reuse.
+    # The 4-bit first layer's table fits neither 8-bit layer.
     assert alive == [0, 1, 1]
     alive.clear()
     switches = [layer.mlp.switch_mlp for layer in model.model.layers]
     switches[0]._wide(read_next = True)
     switches[0]._narrow()
-    # A pass aborted after the first layer left the second its read-ahead and a spare: its retry holds neither.
     switches[0]._wide(read_next = True)
     assert alive == [0, 1, 0, 1]
 
@@ -2475,7 +2453,7 @@ def test_deepseek_v4_blocks_prefill_layer_by_layer(tmp_path):
     offload_experts(lm, str(tmp_path), 0.75)
     assert zoo_offload.wide_prefill_step(lm) is None  # a call with image rows runs whole
     np.testing.assert_array_equal(_bits(lm.model(tokens, cache = lm.make_cache(), skip_final_norm = True)), _bits(mx.concatenate(expected, axis = 1)))
-    assert [block.ffn.switch_mlp._slots.misses for block in lm.model.layers] == [0] * 4  # full tables, the slots untouched
+    assert [block.ffn.switch_mlp._slots.misses for block in lm.model.layers] == [0] * 4
 
 
 def _large_moe_language_model(family):
@@ -2509,7 +2487,7 @@ def test_large_moe_layers_prefill_as_chunked_on_full_tables(tmp_path, monkeypatc
     mx.eval(lm.parameters())
     mx.save_safetensors(str(tmp_path / "model.safetensors"), dict(tree_flatten(lm.parameters())))
     tokens = mx.random.randint(0, 511, (1, 2 * 2048 + 5), key = mx.random.key(3))
-    # Hidden states: a wide call's head runs on every row at once, which a chunked prefill's never does.
+    # A wide call's head runs on every row at once, unlike chunked prefill, so compare hidden states.
     forward = (lambda t, c: lm(t, cache = c).logits) if family == "deepseek_v41" else (lambda t, c: lm.model(t, cache = c))
     copy = lambda c: [getattr(c, "offset", None)] + [_bits(a) if isinstance(a, mx.array) else a for _, a in tree_flatten(c.state)]
     expected_cache = lm.make_cache()
@@ -2539,7 +2517,6 @@ def test_large_moe_layers_prefill_as_chunked_on_full_tables(tmp_path, monkeypatc
     step = tokens[:, -1:]
     np.testing.assert_array_equal(_bits(forward(step, cache)), _bits(forward(step, expected_cache)))
     assert any(glu._slots.misses for glu in switches)
-    # A step-wide call runs whole and still captures; a narrow or wide call on that prefix captures at its offset.
     for width in (2048, tokens.shape[1] - 2048):
         short_cache = lm.make_cache()
         for want, part in ((first, tokens[:, :2048]), (boundary, tokens[:, 2048:2048 + width])):
@@ -2611,14 +2588,14 @@ def test_deepseek_v41_experts_keep_a_longer_routing_history(tmp_path, v41):
     mx.save_safetensors(str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters())))
     offload_experts(model, str(tmp_path), 0.75)
     slots = zoo_offload._ExpertSlots([], 4, 3, model.layers[0].switch_mlp._slots.decay)
-    # Expert 0 routed 4 times 20 calls ago, expert 1 once now: V4.1 keeps 0, the stock rule keeps 1.
+    # Expert 0 routed 4 times 20 calls ago, expert 1 once now: V4.1 keeps 0, the stock rule 1.
     for routes in [[0] * 4] + [[2]] * 18 + [[1], [3]]:
         slots.ensure(np.array(routes), np.unique(routes))
     assert (slots.slot_of[0] >= 0) == v41 and (slots.slot_of[1] >= 0) != v41
 
 
 def test_concurrent_offloaded_loads_restore_the_cache_limit(monkeypatch):
-    # Two loads finishing at once must not both take the cap as the first model's, or the second saves the capped limit as the one to restore.
+    # Concurrent loads must not save the capped cache limit as the one to restore.
     import unsloth_zoo.mlx.loader as zoo_loader
 
     state = {"limit": 8 << 30}
@@ -2684,14 +2661,13 @@ def test_offload_controls_and_refusals(tmp_path):
     model.layers[0].gate.top_k, model.layers[0].top_k = 12, None
     offload_experts(model, str(top_12), 1.0)
     assert model.layers[0].switch_mlp._slots.capacity == 12
-    # A planned fraction keeps exactly its whole experts, whatever the float rounding.
+    # Float rounding must not drop an expert from the planned fraction.
     sixty = tmp_path / "sixty"
     sixty.mkdir()
     model = _lazy_copy(lambda: _moe("lm", experts = 60), str(sixty))
     offload_experts(model, str(sixty), (60 - 25) / 60)
     assert model.layers[0].switch_mlp._slots.capacity == 25
 
-    # An offloaded load caps MLX's buffer cache at 1 GiB (keeping a lower limit) while it lives; a load that offloads nothing leaves it alone.
     previous = mx.set_cache_limit(4 << 30)
     try:
         for limit, capped in ((4 << 30, 1 << 30), (512 << 20, 512 << 20)):
@@ -2699,7 +2675,7 @@ def test_offload_controls_and_refusals(tmp_path):
             models = [_lazy_copy(lambda: _moe("lm"), str(top_12)) for _ in range(2)]
             for offloaded in models:
                 with warnings.catch_warnings():
-                    warnings.simplefilter("error")  # one knob for both: a part it lacks is not news
+                    warnings.simplefilter("error")
                     _apply_offload(offloaded, str(top_12), offload_setting(1.0), None, 2048)
             del offloaded
             assert _cache_limit() == capped
@@ -2719,7 +2695,6 @@ def test_offload_controls_and_refusals(tmp_path):
         with pytest.warns(UserWarning, match = "offload is set, but this model has no PLE table or quantized MoE experts"):
             _apply_offload(model, str(dense), offload_setting(1.0), None, 2048)
         assert _cache_limit() == 4 << 30
-        # A limit set since the cap, lower or higher, stays when the model goes.
         for newer in (256 << 20, 2 << 30):
             ple = _lazy_copy(lambda: _holder("embed_tokens_per_layer", nn.Embedding(16, 8)), str(tmp_path))
             _apply_offload(ple, str(tmp_path), _parts(ple = 1.0), None, 2048)
@@ -2751,7 +2726,6 @@ def test_offloadable(tmp_path):
         model.language_model = _holder(*_table("quantized")).language_model
         return model
 
-    # What it counts is what the offload then takes, and in float32 the bytes the load would hold.
     model = _lazy_copy(build, str(tmp_path))
     found = offloadable(model, str(tmp_path))
     wide = lambda prefix: sum(
@@ -2769,7 +2743,6 @@ def test_offloadable(tmp_path):
         "expert_floor_bytes": experts["resident_bytes"], "experts_per_layer": 64,
         "expert_layer_bytes": experts["on_disk_bytes"], "ple": None, "experts": None,
     }
-    # Experts the offload keeps in memory are not counted, with its reason.
     for change, reason in ((lambda block: delattr(block, "top_k"), "its routing top-k is unknown"),
                            (lambda block: setattr(block, "top_k", 64), "its 64 experts per layer all stay resident")):
         model = _lazy_copy(build, str(tmp_path))
@@ -2787,8 +2760,7 @@ def _inventory(ple = 30, experts = 64, floor = 2, per_layer = 64):
 
 @pytest.fixture
 def units(monkeypatch):
-    # Arbitrary units: PLE offload's working memory is 1, an expert offload's 2, no margin; experts stay resident while
-    # 4096 context tokens (16) fit beside them.
+    # Arbitrary units; experts stay resident while 4096 context tokens (16 units) fit beside them.
     monkeypatch.setattr(zoo_offload, "_OFFLOAD_CONTEXT", 4096)
     monkeypatch.setattr(zoo_offload, "_PLE_OVERHEAD", 1)
     monkeypatch.setattr(zoo_offload, "_CACHE_CAP", 0)
@@ -2797,7 +2769,7 @@ def units(monkeypatch):
 
 
 def _plan(budget, inventory = None, cost = lambda t, step: t // 256 + (step // 2048 - 1) * 4, **kwargs):
-    # A unit per 256 tokens of context, 4 more per 2048 tokens of prefill step beyond the first.
+    # A unit per 256 context tokens, 4 more per 2048 prefill-step tokens beyond the first.
     return plan_offload(
         budget = budget, resident = 4, inventory = inventory or _inventory(), context_cost = cost,
         ceiling = 8192, minimum = 1024, **kwargs,
@@ -2826,7 +2798,7 @@ def test_offload_inventory(tmp_path):
         "ple": None, "experts": None,
     }
     assert offload_footprint(inventory, 1.0, 0.5) == 5 * experts // 2 + (256 << 20) + (1 << 30)
-    # Loaded at four bytes an element, floating-point tensors (bf16 here) double; packed weights do not.
+    # At 4 bytes an element, floating-point tensors (bf16 here) double; packed weights do not.
     widened = sum(v.size * 4 if mx.issubdtype(v.dtype, mx.floating) else v.nbytes for _, v in tree_flatten(lazy.parameters()))
     inventory = offload_inventory(str(tmp_path), 4)
     assert (inventory["ple_bytes"], inventory["expert_bytes"]) == (5 * table.nbytes, widened) and widened > experts
@@ -2840,7 +2812,6 @@ def test_offload_inventory(tmp_path):
     inventory = offload_inventory(str(dense))
     assert inventory["experts"] == "its routed experts are not quantized" and inventory["expert_bytes"] == 0
     assert inventory["ple"] == "the model has no per-layer embedding table"
-    # offload_experts keeps experts with global scales in memory, so they are not offloadable.
     scaled = tmp_path / "scaled"
     scaled.mkdir()
     lazy = _lazy_copy(lambda: _moe("lm"), str(scaled))
@@ -2849,7 +2820,6 @@ def test_offload_inventory(tmp_path):
     (scaled / "config.json").write_text(json.dumps(config))
     inventory = offload_inventory(str(scaled))
     assert inventory["experts"] == "its experts have global scales" and inventory["expert_bytes"] == 0
-    # A layer counts only with all three projections quantized.
     partial = tmp_path / "partial"
     partial.mkdir()
     mx.save_safetensors(str(partial / "model.safetensors"), {
@@ -2884,36 +2854,31 @@ def test_mistral5_offload_is_priced_from_any_config(tmp_path):
 def test_plan_offload_rule(units):
     assert [zoo_offload.prefill_step_limit(budget=b, resident=4, inventory=_inventory(), context_cost=lambda t, s: 16 + s, context=4096, ple=None, experts=None) for b in (4209, 8306, 16498)] == [4095, 8192, 8192]
     plan = lambda ple, experts, context, step: {"ple": ple, "experts": experts, "context": context, "prefill_step": step}
-    # 8192 tokens (32 units) is the ceiling; without offloaded experts the step stays 2048.
+    # 8192 tokens (32 units) is the ceiling.
     assert _plan(200) == plan(None, None, 8192, 2048)
     assert _plan(4 + 32 + 94) == plan(None, None, 8192, 2048)
     assert _plan(4 + 32 + 93) == plan(1.0, None, 8192, 2048)
-    # Experts stay resident (65 with PLE offloaded) while 4096 tokens fit beside them; the context then takes all that is left.
+    # Experts stay resident (65 units with PLE offloaded) while 4096 tokens fit.
     assert _plan(4 + 65 + 16) == plan(1.0, None, 4096, 2048)
     assert _plan(4 + 65 + 23) == plan(1.0, None, 5888, 2048)
-    assert _plan(4 + 65 + 23, _inventory(ple = 4)) == plan(None, None, 5120, 2048)  # the least offload
-    # Short of that, experts pay for 4096 tokens in whole experts: 80 - 16 - PLE overhead 1 - expert overhead 2 = 61 of
-    # 64 stay at step 2048 (3/2048 per token; 7/4096 at step 4096).
+    assert _plan(4 + 65 + 23, _inventory(ple = 4)) == plan(None, None, 5120, 2048)
+    # 80 - 16 - 1 (PLE) - 2 (experts) = 61 of 64 experts stay at step 2048.
     assert _plan(4 + 65 + 15) == plan(1.0, 3 / 64, 4096, 2048)
-    # Whole experts of 4 units each leave slack the context then takes: 24 - (1 + 4 + 2) = 17 units.
+    # Whole experts of 4 units leave slack for context: 24 - (1 + 4 + 2) = 17 units.
     assert _plan(28, _inventory(per_layer = 16)) == plan(1.0, 15 / 16, 4352, 2048)
-    assert _plan(4 + 65 + 15, context = 8192) == plan(1.0, 31 / 64, 8192, 8192)  # a pinned context is kept
-    # 40 units of room: at step 2048, 24 - 3 = 21 stay (43/2048 per token); at 4096, 17 stay (47/4096: fewer re-read bytes); 8192 is past the context.
+    assert _plan(4 + 65 + 15, context = 8192) == plan(1.0, 31 / 64, 8192, 8192)
+    # 40 units: step 2048 keeps 21 experts, 4096 keeps 17 with fewer re-read bytes; 8192 exceeds context.
     assert _plan(44) == plan(1.0, 47 / 64, 4096, 4096)
     assert _plan(44, prefill_step = 2048) == plan(1.0, 43 / 64, 4096, 2048)
-    # The context experts pay for stays within the minimum and the ceiling.
     units.setattr(zoo_offload, "_OFFLOAD_CONTEXT", 512)
     assert _plan(44) == plan(1.0, 31 / 64, 1024, 2048)
     units.setattr(zoo_offload, "_OFFLOAD_CONTEXT", 16384)
     assert _plan(4 + 65 + 15) == plan(1.0, 31 / 64, 8192, 8192)
     units.setattr(zoo_offload, "_OFFLOAD_CONTEXT", 4096)
-    # A pinned context keeps its size; with the PLE knob off, experts alone pay; 8192 does not fit.
     assert _plan(4 + 32 + 42, context = 8192, offload = _parts(experts = "auto")) == plan(None, 58 / 64, 8192, 4096)
     assert _plan(40, context = 8192) == plan(None, None, None, None)
-    # Nothing fits next to half the room: context drops to what the smallest footprint leaves.
     assert _plan(24, _inventory(floor = 8)) == plan(1.0, 56 / 64, 2304, 2048)
     assert _plan(18, _inventory(floor = 8)) == plan(None, None, None, None)
-    # The safety margin, absolute or a fraction of the estimate, comes off the budget first.
     units.setattr(zoo_offload, "SAFETY_MARGIN", (10, 0))
     assert _plan(4 + 32 + 94 + 10) == plan(None, None, 8192, 2048)
     assert _plan(4 + 32 + 94 + 9) == plan(1.0, None, 8192, 2048)
@@ -2921,9 +2886,7 @@ def test_plan_offload_rule(units):
     assert _plan(134) == plan(None, None, 8192, 2048)
     assert _plan(133) == plan(1.0, None, 8192, 2048)
     units.setattr(zoo_offload, "SAFETY_MARGIN", (0, 0))
-    # A hand-set fraction is kept; only the auto part and the step are chosen.
     assert _plan(200, offload = _parts("auto", 0.5)) == plan(None, 0.5, 8192, 8192)
-    # What a resolved offload holds: PLE rows and experts kept (never under the floor) plus working memory.
     inventory = _inventory()
     assert offload_footprint(inventory, None, None) == 30 + 64
     assert offload_footprint(inventory, 1.0, 0.5) == 1 + 32 + 2
@@ -2937,7 +2900,7 @@ def test_context_bytes(tmp_path):
     config = {"num_hidden_layers": 8, "full_attention_interval": 4, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 0}
     (tmp_path / "config.json").write_text(json.dumps({"text_config": config}))
     assert context_bytes(str(tmp_path), 1000) == 2 * 2 * 2 * 64 * 2 * 2 * 1000 + (2 << 30)
-    # Omni models keep the decoder's config under the thinker; the talker's is not the one priced.
+    # Omni models: the thinker's decoder config is priced, not the talker's.
     talker = {**config, "num_key_value_heads": 64}
     (tmp_path / "config.json").write_text(json.dumps({"talker_config": {"text_config": talker}, "thinker_config": {"text_config": config}}))
     assert context_bytes(str(tmp_path), 1000) == 2 * 2 * 2 * 64 * 2 * 2 * 1000 + (2 << 30)
@@ -2956,14 +2919,13 @@ def test_auto_offload(tmp_path, monkeypatch):
     model = _lazy_copy(lambda: _moe("lm"), str(tmp_path))
     (tmp_path / "config.json").write_text(json.dumps({"num_experts_per_tok": 4, "vocab_size": 16, "num_hidden_layers": 2, "num_key_value_heads": 2, "head_dim": 8}))
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # nothing to offload, nothing said
+        warnings.simplefilter("error")
         assert _auto_offload(model, str(tmp_path), _parts("auto", "auto"), 4096, mx.bfloat16) == _parts()
     assert model._unsloth_auto_prefill_step == 8192; seen = {}
     monkeypatch.setattr(zoo_offload, "plan_offload", lambda **k: seen.update(k) or {"ple": None, "experts": 0.75, "context": 4096, "prefill_step": 8192})
     with pytest.warns(UserWarning, match = r"offload 'auto' leaves 75% .*fit in .*prefill_step_size.*8192.*'experts' to 'off'"):
         assert _auto_offload(model, str(tmp_path), _parts(0.5, "auto"), 4096, mx.float32) == _parts(0.5, 0.75)
     assert seen["offload"] == _parts(0.5, "auto") and seen["budget"] == 64 << 30 and seen["prefill_step"] == 2048 and model._unsloth_auto_prefill_step == 8192
-    # The checkpoint's size and what this model can offload, at the dtype the load converts to.
     assert seen["inventory"] == {**offload_inventory(str(tmp_path), 4), **offloadable(model, str(tmp_path), cast_dtype = mx.float32)}
     assert seen["inventory"]["expert_bytes"] > offloadable(model, str(tmp_path))["expert_bytes"]
     assert seen["context_cost"](1000, 4096) == context_bytes(str(tmp_path), 1000, 4096, 4)
@@ -2974,20 +2936,19 @@ def test_auto_offload(tmp_path, monkeypatch):
     assert len(said) == 2 and "do not fit" in said[0] and "leaves 100%" in said[1] and "fit in" not in said[1]
 
     monkeypatch.setattr(zoo_offload, "plan_offload", lambda **k: seen.update(k) or {"ple": None, "experts": None, "context": 4096, "prefill_step": 2048})
-    del model.layers[0].top_k  # the experts this model's offload keeps, the headers alone would count
+    del model.layers[0].top_k
     assert _auto_offload(model, str(tmp_path), _parts(None, "auto"), 4096, mx.bfloat16) == _parts()
     assert seen["inventory"]["expert_bytes"] == 0 < offload_inventory(str(tmp_path))["expert_bytes"]
-    (tmp_path / "config.json").write_text(json.dumps({"num_experts_per_tok": 4}))  # a context it cannot price
+    (tmp_path / "config.json").write_text(json.dumps({"num_experts_per_tok": 4}))
     with pytest.warns(UserWarning, match = "cannot be priced. .*'auto' stays off"):
         assert _auto_offload(model, str(tmp_path), _parts(0.5, "auto"), 4096, mx.bfloat16) == _parts(0.5)
 
-    # A caller's own plan decides in place of the rule, with the downloaded checkpoint.
     monkeypatch.setattr(zoo_offload, "plan_offload", None)
     asked = []
     fresh = _lazy_copy(lambda: _moe("lm"), str(tmp_path))
     _apply_offload(fresh, str(tmp_path), lambda *a: asked.append(a) or {"experts": 0.75}, None, 4096)
     assert asked == [(str(tmp_path),)] and set(fresh._unsloth_offload) == {"experts"}
-    # What it leaves "auto" goes to the rule, which here cannot price the context.
+    # The lambda's "auto" goes to the rule, which here cannot price the context.
     with pytest.warns(UserWarning, match = "cannot be priced. .*'auto' stays off"):
         _apply_offload(_lazy_copy(lambda: _moe("lm"), str(tmp_path)), str(tmp_path), lambda _: "auto", None, 4096)
 

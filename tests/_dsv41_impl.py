@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""DeepSeek-V4.1 test implementations, loaded without unsloth: no GPU init, no global patches."""
 
 import importlib
 import importlib.util
@@ -22,13 +7,11 @@ import os
 import sys
 import types
 
-# Mirrors unsloth/models/deepseek_v41, so the package's own relative imports (`from ...rocm_build import`) resolve
-# to unsloth's files without running unsloth/__init__.py.
+# Mirrors unsloth/models/deepseek_v41 so relative imports skip unsloth/__init__.py.
 NATIVE_ALIAS = "_unsloth_native_test.models.deepseek_v41"
 
 
 def port():
-    """transformers' (community port) deepseek_v41, or None."""
     try:
         if importlib.util.find_spec("transformers.models.deepseek_v41") is None:
             return None
@@ -43,7 +26,6 @@ def port():
 
 
 def native():
-    """Unsloth's native deepseek_v41, or None. Only used when transformers has no deepseek_v41 of its own."""
     if port() is not None:
         return None
     package = sys.modules.get("unsloth.models.deepseek_v41") or sys.modules.get(NATIVE_ALIAS)
@@ -83,17 +65,11 @@ def native():
 
 
 def available():
-    """[implementation, ...] to run the shared tests against."""
     return [impl for impl in (port(), native()) if impl is not None]
 
 
 def pin_patch_target(impl, monkeypatch):
-    """Point unsloth_zoo's deepseek_v41 patches at impl's modeling module for this test.
-
-    The patches find the module by name (transformers' port, else unsloth.models.deepseek_v41.modeling, else any
-    *deepseek_v41.modeling in sys.modules). native() loads its copy under NATIVE_ALIAS when unsloth's package is not
-    imported yet, so once an earlier test in the same worker imports the real package the patches would resolve to that
-    copy and leave impl's classes unwrapped. The resolver itself is covered by test_deepseek_v41_native_resolver.py."""
+    """native() may load a second copy, so patch impl's module."""
     import unsloth_zoo.temporary_patches.deepseek_v41 as patch_module
 
     monkeypatch.setattr(patch_module, "_modeling", lambda: impl.modeling)

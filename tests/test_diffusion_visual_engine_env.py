@@ -1,17 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 #
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
 # SPDX-License-Identifier: AGPL-3.0-or-later
-
-# Coverage for the DiffusionGemma visual-server subprocess env builder
-# (visual_engine._build_subprocess_env): the bundled CUDA runtime must reach the
-# child's library path so it loads the CUDA backend instead of falling back to CPU
-# (Windows unsloth#6273, Linux/WSL #6303), and torch/lib must not shadow the C++
-# binary's system libs on Linux.
 
 from __future__ import annotations
 
@@ -30,18 +20,17 @@ def test_linux_prepends_nvidia_wheels_and_excludes_torch_lib(monkeypatch):
         os_name = "posix",
     )
     ld = env["LD_LIBRARY_PATH"].split(os.pathsep)
-    assert ld[0] == "/opt/dg"                      # binary dir first
-    assert "/wheel/nvidia/cu13/lib" in ld          # bundled CUDA runtime present
-    assert ld[-1] == "/sys/cuda"                    # inherited path kept, last
-    assert all("torch" not in p for p in ld)       # torch/lib excluded on Linux
-    assert env["PATH"] == "/usr/bin"               # PATH untouched on Linux
+    assert ld[0] == "/opt/dg"
+    assert "/wheel/nvidia/cu13/lib" in ld
+    assert ld[-1] == "/sys/cuda"
+    assert all("torch" not in p for p in ld)
+    assert env["PATH"] == "/usr/bin"
     assert env["CUDA_VISIBLE_DEVICES"] == "3"
-    assert env["NGL"] == "99"          # unset -> all layers, the historical default
+    assert env["NGL"] == "99"
     assert env["MAXTOK"] == "4096"
 
 
 def test_explicit_ngl_is_forwarded():
-    """A caller-supplied split reaches the child: the whole point of the knob (small-VRAM cards)."""
     env = V._build_subprocess_env(
         "/dg/srv", gpu = "0", maxtok = 0, ngl = 8,
         base_env = {"PATH": "/usr/bin"}, os_name = "posix",
@@ -50,7 +39,7 @@ def test_explicit_ngl_is_forwarded():
 
 
 def test_ngl_zero_is_not_treated_as_unset():
-    """CPU-only must survive the falsiness trap: 0 is a real request, not 'use the default'."""
+    """0 means CPU-only, not unset."""
     env = V._build_subprocess_env(
         "/dg/srv", ngl = 0, base_env = {"PATH": "/usr/bin"}, os_name = "posix",
     )
@@ -58,7 +47,6 @@ def test_ngl_zero_is_not_treated_as_unset():
 
 
 def test_env_ngl_is_honoured_when_caller_passes_none():
-    """Escape hatch for a user whose studio predates the plumbing."""
     env = V._build_subprocess_env(
         "/dg/srv", base_env = {"PATH": "/usr/bin", "NGL": "12"}, os_name = "posix",
     )
@@ -79,7 +67,7 @@ def test_garbage_env_ngl_falls_back_to_default():
     assert env["NGL"] == "99"
 
 
-# Paths are colon-free so the assertions hold whatever os.pathsep is; on Linux ':' would split a Windows drive-letter path.
+# Paths are colon-free because on Linux a ':' pathsep would split a Windows drive letter.
 def test_windows_prepends_torch_lib_to_path_only(monkeypatch):
     monkeypatch.setattr(V, "_bundled_cuda_lib_dirs", lambda: ["/wheel/nvidia/cu13/lib"])
     monkeypatch.setattr(V, "_torch_cuda_lib_dir", lambda: "/py/torch/lib")
@@ -89,8 +77,8 @@ def test_windows_prepends_torch_lib_to_path_only(monkeypatch):
         base_env = {"PATH": "/winpath"},
         os_name = "nt",
     )
-    assert env["PATH"].startswith("/py/torch/lib" + os.pathsep)         # torch/lib first on PATH
-    assert "/wheel/nvidia/cu13/lib" not in env.get("LD_LIBRARY_PATH", "")  # not forced on Windows
+    assert env["PATH"].startswith("/py/torch/lib" + os.pathsep)
+    assert "/wheel/nvidia/cu13/lib" not in env.get("LD_LIBRARY_PATH", "")
     assert env["MAXTOK"] == "0"
 
 

@@ -1,15 +1,9 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 #
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# MLX CCE target-classification coverage on non-Apple-Silicon hosts via the
-# simulation shim. tests/test_mlx_runtime_cce_compile.py gates on real Metal and
-# skips under the shim, leaving these paths uncovered on Linux CI.
+# Covers these paths through the simulation shim, since the real-Metal tests skip under it.
 
 from __future__ import annotations
 
@@ -28,11 +22,9 @@ def _install_mlx_shim():
 
 
 def _expected_valid_loss(vocab_size: int) -> float:
-    # With hidden and weight all ones and vocab V, each logit is dim, lse is log(V)+dim and target logit is dim, so loss is log(V)
+    # All-ones hidden and weight give equal logits, so the loss is log(V).
     return math.log(float(vocab_size))
 
-
-# Pure-Python validation: shape, length, zero-token mismatch
 
 def test_runtime_cce_zero_tokens_with_non_empty_targets_raises():
     import mlx.core as mx
@@ -128,8 +120,6 @@ def test_runtime_cce_chunk_plan_cache_canonicalizes_bounds_and_recreates():
     assert cache_info()["misses"] > misses_before
 
 
-# In-vocab ignore_index must take precedence over invalid classification
-
 @pytest.mark.parametrize("ignore_index", [0, 5, 31])
 def test_in_vocab_ignore_index_zero_loss_not_nan(ignore_index):
     import mlx.core as mx
@@ -180,8 +170,6 @@ def test_in_vocab_ignore_index_does_not_poison_other_rows():
     assert math.isnan(losses[2].item())
     assert losses[3].item() == pytest.approx(_expected_valid_loss(vocab_size), rel=1e-5)
 
-
-# logit_softcap > 0 must preserve NaN poisoning for invalid labels
 
 @pytest.mark.parametrize("bad_target", [-1, 32])
 def test_softcap_invalid_label_poisons_loss(bad_target):

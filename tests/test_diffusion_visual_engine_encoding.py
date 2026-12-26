@@ -1,13 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 #
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
 # SPDX-License-Identifier: AGPL-3.0-or-later
-
-# unsloth#6489: the stub mirrors the visual server at the byte level (raw UTF-8 out, fopen of the stdin path).
 
 from __future__ import annotations
 
@@ -63,7 +57,6 @@ def _stub(tmp_path):
 
 
 def test_replies_survive_a_non_utf8_locale(tmp_path):
-    """Base decoded the server's UTF-8 with the locale codec: mojibake under cp1252, a crash under ascii."""
     env = dict(os.environ, PYTHONUTF8 = "0", PYTHONIOENCODING = "utf-8")
     if os.name != "nt":  # Windows already runs the ANSI code page
         env.update(LC_ALL = "C", LANG = "C", PYTHONCOERCECLOCALE = "0")
@@ -79,9 +72,9 @@ def test_replies_survive_a_non_utf8_locale(tmp_path):
 
 
 def test_request_path_keeps_the_locale_encoding(tmp_path):
-    """stdin carries a path the server opens with narrow fopen: forcing UTF-8 there broke non-ASCII temp dirs."""
+    """The server opens the stdin path with narrow fopen, so it needs the locale encoding."""
     encoding = locale.getpreferredencoding(False)
-    for name in ("Jürgen", "Дмитрий", "日本語"):  # cp1252, cp1251, cp932 users
+    for name in ("Jürgen", "Дмитрий", "日本語"):
         try:
             name.encode(encoding)
             break

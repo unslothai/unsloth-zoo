@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""chunked_hidden_states_selective_log_softmax_recompute vs float64 oracle; float32 tolerances, with
-the plain chunked function error as the bar; standalone (torch, os, typing, math)."""
 import inspect
 import math
 import os
@@ -178,7 +163,6 @@ def test_frozen_head_and_no_grad():
 
 
 def test_saves_no_logits_for_backward():
-    # Saves no rows x vocab logits, unlike plain chunked; per-row stats for any vocab.
     function = _standalone()
     vocab, hidden, rows = 4096, 8, 64
     head = torch.randn(vocab, hidden, dtype = torch.float64, requires_grad = True)
@@ -257,7 +241,7 @@ def test_cuda_autocast_matches_plain_function(rows, head_dtype, fused_linear):
 
 
 def test_cached_function_survives_a_missing_compiled_flag():
-    # Deleted _use_compiled flag (monkeypatch undone after caching) must fall back, not raise.
+    # A deleted _use_compiled flag (monkeypatch undo) must fall back, not raise.
     function = _standalone()
     head, states, _, index, weights, _ = _inputs(rows = 6, bias = False, seed = 3)
     function(states, head, index, 2, 0.0, 0.0, 0.0, 1.0, fused_linear = False)
@@ -269,8 +253,7 @@ def test_cached_function_survives_a_missing_compiled_flag():
 
 
 def _fp16_head_case(function, head_dtype = torch.float16):
-    # Three 2-row chunks: each chunk's head gradient (2 x 1.5 x 32768 = 98304) and the running sum leave the fp16 range
-    # before the last chunk's opposite sign cancels half of it.
+    # Each chunk's head gradient and the running sum leave fp16 range before the last chunk cancels half.
     hidden = torch.full((1, 6, 1), 1.5, dtype = torch.float16)
     head = torch.zeros((2, 1), dtype = head_dtype, requires_grad = True)
     index = torch.zeros((1, 6), dtype = torch.long)
@@ -293,7 +276,7 @@ def test_fp16_head_grad_accumulates_in_float32(compiled):
 
 
 def test_bf16_hidden_grad_with_fp16_head_does_not_overflow():
-    # Row hidden gradient sum_v grad_z[v] * W[v] is about -72000: fine in bf16, inf as an fp16 product.
+    # The row hidden gradient is about -72000: fine in bf16, inf as an fp16 product.
     function = _standalone()
     vocab, hidden_size, rows = 9, 64, 4
     head = torch.full((vocab, hidden_size), 8000.0)
@@ -309,12 +292,11 @@ def test_bf16_hidden_grad_with_fp16_head_does_not_overflow():
     (want,) = torch.autograd.grad((logps * 10.0).sum(), [states64])
     assert grad_head.isfinite().all()
     assert grad_states.isfinite().all(), grad_states
-    # Within bf16 / fp16 rounding of the float64 oracle.
     assert float((grad_states.double() - want).abs().max()) <= 2 ** -7 * float(want.abs().max())
 
 
 def test_cold_outer_fullgraph_compile():
-    # Fresh process: the autograd function must be built at import so a cold outer torch.compile(fullgraph = True) has only the cached function to trace.
+    # Fresh process: the autograd function must be built at import for a cold fullgraph compile.
     import subprocess, sys, textwrap
     script = textwrap.dedent("""
         import torch

@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Training on a frozen 4-bit / packed GGUF base on a CPU: from the third step on, each unpacked weight is kept while
-train() runs and RAM is free (with the rollout packs at most 35% of it, and 3 GB stay free at a step's peak). The losses
-and gradients are the same bits as without, and leaving frees the weights."""
-
 import gc
 import weakref
 
@@ -30,7 +26,6 @@ def _env(monkeypatch):
 
 
 def _lora(kind):
-    """The packed layers under a plain LoRA (A frozen at random, B trained), as PEFT wraps them."""
     model = _model(kind).train()
     torch.manual_seed(1)
     adapters = []
@@ -57,7 +52,6 @@ def _steps(model, adapters, autocast = False, count = 5):
 
 
 def _warm(model):
-    """The forwards the free RAM is watched in, and the one that keeps."""
     ids = torch.arange(1, 25).view(2, 12)
     for _ in range(3):
         model(input_ids = ids, labels = ids).loss.backward()
@@ -70,7 +64,7 @@ def _packed(model):
 @pytest.mark.parametrize("autocast", [False, True])
 @pytest.mark.parametrize("kind", ["gguf", "bnb"])
 def test_same_losses_and_gradients(monkeypatch, kind, autocast):
-    monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "1")  # nf4 on Linux too
+    monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "1")
     want = _steps(*_lora(kind), autocast = autocast)
     model, adapters = _lora(kind)
     if kind == "bnb" and autocast:
@@ -122,7 +116,6 @@ def test_nothing_is_kept(monkeypatch, why):
 
 @pytest.mark.parametrize("limit", ["share", "peak"])
 def test_as_many_layers_as_fit(monkeypatch, limit):
-    """Half of the weights: 35% of the free RAM are that much, or the free RAM fell that close to 3 GB in the first steps."""
     model, adapters = _lora("gguf")
     sizes = [4 * m.in_features * m.out_features for m in _packed(model)]
     if limit == "share":
@@ -141,7 +134,6 @@ def test_as_many_layers_as_fit(monkeypatch, limit):
 
 
 def test_rollouts_inside_training(monkeypatch):
-    """A GRPO step: train, generate, train. Generating reads the kept weights and puts the forwards back."""
     monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS", "0")
     model, adapters = _lora("gguf")
     tokens, logits = _generate(model)
@@ -159,7 +151,6 @@ def test_rollouts_inside_training(monkeypatch):
 
 
 def test_packs_and_training_weights_share_the_room(monkeypatch):
-    """Free RAM shrinks by what is kept, so the 35% are of the RAM that would be free without it."""
     model, adapters = _lora("gguf")
     layers = _packed(model)
     total = sum(m.in_features * m.out_features for m in layers)
@@ -206,7 +197,7 @@ def test_a_changed_weight_is_unpacked_again_and_leaving_frees_them():
 
 @pytest.mark.parametrize("kind", ["gguf", "bnb"])
 def test_checkpointed_layers_change_over_between_steps(monkeypatch, kind):
-    """The third use of a layer can be a recompute: it must save what the forward saved, or torch raises."""
+    """The third use can be a recompute: it must save what the forward saved, or torch raises."""
     from torch.utils.checkpoint import checkpoint
     monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "1")
 
@@ -234,7 +225,7 @@ def test_checkpointed_layers_change_over_between_steps(monkeypatch, kind):
 
         def training_step(self, forwards):
             x = torch.linspace(-1, 1, 384).view(2, 3, 64).requires_grad_()
-            if not forwards:  # a short batch: not checkpointed
+            if not forwards:
                 self.block(x).sum().backward()
                 return x.grad
             sum(checkpoint(self.block, x * (i + 1), use_reentrant = False).sum() for i in range(forwards)).backward()
@@ -437,7 +428,6 @@ def test_the_ram_watcher_ends_when_copies_are_given_back(monkeypatch):
 
 @pytest.mark.parametrize("few, least, most", [(0, 3 * 2, 3 * 3), (runtime._FEW_COPIES, 1, 2)])
 def test_the_heap_is_trimmed_once_per_rollout_and_per_training_step(monkeypatch, few, least, most):
-    """Or only until the first rollout has found room for hardly any copy."""
     calls = []
     monkeypatch.setattr(runtime, "_FEW_COPIES", few)
     if few and runtime.cpu_bf16_supported():
@@ -470,7 +460,7 @@ def test_what_a_training_step_left_free_limits_new_copies(monkeypatch):
     monkeypatch.setattr(runtime, "_usable_ram", lambda: 16 << 30)
     kept, gb = runtime._KeptBesideSteps(), 1 << 30
     rollout = lambda: (kept.start_rollout(), kept.end_rollout())
-    assert kept.room(5 * gb) == 5 * gb  # before the first step
+    assert kept.room(5 * gb) == 5 * gb
     kept.note(3 * gb)
     kept.note(2 * gb)  # the second half of the same step
     kept.note(4 * gb)
@@ -482,7 +472,7 @@ def test_what_a_training_step_left_free_limits_new_copies(monkeypatch):
     assert kept.room(5 * gb) == 2 * gb
     copies = {name: gb // 4 for name in "abcd"}
     kept.shrink(list("abcd"), lambda name: copies.pop(name, 0))
-    assert len(copies) == 4  # the step left enough
+    assert len(copies) == 4
     rollout()
     kept.note(gb // 2)
     assert kept.room(5 * gb) == 0
@@ -524,7 +514,7 @@ def test_the_rollout_inside_a_training_step_is_not_measured(monkeypatch):
     monkeypatch.setattr(runtime, "available_ram", lambda: free[0])
     monkeypatch.setattr(runtime, "_trim_reused_heap", lambda: trims.append(1))
     kept.start_step()
-    assert kept.temporary_room(5 * gb) == 5 * gb  # no rollout yet
+    assert kept.temporary_room(5 * gb) == 5 * gb
     free[0] = gb // 4  # while the rollout holds 1 GB of unpacked weights
     kept.start_rollout()
     kept.start_rollout(), kept.end_rollout()  # PEFT's generate calls the model's
@@ -557,7 +547,6 @@ def test_as_before_without_room_the_layers_stay_unwrapped(monkeypatch):
 
 
 def test_when_hardly_any_copy_fits_it_is_as_before(monkeypatch):
-    """0.6B in 32 bits, 3 GB free of 8: the output layer stays as on a computer with more RAM, nothing watches or trims."""
     gb, free, trims = 1 << 30, [int(1.42 * 2 ** 30)], []
     monkeypatch.setattr(runtime, "_usable_ram", lambda: 8 << 30)
     monkeypatch.setattr(runtime, "_local_world_size", lambda: 1)
@@ -571,7 +560,7 @@ def test_when_hardly_any_copy_fits_it_is_as_before(monkeypatch):
     kept.start_step()
     kept.start_rollout()
     assert kept.fitting(head, 0, room(0.25)) == {"head"} and kept.as_before
-    assert kept.fitting(layers, 0, room(0.35)) == set()  # not all of them fit
+    assert kept.fitting(layers, 0, room(0.35)) == set()
     kept.end_rollout()
     kept.end_step()
     count = len(trims)
@@ -585,7 +574,7 @@ def test_when_hardly_any_copy_fits_it_is_as_before(monkeypatch):
     kept.end_rollout()
     kept.end_step()
     assert len(trims) == count and kept.low is None
-    kept.reset()  # the next training
+    kept.reset()
     assert not kept.as_before
     free[0] = int(1.25 * gb)  # a container with 3.5 GB: the output layer does not fit either way, a part of the others does
     monkeypatch.setattr(runtime, "_usable_ram", lambda: 7 << 29)

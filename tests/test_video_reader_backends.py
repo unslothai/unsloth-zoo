@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Video decoding without decord / torchcodec / torchvision.io.read_video (gone in recent torchvision, e.g. 0.29): an
-Apple Silicon MLX install has neither torchvision nor PyAV, only mlx-vlm's opencv-python."""
+"""An Apple Silicon MLX install has neither torchvision nor PyAV, only opencv-python."""
 
 import pytest
 
@@ -108,7 +94,6 @@ def test_cv2_reader_matches_pyav_frames(monkeypatch, clip):
     got, got_fps = vision_utils._read_video_cv2(ele)
     assert got.dtype == torch.uint8 and got.shape == want.shape
     assert got_fps == pytest.approx(want_fps)
-    # Same frames in the same order, RGB not BGR: red channel ramps, blue stays dark.
     assert (got[:, 0].float().mean((1, 2)) - want[:, 0].float().mean((1, 2))).abs().max() < 4
     assert got[:, 0].float().mean() > got[:, 2].float().mean() + 20
     assert torch.all(got[1:, 0].float().mean((1, 2)) > got[:-1, 0].float().mean((1, 2)))
@@ -218,7 +203,7 @@ def test_cv2_reader_still_rejects_a_truly_invalid_request(clip):
 def test_fetch_video_through_cv2_only(backends, monkeypatch, clip):
     pytest.importorskip("cv2")
     backends("cv2")
-    # The Apple Silicon case: no torchvision module at all, so the resize must not touch it either.
+    # No torchvision module at all, so the resize must not touch it either.
     monkeypatch.delattr(vision_utils, "transforms", raising = False)
     frames, fps = vision_utils.fetch_video({"video": clip, "nframes": 4}, return_video_sample_fps = True)
     assert frames.shape[0] == 4 and fps > 0

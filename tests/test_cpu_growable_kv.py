@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU generate: growable full-attention KV layers (no per-token torch.cat of the whole cache), same tokens."""
 
 import pytest
 import torch
@@ -68,7 +53,6 @@ def _layer_names(out):
 
 
 def _kv_storage_pointers(model, monkeypatch, growable, steps):
-    """Storage address of layer 0's keys after every forward of a greedy generate."""
     monkeypatch.setenv("UNSLOTH_GROWABLE_KV", "1" if growable else "0")
     seen = []
 
@@ -89,15 +73,13 @@ def _kv_storage_pointers(model, monkeypatch, growable, steps):
 
 
 def test_cpu_generate_decode_does_not_reallocate_kv_every_token(monkeypatch):
-    """The flip: stock DynamicLayer re-allocates (torch.cat) the whole K/V each decode step; the growable layer
-    writes in place, so 20 decode steps inside one 256-slot chunk keep one buffer."""
     monkeypatch.setenv("UNSLOTH_CPU_KV_CHUNK", "256")
     model = _attach(_tiny())
     stock = _kv_storage_pointers(model, monkeypatch, growable = False, steps = 20)
     grown = _kv_storage_pointers(model, monkeypatch, growable = True, steps = 20)
-    # torch.cat allocates the new K before freeing the old one, so consecutive steps never share a buffer.
+    # torch.cat allocates the new K before freeing the old, so consecutive buffers differ.
     assert len(stock) == 20 and all(a != b for a, b in zip(stock, stock[1:])), "stock cache copies every step"
-    # Prefill goes through the stock path; the first decode step moves it into the chunked buffer, then stays.
+    # Prefill takes the stock path; the first decode step moves it into the chunked buffer.
     assert len(set(grown[1:])) == 1, grown
 
 
@@ -169,8 +151,6 @@ def test_hybrid_and_custom_caches_are_left_alone():
 
 
 def test_hybrid_linear_attention_model_keeps_stock_cache(monkeypatch):
-    """Qwen3-Next mixes linear-attention (GDN) and full-attention layers: its cache is left as transformers builds it
-    (Qwen3NextDynamicCache on 4.57, a DynamicCache with LinearAttentionLayer entries on 5.x)."""
     transformers = pytest.importorskip("transformers")
     if not hasattr(transformers, "Qwen3NextForCausalLM"):
         pytest.skip("no Qwen3-Next in this transformers")
@@ -201,8 +181,7 @@ def test_caller_cache_is_not_converted(monkeypatch):
 
 
 def test_cache_kept_from_inference_mode_is_reusable(monkeypatch):
-    """Multi-turn reuse: a cache returned by a generate under inference_mode, passed back to a generate outside it,
-    is reallocated rather than written in place (an inference tensor cannot be updated outside inference_mode)."""
+    """An inference tensor cannot be updated in place outside inference_mode."""
     model = _attach(_tiny())
     ids, mask = _left_padded_batch()
     results = []
@@ -223,7 +202,7 @@ def test_cache_kept_from_inference_mode_is_reusable(monkeypatch):
     layer = GrowableDynamicLayer()
     with torch.inference_mode():
         layer.update(torch.randn(1, 2, 3, 4), torch.randn(1, 2, 3, 4))
-        layer.update(torch.randn(1, 2, 1, 4), torch.randn(1, 2, 1, 4))  # now in its own (inference) buffer
+        layer.update(torch.randn(1, 2, 1, 4), torch.randn(1, 2, 1, 4))
     k = torch.randn(1, 2, 1, 4)
     with torch.no_grad():
         keys, _ = layer.update(k, torch.randn(1, 2, 1, 4))
@@ -231,8 +210,7 @@ def test_cache_kept_from_inference_mode_is_reusable(monkeypatch):
 
 
 def test_layer_matches_stock_through_cache_edits(monkeypatch):
-    """crop / batch_select_indices / batch_repeat_interleave / reorder reassign keys; the next update must adopt
-    them and never write into a tensor the layer did not allocate."""
+    """Cache edits reassign keys; the layer must never write into a tensor it did not allocate."""
     import inspect
     from transformers.cache_utils import DynamicLayer
     from unsloth_zoo.cpu.kv_cache import GrowableDynamicLayer
@@ -260,16 +238,16 @@ def test_layer_matches_stock_through_cache_edits(monkeypatch):
     stock.batch_repeat_interleave(2); grown.batch_repeat_interleave(2)
     view = grown.keys
     step(4, 1)
-    assert torch.equal(view, held.repeat_interleave(2, dim = 0))  # adopted tensor not written in place
+    assert torch.equal(view, held.repeat_interleave(2, dim = 0))
     for _ in range(6):
         step(4, 1)
     assert grown.get_seq_length() == stock.get_seq_length()
-    step(4, 0)  # a zero-token update after edits adopts without writing
+    step(4, 0)
     stock.crop(-2 if crop_by_count else stock.get_seq_length() - 2); grown.crop(-2 if crop_by_count else grown.get_seq_length() - 2)
     step(4, 0)
     for _ in range(3):
         step(4, 1)
-    # Grad recording takes the stock append, so K / V saved for backward are never written in place.
+    # Grad recording must never write K / V saved for backward in place.
     k = torch.randn(4, 2, 1, 8); v = torch.randn(4, 2, 1, 4)
     held, _ = grown.update(k, v)
     snapshot = held.clone()
@@ -291,7 +269,7 @@ def test_kill_switch_and_cuda_device_keep_stock_cache(monkeypatch):
     from transformers.generation.configuration_utils import GenerationMode
     from unsloth_zoo.cpu.kv_cache import install
     model = _attach(_tiny())
-    assert install(model)  # idempotent once bound
+    assert install(model)
     out = _generate(model, monkeypatch, False, max_new_tokens = 4, do_sample = False)
     assert _layer_names(out) == {"DynamicLayer"}
 

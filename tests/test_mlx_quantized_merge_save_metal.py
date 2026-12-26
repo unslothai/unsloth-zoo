@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""merged_4bit really yields 4-bit via the public save_pretrained_merged; pre-quantized bases, merged_16bit and push_to_hub_merged must not change."""
 
 from __future__ import annotations
 
@@ -48,7 +33,6 @@ def _require_real_metal():
 
 
 def _saved_artifact(model, tokenizer, method):
-    """Save through the public entry point and report what landed on disk."""
     with tempfile.TemporaryDirectory() as directory:
         model.save_pretrained_merged(directory, tokenizer, save_method=method)
         config = json.load(open(os.path.join(directory, "config.json")))
@@ -79,7 +63,7 @@ def test_merged_4bit_quantizes_a_16bit_lora_model():
     assert quantization == {"group_size": 64, "bits": 4, "mode": "affine"}, (
         f"merged_4bit wrote no quantization metadata: {quantization}"
     )
-    # ~988MB unquantized -> ~474MB at 4-bit; assert well under the fp16 size.
+    # 700e6 is well under the unquantized fp16 size.
     assert weight_bytes < 700e6, f"weights still {weight_bytes / 1e6:.1f}MB"
 
 
@@ -88,12 +72,12 @@ def test_merged_4bit_quantizes_a_full_finetuned_model():
     quantization, weight_bytes = _saved_artifact(model, tokenizer, "merged_4bit")
 
     assert quantization == {"group_size": 64, "bits": 4, "mode": "affine"}
-    # The checkpoint dtype comes from the config (bfloat16), not the float32 training, so this holds to the 16-bit LoRA bound.
+    # Checkpoint dtype comes from the config (bfloat16), not the float32 training dtype.
     assert weight_bytes < 700e6, f"weights still {weight_bytes / 1e6:.1f}MB"
 
 
 def test_full_finetuned_and_lora_merges_agree_on_size():
-    """Same base and grid: a size gap between a float32 full-finetune and a 16-bit LoRA run means a training dtype leaked into the checkpoint."""
+    """A size gap between float32 full-finetune and 16-bit LoRA means a training dtype leaked."""
     lora_model, tokenizer = _load_and_adapt(
         FP_MODEL, load_in_16bit=True, load_in_4bit=False)
     _, lora_bytes = _saved_artifact(lora_model, tokenizer, "merged_4bit")
@@ -109,7 +93,7 @@ def test_full_finetuned_and_lora_merges_agree_on_size():
 
 
 def test_merged_4bit_artifact_has_no_float32_tensors():
-    """float32 scales/embeddings are the tell: packed weights are uint32, so check the float dtype, not whether 32 appears in the name."""
+    """Packed weights are uint32, so check the float dtype, not whether 32 is in the name."""
     model, tokenizer = _load_and_adapt(FP_MODEL, full_finetuning=True)
     with tempfile.TemporaryDirectory() as directory:
         model.save_pretrained_merged(directory, tokenizer, save_method="merged_4bit")
@@ -124,7 +108,6 @@ def test_merged_4bit_artifact_has_no_float32_tensors():
 
 
 def test_quantized_save_reloads_and_runs():
-    """The artifact has to be loadable, not merely smaller."""
     model, tokenizer = _load_and_adapt(
         FP_MODEL, load_in_16bit=True, load_in_4bit=False)
     ids = mx.array([[3, 11, 19, 27, 35, 43, 51, 59]])
@@ -140,7 +123,7 @@ def test_quantized_save_reloads_and_runs():
 
 
 def test_already_quantized_merged_4bit_is_unchanged():
-    """An already-4bit base must not be re-quantized; its metadata passes through verbatim and mlx-community configs may omit mode, so check the grid only."""
+    """mlx-community configs may omit mode, so it defaults to affine."""
     model, tokenizer = _load_and_adapt(QUANTIZED_MODEL)
     quantization, weight_bytes = _saved_artifact(model, tokenizer, "merged_4bit")
     assert quantization is not None
@@ -151,7 +134,6 @@ def test_already_quantized_merged_4bit_is_unchanged():
 
 
 def test_merged_16bit_still_writes_full_precision():
-    """merged_16bit must never acquire quantization metadata."""
     model, tokenizer = _load_and_adapt(QUANTIZED_MODEL)
     quantization, weight_bytes = _saved_artifact(model, tokenizer, "merged_16bit")
     assert quantization is None, f"merged_16bit gained quantization: {quantization}"
@@ -159,7 +141,7 @@ def test_merged_16bit_still_writes_full_precision():
 
 
 def test_push_to_hub_merged_does_not_quantize():
-    """push_to_hub_merged calls save_merged_model with default dequantize=False, so inferring quantize from that flag would 4-bit every unquantized push."""
+    """push_to_hub_merged uses default dequantize=False, so that flag must not imply quantizing."""
     from unsloth_zoo.mlx.utils import save_merged_model
 
     model, tokenizer = _load_and_adapt(
