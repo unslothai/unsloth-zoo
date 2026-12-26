@@ -121,9 +121,7 @@ def test_merged_16bit_save_fully_dequantizes_model(monkeypatch, tmp_path):
     fake_mlx_lm_utils.create_model_card = lambda path, hf_repo: None
     monkeypatch.setitem(sys.modules, "mlx_lm.utils", fake_mlx_lm_utils)
 
-    fake_mlx_utils = types.ModuleType("mlx.utils")
-    fake_mlx_utils.tree_unflatten = dict
-    monkeypatch.setitem(sys.modules, "mlx.utils", fake_mlx_utils)
+    monkeypatch.setattr("mlx.utils.tree_unflatten", dict)
 
     mutils.save_merged_model(Model(), Tokenizer(), tmp_path, dequantize=True)
 
@@ -2069,9 +2067,7 @@ def test_save_merged_model_detects_nested_vlm_config(monkeypatch, tmp_path):
     )
     monkeypatch.setitem(sys.modules, "mlx_lm.utils", fake_mlx_lm_utils)
 
-    fake_mlx_utils = types.ModuleType("mlx.utils")
-    fake_mlx_utils.tree_unflatten = dict
-    monkeypatch.setitem(sys.modules, "mlx.utils", fake_mlx_utils)
+    monkeypatch.setattr("mlx.utils.tree_unflatten", dict)
 
     monkeypatch.setattr(mutils, "_is_vlm_model", lambda model: False)
 

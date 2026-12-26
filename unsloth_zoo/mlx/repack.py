@@ -43,6 +43,16 @@ STOCK_FIELDS = ("weight", "scales", "biases")
 _tiles = WeakValueDictionary()
 
 
+def holds_layouts(fn):
+    """Keep other threads from packing or restoring a projection until `fn` returns."""
+    @functools.wraps(fn)
+    def held(*args, **kwargs):
+        with conversion_lock:
+            return fn(*args, **kwargs)
+
+    return held
+
+
 def track_tile(tile):
     _tiles[id(tile)] = tile
 
@@ -164,6 +174,7 @@ def copy_projection(projection, memo, omit):
 
 
 def restore_model(model):
+    """Hold `conversion_lock` until the stock layouts are used: a warm-up on another thread may be packing `model`."""
     if has_tiles() and hasattr(model, "named_modules"):
         for _, module in model.named_modules():
             _restore(module)
@@ -3578,8 +3589,9 @@ def _tile_words(group_size, bits):
 
 def _tile_view(tile, encoding, logical, group_size = 64, bits = 4):
     # MLX specializes compiled model.state by shape and dtype. Include the metadata format in the sole leaf's shape.
-    shape = (tile.shape[0], -1) if encoding == mx.bfloat16 else (tile.shape[0], -1, _tile_words(group_size, bits))
-    return tile.reshape((*shape, 1) if logical == mx.float32 else shape)
+    words = () if encoding == mx.bfloat16 else (_tile_words(group_size, bits),)
+    shape = (tile.shape[0], tile.size // (tile.shape[0] * math.prod(words)), *words, *((1,) if logical == mx.float32 else ()))
+    return tile if tile.shape == shape else tile.reshape(shape)
 
 
 @functools.cache
@@ -3672,8 +3684,9 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
         nn.Module.__init__(self)
         self.group_size, self.bits, self.mode = group_size, bits, "affine"
         self._dtype_lock, self._storage_lock = RLock(), RLock()
-        tile = _tile_view(tile, dtype, dtype, group_size, bits)
-        if not _evaluated:
+        packed, tile = tile, _tile_view(tile, dtype, dtype, group_size, bits)
+        # Any thread may read a published tile, but only this one can evaluate a view it leaves lazy.
+        if not _evaluated or tile is not packed:
             mx.eval(tile)
         dict.__setitem__(self, "repacked", tile)
         track_tile(tile)
