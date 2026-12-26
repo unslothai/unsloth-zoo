@@ -18963,8 +18963,9 @@ def _prepare_moe_gguf_export_directory(
         with open(index_path, "w") as f:
             json.dump(index_data, f, indent=4)
 
-    # Some repos hold fewer parts than their config says, and the converter counts them.
-    parts = sum(_NGRAM_PARTS_ON_THE_HUB in name for names in name_map.values() for name in names)
+    # Some repos hold fewer parts per table than their config says, and the converter counts them.
+    parts = len({name.partition(_NGRAM_PARTS_ON_THE_HUB)[2] for names in name_map.values() for name in names
+                 if _NGRAM_PARTS_ON_THE_HUB in name})
     config_path = path / "config.json"
     if parts and config_path.exists():
         config = json.loads(config_path.read_text(encoding="utf-8"))

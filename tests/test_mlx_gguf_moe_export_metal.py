@@ -384,7 +384,7 @@ QWEN4 = dict(
     model_type="qwen4_moe_text", hidden_size=64, num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1, head_dim=32,
     linear_num_value_heads=4, linear_num_key_heads=2, linear_key_head_dim=16, linear_value_head_dim=16, linear_conv_kernel_dim=4,
     num_experts=4, num_experts_per_tok=2, shared_expert_intermediate_size=32, moe_intermediate_size=32, rms_norm_eps=1e-6,
-    vocab_size=128, max_position_embeddings=512, hc_lowrank=8, ple_layer_ids=[2], heads_per_ngram=2, ngram_vocab_size_base=200,
+    vocab_size=128, max_position_embeddings=512, hc_lowrank=8, ple_layer_ids=[2, 3], heads_per_ngram=2, ngram_vocab_size_base=200,
     make_ngram_vocab_size_divisible_by=8, split_ngram_parts=4, indexer_n_heads=2, indexer_head_dim=16, eos_token_id=0,
     rope_parameters={"type": "default", "mrope_section": [2, 1, 1], "rope_theta": 1e7, "partial_rotary_factor": 0.25},
 )
