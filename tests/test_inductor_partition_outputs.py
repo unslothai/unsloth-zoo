@@ -73,7 +73,9 @@ def test_results_of_a_piece_do_not_share_memory(monkeypatch, tmp_path, pool, pat
     torch.manual_seed(0)
     inputs = [torch.randn(16, 16) * 0.1 for _ in range(4)]
     torch._dynamo.reset()
-    with config.patch(memory_planning = True, memory_pool = pool, graph_partition = True), torch.no_grad():
+    # Other test files leave inplace_buffers off, which hides the overlap.
+    settings = dict(memory_planning = True, memory_pool = pool, graph_partition = True, inplace_buffers = True)
+    with config.patch(**settings), torch.no_grad():
         got = torch.compile(_model)(*inputs)
     torch._dynamo.reset()
     gap = max(float((x - y).abs().max()) for x, y in zip(got, _model(*inputs)))
