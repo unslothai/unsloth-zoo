@@ -5165,7 +5165,9 @@ def _checkpoint_keys(path: Path) -> dict[str, Path]:
     from safetensors import safe_open
 
     if weight_map := _weight_map(path):
-        return {key: path / file for key, file in weight_map.items()}
+        # Not saving_utils' check: a Mac install has no torch.
+        return {key: path / file for key, file in weight_map.items()
+                if not Path(file).is_absolute() and ".." not in Path(file).parts}
     keys = {}
     for file in _safetensor_files(path):
         with safe_open(file, framework = "mlx") as handle:

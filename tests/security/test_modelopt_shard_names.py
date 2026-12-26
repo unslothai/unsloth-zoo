@@ -9,7 +9,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from unsloth_zoo.cpu import modelopt
+from unsloth_zoo.cpu import loader, modelopt, ops
 from unsloth_zoo.empty_model import _resolve_safetensors_index
 from unsloth_zoo.frozen_table_store import resolve_tensor_locations
 from unsloth_zoo.speculative.mtp import load_mtp_state_dict
@@ -48,11 +48,11 @@ def test_subfolder_shards_are_kept(tmp_path):
     assert os.path.join(str(folder), "part/c.safetensors") in files and len(files) == 3
 
 
-def _sharded(tmp_path, shard, key = "mtp.x.weight"):
+def _sharded(tmp_path, shard, key = "mtp.x.weight", tensor = torch.ones(2)):
     folder = tmp_path / "sharded"
     (folder / "part").mkdir(parents = True)
     target = folder / shard
-    save_file({key: torch.ones(2)}, str(target))
+    save_file({key: tensor}, str(target))
     (folder / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {key: shard}}))
     return str(folder)
 
@@ -69,6 +69,18 @@ def test_other_index_readers_refuse_a_file_outside_the_folder(tmp_path, reader, 
     else:
         with pytest.raises(FileNotFoundError):
             load_mtp_state_dict(folder)
+
+
+@pytest.mark.parametrize("shard, found", [("../outside.safetensors", False), (None, False), ("part/x.safetensors", True)])
+def test_cpu_loader_reads_only_shards_inside_the_folder(tmp_path, shard, found):
+    key = "model.table.weight"
+    folder = _sharded(tmp_path, shard or str(tmp_path / "outside.safetensors"), key, torch.ones(64, 4, dtype = torch.bfloat16))
+    assert (loader._checkpoint_tensor(folder, key) is not None) == found
+    model = torch.nn.Module()
+    model.table = torch.nn.Embedding(64, 4, _weight = torch.ones(64, 4, dtype = torch.bfloat16)).requires_grad_(False)
+    model.table._unsloth_bf16_table = True
+    resolve = lambda name: path if os.path.isfile(path := os.path.join(folder, name)) else None
+    assert ops.map_tables_from_cache(model, resolve) == int(found)
 
 
 def test_hub_cache_is_not_asked_for_a_name_outside_the_repo(tmp_path, monkeypatch):
