@@ -5064,8 +5064,7 @@ class _SpeculativeBatchSession:
             fed[0] = _embedded_columns(out.inputs_embeds, tokens)
             self._addressed = fed[0] == tokens
             if prefix:
-                # Gemma 4 and 3n slice these at the cache offset, which counts the prefix too. Past it a row is
-                # text only, so each chunk can look up its own ids instead.
+                # Gemma 4 and 3n slice these at the cache offset, prefix included; a chunk can look up its own ids.
                 out.per_layer_inputs = None
             return out
 
