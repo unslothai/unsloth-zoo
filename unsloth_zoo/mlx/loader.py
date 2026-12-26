@@ -4234,6 +4234,11 @@ def _from_qwen4_mlx_lm_layout(model, weights, unfold_norms=True):
             continue
         if key.startswith(_QWEN4_VISION_PREFIXES):
             if hasattr(model, "vision_tower"):
+                if key.endswith("patch_embed.proj.weight") and value.ndim == 2:
+                    # mlx-lm multiplies flattened patches (channels, frames, height, width) by it; mlx-vlm convolves.
+                    vision = model.config.vision_config
+                    value = value.reshape(-1, vision.in_channels, vision.temporal_patch_size, vision.patch_size, vision.patch_size)
+                    value = value.transpose(0, 2, 3, 4, 1)
                 out[key.removeprefix("model.") if key.startswith("model.vision_tower.") else key] = value
             continue
         if unfold_norms and key.endswith(_QWEN4_LM_FOLDED_NORMS):
