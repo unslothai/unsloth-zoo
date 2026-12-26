@@ -599,6 +599,8 @@ except:
     flex_output_and_lse = None
     generate_causal_mask_with_valid_tokens = None
     generate_sliding_window_mask_with_valid_tokens = None
+    generate_causal_mask_with_documents = None
+    generate_sliding_window_mask_with_documents = None
 pass
 
 

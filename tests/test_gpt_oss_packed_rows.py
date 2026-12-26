@@ -15,6 +15,9 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """gpt-oss trains on packed rows: its sink attention builds its own mask, which let a document see the ones before it."""
 
+import os
+import subprocess
+import sys
 import types
 
 import pytest
@@ -29,30 +32,60 @@ def _flash_sink():
     return flash_sink
 
 
-def _dense(mask_mod, n):
-    q, kv = torch.meshgrid(torch.arange(n), torch.arange(n), indexing = "ij")
-    return mask_mod(torch.tensor(0), torch.tensor(0), q, kv)
+# unsloth_zoo has no flex masks where it sees no graphics card: stub the facts it reads.
+_CARD = r"""
+import os
+os.environ.update(UNSLOTH_ALLOW_CPU = "1", UNSLOTH_MODEL_NAME = "unsloth/gpt-oss-test", UNSLOTH_COMPILE_DISABLE = "0")
+import torch
+torch.compile = lambda model = None, *a, **k: (lambda fn: fn) if model is None else model
+if not torch.cuda.is_available():
+    import types
+    torch.cuda.memory.mem_get_info = lambda *a, **k: (0, 80 * 1024**3)
+    torch.cuda.device_count = lambda: 1
+    torch.cuda.get_device_capability = lambda *a, **k: (8, 0)
+    torch.cuda.get_device_properties = lambda *a, **k: types.SimpleNamespace(
+        major = 8, minor = 0, total_memory = 80 * 1024**3, multi_processor_count = 108, name = "stub")
+"""
 
+_MASKS = r"""
+from unsloth_zoo.flex_attention import flash_sink, utils
+from unsloth_zoo.flex_attention.attention_sink import _document_block_mask
 
-def _expected(lengths, window = None):
-    blocks = [torch.ones(n, n, dtype = torch.bool).tril() for n in lengths]
+assert utils.HAS_FLEX_ATTENTION
+lengths, cpu = [150, 90, 200, 37], torch.device("cpu")
+n = sum(lengths)
+documents = flash_sink.packed_documents(torch.tensor(lengths), 1, n, cpu)
+q, kv = torch.meshgrid(torch.arange(n), torch.arange(n), indexing = "ij")
+for window in (None, 64):
+    blocks = [torch.ones(x, x, dtype = torch.bool).tril() for x in lengths]
     if window is not None:
         blocks = [block.triu(1 - window) for block in blocks]
-    return torch.block_diag(*blocks).bool()
+    expected = torch.block_diag(*blocks).bool()
+    mask = _document_block_mask(documents, window, n, cpu)
+    assert torch.equal(mask.mask_mod(torch.tensor(0), torch.tensor(0), q, kv), expected), window
+    assert _document_block_mask(documents, window, n, cpu) is mask
+    # A block the mask leaves out must hold no visible pair.
+    size, visible = utils.FLEX_ATTENTION_BLOCK_SIZE, mask.to_dense()[0, 0].bool()
+    for i, j in (expected.nonzero() // size).unique(dim = 0).tolist():
+        assert visible[i, j], (window, i, j)
+# A window as long as the longest document hides nothing: both layer types share one mask.
+assert _document_block_mask(documents, 200, n, cpu) is _document_block_mask(documents, None, n, cpu)
+print("SUBPROCESS_OK")
+"""
 
 
-@pytest.mark.parametrize("window", [None, 64])
-def test_mask_keeps_documents_apart(window):
-    from unsloth_zoo.flex_attention import utils
-
-    if not utils.HAS_FLEX_ATTENTION:
-        pytest.skip("no flex attention in this torch")
-    documents = _flash_sink().packed_documents(torch.tensor(LENGTHS), 1, sum(LENGTHS), torch.device("cpu"))
-    mask_mod = (
-        utils.generate_causal_mask_with_documents(documents.document) if window is None
-        else utils.generate_sliding_window_mask_with_documents(window, documents.document)
+def _run(source):
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES = "")
+    for name in ("PYTORCH_NVML_BASED_CUDA_CHECK", "UNSLOTH_RETURN_HIDDEN_STATES"):
+        env.pop(name, None)
+    done = subprocess.run(
+        [sys.executable, "-c", _CARD + source], capture_output = True, text = True, timeout = 600, env = env, check = False,
     )
-    assert torch.equal(_dense(mask_mod, sum(LENGTHS)), _expected(LENGTHS, window))
+    assert done.returncode == 0 and "SUBPROCESS_OK" in done.stdout, (done.stdout[-3000:], done.stderr[-6000:])
+
+
+def test_masks_keep_documents_apart():
+    _run(_MASKS)
 
 
 def test_documents_are_read_once_per_batch():
@@ -80,6 +113,64 @@ def test_lengths_that_do_not_fit_the_row_are_refused():
             fs.packed_documents(torch.tensor(lengths), rows, 8, cpu)
 
 
+_MODEL = r"""
+import transformers.models.gpt_oss.modeling_gpt_oss as M
+from unsloth_zoo.flex_attention import flash_sink
+from unsloth_zoo.temporary_patches import gpt_oss as G
+
+seen = []
+def dense_sink(self_attn, q, k, v, attention_mask = None, dropout = 0.0, documents = None):
+    # The kernels need a graphics card: the same attention written out, from the borders the model hands over.
+    seen.append(documents)
+    n = q.shape[2]
+    borders = [0, n] if documents is None else documents.cu_seqlens.tolist()
+    keep = torch.block_diag(*[torch.ones(b - a, b - a).tril() for a, b in zip(borders, borders[1:])]).bool()
+    if self_attn.sliding_window:
+        keep = keep.triu(1 - self_attn.sliding_window)
+    k, v = (x.repeat_interleave(self_attn.num_key_value_groups, 1) for x in (k, v))
+    scores = (q @ k.transpose(2, 3) * self_attn.scaling).masked_fill(~keep, float("-inf"))
+    sinks = self_attn.sinks.view(1, -1, 1, 1).expand(1, -1, n, 1)
+    return (torch.cat([scores, sinks], -1).softmax(-1)[..., :-1] @ v).transpose(1, 2)
+flash_sink.flash_attention_with_sink_or_none = dense_sink
+
+config = M.GptOssConfig(
+    hidden_size = 32, intermediate_size = 32, num_hidden_layers = 4, num_attention_heads = 2, num_key_value_heads = 1,
+    head_dim = 16, num_local_experts = 4, num_experts_per_tok = 2, vocab_size = 64, max_position_embeddings = 64,
+    sliding_window = 4, layer_types = ["sliding_attention", "full_attention"] * 2, use_cache = True,
+)
+config._attn_implementation = "eager"
+torch.manual_seed(0)
+model = M.GptOssForCausalLM(config)
+with torch.no_grad():
+    for name, p in model.named_parameters():
+        p.normal_(1.0 if "norm" in name else 0.0, 0.05 if "norm" in name else 0.3)
+G.patch_GptOssAttention()
+G.patch_GptOssModel()
+for patched in (M.GptOssAttention, M.GptOssModel):
+    assert getattr(patched.forward, "__wrapped__", patched.forward).__module__ == G.__name__
+
+lengths = [7, 5, 9]
+ids = torch.randint(0, 64, (1, sum(lengths)), generator = torch.Generator().manual_seed(0))
+packed = dict(position_ids = torch.cat([torch.arange(n) for n in lengths])[None],
+              packed_seq_lengths = torch.tensor(lengths, dtype = torch.int32))
+for training in (False, True):
+    model.train(training)
+    with torch.no_grad():
+        row = model(ids, **packed).logits
+        given = seen[:]
+        alone = torch.cat([model(x, use_cache = False).logits for x in ids.split(lengths, 1)], 1)
+    assert (row - alone).abs().max() < 1e-4, (training, float((row - alone).abs().max()))
+    assert len(given) == (4 if training else 0)
+assert given[0] is not None and all(documents is given[0] for documents in given)
+print("SUBPROCESS_OK")
+"""
+
+
+def test_every_layer_of_the_model_keeps_documents_apart_in_training_and_evaluation():
+    pytest.importorskip("transformers.models.gpt_oss.modeling_gpt_oss")
+    _run(_MODEL)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "flex attention with a sink needs a GPU")
 @pytest.mark.parametrize("path", ["flash", "flex"])
 @pytest.mark.parametrize("window", [None, 64])
@@ -94,7 +185,7 @@ def test_packed_attention_equals_each_document_alone(path, window, monkeypatch):
     make = lambda h: torch.randn(1, h, n, dim, device = device, dtype = dtype, generator = generator)
     inputs = [make(heads), make(heads // groups), make(heads // groups)]
     if path == "flash" and not (fs.flash_sink_attention_available(inputs[0], dim) and fs._VARLEN_LSE_PACKED):
-        pytest.skip("no flash kernel on this card")
+        pytest.skip(reason = "torch has no flash attention kernel for this graphics card")
     attention = types.SimpleNamespace(
         sinks = torch.nn.Parameter(torch.randn(heads, device = device, generator = generator)), training = True,
         num_key_value_groups = groups, scaling = dim ** -0.5, sliding_window = window,
