@@ -22,6 +22,10 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
+from mlx_simulation import mlx_is_simulated
+
+if mlx_is_simulated():
+    pytest.skip("Requires native MLX", allow_module_level = True)
 vision = pytest.importorskip("mlx_vlm.models.qwen3_vl.vision")  # Qwen4 uses its picture tower
 loader = pytest.importorskip("unsloth_zoo.mlx.loader")
 

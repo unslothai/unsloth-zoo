@@ -632,7 +632,7 @@ from ._keep_layers import (
     _PEAK, KeepLayers, batch_shape, computes_in_fp32, keep_layers_setting, layer_sizes, memory_budget, shared_prompt_ratio,
     trained_bytes,
 )
-from .batch_rows import reads_batch_rows, tables_on_disk
+from .batch_rows import read_ngram_tables, reads_batch_rows, tables_on_disk
 from .preference import (
     FinitePreferenceBatchPlan,
     PreferenceRunContext,
@@ -5015,6 +5015,7 @@ class MLXTrainer:
 
     def _tables_on_disk(self, report):
         if self.distributed_world_size > 1:
+            read_ngram_tables(self.model)
             return contextlib.nullcontext()
         return tables_on_disk(self.model, report, generates=self.preference_kind == "grpo")
 

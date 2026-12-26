@@ -6313,6 +6313,7 @@ def merge_and_overwrite_lora(
         # Per repo: an mxfp4 save can move on to a second one.
         _hub_files = _hub_index_path = None
 
+        # config._name_or_path can be a local path: https://github.com/unslothai/unsloth/issues/2140
         is_local_path = False
         _local_tokenizer_model = None
         if os.path.exists(model_name) and os.path.isdir(model_name):

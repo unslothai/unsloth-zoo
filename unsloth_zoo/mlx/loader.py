@@ -9922,8 +9922,22 @@ def _leave_media_weights_unread(model, model_dir=None, text_only=True) -> None:
             object.__setattr__(model[name], "_unsloth_unread_files", model._unsloth_unread_files)
 
 
+def _leave_ngram_tables_unread(model, model_dir) -> None:
+    from .batch_rows import leave_ngram_tables
+
+    if model_dir:
+        model._unsloth_unread_tables = leave_ngram_tables(model, model_dir)
+
+
 def read_unread_weights(model) -> None:
-    """Read what `_leave_media_weights_unread` left, before a save that may write over the checkpoint."""
+    _read_unread_media(model)
+    if getattr(model, "_unsloth_unread_tables", ()):
+        from .batch_rows import read_ngram_tables
+
+        read_ngram_tables(model)
+
+
+def _read_unread_media(model) -> None:
     unread = getattr(model, "_unsloth_unread_modules", ())
     if not unread:
         return
@@ -9943,7 +9957,7 @@ def read_trained_weights(model, batch=None) -> None:
     unread = getattr(model, "_unsloth_unread_modules", ())
     media = isinstance(batch, dict) and any(batch.get(key) is not None for key in _VLM_RAGGED_MEDIA_PAYLOAD_KEYS)
     if media or any(tree_flatten(model[name].trainable_parameters()) for name in unread):
-        read_unread_weights(model)
+        _read_unread_media(model)
 
 
 def _resident_parameters(model):
@@ -9952,6 +9966,7 @@ def _resident_parameters(model):
 
     mapped = tuple(path + "." for path, module in model.named_modules() if type(module).__name__ == "OffloadedEngramEmbedding")
     mapped += tuple(name + "." for name in getattr(model, "_unsloth_unread_modules", ()))
+    mapped += tuple(path + "." for path in getattr(model, "_unsloth_unread_tables", ()))
     if not mapped:
         return model.parameters()
     return [value for name, value in tree_flatten(model.parameters()) if not name.startswith(mapped)]
@@ -11157,6 +11172,7 @@ class FastMLXModel:
                 model._config = _with_packed_quantization(model, vlm_cfg)
                 if leave_media:
                     _leave_media_weights_unread(model, local_path, force_vlm_text_path)
+                    _leave_ngram_tables_unread(model, local_path)
                 _run_with_vlm_config_view(
                     lambda: _eval_in_chunks(_resident_parameters(model)),
                 )
@@ -11206,6 +11222,8 @@ class FastMLXModel:
                 _apply_offload(
                     model, original_local_path or local_path, offload, target_dtype, max_seq_length,
                 )
+                if leave_media:  # after `offload`, which replaces the tables it takes
+                    _leave_ngram_tables_unread(model, local_path)
                 if (drop_vision or leave_media) and target_dtype is None:
                     _eval_in_chunks(_resident_parameters(model))
 

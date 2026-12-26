@@ -162,6 +162,7 @@ jobs:
         with:
           egress-policy: block
           disable-sudo: true
+          # Both libtorch download hosts: https://dev-discuss.pytorch.org/t/heads-up-libtorch-downloads-now-redirect-to-download-r2-pytorch-org-by-default-use-curl-l/3395
           allowed-endpoints: >
             api.github.com:443
             github.com:443
