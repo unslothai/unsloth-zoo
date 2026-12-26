@@ -1,4 +1,4 @@
-"""Resets precede gc.collect/sleep; missing methods no-op, errors swallowed, patch idempotent."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ def vllm_utils():
 
 def _make_fake_vllm(calls, *, has_mm=True, has_encoder=True,
                     has_engine=True, mm_raises=False):
-    """Builds a fake vllm module exposing an LLM class that logs every call to calls; sleep stands in for vLLM's real LLM.sleep (the wrap target)."""
 
     class Engine:
         pass
@@ -47,7 +46,6 @@ def _make_fake_vllm(calls, *, has_mm=True, has_encoder=True,
 
 
 def _install(vllm_utils, monkeypatch, fake, calls):
-    """Point vllm_utils at the fake vllm and spy gc.collect, then patch."""
     monkeypatch.setattr(vllm_utils, "vllm", fake, raising=False)
     monkeypatch.setattr(vllm_utils.gc, "collect",
                         lambda *a, **k: calls.append("gc_collect"))
@@ -66,7 +64,7 @@ def test_resets_fire_before_sleep_in_order(vllm_utils, monkeypatch):
 
 
 def test_encoder_cache_absent_is_noop(vllm_utils, monkeypatch):
-    # Mirrors vLLM 0.15.1: LLM.reset_mm_cache exists, reset_encoder_cache does not.
+    # vLLM 0.15.1 has reset_mm_cache but no reset_encoder_cache.
     calls = []
     fake = _make_fake_vllm(calls, has_encoder=False)
     _install(vllm_utils, monkeypatch, fake, calls)
@@ -82,7 +80,7 @@ def test_text_model_no_caches_is_clean_noop(vllm_utils, monkeypatch):
                            has_engine=False)
     _install(vllm_utils, monkeypatch, fake, calls)
 
-    fake.LLM().sleep()  # must not raise
+    fake.LLM().sleep()
 
     assert calls == ["gc_collect", "orig_sleep"]
 
@@ -92,7 +90,7 @@ def test_raising_reset_is_swallowed_and_sleep_still_runs(vllm_utils, monkeypatch
     fake = _make_fake_vllm(calls, mm_raises=True)
     _install(vllm_utils, monkeypatch, fake, calls)
 
-    fake.LLM().sleep()  # the RuntimeError from reset_mm_cache must be swallowed
+    fake.LLM().sleep()
 
     assert calls == ["reset_mm_cache", "reset_encoder_cache",
                      "gc_collect", "orig_sleep"]
@@ -109,14 +107,13 @@ def test_double_patch_is_idempotent(vllm_utils, monkeypatch):
     vllm_utils.patch_vllm_reset_caches_on_sleep()
     assert fake.LLM.sleep is wrapped_once
 
-    # And a single sleep still triggers exactly one reset cycle (no double-wrap).
     fake.LLM().sleep()
     assert calls == ["reset_mm_cache", "reset_encoder_cache",
                      "gc_collect", "orig_sleep"]
 
 
 def test_nested_engine_sleep_collects_once(vllm_utils, monkeypatch):
-    # LLM.sleep -> llm_engine.sleep, both wrapped: caches still reset at each level, but one full gc per sleep.
+    # Nested wrapped sleeps reset caches at each level but run one full gc.
     calls = []
 
     class LLMEngine:
@@ -146,7 +143,6 @@ def test_nested_engine_sleep_collects_once(vllm_utils, monkeypatch):
     assert calls[:4] == ["reset_mm_cache", "reset_encoder_cache", "gc_collect", "orig_sleep"]
     assert calls[-2:] == ["reset_encoder_cache", "engine_sleep"]
 
-    # The guard resets: a second sleep collects again, and a raising inner sleep does not leave it stuck.
     calls.clear()
     llm.sleep(1)
     assert calls.count("gc_collect") == 1

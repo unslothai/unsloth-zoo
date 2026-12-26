@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""vLLM 0.11.0 pins flash-attention ee4d25bd, one commit before vllm-project/flash-attention#87."""
 
 import ast
 import pathlib
@@ -42,7 +27,7 @@ def _helper():
         ("0.11.0", 8, True),
         ("0.11.1", 8, False),
         ("0.11.2", 8, False),
-        ("0.18.0", 8, False),  # vLLM's own default (disabled) must stand
+        ("0.18.0", 8, False),
         ("0.10.2", 9, False),
         ("0.11.0", 10, False),
         ("0.11.0", 12, False),
@@ -71,8 +56,7 @@ def test_load_vllm_never_forces_cascade_attention_on():
 
 
 def test_load_vllm_reads_the_engine_card_capability():
-    # Outside torchrun the engine runs on ordinal 0 (get_target_device), not the caller's current card: on a mixed
-    # host (A100 at 0, H100 current) a no-argument query saw 9.0 and left vLLM 0.11.0's broken cascade path on.
+    # Outside torchrun the engine runs on ordinal 0, not the caller's current card.
     tree = ast.parse(SOURCE.read_text(encoding = "utf-8"))
     load = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "load_vllm")
     calls = [

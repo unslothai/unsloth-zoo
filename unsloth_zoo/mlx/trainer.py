@@ -543,6 +543,7 @@ def _mlx_declared_iterable_length(dataset):
 
 from unsloth_zoo.datasets_video_reader import patch_datasets_missing_video_reader
 from .utils import (
+    live_state,
     _config_get,
     is_mlx_norm_parameter_path,
     _validate_output_token_mask,
@@ -597,7 +598,9 @@ from .utils import (
     load_trainer_state,
     collect_mlx_lora_adapter_tensors,
     iter_mlx_lora_modules,
+    _get_transformer_layers,
     apply_gradient_checkpointing,
+    checkpointed_layers,
     gradient_checkpointing_applied,
     remove_gradient_checkpointing,
     install_padding_free,
@@ -625,6 +628,11 @@ from .utils import (
     _distributed_global_batch_size,
     _rank_slice_distributed_batch,
 )
+from ._keep_layers import (
+    _PEAK, KeepLayers, batch_shape, computes_in_fp32, keep_layers_setting, layer_sizes, memory_budget, shared_prompt_ratio,
+    trained_bytes,
+)
+from .batch_rows import reads_batch_rows, tables_on_disk
 from .preference import (
     FinitePreferenceBatchPlan,
     PreferenceRunContext,
@@ -937,6 +945,13 @@ def _donate_optimizer_state(optimizer):
     return optimizer
 
 
+def _attention_heads(model):
+    config = getattr(model, "_config", None)
+    config = config if isinstance(config, dict) else {}
+    heads = (config.get("text_config") or config).get("num_attention_heads")
+    return heads if isinstance(heads, int) else None
+
+
 def _layer_path_prefix(model):
     """Parameter-name prefix of the transformer layers, e.g. ``model.layers.``."""
     layers = _get_transformer_layers(model)
@@ -1163,6 +1178,23 @@ def _resolve_mlx_grad_clipping(args):
 
     # MLX default: cheap proportional clipping without global norm memory cost.
     return 0.0, 0.0, 1.0, "leaf_norm"
+
+
+def _too_large_for_this_mac(model, needed, recommended):
+    """What a run that needs more memory than macOS recommends is told, with the part that is easiest to save."""
+    experts, names = 0, set()
+    for path, module in model.named_modules():
+        if "SwitchLinear" in type(module).__name__ and (size := trained_bytes(module)):
+            experts, names = experts + size, names | {path.rpartition(".")[2]}
+    advice = "A smaller batch or max_seq_length needs less."
+    if experts > 0.1 * needed:
+        advice = (f"{experts / 1e9:.1f} GB of it are the adapters of the mixture's experts with their gradients and optimizer "
+                  f"state: target_modules without {', '.join(sorted(names))} saves that.")
+    return (f"Unsloth: this run needs {needed / 1e9:.1f} GB, and macOS recommends at most {recommended / 1e9:.1f} GB for the GPU "
+            f"of this Mac. It can get slow or stop. {advice}")
+
+
+_CACHE_SHARE = 0.2  # of RAM: freed buffers a run may always keep; at 0.1 image steps took 4% longer on an M1
 
 
 class _Float16LossScaler:
@@ -1606,7 +1638,7 @@ class MLXTrainingConfig:
     dataset_order: str = "default"  # "default", "sequential", or "torch_randperm"
     preserve_dataset_order: bool = False  # Match Unsloth CUDA SequentialSampler order
     memory_limit_gb: float | None = None  # None = auto Metal guard (~85% of recommended working set); <= 0 disables
-    cache_limit_gb: float | None = None  # Optional MLX Metal cache cap in GB; <= 0 disables override
+    cache_limit_gb: float | None = None  # Freed Metal buffers to keep; None = what a step needs, at least 20% of RAM; <= 0 = MLX's own
     wired_limit_gb: float | None = None  # None = min(recommended working set, memory limit); <= 0 disables
     disable_memory_limits: bool = False
     cast_norm_output_to_input_dtype: bool = True  # fp32 norm storage/math, bf16/fp16 downstream activations
@@ -1665,8 +1697,9 @@ class MLXTrainingConfig:
     length_sorted_microbatches: bool = True
     # loss_type nll or dft (fused CCE path only); subclasses keep this positional slot.
     loss_type: str = "nll"
-    # TRL SFTConfig.padding_free: SFT runs per-token modules on the real tokens only; appended LAST.
-    padding_free: bool = False
+    # TRL SFTConfig.padding_free: SFT runs per-token modules on the real tokens only; appended LAST. None: on for text
+    # models it fits, in the batch shapes where it saves at least an eighth; UNSLOTH_MLX_PADDING_FREE=0 turns that off.
+    padding_free: bool | None = None
     # Appended LAST (positional binding).
     fp16_loss_scaling: bool | None = None
 
@@ -1937,7 +1970,8 @@ class MLXGRPOConfig(MLXTrainingConfig):
     # ScaleRL options; None reads CUDA Unsloth's UNSLOTH_GRPO_ZERO_VARIANCE_EXCLUDE / UNSLOTH_GRPO_LOSS_AGGREGATION.
     zero_variance_exclude: bool | None = field(default=None, kw_only=True)
     loss_aggregation: str | None = field(default=None, kw_only=True)
-    # Shared-prompt training forward (CUDA Unsloth's PrefixGrouper); None reads UNSLOTH_GRPO_PREFIX_GROUPER, off if unset.
+    # Shared-prompt training forward (CUDA Unsloth's PrefixGrouper); None reads UNSLOTH_GRPO_PREFIX_GROUPER; unset, on
+    # for the text models it fits.
     prefix_grouper: bool | None = field(default=None, kw_only=True)
     rollout_logprobs_as_old: bool | None = field(default=None, kw_only=True)
 
@@ -2745,6 +2779,8 @@ def _padding_free_sample_packs(batches):
 class MLXTrainer:
     """MLX-native trainer for Apple Silicon, mirroring SFTTrainer's constructor API."""
 
+    _default_memory_limit = None  # (default limit, what macOS recommends, whether the user was told), in bytes
+
     config_class = MLXTrainingConfig
     preference_kind = None
 
@@ -2913,8 +2949,8 @@ class MLXTrainer:
                 "Falling back to packing=False (standard padding)."
             )
             self.args.packing = False
-        # TRL configs may carry None for "unset".
-        self.args.padding_free = bool(getattr(self.args, "padding_free", False))
+        padding_free = getattr(self.args, "padding_free", None)
+        self.args.padding_free = None if padding_free is None else bool(padding_free)
 
         if (
             not self._is_vlm
@@ -4138,9 +4174,13 @@ class MLXTrainer:
             "vision_tower", "vision_model", "vision_encoder",
         )
         adapter_keys = set(adapter_tensors)
+        # A reloaded PEFT adapter's modules_to_save norms are a choice, not an accident.
+        full_state = getattr(model, "_unsloth_full_state_modules", None) or {}
+        saved = tuple(f"{path}." for path, origin in full_state.items() if origin == "modules_to_save")
         suspect = [
             k for k in trainable
             if k not in adapter_keys
+            and not k.startswith(saved)
             and any(frag in k for frag in _NORM_FRAGMENTS)
             and not any(comp in k for comp in _INTENTIONAL_COMPONENTS)
         ]
@@ -4897,6 +4937,7 @@ class MLXTrainer:
           - args.wired_limit_gb  <= 0        ─► skip wired_limit only
           - args.cache_limit_gb  <= 0        ─► skip cache_limit only
         """
+        self._cache_floor = self._default_memory_limit = None
         if not mx.metal.is_available():
             return {}
 
@@ -4921,6 +4962,7 @@ class MLXTrainer:
         memory_disabled = memory_limit_gb is not None and memory_limit_gb <= 0
         if memory_limit_gb is None:
             memory_limit_gb = recommended_gb * 0.85
+            self._default_memory_limit = 1e9 * memory_limit_gb, 1e9 * recommended_gb, False
         elif memory_disabled:
             memory_limit_gb = None
         if memory_limit_gb is not None:
@@ -4933,6 +4975,8 @@ class MLXTrainer:
             prev = mx.set_cache_limit(int(cache_limit_gb * 1e9))
             self._prior_metal_limits["cache"] = prev
             configured["cache_limit_gb"] = float(cache_limit_gb)
+        elif cache_limit_gb is None:
+            self._cache_floor = int(_CACHE_SHARE * (info.get("memory_size") or 0))
 
         wired_limit_gb = getattr(args, "wired_limit_gb", None)
         if wired_limit_gb is None:
@@ -4954,6 +4998,38 @@ class MLXTrainer:
 
         configured["recommended_working_set_gb"] = float(recommended_gb)
         return configured
+
+    def _lift_memory_limit(self, needed, report=None):
+        """Give a run that needs more than the default limit the limit from before it: over its limit MLX waits for the GPU
+        after every operation and keeps no freed buffer."""
+        if self._default_memory_limit is None:
+            return
+        limit, recommended, told = self._default_memory_limit
+        if limit and needed > limit:
+            mx.set_memory_limit(int(max(limit, self._prior_metal_limits["memory"])))
+            limit = 0
+        if needed > recommended and not told and report is not None:
+            told = True
+            report(_too_large_for_this_mac(self.model, needed, recommended))
+        self._default_memory_limit = limit, recommended, told
+
+    def _tables_on_disk(self, report):
+        if self.distributed_world_size > 1:
+            return contextlib.nullcontext()
+        return tables_on_disk(self.model, report, generates=self.preference_kind == "grpo")
+
+    def _limit_buffer_cache(self):
+        """Keep no more freed buffers than one step uses. MLX keeps up to its memory limit, which batches of many
+        lengths fill within a few steps, and macOS then compresses memory the run or other apps still need."""
+        if not getattr(self, "_cache_floor", None):
+            return
+        limit = max(self._cache_floor, mx.get_peak_memory() - mx.get_active_memory())
+        if limit > self._cache_limit:
+            before = mx.set_cache_limit(limit)
+            prior = self._prior_metal_limits.setdefault("cache", before)
+            if prior < limit:  # a lower limit someone set stays
+                mx.set_cache_limit(prior)
+            self._cache_limit = limit
 
     def _restore_memory_limits(self):
         prior = getattr(self, "_prior_metal_limits", None)
@@ -5237,6 +5313,7 @@ class MLXTrainer:
         # _distributed_should_stop(). Local assignment only, no DDP collective.
         if self._stop_request_generation() < getattr(self, "_run_generation", 0):
             self.stop_requested = False
+        self._cache_limit = 0
         # Then release the previous run's iterator/prefetch producer. Ordered
         # after the stop clear because that clear is a local assignment that
         # cannot fail, while this can block or propagate an interrupt; running it
@@ -5682,7 +5759,11 @@ class MLXTrainer:
             # Only rank 0 opens W&B / TensorBoard so DDP runs don't double-log.
             if self.is_main_process:
                 self._setup_report_to_callbacks()
-            return self._train_inner()
+            with self._tables_on_disk(_main_print) as self._batch_rows:
+                if self._default_memory_limit is not None:
+                    _PEAK.mark()
+                    self._lift_memory_limit(mx.get_active_memory())
+                return self._train_inner()
         finally:
             # The correction belongs to this run only.
             if getattr(self, "_audio_merge_patched", False):
@@ -5758,8 +5839,9 @@ class MLXTrainer:
             self._run_generation = getattr(self, "_run_generation", 0) + 1
 
     def _configure_padding_free(self, args, model, batches, loss_fn, is_vlm, world_size, main_print):
-        """Padding-free loss setting for this run is decided only here; a refusal warns on every
-        rank, notes print on main once per trainer and kind, counted only once delivered."""
+        """Padding-free loss setting for this run is decided only here. Unset, it is on for text and says nothing where
+        it cannot run; on a vision model it prints that it would apply. Asked for, a refusal warns on every rank. Notes
+        print on main once per trainer and kind, counted only once delivered."""
         refusal = padding_free_mixer_classes(model)[1] or _padding_free_path_refusal(
             args, batches, loss_fn, is_vlm, world_size, self.preference_kind)
         said = getattr(self, "_padding_free_said", None)
@@ -5768,7 +5850,12 @@ class MLXTrainer:
         # A reused plan may still hold an earlier run's packing.
         if callable(getattr(batches, "configure_padding_free", None)):
             batches.configure_padding_free(False)
-        enabled = bool(getattr(args, "padding_free", False))
+        asked = getattr(args, "padding_free", None)
+        if asked is False:
+            return loss_fn
+        # NEFTune scales its noise by the row length, which the flat stream changes, so a default leaves it alone.
+        enabled = asked or (not is_vlm and refusal is None and os.environ.get("UNSLOTH_MLX_PADDING_FREE", "1") != "0"
+                            and not float(getattr(args, "neftune_noise_alpha", 0.0) or 0.0))
         key = message = None
         if enabled and refusal is not None:
             if refusal not in said:
@@ -5781,7 +5868,9 @@ class MLXTrainer:
                 said.add(refusal)
         elif enabled:
             flat_shapes, all_shapes = batches.configure_padding_free()
-            if not flat_shapes:
+            if not flat_shapes and not asked:
+                pass
+            elif not flat_shapes:
                 key, message = "no_pack", ("Unsloth: padding_free=True is supported here, but no batch shape would "
                                            "save an eighth of its tokens, so every batch stays padded.")
             else:
@@ -5789,11 +5878,11 @@ class MLXTrainer:
                 loss_fn = make_padding_free_loss_fn(loss_fn)
                 main_print(f"Unsloth: padding-free SFT runs {flat_shapes} of {all_shapes} batch shapes on real "
                            "tokens only; the rest stay padded.")
-        elif refusal is None and "hint" not in said and _padding_free_sample_packs(batches):
+        elif refusal is None and is_vlm and "hint" not in said and _padding_free_sample_packs(batches):
             key, message = "hint", (
                 "Unsloth: padding_free=True would pack some batches of this SFT run (judged from a sample of the "
-                "schedule). On ragged text SFT with Gemma 3 1B and Qwen3 1.7B at batch sizes 2-8 it gave "
-                "1.14-1.54x tokens/s; the gain depends on how much padding the batches carry.")
+                "schedule). On image SFT with Qwen3.5 2B at batch size 8 it gave 1.18x tokens/s; the gain depends on "
+                "how much padding the batches carry.")
         if key is not None and key not in said:
             main_print(message)
             said.add(key)
@@ -5803,6 +5892,9 @@ class MLXTrainer:
         """Inner training loop, separated for GC cleanup in finally block."""
         args = self.args
         model = self.model
+        if getattr(model, "_unsloth_unread_modules", ()):
+            from .loader import read_trained_weights
+            read_trained_weights(model)
         is_vlm = self._is_vlm
         distributed_world_size = self.distributed_world_size
         is_main_process = self.is_main_process
@@ -6054,6 +6146,12 @@ class MLXTrainer:
             )
             if compaction_report is not None:
                 _compile_shape_guard_report = compaction_report
+            if len(batches) and getattr(model, "_unsloth_unread_modules", ()):
+                from .loader import read_trained_weights
+                with _preserved_preprocessing_rng():
+                    first = batches._build_batch(0)  # not cached: its random draws belong to the first step
+                read_trained_weights(model, first)
+                del first
         # Shared by the preflight and prepared paths: batch_iter is the
         # streaming producer when active, None otherwise.
         _prefetch_active = bool(
@@ -6583,7 +6681,7 @@ class MLXTrainer:
         _report_grad_norm = bool(getattr(args, "report_grad_norm", False))
         _compute_report_norm = _report_grad_norm and max_grad_norm <= 0
         state = [
-            model.state, optimizer.state, mx.random.state,
+            live_state(model), optimizer.state, mx.random.state,
             *_extra_compile_state,
         ]
         _layer_prefix = _layer_path_prefix(model)
@@ -6843,9 +6941,25 @@ class MLXTrainer:
             toks_f = mx.stop_gradient(toks_f)
             return lvalue, toks, stats, (grad, toks_f)
 
-        # Unified step for VLM (dict batch) and text (tuple batch) training.
-        def step_fn(batch_data, prev_state, do_update):
-            lvalue, toks, stats, grad = _scored(batch_data)
+        _layers = _get_transformer_layers(model) or ()
+        _num_layers = len(_layers)
+        _keep_layers = None
+        if _num_layers and distributed_world_size <= 1 and gradient_checkpointing_applied(model):
+            _limit_gb = getattr(self, "_memory_limits_applied", {}).get("memory_limit_gb", 0.0)
+            # Full logits, fp32 layers and compiled losses are measured, not estimated.
+            _estimable = use_cce and _compiled_loss_fn is None and not computes_in_fp32(_layers[0])
+            _keep_layers = KeepLayers(
+                _num_layers, keep_layers_setting(), memory_budget(1e9 * _limit_gb), _attention_heads(model),
+                layer_sizes(getattr(model, "_config", None)) if _estimable else None, trained_bytes(model),
+            )
+            if _keep_layers.fixed == 0:
+                _keep_layers = None
+        self._keep_layers = _keep_layers
+
+        # `kept` is a constant of the compiled step, so each count compiles its own.
+        def step_fn(batch_data, prev_state, do_update, kept=0):
+            with checkpointed_layers(_num_layers - kept):
+                lvalue, toks, stats, grad = _scored(batch_data)
 
             if _direct_single_step_update:
                 grad_norm = _apply_update_direct(grad, toks.astype(mx.float32))
@@ -7016,7 +7130,7 @@ class MLXTrainer:
             _uncompiled_step_fn = step_fn
             if _ddp_compile_local_grad:
                 _compile_state = [
-                    model.state, mx.random.state, *_extra_compile_state,
+                    live_state(model), mx.random.state, *_extra_compile_state,
                 ]
                 _main_print(
                     "Unsloth: mx.compile enabled for MLX DDP local "
@@ -7027,11 +7141,11 @@ class MLXTrainer:
                 _compile_setup_error = None
                 _compile_setup_abort = None
                 try:
-                    _compiled_local_grad_step = _recomputing(mx.compile(
+                    _compiled_local_grad_step = reads_batch_rows(model, _recomputing(mx.compile(
                         _local_grad_step,
                         inputs=_compile_state,
                         outputs=_compile_state,
-                    ), _compile_state)
+                    ), _compile_state))
                 except BaseException as e:
                     # Ordinary failures fall back to eager, but an interrupt
                     # must abort through the consensus instead of silently
@@ -7091,7 +7205,7 @@ class MLXTrainer:
                     _compile_scope = "ddp_local_grad"
             else:
                 try:
-                    step_fn = _recomputing(mx.compile(step_fn, inputs=state, outputs=state), state)
+                    step_fn = reads_batch_rows(model, _recomputing(mx.compile(step_fn, inputs=state, outputs=state), state))
                 except (ValueError, RuntimeError, TypeError) as e:
                     if not _compile_fallback_allowed():
                         _strict_compile_error(e)
@@ -8360,7 +8474,7 @@ class MLXTrainer:
                 if _eager_refetchable(batches):
                     batch_data = batches[scheduled_index]
                 state = [
-                    model.state, optimizer.state, mx.random.state,
+                    live_state(model), optimizer.state, mx.random.state,
                     *_extra_compile_state,
                 ]
                 local_error = None
@@ -8601,7 +8715,7 @@ class MLXTrainer:
                 _compile_scope = "fallback_eager"
                 _compile_fallback_reason = "grpo_vision_family_drift"
                 state = [
-                    model.state, optimizer.state, mx.random.state,
+                    live_state(model), optimizer.state, mx.random.state,
                     *_extra_compile_state,
                 ]
 
@@ -8710,7 +8824,7 @@ class MLXTrainer:
                     _compile_fallback_reason = "stream_signature_cap"
                     _stream_policy.armed = False
                     state = [
-                        model.state, optimizer.state, mx.random.state,
+                        live_state(model), optimizer.state, mx.random.state,
                         *_extra_compile_state,
                     ]
 
@@ -8772,9 +8886,18 @@ class MLXTrainer:
                 if _use_compile and not _ddp_compile_local_grad:
                     rng_state_before = _mlx_rng_key()
                     compile_state_before = _compile_state_snapshot(state)
+                _kept = ()
+                if _keep_layers is not None:
+                    _keep_shape = batch_shape(batch_data)
+                    _kept = (_keep_layers.choose(_keep_shape, total_steps * grad_accum - it),)
+                    if _kept[0] and not _keep_layers.announced:
+                        _keep_layers.announced = True
+                        _main_print(f"Unsloth: gradient checkpointing keeps {_kept[0]} of {_num_layers} layers' "
+                                    "activations in free memory, for faster steps; other batch sizes keep their own "
+                                    "number. UNSLOTH_GC_KEEP_LAYERS=0 always recomputes them.")
                 try:
                     lvalue, toks, stats, grad_accum_state, grad_norm = _step_fn_for_batch(
-                        batch_data, grad_accum_state, do_update,
+                        batch_data, grad_accum_state, do_update, *_kept,
                     )
                 except (ValueError, RuntimeError, TypeError) as e:
                     _is_compile_failure = (
@@ -8802,11 +8925,11 @@ class MLXTrainer:
                         _restore_mlx_rng_key(rng_state_before)
                         _restore_compile_state(compile_state_before)
                         state = [
-                            model.state, optimizer.state, mx.random.state,
+                            live_state(model), optimizer.state, mx.random.state,
                             *_extra_compile_state,
                         ]
                         lvalue, toks, stats, grad_accum_state, grad_norm = step_fn(
-                            batch_data, grad_accum_state, do_update,
+                            batch_data, grad_accum_state, do_update, *_kept,
                         )
                     else:
                         raise
@@ -8888,6 +9011,16 @@ class MLXTrainer:
                     _layer_prefix,
                 )
             mx.eval(*eval_targets)
+            if _keep_layers is not None and _grpo_skip is None:
+                _keep_layers.observe(_keep_shape, shared_prompt_ratio(batch_data))
+            _needed, _tables = _PEAK.since_mark() if self._default_memory_limit is not None else 0, self._batch_rows
+            _tables_moved = _tables is not None and len(_tables.moved)
+            if _tables is not None:
+                _tables.after_step()
+            # The next step needs less when the tables went to the disk just now.
+            _tables_moved = _tables is not None and len(_tables.moved) != _tables_moved
+            self._lift_memory_limit(_needed, print if self.is_main_process and not _tables_moved else None)
+            self._limit_buffer_cache()
             if _step_logps is not None:
                 batches.keep_old_logps(scheduled_index, _step_logps)
             global_toks = self._distributed_all_sum(supervised_toks, stream=mx.cpu)
@@ -11214,7 +11347,7 @@ class MLXDecisionTrainer:
         # which is all the next step can reuse; a value <= 0 or args.disable_memory_limits leaves the limit alone.
         args = self.args
         # The memory, wired and explicit cache caps are MLXTrainer's, under the same switches.
-        limits = types.SimpleNamespace(args = args, _bytes_to_gb = MLXTrainer._bytes_to_gb)
+        self._limits = limits = types.SimpleNamespace(args = args, _bytes_to_gb = MLXTrainer._bytes_to_gb, model = self.model)
         self._cache_follows_peak = getattr(args, "cache_limit_gb", None) is None and not getattr(args, "disable_memory_limits", False)
         # args.report_to opens MLXTrainer's W&B and TensorBoard reporters, which this trainer's logs feed.
         reporters = types.SimpleNamespace(
@@ -11225,6 +11358,7 @@ class MLXDecisionTrainer:
         self._ensure_callback_args_compat()
         try:
             self._memory_limits_applied = MLXTrainer._configure_memory_limits(limits)
+            _PEAK.mark()
             if self._cache_follows_peak:
                 prior = mx.set_cache_limit(mx.get_peak_memory())
             MLXTrainer._setup_report_to_callbacks(reporters)
@@ -11320,6 +11454,7 @@ class MLXDecisionTrainer:
                 if accumulated is not None:
                     grads = tree_map(mx.add, accumulated, grads)
                 mx.eval(loss, grads)
+                MLXTrainer._lift_memory_limit(self._limits, _PEAK.since_mark(), print)
                 if self._cache_follows_peak:
                     mx.set_cache_limit(mx.get_peak_memory())
                 accumulated = grads

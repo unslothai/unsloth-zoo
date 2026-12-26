@@ -1,22 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Split float16 emulation of float32 matmul; NOT enabled anywhere (set UNSLOTH_FP16_EMULATION=1 or call fp16_split_mm);
-needs power-of-two scaling, falls back to float32 mm for non-finite or wide-range operands; only pays on large GEMMs;
-kept for hardware without bfloat16 tensor cores."""
 import itertools
 import math
 import os
@@ -36,7 +20,6 @@ __all__ = [
 
 
 def fp16_emulation_enabled() -> bool:
-    """Opt-in switch. Default off; nothing in Unsloth consults this today."""
     return os.environ.get("UNSLOTH_FP16_EMULATION", "0") == "1"
 
 
@@ -44,7 +27,7 @@ _HAS_OUT_DTYPE = None
 
 
 def _has_out_dtype() -> bool:
-    """Needs torch 2.8+; CUDA-only probe (aten::mm.dtype) since a CPU error would cache False."""
+    """torch.mm out_dtype needs torch 2.8+."""
     global _HAS_OUT_DTYPE
     if _HAS_OUT_DTYPE is None:
         if not torch.cuda.is_available():
@@ -55,30 +38,27 @@ def _has_out_dtype() -> bool:
                 torch.mm(zero, zero, out_dtype = torch.float32)
                 _HAS_OUT_DTYPE = True
             except torch.cuda.OutOfMemoryError:
-                return False  # transient: the float32 matmul serves this call, the next one probes again
+                return False  # Transient, so it is not cached.
             except (TypeError, RuntimeError):
                 _HAS_OUT_DTYPE = False
     return _HAS_OUT_DTYPE
 
 
 def _mm_float32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Plain float32 matmul autocast cannot downcast; .float() alone is not enough, since torch.mm is autocast-eligible and would be re-cast to float16."""
+    """torch.mm is autocast-eligible: with autocast on, .float() inputs would be re-cast to float16."""
     with torch.autocast(device_type = a.device.type, enabled = False):
         return torch.mm(a.float(), b.float())
 
 
 def _mm_f32_accumulate(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Low-precision inputs with float32 accumulate, as a tensor core does; the float32 fallback is equivalent since the operands are already exact in low precision."""
-    # Device check first: probing allocates a CUDA tensor and initialises a CUDA context, which CPU-only calls must not
-    # pay, least of all forked workers that cannot touch CUDA.
+    # Device check first: the probe initialises CUDA, which CPU-only calls and forked workers must not do.
     if a.is_cuda and _has_out_dtype():
         return torch.mm(a, b, out_dtype = torch.float32)
     return _mm_float32(a, b)
 
 
 def pow2_scale(x: torch.Tensor, target_exp: int = 14) -> float:
-    """Power-of-two scale putting max|x| near 2**target_exp (14 is an octave below float16's 65504); exact in binary
-    floating point, but .item() syncs, so use pow2_exponent under torch.compile; tests assert on this one."""
+    """Default 14 is an octave below float16's max; .item() syncs, so use pow2_exponent under torch.compile."""
     m = x.abs().max().item()
     if m == 0 or not math.isfinite(m):
         return 1.0
@@ -86,8 +66,7 @@ def pow2_scale(x: torch.Tensor, target_exp: int = 14) -> float:
 
 
 def pow2_exponent(x: torch.Tensor, target_exp: int = 14) -> torch.Tensor:
-    """Exponent n of the scale 2**n, from frexp on device (no .item() sync, so fullgraph compile holds); apply with
-    torch.ldexp, since a materialised 2**n scale can overflow to inf; no tensor-valued scale helper exists."""
+    """Returns the exponent for torch.ldexp: a materialised 2**n scale can overflow to inf."""
     if x.numel() == 0:
         return torch.zeros((), device = x.device, dtype = torch.int32)
     m = x.abs().max()
@@ -102,7 +81,7 @@ _HAS_CUSTOM_OP = hasattr(torch.library, "custom_op")
 if _HAS_CUSTOM_OP:
     @torch.library.custom_op("unsloth_zoo::fp16_emulation_round", mutates_args = ())
     def _round_to(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-        # Clone on matching dtype: .to() returns the input, which a custom op may not return.
+        # Clone on matching dtype: a custom op may not return its input.
         return x.clone() if x.dtype == dtype else x.to(dtype)
 
     @_round_to.register_fake
@@ -114,7 +93,6 @@ else:
 
 
 def split_terms(x: torch.Tensor, dtype: torch.dtype, terms: int) -> list:
-    """Split a float32 tensor into `terms` low-precision terms, residual by residual."""
     out, residual = [], x
     for _ in range(terms):
         head = _round_to(residual, dtype)
@@ -123,14 +101,11 @@ def split_terms(x: torch.Tensor, dtype: torch.dtype, terms: int) -> list:
     return out
 
 
-# _SPLIT_RANGE_LIMIT = 2**28 is a catastrophe guard, not a precision guard: 2**17 fires on ordinary tensors
-# (randn(256)*0.02 is 2**23.9); outputs depending only on far-below-max entries can carry large error; per-row or
-# per-block scaling is the fix (a tighter global limit is not).
+# Catastrophe guard, not a precision guard: 2**17 would already fire on ordinary tensors.
 _SPLIT_RANGE_LIMIT = 2.0 ** 28
 
 
 def _split_can_represent(x: torch.Tensor) -> bool:
-    """False if non-finite (inf - inf = NaN) or wide range; True in torch.compile (host reads)."""
     if torch.compiler.is_compiling():
         return True
     absx = x.abs()
@@ -139,7 +114,7 @@ def _split_can_represent(x: torch.Tensor) -> bool:
         return False
     lo = torch.where(absx == 0, torch.full_like(absx, float("inf")), absx).min()
     if not bool(torch.isfinite(lo)):
-        return True         # all zeros: nothing to lose
+        return True
     return bool(hi / lo <= _SPLIT_RANGE_LIMIT)
 
 
@@ -151,8 +126,7 @@ def fp16_split_mm(
     products: int = 3,
     scale: bool = True,
 ) -> torch.Tensor:
-    """Split-term matmul returning float32; products keeps top cross terms (2-term split: 3 products
-    drop lo*lo); on float16 scale must stay True for magnitudes below 0.125 (~all LLM weights)."""
+    """products keeps the top cross terms; float16 needs scale=True for magnitudes below 0.125."""
     if A.ndim != 2 or B.ndim != 2:
         raise ValueError(f"fp16_split_mm expects 2D operands, got {A.shape} and {B.shape}")
     if terms < 1 or products < 1:
@@ -161,7 +135,7 @@ def fp16_split_mm(
         raise ValueError(f"products={products} exceeds terms*terms={terms * terms}")
 
     A32, B32 = A.float(), B.float()
-    # torch.mm accepts zero-sized dimensions but the max() reduction in the scale does not, and an empty MoE expert partition is an ordinary outcome.
+    # max() in the scale rejects empty tensors, and an empty MoE expert partition is ordinary.
     if A32.numel() == 0 or B32.numel() == 0:
         return _mm_float32(A32, B32)
 
@@ -180,13 +154,11 @@ def fp16_split_mm(
         for i, j in pairs[:products]:
             part = _mm_f32_accumulate(a_terms[i], b_terms[j])
             acc = part if acc is None else acc + part
-        # Single ldexp with the combined exponent: multiplying two scales overflows for small operands, and dividing per
-        # scale passes through inf for a large-times-small pair.
+        # One ldexp with the combined exponent: applying the two scales separately can overflow.
         return torch.ldexp(acc, -(eA + eB))
 
 
 class _FP16SplitMatmul(torch.autograd.Function):
-    """Autograd wrapper; both input grads are emulated, so backward keeps forward accuracy."""
     @staticmethod
     def forward(ctx, A, B, dtype, terms, products, scale):
         ctx.save_for_backward(A, B)
@@ -218,5 +190,4 @@ def fp16_split_matmul(
     products: int = 3,
     scale: bool = True,
 ) -> torch.Tensor:
-    """Differentiable form of `fp16_split_mm`."""
     return _FP16SplitMatmul.apply(A, B, dtype, terms, products, scale)

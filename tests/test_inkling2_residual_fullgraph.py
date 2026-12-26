@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Inkling 2 attention residuals stay out of Inductor (wrong input grads compiled on CUDA); the
-emitted decorator must let fullgraph=True trace through, matching eager forward and grads."""
+"""Inkling 2 attention residuals stay out of Inductor: compiled on CUDA they give wrong input grads."""
 
 import contextlib
 import importlib
@@ -98,7 +84,7 @@ def test_frozen_query_and_decode_compile(monkeypatch):
     config = Inkling2TextConfig(hidden_size = 32)
     config._attn_implementation = "eager"
     layer = getattr(modeling, class_name)(config)
-    layer.query.requires_grad_(False)  # LoRA training: the residual query stays frozen
+    layer.query.requires_grad_(False)
     stock = getattr(modeling, class_name).forward
     torch._dynamo.reset()
     expected = _run(layer, stock, compiled = False)
@@ -107,7 +93,6 @@ def test_frozen_query_and_decode_compile(monkeypatch):
         assert have[3] is None
         for a, b in zip(want[:3], have[:3]):
             torch.testing.assert_close(b, a, rtol = 1e-5, atol = 1e-5)
-    # A compiled decode step inlines the plain forward, as before.
     previous = patch_utils.UNSLOTH_DECODE_COMPILE[0]
     patch_utils.UNSLOTH_DECODE_COMPILE[0] = True
     try:
@@ -153,8 +138,6 @@ def _run_typed(forward, layer, precision, compiled):
 @pytest.mark.parametrize("attn", ["eager", "sdpa"])
 @pytest.mark.parametrize("num_queries", [1, 3])
 def test_residual_op_follows_the_caller_autocast(monkeypatch, num_queries, attn, precision):
-    """Under autocast the op returns what the eager module returns (dtype, values, grads), eagerly and inside a
-    fullgraph aot_eager compile, with the backward recompute under the forward's autocast."""
     from unsloth_zoo.temporary_patches import inkling2 as patch
     class_name, config_name = _CLASSES["inkling2"]
     modeling, decorator = _generated_decorator(monkeypatch, "inkling2", class_name)
@@ -171,9 +154,7 @@ def test_residual_op_follows_the_caller_autocast(monkeypatch, num_queries, attn,
         return patch.inkling2_block_residual_op(
             block_states, partial, module.query, patch._norm_eps(module.norm), sdpa = attn == "sdpa").unbind(-2)
 
-    # sdpa: the op matches the stock module bitwise. eager: the stock module scales q.k after the product, the op
-    # scales the query first (fp16 overflow), so half precision rounds differently. Both sit equally far from an
-    # fp64 reference; over 30 seeds of these shapes the op needs atol 3.8e-2 (bf16) / 5.3e-3 (fp16) at the rtol below.
+    # Eager stock scales after q.k but the op scales the query first, so half precision rounds differently.
     tol = {"fp32": {}, "bf16": dict(rtol = 2e-2, atol = 5e-2), "fp16": dict(rtol = 2e-3, atol = 1.5e-2)}[precision]
     torch._dynamo.reset()
     want = _run_typed(stock, layer, precision, compiled = False)
@@ -197,8 +178,7 @@ def test_residual_op_follows_the_caller_autocast(monkeypatch, num_queries, attn,
     ("inkling2_loop", 2304, 3, 64.0),
 ])
 def test_fp16_residual_stays_finite_where_sdpa_does(monkeypatch, model_type, hidden, num_queries, fill, backend):
-    """fp16 hidden * |q| overflows unless the scale is applied before the product, as SDPA does; it
-    must stay finite and match stock sdpa values and grads on default and math backends."""
+    """fp16 overflows unless the scale is applied before the product, as SDPA does."""
     import contextlib
     from torch.nn.attention import SDPBackend, sdpa_kernel
     kernel = sdpa_kernel(SDPBackend.MATH) if backend == "math" else contextlib.nullcontext()
@@ -238,7 +218,7 @@ def test_fp16_residual_stays_finite_where_sdpa_does(monkeypatch, model_type, hid
 
 
 def test_hooked_norm_keeps_the_original_boundary(monkeypatch):
-    """The op computes the norm inline: a hook on the norm must make the residual fall back to the stock module."""
+    """The op computes the norm inline, so a hooked norm must fall back to the stock module."""
     class_name, config_name = _CLASSES["inkling2"]
     modeling, decorator = _generated_decorator(monkeypatch, "inkling2", class_name)
     from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
@@ -270,8 +250,7 @@ def _identity_hooks():
 @pytest.mark.parametrize("sdpa", [False, True])
 @pytest.mark.parametrize("num_queries", [1, 3])
 def test_residual_op_backward_under_saved_tensor_hooks(hooks, sdpa, num_queries):
-    """Activation offloading (save_on_cpu, or any saved_tensors_hooks) around a fullgraph compiled step: the op's
-    backward recompute must not trip torch.func's saved tensor hooks guard, and must give the eager grads."""
+    """The op's backward recompute must not trip torch.func's saved tensor hooks guard."""
     from unsloth_zoo.temporary_patches import inkling2 as patch
     if patch._RESIDUAL_OP is None:
         pytest.skip("torch without torch.library.custom_op")
@@ -302,4 +281,4 @@ def test_residual_op_backward_under_saved_tensor_hooks(hooks, sdpa, num_queries)
     got = run(patch.inkling2_block_residual_op, True, hooks_context)
     for a, b, c in zip(want, plain, got):
         torch.testing.assert_close(c, a, rtol = 1e-5, atol = 1e-5)
-        torch.testing.assert_close(c, b, rtol = 0, atol = 0)  # the hooks change nothing in the op's own grads
+        torch.testing.assert_close(c, b, rtol = 0, atol = 0)

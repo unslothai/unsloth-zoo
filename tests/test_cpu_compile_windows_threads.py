@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Windows CPU compile builds its C++ kernels in parallel (torch defaults compile_threads to 1 on win32)."""
 
 import os
 import sys
@@ -40,7 +25,7 @@ def windows(monkeypatch):
         return 2
     monkeypatch.setattr(loader, "_cpu_compile_unavailable", lambda: None)
     monkeypatch.setattr(loader, "_compile_layers", fake_compile_layers)
-    # config.patch, not monkeypatch: pytest's undo deletes the entry from torch 2.15's config module.
+    # config.patch: pytest's monkeypatch undo deletes the entry from torch 2.15's config module.
     with inductor_config.patch(compile_threads = 1):
         yield loader, seen
 

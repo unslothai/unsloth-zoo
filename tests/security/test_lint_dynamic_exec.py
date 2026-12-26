@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Tests scripts/lint_dynamic_exec.py: interpolated exec/eval/compile is flagged, the allowlisted live tree passes; CPU-only, network-free, stdlib-only."""
-
 from __future__ import annotations
 
 import json
@@ -36,7 +34,6 @@ def test_self_test_passes():
 
 
 def test_live_tree_passes():
-    """Every interpolated dynamic-execution call in the tree is reviewed."""
     proc = _run()
     assert proc.returncode == 0, (
         f"the live tree fails the lint:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
@@ -65,7 +62,7 @@ def test_a_new_interpolated_call_fails(body, description, tmp_path):
     'module.exec(f"{x}")',
 ])
 def test_non_interpolated_calls_are_not_flagged(body, tmp_path):
-    """Bare exec of generated source is the normal case here and must stay quiet."""
+    """Bare exec of generated source is normal here."""
     clean = tmp_path / "clean.py"
     clean.write_text(f"def f(source, name, x, module):\n    {body}\n")
     proc = _run("--paths", str(clean))
@@ -74,7 +71,7 @@ def test_non_interpolated_calls_are_not_flagged(body, tmp_path):
 
 
 def test_every_allowlist_entry_has_a_justification():
-    # An empty allowlist is legitimate: it means no interpolated dynamic execution is left in the repo.
+    # An empty allowlist is legitimate.
     entries = json.loads(ALLOWLIST.read_text())["allowed"]
     unjustified = [
         e for e in entries
@@ -84,14 +81,12 @@ def test_every_allowlist_entry_has_a_justification():
 
 
 def test_allowlist_entries_are_keyed_on_content_not_lines():
-    """Line numbers drift; a justification keyed on one would silently detach."""
     entries = json.loads(ALLOWLIST.read_text())["allowed"]
     assert all("hash" in e for e in entries)
     assert all("line" not in e for e in entries)
 
 
 def test_editing_an_allowlisted_call_revokes_its_justification(tmp_path):
-    """The property that makes the allowlist safe: change the call, lose the pass."""
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
     try:
         import lint_dynamic_exec as lint
@@ -111,7 +106,7 @@ def test_editing_an_allowlisted_call_revokes_its_justification(tmp_path):
 
 
 def _isolated_lint(tmp_path, allowlist):
-    """A copy of the lint whose allowlist is `allowlist` (it reads the one beside it)."""
+    """The lint reads the allowlist beside it."""
     script = tmp_path / "lint_dynamic_exec.py"
     script.write_text(SCRIPT.read_text())
     (tmp_path / "dynamic_exec_allowlist.json").write_text(json.dumps(allowlist))
@@ -119,12 +114,11 @@ def _isolated_lint(tmp_path, allowlist):
 
 
 def test_a_stale_allowlist_entry_fails(tmp_path):
-    """An entry matching nothing means the tree moved on; --update is required."""
     script = _isolated_lint(tmp_path, {"allowed": [{
         "path": "gone.py", "qualname": "f", "sink": "exec",
         "kind": "f-string", "hash": "0" * 16, "reason": "was reviewed once",
     }]})
-    # Full scan, not --paths: staleness only means something over the whole tree, and this copy's tree has none of the package directories.
+    # Staleness is only meaningful on a full scan.
     proc = subprocess.run(
         [sys.executable, str(script)], capture_output = True, text = True,
     )
@@ -133,7 +127,6 @@ def test_a_stale_allowlist_entry_fails(tmp_path):
 
 
 def test_paths_mode_does_not_report_the_rest_of_the_tree_as_stale(tmp_path):
-    """Scanning one file must not invalidate every justification outside it."""
     clean = tmp_path / "clean.py"
     clean.write_text("def f(source):\n    exec(source)\n")
     proc = _run("--paths", str(clean))
@@ -141,7 +134,6 @@ def test_paths_mode_does_not_report_the_rest_of_the_tree_as_stale(tmp_path):
 
 
 def test_an_unjustified_allowlist_entry_fails(tmp_path):
-    """`--update` seeds entries with REVIEW ME; leaving one is a failure, not a pass."""
     offender = tmp_path / "offender.py"
     offender.write_text('def f(x):\n    exec(f"import {x}")\n')
 

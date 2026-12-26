@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import importlib.util
 import os
@@ -143,7 +130,6 @@ def test_packed_gguf_blocks_are_read_in_place_from_the_gguf(tmp_path, monkeypatc
         assert region.ckpt_bytes == sum(p.data.nbytes for p in params)
         assert region.written == 0 and _disk.live_spill() is None
         _check_region(region, params, layout)
-        # Unaligned read across a slot boundary, as reader threads split regions.
         piece = torch.empty(5000, dtype = torch.uint8)
         region.read(layout[1] - 1234, piece)
         whole = torch.zeros(size, dtype = torch.uint8)
@@ -237,7 +223,6 @@ def test_changed_blocks_fall_back_to_the_spill(tmp_path):
 
 
 class _FakeBlock:
-    """Stand-in for _Block in _Block.spill (raw weights, no CUDA streams)."""
 
     def __init__(self, params):
         self.params = params
@@ -288,7 +273,6 @@ def test_gguf_blocks_spill_with_the_kill_switch_and_safetensors_keep_the_spill(t
     assert _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf")) is None
     monkeypatch.delenv("UNSLOTH_OFFLOAD_DISK_INPLACE")
     index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
-    # A safetensors index (not GGUF) still spills where the spill has room.
     index.gguf = False
     block = _FakeBlock(_params(layers[0]))
     _mod._Block.spill(block, index = index)
@@ -296,7 +280,6 @@ def test_gguf_blocks_spill_with_the_kill_switch_and_safetensors_keep_the_spill(t
 
 
 def _fetch(tier, region, size):
-    """A DiskTier fetch of the whole region as BlockSwap starts it, then the staging -> slot copies on the host."""
     block = types.SimpleNamespace(disk_store = region, disk_runs = ((0, _disk._round_up(size), 0),), codec = {},
                                   stage = None, disk_futs = None)
     sid = tier.free.popleft()
@@ -319,8 +302,7 @@ def _fetch(tier, region, size):
 @_tier
 @pytest.mark.parametrize("mode", ["auto", "buffered"])
 def test_staged_fetch_reads_gguf_extents_into_the_slot_without_a_bounce_copy(tmp_path, monkeypatch, mode):
-    # GGUF tensors are only 32-byte aligned: a fetch reads each layer's aligned file span straight into the staging
-    # slot (one read for its adjacent tensors) and the card copies take each tensor from its offset there.
+    # GGUF tensors are only 32-byte aligned, so a fetch reads the aligned file span into the staging slot.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", mode)
     layers = _layers(3)
     _write_gguf(str(tmp_path / "m.gguf"), _tensors(layers))
@@ -384,8 +366,7 @@ def test_staged_region_is_freed_without_a_gc_pass(tmp_path):
     gc.disable()
     try:
         assert _fetch(tier, region, size)[1] is not None
-        # A resolved future's worker still holds its work item (and the region's bound read) until the next
-        # loop turn, so join the readers first: only a reference cycle may keep the region alive past here.
+        # A resolved future's worker still holds the region until its next loop turn, so join the readers.
         tier.pool.shutdown(wait = True)
         for pool, _ in tier.pools.values():
             pool.shutdown(wait = True)
@@ -406,7 +387,7 @@ def test_staged_fetch_falls_back_when_the_span_does_not_fit_the_slot(tmp_path, m
     layout, size = _layout(params)
     region = _disk.inplace_region(index, params, layout, size)
     tier = _disk.DiskTier(size)
-    # A plan whose aligned spans need more staging than the slot has (as a span with long gaps would).
+    # Fake a plan needing more staging than the slot has, as a span with long gaps would.
     reads, copies, _ = region.stage_plan(0, _disk._round_up(size))
     region._plans[(0, _disk._round_up(size))] = (reads, copies, tier.ring[0][1].numel() + _disk.ALIGN)
     try:
@@ -420,7 +401,7 @@ def test_staged_fetch_falls_back_when_the_span_does_not_fit_the_slot(tmp_path, m
 
 @_tier
 def test_unbuffered_reads_at_gguf_offsets_are_byte_exact(tmp_path, monkeypatch):
-    # GGUF data is 32-byte aligned, so a read at a tensor's offset goes through the bounce buffer; 8 KiB forces refills.
+    # GGUF offsets are only 32-byte aligned, so reads bounce; 8 KiB forces refills.
     monkeypatch.setattr(_disk, "_BOUNCE_BYTES", 8192)
     monkeypatch.setattr(_disk, "_BOUNCE", __import__("threading").local())
     layers = _layers(2)
@@ -441,8 +422,7 @@ def test_unbuffered_reads_at_gguf_offsets_are_byte_exact(tmp_path, monkeypatch):
 @pytest.mark.skipif(not hasattr(os, "posix_fadvise"), reason = "posix_fadvise only")
 @pytest.mark.parametrize("room", [True, False])
 def test_buffered_in_place_reads_keep_the_page_cache_only_with_room(tmp_path, monkeypatch, room):
-    # Buffered (layered filesystems, or =buffered): pages stay cached when the file fits twice over in free RAM,
-    # as a spill file there is cached too; without room each read's pages are dropped behind it.
+    # Buffered reads keep pages cached only when the file fits twice over in free RAM.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", "buffered")
     monkeypatch.setattr(_disk, "_page_cache_room", lambda n: room)
     dropped = []
@@ -466,7 +446,7 @@ def test_buffered_in_place_reads_keep_the_page_cache_only_with_room(tmp_path, mo
 
 @_tier
 def test_split_checkpoint_keeps_the_page_cache_only_when_every_shard_fits(tmp_path, monkeypatch):
-    # Cached shards still count as available memory, so each shard alone fitting says nothing about the whole.
+    # Cached shards still count as available memory, so the whole split checkpoint must be checked.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", "buffered")
     asked = []
     monkeypatch.setattr(_disk, "_page_cache_room", lambda n: asked.append(n) or False)
@@ -484,8 +464,7 @@ def test_split_checkpoint_keeps_the_page_cache_only_when_every_shard_fits(tmp_pa
 
 @_tier
 def test_concurrent_direct_refusals_fall_back_without_closing_under_other_readers(tmp_path, monkeypatch):
-    # O_DIRECT accepted at open, refused per read, on several reader threads of one shard: each falls back to the
-    # buffered read; none closes the handle another is reading (EBADF) or closes it twice (os.close(None)).
+    # O_DIRECT refused per read on several threads: no fallback may close a handle another is reading.
     import threading
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", "buffered")
     data = torch.randint(0, 255, (16 * _disk.ALIGN,), dtype = torch.uint8, generator = torch.Generator().manual_seed(7))
@@ -563,7 +542,6 @@ def test_expert_stacks_fused_by_rows_are_read_in_place(tmp_path):
     assert region.ckpt_bytes == sum(p.data.nbytes for p in params) and region.written == 0
     assert _disk.live_spill() is None
     _check_region(region, params, layout)
-    # A staged fetch reads the gate and up stacks as two spans, not one read per expert.
     plan = region.stage_plan(0, size)
     assert plan is not None and len(plan[0]) <= 3
     stage = torch.zeros(plan[2], dtype = torch.uint8)

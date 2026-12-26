@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import sys, os, types
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -205,7 +192,7 @@ def test_lfm2_moe_float8_experts_raise(monkeypatch):
 
 
 def test_lfm2_moe_lora_wrapped_experts_rebuild(monkeypatch):
-    # enable_lora wraps the MoE runner as FusedMoEWithLoRA(base_layer = runner); older vLLM does not forward attributes
+    # enable_lora wraps the MoE runner in FusedMoEWithLoRA; older vLLM does not forward attributes.
     from unsloth_zoo import vllm_utils
     hf, config = _tiny_lfm2_moe(monkeypatch)
     llm = _vllm_lfm2_from_hf(hf)

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""expert_dtype="fp4" (transformers 5.x): grouped_mm decodes MXFP4 in-GEMM, no bf16 rebuilds."""
 
 import os
 import types
@@ -90,7 +75,7 @@ def test_fp4_experts_take_the_mxfp4_grouped_gemm_with_the_dequantized_result(
         out.float().pow(2).sum().backward()
         return out.detach().float(), inputs.grad.float()
 
-    want_out, want_dx = run("0")  # every pass dequantizes both stacks
+    want_out, want_dx = run("0")
     assert calls == []
     got_out, got_dx = run("1")
     assert (
@@ -105,7 +90,7 @@ def test_fp4_experts_take_the_mxfp4_grouped_gemm_with_the_dequantized_result(
 
 
 def test_fp4_views_follow_an_in_place_scale_update():
-    # Float power-of-two scales are converted to codes (a copy), so the cache must notice an in-place update.
+    # Float power-of-two scales are copied into codes, so the cache must notice in-place updates.
     from unsloth_zoo.temporary_patches import moe_utils_fp8
 
     module = _fp4_experts()
@@ -124,7 +109,7 @@ def test_fp4_views_follow_an_in_place_scale_update():
 
 
 def test_fp4_views_cached_under_inference_mode_still_train(monkeypatch):
-    # generate() runs under inference_mode; training after it reuses the cached views and saves them for backward.
+    # Views cached under generate()'s inference_mode are later saved for backward in training.
     from unsloth_zoo.mxfp4_gemm import mxfp4_grouped_mm_available
     from unsloth_zoo.temporary_patches import moe_utils_fp8
 

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""An embed_tokens LoRA (PEFT's lora_embedding_A / lora_embedding_B) reaches vLLM through save_lora and
-load_lora(load_tensors = True). CPU, tiny random Llama, vLLM's LoRARequest stubbed."""
 import os
 import sys
 import types
@@ -74,7 +59,6 @@ def test_load_tensors_sends_the_embedding_lora(lora_request, tmp_path, names):
     ]
     assert torch.equal(request.lora_tensors[f"{EMBED}.lora_embedding_A"], embed.lora_embedding_A[names[0]])
     assert torch.equal(request.lora_tensors[f"{EMBED}.lora_embedding_B"], embed.lora_embedding_B[names[0]])
-    # A module folded into the base already is left out, embedding included.
     request = vu._build_lora_request(model, str(tmp_path), True, 2, exclude = {EMBED})
     assert sorted(request.lora_tensors) == [f"{Q}.lora_A.weight", f"{Q}.lora_B.weight"]
 

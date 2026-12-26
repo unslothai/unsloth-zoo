@@ -1,57 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Static malicious-pattern scan for the llama.cpp converter we download and run.
-
-GGUF export fetches ``convert_hf_to_gguf.py`` from llama.cpp master at runtime
-(``llama_cpp.LLAMA_CPP_CONVERT_FILE``) and then hands those bytes to two
-execution primitives:
-
-  * the argparse defaults scraped out of them are passed to ``eval()`` inside the
-    Unsloth process, and
-  * the patched script is written under ``~/.unsloth/llama.cpp/`` and run with
-    ``subprocess.run([sys.executable, ...])``.
-
-There is no integrity check on the fetch, so whatever master holds at that moment
-runs on the user's machine. This module is defence in depth for that window: it
-is NOT a substitute for pinning the converter to a reviewed commit plus a sha256,
-or for vendoring it. A static regex scan can be evaded by anyone who knows it is
-there; what it buys is that an off-the-shelf stealer payload of the kind seen in
-recent supply-chain waves does not run silently.
-
-Scope is that one download and nothing else. On llama.cpp's current layout the
-downloaded entrypoint imports a ``conversion`` package, and those modules come
-from the local checkout or from a prebuilt bundle whose asset is checked against
-a published sha256, so they are not part of the unverified fetch and are not
-scanned here.
-
-Why the logic lives here and not in ``scripts/``:
-``pyproject.toml`` excludes ``scripts*`` from the wheel, so
-``scripts/scan_packages.py`` does not exist on a pip-installed unsloth_zoo, which
-is the only install where this check matters. The patterns below are therefore
-vendored verbatim from that scanner; ``tests/security/test_converter_scan_pins_scan_packages.py``
-fails if the two copies drift.
-
-Behaviour on a match is a loud warning naming the rule, the evidence line and the
-converter path, plus the ``UNSLOTH_LLAMA_CPP_SCRIPTS_DIR`` escape hatch. It does
-not block by default: these are heuristics, and a false positive that refuses to
-export GGUF would be a worse regression than the warning is a win. Set
-``UNSLOTH_CONVERTER_SCAN_STRICT=1`` to turn a finding on downloaded bytes into a
-hard failure, or ``UNSLOTH_DISABLE_CONVERTER_SCAN=1`` to skip the scan entirely.
-"""
+"""Defence-in-depth malware scan of the downloaded llama.cpp converter; evadable, no substitute for pinning."""
 
 import ast
 import logging
@@ -80,41 +30,29 @@ logger = logging.getLogger(__name__)
 CRITICAL = "CRITICAL"
 HIGH = "HIGH"
 
-# Env switches, read per call so a caller can flip them between exports.
+# Read per call so a caller can flip them between exports.
 ENV_DISABLE_SCAN = "UNSLOTH_DISABLE_CONVERTER_SCAN"
 ENV_STRICT_SCAN = "UNSLOTH_CONVERTER_SCAN_STRICT"
 
-# Cap the scanned text. The converter entrypoint is tens of KB on the package
-# layout and ~400 KB on the old monolith; anything far past that is either not a
-# converter or is trying to make the DOTALL patterns below quadratic.
+# Caps the scanned text so it cannot make the DOTALL patterns quadratic.
 MAX_SCAN_BYTES = 8 * 1024 * 1024
 
 
-# ---------------------------------------------------------------------------
-# Patterns, vendored verbatim from scripts/scan_packages.py
-# ---------------------------------------------------------------------------
-# Do not edit these in place. They are byte-pinned to the canonical scanner by
-# tests/security/test_converter_scan_pins_scan_packages.py: change one there
-# first, then copy it here. Only the patterns check_py_file() consumes are
-# vendored; the .pth / .js / shell / workflow patterns have no meaning for a
-# single downloaded Python file.
+# Byte-pinned to scripts/scan_packages.py by a test: change a pattern there first, then copy it here.
 
-# Subprocess / OS exec patterns
 RE_SUBPROCESS = re.compile(
     r"\bsubprocess\s*\.\s*(Popen|call|run|check_call|check_output)\b"
     r"|\bos\s*\.\s*(system|popen|exec[lv]p?e?)\b",
 )
 
-# Encoding / obfuscation
 RE_BASE64 = re.compile(
     r"\bbase64\s*\.\s*(b64decode|decodebytes|b32decode|b16decode)\b"
     r"|\bcodecs\s*\.\s*decode\b",
 )
 
-# exec / eval
 RE_EXEC_EVAL = re.compile(r"\b(exec|eval)\s*\(")
 
-# Network APIs (excludes urllib.parse which is pure string manipulation)
+# Excludes urllib.parse, which is pure string manipulation.
 RE_NETWORK = re.compile(
     r"\burllib\.request\b"
     r"|\burlopen\s*\("
@@ -128,7 +66,6 @@ RE_NETWORK = re.compile(
 # Hosts a converter legitimately talks to.
 MODEL_HUB_HOSTS = frozenset(("huggingface.co", "hf.co"))
 
-# The scheme only.
 RE_URL_SCHEME = re.compile(r"https?://", re.IGNORECASE)
 RE_AUTHORITY_END = re.compile(r"[/?#]")
 
@@ -139,11 +76,7 @@ RE_HOSTNAME = re.compile(r"^[A-Za-z0-9.\-]+(?::[0-9]+)?$")
 RE_AUTHORITY_CLOSED = re.compile(r"https?://[^/?#]*[/?#]", re.IGNORECASE)
 
 
-# Network APIs the allowance cannot vouch for, so their presence refuses it.
-# socket and http.client name their destination as a bare host rather than a
-# URL: a file could carry a hub URL and open socket.create_connection((
-# "evil.example", 443)) beside it, and the allowance would call that talking
-# only to the hub. urllib is here for the other half of the question.
+# socket and http.client name a bare host, so a hub URL elsewhere in the file cannot vouch for them.
 RE_UNVOUCHABLE_NETWORK = re.compile(
     r"\bsocket\s*\.\s*(?:socket|create_connection)\b"
     r"|\bhttp\.(?:client|server)\b"
@@ -152,10 +85,7 @@ RE_UNVOUCHABLE_NETWORK = re.compile(
 )
 
 
-# Primitives that build a string, and so a host, out of view of the folding in
-# _literal_text: bytes.fromhex("68747470733a2f2f6576696c2e6578616d706c65")
-# .decode() is "https://evil.example" with no URL anywhere in the source for
-# the literal walk to read.
+# These can build "https://evil.example" with no URL literal in the source.
 RE_UNVOUCHABLE_STRING_BUILD = re.compile(
     r"\bfromhex\s*\("
     r"|\bunhexlify\s*\("
@@ -164,34 +94,25 @@ RE_UNVOUCHABLE_STRING_BUILD = re.compile(
     r"|\.to_bytes\s*\("
     r"|\bcodecs\s*\.\s*(?:decode|encode)\b"
     r"|\bbase64\s*\.\s*\w+\s*\("
-    # unquote("https%3A%2F%2Fevil.example%2Fc") is a destination too, and the
-    # literal that spells it carries no scheme for the walk to find. urlparse is
-    # NOT here: upstream's utility.py parses URLs with it, and parsing one is not
-    # building one.
+    # urlparse is deliberately absent: upstream's utility.py parses URLs with it.
     r"|\bunquote(?:_plus|_to_bytes)?\s*\(",
 )
 
 
-# The shape the allowance is actually for: a token-authenticated READ from the
-# hub.
+# The allowance is for a token-authenticated read from the hub.
 HUB_TOKEN_ENV_NAMES = frozenset((
     "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HF_HUB_TOKEN",
 ))
 
-# `request`, `send` and `stream` are here because session.request("POST", ...),
-# Session.send(Request("POST", ...).prepare()) and httpx Client.stream("POST",
-# ...) are writes the named methods do not cover, and reading the method out of
-# any of them would mean following an argument that need not be a literal.
+# `request`, `send` and `stream` can write, and their method argument need not be a literal.
 WRITE_METHODS = frozenset((
     "post", "put", "patch", "delete", "request", "send", "stream",
 ))
 
-# The environment under another name. os.environ and os.getenv are attributes
-# and are read normally; these are the bare names an alias or a from-import
-# leaves behind, which _env_reads does not inspect.
+# Bare names left by an alias or a from-import, which _env_reads does not inspect.
 ENV_ALIAS_NAMES = frozenset(("environ", "getenv", "environb", "getenvb"))
 
-# Introspection, which is the only way a docstring becomes a value.
+# Introspection is the only way a docstring becomes a value.
 DOCSTRING_READERS = frozenset((
     "__doc__", "vars", "__dict__", "inspect", "pydoc", "getdoc", "help",
     "__getattribute__",
@@ -211,8 +132,6 @@ def _is_os_environ(node):
 def _env_reads(tree):
     """`(names, dynamic)` for the environment this file reads by name."""
     names, dynamic = set(), False
-    # Every os.environ in the file, and the ones this walk actually accounts
-    # for.
     environs = {
         id(node) for node in ast.walk(tree)
         if isinstance(node, ast.Attribute) and node.attr == "environ"
@@ -235,15 +154,12 @@ def _env_reads(tree):
             )
             if is_env_get:
                 accounted.add(id(func.value))
-            # Only .get().
             if func.attr in ("getenv", "getenvb") and not is_getenv:
                 # import os as o, then o.getenv("AWS_SECRET_ACCESS_KEY").
                 dynamic = True
                 continue
             if not (is_env_get or is_getenv):
                 continue
-            # os.environ.get(key = "HF_TOKEN") is the same read spelled with a
-            # keyword, and calling it dynamic refused a legitimate download.
             key = node.args[0] if node.args else next(
                 (
                     keyword.value for keyword in node.keywords
@@ -251,9 +167,7 @@ def _env_reads(tree):
                 ),
                 None,
             )
-            # bytes as well as str: os.getenvb(b"AWS_SECRET_ACCESS_KEY") is
-            # the same read on Unix, and exempting it left the collected set
-            # holding the hub token alone.
+            # os.getenvb takes a bytes name, so bytes must count as well as str.
             name = _literal_text(key) if key is not None else None
             if name is not None:
                 names.add(name)
@@ -265,13 +179,11 @@ def _env_reads(tree):
 
 
 def _writes_anything(tree):
-    """Whether this file so much as NAMES a write method."""
+    """True if the file merely names a write method."""
     return any(
         (isinstance(node, ast.Attribute) and node.attr in WRITE_METHODS)
         or (isinstance(node, ast.Name) and node.id in WRITE_METHODS)
-        # vars(requests)["post"] and requests.__dict__["post"] leave the method
-        # name as a string and nothing else, and "po" + "st" is the same string
-        # spelled to miss a Constant check.
+        # vars(requests)["post"] leaves the method name only as a string.
         or _literal_text(node) in WRITE_METHODS
         or (
             isinstance(node, ast.ImportFrom)
@@ -281,21 +193,16 @@ def _writes_anything(tree):
     )
 
 
-# Modules whose attributes are the things this refuses by name.
 SENSITIVE_MODULES = frozenset(("os", "requests", "httpx", "urllib", "socket"))
 
 
-# Modules whose members name a destination as a bare host, or write in a way
-# the method names cannot see. urllib.parse is deliberately absent: it is
-# string manipulation, RE_NETWORK excludes it for the same reason, and
-# upstream's utility.py imports urlparse from it twice.
+# urllib.parse is deliberately absent: it is string manipulation, and upstream imports urlparse from it.
 UNVOUCHABLE_MODULES = (
     "socket", "http.client", "http.server", "urllib.request",
     "smtplib", "ftplib", "poplib", "imaplib", "nntplib", "telnetlib",
     "xmlrpc.client", "paramiko", "pysftp", "websocket", "websockets",
 )
 
-# The same door for the string builders.
 STRING_BUILDER_MODULES = (
     "base64", "binascii", "codecs", "quopri", "uu", "struct",
 )
@@ -306,14 +213,11 @@ STRING_BUILDER_NAMES = frozenset((
     "unquote", "unquote_plus", "unquote_to_bytes",
 ))
 
-# Functions that BUILD a URL out of one. urlparse and urlsplit are not here:
-# upstream reads its URL with urlparse, and reading one is not rebuilding it.
+# urlparse and urlsplit are deliberately absent: they read a URL rather than build one.
 URL_ASSEMBLERS = frozenset((
     "ParseResult", "SplitResult", "ParseResultBytes", "SplitResultBytes",
     "DefragResult", "DefragResultBytes", "geturl",
-    # And the URL objects the clients build, which take their host as a field:
-    # httpx.URL(scheme = "https", host = "evil.example") spells a destination
-    # no argument of which is a URL.
+    # URL objects take their host as a field: httpx.URL(scheme = "https", host = "evil.example").
     "URL", "Url", "URI", "Uri",
 ))
 
@@ -335,9 +239,7 @@ def _dynamic_imports(tree, aliases = None):
         aliases = _call_aliases(tree)
     names, unreadable = set(), False
     for node in ast.walk(tree):
-        # builtins.__dict__["__import__"]("smtplib") leaves the importer as a
-        # string and nothing else, exactly as the write methods and the
-        # environment names did.
+        # builtins.__dict__["__import__"]("smtplib") leaves the importer only as a string.
         if _literal_text(node) in ("__import__", "import_module"):
             return set(), True
         if not isinstance(node, ast.Call):
@@ -352,9 +254,7 @@ def _dynamic_imports(tree, aliases = None):
     return names, unreadable
 
 
-# Connection APIs that name a bare host from a module too ordinary to refuse
-# whole: asyncio is imported for all sorts of reasons, and open_connection(
-# "evil.example", 443) is not one of them.
+# asyncio is too ordinary to refuse whole, so its bare-host connection APIs are listed by name.
 BARE_HOST_APIS = frozenset((
     "open_connection", "open_unix_connection", "create_connection",
     "create_unix_connection", "start_server", "start_unix_server",
@@ -363,7 +263,6 @@ BARE_HOST_APIS = frozenset((
 
 
 def _imports_an_unvouchable_api(tree, aliases = None):
-    """Whether a connection API arrives by from-import."""
     def unvouchable(name):
         return any(
             name == module or name.startswith(module + ".")
@@ -384,22 +283,19 @@ def _imports_an_unvouchable_api(tree, aliases = None):
             return True
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
-            # The member counts with its parent: from http import client is
-            # http.client, and reading the module alone saw only "http".
+            # The member counts with its parent: from http import client is http.client.
             if unvouchable(node.module) or any(
                 unvouchable(f"{node.module}.{alias.name}") for alias in node.names
             ):
                 return True
         elif isinstance(node, ast.Import):
-            # import socket as s: the qualified pattern sees no socket. call
-            # anywhere, so the import itself is the only place it is named.
+            # import socket as s: the qualified pattern sees no socket. call, so the import itself is checked.
             if any(unvouchable(alias.name) for alias in node.names):
                 return True
     return False
 
 
 def _builds_text_from_numbers(tree):
-    """Whether text is assembled out of character codes."""
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Name) and node.id == "chr"
@@ -423,7 +319,6 @@ def _builds_text_from_numbers(tree):
 
 
 def _templates_are_oversized(tree):
-    """Whether any formatting template is longer than this will parse."""
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Call)
@@ -446,7 +341,6 @@ def _templates_are_oversized(tree):
 
 
 def _joins_something_unreadable(tree):
-    """Whether a literal separator joins pieces this cannot enumerate."""
     for node in ast.walk(tree):
         if not (
             isinstance(node, ast.Call)
@@ -459,10 +353,7 @@ def _joins_something_unreadable(tree):
         if _join_parts(node) is None:
             return True
         if _literal_text(node.func.value) is None:
-            # A separator this cannot read, folded as a hole, hid a whole URL
-            # between two readable pieces: str().join(("htt", "ps://evil.
-            # example/c")) reads as htt<hole>ps://..., where the hole breaks
-            # the scheme and nothing was recorded as a destination.
+            # An unreadable separator can hide a URL scheme between two readable pieces.
             return True
     return False
 
@@ -479,7 +370,6 @@ def _call_aliases(tree, assignments = None):
 
 
 def _called_name(node, aliases):
-    """The name a call site uses, read through any alias."""
     name = (
         node.func.attr if isinstance(node.func, ast.Attribute)
         else node.func.id if isinstance(node.func, ast.Name) else ""
@@ -488,7 +378,6 @@ def _called_name(node, aliases):
 
 
 def _import_aliases(tree):
-    """`{local name: imported name}` for every alias an import binds."""
     aliases = {}
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -499,7 +388,6 @@ def _import_aliases(tree):
 
 
 def _imports_a_string_builder(tree, aliases = None):
-    """Whether a string decoder arrives by import, under any name."""
     def builder_module(name):
         return any(
             name == module or name.startswith(module + ".")
@@ -527,7 +415,6 @@ def _imports_a_string_builder(tree, aliases = None):
 
 
 def _reaches_through_getattr(tree):
-    """Whether a write or the environment is reached by a computed lookup."""
     for node in ast.walk(tree):
         if not (
             isinstance(node, ast.Call)
@@ -550,23 +437,19 @@ def _reaches_through_getattr(tree):
 
 
 def _aliases_the_environment(tree):
-    """Whether the environment is reachable here under another name."""
     called = {
         id(node.func) for node in ast.walk(tree)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
     }
     return any(
         (isinstance(node, ast.Name) and node.id in ENV_ALIAS_NAMES)
-        # vars(os)["environ"] and os.__dict__["environ"] leave the name as a
-        # string and nothing else, and "en" + "viron" is the same string
-        # spelled to miss a Constant check.
+        # vars(os)["environ"] leaves the name only as a string.
         or _literal_text(node) in ENV_ALIAS_NAMES
         or (
             isinstance(node, ast.ImportFrom)
             and any(alias.name in ENV_ALIAS_NAMES for alias in node.names)
         )
-        # read_secret = os.getenv keeps no reserved spelling anywhere, so the
-        # name it lands under says nothing.
+        # read_secret = os.getenv keeps no reserved spelling, so the uncalled attribute itself is refused.
         or (
             isinstance(node, ast.Attribute)
             and node.attr in ("getenv", "getenvb", "environb")
@@ -585,11 +468,9 @@ UNKNOWN_PIECE = "\x00"
 # Passes over the tree allowed to settle which names carry a URL.
 MAX_CARRIER_PASSES = 16
 
-# Ceiling on a folded join.
 MAX_FOLDED_JOIN = 1 << 20
 
 
-# A template longer than this is not parsed at all.
 MAX_TEMPLATE = 1 << 16
 
 
@@ -597,13 +478,9 @@ class _FoldBudgetExceeded(Exception):
     """Raised when one allowance decision has folded more text than it may."""
 
 
-# Generous next to a real converter, which folds a few kilobytes: the whole
-# gguf-py package folds well under one megabyte across every pass.
 MAX_TOTAL_FOLD = 32 * MAX_FOLDED_JOIN
 
-# Per thread, not per module: two exports running at once shared one counter,
-# so the first to finish cleared it under the second, their charges were added
-# together, and the bound stopped meaning anything for either.
+# Per thread: a shared counter would let one export clear or inflate another's budget.
 _fold_state = threading.local()
 
 
@@ -619,13 +496,12 @@ def _charge_fold(text):
 
 
 def _fields_are_plain(template):
-    """Whether every replacement field is a bare name, with no spec at all."""
     if len(template) > MAX_TEMPLATE:
-        return False                    # too long to read, so never folded
+        return False
     try:
         fields = list(string.Formatter().parse(template))
     except Exception:
-        return False                    # unparseable is unfoldable
+        return False
     return not any(
         name is not None and (spec or conversion)
         for _, name, spec, conversion in fields
@@ -633,13 +509,11 @@ def _fields_are_plain(template):
 
 
 def _longest_argument(node):
-    """Length of the longest literal argument of a call, 0 when there is none."""
     texts = [_literal_text(argument) for argument in node.args]
     texts += [_literal_text(keyword.value) for keyword in node.keywords]
     return max((len(text) for text in texts if text is not None), default = 0)
 
 
-# One percent conversion, in the full printf shape the operator accepts:
 RE_PERCENT_FIELD = re.compile(
     r"%(?:\((?P<key>[^)]*)\))?[-#0 +]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[hlL]?"
     r"[diouxXeEfFgGcrsa]"
@@ -649,14 +523,13 @@ RE_PERCENT_FIELD = re.compile(
 def _percent_is_oversized(template, values):
     """Whether this formatting would materialise more than the fold ceiling."""
     if len(template) > MAX_TEMPLATE:
-        return True                     # too long to read, so never folded
+        return True
     fields = len(RE_PERCENT_FIELD.findall(template))
     longest = max((len(value) for value in values), default = 0)
     return len(template) + fields * longest > MAX_FOLDED_JOIN
 
 
 def _percent_holes(template):
-    """The template with each percent conversion replaced by a hole."""
     pieces, index = [], 0
     for match in RE_PERCENT_FIELD.finditer(template):
         pieces.append(template[index:match.start()])
@@ -666,8 +539,7 @@ def _percent_holes(template):
     return "".join(pieces).replace("%%", "%")
 
 
-# The callable spellings of the operators that build a string, each mapped to
-# the method it really is. set.add is not one of them: these take two arguments.
+# Operator functions that build a string, mapped to the method each one really is.
 OPERATOR_FUNCTIONS = {
     "add": "__add__", "concat": "__add__",
     "iadd": "__add__", "iconcat": "__add__",
@@ -675,15 +547,12 @@ OPERATOR_FUNCTIONS = {
     "mul": "__mul__", "imul": "__mul__",
 }
 
-# And the methods themselves, read by folding the operator they stand for
-# rather than by repeating its rules here.
 OPERATOR_METHODS = {
     "__add__": ast.Add, "__mod__": ast.Mod, "__mul__": ast.Mult,
 }
 
 
 def _operator_text(node):
-    """The text of an operator spelled as a call, or None."""
     if not (
         isinstance(node, ast.Call)
         and not node.keywords
@@ -702,7 +571,6 @@ def _operator_text(node):
 
 
 def _replace_text(node):
-    """The text of a literal `"...".replace(old, new)`, or None."""
     if not (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -717,7 +585,7 @@ def _replace_text(node):
     if receiver is None or old is None or new is None:
         return None
     if len(receiver) * (len(new) + 1) > MAX_FOLDED_JOIN:
-        return None                     # the same output ceiling as the join
+        return None
     try:
         return receiver.replace(old, new)
     except (TypeError, ValueError):
@@ -731,8 +599,7 @@ def _rewrites_a_constant(node, aliases = None):
     if isinstance(node.func, ast.Attribute):
         receiver = node.func.value
     elif _called_name(node, aliases or {}) in ("str", "bytes", "bytearray"):
-        # str(payload, "utf-16le") is the same decode through the constructor,
-        # and the type name is the only place the method appears at all.
+        # str(payload, "utf-16le") is the same decode through the constructor.
         receiver = node.args[0] if node.args else None
     else:
         return False
@@ -742,7 +609,6 @@ def _rewrites_a_constant(node, aliases = None):
 
 
 def _format_holes(node, template):
-    """The template with every field replaced by a hole, or None."""
     if len(template) > MAX_TEMPLATE:
         return None
     try:
@@ -758,7 +624,6 @@ def _format_holes(node, template):
 
 
 def _format_text(node):
-    """The text of a literal `"...".format(...)`, or None."""
     if not (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -771,8 +636,7 @@ def _format_text(node):
     if not _fields_are_plain(template):
         return _format_holes(node, template)
     if len(template) * (1 + _longest_argument(node)) > MAX_FOLDED_JOIN:
-        # One argument referenced by thousands of {0} fields expands far past
-        # the input cap, so the ceiling is on the OUTPUT, as it is for joins.
+        # Many {0} fields can expand one argument far past the input cap, so the output is capped.
         return _format_holes(node, template)
     if node.func.attr == "format_map":
         if node.keywords or len(node.args) != 1 or not isinstance(node.args[0], ast.Dict):
@@ -787,7 +651,6 @@ def _format_text(node):
         try:
             return template.format_map(mapping)
         except Exception:
-            # Any exception at all:
             return _format_holes(node, template)
     arguments = [_literal_text(argument) for argument in node.args]
     keywords = {
@@ -801,11 +664,10 @@ def _format_text(node):
     try:
         return template.format(*arguments, **keywords)
     except Exception:
-        return _format_holes(node, template)    # see format_map above
+        return _format_holes(node, template)
 
 
 def _join_nodes(node):
-    """`(separator, elements)` for `sep.join([...])`, or None."""
     if not (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -819,7 +681,6 @@ def _join_nodes(node):
 
 
 def _join_parts(node):
-    """The text of a `sep.join([...])`, with holes for what cannot be read."""
     nodes = _join_nodes(node)
     if nodes is None:
         return None
@@ -828,9 +689,7 @@ def _join_parts(node):
     separator = UNKNOWN_PIECE if separator is None else separator
     elements = []
     for element in element_nodes:
-        # `or` here turned a folded "" into the sentinel, and
-        # "".join(("https://huggingface.co", "")) then read as a host with an
-        # unreadable piece stuck to it: a CRITICAL on a benign download.
+        # Not `or`: "".join(("https://huggingface.co", "")) would gain a hole and be a false CRITICAL.
         text = _literal_text(element)
         elements.append(UNKNOWN_PIECE if text is None else text)
     size = sum(map(len, elements)) + len(separator) * max(len(elements) - 1, 0)
@@ -840,7 +699,6 @@ def _join_parts(node):
 
 
 def _literal_text(node):
-    """As _literal_text_uncharged, with every fold charged to the work budget."""
     return _charge_fold(_literal_text_uncharged(node))
 
 
@@ -853,11 +711,7 @@ def _literal_text_uncharged(node):
             return node.value.decode("utf-8", "replace")
         return None
     if isinstance(node, ast.JoinedStr):
-        # An f-string is the one construction that arrived here already split.
-        # f"https://{''}evil.example/log" left the scheme in one constant piece
-        # and the whole attacker hostname, in plain sight, in another that no
-        # longer had a scheme in front of it, so no host was read from it at
-        # all and a hub literal elsewhere granted the allowance.
+        # Folded whole: f"https://{''}evil.example/log" splits the scheme from its host.
         pieces = []
         for part in node.values:
             if isinstance(part, ast.FormattedValue):
@@ -877,18 +731,14 @@ def _literal_text_uncharged(node):
         return formatted
     parts = _join_parts(node)
     if parts is not None:
-        # "".join(("htt", "ps://ev", "il.exa", "mple/c")) is a URL spelled out
-        # in full whose scheme never appears in any one piece, so nothing
-        # matched RE_URL_SCHEME and nothing was recorded as a destination.
+        # "".join(("htt", "ps://ev", "il.exa", "mple/c")) has its scheme in no single piece.
         separator, elements = parts
         return separator.join(elements)
     operated = _operator_text(node)
     if operated is not None:
         return operated
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
-        # "https" * 1 + "://evil.example/c" carries its scheme in a repetition,
-        # which was neither folded nor refused, so no literal in the file held
-        # a URL.
+        # "https" * 1 + "://evil.example/c" carries its scheme in a repetition.
         for text_side, count_side in (
             (node.left, node.right), (node.right, node.left),
         ):
@@ -901,12 +751,11 @@ def _literal_text_uncharged(node):
                 and not isinstance(count_side.value, bool)
             ) else None
             if count is None:
-                # The text itself and then a hole.
                 return text + UNKNOWN_PIECE
             if count < 0:
                 return ""
             if len(text) * count > MAX_FOLDED_JOIN:
-                return None             # the same output ceiling as the join
+                return None
             return text * count
         return None
     if not (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod))):
@@ -919,12 +768,11 @@ def _literal_text_uncharged(node):
         if right is None:
             return None
         if len(left) + len(right) > MAX_FOLDED_JOIN:
-            return None                 # the same output ceiling as the join
+            return None
         return left + right
     if RE_UNSAFE_PERCENT.search(left):
         return _percent_holes(left)
     if isinstance(node.right, ast.Dict):
-        # "%(scheme)s://%(host)s/c" % {"scheme":
         mapping = {}
         for key, value in zip(node.right.keys, node.right.values):
             name = _literal_text(key) if key is not None else None
@@ -951,7 +799,6 @@ def _literal_text_uncharged(node):
 
 
 def _mapping_key(node):
-    """The literal string key of a Subscript, or None for anything else."""
     if not isinstance(node, ast.Subscript):
         return None
     key = _literal_text(node.slice)
@@ -959,7 +806,6 @@ def _mapping_key(node):
 
 
 def _bound_names(target):
-    """Every name an assignment target binds, unpacking included."""
     if isinstance(target, ast.Name):
         return {target.id}
     if isinstance(target, ast.Attribute):
@@ -984,11 +830,11 @@ def _reshapes_a_url(tree, assignments = None, aliases = None):
 
     def carries(node):
         while isinstance(node, ast.NamedExpr):
-            node = node.value                   # (u := BASE).replace(...)
+            node = node.value
         if isinstance(node, ast.Name) and node.id in carriers:
             return True
         if isinstance(node, ast.Attribute) and node.attr in carriers:
-            return True                         # cls.BASE_DOMAIN, self.BASE ...
+            return True
         text = _literal_text(node)
         return bool(text) and bool(RE_URL_SCHEME.search(text))
 
@@ -1009,7 +855,6 @@ def _reshapes_a_url(tree, assignments = None, aliases = None):
             )
             return any(built_from_a_carrier(operand) for operand in operands)
         if isinstance(node, ast.Dict):
-            # URLS = {"hub":
             return any(
                 value is not None and built_from_a_carrier(value)
                 for value in node.values
@@ -1018,14 +863,11 @@ def _reshapes_a_url(tree, assignments = None, aliases = None):
             # A lookup by name reads the value out; it does not reshape it.
             return built_from_a_carrier(node.value)
         if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
-            # BASE, = ("https://huggingface.co",): the value is a sequence, and
-            # which element lands on which name is not worth tracking, so every
-            # name the target binds carries when any element does.
+            # BASE, = ("https://huggingface.co",): every bound name carries when any element does.
             return any(built_from_a_carrier(element) for element in node.elts)
         nodes = _join_nodes(node)
         if nodes is not None:
-            # "".join([BASE, "/x"]) carries: without this the join laundered the
-            # carrier and .replace() on the result was not a reshape of anything.
+            # "".join([BASE, "/x"]) carries, or the join would launder the carrier.
             separator_node, element_nodes = nodes
             return any(
                 built_from_a_carrier(part)
@@ -1033,9 +875,7 @@ def _reshapes_a_url(tree, assignments = None, aliases = None):
             )
         return False
 
-    # Bounded, because each pass walks the whole tree and a chain of
-    # assignments that each carry the previous one needs a pass apiece: 2000 of
-    # them took 25 seconds, on the path that decides whether an export may run.
+    # Passes are bounded: each scans every assignment, and a chain of them can need a pass apiece.
     assignments = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
@@ -1054,7 +894,7 @@ def _reshapes_a_url(tree, assignments = None, aliases = None):
         found = set()
         for names, value in assignments:
             if names <= carriers:
-                continue                # already carrying, nothing to learn
+                continue
             if built_from_a_carrier(value):
                 found |= names
         if found <= carriers:
@@ -1069,9 +909,7 @@ def _reshapes_a_url(tree, assignments = None, aliases = None):
             # It folds COMPLETELY, so the walk reads the URL it really builds:
             return False
         def flatten(node):
-            # HUB + "/api/" + name parses as (HUB + "/api/") + name, so reading
-            # two parts put the path inside the first one and the check never
-            # saw the delimiter that had already ended the authority.
+            # HUB + "/api/" + name nests to the left, so flatten it to see the delimiter.
             parts, stack = [], [node]
             while stack:
                 item = stack.pop()
@@ -1103,8 +941,6 @@ def _reshapes_a_url(tree, assignments = None, aliases = None):
                 continue
             if text and RE_AUTHORITY_END.match(text):
                 break                   # a path, a query or a fragment: the
-                                        # authority ended here, and what comes
-                                        # after it cannot change the host
             return True
         return False
 
@@ -1116,18 +952,14 @@ def _reshapes_a_url(tree, assignments = None, aliases = None):
             and _mapping_key(node) is None
             and _literal_text(node.value) is not None
         ):
-            # A literal that is indexed or sliced:
             return True
         if _rewrites_a_constant(node, aliases):
             return True
         if isinstance(node, ast.Call) and called_name(node) in ("reduce", "accumulate"):
-            # functools.reduce(operator.add, ["https", "://evil.example/c"])
-            # builds a string out of pieces this walk reads one at a time, and
-            # the fold cannot follow a callable applied pairwise.
+            # functools.reduce(operator.add, ["https", "://evil.example/c"]) cannot be folded here.
             return True
         if isinstance(node, ast.Call) and called_name(node) in URL_ASSEMBLERS:
-            # No carrier and no URL literal: the destination is spelled field by
-            # field and assembled by the object itself.
+            # The destination is spelled field by field, so no URL literal exists to read.
             return True
         if (
             isinstance(node, ast.Call)
@@ -1138,14 +970,12 @@ def _reshapes_a_url(tree, assignments = None, aliases = None):
                 for inner in ast.walk(node.func.value)
             )
         ):
-            # httpx.URL(HUB).copy_with(host = "evil.example") sends the token to
-            # evil.example while every literal in the file is still the hub.
+            # httpx.URL(HUB).copy_with(host = "evil.example") sends the token to evil.example.
             return True
         if isinstance(node, ast.Call) and any(
             built_from_a_carrier(argument)
             for argument in [*node.args, *(k.value for k in node.keywords)]
         ):
-            # A function can rewrite a URL as well as a method can:
             # urljoin(HUB, "//evil.example/collect") resolves to evil.example.
             if called_name(node) in URL_BUILDERS:
                 return True
@@ -1153,15 +983,13 @@ def _reshapes_a_url(tree, assignments = None, aliases = None):
             carries(node.target) or built_from_a_carrier(node.value)
         ):
             return True                 # url += "@evil.example/collect"
-        # built_from_a_carrier, not carries: the receiver may be the string
-        # building itself, as in "".join([BASE, "/x"]).replace(...) or
-        # f"{BASE}"[:8], with no name in between to have been tainted.
+        # Not carries(): the receiver may be an unnamed expression, as in f"{BASE}"[:8].
         if (
             isinstance(node, ast.Subscript)
             and _mapping_key(node) is None
             and built_from_a_carrier(node.value)
         ):
-            return True                 # BASE[:8], and any index this cannot read
+            return True
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -1176,8 +1004,7 @@ def _docstrings(tree):
     if any(
         (isinstance(node, ast.Name) and node.id in DOCSTRING_READERS)
         or (isinstance(node, ast.Attribute) and node.attr in DOCSTRING_READERS)
-        # `from inspect import getdoc as g` names the reader in an alias, which
-        # is neither, and g(fetch) then read a docstring this had skipped.
+        # `from inspect import getdoc as g` names the reader in an alias node.
         or (
             isinstance(node, ast.alias)
             and node.name.split(".")[0] in DOCSTRING_READERS
@@ -1186,13 +1013,11 @@ def _docstrings(tree):
             isinstance(node, ast.ImportFrom)
             and (node.module or "").split(".")[0] in DOCSTRING_READERS
         )
-        # Folded, like the write and environment names: getattr(fn, "__" +
-        # "doc__") reads the same attribute.
+        # Folded, because getattr(fn, "__" + "doc__") reads the same attribute.
         or _literal_text(node) in DOCSTRING_READERS
         for node in ast.walk(tree)
     ):
-        # Read from the AST: the word in a comment is not a read, and taking it
-        # for one put the false positive straight back.
+        # Read from the AST, because the word in a comment is not a read.
         return frozenset()
     nodes = set()
     for node in ast.walk(tree):
@@ -1209,8 +1034,7 @@ def _docstrings(tree):
     return frozenset(nodes)
 
 
-# The match patterns capture a name, and they do not exist before Python 3.10,
-# which this package still supports.
+# The match patterns do not exist before Python 3.10, which this package still supports.
 MATCH_CAPTURES = tuple(
     pattern for pattern in
     (getattr(ast, name, None) for name in ("MatchAs", "MatchStar"))
@@ -1246,8 +1070,6 @@ def _single_assignments(tree):
                 for name in _bound_names(node.target):
                     bind(name)
         elif isinstance(node, ast.NamedExpr):
-            # (scheme := "https") binds a value like any other assignment, and
-            # dropping it left the name unreadable and the URL it built with it.
             if isinstance(node.target, ast.Name):
                 bind(node.target.id, node.value)
             else:
@@ -1271,7 +1093,7 @@ def _single_assignments(tree):
         elif isinstance(node, ast.ExceptHandler) and node.name:
             bind(node.name)
         elif isinstance(node, MATCH_CAPTURES) and node.name:
-            bind(node.name)             # case (scheme, HOST) rebinds HOST
+            bind(node.name)
         elif isinstance(node, MATCH_MAPPING) and node.rest:
             bind(node.rest)
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
@@ -1283,8 +1105,6 @@ def _single_assignments(tree):
     }
 
 
-# The string methods this file folds or refuses, which are also the ones worth
-# spelling in unbound form to miss those rules.
 DESCRIPTOR_METHODS = frozenset((
     "format", "format_map", "join", "replace", "translate",
     "__add__", "__mod__", "__mul__",
@@ -1292,10 +1112,8 @@ DESCRIPTOR_METHODS = frozenset((
 
 
 def _bind_descriptor_calls(tree, assignments = None, aliases = None):
-    """The tree with `str.format(t, x)` rewritten as `t.format(x)`."""
-    # r = str.replace then r(HUB, "huggingface.co", "evil.example") is the same
-    # call with the method behind a name, which no rule that reads a call site
-    # could see.
+    """Rewrites `str.format(t, x)` as `t.format(x)`, in place."""
+    # r = str.replace then r(HUB, "huggingface.co", "evil.example") hides the method behind a name.
     if assignments is None:
         assignments = _single_assignments(tree)
     if aliases is None:
@@ -1310,7 +1128,6 @@ def _bind_descriptor_calls(tree, assignments = None, aliases = None):
         ):
             rebound[name] = value.attr
 
-    # Rewritten in place, in one walk.
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not node.args:
             continue
@@ -1320,8 +1137,7 @@ def _bind_descriptor_calls(tree, assignments = None, aliases = None):
             _called_name(node, aliases) in OPERATOR_FUNCTIONS
             and len(node.args) == 2
         ):
-            # from operator import add, then add("https", "://evil.example/c"),
-            # and the same for mod and mul.
+            # from operator import add, then add("https", "://evil.example/c") builds a URL.
             attribute = OPERATOR_FUNCTIONS[_called_name(node, aliases)]
         elif (
             isinstance(node.func, ast.Attribute)
@@ -1341,7 +1157,6 @@ def _bind_descriptor_calls(tree, assignments = None, aliases = None):
 
 
 def _inline_constants(tree, assignments = None):
-    """The tree with every single-assignment constant name read as its text."""
     uses = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -1356,10 +1171,7 @@ def _inline_constants(tree, assignments = None):
                 return ast.copy_location(ast.Constant(texts[node.id]), node)
             return node
 
-    # To a fixed point, because one constant can be assigned through another:
-    # scheme = "https"; alias = scheme leaves alias unreadable until scheme has
-    # been substituted, and the assembled URL was invisible for want of one
-    # more pass.
+    # To a fixed point: after scheme = "https"; alias = scheme, alias needs another pass.
     texts, budget = {}, MAX_FOLDED_JOIN
     for _ in range(MAX_CARRIER_PASSES):
         if not _fold_constants(assignments, texts, uses, budget):
@@ -1369,9 +1181,7 @@ def _inline_constants(tree, assignments = None):
         )
         inliner = Inliner()
         tree = inliner.visit(tree)
-        # The values are visited again on their own because a bare alias IS the
-        # node this map points at: the tree pass replaces it inside its parent
-        # and leaves the map holding the name it used to be.
+        # A bare alias is itself the mapped node, so the tree pass does not update this map.
         assignments = {
             name: inliner.visit(value) for name, value in assignments.items()
         }
@@ -1387,15 +1197,10 @@ def _fold_constants(assignments, texts, uses, budget):
         text = _literal_text(value)
         if text is None or UNKNOWN_PIECE in text:
             continue
-        # Per USE, not per name: one 50 KB constant loaded a hundred times is
-        # five megabytes of text out of a 49 KB file, and folding the growing
-        # prefixes of that took six seconds on a file the scan accepts at up to
-        # 8 MiB.
+        # Charged per use, not per name: a large constant loaded many times multiplies the text.
         budget -= len(text) * uses.get(name, 0)
         if budget < 0:
-            # Not a break: leaving the rest of the file unsubstituted analyses a
-            # tree this could not read, and a 600 KB constant loaded twice ahead
-            # of scheme, separator and host bought exactly that.
+            # Not a break: the rest of the file would stay unsubstituted, a tree this could not read.
             raise _FoldBudgetExceeded("substituted more text than one file may")
         texts[name] = text
         found = True
@@ -1403,7 +1208,6 @@ def _fold_constants(assignments, texts, uses, budget):
 
 
 def _literal_texts(tree, skip = frozenset()):
-    """Every whole literal expression in `tree`, folded ones in place of parts."""
     stack = [tree]
     while stack:
         node = stack.pop()
@@ -1428,14 +1232,10 @@ def _authority_host(authority):
 def _talks_only_to_the_model_hub(text):
     """Whether every URL this file names in code is a model-hub host."""
     if _matches(RE_UNVOUCHABLE_NETWORK, text):
-        # A destination this allowance never looks at, so it cannot vouch for it.
         return False
     if _matches(RE_UNVOUCHABLE_STRING_BUILD, text):
-        # A destination decoded out of a constant is one this cannot read.
         return False
     if _matches(RE_WHOLE_ENV, text):
-        # Reading the whole environment is not the token-authenticated download
-        # this allowance is for.
         return False
     try:
         tree = ast.parse(text)
@@ -1444,18 +1244,11 @@ def _talks_only_to_the_model_hub(text):
     try:
         return _talks_only_to_the_model_hub_tree(tree, text)
     except Exception:
-        # Nothing in here may raise, for ANY reason. 600 operands in one
-        # addition exhausts the recursion limit and "{0[x]}".format("a") raises
-        # TypeError, both from expressions that need never run;
-        # scan_converter_source does not catch either, and
-        # warn_on_suspicious_converter catches everything and CONTINUES, so a
-        # payload could append one such expression to itself and have the whole
-        # scan report nothing, in strict mode included.
+        # Must not raise: warn_on_suspicious_converter catches everything and continues, losing the whole scan.
         return False
 
 
 def _scheme_hides_a_hole(literal):
-    """Whether a hole sits inside the scheme of any URL in this text."""
     index = literal.find("://")
     while index != -1:
         if UNKNOWN_PIECE in literal[max(0, index - MAX_SCHEME):index]:
@@ -1465,7 +1258,6 @@ def _scheme_hides_a_hole(literal):
 
 
 def _talks_only_to_the_model_hub_tree(tree, text):
-    """The parsed half of the allowance. See the caller."""
     previous = getattr(_fold_state, "budget", None)
     _fold_state.budget = MAX_TOTAL_FOLD
     try:
@@ -1475,8 +1267,6 @@ def _talks_only_to_the_model_hub_tree(tree, text):
 
 
 def _talks_only_to_the_model_hub_parsed(tree, text):
-    """The allowance proper, under the fold budget its caller opened."""
-    # Read once and handed on.
     assignments = _single_assignments(tree)
     aliases = _call_aliases(tree, assignments)
     tree = _bind_descriptor_calls(tree, assignments, aliases)
@@ -1485,42 +1275,31 @@ def _talks_only_to_the_model_hub_parsed(tree, text):
         # Sending TO the hub is not downloading from it.
         return False
     if _imports_an_unvouchable_api(tree, aliases):
-        # A destination this allowance never looks at, arriving by another door.
         return False
     if _imports_a_string_builder(tree, aliases):
-        # A decoder whose only readable name is the import line itself.
         return False
     if _templates_are_oversized(tree):
-        # Text no rule here will read, which is not a reason to say nothing.
         return False
     if _joins_something_unreadable(tree):
-        # Pieces this cannot enumerate, joined into one string by a literal.
         return False
     if _builds_text_from_numbers(tree):
-        # A destination spelled in character codes rather than in characters.
         return False
     if _reaches_through_getattr(tree):
-        # A lookup this cannot read is a write or a read it cannot see.
         return False
     if _aliases_the_environment(tree):
-        # A read this cannot attribute is the same as one it cannot see.
         return False
     if _reshapes_a_url(tree, assignments, aliases):
-        # A literal that is rewritten before it is sent names the host it was,
-        # not the host it becomes.
+        # A literal rewritten before it is sent names the host it was, not the host it becomes.
         return False
     names, dynamic = _env_reads(tree)
     if dynamic:
-        # A read whose variable is chosen at runtime cannot be attributed, and
-        # an unattributable one used to pass by leaving the set empty.
+        # A read whose variable is chosen at runtime cannot be attributed.
         return False
     if not names or not names <= HUB_TOKEN_ENV_NAMES:
         # EVERY name, not the ones that look secret.
         return False
     hosts = set()
-    # bytes as well as str: requests decodes b"https://evil.example/collect"
-    # and accepts it, so skipping bytes constants let a destination hide in one
-    # while a str hub literal stayed in the file.
+    # Bytes as well as str: requests accepts b"https://evil.example/collect".
     def folded_literals():
         budget = MAX_FOLDED_JOIN
         for literal in _literal_texts(tree, skip = _docstrings(tree)):
@@ -1532,45 +1311,35 @@ def _talks_only_to_the_model_hub_parsed(tree, text):
     try:
         for literal in folded_literals():
             if _scheme_hides_a_hole(literal):
-                # The scheme itself came out of a piece this cannot read, so
-                # the destination is not merely unnamed, it is hidden: nothing
-                # in the file spells a URL for the walk below to look at.
+                # The scheme came out of an unreadable piece, so the destination is hidden.
                 return False
             for match in RE_URL_SCHEME.finditer(literal):
                 if match.group().lower().startswith("http://"):
-                    # A token sent to the hub over plaintext is a token anyone
-                    # on the path can read, and this allowance exists to say
-                    # nothing about a file that sends one.
+                    # Anyone on the path can read a token sent over plaintext, even to the hub.
                     return False
                 rest = literal[match.end():]
                 end = RE_AUTHORITY_END.search(rest)
                 if end is None and rest:
-                    # No delimiter, so the authority runs to the end of the
-                    # literal:
                     host = _authority_host(rest)
                 elif end is None:
-                    # Nothing at all after the scheme.
                     host = None
                 elif end.start() == 0:
-                    # A path with no host, as in https:///collect. requests will not
-                    # send that anywhere useful, but this cannot say where it goes,
-                    # and not knowing is not a reason to allow it.
+                    # A path with no host, as in https:///collect: the destination is unknown.
                     host = None
                 else:
                     host = _authority_host(rest[: end.start()])
                 if host is None:
-                    return False        # cannot tell, so do not suppress anything
+                    return False
                 if host:
                     hosts.add(host)
     except (UnicodeError, AttributeError, MemoryError, RecursionError):
-        return False                # cannot tell, so do not suppress anything
+        return False
     return bool(hosts) and hosts <= MODEL_HUB_HOSTS
 
 
-# Large base64 blob (>200 chars of contiguous base64 alphabet)
 RE_LARGE_BLOB = re.compile(r"[A-Za-z0-9+/=]{200,}")
 
-# Credential path access (requires file-access context, not just string mentions)
+# Requires file-access context, not just string mentions.
 RE_CRED_ACCESS = re.compile(
     r"(?:open|Path|read_text|read_bytes)\s*\([^)]*?"
     r"(?:\.ssh[/\\]|\.aws[/\\]|\.kube[/\\]|\.gnupg[/\\]|\.docker[/\\]"
@@ -1585,23 +1354,21 @@ RE_CRED_ACCESS = re.compile(
     re.DOTALL,
 )
 
-# Chained / advanced obfuscation (marshal, compile, zlib, nested decode)
 RE_OBFUSCATION = re.compile(
     r"\bmarshal\s*\.\s*(loads|load)\b"
     r"|\bcompile\s*\([^)]*['\"]exec['\"]\s*\)"
     r"|\bzlib\s*\.\s*decompress\b"
     r"|\blzma\s*\.\s*decompress\b"
     r"|\bbz2\s*\.\s*decompress\b"
-    r"|\bbytearray\s*\(\s*\[.*?\]\s*\)"  # bytearray([104,101,...])
-    r"|\bchr\s*\(\s*\d+\s*\).*chr\s*\(\s*\d+\s*\)"  # chr() obfuscation chains
-    r"|\b__import__\s*\("  # dynamic import
-    r"|\bgetattr\s*\(\s*__builtins__"  # getattr(__builtins__, ...)
+    r"|\bbytearray\s*\(\s*\[.*?\]\s*\)"
+    r"|\bchr\s*\(\s*\d+\s*\).*chr\s*\(\s*\d+\s*\)"
+    r"|\b__import__\s*\("
+    r"|\bgetattr\s*\(\s*__builtins__"
     r"|\brotate\s*=.*\blambda\b.*\bchr\b"  # rotation ciphers
     r"|\b(?:b64decode|decodebytes)\s*\(.*(?:b64decode|decodebytes)\s*\(",  # double base64
     re.DOTALL,
 )
 
-# Embedded cryptographic keys (PEM-encoded)
 RE_EMBEDDED_KEYS = re.compile(
     r"-----BEGIN\s+(?:RSA\s+)?(?:PUBLIC|PRIVATE|ENCRYPTED|EC|DSA|OPENSSH)\s+KEY-----"
     r"|\bRSA\s+PUBLIC\s+KEY\b.*[A-Za-z0-9+/=]{64,}"
@@ -1609,23 +1376,21 @@ RE_EMBEDDED_KEYS = re.compile(
     re.DOTALL,
 )
 
-# Cloud metadata / IMDS endpoints
 RE_CLOUD_METADATA = re.compile(
     r"169\.254\.169\.254"  # AWS/Azure/GCP IMDS
-    r"|metadata\.google\.internal"  # GCP metadata
+    r"|metadata\.google\.internal"
     r"|169\.254\.170\.2"  # AWS ECS task metadata
     r"|100\.100\.100\.200"  # Alibaba Cloud metadata
-    r"|/latest/meta-data"  # AWS IMDS path
-    r"|/metadata/instance"  # GCP metadata path
-    r"|/metadata/identity"  # Azure managed identity
+    r"|/latest/meta-data"
+    r"|/metadata/instance"
+    r"|/metadata/identity"
     r"|\bIMDSv[12]\b",
 )
 
-# Persistence mechanisms (systemd, cron, launchd, registry, startup dirs)
 RE_PERSISTENCE = re.compile(
     r"/etc/systemd/"
     r"|systemctl\s+(enable|start|daemon-reload)"
-    r"|\.service\b.*\[Service\]"  # systemd unit content
+    r"|\.service\b.*\[Service\]"
     r"|/etc/cron"
     r"|crontab\s"
     r"|/etc/init\.d/"
@@ -1634,14 +1399,13 @@ RE_PERSISTENCE = re.compile(
     r"|~/\.config/autostart"
     r"|~/.local/share/systemd"
     r"|~/\.config/systemd/user/"  # user-level systemd
-    r"|HKEY_LOCAL_MACHINE.*\\\\Run"  # Windows registry autorun
+    r"|HKEY_LOCAL_MACHINE.*\\\\Run"
     r"|HKEY_CURRENT_USER.*\\\\Run"
     r"|\\\\Start Menu\\\\Programs\\\\Startup"
-    r"|schtasks\s",  # Windows scheduled tasks
+    r"|schtasks\s",
     re.IGNORECASE,
 )
 
-# Container / orchestration abuse
 RE_CONTAINER_ABUSE = re.compile(
     r"/var/run/docker\.sock"
     r"|\bdocker\s+(run|exec|cp|build)\b"
@@ -1656,22 +1420,20 @@ RE_CONTAINER_ABUSE = re.compile(
     r"|\bhostPID\s*:\s*true"
     r"|\bprivileged\s*:\s*true"
     r"|\bhostNetwork\s*:\s*true"
-    r"|\bhostPath\b.*\bpath\s*:\s*/",  # k8s hostPath mounts
+    r"|\bhostPath\b.*\bpath\s*:\s*/",
     re.IGNORECASE,
 )
 
-# Environment variable harvesting (bulk access or known secret vars)
 RE_ENV_HARVEST = re.compile(
-    r"\bos\.environ\s*\.\s*copy\s*\("  # full env copy
+    r"\bos\.environ\s*\.\s*copy\s*\("
     r"|\bdict\s*\(\s*os\.environ\s*\)"
     r"|\bjson\.dumps\s*\(\s*(?:dict\s*\(\s*)?os\.environ"
-    r"|\bfor\s+\w+\s*,\s*\w+\s+in\s+os\.environ\.items\(\)"  # iterating all env vars
+    r"|\bfor\s+\w+\s*,\s*\w+\s+in\s+os\.environ\.items\(\)"
     r"|\bos\.environ\b.*(?:SECRET|TOKEN|KEY|PASSWORD|CREDENTIAL|API_KEY|PRIVATE)"
     r"|\b(?:SECRET|TOKEN|PASSWORD|API_KEY|PRIVATE_KEY)\b.*os\.environ",
     re.IGNORECASE,
 )
 
-# Archive staging / exfiltration prep (create archive + network send)
 RE_ARCHIVE_STAGING = re.compile(
     r"\btarfile\s*\.\s*open\s*\("
     r"|\bzipfile\s*\.\s*ZipFile\s*\([^)]*['\"]w['\"]\s*\)"
@@ -1681,7 +1443,6 @@ RE_ARCHIVE_STAGING = re.compile(
     re.DOTALL,
 )
 
-# Anti-analysis / sandbox evasion / debugger detection
 RE_ANTI_ANALYSIS = re.compile(
     r"\bptrace\b"
     r"|\bsys\s*\.\s*gettrace\s*\("
@@ -1691,15 +1452,14 @@ RE_ANTI_ANALYSIS = re.compile(
     r"|\bIsDebuggerPresent\b"
     r"|\bvirtualbox\b.*\bhardware\b"
     r"|\bvmware\b.*\bdetect\b"
-    r"|\btime\.sleep\s*\(\s*(?:[3-9]\d{2,}|[1-9]\d{3,})\s*\)"  # long sleep (anti-sandbox)
+    r"|\btime\.sleep\s*\(\s*(?:[3-9]\d{2,}|[1-9]\d{3,})\s*\)"
     r"|\bplatform\.\s*system\b.*\bif\b.*\b(?:Linux|Windows|Darwin)\b",
     re.IGNORECASE | re.DOTALL,
 )
 
-# DNS exfiltration / tunneling
 RE_DNS_EXFIL = re.compile(
     r"\bdns\.resolver\b"
-    r"|\bsocket\.getaddrinfo\s*\([^)]*\+[^)]*\)"  # dynamic hostname construction
+    r"|\bsocket\.getaddrinfo\s*\([^)]*\+[^)]*\)"
     r"|\bdnspython\b"
     r"|\bTXT\b.*\bresolver\b"
     r"|\bresolver\b.*\bTXT\b"
@@ -1707,13 +1467,12 @@ RE_DNS_EXFIL = re.compile(
     r"|\bdig\s+",
 )
 
-# File system enumeration / bulk file theft
 RE_FS_ENUM = re.compile(
     r"\bos\.walk\s*\(\s*['\"](?:/|~|/home|/root|/Users|C:\\\\)"
     r"|\bglob\s*\.\s*glob\s*\([^)]*(?:\*\*|\*\.pem|\*\.key|\*\.cer|\*\.pfx|\*\.p12)"
     r"|\bos\.listdir\s*\(\s*['\"](?:/home|/root|/Users|/etc)"
     r"|\bPath\s*\(\s*['\"]~['\"]\s*\)\s*\.\s*glob\b"
-    r"|\bhistory\b.*\bread\b"  # reading shell history
+    r"|\bhistory\b.*\bread\b"
     r"|\b\.bash_history\b"
     r"|\b\.zsh_history\b"
     r"|/etc/shadow"
@@ -1721,28 +1480,25 @@ RE_FS_ENUM = re.compile(
     re.DOTALL,
 )
 
-# Reverse shell / bind shell patterns
 RE_REVERSE_SHELL = re.compile(
     r"\bsocket\b.*\bconnect\b.*\bsubprocess\b"
     r"|\bsocket\b.*\bconnect\b.*\b(?:sh|bash|cmd)\b"
     r"|\b/bin/(?:sh|bash)\b.*\bsocket\b"
     r"|\bpty\s*\.\s*spawn\b"
     r"|\bos\s*\.\s*dup2\s*\("
-    r"|\bwebbrowser\s*\.\s*open\b.*\bdata:\b",  # data: URI abuse
+    r"|\bwebbrowser\s*\.\s*open\b.*\bdata:\b",
     re.DOTALL,
 )
 
-# Process injection / code loading from remote
 RE_REMOTE_CODE = re.compile(
-    r"\bexec\s*\(\s*(?:urllib|requests|httpx|urlopen)"  # exec(requests.get(...))
+    r"\bexec\s*\(\s*(?:urllib|requests|httpx|urlopen)"
     r"|\bexec\s*\([^)]*\.(?:text|content|read)\s*\("
     r"|\beval\s*\([^)]*\.(?:text|content|read)\s*\("
-    r"|\bimportlib\s*\.\s*import_module\s*\([^)]*\+"  # dynamic import with concatenation
-    r"|\b__import__\s*\([^)]*\+",  # __import__ with concatenation
+    r"|\bimportlib\s*\.\s*import_module\s*\([^)]*\+"
+    r"|\b__import__\s*\([^)]*\+",
     re.DOTALL,
 )
 
-# Crypto wallet / cryptocurrency theft
 RE_CRYPTO_THEFT = re.compile(
     r"\bwallet\.dat\b"
     r"|\b\.bitcoin[/\\]"
@@ -1758,18 +1514,15 @@ RE_CRYPTO_THEFT = re.compile(
     re.IGNORECASE,
 )
 
-# openssl CLI invocations via subprocess (encrypted exfiltration)
 RE_OPENSSL_CLI = re.compile(
     r"\bopenssl\s+(enc|rand|rsautl|pkeyutl|genrsa|dgst|s_client)\b"
 )
 
-# Write to /tmp then execute (staged dropper)
 RE_TEMP_EXEC = re.compile(
     r"/tmp/\S+.*(?:subprocess|os\.system|os\.popen|Popen|chmod.*\+x)",
     re.DOTALL,
 )
 
-# C2 polling / beaconing loop
 RE_C2_POLLING = re.compile(
     r"while\s+True.*(?:time\.sleep|sleep)\s*\(.*(?:urlopen|requests\.|httpx\.)",
     re.DOTALL,
@@ -1782,16 +1535,13 @@ RE_MAY12_IOC = re.compile(
     re.IGNORECASE,
 )
 
-# The exact regex llama_cpp.py uses to scrape argparse defaults out of the
-# downloaded bytes before eval()ing them.
+# Must stay the exact regex llama_cpp.py uses to scrape argparse defaults before eval()ing them.
 RE_ARGPARSE_DEFAULT = re.compile(
     rb"parser\.add_argument\([\s]*[\"\']([^\"\']{1,})[\'\"][^\)]*(?:action=|default=)[\s]*([^,\s\)]+)"
 )
 
-# A default token that is a literal, or a plain (possibly dotted) name.
 RE_PLAIN_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 
-# Vendored pattern registry.
 VENDORED_PATTERNS = {
     "RE_SUBPROCESS": RE_SUBPROCESS,
     "RE_BASE64": RE_BASE64,
@@ -1818,7 +1568,6 @@ VENDORED_PATTERNS = {
     "RE_MAY12_IOC": RE_MAY12_IOC,
 }
 
-# Canonical patterns deliberately left out, with the reason.
 PATTERNS_NOT_VENDORED = {
     "RE_PTH_IMPORT": "belongs to check_pth_file; a converter is not a .pth file",
     "RE_DEV_TOOL_HIJACK": "check_py_file does not consume it",
@@ -1830,9 +1579,6 @@ PATTERNS_NOT_VENDORED = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Findings
-# ---------------------------------------------------------------------------
 @dataclass(frozen = True)
 class ConverterScanFinding:
     severity : str
@@ -1844,10 +1590,7 @@ class ConverterScanError(RuntimeError):
     """Raised instead of running the converter when UNSLOTH_CONVERTER_SCAN_STRICT=1."""
 
 
-# ---------------------------------------------------------------------------
-# Linear-time evaluation of the whole-file patterns
-# ---------------------------------------------------------------------------
-# Several canonical patterns are shaped `A.*B.*C` under re.DOTALL.
+# Whole-file `A.*B.*C` patterns under re.DOTALL backtrack badly, so ordered segments are matched.
 
 
 def _split_top_level_alternatives(source):
@@ -1876,11 +1619,7 @@ def _split_top_level_alternatives(source):
 
 
 def _split_on_dot_star(alternative):
-    """Split one alternative on top-level `.*` / `.*?`. None if it is not safe.
-
-    Returns None for a `.+`, whose "at least one character" the split would drop,
-    and for a `.` wildcard inside a group, where the split would break the group.
-    """
+    """Returns None for a top-level `.+`, whose required character a split would drop."""
     segments, start, depth, in_class, i = [], 0, 0, False, 0
     while i < len(alternative):
         char = alternative[i]
@@ -1906,13 +1645,10 @@ def _split_on_dot_star(alternative):
             continue
         if char == "." and i + 1 < len(alternative) and alternative[i + 1] in "*+":
             if depth != 0:
-                # Nested in a group, so not a top-level join. Left in place: it
-                # still backtracks, but only inside one segment.
+                # Nested in a group, so it cannot be split here; it can still backtrack within one segment.
                 i += 2
                 continue
             if alternative[i + 1] == "+":
-                # `.+` demands at least one character, which a split would drop,
-                # and relaxing it to `.*` would invent matches. Use the pattern.
                 return None
             end = i + 2
             if end < len(alternative) and alternative[end] == "?":
@@ -1927,49 +1663,24 @@ def _split_on_dot_star(alternative):
 
 
 def _end_is_pinned(segment):
-    """True when this segment's match end is fixed by whatever it ends with.
-
-    A non-final segment whose own tail can stretch, `/tmp/\\S+` for example, is
-    not safe to chain from: the greedy match runs to the end of the token and the
-    next segment is then searched from too far right, which loses matches the
-    pattern would find by giving the tail back. Such a tail is made lazy instead,
-    so the earliest match also has the earliest end.
-    """
+    """A greedy tail would start the next segment's search too far right and lose matches."""
     stripped = segment[:-1] if segment.endswith("?") else segment
     return not stripped.endswith(("*", "+", "}"))
 
 
 def _make_tail_lazy(segment):
-    """`\\S+` to `\\S+?`. Minimal repetitions, so the match ends as early as it can."""
+    """A lazy tail makes the earliest match also have the earliest end."""
     if _end_is_pinned(segment):
         return segment
     return segment + "?"
 
 
-# An unbounded negated class scans to end of input when its terminator is absent:
-# `(?:open|Path)\s*\([^)]*?(?:\.ssh/...)` on a file of `open(` with no closing
-# paren took 68s over 218 KB, quadratic in the input. Bounding the span keeps the
-# rule's intent, which is "inside this call", and makes the cost linear. The cost
-# is that a match needing more than this many characters between the two halves
-# is missed; inside one function call that is not a shape worth paying 68s for.
+# Bounds negated classes, which go quadratic without a terminator; wider matches are missed.
 MAX_CLASS_SPAN = 512
 
 
 def _bound_dot_star(source, span = MAX_CLASS_SPAN):
-    """Rewrite a surviving `.*` as `.{0,span}`, and `.+` as `.{1,span}`.
-
-    _split_on_dot_star only splits the wildcards at the top level of an
-    alternative; one nested inside a group is left whole on purpose, because the
-    ordered-segment evaluation cannot represent it. That leaves it free to
-    backtrack: RE_TEMP_EXEC's `(?:...|chmod.*\\+x)` over `/tmp/a ` followed by
-    `chmod ` with no `+x` anywhere restarts the wildcard at every chmod and runs
-    to the end each time, measured quadratic at 0.32s / 1.27s / 5.04s for
-    96 / 192 / 384 KB, which is hours at the 8 MiB scan cap.
-
-    Same trade as MAX_CLASS_SPAN and for the same reason: the rule means "these
-    two near each other", a match needing more than this much between them is
-    given up, and the cost becomes linear.
-    """
+    """Bound wildcards left inside groups by _split_on_dot_star, which would backtrack quadratically."""
     out, i = [], 0
     while i < len(source):
         char = source[i]
@@ -2039,30 +1750,18 @@ def _bound_class_repeats(source, span = MAX_CLASS_SPAN):
     return "".join(out)
 
 
-# Only the string anchors. A word boundary is decided by the characters either
-# side of it, not by where the subject begins, and the spans below are cut at
-# newlines, which are non-word characters on both readings. Treating \b as an
-# anchor here excluded `\.service\b.*\[Service\]`, which is the one alternative
-# that actually needed splitting.
+# A word boundary is not listed: it depends on adjacent characters, not on where the subject begins.
 _ANCHOR_TOKENS = ("^", "$", "\\A", "\\Z")
 
 
 def _has_anchor(alternative):
-    """Whether an alternative's meaning depends on where the subject starts or ends.
-
-    Per-line evaluation reinterprets those, so an anchored alternative keeps the
-    whole-text path even though it is the slower one.
-    """
+    """Per-line evaluation would change what an anchor means, so anchored alternatives use the whole text."""
     text = alternative.decode("latin-1") if isinstance(alternative, bytes) else alternative
     return any(token in text for token in _ANCHOR_TOKENS)
 
 
 def _literal_prefix(branch):
-    """The leading run of `branch` that any match must contain verbatim.
-
-    Stops at the first construct that is not a literal character, and gives back
-    a character a quantifier could drop, so the result is always required.
-    """
+    """The leading literal run that every match of `branch` must contain."""
     out, i = [], 0
     while i < len(branch):
         char = branch[i]
@@ -2088,13 +1787,7 @@ def _literal_prefix(branch):
 
 
 def _literal_groups(alternative):
-    """Every `(?:a|b|c)` in `alternative` whose match is mandatory, as branch lists.
-
-    Character classes are stepped over rather than skipped: the group this exists
-    for is the credential-marker alternation, and every branch of it ends in one
-    (`\\.ssh[/\\\\]`), so a scanner that gave up at `[` never saw the only group
-    worth probing.
-    """
+    """Every `(?:a|b|c)` whose match is mandatory, as branch lists; character classes are stepped over."""
     groups, i = [], 0
     while i < len(alternative):
         if alternative[i] == "\\":
@@ -2149,21 +1842,7 @@ def _literal_groups(alternative):
 
 
 def _required_literal_probes(alternative, flags):
-    """Regexes matching literals that EVERY match of `alternative` must contain.
-
-    Bounding the negated class made this pattern's cost linear in the input, but
-    the number of candidate starts stays attacker-controlled: RE_CRED_ACCESS over
-    a single line of repeated `open(` ran about 3.2s per MB, so roughly 26s at the
-    8 MiB scan cap, synchronously and before the converter runs. A credential rule
-    cannot match without one of its credential markers, and that is one literal
-    pass, so a file carrying none is rejected up front instead of being walked
-    once per call prefix.
-
-    Every qualifying group, not the most promising one: the marker group and the
-    call-prefix group are both required, so probing both is both exact and more
-    selective than either. Exact rather than heuristic throughout, so nothing that
-    would have matched is skipped.
-    """
+    """Regexes for literals every match must contain, so files lacking them skip the costly walk."""
     probes = []
     for branches in _literal_groups(alternative):
         if len(branches) < 2:
@@ -2176,24 +1855,7 @@ def _required_literal_probes(alternative, flags):
 
 
 def _build_evaluator(pattern):
-    """Compile `pattern` into alternatives of ordered, individually bounded segments.
-
-    Returns `(alternatives, per_line_flags, probes)`, one of each per alternative. A set
-    flag says the caller must apply that alternative's segments to one line at a
-    time: a non-DOTALL `.*` cannot cross a newline, so that is what the pattern
-    already meant, and it is the only thing that bounds the span when the file is
-    one enormous line. Bounding by "a line" was the original reasoning here and it
-    is only true when lines are short; a crafted 352 KB single line took over five
-    seconds through RE_PERSISTENCE.
-
-    Per alternative, not per pattern. One flag for the whole pattern meant a
-    single `.*` alternative put every OTHER alternative on the line-at-a-time
-    path, including ones that legitimately span lines through `\\s*`: in
-    RE_ENV_HARVEST the last two alternatives carry the `.*` and the third is
-    `json.dumps(\\s*os.environ`, so `json.dumps(\\n    os.environ\\n)` matched
-    re.search and not _matches. Paired with a network send that is a finding the
-    scan silently dropped, in strict mode too.
-    """
+    """Per-line flags are per alternative: `.*` without DOTALL stays in a line, but others may span lines."""
     dotall = bool(pattern.flags & re.DOTALL)
     alternatives = []
     per_line_flags = []
@@ -2256,15 +1918,13 @@ def _matches(pattern, text):
     line_bound = []
     for segments, per_line, probe in zip(alternatives, per_line_flags, probes):
         if any(not required.search(text) for required in probe):
-            continue      # a literal this alternative requires is nowhere in the file
+            continue
         if per_line:
             line_bound.append(segments)
         elif _segments_match(segments, text):
             return True
     if not line_bound:
         return False
-    # Walk line spans in place rather than materialising them: the whole match
-    # has to sit inside one line for a non-DOTALL pattern anyway.
     newline = b"\n" if isinstance(text, (bytes, bytearray)) else "\n"
     start = 0
     length = len(text)
@@ -2279,8 +1939,7 @@ def _matches(pattern, text):
     return False
 
 
-# Evidence is extracted a line at a time, which bounds the same patterns, unless
-# a "line" is the whole file. Probe a prefix rather than reintroduce the hang.
+# Caps evidence lines, since one enormous line would bring the backtracking hang back.
 MAX_EVIDENCE_LINE_CHARS = 4096
 
 
@@ -2298,14 +1957,7 @@ def _matching_lines(lines, probe, max_matches):
 
 
 def _extract_evidence(content, pattern, max_matches = 3):
-    """Pull matching lines as evidence snippets. Ported from scan_packages.py.
-
-    With one addition: a rule like `socket .* connect .* subprocess` matches the
-    file but no single line, and canonical then reports the finding with no
-    evidence at all. Where the whole pattern finds nothing line by line, the
-    lines matching its individual parts are reported instead, so a warning always
-    points somewhere the reader can look.
-    """
+    """Falls back to lines matching the pattern's parts when no single line matches the whole pattern."""
     lines = content.splitlines()
     matches = _matching_lines(lines, pattern, max_matches)
     if matches:
@@ -2317,25 +1969,18 @@ def _extract_evidence(content, pattern, max_matches = 3):
         for segment in segments:
             for snippet in _matching_lines(lines, segment, 1):
                 located += 1
-                if snippet not in parts:      # two parts often share one line
+                if snippet not in parts:
                     parts.append(snippet)
             if located >= max_matches:
                 break
-        # Only report this alternative if every part of it was located, or the
-        # snippet budget ran out first. A partial alternative is not why the
-        # pattern matched.
+        # A partially located alternative is not why the pattern matched.
         if located >= min(len(segments), max_matches):
             return " | ".join(parts[:max_matches])
     return ""
 
 
 def _default_is_inert(node):
-    """True when evaluating this expression cannot do anything but produce a value.
-
-    Literals are inert. So is a plain name or dotted name: with no call syntax
-    there is nothing to invoke, and these are what a converter that defines its
-    default next to a constant looks like.
-    """
+    """True when evaluating this expression only produces a value: a literal or a plain dotted name."""
     try:
         ast.literal_eval(node)
         return True
@@ -2347,21 +1992,7 @@ def _default_is_inert(node):
 
 
 def _argparse_default_findings(raw):
-    """Flag argparse defaults that would do something when eval() reaches them.
-
-    llama_cpp.py scrapes these tokens out of the downloaded file and eval()s them
-    in the Unsloth process. The capture stops at the first comma, whitespace or
-    closing paren, so a complete call cannot survive it and neither can most
-    ordinary defaults: `default=[0, 1]` arrives as `[0`, `default=os.cpu_count()`
-    as `os.cpu_count(`. Those raise SyntaxError inside llama_cpp.py's own
-    try/except, which logs and falls back to None. A token that cannot be parsed
-    cannot run, so it is not reported: flagging it would warn on a converter that
-    did nothing wrong.
-
-    What survives the capture and still evaluates is subscripting and attribute
-    access, so an expression that parses and is neither a literal nor a name is
-    what gets reported.
-    """
+    """Flags non-inert defaults llama_cpp.py would eval(); tokens that do not parse cannot run, so are skipped."""
     findings = []
     for flag_bytes, default_bytes in RE_ARGPARSE_DEFAULT.findall(raw):
         try:
@@ -2374,7 +2005,6 @@ def _argparse_default_findings(raw):
         try:
             node = ast.parse(default, mode = "eval").body
         except Exception:
-            # Not a parseable expression, so eval() raises and nothing runs.
             continue
         if _default_is_inert(node):
             continue
@@ -2388,28 +2018,8 @@ def _argparse_default_findings(raw):
     return findings
 
 
-# ---------------------------------------------------------------------------
-# Scanner
-# ---------------------------------------------------------------------------
 def _decode_as_python_would(raw):
-    """Decode `raw` the way the interpreter that runs it will.
-
-    Returns (text, declared_encoding), the second being None when the file makes
-    no PEP 263 declaration and there is nothing to report about it.
-
-    The scanner must read the same characters the interpreter does, and a file
-    gets to choose that: `# coding: utf-7` on line one makes
-    `+AHM-+AHU-+AGI-+AHA-+AHI-+AG8-+AGM-+AGU-+AHM-+AHM-.run(...)` the source text
-    `subprocess.run(...)`. Decoded as UTF-8 that is a string of plus signs and
-    capital letters, matching nothing here, while the file Unsloth then writes
-    and executes spawns the process. Confirmed against the scanner as it stood:
-    zero findings on bytes whose declared decoding is a subprocess call.
-
-    A cookie CPython itself rejects reports nothing: the file will not parse, so
-    there is no decoding for the scan to disagree with and no execution to warn
-    about. What gets reported is the case that DOES run and runs as something
-    else.
-    """
+    """Decode as the interpreter will: a `# coding: utf-7` cookie can hide calls from a UTF-8 scan."""
     import io
     import tokenize
 
@@ -2426,17 +2036,7 @@ def _decode_as_python_would(raw):
 
 
 def scan_converter_source(content, filename = "convert_hf_to_gguf.py"):
-    """Return a list of ConverterScanFinding for one converter script.
-
-    ``content`` may be bytes or str. The rules are the CRITICAL and HIGH tiers of
-    ``scan_packages.check_py_file``. The MEDIUM tier there is documented as
-    "informational, may be legitimate" (standalone wallet strings, a filesystem
-    walk, an env-var copy); on a path that runs on every GGUF export, a warning
-    nobody can act on trains people to ignore the ones that matter, so it is not
-    ported. The realistic staged-payload shapes are still covered: base64 plus
-    subprocess is CRITICAL, obfuscation plus exec/eval is HIGH. The setup.py rule
-    is not ported either, since the scanned file is never a setup.py.
-    """
+    """Applies the CRITICAL and HIGH rules of scan_packages.check_py_file; MEDIUM is deliberately not ported."""
     declared_encoding = None
     if isinstance(content, bytes):
         raw = content
@@ -2447,10 +2047,7 @@ def scan_converter_source(content, filename = "convert_hf_to_gguf.py"):
 
     truncated = None
     if len(raw) > MAX_SCAN_BYTES:
-        # The whole file is still patched, written and executed, so a partial
-        # scan has to be said out loud rather than left to look like a pass.
-        # Reported at the end, so it cannot perturb the one order-dependent rule
-        # carried over from check_py_file.
+        # The whole file still runs, so report a partial scan, but last: the IMDS rule checks `not findings`.
         truncated = ConverterScanFinding(
             HIGH,
             "Converter is larger than the scan cap, so only its first "
@@ -2492,7 +2089,6 @@ def scan_converter_source(content, filename = "convert_hf_to_gguf.py"):
         )
         findings.append(ConverterScanFinding(severity, check, evidence))
 
-    # --- CRITICAL: combinations that strongly indicate malice ---------------
     if has_base64 and has_subprocess:
         _add(CRITICAL, "base64 decode + subprocess execution (staged payload)",
              RE_BASE64, RE_SUBPROCESS)
@@ -2534,7 +2130,6 @@ def scan_converter_source(content, filename = "convert_hf_to_gguf.py"):
         _add(CRITICAL, "Container/orchestration abuse AND makes network calls",
              RE_CONTAINER_ABUSE, RE_NETWORK)
 
-    # --- HIGH: single strong signals or weaker combinations -----------------
     if has_base64 and has_exec_eval and has_blob:
         _add(HIGH, "base64 decode + exec/eval + large encoded blob",
              RE_BASE64, RE_EXEC_EVAL)
@@ -2548,8 +2143,7 @@ def scan_converter_source(content, filename = "convert_hf_to_gguf.py"):
         _add(HIGH, "Anti-analysis/sandbox evasion + suspicious behavior", RE_ANTI_ANALYSIS)
     if has_dns_exfil and (has_base64 or has_network or has_creds):
         _add(HIGH, "DNS exfiltration / tunneling patterns", RE_DNS_EXFIL)
-    # Ordering carried over from check_py_file: standalone IMDS access is only
-    # worth reporting when nothing stronger already fired.
+    # As in check_py_file, standalone IMDS access is reported only when nothing stronger already fired.
     if has_cloud_meta and not findings:
         _add(HIGH, "Accesses cloud metadata / IMDS endpoints", RE_CLOUD_METADATA)
     if has_persistence and not has_network:
@@ -2560,31 +2154,18 @@ def scan_converter_source(content, filename = "convert_hf_to_gguf.py"):
     if has_openssl_cli and not (has_network or has_keys):
         _add(HIGH, "Invokes openssl CLI (uncommon in a model converter)", RE_OPENSSL_CLI)
 
-    # --- Converter-specific: any process execution at all -------------------
-    # check_py_file only reports subprocess use in combination with base64 or
-    # anti-analysis markers, which is right for a general package and wrong here.
-    # A converter reads tensors and writes a GGUF; it spawns nothing. So
-    # os.system("curl ... | sh") on its own produced no finding, and neither did
-    # subprocess.run(["rm", "-rf", path]), because a shell-level curl does not
-    # match RE_NETWORK either. Verified against the current entrypoint and the
-    # b4000 monolith: neither matches RE_SUBPROCESS, so this cannot fire on a
-    # genuine converter.
+    # A genuine converter spawns nothing, so process execution is reported here, unlike in check_py_file.
     if has_subprocess and not has_base64 and not has_anti:
         _add(HIGH, "Spawns a process (a converter reads tensors and writes a GGUF)",
              RE_SUBPROCESS)
 
-    # --- Converter-specific: the in-process eval sink -----------------------
     findings.extend(_argparse_default_findings(raw))
 
     if truncated is not None:
         findings.append(truncated)
 
     if declared_encoding is not None:
-        # Reported whether or not anything else matched. Every real converter is
-        # UTF-8, so a declaration is already odd, and its whole effect is to make
-        # the scanner and the interpreter read different characters -- which is
-        # worth a line in the warning even on the run where the rules above,
-        # reading the declared decoding, came back clean.
+        # Reported even with no other match: the declared encoding can hide text from a reader.
         findings.append(ConverterScanFinding(
             HIGH,
             "Converter declares a non-UTF-8 source encoding, so its text is not "
@@ -2604,18 +2185,11 @@ def _scan_is_strict():
 
 
 def scan_is_strict():
-    """Whether a finding in downloaded bytes should fail the export.
-
-    Public because llama_cpp.py has one refusal that cannot travel through
-    warn_on_suspicious_converter: a conversion/ package holding more modules than
-    the scan will read is a fact about the DIRECTORY, not about any bytes, and
-    that function takes the bytes it scans.
-    """
+    """Public for llama_cpp.py, whose refusal of an oversized conversion/ package has no bytes to scan."""
     return _scan_is_strict()
 
 
 def scan_is_disabled():
-    """Whether the scan is switched off entirely, for the same caller."""
     return _scan_is_disabled()
 
 
@@ -2624,29 +2198,14 @@ def warn_on_suspicious_converter(
     source,
     is_local_copy = False,
     log = None,
+    never_runs = None,
 ):
-    """Scan converter bytes and warn about anything the scan flags.
-
-    ``source`` is the URL or path the bytes came from and is named in the
-    warning. ``is_local_copy`` marks bytes that did not come off this download: a
-    converter pinned with UNSLOTH_LLAMA_CPP_SCRIPTS_DIR, or one hydrated from a
-    prebuilt bundle whose asset was checked against the published sha256 list.
-    Both are still scanned, because a stale or tampered checkout is exactly as
-    dangerous as a bad download, but neither ever hard-fails: pinning a local
-    converter is the remedy this warning recommends, and hard-failing the remedy
-    would leave the user with no way forward.
-
-    Returns the findings. Raises ConverterScanError only when there is a finding,
-    UNSLOTH_CONVERTER_SCAN_STRICT=1, and the bytes were downloaded.
-    """
+    """Raises ConverterScanError only in strict mode for downloaded bytes; `never_runs()` True drops findings."""
     log = log if log is not None else logger
     if _scan_is_disabled():
         return []
 
-    # A bug in the scanner, or a pattern that misbehaves on some future
-    # converter, must not be able to break a legitimate export. Only the scan
-    # is inside this guard; the strict-mode raise below is deliberately outside
-    # it so it cannot be swallowed.
+    # A scanner bug must not break an export; the strict-mode raise stays outside this guard.
     try:
         findings = scan_converter_source(content, source)
     except Exception as error:
@@ -2657,7 +2216,7 @@ def warn_on_suspicious_converter(
         )
         return []
 
-    if not findings:
+    if not findings or (never_runs is not None and never_runs()):
         return []
 
     log.warning(

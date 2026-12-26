@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import pytest
 import torch
 import torch._dynamo.testing
@@ -70,7 +57,6 @@ def test_mask_detection():
     assert not _is_causal_right_pad_mask(hole, seq, seq)
     assert not _is_causal_right_pad_mask(mask.float(), seq, seq)
     assert not _is_causal_right_pad_mask(mask[:, :, -1:], 1, seq)
-    # A stamped verdict does not outlive an explicit invalidation or an optimizer step.
     from unsloth_zoo.cpu import ops
     assert _is_causal_right_pad_mask(mask, seq, seq)
     mask[0, 0, 5, 3] = False
@@ -79,7 +65,7 @@ def test_mask_detection():
 
 
 def test_mask_verdict_is_not_keyed_on_version_or_identity(mapping, monkeypatch):
-    # R: no per-forward cache keyed on _version / identity. One check per mask per epoch.
+    # No per-forward cache keyed on _version or identity: one check per mask per epoch.
     from unsloth_zoo.cpu import ops
     seq = 600
     mask, _ = _mask([600, 571], seq)
@@ -88,14 +74,13 @@ def test_mask_verdict_is_not_keyed_on_version_or_identity(mapping, monkeypatch):
     monkeypatch.setattr(torch, "equal", lambda a, b: checks.append(1) or real_equal(a, b))
     assert ops._is_causal_right_pad_mask(mask, seq, seq)
     n = len(checks)
-    mask.mul_(True)  # bumps _version, same contents: a later layer of the same forward
+    mask.mul_(True)  # bumps _version with the same contents, as within one forward
     for _ in range(3):
         assert ops._is_causal_right_pad_mask(mask, seq, seq)
     assert len(checks) == n
     ops.invalidate_causal_pad_verdicts()
     assert ops._is_causal_right_pad_mask(mask, seq, seq)
     assert len(checks) == 2 * n
-    # An optimizer step (the next batch) also rechecks.
     assert ops.patch_cpu_sdpa_causal_right_pad() is True
     torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr = 0.0).step()
     assert ops._is_causal_right_pad_mask(mask, seq, seq)
@@ -133,7 +118,7 @@ def test_same_attention_on_real_tokens(mapping, dtype):
     assert ops.SDPA_CAUSAL_PAD_ENGAGED[0] == 1
     (o0, dq0, dk0, dv0), (o1, dq1, dk1, dv1) = outs
     assert torch.equal(o0, o1) and torch.equal(dq0 * valid[:, None, :, None], dq1 * valid[:, None, :, None])
-    # dK/dV sum the same terms in another order: compare relative error at rounding level.
+    # dK/dV sum the same terms in another order, so compare relative error.
     tol = 1e-6 if dtype == torch.float32 else 1e-2
     for a, b in ((dk0, dk1), (dv0, dv1)):
         assert float((a.float() - b.float()).abs().max() / a.float().abs().max()) < tol
@@ -231,8 +216,6 @@ def test_inference_mode_mask(mapping):
 
 
 def test_mask_detection_checks_in_bounded_stripes(monkeypatch):
-    """Masks above the whole-mask limit: every bit is still compared in batch-aware query-row stripes, and no op allocates a (batch x) length x length
-    temporary (bytes of each new tensor)."""
     from torch.utils._python_dispatch import TorchDispatchMode
     from unsloth_zoo.cpu import ops
     seq = 600
@@ -252,10 +235,10 @@ def test_mask_detection_checks_in_bounded_stripes(monkeypatch):
             inputs = {t.untyped_storage().data_ptr() for t in torch.utils._pytree.tree_leaves((args, kwargs))
                       if isinstance(t, torch.Tensor)}
             for t in torch.utils._pytree.tree_leaves(out):
-                if isinstance(t, torch.Tensor) and t.untyped_storage().data_ptr() not in inputs:  # a new allocation
+                if isinstance(t, torch.Tensor) and t.untyped_storage().data_ptr() not in inputs:
                     largest[0] = max(largest[0], t.untyped_storage().nbytes())
             return out
     monkeypatch.setattr(ops, "_MASK_CHECK_ELEMENTS", 1 << 12, raising = False)
     with Track():
         assert ops._is_causal_right_pad_mask(mask, seq, seq)
-    assert largest[0] <= 1 << 13, largest[0]  # index vectors and one stripe; the mask itself is 703 KB
+    assert largest[0] <= 1 << 13, largest[0]  # index vectors and one stripe

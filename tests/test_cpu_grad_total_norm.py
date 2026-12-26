@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU grad clipping: large float32 gradients get an accurate row-wise total norm; everything else is torch's."""
 
 import pytest
 import torch
@@ -40,7 +25,7 @@ def patched(monkeypatch):
 
 def _grads(seed = 0):
     g = torch.Generator().manual_seed(seed)
-    # one big tensor (the embedding-like case) plus small ones that stay on torch's path
+    # the big tensor takes the patched path, the small ones stay on torch's
     return [torch.randn(4096, 1024, generator = g) * 1e-3, torch.randn(1024, generator = g), torch.randn(64, 32, generator = g)]
 
 
@@ -56,12 +41,12 @@ def test_installs_and_is_idempotent(patched):
 
 def test_large_float32_norm_is_accurate(patched):
     g = torch.Generator().manual_seed(1)
-    big = torch.randn(151936 // 8, 1024, generator = g) * 1e-3  # 19M elements, keeps the test fast
+    big = torch.randn(151936 // 8, 1024, generator = g) * 1e-3
     ref = _ref([big])
     got = patched([big]).item()
     assert abs(got - ref) / ref < 1e-6
     torch_err = abs(patched._unsloth_original([big]).item() - ref) / ref
-    assert abs(got - ref) <= abs(torch_err * ref)  # never worse than torch's own norm
+    assert abs(got - ref) <= abs(torch_err * ref)
 
 
 def test_matches_reference_on_mixed_sizes(patched):
@@ -126,7 +111,7 @@ def test_mixed_dtypes_promote_like_torch(patched):
 
 
 def test_non_contiguous_gradient(patched):
-    big = _grads()[0].t()  # transposed view
+    big = _grads()[0].t()
     assert abs(patched([big]).item() - _ref([big])) / _ref([big]) < 1e-6
 
 
@@ -189,7 +174,7 @@ def test_public_get_total_norm_left_alone_when_wrapped(monkeypatch):
 
 @pytest.fixture
 def fresh_accelerate_state():
-    """Accelerate's state is process-global: start from none and leave none, whatever ran before."""
+    """Accelerate's state is process-global."""
     state = pytest.importorskip("accelerate.state")
     saved = [(cls, dict(cls._shared_state)) for cls in (state.PartialState, state.AcceleratorState)]
     for cls, _ in saved:

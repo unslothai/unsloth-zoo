@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Stock transformers lacks convert_moe_packed_tensors_cpu; import must not null both names."""
 import subprocess
 import sys
 import textwrap
@@ -23,9 +9,8 @@ import pytest
 
 
 def test_convert_moe_packed_tensors_survives_missing_cpu_variant():
-    # transformers.integrations.mxfp4 exists only from ~4.55 (GPT-OSS); on older transformers (pin floor 4.51.3) the subprocess import would error, so skip.
     pytest.importorskip("transformers.integrations.mxfp4")
-    # Fresh process without importing unsloth first, so convert_moe_packed_tensors_cpu is not injected: the stock-transformers case the combined import broke.
+    # A fresh process has no unsloth-injected _cpu.
     code = textwrap.dedent(
         """
         import transformers.integrations.mxfp4 as m
