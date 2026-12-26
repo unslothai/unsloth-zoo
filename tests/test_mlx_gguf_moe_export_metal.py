@@ -392,7 +392,7 @@ QWEN4_VISION = dict(depth=1, hidden_size=32, intermediate_size=64, out_hidden_si
                     spatial_merge_size=2, temporal_patch_size=2, num_position_embeddings=16, deepstack_visual_indexes=[])
 
 
-@pytest.mark.parametrize("stated_parts", [4, 128])  # one n-gram table per hash head, as in the published 4-bit repo: fewer parts than stated
+@pytest.mark.parametrize("stated_parts", [4, 128])
 @pytest.mark.parametrize("text_only", [False, True])
 def test_qwen4_export_has_the_names_the_converter_reads(tmp_path, stated_parts, text_only):
     from mlx_simulation import mlx_is_simulated
@@ -401,7 +401,7 @@ def test_qwen4_export_has_the_names_the_converter_reads(tmp_path, stated_parts, 
     qwen4 = pytest.importorskip("mlx_vlm.models.qwen4_moe")
     from unsloth_zoo.mlx import loader, utils
 
-    loader._keep_qwen4_ngram_tables_resident("qwen4_moe")  # as every load does
+    loader._keep_qwen4_ngram_tables_resident("qwen4_moe")
     loader._ensure_qwen4_mlx_lm_layout("qwen4_moe")
     config = qwen4.ModelConfig(text_config=qwen4.TextConfig(**QWEN4), vision_config=qwen4.VisionConfig(**QWEN4_VISION), model_type="qwen4_moe")
     model = qwen4.Model(config)

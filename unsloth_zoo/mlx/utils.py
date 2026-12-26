@@ -17408,7 +17408,7 @@ def _prepare_mlx_gguf_export_directory(
     rewritten = 0
     name_map = {}
     files = sorted(path.glob("*.safetensors"))
-    # The MoE pass splits or renames these and finds them by the model's own names.
+    # Left for the MoE pass, which finds them by the model's own names.
     held = (_mlx_experts_to_split(model, files) if sanitize_steps else None) or ()
     for file in files:
         tensors = mx.load(str(file))
@@ -17614,7 +17614,6 @@ def _mlx_moe_expert_names(name, num_experts, group, leaf_alias, parent=("", ""))
 
 _GGUF_TEXT_TOWER_NAMESPACE = "language_model.model"
 _GGUF_TEXT_TOWER_ON_THE_HUB = (f"{_GGUF_TEXT_TOWER_NAMESPACE}.", "model.language_model.")
-# Qwen4's n-gram table: the converter reads its parts as shard_0, shard_1, ...
 _NGRAM_PARTS, _NGRAM_PARTS_ON_THE_HUB = ".ngram_embedding.shards.", ".ngram_embedding.shard_"
 
 
@@ -18810,7 +18809,6 @@ def _mlx_staged_tensor_stubs(files):
 
 
 def _mlx_experts_to_split(model, files):
-    """Stacked experts of a text tower whose Hub names are one per expert (Qwen4), as the sanitizer proves."""
     staged = _mlx_staged_tensor_stubs(files)
     stacked = _mlx_stacked_expert_tensor_names(model, staged)
     return _build_mlx_moe_expert_unstack_plan(
@@ -18825,7 +18823,7 @@ def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
     parents = _mlx_moe_parent_substitutions(
         _build_mlx_moe_rename_plan(model, staged, None, exclude=stacked)[0]
     )
-    # The pass before has already named everything else the Hub's way, so no rename shows where the experts belong.
+    # The pass before named everything else the Hub's way, so no rename marks where experts go.
     parents = [*parents, *({_GGUF_TEXT_TOWER_ON_THE_HUB} - set(parents))]
     # Architectures llama.cpp already maps stacked (Llama 4) have no names to recover.
     split = (
@@ -18965,7 +18963,6 @@ def _prepare_moe_gguf_export_directory(
         with open(index_path, "w") as f:
             json.dump(index_data, f, indent=4)
 
-    # A repo saved with one table per hash head holds fewer parts than its config says, and the converter counts them.
     parts = sum(_NGRAM_PARTS_ON_THE_HUB in name for names in name_map.values() for name in names)
     config_path = path / "config.json"
     if parts and config_path.exists():
