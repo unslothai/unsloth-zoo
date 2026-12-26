@@ -256,7 +256,6 @@ def test_new_shards_take_the_permissions_of_the_current_export_not_of_a_stale_on
     save(3)
     assert {_mode(path) for path in tmp_path.glob("model-*-of-00003.safetensors")} == {0o600}
 
-    # Without a readable index any earlier weights decide.
     for path in tmp_path.glob("model*.safetensors"):
         os.chmod(path, 0o600)
     (tmp_path / "model.safetensors.index.json").write_text("[]")

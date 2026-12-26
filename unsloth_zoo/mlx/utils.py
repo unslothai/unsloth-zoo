@@ -18914,7 +18914,7 @@ def _save_model_files(path, model, blocks=None):
         current = set(json.loads((path / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"].values())
     except (OSError, ValueError, LookupError, TypeError, AttributeError):
         current = set()
-    # Shards of older exports stay in the folder: the files the index names come first.
+    # Shards of older exports stay in the folder, so the index's files come first.
     earlier = sorted([*path.glob("model.safetensors"), *path.glob("model-*-of-*.safetensors")],
                      key=lambda file: (file.name not in current, file.name))
     for index, shard in enumerate(shards):
@@ -18925,7 +18925,7 @@ def _save_model_files(path, model, blocks=None):
             replaced[target] = target = target.with_name(f"{target.stem}.tmp{target.suffix}")
             precreate_private_temp(target, path / file)
         elif earlier and not target.exists():
-            # A new shard name takes the mode and group of the earlier export's weights, set before anything is written.
+            # Set mode and group before writing, so the weights never land in a default-permission file.
             precreate_private_temp(target, earlier[0])
             _inherit_target_permissions(target, earlier[0])
             keep_mode(target, earlier[0], add=stat.S_IWUSR)
