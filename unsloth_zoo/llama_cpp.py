@@ -216,14 +216,17 @@ IS_KAGGLE_ENVIRONMENT = _is_kaggle_environment()
 IS_WINDOWS = sys.platform == "win32"
 
 
-def _full_speed_for_children(stop):
+def _full_speed_for_children(stop, started):
     """llama-quantize is a grandchild (cmd.exe starts it), and Windows' power throttling is set per process."""
     try:
+        # Looked up before the import, which would run a user's own studio.py.
+        folder = importlib.util.find_spec("studio").submodule_search_locations[0]
+        if not os.path.isfile(os.path.join(folder, "backend", "utils", "windows_power.py")):
+            return
         from studio.backend.utils.windows_power import full_speed_without_window
-    except ImportError:
+    except Exception:
         return  # unsloth without this helper
     seen = set()
-    started = time.time() - 1
     for wait in (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2):
         if stop.wait(wait):
             return
@@ -241,7 +244,7 @@ def _run_at_full_speed(command, **kwargs):
     if not IS_WINDOWS:
         return subprocess.run(command, **kwargs)
     stop = threading.Event()
-    threading.Thread(target = _full_speed_for_children, args = (stop,), daemon = True).start()
+    threading.Thread(target = _full_speed_for_children, args = (stop, time.time() - 1), daemon = True).start()
     try:
         return subprocess.run(command, **kwargs)
     finally:

@@ -7,7 +7,6 @@ import subprocess
 import sys
 import threading
 import time
-import types
 
 import pytest
 
@@ -15,14 +14,25 @@ import unsloth_zoo.llama_cpp as L
 
 
 @pytest.fixture
-def asked(monkeypatch):
-    """Stands for unsloth's helper; collects (process name, id) of every program it is asked for."""
-    pids = []
-    helper = types.ModuleType("studio.backend.utils.windows_power")
-    helper.full_speed_without_window = lambda pid: pids.append(pid)
-    for name in ("studio", "studio.backend", "studio.backend.utils"):
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    monkeypatch.setitem(sys.modules, helper.__name__, helper)
+def no_studio(monkeypatch):
+    for name in [name for name in sys.modules if name.split(".")[0] == "studio"]:
+        monkeypatch.delitem(sys.modules, name)
+    yield
+    for name in [name for name in sys.modules if name.split(".")[0] == "studio"]:
+        del sys.modules[name]
+
+
+@pytest.fixture
+def asked(no_studio, monkeypatch, tmp_path):
+    """A package laid out as unsloth's, with a helper that collects the id of every program it is asked for."""
+    utils = tmp_path / "site" / "studio" / "backend" / "utils"
+    utils.mkdir(parents = True)
+    for folder in (utils, utils.parent, utils.parent.parent):
+        (folder / "__init__.py").touch()
+    (utils / "windows_power.py").write_text("pids = []\nfull_speed_without_window = pids.append\n", encoding = "utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    from studio.backend.utils.windows_power import pids
+
     return pids
 
 
@@ -73,8 +83,31 @@ def test_errors_and_other_systems_are_as_before(asked, monkeypatch):
     assert L._run_at_full_speed(failing).returncode == 3
 
 
-def test_without_the_helper_it_only_runs(monkeypatch):
+def test_a_slow_first_import_misses_no_program(asked, monkeypatch, tmp_path):
+    """The program starts beside the import of the helper."""
     monkeypatch.setattr(L, "IS_WINDOWS", True)
-    monkeypatch.setitem(sys.modules, "studio.backend.utils.windows_power", None)
+    for name in [name for name in sys.modules if name.split(".")[0] == "studio"]:
+        del sys.modules[name]
+    slow = tmp_path / "site" / "studio" / "backend" / "__init__.py"
+    slow.write_text("import time\ntime.sleep(3)\n", encoding = "utf-8")
+    run = L._run_at_full_speed([sys.executable, "-c", SLEEP.replace("(3)", "(6)")], stdout = subprocess.PIPE)
+    from studio.backend.utils.windows_power import pids
+
+    assert int(run.stdout.split()[0]) in pids
+
+
+@pytest.mark.parametrize("own", ["studio.py", "studio/__init__.py"])
+def test_a_users_own_studio_is_not_run(own, no_studio, monkeypatch, tmp_path):
+    monkeypatch.setattr(L, "IS_WINDOWS", True)
+    (tmp_path / own).parent.mkdir(exist_ok = True)
+    (tmp_path / own).write_text("open(__file__ + '.ran', 'w').close()", encoding = "utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    L._run_at_full_speed([sys.executable, "-c", SLEEP], stdout = subprocess.PIPE)
+    assert not (tmp_path / (own + ".ran")).exists()
+
+
+def test_without_the_helper_it_only_runs(no_studio, monkeypatch):
+    monkeypatch.setattr(L, "IS_WINDOWS", True)
+    monkeypatch.setitem(sys.modules, "studio", None)
     assert L._run_at_full_speed([sys.executable, "-c", "print(1)"], stdout = subprocess.PIPE).stdout.split() == [b"1"]
     assert not [t for t in threading.enumerate() if getattr(t, "_target", None) is L._full_speed_for_children]
