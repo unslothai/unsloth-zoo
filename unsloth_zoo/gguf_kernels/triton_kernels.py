@@ -106,7 +106,7 @@ def _signed(v, s):
 def _decode(
     b, j, jh, m, tab,
     TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
-    PAIR_Q4_K: tl.constexpr = False,
+    PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read each packed byte once for its two values (one group per block)
 ):
     """jh is j rounded down to a multiple of 8, so fields indexed by it load once per 8 values."""
     if TYPE == _Q8_0:
@@ -293,7 +293,11 @@ def _decode(
 
 
 @triton.jit
-def _iq_eight(b, ib, k, m, tab, aux, db, PART: tl.constexpr, TYPE: tl.constexpr):
+def _iq_eight(
+    b, ib, k, m, tab, aux, db,
+    PART: tl.constexpr,  # which 8 of the 32 values behind one sign word (0 to 3)
+    TYPE: tl.constexpr,  # IQ2_XXS, else IQ3_XXS
+):
     if TYPE == _IQ2_XXS:
         idx = _u8(b + 2 + 8 * ib + PART, m)
         grid = _lut(tab + _IQ2XXS_T, idx * 8 + k, m)
@@ -306,7 +310,10 @@ def _iq_eight(b, ib, k, m, tab, aux, db, PART: tl.constexpr, TYPE: tl.constexpr)
 
 
 @triton.jit
-def _iq_groups(b, m, tab, TYPE: tl.constexpr):
+def _iq_groups(
+    b, m, tab,
+    TYPE: tl.constexpr,  # IQ2_XXS, else IQ3_XXS
+):
     """IQ2_XXS / IQ3_XXS: the scale and sign word of 32 values is read once, not once per 8 values."""
     ib = tl.arange(0, 8)[None, None, :, None]
     k = tl.arange(0, 8)[None, None, None, :]
@@ -333,8 +340,8 @@ def _tile3(
     BS: tl.constexpr,  # bytes per ggml block
     NB: tl.constexpr,  # ggml blocks per tile along the value axis
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
-    PAIR_Q4_K: tl.constexpr = False,
-    IQ_GROUPS: tl.constexpr = False,
+    PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read each packed byte once for its two values (one group per block)
+    IQ_GROUPS: tl.constexpr = False,  # IQ2_XXS / IQ3_XXS: decode through _iq_groups
 ):
     """Decoded float32 tile (rows, NB blocks, G groups, QK // G values) starting at block blk0."""
     G: tl.constexpr = QK // 8 if (QK >= 8 and SPLIT) else 1  # groups per block
@@ -529,8 +536,8 @@ def mm_kernel(
     BLOCK_N: tl.constexpr,  # output columns per program
     BLOCK_K: tl.constexpr,  # reduction elements per loop step
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
-    PAIR_Q4_K: tl.constexpr = False,
-    IQ_GROUPS: tl.constexpr = False,
+    PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read each packed byte once for its two values (one group per block)
+    IQ_GROUPS: tl.constexpr = False,  # IQ2_XXS / IQ3_XXS: decode through _iq_groups
 ):
     """W[e] is (R, C): TRANS_B gives x (M, K = C) @ W[e]^T, else x (M, K = R) @ W[e]."""
     pid_m = tl.program_id(0)
