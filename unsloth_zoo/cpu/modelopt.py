@@ -98,12 +98,13 @@ def _decode_nvfp4(codes, scale, scale_2):
 
 def _shards_of(file):
     """All files of the checkpoint `file` belongs to; its folder may hold other variants with the same tensor names."""
+    from unsloth_zoo.shard_names import _shard_name_stays_inside
     path, name = os.path.split(file)
     for index in sorted(glob.glob(os.path.join(glob.escape(path), "*.safetensors.index*.json"))):
         with open(index, encoding = "utf-8") as f:
             names = set(json.load(f)["weight_map"].values())
         if name in names:
-            return [os.path.join(path, n) for n in sorted(names)]
+            return [os.path.join(path, n) for n in sorted(filter(_shard_name_stays_inside, names))]
     return [file]
 
 
