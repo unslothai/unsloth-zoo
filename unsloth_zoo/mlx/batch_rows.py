@@ -410,7 +410,7 @@ def read_ngram_tables(model, share=None):
     model._unsloth_unread_tables = frozenset(unread) - found.keys()
 
 
-def rows_to_save(model):
+def rows_to_save(model, dequantize=False):
     """`{name: function}` for `_write_safetensors`, for the tables of `model` that are too large to be read."""
     from .offload import _RowTable
 
@@ -418,17 +418,21 @@ def rows_to_save(model):
     for path, module in _left_tables(model) if unread else ():
         if path not in unread or not _too_large(module):
             continue
-        parts, _, store = _stored_parts(module.__dict__["_unsloth_unread"]["folder"], path, module)
+        parts, quantization, store = _stored_parts(module.__dict__["_unsloth_unread"]["folder"], path, module)
         for index, (_, (names, casts)) in enumerate(parts or ()):
             name = f"{path}.shards.{index}" if type(module).__name__ == "ShardedEmbedding" else path
-            for field in _RowTable(store, names, 0, casts).fields:
-                def rows(field=field):
-                    step = max(1, _COPIED_BYTES // field.row_bytes)
-                    for start in range(0, field.map.shape[0], step):
-                        value = field.to_mx(field.map[start:start + step])
+            fields = _RowTable(store, names, 0, casts).fields
+            dense = dequantize and quantization is not None
+            for used in [fields] if dense else [[field] for field in fields]:
+                def rows(used=used, quantization=quantization if dense else None):
+                    step = max(1, _COPIED_BYTES // (used[0].row_bytes * (1 if quantization is None else 16 // quantization[1])))
+                    for start in range(0, used[0].map.shape[0], step):
+                        value, *scales = (field.to_mx(field.map[start:start + step]) for field in used)
+                        if quantization is not None:
+                            value = mx.dequantize(value, *scales, *([None] * (2 - len(scales))), *quantization)
                         mx.eval(value)
                         yield value
-                found[f"{name}.{field.name}"] = rows
+                found[f"{name}.{used[0].name}"] = rows
     return found
 
 

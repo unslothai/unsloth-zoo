@@ -18965,13 +18965,13 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
     blocks = {}
     if getattr(model, "_unsloth_unread_tables", ()):
         from .batch_rows import rows_to_save
-        blocks = rows_to_save(model)
+        blocks = rows_to_save(model, dequantize)
     if dequantize:
         unpacked = _unpack_hadamard_modules(model)
         _dense_quantized_modules_mlx_lm_skips(model)
-        blocks |= {f"{name}.weight": _quantized_rows(module) for name, module in model.named_modules()
+        blocks = {f"{name}.weight": _quantized_rows(module) for name, module in model.named_modules()
                   if type(module) is nn.QuantizedEmbedding and 2 * module.num_embeddings * module.dims > _SAVED_AT_ONCE
-                  and module.scales.dtype in (mx.float16, mx.bfloat16)}
+                  and module.scales.dtype in (mx.float16, mx.bfloat16)} | blocks
         model = dequantize_model(model)
         # Rewrite what is saved: it may resolve from `model.config` or `model.args`.
         cfg = _get_model_config(model)

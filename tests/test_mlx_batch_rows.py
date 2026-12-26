@@ -610,3 +610,12 @@ def test_a_save_during_a_run_leaves_a_table_over_the_largest_buffer_on_disk(too_
         utils.save_merged_model(model, None, tmp_path if same_folder else tmp_path / "other")
         assert run.on_disk() and isinstance(model.table, batch_rows.BatchRowEmbedding)
         assert mx.allclose(step(other), table(other)).item()
+
+
+def test_a_16_bit_save_unpacks_a_table_over_the_largest_buffer(too_large, tmp_path, monkeypatch):
+    model, kept = too_large
+    want = mx.dequantize(kept["weight"], kept["scales"], kept["biases"], 64, 4) if "scales" in kept else kept["weight"]
+    monkeypatch.setattr(utils, "_save_tokenizer", lambda *_: None)
+    utils.save_merged_model(model, None, tmp_path / "other", dequantize = True)
+    saved = mx.load(str(tmp_path / "other" / "model.safetensors"))
+    assert list(saved) == [f"{NAME}.weight"] and mx.array_equal(saved[f"{NAME}.weight"], want).item()
