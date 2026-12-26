@@ -1,21 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Merged weights round to nearest, except in layers where that would drop part of the LoRA: those round at random."""
 
 from __future__ import annotations
 
@@ -109,7 +93,7 @@ def test_mode_switch(monkeypatch):
 
 
 def _merge_tiny_delta(tmp_path, tag, mode, monkeypatch):
-    """Merge a bf16 tiny llama whose LoRA delta is DELTA everywhere: below half a bf16 ulp wherever |W| >= 2**-7."""
+    """The LoRA delta, DELTA, is below half a bf16 ulp wherever |W| >= 2**-7."""
     H.set_offline_cpu_env()
     spec = H.make_spec("llama")
     base_dir = os.path.join(str(tmp_path), "base")
@@ -140,7 +124,7 @@ def _bits(x):
 
 
 def _set_deltas(model, strong):
-    """`strong(i)`: layer i gets a LoRA of a few percent of its weight (nearest keeps it), else DELTA everywhere (lost)."""
+    """strong(i): layer i gets a LoRA that nearest rounding keeps, else DELTA everywhere (lost)."""
     names = {True: set(), False: set()}
     gen = torch.Generator().manual_seed(0)
     with torch.no_grad():
@@ -232,7 +216,7 @@ def test_a_weight_without_a_known_base_rounds_at_random(monkeypatch):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_a_light_lora_in_a_few_rows_is_not_lost(dtype, monkeypatch):
-    """An embedding LoRA moves only the tokens it saw, which the sampled rows can miss or hit just once."""
+    """An embedding LoRA moves only seen tokens, which sampled rows can miss or hit just once."""
     monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
     base = torch.full((4096, 64), 1.0, dtype=dtype)
     for hit in (False, True):
@@ -251,7 +235,7 @@ def test_a_light_lora_in_a_few_rows_is_not_lost(dtype, monkeypatch):
 
 @pytest.mark.parametrize("dequant_base", [False, True])
 def test_a_stack_with_some_expert_loras_rounds_at_random(dequant_base, tmp_path, monkeypatch):
-    """Only expert 1 has a LoRA, or the LoRAs land on another base than the file's: the share is then unknown."""
+    """With only some expert LoRAs, or another base than the file's, the lost share is unknown."""
     from collections import defaultdict
     from safetensors.torch import load_file, save_file
     monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
@@ -283,14 +267,13 @@ def test_sub_ulp_delta_vanishes_with_nearest_and_survives_by_default(tmp_path, m
         if not bool(big.any()):
             continue
         checked += int(big.sum())
-        # Round to nearest: the whole delta is lost on those elements.
         assert torch.equal(rtn[key][big], base[key][big])
         got = (sr[key].float() - W)[big]
         assert bool(((got == 0) | (got > 0)).all())
         got_sum += float(got.double().sum()); want_sum += float(d[big].double().sum())
         assert torch.equal(sr[key].view(torch.int16), sr2[key].view(torch.int16))
     assert checked >= 10000, checked
-    # The delta survives on average (binomial noise over >= 10k elements is a few percent).
+    # Binomial noise over >= 10k elements is a few percent.
     assert abs(got_sum / want_sum - 1.0) < 0.1, got_sum / want_sum
     for key in base:
         if key not in deltas:
@@ -357,7 +340,7 @@ def test_16bit_layers_of_a_quantized_checkpoint_keep_a_sub_ulp_delta(writer, tmp
 
 @pytest.mark.parametrize("scale_kind", ["power_of_two", "bfloat16", "float32"])
 def test_fp8_layers_keep_a_sub_ulp_delta(scale_kind, tmp_path, monkeypatch):
-    """Power-of-two (e8m0) and bf16 scales decode onto the bf16 grid, where round to nearest drops the delta."""
+    """e8m0 and bf16 scales decode onto the bf16 grid, where round to nearest drops the delta."""
     from collections import defaultdict
     from safetensors.torch import load_file, save_file
     monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)

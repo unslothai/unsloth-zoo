@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""vision_dedup on tiny VLMs: dedup matches per-row logprobs/grads; kill switch and dropout gate disable it."""
 
 import pytest
 import torch
@@ -38,7 +23,7 @@ def _load(key):
     try:
         proc = AutoProcessor.from_pretrained(MODELS[key])
         model = AutoModelForImageTextToText.from_pretrained(MODELS[key], dtype = torch.float32)
-    except Exception as e:  # offline without the cached tiny repo
+    except Exception as e:
         pytest.skip(f"{MODELS[key]} unavailable: {e}")
     return proc, model
 
@@ -68,7 +53,7 @@ def _batch(proc, prompts = 2):
 
 
 def _logps(model, inputs, positions = 32):
-    # Head in position slices: whole-batch logits over Gemma 3's 262k vocab peak at 7 GB, too much for a 16 GB CI runner.
+    # The head runs in slices: whole-batch Gemma 3 logits are too big for a 16 GB CI runner.
     base = model.get_base_model()
     head, hidden = base.get_output_embeddings(), []
     handle = base.model.register_forward_hook(lambda m, a, o: hidden.append(o.last_hidden_state))
@@ -127,10 +112,10 @@ def test_dedup_parity_and_engagement(key, vision_lora, monkeypatch):
     inputs = _batch(proc)
     tower = _tower(model)
     assert vision_dedup.install_image_dedup(model) == 1
-    assert vision_dedup.install_image_dedup(model) == 0  # idempotent
+    assert vision_dedup.install_image_dedup(model) == 0
 
     lp_base, g_base, seen_base = _run(model, inputs, tower, monkeypatch, enabled = False)
-    # First engaged call per module also encodes in full once, to self-check the mapping.
+    # The first engaged call per module also encodes in full, to self-check.
     v0 = vision_dedup.DEDUP_STATS["verified"]
     _, _, seen_first = _run(model, inputs, tower, monkeypatch, enabled = True)
     assert vision_dedup.DEDUP_STATS["verified"] == v0 + 1 and sorted(seen_first) == [2, 2 * G], seen_first
@@ -138,8 +123,8 @@ def test_dedup_parity_and_engagement(key, vision_lora, monkeypatch):
     lp_head, g_head, seen_head = _run(model, inputs, tower, monkeypatch, enabled = True)
     after = dict(vision_dedup.DEDUP_STATS)
 
-    assert sum(seen_base) == 2 * G, seen_base     # kill switch: every row encoded
-    assert sum(seen_head) == 2, seen_head         # one encode per distinct image
+    assert sum(seen_base) == 2 * G, seen_base
+    assert sum(seen_head) == 2, seen_head
     assert after["deduped_calls"] - before["deduped_calls"] == 1
     assert after["fallbacks"] == before["fallbacks"]
 
@@ -158,7 +143,6 @@ def test_dedup_parity_and_engagement(key, vision_lora, monkeypatch):
 
 @pytest.mark.parametrize("key", list(MODELS))
 def test_dropout_gate(key, monkeypatch):
-    """Vision LoRA dropout in train mode draws per row: no dedup. In eval mode it is inert: dedup."""
     proc, model = _load(key)
     model = _peft(model, key, vision_lora = True, dropout = 0.1)
     inputs = _batch(proc)
@@ -169,7 +153,7 @@ def test_dropout_gate(key, monkeypatch):
     before = vision_dedup.DEDUP_STATS["deduped_calls"]
     with torch.no_grad():
         model(**inputs, logits_to_keep = 1)
-    assert vision_dedup.DEDUP_STATS["deduped_calls"] == before  # gated in train mode
+    assert vision_dedup.DEDUP_STATS["deduped_calls"] == before
     model.eval()
     with torch.no_grad():
         model(**inputs, logits_to_keep = 1)
@@ -178,7 +162,6 @@ def test_dropout_gate(key, monkeypatch):
 
 @pytest.mark.parametrize("key", list(MODELS))
 def test_single_distinct_image_encodes_two(key, monkeypatch):
-    """One distinct image is encoded at batch 2, not 1, and logprobs still match."""
     proc, model = _load(key)
     model = _peft(model, key, vision_lora = False)
     model.train()
@@ -193,9 +176,8 @@ def test_single_distinct_image_encodes_two(key, monkeypatch):
 
 
 def test_self_check_catches_a_wrong_mapping():
-    """The first-use self-check is structural: batch-size noise passes, swapped images do not."""
     torch.manual_seed(0)
-    full = torch.randn(2, 16).repeat_interleave(2, 0)  # images [a, a, b, b]
+    full = torch.randn(2, 16).repeat_interleave(2, 0)
     inverse = [0, 0, 1, 1]
     noisy = full + 0.1 * torch.randn_like(full)
     assert vision_dedup._outputs_mismatch(noisy, full, inverse) is None
@@ -239,11 +221,11 @@ def _tiny_config_default_model(key):
 
 @pytest.mark.parametrize("key", ["ministral3", "llava"])
 def test_vision_feature_layer_from_the_config(key, monkeypatch):
-    """transformers fills vision_feature_layer by keyword for these: sharing an image raised "multiple values"."""
+    """transformers passes vision_feature_layer by keyword here, which raised "multiple values"."""
     torch.manual_seed(0)
     model = _tiny_config_default_model(key).eval()
     pixels = torch.randn(3, 3, 16, 16)[[0, 1, 0, 2, 1]]
-    if key == "ministral3":  # one packed sequence of images with different sizes
+    if key == "ministral3":
         sizes = torch.tensor([[16, 16], [16, 8], [16, 16], [8, 16], [16, 8]])
         for row, (h, w) in zip(pixels, sizes.tolist()):
             row[:, h:], row[:, :, w:] = 0, 0
@@ -298,20 +280,20 @@ def test_collective_sharded_forwards_never_dedup(monkeypatch):
     with torch.no_grad():
         model(**inputs)
     hook.remove()
-    assert len(calls) == 1  # one per-row encode, no self-check forward
+    assert len(calls) == 1
     assert not any(m.__dict__.get(vision_dedup._VERIFIED, False) for m in vision_dedup._image_modules(model))
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_block_expand_backward_sums_half_copies_without_overflow(dtype):
-    # Four copies of one row with finite fp16 grads whose running sum passes 65504 but whose total is 0.
+    # The fp16 running sum passes 65504 although the total is 0.
     src = torch.ones(1, 3, dtype = dtype, requires_grad = True)
     out = vision_dedup._BlockExpand.apply(src, torch.zeros(4, dtype = torch.long), [(0, 1, [0, 1, 2, 3])])
     grad = torch.tensor([40000.0, 40000.0, -40000.0, -40000.0]).repeat_interleave(3).view(4, 3).to(dtype)
     out.backward(grad)
     assert src.grad.dtype == dtype
     assert torch.isfinite(src.grad).all() and src.grad.abs().max().item() == 0
-    # Exact for representable sums: two copies of 1 and 2**-11 (fp16 ulp below 2 is 2**-10).
+    # fp16 ulp below 2 is 2**-10.
     src2 = torch.ones(1, 1, dtype = dtype, requires_grad = True)
     out2 = vision_dedup._BlockExpand.apply(src2, torch.zeros(3, dtype = torch.long), [(0, 1, [0, 1, 2])])
     out2.backward(torch.tensor([[1.0], [2.0 ** -11], [2.0 ** -11]], dtype = dtype))
@@ -335,12 +317,11 @@ def test_zero3_partitioned_towers_never_dedup(monkeypatch):
     with torch.no_grad():
         model(**inputs)
     hook.remove()
-    assert len(calls) == 1  # one per-row encode, no self-check forward
+    assert len(calls) == 1
     assert not any(m.__dict__.get(vision_dedup._VERIFIED, False) for m in vision_dedup._image_modules(model))
 
 
 def test_ds_id_parameters_never_dedup():
-    # A tower whose parameters carry DeepSpeed ZeRO-3 ids stands down even without a live HF config.
     _, model = _load("qwen2_5_vl")
     for p in model.parameters():
         p.ds_id = 0
@@ -348,7 +329,6 @@ def test_ds_id_parameters_never_dedup():
 
 
 def test_tower_sharded_after_install_never_self_checks(tmp_path):
-    # Sharding after install: wrapper sees DTensor params; per-row encode, never self-check.
     import torch.distributed as dist
     try:
         from torch.distributed.fsdp import fully_shard
@@ -377,7 +357,6 @@ def test_tower_sharded_after_install_never_self_checks(tmp_path):
 
 
 def test_drop_path_layers_count_as_stochastic():
-    # Stochastic depth draws per sample: two equal images get different features in training mode.
     class DropPath(torch.nn.Module):
         def __init__(self, drop_prob):
             super().__init__()
@@ -395,18 +374,18 @@ def test_drop_path_layers_count_as_stochastic():
 
 
 def test_sharding_a_child_after_the_first_probe_is_seen():
-    # Cached on the first parameter: sharding a later child leaves a stale False; ranks desync.
+    # A later child sharded after the first probe must be seen, or ranks desync.
     import pathlib
     import unsloth_zoo.vision_dedup as vision_dedup
     assert pathlib.Path(vision_dedup.__file__).resolve().is_relative_to(pathlib.Path(__file__).resolve().parents[1])
     model = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2))
     assert vision_dedup._sharded_parameters(model) is False
-    model[1].weight.ds_id = 1   # ZeRO-3 marker on the child only; the first parameter is untouched
+    model[1].weight.ds_id = 1
     assert vision_dedup._sharded_parameters(model) is True
 
 
 def test_install_keeps_model_picklable():
-    # The probe cached a weakref in module.__dict__, so torch.save(model) raised after install.
+    # A weakref cached in module.__dict__ would break torch.save(model).
     import io
     import pathlib
     import unsloth_zoo.vision_dedup as vision_dedup

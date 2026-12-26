@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The disk preflight of a merged_16bit export of an FP8 checkpoint counts the 16-bit size it writes,
-not the FP8 size the model holds in memory, so a disk too small is refused before any rewrite."""
 
 import collections
 import json
@@ -56,7 +40,6 @@ def _fp8_base_and_model(tmp_path):
                                           "weight_block_size": [512, 1024]}
     (base / "config.json").write_text(json.dumps(config_dict))
     model.config._name_or_path = str(base)
-    # Resident as an FP8 load holds it: frozen linears in float8, adapters in 16-bit.
     for name, module in model.named_modules():
         if name.split(".")[-1] in ("k_proj", "o_proj", "gate_proj", "up_proj", "down_proj"):
             module.weight = torch.nn.Parameter(module.weight.data.to(torch.float8_e4m3fn), requires_grad = False)
@@ -92,14 +75,13 @@ def test_fp8_merged_16bit_refuses_a_disk_that_only_holds_the_fp8_size(tmp_path, 
     out = str(tmp_path / "small")
     with pytest.raises(RuntimeError, match = "Not enough disk space to dequantize"):
         _export(peft_model, base, out, monkeypatch, free = free)
-    # Refused before any shard was written.
     assert not [f for f in os.listdir(out) if ".safetensors" in f]
 
 
 def test_fp8_merged_16bit_passes_a_disk_with_room(tmp_path, monkeypatch):
     from unsloth_zoo.saving_utils import _dequantized_shard_bytes
     peft_model, base = _fp8_base_and_model(tmp_path)
-    # One shard: the peak is its 16-bit rewrite beside it, not that plus its own growth.
+    # With one shard, the peak is its 16-bit rewrite beside the original.
     needed = _dequantized_shard_bytes(os.path.join(base, "model.safetensors"), 2)
     _export(peft_model, base, str(tmp_path / "fits"), monkeypatch, free = needed + 1)
 
@@ -120,7 +102,7 @@ def test_a_base_read_where_it_is_needs_the_whole_new_file(tmp_path, monkeypatch)
     check(sum(new))
     with pytest.raises(RuntimeError, match = "Nothing was"):
         check(sum(new) - 1)
-    # The space of an earlier export of the same shard comes back once the new one is in place.
+    # An earlier export of the same shard frees its space once replaced.
     (out / names[0]).write_bytes(bytes(1000))
     check(sum(new) - 1000)
 
@@ -157,7 +139,7 @@ def test_cleanup_rewrite_needs_all_growth_plus_largest(tmp_path, monkeypatch, la
     check(both)
     with pytest.raises(RuntimeError):
         check((one_pass if layout == "together" else both) - 1)
-    # Without the FP8 cleanup (compressed decode, then an in-place merge) one pass is the peak.
+    # Without the FP8 cleanup, one pass is the peak.
     check(one_pass, fp8_cleanup = False)
 
 
@@ -168,7 +150,7 @@ def test_fp4_weight_found_from_a_scale_in_another_shard(tmp_path, monkeypatch):
     save_file({"e.scale": torch.ones(256, 8).to(torch.float8_e8m0fnu)}, str(tmp_path / names[1]))
     sizes = [os.path.getsize(tmp_path / n) for n in names]
     monkeypatch.setattr(saving_utils, "_REFRESH_DISK_MARGIN", 0)
-    # 256 x 256 bf16 values widen from 256 x 128 packed bytes: far more than two packed shards hold.
+    # 256x256 bf16 values widen from 256x128 packed bytes.
     free = sum(sizes) + 256 * 128
     monkeypatch.setattr(saving_utils.shutil, "disk_usage", lambda path: _Usage(free * 2, free, free))
     with pytest.raises(RuntimeError):

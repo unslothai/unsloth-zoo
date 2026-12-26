@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""unsloth_zoo/inductor_thread_compile.py: with one Inductor compile worker (Windows, a container pinned to one GPU) a
-graph's Triton kernels are compiled on threads first; Inductor's own path runs unchanged afterwards."""
-
 import os
 import subprocess
 import sys

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Early PrefixGrouper compile in grpo_accumulated_loss, on CPU with CUDA-like ids and stub layout builder and model."""
 
 import contextlib
 import inspect
@@ -132,7 +117,7 @@ def test_first_not_worth_it_batch_runs_one_no_grad_prefix_grouper_forward():
 
 
 def test_early_forward_runs_even_when_this_batch_saves_too_little(monkeypatch):
-    # Short early prompts never meet min_saved; a later long-prompt batch would then compile PG mid-run.
+    # Short early prompts never meet min_saved, so a later batch would compile PG mid-run.
     model, calls = _Model(), []
     _run(model, calls, min_saved = 10 ** 9)
     assert model.pg_calls == [("SEG", False, (1, P + G * R))]
@@ -179,7 +164,6 @@ def test_warmed_only_once_a_prefix_grouper_forward_ran():
     exec(_grad_forward_source(), ns)
     ns["_pg_grad_forward"]()
     assert model._unsloth_prefix_grouper_warmed is True
-    # A later batch that does not engage PG must not pay a redundant early forward.
     _run(model, calls)
     assert len(model.pg_calls) == 1 and model.pg_calls[0][1] is True
 

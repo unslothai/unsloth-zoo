@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""One compiled decoder-layer graph serves every layer and sequence length, capped at 2 Dynamo frames; per-layer
-recompiles came from an id() guard on expert params, a lazy global, and router_logits length."""
 
 import pytest
 import torch
@@ -67,18 +51,18 @@ def test_logical_expert_shape_still_unwraps():
     p._original_shape = (2, 2)
     assert _logical_expert_shape(p) == (2, 2)
     loop = Wrapper(lin)
-    loop.base_layer = loop  # self reference ends the walk
+    loop.base_layer = loop
     assert _logical_expert_shape(loop) is None or isinstance(_logical_expert_shape(loop), tuple)
 
 
 def test_weighted_unpermute_is_resolved_at_import():
     from unsloth_zoo.temporary_patches import moe_utils
-    # A None here is assigned on the first traced call: the guard on it recompiles every layer once.
+    # A None here is assigned on the first traced call, and its guard recompiles every layer once.
     assert moe_utils._WEIGHTED_UNPERMUTE is not None
 
 
 def _collector():
-    # Skip here, not at module level: transformers 4.x lacks output_capturing, and the tests above still apply there.
+    # Skip here: transformers 4.x lacks output_capturing, but the tests above still apply there.
     output_capturing = pytest.importorskip("transformers.utils.output_capturing")
     from unsloth_zoo.temporary_patches.misc import patch_output_collector_for_compiled_submodules
     patch_output_collector_for_compiled_submodules()
@@ -91,7 +75,7 @@ class _Layer(torch.nn.Module):
         self.router = torch.nn.Linear(8, 4)
         self.proj = torch.nn.Linear(8, 8)
 
-        def hook(module, args, output):  # transformers' capture hook, minus the hidden_states branches
+        def hook(module, args, output):
             collected = var.get()
             if collected is None or "router_logits" not in collected.keys():
                 return
@@ -112,7 +96,7 @@ def _run_layers(scratch):
     compiled = torch.compile(_Layer.forward, backend = cc, dynamic = None)
     xs = [torch.randn(2, n, 8) for n in LENGTHS]
     with torch.no_grad():
-        want = [layer.router(x) for layer, x in zip(layers, xs)]  # no collector active yet
+        want = [layer.router(x) for layer, x in zip(layers, xs)]
     collected = {"router_logits": []}
     token = var.set(collected)
     try:
@@ -135,9 +119,8 @@ def test_router_logits_capture_compiles_once_for_all_layers():
 
 
 def test_router_logits_list_length_recompiles_without_scratch():
-    # Control: the guard this fix removes is real on this torch.
     frames, got, want = _run_layers(None)
-    # Dynamo stops recompiling at its limit (8 by default; importing unsloth_zoo raises it).
+    # Dynamo stops recompiling at its limit, which importing unsloth_zoo raises.
     config = torch._dynamo.config
     limit = getattr(config, "recompile_limit", getattr(config, "cache_size_limit", 8))
     assert frames >= min(len(LENGTHS) - 1, limit)
@@ -156,7 +139,7 @@ def test_experts_interface_lookups_are_filled_before_any_trace():
     pytest.importorskip("transformers.integrations.moe")
     from unsloth_zoo.temporary_patches import moe_experts_interface as mei
     mei.patch_experts_interface()
-    # A key first filled inside a compiled MoE layer guards on its absence: one more compile per layer kind.
+    # A key first filled inside a compiled MoE layer guards on its absence and recompiles.
     assert "default_apply_gate" in mei._LAZY and "layout_is_standard" in mei._LAZY
 
 
@@ -171,9 +154,9 @@ def test_scratch_keeps_capture_order_after_a_nested_reset():
     var._unsloth_eager_value, var._unsloth_eager_single, var._unsloth_eager_tls = value, True, tls
     try:
         with output_capture_scratch():
-            var._unsloth_eager_value["router_logits"].append("before")  # a hook inside the call
-            var._unsloth_eager_value = value  # a nested set / reset restores the original collector
-            var._unsloth_eager_value["router_logits"].append("after")  # later hooks append to it
+            var._unsloth_eager_value["router_logits"].append("before")
+            var._unsloth_eager_value = value
+            var._unsloth_eager_value["router_logits"].append("after")
         assert value["router_logits"] == ["earlier", "before", "after"]
     finally:
         for k, v in saved.items():
@@ -185,7 +168,6 @@ def test_scratch_keeps_capture_order_after_a_nested_reset():
 
 @pytest.mark.parametrize("with_owner", [True, False])
 def test_checkpoint_recompute_reuses_the_forward_graph(with_owner):
-    """Gemma-4 E2B vision/audio: the recompute compiled a second graph in backward and raised CheckpointError."""
     from torch.utils.checkpoint import checkpoint
     from unsloth_zoo.temporary_patches.misc import output_capture_scratch
     var = _collector()
@@ -216,7 +198,7 @@ def test_checkpoint_recompute_reuses_the_forward_graph(with_owner):
     if with_owner:
         assert backward_frames == 0
     else:
-        assert backward_frames >= 1  # control
+        assert backward_frames >= 1
 
 
 class _HiddenLayer(_Layer):
@@ -233,7 +215,6 @@ class _HiddenLayer(_Layer):
 
 @pytest.mark.parametrize("drop_outputs", [False, True])
 def test_checkpoint_recompute_reuses_the_forward_graph_with_hidden_states(drop_outputs):
-    """The replay must hand back same-metadata tensors for hidden_states, also once they are freed."""
     from torch.utils.checkpoint import checkpoint
     from unsloth_zoo.temporary_patches.misc import output_capture_scratch
     var = _collector()

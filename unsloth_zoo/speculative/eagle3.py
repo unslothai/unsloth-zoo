@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""EAGLE-3 drafters (speculators layout): aux id k = residual entering target layer k (k == L: last layer output, pre
-final norm); fused g = fc(cat[aux]); row t = (g_t, x_{t+1}) at position t+1 predicts x_{t+2}; draft id d -> target id
-d + d2t[d]; step k>0 feeds back pre-norm h."""
+"""Row t = (g_t, x_{t+1}) predicts x_{t+2}; aux id k is the residual entering target layer k."""
 
 __all__ = [
     "EAGLE3_TARGET_TYPES",
@@ -48,8 +33,7 @@ from .trainer import token_average_scale
 from .capture import effective_lm_head_weight, resolve_text_parts, run_frozen_target
 from .soft_ce import fused_soft_kl, fused_soft_kl_may_run
 
-# Target text model_types where llama.cpp exposes layer inputs (t_layer_inp) and vLLM 0.31 implements SupportsEagle3;
-# Mistral converts to llama.cpp's llama arch.
+# Targets where llama.cpp exposes layer inputs and vLLM 0.31 implements SupportsEagle3.
 EAGLE3_TARGET_TYPES = {
     "llama"           : "llama",
     "mistral"         : "llama",
@@ -95,8 +79,7 @@ def eagle3_supported(config):
 
 
 def build_eagle3_vocab_map(token_id_lists, target_vocab_size, draft_vocab_size = 32000):
-    """(d2t, t2d) from token counts: the draft_vocab_size most frequent ids (ties by id), padded with the lowest unused
-    ids, sorted; target id = draft index + d2t[index]."""
+    """target id = draft index + d2t[index]"""
     target_vocab_size = int(target_vocab_size)
     draft_vocab_size = min(int(draft_vocab_size), target_vocab_size)
     counts = Counter()
@@ -271,8 +254,7 @@ def _sdpa_mask_dtype(config, dtype, device):
 
 
 class Eagle3Drafter(nn.Module):
-    """One-layer EAGLE-3 drafter; target embedding is shared and frozen, never saved; lm_head starts as target
-    draft-vocab rows, frozen (speculators DraftVocabMixin)."""
+    """The target embedding is shared, frozen and never saved; lm_head starts frozen."""
 
     def __init__(self, layer_config, draft_vocab_size, aux_layer_ids, target_hidden_size = None,
                  norm_before_residual = False):
@@ -361,8 +343,7 @@ class Eagle3Drafter(nn.Module):
         return out
 
     def forward_train(self, aux_hidden, input_ids, attention_mask = None, ttt_steps = 3, return_hidden = False):
-        """Training-time test over full sequences (speculators forward after shift_batch); aux_hidden [B, S, 3Ht] in,
-        per-step logits [B, S-1, Vd] out; step k row t predicts x_{t+2+k}."""
+        """aux_hidden is [B, S, 3Ht]; step k row t predicts x_{t+2+k}."""
         from transformers import DynamicCache
 
         B, S = input_ids.shape
@@ -599,9 +580,7 @@ def eagle3_loss(step_logits, teacher_logits, loss_mask, decay = 1.0):
 
 def eagle3_chunked_loss(drafter, step_hidden, final_hidden, lm_head_weight, loss_mask, decay = 1.0,
                         chunk_rows = 1024, normalizer = None, teacher_logit_softcap = None):
-    """eagle3_loss on supervised rows in checkpointed chunks so per-step [B, T, Vd] fp32 logits never exist for the
-    whole batch (OOM on 24 GB cards); normalizer (supervised tokens in the accumulated batch) replaces the
-    per-microbatch count so grad accumulation weights every token equally."""
+    """normalizer is the supervised token count of the accumulated batch."""
     from unsloth_zoo.gradient_checkpointing import _torch_checkpoint
     checkpoint = _torch_checkpoint()
 
@@ -664,8 +643,7 @@ class Eagle3TrainingArguments(TrainingArguments):
 
 
 class _SupervisedRowLabels:
-    """Labels counting only what the loss supervises (row t is scored by labels[t + 1], never position 0 or padding);
-    every transformers version counts num_items_in_batch from raw labels."""
+    """transformers counts raw labels, so mask what the loss never scores."""
 
     def __init__(self, collate):
         self.collate = collate
@@ -684,8 +662,6 @@ class _SupervisedRowLabels:
 
 
 class UnslothEagle3Trainer(Trainer):
-    """Trains an EAGLE-3 drafter against a frozen target, one target pass per batch; rows need input_ids and optional
-    labels (-100 = not supervised, e.g. the prompt)."""
 
     def __init__(self, model = None, args = None, target_model = None, **kwargs):
         if target_model is None:
@@ -717,8 +693,7 @@ class UnslothEagle3Trainer(Trainer):
         super().__init__(model = model, args = args, **kwargs)
         # compute_loss normalizes by num_items_in_batch itself, so the Trainer must not also divide by GA.
         self.model_accepts_loss_kwargs = True
-        # After init: unsloth's Trainer.__init__ wrapper clears this marker. Without it the batch counter
-        # does not recognise the drafter and GA averages per-microbatch means.
+        # After init: unsloth's Trainer.__init__ wrapper clears this marker.
         model._unsloth_num_items_labels = "shifted"
         self._eagle3_log = []
 

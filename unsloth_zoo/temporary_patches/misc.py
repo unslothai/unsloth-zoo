@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import torch
 import torch.nn as nn
@@ -23,7 +10,7 @@ from collections.abc import Mapping
 from typing import Any, List, Optional, Tuple, Union, Dict, Set, Callable
 import functools
 import contextlib
-# Guarded because tests load this file by path, where a two-level relative import fails with 'attempted relative import beyond top-level package'.
+# Tests load this file by path, where the import can fail.
 try:
     from unsloth_zoo.log import logger
 except (ImportError, ValueError):
@@ -54,8 +41,7 @@ import sys
 import weakref
 
 def patch_ministral3_config_mapping():
-    # Ministral-3 VL models set text_config.model_type="ministral3", which is
-    # missing from CONFIG_MAPPING; the correct config is MinistralConfig.
+    # Ministral-3 VL sets text_config.model_type="ministral3", which may be missing from CONFIG_MAPPING.
     try:
         from transformers.models.auto.configuration_auto import CONFIG_MAPPING
         from transformers import MinistralConfig
@@ -69,9 +55,7 @@ TEMPORARY_PATCHES.append(patch_ministral3_config_mapping)
 
 
 def patch_tokenizer_convert_added_tokens():
-    # Some tokenizer_config.json files store additional_special_tokens as dicts
-    # with a "content" key but no "__type": "AddedToken"; convert them to
-    # AddedToken since transformers expects strings or AddedToken objects.
+    # Some tokenizer_config.json files store added tokens as dicts with "content" but no "__type".
     try:
         from transformers.tokenization_utils_base import PreTrainedTokenizerBase, AddedToken
     except Exception as e:
@@ -87,7 +71,7 @@ def patch_tokenizer_convert_added_tokens():
     @classmethod
     def patched_convert_added_tokens(cls, obj, save=False, add_type_field=True):
         if isinstance(obj, dict):
-            # Only convert when "content" is a string (AddedToken expects str); never on save.
+            # AddedToken expects a str "content"; never convert on save.
             if not save and "content" in obj and "__type" not in obj and isinstance(obj["content"], str):
                 return AddedToken(**obj)
             if any(key in obj for key in parser_keys):
@@ -104,8 +88,7 @@ TEMPORARY_PATCHES.append(patch_tokenizer_convert_added_tokens)
 
 
 def patch_tokenizer_extra_special_tokens():
-    # why: old transformers crash on a list extra_special_tokens; v5 accepts it,
-    # so only coerce on failure (coercing v5 would drop those tokens).
+    # Old transformers crash on a list; v5 accepts it, so coerce only on failure or v5 drops those tokens.
     try:
         from transformers.tokenization_utils_base import PreTrainedTokenizerBase
     except Exception as e:
@@ -134,7 +117,6 @@ TEMPORARY_PATCHES.append(patch_tokenizer_extra_special_tokens)
 
 
 def patch_merge_quantization_configs():
-    # Fixes some issues with merging quantization configs
     try:
         import transformers.quantizers.auto
     except Exception as e:
@@ -144,34 +126,23 @@ def patch_merge_quantization_configs():
     except Exception as e:
         return raise_error("transformers.quantizers.auto.AutoHfQuantizer.merge_quantization_configs", e)
 
-    # Fast return if already patched
     unique_name = _get_unique_storage_name(transformers.quantizers.auto.AutoHfQuantizer, "merge_quantization_configs")
     if hasattr(transformers.quantizers.auto.AutoHfQuantizer, unique_name): return
 
-    # Not every callable has readable source: one built by an earlier exec here,
-    # or shipped only as bytecode, raises OSError, which again is neither
-    # ValueError nor TypeError and so escaped into `import unsloth`.
+    # getsource raises OSError for exec-built or bytecode-only callables, which would break `import unsloth`.
     try:
         source = inspect.getsource(f)
     except Exception as e:
         return raise_error("merge_quantization_configs, whose source is unreadable", e)
     items = dir(transformers.quantizers.auto)
 
-    # Fix as at 7th August 2025
-    # ValueError: The model is quantized with Mxfp4Config but you are passing a NoneType config.
-    # Please make sure to pass the same quantization config class to `from_pretrained` with different loading attributes.
+    # Allow a None config from args: upstream raises ValueError on the class mismatch.
     source = source.replace(
         "if quantization_config.__class__.__name__ != quantization_config_from_args.__class__.__name__:",
         "if quantization_config_from_args is not None and quantization_config.__class__.__name__ != quantization_config_from_args.__class__.__name__:",
     )
 
-    # `from x import ()` is a SyntaxError, and the join below is empty whenever no name in
-    # the module happens to occur in the source being rewritten. SyntaxError subclasses
-    # neither ValueError nor TypeError, the two the caller in unsloth tolerates, so it
-    # escapes this function and ends `import unsloth` outright. No published transformers
-    # reaches it: the list is non-empty on every version from 4.49.0 to 5.17.0, 12 names on
-    # 4.55.0. Kept anyway for a patched or future quantizers.auto, and cheap.
-    # No dunders: `__class__.__name__` in the source imported `__name__`, renaming this module (breaks Dynamo guards).
+    # No dunders: importing `__name__` would rename this module and break Dynamo guards.
     used = [x for x in items if not x.startswith("__") and x in source]
     if used:
         try:
@@ -179,7 +150,6 @@ def patch_merge_quantization_configs():
         except Exception as e:
             return raise_error("transformers.quantizers.auto names " + ",".join(used), e)
     source = dedent(source)
-    # Remove cls if classmethod
     is_classmethod = source.startswith("@classmethod")
     source = source[source.find("def"):]
     if is_classmethod:
@@ -192,10 +162,7 @@ def patch_merge_quantization_configs():
     except Exception as e:
         return raise_error("", e)
 
-    # Defined by the exec(source, globals()) in the try above. Read it out of the
-    # module globals rather than by name: a rewritten source that exec'd cleanly but
-    # defined something else raised NameError here, straight out of a patch step
-    # whose whole contract is to be silent when it cannot apply.
+    # Read from globals: a rewritten source that defined something else would raise NameError by name.
     merged = globals().get("merge_quantization_configs")
     if not callable(merged):
         return raise_error("merge_quantization_configs, which the rewritten source did not define")
@@ -250,15 +217,12 @@ def patch_CsmDepthDecoderForCausalLM_forward():
             codebook_indices = cache_position
 
         if inputs_embeds is None and input_ids is not None and backbone_last_hidden_state is not None:
-            # Precompute inputs_embeds so self.model skips upstream's in-place
-            # first-token replacement. Zoo's GC hook can make frozen embeddings
-            # leaf tensors, so detach before CopySlices carries backbone grads.
+            # Skips upstream's in-place first-token replacement, which fails on leaf embeddings made by the GC hook.
             codebook_idxs = torch.clamp(codebook_indices - 1, min=0)
             offset = codebook_idxs * self.model.vocab_size
             inputs_embeds = self.model.embed_tokens(input_ids + offset)
             if inputs_embeds.requires_grad and inputs_embeds.is_leaf:
-                # Cheap detach when backbone supplies grads; clone only when the
-                # GC sentinel itself must survive.
+                # Detach when the backbone supplies grads; clone only when the GC sentinel itself must survive.
                 inputs_embeds = (
                     inputs_embeds.detach()
                     if backbone_last_hidden_state.requires_grad
@@ -271,7 +235,6 @@ def patch_CsmDepthDecoderForCausalLM_forward():
             input_ids = None
             backbone_last_hidden_state = None
 
-        # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
             input_ids = input_ids,
             backbone_last_hidden_state = backbone_last_hidden_state,
@@ -280,18 +243,14 @@ def patch_CsmDepthDecoderForCausalLM_forward():
             **{_model_cache_kwarg: past_key_values},
             inputs_embeds = inputs_embeds,
             use_cache = use_cache,
-            # Moved outputs to kwargs since transformers 4.54.0 deletes them
-            # output_attentions = output_attentions,
-            # output_hidden_states = output_hidden_states,
             cache_position = cache_position,
             **kwargs,
         )
 
         hidden_states = outputs[0]
-        # Only compute necessary logits, and do not upcast them to float if we are not computing the loss
         if isinstance(logits_to_keep, int):
             if logits_to_keep == 0:
-                # skip idx 0 logits since it's for the concatenated backbone last hidden state
+                # Index 0 is the concatenated backbone last hidden state.
                 slice_indices = slice(1, None)
             else:
                 slice_indices = slice(-logits_to_keep, None)
@@ -319,10 +278,7 @@ def patch_CsmDepthDecoderForCausalLM_forward():
         })
     pass
 
-    # Wrap with (self, *args, **kwargs) so check_args_kwargs accepts removed
-    # params, but copy the original signature onto the wrapper so
-    # transformers._validate_model_kwargs (used by generate) still sees the
-    # real named parameters like backbone_last_hidden_state.
+    # transformers._validate_model_kwargs needs the original signature with its named parameters.
     _original_forward_signature = inspect.signature(target_cls.forward)
     _full_forward = forward
     def forward(self, *args, **kwargs):
@@ -334,8 +290,7 @@ TEMPORARY_PATCHES.append(patch_CsmDepthDecoderForCausalLM_forward)
 
 
 def patch_CsmDepthDecoderModel_forward():
-    # transformers 5.x syncs to host (arange(past_seen_tokens), position_ids[0] == 0), blocking CUDA graph replay
-    # of the depth steps. Compute the same positions on device.
+    # transformers 5.x syncs to host here, blocking CUDA graph replay of the depth steps.
     try:
         import transformers.models.csm.modeling_csm as modeling_csm
         from transformers.utils.generic import merge_with_config_defaults
@@ -470,15 +425,11 @@ def patch_CsmForConditionalGeneration_forward():
             **{_backbone_cache_kwarg: past_key_values},
             inputs_embeds = inputs_embeds,
             use_cache = use_cache,
-            # Moved outputs to kwargs since transformers 4.54.0 deletes them
-            # output_attentions = output_attentions,
-            # output_hidden_states = output_hidden_states,
             cache_position = cache_position,
             **kwargs,
         )
 
         backbone_hidden_states = backbone_outputs[0]
-        # Only compute necessary logits, and do not upcast them to float if we are not computing the loss
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         backbone_logits = self.lm_head(backbone_hidden_states[:, slice_indices, :])
 
@@ -487,17 +438,13 @@ def patch_CsmForConditionalGeneration_forward():
         depth_decoder_loss = None
         depth_decoder_outputs = None
         if labels is not None:
-            # select first codebook as labels for the backbone model
             backbone_labels = labels[:, :, 0]
             backbone_loss = self.loss_function(
                 logits=backbone_logits, labels=backbone_labels, vocab_size=self.config.vocab_size, **kwargs
             )
 
-            # Depth decoder trains on frames whose labels are not uniformly
-            # ignore_index across the codebook dimension.
             train_mask = ~(labels[:, :, 1:] == -100).all(dim=-1)
-            # No depth frames (depth_decoder_labels_ratio=0) crashes the decoder; a zero-weight dummy frame
-            # keeps every rank entering it (DDP unused-param grads, FSDP / ZeRO-3 gathers).
+            # Without depth frames, a zero-weight dummy keeps every rank entering the decoder (DDP, FSDP, ZeRO-3).
             if not train_mask.any():
                 dummy_outputs = self.depth_decoder(
                     input_ids = labels.new_zeros((1, self.config.num_codebooks)),
@@ -523,7 +470,7 @@ def patch_CsmForConditionalGeneration_forward():
                     depth_decoder_kwargs["num_items_in_batch"] = depth_decoder_kwargs["num_items_in_batch"] * (self.config.num_codebooks - 1)
 
                 depth_decoder_kwargs.pop('return_dict', None)
-                # Move output_attentions/output_hidden_states (transformers 4.54 deletes them)
+                # transformers 4.54 deletes these arguments, so they travel in kwargs.
                 depth_decoder_kwargs["output_attentions"   ] = output_attentions
                 depth_decoder_kwargs["output_hidden_states"] = output_hidden_states
 
@@ -556,8 +503,7 @@ def patch_CsmForConditionalGeneration_forward():
         })
     pass
 
-    # Preserve the original signature so inspect.signature (used by
-    # transformers._validate_model_kwargs) still sees the real named parameters.
+    # transformers._validate_model_kwargs needs the original signature with its named parameters.
     _original_forward_signature = inspect.signature(target_cls.forward)
     _full_forward = forward
     def forward(self, *args, **kwargs):
@@ -706,12 +652,12 @@ pass
 TEMPORARY_PATCHES.append(patch_CsmProcessor_apply_chat_template)
 
 
-# Compiled, _ignore_causal_mask_sdpa always refuses, losing SDPA is_causal kernels; plain causal calls run eagerly instead; UNSLOTH_SKIP_CAUSAL_MASK=0 disables.
+# Compiled, _ignore_causal_mask_sdpa always refuses, which loses the SDPA is_causal kernels.
 CAUSAL_MASK_SKIP_STATS = {"skipped": 0, "right_padded": 0}
 _SKIP_CAUSAL_MASK_ENV = "UNSLOTH_SKIP_CAUSAL_MASK"
 # Right-padded rows also skip the mask: causal attention hides the pad tail, only pad outputs change.
 _SKIP_RIGHT_PADDING_MASK_ENV = "UNSLOTH_SKIP_RIGHT_PADDING_MASK"
-# Any other non-None argument (or/and_mask_function, encoder_hidden_states, ...) keeps the mask.
+# Any other non-None argument keeps the mask.
 _PLAIN_CAUSAL_MASK_ARGUMENTS = frozenset((
     "config", "inputs_embeds", "input_embeds", "attention_mask", "cache_position",
     "past_key_values", "cache", "position_ids", "layer_idx", "allow_is_causal_skip",
@@ -732,7 +678,7 @@ _LOCAL_ATTENTION_EDITS = [0]
 
 
 def _track_local_attention_edits(AttentionInterface):
-    # Count every local registration, so an interface edited after the last scan forces a rescan.
+    # An interface edited after the last scan must force a rescan.
     if AttentionInterface.__dict__.get("_unsloth_tracks_local_edits", False): return
     set_item, del_item = AttentionInterface.__setitem__, AttentionInterface.__delitem__
     def __setitem__(self, key, value):
@@ -747,7 +693,7 @@ def _track_local_attention_edits(AttentionInterface):
 
 
 def _a_model_overrides_flex_locally():
-    # A module's own AttentionInterface beats the global registry at dispatch; remote code included.
+    # A module's own AttentionInterface beats the global registry at dispatch.
     import sys
     try:
         from transformers.modeling_utils import AttentionInterface
@@ -782,7 +728,7 @@ def _flex_routes_maskless_to_sdpa(config):
         return False
     if getattr(function, "_unsloth_maskless_causal_sdpa", False) is not True:
         return False
-    # The wrapper vetoes models with a layer it would keep on flex (head_dim > 256, softcap, SDPA-disabled).
+    # The wrapper vetoes models with a layer it would keep on flex.
     accepts = getattr(function, "_unsloth_maskless_causal_sdpa_accepts", None)
     try:
         if not callable(accepts) or accepts(config) is not True:
@@ -797,8 +743,7 @@ _FLASH_SDPA_ACCEPTS_CACHE = {}
 
 
 def _flash_sdpa_accepts(device, dtype, num_heads, num_kv_heads, head_dim, dropout, requires_grad):
-    # Ask torch's own dispatcher: flash also rejects by arch, torch version, dropout and grad; torch 2.6 has no flash
-    # past sm90, and sm86 / sm89 / sm120 refuse head_dim > 224 training with dropout.
+    # Ask torch's dispatcher: flash also rejects by arch, torch version, dropout and grad.
     key = (str(device), dtype, num_heads, num_kv_heads, head_dim, dropout, requires_grad)
     accepts = _FLASH_SDPA_ACCEPTS_CACHE.get(key, None)
     if accepts is not None:
@@ -860,7 +805,7 @@ def _flash_sdpa_takes_causal(config, embeds):
     # Training mode is unknown here, so any configured attention dropout counts.
     requires_grad = torch.is_grad_enabled()
     for layer_config in configs:
-        # transformers >= 5.17 heterogeneous configs raise a RuntimeError on a global per-layer attribute.
+        # transformers >= 5.17 heterogeneous configs raise RuntimeError on a global per-layer attribute.
         try:
             head_dim = getattr(layer_config, "head_dim", None)
             if not isinstance(head_dim, int):
@@ -901,7 +846,7 @@ def _module_spans_devices(module):
                 mapped.add(str(torch.device(value)))  # 0 and "cuda:0" are one device
             except (RuntimeError, TypeError, ValueError):
                 if isinstance(value, int) and not isinstance(value, bool):
-                    # No accelerator to resolve a bare index (CPU-only torch): accelerate's ints are CUDA.
+                    # CPU-only torch cannot resolve a bare index: accelerate's ints are CUDA.
                     mapped.add(f"cuda:{value}")
                 else:
                     mapped.add(str(value))  # "disk"
@@ -913,8 +858,7 @@ def _module_spans_devices(module):
 
 
 def _calling_model_spans_devices(max_depth = 8):
-    """True when the calling module spans several devices: later layers may land where flash cannot
-    run, so maskless SDPA falls to math; cached per module, False if no caller."""
+    """True if the calling module spans devices: later layers may land where flash cannot run, so SDPA uses math."""
     frame = sys._getframe(1)
     for _ in range(max_depth):
         frame = frame.f_back
@@ -958,12 +902,7 @@ def _mask_built_for_plain_model(max_depth = 8):
 
 
 def _maskless_causal_arguments(signature, args, kwargs):
-    """Arguments for an eager create_causal_mask call that may return None, else None.
-
-    None means causal only under SDPA (eager applies no mask, flex wants a BlockMask).
-    `is_causal` is top-left aligned, so any cache disqualifies. Padding and packed (reset)
-    position_ids need the mask; all-ones masks and unreset position_ids are dropped.
-    """
+    """Arguments for an eager create_causal_mask call that may return None, else None; any cache disqualifies."""
     # Tracing first: a fullgraph user compile must not reach anything below.
     if _is_tracing_masks():
         return None
@@ -1145,8 +1084,7 @@ def _packed_flex_causal_mask(signature, args, kwargs, masking_utils):
 
 
 def _align_position_ids_to_embeds(args, kwargs, embeds_index, position_index):
-    # transformers moves attention_mask, not position_ids, to inputs_embeds.device; a device_map split with the
-    # embedding on another card then fails building the packed mask from position_ids.
+    # transformers moves attention_mask, not position_ids, to inputs_embeds.device, which breaks split models.
     input_embeds = kwargs.get("inputs_embeds", kwargs.get("input_embeds", None))
     if input_embeds is None and embeds_index is not None and len(args) > embeds_index:
         input_embeds = args[embeds_index]
@@ -1194,7 +1132,7 @@ def _warm_mask_mod_devices(mask_mod, device):
 
 
 def _patch_block_mask_to():
-    # Inductor cannot lower a device copy inside Flex's mask subgraph, so captured masks are copied when accelerate moves the BlockMask to the next device.
+    # Inductor cannot lower a device copy inside Flex's mask subgraph, so masks are copied beforehand.
     try:
         from torch.nn.attention.flex_attention import BlockMask
     except Exception:
@@ -1213,7 +1151,7 @@ def _patch_block_mask_to():
 
 
 def patch_transformers_masks():
-    # No UNSLOTH_COMPILE_DISABLE early return: `_torch_compile` is already a no-op there, and the kwarg fixes still apply.
+    # No UNSLOTH_COMPILE_DISABLE early return: the kwarg fixes still apply there.
     try:
         import transformers.masking_utils as masking_utils
         import transformers.generation.utils as generation_utils
@@ -1276,7 +1214,7 @@ def patch_transformers_masks():
         return getattr(mask_interface, "_unsloth_eager_mask_builder", False) is True
 
     def wrap(f, original, prepared_mask_shortcut = True, maskless_causal = False, packed_flex = False):
-        # `input_embeds` <= 5.1 vs `inputs_embeds` 5.2+ (transformers#43916); `cache_position` gone in 5.9 (#45884): read the signature, not the version.
+        # Argument names vary by transformers version (#43916, #45884): read the signature, not the version.
         try:
             signature = inspect.signature(original)
             parameters = signature.parameters
@@ -1340,7 +1278,7 @@ def patch_transformers_masks():
             if not torch.compiler.is_compiling() and _eager_mask_interface(args, kwargs):
                 return original(*args, **kwargs)
             return f(*args, **kwargs)
-        # Remote code (Nemotron-Labs-Diffusion's prefill) filters its arguments by inspect.signature(create_causal_mask).
+        # Remote code (Nemotron-Labs-Diffusion) filters its arguments by inspect.signature(create_causal_mask).
         if signature is not None:
             return_attention_mask.__signature__ = signature
         return return_attention_mask
@@ -1378,9 +1316,7 @@ def patch_transformers_masks():
         prepared_mask_shortcut = False,
     )
     generation_utils.create_masks_for_generate = masking_utils.create_masks_for_generate
-    # Multi-GPU device_map flex_attention fix: offset tensors may live on a
-    # different device than inner_mask runs on. Move them inside the closure
-    # rather than .item() (which graph-breaks under torch.compile tracing).
+    # Offsets may be on another device under device_map; .item() would graph-break under torch.compile.
     if hasattr(masking_utils, "add_offsets_to_mask_function"):
         _original_add_offsets = getattr(
             masking_utils,
@@ -1402,9 +1338,7 @@ def patch_transformers_masks():
             return inner_mask
         masking_utils.add_offsets_to_mask_function = add_offsets_wrapper
 
-    # Multi-GPU fix: captured mask tensors may be on a different device than
-    # the flex_attention vmap indices. Cache per-device copies to avoid
-    # repeated cross-device transfers.
+    # Captured masks may be on a different device than the flex_attention vmap indices.
     if hasattr(masking_utils, "padding_mask_function"):
         masking_utils._unsloth_original_padding_mask_function = getattr(
             masking_utils,
@@ -1475,9 +1409,7 @@ TEMPORARY_PATCHES.append(patch_transformers_masks)
 
 
 def patch_flex_mask_keeps_padding_mask_mod():
-    # flex_attention_mask drops the padding mask_mod for an unpadded batch and leaves its length
-    # static; dynamo guards on the BlockMask closures, so compiled blocks recompiled mid-run
-    # (tiny Gemma-3 vision). Training always adds it, length dynamic (same BlockMask values).
+    # In training, always add the padding mask_mod: dynamo guards on BlockMask closures and would recompile.
     try:
         from transformers import masking_utils
         from unsloth_zoo.utils import Version
@@ -1543,14 +1475,7 @@ TEMPORARY_PATCHES.append(patch_flex_mask_keeps_padding_mask_mod)
 
 
 def patch_flex_attention_static_shapes_on_rocm():
-    # ROCm: transformers compiles flex_attention once with automatic dynamic shapes, so the first call at a new
-    # sequence length recompiles it with a symbolic length. On gfx1151 (torch 2.11, ROCm 7.13 / 7.14) that kernel
-    # returns inf / NaN gradients (tiny Gemma-3 trained at 24 tokens after a 32 token step), while a static compile
-    # per length and eager flex are both correct. Calls whose backward will run on a ROCm GPU get a static compile;
-    # inside an enclosing graph their Q / K / V sequence lengths are specialized (the batch stays symbolic). No-grad
-    # calls (decode) keep transformers' compile. The module globals that compile_friendly_flex_attention resolves per
-    # call are patched (the class's __call__ and flex_attention), so a helper imported before this patch (Doge) is
-    # covered, and the helper itself, with its compiler boundary and any saved-attention wrapper, stays in place.
+    # On ROCm gfx1151, flex_attention compiled with a symbolic length returns inf / NaN gradients (torch 2.11).
     from unsloth_zoo.rocm_flex_static import (
         rocm_flex_static_enabled, needs_static_flex, specialize_flex_shapes, compile_static_flex,
         _without_dynamic_marks, _note_static_call, _check_comptime,
@@ -1614,13 +1539,7 @@ TEMPORARY_PATCHES.append(patch_flex_attention_static_shapes_on_rocm)
 
 
 def patch_sdpa_bool_causal_mask():
-    """Fix unslothai/unsloth#4906: inf grad_norm on Qwen3.5 at seq_len > 65536.
-
-    Upstream bug pytorch/pytorch#162588: Cutlass SDPA returns garbage gradients
-    on bool causal masks at seq_len >= 2**16 (bf16, head_dim=256, no flash-attn).
-    Drop pure causal bool masks (is_causal=True); convert non-pure bool masks to
-    float additive bias. Skipped below 2**16 where the bug cannot fire.
-    """
+    """Cutlass SDPA gives garbage gradients on bool causal masks at seq_len >= 2**16 (pytorch/pytorch#162588)."""
     # No UNSLOTH_COMPILE_DISABLE early return: a correctness fix that compiles nothing.
     try:
         import transformers.integrations.sdpa_attention as sdpa_mod
@@ -1632,7 +1551,7 @@ def patch_sdpa_bool_causal_mask():
     if current is None:
         return
     if getattr(current, "__unsloth_bool_causal_mask_fix__", False):
-        return  # already installed
+        return
 
     _orig = current
 
@@ -1647,14 +1566,12 @@ def patch_sdpa_bool_causal_mask():
         is_causal = None,
         **kwargs,
     ):
-        # Moonshine's is_causal is a SymBool under dynamic shapes, which SDPA rejects; bool() still breaks, a branch guards.
+        # Moonshine's is_causal can be a SymBool, which SDPA rejects; bool() graph-breaks, so branch to add a guard.
         if is_causal is not None:
             is_causal = True if is_causal else False
         m = attention_mask
 
-        # Below 2**16 the Cutlass bool-mask overflow (pytorch/pytorch#162588)
-        # cannot fire, so skip the wrapper. The pure-causal rewrite picks a
-        # heavier SDPA backend (~2.5 GB on Gemma4-31B LoRA SFT, 8192 seq_len).
+        # Below 2**16 the bug cannot fire, and the pure-causal rewrite picks a heavier SDPA backend.
         _q_len = query.shape[2] if query.dim() >= 3 else 0
         _mask_key_len = m.shape[-1] if isinstance(m, torch.Tensor) and m.dim() >= 1 else 0
         if _q_len < 65536 and _mask_key_len < 65536:
@@ -1709,8 +1626,7 @@ def patch_sdpa_bool_causal_mask():
                 **kwargs,
             )
 
-        # Pure lower-triangular check via two O(1) probes: upper-tri False and
-        # last row sees first col. Packed/padded masks fail the second.
+        # Two O(1) probes: upper triangle False, and last row sees first column (packed/padded masks fail this).
         S = m.shape[-1]
         is_pure_causal = (
             (S < 2)
@@ -1721,15 +1637,13 @@ def patch_sdpa_bool_causal_mask():
         )
 
         if is_pure_causal:
-            # Drop mask, use native is_causal path (avoids Cutlass >65536 bug, faster).
             return _orig(
                 module, query, key, value, None,
                 dropout = dropout, scaling = scaling, is_causal = True,
                 **kwargs,
             )
 
-        # Non-pure bool mask: convert to float additive bias so SDPA dispatches
-        # to the working (non-bool) kernel.
+        # Float additive bias makes SDPA dispatch to the working (non-bool) kernel.
         m_float = torch.where(m, 0.0, torch.finfo(query.dtype).min).to(query.dtype)
         return _orig(
             module, query, key, value, m_float,
@@ -1745,17 +1659,11 @@ TEMPORARY_PATCHES.append(patch_sdpa_bool_causal_mask)
 
 
 def patch_modernbert_attention_mask():
-    """Fix ModernBERT attn_bias stride alignment for the SDPA backward pass.
-
-    _prepare_4d_attention_mask uses .expand(), giving non-contiguous strides,
-    but the compiled SDPA backward kernel needs strides that are multiples of 4.
-    Patch _update_attention_mask to return contiguous masks before they enter
-    torch.compile regions so the inductor backward graph uses aligned strides.
-    """
+    """The compiled SDPA backward needs strides that are multiples of 4; .expand() masks are non-contiguous."""
     try:
         import transformers.models.modernbert.modeling_modernbert as modernbert_module
     except Exception:
-        return  # ModernBERT not available, skip
+        return
 
     ModernBertModel = getattr(modernbert_module, "ModernBertModel", None)
     if ModernBertModel is None:
@@ -1767,7 +1675,6 @@ def patch_modernbert_attention_mask():
 
     def _update_attention_mask_contiguous(self, attention_mask, output_attentions=False):
         global_attention_mask, sliding_window_mask = original_update(self, attention_mask, output_attentions=output_attentions)
-        # Make masks contiguous so SDPA backward gets multiple-of-4 strides.
         if global_attention_mask is not None and not global_attention_mask.is_contiguous():
             global_attention_mask = global_attention_mask.contiguous()
         if sliding_window_mask is not None and not sliding_window_mask.is_contiguous():
@@ -1792,16 +1699,10 @@ def patch_CsmForConditionalGeneration_merge():
         input_values_cutoffs: Optional[torch.Tensor] = None,
         labels: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
-        """Merge input_ids and input_values into a single inputs_embeds tensor.
-
-        Runs the codec model on input_values to get codebook tokens, embeds and
-        positions them, and (if labels are given) expands labels to codebook
-        dimensions. input_values_cutoffs are per-batch cutoffs padded with -1.
-        """
+        """input_values_cutoffs are per-batch cutoffs padded with -1."""
         inputs_embeds = self.embed_text_tokens(input_ids)
 
         if input_values is not None:
-            # infer input_values_mask
             input_values_cutoffs = torch.nn.functional.pad(input_values_cutoffs, (1, 0))
             audio_lengths = input_values_cutoffs[input_values_cutoffs >= 0].diff()
             audio_lengths = audio_lengths[audio_lengths > 0]
@@ -1810,9 +1711,7 @@ def patch_CsmForConditionalGeneration_merge():
             )
             input_values_mask = input_values_mask < audio_lengths.unsqueeze(1)
 
-            # =======================================
-            # TODO: @eustlb, this should be batched !!!
-            # but requires making sure batched inference of the codec model works as intended
+            # TODO: batch this once batched inference of the codec model is known to work.
             frame_size = getattr(getattr(self.codec_model, "config", None), "frame_size", None)
             with torch.no_grad():
                 audio_tokens_list = []
@@ -1834,14 +1733,12 @@ def patch_CsmForConditionalGeneration_merge():
                     [torch.nn.functional.pad(el, (0, 0, 0, max_audio_frames - el.shape[0])) for el in audio_tokens_list]
                 )
                 audio_codes_mask = self.codec_model.get_audio_codes_mask(input_values_mask)
-            # =======================================
             audio_token_id = self.config.audio_token_id
             audio_token_mask = input_ids == audio_token_id
 
             audio_embeds = self.backbone_model.embed_tokens(batched_audio_token_ids)
             inputs_embeds[audio_token_mask] = audio_embeds[audio_codes_mask]
 
-            # same for the audio eos token
             audio_eos_frame_ids = (
                 torch.ones((1, 1, self.config.num_codebooks), device=input_ids.device, dtype=torch.long)
                 * self.config.codebook_eos_token_id
@@ -1851,7 +1748,6 @@ def patch_CsmForConditionalGeneration_merge():
             audio_eos_token_mask = input_ids == self.config.audio_eos_token_id
             inputs_embeds[audio_eos_token_mask] = audio_eos_embeds.repeat(audio_eos_token_mask.sum(), 1)
 
-            # if the labels are provided, we need to expand the labels to (batch_size, seq_length, num_codebooks)
             if labels is not None:
                 labels_expanded = labels.unsqueeze(-1).repeat(1, 1, self.config.num_codebooks)
                 labels_expanded[audio_token_mask] = batched_audio_token_ids[audio_codes_mask]
@@ -1869,31 +1765,23 @@ TEMPORARY_PATCHES.append(patch_CsmForConditionalGeneration_merge)
 
 
 def patch_causal_conv1d_cuda_probe():
-    """Probe causal_conv1d CUDA kernels and force the slow path if broken.
-
-    On unsupported compute capabilities (e.g. sm_100 on B200), import succeeds
-    but calling causal_conv1d_fn(...) fails with "no kernel image is available".
-    A tiny startup forward pass detects this, then nullifies
-    causal_conv1d_fn/causal_conv1d_update so Mamba-family models fall back to
-    their pure-PyTorch slow paths.
-    """
+    """On unsupported GPUs (e.g. sm_100) causal_conv1d imports, but calls fail with no kernel image available."""
     try:
         import causal_conv1d
         from causal_conv1d import causal_conv1d_fn
         from causal_conv1d import causal_conv1d_update
     except ImportError:
-        return  # Package not installed, transformers already handles this
+        return
     pass
 
     if causal_conv1d_fn is None:
-        return  # Already nullified
+        return
     pass
 
     if not torch.cuda.is_available():
         return
     pass
 
-    # Probe: try a tiny CUDA forward pass
     try:
         device = torch.device("cuda", torch.cuda.current_device())
         x = torch.randn(1, 4, 8, device=device, dtype=torch.float16)
@@ -1901,7 +1789,7 @@ def patch_causal_conv1d_cuda_probe():
         b = torch.zeros(4, device=device, dtype=torch.float16)
         _ = causal_conv1d_fn(x, w, b, activation="silu")
         del x, w, b
-        return  # CUDA kernels work fine
+        return
     except Exception:
         pass  # Fall through to disable
     pass
@@ -1913,7 +1801,6 @@ def patch_causal_conv1d_cuda_probe():
 
     import sys
 
-    # 1. Nullify the package exports themselves
     for mod_name in ("causal_conv1d", "causal_conv1d.causal_conv1d_interface"):
         mod = sys.modules.get(mod_name)
         if mod is not None:
@@ -1924,7 +1811,6 @@ def patch_causal_conv1d_cuda_probe():
         pass
     pass
 
-    # 2. Patch is_causal_conv1d_available to return False
     try:
         import transformers.utils.import_utils
         transformers.utils.import_utils.is_causal_conv1d_available = lambda: False
@@ -1932,9 +1818,7 @@ def patch_causal_conv1d_cuda_probe():
         pass
     pass
 
-    # 3. Scan loaded modules and nullify broken causal_conv1d references. Uses
-    #    identity checks (is) against the originals so vllm's independent
-    #    Triton-based causal_conv1d_fn/update is left untouched.
+    # Identity checks leave vllm's independent Triton-based causal_conv1d functions untouched.
     _original_fn = causal_conv1d_fn
     _original_update = causal_conv1d_update
 
@@ -1945,7 +1829,6 @@ def patch_causal_conv1d_cuda_probe():
     for mod in list(sys.modules.values()):
         if mod is None:
             continue
-        # Only nullify references that point to the causal_conv1d package's functions
         touched = False
         if getattr(mod, "causal_conv1d_fn", None) is _original_fn:
             mod.causal_conv1d_fn = None
@@ -1953,11 +1836,8 @@ def patch_causal_conv1d_cuda_probe():
         if getattr(mod, "causal_conv1d_update", None) is _original_update:
             mod.causal_conv1d_update = None
             touched = True
-        # is_fast_path_available = all((causal_conv1d_fn, ...)) -- must be False
-        # Only touch it on modules where we just nullified causal_conv1d refs
         if touched and getattr(mod, "is_fast_path_available", False):
             mod.is_fast_path_available = False
-        # Replace lazy load stubs (Pattern B: mamba, falcon_mamba)
         if hasattr(mod, "_lazy_load_causal_conv1d"):
             mod._lazy_load_causal_conv1d = _disabled_lazy_load
         if hasattr(mod, "_causal_conv1d_cache"):
@@ -1966,8 +1846,7 @@ pass
 TEMPORARY_PATCHES.append(patch_causal_conv1d_cuda_probe)
 
 
-# Kaggle T4 (mamba_ssm 2.3.1): Triton 3.2 fails (map::at) and 3.3 fails (PassManager::run failed), 3.4-3.6 train; V100
-# (sm_70) on Triton 3.6 trains Granite-4.0-H and Falcon-H1 with matching losses (unsloth-zoo 2090).
+# mamba_ssm on sm_75: Triton 3.2 and 3.3 fail to compile its kernels, 3.4-3.6 train (unsloth-zoo 2090).
 _MAMBA_SM75_MIN_TRITON = (3, 4)
 
 
@@ -1979,7 +1858,7 @@ pass
 
 
 def _mamba_ssm_fast_path_blocker(capability):
-    """None if mamba_ssm's Triton kernels can run, else why. UNSLOTH_MAMBA_PRE_AMPERE_FAST=1/0 forces it below sm_80."""
+    """None if mamba_ssm's kernels can run, else why; below sm_80 UNSLOTH_MAMBA_PRE_AMPERE_FAST=1/0 overrides."""
     if tuple(capability) >= (8, 0):
         return None
     major, minor = capability
@@ -2009,8 +1888,7 @@ pass
 
 
 def _single_mamba_ssm_autotune_config(extra_packages = ()):
-    """Keep one autotune config per mamba_ssm kernel (and per kernel in `extra_packages`): compiling all configs takes
-    minutes on a T4; keeps the config mamba_ssm's deterministic mode picks (least shared memory)."""
+    """Keeps mamba_ssm's deterministic-mode autotune pick; compiling all configs takes minutes on a T4."""
     import sys
     try:
         from triton.runtime.autotuner import Autotuner
@@ -2039,7 +1917,7 @@ pass
 
 
 def _retrim_mamba_ssm_autotune():
-    """Re-trim after fix_mamba_ssm_float32 reloads ssd_chunk_scan (trust_remote_code has no later pass)."""
+    """Re-trim after fix_mamba_ssm_float32 reloads ssd_chunk_scan; trust_remote_code has no later pass."""
     try:
         if not torch.cuda.is_available() or getattr(torch.version, "hip", None) is not None:
             return 0
@@ -2053,7 +1931,6 @@ pass
 
 
 def _resolves_to_mamba_ssm(fn):
-    """Whether a transformers 5.15+ `use_kernel_func_from_hub_with_fallback` function is bound to a mamba_ssm callable."""
     _stack, _seen = [(fn, 0)], set()
     while _stack:
         _g, _depth = _stack.pop()
@@ -2080,7 +1957,6 @@ pass
 
 
 def _hub_func_factory_patched(factory, flag):
-    """Whether `flag` is set anywhere along the `__wrapped__` chain of Unsloth's factory wrappers."""
     for _ in range(8):
         if factory is None:
             return False
@@ -2092,12 +1968,7 @@ pass
 
 
 def _bind_mamba_ssm_to_torch_reference():
-    """Make transformers 5.15+ take the PyTorch reference for every mamba_ssm function.
-
-    Those versions bind mamba_ssm in `use_kernel_func_from_hub_with_fallback`
-    when the modeling module is imported, asking neither `is_mamba_ssm_available`
-    nor `lazy_load_kernel`, so steps 0 and 1 of the guard never reach them.
-    """
+    """transformers 5.15+ binds mamba_ssm at modeling import, bypassing is_mamba_ssm_available and lazy_load_kernel"""
     import sys
     try:
         import transformers.integrations as _integrations
@@ -2106,10 +1977,10 @@ def _bind_mamba_ssm_to_torch_reference():
         return
     _original = getattr(_hk, "use_kernel_func_from_hub_with_fallback", None)
     if _original is None:
-        return  # transformers < 5.15: gated by is_fast_path_available instead
+        return  # transformers < 5.15: gated by is_fast_path_available
 
     def _refuse_packed_calls(torch_function, func_name):
-        # The reference cannot keep packed sequences apart (seq_idx is ignored): refuse them, as transformers 5.22+ does.
+        # The reference ignores seq_idx and can't keep packed sequences apart, so refuse them.
         @functools.wraps(torch_function)
         def reference(*args, **kwargs):
             if kwargs.get("cu_seqlens") is not None or kwargs.get("seq_idx") is not None:
@@ -2140,7 +2011,7 @@ def _bind_mamba_ssm_to_torch_reference():
             pass
     pass
 
-    # Modules imported before this ran already hold the kernel: rebind to the reference it wraps.
+    # Modules imported before this ran already hold the kernel, so rebind them to the reference.
     for _module_name, _module in list(sys.modules.items()):
         if _module is None:
             continue
@@ -2175,36 +2046,10 @@ pass
 
 
 def _force_slow_path_on_raising_mamba_mixers():
-    """Make Jamba / Zamba take the slow path where they would raise instead.
-
-    Both bind `use_fast_kernels = config.use_mamba_kernels` (True by default)
-    and raise `Fast Mamba kernels are not available` when the kernels are
-    missing (Jamba on transformers 4.x, Zamba up to 5.14), where every other
-    Mamba family falls back to its PyTorch path. Idempotent.
-    """
+    """Make Jamba / Zamba take the slow path where they would raise for missing Mamba kernels."""
     import sys
 
-    # 0b. Jamba and Zamba bind `self.use_fast_kernels = config.use_mamba_kernels`
-    #     (True by default) at construction and RAISE inside that branch when the
-    #     fast path is unavailable, so the pre-Ampere steps 0 and 1, or a missing
-    #     mamba_ssm / causal_conv1d, turn their forward into `ValueError: Fast Mamba kernels are not available` instead
-    #     of the slow path this guard promises. Wrapping the mixer is the only
-    #     thing that clears the instance flag, so it must not hang off the
-    #     module's `is_fast_path_available`:
-    #       - transformers >= 5.3 assigns that name from inside the mixer's
-    #         __init__ (`global is_fast_path_available`,
-    #         models/zamba/modeling_zamba.py:257 on 5.5.0), so it is absent from
-    #         the module dict until a mixer already exists, and 5.5's forward
-    #         recomputes it as a local (line 449) anyway.
-    #       - on 4.x it IS a module global, but step 1 has already made it False
-    #         by the time the modeling module gets imported, so a truthiness gate
-    #         never fired there either.
-    #     Before the local-wheel check: step 0 alone is enough to make the fast
-    #     path unavailable, and therefore enough to trigger the raise.
-    #     `sys.modules.get`, never a getattr scan: transformers 5 registers ~200
-    #     alias modules whose catch-all __getattr__ imports the real object.
-    #     Local, not a module global: the test extracts this function by AST and
-    #     execs it in a bare namespace.
+    # Wrap the mixer regardless of is_fast_path_available, which may be absent or already False.
     _raising_mixers = {
         "transformers.models.jamba.modeling_jamba" : "JambaMambaMixer",
         "transformers.models.zamba.modeling_zamba" : "ZambaMambaMixer",
@@ -2220,9 +2065,7 @@ def _force_slow_path_on_raising_mamba_mixers():
             def _slow_only(self, *a, __orig = _mixer.forward, **kw):
                 self.use_fast_kernels = False
                 try:
-                    # Jamba on transformers 5.5 reads `self.config.use_mamba_kernels`
-                    # rather than the instance flag, and clears exactly this on its
-                    # own fallback (models/jamba/modeling_jamba.py:470).
+                    # Jamba on transformers 5.5 reads config.use_mamba_kernels, not the instance flag.
                     _config = getattr(self, "config", None)
                     if getattr(_config, "use_mamba_kernels", False):
                         _config.use_mamba_kernels = False
@@ -2236,24 +2079,7 @@ def _force_slow_path_on_raising_mamba_mixers():
         pass
     pass
 
-    # 0c. Step 0b can only reach a modeling module that is already imported, and
-    #     on the `trust_remote_code = True` path there is never such a moment:
-    #     unsloth returns from `unsloth_compile_transformers` before the
-    #     pre_compile and post_compile phases (models/_utils.py:3277), so the
-    #     only phase that ran is "init", at `import unsloth`, and
-    #     `from_pretrained` imports modeling_zamba afterwards. Clear the flag on
-    #     the CONFIG class instead, which needs no modeling import and is
-    #     order-independent: both families bind `use_fast_kernels =
-    #     config.use_mamba_kernels` in the mixer's __init__, so a config built
-    #     after this point can no longer ask for kernels that are already gone.
-    #     Importing the two configuration modules costs ~1ms and 2 modules
-    #     inside a process that has already imported transformers, versus a
-    #     `sys.meta_path` hook, which would have to stay installed for the whole
-    #     process lifetime and tax every later import for one flag.
-    #     The marker lives on the wrapper function, not on the class: the
-    #     transformers 5 configs are strict dataclasses, and this leaves them
-    #     with no attribute of ours. Locals only, since the test extracts this
-    #     function by AST and execs it in a bare namespace.
+    # With trust_remote_code, modeling is imported after all patches; patch the config class, which works in any order.
     import importlib
     _raising_configs = {
         "transformers.models.jamba.configuration_jamba" : "JambaConfig",
@@ -2279,17 +2105,11 @@ pass
 
 
 def patch_mamba_ssm_pre_ampere_fallback():
-    """Force the Mamba slow path where mamba_ssm's Triton kernels cannot compile.
-
-    Below sm_80 with Triton < 3.4 the kernels fail only once training starts
-    (`PassManager::run failed`). `is_fast_path_available` is baked in at import,
-    so flip the predicates (later imports) and the flag (already imported).
-    A version check, not a trial compile at every import. Real NVIDIA CUDA only.
-    """
+    """Force the Mamba slow path where mamba_ssm's Triton kernels cannot compile; NVIDIA CUDA only."""
     if not torch.cuda.is_available():
         return
     if getattr(torch.version, "hip", None) is not None:
-        return  # ROCm: mamba_ssm's requirements are a different question
+        return
     try:
         major, minor = _weakest_cuda_capability()
     except Exception:
@@ -2297,9 +2117,7 @@ def patch_mamba_ssm_pre_ampere_fallback():
     blocker = _mamba_ssm_fast_path_blocker((major, minor))
     if blocker is None:
         if (major, minor) < (8, 0):
-            # Route mamba-ssm to the local package (patch_lazy_load_kernel_local_packages), which is trimmed.
-            # falcon_mamba-ssm stays: Mamba-1 CUDA kernels, nothing autotuned, no local fallback.
-            # An already-resolved Hub module may be bound into a modeling module: trim it too.
+            # Use the local, autotune-trimmed mamba_ssm, including any resolved Hub copy; falcon_mamba-ssm stays on Hub.
             _hub_packages = ()
             try:
                 from transformers.integrations import hub_kernels as _hk
@@ -2317,39 +2135,31 @@ def patch_mamba_ssm_pre_ampere_fallback():
             except Exception:
                 pass
             _single_mamba_ssm_autotune_config(_hub_packages)
-        return  # Ampere or newer, or a Triton that compiles the kernels on sm_75
+        return
 
     import sys
 
-    # 0. transformers 5 can also fetch these kernels from the Hub, through
-    #    `lazy_load_kernel`, which needs no local wheel and never consults the
-    #    predicates below. Drop the registry entries so it returns None and the
-    #    fast path stays unavailable. Before the local-wheel check, since the
-    #    Hub path is exactly the one that reaches a pre-Ampere GPU without one.
+    # Hub kernels via lazy_load_kernel ignore is_mamba_ssm_available; drop them even without a local mamba_ssm.
     try:
         from transformers.integrations import hub_kernels as _hk
         for _kernel in ("mamba-ssm", "falcon_mamba-ssm", "causal-conv1d"):
             _hk._HUB_KERNEL_MAPPING.pop(_kernel, None)
-            # An already-resolved module has to go too. None is enough:
-            # lazy_load_kernel only short-circuits on a real module object.
+            # None is enough for resolved modules: lazy_load_kernel only short-circuits on a real module object.
             _hk._KERNEL_MODULE_MAPPING[_kernel] = None
     except Exception:
         pass
     pass
 
-    # 0b / 0c. Jamba and Zamba raise instead of taking the slow path.
     _force_slow_path_on_raising_mamba_mixers()
 
-    # 0d. transformers 5.15+ binds mamba_ssm at modeling import, past steps 0 and 1.
     _bind_mamba_ssm_to_torch_reference()
 
     try:
         import mamba_ssm  # noqa: F401
     except Exception:
-        return  # Not installed locally, and the Hub entries are already gone
+        return
 
-    # 1. Modules imported LATER see the package as unavailable, so their
-    #    `is_fast_path_available` evaluates to False at import time.
+    # Modules imported later evaluate is_fast_path_available to False through these predicates.
     try:
         import transformers.utils.import_utils as _iu
         for _pred in ("is_mamba_ssm_available", "is_mamba_2_ssm_available"):
@@ -2359,19 +2169,12 @@ def patch_mamba_ssm_pre_ampere_fallback():
         pass
     pass
 
-    # 2. Modules ALREADY imported have baked the flag in; flip it directly.
-    #    Confined to transformers' own model modules so vLLM's independent
-    #    Triton kernels are left alone. Jamba and Zamba are handled in 0b above,
-    #    which does not depend on the flag being present or truthy.
+    # Already imported modules baked in the flag; only transformers' models, to leave vLLM's kernels alone.
     _touched = False
     for _name, _mod in list(sys.modules.items()):
         if not _name.startswith("transformers.models.") or _mod is None:
             continue
-        # __dict__, not getattr: transformers 5 registers ~200 alias modules
-        # named transformers.models.<m>.image_processing_<m>_fast whose
-        # catch-all __getattr__ imports the real image processor, so a getattr
-        # probe warns 200 times, drags in 3800 modules (3.8s measured) per
-        # phase, and can propagate an ImportError out of `import unsloth`.
+        # __dict__, not getattr: transformers 5 alias modules import on access and can raise ImportError.
         if not _mod.__dict__.get("is_fast_path_available", False):
             continue
         # LFM2 / Qwen3-Next derive this flag from causal_conv1d / fla only.
@@ -2406,7 +2209,6 @@ TEMPORARY_PATCHES.append(patch_mamba_ssm_pre_ampere_fallback)
 
 
 def _mamba_fast_kernels_missing():
-    """True only when Jamba / Zamba cannot get the fast kernels from anywhere."""
     import importlib.util
     for _pkg in ("mamba_ssm", "causal_conv1d"):
         try:
@@ -2422,7 +2224,7 @@ def _mamba_fast_kernels_missing():
         if "mamba-ssm" not in getattr(_hk, "_HUB_KERNEL_MAPPING", {}):
             return True
         if "_kernels_available" in _hk.__dict__:
-            return not _hk._kernels_available  # 5.2 - 5.10: `from kernels import ...` succeeded
+            return not _hk._kernels_available  # transformers 5.2 - 5.10
         return not (_hk.is_kernels_available() and _hk.__dict__.get("_kernels_enabled", True))
     except Exception:
         return True
@@ -2430,12 +2232,7 @@ pass
 
 
 def patch_mamba_kernels_missing_fallback():
-    """Without mamba_ssm / causal_conv1d, Jamba and Zamba raise on any device.
-
-    transformers 4.57 Jamba and Zamba up to 5.14 raise `Fast Mamba kernels are
-    not available` in the first forward unless `use_mamba_kernels=False`;
-    transformers 5.15 falls back to the slow path instead (#47527). Do the same.
-    """
+    """Jamba / Zamba up to transformers 5.14 raise without fast kernels; 5.15 falls back itself (#47527)."""
     if _mamba_fast_kernels_missing():
         _force_slow_path_on_raising_mamba_mixers()
 pass
@@ -2443,7 +2240,6 @@ TEMPORARY_PATCHES.append(patch_mamba_kernels_missing_fallback)
 
 
 def _mamba_fused_split_needs_causal_conv1d_unusable():
-    """True when mamba_ssm is installed but causal_conv1d, which its fused split path calls unconditionally, is not usable."""
     try:
         import importlib.util
         if importlib.util.find_spec("mamba_ssm") is None:
@@ -2463,9 +2259,7 @@ def _mamba_fused_split_needs_causal_conv1d_unusable():
 
 
 def patch_mamba_fused_split_without_causal_conv1d():
-    """transformers 5 binds mamba_ssm's fused split kernel whenever mamba_ssm imports; without causal_conv1d
-    it raises `'NoneType' object is not callable` on the first training step. Resolve it to transformers'
-    reference (None) so modeling code takes the split path (torch conv1d + mamba_ssm chunk scan)."""
+    """Without causal_conv1d, mamba_ssm's fused split kernel raises on the first step; use the split path."""
     if not _mamba_fused_split_needs_causal_conv1d_unusable():
         return
     # Keep the fused path when its conv can run on Triton instead of causal_conv1d's C++ kernels.
@@ -2482,7 +2276,7 @@ def patch_mamba_fused_split_without_causal_conv1d():
         return
     _original = getattr(_hk, "use_kernel_func_from_hub_with_fallback", None)
     if _original is None:
-        return  # transformers < 5: gated by is_fast_path_available instead
+        return  # transformers < 5: gated by is_fast_path_available
 
     import sys
 
@@ -2505,7 +2299,7 @@ def patch_mamba_fused_split_without_causal_conv1d():
             pass
     pass
 
-    # Rebind already imported modules; `__dict__`, not getattr: transformers 5 alias modules import on access.
+    # `__dict__`, not getattr: transformers 5 alias modules import on access.
     for _module_name, _module in list(sys.modules.items()):
         if _module is None:
             continue
@@ -2555,7 +2349,7 @@ pass
 
 
 def patch_lazy_load_kernel_local_packages():
-    # transformers 5.15 dropped mamba-ssm / causal-conv1d from _HUB_KERNEL_MAPPING; lazy_load_kernel returns None for unmapped names without trying the local package.
+    # transformers 5.15 unmapped mamba-ssm / causal-conv1d, so lazy_load_kernel never tries the local package.
     if not _local_kernel_fallback_allowed():
         return
     try:
@@ -2614,23 +2408,11 @@ TEMPORARY_PATCHES.append(patch_lazy_load_kernel_local_packages)
 
 
 def patch_datasets_map_worker_death_retry():
-    """Retry `Dataset.map` single-process when a worker is killed outright.
-
-    Long-text corpora can have the kernel OOM-kill a `dataset_num_proc`
-    worker, which datasets turns into "One of the subprocesses has abruptly
-    died during map operation", killing the run inside SFTTrainer.__init__.
-    The map is issued deep inside TRL, so the user cannot disable
-    multiprocessing themselves.
-
-    Narrow by design: only a vanished worker (OOM-kill, segfault) matches, a
-    genuine exception from the map function is re-raised as itself and still
-    propagates, single-process maps re-raise untouched, and the retry cannot
-    recurse because num_proc is pinned to 1.
-    """
+    """Retry `Dataset.map` single-process only when a worker dies abruptly (e.g. OOM-killed inside TRL)."""
     try:
         from datasets import Dataset
     except Exception:
-        return  # datasets not installed
+        return
 
     original_map = getattr(Dataset, "map", None)
     if original_map is None or getattr(original_map, "_unsloth_worker_death_retry", False):
@@ -2645,8 +2427,7 @@ def patch_datasets_map_worker_death_retry():
         except RuntimeError as exc:
             if "abruptly died" not in str(exc):
                 raise
-            # num_proc has to end up as a keyword we can override, so a call
-            # that passed it positionally is re-expanded into keywords first.
+            # A positionally passed num_proc is re-expanded into keywords so it can be overridden.
             call_args, call_kwargs = args, dict(kwargs)
             num_proc = call_kwargs.get("num_proc", None)
             if num_proc is None and args:
@@ -2674,9 +2455,7 @@ def patch_datasets_map_worker_death_retry():
                 f"(most likely out of system RAM). Retrying single-process; "
                 f"this is slower but survives."
             )
-            # None, not 1: datasets >= 4.1.0 gates the pool on
-            # `num_proc is not None and num_proc >= 1` (arrow_dataset.py), so
-            # num_proc=1 still forks a worker and the kernel can kill it again.
+            # None, not 1: datasets >= 4.1.0 still forks a worker for num_proc=1.
             call_kwargs["num_proc"] = None
             return original_map(self, *call_args, **call_kwargs)
     pass
@@ -2695,8 +2474,7 @@ def _gradient_checkpointing_donor(model):
     except Exception:
         GradientCheckpointingLayer = None
     from transformers import PreTrainedModel
-    # Only the unset PreTrainedModel default: an explicit False (JetMoe, Blip-2) must keep raising.
-    # transformers#49249 declares supports_activation_checkpointing and copies the old name onto every subclass.
+    # Only the unset PreTrainedModel default (explicit False must raise); transformers#49249 renames the flag.
     flag = "supports_activation_checkpointing"
     if flag not in vars(PreTrainedModel):
         flag = "supports_gradient_checkpointing"
@@ -2715,15 +2493,14 @@ pass
 
 
 def patch_gradient_checkpointing_enable_inherit():
-    # Remote-code wrappers (Nemotron-3-Nano-Omni) leave supports_gradient_checkpointing False over
-    # GradientCheckpointingLayer blocks; _set_gradient_checkpointing already walks submodules, only the gate is wrong.
+    # Remote-code wrappers can leave the support flag False over checkpointable blocks; only the gate is wrong.
     if os.environ.get("UNSLOTH_GC_INHERIT", "1") == "0":
         return
     try:
         from transformers import PreTrainedModel
     except Exception as e:
         return raise_error("transformers.PreTrainedModel", e)
-    # transformers >= 5.23: the Trainer's activation_checkpointing_enable skips a class-level patch of the old name.
+    # transformers >= 5.23: Trainer's activation_checkpointing_enable skips a class-level patch of the old name.
     name = next(
         (n for n in ("_activation_checkpointing_enable", "activation_checkpointing_enable") if hasattr(PreTrainedModel, n)),
         "gradient_checkpointing_enable",
@@ -2776,11 +2553,9 @@ def patch_GraniteMoeHybridMambaLayer_cuda_kernels_forward():
         attention_mask: Optional[torch.Tensor] = None,
         seq_idx: Optional[torch.IntTensor] = None,
     ):
-        # 1. Gated MLP's linear projection
         hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
         projected_states = self.in_proj(hidden_states)
 
-        # Set up dimensions for reshapes later
         batch_size, seq_len, _ = hidden_states.shape
         groups_time_state_size = self.n_groups * self.ssm_state_size
 
@@ -2795,13 +2570,11 @@ def patch_GraniteMoeHybridMambaLayer_cuda_kernels_forward():
             and cache_position[0] > 0
         )
 
-        # getting projected states from cache if it exists
         if use_precomputed_states:
             gate, hidden_states_B_C, dt = projected_states.squeeze(1).split(
                 [self.intermediate_size, self.conv_dim, self.num_heads], dim=-1
             )
 
-            # 2. Convolution sequence transformation
             hidden_states_B_C = causal_conv1d_update(
                 hidden_states_B_C,
                 cache_params.conv_states[self.layer_idx],
@@ -2816,7 +2589,6 @@ def patch_GraniteMoeHybridMambaLayer_cuda_kernels_forward():
                 dim=-1,
             )
 
-            # 3. SSM transformation
             A = -torch.exp(self.A_log.float())  # (nheads,)
             A = A[:, None, ...][:, :, None].expand(-1, self.head_dim, self.ssm_state_size).to(dtype=torch.float32)
             dt = dt[:, :, None].expand(-1, -1, self.head_dim)
@@ -2840,14 +2612,12 @@ def patch_GraniteMoeHybridMambaLayer_cuda_kernels_forward():
             hidden_states = hidden_states.view(batch_size, self.num_heads * self.head_dim)
             hidden_states = self.norm(hidden_states, gate)
 
-            # 4. Final linear projection
             out = self.out_proj(hidden_states)[:, None, ...]
-        # Fused calculations or step by step if no initialized cache is found
         else:
             A = -torch.exp(self.A_log.float())  # (num_heads) or (intermediate_size, state_size)
             dt_limit_kwargs = {} if self.time_step_limit == (0.0, float("inf")) else {"dt_limit": self.time_step_limit}
 
-            # 2-4. Fused kernel for conv1d, SSM, and the final projection
+            # Fused kernel for conv1d, SSM, and the final projection
             if self.training and cache_params is None:
                 out = mamba_split_conv1d_scan_combined(
                     projected_states,
@@ -2875,12 +2645,8 @@ def patch_GraniteMoeHybridMambaLayer_cuda_kernels_forward():
                     [self.intermediate_size, self.conv_dim, self.num_heads], dim=-1
                 )
 
-                # 2. Convolution sequence transformation
-                # Init cache
                 if cache_params is not None:
-                    # storing the states
-                    # If we just take xBC[:, :, -self.d_conv :], it will error if seqlen < self.d_conv
-                    # Instead F.pad will pad with zeros if seqlen < self.d_conv, and truncate otherwise.
+                    # F.pad left-pads when seq_len < conv_kernel_size, where plain slicing would error, and truncates otherwise.
                     hidden_states_B_C_transposed = hidden_states_B_C.transpose(1, 2)
                     conv_states = nn.functional.pad(
                         hidden_states_B_C_transposed,
@@ -2908,7 +2674,6 @@ def patch_GraniteMoeHybridMambaLayer_cuda_kernels_forward():
                     dim=-1,
                 )
 
-                # 3. SSM transformation
                 scan_output, ssm_state = mamba_chunk_scan_combined(
                     hidden_states.view(batch_size, seq_len, -1, self.head_dim),
                     dt,
@@ -2925,16 +2690,13 @@ def patch_GraniteMoeHybridMambaLayer_cuda_kernels_forward():
                     **dt_limit_kwargs,
                 )
 
-                # Init cache
                 if ssm_state is not None and cache_params is not None:
                     cache_params.ssm_states[self.layer_idx].copy_(ssm_state)
                     cache_params.has_previous_state = True
 
                 scan_output = scan_output.view(batch_size, seq_len, -1)
-                # Multiply "gate" branch and apply extra normalization layer
                 scan_output = self.norm(scan_output, gate)
 
-                # 4. Final linear projection
                 out = self.out_proj(scan_output)
         return out
     pass
@@ -2951,7 +2713,6 @@ def fix_mamba_ssm_float32():
     except Exception as e:
         return raise_error("mamba_ssm.ops.triton.ssd_chunk_scan", e)
 
-    # Try getting file for mamba_ssm
     try:
         ssd_chunk_scan_file = inspect.getfile(mamba_ssm.ops.triton.ssd_chunk_scan)
         with open(ssd_chunk_scan_file, "r", encoding = "utf-8") as file: file = file.read()
@@ -2966,7 +2727,6 @@ def fix_mamba_ssm_float32():
         old = match.group(0)
         dst, adder, a, b = match.groups()
         accumulator = '' if adder == "=" else f', acc = {dst}'
-        # Change to float32 if float16 seen otherwise leave as original precision
         new = f" {dst} = tl.dot("\
             f"{a}.to(tl.float32), "\
             f"{b}.to(tl.float32)"\
@@ -2974,7 +2734,7 @@ def fix_mamba_ssm_float32():
         file = file.replace(old, new)
     pass
 
-    # File already upcast; a peer may have rewritten it after we imported, so reload unless loaded kernels are upcast.
+    # A peer may have rewritten the file after our import: reload unless the loaded kernels are upcast.
     if file == original_file:
         module = mamba_ssm.ops.triton.ssd_chunk_scan
         sources = []
@@ -2996,7 +2756,7 @@ def fix_mamba_ssm_float32():
         _retrim_mamba_ssm_autotune()
         return
 
-    # Atomic rename, not open("w"): truncation lets a concurrent patcher read and write back an empty module.
+    # Atomic rename: truncating with open("w") lets a concurrent patcher read back an empty module.
     import tempfile
     tmp_file = None
     try:
@@ -3007,7 +2767,6 @@ def fix_mamba_ssm_float32():
         os.chmod(tmp_file, os.stat(ssd_chunk_scan_file).st_mode & 0o7777)
         os.replace(tmp_file, ssd_chunk_scan_file)
         tmp_file = None
-        # Reload module since we editted it
         importlib.reload(mamba_ssm.ops.triton.ssd_chunk_scan)
         _retrim_mamba_ssm_autotune()
     except Exception as e:
@@ -3036,7 +2795,7 @@ def patch_MllamaVisionEncoderLayer():
         return raise_error("transformers.models.mllama.modeling_mllama", e)
 
 
-    # ref: https://github.com/huggingface/transformers/blob/main/src/transformers/models/mllama/modeling_mllama.py#L275C1-L315C28
+    # https://github.com/huggingface/transformers/blob/main/src/transformers/models/mllama/modeling_mllama.py
     class MllamaVisionEncoderLayer(GradientCheckpointingLayer):
         def __init__(self, config: MllamaVisionConfig, is_gated: bool = False):
             super().__init__()
@@ -3062,10 +2821,9 @@ def patch_MllamaVisionEncoderLayer():
             attention_mask: Optional[torch.Tensor] = None,
             hidden_states: Optional[torch.Tensor] = None,
         ):
-            # transformers renamed the argument (MllamaVisionEncoder calls `hidden_states=` since 5.x, `hidden_state=` before).
+            # MllamaVisionEncoder passes `hidden_states=` since transformers 5.x, `hidden_state=` before.
             if hidden_state is None:
                 hidden_state = hidden_states
-            # Self Attention
             residual = hidden_state
             hidden_state = self.input_layernorm(hidden_state)
             hidden_state, attn_weights = self.self_attn(hidden_state, attention_mask=attention_mask)
@@ -3073,7 +2831,6 @@ def patch_MllamaVisionEncoderLayer():
                 hidden_state = self.gate_attn.tanh() * hidden_state
             hidden_state = residual + hidden_state
 
-            # Feed forward
             residual = hidden_state
             hidden_state = self.post_attention_layernorm(hidden_state)
             hidden_state = self.mlp(hidden_state)
@@ -3095,8 +2852,7 @@ TEMPORARY_PATCHES.append(patch_MllamaVisionEncoderLayer)
 
 
 def patch_GradientCheckpointingLayer_keyword_inputs():
-    # Reentrant checkpoint ignores kwargs: lift grad-requiring keyword tensors (Llama 4 / Mllama vision
-    # layers get no grad; Mllama cross-attn walks the shared vision graph twice) to positional args.
+    # Reentrant checkpoint ignores kwargs, so grad-requiring keyword tensors must become positional args.
     try:
         from functools import partial
         from transformers.modeling_layers import GradientCheckpointingLayer
@@ -3106,8 +2862,7 @@ def patch_GradientCheckpointingLayer_keyword_inputs():
         return raise_error("transformers.modeling_layers.GradientCheckpointingLayer", e)
     original = GradientCheckpointingLayer.__call__
     if getattr(original, "_unsloth_keyword_inputs", False): return
-    # transformers 5.23+ checkpoints inside `forward` (wrapped per subclass in __init_subclass__), so a layer called
-    # inside the checkpoint below would checkpoint itself a second time: turn its own off for that inner call.
+    # transformers 5.23+ checkpoints inside `forward`: turn it off for the inner call or it checkpoints twice.
     checkpoints_in_forward = "__init_subclass__" in GradientCheckpointingLayer.__dict__
 
     def _call_without_inner_checkpoint(self, *args, **kwargs):
@@ -3151,7 +2906,6 @@ pass
 TEMPORARY_PATCHES.append(patch_GradientCheckpointingLayer_keyword_inputs)
 
 
-# Patch Siglip for forced float32 / float16 only
 def patch_SiglipEncoderLayer():
     if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "0": return
     try:
@@ -3164,11 +2918,7 @@ def patch_SiglipEncoderLayer():
         attention_mask: torch.Tensor,
         output_attentions: Optional[bool] = False,
     ) -> tuple[torch.FloatTensor]:
-        """SiglipEncoderLayer forward forced to float32 internals.
-
-        hidden_states: (batch, seq_len, embed_dim); attention_mask:
-        (batch, 1, q_len, kv_seq_len) with padding as large negatives.
-        """
+        """Residuals and layer norms stay float32; attention and MLP inputs are float16."""
         hidden_states = hidden_states.to(torch.float32)
         residual = hidden_states
 
@@ -3216,7 +2966,7 @@ def patch_Lfm2VlMultiModalProjector():
     if Projector is None:
         return
 
-    # Already patched or already has conditional logic (transformers >= 5.0.0)
+    # transformers >= 5.0.0 already has the conditional layer norm.
     if hasattr(Projector, "_unsloth_patched") or "use_layer_norm" in (getattr(Projector.__init__, "__code__", None) and Projector.__init__.__code__.co_varnames or ()):
         return
 
@@ -3247,12 +2997,7 @@ TEMPORARY_PATCHES.append(patch_Lfm2VlMultiModalProjector)
 
 
 def patch_peft_dispatch_bnb_4bit():
-    """Fix PEFT dispatch_bnb_4bit reading compress_statistics on non-Params4bit weights.
-
-    transformers 5.0+ changed BNB load order, so weights may still be
-    nn.Parameter (not Params4bit) when PEFT reads .compress_statistics /
-    .quant_type. Wrap dispatch to catch AttributeError and supply defaults.
-    """
+    """With transformers 5.0+ weights may not be Params4bit yet when PEFT reads .compress_statistics."""
     try:
         import peft.tuners.lora.bnb as peft_bnb
         original_dispatch = peft_bnb.dispatch_bnb_4bit
@@ -3267,7 +3012,6 @@ def patch_peft_dispatch_bnb_4bit():
             return original_dispatch(target, adapter_name, **kwargs)
         except AttributeError as e:
             if "compress_statistics" in str(e) or "quant_type" in str(e):
-                # transformers 5.0+: weight not yet Params4bit; backfill attrs and retry.
                 w = target.weight
                 if not hasattr(w, "compress_statistics"):
                     w.compress_statistics = getattr(
@@ -3284,19 +3028,13 @@ pass
 TEMPORARY_PATCHES.append(patch_peft_dispatch_bnb_4bit)
 
 def patch_trl_push_to_hub_token():
-    """Make TrainingArguments.to_dict() always include push_to_hub_token.
-
-    TRL 0.22.x-0.27.1 bare-pop "push_to_hub_token" in SFTTrainer /
-    IterativeSFTTrainer __init__, but transformers 5.0+ drops it from
-    to_dict(), so the pop raises KeyError. TRL 0.27.2+ pops it only below
-    transformers 5 and SFTConfig rejects the key, so skip the patch there.
-    """
+    """TRL 0.22.x-0.27.1 bare-pop push_to_hub_token, but transformers 5.0+ drops it from to_dict()."""
     try:
         from unsloth_zoo.utils import Version
         import importlib.metadata
         import transformers
         if Version(transformers.__version__) < Version("5.0.0"):
-            return  # Not needed pre-5.0, to_dict() already includes it
+            return
         if Version(importlib.metadata.version("trl")) >= Version("0.27.2"):
             return
         from transformers import TrainingArguments
@@ -3318,26 +3056,17 @@ TEMPORARY_PATCHES.append(patch_trl_push_to_hub_token)
 
 
 def patch_trl_vision_model_mapping():
-    """Fix DPO vision model detection for TRL 0.22.x + transformers 5.0+.
-
-    transformers 5.0.0 renamed MODEL_FOR_VISION_2_SEQ_MAPPING_NAMES to
-    MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES, breaking TRL 0.22.x's bare
-    import and preventing the DPO trainer from loading. Inject the old name as
-    an alias before TRL imports it, and patch an already-loaded DPO module.
-    """
+    """TRL 0.22.x imports MODEL_FOR_VISION_2_SEQ_MAPPING_NAMES, renamed in transformers 5.0.0: alias it first."""
     try:
         import transformers.models.auto.modeling_auto as auto_mod
     except ImportError:
         return
-    # If the old name already exists and is populated, nothing to do
     existing = getattr(auto_mod, "MODEL_FOR_VISION_2_SEQ_MAPPING_NAMES", None)
     if existing is not None and len(existing) > 0:
         return
-    # Inject the old name as alias of the new name
     new_mapping = getattr(auto_mod, "MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES", None)
     if new_mapping is not None:
         auto_mod.MODEL_FOR_VISION_2_SEQ_MAPPING_NAMES = new_mapping
-    # Also patch already-loaded DPO module if present
     try:
         import trl.trainer.dpo_trainer as dpo_mod
         dpo_current = getattr(dpo_mod, "MODEL_FOR_VISION_2_SEQ_MAPPING_NAMES", None)
@@ -3350,13 +3079,7 @@ TEMPORARY_PATCHES.append(patch_trl_vision_model_mapping)
 
 
 def patch_vllm_safe_apply_chat_template():
-    """Fix vLLM safe_apply_chat_template for transformers 5.0+.
-
-    transformers 5.0.0 made apply_chat_template(tokenize=True) default
-    return_dict=True (BatchEncoding instead of list[int]); vLLM doesn't pass
-    return_dict=False, causing a TypeError in _validate_model_input. Wrap to
-    inject return_dict=False when tokenize=True.
-    """
+    """transformers 5.0+ defaults return_dict=True; vLLM needs list[int] and does not pass return_dict=False."""
     try:
         from unsloth_zoo.utils import Version
         import transformers
@@ -3388,10 +3111,7 @@ TEMPORARY_PATCHES.append(patch_vllm_safe_apply_chat_template)
 
 
 def patch_apply_chat_template_return_dict():
-    """Restore pre-5.0 return type for apply_chat_template(tokenize=True).
-
-    transformers 5.0+ changed the default of return_dict from False to True.
-    """
+    """Restore the pre-5.0 return type: transformers 5.0+ defaults return_dict to True."""
     try:
         from unsloth_zoo.utils import Version
         import transformers
@@ -3429,17 +3149,12 @@ TEMPORARY_PATCHES.append(patch_apply_chat_template_return_dict)
 
 
 def patch_qwen2vl_image_processor_pixel_attrs():
-    """Add max_pixels/min_pixels property shims to Qwen2VLImageProcessor.
-
-    transformers 5.x moved these into self.size["longest_edge"/"shortest_edge"]
-    but vLLM 0.15.x reads image_processor.max_pixels directly. Only patched on
-    transformers >= 5.0.0 (4.x already sets them as instance attributes).
-    """
+    """vLLM 0.15.x reads max_pixels directly, but transformers 5.x moved it into self.size."""
     try:
         from unsloth_zoo.utils import Version
         import transformers
         if Version(transformers.__version__) < Version("5.0.0"):
-            return  # 4.x already has max_pixels/min_pixels as instance attrs
+            return
     except Exception:
         return
 
@@ -3448,7 +3163,6 @@ def patch_qwen2vl_image_processor_pixel_attrs():
     except ImportError:
         return
 
-    # Only add shims if not already present as a class-level descriptor
     if not isinstance(Qwen2VLImageProcessor.__dict__.get("max_pixels"), property):
         @property
         def _max_pixels(self):
@@ -3471,8 +3185,7 @@ TEMPORARY_PATCHES.append(patch_qwen2vl_image_processor_pixel_attrs)
 
 
 def patch_idefics2_image_processor_leading_text_row():
-    # Idefics2 image processors read processed_images[0][0] for channels/device, so a batch whose
-    # first row is text-only raises IndexError. Put an image row first, then restore row order.
+    # Idefics2 reads processed_images[0][0], so a text-only first row would raise IndexError.
     import functools
     classes = []
     for module, names in (
@@ -3522,10 +3235,7 @@ TEMPORARY_PATCHES.append(patch_idefics2_image_processor_leading_text_row)
 
 
 def patch_deepseek_v2_moe_alias():
-    # transformers 5.x renamed DeepseekV2MoE -> DeepseekV2Moe; trust_remote_code
-    # models (e.g. DeepSeek-OCR) still import the old name. Alias it back when
-    # absent. Skip on 4.x (rename does not exist) to avoid eagerly importing the
-    # deepseek_v2 module on every startup.
+    # trust_remote_code models (e.g. DeepSeek-OCR) import the name transformers 5.x renamed to DeepseekV2Moe.
     try:
         import importlib, transformers
         from unsloth_zoo.utils import Version
@@ -3542,33 +3252,7 @@ TEMPORARY_PATCHES.append(patch_deepseek_v2_moe_alias)
 
 
 def patch_trl_entropy_from_logits():
-    """trl logs a token-entropy metric from logits Unsloth does not materialise.
-
-    `SFTTrainer.compute_loss` does, with no flag to turn it off other than
-    `use_liger_kernel`:
-
-        if not self.args.use_liger_kernel:
-            with torch.no_grad():
-                per_token_entropy = entropy_from_logits(outputs.logits)
-
-    A [batch, seq, vocab] float32 tensor is the largest allocation in an SFT
-    step and Unsloth never materialises it, so a diagnostic metric became a
-    hard training failure, in two shapes, both seen live:
-
-      Qwen3_(32B)_A100   NotImplementedError: Unsloth: Logits are empty from
-                         2024.11 onwards ... set UNSLOTH_RETURN_LOGITS=1
-      Spark_TTS_(0_5B)   TypeError: iteration over a 0-d tensor
-                         (trl/trainer/utils.py, per_token_entropies.extend)
-
-    The advice in the first cannot be taken: UNSLOTH_RETURN_LOGITS=1 buys the
-    metric back by giving up the memory saving the user came for. So the metric
-    degrades instead, reporting 0.0 and saying once why, since silently logging
-    a zero would look like a real measurement.
-
-    Patched on `trl.trainer.sft_trainer` as well as `trl.trainer.utils`, which
-    binds the name at import, so patching only the source module would be a
-    no-op for the one caller that matters.
-    """
+    """trl computes entropy from logits Unsloth does not materialise: report 0.0 and warn rather than crash."""
     try:
         import torch
         import trl.trainer.utils as _utils
@@ -3582,13 +3266,7 @@ def patch_trl_entropy_from_logits():
     _warned = [False]
 
     def _unusable(logits):
-        """Checked on the object, not the exception text. `EmptyLogits.__getattr__`
-        hands back the `raise_logits_error` function for every attribute, so what
-        blows up depends on which attribute this trl touches first: `.split(...)`
-        raises NotImplementedError, `logits.shape[:-1]` subscripts a function and
-        raises TypeError. Keying on either message fixes one trl and misses the
-        other. Matched by name because unsloth_zoo must not import unsloth.
-        """
+        """Match by name: unsloth_zoo must not import unsloth, and the EmptyLogits error type varies with trl."""
         if logits is None:
             return True
         if type(logits).__name__ == "EmptyLogits":
@@ -3610,24 +3288,7 @@ def patch_trl_entropy_from_logits():
         )
 
     def _metric_device(logits):
-        """Device trl will gather this scalar on.
-
-        trl hands the result straight to `accelerator.gather_for_metrics`, whose
-        distributed path allocates on `PartialState().device` and calls NCCL,
-        which rejects a CPU tensor ("Tensors must be CUDA and dense"). The
-        masked branch is rescued by multiplying with a device-resident
-        attention_mask, but the padding-free branch is a bare mean(), so a
-        multi-GPU run would swap one crash for another. Asked of accelerate
-        rather than guessed, and only once it is already initialised, so a
-        single-process run keeps the CPU scalar accelerate leaves alone.
-
-        A tensor's own device is only trusted when it is NOT cpu. The
-        fused-loss path returns a module-level `EMPTY_LOGITS = torch.empty(0)`
-        (fused_losses/forward_adapter.py), built at import time and therefore
-        always on cpu no matter which device the run is on, so following it
-        would hand NCCL a CPU scalar on exactly the distributed run this
-        function exists for.
-        """
+        """NCCL rejects a CPU scalar in gather_for_metrics, and EMPTY_LOGITS is always on cpu: ask accelerate."""
         if isinstance(logits, torch.Tensor) and logits.device.type != "cpu":
             return logits.device
         try:
@@ -3638,8 +3299,7 @@ def patch_trl_entropy_from_logits():
             pass
         return logits.device if isinstance(logits, torch.Tensor) else None
 
-    # 0-d so it broadcasts against attention_mask in both of the caller's
-    # branches: sum(0 * mask)/sum(mask) and mean(0) are both 0.0, neither raises.
+    # 0-d so it broadcasts against attention_mask: trl's masked and unmasked means both give 0.0 without raising.
     def _no_entropy(logits = None):
         return torch.zeros((), dtype = torch.float32, device = _metric_device(logits))
 
@@ -3651,19 +3311,14 @@ def patch_trl_entropy_from_logits():
         try:
             return original(logits, *args, **kwargs)
         except TypeError as e:
-            # Backstop for a shape the check above did not anticipate. Narrow:
-            # anything else from inside entropy_from_logits is a real bug and
-            # must still raise, or this hides it on every single step.
+            # Narrow on purpose: any other TypeError from entropy_from_logits is a real bug and must raise.
             if "iteration over a 0-d tensor" not in str(e):
                 raise
             _warn_once()
             return _no_entropy(logits)
 
     entropy_from_logits._unsloth_patched = True
-    # Exposed so the SFT wrapper can mute this for its probing call. That call
-    # may be about to fail on the SECOND logits read, in which case the
-    # wrapper reports that both metrics are omitted and this message, which
-    # promises entropy as 0.0, would contradict it on the very first step.
+    # Exposed so the SFT wrapper can mute this warning for its probing call.
     entropy_from_logits._unsloth_warned = _warned
     for _mod_name in ("trl.trainer.utils", "trl.trainer.sft_trainer"):
         try:
@@ -3676,10 +3331,7 @@ pass
 TEMPORARY_PATCHES.append(patch_trl_entropy_from_logits)
 
 
-# trl >= 1.0 injects these into the forward kwargs when `use_liger_kernel` is
-# on, because its liger path expects a liger-patched forward to consume them
-# (trl 1.9.2 sft_trainer.py:1718-1735). An Unsloth model is not liger-patched,
-# so they must not ride along when the flag is forced on below.
+# trl >= 1.0 adds these for liger-patched forwards; an Unsloth model is not liger-patched, so drop them.
 _SFT_LIGER_ONLY_FORWARD_KWARGS = frozenset((
     "skip_logits",
     "return_token_accuracy",
@@ -3711,14 +3363,7 @@ pass
 
 
 def _sft_logits_are_unusable(logits):
-    """Same predicate `patch_trl_entropy_from_logits` applies to its argument.
-
-    Kept separate rather than shared because that one is closed over the
-    entropy patch and matched by name: unsloth_zoo must not import unsloth, so
-    the sentinel is recognised by class name, and the fused-loss path returns a
-    real 0-element tensor (`fused_losses/forward_adapter.py: EMPTY_LOGITS =
-    torch.empty(0)`) instead.
-    """
+    """Matches EmptyLogits by class name because unsloth_zoo must not import unsloth."""
     if logits is None: return True
     if type(logits).__name__ == "EmptyLogits": return True
     if isinstance(logits, torch.Tensor) and (logits.numel() == 0 or logits.dim() < 2):
@@ -3731,24 +3376,14 @@ _SFT_NO_LOGITS = object()
 
 
 def _sft_empty_logits_outputs(exception):
-    """The `outputs` object trl was holding, if its logits were the sentinel.
-
-    Returned rather than just a bool so the caller can replay `aux_loss` off
-    it: that metric is not logits-derived, but it lives inside the same
-    `if not self.args.use_liger_kernel` block, so skipping the block to avoid
-    the logits would silently drop it for MoE runs.
-    """
+    """Returns trl's `outputs` if its logits were the sentinel, so the caller can replay aux_loss."""
     tb = getattr(exception, "__traceback__", None)
     while tb is not None:
         frame = tb.tb_frame
         if "outputs" in frame.f_locals:
             outputs = frame.f_locals["outputs"]
             try:
-                # A default of None would be indistinguishable from a model
-                # that really does set `logits = None`, and _..._are_unusable
-                # calls that unusable. An output object with no `logits` at all
-                # is somebody's broken contract, not our sentinel, and must
-                # keep raising.
+                # An output object with no `logits` attribute is not our sentinel and must keep raising.
                 logits = getattr(outputs, "logits", _SFT_NO_LOGITS)
                 unusable = (logits is not _SFT_NO_LOGITS
                             and _sft_logits_are_unusable(logits))
@@ -3761,7 +3396,6 @@ pass
 
 
 def _sft_inputs_slot(args, kwargs):
-    """Where `inputs` sits in a `compute_loss(self, model, inputs, ...)` call."""
     if len(args) > 1: return 1, args[1]
     if "inputs" in kwargs: return "inputs", kwargs["inputs"]
     return None, None
@@ -3782,14 +3416,7 @@ pass
 
 
 def _sft_aux_loss_count(self):
-    """How many aux_loss values trl has logged for the current mode.
-
-    `.get`, never `[...]`: `_metrics[mode]` is a `defaultdict(list)`, so a
-    subscript CREATES the key, and this runs on every step including dense
-    ones that will never have an aux_loss. trl's `SFTTrainer.log` averages
-    every key it finds with `sum(val) / len(val)` (sft_trainer.py:1194), so
-    one empty list left behind is a ZeroDivisionError at the first log.
-    """
+    """Use .get: subscripting the defaultdict leaves an empty list, and trl's log then divides by zero."""
     metrics = getattr(self, "_metrics", None)
     if not isinstance(metrics, dict): return None
     mode = "train" if getattr(getattr(self, "model", None), "training", True) else "eval"
@@ -3803,18 +3430,7 @@ pass
 
 
 def _sft_replay_aux_loss(self, outputs, before):
-    """Log the aux_loss the skipped block would have logged.
-
-    aux_loss is not logits-derived, but on trl 0.23.0 through 0.25.x it sits
-    INSIDE the same `if not self.args.use_liger_kernel` block as the accuracy
-    metric, so turning that flag on to dodge the logits drops it too, silently,
-    for exactly the MoE runs (`output_router_logits = True`) that want it.
-
-    Gated on the count rather than on a version, because trl 1.x moved this out
-    to `# applies to both Liger and non-Liger` (1.9.2 sft_trainer.py:1826) and
-    logs it regardless, where appending again would double-count. 0.22.2 has no
-    aux_loss in this trainer at all.
-    """
+    """Gated on the count, not a version: trl 1.x logs aux_loss even with use_liger_kernel on."""
     if outputs is None or before is None: return
     if not getattr(self, "aux_loss_enabled", False): return
     if (_sft_aux_loss_count(self) or 0) > before: return
@@ -3832,29 +3448,16 @@ pass
 
 
 def _sft_call_without_logits_metrics(original, self, args, kwargs, contents = None):
-    """Run trl's own `compute_loss` with its logits-derived metrics turned off.
-
-    Every version in the supported range gates that section on
-    `self.args.use_liger_kernel` ("liger doesn't return logits"), which is
-    exactly the "there are no logits" condition, so the flag is trl's own off
-    switch for it. Only forced when the user had it off; a real liger run is
-    left alone. `contents` replays the mapping as it was BEFORE a failed first
-    attempt, which may have popped `labels` out of it (transformers
-    `Trainer.compute_loss` does exactly that when `compute_loss_func` or label
-    smoothing is set).
-    """
+    """`contents` is the inputs before a failed first attempt, which may have popped `labels`."""
     targs = getattr(self, "args", None)
     previous = getattr(targs, "use_liger_kernel", None)
     if previous is None or previous:
         return original(self, *args, **kwargs), None
-    # Ask for the outputs only when there is an aux_loss to rescue off them, so
-    # the ordinary path keeps trl's exact call shape.
+    # Ask for outputs only to rescue an aux_loss, so the ordinary path keeps trl's call shape.
     asked = args[2] if len(args) > 2 else kwargs.get("return_outputs", False)
     force = bool(getattr(self, "aux_loss_enabled", False)) and not asked
     if force:
-        # Replace the positional slot rather than adding a keyword beside it:
-        # `compute_loss(model, inputs, False, ...)` is a legal public call, and
-        # doing both would raise "got multiple values for argument".
+        # Replace a positional return_outputs: adding the keyword too would raise a TypeError.
         if len(args) > 2:
             args = args[:2] + (True,) + args[3:]
         else:
@@ -3871,44 +3474,31 @@ def _sft_call_without_logits_metrics(original, self, args, kwargs, contents = No
     targs.use_liger_kernel = True
     try:
         with warnings.catch_warnings():
-            # trl >= 1.0 tells the user to file a liger-kernel bug when the
-            # flag is on and the outputs carry no token_accuracy
-            # (sft_trainer.py:1821). There is no liger here, so that report
-            # would be sent to the wrong project.
+            # trl >= 1.0 would tell the user to file a liger-kernel bug, but there is no liger here.
             warnings.filterwarnings("ignore", message = ".*token_accuracy.*")
             result = original(self, *args, **kwargs)
     finally:
         targs.use_liger_kernel = previous
-    # Take the outputs whenever they are there, not only when we asked. An
-    # eval or predict step arrives with return_outputs already True
-    # (Trainer.prediction_step), so `force` is False and the side channel would
-    # otherwise be empty for exactly the batches that still want aux_loss.
+    # Eval and predict steps already pass return_outputs=True, so do not gate this on `force`.
     _outputs = result[1] if isinstance(result, tuple) and len(result) == 2 else None
     if force and _outputs is not None:
-        # We asked for these, the caller did not: hand back only the loss.
         result = result[0]
     return result, _outputs
 pass
 
 
 def _sft_wrap_compute_loss(original):
-    """The wrapper installed below; separated so it can be driven against a
-    stand-in for a trl version that is not the one installed."""
 
     @functools.wraps(original)
     def compute_loss(self, *args, **kwargs):
-        # Per trainer, not per process: two SFTTrainers can live in one process
-        # and only one of them may be running an Unsloth model.
+        # Per trainer, not per process: another SFTTrainer may run a non-Unsloth model.
         if getattr(self, "_unsloth_logits_are_empty", False):
             before = _sft_aux_loss_count(self)
             result, outputs = _sft_call_without_logits_metrics(
                 original, self, args, kwargs)
             _sft_replay_aux_loss(self, outputs, before)
             return result
-        # A failed attempt leaves state behind: it advanced the token counter,
-        # appended the metrics it got as far as, and let transformers pop
-        # `labels` out of the inputs. All three are replayed to the retry as
-        # they were, so nothing is counted twice and nothing is missing.
+        # A failed attempt changes the token counter, metrics and `labels`: restore them for the retry.
         counter = getattr(self, "_total_train_tokens", None)
         metrics = getattr(self, "_metrics", None)
         lengths = {k : {n : len(v) for n, v in d.items()} for k, d in metrics.items()} \
@@ -3916,9 +3506,7 @@ def _sft_wrap_compute_loss(original):
         _, inputs = _sft_inputs_slot(args, kwargs)
         contents = dict(inputs) if isinstance(inputs, Mapping) else None
         aux_before = _sft_aux_loss_count(self)
-        # This first call is a probe. If it fails on the second logits read the
-        # warning below replaces the entropy patch's, which promises a 0.0 that
-        # is not going to be reported after all.
+        # Mute the entropy patch's warning: it promises a 0.0 that is not reported if this probe fails.
         muted = _sft_mute_entropy_warning()
         try:
             result = original(self, *args, **kwargs)
@@ -3933,10 +3521,7 @@ def _sft_wrap_compute_loss(original):
                 for k, d in metrics.items():
                     seen = lengths.get(k, {})
                     for n, v in list(d.items()):
-                        # Delete a key the probe invented rather than emptying
-                        # it. trl's log averages every key with
-                        # sum(val) / len(val), so an emptied list left in place
-                        # is a ZeroDivisionError at the first logging step.
+                        # Delete keys the probe added: trl's log divides by len(val), so an empty list would crash.
                         if n in seen: del v[seen[n]:]
                         else: del d[n]
             logger.warning(
@@ -3948,18 +3533,13 @@ def _sft_wrap_compute_loss(original):
             )
             retried, retry_outputs = _sft_call_without_logits_metrics(
                 original, self, args, kwargs, contents)
-            # Latched only now. If the retry raises too, the logits were wanted
-            # by something other than the metric block (trl's loss_type='dft',
-            # a custom loss), and latching would keep this trainer in the
-            # no-logits path for the rest of the process -- including a rerun
-            # with UNSLOTH_RETURN_LOGITS=1, which would then never re-probe.
+            # Latch only after the retry succeeds, or a rerun with UNSLOTH_RETURN_LOGITS=1 would never re-probe.
             self._unsloth_logits_are_empty = True
             _sft_replay_aux_loss(
                 self, outputs if retry_outputs is None else retry_outputs, aux_before)
             return retried
         else:
-            # No failure, so the entropy message (if it wanted to fire) was
-            # accurate after all: let the next step emit it.
+            # The probe succeeded, so let the next step emit the entropy warning.
             if muted is not None: muted[0][0] = muted[1]
             return result
     compute_loss._unsloth_patched = True
@@ -3968,21 +3548,7 @@ pass
 
 
 def patch_trl_sft_logits_metrics():
-    """The entropy rebind above is not enough: trl's SFTTrainer.compute_loss
-    touches `outputs.logits` a second time, inline, for mean_token_accuracy.
-
-        trl 0.22.2  sft_trainer.py:1080  shift_logits = outputs.logits[..., :-1, :]
-        trl 0.24.0  sft_trainer.py:1146  shift_logits = outputs.logits[..., :-1, :]
-        trl 0.25.1  sft_trainer.py:1151  shift_logits = outputs.logits[..., :-1, :]
-        trl 1.9.2   sft_trainer.py:1769  shift_logits = outputs.logits[..., :-1, :]
-
-    On trl 1.x that line runs BEFORE entropy_from_logits, so rebinding the
-    helper cannot help there at all. There is no helper to rebind for the
-    accuracy block, so the whole logits-derived metric section is skipped
-    instead -- and only after a run has actually proved its logits are empty,
-    so a non-Unsloth trl user keeps the real metrics and pays nothing but one
-    `try`.
-    """
+    """trl also reads shift_logits = outputs.logits inline for accuracy, so no helper can be rebound."""
     try:
         import trl.trainer.sft_trainer as _sft
     except Exception:
@@ -3996,22 +3562,7 @@ pass
 TEMPORARY_PATCHES.append(patch_trl_sft_logits_metrics)
 
 def patch_longrope_impossible_attention_factor():
-    """Ignore a LongRoPE `attention_factor` that cannot be a real one.
-
-    The factor is by construction
-
-        sqrt(1 + log(factor) / log(original_max_position_embeddings))
-
-    a number near 1. transformers derives that when the key is absent, but
-    takes the config's word for it when present, and
-    unsloth/Phi-3.5-mini-instruct{,-bnb-4bit} set it equal to `factor` (32.0),
-    roughly 27x the real value. Nothing raises; the model just predicts badly
-    (4.74 vs 2.13 cross-entropy on the same text).
-
-    The signature is exact on purpose: attention_factor == factor AND
-    factor > 2. A genuine attention factor is never the extension ratio and
-    never much above 1.5. The real remedy is republishing those configs.
-    """
+    """Some Phi-3.5-mini configs set attention_factor equal to factor (32.0); a real one is near 1."""
     try:
         import functools
         import math
@@ -4055,10 +3606,7 @@ def patch_longrope_impossible_attention_factor():
             + ". Ignoring it so attention is scaled correctly."
         )
 
-    # Everything but `config` is forwarded untouched: on transformers 5 every
-    # other parameter has a default and `_init_weights` calls the rope init as
-    # `rope_fn(module.config)`, so naming `device` here would make every
-    # LongRoPE model fail to load with a missing-argument TypeError.
+    # Forward the rest untouched: transformers 5 calls `rope_fn(module.config)` without `device`.
     @functools.wraps(original)
     def _compute_longrope_parameters(config, *args, **kwargs):
         try:
@@ -4071,8 +3619,7 @@ def patch_longrope_impossible_attention_factor():
     _compute_longrope_parameters._unsloth_patched = True
     try:
         _rope._compute_longrope_parameters = _compute_longrope_parameters
-        # Models resolve the callable through this dict, not the module
-        # attribute, so patching only the attribute would be a no-op.
+        # Models resolve the callable through this dict, not the module attribute.
         if getattr(_rope, "ROPE_INIT_FUNCTIONS", None) is not None:
             if _rope.ROPE_INIT_FUNCTIONS.get("longrope") is original:
                 _rope.ROPE_INIT_FUNCTIONS["longrope"] = _compute_longrope_parameters
@@ -4155,7 +3702,7 @@ def _list_main_input_numel(value):
 
 
 def _trainer_flops_delegate():
-    # 4.x Trainer delegates to ModuleUtilsMixin.floating_point_ops; 5.0+ has neither (checked 5.0.0-5.25.0).
+    # transformers 4.x Trainer delegates to ModuleUtilsMixin.floating_point_ops; 5.0+ has neither.
     try:
         from transformers.modeling_utils import ModuleUtilsMixin
     except Exception:
@@ -4164,7 +3711,7 @@ def _trainer_flops_delegate():
 
 
 def _stock_flops_owner(trainer, model, delegates):
-    # Whose num_parameters the stock 6 * tokens * num_parameters uses; None if 4.x's model.floating_point_ops is overridden.
+    # Returns None if transformers 4.x's model.floating_point_ops is overridden.
     if not delegates:
         return model if hasattr(model, "num_parameters") else None
     try:
@@ -4183,7 +3730,7 @@ def _stock_flops_owner(trainer, model, delegates):
 
 
 def _cached_flops(trainer, original, delegates, model, inputs):
-    # num_parameters walks the whole model every step: count once per train() (each rebuilds trainer.state).
+    # num_parameters walks the whole model: count once per train(), which rebuilds trainer.state.
     owner = _stock_flops_owner(trainer, model, delegates)
     main_input = getattr(owner, "main_input_name", None)
     value = inputs.get(main_input, None) if owner is not None and hasattr(inputs, "get") else None
@@ -4201,7 +3748,7 @@ def _cached_flops(trainer, original, delegates, model, inputs):
 
 
 def patch_trainer_flops_list_main_input():
-    # Nemotron-3-Nano-Omni's main_input_name is pixel_values, a list of ragged tiles: Trainer's `.numel()` crashes.
+    # Nemotron-3-Nano-Omni's main input is a list of ragged tiles, so Trainer's `.numel()` crashes.
     try:
         from transformers import Trainer
     except Exception:
@@ -4233,8 +3780,7 @@ TEMPORARY_PATCHES.append(patch_trainer_flops_list_main_input)
 
 
 def patch_granitemoe_router_logits_recording():
-    # transformers 5.x dropped router_logits from Granite MoE _can_record_outputs, so output_router_logits=True
-    # (TRL >= 1.7 default) makes aux_loss an int 0 and the CausalLM forward crashes on `aux_loss.to(...)`.
+    # transformers 5.x does not record Granite MoE router_logits, so output_router_logits=True crashes the forward.
     try:
         from transformers.utils.output_capturing import OutputRecorder
     except Exception:
@@ -4255,7 +3801,7 @@ def patch_granitemoe_router_logits_recording():
         recorded = getattr(pretrained, "_can_record_outputs", None)
         if pretrained is None or router is None or not isinstance(recorded, dict) or "router_logits" in recorded:
             continue
-        # GraniteMoeSWA returns (router_logits, ...) while the others end with it: read the position off the source.
+        # The position of router_logits in the return tuple differs by model: read it off the source.
         try:
             returned = re.findall(r"return ([^\n]+)", inspect.getsource(router.forward))[-1]
             names = [x.strip() for x in returned.split(",")]
@@ -4268,8 +3814,7 @@ TEMPORARY_PATCHES.append(patch_granitemoe_router_logits_recording)
 
 
 def patch_mamba_ssm_chunk_scan_device_guard():
-    """`_chunk_scan_fwd_kernel` lacks a device guard, so on multi-GPU device_map it runs
-    on cuda:0's stream and races: zero/NaN outputs (NemotronH, Falcon-H1)."""
+    """`_chunk_scan_fwd_kernel` lacks a device guard: on multi-GPU it races on cuda:0's stream, giving zeros/NaNs."""
     import sys
     try:
         if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
@@ -4295,8 +3840,7 @@ def patch_mamba_ssm_chunk_scan_device_guard():
             return original(cb, x, *args, **kwargs)
         _chunk_scan_fwd._unsloth_device_guarded = True
 
-    # ssd_combined (and anything else) bound the function by name at import. Match by
-    # origin, not identity: fix_mamba_ssm_float32 reloads ssd_chunk_scan, leaving stale copies.
+    # Match by origin, not identity: fix_mamba_ssm_float32 reloads ssd_chunk_scan, leaving stale copies.
     for name, module in list(sys.modules.items()):
         if not (name == "mamba_ssm" or name.startswith("mamba_ssm.")):
             continue
@@ -4311,7 +3855,7 @@ TEMPORARY_PATCHES.append(patch_mamba_ssm_chunk_scan_device_guard)
 
 
 def patch_output_collector_for_compiled_submodules():
-    # capture_outputs sets the collector eagerly and ContextVar.get graph-breaks compiled hooks: compiled code reads a mirror.
+    # ContextVar.get graph-breaks compiled hooks, so compiled code reads an eagerly set mirror.
     try:
         from transformers.utils import output_capturing
     except Exception:
@@ -4340,7 +3884,7 @@ def patch_output_collector_for_compiled_submodules():
             return self.global_var
         if torch.compiler.is_compiling() and self.__dict__.get("_unsloth_eager_single", True):
             value = self.__dict__.get("_unsloth_eager_value")
-            # Nothing set: None everywhere. Else only a thread with an active set (threading.local traces).
+            # A non-None mirror is valid only on a thread with an active set.
             if value is None or getattr(self.__dict__.get("_unsloth_eager_tls"), "depth", 0) > 0:
                 return value
         return self.context_var.get()
@@ -4399,7 +3943,7 @@ pass
 
 
 class _TensorStandIn:
-    """Held weakly (keeping it would pin every layer's activations); rebuilt with the same metadata if freed."""
+    """Held weakly, as a strong reference would pin every layer's activations."""
     __slots__ = ("ref", "meta")
 
     def __init__(self, x):
@@ -4433,7 +3977,7 @@ pass
 
 @contextlib.contextmanager
 def _replay_capture_state(var, seen):
-    """The recompute runs on the autograd thread after capture_outputs reset, so replay the forward's collector layout."""
+    """Recompute runs on the autograd thread after capture_outputs reset, so replay the forward's layout."""
     if seen is _CAPTURE_UNSEEN:
         yield
         return
@@ -4473,14 +4017,7 @@ pass
 
 @contextlib.contextmanager
 def output_capture_scratch(owner = None):
-    """Eager wrapper around one compiled decoder-layer call: capture hooks append into empty scratch lists.
-
-    A capture hook traced inside the compiled layer (router_logits for the MoE aux loss) appends to the
-    collector's list, and Dynamo guards on that list's length, which is the layer index: every layer
-    recompiled once and deep MoE models ran into the recompile limit. Inside this context the compiled
-    code reads a mirror whose lists start empty on every call; their items are moved to the real lists
-    afterwards, in call order. hidden_states keeps the real list (its hook reads the length).
-    With `owner`, the layout is recorded on it and replayed for a checkpoint recompute."""
+    """Dynamo guards on the collector list length, so give each compiled layer call empty lists to avoid recompiles."""
     try:
         from transformers.utils import output_capturing
         var = output_capturing._active_collector
@@ -4518,15 +4055,14 @@ def output_capture_scratch(owner = None):
         # A nested set / reset inside the call replaced the mirror: leave theirs.
         if var.__dict__.get("_unsloth_eager_value") is scratch:
             var._unsloth_eager_value = value
-        # Inserted where the context began: after a nested reset, later hooks append straight to
-        # value, and the scratch items were captured before them.
+        # Insert at the start index: after a nested reset, later hooks append straight to value.
         for k in keys:
             value[k][starts[k]:starts[k]] = scratch[k]
 pass
 
 
 def patch_HiggsAudioV2Embeddings_autocast_dtype():
-    # CUDA autocast runs sum() in float32, so masked_scatter gets float32 audio beside bf16 text embeddings and raises.
+    # CUDA autocast runs sum() in float32, so masked_scatter raises on float32 audio and bf16 text.
     try:
         from transformers.models.higgs_audio_v2.modeling_higgs_audio_v2 import HiggsAudioV2Embeddings
     except Exception as e:

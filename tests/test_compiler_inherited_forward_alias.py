@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""create_standalone_class emits a working forward for subclasses that inherit it (Ernie VL alias)."""
 
 import ast
 import importlib.util
@@ -87,6 +72,6 @@ def test_own_forward_still_replaced_in_place(fake_module):
 
 
 def test_inherited_forward_without_fused_ce_is_left_alone(fake_module):
-    # Only the fused CE call site (add_loss_kwargs) emits the override; other callers keep failing loudly.
+    # Only the fused CE call site emits the override; other callers keep failing loudly.
     with pytest.raises(AttributeError):
         compiler.create_standalone_class("DeprecatedAlias", "fake_alias_pkg.mod", [], disable = True)

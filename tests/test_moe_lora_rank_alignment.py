@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""LoRA ranks not a multiple of 8 (4, 6) must still reach torch._grouped_mm, which needs 16-byte aligned strides; else per-expert loops and torch.compile aborts."""
+"""LoRA ranks such as 4 or 6 must still reach torch._grouped_mm, which needs 16-byte aligned strides."""
 import pytest
 import torch
 
@@ -30,7 +17,6 @@ def _loop_reference(inputs, weight, offsets):
 
 
 def _strict_grouped_mm(inputs, weight, offs=None):
-    """CPU stand-in that enforces the kernel's 16-byte stride rule on both operands."""
     for tensor in (inputs, weight):
         for stride in tensor.stride():
             if stride != 1 and stride * tensor.element_size() % 16 != 0:

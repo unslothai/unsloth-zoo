@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GKD guards under the torch shim; preflight figures: Qwen2.5-0.5B student + Qwen2.5-3B teacher (vocab 151936, 2.881 GB resident) on a 16 GB Mac."""
+"""Preflight figures: Qwen2.5-0.5B student, 3B teacher, vocab 151936, 16 GB Mac."""
 
 import pytest
 
@@ -82,7 +69,6 @@ def test_unprobed_vocabulary_difference_is_rejected():
 
 
 def test_added_token_difference_is_rejected():
-    """Qwen3 student, Qwen2.5 teacher: only <think>-style added tokens differ."""
     d = _distill()
     student = VocabTokenizer({"a": 0, "b": 1, "<think>": 2})
     teacher = VocabTokenizer({"a": 0, "b": 1})
@@ -126,20 +112,17 @@ def test_on_policy_lmbda_rejected_with_reason():
 
 
 def test_preflight_allows_batch2_seq512():
-    """Measured 10.16 GB on 16 GB: must not be rejected."""
     d = _distill()
     estimate = d.preflight_memory(2, 512, VOCAB, RESIDENT, SYSTEM_16GB, chunked=True)
     assert estimate < SYSTEM_16GB * d.MEMORY_SAFETY_FRACTION
 
 
 def test_preflight_rejects_batch4_seq512():
-    """Measured 17.16 GB: wedges Metal if allowed."""
     with pytest.raises(ValueError, match="does not fit in memory"):
         _distill().preflight_memory(4, 512, VOCAB, RESIDENT, SYSTEM_16GB, chunked=True)
 
 
 def test_preflight_rejects_batch2_seq1024_unchunked():
-    """Measured 17.39 GB unchunked: the config that crashed."""
     with pytest.raises(ValueError, match="does not fit in memory"):
         _distill().preflight_memory(2, 1024, VOCAB, RESIDENT, SYSTEM_16GB, chunked=False)
 

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A model loaded from a GGUF goes back to GGUF with the tokenizer fields of that file, except for tokens the user added
-or replaced."""
 
 import json
 import os
@@ -102,7 +86,7 @@ def _source(tmp_path):
 
 
 def _written(**changes):
-    # What the converter makes of the saved folder: one score, guessed types, other spellings, no space prefix.
+    # The converter's rewrite: one score, guessed types, other spellings, no space prefix.
     return {
         "model": "llama", "pre": "unknown", "eos_token_id": 1,
         "tokens": ["<unk>", "</s>", "\u2581a", "b", "\u2581\u2581", "\ufffd", "[PAD6]"],
@@ -132,7 +116,7 @@ def test_tokens_of_the_user_stay(tmp_path):
 
 
 def test_an_unknown_token_that_is_not_text_comes_back(tmp_path):
-    # Phi-4: the GGUF names it U+FFFD and control, the converter spells it byte by byte and as an ordinary token.
+    # Phi-4: the GGUF token is U+FFFD and control; the converter writes it byte by byte, as ordinary.
     fields = {**_SOURCE, "tokens": ["\ufffd", *_SOURCE["tokens"][1:]]}
     _, source = _convert(tmp_path, fields, "source.gguf")
     written = _written()
@@ -256,7 +240,7 @@ def test_a_hole_in_the_rebuilt_tokenizer_is_not_a_replaced_token(tmp_path, index
 
 
 def test_fields_only_the_converter_writes_stay(tmp_path):
-    # Older GGUFs do not say that accents are composed first; llama.cpp needs to know. The space scheme is a guess.
+    # Older GGUFs omit that accents are composed first, which llama.cpp needs; the space scheme is a guess.
     written = _written(**{"normalizer.nfc": True, "metaspace.prepend_scheme": "first"})
     _, out = _convert(tmp_path, written, "out.gguf", _source(tmp_path))
     assert _read(out)["normalizer.nfc"] is True and "metaspace.prepend_scheme" not in _read(out)
@@ -280,7 +264,7 @@ def test_a_model_not_loaded_from_a_gguf_converts_as_before(tmp_path, config):
     ("ByteLevel", False, "gpt2"), ("ByteLevel", True, "sentencepiece"), ("Sequence", False, "sentencepiece"),
 ])
 def test_phi_4_mini_does_not_need_a_sentencepiece_model(tmp_path, decoder, model, used):
-    # The converter knows Phi-4-mini by the class name GPT2Tokenizer; one read from a GGUF saves TokenizersBackend.
+    # The converter knows Phi-4-mini as GPT2Tokenizer; one read from a GGUF saves TokenizersBackend.
     package = tmp_path / "conversion"
     package.mkdir()
     (package / "__init__.py").write_text("")
@@ -310,7 +294,6 @@ def test_the_patch_is_idempotent_and_keeps_line_endings():
 
 
 def test_the_cpu_export_runs_the_patched_converter(tmp_path, monkeypatch):
-    # It ran llama.cpp's own script, so none of Unsloth's converter patches reached a CPU export.
     from types import SimpleNamespace
 
     from unsloth_zoo.cpu import loader

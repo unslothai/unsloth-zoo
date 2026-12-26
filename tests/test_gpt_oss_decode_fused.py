@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# gpt-oss decode: fused residual add + RMSNorm and fused sink epilogue vs the eager op chains.
-# Kernels run on CUDA when present, else under the Triton interpreter on CPU (subprocess).
 from __future__ import annotations
 
 import json
@@ -115,7 +100,7 @@ def _run(tmp_path, script, *args, env_extra = None):
     env.setdefault("UNSLOTH_IS_PRESENT", "1")
     env["PYTHONPATH"] = os.pathsep.join(x for x in (_ROOT, env.get("PYTHONPATH")) if x)
     for key, value in (env_extra or {}).items():
-        # None unsets: CI exports switches (UNSLOTH_COMPILE_DISABLE=1) that skip the model patch under test.
+        # None unsets: CI exports switches (UNSLOTH_COMPILE_DISABLE=1) that skip the patch under test.
         if value is None:
             env.pop(key, None)
         else:
@@ -178,7 +163,7 @@ def test_sink_epilogue_matches_eager(kernels):
 def test_gates_cpu(monkeypatch):
     from unsloth_zoo import gpt_oss_decode_fused as F
     monkeypatch.setattr(F, "_ENABLED", True)
-    assert not F.fused_decode_ok(torch.zeros(2))  # CPU tensor
+    assert not F.fused_decode_ok(torch.zeros(2))
     if torch.cuda.is_available():
         x = torch.zeros(2, device = "cuda")
         assert F.fused_decode_ok(x) == (not torch.is_grad_enabled())
@@ -189,8 +174,6 @@ def test_gates_cpu(monkeypatch):
             assert not F.fused_decode_ok(x)
 
 
-# Decode loop wiring: the gpt-oss patched model, fused norms forced on (CPU: Triton interpreter) vs the
-# kill switch. Same tokens and near-equal logits; the residual stream is never mutated behind the caller.
 _LOOP = textwrap.dedent('''
     import json, os, sys
     os.environ.setdefault("UNSLOTH_MODEL_NAME", "unsloth/gpt-oss-test")
@@ -285,8 +268,6 @@ def test_decode_loop_tokens_and_scores_match_eager(loop_runs):
 
 
 def test_launch_failure_falls_back_and_disables(monkeypatch):
-    # A Triton build that cannot compile the kernels must not break decoding: None (the caller runs the
-    # eager ops on untouched inputs) and the fused path switches off.
     from unsloth_zoo import gpt_oss_decode_fused as F
 
     class _Broken:
@@ -323,7 +304,6 @@ def test_disabled_or_tracing_never_launches(monkeypatch):
     monkeypatch.setattr(F, "_sink_scale_kernel", _Counting())
     monkeypatch.setattr(F, "_ENABLED", True)
     x, r, w = torch.randn(2, 8), torch.randn(2, 8), torch.ones(8)
-    # One failed launch disables the path: later calls in the same step go straight to the eager ops.
     assert F.add_rms_norm(x, r, w, 1e-5) is None
     assert F.add_rms_norm(x, r, w, 1e-5) is None
     assert F.sink_scale_output(torch.randn(1, 2, 1, 8), torch.randn(1, 2, 1), torch.randn(2)) is None
@@ -356,7 +336,6 @@ _LIVE = textwrap.dedent('''
 
 
 def test_the_model_forward_patch_is_live_on_this_transformers(tmp_path):
-    # The signature match is relaxed, but one parameter short is still refused: a zoo forward without
-    # cache_position stayed out on transformers 4.x, so nothing it carries (fused decode included) ran.
+    # A zoo forward one signature parameter short is refused, so nothing it carries runs.
     res = _run(tmp_path, _LIVE, env_extra = {"UNSLOTH_COMPILE_DISABLE": None, "UNSLOTH_ENABLE_FLEX_ATTENTION": None})
     assert res["live"].startswith("unsloth_zoo"), res

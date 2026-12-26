@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""MLX merged saves fuse LoRA / DoRA / QLoRA in float32 and round once (stochastic by default, as the torch merge),
-and dtype=None says when it casts a float32 checkpoint down. Needs the real mlx runtime (the CPU build is enough)."""
 
 import importlib
 import sys
@@ -71,7 +55,6 @@ def _exact(module, weight=None):
 
 
 def _kept(fused, base_w, delta):
-    """Fraction of the float32 delta the stored weight keeps (1.0 = all of it on average)."""
     stored = fused.astype(mx.float32) - base_w.astype(mx.float32)
     return (mx.sum(stored * delta) / mx.sum(delta * delta)).item()
 
@@ -96,7 +79,7 @@ def test_dense_lora_is_the_float32_sum_rounded_once(nearest, dtype):
 def test_stochastic_default_keeps_a_delta_below_half_a_bf16_step(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
     lora = _factors(LoRALinear.from_base(_linear(mx.bfloat16), r=R, scale=2.0), rel=0.00003)
-    # |W| kept away from 0, so every element of this delta is under half a bf16 step of its weight.
+    # |W| stays off 0 so every delta is under half a bf16 step of its weight
     sign = mx.where(mx.random.uniform(shape=(OUT, IN)) < 0.5, -1.0, 1.0)
     lora.linear.weight = (sign * mx.random.uniform(0.015, 0.03, (OUT, IN))).astype(mx.bfloat16)
     w, exact = lora.linear.weight, _exact(lora)
@@ -107,7 +90,6 @@ def test_stochastic_default_keeps_a_delta_below_half_a_bf16_step(monkeypatch):
     assert _kept(LoRALinear.fuse(lora, dequantize=True).weight, w, delta) < 0.5
     monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "rtn")
     assert _kept(_fuse_mlx_module(lora, True).weight, w, delta) < 0.5
-    # Reproducible per key, and only ever one of the two neighbours of the float32 value.
     monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING")
     again = _fuse_mlx_module(lora, True).weight
     assert mx.array_equal(sr, again).item()
@@ -169,7 +151,7 @@ def _dequantized(m):
 @pytest.mark.parametrize("kind, bits", [
     *[("linear", bits) for bits in (2, 3, 4, 5, 6, 8)], ("dora", 4), ("switch", 4), ("embedding", 4)])
 def test_merged_4bit_keeps_an_update_below_half_a_step(kind, bits):
-    """A quantized base sits exactly on its grid, so rounding base + LoRA to nearest gives the base back."""
+    """A quantized base sits on its grid, so rounding base + LoRA to nearest gives the base back."""
     mx.random.seed(0)
     dense, wrapper = {
         "linear": (nn.Linear(IN, OUT), LoRALinear), "dora": (nn.Linear(IN, OUT), DoRALinear),
@@ -180,7 +162,7 @@ def test_merged_4bit_keeps_an_update_below_half_a_step(kind, bits):
     q = dense.to_quantized(group_size=64, bits=bits)
     lora = wrapper.from_base(q, r=R, scale=2.0)
     base, step = _dequantized(q), mx.min(mx.abs(q.scales)).astype(mx.float32)
-    assert mx.array_equal(_fuse_mlx_module(lora, False, "k").weight, q.weight).item()  # no update yet
+    assert mx.array_equal(_fuse_mlx_module(lora, False, "k").weight, q.weight).item()
 
     def update():
         if kind == "embedding":
@@ -199,7 +181,7 @@ def test_merged_4bit_keeps_an_update_below_half_a_step(kind, bits):
     assert type(fused) is type(q) and fused.scales.dtype == q.scales.dtype
     assert mx.array_equal(fused.scales, q.scales).item() and mx.array_equal(_dequantized(q), base).item()
     assert not mx.array_equal(fused.weight, _fuse_mlx_module(lora, False, "other layer").weight).item()
-    # Codes at either end of the grid cannot move outward, and 2 bits have only two others.
+    # Codes at the grid ends cannot move outward, and 2 bits have only two others.
     assert _kept(_dequantized(fused), base, want - base) > (0.6 if bits == 2 else 0.8)
 
 
@@ -214,7 +196,7 @@ def test_merged_4bit_refits_the_groups_an_update_outgrows():
     merged = _dequantized(_fuse_mlx_module(lora, False, "k"))
     for rows in (slice(0, 8), slice(8, None)):
         assert _kept(merged[rows], base[rows], delta[rows]) > 0.95
-    lora.lora_b[0, 0] = mx.nan  # a broken adapter must not save as a healthy model
+    lora.lora_b[0, 0] = mx.nan
     assert mx.all(mx.isnan(_dequantized(_fuse_mlx_module(lora, False, "k"))[0])).item()
 
 

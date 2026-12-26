@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""ptxas can drop the result of a 64-bit division or remainder on sm_120 / sm_121 (RTX 50, RTX PRO Blackwell, DGX Spark):
-a kernel block that spans two rows then reads both from the same one. fix_sm120_division rewrites both in the PTX.
-Triton builds for a card that is not there, so all but the last test run on a CPU."""
+"""ptxas can drop a 64-bit division or remainder result on sm_120 / sm_121."""
 
 import importlib.util
 import os
@@ -53,7 +38,7 @@ FIXED = f""".reg .b64 %rd<9>;
 $L__div_s64:
 """
 
-# The index arithmetic of a compiled gather, cut down to what still loses a result at blocks of two or more rows.
+# A cut-down gather index that still loses a result at blocks of two or more rows.
 KERNEL = '''
 import triton.language as tl
 @triton.jit
@@ -174,12 +159,11 @@ print(where, b"rem_s64" in before[1], b"rem_s64" in after[1], before[3] == after
 
 @pytest.mark.parametrize("where", ["ptxas", "triton"])
 def test_rewrite_reaches_the_machine_code(tmp_path, where):
-    """Fails without the guard: the machine code calls ptxas's 64-bit remainder routine, and the division stays as it was."""
     if where == "ptxas" and sys.platform == "win32": pytest.skip("Windows patches Triton")
     no_wrapper = "tp._write_wrapper = lambda ptxas: (None, 'no shell')\n" if where == "triton" else ""
     out = _run(no_wrapper + _BUILD, tmp_path)
     assert out[-4:] == [where, "True", "False", "False"]
-    assert ("shell)." in out) == (where == "triton" and sys.platform != "win32")  # says why
+    assert ("shell)." in out) == (where == "triton" and sys.platform != "win32")
 
 
 def test_a_failure_builds_as_before(tmp_path):

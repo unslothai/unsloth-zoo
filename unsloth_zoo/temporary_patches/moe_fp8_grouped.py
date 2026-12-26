@@ -1,30 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""W8A16 grouped GEMM over frozen block-FP8 routed experts.
-
-Block-FP8 checkpoints (transformers FP8Experts: e4m3 codes ``(E, N, K)`` plus an fp32 ``weight_scale_inv`` grid
-``(E, ceil(N / bn), ceil(K / bk))``) used to be dequantized to a whole bf16 stack on every experts call: the first
-pass, the checkpoint replay, and the refill before backward. Here every weight tile is decoded in the GEMM main loop
-as ``bf16(fp32(code) * scale)``, the value the whole-stack dequant writes, so the GEMM sees bit-identical weights and
-no bf16 stack is ever allocated. Forward is ``x @ W[e]^T``, backward the input gradient ``g @ W[e]`` only (LoRA /
-QLoRA: the base experts are frozen).
-
-UNSLOTH_MOE_FP8_FUSED=0 forces the dequant path (default: CUDA sm80+, not ROCm); UNSLOTH_MOE_FP8_FUSED_SM80=0 raises the floor to sm89.
-"""
+"""W8A16 grouped GEMM over frozen block-FP8 experts: tiles decode in the kernel to the whole-stack dequant's bits."""
 
 __all__ = [
     "FP8_FUSED_STATS",
@@ -50,8 +27,6 @@ except Exception:  # pragma: no cover
     triton = None
     tl = None
 
-# Engagement counters (tests and benchmarks read them): forward / dX launches, replays served from a kept base,
-# calls that fell back to dequantize + grouped GEMM, launches with the expert LoRA folded in.
 FP8_FUSED_STATS = {"fwd": 0, "dx": 0, "kept": 0, "fallback": 0, "lora_fold": 0}
 FAILED_SHAPES = {}
 FP8_ROW_SCALES = True  # read by unsloth's loader: stacks with block (1, K) run here
@@ -166,14 +141,10 @@ def _pow2(n):
     return 1 << max(int(n) - 1, 0).bit_length()
 
 
-# Tiles by average rows per expert (fixed, never autotuned: configs that lower tl.dot differently round
-# differently, so a timing-picked config would make the bits depend on the run). At most two per arch family.
+# Fixed, never autotuned: configs that lower tl.dot differently round differently, so bits would vary by run.
 _CONFIGS = {
     # (max rows per expert or None, (BLOCK_M, BLOCK_N, BLOCK_K, warps, stages, GROUP_M))
-    # L4 (sm89), same shapes: (64, 128, 128) is the best or within 2% of it at 512-8192 tokens of 9 candidates.
     "sm89": ((None, (64, 128, 128, 4, 3, 8)),),
-    # RTX PRO 6000 (sm120), Qwen3-30B-A3B experts, fwd + dX: 512 tokens 1.04 ms, 2048 1.53, 4096 2.53, 8192 4.77
-    # (dequant + grouped_mm GEMMs alone: 1.86 / 2.40 / 2.50 / 3.90, plus 1.35 ms per whole-stack dequant).
     "sm120": ((32, (32, 128, 128, 4, 3, 0)), (None, (64, 128, 64, 4, 3, 8))),
     "sm90": ((32, (32, 128, 128, 4, 4, 0)), (None, (128, 128, 64, 8, 4, 8))),
     "sm80": ((None, (64, 128, 128, 4, 3, 8)),),
@@ -222,8 +193,7 @@ def _logical(w, s, transpose_b):
 
 
 def _row_scales_to_input(x, w, s, counts, transpose_b, block):
-    """One scale per K index would force a K tile of 1: scale x by s / top per expert, in bf16 (fp16 would underflow).
-    top is the power of two at or below max(s): the kernel's bf16 tile then holds codes * top without rounding them."""
+    """Per-K scales would force a K tile of 1: scale x by s / top in bf16 (fp16 would underflow), top a power of two."""
     E, R, C = w.shape
     K, per_k, per_n = (C, s.shape[2], s.shape[1]) if transpose_b else (R, s.shape[1], s.shape[2])
     if per_k != K or per_n != 1:
@@ -237,8 +207,7 @@ def _row_scales_to_input(x, w, s, counts, transpose_b, block):
 
 
 def _launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, lora_w = None, scale = 1.0):
-    """out = x @ W[e]^T (transpose_b) or x @ W[e] (+ scale * lora_in @ lora_w[e]), rows sorted by expert;
-    w (E, R, C) e4m3, s (E, R / br, C / bc) fp32, lora_in (M, r), lora_w logical (E, r, N), any strides."""
+    """out = x @ W[e]^T (transpose_b) or x @ W[e], plus scale * lora_in @ lora_w[e]; rows sorted by expert."""
     E = w.shape[0]
     M = x.shape[0]
     N, K, sw, ss = _logical(w, s, transpose_b)
@@ -286,7 +255,6 @@ def _dequant_stack(w, s, block, dtype):
 
 
 def _fallback(x, w, s, counts, transpose_b, block, lora_in = None, lora_w = None, scale = 1.0):
-    """Dequantize + grouped GEMM: the path this kernel replaces."""
     from unsloth_zoo.temporary_patches.moe_utils import _grouped_mm_with_backward_fix
     dense = _dequant_stack(w, s, block, x.dtype)
     rhs = dense.transpose(-2, -1) if transpose_b else dense
@@ -407,8 +375,7 @@ class _Fp8BlockGroupedMM(torch.autograd.Function):
 
 
 def fp8_block_grouped_mm(x, w, s, counts, transpose_b = True, block = (128, 128)):
-    """``x @ W[e]^T`` (``transpose_b``) or ``x @ W[e]`` for a frozen block-FP8 stack ``w`` (E, R, C) e4m3 with fp32
-    scales ``s`` (E, ceil(R / block[0]), ceil(C / block[1])); rows of ``x`` sorted by expert, ``counts`` int32 (E,)."""
+    """x @ W[e]^T (transpose_b) or x @ W[e]; x rows must be sorted by expert, counts is int32 (E,)."""
     if torch.compiler.is_compiling() and _OP is not None and x.is_cuda:
         return _OP(x, w, s, counts, bool(transpose_b), int(block[0]), int(block[1]))
     if torch.is_grad_enabled() and x.requires_grad:
@@ -417,8 +384,7 @@ def fp8_block_grouped_mm(x, w, s, counts, transpose_b = True, block = (128, 128)
 
 
 class _KeptBase(torch.autograd.Function):
-    """The first pass's base output for the checkpoint replay (handed over in a list, not an autograd input);
-    backward is dX through the frozen stack, as fp8_block_grouped_mm's."""
+    """Returns the first pass's base output, passed in a list so it is not an autograd input; backward is dX."""
 
     @staticmethod
     def forward(ctx, x, w, s, counts, transpose_b, block, box):
@@ -436,9 +402,7 @@ class _KeptBase(torch.autograd.Function):
 
 
 def fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = None, proj = None):
-    """Expert-sorted ``inputs`` @ the frozen Fp8BlockExpertParam stack. Inside an Unsloth checkpoint (``keep_slot``)
-    the no-grad first pass keeps its output and the replay reuses it (moe_gc_keep_base), so a step runs the base
-    GEMM twice (first pass, dX) instead of three times."""
+    """In an Unsloth checkpoint (keep_slot) the no-grad first pass keeps its output and the replay reuses it."""
     w = param.data.view(_FP8_DTYPE)
     s = param.packed_scales
     if s.device != w.device:
@@ -462,8 +426,7 @@ def fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = Non
 
 
 class _Fp8LoraFold(torch.autograd.Function):
-    """Y = X @ W^T + s (X @ A) @ B over the frozen block-FP8 stack in one kernel (moe_lora_fold's algebra):
-    dX = dY @ W + s (dY @ B^T) @ A^T, dA = s X^T U, dB = s T^T dY; a kept base is copied, not written (the replay reads it)."""
+    """Y = X @ W^T + s (X @ A) @ B; dX = dY @ W + s (dY @ B^T) @ A^T, dA = s X^T (dY @ B^T), dB = s (X @ A)^T dY."""
 
     @staticmethod
     def forward(ctx, inputs, first, second, w, s, counts, offsets, transpose_b, block, scaling, base_box = None):
@@ -495,7 +458,7 @@ class _Fp8LoraFold(torch.autograd.Function):
         sc = ctx.scaling
         g = grad.contiguous()
         if torch.is_grad_enabled():
-            # create_graph=True: differentiable pieces (fused dX is itself an autograd op, the rank terms torch's).
+            # create_graph=True needs differentiable pieces.
             from unsloth_zoo.temporary_patches import moe_utils as mu
             u = mu._grouped_mm_eager(g, second.transpose(-2, -1), offsets) if (need_x or need_a) else None
             gx = ga = gb = None
@@ -540,9 +503,7 @@ def _fold_lora(inputs, lora):
 
 
 def fp8_block_base_and_lora(inputs, param, counts, offsets, transpose_b, lora, keep_slot = None, proj = None):
-    """(output, LoRA still to add) for one projection over a frozen Fp8BlockExpertParam stack: the expert LoRA folded
-    into the W8A16 kernel when it can be, else the base GEMM alone (kept for the checkpoint replay) and the LoRA left
-    to the separated path."""
+    """(output, LoRA still to add): the LoRA is folded into the kernel when it can be, else returned to the caller."""
     prepared = _fold_lora(inputs, lora)
     if prepared is None:
         return fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = keep_slot, proj = proj), lora
@@ -590,8 +551,7 @@ _AVAILABLE = {}
 
 
 def _triton_too_old(capability):
-    # Triton 3.0 (torch 2.4) aborts the whole process compiling some kernels, and Triton 3.2 asserts (abort, past any
-    # try / except) lowering tl.dot for sm_100 / sm_120.
+    # Triton 3.0 and, on sm_100 / sm_120, Triton 3.2 abort the process at compile, past any try / except.
     try:
         major, minor = (int(v) for v in triton.__version__.split(".")[:2])
     except Exception:
@@ -600,7 +560,6 @@ def _triton_too_old(capability):
 
 
 def _probe(device):
-    """Fused forward and dX against dequantize + fp32 matmul on a small ragged problem (empty expert, odd rows)."""
     gen = torch.Generator(device = device).manual_seed(0)
     E, R, C, block = 3, 256, 384, (128, 128)
     w = (torch.randn(E, R, C, device = device, generator = gen) * 0.5).to(_FP8_DTYPE)
@@ -667,8 +626,7 @@ def _stack_view(module, name, cache):
     weight, scale, kind = _get_moe_weight_and_quant_info(module, name)
     if (
         not isinstance(weight, torch.Tensor) or weight.dtype != _FP8_DTYPE or weight.dim() != 3
-        # FP8Experts allocates its codes with requires_grad=True; PEFT freezes them. Under grad keep the dequant path
-        # for a stack still marked trainable, so nothing changes for it.
+        # FP8Experts allocates codes with requires_grad=True: under grad, trainable stacks keep the dequant path.
         or (weight.requires_grad and torch.is_grad_enabled())
         or not weight.is_contiguous() or weight.device.type != "cuda"
         or kind != "weight_scale_inv" or not isinstance(scale, torch.Tensor) or scale.dim() != 3
@@ -698,8 +656,7 @@ def _stack_view(module, name, cache):
 
 
 def fp8_experts_as_packed(module, hidden_states):
-    """(gate_up, down) Fp8BlockExpertParam views of frozen block-FP8 experts for the fused grouped GEMM, else None
-    (UNSLOTH_MOE_FP8_FUSED=0, ROCm, below sm80, non-bf16 compute, trainable or non-block experts)."""
+    """(gate_up, down) Fp8BlockExpertParam views of frozen block-FP8 experts, or None when off or unsupported."""
     if fp8_fused_mode() == "0" or torch.compiler.is_compiling():
         return None
     from unsloth_zoo.temporary_patches.moe_utils import moe_compute_dtype

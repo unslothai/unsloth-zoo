@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# flex_attention_with_sink builds its block masks with only the dims its mask_mod reads:
-# B = H = None for causal / sliding window, B = bsz, H = None for left padding.
+# Block masks get only the dims mask_mod reads: B=H=None causal/sliding, B=bsz for left padding.
 from __future__ import annotations
 
 import ast
@@ -28,7 +14,7 @@ import torch
 
 
 def _mods():
-    # attention_sink imports create_block_mask from utils, which exists only when torch has flex attention, so check utils.HAS_FLEX_ATTENTION first
+    # attention_sink imports create_block_mask from utils, which needs flex attention; check first.
     from unsloth_zoo.flex_attention import utils
     if not utils.HAS_FLEX_ATTENTION:
         pytest.skip("no flex attention")
@@ -143,7 +129,7 @@ def test_padded_prefill_mask_keeps_batch_only(builds):
     mask[0, :17] = 0
     with torch.no_grad():
         sink.flex_attention_with_sink(attn, q.clone(), k.clone(), v.clone(), attention_mask = mask)
-    # The decoding cache's own mask first (unchanged), then the prefill mask: B = bsz, H = None
+    # The decoding cache's mask is built first, then the prefill mask (B = bsz, H = None).
     assert builds[-1] == (2, None)
 
 
