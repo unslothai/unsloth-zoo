@@ -1131,13 +1131,15 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
         g, parts = x, 1
     BM, BN, BK, warps, stages = config or _pick_packed_config(M, E, transpose_b)
     grid = (-(-M // BM) + min(E, M), -(-N // BN))
+    # The small backward tile keeps the old unpacking: 3.5% faster on an RTX 3090.
+    half = _HALF_DECODE and f == 0 and (transpose_b or BM > 16)
     with torch.cuda.device(x.device):
         _packed_grouped_mm_kernel[grid](
             x, codes.contiguous(), scales.contiguous(), g, out, counts.to(device = x.device, dtype = torch.int32).contiguous(),
             E, NR, KC, K, N, M, NR // parts, parts,
             x.stride(0), out.stride(0),
             TRANS_B = bool(transpose_b), E_POW2 = 1 << (E - 1).bit_length(),
-            BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, FMT = f, MULTIPLY = bool(multiply), HALF_DECODE = _HALF_DECODE and f == 0,
+            BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, FMT = f, MULTIPLY = bool(multiply), HALF_DECODE = half,
             num_warps = warps, num_stages = stages,
             enable_fp_fusion = True,
         )
