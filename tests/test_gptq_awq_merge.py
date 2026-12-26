@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""merged_16bit of a LoRA on a GPTQ or AWQ checkpoint: scale * (code - zero point) from the packed words, plus the LoRA. The
-words are packed here one code at a time, so a wrong bit, channel or group order cannot cancel out."""
+"""The words are packed here one code at a time, so a wrong bit, channel or group order cannot cancel out."""
 
 import json
 import os
@@ -32,7 +31,6 @@ AWQ_ORDER = [0, 2, 4, 6, 1, 3, 5, 7]  # AutoAWQ's gemm packing: the channels of 
 
 
 def _words(codes, bits, order = None):
-    """[n, m] codes -> [n, ceil(m * bits / 32)] signed int32."""
     per = 32 // bits
     out = []
     for row in codes.tolist():
@@ -46,7 +44,6 @@ def _words(codes, bits, order = None):
 
 
 def _pack(shape, seed, method = "gptq", bits = 4, group = 32, sym = True, act_order = False, v2 = False):
-    """({suffix: tensor}, decoded float32 weight [out, in]) of random codes."""
     g = torch.Generator().manual_seed(seed)
     outs, ins = shape
     group = group if group > 0 else ins
@@ -73,7 +70,6 @@ VARIANTS = {
     "gptq_int8": ({"quant_method": "gptq", "bits": 8}, dict(bits = 8, sym = False)),
     "gptq_int2": ({"quant_method": "gptq", "bits": 2}, dict(bits = 2, sym = False)),
     "gptq_v2": ({"quant_method": "gptq", "bits": 4, "checkpoint_format": "gptq_v2"}, dict(sym = False, v2 = True)),
-    # The label says v1, the words are v2: gptqmodel sees it by the uniform midpoint.
     "gptq_v2_words_under_v1": ({"quant_method": "gptq", "bits": 4}, dict(v2 = True)),
     "awq": ({"quant_method": "awq", "bits": 4, "group_size": 32, "version": "gemm"}, dict(method = "awq", sym = False)),
     "awq_whole_column": ({"quant_method": "awq", "w_bit": 4, "q_group_size": -1}, dict(method = "awq", sym = False, group = -1)),
@@ -81,7 +77,6 @@ VARIANTS = {
 
 
 def _checkpoint(tmp_path, quant, pack, shards = 1, mixed = False, family = "llama", **config):
-    """A tiny model with every projection packed: (LoRA model, folder, {key: tensor as a 16-bit file would hold it, float32})."""
     H.set_offline_cpu_env()
     spec, plain, folder = H.make_spec(family), str(tmp_path / "plain"), str(tmp_path / "packed")
     for key, value in config.items():
@@ -102,7 +97,7 @@ def _checkpoint(tmp_path, quant, pack, shards = 1, mixed = False, family = "llam
         json.dump({**config, "quantization_config": quant}, f)
     if shards == 1:
         save_file(tensors, f"{folder}/model.safetensors", metadata = {"format": "pt"})
-    else:  # alternating names, so the companions of a weight are in the other file
+    else:
         where = {k: SHARDS[i % 2] for i, k in enumerate(sorted(tensors))}
         for name in SHARDS:
             save_file({k: v for k, v in tensors.items() if where[k] == name}, f"{folder}/{name}", metadata = {"format": "pt"})
@@ -156,7 +151,6 @@ def test_the_default_16_bit_export_and_an_earlier_one_in_the_folder(tmp_path, na
 
 @pytest.mark.parametrize("name", ["gptq_act_order", "awq"])
 def test_an_adapter_on_some_layers_only(tmp_path, name):
-    """The other packed layers are decoded too, and hold exactly the decoded weight."""
     from peft import LoraConfig, get_peft_model
     peft_model, folder, decoded = _checkpoint(tmp_path, *VARIANTS[name], 2)
     model = get_peft_model(peft_model.unload(), LoraConfig(r = 4, target_modules = ["v_proj", "down_proj"], layers_to_transform = [1]))
@@ -169,14 +163,12 @@ def test_an_adapter_on_some_layers_only(tmp_path, name):
 
 
 def test_layers_with_another_bit_width(tmp_path):
-    """gptqmodel's `dynamic` gives single layers other bits; the shapes tell them."""
     peft_model, folder, decoded = _checkpoint(tmp_path, {"quant_method": "gptq", "bits": 4, "dynamic": {"+:x": {"bits": 8}}}, dict(sym = False), mixed = True)
     _merge(peft_model, folder, str(tmp_path / "out"))
     _check(peft_model, decoded, str(tmp_path / "out"), torch.float32)
 
 
 def test_layers_with_a_bias_that_peft_holds_twice(tmp_path):
-    """PEFT's GPTQ and AWQ layers keep the base layer as quant_linear_module too, so its bias showed up under two names."""
     peft_model, folder, decoded = _checkpoint(tmp_path, *VARIANTS["gptq_int4"], attention_bias = True)
     for _, module in H._iter_lora_modules(peft_model):
         module.quant_linear_module = module.base_layer
@@ -255,13 +247,12 @@ def test_experts_stored_one_by_one(tmp_path):
     peft_model, folder, decoded = _checkpoint(tmp_path, quant, pack, 2, family = "qwen3_moe")
     assert any(".experts.0.gate_proj.weight" in k for k in decoded)
     _merge(peft_model, folder, str(tmp_path / "out"))
-    save_file(decoded, f"{tmp_path}/plain/model.safetensors", metadata = {"format": "pt"})  # the reference a stacked model is read from
+    save_file(decoded, f"{tmp_path}/plain/model.safetensors", metadata = {"format": "pt"})
     H.assert_merge_correct(family = "qwen3_moe", base_tensors = decoded, out_dir = str(tmp_path / "out"), save_dtype = torch.float32,
                            adapted = H.extract_adapted(peft_model), base_dir = str(tmp_path / "plain"))
 
 
 def test_the_words_match_gptqmodel():
-    """The same words through gptqmodel's own layers."""
     torch_layers = pytest.importorskip("gptqmodel.nn_modules.qlinear.torch")
     layout = saving_utils._gptq_awq_layout({"quant_method": "gptq", "checkpoint_format": "gptq_v2"})[0]
     packed, decoded = _pack((64, 128), 0, sym = False, act_order = True, v2 = True)

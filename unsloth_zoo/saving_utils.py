@@ -977,7 +977,7 @@ def assert_same_keys(model, new_state_dict):
         # The export writes a packed GGUF linear's `weight_packed` as `weight`.
         if key.endswith(".weight_packed"):
             key = key[:-len("_packed")]
-        elif key.endswith(".qweight"):  # GPTQ / AWQ
+        elif key.endswith(".qweight"):
             key = key[:-len("qweight")] + "weight"
         if not (key.endswith(".weight") or key.endswith(".bias")):
             return ""
@@ -6233,12 +6233,10 @@ pass
 
 
 _GPTQ_AWQ_SUFFIXES = ("qweight", "qzeros", "scales", "g_idx")
-# Channel order inside one packed int32 of the AWQ `gemm` layout.
 _AWQ_GEMM_ORDER = (0, 4, 1, 5, 2, 6, 3, 7)
 
 
 def _gptq_awq_layout(quant):
-    """(layout, None) of a GPTQ or AWQ checkpoint the merge can decode, else (None, why not)."""
     text = lambda *names: next((str(getattr(quant.get(n), "value", quant.get(n))).lower() for n in names if quant.get(n) is not None), "")  # noqa: E731
     method, form = text("quant_method"), text("checkpoint_format", "format")
     if method == "awq":
@@ -6301,8 +6299,7 @@ pass
 
 
 def _decode_gptq_awq(state, layout, shape, dtype, step = 1024):
-    """scale * (code - zero point), as gptqmodel decodes it: exact in float32 for a 16-bit scale, then rounded once.
-    `step` inputs at a time: decoding a whole layer takes 8x its 16-bit size, beside the loaded model."""
+    """scale * (code - zero point), as gptqmodel decodes it: exact in float32 for a 16-bit scale, then rounded once. `step` inputs at a time: decoding a whole layer takes 8x its 16-bit size, beside the loaded model."""
     out_features, in_features = shape
     bits, awq = layout["bits"], layout["method"] == "awq"
     qweight, scales = state["qweight"], state["scales"].float()
@@ -6318,7 +6315,7 @@ def _decode_gptq_awq(state, layout, shape, dtype, step = 1024):
     # A file whose zero points are all the symmetric midpoint already holds them without the v1 offset of one.
     if not awq and layout["offset"] and not (layout["sym"] and (zeros == 2 ** (bits - 1)).all()):
         zeros = (zeros + 1) & mask
-    per_row = 1 if awq else 32 // bits  # inputs in one row of qweight
+    per_row = 1 if awq else 32 // bits
     weight = torch.empty(shape, dtype = dtype, device = qweight.device)
     for start in range(0, in_features, step):
         rows, index = qweight[start // per_row : (start + step) // per_row], group[start : start + step]

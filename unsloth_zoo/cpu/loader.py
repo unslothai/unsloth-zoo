@@ -4915,7 +4915,6 @@ def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
     release_mapped_tables(save_directory)
     if save_method != "lora":
         _release_rollout_packs(model)  # they would sit beside the export; the next rollout packs again
-    # The GPU route's merge decodes the packed weights shard by shard; without an adapter it writes nothing.
     if save_method != "lora" and hasattr(model, "merge_and_unload") and _quant_method_of(getattr(model, "config", None)) in ("gptq", "awq"):
         from unsloth_zoo.saving_utils import merge_and_overwrite_lora
         merge_and_overwrite_lora(
