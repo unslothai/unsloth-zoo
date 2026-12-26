@@ -41,7 +41,7 @@ from .runtime import (
     allow_heap_trim, available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported,
     kept_beside_steps, patch_bnb_cpu_dequant_4bit, room_for, room_for_copies,
 )
-from .dense_decode import dense_decode, release_kept_packs
+from .dense_decode import dense_decode, release_answer_weights, release_kept_packs
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .onednn_decode import onednn_decode, release_onednn_decode
 from .bnb_experts import (
@@ -1526,6 +1526,7 @@ class FastCPUModel:
 
         if fast_inference:
             raise NotImplementedError("Unsloth (CPU): fast_inference (vLLM) needs a GPU.")
+        release_answer_weights()  # of every model: the next answer of one makes them again
         # Read before any compiled MoE block traces, so compiled and eager moe_compute_dtype agree.
         from unsloth_zoo.packed_experts import CPU_BF16_NATIVE
         CPU_BF16_NATIVE[0] = bool(cpu_bf16_supported())
@@ -2352,6 +2353,7 @@ class FastCPUModel:
     @staticmethod
     def for_training(model, use_gradient_checkpointing = None):
         model.train()
+        release_answer_weights(model)
         _frozen_bf16_for(model, training = True)
         _set_inference_mode(model, False)
         # None keeps whatever from_pretrained / get_peft_model set up; an explicit value switches it.
@@ -2369,7 +2371,10 @@ class FastCPUModel:
     @staticmethod
     def for_inference(model):
         model.eval()
-        _release_rollout_packs(model)  # eval-mode generate decodes through the model's own weights
+        release_fp16_decode(model)  # eval-mode generate decodes 16-bit models through their own weights
+        release_onednn_decode(model)
+        if cpu_bf16_supported():
+            release_kept_packs(model)  # one row is as fast through plain bf16 weights
         _frozen_bf16_for(model, training = False)
         _set_inference_mode(model, True)
         return model
