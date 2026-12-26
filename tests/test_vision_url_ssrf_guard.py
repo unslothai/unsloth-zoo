@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Dataset-supplied image/video URLs must not reach localhost, the LAN or cloud metadata via
-fetch_image()/fetch_video(); public URLs and local files must still work."""
 
 from __future__ import annotations
 
@@ -49,7 +33,7 @@ BLOCKED_URLS = [
     "http://127.1/x.png",
     "http://2130706433/x.png",
     "http://user:pass@127.0.0.1/x.png",
-    # RFC 6598 carrier-grade NAT: ipaddress.is_private is False for it on every Python from 3.9 to 3.13, so the guard needs its own entry.
+    # RFC 6598 carrier-grade NAT: ipaddress.is_private is False for it, so the guard needs its own entry.
     "http://100.64.0.1/x.png",
     "http://224.0.0.1/x.png",
     "http://240.0.0.1/x.png",
@@ -65,7 +49,6 @@ def _default_policy(monkeypatch):
 
 @pytest.fixture
 def no_network(monkeypatch):
-    """Fail loudly if anything actually issues a request."""
     calls = []
 
     def boom(*args, **kwargs):
@@ -107,7 +90,6 @@ class _FakeResponse:
 
 
 class _FakeSession:
-    """Forwards to requests.get so tests can keep patching that one symbol."""
 
     instances = []
 
@@ -140,7 +122,6 @@ def _fake_session(monkeypatch):
 
 
 def _decoder_must_not_run(monkeypatch):
-    """Backend selection happens before the download, so the assertion has to sit on the decoder itself rather than on the selector."""
     def boom(ele):
         raise AssertionError(f"the decoder must not be reached, got {ele['video']!r}")
 
@@ -150,7 +131,6 @@ def _decoder_must_not_run(monkeypatch):
 
 @pytest.fixture
 def public_dns(monkeypatch):
-    """Resolve every host to a public address unless it is a literal IP."""
     import ipaddress
     import socket
 
@@ -181,7 +161,6 @@ def test_fetch_image_blocks_internal_urls_via_image_url_dict(url, no_network):
 
 
 def test_fetch_image_blocks_non_http_scheme_in_url_dict(no_network):
-    # The dict {"url": ...} branch previously had no scheme check at all.
     with pytest.raises(ValueError):
         vision_utils.fetch_image({"image": {"url": "file:///etc/passwd"}})
     assert no_network == []
@@ -281,13 +260,12 @@ def test_local_paths_and_data_uris_are_untouched(tmp_path, no_network):
     ],
 )
 def test_address_classification_is_explicit(address, blocked):
-    """Pinned so a stdlib change to ipaddress cannot silently widen the guard."""
     import ipaddress
     assert vision_utils._is_blocked_ip(ipaddress.ip_address(address)) is blocked
 
 
 def test_host_resolution_is_not_cached(monkeypatch):
-    """Resolution must not be cached: a host that resolved publicly once would keep passing validation while the connection resolved somewhere else."""
+    """Cached resolution could pass validation while the connection resolves elsewhere."""
     calls = []
     real = __import__("socket").getaddrinfo
 
@@ -302,8 +280,7 @@ def test_host_resolution_is_not_cached(monkeypatch):
 
 
 def test_an_absolute_name_is_resolved_absolutely(monkeypatch):
-    """A trailing dot makes the name absolute: _normalize_host strips it for pin matching, but the lookup must keep the
-    dot or search domains (ndots:5 on Kubernetes) answer."""
+    """The lookup must keep the trailing dot, or search domains (ndots:5 on Kubernetes) answer."""
     asked = []
     real = __import__("socket").getaddrinfo
 
@@ -317,12 +294,10 @@ def test_an_absolute_name_is_resolved_absolutely(monkeypatch):
         f"the absolute marker was dropped before resolution: {asked}"
     )
 
-    # And the pin still compares against the spelling a client puts on the wire.
     assert vision_utils._normalize_host("cdn.example.") == "cdn.example"
 
 
 def test_a_relative_name_is_left_alone(monkeypatch):
-    """The other half: nothing gains a dot it did not have."""
     asked = []
     real = __import__("socket").getaddrinfo
 
@@ -441,7 +416,7 @@ def test_fetch_video_local_paths_still_reach_the_decoder(monkeypatch, no_network
     ],
 )
 def test_percent_encoded_authority_is_refused(url, no_network):
-    """urlparse keeps the authority percent-encoded but requests decodes it, so an encoded host would be checked as unresolvable and then fetched from 127.0.0.1."""
+    """requests decodes a percent-encoded host that urlparse keeps encoded."""
     with pytest.raises(ValueError):
         vision_utils.fetch_image({"image": url})
     assert no_network == []
@@ -459,8 +434,7 @@ def test_percent_escapes_in_the_path_are_still_fine(monkeypatch, public_dns):
 
 @pytest.mark.parametrize("value", ["inf", "INF", "nan", "1e400", "-inf", "abc", "0"])
 def test_non_finite_size_limits_do_not_break_every_fetch(monkeypatch, public_dns, value):
-    """float() accepts inf and nan but int() refuses them, so non-finite UNSLOTH_MAX_MEDIA_DOWNLOAD_MB values must not
-    make every remote image raise before its request."""
+    """float() accepts inf and nan but int() refuses them."""
     monkeypatch.setenv("UNSLOTH_MAX_MEDIA_DOWNLOAD_MB", value)
     monkeypatch.setattr(
         vision_utils.requests, "get",
@@ -470,7 +444,7 @@ def test_non_finite_size_limits_do_not_break_every_fetch(monkeypatch, public_dns
 
 
 def test_video_download_is_guarded_not_delegated(monkeypatch, public_dns):
-    """Decoders follow redirects with no way to refuse, so video bytes are fetched here under the guard and the decoder only ever sees a local file."""
+    """Decoders cannot refuse redirects, so video bytes are fetched here under the guard."""
     hops = []
 
     def fake_get(url, **kwargs):
@@ -487,7 +461,6 @@ def test_video_download_is_guarded_not_delegated(monkeypatch, public_dns):
 
 
 def test_video_decoder_receives_a_local_file_not_a_url(monkeypatch, public_dns, tmp_path):
-    """Even for a wholly public redirect chain the decoder receives a downloaded local file, so it cannot make a second request that is answered differently."""
     seen = {}
     payload = b"\x00\x00\x00\x20ftypisom fake container bytes"
 
@@ -558,13 +531,12 @@ def test_fetch_video_does_not_mutate_the_caller_dict(monkeypatch, public_dns):
 
 
 def test_site_local_ipv6_is_blocked():
-    """fec0::/10 site-local IPv6 is deprecated but still routed in places, and ipaddress reports it only via is_site_local, not is_private."""
+    """ipaddress reports site-local fec0::/10 only via is_site_local, not is_private."""
     import ipaddress
     assert vision_utils._is_blocked_ip(ipaddress.ip_address("fec0::1")) is True
 
 
 def test_percent_escapes_in_credentials_are_allowed(monkeypatch, public_dns):
-    """Percent-escapes in credentials, as in user:p%40ss@host, are valid; only the host portion is suspect."""
     seen = []
     monkeypatch.setattr(
         vision_utils.requests, "get",
@@ -592,7 +564,6 @@ def test_unresolvable_host_behind_a_proxy_fails_closed(monkeypatch):
 
 
 def test_unresolvable_host_without_a_proxy_is_left_to_the_client(monkeypatch):
-    """With no proxy configured an unresolvable host is left to the HTTP client, which reports its own error rather than the guard inventing one."""
     for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                 "http_proxy", "https_proxy", "all_proxy"):
         monkeypatch.delenv(var, raising=False)
@@ -600,7 +571,7 @@ def test_unresolvable_host_without_a_proxy_is_left_to_the_client(monkeypatch):
 
 
 def test_one_session_spans_the_whole_redirect_chain(monkeypatch, public_dns, _fake_session):
-    """One requests session must span the whole redirect chain, since signed-cookie CDNs depend on the cookie jar carrying across hops."""
+    """Signed-cookie CDNs need the session's cookie jar to carry across redirect hops."""
     def fake_get(url, **kwargs):
         if url.endswith("/signed.png"):
             return _FakeResponse(redirect_to="https://cdn.example.com/real.png")
@@ -616,7 +587,6 @@ def test_one_session_spans_the_whole_redirect_chain(monkeypatch, public_dns, _fa
 
 
 def test_video_backend_missing_leaves_no_download(monkeypatch, public_dns, tmp_path):
-    """Backend selection happens before the download, so a missing decoder backend leaves no downloaded file behind."""
     monkeypatch.setenv("TMPDIR", str(tmp_path))
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path), raising=False)
     monkeypatch.setattr(
@@ -643,8 +613,7 @@ def test_video_backend_missing_leaves_no_download(monkeypatch, public_dns, tmp_p
     ],
 )
 def test_backslash_anywhere_in_the_authority_is_refused(url, no_network):
-    """urlparse reads the prefix as userinfo and reports the trailing host, but the client treats the backslash as a
-    path separator and dials the prefix, so any backslash in the authority is refused."""
+    """The client dials the prefix before a backslash, while urlparse reports the trailing host."""
     with pytest.raises(ValueError, match="backslash"):
         vision_utils.fetch_image({"image": url})
     assert no_network == []
@@ -814,7 +783,7 @@ def _reaches_the_decoder(monkeypatch, path):
     ],
 )
 def test_decode_image_refuses_network_share_paths(monkeypatch, no_network, image):
-    # Dataset image rows reach the filesystem probe and Pillow: on Windows that is an SMB connection.
+    # On Windows, probing or opening a network share path makes an SMB connection.
     monkeypatch.setattr(vision_utils, "_WINDOWS", True)
     touched = []
     monkeypatch.setattr(vision_utils.os.path, "isfile", lambda p: touched.append(p) or False)
@@ -849,7 +818,6 @@ def test_decode_image_keeps_local_paths_and_the_share_opt_in(monkeypatch, no_net
     ],
 )
 def test_fetch_video_refuses_a_local_playlist(monkeypatch, no_network, tmp_path, body):
-    # A dataset can ship the playlist itself; ffmpeg would then open its entries outside every check.
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(body)
     _decoder_must_not_run(monkeypatch)

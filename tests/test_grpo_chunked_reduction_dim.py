@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""GRPO chunked log-softmax numeric regression guard; the reduction-dim mismatch is not the bug (lm_head.shape[-1] or a
-bare torch._check does not fix it); real fix in tests/test_grpo_packed_raw_logits_dispatch.py."""
 
 import os
 import sys
@@ -41,13 +25,12 @@ def _fn_source():
 
 
 def test_the_reshape_uses_its_own_last_dim():
-    """The reshape must use its own last dim: against lm_head.shape[-1], a mismatched caller whose element count divides gets its row count silently rewritten."""
     body = _fn_source()
     assert "hidden_states.reshape(-1, hidden_states.shape[-1])" in body
 
 
 def test_no_message_less_check_is_reintroduced():
-    """Bare torch._check(cond) names neither operand and Dynamo rejects a callable message, so the matmul must be left to raise, which prints both."""
+    """torch._check names no operand; the matmul's own error prints both."""
     import ast
     calls = [
         n for n in ast.walk(ast.parse(_fn_source()))
@@ -58,12 +41,10 @@ def test_no_message_less_check_is_reintroduced():
 
 
 def test_the_sibling_helper_is_left_alone():
-    """The sibling reshapes against its own last dim too, but has no matmul."""
     assert "logits.reshape(-1, logits.shape[-1])" in SRC
 
 
 def test_the_function_is_still_compiled_by_default():
-    """The point is to make the compiled path work, not to opt out of it."""
     body = _fn_source()
     i = SRC.index(body)
     preceding = SRC[max(0, i - 300):i]
@@ -78,7 +59,6 @@ def _setup():
     )
     if torch.cuda.is_available():
         return torch, fn, "cuda", torch.bfloat16, 128, 256, 2e-2
-    # CPU keeps the shapes small: compiling 1536x151936 there is a wait, not a test.
     return torch, fn, "cpu", torch.float32, 32, 64, 1e-4
 
 
@@ -92,9 +72,9 @@ def _reference(torch, hidden_states, lm_head, index, temperature = 1.0):
 
 @pytest.mark.parametrize("batch,seq,chunks,temperature", [
     (2, 16, 4, 1.0),
-    (4, 24, 256, 1.0),   # chunks > rows, where the ceil-division bites
+    (4, 24, 256, 1.0),
     (3, 40, 8, 0.7),
-    (1, 7, 3, 1.0),      # rows not divisible by chunks
+    (1, 7, 3, 1.0),
 ])
 def test_it_still_matches_a_plain_log_softmax(batch, seq, chunks, temperature):
     torch, fn, dev, dtype, hidden, vocab, tol = _setup()
@@ -115,7 +95,6 @@ def test_it_still_matches_a_plain_log_softmax(batch, seq, chunks, temperature):
 
 
 def test_a_mismatched_lm_head_fails_loudly():
-    """Mismatched widths reshape silently when element count divides; error must surface."""
     torch, fn, dev, dtype, hidden, vocab, _ = _setup()
     hidden_states = torch.randn(2, 16, hidden // 2, device = dev, dtype = dtype)
     lm_head = torch.randn(vocab, hidden, device = dev, dtype = dtype)

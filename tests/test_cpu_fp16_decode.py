@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""CPU train-mode rollouts on x86 without native bf16 decode the frozen projections and the LM head through FBGEMM fp16
-packs: same greedy tokens as the per-call path, packs built once and rebuilt when a weight changes, forwards restored
-after generate (also on error); eval-mode generate, autograd calls, long prefills, trainable weights, weights that
-are not bf16 values, other CPUs and UNSLOTH_CPU_FP16_DECODE=0 keep the stock path."""
 
 import platform
 import sys
@@ -35,8 +18,7 @@ def _fbgemm():
 _X86 = platform.machine().lower() in ("x86_64", "amd64")
 _LINUX_X86 = _X86 and sys.platform.startswith("linux")
 
-# FBGEMM's fp16 GEMM ships in Linux x86 torch builds; Windows wheels have only the oneDNN quantized engine, whose
-# prepack refuses fp16, so the packs (and these tests) cannot run there.
+# Windows torch wheels have only oneDNN, whose prepack refuses fp16.
 needs_fbgemm = pytest.mark.skipif(
     not (_X86 and _fbgemm()), reason = "no FBGEMM fp16 GEMM in this torch build (x86 Linux wheels have it)",
 )
@@ -44,7 +26,6 @@ needs_fbgemm = pytest.mark.skipif(
 
 @pytest.fixture
 def no_bf16(monkeypatch):
-    """Runs as on x86 without native bf16 (fp32 training), the CPUs this path is for."""
     from unsloth_zoo.cpu import fp16_decode, runtime
     monkeypatch.delenv("UNSLOTH_CPU_FP16_DECODE", raising = False)
     monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: False)
@@ -89,7 +70,6 @@ def test_fbgemm_fp16_gemm_available_on_linux_x86():
 
 @pytest.mark.skipif(sys.platform != "win32", reason = "Windows torch wheels")
 def test_windows_without_an_fbgemm_engine_reports_unavailable():
-    """torch's Windows wheels list only oneDNN: the path must turn itself off rather than fail at prepack."""
     from unsloth_zoo.cpu import fp16_decode
     engines = set(torch.backends.quantized.supported_engines)
     if engines & {"fbgemm", "x86"}:
@@ -104,10 +84,10 @@ def test_rollout_decodes_through_packs_same_tokens(no_bf16, monkeypatch, bf16_st
     weights = {k: v.clone() for k, v in model.state_dict().items()}
     tokens = _generate(model)
     engaged = no_bf16.ENGAGED[0]
-    # 7 projections x 2 layers + the LM head, on the prompt and on every decoded token
+    # 7 projections x 2 layers + LM head = 15 packs.
     assert engaged >= 15 * 8
     assert len(_packed(model)) == 15
-    assert not any("forward" in m.__dict__ for m in model.modules())  # own forwards back after generate
+    assert not any("forward" in m.__dict__ for m in model.modules())
     state = model.state_dict()
     assert all(torch.equal(state[k], v) and state[k].dtype == v.dtype for k, v in weights.items())
     monkeypatch.setenv("UNSLOTH_CPU_FP16_DECODE", "0")
@@ -118,7 +98,7 @@ def test_rollout_decodes_through_packs_same_tokens(no_bf16, monkeypatch, bf16_st
 
 @needs_fbgemm
 def test_packs_are_built_once_and_rebuilt_when_the_weight_changes(no_bf16, monkeypatch):
-    assert _fbgemm()  # the cached availability check runs before the count starts
+    assert _fbgemm()  # Run the cached availability check before counting starts.
     model = _tiny_llama()
     calls = []
     prepack = torch.ops.quantized.linear_prepack_fp16
@@ -135,7 +115,7 @@ def test_packs_are_built_once_and_rebuilt_when_the_weight_changes(no_bf16, monke
     first = len(calls)
     assert first == 15
     _generate(model)
-    assert len(calls) == first  # cached
+    assert len(calls) == first
     q = model.model.layers[0].self_attn.q_proj
     with torch.no_grad():
         q.weight.mul_(2)
@@ -150,7 +130,7 @@ def test_packs_are_built_once_and_rebuilt_when_the_weight_changes(no_bf16, monke
 
 @needs_fbgemm
 def test_packs_follow_peft_merge_and_unmerge(no_bf16):
-    """bf16-stored base: the merged weight is still bf16 numbers, so it is packed again (an fp32 merge is not)."""
+    """A bf16 merge is repacked; an fp32 merge is not."""
     from peft import LoraConfig, get_peft_model
     model = _tiny_llama()
     model = get_peft_model(model, LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj"], init_lora_weights = False))
@@ -163,20 +143,19 @@ def test_packs_follow_peft_merge_and_unmerge(no_bf16):
             assert ctx.active
             calls = no_bf16.ENGAGED[0]
             y = lora.base_layer(x)
-            assert no_bf16.ENGAGED[0] == calls + 1  # answered from the pack
+            assert no_bf16.ENGAGED[0] == calls + 1
             return y
     before = packed_out()
     torch.testing.assert_close(before, F.linear(x, lora.base_layer.weight.float()), rtol = 1e-5, atol = 1e-5)
-    model.merge_adapter()  # writes the merged weight through .data: same storage and version
+    model.merge_adapter()  # Merge writes through .data: same storage and version.
     merged = packed_out()
     torch.testing.assert_close(merged, F.linear(x, lora.base_layer.weight.float()), rtol = 1e-5, atol = 1e-5)
     assert (merged - before).abs().max() > 1e-3
     model.unmerge_adapter()
     torch.testing.assert_close(packed_out(), F.linear(x, lora.base_layer.weight.float()), rtol = 1e-5, atol = 1e-5)
-    # A full merge + unmerge between two rollouts: merged_adapters is back where it was, but bf16 rounding moved the
-    # weight, so the pack must be rebuilt from the current bits.
+    # Merge + unmerge moves the weight by bf16 rounding, so the pack must be rebuilt.
     with torch.no_grad():
-        lora.base_layer.weight.add_(torch.randn_like(lora.base_layer.weight.float()).bfloat16())  # a new version
+        lora.base_layer.weight.add_(torch.randn_like(lora.base_layer.weight.float()).bfloat16())
     packed_out()
     model.merge_adapter()
     model.unmerge_adapter()
@@ -187,8 +166,7 @@ def test_packs_follow_peft_merge_and_unmerge(no_bf16):
 
 @needs_fbgemm
 def test_disabled_adapter_unmerged_mid_rollout_uses_the_unmerged_weight(no_bf16):
-    """merge_adapter, then a rollout under disable_adapter: PEFT unmerges inside the LoRA forward, after the packs
-    were picked, so a pack built from the merged weight must not answer that call."""
+    """PEFT unmerges inside the LoRA forward, after the packs were picked."""
     from peft import LoraConfig, get_peft_model
     model = _tiny_llama()
     model = get_peft_model(model, LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj"], init_lora_weights = False))
@@ -200,7 +178,7 @@ def test_disabled_adapter_unmerged_mid_rollout_uses_the_unmerged_weight(no_bf16)
         assert ctx.active
         calls = no_bf16.ENGAGED[0]
         merged = lora.base_layer(x)
-        assert no_bf16.ENGAGED[0] == calls + 1  # packed from the merged weight
+        assert no_bf16.ENGAGED[0] == calls + 1
         with model.disable_adapter():
             y = lora(x)  # PEFT unmerges here, then calls base_layer
     assert not lora.merged
@@ -211,11 +189,10 @@ def test_disabled_adapter_unmerged_mid_rollout_uses_the_unmerged_weight(no_bf16)
 
 @needs_fbgemm
 def test_rollout_without_packs_keeps_the_fp32_copy(no_bf16, monkeypatch):
-    """No packs (RAM short for them): a wide rollout on an AVX2 host still decodes through the fp32 copy."""
     monkeypatch.setenv("UNSLOTH_CPU_ONEDNN_DECODE", "0")
     from unsloth_zoo.cpu import loader
     model = _tiny_llama()
-    monkeypatch.setattr(no_bf16, "_prepare", lambda model: None)
+    monkeypatch.setattr(no_bf16, "_prepare", lambda model, partial: None)
     monkeypatch.setattr(loader, "_fp32_rollout_fits", lambda model, rows = None, new_tokens = None: True)
     seen = []
     stored = [m for m in model.modules() if type(m).__name__ == "Bf16StoredLinear"]
@@ -231,7 +208,6 @@ def test_rollout_without_packs_keeps_the_fp32_copy(no_bf16, monkeypatch):
 
 @needs_fbgemm
 def test_rollout_wider_than_the_pack_limit_keeps_the_fp32_copy(no_bf16, monkeypatch):
-    """More rows per decoded token than the packs serve: no packs, the fp32 copy (AVX2 hosts) as before."""
     monkeypatch.setenv("UNSLOTH_CPU_ONEDNN_DECODE", "0")
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(no_bf16, "_MAX_ROWS", 4)
@@ -251,7 +227,7 @@ def test_rollout_wider_than_the_pack_limit_keeps_the_fp32_copy(no_bf16, monkeypa
 
 @needs_fbgemm
 def test_numerics_match_fp32_linear_and_blocked_head(no_bf16, monkeypatch):
-    monkeypatch.setattr(no_bf16, "_HEAD_BLOCK", 40)  # 96-row vocabulary in 3 blocks
+    monkeypatch.setattr(no_bf16, "_HEAD_BLOCK", 40)
     model = _tiny_llama(bf16_stored = False)
     head = model.get_output_embeddings()
     x = torch.randn(2, 1, 32)
@@ -273,11 +249,11 @@ def test_stock_path_for_autograd_long_prefill_and_wrong_dtype(no_bf16):
     q = model.model.layers[0].self_attn.q_proj
     with no_bf16.fp16_decode(model) as ctx:
         assert ctx.active
-        q(torch.randn(2, 32, requires_grad = True))  # autograd enabled
+        q(torch.randn(2, 32, requires_grad = True))
         with torch.no_grad():
-            q(torch.randn(no_bf16._MAX_ROWS + 1, 32))  # prefill longer than the gate
-            q(torch.randn(2, 32, dtype = torch.float64))  # not fp32 activations
-            assert no_bf16.ENGAGED[0] == 0  # none of the above
+            q(torch.randn(no_bf16._MAX_ROWS + 1, 32))
+            q(torch.randn(2, 32, dtype = torch.float64))
+            assert no_bf16.ENGAGED[0] == 0
             q(torch.randn(no_bf16._MAX_ROWS, 32))
     assert no_bf16.ENGAGED[0] == 1
 
@@ -330,10 +306,10 @@ def test_for_inference_releases_packs_and_deepcopy_carries_none(no_bf16):
 def test_skips_trainable_out_of_range_and_non_bf16_weights(no_bf16):
     model = _tiny_llama(bf16_stored = False)
     layer = model.model.layers[0]
-    layer.mlp.up_proj.weight.requires_grad_(True)  # trainable (full finetuning, modules_to_save)
+    layer.mlp.up_proj.weight.requires_grad_(True)
     with torch.no_grad():
         layer.mlp.down_proj.weight[0, 0] = 70000.0  # outside fp16's range
-        layer.self_attn.o_proj.weight.add_(1e-9)  # fp32 values that are not bf16 numbers (fp32 checkpoint)
+        layer.self_attn.o_proj.weight.add_(1e-9)  # fp32 values that are not bf16 numbers.
     with no_bf16.fp16_decode(model):
         pass
     packed = set(map(id, _packed(model)))
@@ -349,7 +325,7 @@ def test_unpackable_weights_are_checked_once_per_version(no_bf16, monkeypatch):
     with torch.no_grad():
         for module in model.modules():
             if isinstance(module, torch.nn.Linear):
-                module.weight.add_(1e-9)  # fp32 values that are not bf16 numbers: never packed
+                module.weight.add_(1e-9)
     checks = []
     packable = no_bf16._packable
     monkeypatch.setattr(no_bf16, "_packable", lambda weight: checks.append(1) or packable(weight))
@@ -357,29 +333,29 @@ def test_unpackable_weights_are_checked_once_per_version(no_bf16, monkeypatch):
     first = len(checks)
     assert first == 15 and not _packed(model)
     _generate(model)
-    assert len(checks) == first  # remembered while the weights are unchanged
+    assert len(checks) == first
     q = model.model.layers[0].self_attn.q_proj
     with torch.no_grad():
-        q.weight.copy_(q.weight.bfloat16().float())  # now bf16 numbers, a new version
+        q.weight.copy_(q.weight.bfloat16().float())
     _generate(model)
     assert len(checks) == first + 1 and q in _packed(model)
 
 
 @needs_fbgemm
 def test_only_plain_linear_forwards_are_packed(no_bf16):
-    class ScaledLinear(torch.nn.Linear):  # a Linear subclass whose forward is more than F.linear (BitNet-like)
+    class ScaledLinear(torch.nn.Linear):
         def forward(self, x):
             return 2 * super().forward(x)
     model = _tiny_llama(bf16_stored = False)
     layer = model.model.layers[0]
     layer.self_attn.k_proj.__class__ = ScaledLinear
     v = layer.self_attn.v_proj
-    v.forward = types.MethodType(lambda self, x: F.linear(x, self.weight) + 1, v)  # an instance forward (a hook)
+    v.forward = types.MethodType(lambda self, x: F.linear(x, self.weight) + 1, v)
     with no_bf16.fp16_decode(model):
         pass
     packed = set(map(id, _packed(model)))
     assert id(layer.self_attn.k_proj) not in packed and id(v) not in packed and id(layer.self_attn.q_proj) in packed
-    assert "forward" in v.__dict__  # left as it was
+    assert "forward" in v.__dict__
 
 
 @needs_fbgemm
@@ -391,7 +367,7 @@ def test_no_packs_when_they_do_not_fit_in_ram(no_bf16, monkeypatch):
     model = _tiny_llama()
     _generate(model)
     assert no_bf16.ENGAGED[0] == 0 and not _packed(model)
-    assert not checked  # the RAM check comes before any eligibility check allocates
+    assert not checked
 
 
 @needs_fbgemm
@@ -399,10 +375,11 @@ def test_ram_check_counts_every_local_rank(no_bf16, monkeypatch):
     from unsloth_zoo.cpu import runtime
     model = _tiny_llama()
     need = 2 * sum(m.weight.numel() for m, _, _ in no_bf16._candidates(model))
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     monkeypatch.setattr(runtime, "available_ram", lambda: int(need / no_bf16._RAM_SHARE) + 1)
     monkeypatch.setattr(runtime, "_local_world_size", lambda: 2)
     _generate(model)
-    assert not _packed(model)
+    assert 0 < 2 * sum(m.weight.numel() for m in _packed(model)) <= need // 2 + 1
     monkeypatch.setattr(runtime, "_local_world_size", lambda: 1)
     _generate(model)
     assert len(_packed(model)) == 15
@@ -437,7 +414,7 @@ def test_packs_under_an_fbgemm_engine_and_restores_the_users(no_bf16):
 def test_no_fbgemm_engine_means_unavailable(monkeypatch):
     from unsloth_zoo.cpu import fp16_decode
     engine = type(torch.backends.quantized)
-    monkeypatch.setattr(engine, "supported_engines", property(lambda self: ["onednn"]))  # Windows wheels
+    monkeypatch.setattr(engine, "supported_engines", property(lambda self: ["onednn"]))
     monkeypatch.setattr(engine, "engine", property(lambda self: "onednn", lambda self, value: None))
     assert fp16_decode._fbgemm_engine() is None
     fp16_decode.fp16_decode_available.cache_clear()
@@ -451,10 +428,10 @@ def test_no_fbgemm_engine_means_unavailable(monkeypatch):
     ("", "x86_64", False, True, True),
     ("", "AMD64", False, True, True),
     ("0", "x86_64", False, True, False),
-    ("", "x86_64", True, True, False),  # native bf16: training computes in bf16, not this path
+    ("", "x86_64", True, True, False),  # Native bf16 training does not use this path.
     ("1", "x86_64", True, True, True),
     ("", "arm64", False, True, False),
-    ("", "x86_64", False, False, False),  # build without FBGEMM
+    ("", "x86_64", False, False, False),
 ])
 def test_gate(monkeypatch, env, machine, bf16, available, expected):
     from unsloth_zoo.cpu import fp16_decode, runtime
@@ -465,3 +442,27 @@ def test_gate(monkeypatch, env, machine, bf16, available, expected):
     model = torch.nn.Linear(4, 4).train()
     assert fp16_decode.fp16_decode_wanted(model) is expected
     assert fp16_decode.fp16_decode_wanted(model.eval()) is False
+
+
+def test_packs_of_changed_weights_take_the_room_of_the_old_ones(no_bf16, monkeypatch):
+    from unsloth_zoo.cpu import runtime
+    model, kept = _tiny_llama(), runtime._KeptBesideSteps()
+    monkeypatch.setattr(runtime, "kept_beside_steps", kept)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    kept.reset(training = True)
+    kept.note(runtime._step_leaves() + 2 * sum(m.weight.numel() for m, _, _ in no_bf16._candidates(model)))
+    for _ in range(3):
+        assert len(no_bf16._prepare(model)) == 15 and kept.low == runtime._step_leaves() and not kept.as_before
+        for module, entry in no_bf16._PACKS.items():
+            no_bf16._PACKS[module] = (None, entry[1])
+
+
+def test_weights_that_fp16_cannot_hold_take_no_room(no_bf16, monkeypatch):
+    from unsloth_zoo.cpu import runtime
+    model, kept = _tiny_llama(bf16_stored = False), runtime._KeptBesideSteps()
+    monkeypatch.setattr(runtime, "kept_beside_steps", kept)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    monkeypatch.setattr(no_bf16, "_packable", lambda weight: False)
+    kept.reset(training = True)
+    kept.note(low := runtime._step_leaves() + 2 * sum(m.weight.numel() for m, _, _ in no_bf16._candidates(model)))
+    assert not no_bf16._prepare(model) and no_bf16._PACKS and kept.low == low

@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Kimi delta attention chunk fallback (glm5_next, kimi_linear) must stay eager: compiled, its loop
-makes AOT compile very slow; decode-only recurrent stays compiled."""
+"""Compiling the chunk fallback's loop makes AOT compile very slow."""
 
 import importlib.util
 import json
@@ -60,7 +46,7 @@ print("@@@" + json.dumps(out))
 def test_kda_chunk_fallback_not_wrapped_in_torch_compile(model_type, tmp_path):
     try:
         spec = importlib.util.find_spec(f"transformers.models.{model_type}.modeling_{model_type}")
-    except ModuleNotFoundError:  # parent package missing on older transformers
+    except ModuleNotFoundError:
         spec = None
     if spec is None:
         pytest.skip(reason = f"installed transformers predates {model_type}")

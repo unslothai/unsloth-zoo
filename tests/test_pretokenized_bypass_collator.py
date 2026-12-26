@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Pretokenized bypass for text-only fine-tunes: never fires on rows carrying images or leaves behind a collator padding through a processor; CPU-pure, offline."""
 
 import re
 
@@ -27,7 +12,7 @@ from unsloth_zoo.dataset_utils import train_on_responses_only
 
 @pytest.fixture(scope = "module", autouse = True)
 def _hand_back_a_clean_dynamo():
-    """Dynamo reset: cache from earlier tests pushed test_rmsnorm_recompile_guards over its budget."""
+    """Reset dynamo: cache from earlier tests pushed test_rmsnorm_recompile_guards over budget."""
     yield
     try:
         import torch
@@ -43,14 +28,12 @@ ROW = [USER_ID, 10, 11, ASSISTANT_ID, 20, 21]
 
 
 class _Encoding(dict):
-    """Mapping (what `datasets.map` wants) that also answers `.input_ids`."""
     @property
     def input_ids(self):
         return self["input_ids"]
 
 
 class StubTokenizer:
-    """A text tokenizer: it can pad, which is the whole point below."""
     padding_side = "right"
     pad_token_id = PAD_ID
     model_input_names = ["input_ids", "attention_mask"]
@@ -82,14 +65,12 @@ class StubTokenizer:
 
 
 class StubProcessor:
-    """What a multimodal model hands the trainer as its tokenizer. No `.pad`."""
     def __init__(self):
         self.image_processor = object()
         self.tokenizer = StubTokenizer()
 
 
 class MyVisionCollator:
-    """A user's own collator, holding the processor so it can batch images."""
     def __init__(self, processor):
         self.processor = processor
 
@@ -109,7 +90,6 @@ class StubTrainer:
 
 
 def _text_collator_of(collator):
-    """Returns the text collator held under .text of the per-batch dispatcher; with no dispatcher installed, the collator itself is returned."""
     return getattr(collator, "text", collator)
 
 
@@ -129,7 +109,6 @@ def _multimodal_rows():
     "pixel_values", "pixel_values_videos", "image_grid_thw", "input_features",
 ])
 def test_multimodal_rows_are_still_refused(extra_column):
-    """input_ids alone does not make a row text-only: the text path swaps in a text collator and silently drops the user's image handling."""
     collator = MyVisionCollator(StubProcessor())
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
@@ -144,7 +123,6 @@ def test_multimodal_rows_are_still_refused(extra_column):
 
 
 def test_multimodal_iterable_rows_are_still_refused():
-    """No column_names, so the row peek has to make the same call."""
     trainer = StubTrainer(MyVisionCollator(StubProcessor()),
                           _multimodal_rows().to_iterable_dataset())
     with pytest.raises(ValueError, match = "does not support response-only"):
@@ -152,7 +130,6 @@ def test_multimodal_iterable_rows_are_still_refused():
 
 
 def test_a_processor_backed_seq2seq_collator_is_rebuilt():
-    """DataCollatorForSeq2Seq(tokenizer = processor) is what the bypass exists for: left alone it pads via self.tokenizer.pad, which a processor lacks."""
     processor = StubProcessor()
     trainer = StubTrainer(DataCollatorForSeq2Seq(tokenizer = processor),
                           _text_rows())
@@ -165,17 +142,15 @@ def test_a_processor_backed_seq2seq_collator_is_rebuilt():
         f"still padding through {type(collator.tokenizer).__name__}"
 
     rows = [out.train_dataset[i] for i in range(len(out.train_dataset))]
-    batch = collator(rows)     # used to raise AttributeError
+    batch = collator(rows)
     assert "input_ids" in batch and "labels" in batch
 
 
 def test_a_tokenizer_backed_seq2seq_collator_is_left_alone():
-    """The pre-existing path: one padding through a real tokenizer keeps its settings."""
     collator = DataCollatorForSeq2Seq(tokenizer = StubTokenizer(),
                                       pad_to_multiple_of = 8)
     trainer = StubTrainer(collator, _text_rows())
     trainer.data_collator = collator
-    # Not a vision collator, so this exercises the plain text path.
     out = train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART)
     assert out.data_collator is collator
     assert out.data_collator.pad_to_multiple_of == 8
@@ -190,7 +165,6 @@ def _text_only_trainer():
 
 
 def test_a_multimodal_eval_split_still_refuses():
-    """The swap is trainer-wide, so a multimodal eval split must still refuse even when the train split is text-only."""
     trainer = _text_only_trainer()
     trainer.eval_dataset = _multimodal_rows()
     with pytest.raises(ValueError, match = "does not support response-only"):
@@ -215,7 +189,6 @@ def test_a_text_only_eval_split_is_fine():
     "flattened_patches", "high_res_pixel_values",
 ])
 def test_processor_specific_column_names_are_refused_too(column):
-    """phi4_multimodal, pix2struct and kosmos-2.5 spell these their own way."""
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         column: [[0.0], [0.0]],
@@ -226,7 +199,7 @@ def test_processor_specific_column_names_are_refused_too(column):
 
 
 def test_a_processor_backed_collator_under_packing_is_refused():
-    """The rebuilt plain DataCollatorForSeq2Seq packs nothing and drops packed-batch inputs, so packing is refused rather than silently unpacked."""
+    """The rebuilt plain DataCollatorForSeq2Seq packs nothing, so packing must be refused."""
     trainer = StubTrainer(DataCollatorForSeq2Seq(tokenizer = StubProcessor()),
                           _text_rows())
     trainer.args.packing = True
@@ -276,7 +249,6 @@ def test_plain_text_is_masked_in_one_pass(monkeypatch, immutable):
 
 
 def test_a_raw_text_only_eval_split_is_allowed_through():
-    """A raw text-only eval split is tokenized and masked by the text path with the inner tokenizer, so users need not pretokenize it by hand."""
     trainer = _text_only_trainer()
     trainer.eval_dataset = _raw_text_rows()
 
@@ -299,7 +271,6 @@ def test_a_raw_text_only_split_in_an_eval_dict_is_allowed_through():
 
 
 def test_a_raw_split_carrying_images_is_still_refused():
-    """Raw does not mean text-only: an image column still needs its collator."""
     trainer = _text_only_trainer()
     trainer.eval_dataset = Dataset.from_dict({
         "text": [f"{INSTRUCTION_PART}q{RESPONSE_PART}a"],
@@ -310,7 +281,7 @@ def test_a_raw_split_carrying_images_is_still_refused():
 
 
 def test_a_raw_split_with_no_text_column_is_still_refused():
-    """Conversational multimodal data hides images inside its turns, so the columns look text-only; with nothing to tokenize, refuse rather than empty the split."""
+    """Conversational data can hide images inside turns while the columns look text-only."""
     trainer = _text_only_trainer()
     trainer.eval_dataset = Dataset.from_dict({"messages": [[{"role": "user"}]]})
     with pytest.raises(ValueError, match = "does not support response-only"):
@@ -318,7 +289,6 @@ def test_a_raw_split_with_no_text_column_is_still_refused():
 
 
 def test_a_processor_backed_padding_collator_under_packing_is_refused():
-    """DataCollatorWithPadding(tokenizer = processor) pads through the same missing .pad, so it is replaced too; the replacement does not pack."""
     collator = DataCollatorWithPadding(tokenizer = StubProcessor())
     trainer = StubTrainer(collator, _text_rows())
     trainer.args.packing = True
@@ -336,13 +306,12 @@ def test_a_processor_backed_padding_collator_is_repaired():
     assert out.data_collator is not collator, "still padding through the processor"
     assert hasattr(out.data_collator.tokenizer, "pad")
     rows = [out.train_dataset[i] for i in range(len(out.train_dataset))]
-    batch = out.data_collator(rows)   # used to raise AttributeError
+    batch = out.data_collator(rows)
     assert "input_ids" in batch and "labels" in batch
 
 
 def test_a_collator_holding_only_a_processor_is_repaired():
-    """TRL's DataCollatorForVisionLanguageModeling holds its processor under .processor, not .tokenizer, and rebuilds labels through it."""
-    # Skip rather than error when TRL is absent: the macOS runner has no TRL, and a bare import failed on a runner gap, not the code.
+    # Skip when TRL is absent: the macOS runner has no TRL.
     pytest.importorskip("trl.trainer.sft_trainer")
     from trl.trainer.sft_trainer import DataCollatorForVisionLanguageModeling
 
@@ -365,7 +334,6 @@ def test_a_collator_holding_only_a_processor_under_packing_is_refused():
 
 
 class PackingCollator:
-    """Stand-in for TRL's packing DataCollatorForLanguageModeling: holds a bare pad_token_id and no tokenizer or processor."""
     def __init__(self):
         self.pad_token_id = PAD_ID
 
@@ -374,7 +342,7 @@ class PackingCollator:
 
 
 def test_a_packing_collator_that_holds_no_tokenizer_is_left_alone():
-    """The swap is packing-gated because a packing collator builds packed position_ids itself, which DataCollatorForSeq2Seq would not."""
+    """The swap is packing-gated: a packing collator builds packed position_ids itself."""
     collator = PackingCollator()
     trainer = StubTrainer(collator, _text_rows())
     trainer.args.packing = True
@@ -383,7 +351,6 @@ def test_a_packing_collator_that_holds_no_tokenizer_is_left_alone():
 
 
 class LabelRebuildingVisionCollator:
-    """A user's vision collator: processor for images, text tokenizer for padding, and it rebuilds labels from input_ids on collate."""
     def __init__(self, processor):
         self.processor = processor
         self.tokenizer = processor.tokenizer
@@ -395,7 +362,7 @@ class LabelRebuildingVisionCollator:
 
 
 def test_a_label_rebuilding_vision_collator_is_replaced():
-    """It pads via a real tokenizer, so the .pad repair skips it; left attached it rebuilds labels at collate time, discarding the mask and training on prompts."""
+    """It pads fine, but left attached it rebuilds labels at collate time, discarding the mask."""
     collator = LabelRebuildingVisionCollator(StubProcessor())
     trainer = StubTrainer(collator, _text_rows())
 
@@ -408,7 +375,6 @@ def test_a_label_rebuilding_vision_collator_is_replaced():
 
 
 def test_a_label_rebuilding_vision_collator_is_refused_under_packing():
-    """Under packing this collator is ambiguous (custom label rebuilder or custom packer) and either reading silently loses something, so refuse."""
     collator = LabelRebuildingVisionCollator(StubProcessor())
     trainer = StubTrainer(collator, _text_rows())
     trainer.args.packing = True
@@ -418,7 +384,6 @@ def test_a_label_rebuilding_vision_collator_is_refused_under_packing():
 
 
 def test_a_real_tokenizer_padding_collator_is_untouched_under_packing():
-    """It can pad on its own, so packing keeps it as before."""
     collator = DataCollatorWithPadding(tokenizer = StubTokenizer())
     trainer = StubTrainer(collator, _text_rows())
     trainer.args.packing = True
@@ -427,7 +392,6 @@ def test_a_real_tokenizer_padding_collator_is_untouched_under_packing():
 
 
 class StrictPadTokenizer(StubTokenizer):
-    """Pads like the real tokenizer.pad with return_tensors='pt': every key is tensorized, so a raw string column raises just as it does."""
     def pad(self, features, **kwargs):
         for feature in features:
             for key, value in feature.items():
@@ -453,7 +417,7 @@ def _collate_every_row(trainer):
 
 
 def test_a_leftover_text_column_never_reaches_the_collator():
-    """dataset.map without remove_columns leaves text behind; unused-column removal is off for token-type-id models, so the raw string crashes tensorizing."""
+    """Unused-column removal is off for token-type-id models, so leftover raw text crashes collation."""
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "text": ["q0", "q1"],
@@ -464,7 +428,7 @@ def test_a_leftover_text_column_never_reaches_the_collator():
     out = train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART)
 
     assert "text" not in out.train_dataset.column_names
-    _collate_every_row(out)     # used to raise ValueError while tensorizing
+    _collate_every_row(out)
 
 
 def test_a_leftover_conversational_column_never_reaches_the_collator():
@@ -482,7 +446,6 @@ def test_a_leftover_conversational_column_never_reaches_the_collator():
 
 
 def test_numeric_model_columns_survive_the_strip():
-    """token_type_ids is why unused-column removal is off, so stripping raw columns must keep token_type_ids and any other numeric column."""
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -500,7 +463,6 @@ def test_numeric_model_columns_survive_the_strip():
 
 
 def test_a_tokenized_eval_split_keeps_no_raw_text():
-    """The tokenized raw eval split must come back with the text column replaced, not kept beside the tokenized columns."""
     trainer = StubTrainer(MyVisionCollator(StrictProcessor()), _text_rows())
     trainer.processing_class = StrictProcessor()
     trainer.eval_dataset = {"raw": _raw_text_rows(), "pretok": _text_rows()}
@@ -512,7 +474,6 @@ def test_a_tokenized_eval_split_keeps_no_raw_text():
 
 
 class TensorizingPadTokenizer(StrictPadTokenizer):
-    """Pads the keys a real tokenizer knows and tensorizes the rest, so a ragged leftover column raises just as tokenizer.pad does."""
     _PADDED = ("input_ids", "attention_mask", "token_type_ids", "special_tokens_mask")
 
     def pad(self, features, **kwargs):
@@ -541,32 +502,31 @@ def _bypass(dataset, model = None):
 
 
 def test_a_scalar_label_column_never_reaches_the_collator():
-    """DataCollatorForSeq2Seq reads label in preference to labels, so a kept scalar label column loses the masked labels and fails on len(int)."""
+    """DataCollatorForSeq2Seq reads label in preference to labels, losing the masked labels."""
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "label": [0, 1],
     })
     out = _bypass(dataset)
 
-    batch = _collate_every_row(out)     # used to raise TypeError: len() of int
+    batch = _collate_every_row(out)
     assert "label" not in out.train_dataset.column_names
     assert len(batch["labels"][0]) == len(ROW)
 
 
 def test_a_ragged_numeric_column_never_reaches_the_collator():
-    """Pretokenizing a prompt/completion split leaves prompt_ids behind; it is numeric, but tokenizer.pad pads only its own keys, so stacking fails."""
+    """tokenizer.pad pads only its own keys, so a ragged numeric column fails to stack."""
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "prompt_ids": [[1, 2], [1, 2, 3]],
     })
     out = _bypass(dataset)
 
-    _collate_every_row(out)             # used to raise ValueError while tensorizing
+    _collate_every_row(out)
     assert "prompt_ids" not in out.train_dataset.column_names
 
 
 def test_a_numeric_metadata_column_is_dropped():
-    """`id`/`sample_idx` tensorize cleanly but are not model inputs."""
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "id": [7, 8],
@@ -580,7 +540,6 @@ def test_a_numeric_metadata_column_is_dropped():
 
 
 def test_model_and_processor_declared_inputs_survive():
-    """Kept model-input names come from the processor's declared names and the model's forward signature, so unknown multimodal inputs survive."""
     class FakeModel:
         def forward(self, input_ids = None, attention_mask = None, labels = None,
                     pixel_values = None, deepstack_visual_embeds = None, **kwargs):
@@ -609,7 +568,6 @@ def test_model_and_processor_declared_inputs_survive():
 
 
 class DerivedProcessor(StubProcessor):
-    """A processor whose image half declares its own output names via model_input_names, as transformers image processors and feature extractors do."""
     def __init__(self, image_names = (), own_names = ()):
         super().__init__()
         self.image_processor = type("ImageProcessor", (), {
@@ -629,14 +587,12 @@ def _refuses(dataset, processor):
 
 @pytest.mark.parametrize("column", ["image_patches", "image_patches_indices"])
 def test_fuyu_style_image_columns_are_refused(column):
-    """Fuyu names its preprocessed images image_patches and image_patches_indices beside input_ids, so the columns alone look text-only."""
-    # Literal copy of FuyuImageProcessor.model_input_names; importing it pulls in torchvision on transformers 5.x, which is not a dependency of this package.
+    # Copied from FuyuImageProcessor: importing it needs torchvision (not a dependency) on transformers 5.x.
     fuyu_image_names = ["images", "image_input_ids", "image_patches",
                         "image_patch_indices_per_batch",
                         "image_patch_indices_per_subsequence"]
     processor = DerivedProcessor(
         image_names = fuyu_image_names,
-        # FuyuProcessor.model_input_names adds this one on top of the image half.
         own_names = ["image_patches", "image_patches_indices"],
     )
     dataset = Dataset.from_dict({
@@ -648,7 +604,6 @@ def test_fuyu_style_image_columns_are_refused(column):
 
 
 def test_a_column_name_this_file_has_never_heard_of_is_refused():
-    """Derived names matter: a processor output no static list mentions still keeps the user's collator, so the bypass does not fire."""
     processor = DerivedProcessor(image_names = ["widget_patches", "widget_offsets"])
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
@@ -659,8 +614,8 @@ def test_a_column_name_this_file_has_never_heard_of_is_refused():
 
 @pytest.mark.parametrize("column", ["num_crops", "num_tiles"])
 def test_an_integer_side_car_is_refused_without_the_processor(column):
-    """Gemma 3 num_crops and Llama 3.2 Vision num_tiles are plain ints the schema cannot judge; with no processor-declared names, only the static list refuses them."""
-    processor = DerivedProcessor()          # declares nothing to derive from
+    """These plain ints pass the schema; without processor names only the static list refuses them."""
+    processor = DerivedProcessor()
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         column: [4, 4],
@@ -669,7 +624,6 @@ def test_an_integer_side_car_is_refused_without_the_processor(column):
 
 
 def test_a_raw_eval_split_with_a_derived_column_is_refused():
-    """`_split_is_raw_text_only` reads the same set."""
     processor = DerivedProcessor(image_names = ["widget_patches"])
     trainer = StubTrainer(MyVisionCollator(processor), _text_rows())
     trainer.processing_class = processor
@@ -682,7 +636,6 @@ def test_a_raw_eval_split_with_a_derived_column_is_refused():
 
 
 def test_deriving_never_denylists_the_text_columns():
-    """An image processor that repeats input_ids or attention_mask in its names must not turn every text-only row into a refusal."""
     processor = DerivedProcessor(
         image_names = ["input_ids", "attention_mask", "token_type_ids", "labels"],
     )
@@ -693,7 +646,7 @@ def test_deriving_never_denylists_the_text_columns():
 
 
 def test_a_datasetdict_eval_is_normalized_per_split():
-    """type(x) is dict is False for a DatasetDict, so eval splits must be normalized per split, or column_names is a dict and raw text survives."""
+    """type(x) is dict is False for a DatasetDict, yet its splits need per-split normalizing."""
     from datasets import DatasetDict
 
     trainer = StubTrainer(MyVisionCollator(StrictProcessor()), _text_rows())
@@ -732,19 +685,18 @@ def test_an_iterable_datasetdict_eval_is_normalized_per_split():
 
 
 def test_a_pretokenized_streaming_dataset_reaches_masking():
-    """The bypass accepts an IterableDataset, so its map must not read _ex_iterable.batch_size, which a fresh ArrowExamplesIterable lacks."""
+    """The map must not read _ex_iterable.batch_size, which a fresh ArrowExamplesIterable lacks."""
     dataset = _text_rows().to_iterable_dataset()
     assert not hasattr(dataset._ex_iterable, "batch_size")
 
     trainer = StubTrainer(MyVisionCollator(StubProcessor()), dataset)
     out = train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART)
 
-    row = next(iter(out.train_dataset))     # used to raise AttributeError
+    row = next(iter(out.train_dataset))
     assert [l for l in row["labels"] if l != -100] == [20, 21]
 
 
 def test_a_columnless_streaming_dataset_reaches_masking():
-    """load_dataset(streaming=True) can resolve no features, so the bypass peeks a row instead, and the same map must still run."""
     dataset = _text_rows().to_iterable_dataset()
     dataset._info.features = None       # what an unresolved stream looks like
     assert dataset.column_names is None
@@ -752,7 +704,7 @@ def test_a_columnless_streaming_dataset_reaches_masking():
 
     trainer = StubTrainer(MyVisionCollator(StubProcessor()), dataset)
     out = train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART)
-    row = next(iter(out.train_dataset))     # used to raise AttributeError
+    row = next(iter(out.train_dataset))
     assert [l for l in row["labels"] if l != -100] == [20, 21]
 
 
@@ -772,7 +724,6 @@ def _messages_of_plain_text():
 
 
 def test_pretokenized_rows_hiding_images_in_messages_are_refused():
-    """Column names look text-only, but messages holds inline image parts the user's collator turns into pixels; the strip would drop them silently."""
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW)],
         "messages": _messages_with_an_image(),
@@ -788,7 +739,7 @@ def test_pretokenized_rows_hiding_images_in_messages_are_refused():
 
 
 def test_a_pretokenized_iterable_hiding_images_in_messages_is_refused():
-    """With no column_names to read, the row peek must make the same call, and must not consume the row it peeked."""
+    """The row peek must not consume the row it peeked."""
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW)],
         "messages": _messages_with_an_image(),
@@ -814,7 +765,6 @@ def test_an_eval_split_hiding_images_in_messages_is_refused():
 
 @pytest.mark.parametrize("kind", ["input_image", "input_video"])
 def test_pretokenized_rows_hiding_an_input_image_part_are_refused(kind):
-    """input_image and input_video are the other spelling of an inline media part (as mlx/loader.py recognises) and name media like image does."""
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW)],
         "messages": [[
@@ -833,7 +783,6 @@ def test_pretokenized_rows_hiding_an_input_image_part_are_refused(kind):
 
 
 def test_pretokenized_rows_with_plain_text_messages_still_pass():
-    """A conversation of plain strings holds no image handling to lose, so dataset.map without remove_columns must keep working."""
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW)],
         "messages": _messages_of_plain_text(),
@@ -848,7 +797,6 @@ def test_pretokenized_rows_with_plain_text_messages_still_pass():
 
 
 def test_dataset_text_field_pointing_at_conversations_is_refused():
-    """A dataset_text_field naming conversations must be refused, since raw messages reach the plain tokenizer with no chat template applied."""
     trainer = _text_only_trainer()
     trainer.args.dataset_text_field = "messages"
     trainer.eval_dataset = Dataset.from_dict({"messages": _messages_of_plain_text()})
@@ -858,7 +806,6 @@ def test_dataset_text_field_pointing_at_conversations_is_refused():
 
 
 def test_dataset_text_field_pointing_at_a_real_string_column_is_allowed():
-    """The bypass is about strings, not about the name `text`."""
     trainer = _text_only_trainer()
     trainer.args.dataset_text_field = "prompt"
     trainer.eval_dataset = Dataset.from_dict({
@@ -872,7 +819,6 @@ def test_dataset_text_field_pointing_at_a_real_string_column_is_allowed():
 
 
 def test_a_raw_eval_split_whose_text_column_is_structured_is_refused():
-    """A text column holding message dicts, not strings, cannot be encoded by the plain tokenizer, so it is refused."""
     trainer = _text_only_trainer()
     trainer.eval_dataset = Dataset.from_dict({"text": _messages_of_plain_text()})
     with pytest.raises(ValueError, match = "does not support response-only"):
@@ -887,7 +833,6 @@ def test_a_raw_iterable_eval_split_of_real_text_is_still_allowed():
 
 
 def _rows_with_an_image_at(n, image_at):
-    """n pretokenized rows where only row image_at carries an image, under a column no static list names, as in a partly-illustrated set."""
     import io
     from PIL import Image as PILImage
     from datasets import Image as ImageFeature
@@ -902,7 +847,6 @@ def _rows_with_an_image_at(n, image_at):
 
 
 def test_a_later_row_hiding_an_image_is_refused():
-    """A one-row peek misses an image on a later row when row 0 is plain, so the strip would drop the column, images and all."""
     n = 5
     collator = MyVisionCollator(StubProcessor())
     trainer = StubTrainer(collator, _rows_with_an_image_at(n, image_at = n - 1))
@@ -915,7 +859,6 @@ def test_a_later_row_hiding_an_image_is_refused():
 
 
 def test_the_bounded_scan_reaches_the_end_of_a_long_split():
-    """The bounded scan is a small constant sample spanning the split, first and last rows included, not just the first N rows."""
     n = 200
     trainer = StubTrainer(MyVisionCollator(StubProcessor()),
                           _rows_with_an_image_at(n, image_at = n - 1))
@@ -924,7 +867,6 @@ def test_the_bounded_scan_reaches_the_end_of_a_long_split():
 
 
 def test_a_long_plain_text_split_is_still_allowed():
-    """The other half: scanning more rows must not refuse an honest text run."""
     n = 200
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW)] * n,
@@ -939,7 +881,6 @@ def test_a_long_plain_text_split_is_still_allowed():
 
 
 def test_a_later_streaming_row_hiding_an_image_is_refused():
-    """Streaming rows arrive in write order, so row 0 can be plain while a later row carries inline image parts."""
     from datasets import IterableDataset
 
     rows = [{"input_ids": list(ROW), "messages": _messages_of_plain_text()[0]},
@@ -955,7 +896,6 @@ def test_a_later_streaming_row_hiding_an_image_is_refused():
 
 
 def test_a_raw_eval_split_whose_later_row_is_not_text_is_refused():
-    """A one-row peek also let a mixed raw eval split reach the plain tokenizer, which cannot encode a null."""
     trainer = _text_only_trainer()
     trainer.eval_dataset = Dataset.from_dict({
         "text": [f"{INSTRUCTION_PART}q{RESPONSE_PART}a", None],
@@ -965,7 +905,7 @@ def test_a_raw_eval_split_whose_later_row_is_not_text_is_refused():
 
 
 def test_a_raw_eval_split_whose_null_is_past_the_sample_is_refused():
-    """Value('string') stays nullable so the dtype reads as text and the sample skips row 20; unrefused, the tokenizer fails mid-map on the null."""
+    """Value('string') is nullable, and the row sample never reads row 20."""
     n, null_at = 200, 20
     texts = [f"{INSTRUCTION_PART}q{RESPONSE_PART}a"] * n
     texts[null_at] = None
@@ -979,7 +919,6 @@ def test_a_raw_eval_split_whose_null_is_past_the_sample_is_refused():
 
 @pytest.mark.parametrize("column", ["urls", "paths", "files"])
 def test_an_ambiguous_column_of_media_lists_is_refused(column):
-    """A plural media column of URL lists types as List(string), which looks provably text, so it must be refused rather than stripped."""
     n = 4
     trainer = StubTrainer(MyVisionCollator(StrictProcessor()), Dataset.from_dict({
         "input_ids": [list(ROW)] * n,
@@ -992,7 +931,7 @@ def test_an_ambiguous_column_of_media_lists_is_refused(column):
 
 
 def test_an_ambiguous_image_column_is_never_decoded_by_the_scan(monkeypatch):
-    """media is PIL.Image.Image: no string in it names a file, so the scan must not decode it."""
+    """No string in PIL image media names a file, so the scan must not decode it."""
     import io
     import datasets.features.image as image_feature
     from PIL import Image as PILImage
@@ -1015,13 +954,12 @@ def test_an_ambiguous_image_column_is_never_decoded_by_the_scan(monkeypatch):
     with pytest.raises(ValueError, match = "does not support response-only"):
         train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART)
 
-    # Only the bounded row sample may decode, not the whole column: 16 rows per split (train too, not only eval), independent of `n`.
+    # Only the row sample may decode: 16 rows per split, train and eval.
     assert len(decoded) <= 16 * 2, f"{len(decoded)} images decoded for {n} rows"
     assert len(decoded) < n / 4, "the sample is scaling with the dataset"
 
 
 def test_the_collators_processor_derives_the_multimodal_columns():
-    """Under a tokenizer= override the processor is no longer processing_class, yet the collator still holds it, so its derived names must block the bypass."""
     processor = DerivedProcessor(image_names = ["widget_patches"])
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW)],
@@ -1039,7 +977,6 @@ def test_the_collators_processor_derives_the_multimodal_columns():
 
 
 def test_the_tokenizer_override_still_allows_a_text_only_run():
-    """Deriving from the collator only adds names, so a text-only split passes."""
     trainer = StubTrainer(MyVisionCollator(StrictProcessor()), _text_rows())
     out = train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART,
                                   tokenizer = StrictPadTokenizer())
@@ -1052,7 +989,6 @@ def _unmatched_rows(n = 3):
 
 
 def test_a_fully_masked_streaming_train_split_is_reported():
-    """_filter_fully_masked and fix_zero_training_loss both skip streaming, so the bypass must itself report a fully masked train split."""
     dataset = _unmatched_rows().to_iterable_dataset()
     trainer = StubTrainer(MyVisionCollator(StubProcessor()), dataset)
 
@@ -1076,7 +1012,6 @@ def test_a_fully_masked_streaming_eval_split_names_the_split():
 
 
 def test_a_partly_masked_streaming_split_still_trains():
-    """Only an all -100 sample is an error; rows without a response are normal."""
     from datasets import concatenate_datasets
 
     dataset = concatenate_datasets([_unmatched_rows(n = 2), _text_rows()])
@@ -1088,7 +1023,7 @@ def test_a_partly_masked_streaming_split_still_trains():
 
 
 def test_an_image_on_an_unsampled_row_is_refused():
-    """The bounded scan reads 16 fixed positions, so an image on an unsampled row is missed; the column type is uniform, so the schema settles it."""
+    """The 16-position row sample misses row 5, so only the schema can catch it."""
     n = 200
     collator = MyVisionCollator(StubProcessor())
     trainer = StubTrainer(collator, _rows_with_an_image_at(n, image_at = 5))
@@ -1101,7 +1036,6 @@ def test_an_image_on_an_unsampled_row_is_refused():
 
 
 def test_a_raw_eval_split_with_an_image_on_an_unsampled_row_is_refused():
-    """_split_is_raw_text_only samples the same 16 positions, so the eval split needs the schema check as much as the train split does."""
     import io
     from PIL import Image as PILImage
     from datasets import Image as ImageFeature
@@ -1124,7 +1058,7 @@ def test_a_raw_eval_split_with_an_image_on_an_unsampled_row_is_refused():
 
 
 def test_a_stream_whose_responses_start_later_still_trains():
-    """A sorted or filtered stream can put prompt-only rows first; the 16-row prefix cannot see past row 16, so it must not refuse the run."""
+    """The 16-row stream prefix holds only prompt-only rows, so it must not refuse."""
     from datasets import IterableDataset
 
     rows = [{"input_ids": [10, 11, 12]} for _ in range(16)]
@@ -1147,7 +1081,6 @@ def test_a_stream_masked_past_the_prefix_warns_instead(capsys):
 
 
 def test_an_empty_raw_eval_split_is_handled():
-    """`_maybe_tokenize_dataset` peeks one row, and an empty split has none."""
     trainer = StubTrainer(MyVisionCollator(StubProcessor()), _text_rows())
     trainer.eval_dataset = Dataset.from_dict({"text": []})
 
@@ -1165,7 +1098,6 @@ def test_an_empty_pretokenized_eval_split_is_handled():
 
 
 def test_an_eval_only_trainer_is_not_a_crash():
-    """With no train split, the final all-masked check would call len() on nothing, so it must be skipped."""
     trainer = StubTrainer(MyVisionCollator(StubProcessor()), None)
     trainer.eval_dataset = _text_rows()
 
@@ -1176,7 +1108,6 @@ def test_an_eval_only_trainer_is_not_a_crash():
 
 
 def test_an_eval_only_trainer_on_the_plain_text_path_is_not_a_crash():
-    """Same call, reached without the bypass at all."""
     trainer = StubTrainer(DataCollatorForSeq2Seq(tokenizer = StubTokenizer()), None)
     trainer.eval_dataset = _text_rows()
     out = train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART)
@@ -1188,7 +1119,6 @@ def test_an_eval_only_trainer_on_the_plain_text_path_is_not_a_crash():
     "image_path", "img_url", "image_file",
 ])
 def test_a_top_level_media_url_column_is_refused(column):
-    """A pretokenized VLM set can keep media as a URL string beside input_ids; only the column name marks it as media, so it must be refused."""
     collator = MyVisionCollator(StubProcessor())
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
@@ -1210,7 +1140,6 @@ def test_a_top_level_media_url_column_is_refused(column):
     ("uri",       "data:image/png;base64,AAAA"),
 ])
 def test_an_ambiguous_column_pointing_at_media_is_refused(column, value):
-    """`path`/`url` are media only sometimes, so the value decides."""
     collator = MyVisionCollator(StubProcessor())
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
@@ -1231,7 +1160,6 @@ def test_an_ambiguous_column_pointing_at_media_is_refused(column, value):
     ("doc_id",    "id-42"),
 ])
 def test_a_benign_metadata_column_is_still_allowed(column, value):
-    """path is a source file in many text corpora, so the column name alone must not refuse an ordinary text-only run."""
     trainer = StubTrainer(MyVisionCollator(StubProcessor()), Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         column: [value] * 2,
@@ -1244,7 +1172,6 @@ def test_a_benign_metadata_column_is_still_allowed(column, value):
 
 
 def test_a_raw_eval_split_with_a_media_url_column_is_refused():
-    """On a raw eval split too: _maybe_tokenize_dataset would tokenize from text and strip the media column with it."""
     trainer = _text_only_trainer()
     trainer.eval_dataset = Dataset.from_dict({
         "text": [f"{INSTRUCTION_PART}q{RESPONSE_PART}a"],
@@ -1255,7 +1182,7 @@ def test_a_raw_eval_split_with_a_media_url_column_is_refused():
 
 
 def test_an_ambiguous_media_column_is_scanned_past_the_sample():
-    """url and path are string either way, so the schema cannot rule them out and the 16-row sample skips row 5; read the column, which decodes no images."""
+    """The 16-row sample skips row 5, so the url column itself must be read."""
     n = 200
     urls = ["https://en.wikipedia.org/wiki/Anarchism"] * n
     urls[5] = "https://example.com/cat.jpg"
@@ -1272,7 +1199,6 @@ def test_an_ambiguous_media_column_is_scanned_past_the_sample():
 
 
 def test_a_raw_eval_split_with_an_unsampled_media_url_is_refused():
-    """The eval half samples the same 16 positions, so it needs the scan too."""
     n = 200
     paths = ["corpus/shard_0007.jsonl"] * n
     paths[5] = "/data/images/0001.png"
@@ -1285,7 +1211,6 @@ def test_a_raw_eval_split_with_an_unsampled_media_url_is_refused():
 
 
 def test_a_wholly_benign_ambiguous_column_still_passes_the_scan():
-    """The scan must not turn every text corpus with a `path` column into a refusal."""
     n = 200
     trainer = StubTrainer(MyVisionCollator(StubProcessor()), Dataset.from_dict({
         "input_ids": [list(ROW)] * n, "path": [f"corpus/shard_{i}.jsonl" for i in range(n)],
@@ -1295,7 +1220,7 @@ def test_a_wholly_benign_ambiguous_column_still_passes_the_scan():
 
 
 class DirectImageProcessorCollator:
-    """_is_vision_collator accepts a bare collator.image_processor, so the column names that half declares must be derived from it too."""
+    """_is_vision_collator accepts a bare collator.image_processor."""
     def __init__(self, image_names):
         self.image_processor = type("ImageProcessor", (), {
             "model_input_names": list(image_names),
@@ -1319,7 +1244,6 @@ def test_columns_of_a_directly_held_image_processor_are_multimodal():
 
 
 def test_a_directly_held_image_processor_still_lets_text_only_rows_through():
-    """The derivation must widen the multimodal set, not refuse every run."""
     trainer = StubTrainer(DirectImageProcessorCollator(["my_pixels"]), _text_rows())
     out = train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART)
     assert "labels" in out.train_dataset.column_names, "the text path never ran"
@@ -1327,7 +1251,6 @@ def test_a_directly_held_image_processor_still_lets_text_only_rows_through():
 
 @pytest.mark.parametrize("suffix", [".avif", ".jfif", ".jpe", ".apng", ".ogv", ".wma"])
 def test_less_common_media_suffixes_are_recognized(suffix):
-    """A media suffix missing from the list makes the column look like prose, so the bypass fires and drops it, training VLM rows as text."""
     trainer = StubTrainer(MyVisionCollator(StubProcessor()), Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "url": [f"https://example.com/cat{suffix}", f"https://example.com/dog{suffix}"],
@@ -1338,7 +1261,6 @@ def test_less_common_media_suffixes_are_recognized(suffix):
 
 
 def test_an_unscannable_ambiguous_column_is_refused():
-    """A stream cannot be read past its prefix, so a cat.jpg further down goes unseen; assuming text there drops the column silently, so refuse."""
     n = 40
     urls = ["some prose, not a file"] * n
     urls[30] = "https://example.com/cat.jpg"        # past the 16-row prefix
@@ -1352,7 +1274,6 @@ def test_an_unscannable_ambiguous_column_is_refused():
 
 
 def test_an_unscannable_non_string_column_is_not_called_media():
-    """Only a string can name a file, so an ambiguous name over ints stays text."""
     n = 40
     trainer = StubTrainer(MyVisionCollator(StubProcessor()), Dataset.from_dict({
         "input_ids": [list(ROW)] * n, "file": list(range(n)),
@@ -1361,7 +1282,6 @@ def test_an_unscannable_non_string_column_is_not_called_media():
 
 
 def test_a_padding_collator_rebuild_keeps_the_padding_the_caller_chose():
-    """DataCollatorWithPadding forwards padding settings to tokenizer.pad as the replacement does; dropping them turns max_length into dynamic padding."""
     collator = DataCollatorWithPadding(tokenizer = StubProcessor(),
                                        padding = "max_length", max_length = 32,
                                        pad_to_multiple_of = 8)
@@ -1377,7 +1297,6 @@ def test_a_padding_collator_rebuild_keeps_the_padding_the_caller_chose():
 
 
 class OffsetTokenizer(StubTokenizer):
-    """The caller's own text tokenizer: same text, a different vocabulary."""
     OFF = 1000
 
     @classmethod
@@ -1386,7 +1305,6 @@ class OffsetTokenizer(StubTokenizer):
 
 
 def test_a_raw_eval_split_is_tokenized_with_the_override_tokenizer():
-    """Response markers use the tokenizer= override, so encoding the eval split with the trainer's processor yields IDs that never match: all masked."""
     trainer = StubTrainer(MyVisionCollator(StubProcessor()),
                           Dataset.from_dict({"input_ids": [[i + OffsetTokenizer.OFF
                                                             for i in ROW]] * 2}))
@@ -1402,7 +1320,7 @@ def test_a_raw_eval_split_is_tokenized_with_the_override_tokenizer():
 
 
 def test_precomputed_labels_survive_the_raw_column_drop():
-    """A raw split may carry caller-masked token labels that masking intersects with, so dropping raw text must keep labels or response tokens get unmasked."""
+    """Caller-masked labels must survive the raw column drop, as masking intersects them."""
     text = f"{INSTRUCTION_PART}ab{RESPONSE_PART}cd"
     ids = StubTokenizer._ids(text)
     old = [-100] * len(ids)
@@ -1425,7 +1343,6 @@ def _meta_trainer(meta, n = 2, iterable = False):
 
 
 def test_a_nested_provenance_struct_is_not_refused_as_media():
-    """Nested meta url/path keys are ordinary corpus provenance; the key alone must not refuse it, as the value decides for top-level path/url columns."""
     trainer = _meta_trainer([{"url": "https://en.wikipedia.org/wiki/Cat",
                               "path": "corpus/shard.jsonl",
                               "source": "wiki"}] * 2)
@@ -1436,14 +1353,13 @@ def test_a_nested_provenance_struct_is_not_refused_as_media():
 
 
 def test_a_nested_media_reference_is_still_refused():
-    """The value, not the key, decides: a cat.jpg under the same key still points at an image the text path would drop."""
     trainer = _meta_trainer([{"path": "images/cat.jpg"}] * 2)
     with pytest.raises(ValueError, match = "does not support response-only"):
         train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART)
 
 
 def test_a_nested_media_reference_past_the_sample_is_still_refused():
-    """The 16-row sample never reads row 137, so the whole column is scanned."""
+    """The 16-row sample never reads row 137."""
     n = 300
     meta = [{"path": "corpus/shard.jsonl"} for _ in range(n)]
     meta[137] = {"path": "images/cat.jpg"}
@@ -1452,7 +1368,6 @@ def test_a_nested_media_reference_past_the_sample_is_still_refused():
 
 
 def test_an_unscannable_nested_provenance_struct_is_refused_by_name():
-    """A stream yields only a prefix, so unread rows cannot be called text; the refusal names the column to drop."""
     trainer = _meta_trainer([{"path": "corpus/shard.jsonl"}] * 40, n = 40,
                             iterable = True)
     with pytest.raises(ValueError, match = "cannot be read past its first rows") as excinfo:
@@ -1461,7 +1376,6 @@ def test_an_unscannable_nested_provenance_struct_is_refused_by_name():
 
 
 def test_an_inline_image_url_part_is_still_refused():
-    """image_url is unambiguous, so a chat turn holding one is refused on the key and never reaches the value scan."""
     trainer = StubTrainer(MyVisionCollator(StubProcessor()), Dataset.from_dict({
         "input_ids": [list(ROW)] * 2,
         "messages": [[{"role": "user", "content": [
@@ -1472,7 +1386,7 @@ def test_an_inline_image_url_part_is_still_refused():
 
 
 def test_an_undecoded_image_struct_is_still_refused():
-    """datasets.Image(decode=False) is a bytes/path struct; bytes stays a hard reject so relaxing path cannot let an image through."""
+    """datasets.Image(decode=False) is a bytes/path struct; bytes must stay a hard reject."""
     trainer = _meta_trainer([{"bytes": b"\x89PNG", "path": "a"}] * 2)
     with pytest.raises(ValueError, match = "does not support response-only"):
         train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART)
@@ -1487,7 +1401,6 @@ def test_an_undecoded_image_struct_is_still_refused():
     ("image_url",      "https://example.com/cat.jpg"),
 ])
 def test_a_nested_path_style_media_key_is_refused(key, value):
-    """Nested path-style media keys such as image_path are media one level down too; the value is a plain string, so only the key identifies it."""
     trainer = StubTrainer(MyVisionCollator(StubProcessor()), Dataset.from_dict({
         "input_ids": [list(ROW)] * 2,
         "messages": [[{"role": "user", "content": "describe", key: value}]] * 2,
@@ -1500,7 +1413,6 @@ def test_a_nested_path_style_media_key_is_refused(key, value):
 
 
 def test_a_nested_media_path_in_a_plain_struct_is_refused():
-    """Not only conversations: a meta struct pointing at a media file (video_path) is the same silent text-only run."""
     trainer = _meta_trainer([{"video_path": "clips/intro.mp4",
                               "source": "youtube"}] * 2)
     with pytest.raises(ValueError, match = "does not support response-only"):
@@ -1515,7 +1427,6 @@ def test_a_nested_media_path_in_a_plain_struct_is_refused():
     ("audio_filenames", ["take1.wav"]),
 ])
 def test_a_media_filename_column_is_refused(column, value):
-    """*_filename is as ordinary a spelling as *_path; a string column can only be caught by its name, so filename spellings must be listed too."""
     collator = MyVisionCollator(StubProcessor())
     trainer = StubTrainer(collator, Dataset.from_dict({
         "input_ids": [list(ROW)] * 2,
@@ -1542,7 +1453,6 @@ def test_a_media_filename_column_is_refused(column, value):
     ("urls",       ["https://example.com/cat.jpg"]),
 ])
 def test_a_nested_generic_media_alias_is_scanned_by_value(key, value):
-    """Every generic ambiguous alias one level down, not just path/url, must be value-scanned, or its media is dropped with the column as text."""
     trainer = _meta_trainer([{key: value}] * 2)
 
     with pytest.raises(ValueError, match = "does not support response-only"):
@@ -1552,7 +1462,6 @@ def test_a_nested_generic_media_alias_is_scanned_by_value(key, value):
 
 
 def test_a_nested_generic_alias_holding_provenance_still_passes():
-    """The value still decides: a shard path under the same nested keys is ordinary corpus provenance, so widening the key set must not refuse it."""
     trainer = _meta_trainer([{"file_path": "corpus/shard.jsonl",
                               "uri": "s3://bucket/key.txt"}] * 2)
 
@@ -1562,13 +1471,11 @@ def test_a_nested_generic_alias_holding_provenance_still_passes():
 
 
 class ProcessorWithoutImages:
-    """No .pad and no modality half: only the .pad repair fires, not the multimodal bypass."""
     def __init__(self):
         self.tokenizer = StubTokenizer()
 
 
 class SelfPackingCollator:
-    """A user's packing collator holds a processor but concatenates the batch itself, so it never calls .pad on anything."""
     def __init__(self, processor):
         self.processor = processor
 
@@ -1581,7 +1488,6 @@ class SelfPackingCollator:
 
 
 def test_a_self_packing_collator_holding_a_processor_is_left_alone():
-    """Holding a processor does not prove padding through it; a self-packing collator replaced by DataCollatorForSeq2Seq would silently drop packed position_ids."""
     collator = SelfPackingCollator(ProcessorWithoutImages())
     trainer = StubTrainer(collator, _text_rows())
     trainer.processing_class = StubTokenizer()      # a plain text run
@@ -1595,7 +1501,6 @@ def test_a_self_packing_collator_holding_a_processor_is_left_alone():
 
 
 def test_a_seq2seq_collator_holding_a_processor_is_refused_under_packing():
-    """A collator that really pads through .pad is rebuilt, and the rebuilt collator packs nothing, so packing is refused."""
     collator = DataCollatorForSeq2Seq(tokenizer = ProcessorWithoutImages())
     trainer = StubTrainer(collator, _text_rows())
     trainer.processing_class = StubTokenizer()
@@ -1617,7 +1522,6 @@ def test_a_seq2seq_collator_holding_a_processor_is_still_repaired_without_packin
 
 
 def test_a_model_input_column_survives_raw_text_tokenization():
-    """Fields like sample_weight must survive raw-text tokenization or a forward arg is lost."""
     class _ModelWithExtraInput:
         def forward(self, input_ids = None, attention_mask = None, labels = None,
                     sample_weight = None):
@@ -1633,12 +1537,10 @@ def test_a_model_input_column_survives_raw_text_tokenization():
     columns = set(out.eval_dataset.column_names)
     assert "sample_weight" in columns, sorted(columns)
     assert out.eval_dataset[0]["sample_weight"] == 0.25
-    # The raw text it replaced is still gone: the collator cannot stack strings.
     assert "text" not in columns, sorted(columns)
 
 
 def test_a_bare_image_column_of_paths_is_refused():
-    """A bare img column of paths is media: _MEDIA_KEYS already treats bare names as media one level down, but the top-level list only had compound spellings."""
     trainer = _text_only_trainer()
     trainer.train_dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
@@ -1650,7 +1552,6 @@ def test_a_bare_image_column_of_paths_is_refused():
 
 
 def test_a_token_classification_collator_keeps_its_padding_settings():
-    """Every pad-delegating collator keeps its padding fields; an isinstance check missed one."""
     from transformers import DataCollatorForTokenClassification
 
     collator = DataCollatorForTokenClassification(
@@ -1671,7 +1572,6 @@ def test_a_token_classification_collator_keeps_its_padding_settings():
 
 
 def test_a_raw_eval_split_whose_full_scan_fails_is_refused():
-    """A failed full-column scan: refuse, since a later None crashes _maybe_tokenize_dataset."""
     def _needs_both(batch):
         return {"text": [t + str(w) for t, w in zip(batch["text"], batch["weight"])]}
 
@@ -1683,13 +1583,13 @@ def test_a_raw_eval_split_whose_full_scan_fails_is_refused():
 
     with pytest.raises(ValueError, match = "does not support response-only") as excinfo:
         train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART)
-    # Named, not an exact list: a custom transform makes every non-tokenizer column unreadable, so `weight` is reported beside `text`.
+    # A custom transform may make `weight` unreadable too, so only 'text' is checked.
     assert "'text'" in str(excinfo.value), "the refusal does not name the column"
 
 
 @pytest.mark.parametrize("fmt", ["torch", "numpy"])
 def test_a_formatted_numeric_column_still_reaches_masking(fmt):
-    """Schema-proven columns are not re-checked per row: under with_format torch/numpy numeric values become tensors or arrays that _is_plain_text rejects."""
+    """with_format torch/numpy yields tensors or arrays that _is_plain_text rejects."""
     trainer = _text_only_trainer()
     trainer.train_dataset = Dataset.from_dict({
         "input_ids": [list(ROW)] * 4,
@@ -1704,7 +1604,6 @@ def test_a_formatted_numeric_column_still_reaches_masking(fmt):
 
 @pytest.mark.parametrize("fmt", ["torch", "numpy"])
 def test_a_formatted_image_column_is_still_refused(fmt):
-    """Images are numeric tensors under these formats too, so skipping the row check must only cover what the schema proved."""
     from datasets import Features, Image, Sequence, Value
     from PIL import Image as PILImage
 
@@ -1724,7 +1623,6 @@ def test_a_formatted_image_column_is_still_refused(fmt):
 
 
 def test_remove_unused_columns_false_keeps_the_users_columns():
-    """remove_unused_columns=False is binding, as HF Trainer honours it: a custom compute_loss may pop sample_weight, so the strip must honour the flag too."""
     trainer = _text_only_trainer()
     trainer.train_dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
@@ -1740,7 +1638,6 @@ def test_remove_unused_columns_false_keeps_the_users_columns():
 
 
 def test_a_bypassed_self_packing_collator_is_refused_under_packing():
-    """Refuse a self-packing processor collator under packing: replacing it loses position_ids."""
     collator = SelfPackingCollator(StubProcessor())   # a processor, so bypassed
     trainer = StubTrainer(collator, _text_rows())
     trainer.args.packing = True
@@ -1752,7 +1649,6 @@ def test_a_bypassed_self_packing_collator_is_refused_under_packing():
 
 
 def test_a_bypassed_self_packing_collator_is_untouched_without_packing():
-    """With packing off nothing is lost, so the collator replacement runs exactly as before."""
     collator = SelfPackingCollator(StubProcessor())
     trainer = StubTrainer(collator, _text_rows())
 
@@ -1762,7 +1658,6 @@ def test_a_bypassed_self_packing_collator_is_untouched_without_packing():
 
 
 def test_remove_unused_columns_false_survives_raw_text_tokenization():
-    """The opt-out must also hold on the raw path: tokenization's own strip keeps only labels and forward params, deleting a sample_weight that compute_loss pops."""
     trainer = _text_only_trainer()
     trainer.eval_dataset = _raw_text_rows(2).add_column("sample_weight", [0.25, 0.75])
     trainer.args.remove_unused_columns = False
@@ -1772,12 +1667,10 @@ def test_remove_unused_columns_false_survives_raw_text_tokenization():
     columns = set(out.eval_dataset.column_names)
     assert "sample_weight" in columns, sorted(columns)
     assert out.eval_dataset[0]["sample_weight"] == 0.25
-    # The text just consumed still goes: no collator can stack a string.
     assert "text" not in columns, sorted(columns)
 
 
 def test_remove_unused_columns_false_survives_a_raw_train_split():
-    """Same strip, the train side of it, reached with a plain text collator."""
     rows = _raw_text_rows(2).add_column("sample_weight", [0.25, 0.75])
     trainer = StubTrainer(DataCollatorForSeq2Seq(tokenizer = StubTokenizer()), rows)
     trainer.args.remove_unused_columns = False
@@ -1790,7 +1683,6 @@ def test_remove_unused_columns_false_survives_a_raw_train_split():
 
 
 def test_the_packing_refusal_lands_before_the_dataset_is_touched():
-    """A deterministic config error must be refused before any tokenize/map/mask/filter pass, so a failed call cannot leave the trainer's datasets rewritten."""
     collator = LabelRebuildingVisionCollator(StubProcessor())
     rows = Dataset.from_dict({"text": ["a" * 4, "b" * 4]})
     trainer = StubTrainer(collator, rows)
@@ -1817,7 +1709,6 @@ def test_the_packing_refusal_does_not_map_the_eval_split_either():
 
 
 def test_a_type_tagged_struct_column_is_still_scanned():
-    """All-string structs look plain by schema; _row_is_plain_text must read the type tag."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "part": [{"type": "text", "content": "hello"},
@@ -1829,7 +1720,6 @@ def test_a_type_tagged_struct_column_is_still_scanned():
 
 
 def test_a_type_tagged_struct_of_real_text_still_passes():
-    """The scan judges per value, so a struct of ordinary tagged text parts is not refused merely for carrying a `type` field."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "part": [{"type": "text", "content": "hello"},
@@ -1841,7 +1731,6 @@ def test_a_type_tagged_struct_of_real_text_still_passes():
 
 
 def test_a_nested_type_tag_is_scanned_too():
-    """A tag one level down inside a list of turns is the same shape."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "turns": [[{"type": "text", "content": "hi"}],
@@ -1853,7 +1742,6 @@ def test_a_nested_type_tag_is_scanned_too():
 
 
 def test_a_custom_label_pad_value_survives_the_repair():
-    """DataCollatorForSeq2Seq also takes `label_pad_token_id`, so a caller's custom value must survive the repair; dropping it pads with -100 instead."""
     from transformers import DataCollatorForTokenClassification
     collator = DataCollatorForTokenClassification(
         tokenizer = StubProcessor(), padding = "max_length", max_length = 32,
@@ -1868,7 +1756,6 @@ def test_a_custom_label_pad_value_survives_the_repair():
 
 
 def test_the_default_label_pad_value_is_unchanged():
-    """The copy must not move the default off -100 for everyone else."""
     from transformers import DataCollatorForTokenClassification
     collator = DataCollatorForTokenClassification(tokenizer = StubProcessor())
     trainer = StubTrainer(collator, _text_rows())
@@ -1877,7 +1764,6 @@ def test_the_default_label_pad_value_is_unchanged():
 
 
 def test_a_float_sequence_column_is_not_proven_text():
-    """A `Sequence(float32)` column under a generic name is a waveform; the leaf dtype check called it plain, so it was marked proven and its audio dropped unread."""
     from datasets import Dataset, Features, Sequence, Value
     rows = Dataset.from_dict(
         {"input_ids": [list(ROW), list(ROW)],
@@ -1893,7 +1779,6 @@ def test_a_float_sequence_column_is_not_proven_text():
 
 
 def test_an_integer_sequence_column_is_still_proven_text():
-    """Wide-int sequences are the shape every pretokenized column has, so they must stay proven text; refusing them would refuse the bypass's own case."""
     from datasets import Dataset, Features, Sequence, Value
     rows = Dataset.from_dict(
         {"input_ids": [list(ROW), list(ROW)],
@@ -1908,7 +1793,6 @@ def test_an_integer_sequence_column_is_still_proven_text():
 
 
 def test_a_multidimensional_numeric_column_is_not_proven_text():
-    """Array4D under `frames` is video however plain its leaf dtype reads."""
     from datasets import Array2D, Dataset, Features, Sequence, Value
     rows = Dataset.from_dict(
         {"input_ids": [list(ROW), list(ROW)],
@@ -1924,7 +1808,6 @@ def test_a_multidimensional_numeric_column_is_not_proven_text():
 
 
 def test_a_top_level_bytes_column_is_media():
-    """A flattened base64 payload has a plain string schema, so the name must mark it media; `bytes` is already an unambiguous media key one level down."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "bytes": ["iVBORw0KGgo=", "iVBORw0KGgo="],
@@ -1935,7 +1818,6 @@ def test_a_top_level_bytes_column_is_media():
 
 
 def test_packing_on_a_raw_bypass_is_refused():
-    """The pad exemption is about who pads, not who packs: a raw split is collated by plain DataCollatorForSeq2Seq, so `packing = True` does nothing."""
     from transformers import DataCollatorForTokenClassification
     collator = DataCollatorForTokenClassification(tokenizer = StubProcessor())
     rows = Dataset.from_dict({"text": ["a" * 4, "b" * 4]})
@@ -1946,7 +1828,6 @@ def test_packing_on_a_raw_bypass_is_refused():
 
 
 def test_packing_on_a_pretokenized_bypass_is_refused_too():
-    """Pretokenized rows are not packed: the replacement DataCollatorForSeq2Seq drops the `seq_lengths` that rebuild `position_ids`, so packs attend to each other."""
     from transformers import DataCollatorForTokenClassification
     collator = DataCollatorForTokenClassification(tokenizer = StubProcessor())
     trainer = StubTrainer(collator, _text_rows())
@@ -1956,7 +1837,6 @@ def test_packing_on_a_pretokenized_bypass_is_refused_too():
 
 
 def test_a_packing_subclass_of_a_known_collator_is_refused():
-    """`isinstance` treats a packing subclass of a padding collator as known, so the foreign-collator refusal skips it and the bypass discards its packing."""
     class PackingSeq2Seq(DataCollatorForSeq2Seq): pass
     trainer = StubTrainer(PackingSeq2Seq(tokenizer = StubProcessor()), _text_rows())
     trainer.args.packing = True
@@ -1965,7 +1845,6 @@ def test_a_packing_subclass_of_a_known_collator_is_refused():
 
 
 def test_a_pretokenized_bypass_without_packing_is_still_repaired():
-    """The new refusal is gated on packing, not on the rows being pretokenized."""
     from transformers import DataCollatorForTokenClassification
     collator = DataCollatorForTokenClassification(tokenizer = StubProcessor())
     trainer = StubTrainer(collator, _text_rows())
@@ -1975,7 +1854,6 @@ def test_a_pretokenized_bypass_without_packing_is_still_repaired():
 
 @pytest.mark.parametrize("dtype", ("int8", "int16", "uint8", "uint16"))
 def test_a_narrow_integer_sequence_column_is_not_proven_text(dtype):
-    """int16 PCM under `speech` is the same waveform as float32, but only float sequences were rejected, so the column read as plain text and its audio was dropped."""
     from datasets import Dataset, Features, Sequence, Value
     rows = Dataset.from_dict(
         {"input_ids": [list(ROW), list(ROW)], "speech": [[1, 2, 3], [4, 5, 6]]},
@@ -1991,7 +1869,6 @@ def test_a_narrow_integer_sequence_column_is_not_proven_text(dtype):
 
 @pytest.mark.parametrize("dtype", ("int32", "int64"))
 def test_a_token_width_integer_sequence_is_still_proven_text(dtype):
-    """Token ids arrive at int32 or wider from every tokenizer."""
     from datasets import Dataset, Features, Sequence, Value
     rows = Dataset.from_dict(
         {"input_ids": [list(ROW), list(ROW)],
@@ -2006,13 +1883,12 @@ def test_a_token_width_integer_sequence_is_still_proven_text(dtype):
 
 
 class TextTakingModel:
-    """A forward declaring a `text` parameter is a real signature on models whose processor is folded into the module."""
+    """Some real models' forward declares a `text` parameter."""
     def forward(self, input_ids = None, attention_mask = None, labels = None,
                 text = None): ...
 
 
 def test_a_forward_declaring_text_does_not_keep_the_raw_string_column():
-    """The keep-list saves anything `forward` names, so a `text` parameter kept the raw string the tokenizer replaced, and the collator died tensorizing it."""
     rows = Dataset.from_dict({"text": [
         f"{INSTRUCTION_PART}hi{RESPONSE_PART}there",
         f"{INSTRUCTION_PART}yo{RESPONSE_PART}hello",
@@ -2025,7 +1901,6 @@ def test_a_forward_declaring_text_does_not_keep_the_raw_string_column():
 
 
 def test_a_forward_declaring_text_does_not_keep_a_pretokenized_string_column():
-    """Same hole one keep-list later: a pretokenized split still carrying its source `text` never reaches the tokenizing strip."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW), [1] * len(ROW)],
@@ -2038,7 +1913,6 @@ def test_a_forward_declaring_text_does_not_keep_a_pretokenized_string_column():
 
 
 def test_a_raw_bypass_without_packing_is_untouched():
-    """The refusal is gated on packing, not on the split being raw."""
     from transformers import DataCollatorForTokenClassification
     collator = DataCollatorForTokenClassification(tokenizer = StubProcessor())
     rows = Dataset.from_dict({"text": [
@@ -2051,7 +1925,6 @@ def test_a_raw_bypass_without_packing_is_untouched():
 
 
 def test_remove_unused_columns_false_still_drops_the_raw_text():
-    """With the opt-out, raw `text` must still be dropped or the collator dies tensorizing it."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW), [1] * len(ROW)],
@@ -2081,7 +1954,6 @@ def test_remove_unused_columns_false_without_a_text_column_is_untouched():
 
 
 class AudioOnlyProcessor:
-    """Whisper and friends: a processor whose only half is audio."""
     def __init__(self):
         self.feature_extractor = object()
         self.tokenizer = StubTokenizer()
@@ -2098,7 +1970,6 @@ class VideoOnlyProcessor:
     (VideoOnlyProcessor, "pixel_values_videos"),
 ])
 def test_an_audio_or_video_processor_is_multimodal_too(processor, column):
-    """Only `image_processor` counted as a multimodal half, so audio- or video-only processors missed the guards and hit the `.pad` repair, which drops their column."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW), [1] * len(ROW)],
@@ -2115,7 +1986,7 @@ def test_an_audio_or_video_processor_is_multimodal_too(processor, column):
 
 
 def test_a_processor_half_the_column_deriver_asks_for_is_a_multimodal_marker():
-    """The two lists must not drift: any processor half `_derive_multimodal_columns` reads outputs from makes its holder multimodal by definition."""
+    """A count of 2 means both lists name the half, so they have not drifted."""
     import inspect as _inspect
     from unsloth_zoo import dataset_utils as D
     source = _inspect.getsource(D)
@@ -2126,7 +1997,6 @@ def test_a_processor_half_the_column_deriver_asks_for_is_a_multimodal_marker():
 
 
 def test_remove_unused_columns_false_drops_columns_no_collator_can_stack():
-    """tokenizer.pad tensorizes every key it is handed, so a kept `messages` or `source` column kills the first batch, before a custom compute_loss runs."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW), [1] * len(ROW)],
@@ -2148,7 +2018,6 @@ def test_remove_unused_columns_false_drops_columns_no_collator_can_stack():
 
 
 def test_a_model_input_column_is_never_judged_by_one_row():
-    """`token_type_ids` and friends are fed to the model whatever a sampled row holds, so they must never be dropped on the strength of one row."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW), [1] * len(ROW)],
@@ -2162,7 +2031,7 @@ def test_a_model_input_column_is_never_judged_by_one_row():
 
 
 def test_a_singular_label_alias_is_dropped_beside_the_masked_labels():
-    """DataCollatorForSeq2Seq prefers a `label` key over `labels`, so a numeric `label` surviving the opt-out wins and the response-only masks go unused."""
+    """DataCollatorForSeq2Seq prefers `label` over `labels`, so the masks would go unused."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW), [1] * len(ROW)],
@@ -2180,7 +2049,6 @@ def test_a_singular_label_alias_is_dropped_beside_the_masked_labels():
 
 @pytest.mark.parametrize("column", ("picture", "pictures", "photo", "photos"))
 def test_picture_and_photo_name_media_as_plainly_as_image(column):
-    """`picture` and `photo` are media names as plainly as `image`; missing them let the bypass drop the column and train those rows without images."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         column: ["cat.jpg", "dog.jpg"],
@@ -2191,7 +2059,6 @@ def test_picture_and_photo_name_media_as_plainly_as_image(column):
 
 
 def test_a_nested_integer_column_is_refused_rather_than_dropped():
-    """Nested int sequences are numeric, not token ids; a leaf-dtype check wrongly passed them."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "frames": [[[1, 2], [3, 4]], [[5, 6], [7, 8]]],
@@ -2202,7 +2069,6 @@ def test_a_nested_integer_column_is_refused_rather_than_dropped():
 
 
 def test_a_schema_proof_does_not_survive_a_custom_transform():
-    """`with_format` re-types a column and keeps its meaning, but `with_transform` can decode a `string` column into an image, so the stored dtype cannot prove text."""
     Image = pytest.importorskip("PIL.Image")
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
@@ -2220,10 +2086,9 @@ def test_a_schema_proof_does_not_survive_a_custom_transform():
 
 
 def test_a_custom_transform_is_refused_at_an_unsampled_row_too():
-    """Clearing the schema proof was not enough: `provable` only checked sampled rows, so a transform decoding an image at an unsampled row passed; refuse it."""
     Image = pytest.importorskip("PIL.Image")
     n = 64
-    # The sample is spread and always includes the first and last row, so the media must sit at an index never read, or the test only proves sampling works.
+    # The media must sit at an index that the spread row sample never reads.
     sampled = sorted({i * (n - 1) // 15 for i in range(16)})
     hidden = next(i for i in range(n) if i not in sampled)
     rows = Dataset.from_dict({
@@ -2245,7 +2110,6 @@ def test_a_custom_transform_is_refused_at_an_unsampled_row_too():
 
 
 def test_a_numpy_formatted_raw_split_reaches_the_tokenizer():
-    """With numpy format, `examples.get(field) or ...` boolean-tests an ndarray and raises ambiguous truth value; test presence, not truthiness."""
     trainer = _text_only_trainer()
     trainer.eval_dataset = Dataset.from_dict({
         "text": [f"{INSTRUCTION_PART}q{i}{RESPONSE_PART}a{i}" for i in range(4)],
@@ -2256,7 +2120,7 @@ def test_a_numpy_formatted_raw_split_reaches_the_tokenizer():
 
 
 def test_a_numpy_formatted_pretokenized_split_is_masked():
-    """Numpy-formatted `input_ids` are ndarrays, and slicing one against a multi-token marker gives an array that breaks the `if`; only torch.Tensor was normalised."""
+    """A multi-token marker makes ndarray slice comparisons ambiguous inside an `if`."""
     class _MultiTokenTokenizer(StubTokenizer):
         @staticmethod
         def _ids(text):
@@ -2274,10 +2138,10 @@ def test_a_numpy_formatted_pretokenized_split_is_masked():
 
 
 def test_packing_off_does_not_reclassify_every_split():
-    """The guard returns early when packing is off, but its argument is built first and runs `_dataset_is_pretokenized` over every split on each evaluate()."""
+    """The guard's argument is built before its early return for packing off."""
     from unittest.mock import patch
 
-    # `PropertyMock` never sees `self`, so count reads through a plain property that delegates to the real one.
+    # PropertyMock never sees `self`, so a plain property counts the reads.
     reads = {"n": 0}
     real = Dataset.features
 
@@ -2303,7 +2167,6 @@ def test_packing_off_does_not_reclassify_every_split():
 
 @pytest.mark.parametrize("dtype", ["int16", "int32", "int64"])
 def test_raw_pcm_stays_media_at_every_width(dtype):
-    """32-bit PCM is a waveform too: `Sequence(int32)` under `speech` is not token ids, and only the name can say so, as `_feature_is_plain_text` never sees it."""
     from datasets import Features, Sequence, Value
 
     rows = Dataset.from_dict(
@@ -2319,7 +2182,6 @@ def test_raw_pcm_stays_media_at_every_width(dtype):
 
 
 def test_a_wide_int_sequence_under_a_text_name_is_still_plain():
-    """Control: the wide-int allowance exists for token ids, and a numeric auxiliary column must keep passing."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -2334,7 +2196,6 @@ def test_a_wide_int_sequence_under_a_text_name_is_still_plain():
 
 @pytest.mark.parametrize("kind", ["image", "video", "audio"])
 def test_a_data_uri_is_media_whatever_the_column_is_called(kind):
-    """A `data:` URI names its own media type, so it is media whatever the column is called; `image_data` was on no name list and got stripped as plain."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "image_data": [f"data:{kind}/png;base64,iVBORw0KGgo="] * 2,
@@ -2345,7 +2206,6 @@ def test_a_data_uri_is_media_whatever_the_column_is_called(kind):
 
 
 def test_an_ordinary_string_column_is_still_plain():
-    """Control for the data-URI check and for dropping bare string columns from the schema proof: an ordinary text column must still pass."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -2358,7 +2218,6 @@ def test_an_ordinary_string_column_is_still_plain():
 
 
 def test_a_later_multimodal_split_still_reaches_the_vision_collator():
-    """The swap outlives construction: predict and evaluate build dataloaders from trainer.data_collator, so the displaced collator is kept for per-batch choice."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -2377,7 +2236,7 @@ def test_a_later_multimodal_split_still_reaches_the_vision_collator():
 
 
 def test_the_dispatching_collator_is_picklable():
-    """A DataLoader worker under `spawn` pickles the collator by module and qualified name, so it cannot be a closure or a `type()`-built class."""
+    """A DataLoader worker under `spawn` pickles the collator, so no closure or type() class."""
     import pickle
 
     from unsloth_zoo.dataset_utils import _MediaAwareCollator
@@ -2396,7 +2255,6 @@ class _PicklableCollator:
 
 @pytest.mark.parametrize("key", ["pixel_values", "image_grid_thw", "input_features"])
 def test_an_already_processed_batch_reaches_the_vision_collator(key):
-    """Processor output keys, not `images`, live only in `_MULTIMODAL_COLUMNS`; a dispatcher checking only `_MEDIA_COLUMNS` sent them to the text collator."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -2410,7 +2268,7 @@ def test_an_already_processed_batch_reaches_the_vision_collator(key):
 
 @pytest.mark.parametrize("kind", ["image", "video", "audio"])
 def test_a_data_uri_outside_the_sampled_rows_is_still_media(kind):
-    """`_sample_rows` reads only 16 rows, and a bare string column had no other value check, so a data URI outside them was missed and its media dropped."""
+    """The data URI must sit outside the 16 rows that `_sample_rows` reads."""
     n = 400
     sampled = sorted({i * (n - 1) // 15 for i in range(16)})
     hidden = next(i for i in range(n) if i not in sampled)
@@ -2426,7 +2284,6 @@ def test_a_data_uri_outside_the_sampled_rows_is_still_media(kind):
 
 
 def test_a_repaired_padding_collator_is_not_kept_as_the_media_fallback():
-    """A processor-backed collator is broken for every batch, so it cannot serve as the media fallback."""
     class _NoPad:
         pad_token_id = 0
         def __call__(self, *a, **k): raise AssertionError("should not be called")
@@ -2445,7 +2302,7 @@ def test_a_repaired_padding_collator_is_not_kept_as_the_media_fallback():
 
 
 def test_the_media_keys_survive_unused_column_removal():
-    """With remove_unused_columns on, the cached signature strips media from later evaluate/predict splits before the collator runs; the fallback never fires."""
+    """The cached signature can strip media from later eval/predict splits before the collator runs."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -2463,7 +2320,6 @@ def test_the_media_keys_survive_unused_column_removal():
 
 
 def test_a_raw_conversation_batch_reaches_the_media_collator():
-    """A conversation carries images inside `messages` as typed parts, so no top-level key names them; the text collator cannot read them."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -2479,7 +2335,7 @@ def test_a_raw_conversation_batch_reaches_the_media_collator():
 
 @pytest.mark.parametrize("column", ["image_base64", "img_b64", "image_bytes"])
 def test_a_bare_base64_payload_under_a_media_name_is_media(column):
-    """A bare base64 payload has no `data:` prefix, so the name is the evidence, as for PCM; sniffing magic bytes is neither cheap nor reliable."""
+    """A bare base64 payload has no `data:` prefix, so the column name is the evidence."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         column: ["iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"] * 2,
@@ -2490,7 +2346,6 @@ def test_a_bare_base64_payload_under_a_media_name_is_media(column):
 
 
 def test_an_ordinary_string_column_is_still_not_base64_media():
-    """The control: the name list must not swallow a normal text column."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -2503,7 +2358,7 @@ def test_an_ordinary_string_column_is_still_not_base64_media():
 
 
 def test_a_declared_forward_input_survives_the_seeded_signature():
-    """Seeding `_signature_columns` stops the trainer deriving it, so the fixed list must still keep forward-declared inputs like `position_ids` and `sample_weight`."""
+    """Seeding `_signature_columns` stops the trainer deriving it, so forward inputs must be listed."""
     class Model:
         def forward(self, input_ids = None, attention_mask = None, labels = None,
                     position_ids = None, sample_weight = None, **kw):
@@ -2525,7 +2380,6 @@ def test_a_declared_forward_input_survives_the_seeded_signature():
 
 
 def test_a_conversation_column_survives_unused_column_removal():
-    """Raw VLM media can live only inside `messages`: `_has_media` recognises it but the dispatch set excludes it, so the column must survive unused-column removal."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -2540,7 +2394,7 @@ def test_a_conversation_column_survives_unused_column_removal():
 
 
 def test_the_conversation_keys_are_still_not_dispatch_keys():
-    """Kept, but never matched on name alone: `_has_media` requires a real message list, and widening dispatch would send any `chat` string to the vision collator."""
+    """Conversation keys must not dispatch on name alone, or any `chat` string goes to the vision collator."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -2565,7 +2419,6 @@ def _r15_bypass(**args):
 
 
 def test_the_prompt_that_goes_with_the_media_survives():
-    """A raw `text` plus `image` row kept its image but lost its prompt, leaving the vision collator nothing to tokenize."""
     out = _r15_bypass()
     signature = getattr(out, "_signature_columns", None)
     assert signature, "signature columns were never seeded"
@@ -2574,7 +2427,6 @@ def test_the_prompt_that_goes_with_the_media_survives():
 
 
 def test_a_configured_label_name_survives():
-    """Supervision consumed by a custom `compute_loss` is not declared by `forward`; the trainer's derivation adds `self.label_names` so it survives."""
     out = _r15_bypass(label_names = ["expert_score", "aux_target"])
     signature = getattr(out, "_signature_columns", None)
     for key in ("expert_score", "aux_target"):
@@ -2583,7 +2435,6 @@ def test_a_configured_label_name_survives():
 
 @pytest.mark.parametrize("key", ["image_base64", "speech", "path"])
 def test_every_recognized_media_form_is_dispatchable(key):
-    """The guard refusing the bypass recognises these media forms, but the dispatcher did not, so a later split storing one went to the text collator."""
     out = _r15_bypass()
     dispatcher = out.data_collator
     keys = dispatcher.media_keys | dispatcher.ambiguous_keys
@@ -2591,7 +2442,7 @@ def test_every_recognized_media_form_is_dispatchable(key):
 
 
 def test_an_ambiguous_name_is_still_weighed_by_its_value():
-    """`path`/`url` can be a media reference or ordinary provenance, so the value decides; matching the name alone would send plain URLs to the vision collator."""
+    """`path`/`url` may be media or provenance, so the value decides."""
     d = _r15_bypass().data_collator
     assert "path" in d.ambiguous_keys and "path" not in d.media_keys
     assert not d._has_media([{"path": "https://example.com/article"}])
@@ -2600,7 +2451,6 @@ def test_an_ambiguous_name_is_still_weighed_by_its_value():
 
 
 def test_a_list_of_media_paths_is_not_proven_text():
-    """A list of media paths, `Sequence(Value('string'))`, passed the plain-text schema check, so its value scan was skipped and the media dropped."""
     from unsloth_zoo import dataset_utils as D
     import inspect
 
@@ -2612,7 +2462,6 @@ def test_a_list_of_media_paths_is_not_proven_text():
 
 
 def test_retained_metadata_is_stripped_before_the_text_collator():
-    """The whitelist is global, so a `url`/`prompt`/`content` column kept for media reached every split; strip it before the text collator or tensorizing fails."""
     seen = {}
 
     class Text:
@@ -2634,12 +2483,10 @@ def test_retained_metadata_is_stripped_before_the_text_collator():
 
     assert "media" not in seen, "a text row went to the vision collator"
     assert seen["keys"] == ["input_ids", "labels"], seen["keys"]
-    # And the caller's row is untouched: the strip works on copies.
     assert set(row) == {"input_ids", "labels", "url", "prompt"}
 
 
 def test_the_media_path_still_sees_every_kept_column():
-    """The strip applies to the text path only: a media batch needs the prompt that goes with its image, which is why those columns are kept."""
     seen = {}
 
     class Text:
@@ -2658,7 +2505,7 @@ def test_the_media_path_still_sees_every_kept_column():
 
 
 def test_a_configured_label_survives_raw_column_removal():
-    """`args.label_names` stayed in the signature while the raw-column keep-list deleted it from the split; assert the split, as a source grep can match comments."""
+    """Assert on the split itself, since a source grep can match comments."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW)] * 2,
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -2674,7 +2521,6 @@ def test_a_configured_label_survives_raw_column_removal():
 
 
 def test_case_variant_media_columns_survive_unused_column_removal():
-    """`_has_media` lowercases column names, so `Image` or `IMAGE_URL` dispatches only if kept; the whitelist held lowercase spellings alone and stripped them."""
     from unsloth_zoo.dataset_utils import _keep_media_columns
 
     class Split:
@@ -2695,7 +2541,7 @@ def test_case_variant_media_columns_survive_unused_column_removal():
 
 
 def test_a_later_split_gets_the_common_case_spellings_anyway():
-    """The signature is cached once, so a later `predict()` split cannot add its own column names; the common media spellings are covered regardless."""
+    """The signature is cached once, so a later `predict()` split cannot add its own column names."""
     from unsloth_zoo.dataset_utils import _keep_media_columns
 
     class Trainer:
@@ -2726,7 +2572,6 @@ def test_case_variants_read_every_stored_eval_split():
 
 
 def test_case_variants_survive_a_split_that_refuses_its_columns():
-    """A custom split with no usable `column_names` must not take the whitelist down: the fixed case variants still apply."""
     from unsloth_zoo.dataset_utils import _case_variants
 
     class Angry:
@@ -2741,7 +2586,7 @@ def test_case_variants_survive_a_split_that_refuses_its_columns():
 
 
 def test_a_tensorizable_companion_column_survives_the_text_path():
-    """Numeric companions named `output`, `response` or `content` must survive the text path under the opt-out: only a raw STRING cannot be stacked."""
+    """Only a raw string cannot be stacked, so numeric companions must survive the text path."""
     from unsloth_zoo.dataset_utils import _MediaAwareCollator
 
     seen = {}
@@ -2777,7 +2622,6 @@ def test_holds_raw_text_sees_through_a_nest():
 
 
 def test_prose_ending_in_a_media_suffix_is_still_text():
-    """A formatted sample whose assistant answer reads `cat.jpg` is prose; the generic suffix check refused a text split the tokenizer handles fine."""
     trainer = _text_only_trainer()
     trainer.eval_dataset = Dataset.from_dict({
         "text": [f"{INSTRUCTION_PART}which file{RESPONSE_PART}cat.jpg"],
@@ -2790,7 +2634,6 @@ def test_prose_ending_in_a_media_suffix_is_still_text():
 
 
 def test_a_media_suffix_outside_the_text_field_is_still_media():
-    """The exemption is for the configured text field only."""
     trainer = _text_only_trainer()
     trainer.eval_dataset = Dataset.from_dict({
         "text": [f"{INSTRUCTION_PART}q{RESPONSE_PART}a"],
@@ -2802,7 +2645,6 @@ def test_a_media_suffix_outside_the_text_field_is_still_media():
 
 
 def test_a_structured_text_field_is_still_scanned():
-    """Only a bare string is exempt: a `messages`-style list of turns can carry inline image parts, and skipping it would drop them."""
     trainer = _text_only_trainer()
     trainer.args.dataset_text_field = "messages"
     trainer.eval_dataset = Dataset.from_dict({"messages": _messages_of_plain_text()})
@@ -2812,7 +2654,7 @@ def test_a_structured_text_field_is_still_scanned():
 
 
 def test_a_scalar_labels_column_on_a_raw_split_is_not_kept_as_supervision():
-    """A scalar `labels` class id kept as token-level supervision sent an int into the masking pass, which calls len(old_labels) and raises TypeError."""
+    """A scalar `labels` reaching the masking pass raises TypeError on len()."""
     trainer = _text_only_trainer()
     trainer.eval_dataset = Dataset.from_dict({
         "text": [f"{INSTRUCTION_PART}q{RESPONSE_PART}a"],
@@ -2826,7 +2668,6 @@ def test_a_scalar_labels_column_on_a_raw_split_is_not_kept_as_supervision():
 
 
 def test_a_sized_labels_value_is_still_treated_as_supervision():
-    """The exemption covers only scalars: anything with a length is the caller's token-level masking, and dropping it would un-mask what they masked."""
     dataset = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "labels": [list(ROW), list(ROW)],
@@ -2839,12 +2680,10 @@ def test_a_sized_labels_value_is_still_treated_as_supervision():
 
 
 class LabelTakingModel:
-    """The ordinary causal-LM signature: `forward` declares `labels`."""
     def forward(self, input_ids = None, attention_mask = None, labels = None): ...
 
 
 def test_a_scalar_labels_column_is_dropped_even_when_forward_declares_labels():
-    """Every causal LM names `labels` in forward, so a scalar `labels` was kept before the scalar check ran, and that check only ever added."""
     trainer = _text_only_trainer()
     trainer.model = LabelTakingModel()
     trainer.eval_dataset = Dataset.from_dict({
@@ -2859,11 +2698,10 @@ def test_a_scalar_labels_column_is_dropped_even_when_forward_declares_labels():
 
 
 def test_a_nullable_token_level_labels_column_survives_a_null_first_row():
-    """The verdict read only row 0, so a nullable token-level `labels` column with a null first row looked absent and was dropped, un-masking the rows."""
     text = f"{INSTRUCTION_PART}ab{RESPONSE_PART}cd"
     ids = StubTokenizer._ids(text)
     old = [-100] * len(ids)
-    old[-1] = ids[-1]                    # the caller kept only the final token
+    old[-1] = ids[-1]
 
     trainer = _text_only_trainer()
     trainer.eval_dataset = Dataset.from_dict({
@@ -2878,7 +2716,6 @@ def test_a_nullable_token_level_labels_column_survives_a_null_first_row():
 
 
 def test_a_nullable_scalar_labels_column_is_still_dropped_on_a_null_first_row():
-    """The verdict comes from the feature type, not 'keep whatever might be a sequence': a nullable class-id column is still an int, and keeping it hits len(int)."""
     trainer = _text_only_trainer()
     trainer.model = LabelTakingModel()
     trainer.eval_dataset = Dataset.from_dict({
@@ -2899,7 +2736,6 @@ def _raw_text_split(**extra):
 
 
 def test_a_scalar_labels_column_is_dropped_even_under_the_opt_out():
-    """remove_unused_columns = False re-added every raw column, undoing the scalar-labels discard and sending an int into the masking pass."""
     trainer = StubTrainer(MyVisionCollator(StubProcessor()),
                           _raw_text_split(labels = [3, 7]))
     trainer.args.remove_unused_columns = False
@@ -2911,7 +2747,6 @@ def test_a_scalar_labels_column_is_dropped_even_under_the_opt_out():
 
 
 def test_a_configured_label_name_survives_raw_tokenization():
-    """A label only custom compute_loss uses is dropped by remove_columns before label_names."""
     trainer = StubTrainer(MyVisionCollator(StubProcessor()),
                           _raw_text_split(my_reward = [0.5, 1.5]))
     trainer.args.label_names = ["my_reward"]
@@ -2923,7 +2758,7 @@ def test_a_configured_label_name_survives_raw_tokenization():
 
 
 def test_index_is_not_seeded_into_the_signature():
-    """transformers 4.57 to 5.14 derives signature columns without `index`; seeding keeps metadata the text collator passes as an undeclared argument."""
+    """transformers 4.57 to 5.14 derives signature columns without `index`."""
     trainer = _text_only_trainer()
     out = train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART)
 
@@ -2933,13 +2768,13 @@ def test_index_is_not_seeded_into_the_signature():
 
 
 def test_the_resolved_label_names_survive_unused_column_removal():
-    """Signature derivation reads the resolved `self.label_names`, so a trainer filled directly (as TRL's RewardTrainer does) must keep its supervision."""
+    """TRL's RewardTrainer fills `self.label_names` directly, not through `args`."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
     })
     trainer = StubTrainer(MyVisionCollator(StubProcessor()), rows)
-    trainer.label_names = ["expert_score", "aux_target"]  # not on `args`
+    trainer.label_names = ["expert_score", "aux_target"]
     assert getattr(trainer.args, "label_names", None) is None
 
     out = train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART)
@@ -2950,7 +2785,6 @@ def test_the_resolved_label_names_survive_unused_column_removal():
 
 
 def test_a_resolved_label_survives_raw_column_removal():
-    """The keep-list pruning the split itself asked only `args`, so a column the trainer resolved was deleted from the dataset even when the signature kept it."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW)] * 2,
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -2966,7 +2800,6 @@ def test_a_resolved_label_survives_raw_column_removal():
 
 
 def test_a_resolved_label_survives_raw_tokenization():
-    """remove_columns at tokenization deletes the column for good, so the two keep-lists after it never get the chance to save it."""
     trainer = StubTrainer(MyVisionCollator(StubProcessor()),
                           _raw_text_split(my_reward = [0.5, 1.5]))
     trainer.label_names = ["my_reward"]
@@ -2977,7 +2810,6 @@ def test_a_resolved_label_survives_raw_tokenization():
 
 
 def test_a_retained_text_column_is_stripped_before_the_text_collator():
-    """The kept text field is stripped on the text path, or a later predict() of pretokenized rows hands the raw string to DataCollatorForSeq2Seq."""
     seen = {}
 
     class Text:
@@ -3001,7 +2833,6 @@ def test_a_retained_text_column_is_stripped_before_the_text_collator():
 
 
 def test_a_configured_text_field_is_stripped_under_its_own_name():
-    """`dataset_text_field` renames the column, and the keep-list keeps it under that name, so the strip must follow the same name."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -3020,7 +2851,6 @@ def test_a_configured_text_field_is_stripped_under_its_own_name():
 
 
 def test_a_mixed_case_text_field_is_stripped_too():
-    """Strip lowercases keys, so a mixed-case dataset_text_field like Body matched nothing."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -3040,7 +2870,6 @@ def test_a_mixed_case_text_field_is_stripped_too():
 
 
 def test_the_media_path_still_gets_the_text_field():
-    """Stripped on the text path only: a raw text-plus-image row is why the column is kept, and the vision collator tokenizes it."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -3058,7 +2887,6 @@ def test_the_media_path_still_gets_the_text_field():
 
 
 def test_a_tensorizable_text_column_still_reaches_the_text_collator():
-    """The strip matches by VALUE like other companions: a numeric column sharing the configured name is a model input and must stay."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -3075,7 +2903,6 @@ def test_a_tensorizable_text_column_still_reaches_the_text_collator():
 
 
 def test_a_repeated_masking_call_keeps_the_dispatcher():
-    """Repeated train_on_responses_only must keep the dispatcher: a bare collator loses media."""
     rows = Dataset.from_dict({
         "input_ids": [list(ROW), list(ROW)],
         "attention_mask": [[1] * len(ROW)] * 2,
@@ -3097,7 +2924,6 @@ def test_a_repeated_masking_call_keeps_the_dispatcher():
 
 
 def test_a_raw_text_split_is_classified_with_one_column_scan(monkeypatch):
-    """The pretokenized and raw text checks share one sample and column scan."""
     n = 3000
     dataset = Dataset.from_dict({
         "text": [f"{INSTRUCTION_PART}hi{RESPONSE_PART}yo"] * n,

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The raw logits entropy backward reuses its log_softmax tile in place when no graph is built: same bits as
-the out of place formula, fewer fp32 tiles per slice, and create_graph still differentiates through it."""
 
 import sys
 from pathlib import Path
@@ -31,7 +15,6 @@ import unsloth_zoo.rl_replacements as rr
 
 
 def _reference_grad(logits, grad_output, temperature):
-    # The previous out of place backward, slice by slice.
     flat = logits.reshape(-1, logits.shape[-1])
     out, clamp = rr.grpo_raw_entropy_rows(flat, temperature)
     grad = grad_output.reshape(-1).to(torch.float32)
@@ -70,7 +53,6 @@ def test_backward_bitwise_equal_to_out_of_place(dtype, noncontig, neg_inf, tempe
 
 
 def test_create_graph_keeps_the_out_of_place_path():
-    # The backward is built from autograd ops when a graph is requested, with the saved entropy as a constant.
     logits, grad_output = _inputs(torch.float64, False, False)
     x = logits.clone().requires_grad_(True)
     (grad,) = torch.autograd.grad(rr.grpo_raw_logits_entropy(x, 0.7), x, grad_output, create_graph = True)
@@ -107,5 +89,5 @@ def test_backward_peak_drops_to_two_fp32_tiles():
     torch.autograd.grad(entropy, x, go, retain_graph = True)
     peak = _peak_bytes(lambda: torch.autograd.grad(entropy, x, go, retain_graph = True))
     tile = rows * vocab * 4
-    # grad_logits + log_p + exp(log_p); the out of place product held two more fp32 tiles.
+    # Peak fp32 tiles: grad_logits, log_p and exp(log_p).
     assert peak <= 3 * tile + (1 << 16), (peak, tile)

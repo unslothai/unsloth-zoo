@@ -1,24 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Every distributed test takes its rendezvous port from tests/_rendezvous_port.py.
-
-A port from ``bind(("127.0.0.1", 0))`` is in the kernel's ephemeral range and is released before rank 0 listens
-on it, so another xdist worker's gloo connection can take it first and the ranks die with EADDRINUSE.
-"""
+"""A bind-to-0 port can be taken before rank 0 listens (EADDRINUSE)."""
 
 from __future__ import annotations
 
@@ -27,7 +10,7 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 HELPER = TESTS / "_rendezvous_port.py"
-# A file that never starts a torch rendezvous may bind port 0 for its own server.
+# Files without a rendezvous may bind port 0.
 RENDEZVOUS = ("MASTER_PORT", "master_port", "master-port", "init_process_group", "TCPStore")
 
 

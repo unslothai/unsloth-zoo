@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""gpt-oss fused MoE glue on CPU: dispatch (kill switch, dtype, device), eager references matching
-grouped_qlora_forward, and the combine fallback keeping its bits."""
 import os
 import types
 
@@ -61,8 +46,7 @@ def test_eager_references_equal_the_shipped_chain(acc_dtype, lora):
     eid, gu, d, bias, y, d2, b2 = _case()
     scaling = 2.0 if lora else 1.0
     leaves = [gu.clone().requires_grad_(), d.clone().requires_grad_()]
-    # grouped_qlora_forward before the fused glue: `gate_up.to(acc) + bias[e].to(acc) + _lora_delta(...).to(acc)`,
-    # where _lora_delta = gmm(h, B) * scaling.
+    # grouped_qlora_forward's arithmetic without fused glue, with _lora_delta = gmm(h, B) * scaling.
     x = leaves[0].to(acc_dtype) + bias[eid].to(acc_dtype)
     if lora:
         x = x + (leaves[1] * scaling).to(acc_dtype)
@@ -121,14 +105,11 @@ def test_dispatch_gates(env, dtype, limit, monkeypatch):
     else:
         monkeypatch.setenv("UNSLOTH_GPTOSS_FUSED_GLUE", env)
     t = torch.zeros(2, 4, dtype = dtype)
-    # Real gate on CPU: never fused.
     assert gq._fused_glue(t, torch.bfloat16, _experts(limit)) is None
     assert not glue.fused_glue_enabled(t)
-    # With the device / self-check gate forced open, only the kill switch, dtype and limit decide.
     monkeypatch.setattr(glue, "usable", lambda *a: True)
     want = env != "0" and dtype is torch.bfloat16 and limit is not None
     assert (gq._fused_glue(t, torch.bfloat16, _experts(limit)) is glue) == want
-    # fp16 accumulate is never fused.
     assert gq._fused_glue(t, torch.float16, _experts(limit)) is None
 
 
@@ -154,7 +135,6 @@ def test_failed_launch_falls_back_once_and_reraises_oom(monkeypatch):
         glue.gate_up_epilogue(gu, d, bias, eid, 1.0, ALPHA, LIMIT, torch.bfloat16)
 
 
-# ---- Review fixes: the autograd / fallback contract with the launches emulated on CPU (eager, same bits). ----
 import contextlib
 
 from torch.utils import checkpoint as _ckpt
@@ -249,7 +229,6 @@ def test_wrappers_reraise_control_flow_and_oom(exc, emulated):
     with pytest.raises(type(exc())):
         glue.down_epilogue(y, d2, b2, eid, 1.0)
     assert not glue._STATE["failed"]
-    # The self-check propagates them too and caches nothing.
     with pytest.raises(type(exc())):
         glue._self_check(torch.device("cpu"), torch.bfloat16, ALPHA, LIMIT)
     assert glue._CHECKED == {}
@@ -310,7 +289,7 @@ def test_wrappers_normalize_strides(emulated):
 def test_wrappers_reject_unsupported_inputs(emulated):
     eid, gu, d, bias, y, d2, b2 = _case()
     calls = glue.FUSED_GLUE_CALLS["fallback"]
-    # Odd width (the kernel would drop the last column), trainable bias (would get no grad), mismatched shapes.
+    # Odd width drops the last column in the kernel; a trainable bias would get no grad.
     assert glue.gate_up_epilogue(gu[:, :-1], None, bias[:, :-1], eid, 1.0, ALPHA, LIMIT, torch.bfloat16) is None
     assert glue.gate_up_epilogue(gu, d, bias.clone().requires_grad_(), eid, 1.0, ALPHA, LIMIT, torch.bfloat16) is None
     assert glue.gate_up_epilogue(gu, d[:, :4], bias, eid, 1.0, ALPHA, LIMIT, torch.bfloat16) is None
@@ -356,8 +335,7 @@ def test_moe_triton_disable_reraises_oom(monkeypatch):
 
 
 def test_self_check_failing_before_backward_frees_its_graph(emulated):
-    # _swiglu_eager saves a sigmoid output: under an identity pack hook it holds its own node, so a
-    # probe whose grad raises keeps the eager graph (and its input clone) alive.
+    # Under an identity pack hook the saved sigmoid output holds its own node, leaking the graph.
     import gc
 
     from torch.multiprocessing.reductions import StorageWeakRef

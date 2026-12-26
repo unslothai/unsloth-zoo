@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Eager recompile fallback must not flip compile mode inside a non-reentrant checkpoint (torch aborts backward); it
-exists for an exhausted recompile cache and must not cause a dead step; it buys budget, finishes compiled, defers the
-switch to apply_pending_eager_fallbacks() at next step boundary."""
 import pytest
 import torch
 import torch.nn as nn
@@ -24,12 +8,12 @@ from torch.utils.checkpoint import checkpoint
 from unsloth_zoo.temporary_patches import utils as U
 
 
-# aot_eager, not inductor: inductor's C++ codegen fails once an earlier test touched its config.
+# aot_eager: inductor's C++ codegen fails once an earlier test touched its config.
 _BACKEND = "aot_eager"
 
 
 def _norm(w, x, k):
-    # k is a plain int, so Dynamo specialises on it and every block recompiles, the way a real vision run exhausts the cache one guard per shape.
+    # k is a plain int, so Dynamo specialises on it and every block recompiles.
     return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * w * (1.0 + 0.0 * k)
 
 
@@ -77,13 +61,11 @@ def dynamo_limits():
     saved = {n: getattr(dynamo.config, n) for n in names
              if hasattr(dynamo.config, n)}
     n_wrappers = len(U._EAGER_FALLBACK_WRAPPERS)
-    # Leftover bumps skew later fallbacks: wrong limit, or allowance spent and all go eager.
     saved_states = [(_w, dict(_w._unsloth_fallback_state))
                     for _w in (_r() for _r in U._EAGER_FALLBACK_WRAPPERS)
                     if _w is not None]
     saved_global = U._GLOBAL_BUMPS
     saved_orig = dict(U._ORIGINAL_RECOMPILE_LIMITS)
-    # Deep copy: the lists are mutated in place, so a shallow copy let a settled debt mutate the snapshot.
     saved_bumped = {k: {kk: list(vv) for kk, vv in v.items()}
                     for k, v in U._BUMPED_RECOMPILE_LIMITS.items()}
     # The give-up decision is kept by LABEL, and every test here reuses "test_norm".
@@ -115,13 +97,11 @@ def dynamo_limits():
     reason = "this torch has no recompile-limit exception to raise",
 )
 def test_exhausted_recompile_cache_does_not_break_the_backward(dynamo_limits):
-    """The regression: cell 18 of Gemma4_(E2B)-Vision died here."""
     _reset_dynamo(2)
     compiled = torch.compile(_norm, fullgraph = True, dynamic = False,
                              backend = _BACKEND)
     fn = U._fall_back_to_eager_on_recompile_limit(compiled, _norm, "test_norm")
 
-    # Before the fix this raises: eager mid-forward disagrees with what was packed compiled.
     _run_checkpointed_step(fn)
 
     state = fn._unsloth_fallback_state
@@ -138,14 +118,12 @@ def test_exhausted_recompile_cache_does_not_break_the_backward(dynamo_limits):
     reason = "torch < 2.8 cannot report whether a checkpoint region is live",
 )
 def test_a_spent_budget_ends_the_step_instead_of_flipping_mid_region(dynamo_limits):
-    """With no budget left, eager finishes but strands what was packed compiled: backward aborts, or (when shapes line
-    up) silently returns wrong grads; end the step and let the caller retry."""
+    """Eager after compiled packing aborts backward or may silently return wrong grads."""
     _reset_dynamo(2)
     compiled = torch.compile(_norm, fullgraph = True, dynamic = False,
                              backend = _BACKEND)
     fn = U._fall_back_to_eager_on_recompile_limit(compiled, _norm, "test_norm")
 
-    # Pinning `_GLOBAL_BUMPS` stopped working once the allowance became a live measurement.
     real_bump = U._bump_recompile_limits
     U._bump_recompile_limits = lambda *a, **k: False
     try:
@@ -158,7 +136,7 @@ def test_a_spent_budget_ends_the_step_instead_of_flipping_mid_region(dynamo_limi
     assert state["eager"], "the wrapper must latch so the retry is consistent"
     assert state["bumps"] == 0, "no budget was borrowed"
 
-    # torch holds `_checkpoint_hook` open across the yield, so the raise abandons it installed.
+    # torch holds _checkpoint_hook open across the yield, so the raise leaves it installed.
     U.apply_pending_eager_fallbacks()
     def plain(x): return torch.nn.functional.softmax(x * 2, dim = -1)
     checkpoint(plain, torch.randn(4, 4, requires_grad = True),
@@ -166,7 +144,7 @@ def test_a_spent_budget_ends_the_step_instead_of_flipping_mid_region(dynamo_limi
 
 
 def test_the_pre_2_8_fallback_answers_the_same_as_the_accessor():
-    """torch 2.4 to 2.7 lack the accessor, so the frame walk must agree with it (False for reentrant); answering None there would restore the old behaviour."""
+    """torch 2.4 to 2.7 lack the accessor, so the frame walk must agree with it."""
     assert U._walk_for_checkpoint_frame() is False, "outside any region"
 
     seen = []
@@ -186,7 +164,6 @@ def test_the_pre_2_8_fallback_answers_the_same_as_the_accessor():
 
 
 def test_a_user_hook_on_top_does_not_hide_the_region():
-    """A user saved_tensors_hooks or save_on_cpu entered inside a checkpoint sits above ours, and the accessor reports only the top; that must not read as no region."""
     seen = []
     def probe(x):
         seen.append(U._in_non_reentrant_checkpoint())
@@ -202,7 +179,6 @@ def test_a_user_hook_on_top_does_not_hide_the_region():
 
 
 def test_a_reentrant_region_does_not_hide_an_outer_non_reentrant_one():
-    """The frame walk is all torch 2.4 to 2.7 have; a reentrant checkpoint nested in a non-reentrant one must not end the walk early and answer False."""
     seen = []
     def probe(x):
         seen.append((U._in_non_reentrant_checkpoint(), U._walk_for_checkpoint_frame()))
@@ -221,7 +197,6 @@ def test_a_reentrant_region_does_not_hide_an_outer_non_reentrant_one():
 
 
 def test_an_older_torch_falls_through_to_the_frame_walk():
-    """Stands in for torch 2.4 to 2.7, which lack the accessor; returning None there would silently restore the pre-fix behaviour."""
     seen = []
     def probe(x):
         seen.append(U._in_non_reentrant_checkpoint())
@@ -246,7 +221,6 @@ def test_an_older_torch_falls_through_to_the_frame_walk():
     reason = "this torch has no recompile-limit exception to raise",
 )
 def test_a_spent_budget_still_falls_back_outside_a_checkpoint(dynamo_limits):
-    """Outside any checkpoint region nothing is packed to strand, so eager fallback is safe there and the run continues."""
     _reset_dynamo(2)
     compiled = torch.compile(_norm, fullgraph = True, dynamic = False,
                              backend = _BACKEND)
@@ -257,7 +231,7 @@ def test_a_spent_budget_still_falls_back_outside_a_checkpoint(dynamo_limits):
     try:
         torch.manual_seed(0)
         w = torch.randn(16, requires_grad = True)
-        for k in range(8):                      # a fresh guard variant each time
+        for k in range(8):
             fn(w, torch.randn(2, 4, 16), k).sum().backward()
     finally:
         U._bump_recompile_limits = real_bump
@@ -290,7 +264,6 @@ def test_pending_switch_is_applied_at_the_step_boundary(dynamo_limits):
     reason = "torch < 2.8 cannot report whether the hooks are still installed",
 )
 def test_settlement_retries_until_the_generator_is_actually_collected():
-    """A retry inside except ... as exc keeps the traceback alive, so the abandoned generator and its hooks survive; the pending flag must persist until collection."""
     import gc
 
     def boom(x):
@@ -303,12 +276,11 @@ def test_settlement_retries_until_the_generator_is_actually_collected():
             checkpoint(boom, torch.randn(4, 4, requires_grad = True),
                        use_reentrant = False)
         except RuntimeError as exc:
-            cycle = {"exc": exc}                # a cycle, as raising through
-            cycle["self"] = cycle               # compiled frames leaves
+            cycle = {"exc": exc}
+            cycle["self"] = cycle
             U._RAISED_INSIDE_CHECKPOINT = True
             # torch 2.13: gen.throw unwinds; older torch abandons it, which the retry covers.
             abandoned = U._in_non_reentrant_checkpoint() is True
-            # The traceback is still live, so no collection can finalise anything.
             U.apply_pending_eager_fallbacks()
             if abandoned:
                 assert U._in_non_reentrant_checkpoint() is True, "hooks already gone"
@@ -319,10 +291,10 @@ def test_settlement_retries_until_the_generator_is_actually_collected():
             assert U._in_non_reentrant_checkpoint() is False
             return
 
-        del cycle                               # garbage now, but only to gc
+        del cycle
         assert U._in_non_reentrant_checkpoint() is True, "refcounting freed it"
 
-        U.apply_pending_eager_fallbacks()       # the next boundary must retry
+        U.apply_pending_eager_fallbacks()
         assert U._in_non_reentrant_checkpoint() is False, \
             "the abandoned generator was never settled"
     finally:
@@ -352,14 +324,12 @@ def test_bump_recompile_limits_raises_whichever_names_torch_uses(dynamo_limits):
 
 
 def test_the_packed_marker_does_not_survive_the_step():
-    """_PACKED_COMPILED_IN_CHECKPOINT must not outlive its step: a stale True made _give_up re-raise compiler errors instead of taking the eager fallback."""
     U._PACKED_COMPILED_IN_CHECKPOINT = True
-    U.apply_pending_eager_fallbacks()          # nothing pending: still a boundary
+    U.apply_pending_eager_fallbacks()
     assert U._PACKED_COMPILED_IN_CHECKPOINT is False
 
 
 def _sequential_walk(segments, use_reentrant):
-    """What the frame walk answers inside each module of a sequential run."""
     from torch.utils.checkpoint import checkpoint_sequential
 
     seen = []
@@ -376,19 +346,15 @@ def _sequential_walk(segments, use_reentrant):
 
 
 def test_a_reentrant_sequential_is_not_read_as_a_non_reentrant_region():
-    """checkpoint_sequential's closure is named forward like CheckpointFunction's; counting it as a checkpoint frame misread reentrant sequences as non-reentrant."""
+    """checkpoint_sequential's closure is named forward, like CheckpointFunction's."""
     assert _sequential_walk(2, True) == [False] * 4
 
 
 def test_the_last_sequential_segment_is_outside_every_region():
-    """The last checkpoint_sequential segment runs outside checkpoint, so nothing is packed during it and eager is safe even after non-reentrant segments."""
     assert _sequential_walk(2, False) == [True, True, False, False]
 
 
-# ---- the disabled-hook arm, which used to flip with no question asked -----
-
 def _disabled_hook_error():
-    """Dynamo's refusal to inline a `torch.compiler.disable`d callable."""
     import torch._dynamo.exc as exc
     cls = getattr(exc, "Unsupported", None)
     if cls is None:
@@ -425,8 +391,6 @@ def hook_label():
     reason = "torch < 2.8 cannot report whether a checkpoint region is live",
 )
 def test_a_disabled_hook_does_not_flip_a_region_that_packed_compiled(hook_label):
-    """Gemma4 abort: Dynamo finds a disabled hook only while tracing, often in backward recompute of
-    a packed-compiled region; eager raises CheckpointError, so ask the checkpoint question."""
     calls = {"n": 0}
 
     def compiled(*args, **kwargs):
@@ -439,9 +403,7 @@ def test_a_disabled_hook_does_not_flip_a_region_that_packed_compiled(hook_label)
         compiled, lambda *a, **k: "eager", hook_label)
 
     def region(x):
-        # First call packs compiled, so the region owes a compiled recompute.
         assert fn(x) == "compiled"
-        # A later trace in the same region refuses. Eager here is the abort.
         return fn(x) * x
 
     with pytest.raises(Exception) as ei:
@@ -455,7 +417,7 @@ def test_a_disabled_hook_does_not_flip_a_region_that_packed_compiled(hook_label)
     assert U._RAISED_INSIDE_CHECKPOINT, "the abandoned region must be settled"
     assert fn._unsloth_fallback_state["eager"], "the retry has to be eager"
 
-    # ei roots the traceback, so the abandoned generator and its still installed hooks survive; this is the case _settle_abandoned_checkpoint_generator covers.
+    # ei roots the traceback, keeping the abandoned generator and its hooks alive.
     del ei
     U.apply_pending_eager_fallbacks()
     assert U._in_non_reentrant_checkpoint() is False, "the region never closed"
@@ -466,7 +428,6 @@ def test_a_disabled_hook_does_not_flip_a_region_that_packed_compiled(hook_label)
     reason = "torch < 2.8 cannot report whether a checkpoint region is live",
 )
 def test_a_disabled_hook_still_falls_back_when_nothing_packed_compiled(hook_label):
-    """A refusal on the first call packs nothing compiled, so eager pack and eager recompute agree; making that a dead step would cost users a working run."""
     def compiled(*args, **kwargs):
         raise _disabled_hook_error()
 

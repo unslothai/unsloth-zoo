@@ -543,6 +543,7 @@ def _mlx_declared_iterable_length(dataset):
 
 from unsloth_zoo.datasets_video_reader import patch_datasets_missing_video_reader
 from .utils import (
+    live_state,
     _config_get,
     is_mlx_norm_parameter_path,
     _validate_output_token_mask,
@@ -629,9 +630,10 @@ from .utils import (
     _rank_slice_distributed_batch,
 )
 from ._keep_layers import (
-    KeepLayers, batch_shape, computes_in_fp32, keep_layers_setting, layer_sizes, memory_budget, shared_prompt_ratio,
+    _PEAK, KeepLayers, batch_shape, computes_in_fp32, keep_layers_setting, layer_sizes, memory_budget, shared_prompt_ratio,
     trained_bytes,
 )
+from .batch_rows import reads_batch_rows, tables_on_disk
 from .preference import (
     FinitePreferenceBatchPlan,
     PreferenceRunContext,
@@ -1177,6 +1179,20 @@ def _resolve_mlx_grad_clipping(args):
 
     # MLX default: cheap proportional clipping without global norm memory cost.
     return 0.0, 0.0, 1.0, "leaf_norm"
+
+
+def _too_large_for_this_mac(model, needed, recommended):
+    """What a run that needs more memory than macOS recommends is told, with the part that is easiest to save."""
+    experts, names = 0, set()
+    for path, module in model.named_modules():
+        if "SwitchLinear" in type(module).__name__ and (size := trained_bytes(module)):
+            experts, names = experts + size, names | {path.rpartition(".")[2]}
+    advice = "A smaller batch or max_seq_length needs less."
+    if experts > 0.1 * needed:
+        advice = (f"{experts / 1e9:.1f} GB of it are the adapters of the mixture's experts with their gradients and optimizer "
+                  f"state: target_modules without {', '.join(sorted(names))} saves that.")
+    return (f"Unsloth: this run needs {needed / 1e9:.1f} GB, and macOS recommends at most {recommended / 1e9:.1f} GB for the GPU "
+            f"of this Mac. It can get slow or stop. {advice}")
 
 
 _CACHE_SHARE = 0.2  # of RAM: freed buffers a run may always keep; at 0.1 image steps took 4% longer on an M1
@@ -2763,6 +2779,8 @@ def _padding_free_sample_packs(batches):
 
 class MLXTrainer:
     """MLX-native trainer for Apple Silicon, mirroring SFTTrainer's constructor API."""
+
+    _default_memory_limit = None  # (default limit, what macOS recommends, whether the user was told), in bytes
 
     config_class = MLXTrainingConfig
     preference_kind = None
@@ -4920,7 +4938,7 @@ class MLXTrainer:
           - args.wired_limit_gb  <= 0        ─► skip wired_limit only
           - args.cache_limit_gb  <= 0        ─► skip cache_limit only
         """
-        self._cache_floor = None
+        self._cache_floor = self._default_memory_limit = None
         if not mx.metal.is_available():
             return {}
 
@@ -4945,6 +4963,7 @@ class MLXTrainer:
         memory_disabled = memory_limit_gb is not None and memory_limit_gb <= 0
         if memory_limit_gb is None:
             memory_limit_gb = recommended_gb * 0.85
+            self._default_memory_limit = 1e9 * memory_limit_gb, 1e9 * recommended_gb, False
         elif memory_disabled:
             memory_limit_gb = None
         if memory_limit_gb is not None:
@@ -4980,6 +4999,25 @@ class MLXTrainer:
 
         configured["recommended_working_set_gb"] = float(recommended_gb)
         return configured
+
+    def _lift_memory_limit(self, needed, report=None):
+        """Give a run that needs more than the default limit the limit from before it: over its limit MLX waits for the GPU
+        after every operation and keeps no freed buffer."""
+        if self._default_memory_limit is None:
+            return
+        limit, recommended, told = self._default_memory_limit
+        if limit and needed > limit:
+            mx.set_memory_limit(int(max(limit, self._prior_metal_limits["memory"])))
+            limit = 0
+        if needed > recommended and not told and report is not None:
+            told = True
+            report(_too_large_for_this_mac(self.model, needed, recommended))
+        self._default_memory_limit = limit, recommended, told
+
+    def _tables_on_disk(self, report):
+        if self.distributed_world_size > 1:
+            return contextlib.nullcontext()
+        return tables_on_disk(self.model, report, generates=self.preference_kind == "grpo")
 
     def _limit_buffer_cache(self):
         """Keep no more freed buffers than one step uses. MLX keeps up to its memory limit, which batches of many
@@ -5722,7 +5760,11 @@ class MLXTrainer:
             # Only rank 0 opens W&B / TensorBoard so DDP runs don't double-log.
             if self.is_main_process:
                 self._setup_report_to_callbacks()
-            return self._train_inner()
+            with self._tables_on_disk(_main_print) as self._batch_rows:
+                if self._default_memory_limit is not None:
+                    _PEAK.mark()
+                    self._lift_memory_limit(mx.get_active_memory())
+                return self._train_inner()
         finally:
             # The correction belongs to this run only.
             if getattr(self, "_audio_merge_patched", False):
@@ -5851,6 +5893,9 @@ class MLXTrainer:
         """Inner training loop, separated for GC cleanup in finally block."""
         args = self.args
         model = self.model
+        if getattr(model, "_unsloth_unread_modules", ()):
+            from .loader import read_trained_weights
+            read_trained_weights(model)
         is_vlm = self._is_vlm
         distributed_world_size = self.distributed_world_size
         is_main_process = self.is_main_process
@@ -6102,6 +6147,12 @@ class MLXTrainer:
             )
             if compaction_report is not None:
                 _compile_shape_guard_report = compaction_report
+            if len(batches) and getattr(model, "_unsloth_unread_modules", ()):
+                from .loader import read_trained_weights
+                with _preserved_preprocessing_rng():
+                    first = batches._build_batch(0)  # not cached: its random draws belong to the first step
+                read_trained_weights(model, first)
+                del first
         # Shared by the preflight and prepared paths: batch_iter is the
         # streaming producer when active, None otherwise.
         _prefetch_active = bool(
@@ -6631,7 +6682,7 @@ class MLXTrainer:
         _report_grad_norm = bool(getattr(args, "report_grad_norm", False))
         _compute_report_norm = _report_grad_norm and max_grad_norm <= 0
         state = [
-            model.state, optimizer.state, mx.random.state,
+            live_state(model), optimizer.state, mx.random.state,
             *_extra_compile_state,
         ]
         _layer_prefix = _layer_path_prefix(model)
@@ -7080,7 +7131,7 @@ class MLXTrainer:
             _uncompiled_step_fn = step_fn
             if _ddp_compile_local_grad:
                 _compile_state = [
-                    model.state, mx.random.state, *_extra_compile_state,
+                    live_state(model), mx.random.state, *_extra_compile_state,
                 ]
                 _main_print(
                     "Unsloth: mx.compile enabled for MLX DDP local "
@@ -7091,11 +7142,11 @@ class MLXTrainer:
                 _compile_setup_error = None
                 _compile_setup_abort = None
                 try:
-                    _compiled_local_grad_step = _recomputing(mx.compile(
+                    _compiled_local_grad_step = reads_batch_rows(model, _recomputing(mx.compile(
                         _local_grad_step,
                         inputs=_compile_state,
                         outputs=_compile_state,
-                    ), _compile_state)
+                    ), _compile_state))
                 except BaseException as e:
                     # Ordinary failures fall back to eager, but an interrupt
                     # must abort through the consensus instead of silently
@@ -7155,7 +7206,7 @@ class MLXTrainer:
                     _compile_scope = "ddp_local_grad"
             else:
                 try:
-                    step_fn = _recomputing(mx.compile(step_fn, inputs=state, outputs=state), state)
+                    step_fn = reads_batch_rows(model, _recomputing(mx.compile(step_fn, inputs=state, outputs=state), state))
                 except (ValueError, RuntimeError, TypeError) as e:
                     if not _compile_fallback_allowed():
                         _strict_compile_error(e)
@@ -8426,7 +8477,7 @@ class MLXTrainer:
                 if _eager_refetchable(batches):
                     batch_data = batches[scheduled_index]
                 state = [
-                    model.state, optimizer.state, mx.random.state,
+                    live_state(model), optimizer.state, mx.random.state,
                     *_extra_compile_state,
                 ]
                 local_error = None
@@ -8667,7 +8718,7 @@ class MLXTrainer:
                 _compile_scope = "fallback_eager"
                 _compile_fallback_reason = "grpo_vision_family_drift"
                 state = [
-                    model.state, optimizer.state, mx.random.state,
+                    live_state(model), optimizer.state, mx.random.state,
                     *_extra_compile_state,
                 ]
 
@@ -8776,7 +8827,7 @@ class MLXTrainer:
                     _compile_fallback_reason = "stream_signature_cap"
                     _stream_policy.armed = False
                     state = [
-                        model.state, optimizer.state, mx.random.state,
+                        live_state(model), optimizer.state, mx.random.state,
                         *_extra_compile_state,
                     ]
 
@@ -8877,7 +8928,7 @@ class MLXTrainer:
                         _restore_mlx_rng_key(rng_state_before)
                         _restore_compile_state(compile_state_before)
                         state = [
-                            model.state, optimizer.state, mx.random.state,
+                            live_state(model), optimizer.state, mx.random.state,
                             *_extra_compile_state,
                         ]
                         lvalue, toks, stats, grad_accum_state, grad_norm = step_fn(
@@ -8965,6 +9016,13 @@ class MLXTrainer:
             mx.eval(*eval_targets)
             if _keep_layers is not None and _grpo_skip is None:
                 _keep_layers.observe(_keep_shape, shared_prompt_ratio(batch_data))
+            _needed, _tables = _PEAK.since_mark() if self._default_memory_limit is not None else 0, self._batch_rows
+            _tables_moved = _tables is not None and len(_tables.moved)
+            if _tables is not None:
+                _tables.after_step()
+            # The next step needs less when the tables went to the disk just now.
+            _tables_moved = _tables is not None and len(_tables.moved) != _tables_moved
+            self._lift_memory_limit(_needed, print if self.is_main_process and not _tables_moved else None)
             self._limit_buffer_cache()
             if _step_logps is not None:
                 batches.keep_old_logps(scheduled_index, _step_logps)
@@ -11292,7 +11350,7 @@ class MLXDecisionTrainer:
         # which is all the next step can reuse; a value <= 0 or args.disable_memory_limits leaves the limit alone.
         args = self.args
         # The memory, wired and explicit cache caps are MLXTrainer's, under the same switches.
-        limits = types.SimpleNamespace(args = args, _bytes_to_gb = MLXTrainer._bytes_to_gb)
+        self._limits = limits = types.SimpleNamespace(args = args, _bytes_to_gb = MLXTrainer._bytes_to_gb, model = self.model)
         self._cache_follows_peak = getattr(args, "cache_limit_gb", None) is None and not getattr(args, "disable_memory_limits", False)
         # args.report_to opens MLXTrainer's W&B and TensorBoard reporters, which this trainer's logs feed.
         reporters = types.SimpleNamespace(
@@ -11303,6 +11361,7 @@ class MLXDecisionTrainer:
         self._ensure_callback_args_compat()
         try:
             self._memory_limits_applied = MLXTrainer._configure_memory_limits(limits)
+            _PEAK.mark()
             if self._cache_follows_peak:
                 prior = mx.set_cache_limit(mx.get_peak_memory())
             MLXTrainer._setup_report_to_callbacks(reporters)
@@ -11398,6 +11457,7 @@ class MLXDecisionTrainer:
                 if accumulated is not None:
                     grads = tree_map(mx.add, accumulated, grads)
                 mx.eval(loss, grads)
+                MLXTrainer._lift_memory_limit(self._limits, _PEAK.since_mark(), print)
                 if self._cache_follows_peak:
                     mx.set_cache_limit(mx.get_peak_memory())
                 accumulated = grads

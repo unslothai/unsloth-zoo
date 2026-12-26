@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Unsloth's NF4 kernels for vLLM's bitsandbytes 4-bit layers, in a custom op that torch.compile keeps opaque."""
 
@@ -51,8 +38,7 @@ def _a100_route(N, K, M):
 
 
 _ROWS = (1, 2, 4, 8, 16)
-# RTX 4090, (N, K): per _ROWS entry, the kernel taking <= 0.97x of bitsandbytes 0.49.2's time, or 0 for bitsandbytes.
-# bitsandbytes >= 0.50.2 beats _DEQUANT by a few us at 6 wide entries; 0.49.2 needs twice the time there.
+# Per _ROWS entry on RTX 4090, keyed (N, K): kernel taking <= 0.97x of bitsandbytes 0.49.2's time, else 0.
 _RTX_4090_KERNELS = {
     (4096, 4096): (0, 1, 1, 2, 3),
     (1024, 4096): (1, 1, 1, 1, 3),

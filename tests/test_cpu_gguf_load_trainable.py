@@ -1,24 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A `gguf_file` load on the CPU backend must give a trainable model.
-
-From transformers 5.17 a GGUF load keeps `GgufHfQuantizer` attached (`is_trainable = False`) unless it is asked to
-dequantize, so Trainer refuses LoRA and full finetuning. The CPU loader passes `GgufConfig(dequantize = True)`.
-"""
+"""From transformers 5.17 a GGUF load is not trainable unless dequantized."""
 
 import inspect
 
@@ -105,9 +88,9 @@ def test_cpu_gguf_load_is_trainable(monkeypatch, tmp_path, capsys, fixed):
     _write_tiny_llama_gguf(tmp_path / "tiny.gguf", gguf)
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer())
     if not fixed:
-        # The loader as it was: no GgufConfig, so the quantizer stays and Trainer refuses.
+        # Without GgufConfig the quantizer stays and Trainer refuses.
         monkeypatch.setattr(loader, "_gguf_dequantize_config", lambda: None)
-    # load_in_4bit is left at its default (True): a GGUF load must ignore it.
+    # load_in_4bit keeps its default True: a GGUF load must ignore it.
     model, _ = FastCPUModel.from_pretrained(str(tmp_path), gguf_file = "tiny.gguf", dtype = torch.float32)
     assert "load_in_4bit is ignored" in capsys.readouterr().out
     if not fixed:

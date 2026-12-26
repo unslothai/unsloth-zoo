@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Long completions must offload only when GRPO falls back to the old chunked scorer, which keeps logits."""
 import inspect
 import os
 import textwrap
@@ -41,7 +27,7 @@ _CASES = {
 def _set_env(monkeypatch, env):
     for name in _ENVS:
         monkeypatch.delenv(name, raising = False)
-    # Unset is on for CUDA hosts: pin it off so each case names the head precision it tests.
+    # Unset is on for CUDA hosts, so pin it off.
     monkeypatch.setenv("UNSLOTH_VLLM_FP32_LM_HEAD", "0")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -60,7 +46,7 @@ def _efficient_log_softmax(support, scorer):
 
 @pytest.fixture(autouse = True)
 def _fp32_head_without_fused_fp32_logits(monkeypatch):
-    # Pins the hosts whose fused kernels give 16-bit logits (CPU, ROCm): there an fp32 head takes the old scorer.
+    # Pins hosts whose fused kernels give 16-bit logits (CPU, ROCm).
     from unsloth_zoo.fused_losses import chunked_logprob as cl
     monkeypatch.setattr(cl, "_FUSED_FP32_LOGITS", False)
 
@@ -72,7 +58,6 @@ def test_fp32_head_keeps_the_fused_scorer_where_it_is_float32_out(monkeypatch):
     assert not rr.grpo_scorer_keeps_logits(fp32_lm_head = True)
     monkeypatch.setenv("UNSLOTH_VLLM_FP32_LM_HEAD", "1")
     assert not rr.grpo_scorer_keeps_logits()
-    # A CPU head gets 16-bit fused logits: the fp32 head takes the old scorer there.
     assert rr.grpo_scorer_keeps_logits(lm_head = torch.zeros(4, 2))
 
 

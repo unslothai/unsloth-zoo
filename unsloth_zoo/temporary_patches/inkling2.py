@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Inkling 2 (inkling2 / inkling2_loop, transformers >= 5.24) MoE experts: softcapped SwiGLU tanh(g
-/ c_g) * c_g * sigmoid(g) * tanh(u / c_u) * c_u with fp32 routed outputs; both expert classes and
-fp32 reference must declare _apply_gate, else generic backends use act_fn(gate) * up."""
+"""Inkling 2 MoE experts (transformers >= 5.24) need _apply_gate, else backends use act_fn(gate) * up."""
 
 import contextlib
 import functools
@@ -37,10 +22,7 @@ __all__ = [
     "inkling2_block_residual_op",
 ]
 
-# Training dequantizes a frozen 4-bit expert stack per projection call: a whole Mini gate_up stack is 1.27 GiB, a
-# Small one 16 GiB. Where a stack exceeds twice this share of the card and does not fit the free memory, read it in
-# chunks of at most this share (moe_utils._auto_dequant_chunk_experts); the chunks give the whole-stack values bit
-# for bit.
+# A 4-bit expert stack over twice this share of the card that does not fit free memory is read in chunks.
 INKLING2_DEQUANT_SCRATCH_FRACTION = 0.025
 INKLING2_REPLAY_PIN_CAPABILITIES = ((8, 9),)
 INKLING2_EXPERT_CACHE_DEFAULT = True
@@ -66,8 +48,7 @@ def patch_inkling2_moe_experts():
         klass._unsloth_moe_fp32_reference = True
         klass._unsloth_dequant_scratch_fraction = INKLING2_DEQUANT_SCRATCH_FRACTION
         klass._unsloth_replay_pin_capabilities = INKLING2_REPLAY_PIN_CAPABILITIES
-        # 16-bit expert cache by default on Linux CUDA cards over 24 GB, budgeted after the first training steps from
-        # what gradient checkpointing left free (moe_expert_cache); UNSLOTH_MOE_EXPERT_CACHE=0 turns it off.
+        # 16-bit expert cache defaults on for Linux CUDA cards over 24 GB; UNSLOTH_MOE_EXPERT_CACHE=0 disables it.
         klass._unsloth_expert_cache_default = INKLING2_EXPERT_CACHE_DEFAULT
         if UNSLOTH_ENABLE_LOGGING:
             logger.info(f"Unsloth: {class_name} uses its own softcapped SwiGLU in the MoE backends.")
@@ -76,9 +57,7 @@ def patch_inkling2_moe_experts():
 TEMPORARY_PATCHES.append(patch_inkling2_moe_experts)
 
 
-# Inductor (dynamic = True, CUDA) gives correct values but wrong input grads for the one-query form
-# over 3+ stacked blocks; torch.compiler.disable works outside graphs but graph-breaks inside them
-# (Unsupported under fullgraph = True), so opaque custom ops keep eager fwd and bwd.
+# Inductor (dynamic = True, CUDA) gives wrong input grads for one query over 3+ blocks, so the ops stay eager.
 def inkling2_block_residual_reference(block_states, partial_block_states, query, eps, sdpa = False):
     """transformers' BlockAttentionResidual; stacks [..., num_queries, hidden], not unbound."""
     stacked = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim = -2).float()
@@ -86,8 +65,7 @@ def inkling2_block_residual_reference(block_states, partial_block_states, query,
     hidden = stacked.shape[-1]
     q = query.float().view(-1, hidden)
     if sdpa:
-        # Cast by hand as the module's autocast would, each after the expand so grads accumulate in
-        # fp32; torch.func.vjp via the math backend fails under active autocast on torch 2.10.
+        # Cast after the expand so grads accumulate in fp32; torch.func.vjp may fail under autocast on torch 2.10.
         q, k, v = q.expand(*stacked.shape[:-2], -1, -1), stacked, stacked
         device_type = stacked.device.type
         autocast, autocast_dtype = _autocast_state(device_type)
@@ -111,7 +89,6 @@ def _autocast_state(device_type):
 
 
 def _residual_under(device_type, autocast, autocast_dtype, sdpa, block_states, partial_block_states, query, eps):
-    # The eager module under the same autocast: its attention autocasts (output in autocast_dtype), the rest is fp32.
     with torch.autocast(device_type, dtype = autocast_dtype, enabled = autocast):
         out = inkling2_block_residual_reference(block_states, partial_block_states, query, eps, sdpa)
     return out.to(autocast_dtype if autocast else torch.float32)  # the dtype the fake promises
@@ -119,7 +96,6 @@ def _residual_under(device_type, autocast, autocast_dtype, sdpa, block_states, p
 
 @contextlib.contextmanager
 def _without_saved_tensors_hooks():
-    # Pop the thread's saved tensor default hooks for the block and push them back after, in order.
     autograd = torch._C._autograd
     top_hooks = getattr(autograd, "_top_saved_tensors_default_hooks", None)  # torch < 2.7 lacks it
     if top_hooks is None:
@@ -158,8 +134,7 @@ try:
     def _residual_backward_op(grad: torch.Tensor, block_states: torch.Tensor, partial_block_states: torch.Tensor,
                               query: torch.Tensor, eps: float, device_type: str, autocast: bool,
                               autocast_dtype: torch.dtype, sdpa: bool) -> List[torch.Tensor]:
-        # Runs below autograd (torch.func.vjp has its own grad transform); re-enters the forward's
-        # autocast, not the backward's, and sets aside saved tensor hooks torch.func refuses.
+        # Re-enters the forward's autocast, not the backward's; torch.func refuses saved tensor hooks.
         with _without_saved_tensors_hooks():
             _, vjp = torch.func.vjp(
                 lambda b, p, q: _residual_under(device_type, autocast, autocast_dtype, sdpa, b, p, q, eps),
@@ -198,7 +173,6 @@ except Exception:  # torch without torch.library.custom_op: the plain compiler b
 
 
 def inkling2_block_residual_op(block_states, partial_block_states, query, eps, sdpa = False):
-    """The opaque residual under the caller's autocast, as the eager module computes it."""
     device_type = partial_block_states.device.type
     autocast, autocast_dtype = _autocast_state(device_type)
     return _RESIDUAL_OP(block_states, partial_block_states, query, eps, device_type, autocast, autocast_dtype,
@@ -237,7 +211,7 @@ def _norm_eps(norm):
 
 
 def _residual_op_eps(module, args):
-    # Only two tensors, unweighted RMSNorm, eager/sdpa; transformers 5.23 has no module config.
+    # transformers 5.23 has no module config.
     if _RESIDUAL_OP is None or args is None:
         return None
     query, norm = getattr(module, "query", None), getattr(module, "norm", None)
@@ -255,8 +229,7 @@ def _residual_op_eps(module, args):
 
 
 def inkling2_residual_eager_unless_decode(func):
-    """torch_compiler_disable_unless_decode for the block attention residuals, except that inside an enclosing
-    compiled training graph the residual runs as an opaque op (eager forward and backward, no graph break)."""
+    """Inside a compiled training graph the residual runs as an opaque op, without a graph break."""
     disabled = torch_compiler_disable_unless_decode(func)
     plain = getattr(func, "_unsloth_undisabled", func)
 

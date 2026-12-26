@@ -2,8 +2,7 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Regression: in F0 R0 F1 B1 B0, step 1's forward overwrote the host slot that step 0's retained graph re-reads, giving
-wrong grads; streams are stubbed so it runs on CPU."""
+"""Step 1 must not overwrite a host slot that step 0's retained graph re-reads."""
 import contextlib
 import gc
 
@@ -140,7 +139,7 @@ class _RecordingStream:
 
 @pytest.mark.parametrize("lease_between", [False, True])
 def test_retained_rebackward_moves_the_cross_device_fence(G, lease_between):
-    # Another device leasing the slot must wait for the last reload of it, not the first.
+    # Another device leasing the slot must wait for the last reload, not the first.
     G._reset_cpu_slots()
     s0, s1 = _RecordingStream("cuda:0"), _RecordingStream("cuda:1")
     lease = G._CpuSlotLease(0, s0)
@@ -160,7 +159,6 @@ def test_retained_rebackward_moves_the_cross_device_fence(G, lease_between):
     y = Retained.apply(torch.ones((), requires_grad = True))
     y.backward(retain_graph = True)
     if lease_between:
-        # The retained slot is parked; this lease takes a fresh one.
         assert G._CpuSlotLease(0, s0).index != slot
     y.backward()
     del y
@@ -174,8 +172,7 @@ def test_retained_rebackward_moves_the_cross_device_fence(G, lease_between):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason = "needs 2 CUDA devices (cross-device slot reuse)")
 def test_retained_rebackward_slot_reused_by_another_cuda_device(monkeypatch):
-    # cuda:0's second backward reload is held back on its stream; cuda:1 then offloads into the same host slot.
-    # Without a fence on the second reload, cuda:0 reads cuda:1's activations and its grads change.
+    # Unfenced, cuda:0's second reload can read cuda:1's data from the reused slot.
     monkeypatch.setenv("UNSLOTH_DISABLE_DOUBLE_BUFFER", "1")
     from unsloth_zoo import gradient_checkpointing as G
     G._double_buffer_disabled.cache_clear()
@@ -227,7 +224,7 @@ def test_retained_rebackward_slot_reused_by_another_cuda_device(monkeypatch):
         del loss
         gc.collect()
         fwd(wb, xb.clone())
-        assert G.CPU_INDEX in held  # cuda:1 really took a slot cuda:0 is still reloading
+        assert G.CPU_INDEX in held
         torch.cuda.synchronize(0); torch.cuda.synchronize(1)
         for a, b in zip(first, grads(wa)):
             assert torch.equal(a, b)

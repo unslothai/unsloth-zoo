@@ -1,4 +1,4 @@
-"""Regression pins for review-fix cluster B: VLM sliding masks, tall resize, wide labels, NF4 scales."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -14,11 +14,8 @@ def _install_mlx_torch_shim():
     simulate_mlx_on_torch()
 
 
-# --- Thread 1: gemma sliding-window settings read from config ---------------
-
 
 def test_run_hidden_stack_reads_sliding_window_from_config():
-    """Sliding settings live only on .config, so windowed layers still need the sliding token-type mask."""
     import mlx.core as mx
     import unsloth_zoo.mlx.utils as mutils
 
@@ -36,7 +33,7 @@ def test_run_hidden_stack_reads_sliding_window_from_config():
 
     layer_global = RecordingLayer()
     layer_sliding = RecordingLayer()
-    # sliding_window_pattern=2 -> layer index 0 is sliding, index 1 is global.
+    # sliding_window_pattern=2: layer index 0 is sliding, index 1 is global.
     stack = SimpleNamespace(
         config=SimpleNamespace(
             model_type="gemma3_text",
@@ -62,22 +59,18 @@ def test_run_hidden_stack_reads_sliding_window_from_config():
         attention_mask=mx.array([[1, 1, 1, 1]], dtype=mx.int32),
     )
 
-    # Both layers get a 4x4 token-type mask, not a 1D causal mask, which proves the config fallback ran.
     assert layer_sliding.seen_mask is not None
     assert layer_global.seen_mask is not None
     sliding = layer_sliding.seen_mask[0, 0]
     global_mask = layer_global.seen_mask[0, 0]
-    # The sliding mask is strictly tighter than the global one: with window=1 query 3 cannot see token 0, but the global
-    # layer can; this differs only if config fallback set the window.
+    # With window=1, query 3 cannot see token 0 in the sliding mask, but can in the global one.
     assert bool(global_mask[3][0].item()) is True
     assert bool(sliding[3][0].item()) is False
-    # The image block stays bidirectional in both masks.
     assert bool(sliding[1][2].item()) is True
     assert bool(global_mask[1][2].item()) is True
 
 
 def test_run_hidden_stack_skips_sliding_when_config_lacks_window():
-    """No sliding settings anywhere -> every layer uses the global mask."""
     import mlx.core as mx
     import unsloth_zoo.mlx.utils as mutils
 
@@ -110,11 +103,8 @@ def test_run_hidden_stack_skips_sliding_when_config_lacks_window():
         token_type_ids=token_type_ids,
         attention_mask=mx.array([[1, 1, 1, 1]], dtype=mx.int32),
     )
-    # Image block stays bidirectional (global token-type mask).
     assert bool(layer.seen_mask[0, 0][2][1].item()) is True
 
-
-# --- Thread 2: downscale tall VLM images ------------------------------------
 
 
 def test_resize_downscales_tall_portrait_images():
@@ -122,14 +112,11 @@ def test_resize_downscales_tall_portrait_images():
 
     from unsloth_zoo.mlx.utils import _resize_vlm_images
 
-    # 512x2048 portrait with a 512 cap: width fits but the longer side (2048) must still shrink.
     image = Image.new("RGB", (512, 2048))
     resized = _resize_vlm_images([image], 512)
 
     assert resized[0].size == (128, 512)
 
-
-# --- Thread 3: preserve wide labels until CCE validation --------------------
 
 
 def test_apply_vlm_label_masks_preserves_wide_unsigned_ids():
@@ -139,7 +126,7 @@ def test_apply_vlm_label_masks_preserves_wide_unsigned_ids():
         _apply_vlm_label_masks,
     )
 
-    # A uint32 id near the top wraps negative as int32, so the label must stay wide (positive sentinel).
+    # A uint32 id near the top wraps negative as int32, so the label must stay wide.
     wide_id = (2 ** 32) - 100
     raw = mx.array([[5, wide_id, 7]], dtype=mx.uint32)
     batch = {
@@ -186,8 +173,6 @@ def test_apply_vlm_label_masks_still_masks_padding_and_ignore_tokens():
     assert labels[0].tolist() == [10, -100, 11, -100]
 
 
-# --- Thread 4: strip collator-only markers before VLM forward ---------------
-
 
 def test_baseline_loss_fn_strips_collator_position_marker():
     import mlx.core as mx
@@ -199,7 +184,6 @@ def test_baseline_loss_fn_strips_collator_position_marker():
         config = SimpleNamespace(model_type="qwen2_vl")
 
         def __call__(self, inputs, pixel_values=None, mask=None, **kwargs):
-            # Reject every unknown kwarg the way a strict mlx-vlm model would.
             allowed = {"position_ids"}
             unexpected = set(kwargs) - allowed
             if unexpected:
@@ -222,14 +206,11 @@ def test_baseline_loss_fn_strips_collator_position_marker():
         "_unsloth_collated_position_ids": True,
     }
 
-    # Must not raise: the private marker is stripped, position_ids is kept.
     loss, _ntoks = loss_fn(model, batch)
     assert "_unsloth_collated_position_ids" not in seen_kwargs
     assert "position_ids" in seen_kwargs
     assert float(loss.item()) >= 0.0
 
-
-# --- Thread 5: keep NF4 scales un-nested unless requested -------------------
 
 
 def test_nf4_dense_default_keeps_plain_absmax():
@@ -243,7 +224,7 @@ def test_nf4_dense_default_keeps_plain_absmax():
     plain = _nf4_dense_dequantize_weight(weight, group_size=64, use_double_quant=False)
     nested = _nf4_dense_dequantize_weight(weight, group_size=64, use_double_quant=True)
 
-    # Default equals plain un-nested absmax; nested (double-quant) absmax re-quantizes the scales.
+    # Nested (double-quant) absmax re-quantizes the scales.
     assert torch.allclose(mx.array(default), mx.array(plain))
     assert not torch.allclose(mx.array(default), mx.array(nested))
 

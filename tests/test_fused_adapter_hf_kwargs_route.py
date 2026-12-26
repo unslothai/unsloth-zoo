@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""HF output kwargs (output_attentions / output_hidden_states) must not push the fused lm_head CE off the chunked
-kernel (_use_chunked_ce) onto the torch.func fallback."""
+"""HF output kwargs must keep the chunked fused CE kernel."""
 
 import pytest
 

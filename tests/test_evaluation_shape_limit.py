@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A compiled block whose graph depends on the data stops compiling in evaluation after a few shapes, gives the same
-numbers, and trains compiled as before. Dynamo specializes the sizes 0 and 1, so tokens per expert as ints give a new
-graph for almost every text."""
+"""Dynamo specializes sizes 0 and 1, so int tokens per expert keep recompiling."""
 
 import pytest
 import torch
@@ -19,7 +17,6 @@ def graphs():
 
 
 class Routed(torch.nn.Module):
-    """Tokens per expert as Python ints, then a split: the experts of Granite MoE and JetMoe."""
 
     def __init__(self, experts = 32, dim = 8):
         super().__init__()
@@ -67,14 +64,14 @@ def evaluate(block, forward):
 RECOMPILE_LIMIT = "recompile_limit" if hasattr(torch._dynamo.config, "recompile_limit") else "cache_size_limit"  # torch 2.6
 
 
-# patch_torch_compile's settings; monkeypatch does not give the config back on torch 2.15.
+# monkeypatch does not give torch._dynamo.config back on torch 2.15.
 @torch._dynamo.config.patch(
     **{"capture_scalar_outputs": True, "capture_dynamic_output_shape_ops": True, RECOMPILE_LIMIT: 1024}
 )
 def test_evaluation_stops_compiling(monkeypatch):
     block, forward = make(monkeypatch, 0)
     unlimited, many = evaluate(block, forward)
-    assert many > 20, many  # the fault: about one graph per text
+    assert many > 20, many
     block, forward = make(monkeypatch)
     limited, few = evaluate(block, forward)
     again, none = evaluate(block, forward)
@@ -85,7 +82,6 @@ def test_evaluation_stops_compiling(monkeypatch):
 
 
 class Counted:
-    """A stand-in for a compiled function: builds `graphs` graphs where `builds(layer, x)` says so."""
 
     def __init__(self, monkeypatch, builds, graphs = 1):
         monkeypatch.delenv("UNSLOTH_EVAL_SHAPE_LIMIT", raising = False)
@@ -122,7 +118,7 @@ def test_training_and_its_no_grad_pass_stay_compiled(monkeypatch):
             c.forward(block, torch.ones(n))
     assert (c.compiled, c.eager) == (97, 23)  # 17 shapes, then without torch.compile
     c.forward(block.train(), torch.ones(3))
-    assert c.compiled == 98  # training afterwards is compiled again
+    assert c.compiled == 98
 
 
 @torch.no_grad()
@@ -134,7 +130,7 @@ def test_runs_and_graph_breaks_do_not_count(monkeypatch):
         seen.add(tuple(x.shape))
         return new
 
-    # 48 layers share the graphs of each shape; a new shape builds 5 graphs (4 breaks); 4 evaluations of 3 shapes
+    # 48 layers share each shape's graphs; a new shape builds 5 graphs (4 breaks).
     c = Counted(monkeypatch, first_time, graphs = 5)
     layers = [layer() for _ in range(48)]
     for _ in range(4):
@@ -172,7 +168,6 @@ def param_lora_layers(n):
 
 @torch.no_grad()
 def test_generation_of_an_moe_with_lora_on_its_experts_stays_compiled(monkeypatch):
-    # Each layer builds one graph for prompts and one for single tokens, whatever the prompt lengths.
     seen = set()
 
     def once_per_layer(block, x):

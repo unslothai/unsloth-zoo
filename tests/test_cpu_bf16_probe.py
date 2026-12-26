@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU bf16 probe (no /proc/cpuinfo): in a child, once per process; crash falls back to fp32."""
 
 import subprocess
 import types
@@ -26,7 +11,6 @@ _ONEDNN_CAP_VARS = ("ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA")
 
 @pytest.fixture(autouse = True)
 def probe_cache_dir(monkeypatch, tmp_path):
-    """Every test gets its own verdict cache, never the user's ~/.cache/unsloth."""
     directory = tmp_path / "probe_cache"
     monkeypatch.setenv("UNSLOTH_CPU_PROBE_CACHE_DIR", str(directory))
     monkeypatch.delenv("UNSLOTH_CPU_PROBE_CACHE", raising = False)
@@ -65,7 +49,7 @@ def test_crashing_probe_falls_back_to_fp32(runtime, monkeypatch, returncode):
         assert runtime.cpu_bf16_supported() is False
     assert any("illegal instruction" in str(w.message) for w in caught)
     assert runtime.cpu_bf16_supported() is False
-    assert len(calls) == 1  # cached: the probe runs at most once per process
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("result, expected", [
@@ -137,7 +121,6 @@ def test_a_slow_or_forced_cpu_keeps_an_explicit_bf16(runtime, monkeypatch):
 
 
 def test_readable_cpu_flags_never_spawn_the_probe(monkeypatch):
-    """Linux (/proc/cpuinfo) keeps its flag check: no child process."""
     from unsloth_zoo.cpu import runtime
     monkeypatch.delenv("UNSLOTH_CPU_BF16", raising = False)
     for name in _ONEDNN_CAP_VARS:
@@ -229,13 +212,11 @@ def test_onednn_cap_keeps_fp16_off_amx_fp16(monkeypatch, cap, expected):
 
 
 def test_real_probe_child_answers():
-    """The child really runs here and returns a bool without touching this process."""
     from unsloth_zoo.cpu import runtime
     assert runtime._bf16_autocast_is_fast() in (True, False)
 
 
-# The verdict persists on disk: each new process (every `import unsloth` on a CPU-only host, every Studio worker)
-# would otherwise pay a second torch import plus the benchmark.
+# The verdict persists on disk so new processes skip the torch import and benchmark.
 
 FAST = "UNSLOTH_BF16_RATIO=0.4000\nUNSLOTH_BF16_FAST=1\n"
 SLOW = "UNSLOTH_BF16_RATIO=40.0000\nUNSLOTH_BF16_FAST=0\n"
@@ -352,7 +333,7 @@ def test_changed_torch_or_interpreter_reprobes(runtime, monkeypatch):
     runtime.cpu_bf16_supported()
     assert len(calls) == 3
     _new_process(runtime)
-    runtime.cpu_bf16_supported()  # the new key is cached too
+    runtime.cpu_bf16_supported()
     assert len(calls) == 3
 
 
@@ -367,8 +348,7 @@ def test_changed_cpu_reprobes(runtime, monkeypatch):
 
 @pytest.mark.parametrize("name, value", [("ONEDNN_MAX_CPU_ISA", "AVX2"), ("DNNL_MAX_CPU_ISA", "AVX2"), ("ATEN_CPU_CAPABILITY", "default")])
 def test_changed_kernel_dispatch_env_reprobes(runtime, monkeypatch, name, value):
-    """The child inherits these and oneDNN / ATen pick the bf16 kernels from them (ONEDNN_MAX_CPU_ISA=AVX2 on an AMX
-    CPU measures 85x slower bf16), so a verdict cached without them must not answer a process that sets them."""
+    """The child inherits these and they change oneDNN / ATen bf16 kernels, so they must be in the cache key."""
     monkeypatch.delenv(name, raising = False)
     calls = _spoof(monkeypatch, (0, FAST))
     assert runtime.cpu_bf16_supported() is True
@@ -466,9 +446,9 @@ def test_concurrent_writers_never_tear_the_file(probe_cache_dir):
             try:
                 f = open(path, encoding = "utf-8")
             except PermissionError:
-                continue  # Windows refuses an open while os.replace swaps the file; the reader treats it as a miss
+                continue  # Windows refuses an open while os.replace swaps the file.
             with f:
-                assert isinstance(json.load(f), dict)  # os.replace: a reader never sees a partial write
+                assert isinstance(json.load(f), dict)
             reads += 1
     assert all(w.wait() == 0 for w in workers)
     data = json.loads(open(path, encoding = "utf-8").read())
@@ -483,8 +463,7 @@ print("VERDICT=" + str(runtime.cpu_bf16_supported()))
 
 
 def test_two_real_first_runs_share_one_valid_entry(probe_cache_dir):
-    """Two processes probing at once with an empty cache: each answers, the file holds at most one valid entry (a ratio
-    too close to the threshold on a loaded host is not stored), and a later process reuses a stored verdict."""
+    """A ratio too close to the threshold on a loaded host is not stored."""
     import json
     import os
     import sys

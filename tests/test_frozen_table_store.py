@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Disk-backed frozen tables; a tiny Qwen4Exp load never reads n-gram shards yet matches normal load."""
 
 import gc
 import json
@@ -41,8 +26,7 @@ from unsloth_zoo.frozen_table_store import (
 
 
 def _write_sharded(tmp_path, shards, prefix="t", files=2, extra=True):
-    """Write ``shards`` (list of tensors) as ``{prefix}.shard_i.weight`` across ``files`` safetensors
-    files with an index json. Unrelated tensors are interleaved so offsets are not page aligned."""
+    """Unrelated tensors are interleaved so offsets are not page aligned."""
     weight_map = {}
     per_file = [{} for _ in range(files)]
     for i, t in enumerate(shards):
@@ -97,7 +81,7 @@ def test_gather_matches_embedding_oracle(bf16_table, reader, mode):
 def test_madvise_page_aligned_and_real(bf16_table, monkeypatch):
     index, names, _ = bf16_table
     locs = resolve_tensor_locations(index, names=names)
-    assert any(loc.offset % mmap.PAGESIZE for loc in locs.values())  # the test must cover unaligned tensors
+    assert any(loc.offset % mmap.PAGESIZE for loc in locs.values())
     calls = []
     real = fts._madvise
 
@@ -114,7 +98,6 @@ def test_madvise_page_aligned_and_real(bf16_table, monkeypatch):
             assert start % mmap.PAGESIZE == 0
             covered = [loc for loc in locs.values() if start <= loc.offset and loc.offset + loc.nbytes <= start + length]
             assert covered, (start, length)
-        # madvise really succeeded on this platform
         assert len(store.madvise_calls) == len(names)
     store.close()
 
@@ -126,8 +109,7 @@ def test_madvise_page_aligned_and_real(bf16_table, monkeypatch):
 
 @pytest.mark.parametrize("widened", [False, True])
 def test_fp8_e8m0_planes_match_reference(tmp_path, monkeypatch, widened):
-    """``widened``: the scales stored as fp32 (Unsloth's converted DeepSeek-V4.1 checkpoints, for transformers
-    without F8_E8M0); the same powers of two, so the same rows. That form must decode without float8_e8m0fnu."""
+    """widened stores fp32 scales, like Unsloth's converted DeepSeek-V4.1, and must decode without e8m0."""
     if not hasattr(torch, "float8_e4m3fn"):
         pytest.skip("torch without float8_e4m3fn")
     if not widened and not hasattr(torch, "float8_e8m0fnu"):
@@ -141,7 +123,6 @@ def test_fp8_e8m0_planes_match_reference(tmp_path, monkeypatch, widened):
     save_file({"layers.1.engram.embed.weight": weight, "x": torch.ones(3), "layers.1.engram.embed.scale": stored},
               str(tmp_path / "model.safetensors"))
     if widened:
-        # A torch without float8_e8m0fnu (the case the widened checkpoints exist for).
         monkeypatch.delattr(torch, "float8_e8m0fnu", raising=False)
     store = FrozenTableStore.from_checkpoint(
         str(tmp_path), {"weight": ["layers.1.engram.embed.weight"], "scale": ["layers.1.engram.embed.scale"]},
@@ -190,7 +171,6 @@ def test_module_has_no_tensors_and_memoizes_under_checkpoint(bf16_table):
     ref_rows = F.embedding((tokens * 3 + 1) % full.shape[0], full.float())
     assert torch.allclose(x.grad, ref_rows * proj.weight.sum(0))
     assert torch.equal(emb((tokens * 3 + 1) % full.shape[0]), ref_rows)
-    # a new step or different ids is a miss
     fts.frozen_table_next_step()
     emb((tokens * 3 + 1) % full.shape[0])
     emb((tokens * 3 + 2) % full.shape[0])
@@ -228,9 +208,6 @@ def test_bind_errors_are_loud(bf16_table, tmp_path):
         pickle.dumps(store)
 
 
-# ------------------------------------------------------------------------------------------------
-# Tiny Qwen4Exp
-# ------------------------------------------------------------------------------------------------
 modeling = None
 try:
     import transformers.models.qwen4_exp.modeling_qwen4_exp as modeling  # noqa: F811
@@ -279,7 +256,7 @@ def tiny_qwen4(tmp_path_factory):
     model.to(torch.bfloat16).save_pretrained(str(path), max_shard_size="40KB")
     index = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
     shard_keys = sorted(k for k in index if "ngram_embedding.shard_" in k)
-    assert len(shard_keys) == 4 and len(set(index.values())) > 1  # sharded checkpoint
+    assert len(shard_keys) == 4 and len(set(index.values())) > 1
     yield str(path), shard_keys
     torch.set_num_threads(threads)
 
@@ -334,17 +311,15 @@ def test_tiny_qwen4_disk_load_matches_normal_load(tiny_qwen4, monkeypatch, dtype
     assert isinstance(emb, UnslothFrozenTableEmbedding) and emb.is_bound
     assert emb.frozen_table_store.mode == "disk"
     assert emb.table_dtype == dtype
-    # Every other tensor was read, no n-gram shard was.
     assert log and not [k for k in log if "ngram_embedding" in k and "shard_" in k], sorted(set(log))[:5]
     assert not [n for n, _ in model.named_parameters() if "ngram_embedding" in n]
     assert not [n for n, _ in model.named_buffers() if "ngram_embedding.weight" in n]
-    # state_dict carries the checkpoint's own shard tensors (zero-copy views of the mapped files), not one table.
+    # state_dict holds the checkpoint's own shard tensors as zero-copy views of the mapped files.
     sd = model.state_dict()
     assert sorted(k for k in sd if "ngram_embedding" in k) == shard_keys
     table_key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight"
     assert set(ref.state_dict()) - set(sd) == {table_key}
     assert torch.equal(torch.cat([sd[k] for k in shard_keys]).to(dtype), ref.state_dict()[table_key])
-    # Nothing left for the no-placement / block-swap machinery to keep on the host.
     from unsloth_zoo.device_map_planner import drop_no_placement_modules
     assert drop_no_placement_modules(model) == []
     assert model.model.language_model.layers[1].ple.ple_embedding.ngram_embedding is emb
@@ -383,7 +358,7 @@ def test_tiny_qwen4_disk_load_matches_normal_load(tiny_qwen4, monkeypatch, dtype
 def test_tiny_qwen4_disk_model_saves_and_reloads(tiny_qwen4, monkeypatch, tmp_path):
     path, shard_keys = tiny_qwen4
     model = _load(path, "disk", monkeypatch, torch.bfloat16)
-    model.load_state_dict(model.state_dict())  # the exported shard views load back without unexpected keys
+    model.load_state_dict(model.state_dict())
     out = tmp_path / "saved"
     model.save_pretrained(str(out), max_shard_size="40KB")
     with pytest.raises(ValueError, match="Save to a different directory"):
@@ -614,9 +589,6 @@ def test_pinned_staging_is_owned_by_one_gather_at_a_time(bf16_table, monkeypatch
     assert not overlap[0]
 
 
-# ----------------------------------------------------------------------------------------------
-# fp8 rows with one per-tensor weight_scale (Qwen3.8-Flash-Next-FP8's n-gram table)
-# ----------------------------------------------------------------------------------------------
 needs_fp8 = pytest.mark.skipif(not hasattr(torch, "float8_e4m3fn"), reason="torch without float8_e4m3fn")
 
 
@@ -637,7 +609,7 @@ def test_fp8_tensor_scaled_rows_match_fp8_embedding(tmp_path, mode, dtype):
     decode = fts.make_fp8_tensor_scaled_decode("F8_E4M3", scale)
     store = FrozenTableStore.from_checkpoint(index, {"weight": names}, decode=decode, mode=mode)
     ids = torch.tensor([[0, 15, 16, 17, 63, 63, 31]])
-    # transformers' FP8Embedding: rows.to(weight_scale.dtype) * weight_scale, the scale in the load dtype.
+    # transformers' FP8Embedding casts the rows and the scale to the load dtype, then multiplies.
     want = q[ids].to(dtype) * scale.to(dtype)
     got = store.gather(ids, dtype=dtype)
     assert got.dtype == dtype and torch.equal(got, want)
@@ -660,13 +632,11 @@ def test_bind_reads_the_fp8_table_scale_and_refuses_a_missing_one(tmp_path):
     module = UnslothFrozenTableEmbedding(64, 16, dtype=torch.bfloat16)
     model = torch.nn.Module()
     model.tbl = module
-    # Without a weight_scale next to the shards: loud, never the raw fp8 values.
     bare = tmp_path / "bare"
     bare.mkdir()
     index, _ = _write_sharded(bare, list(torch.chunk(q, 4)), prefix="tbl")
     with pytest.raises(RuntimeError, match="without a per-tensor weight_scale"):
         fts.bind_frozen_tables(model, index, mode="disk")
-    # With it: rows scaled, and the scale exported again with the shards.
     scaled = tmp_path / "scaled"
     scaled.mkdir()
     index, names = _write_sharded(scaled, list(torch.chunk(q, 4)), prefix="tbl")
@@ -699,8 +669,7 @@ def _scaled_fp8_checkpoint(tmp_path, q, scale, sharded=True):
 @pytest.mark.parametrize("sharded", [True, False])
 @pytest.mark.parametrize("dequantize", [True, None, False])
 def test_dequantized_fp8_table_full_save_writes_scaled_rows(tmp_path, dequantize, sharded):
-    """A dequantized FP8 load (no GPU, compute capability < 8.9) saves its config without quantization_config, so a
-    full save writes the decoded rows: fp8 shards + weight_scale would reload as unscaled rows."""
+    """A dequantized FP8 load drops quantization_config, so a full save must write decoded rows."""
     import types
     q, scale = _fp8_table()
     index, names = _scaled_fp8_checkpoint(tmp_path, q, scale, sharded)
@@ -711,7 +680,6 @@ def test_dequantized_fp8_table_full_save_writes_scaled_rows(tmp_path, dequantize
     fts.bind_frozen_tables(model, index, mode="disk", quantizer=quantizer)
     want = q.to(torch.bfloat16) * scale
     stored = sorted(names) + ["tbl.weight_scale"]
-    # Outside a full save (DCP, Trainer state) the stored planes, zero-copy, either way.
     assert sorted(model.state_dict()) == stored
     with fts.full_table_export():
         sd = model.state_dict()
@@ -720,19 +688,16 @@ def test_dequantized_fp8_table_full_save_writes_scaled_rows(tmp_path, dequantize
         return
     assert sorted(sd) == ["tbl.weight"] and torch.equal(sd["tbl.weight"], want)
     assert not model.load_state_dict({"tbl.weight": want.clone()}, strict=True).unexpected_keys
-    # A state dict collected before the save (Trainer / FSDP) gets the decoded rows instead of the shards.
     supplied = model.state_dict()
     assert fts._prepare_full_table_save(model, (), {"state_dict": supplied})
     assert sorted(supplied) == ["tbl.weight"] and torch.equal(supplied["tbl.weight"], want)
-    # Rows already decoded are kept as they are.
     supplied["tbl.weight"] = marker = want.clone()
     assert fts._prepare_full_table_save(model, (), {"state_dict": supplied}) and supplied["tbl.weight"] is marker
 
 
 @pytest.fixture(scope="module")
 def tiny_qwen4_fp8(tiny_qwen4, tmp_path_factory):
-    """The tiny Qwen4Exp re-saved as unsloth/Qwen3.8-Flash-Next-FP8 stores its table: F8_E4M3 shards and one
-    BF16 weight_scale, the table in modules_to_convert (as unsloth's FP8 backfill sets it), linears in BF16."""
+    """The tiny Qwen4Exp re-saved the way unsloth/Qwen3.8-Flash-Next-FP8 stores its table."""
     if not hasattr(torch, "float8_e4m3fn"):
         pytest.skip("torch without float8_e4m3fn")
     try:
@@ -762,8 +727,7 @@ def tiny_qwen4_fp8(tiny_qwen4, tmp_path_factory):
                 if k.endswith(".weight") and v.dim() == 2:
                     linears.add(k[: -len(".weight")])
                 if ".mlp.experts." in k:
-                    # transformers fuses the per-expert linears into one `experts` module; with a GPU visible it
-                    # keeps FP8 and swaps that module for FP8Experts, reading the unscaled bf16 weights as FP8 (NaN).
+                    # With a GPU, transformers' fused FP8Experts would read unscaled bf16 weights as FP8 (NaN).
                     linears.add(k.split(".mlp.experts.")[0] + ".mlp.experts")
         if index[shard_keys[0]] == fn:
             new[prefix + ".weight_scale"] = scale
@@ -792,14 +756,12 @@ def test_tiny_qwen4_fp8_disk_load_matches_fp8_embedding(tiny_qwen4_fp8, monkeypa
     ids = torch.arange(0, emb.num_embeddings, 97).unsqueeze(0)
     x = torch.randint(3, 1000, (1, 24))
     with torch.no_grad():
-        assert torch.equal(emb(ids), ref_emb(ids))   # before the fix: the raw fp8 values, every row off by the scale
+        assert torch.equal(emb(ids), ref_emb(ids))
         assert torch.equal(model(input_ids=x).logits, ref(input_ids=x).logits)
-    # The export carries the scale with the fp8 shards (what save_pretrained writes).
     sd = model.state_dict()
     assert sorted(k for k in sd if ".shard_" in k and "ngram_embedding" in k) == shard_keys
     assert torch.equal(sd[prefix + ".weight_scale"], ref.state_dict()[prefix + ".weight_scale"].to(torch.bfloat16))
-    # A full save is checked where transformers can save this model at all: its own FP8Embedding model fails to
-    # save a dequantized (no GPU) FP8 load with "Undefined Operation", so the disk model is held to the same bar.
+    # transformers may fail to save a dequantized FP8 load, so check only if the reference model saves.
     try:
         ref.save_pretrained(str(tmp_path / "ref_saved"))
     except ValueError:
@@ -816,8 +778,7 @@ def test_tiny_qwen4_fp8_disk_load_matches_fp8_embedding(tiny_qwen4_fp8, monkeypa
 @needs_qwen4
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids = ["bf16", "fp32"])
 def test_an_fp8_table_loaded_as_an_ordinary_embedding_is_scaled(tiny_qwen4_fp8, monkeypatch, tmp_path, dtype):
-    """A checkpoint quantized otherwise (bitsandbytes 4-bit) or not at all keeps the table as fp8 shards and one
-    weight_scale: transformers then casts the rows and drops the scale."""
+    """Without an fp8 quantization_config, transformers casts the fp8 rows and drops weight_scale."""
     path, shard_keys, prefix = tiny_qwen4_fp8
     src = tmp_path / "plain"
     shutil.copytree(path, src)
@@ -837,7 +798,6 @@ def test_an_fp8_table_loaded_as_an_ordinary_embedding_is_scaled(tiny_qwen4_fp8, 
 
 
 def test_resident_table_gathers_without_unique_or_memo(bf16_table):
-    """gpu mode indexes the planes directly (no unique, no host ids) and skips the memo."""
     index, names, full = bf16_table
     store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="gpu", device=torch.device("cpu"))
     assert store.resident_on(torch.device("cpu"))
@@ -888,7 +848,6 @@ def test_resident_cuda_lookup_never_syncs_the_host(bf16_table, dtype):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("mode", ["ram", "disk"])
 def test_host_table_cuda_lookup_syncs_once(bf16_table, mode):
-    """Host-read tables copy ids to the host once per lookup, and not at all for a same-tensor recompute."""
     import warnings
 
     index, names, full = bf16_table
@@ -920,7 +879,7 @@ def test_host_table_cuda_lookup_syncs_once(bf16_table, mode):
 
 
 def test_memo_sees_a_reused_cpu_ids_buffer_rewritten_without_a_version_bump(bf16_table):
-    """A reused ids buffer refilled through numpy or ``.data`` keeps its key: the memo must compare values."""
+    """A buffer refilled through numpy or .data keeps its key, so the memo must compare values."""
     index, names, full = bf16_table
     emb = UnslothFrozenTableEmbedding(full.shape[0], 20, dtype=torch.float32)
     emb.bind(FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk"))
@@ -936,13 +895,12 @@ def test_memo_sees_a_reused_cpu_ids_buffer_rewritten_without_a_version_bump(bf16
     assert buf._version == version
     assert torch.equal(emb(buf), F.embedding(buf, ref))
     reset_frozen_table_stats()
-    assert torch.equal(emb(buf), F.embedding(buf, ref))  # unchanged values still hit the memo
+    assert torch.equal(emb(buf), F.embedding(buf, ref))
     assert FROZEN_TABLE_STATS["memo_hits"] == 1
     emb.frozen_table_store.close()
 
 
 def _one_f_one_b(emb, proj, full, slots):
-    """Each backward of two checkpointed micro-batches recomputes its own lookup."""
     fts.set_frozen_table_memo_slots(torch.nn.ModuleDict({"emb": emb}), slots)
     tokens = [torch.randint(0, 50, (2, 7), generator=torch.Generator().manual_seed(s)) for s in (11, 12)]
 
@@ -958,7 +916,7 @@ def _one_f_one_b(emb, proj, full, slots):
         out.backward()
     for x, t in zip(xs, tokens):
         rows = F.embedding((t * 3 + 1) % full.shape[0], full.float())
-        assert torch.allclose(x.grad, rows * proj.weight.sum(0))  # each micro-batch got its own rows
+        assert torch.allclose(x.grad, rows * proj.weight.sum(0))
     return fts.frozen_table_step_stats(), FROZEN_TABLE_STATS["gathers"]
 
 
@@ -974,7 +932,7 @@ def test_bounded_memo_serves_every_in_flight_micro_batch(bf16_table):
     assert len(emb._memo) == 2
     fts.frozen_table_next_step()
     assert fts.frozen_table_step_stats() == {"memo_hits": 0, "memo_misses": 0}
-    assert emb._memo == []  # the previous step's rows are released
+    assert emb._memo == []
     emb(torch.tensor([1, 2]))
     emb(torch.tensor([3, 4]))
     assert len(emb._memo) == 2
@@ -1020,7 +978,7 @@ def test_provenance_matches_the_same_table_and_catches_another(bf16_table, tmp_p
     table = saved["tables"]["ngram"]
     assert table["num_rows"] == full.shape[0] and len(table["tensors"]) == len(names)
     assert all(len(f["header_sha256"]) == 64 and f["size"] > 0 for f in table["files"].values())
-    assert json.loads(json.dumps(saved)) == saved  # plain JSON
+    assert json.loads(json.dumps(saved)) == saved
     again = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="ram")
     bare = torch.nn.ModuleDict({"ngram": UnslothFrozenTableEmbedding(again.num_rows, 20).bind(again)})
     assert fts.compare_frozen_table_provenance(saved, fts.frozen_table_provenance(bare)) == []
@@ -1073,7 +1031,7 @@ def test_memo_shared_across_threads_never_serves_another_threads_rows(bf16_table
                     if not torch.equal(emb(ids), F.embedding(ids, full).float()):
                         errors.append(seed)
                         return
-        except Exception as e:  # list mutation races surfaced as exceptions before
+        except Exception as e:
             errors.append(repr(e))
 
     threads = [threading.Thread(target=worker, args=(s,)) for s in range(6)]
@@ -1110,7 +1068,6 @@ def test_provenance_of_a_hub_cache_snapshot_names_the_repo_revision_and_files(bf
 
 @needs_fp8
 def test_provenance_records_and_compares_the_fp8_decoder_scale(tmp_path):
-    """The same fp8 rows under another per-tensor scale decode to other rows."""
     q, scale = _fp8_table()
     index, names = _write_sharded(tmp_path, list(torch.chunk(q, 4)))
 
@@ -1144,7 +1101,6 @@ def test_cuda_memo_never_serves_rows_for_values_written_through_data(bf16_table,
 
 
 def test_provenance_describes_the_mapping_already_bound(bf16_table, tmp_path):
-    """A file replaced at the same path after binding must not be what the provenance hashes."""
     import shutil
 
     index, names, full = bf16_table
@@ -1174,7 +1130,6 @@ def test_provenance_describes_the_mapping_already_bound(bf16_table, tmp_path):
 
 
 def test_provenance_header_digest_refuses_an_implausible_or_short_header(tmp_path):
-    """The header length is bounded and short reads raise."""
     import struct
 
     huge = tmp_path / "huge.safetensors"
@@ -1191,7 +1146,6 @@ def test_provenance_header_digest_refuses_an_implausible_or_short_header(tmp_pat
 
 
 def test_gather_refuses_host_ids_that_are_not_a_cpu_integer_copy_of_ids(bf16_table):
-    """host_ids must match ids."""
     index, names, full = bf16_table
     store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk")
     ids = torch.tensor([[1, 2], [3, 4]])
@@ -1232,7 +1186,6 @@ def test_memo_serves_steady_state_one_f_one_b_without_evicting_a_waiting_micro_b
 
 
 def test_provenance_keys_ignore_compile_ddp_fsdp_and_peft_wrappers():
-    """A table saved from a wrapped model checks against a bare one, and the reverse."""
     table = {"num_rows": 3, "tensors": [{"name": "t", "plane": "weight", "dtype": "BF16", "shape": [3, 2],
                                          "sample_sha256": "x"}]}
     wrapped = "module._orig_mod.base_model.model.model.layers.0._fsdp_wrapped_module.ngram"
@@ -1244,7 +1197,7 @@ def test_provenance_keys_ignore_compile_ddp_fsdp_and_peft_wrappers():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_cuda_resident_out_of_range_ids_raise_index_error_with_the_debug_check(bf16_table):
-    """CUDA-resident out-of-range ids assert unless CHECK_IDS=1 (child process: the assert kills the context)."""
+    """Runs in a child process: the CUDA assert kills the context."""
     import subprocess
     import sys
 
@@ -1260,7 +1213,7 @@ def test_cuda_resident_out_of_range_ids_raise_index_error_with_the_debug_check(b
         "    print('INDEXERROR', e)\n"
         "print('OK', store.gather(torch.tensor([1], device=dev)).shape)\n"
     )
-    # The store needs only torch: skip unsloth_zoo's GPU init (the patch stack) in the child, it is most of the time.
+    # Skip unsloth_zoo's GPU init in the child: the store needs only torch.
     env = dict(os.environ, UNSLOTH_FROZEN_TABLE_CHECK_IDS="1", UNSLOTH_ZOO_DISABLE_GPU_INIT="1")
     out = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=300)
     assert out.returncode == 0 and "INDEXERROR" in out.stdout and "OK" in out.stdout, (out.stdout, out.stderr[-800:])
@@ -1277,7 +1230,6 @@ def test_provenance_compare_keeps_the_row_order_of_shards():
 
 
 def test_resident_on_accepts_strings_and_the_current_accelerator(bf16_table):
-    """"cpu" is torch.device("cpu"); "cuda" is the current CUDA device."""
     index, names, _ = bf16_table
     store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="gpu", device=torch.device("cpu"))
     assert store.resident_on("cpu") and store.resident_on(torch.device("cpu"))
@@ -1291,13 +1243,11 @@ def test_resident_on_accepts_strings_and_the_current_accelerator(bf16_table):
 
 
 def test_memo_keeps_one_entry_unless_asked_for_more(monkeypatch):
-    """One memo entry per table by default; set_frozen_table_memo_slots sizes it for pipelines."""
     monkeypatch.delenv("UNSLOTH_FROZEN_TABLE_MEMO_SLOTS", raising=False)
     assert UnslothFrozenTableEmbedding(4, 2).memo_slots == 1
 
 
 def test_host_backed_gather_never_casts_ids_on_their_device(bf16_table):
-    """int64 widening happens on the host when a host copy exists; no unused device int64 copy."""
     from torch.utils._python_dispatch import TorchDispatchMode
 
     index, names, full = bf16_table
@@ -1324,7 +1274,6 @@ def test_host_backed_gather_never_casts_ids_on_their_device(bf16_table):
 
 
 def test_provenance_reads_the_hub_repo_and_revision_from_a_windows_path():
-    """A Windows provenance path names the same snapshot on POSIX."""
     path = r"C:\Users\me\.cache\huggingface\hub\models--org--Some-Model\snapshots\abc123\model-00001.safetensors"
     assert fts._hub_identity(path) == ("org/Some-Model", "abc123")
 
@@ -1347,7 +1296,7 @@ def test_load_hook_keeps_the_markers_of_patches_below_it(monkeypatch, kind):
 
 
 def test_lookup_op_registers_where_schema_inference_needs_real_types(monkeypatch):
-    # torch 2.4 infer_schema rejects string annotations ('torch.Tensor'); the op must still register there
+    # torch 2.4 infer_schema rejects string annotations; the op must still register there.
     import unsloth_zoo.frozen_table_store as fts
 
     seen = []
@@ -1449,7 +1398,7 @@ def _disk_store(tmp_path, monkeypatch, threads):
 
 
 def test_mmap_read_worker_start_failure_reads_inline_and_leaves_no_late_writer(tmp_path, monkeypatch):
-    # CPython queues a work item before starting its thread, so submit() can raise after the item became runnable.
+    # CPython queues a work item before starting its thread, so submit() can raise after it can run.
     store, plane, full = _disk_store(tmp_path, monkeypatch, 4)
     queued = []
 
@@ -1537,8 +1486,7 @@ def test_mmap_read_error_joins_every_reader_before_raising(tmp_path, monkeypatch
 
 
 def test_mmap_read_interrupted_submit_waits_out_the_running_reader(tmp_path, monkeypatch):
-    # KeyboardInterrupt while submit() starts the second worker (the item is already queued): the read raises only
-    # after the running reader finished, and the queued reader writes nothing afterwards.
+    # An interrupted submit() must wait out the running reader, and the queued one must write nothing.
     from concurrent.futures import ThreadPoolExecutor
 
     store, plane, full = _disk_store(tmp_path, monkeypatch, 4)
@@ -1570,7 +1518,7 @@ def test_mmap_read_interrupted_submit_waits_out_the_running_reader(tmp_path, mon
     out = torch.empty((ids.numel(), plane.row_bytes), dtype = torch.uint8)
     with pytest.raises(KeyboardInterrupt):
         store._read_mmap(plane, ids, out)
-    assert release.is_set()  # the held reader had finished before the interrupt propagated
+    assert release.is_set()
     out.fill_(7)
     executor.shutdown(wait = True)  # the queued reader runs now
     assert bool((out == 7).all())
@@ -1592,13 +1540,12 @@ def test_mmap_reads_inline_after_a_worker_failed_to_start(tmp_path, monkeypatch)
     for _ in range(3):
         store._read_mmap(plane, ids, out)
         assert torch.equal(out.view(torch.bfloat16), full[ids])
-    assert len(submits) == 1  # no work item queued per lookup once a start failed
+    assert len(submits) == 1
     store.close()
 
 
 def test_mmap_reads_into_inference_mode_staging_after_a_failed_worker_start(tmp_path, monkeypatch):
-    # CUDA's pinned staging can be created under inference_mode and reused under no_grad: the inline reads after a
-    # failed start must write it like the workers do.
+    # Pinned staging made under inference_mode is reused under no_grad; inline reads must still write it.
     store, plane, full = _disk_store(tmp_path, monkeypatch, 4)
 
     class FailingPool:
@@ -1650,7 +1597,7 @@ def test_mmap_read_concurrency_holds_across_concurrent_callers(tmp_path, monkeyp
 
 
 def test_threaded_pread_lookup_returns_the_rows(tmp_path):
-    # The threaded pread path waits on its futures: guards the import it needs.
+    # Guards an import the threaded pread path needs to wait on its futures.
     full = torch.randn(4096, 40).to(torch.bfloat16)
     index, names = _write_sharded(tmp_path, list(torch.split(full, [2048, 2048])))
     store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk", reader="pread", pread_threads=2)
@@ -1689,13 +1636,12 @@ def test_forked_child_does_not_inherit_held_read_slots(tmp_path, monkeypatch):
 
 
 def test_a_table_larger_than_the_ram_is_decoded_into_a_file(tmp_path, monkeypatch):
-    """A full save on a PC with less RAM than the decoded table: the same rows, held by a file beside the save."""
     monkeypatch.setattr(fts, "_available_host_bytes", lambda: 10_000)
     monkeypatch.setattr(fts, "_SMALL_TABLE_BYTES", 0)
-    assert fts._decoded_table_folder(1 << 20) is None  # not inside a save
+    assert fts._decoded_table_folder(1 << 20) is None
     folder = tmp_path / "saved"
     with fts.decoded_tables_beside(folder):
-        assert fts._decoded_table_folder(4_000) is None  # fits
+        assert fts._decoded_table_folder(4_000) is None
         table = fts.decoded_table_buffer((1000, 64), torch.bfloat16)
         assert folder.is_dir()
         if os.name != "nt":  # already deleted; Windows deletes it with the last tensor on it
@@ -1712,7 +1658,6 @@ def test_a_table_larger_than_the_ram_is_decoded_into_a_file(tmp_path, monkeypatc
 
 
 def test_a_full_save_with_little_ram_leaves_only_the_checkpoint(tmp_path, monkeypatch):
-    """The table goes through the file into a safetensors file, and the space is free again afterwards."""
     from safetensors.torch import load_file, save_file
 
     monkeypatch.setattr(fts, "_available_host_bytes", lambda: 10_000)
