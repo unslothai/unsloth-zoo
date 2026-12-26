@@ -1184,8 +1184,8 @@ def test_gguf_quantizes_split_intermediate_from_first_shard(monkeypatch, tmp_pat
     )
     # Every base shard is an intermediate; the projector and the quant are outputs.
     assert sorted(p.name for p in out.glob("*.gguf")) == [
-        "EdgeModel-30B-4bit.BF16-mmproj.gguf",
         "EdgeModel-30B-4bit.Q4_K_M.gguf",
+        "mmproj-EdgeModel-30B-4bit.BF16.gguf",
     ]
 
 
@@ -1204,8 +1204,8 @@ def test_gguf_keeps_the_vision_projector_out_of_the_intermediates(
     )
     assert calls["quantize_kwargs"]["input_gguf"] == str(out / "EdgeModel.BF16.gguf")
     assert sorted(p.name for p in out.glob("*.gguf")) == [
-        "EdgeModel.BF16-mmproj.gguf",
         "EdgeModel.Q4_K_M.gguf",
+        "mmproj-EdgeModel.BF16.gguf",
     ]
 
 
@@ -1250,9 +1250,9 @@ def test_gguf_keeps_a_projector_that_llama_cpp_sharded(monkeypatch, tmp_path):
         quantization_method="q4_k_m",
     )
     assert sorted(p.name for p in out.glob("*.gguf")) == [
-        "EdgeModel.BF16-mmproj-00001-of-00002.gguf",
-        "EdgeModel.BF16-mmproj-00002-of-00002.gguf",
         "EdgeModel.Q4_K_M.gguf",
+        "mmproj-EdgeModel.BF16-00001-of-00002.gguf",
+        "mmproj-EdgeModel.BF16-00002-of-00002.gguf",
     ]
 
 
