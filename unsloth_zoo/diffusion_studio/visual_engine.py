@@ -211,7 +211,7 @@ class VisualServer:
         # READY <n_vocab> <maxtok>: maxtok auto-fit to VRAM when MAXTOK=0; old servers omit it.
         parts = line.split()
         self.n_vocab = int(parts[1]) if len(parts) > 1 else 0
-        self.maxtok = int(parts[2]) if len(parts) > 2 else self.maxtok_req
+        self.maxtok = int(parts[2]) if len(parts) > 2 else int(self.env["MAXTOK"]) or self.maxtok_req
 
     def restart(self):
         try:

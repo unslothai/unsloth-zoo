@@ -17,7 +17,7 @@ fits, log = int(os.environ["FAKE_FITS"]), os.environ["FAKE_LOG"]
 maxtok = int(os.environ["MAXTOK"]) or int(os.environ["FAKE_AUTO"])
 open(log, "a").write(f"{maxtok}\n")
 say = lambda *a: print(*a, flush = True)
-say("READY", 10, maxtok)
+say("READY", 10, *([] if "FAKE_OLD" in os.environ else [maxtok]))
 broken = False
 for line in sys.stdin:
     if line.strip() == "QUIT": break
@@ -86,6 +86,15 @@ def test_a_failed_decode_retries_at_a_smaller_context(start, maxtok, auto, expec
     assert [_ask(server, t) for t in ("one", "two")] == ["re: one", "re: two"]
     assert spawns() == expected
     assert server.maxtok == expected[-1]
+
+
+@pytest.mark.parametrize("maxtok", [8192, 0])
+def test_retries_end_with_a_server_that_does_not_report_its_context(start, monkeypatch, maxtok):
+    monkeypatch.setenv("FAKE_OLD", "1")
+    server, spawns = start(fits = 0, maxtok = maxtok)
+    with pytest.raises(V.DecodeFailed):
+        _ask(server, "one")
+    assert spawns() == [8192, 4096, 2048, 1024]
 
 
 def test_a_context_that_worked_is_kept_after_one_failure(start):
