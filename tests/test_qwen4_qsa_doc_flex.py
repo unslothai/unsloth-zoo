@@ -278,7 +278,6 @@ def test_doc_flex_retries_after_a_layer_major_cache_miss(patched, monkeypatch, l
     from torch._dynamo.testing import CompileCounter
     from unsloth_zoo import block_swap_layer_major as lm, sparse_attention
 
-    # Reentrant recompute uses dense CPU backward.
     monkeypatch.delenv("UNSLOTH_QWEN4_QSA_DOC_FLEX", raising = False)
     monkeypatch.setattr(zoo, "_DOC_FLEX_FAILED", {})
     monkeypatch.setattr(zoo, "QWEN4_QSA_DOC_FLEX_STATS", dict.fromkeys(zoo.QWEN4_QSA_DOC_FLEX_STATS, 0))
@@ -305,7 +304,6 @@ def test_doc_flex_retries_after_a_layer_major_cache_miss(patched, monkeypatch, l
         result, why = lm.run_layer_major(model.model.layers, calls, model = model)
         assert not zoo._DOC_FLEX_FAILED
         if result is None:
-            # Retry in standard order, where the new length can compile.
             assert why.startswith(lm.COMPILED_IN_WINDOW), why
             assert all(p.grad is None for p in model.parameters())
             for call in calls:

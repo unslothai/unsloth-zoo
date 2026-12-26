@@ -429,7 +429,7 @@ _NO_COMPILE_MESSAGE = "torch.compile stance is 'fail_on_recompile'"
 
 
 def compile_refused(error):
-    """A window refused a new graph and its standard retry compiles it: re-raise, never latch a fallback."""
+    """A window refused a new graph and its standard retry compiles it: callers re-raise, never latch a fallback."""
     return isinstance(error, RuntimeError) and _NO_COMPILE_MESSAGE in str(error)
 
 
