@@ -2299,11 +2299,14 @@ pass
 RL_REPLACEMENTS["grpo_adaptive_entropy_coef"] = grpo_adaptive_entropy_coef
 
 
-def grpo_adaptive_entropy_update(trainer, entropies, mask):
+def grpo_adaptive_entropy_update(trainer, entropies, mask, sample_weight = None):
     """As TRL >= 1.8: entropy_coef moves only at the optimizer-step boundary, from the entropy over all ranks."""
     args = trainer.args
     with torch.no_grad():
         m = mask.to(device = entropies.device, dtype = torch.float32)
+        if sample_weight is not None:
+            # Match the entropy bonus: excluded rows do not set the next coefficient, kept tokens count equally.
+            m = m * (sample_weight.to(m.device) > 0).unsqueeze(-1)
         stats = torch.stack([(entropies.detach().to(torch.float32) * m).sum(), m.sum()])
         window = getattr(trainer, "_entropy_window_stats", None)
         trainer._entropy_window_stats = stats if window is None else window + stats
@@ -6357,6 +6360,7 @@ def grpo_accumulated_loss(
             from unsloth_zoo.rl_replacements import grpo_adaptive_entropy_update as _grpo_adaptive_entropy_update
             _grpo_adaptive_entropy_update(
                 trainer, new_entropies, completion_mask if entropy_mask is None else completion_mask * entropy_mask,
+                sample_weight = kwargs.get("sample_weight", None),
             )
         # TRL's `entropy` metric, from already-scored entropies; compute_loss pops it.
         trainer._unsloth_grpo_entropy_mean = None
