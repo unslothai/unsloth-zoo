@@ -7578,6 +7578,7 @@ def _llama_cpp_chat_source_url():
 @lru_cache(1)
 def _check_llama_cpp_appended_system_message():
     # See https://github.com/ggml-org/llama.cpp/issues/18323
+    # https://docs.unsloth.ai/basics/inference-and-deployment/llama-server-and-openai-endpoint#llama-server-quirks
     llama_cpp_appended = '''Respond in JSON format, either with `tool_call` (a request to call tools) or with `response` reply to the user's request'''
     try:
         check = requests.get(_llama_cpp_chat_source_url(), timeout = 5)
