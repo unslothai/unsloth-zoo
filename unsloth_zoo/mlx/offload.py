@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Serves per-layer embedding tables and quantized MoE experts from checkpoint safetensors on disk; offload_ple replaces
-tables before the load evaluates anything; offloaded bytes never loaded, converted or written; plan_offload prices
-splits from safetensors headers first."""
 
 import contextlib
 import copy
@@ -30,15 +13,23 @@ import math
 import mmap
 import os
 import re
+import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
+import types
+import weakref
 from concurrent.futures import ThreadPoolExecutor, wait
+from time import monotonic, sleep
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+
+from . import _memory
+from ._memory import _available, _cache_room
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +59,7 @@ _DTYPES = {
 }
 _TRANSPORT = {np.dtype(np.uint16): mx.uint16, np.dtype(np.float16): mx.float16, np.dtype(np.float32): mx.float32,
               np.dtype(np.uint32): mx.uint32, np.dtype(np.uint8): mx.uint8, np.dtype(np.int32): mx.int32}
-# A forward that lists its fills here gets a lookup of at most this many rows staged instead of read at once, and
-# lists in `held` the submissions it defers until they are read.
+# A forward that lists its fills here gets small lookups staged; `held` lists submissions it must defer.
 STAGED_FILLS = threading.local()
 _STAGED_ROWS = 1024
 _STAGING = threading.local()
@@ -83,9 +73,7 @@ def _staged_ids(x):
     return ids
 
 
-# A GPU idling through every verify round's staged read makes Apple's power controller drop its clock after some
-# seconds (M3 Max: 1372 to ~500 MHz), so one GPU thread spins until the read ends. A running kernel sees a CPU store
-# only behind a system-scope fence, which Metal's public headers leave out.
+# An idle Apple GPU drops its clock, so a GPU thread spins; it sees CPU stores only behind a system-scope fence.
 _AWAKE_HEADER = """
 #pragma METAL internals : enable
 constexpr constant metal::thread_scope unsloth_system_scope = static_cast<metal::thread_scope>(3);
@@ -195,8 +183,120 @@ def _reader_pool():
         return _pool
 
 
-# F_NOCACHE descriptors, read in whole 4 KiB blocks: on macOS a cold block read skips the page cache's 16 KiB page
-# fill, which halves a verify round's PLE row reads from an external NVMe disk.
+def _receive_exactly(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise EOFError
+        data.extend(chunk)
+    return data
+
+
+def _serve_rows(sock):
+    size, = struct.unpack("I", _receive_exactly(sock, 4))
+    tables = json.loads(_receive_exactly(sock, size))
+    files = {fd: mmap.mmap(fd, 0, access = mmap.ACCESS_READ) for fd in {f for table in tables for f, _, _ in table}}
+    span = struct.Struct("qi4x")
+    advise = getattr(fcntl, "F_RDADVISE", 44)
+    while batch := sock.recv(1):
+        rows = list(struct.iter_unpack("qq", _receive_exactly(sock, batch[0] * 16)))
+        ranges = [(fd, offset + width * row, width) for shard, row in rows for fd, offset, width in tables[shard]]
+        for fd, offset, width in ranges:
+            fcntl.fcntl(fd, advise, span.pack(offset, width))
+        sock.sendall(b"".join(files[fd][offset:offset + width] for fd, offset, width in ranges))
+
+
+def _row_reader_source():
+    # The reader runs isolated, without site-packages, so it gets only these stdlib functions.
+    return "\n".join((
+        "import fcntl, json, mmap, socket, struct, sys",
+        inspect.getsource(_receive_exactly),
+        inspect.getsource(_serve_rows),
+        "with socket.socket(fileno = int(sys.argv[1])) as channel:\n"
+        "    try:\n"
+        "        _serve_rows(channel)\n"
+        "    except (EOFError, OSError):\n"
+        "        pass  # The host retries on EOF.\n",
+    ))
+
+
+def _stop_row_reader(sock, process):
+    sock.close()
+    try:
+        process.wait(timeout = 1)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+class _RowReader:
+    """A single outstanding batch of mapped PLE rows, read in a separate process outside this one's GIL."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sock = None
+        self.disabled = False
+
+    def _start(self, tables):
+        fields = [[(field.fd if i else table.cached_fd, field.offset, field.row_bytes)
+                   for i, field in enumerate(table.fields)] for table in tables]
+        fds = {fd for table in fields for fd, _, _ in table}
+        info = json.dumps(fields).encode()
+        source = _row_reader_source()
+        parent, child = socket.socketpair()
+        try:
+            with child:
+                process = subprocess.Popen([sys.executable, "-I", "-S", "-c", source, str(child.fileno())],
+                                           pass_fds = (*fds, child.fileno()), stdin = subprocess.DEVNULL)
+        except BaseException:
+            parent.close()
+            raise
+        self.close = weakref.finalize(self, _stop_row_reader, parent, process)
+        self.sock = parent
+        parent.settimeout(5)
+        parent.sendall(struct.pack("I", len(info)) + info)
+
+    def _release(self, complete):
+        # A partial message would shift every subsequent reply, even after an interrupt.
+        try:
+            if not complete:
+                self.disabled = True
+                if self.sock is not None:
+                    self.close()
+        finally:
+            self.lock.release()
+
+    def submit(self, tables, pairs):
+        if self.disabled or not self.lock.acquire(blocking = False):
+            return False
+        sent = False
+        try:
+            if self.disabled:
+                return False
+            if self.sock is None:
+                self._start(tables)
+            self.sock.sendall(bytes([len(pairs)]) + pairs.tobytes())
+            sent = True
+            return True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+        finally:
+            if not sent:
+                self._release(False)
+
+    def receive(self, size):
+        data = None
+        try:
+            data = _receive_exactly(self.sock, size)
+            return data
+        except (OSError, EOFError):
+            return None
+        finally:
+            self._release(data is not None)
+
+
+# On macOS, F_NOCACHE reads of whole 4 KiB blocks skip the page cache's 16 KiB page fill.
 _UNCACHED = set()
 _BLOCK = 4096
 _blocks = threading.local()
@@ -279,7 +379,7 @@ class CheckpointTensors:
                 if uncached:
                     try:
                         fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
-                        fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
+                        fcntl.fcntl(fd, _F_RDAHEAD, 0)
                     except (AttributeError, OSError) as error:
                         os.close(fd)
                         raise OSError(f"cannot read {path} uncached") from error
@@ -302,8 +402,7 @@ class CheckpointTensors:
 
 
 def offload_setting(value):
-    """from_pretrained's offload: a callable kept as given, or a dict {'ple': knob, 'experts': knob} where each knob is
-    None, 'auto' or a fraction in (0, 1]; one knob sets both, a missing key is off."""
+    """A callable, or one knob / dict of 'ple' and 'experts' knobs: None, 'auto' or a fraction in (0, 1]."""
     if callable(value):
         return value
     if isinstance(value, dict):
@@ -335,7 +434,7 @@ def _knob(name, value):
 class _Field:
     """One checkpoint tensor read by its leading index (a table row or an expert), or one tensor per expert for experts the checkpoint stores apart."""
 
-    __slots__ = ("name", "fd", "offset", "row_bytes", "transport", "dtype", "shape", "cast", "map", "base", "file", "apart")
+    __slots__ = ("name", "fd", "offset", "row_bytes", "transport", "dtype", "shape", "cast", "map", "base", "file", "apart", "parts")
 
     def __init__(self, store, name, tensor, cast, mapped = False):
         tensors = tensor if isinstance(tensor, list) else [tensor]
@@ -350,6 +449,7 @@ class _Field:
             self.file = store.map(path)
             self.map = self.file[offset:offset + shape[0] * self.row_bytes].reshape(shape[0], self.row_bytes)
             self.base = self.map.ctypes.data  # read per advised row; `ctypes.data` builds an object each time
+        self.parts = 1  # tables the model splits each stored expert's columns into
         self.apart = None
         if tensor is not tensors[0]:
             self.apart = [(store.fd(store.specs[t][0]), store.specs[t][3]) for t in tensors]
@@ -362,6 +462,10 @@ class _Field:
 
     def to_mx(self, buffer):
         return self._typed(mx.array(buffer.view(self.transport).reshape(-1, *self.shape)))
+
+    def split(self, rows):
+        """Rows of whole experts (numpy or MLX) as ``[parts, experts, ...]``, mlx-vlm's partitioned layout."""
+        return rows.reshape(rows.shape[0], self.shape[0], self.parts, -1).transpose(2, 0, 1, 3)
 
     def staged(self, rows):
         """What ``to_mx`` makes of the bytes ``rows`` (one uint8 row per table row) will hold, read lazily."""
@@ -399,7 +503,9 @@ _madvise = None
 _ADVISED_READS = 32
 _MAPPED_READS = 128
 _F_RDADVISE = getattr(fcntl, "F_RDADVISE", 44)  # Darwin sys/fcntl.h
+_F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45)  # CPython exposes the Darwin constant from 3.13.
 _RADVISORY = struct.Struct("qi4x")
+_MS_INVALIDATE = 2  # Darwin sys/mman.h
 _CALIBRATION_ROWS, _CALIBRATION_WARM, _CALIBRATION_REPEATS, _CALIBRATION_GAP, _CALIBRATION_MARGIN = (64, 112), 16, 3, 0.01, 0.85
 
 
@@ -436,19 +542,28 @@ def _advise_rows(tables, found, here, planes = False):
 
 
 def _prefers_advised(tables):
-    """Whether cold rows read clearly faster advised than on the pool, each batch after a decode step's idle gap; False when too few are cold or madvise fails."""
-    # Unseeded: a fixed sample would find the pages an earlier load advised still cached, and too few cold.
+    try:
+        msync = ctypes.CDLL(None).msync
+        msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    except (OSError, AttributeError):
+        return False
     rng, disk = np.random.default_rng(), [table for table in tables if table.rows > table.resident]
     need, picks, pages = 2 * (_CALIBRATION_REPEATS * sum(_CALIBRATION_ROWS) + _CALIBRATION_WARM), [], set()
     for _ in range(4 * need if disk else 0):
         table = disk[int(rng.integers(len(disk)))]
         field, row = table.fields[0], int(rng.integers(table.resident, table.rows))
-        page = (field.map.ctypes.data + row * field.row_bytes) // mmap.PAGESIZE
-        if page not in pages and not _in_core(field.map, row, field.row_bytes):
-            pages.add(page)
-            picks.append((field, row))
-            if len(picks) == need:
-                break
+        start = field.base + row * field.row_bytes
+        page, at = divmod(start, mmap.PAGESIZE)
+        if page in pages or at + field.row_bytes > mmap.PAGESIZE:  # a row across two pages could share one with another sample
+            continue
+        if _in_core(field.map, row, field.row_bytes):
+            msync(page * mmap.PAGESIZE, mmap.PAGESIZE, _MS_INVALIDATE)  # evicts the page; unwritten data is flushed first
+            if _in_core(field.map, row, field.row_bytes):
+                continue
+        pages.add(page)
+        picks.append((field, row))
+        if len(picks) == need:
+            break
     if len(picks) < need:
         return False
     picks, times = iter(picks), {}
@@ -472,8 +587,10 @@ def _prefers_advised(tables):
         for repeat in range(_CALIBRATION_REPEATS):
             for count in _CALIBRATION_ROWS:
                 for advised in (repeat % 2 == 0, repeat % 2 == 1):
-                    time.sleep(_CALIBRATION_GAP)
-                    start = time.perf_counter()
+                    # Spin, not sleep: idling slows the machine and hides the difference a decode step sees.
+                    gap = time.perf_counter() + _CALIBRATION_GAP
+                    while (start := time.perf_counter()) < gap:
+                        pass
                     if not read(advised, count):
                         return False
                     times.setdefault((advised, count), []).append(time.perf_counter() - start)
@@ -502,10 +619,13 @@ class _RowTable:
         self.resident = min(int(resident), rows)
         self.held = []
         if self.resident:
+            from .generate import shared_wired_limit
+
             # Copied from the map, a field at a time: a staging buffer would hold the prefix twice.
-            for field in self.fields:
-                self.held.append(field.to_mx(field.map[:self.resident]))
-                mx.eval(self.held[-1])
+            with shared_wired_limit(), hold_ram_fills():
+                for field in self.fields:
+                    self.held.append(field.to_mx(field.map[:self.resident]))
+                    mx.eval(self.held[-1])
 
     def uncache(self):
         """Read the first field (a quantized table's codes) uncached; scales and biases stay in the page cache."""
@@ -528,6 +648,34 @@ def _by_shard(shard):
 
 
 _ROW_CACHE_BYTES = 144 << 20
+_SMALL_ADVICE_ROWS = 16
+
+
+class _SmallFieldAdvice:
+    _PERIOD = 64
+    _SAMPLES = 8
+
+    def __init__(self):
+        self.preferred = False
+        self.step = 0
+        self.samples = ([], [])
+
+    def choose(self):
+        period, position = divmod(self.step, self._PERIOD)
+        self.step += 1
+        if position == 0:
+            self.samples = ([], [])
+        if position < 2 * self._SAMPLES:
+            return position % 4 in (1, 2), period
+        return self.preferred, None
+
+    def observe(self, period, planes, elapsed):
+        if period != (self.step - 1) // self._PERIOD:
+            return
+        self.samples[planes].append(elapsed)
+        mapping, fields = self.samples
+        if len(mapping) == len(fields) == self._SAMPLES:
+            self.preferred = bool(np.median(fields) < 0.97 * np.median(mapping))
 
 
 class _RowCache:
@@ -536,6 +684,249 @@ class _RowCache:
         self.rows = np.zeros((1 << self.bits, row_bytes), dtype = np.uint8)
         self.ids = np.full(1 << self.bits, -1, dtype = np.int64)
         self.lock = threading.Lock()
+        self.small_advice = _SmallFieldAdvice()
+
+
+_RAM_CHUNK = 512 << 20
+_RAM_HYSTERESIS = 256 << 20
+_RAM_IDLE = 0.25
+_RAM_BACKOFF = 30
+_SQUEEZE = 64 << 20  # bytes compressed within a second that take the cache back
+_ram_caches = weakref.WeakSet()
+_ram_lock = threading.Lock()
+_ram_worker = None
+_ram_holds = 0
+
+
+@contextlib.contextmanager
+def hold_ram_fills():
+    """Keep the RAM row cache from growing while a model loads or warms up."""
+    global _ram_holds
+    with _ram_lock:
+        _ram_holds += 1
+    try:
+        yield
+    finally:
+        with _ram_lock:
+            _ram_holds -= 1
+
+
+class _RamCache:
+    def __init__(self, tables):
+        self.tables = tables
+        self.width = tables[0].bytes(1)
+        self.step = _RAM_CHUNK // self.width
+        self.ends = np.cumsum([t.rows - t.resident for t in tables])
+        self.offsets = self.ends - [t.rows for t in tables]
+        self.total = int(self.ends[-1])
+        self.chunks = ()
+        self.copying = threading.Lock()
+        self.readers = set()
+        self.last = None
+        self.retry = self.watermark = 0
+        self.pressured = False
+
+    def gather(self, shard, local, views):
+        global _ram_worker
+        if self.last is None:
+            with _ram_lock:
+                _ram_caches.add(self)
+                if _ram_worker is None:
+                    try:
+                        worker = threading.Thread(target = _maintain_ram, name = "unsloth-ple-cache", daemon = True)
+                        worker.start()
+                    except (RuntimeError, MemoryError):
+                        return None
+                    _ram_worker = worker
+        self.last = monotonic()
+        if not self.chunks or not self.copying.acquire(blocking = False):
+            return None
+        try:
+            return self._copy(shard, local, views)
+        finally:
+            self.copying.release()
+
+    def finished(self, ticket):
+        if self.last is not None:
+            self.last = monotonic()
+        self.readers.remove(ticket)
+
+    def _copy(self, shard, local, views):
+        chunks = self.chunks
+        ids = self.offsets[shard] + local
+        groups, rows = np.divmod(ids, self.step)
+        for index, fields in enumerate(chunks):
+            at = np.flatnonzero(groups == index)
+            if at.size:
+                take = rows[at]
+                for view, field in zip(views, fields):
+                    view[at] = field[take]
+        return groups < len(chunks)
+
+    @property
+    def size(self):
+        return min(len(self.chunks) * self.step, self.total) * self.width
+
+    def next_chunk(self, used):
+        last = self.last
+        if last is None or _ram_holds or self.readers or monotonic() < max(self.retry, last + _RAM_IDLE):
+            return None
+        start = len(self.chunks) * self.step
+        count = min(self.step, self.total - start)
+        if count <= 0 or count * self.width + _RAM_HYSTERESIS > _ram_room(used, floor = self.watermark):
+            return None
+        return _RamFill(self, start, count, used, last)
+
+
+class _RamFill(threading.Thread):
+    def __init__(self, cache, start, count, used, last):
+        super().__init__(name = "unsloth-ple-fill", daemon = True)
+        self.owner = weakref.ref(cache)
+        self.start_row, self.count, self.used = start, count, used
+        self.last, self.fields = last, None
+        self.nbytes = count * cache.width
+
+    def run(self):
+        try:
+            self.fields = self._read()
+        except (MemoryError, OSError):
+            logger.warning("Could not warm disk PLE rows", exc_info = True)
+            if (cache := self.owner()) is not None:
+                cache.retry = monotonic() + _RAM_BACKOFF
+
+    def _read(self):
+        cache = self.owner()
+        if cache is None or self.last != cache.last:
+            return
+        start, count, width = self.start_row, self.count, cache.width
+        # malloc can retain gigabytes of discarded rows. Unmap each chunk on its last reader.
+        data = mmap.mmap(-1, self.nbytes, flags = mmap.MAP_PRIVATE)
+        fields, offset = [], 0
+        for field in cache.tables[0].fields:
+            fields.append(np.ndarray((count, field.row_bytes), np.uint8, buffer = data, offset = offset))
+            offset += count * field.row_bytes
+        done = 0
+        while done < count:
+            index = int(np.searchsorted(cache.ends, start + done, side = "right"))
+            row = start + done - int(cache.offsets[index])
+            table = cache.tables[index]
+            n = min(table.rows - row, count - done, (32 << 20) // width)
+            source, store = table.fields, table.store  # keep descriptors open without retaining resident prefixes
+            del cache, table
+            for field, buffer in zip(source, fields):
+                view = memoryview(buffer[done:done + n]).cast("B")
+                _pread_into(field.fd, view, field.offset + row * field.row_bytes, len(view))
+            done += n
+            cache = self.owner()
+            if cache is None or cache.last != self.last or monotonic() < cache.retry or _ram_room(self.used + done * width, (cache,), cache.watermark) < 0:
+                return
+        return fields
+
+    def publish(self, used):
+        cache = self.owner()
+        # A fill starts only once `retry` has passed, so a later one means the rows were given back meanwhile.
+        if (self.fields is not None and cache is not None and self.last == cache.last and monotonic() >= cache.retry
+                and cache.size == self.start_row * cache.width and _ram_room(used + self.nbytes, (cache,), cache.watermark) >= 0):
+            cache.chunks += (self.fields,)
+            if self.start_row + self.count == cache.total:
+                logger.info("PLE RAM cache holds all %d disk rows (%d MiB)", cache.total, cache.size >> 20)
+            return self.nbytes
+        return 0
+
+
+def _ram_room(used, caches = (), floor = 0):
+    try:
+        available = _available()
+        if _memory._pressure_level() >= _memory._PRESSURE_WARN:
+            # Releasing our mappings can clear the warning without reducing competing demand.
+            for cache in caches:
+                cache.watermark = max(cache.watermark, available + (1 << 30))
+                cache.pressured = True
+            return -used
+        for cache in caches:
+            cache.pressured = False
+        return min(_cache_room() - used - _TRANSIENT_RESERVE, available - max(floor, _TRANSIENT_RESERVE))
+    except (RuntimeError, AttributeError, KeyError, OSError):
+        return -used
+
+
+def _balance_ram(caches, pending = None, *, reserving = False):
+    # Leave room for the fixed row cache and bitmaps as well as prefill transients.
+    used = sum(cache.size + (256 << 20) for cache in caches)
+    if reserving:
+        used += _RAM_CHUNK  # a fill may still be writing its mapping
+    if pending is not None:
+        if pending.is_alive():
+            used += pending.nbytes
+        else:
+            used += pending.publish(used)
+            pending = None
+    room = _ram_room(used, caches if pending or any(c.chunks or c.pressured for c in caches) else ())
+    if room < 0:
+        for cache in reversed(caches):
+            if not cache.copying.acquire(blocking = reserving):
+                continue
+            before = cache.size
+            try:
+                while cache.chunks and room < 0:
+                    size = cache.size
+                    cache.chunks = cache.chunks[:-1]
+                    room += size - cache.size
+            finally:
+                cache.copying.release()
+            if before != cache.size:
+                logger.info("PLE RAM cache reduced from %d to %d MiB", before >> 20, cache.size >> 20)
+        return pending
+    if pending is not None or reserving:
+        return pending
+    for cache in caches:
+        try:
+            if (fill := cache.next_chunk(used)) is not None:
+                fill.start()
+                return fill
+        except (RuntimeError, MemoryError):
+            cache.retry = monotonic() + _RAM_BACKOFF
+
+
+def _yield_ram(caches, filling):
+    """Give every row back once macOS compresses, long before it reports pressure."""
+    floor = _available() + (1 << 30)
+    for cache in caches:
+        cache.retry = monotonic() + _RAM_BACKOFF
+        if cache.chunks or filling:
+            cache.watermark = max(cache.watermark, floor)
+            with cache.copying:
+                cache.chunks = ()
+
+
+def _reserve_ane_memory():
+    with _ram_lock:
+        if _ram_caches:
+            _balance_ram(list(_ram_caches), reserving = True)
+
+
+def _maintain_ram():
+    global _ram_worker
+    pending = None
+    since, before = monotonic(), _memory._squeezed_bytes()
+    while True:
+        now = _memory._squeezed_bytes()
+        squeezed = now - before >= _SQUEEZE
+        if squeezed or monotonic() - since >= 1:
+            since, before = monotonic(), now
+        with _ram_lock:
+            caches = list(_ram_caches)
+            if not caches and (pending is None or not pending.is_alive()):
+                _ram_worker = None
+                return
+            if squeezed:
+                _yield_ram(caches, pending is not None)
+            pending = _balance_ram(caches, pending)
+        del caches
+        if pending is None:
+            sleep(0.1)
+        else:
+            pending.join(0.1)
 
 
 def _plane_files(tables):
@@ -572,8 +963,12 @@ class DiskEmbedding(nn.Module):
                 for table, fd in zip(tables, fds):
                     table.fields[0].fd = fd
         object.__setattr__(self, "_cache", cache)
+        ram = _RamCache(tuple(tables)) if cache is not None else None
+        object.__setattr__(self, "_ram", ram)
         object.__setattr__(self, "_advised_decode", False)
+        object.__setattr__(self, "_tree_reader", None)
         object.__setattr__(self, "_planes", None)
+        object.__setattr__(self, "_plane_start", 0)
         object.__setattr__(self, "_plane_files", None if cache is None else _plane_files(tables))
         self.dims = dims
         self.normalize_zero = normalize_zero
@@ -634,16 +1029,38 @@ class DiskEmbedding(nn.Module):
             slot[3] = False
             raise
 
-        def fill():
+        def read(reader = None):
             ids = np.asarray(staged_ids)
             if ids.size and (ids.min() < 0 or ids.max() >= offsets[-1]):
                 raise IndexError("embedding index is outside the table")
             shard = np.searchsorted(offsets, ids, side = "right") - 1
+            if reader is not None:
+                return self._read_uncached(shard, ids - offsets[shard], slot[1], decode, reader)
             self._read(shard, ids - offsets[shard], slot[1], decode)
-            slot[3] = False
 
-        fill.abandon = lambda: slot.__setitem__(3, False)
-        lookup = self._shaped(values, x)
+        reader = self._tree_reader if decode and submitted is not None and _SERIAL_READS < x.size <= _MAPPED_READS else None
+        try:
+            lookup = self._shaped(values, x)
+            pending = read(reader) if reader is not None and not reader.disabled else None
+        except BaseException:
+            slot[3] = False
+            raise
+
+        def release(abandon):
+            nonlocal pending
+            try:
+                if pending is not None:
+                    collect, pending = pending, None
+                    collect(abandon)
+                elif not abandon:
+                    read()
+            finally:
+                slot[3] = False
+
+        def fill():
+            release(False)
+
+        fill.abandon = lambda: release(True)
         if self.quantization is not None:
             fill.lookup = lookup
         return lookup, fill
@@ -668,7 +1085,30 @@ class DiskEmbedding(nn.Module):
         for table, row in fresh:
             table.seen[row >> 3] |= 1 << (row & 7)
 
-    def _read_uncached(self, shard, local, views, decode = False):
+    def _read_uncached(self, shard, local, views, decode = False, reader = None):
+        ram = self._ram
+        if ram is None:
+            return self._read_rows(shard, local, views, decode, reader)
+        ticket = object()
+        ram.readers.add(ticket)
+        collect = None
+        try:
+            collect = self._read_rows(shard, local, views, decode, reader)
+        finally:
+            if collect is None:
+                ram.finished(ticket)
+        if collect is not None:
+            def finish(abandon):
+                try:
+                    collect(abandon)
+                finally:
+                    ram.finished(ticket)
+            return finish
+
+    def _read_rows(self, shard, local, views, decode, reader):
+        cached = self._ram.gather(shard, local, views) if self._ram is not None else None
+        if cached is not None and cached.all():
+            return None if reader is None else lambda abandon: None
         cache, ids = self._cache, self._offsets[shard] + local
         slots = ((ids.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(64 - cache.bits)).astype(np.int64)
         ends = np.cumsum([field.row_bytes for field in self._tables[0].fields]).tolist()
@@ -678,20 +1118,51 @@ class DiskEmbedding(nn.Module):
                 at, rows = np.flatnonzero(hit), cache.rows[slots[hit]]
                 for view, start, end in zip(views, [0] + ends, ends):
                     view[at] = rows[:, start:end]
+        if cached is not None:
+            hit |= cached
         miss = np.flatnonzero(~hit)
         shards, rows = shard[miss], local[miss]
+        if reader is not None:
+            if miss.size <= _SERIAL_READS or not reader.submit(
+                self._tables, np.column_stack((shards, rows)).astype(np.int64, copy = False)
+            ):
+                return None  # leave ordinary reads for the fill
+
+            def collect(abandon):
+                data = reader.receive(len(miss) * ends[-1])
+                if abandon:
+                    return
+                if data is None:
+                    return self._read_uncached(shard, local, views, decode)
+                batch = np.frombuffer(data, np.uint8).reshape(len(miss), ends[-1])
+                for view, start, end in zip(views, [0] + ends, ends):
+                    view[miss] = batch[:, start:end]
+                with cache.lock:
+                    cache.rows[slots[miss]] = batch
+                    cache.ids[slots[miss]] = ids[miss]
+            return collect
+        planes = decode and self._advised_decode and len(miss) > _SERIAL_READS
+        trial = None
         with cache.lock:
             warming = self._planes
+            plane_start = self._plane_start
             if miss.size and warming is None:
                 object.__setattr__(self, "_planes", _warm_planes(self._tables))
+            if decode and not self._advised_decode and _SERIAL_READS < miss.size <= min(_SMALL_ADVICE_ROWS, _ADVISED_READS):
+                planes, trial = cache.small_advice.choose()
         first = self._tables[int(shards[0])].fields if miss.size else ()
         # Warm planes are gathered here while the pool reads the codes: one pool job a row, not three.
-        here = (len(first) > 1 and warming is not None and not warming.is_alive()
+        settled = warming if warming is not None and not warming.is_alive() else None
+        here = (len(first) > 1 and settled is not None and settled.complete
+                and (not plane_start or shards.min() >= plane_start)
                 and _in_core(first[1].map, int(rows[0]), first[1].row_bytes))
         found = list(zip(miss.tolist(), shards.tolist(), rows.tolist()))
         limit = _MAPPED_READS if decode and self._advised_decode else _ADVISED_READS
-        planes = decode and self._advised_decode and len(found) > _SERIAL_READS
-        if 0 < len(found) <= limit and _advise_rows(self._tables, found, here, planes):
+        start = time.perf_counter() if trial is not None else None
+        if (not here and len(first) > 1 and len(found) > _STAGED_ROWS
+                and self._read_bulk(shards, rows, miss, views, settled)):
+            found = ()
+        elif 0 < len(found) <= limit and _advise_rows(self._tables, found, here, planes):
             for position, index, row in found:
                 for field, view in zip(self._tables[index].fields, views):
                     view[position] = field.map[row]
@@ -712,9 +1183,85 @@ class DiskEmbedding(nn.Module):
 
         read_ranges(jobs, gather if here else ())
         if miss.size:
+            elapsed = time.perf_counter() - start if start is not None else None
             with cache.lock:
+                if elapsed is not None:
+                    cache.small_advice.observe(trial, planes, elapsed)
                 cache.rows[slots[miss]] = np.concatenate([view[miss] for view in views], axis = 1)
                 cache.ids[slots[miss]] = ids[miss]
+
+    def _rewarm(self, start, settled):
+        with self._cache.lock:
+            if self._planes is settled or start < self._plane_start:
+                object.__setattr__(self, "_planes", _warm_planes(self._tables[start:]))
+                object.__setattr__(self, "_plane_start", start)
+            return self._planes
+
+    def _read_bulk(self, shards, rows, miss, views, settled):
+        # The sharded pipeline advises only requested ranges. Price a whole-plane scan separately.
+        fields = self._tables[0].fields[1:]
+        start = int(shards.min())
+        tables = self._tables[start:]
+        size = sum(t.rows - t.resident for t in tables) * sum(f.row_bytes for f in fields)
+        scan = size <= 2 * miss.size * len(fields) * mmap.PAGESIZE
+        spans = list(_by_shard(shards))
+        if len(spans) > _READ_THREADS:
+            gathered = self._pipeline_rows(spans, rows, miss, views)
+            if gathered and scan:
+                self._rewarm(start, settled)
+            return gathered
+        if not scan:
+            return False
+        warmer = self._rewarm(start, settled)
+        try:
+            for index, row in zip(shards.tolist(), rows.tolist()):
+                table = self._tables[index]
+                codes = table.fields[0]
+                span = _RADVISORY.pack(codes.offset + row * codes.row_bytes, codes.row_bytes)
+                fcntl.fcntl(table.cached_fd, _F_RDADVISE, span)
+        except OSError:
+            return False
+        warmer.join()
+        if not warmer.complete:
+            return False
+        for index, at in spans:
+            for field, view in zip(self._tables[index].fields, views):
+                view[miss[at]] = field.map[rows[at]]
+        return True
+
+    def _pipeline_rows(self, spans, rows, miss, views):
+        # Advise small nearby plane ranges together. Gather earlier shards while the SSD reads the next ones.
+        def gather(index, at):
+            for field, view in zip(self._tables[index].fields, views):
+                view[miss[at]] = field.map[rows[at]]
+
+        pool = _reader_pool()
+        reads = []
+        try:
+            for pos, (index, at) in enumerate(spans):
+                table = self._tables[index]
+                local = rows[at]
+                for i, field in enumerate(table.fields):
+                    offsets = field.offset + field.row_bytes * local
+                    last = offsets + field.row_bytes - 1
+                    page_gap = 4 if i else 1
+                    gaps = np.flatnonzero(offsets[1:] // mmap.PAGESIZE - last[:-1] // mmap.PAGESIZE > page_gap)
+                    starts = [int(offsets[0])] + offsets[gaps + 1].tolist()
+                    stops = last[gaps].tolist() + [int(last[-1])]
+                    fd = field.fd if i else table.cached_fd
+                    for start, end in zip(starts, stops):
+                        fcntl.fcntl(fd, _F_RDADVISE, _RADVISORY.pack(start, end - start + 1))
+                if pos >= _READ_THREADS:
+                    reads.append(pool.submit(gather, *spans[pos - _READ_THREADS]))
+            for index, at in spans[-_READ_THREADS:]:
+                gather(index, at)
+        except (OSError, struct.error):
+            return False
+        finally:
+            wait(reads)
+        for task in reads:
+            task.result()
+        return True
 
     def prefetch(self, ids):
         if self._cache is None:
@@ -741,13 +1288,14 @@ class DiskEmbedding(nn.Module):
         return ids, unique, inverse, buffers
 
     def prepared(self, held, ids):
-        """The lookup of ``ids`` (int64, on the host) from `prepare`'s ``held``, as `__call__` returns it; None for other ids."""
-        if held is None or held[0].size != ids.size or not np.array_equal(held[0], ids.reshape(-1)):
+        """Look up a matching prefix of the prepared rows. Prefill can leave the last token for sampling."""
+        flat = ids.reshape(-1)
+        if held is None or not np.array_equal(held[0][:ids.size], flat):
             return None
         _, unique, inverse, buffers = held
         values = self._dequantized([field.to_mx(buffer) for field, buffer in zip(self._tables[0].fields, buffers)])
-        if unique.size != ids.size or not np.array_equal(unique, held[0]):
-            values = values[mx.array(inverse.reshape(-1).astype(np.int32))]
+        if not np.array_equal(unique, flat):
+            values = values[mx.array(inverse.reshape(-1)[:ids.size].astype(np.int32))]
         return self._shaped(values, ids)
 
     def _lookup(self, unique):
@@ -836,7 +1384,8 @@ def _checkpoint_name(store, name):
             alternate = f"{name[:stacked.start()]}.experts.{projection}.{stacked[2]}"
             if alternate in store.specs:
                 return alternate
-    return None
+    alternate = name.replace(".ffn.experts.fc", ".mlp.switch_mlp.w")  # omlx's Mistral 5
+    return alternate if alternate in store.specs else None
 
 
 def _quantization_of(module):
@@ -845,13 +1394,15 @@ def _quantization_of(module):
     return (module.group_size, module.bits, module.mode)
 
 
-def _checkpoint_tensor(store, parameter, expected):
-    """``(name, None)`` when the checkpoint stores ``parameter`` as the model holds it, else ``(None, reason)``."""
+def _checkpoint_tensor(store, parameter, expected, converted = False):
+    """``(name, None)`` when the checkpoint stores ``parameter`` as the model holds it (``converted``: in any float dtype), else ``(None, reason)``."""
     name = _checkpoint_name(store, parameter)
     if name is None:
         return None, f"the checkpoint has no tensor for {parameter}"
     _, dtype, shape, _ = store.specs[name]
-    if dtype not in _DTYPES or shape != tuple(expected.shape) or _DTYPES[dtype][1] != expected.dtype:
+    same = dtype in _DTYPES and (_DTYPES[dtype][1] == expected.dtype or converted and all(
+        mx.issubdtype(kind, mx.floating) for kind in (_DTYPES[dtype][1], expected.dtype)))
+    if not same or shape != tuple(expected.shape):
         return None, (
             f"{name} is {dtype} {list(shape)} in the checkpoint, "
             f"{expected.dtype} {list(expected.shape)} in the model"
@@ -871,7 +1422,7 @@ def _cast_rule(model, cast_dtype):
     return cast_for
 
 
-def _table_fields(store, module, path, cast_for):
+def _table_fields(store, module, path, cast_for, converted = False):
     """The checkpoint names and casts of ``module``'s tensors, or the reason they cannot be read."""
     fields = ["weight"]
     if _quantization_of(module) is not None:
@@ -879,7 +1430,7 @@ def _table_fields(store, module, path, cast_for):
     names, casts = {}, {}
     for field in fields:
         parameter = f"{path}.{field}"
-        name, reason = _checkpoint_tensor(store, parameter, module[field])
+        name, reason = _checkpoint_tensor(store, parameter, module[field], converted)
         if reason is not None:
             return None, reason
         names[field] = name
@@ -887,7 +1438,7 @@ def _table_fields(store, module, path, cast_for):
     return (names, casts), None
 
 
-def _ple_parts(store, path, module, cast_for):
+def _ple_parts(store, path, module, cast_for, converted = False):
     """``[(part, (names, casts))]`` and the quantization of a PLE table, or why it stays in memory."""
     if type(module).__name__ == "ShardedEmbedding":
         parts = [(f"{path}.shards.{i}", shard) for i, shard in enumerate(module.shards)]
@@ -898,7 +1449,7 @@ def _ple_parts(store, path, module, cast_for):
         return None, None, "its shards are quantized differently"
     found = []
     for part_path, part in parts:
-        fields, reason = _table_fields(store, part, part_path, cast_for)
+        fields, reason = _table_fields(store, part, part_path, cast_for, converted)
         if reason is not None:
             return None, None, reason
         found.append((part, fields))
@@ -920,21 +1471,21 @@ def _warm_planes(tables):
                 while offset < end:
                     got = os.preadv(fd, [buffer[:min(len(buffer), end - offset)]], offset)
                     if got <= 0:
-                        break
+                        return
                     offset += got
+            threading.current_thread().complete = True
         except OSError:
             pass
 
     thread = threading.Thread(target = run, args = ({table.store for table in tables},), name = "unsloth-ple-planes", daemon = True)
+    thread.complete = False
     if spans:
         thread.start()
     return thread
 
 
 def offload_ple(model, model_dir, fraction, *, cast_dtype = None):
-    """Replace every PLE table of model with one read from model_dir's shards, keeping the first 1-fraction of rows
-    resident; must run before anything evaluates them; cast_dtype is the load's float cast, applied to offloaded
-    float tensors too; returns {tables, on_disk_bytes, resident_bytes, skipped}."""
+    """Must run before anything evaluates the tables; keeps the first 1 - fraction of rows resident."""
     cast_for = _cast_rule(model, cast_dtype)
     store = CheckpointTensors(model_dir)
     report = {"tables": 0, "on_disk_bytes": 0, "resident_bytes": 0, "skipped": []}
@@ -954,6 +1505,8 @@ def offload_ple(model, model_dir, fraction, *, cast_dtype = None):
             object.__setattr__(replacement, "_planes", _warm_planes(tables))
         elif _stages_lookups(module) and not any(table.resident for table in tables):
             object.__setattr__(replacement, "_advised_decode", _prefers_advised(tables))
+            if replacement._advised_decode and quantization is not None:
+                object.__setattr__(replacement, "_tree_reader", _RowReader())
         _replace_module(model, path, replacement)
         on_disk, resident = replacement.offload_bytes()
         report["tables"] += 1
@@ -975,6 +1528,8 @@ def _replace_module(model, path, replacement):
 _PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 # DeepSeek's reference names for them, which DeepSeek V4.1 checkpoints keep.
 _REFERENCE_NAMES = {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"}
+# Mistral 5's experts have no gate.
+_PACKED_PROJECTIONS = ("fc1", "fc2")
 # DeepSeek V4.1's also takes each route's weight into its activation.
 _SWITCH_GLUS = ("SwitchGLU", "DeepseekV41SwitchGLU")
 _EXPERT_FIELDS = ("weight", "scales", "biases", "bias")
@@ -1062,8 +1617,7 @@ _engram_steps = threading.local()
 
 
 class _SteppedEngram:
-    """DeepSeek V4.1's model runs a block's Engram over the whole call, before the block; its output rows depend on the
-    call's row count (mlx 0.33.0), so where the blocks step it steps with them."""
+    """Engram output depends on the call's row count (mlx 0.33.0), so it steps where the blocks step."""
 
     def __call__(self, x, hash_ids, token_mask = None):
         step = super().__call__
@@ -1090,8 +1644,7 @@ class _EngramSteps:
 _STEPPED_CLASSES = {}
 
 
-# Wider-than-prefill calls step on its cache. Entries: token axes; masks (causal, 'array' for array
-# caches, or a (layer, arguments) function, None if not causal); optional stepping class.
+# Entries: token axes; allowed masks or a (layer, arguments) function; optional stepping class.
 _WIDE_LAYERS = {
     "mlx_vlm.models.deepseek_v41.language.DeepseekV41Block": (
         {"h": 1, "pre_mix": 1, "image_mask": 1}, (None,), _DeepseekV41Steps),
@@ -1115,6 +1668,10 @@ _WIDE_LAYERS = {
     },
 }
 _table_reader_pool = None
+
+
+def _projections_of(glu):
+    return _PACKED_PROJECTIONS if type(glu).__name__ == "PackedExperts" else _PROJECTIONS
 
 
 def _runs(field, experts):
@@ -1174,10 +1731,13 @@ def slot_class(base):
 
 def _slot_projection(projection, arrays, full_experts):
     slot = copy.copy(projection)
-    slot.__class__ = slot_class(type(projection))
+    if type(projection).__name__ == "QuantizedSwitchLinear":
+        slot.__class__ = slot_class(type(projection))
     for name, array in arrays.items():
         slot[name] = array
     slot.full_experts = full_experts
+    if getattr(slot, "parts", 1) > 1:
+        slot.count = slot["weight"].shape[0] // slot.parts
     return slot
 
 
@@ -1188,7 +1748,7 @@ class _ExpertSlots:
         self.fields = fields  # [(projection, name, _Field)]
         self.capacity = capacity
         self.arrays = {
-            (projection, name): mx.zeros((capacity, *field.shape), dtype = field.cast or field.dtype)
+            (projection, name): mx.zeros((capacity * field.parts, *field.shape[:-1], field.shape[-1] // field.parts), dtype = field.cast or field.dtype)
             for projection, name, field in fields
         }
         self.map = mx.zeros((experts,), dtype = mx.int32)  # expert -> slot, valid while resident
@@ -1220,11 +1780,16 @@ class _ExpertSlots:
         slots = self._reserve(missing.size, experts)
         if self.views is not None:
             self._settle_readers()
+            split = {i: np.empty((missing.size, field.row_bytes), dtype = np.uint8) for i, (_, _, field) in enumerate(self.fields) if field.parts > 1}
             read_ranges([
-                (*field.location(expert), view[slot * field.row_bytes:(slot + 1) * field.row_bytes])
-                for (_, _, field), view in zip(self.fields, self.views)
-                for expert, slot in zip(missing.tolist(), slots.tolist())
+                (*field.location(expert), memoryview(split[i][at]) if i in split else view[slot * field.row_bytes:(slot + 1) * field.row_bytes])
+                for i, ((_, _, field), view) in enumerate(zip(self.fields, self.views))
+                for at, (expert, slot) in enumerate(zip(missing.tolist(), slots.tolist()))
             ])
+            for i, rows in split.items():
+                field = self.fields[i][2]
+                rows = field.split(rows)
+                np.frombuffer(self.views[i], dtype = np.uint8).reshape(field.parts, self.capacity, *rows.shape[2:])[:, slots] = rows
         else:
             buffers = [np.empty((missing.size, field.row_bytes), dtype = np.uint8) for _, _, field in self.fields]
             read_ranges([
@@ -1234,7 +1799,9 @@ class _ExpertSlots:
             ])
             at = mx.array(slots.astype(np.int32))
             for (projection, name, field), buffer in zip(self.fields, buffers):
-                self.arrays[projection, name][at] = field.to_mx(buffer)
+                rows = field.to_mx(buffer)
+                for part, rows in enumerate(field.split(rows) if field.parts > 1 else [rows]):
+                    self.arrays[projection, name][at + part * self.capacity] = rows
         self.slot_of[missing] = slots
         self.expert_of[slots] = missing
         # Rebuilt from the host copy, not scattered: a lazy update would tie the next call to this thread's stream.
@@ -1282,8 +1849,6 @@ class _GLUPart:
 
 
 class OffloadSwitchGLU(nn.Module):
-    """Stand-in for a SwitchGLU of quantized checkpoint experts: reads routed experts into slots and
-    runs a copy of the original module; over capacity, expert by expert, once per position."""
 
     def __init__(self, glu, slots, experts):
         super().__init__()
@@ -1457,8 +2022,7 @@ class OffloadSwitchGLU(nn.Module):
         return tuple(mx.concatenate(column)[inverse] for column in zip(*outputs))
 
     def _gather_run(self, rows, compute, sort, weights = None):
-        """One route per row, as stock; sort keeps each on gather_qmm_rhs, sorted and padded to the
-        slot table's minimum; with weights ([..., top_k]), sources and compute get routes."""
+        """Sorted calls are padded to the slot table's minimum so each stays on gather_qmm_rhs."""
         slots = self._slots
         floor = max(16, 4 * slots.capacity)
 
@@ -1486,8 +2050,7 @@ class OffloadSwitchGLU(nn.Module):
         return run
 
     def _block_run(self, glu, rows, dtype):
-        """Chunks run as mlx-vlm decode blocks: each token's routes form a position, padded by
-        repeating one to at least two per block, since a route's result ignores other positions."""
+        """Repeating a route as padding is safe: a route's result ignores other positions."""
         slots = self._slots
         from mlx_vlm.models.linear import DECODE_BLOCK_SIZE
 
@@ -1565,12 +2128,60 @@ class OffloadSwitchGLU(nn.Module):
         """The slot table's expert projections, then any full or read-ahead table's: calls run on them, outside the module tree."""
         full, ahead = self._full, self._ahead   # each read once: another thread may consume them
         tables = (self._glu, full, ahead and ahead[1])
-        return [getattr(glu, name) for glu in tables if glu is not None for name in _PROJECTIONS]
+        return [getattr(glu, name) for glu in tables if glu is not None for name in _projections_of(glu)]
 
     def offload_bytes(self):
         """``(on disk, resident)`` bytes of the experts this stands in for."""
         slots = self._slots
         return self.experts * slots.expert_bytes, sum(array.nbytes for array in slots.arrays.values())
+
+
+class OffloadPackedExperts(OffloadSwitchGLU):
+    """The same for Mistral 5's ``PackedExperts``, which weighs and sums each token's routes itself."""
+
+    def weighted(self, x, indices, weights):
+        glu, slots = self._stock(), self._slots
+        routes, experts = self._routes(indices)
+        sort = routes.size >= _SORT_ROUTES and x.shape[1] > 8  # as the stock call sorts
+        if not sort and experts.size <= slots.capacity:
+            slots.ensure(routes, experts)
+            out = glu.weighted(x, slots.slot_indices(indices), weights)
+            slots.read_by(out)
+            return out
+        rows = x.reshape(-1, x.shape[-1])
+        token = np.arange(routes.size) // indices.shape[-1]
+        (routed,) = self._by_expert(token, routes, self._packed_run(glu, rows, routes.size, sort))
+        if glu.parts > 1:
+            from mlx_vlm.models.mistral5.language import reduce_experts
+
+            return reduce_experts(mx.contiguous(mx.moveaxis(routed, 1, 0)), weights)
+        return (routed.reshape(*weights.shape, -1) * weights[..., None]).sum(axis = -2).astype(routed.dtype)
+
+    def _sorts(self, linear, dtype, routes):
+        """mlx-vlm's and MLX's sorted kernels agree bit for bit; other sorted calls match the unsorted gather."""
+        custom = type(linear).__name__ in ("ExpertLinear", "PartitionedDown") and linear.mode == "mxfp4" and dtype == mx.bfloat16
+        width = linear["weight"].shape[-1] * 32 // linear.bits
+        return custom and (width >= 1024 or routes < self.experts) or _picks_rhs(1, routes, self.experts)
+
+    def _packed_run(self, glu, rows, routes, sort):
+        slots = self._slots
+        down = glu.fc2.partials if glu.parts > 1 else glu.fc2.gather
+        up_sorts, down_sorts = (sort and self._sorts(linear, rows.dtype, routes) for linear in (glu.fc1, glu.fc2))
+
+        def run(chunk, source):
+            count = chunk.size
+            if (up_sorts or down_sorts) and count < (floor := max(16, 4 * slots.capacity)):  # where MLX's sorted kernel starts
+                chunk, source = (np.pad(a, (0, floor - count), mode = "edge") for a in (chunk, source))
+            index = slots.slot_of[chunk]
+            order = np.argsort(index, kind = "stable")
+            index = mx.array(index[order].astype(np.uint32))
+            x = mx.expand_dims(rows[mx.array(source[order].astype(np.int32))], -2)
+            hidden = glu.activation(glu.fc1(x, index, sorted_indices = up_sorts))
+            out = down(hidden, index, down_sorts)
+            out = mx.moveaxis(out, 0, 1) if glu.parts > 1 else out
+            return (out.squeeze(-2)[mx.array(np.argsort(order)[:count].astype(np.int32))],)
+
+        return run
 
 
 def _token_slice(value, axis, start, end):
@@ -1598,8 +2209,6 @@ def _is_cache_mask(mask, built):
 
 
 class _WideLayer:
-    """Mixed into a _WIDE_LAYERS layer of an offloaded stack: a call wider than _PREFILL_STEP runs
-    as steps on its cache, reading all experts once per call; decode slots left alone."""
 
     def __call__(self, *args, **kwargs):
         axes = self._wide_axes
@@ -1746,12 +2355,16 @@ def _decode_block(glu, x):
 
 
 def expert_sites(model):
-    """``(path, module)`` of every ``SwitchGLU`` of quantized experts in ``model``."""
+    """``(path, module)`` of every ``SwitchGLU`` of quantized experts, and ``PackedExperts``, in ``model``."""
     for path, module in model.named_modules():
-        if type(module).__name__ in _SWITCH_GLUS and all(
+        if type(module).__name__ == "PackedExperts" or (type(module).__name__ in _SWITCH_GLUS and all(
             type(getattr(module, name, None)).__name__ == "QuantizedSwitchLinear" for name in _PROJECTIONS
-        ):
+        )):
             yield path, module
+
+
+def _expert_count(glu):
+    return getattr(glu, _projections_of(glu)[0])["weight"].shape[0]
 
 
 def _top_k(model, path):
@@ -1760,7 +2373,7 @@ def _top_k(model, path):
         parent = parent[int(key)] if isinstance(parent, list) else parent[key]
     # On the MoE block, or on its router (GLM-5, DeepSeek V4).
     for holder in (parent, getattr(parent, "gate", None)):
-        for name in ("top_k", "num_experts_per_tok", "n_activated_experts", "experts_per_token"):
+        for name in ("top_k", "topk", "num_experts_per_tok", "n_activated_experts", "experts_per_token"):
             value = getattr(holder, name, None)
             if isinstance(value, int):
                 return value
@@ -1794,26 +2407,32 @@ def _expert_fields(model, store, path, glu, cast_for):
     if top_k is None:
         return None, None, "its routing top-k is unknown"
     fields = []
-    for projection in _PROJECTIONS:
+    for projection in _projections_of(glu):
         linear = getattr(glu, projection)
+        parts = getattr(linear, "parts", 1)
         if getattr(linear, "global_scale", None) is not None:
             return None, None, "its experts have global scales"
         for name in _EXPERT_FIELDS:
             if linear.get(name) is None:
                 continue
             parameter = f"{path}.{projection}.{name}"
-            tensor, reason = _checkpoint_tensor(store, parameter, linear[name])
+            expected = linear[name]
+            if parts > 1:
+                stacked, *inner, width = expected.shape
+                expected = types.SimpleNamespace(shape = (stacked // parts, *inner, width * parts), dtype = expected.dtype)
+            tensor, reason = _checkpoint_tensor(store, parameter, expected)
             if reason is not None:
                 tensor, reason = _expert_tensors(store, path, projection, name, linear[name]) or (tensor, reason)
             if reason is not None:
                 return None, None, reason
-            fields.append((projection, name, _Field(store, name, tensor, cast_for(parameter, linear[name].dtype))))
+            field = _Field(store, name, tensor, cast_for(parameter, linear[name].dtype))
+            field.parts = parts
+            fields.append((projection, name, field))
     return fields, top_k, None
 
 
 def offloadable(model, model_dir, *, cast_dtype = None):
-    """What offload_ple and offload_experts could take from the unevaluated model at the load's cast: bytes, experts
-    kept at full offload, and ple / experts, None or why not."""
+    """Needs the unevaluated model; `ple` / `experts` are None when offloadable, else the reason why not."""
     cast_for = _cast_rule(model, cast_dtype)
     store = CheckpointTensors(model_dir)
     loaded = lambda array, cast: array.size * (cast or array.dtype).size
@@ -1831,7 +2450,7 @@ def offloadable(model, model_dir, *, cast_dtype = None):
         found["ple_bytes"] += sum(loaded(part[field], casts[field]) for part, (names, casts) in parts for field in names)
     for path, glu in expert_sites(model):
         fields, top_k, reason = _expert_fields(model, store, path, glu, cast_for)
-        experts = glu.up_proj["weight"].shape[0]
+        experts = _expert_count(glu)
         if reason is None and max(8, top_k) >= experts:
             reason = f"its {experts} experts per layer all stay resident"
         if reason is not None:
@@ -1854,7 +2473,7 @@ def offload_experts(model, model_dir, fraction, *, cast_dtype = None):
     report = {"layers": 0, "on_disk_bytes": 0, "resident_bytes": 0, "skipped": []}
     replaced = {}
     for path, glu in list(expert_sites(model)):
-        experts = glu.up_proj["weight"].shape[0]
+        experts = _expert_count(glu)
         fields, top_k, reason = _expert_fields(model, store, path, glu, cast_for)
         if reason is not None:
             report["skipped"].append((path, reason))
@@ -1865,11 +2484,11 @@ def offload_experts(model, model_dir, fraction, *, cast_dtype = None):
             continue
         slots = _ExpertSlots(fields, experts, capacity, _SCORE_DECAYS.get(type(glu).__name__, (_SCORE_DECAY, _SCORE_DECAY_EVERY)))
         stock = copy.copy(glu)
-        for projection in _PROJECTIONS:
+        for projection in _projections_of(glu):
             arrays = {name: slots.arrays[p, name] for p, name, _ in fields if p == projection}
             setattr(stock, projection, _slot_projection(getattr(glu, projection), arrays, experts))
         slots.store = store
-        replacement = OffloadSwitchGLU(stock, slots, experts)
+        replacement = (OffloadPackedExperts if type(glu).__name__ == "PackedExperts" else OffloadSwitchGLU)(stock, slots, experts)
         replacement.train(glu.training)
         _replace_module(model, path, replacement)
         replaced[path] = replacement
@@ -1885,7 +2504,7 @@ OFFLOAD_CONTEXT_STEP = 256
 _PLE_TENSOR = re.compile(r"\.embed_tokens_per_layer\.|\.ngram_embedding\.(?:shards\.|shard_)?\d+\.")
 # Tables mlx-vlm always reads row by row from the checkpoint, never resident: DeepSeek V4.1's Engram.
 _MAPPED_TENSORS = (".engram.embed.",)
-_EXPERT_TENSOR = re.compile(r"\.(?:switch_mlp|experts)\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.(weight|scales|biases|bias|global_scale)$")
+_EXPERT_TENSOR = re.compile(r"\.(?:switch_mlp|experts)\.(gate_proj|up_proj|down_proj|w1|w2|w3|fc1|fc2)\.(weight|scales|biases|bias|global_scale)$")
 _EXPERT_APART = re.compile(r"\.experts\.(\d+)\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.(weight|scales|biases|bias|global_scale)$")
 _FLOAT_BYTES = {"F16": 2, "BF16": 2, "F32": 4, "F64": 8}
 _NESTED_CONFIGS = ("text_config", "thinker_config", "language_config", "llm_config")
@@ -1903,8 +2522,12 @@ _TRANSIENT_RESERVE = 2 << 30
 
 def _text_config(model_dir):
     """The first config, breadth first through the nested text configs, that sizes the decoder."""
-    with open(os.path.join(model_dir, "config.json")) as stream:
-        config = json.load(stream)
+    from .loader import _mistral5_params_config
+
+    config = _mistral5_params_config(model_dir)
+    if not config:
+        with open(os.path.join(model_dir, "config.json")) as stream:
+            config = json.load(stream)
     queue = [config]
     while queue:
         current = queue.pop(0)
@@ -1930,10 +2553,9 @@ def _tensors(model_dir, dtype_bytes):
 
 
 def offload_inventory(model_dir, dtype_bytes = None):
-    """offloadable's sizes plus total_bytes, from the safetensors headers alone (floats at dtype_bytes each), to price a
-    load first; may count experts a loaded model keeps, never an MTP head's."""
+    """May count experts a loaded model keeps, never an MTP head's."""
     total = ple = 0
-    layers = {}  # prefix -> [bytes, experts, quantized projections, global scales]
+    layers = {}  # prefix -> [bytes, experts, quantized projections, global scales, projections]
     tensors = list(_tensors(model_dir, dtype_bytes))
     fp8_widened_at_load = tuple(n[: -len("weight_scale")] + "shard_" for n, _, _ in tensors
                                 if n.endswith(".ngram_embedding.weight_scale"))
@@ -1949,19 +2571,23 @@ def offload_inventory(model_dir, dtype_bytes = None):
         match = _EXPERT_TENSOR.search(name)
         apart = None if match is not None else _EXPERT_APART.search(name)
         if match is not None or apart is not None:
-            layer = layers.setdefault(name[:(match or apart).start()], [0, 0, set(), False])
+            layer = layers.setdefault(name[:(match or apart).start()], [0, 0, set(), False, set()])
             layer[0] += size
             projection, field = match.groups() if match is not None else apart.groups()[1:]
             if match is not None and field == "weight":
                 layer[1] = shape[0]
             if apart is not None:
                 layer[1] = max(layer[1], int(apart.group(1)) + 1)
+            layer[4].add(projection)
             if field == "scales":
                 layer[2].add(projection)
             layer[3] |= field == "global_scale"
     config = _text_config(model_dir)
-    top_k = next((config[key] for key in _TOP_K if isinstance(config.get(key), int)), None)
-    quantized = [layer[:2] for layer in layers.values() if len(layer[2]) == 3 and layer[1] and not layer[3]]
+    holders = (config, config.get("moe") or {})
+    top_k = next((holder[key] for holder in holders for key in _TOP_K if isinstance(holder.get(key), int)), None)
+    # Three projections an expert, or Mistral 5's two under omlx's or mlx-vlm's names.
+    complete = lambda scaled, stored: len(scaled) == 3 or (scaled == stored and scaled in ({"w1", "w2"}, {"fc1", "fc2"}))
+    quantized = [layer[:2] for layer in layers.values() if complete(layer[2], layer[4]) and layer[1] and not layer[3]]
     experts = sum(size for size, _ in quantized)
     floor = sum(size * min(count, max(8, top_k or 0)) // count for size, count in quantized)
     if not layers:
@@ -2009,11 +2635,13 @@ def offload_footprint(inventory, ple, experts):
 
 
 def context_bytes(model_dir, tokens, prefill_step = PREFILL_STEPS[0], dtype_bytes = 2):
-    """Context bytes from config: attention KV cache doubled (with transients), prefill logits, a
-    reserve; fitted above Qwen3.8-Flash-Next's peaks (13.7 GiB over weights at 262K tokens)."""
+    """Doubles the KV cache for transients; fitted above Qwen3.8-Flash-Next's peaks."""
     config = _text_config(model_dir)
     layers = config.get("num_hidden_layers", 0)
     types = config.get("layer_types")
+    pattern = config.get("hybrid_layer_pattern")
+    if not types and isinstance(pattern, str):  # Mistral 5: M is linear, * is full; MiMo's pattern is a list.
+        types = ["linear_attention" if mixer == "M" else "full_attention" for mixer in re.findall(r"[M*]", pattern)]
     if not types:
         interval = config.get("full_attention_interval")
         types = ["full_attention" if not interval or (i + 1) % interval == 0 else "linear_attention" for i in range(layers)]
@@ -2023,7 +2651,10 @@ def context_bytes(model_dir, tokens, prefill_step = PREFILL_STEPS[0], dtype_byte
         raise ValueError("Unsloth: this model's config does not size its attention, so its context cannot be priced.")
     window = config.get("sliding_window") or tokens
     held = sum(tokens if kind == "full_attention" else min(tokens, window) for kind in types if "attention" in kind and kind != "linear_attention")
-    return 2 * 2 * heads * head_dim * dtype_bytes * held + 4 * prefill_step * config.get("vocab_size", 0) + _TRANSIENT_RESERVE
+    index_dim = 0
+    if isinstance(pattern, str):  # Mistral 5 also caches its sparse attention's index keys.
+        index_dim = config.get("index_head_dim") or config["dsa"]["head_dim"]
+    return 2 * (2 * heads * head_dim + index_dim) * dtype_bytes * held + 4 * prefill_step * config.get("vocab_size", 0) + _TRANSIENT_RESERVE
 
 
 def _largest_context(cost, limit, low, high):
@@ -2074,9 +2705,6 @@ def plan_offload(
     prefill_step = None,
     offload = "auto",
 ):
-    """Context gets at most half of leftover budget less SAFETY_MARGIN, more only to hit minimum; least offload that
-    fits (none, PLE, experts); experts only if _OFFLOAD_CONTEXT tokens do not fit; re-read per prefill step, so
-    fewest offloaded bytes per prompt token; non-auto parts kept; None if none fit."""
     offload = offload_setting(offload)
     ple_offload, expert_offload = offload["ple"], offload["experts"]
     ple_bytes = inventory["ple_bytes"] if inventory["ple"] is None else 0

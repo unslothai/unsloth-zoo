@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import hashlib
 import importlib.util
@@ -44,6 +31,11 @@ _bs = _load("block_swap_adapter_save_under_test", "block_swap.py")
 def _patched_peft():
     saved = [(m, m.get_peft_model_state_dict) for n, m in list(sys.modules.items())
              if (n == "peft" or n.startswith("peft.")) and hasattr(m, "get_peft_model_state_dict")]
+    # An earlier test file may have left peft wrapped; the once-only patch would then keep that wrapper.
+    for m, f in saved:
+        while getattr(f, "_unsloth_block_swap", False):
+            f = f.__wrapped__
+        m.get_peft_model_state_dict = f
     _bs._patch_peft_adapter_save()
     yield
     for m, f in saved:

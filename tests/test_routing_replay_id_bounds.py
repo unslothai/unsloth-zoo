@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Routing replay: capture ids outside the router's experts and pad == eos histories. CPU only."""
 
 import os
 from types import SimpleNamespace
@@ -48,7 +33,6 @@ def _record(ids, routes, dtype = None):
 
 
 def _hook(replay_rows):
-    # Four experts, natural top-2 [0, 1].
     rr._STATE.current = replay_rows
     rr._STATE.in_forward = True
     logits = torch.tensor([[4.0, 3.0, 2.0, 1.0]] * replay_rows.shape[0])
@@ -88,7 +72,6 @@ def test_wide_capture_id_does_not_wrap_onto_a_real_expert(replay):
 
 
 def test_eos_inside_recorded_history_is_not_borrowed(replay):
-    # pad == eos: a fully attended [10, 20, 30] is another prefix than the recorded [10, EOS, 20, 30].
     rr._STATE.pad_token_id = EOS
     _record([10, EOS, 20, 30], [[0, 1], [1, 2], [2, 3]])
     ids = torch.tensor([[10, 20, 30]])
@@ -101,7 +84,7 @@ def test_eos_inside_recorded_history_is_not_borrowed(replay):
 
 
 def test_leading_eos_of_recorded_history_is_not_borrowed(replay):
-    # pad == eos: the recorded routes of 10, 20, 30 saw the leading eos.
+    # pad == eos: the recorded routes saw the leading eos.
     rr._STATE.pad_token_id = EOS
     _record([EOS, 10, 20, 30], [[0, 1], [1, 2], [2, 3]])
     ids = torch.tensor([[10, 20, 30]])
@@ -111,7 +94,7 @@ def test_leading_eos_of_recorded_history_is_not_borrowed(replay):
     own = torch.tensor([[EOS, 10, 20, 30]])
     out = rr._build_replay(own, None, torch.ones_like(own))
     assert out[:3, 0].tolist() == [[0, 1], [1, 2], [2, 3]]
-    # Left padding outside the mask: the trainer never attends it.
+    # Left padding outside the mask is never attended.
     padded = torch.tensor([[EOS, 10, 20, 30]])
     out = rr._build_replay(padded, None, torch.tensor([[0, 1, 1, 1]]))
     assert out is None or bool((out < 0).all())

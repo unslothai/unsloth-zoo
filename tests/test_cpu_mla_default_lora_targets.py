@@ -1,19 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import pytest
 import torch
 
 
@@ -79,6 +67,19 @@ def test_default_targets_with_blockers_and_layer_filters():
         if "layers_to_transform" in kwargs:
             assert {n.split("layers.")[1].split(".")[0] for n, _ in model.named_parameters() if ".lora_A." in n} \
                 == {str(kwargs["layers_to_transform"])}, kwargs
+
+
+def test_default_targets_keep_dense_mlp_with_unsloths_peft_patch():
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    conversion = pytest.importorskip("peft.utils.transformers_weight_conversion")
+    convert = getattr(conversion, "convert_peft_config_for_transformers", None)
+    if not getattr(convert, "_unsloth_keeps_linear_targets", False):
+        pytest.skip("needs unsloth's PEFT MoE patch")
+    for kwargs in (dict(lora_dropout = 0.05), dict(use_dora = True), dict(layers_to_transform = 0)):
+        model = FastCPUModel.get_peft_model(_mla_model(), r = 4, use_gradient_checkpointing = False, **kwargs)
+        dense = {n.split(".lora_A")[0].rsplit(".", 1)[-1] for n, _ in model.named_parameters()
+                 if ".lora_A." in n and "layers.0.mlp." in n}
+        assert dense == {"gate_proj", "up_proj", "down_proj"}, (kwargs, dense)
 
 
 def test_default_targets_reach_replicated_layers():

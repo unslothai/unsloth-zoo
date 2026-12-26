@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Per-part message templates (Inkling, Muse Glimmer): the response marker must open reasoning and tool-call parts too."""
 
@@ -22,7 +9,6 @@ from unsloth_zoo.dataset_utils import get_chat_template_parts, train_on_response
 
 
 def _tokenizer(specials):
-    # Byte-level BPE without merges: offline, and every character keeps its own offsets.
     from tokenizers import Tokenizer, decoders, pre_tokenizers
     from tokenizers.models import BPE
     from transformers import PreTrainedTokenizerFast
@@ -115,6 +101,21 @@ def test_reasoning_and_tool_call_parts_are_trained(template, specials, header):
     trained, masked = _trained(tok, ins, res)
     assert trained("lookupfn") and trained("REASONTWO") and trained("ANSWERONE") and trained("ANSWERTWO")
     assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
+
+
+def test_native_renderer_without_jinja():
+    tok = _tokenizer(["<|user|>", "<|assistant|>", "<|end|>"])
+    tok.eos_token = "<|end|>"
+
+    def render(messages, tokenize, add_generation_prompt = False, **kwargs):
+        text = "".join(f"<|{m['role']}|>{m['content']}<|end|>" for m in messages)
+        return text + ("<|assistant|>" if add_generation_prompt else "")
+
+    tok.apply_chat_template = render
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True)
+    ids = tok("<|user|>question<|end|><|assistant|>answer<|end|>", add_special_tokens = False).input_ids
+    kept = [i for i in fn({"input_ids": [ids]})["labels"][0] if i != -100]
+    assert tok.decode(kept) == "answer<|end|>"
 
 
 def test_message_tool_typed_in_an_answer_is_trained():
@@ -850,6 +851,92 @@ def test_whitespace_only_shortening_does_not_recurse():
     fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
     trained = tok.decode([i for i, label in zip(ids, fn({"input_ids": [ids]})["labels"][0]) if label != -100])
     assert "LAST" in trained and "Q" not in trained, trained
+
+
+def _auto_loss(tok, messages, **kwargs):
+    text = tok.apply_chat_template(messages, tokenize = False, add_generation_prompt = False)
+    ids = tok(text, add_special_tokens = False).input_ids
+    mask = train_on_responses_only(None, tokenizer = tok, return_function = True, **kwargs)
+    labels = mask({"input_ids": [ids]})["labels"][0]
+    return tok.decode([i for i in labels if i != -100])
+
+
+def test_marker_with_fused_initial_prefix():
+    from tokenizers import Tokenizer, models, normalizers
+    from transformers import PreTrainedTokenizerFast
+
+    pieces = list(dict.fromkeys("User:Assistant:QANSWER\n_")) + ["_A", "_U", "_ "]
+    backend = Tokenizer(models.BPE({c: i for i, c in enumerate(pieces + [" "])}, [("_", c) for c in "AU "]))
+    backend.normalizer = normalizers.Prepend("_")
+    tok = PreTrainedTokenizerFast(tokenizer_object = backend)
+    tok.chat_template = (
+        "{% for m in messages %}{{ 'User:' if m.role == 'user' else 'Assistant:' }}{{ m.content }}{% endfor %}"
+        "{% if add_generation_prompt %}Assistant:{% endif %}"
+    )
+    pair = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "ANSWER"}]
+    assert _auto_loss(tok, pair * 2).replace(" ", "") == "ANSWERANSWER"
+
+
+def test_text_and_special_terminator_stays_in_every_answer():
+    tok = _tokenizer(("<turn>", "<user>", "<bot>", "<end>"))
+    tok.eos_token = "<end>"
+    tok.chat_template = (
+        "{% for m in messages %}{{ '<turn><user>' if m.role == 'user' else '<turn><bot>' }}"
+        "{{ m.content }}{{ '<end>' if m.role == 'user' else '</reply><end>' }}{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<turn><bot>' }}{% endif %}"
+    )
+    pair = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}]
+    assert _auto_loss(tok, pair * 2) == "A</reply><end>" * 2
+
+
+def test_generation_prompt_and_reply_can_open_different_parts():
+    tok = _tokenizer(("<turn>", "<user>", "<bot>", "<text>", "<think>", "<call>", "<end>", "<tool>"))
+    tok.eos_token = "<end>"
+    tok.chat_template = (
+        "{% for m in messages %}<turn>"
+        "{% if m.role == 'user' %}<user><text>{{ m.content }}"
+        "{% elif m.role == 'tool' %}<tool>{{ m.content }}"
+        "{% elif m.tool_calls %}<bot><call>{{ m.tool_calls[0].function.name }}"
+        "{% else %}<bot>{% if m.reasoning_content %}<think>{{ m.reasoning_content }}{% endif %}"
+        "<text>{{ m.content }}{% endif %}<end>{% endfor %}"
+        "{% if add_generation_prompt %}<turn><bot><think>{% endif %}"
+    )
+    messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "lookup"}}]},
+        {"role": "tool", "content": "Result"},
+        {"role": "assistant", "content": "Final", "reasoning_content": "Reason"},
+    ]
+    assert _auto_loss(tok, messages) == "<call>lookup<end><think>Reason<text>Final<end>"
+
+
+@pytest.mark.parametrize("last", [False, True])
+@pytest.mark.parametrize("sequential", [False, True])
+def test_text_tool_wrapper_after_assistant_eos(last, sequential):
+    tok = _tokenizer(("<user>", "<bot>", "<end>"))
+    tok.eos_token = "<end>"
+    tok.chat_template = (
+        "{% for m in messages %}"
+        "{% if m.role == 'user' %}<user>{{ m.content }}"
+        "{% elif m.role == 'tool' %}<｜tool▁outputs▁begin｜>{{ m.content }}<｜tool▁outputs▁end｜>"
+        "{% elif messages[loop.index0 - 1].role == 'tool' %}{{ m.content }}<end>"
+        "{% else %}<bot>{{ m.content }}<end>{% endif %}{% endfor %}"
+        "{% if add_generation_prompt %}<bot>{% endif %}"
+    )
+    messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "Call"},
+        {"role": "tool", "content": "Result1"},
+        *([{"role": "assistant", "content": "Again"}] if sequential else []),
+        {"role": "tool", "content": "Result2"},
+        {"role": "assistant", "content": "Final"},
+    ]
+    earlier = "Call<end>" + ("Again<end>" if sequential else "")
+    assert _auto_loss(tok, messages, last_response_only = last) == ("" if last else earlier) + "Final<end>"
+    text = tok.apply_chat_template(messages, tokenize = False).split("Result2")[0] + "Result2"
+    ids = tok(text, add_special_tokens = False).input_ids
+    mask = train_on_responses_only(None, tokenizer = tok, return_function = True)
+    assert tok.decode([i for i in mask({"input_ids": [ids]})["labels"][0] if i != -100]) == earlier
 
 
 if __name__ == "__main__":

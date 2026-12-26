@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Runtime check for the gpt-oss BlockMask leak (PR 690): wrapped create_causal_mask must not return a BlockMask; runs
-in a subprocess with torch.compile set to identity before unsloth_zoo import, since the wrap captures torch.compile
-at load time; CPU-only."""
+"""Subprocess: the wrap captures torch.compile as unsloth_zoo loads."""
 from __future__ import annotations
 
 _RUNTIME_SUBPROCESS = r"""
@@ -88,7 +73,7 @@ except Exception:
 
 
 def test_pr690_runtime_blockmask_does_not_reach_eager_inference_path():
-    """Non-grad flex: tensor/None, never BlockMask (PR 690); else generate() raises TypeError."""
+    """Non-grad flex must never get BlockMask (PR 690), or generate() raises TypeError."""
     import subprocess
     import sys as _sys
 

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Unreachable Hub must not block local FP8 16bit merges; nf4/fp4 still raise (silent no-op)."""
 
 import json
 import os
@@ -36,7 +21,6 @@ MXFP4_CONFIG      = {"quant_method": "mxfp4"}
 
 
 def _make_local_model(directory, quantization_config = None):
-    """Writes the files the checks key off: a .safetensors for `check_local_model_exists` and config.json for `check_model_quantization_status`."""
     os.makedirs(directory, exist_ok = True)
     open(os.path.join(directory, "model.safetensors"), "wb").close()
     config = {"model_type": "llama"}
@@ -99,7 +83,6 @@ def test_local_fp8_resolves_when_the_hub_is_unreachable(monkeypatch, tmp_path, e
 
 @pytest.mark.parametrize("error", _TRANSPORT_ERRORS)
 def test_local_fp8_fallback_never_lands_on_the_silent_no_op(monkeypatch, tmp_path, error):
-    """Only nf4/fp4 make the 16bit merge write nothing, so the quant type returned here must not be one of those."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), FP8_CONFIG)
     _hub_raises(monkeypatch, error)
@@ -113,7 +96,6 @@ def test_local_fp8_fallback_never_lands_on_the_silent_no_op(monkeypatch, tmp_pat
 
 @pytest.mark.parametrize("error", _TRANSPORT_ERRORS)
 def test_local_fp8_fallback_emits_no_warning(monkeypatch, tmp_path, error):
-    """A resolution that succeeds is not something to warn about."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), FP8_CONFIG)
     _hub_raises(monkeypatch, error)
@@ -134,7 +116,6 @@ def test_local_fp8_fallback_emits_no_warning(monkeypatch, tmp_path, error):
 def test_local_4bit_still_raises_when_the_hub_is_unreachable(
     monkeypatch, tmp_path, error, quant_config, label,
 ):
-    """Falling back here would put a 16bit merge onto the path that writes nothing."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), quant_config)
     _hub_raises(monkeypatch, error)
@@ -154,7 +135,6 @@ def test_local_4bit_still_raises_when_the_hub_is_unreachable(
 def test_local_fp8_only_falls_back_for_the_16bit_merge(
     monkeypatch, tmp_path, error, save_method,
 ):
-    """FP8 dequantizes only for merged_16bit; elsewhere a fallback exports an unscaled delta."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), FP8_CONFIG)
     _hub_raises(monkeypatch, error)
@@ -166,7 +146,6 @@ def test_local_fp8_only_falls_back_for_the_16bit_merge(
 
 @pytest.mark.parametrize("save_method", ["merged_4bit", "forced_merged_4bit"])
 def test_the_4bit_merges_still_fall_back_at_any_quantization(monkeypatch, tmp_path, save_method):
-    """The 4bit merges read no base weights from disk, so nothing on disk can be missing for them and FP8 is not special to them."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), NF4_CONFIG)
     _hub_raises(monkeypatch, ConnectionError("dns failure"))
@@ -190,7 +169,6 @@ def _write_index(directory, shards):
 
 @pytest.mark.parametrize("error", _TRANSPORT_ERRORS)
 def test_a_partial_fp8_snapshot_does_not_satisfy_the_fallback(monkeypatch, tmp_path, error):
-    """Partial download passes the local check; merge reports success with missing layers."""
     monkeypatch.chdir(tmp_path)
     directory = _make_local_model(os.path.join("outputs", "mymodel"), FP8_CONFIG)
     os.remove(os.path.join(directory, "model.safetensors"))
@@ -204,7 +182,6 @@ def test_a_partial_fp8_snapshot_does_not_satisfy_the_fallback(monkeypatch, tmp_p
 
 
 def test_a_whole_sharded_fp8_snapshot_still_satisfies_the_fallback(monkeypatch, tmp_path):
-    """The narrowing must cost nothing when every shard is there."""
     monkeypatch.chdir(tmp_path)
     directory = _make_local_model(os.path.join("outputs", "mymodel"), FP8_CONFIG)
     os.remove(os.path.join(directory, "model.safetensors"))
@@ -222,7 +199,6 @@ def test_a_whole_sharded_fp8_snapshot_still_satisfies_the_fallback(monkeypatch, 
 
 
 def test_an_unsharded_fp8_snapshot_needs_no_index(monkeypatch, tmp_path):
-    """No index means one file, which the caller has already seen."""
     monkeypatch.chdir(tmp_path)
     directory = _make_local_model(os.path.join("outputs", "mymodel"), FP8_CONFIG)
     assert saving_utils._local_snapshot_is_complete(directory) is True
@@ -230,7 +206,6 @@ def test_an_unsharded_fp8_snapshot_needs_no_index(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("error", _TRANSPORT_ERRORS)
 def test_a_shard_name_declares_the_total_even_with_no_index(monkeypatch, tmp_path, error):
-    """A shard name such as `model-00001-of-00002` declares the set size, so a download interrupted before the index arrived is still caught."""
     monkeypatch.chdir(tmp_path)
     directory = _make_local_model(os.path.join("outputs", "mymodel"), FP8_CONFIG)
     os.remove(os.path.join(directory, "model.safetensors"))
@@ -243,7 +218,6 @@ def test_a_shard_name_declares_the_total_even_with_no_index(monkeypatch, tmp_pat
 
 
 def test_every_shard_present_needs_no_index(monkeypatch, tmp_path):
-    """Once every named shard is present, a missing index alone is not a reason to refuse."""
     monkeypatch.chdir(tmp_path)
     directory = _make_local_model(os.path.join("outputs", "mymodel"), FP8_CONFIG)
     os.remove(os.path.join(directory, "model.safetensors"))
@@ -259,7 +233,6 @@ def test_every_shard_present_needs_no_index(monkeypatch, tmp_path):
 
 
 def test_shards_that_disagree_on_the_total_are_not_complete(tmp_path):
-    """Two totals cannot both be right, and neither can be checked against the other."""
     directory = str(tmp_path)
     for shard in ("model-00001-of-00002.safetensors", "model-00001-of-00005.safetensors"):
         open(os.path.join(directory, shard), "wb").close()
@@ -267,7 +240,7 @@ def test_shards_that_disagree_on_the_total_are_not_complete(tmp_path):
 
 
 def test_an_index_naming_one_shard_of_five_is_not_complete(monkeypatch, tmp_path):
-    """A stale index naming one of five shards still passes the file-exists check, so the shard totals in the filenames are checked too."""
+    """A stale index can pass the file-exists check, so filename shard totals are checked too."""
     monkeypatch.chdir(tmp_path)
     directory = _make_local_model(os.path.join("outputs", "mymodel"), FP8_CONFIG)
     os.remove(os.path.join(directory, "model.safetensors"))
@@ -281,7 +254,6 @@ def test_an_index_naming_one_shard_of_five_is_not_complete(monkeypatch, tmp_path
 
 
 def test_an_index_over_a_whole_set_is_complete(monkeypatch, tmp_path):
-    """The complement, so the name check cannot quietly refuse well formed snapshots."""
     monkeypatch.chdir(tmp_path)
     directory = _make_local_model(os.path.join("outputs", "mymodel"), FP8_CONFIG)
     os.remove(os.path.join(directory, "model.safetensors"))
@@ -292,7 +264,6 @@ def test_an_index_over_a_whole_set_is_complete(monkeypatch, tmp_path):
 
 
 def test_an_index_may_carry_paths_rather_than_bare_names(tmp_path):
-    """`weight_map` values are compared as basenames, as the merge's stale shard filter does, so path-prefixed values still match."""
     directory = str(tmp_path)
     open(os.path.join(directory, "model-00001-of-00001.safetensors"), "wb").close()
     with open(os.path.join(directory, "model.safetensors.index.json"), "w", encoding = "utf-8") as f:
@@ -301,7 +272,6 @@ def test_an_index_may_carry_paths_rather_than_bare_names(tmp_path):
 
 
 def test_shards_from_different_sets_do_not_complete_each_other(tmp_path):
-    """Shards from different sets (`model` and `backup`) sharing a total do not complete each other; `model-00002-of-00002` is still missing."""
     directory = str(tmp_path)
     for shard in ("model-00001-of-00002.safetensors", "backup-00002-of-00002.safetensors"):
         open(os.path.join(directory, shard), "wb").close()
@@ -309,8 +279,6 @@ def test_shards_from_different_sets_do_not_complete_each_other(tmp_path):
 
 
 def test_a_partial_set_beside_a_whole_one_is_still_not_complete(tmp_path):
-    """Partial set beside a whole one is incomplete: no index means every top-level .safetensors is
-    read; mismatched shapes hit 'Bad in-place call', which the stale-shard filter prevents."""
     directory = str(tmp_path)
     for shard in ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
                   "backup-00001-of-00002.safetensors"):
@@ -339,7 +307,6 @@ def _write_index_named(directory, names):
 
 @pytest.mark.parametrize("error", _TRANSPORT_ERRORS)
 def test_an_index_the_merge_will_not_honour_settles_nothing(monkeypatch, tmp_path, error):
-    """An unhonoured index settles nothing; the empty intersection keeps the partial shard."""
     monkeypatch.chdir(tmp_path)
     directory = _make_local_model(os.path.join("outputs", "mymodel"), FP8_CONFIG)
     os.remove(os.path.join(directory, "model.safetensors"))
@@ -354,7 +321,6 @@ def test_an_index_the_merge_will_not_honour_settles_nothing(monkeypatch, tmp_pat
 
 
 def test_an_indexed_consolidated_file_on_its_own_is_honoured(tmp_path):
-    """Nothing else is there for the merge to prefer, so it reads the file the index names."""
     directory = str(tmp_path)
     open(os.path.join(directory, "consolidated.safetensors"), "wb").close()
     _write_index_named(directory, ["consolidated.safetensors"])
@@ -362,7 +328,6 @@ def test_an_indexed_consolidated_file_on_its_own_is_honoured(tmp_path):
 
 
 def test_an_index_still_filters_a_stale_extra(tmp_path):
-    """When survivors intersect the index, the merge keeps only that intersection, so a stale `backup.safetensors` beside an indexed set is filtered out."""
     directory = str(tmp_path)
     shards = ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
     for name in shards + ["backup.safetensors"]:
@@ -372,7 +337,6 @@ def test_an_index_still_filters_a_stale_extra(tmp_path):
 
 
 def test_an_unnumbered_extra_beside_a_whole_set_is_ambiguous(tmp_path):
-    """The same, in the shape the numbered rules alone did not see."""
     directory = str(tmp_path)
     for name in ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
                  "backup.safetensors"):
@@ -381,7 +345,6 @@ def test_an_unnumbered_extra_beside_a_whole_set_is_ambiguous(tmp_path):
 
 
 def test_a_consolidated_duplicate_beside_its_shards_is_still_one_snapshot(tmp_path):
-    """Mistral-style duplicate consolidated.safetensors beside shards must not look incomplete."""
     directory = str(tmp_path)
     for name in ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
                  "consolidated.safetensors"):
@@ -390,14 +353,12 @@ def test_a_consolidated_duplicate_beside_its_shards_is_still_one_snapshot(tmp_pa
 
 
 def test_a_lone_consolidated_file_is_one_snapshot(tmp_path):
-    """The merge keeps it when it is the only file, so this is a base it can read."""
     directory = str(tmp_path)
     open(os.path.join(directory, "consolidated.safetensors"), "wb").close()
     assert saving_utils._local_snapshot_is_complete(directory) is True
 
 
 def test_files_that_are_not_safetensors_are_not_extras(tmp_path):
-    """config.json and the tokenizer are not weights and the merge never reads them as such."""
     directory = str(tmp_path)
     for name in ("model.safetensors", "config.json", "tokenizer.json"):
         open(os.path.join(directory, name), "wb").close()
@@ -405,8 +366,7 @@ def test_files_that_are_not_safetensors_are_not_extras(tmp_path):
 
 
 def test_two_whole_sets_are_ambiguous_rather_than_complete(tmp_path):
-    """Two complete sets are worse than one complete plus one partial because nothing fails: both share tensor keys, and
-    the index is regenerated from every top-level file, so the export can silently be the stale copy."""
+    """Two whole sets share tensor keys, so the export can silently be the stale copy."""
     directory = str(tmp_path)
     for shard in ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
                   "backup-00001-of-00002.safetensors", "backup-00002-of-00002.safetensors"):
@@ -415,7 +375,6 @@ def test_two_whole_sets_are_ambiguous_rather_than_complete(tmp_path):
 
 
 def test_an_unreadable_index_is_not_proof_of_completeness(tmp_path):
-    """Unproven completeness answers False: the unreachable Hub is the honest failure."""
     directory = str(tmp_path)
     with open(os.path.join(directory, "model.safetensors.index.json"), "w", encoding = "utf-8") as f:
         f.write("{not json")
@@ -424,7 +383,7 @@ def test_an_unreadable_index_is_not_proof_of_completeness(tmp_path):
 
 @pytest.mark.parametrize("error", _TRANSPORT_ERRORS)
 def test_a_partial_snapshot_still_serves_the_4bit_merges(monkeypatch, tmp_path, error):
-    """Completeness is needed only where base weights are read; 4bit merges take them from memory, so refusing a partial snapshot would drop a working fallback."""
+    """4bit merges take base weights from memory, so a partial snapshot must still serve them."""
     monkeypatch.chdir(tmp_path)
     directory = _make_local_model(os.path.join("outputs", "mymodel"), NF4_CONFIG)
     _write_index(directory, ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"])
@@ -438,7 +397,6 @@ def test_a_partial_snapshot_still_serves_the_4bit_merges(monkeypatch, tmp_path, 
 
 
 def test_reachable_hub_16bit_repo_still_outranks_the_local_fp8_copy(monkeypatch, tmp_path):
-    """Catching the failure rather than hoisting priority 5 preserves this: with the Hub up, the 16bit repo still wins at priority 3."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), FP8_CONFIG)
 
@@ -473,7 +431,6 @@ def test_reachable_hub_absent_repo_still_falls_to_the_local_fp8_copy(monkeypatch
 
 @pytest.mark.parametrize("shape", ["absolute", "dot-relative", "deep-relative"])
 def test_path_shaped_local_fp8_never_probes_the_hub_at_all(monkeypatch, tmp_path, shape):
-    """The string gate already spares path-shaped names, so the new fallback is reached only by the repo-id shaped case that needs it."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "nested", "mymodel"), FP8_CONFIG)
     given = {
@@ -501,7 +458,7 @@ def test_local_mxfp4_still_resolves_before_the_probe(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("error", _TRANSPORT_ERRORS)
 def test_sibling_lookup_says_so_when_the_hub_is_unreachable(monkeypatch, tmp_path, error):
-    """None stays right since the merge can still dequantize FP8; silently falling back is not, as the base used differs from what a reachable Hub would choose."""
+    """None is right as the merge can dequantize FP8, but the fallback must not be silent."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "GLM-5.2-FP8"), FP8_CONFIG)
     _hub_raises(monkeypatch, error)
@@ -544,9 +501,8 @@ def test_sibling_lookup_stays_silent_for_a_genuinely_absent_sibling(monkeypatch,
 def test_the_sibling_lookup_keeps_asking_the_hub_after_an_unreadable_local_config(
     monkeypatch, tmp_path,
 ):
-    """Unreadable local config says nothing: keep asking the Hub for a full-precision sibling."""
     monkeypatch.chdir(tmp_path)
-    # `unsloth/GLM-Air-FP8` strips to `unsloth/GLM-Air`, which also exists locally, broken.
+    # `unsloth/GLM-Air-FP8` strips to `unsloth/GLM-Air`, also a broken local dir here.
     local_sibling = os.path.join("unsloth", "GLM-Air")
     os.makedirs(local_sibling, exist_ok = True)
     open(os.path.join(local_sibling, "model.safetensors"), "wb").close()
@@ -564,7 +520,7 @@ def test_the_sibling_lookup_keeps_asking_the_hub_after_an_unreadable_local_confi
         huggingface_hub, "hf_hub_download",
         lambda *args, **kwargs: str(good_config), raising = True,
     )
-    # The sibling is also HEADed anonymously to prove it is readable without a token; stub that too or the lookup asks the real Hub.
+    # The sibling is also HEADed without a token; unstubbed, this asks the real Hub.
     monkeypatch.setattr(
         huggingface_hub, "get_hf_file_metadata",
         lambda *args, **kwargs: None, raising = True,

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Host activation / pin budgets inside an enforcing cgroup: a fixture cgroup tree, psutil reporting the machine."""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,7 +18,7 @@ def _write(directory: Path, **files):
 
 @pytest.fixture
 def host(monkeypatch, tmp_path):
-    """psutil sees a 64 GiB machine with 48 GiB available; the cgroup tree under tmp_path is what binds."""
+    """psutil reports a 64 GiB machine; the fake cgroup tree is what binds."""
     import psutil
     from unsloth_zoo import hf_xet_tuning
 
@@ -59,7 +44,6 @@ def test_activation_target_follows_cgroup_headroom(host):
     from unsloth_zoo import memory_budget as mb
 
     _v2(host, 16 * GiB, 12 * GiB)
-    # 4 GiB left under the limit, half of it is the target
     assert mb._host_target_gb() == 2.0
     assert mb.host_memory_bytes() == (16 * GiB, 4 * GiB)
 
@@ -135,9 +119,7 @@ def test_block_swap_pin_budget_uses_the_cgroup(host, monkeypatch):
 
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
     _v2(host, 16 * GiB, 4 * GiB)
-    # The cgroup's 12 GiB free, less the reserve its 16 GiB limit keeps. The reserve policy itself (4 GiB, plus the
-    # 2.5 GiB training headroom of a host under 24 GiB) is pinned in test_block_swap.py; this test is about which
-    # memory the budget reads, so it takes the reserve from there instead of restating it.
+    # The reserve policy is pinned in test_block_swap.py, so take the reserve from there.
     reserve = bs._host_reserve(16 * GiB)
     assert 4 * GiB <= reserve < 12 * GiB
     assert bs._pin_budget() == 12 * GiB - reserve

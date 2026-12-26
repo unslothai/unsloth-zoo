@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import types
 
@@ -95,14 +82,31 @@ def test_hidden_route_matches_logits_route(monkeypatch, tied, frozen_head, beta,
         assert float(mx.abs(head[2][name] - grad).max().item()) / scale < 1e-4, name
 
 
+@pytest.mark.parametrize("route", [False, True])
+def test_float16_student_gets_the_float32_gradient(monkeypatch, route):
+    # Per-logit gradients are below float16's smallest step here; don't round them before loss scaling.
+    grads = []
+    for dtype in (mx.float32, mx.float16):
+        student, teacher = _model(4096, False, 0), _model(4096, False, 1)
+        student.set_dtype(dtype)
+        teacher.set_dtype(dtype)
+        teacher.freeze()
+        fn = _loss_fn(monkeypatch, route, student, teacher, 0.5, 128, 4.0, 257)
+        mx.random.seed(3)
+        batch, lengths = mx.random.randint(0, 4096, (2, 257)), mx.array([[1, 256]] * 2)
+        grads.append(nn.value_and_grad(student, lambda m: fn(m, batch, lengths)[0] * 65536)(student)[1])
+    want, got = (dict(tree_flatten(g)) for g in grads)
+    for name, grad in want.items():
+        assert mx.linalg.norm(got[name] - grad).item() < 0.02 * mx.linalg.norm(grad).item(), name
+
+
 def test_hidden_route_lowers_the_peak(monkeypatch):
     student, teacher = _model(32000, True, 0), _model(32000, True, 1)
     teacher.freeze()
     mx.random.seed(3)
     batch = mx.random.randint(0, 32000, (2, 513))
     lengths = mx.array([[128, 512], [128, 512]])
-    # Without memory pressure MLX keeps finished chunks' buffers until their command buffers retire (Metal measured
-    # 0.95x here); under a limit eval waits for them, so the peak is the live set a memory-bound Mac sees.
+    # The memory limit makes eval free finished chunks, so the peak is the live set.
     previous = mx.set_memory_limit(64 << 20)
     try:
         base = _step(_loss_fn(monkeypatch, False, student, teacher, 0.5, 128, 1.0, 513), student, batch, lengths)

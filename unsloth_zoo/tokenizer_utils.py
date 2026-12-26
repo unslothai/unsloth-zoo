@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 try:
     import torch
@@ -31,6 +18,7 @@ import datasets
 import re
 
 from .log import logger
+from . import rocm_gemm_tables
 from ._gc_passes import collect_garbage
 
 __all__ = [
@@ -43,8 +31,7 @@ __all__ = [
 
 
 def _maybe_inference_mode(func):
-    """torch.inference_mode when torch is present; a plain passthrough on torch-free
-    installs (MLX), where these torch-only helpers are never invoked."""
+    """Plain passthrough on torch-free installs (MLX)."""
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         if torch is None:
@@ -56,10 +43,7 @@ def _maybe_inference_mode(func):
 
 @_maybe_inference_mode
 def mean_of_trained_tokens(model, eps = 1e-16):
-    """
-    Llama-3 etc have untrained vectors (<|eot_id|>, <|start_header_id|>, ...)
-    in the base model. Reset them to the mean of the trained tokens.
-    """
+    """Mean of the embedding and lm_head rows, excluding all-zero (untrained) embedding rows."""
     # All Unsloth Zoo code licensed under LGPLv3
     # Read-only: no vocab x hidden clones.
     embedding_matrix = model.get_input_embeddings ().weight
@@ -84,7 +68,7 @@ pass
 
 
 def _vocab_pad_multiple(pad_to_multiple_of = None):
-    """Opt-in row alignment for grown embeddings: kwarg, else UNSLOTH_VOCAB_PAD_MULTIPLE, else off (None)."""
+    """Opt-in: the kwarg, else UNSLOTH_VOCAB_PAD_MULTIPLE, else None (no padding)."""
     if pad_to_multiple_of is None:
         import os
         env = os.environ.get("UNSLOTH_VOCAB_PAD_MULTIPLE", "").strip()
@@ -105,8 +89,7 @@ def _round_up_vocab(n_rows, pad_to_multiple_of):
 pass
 
 
-# On text config to survive save/load and reach vLLM: every pad row (vLLM biases these) and the subset Unsloth put in
-# suppress_tokens; only that subset is released when a row becomes a token
+# Saved on the text config: all pad rows (load_vllm biases them), and those Unsloth itself suppressed.
 _VOCAB_PAD_IDS_KEY = "unsloth_vocab_pad_ids"
 _VOCAB_PAD_SUPPRESSED_KEY = "unsloth_vocab_pad_suppressed_ids"
 
@@ -127,9 +110,7 @@ pass
 
 
 def _suppress_padded_rows(model, start, end, now_valid = range(0), old_rows = None):
-    """Alignment rows [start, end) have no token: keep HF generate from ever sampling them.
-    Ids in `now_valid` were alignment rows of an earlier call and are real tokens now; only
-    rows suppressed here are released, suppression the model or caller set is kept."""
+    """Releases only ids suppressed here: suppression set by the model or caller is kept."""
     generation_config = getattr(model, "generation_config", None)
     if generation_config is None: return
     config = _vocab_pad_config(model)
@@ -138,7 +119,7 @@ def _suppress_padded_rows(model, start, end, now_valid = range(0), old_rows = No
     owned = list(owned) if owned is not None else list(rows)
     suppress = getattr(generation_config, "suppress_tokens", None) or []
     if suppress and not rows and len(now_valid) and config is not None and not hasattr(config, _VOCAB_PAD_IDS_KEY):
-        # Legacy unrecorded rows are every row past the tokenizer, all suppressed; bound by pre-resize count.
+        # Legacy models lack the record: rows past the tokenizer count as ours if all are suppressed.
         if old_rows is None:
             embeddings = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
             old_rows = getattr(getattr(embeddings, "weight", None), "shape", (0,))[0]
@@ -187,18 +168,7 @@ def add_new_tokens(
     interpolation = 0.5,
     pad_to_multiple_of = None,
 ):
-    """
-    Resize the tokenizer and add new tokens to the model, excluding untrained
-    tokens from the mean calculation.
-
-    pad_to_multiple_of (or UNSLOTH_VOCAB_PAD_MULTIPLE) is opt-in: when the
-    embedding has to grow, round its row count up to that multiple (e.g. 64).
-    The tokenizer length is unchanged; the extra rows hold the trained mean,
-    are never labels, and are added to generation_config.suppress_tokens so HF
-    generate cannot emit them. They are also recorded as config.unsloth_vocab_pad_ids,
-    which load_vllm reads to bias them out of vLLM sampling (vLLM ignores
-    suppress_tokens). config.vocab_size becomes the padded row count.
-    """
+    """When growing, pad_to_multiple_of (or UNSLOTH_VOCAB_PAD_MULTIPLE) rounds up the rows and config.vocab_size."""
     # All Unsloth Zoo code licensed under LGPLv3
     assert(isinstance(new_tokens, (list, tuple)))
     assert(len(new_tokens) > 0)
@@ -209,7 +179,6 @@ def add_new_tokens(
     if not hasattr(tokenizer, "add_tokens") and hasattr(tokenizer, "tokenizer"):
         tokenizer = tokenizer.tokenizer
 
-    # Check if tokens already exist
     overlapping_tokens = set(new_tokens) & set(tokenizer.vocab.keys())
     if len(overlapping_tokens) != 0:
         print(
@@ -227,8 +196,7 @@ def add_new_tokens(
     if method == "interpolation":
         pieces = [tokenizer(token, add_special_tokens = False).input_ids for token in new_tokens]
     multiple = _vocab_pad_multiple(pad_to_multiple_of)
-    # Already present, trained base vocab tokens need no trainable tables. Added tokens, untrained (all zero) rows
-    # and a tokenizer that grew separately keep the old resize + train path.
+    # Trained base vocab tokens that already exist need no trainable embedding tables.
     if not new_tokens and not _existing_tokens_need_training(model, tokenizer, overlapping_tokens):
         return
     _initialize_added_rows(model, len(tokenizer), None, multiple, pieces, interpolation, tokenizer, new_tokens)
@@ -242,8 +210,7 @@ def _existing_tokens_need_training(model, tokenizer, tokens, eps = 1e-16):
         rows = min(rows, head.weight.shape[0])
     if len(tokenizer) > rows:
         return True
-    # An added token may come from a separate tokenizer.add_tokens into spare padded rows: indistinguishable from a
-    # shipped one, so keep training as before.
+    # An added token may sit in spare padded rows, indistinguishable from a shipped one, so keep training.
     get_added_vocab = getattr(tokenizer, "get_added_vocab", None)
     if callable(get_added_vocab) and any(token in get_added_vocab() for token in tokens):
         return True
@@ -273,30 +240,25 @@ def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_
     # Composite configs (Gemma3Config) keep vocab_size on text_config.
     text_config       = model.config.get_text_config()
 
-    # Check for tied weights as well
     is_tied = head is not None and (
-        old_input_embedding.data_ptr() == old_output_embedding.data_ptr() or model.config.tie_word_embeddings
+        old_input_embedding.data_ptr() == old_output_embedding.data_ptr() or getattr(model.config, "tie_word_embeddings", False)
     )
 
     if tokenizer is not None:
         tokenizer.add_tokens(new_tokens)
         new_vocab_length = len(tokenizer)
-    # Embedding may be padded past the tokenizer vocab (Gemma3: 262208 rows vs 262145 tokens); never shrink it, grow
-    # only on overflow; new_vocab_length already includes the new tokens, so do not add their count again
+    # Embeddings may be padded past the tokenizer vocab (Gemma3): never shrink them.
     resize_target = max(old_input_length, old_output_length, new_vocab_length)
-    # Align only when the new tokens overflow the existing rows.
     old_rows = max(old_input_length, old_output_length)
     if pad_to_multiple_of is not None and resize_target > old_rows:
         resize_target = _round_up_vocab(resize_target, pad_to_multiple_of)
     pass
-    # lm_head is resized too; grown rows are all overwritten, so skip HF's mean_resizing (fp32
-    # copies and a d x d covariance) unless a grown row survives (input and output counts differ).
+    # mean_resizing is costly (fp32 copies, d x d covariance): skip it when every grown row is overwritten.
     grown_lo = min(old_input_length, old_output_length)
     written_hi = resize_target if (pad_to_multiple_of is not None and resize_target > max(old_rows, new_vocab_length)) \
         else new_vocab_length
     rows_all_overwritten = old_length <= grown_lo and written_hi >= resize_target
-    # A biased lm_head (Phi) keeps the default: its new bias entries are never overwritten here, and mean_resizing
-    # initialises them from the existing bias distribution.
+    # A biased lm_head (Phi) needs mean_resizing: its new bias entries are never overwritten here.
     head_bias = getattr(head, "bias", None)
     del head
     if rows_all_overwritten and head_bias is None and _accepts_mean_resizing(model):
@@ -304,18 +266,16 @@ def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_
     else:
         model.resize_token_embeddings(resize_target)
 
-    # A resize within spare vocab rows can keep the packed head; its weight is a fresh decode, so writes would be lost.
+    # A packed head's weight is a fresh decode, so writes to it would be lost.
     head = model.get_output_embeddings()
     if new_vocab_length > old_length and getattr(head, "_unsloth_packed_lm_head", False):
         del old_output_embedding
         head.unsloth_densify(reason = "new vocabulary rows need a writable lm_head")
 
-    # With method interpolation, new rows blend the mean embedding with the Word2Vec sum of the other vectors.
     embedding_matrix = model.get_input_embeddings ().weight
     lm_head_matrix   = head.weight if head is not None else None
 
-    # Compare sizes against resize_target, not new_vocab_length: padded matrices keep their larger row count; the old
-    # check either never fired (masking the silent shrink) or fired spuriously on padded models
+    # Compare with resize_target, not new_vocab_length: padded matrices keep their larger row count.
     if embedding_matrix.shape[0] != resize_target:
         raise RuntimeError(
             "Unsloth: Embedding matrix size did not get resized properly. Please file a bug report!"
@@ -329,6 +289,10 @@ def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_
             "Unsloth: Model's config vocab_size did not get resized properly. Please file a bug report!"
         )
     pass
+    # Inkling-2 sizes its lm_head by unpadded_vocab_size; Inkling cuts the logits of a padded lm_head to it.
+    unpadded = getattr(text_config, "unpadded_vocab_size", None)
+    if unpadded is not None and lm_head_matrix is not None:
+        text_config.unpadded_vocab_size = resize_target if old_output_length == unpadded else max(unpadded, new_vocab_length)
 
     if new_token_pieces is not None:
         print(
@@ -344,8 +308,7 @@ def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_
                     piece_mean = matrix[input_ids].mean(axis = 0, dtype = torch.float32) if len(input_ids) else mean
                     matrix[old_length+j] = mean*(1-interpolation) + piece_mean*interpolation
     else:
-        # Set only the new rows [old_length:new_vocab_length] to the mean; rows past new_vocab_length are the model's
-        # alignment padding and must stay as shipped (the old [old_length:] slice overwrote them too)
+        # Rows past new_vocab_length are the model's alignment padding and must stay as shipped.
         with torch.no_grad():
             embedding_matrix[old_length:new_vocab_length] = mean_embedding
             if lm_head_matrix is not None:
@@ -367,7 +330,6 @@ def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_
     )
     pass
 
-    # We set a flag to say we need to train embeddings
     internal_model = model
     while hasattr(internal_model, "model"):
         internal_model._need_to_train_embeddings = True
@@ -375,8 +337,7 @@ def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_
     pass
     internal_model._need_to_train_embeddings = True
 
-    # Config vocab_size must match the embedding and lm_head row count, so use resize_target not len(tokenizer) (they
-    # differ when padded) or save_pretrained/from_pretrained hits a shape mismatch
+    # vocab_size must equal the row count, not len(tokenizer), or from_pretrained hits a shape mismatch.
     current_model = model
     while hasattr(current_model, "model") and hasattr(current_model, "config"):
         if hasattr(current_model.config, "vocab_size"):
@@ -387,7 +348,7 @@ def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_
             current_model.config.update({"vocab_size" : resize_target})
     pass
 
-    # Must re-tie lm_head and embed_tokens if they are tied, otherwise saving with save_model raises an error
+    # Re-tie, otherwise saving with save_model raises an error.
     if is_tied: model.tie_weights()
 
     # Sparse adapters save only selected rows: replay this recipe on load instead of copying full matrices.
@@ -395,7 +356,6 @@ def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_
     if history is not None and new_vocab_length > old_length:
         history.append([old_rows, old_length, new_vocab_length, pad_to_multiple_of, new_token_pieces, float(interpolation)])
 
-    # Clear deleted GPU items
     collect_garbage(after = torch.cuda.empty_cache)
     return
 pass
@@ -406,8 +366,7 @@ _COUNT_INPUT_IDS_BATCH_SIZE = 1000
 
 
 def _rows_lack_input_ids(train_dataset):
-    """datasets.Dataset with no "input_ids" column and no custom transform (which could add one): still raw, and
-    fetching a row decodes every column (images, audio) only to skip it."""
+    """Fetching a raw row decodes every column (images, audio); a custom transform could add input_ids."""
     # All Unsloth Zoo code licensed under LGPLv3
     if not isinstance(train_dataset, datasets.Dataset): return False
     try:
@@ -419,13 +378,12 @@ pass
 
 
 _COUNT_INPUT_IDS_ARROW_BATCH_ROWS = 10_000
-# Ids gathered per bincount: bounds the copy of a batch split over many chunks (a shuffle is one chunk per row)
+# Ids gathered per bincount: bounds the copy of a batch split over many chunks.
 _COUNT_INPUT_IDS_ARROW_FLUSH_IDS = 1 << 20
 
 
 def _count_input_ids_arrow(train_dataset, final_counts):
-    """Counts input_ids straight from Arrow, skipping .map which builds Python lists of every column of every row.
-    Returns False (counting nothing) whenever the result could differ from the .map path; caller then falls back."""
+    """Returns False with nothing counted when the result could differ from .map; the caller then falls back."""
     # All Unsloth Zoo code licensed under LGPLv3
     if type(train_dataset) is not datasets.Dataset: return False
     try:
@@ -444,7 +402,7 @@ def _count_input_ids_arrow(train_dataset, final_counts):
             if int(ids.min()) < 0 or int(ids.max()) >= len(final_counts): return False
             counts[:] += np.bincount(ids.astype(np.int64, copy = False), minlength = len(final_counts))
             return True
-        # iter honours select / shuffle / filter indices; flatten per chunk, a whole-batch to_numpy copies the batch.
+        # iter honours select / shuffle / filter indices; a whole-batch to_numpy would copy the batch.
         for batch in train_dataset.select_columns(["input_ids"]).with_format("arrow").iter(batch_size = _COUNT_INPUT_IDS_ARROW_BATCH_ROWS):
             column = batch["input_ids"]
             if column.null_count != 0: return False
@@ -475,15 +433,13 @@ pass
 
 
 def _count_input_ids(train_dataset, mapping):
-    """Only .map is datasets specific; a plain list of rows gets this far. A row with no
-    "input_ids" is skipped, as in the checks above."""
     # All Unsloth Zoo code licensed under LGPLv3
     if _rows_lack_input_ids(train_dataset): return
     if hasattr(train_dataset, "map"):
         train_dataset.map(mapping, batched = True, desc = "Counting untrained tokens")
         return
     pass
-    # Chunking is exact (map(batched=True) already batches); avoids an O(total tokens) array.
+    # Chunking gives exact counts and avoids an O(total tokens) array.
     batch = []
     for row in train_dataset:
         if "input_ids" not in row: continue
@@ -498,11 +454,10 @@ pass
 
 
 def _requires_arguments(method):
-    """True only when binding zero arguments fails. Unreadable metadata counts as callable."""
     try:
         signature = inspect.signature(method)
     except (TypeError, ValueError, AttributeError):
-        # signature() also raises TypeError for unreadable metadata, so only bind() failing (not the lookup) proves the arguments don't fit
+        # Unreadable metadata also raises TypeError, so it must not count as requiring arguments.
         return False
     try:
         signature.bind()
@@ -516,7 +471,7 @@ _LANGUAGE_CORE_NAMES = frozenset(("language_model", "thinker", "text_model"))
 
 
 def _get_embedding_modules(model):
-    """(input embeddings, lm_head) through headless wrappers (Nemotron-3-Nano-Omni); only arg-requiring or NotImplementedError accessors read as None."""
+    """Also finds a nested lm_head in headless wrappers (Nemotron-3-Nano-Omni)."""
     def _own(module, name):
         getter = getattr(module, name, None)
         if not callable(getter): return None
@@ -532,11 +487,11 @@ def _get_embedding_modules(model):
             nested_head = _own(module, "get_output_embeddings")
             if nested_head is None: continue
             candidates.append((name, nested_head, _own(module, "get_input_embeddings")))
-        # Prefer the head beside the top-level embeddings: first-registered may be a vision decoder (silently corrupted).
+        # Prefer the head beside the top-level embeddings: the first registered may be a vision decoder.
         for _, nested_head, nested_embeddings in candidates:
             if embeddings is not None and nested_embeddings is embeddings:
                 return embeddings, nested_head
-        # Several heads (Qwen3-Omni: thinker, talker.code_predictor): only a language-model name disambiguates, else skip.
+        # Several heads (Qwen3-Omni thinker and talker): only a language-model name disambiguates.
         if len(candidates) > 1:
             candidates = [c for c in candidates if c[0].rsplit(".", 1)[-1] in _LANGUAGE_CORE_NAMES]
         if len(candidates) == 1:
@@ -560,8 +515,7 @@ pass
 
 @contextlib.contextmanager
 def _gathered_dtensor_weights(model, weights):
-    """FSDP2 DTensor weights cannot be sliced under inference mode. Swap in full copies (all-gather:
-    every rank must call this), then copy each rank's shard back into the same DTensor."""
+    """Gathers full FSDP2 weights: every rank must call this. Shards are copied back on exit."""
     # All Unsloth Zoo code licensed under LGPLv3
     owners = []
     for module in model.modules():
@@ -622,31 +576,50 @@ def _and_over_ranks(mask, split):
     return out.to(device = mask.device, dtype = torch.bool)
 
 
+def _undecorated(module):
+    while getattr(module, "base_layer", None) is not None: module = module.base_layer
+    return module
+
+
+@contextlib.contextmanager
+def _loaded_offloaded_weights(modules):
+    """Loads accelerate-offloaded weights into RAM; yields False if any is still on meta."""
+    from accelerate.hooks import AlignDevicesHook
+    loaded = []
+    # Outside inference mode: the parameters put back afterwards take part in training.
+    with torch.inference_mode(False):
+        try:
+            for module in modules:
+                hook = getattr(module, "_hf_hook", None)
+                if not isinstance(hook, AlignDevicesHook) or not hook.offload: continue
+                loaded.append((module, hook, hook.execution_device))
+                hook.execution_device = "cpu"
+                hook.pre_forward(module)
+            yield all(module.weight.device.type != "meta" for module in modules)
+        finally:
+            for module, hook, device in reversed(loaded):
+                hook.post_forward(module, None)
+                hook.execution_device = device
+
+
 @_maybe_inference_mode
 def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES = [], eps = 1e-16):
-    """
-    Llama-3 etc have untrained vectors (<|eot_id|>, <|start_header_id|>, ...)
-    in the base model. Reset them to the mean of the trained tokens.
-    """
+    """Resets untrained embedding and lm_head rows to the mean of the trained ones, to avoid NaNs."""
     # All Unsloth Zoo code licensed under LGPLv3
-    # Not every checkpoint has a single embedding to reset, and `hasattr` does not
-    # say so: transformers' base get_input_embeddings raises NotImplementedError
-    # for composite models (Qwen3-Omni), and remote code can declare a signature
-    # that cannot be called (stepfun-ai/Step-3.7-Flash).
+    # hasattr is not enough: composite models (Qwen3-Omni) raise NotImplementedError from the accessor.
     embeddings, lm_head = _get_embedding_modules(model)
     from unsloth_zoo.fused_losses.packed_head import lm_head_weight_meta, packed_lm_head
     packed_head = packed_lm_head(lm_head) is not None
     if embeddings is None or lm_head is None or getattr(embeddings, "weight", None) is None or \
         (not packed_head and getattr(lm_head, "weight", None) is None):
-        # Warning, not info: the logger sits at WARNING by default and this run
-        # just lost the NaN guard.
+        # Warning, not info: this run loses its NaN guard.
         logger.warning(
             f"Unsloth: Skipping the untrained token fix for "
             f"{type(model).__name__}, which does not expose a single input "
             f"embedding."
         )
         return
-    # Case-insensitive; before the gathers below so every rank skips the collectives together.
+    # Return before the gathers below so every rank skips the collectives together.
     model_name = model.config._name_or_path
     ignored_tokenizer_names = {
         name.lower() for name in IGNORED_TOKENIZER_NAMES
@@ -654,8 +627,7 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     if model_name is not None and model_name.lower() in ignored_tokenizer_names:
         return
     pass
-    # DeepSpeed ZeRO-3 partitioned the weights to empty placeholders: gather them outside inference mode
-    # (all-gather writes param.data) and let rank 0's reset reach every partition (unsloth#225).
+    # Gather ZeRO-3 weights outside inference mode: the all-gather writes param.data.
     partitioned = []
     for weight in (embeddings.weight, lm_head_weight_meta(lm_head)):
         status = getattr(getattr(weight, "ds_status", None), "name", None)
@@ -672,6 +644,16 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     if sharded:
         with _gathered_dtensor_weights(model, sharded):
             return fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES, eps)
+    offloaded = [_undecorated(m) for m in (embeddings, lm_head) if not getattr(m, "_unsloth_packed_lm_head", False)
+                 and getattr(m.weight, "is_meta", False)]
+    if offloaded:
+        # accelerate keeps them in RAM or on disk and leaves an empty weight in the module.
+        with _loaded_offloaded_weights(offloaded) as loaded:
+            if loaded:
+                with torch.inference_mode():
+                    return fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES, eps)
+        logger.warning("Unsloth: Skipping the untrained token fix: the embedding or lm_head has no weights to read.")
+        return
     embedding_matrix = embeddings.weight
     if packed_head:
         meta = lm_head.unsloth_weight_meta()
@@ -682,8 +664,7 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     chat_template = getattr(tokenizer, "chat_template", None)
     tokenizer = tokenizer.tokenizer if hasattr(tokenizer, "tokenizer") else tokenizer
 
-    # Sometimes the sizes can be different like in vision models
-    # Ie <image> is in input, but not in output
+    # Vision models can have <image> in the input embeddings but not in the output.
     min_size = min(embedding_matrix.shape[0], lm_head_matrix.shape[0])
     embedding_matrix = embedding_matrix[:min_size]
     lm_head_matrix   = lm_head_matrix  [:min_size]
@@ -728,7 +709,6 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
         indicator_untrained2 = (torch.amax(lm_head_matrix, axis = 1) <= eps) & \
             (torch.amin(lm_head_matrix, axis = 1) >= -eps)
 
-        # We instead check for repeated vectors
         lm_head_where = torch.where(indicator_untrained1)[0]
         lm_head_bad = lm_head_matrix[lm_head_where.to(lm_head_matrix.device)]
         lm_head_bad = lm_head_bad.cpu().float().numpy().round(3)
@@ -786,7 +766,6 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     if isinstance(train_dataset, datasets.IterableDataset):
         return
 
-    # Check the first 250, last 250 input_ids; raw rows would all be skipped, so read none
     size_dataset = 0 if _rows_lack_input_ids(train_dataset) else len(train_dataset)
     size = min(size_dataset, 250)
     for j in range(size):
@@ -851,7 +830,6 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
             pass
         pass
 
-        # If no bad tokens, possibly chat template itself has issues?
         if len(final_bad_items) == 0:
             size = min(size_dataset, 2000)
             for j in range(size):
@@ -876,7 +854,6 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
                             which_locations.append(j)
                 pass
             pass
-            # Most likely false signal!
             if len(final_bad_items) == 0: return
         pass
 
@@ -934,7 +911,7 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
 pass
 
 
-# Pad-token repair lives in the shared pad_token module (single source of truth for unsloth and unsloth-zoo); re-exported here for backwards compatibility.
+# Re-exported for backwards compatibility.
 from .pad_token import (
     fix_pad_token,
     POSSIBLE_RESERVED_TOKENS,
@@ -943,38 +920,32 @@ from .pad_token import (
 
 @_maybe_inference_mode
 def patch_tokenizer(model, tokenizer):
-    """
-        Set a sensible pad_token when missing (Phi3 -> <|placeholder...,
-        Llama-3 -> <|reserved..., Llama-2 -> <unk>) and ensure it differs from
-        eos_token so the loss does not ignore it.
-        Fixes https://github.com/unslothai/unsloth/issues/5
-    """
+    """pad_token must differ from eos_token or the loss ignores it: https://github.com/unslothai/unsloth/issues/5"""
     # All Unsloth Zoo code licensed under LGPLv3
+    # Every loader ends here, with the model on its card (see rocm_gemm_tables.py: nothing to do on other cards).
+    if model is not None:
+        rocm_gemm_tables.settle(torch, model)
 
-    # Guard against None tokenizer (e.g., some VLM processors without tokenizer)
+    # Some VLM processors have no tokenizer.
     if tokenizer is None:
         return model, tokenizer
 
     original_tokenizer = tokenizer
 
-    # Auto-apply chat template when a conversation is passed instead of a string
     if hasattr(tokenizer, "image_processor") and hasattr(tokenizer, "apply_chat_template"):
         patch_processor_call(tokenizer)
 
     if hasattr(tokenizer, "tokenizer"):
         inner = tokenizer.tokenizer
         if inner is None:
-            # Processor exists but inner tokenizer is None - return as-is
             return model, original_tokenizer
         tokenizer = inner
 
-    # Heals bad/missing pad_token via the shared pad_token module: picks a reserved pad-like vocab token (text-only
-    # models never reuse a vision token) or adds one and raises if none exists; stamps model.config / generation_config
-    # pad_token_id when it changes; fixes unsloth issues 5 and 4104
+    # fix_pad_token also stamps pad_token_id on model.config and generation_config when it changes.
     model_config = getattr(model, "config", None)
     result = fix_pad_token(original_tokenizer, model = model, model_config = model_config)
 
-    # No-op case: the tokenizer already had a valid pad_token, but model config may still lack pad_token_id, so copy it across.
+    # The tokenizer was already valid, but the model config may still lack pad_token_id.
     if not result["changed"] and model is not None and model_config is not None:
         if getattr(model_config, "pad_token_id", None) is None:
             pad_token_id = getattr(tokenizer, "pad_token_id", None)
@@ -994,7 +965,6 @@ pass
 
 
 def _is_conversation_format(text):
-    """Return True if text is conversation format (list of dicts with 'role')."""
     # All Unsloth Zoo code licensed under LGPLv3
     if not isinstance(text, list):
         return False
@@ -1037,12 +1007,7 @@ pass
 
 
 def patch_processor_call(processor):
-    """
-    Patch processor's __call__ to auto-apply the chat template when text is in
-    conversation format. VLM processors (e.g. Qwen3VL) expect a string; passing
-    a list of dicts otherwise raises
-    `AttributeError: 'dict' object has no attribute 'replace'`.
-    """
+    """VLM processors (Qwen3VL) fail on a list of dicts, so apply the chat template to conversations first."""
     # All Unsloth Zoo code licensed under LGPLv3
     if not hasattr(processor, "apply_chat_template"):
         return processor
@@ -1079,7 +1044,7 @@ def patch_processor_call(processor):
                 kwargs["text"] = text
         return original_call(self, *args, **kwargs)
 
-    # Patch via a dynamic subclass reusing the original class name so save_pretrained writes the correct processor_class (fixes issue 4085).
+    # Reuse the original class name so save_pretrained writes the correct processor_class (issue 4085).
     original_class = processor.__class__
     patched_class = type(
         original_class.__name__,
@@ -1098,20 +1063,3 @@ def patch_processor_call(processor):
 
     processor._unsloth_patched_call = True
     return processor
-
-
-# Unsloth Zoo - Utilities for Unsloth
-# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.

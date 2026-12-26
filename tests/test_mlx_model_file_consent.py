@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""config.json `model_file` must not run repository code unless trust_remote_code=True."""
 
 from __future__ import annotations
 
@@ -29,7 +14,6 @@ import pytest
 
 @pytest.fixture(autouse=True, scope="module")
 def _install_mlx_shim():
-    # Real MLX (Apple Silicon) needs no shim; the shim itself needs torch.
     if importlib.util.find_spec("mlx") is None:
         from mlx_simulation import simulate_mlx_on_torch
 
@@ -104,7 +88,6 @@ def test_mlx_lm_model_file_refused_without_trust(fake_loaders, tmp_path):
     _install_mlx_model_file_guard()
     with pytest.raises(ValueError, match="trust_remote_code=True"):
         lm_utils.load_model(model_path)
-    # mlx_lm.load resolves load_model through the module, so it is covered too.
     with pytest.raises(ValueError, match="custom_arch.py"):
         lm_utils.load(model_path)
     assert not marker.exists()
@@ -120,7 +103,7 @@ def test_mlx_vlm_model_file_refused_without_trust(fake_loaders, tmp_path):
     with pytest.raises(ValueError, match="trust_remote_code=True"):
         vlm_utils.get_model_and_args(config, model_path=model_path)
     assert not marker.exists()
-    # Without model_path mlx-vlm never execs model_file, so nothing is refused.
+    # Without model_path mlx-vlm never execs model_file.
     assert vlm_utils.get_model_and_args(config) == (None, "llama")
 
 
@@ -172,7 +155,7 @@ def test_guard_is_idempotent(fake_loaders):
 def test_releases_with_their_own_gate_receive_the_scoped_trust(monkeypatch, tmp_path):
     from unsloth_zoo.mlx.loader import _install_mlx_model_file_guard, _scoped_mlx_model_file_trust
 
-    # mlx-lm >= 0.32 refuses model_file unless trust_remote_code=True; mlx-vlm < 0.7 has no model_path.
+    # mlx-lm >= 0.32 refuses model_file without trust_remote_code; mlx-vlm < 0.7 has no model_path.
     lm_utils = types.ModuleType("mlx_lm.utils")
     vlm_utils = types.ModuleType("mlx_vlm.utils")
 
@@ -199,7 +182,6 @@ def test_releases_with_their_own_gate_receive_the_scoped_trust(monkeypatch, tmp_
     with pytest.raises(ValueError, match="trust_remote_code=True"):
         from_pretrained(model_path)
     assert from_pretrained(model_path, trust_remote_code=True) == ("model", True)
-    # A direct caller's own consent counts once the guard is installed.
     assert lm_utils.load_model(model_path, trust_remote_code=True) == ("model", True)
     with pytest.raises(ValueError, match="trust_remote_code=True"):
         lm_utils.load_model(model_path, trust_remote_code=False)
@@ -215,7 +197,6 @@ def test_from_pretrained_is_scoped():
 
 
 def test_explicit_model_file_none_override_loads(fake_loaders, tmp_path):
-    # mlx-lm applies model_config over config.json, so model_file=None means nothing is executed.
     from unsloth_zoo.mlx.loader import _install_mlx_model_file_guard
 
     lm_utils, _ = fake_loaders
@@ -262,7 +243,7 @@ def test_model_file_outside_the_model_folder_refused_even_when_trusted(fake_load
 
 
 def test_trusted_model_file_symlinked_like_a_hub_snapshot_loads(fake_loaders, tmp_path):
-    # The Hugging Face cache stores snapshots/<rev>/custom_arch.py as a symlink into blobs/.
+    # The Hugging Face cache symlinks snapshot files into blobs/.
     from unsloth_zoo.mlx.loader import _MLX_MODEL_FILE_TRUST, _install_mlx_model_file_guard
 
     lm_utils, _ = fake_loaders

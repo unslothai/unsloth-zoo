@@ -39,7 +39,6 @@ except ImportError:
     sys.exit(2)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-# Kept in one place because every reader below opens files the same way.
 ENC = "utf-8"
 
 DEFAULT_WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
@@ -68,7 +67,6 @@ def _load_workflow(path: Path):
 
 
 def _mappings(node):
-    """Every mapping anywhere in a parsed document, at any depth."""
     if isinstance(node, dict):
         yield node
         for value in node.values():
@@ -86,7 +84,7 @@ def _parse(path: Path):
 
 
 def _extract_cache_keys(path: Path) -> list[str]:
-    """All `key:` declarations from the parsed YAML; text scanning missed valid spellings such as `uses :` or flow style, which is a bypass here."""
+    """Parse the YAML; text scanning misses `uses :` and flow style, which is a bypass."""
     doc = _parse(path)
     keys: list[str] = []
     for mapping in _mappings(doc):
@@ -99,7 +97,6 @@ def _extract_cache_keys(path: Path) -> list[str]:
 
 
 def _extract_restore_key_prefixes(path: Path) -> list[str]:
-    """restore-keys match by prefix; read them from parsed YAML so block scalars are resolved."""
     doc = _parse(path)
     prefixes: list[str] = []
     for mapping in _mappings(doc):
@@ -112,7 +109,6 @@ def _extract_restore_key_prefixes(path: Path) -> list[str]:
 
 
 def _local_uses(path: Path) -> list[str]:
-    """Every `uses:` value in the document that points inside this repository."""
     doc = _parse(path)
     out: list[str] = []
     for mapping in _mappings(doc):
@@ -123,7 +119,6 @@ def _local_uses(path: Path) -> list[str]:
 
 
 def _call_sites(path: Path, target: str) -> list[dict]:
-    """The with: mappings of every call to a local action or workflow named target, where target is the last path component of its uses: ./... reference."""
     doc = _parse(path)
     sites: list = []
     jobs = doc.get("jobs") if isinstance(doc, dict) else None
@@ -140,10 +135,8 @@ def _call_sites(path: Path, target: str) -> list[dict]:
         ref = value.strip()
         if not ref.startswith("./"):
             continue
-        # Compare the full local ref: a/cache and b/cache share the last component, so matching it
-        # pooled call sites; bare names work for self-tests and shell-head narrowing.
+        # Compare the full local ref: a/cache and b/cache share a last component.
         full = ref[2:].rstrip("/") if ref.startswith("./") else ref.rstrip("/")
-        # ./repo/ prefixed refs name the same action; strip it here as reachability does.
         segments = full.split("/")
         if ".github" in segments[1:]:
             full = "/".join(segments[segments.index(".github"):])
@@ -155,11 +148,7 @@ def _call_sites(path: Path, target: str) -> list[dict]:
             if stem != target and PurePosixPath(stem).stem != PurePosixPath(target).stem:
                 continue
         with_ = mapping.get("with")
-        # The CALLER's scope travels with the call site, because a value it delegates
-        # names a step of the caller's job, not of the target. Resolving
-        # `${{ steps.pip-cache.outputs.key }}` in the target's scope looked for a step
-        # the target does not have, so this repository's own pip-cache-save read as
-        # unresolvable and failed the live tree.
+        # A delegated value names a step in the caller's job, not the target's.
         sites.append((
             with_ if isinstance(with_, dict) else {},
             (path.as_posix(), job_id),
@@ -172,13 +161,10 @@ _STEP_OUTPUT = re.compile(
     r"\$\{\{\s*steps\.([A-Za-z_][\w-]*)\.outputs\.([A-Za-z_][\w-]*)\s*\}\}"
 )
 
-# Which outputs an `actions/cache` step publishes from the `key:` it was given.
 _CACHE_STEP_OUTPUTS = frozenset({"cache-primary-key", "cache-matched-key", "key"})
 
 
 def _recovered_outputs(text: str) -> set:
-    """Outputs with a literal head before any expansion; a printf %s value is not recovered."""
-    # Shell vars with a literal head make outputs like key=${prefix}${hash} recoverable.
     assigned: dict = {}
     for line in text.splitlines():
         stripped = line.split("#", 1)[0].strip()
@@ -190,7 +176,6 @@ def _recovered_outputs(text: str) -> set:
                 assigned[name] = head
 
     def _head(value: str) -> str:
-        """The literal text this value starts with, after one pass of substitution."""
         expanded = re.sub(
             r"\$\{?([A-Za-z_]\w*)\}?",
             lambda m: assigned.get(m.group(1), "$"),
@@ -208,7 +193,6 @@ def _recovered_outputs(text: str) -> set:
         ):
             if not value or "%" in value:
                 continue
-            # Recovered when a value is literal or starts with a literal head once known shell variables are substituted; a printf %s value is neither.
             if _head(value):
                 found.add(name)
     return found
@@ -222,7 +206,7 @@ _CACHE_KEY_OUTPUTS = ("cache-primary-key", "cache-matched-key", "key")
 
 
 def _cache_withs(node):
-    """The with: mappings of steps that cache or call a local ./ action, which may cache internally; a key given to unrelated actions is not a cache namespace."""
+    """Only cache steps and local ./ actions; other `key` inputs are not cache keys."""
     for mapping in _mappings(node):
         uses = str(mapping.get("uses") or "").strip()
         if not uses:
@@ -236,15 +220,7 @@ def _cache_withs(node):
 
 
 def _scoped_cache_keys(path: Path) -> list:
-    """[(job id, key)] so a key carries the scope its step ids are resolved in.
-
-    Step ids are unique only within a job, so a key referring to
-    `${{ steps.probe.outputs.key }}` means THIS job's `probe`. Without the scope the
-    only safe reading was "every step of that id, anywhere, must be readable", and this
-    repository has three unrelated `id: probe` steps -- two of which emit no cache key
-    at all -- so the safe reading failed a correct tree. The scope makes the question
-    answerable instead of merely conservative.
-    """
+    """Step ids are per job: ${{ steps.probe.outputs.key }} means this job's probe."""
     doc = _parse(path)
     out = []
     jobs = doc.get("jobs") if isinstance(doc, dict) else None
@@ -253,7 +229,7 @@ def _scoped_cache_keys(path: Path) -> list:
             for mapping in _cache_withs(job):
                 key = mapping.get("key")
                 if key is not None and not isinstance(key, (dict, list)):
-                    # Stringify keys, else YAML ints like key: 123 vanish and hide collisions.
+                    # Stringify, or int keys vanish and hide collisions.
                     out.append((str(job_id), str(key)))
         return out
     for mapping in _cache_withs(doc):
@@ -264,21 +240,7 @@ def _scoped_cache_keys(path: Path) -> list:
 
 
 def _producer_steps(path: Path) -> dict:
-    """{(document, job, step id): was its key output actually recovered}.
-
-    Keyed by the whole scope, because a step id is unique only within its job. Merging
-    bare ids let a readable `id: probe` in one job -- or in a later-sorted file -- stand
-    in for an unreadable `id: probe` in another, and the unread key was then dismissed
-    on the strength of a step that has nothing to do with it. The dictionary is built
-    globally, so a bare id was exactly the wrong identity.
-
-    Per producer, because "some producer somewhere was readable" is not evidence about
-    THIS one. A side-wide flag let a workflow with one ordinary
-    `echo 'key=safe-key' >> "$GITHUB_OUTPUT"` vouch for a second step emitting
-    `printf 'key=%s\n' "shared-$GITHUB_SHA"`, whose namespace was never recovered: the
-    flag was true, the delegated key was dismissed, and a publish `restore-keys:
-    shared-` passed. One readable step is not a warrant for an unreadable one.
-    """
+    """Per step: one readable echo 'key=safe-key' >> "$GITHUB_OUTPUT" must not vouch for another."""
     out: dict = {}
     doc = _parse(path)
     jobs = doc.get("jobs") if isinstance(doc, dict) else None
@@ -286,7 +248,6 @@ def _producer_steps(path: Path) -> dict:
     if isinstance(jobs, dict):
         scopes = [(str(jid), job) for jid, job in jobs.items()]
     else:
-        # An action definition has no jobs; its steps share one scope.
         scopes = [("", doc)]
     for job_id, scope in scopes:
       for mapping in _mappings(scope):
@@ -294,7 +255,6 @@ def _producer_steps(path: Path) -> dict:
         if not isinstance(step_id, str):
             continue
         ident = (path.as_posix(), job_id, step_id)
-        # A step declaring its own key: publishes it as cache-primary-key, as actions/cache/restore steps do; reading only run: bodies missed these.
         with_ = mapping.get("with")
         uses_value = str(mapping.get("uses") or "")
         if (
@@ -302,19 +262,15 @@ def _producer_steps(path: Path) -> dict:
             and with_.get("key") is not None
             and uses_value.strip().split("@")[0].casefold().startswith("actions/cache")
         ):
-            # Only for actions/cache, whose key output is its key input; a local action may take an
-            # unrelated key input.
             out[ident] = set(_CACHE_STEP_OUTPUTS)
             continue
         body = mapping.get("run")
         if isinstance(body, str):
             out[ident] = _recovered_outputs(body)
             continue
-        # A step may get its output from a local action call rather than a shell body (as pip-cache-restore does); the action's own shell must be readable.
         uses = mapping.get("uses")
         if not isinstance(uses, str) or not uses.strip().startswith("./"):
             continue
-        # Repo root found by walking up to .github, not a fixed count: actions sit one level deeper than workflows, so a fixed three-up landed inside .github.
         root = path.parent
         for parent in path.parents:
             if parent.name == ".github":
@@ -327,7 +283,6 @@ def _producer_steps(path: Path) -> dict:
             if not candidate.is_file():
                 continue
             text = candidate.read_text(ENC)
-            # YAML-declared keys count as recovered, or valid configs wrongly fail.
             out[ident] = _local_action_outputs(candidate, text)
             break
     return out
@@ -335,7 +290,6 @@ def _producer_steps(path: Path) -> dict:
 
 
 def _local_action_outputs(action: Path, text: str) -> set:
-    """Per output: a delegated value needs its step's output recovered; else the shell decides."""
     doc = _parse(action)
     outputs = doc.get("outputs") if isinstance(doc, dict) else None
     inner = _producer_steps(action)
@@ -348,7 +302,6 @@ def _local_action_outputs(action: Path, text: str) -> set:
             value = spec.get("value") if isinstance(spec, dict) else None
             match = _STEP_OUTPUT.search(str(value or ""))
             if match is None:
-                # Not delegated to a step: the value is literal or an expression not followed further, so the action's shell is the evidence.
                 if _recovered_outputs(text) or _extract_cache_keys(action):
                     recovered.add(str(name))
                 continue
@@ -361,7 +314,6 @@ def _local_action_outputs(action: Path, text: str) -> set:
 
 
 def _delegation_is_read(expression: str, producers: dict, scope = None) -> bool:
-    """True only if the step the expression names had that output recovered; an expression naming no step, like needs.build.outputs.key, is not evidence."""
     match = _STEP_OUTPUT.search(expression or "")
     if match is None:
         return False
@@ -373,38 +325,15 @@ def _delegation_is_read(expression: str, producers: dict, scope = None) -> bool:
 
 
 def _resolved_inputs(caller_paths: list, target: str, _depth: int = 0) -> dict:
-    """{input: (literal values, every call site resolved)} over all callers of `target`.
-
-    Callers are read from every PR-reachable document, workflows AND composites, not
-    just the top-level workflow files. A cache action reached through a wrapper action
-    gets its inputs from that wrapper, and collecting only from workflows meant such a
-    call site was invisible: if the workflow ALSO called the action directly with a
-    literal, every input looked resolved and the narrowing below dropped the namespace
-    the wrapper passes.
-
-    The second element of each pair is what keeps the narrowing honest. A call site
-    passing `name: ${{ matrix.cache_name }}`, or omitting the input so the action default
-    applies, has no literal value here. Substituting only the literals its siblings pass
-    would DISCARD that caller's namespace, turning a fix for a false rejection into a
-    false acceptance, which is the worse of the two.
-
-    A value that is itself a `steps.*` or `needs.*` reference counts as neither literal
-    nor unresolved: it is genuine delegation. Every live caller of pip-cache-save and
-    uv-cache-save passes `key: ${{ steps.pip-cache.outputs.key }}`, whose real namespace
-    was already collected from the restoring action's shell, so reporting it as
-    undecidable was a false failure on this tree -- and a check that fails on a correct
-    configuration is one that gets switched off.
-    """
+    """key: ${{ steps.pip-cache.outputs.key }} is delegation; name: ${{ matrix.cache_name }} is unresolved."""
     values: dict = {}
     sites: list = []
     for pth in caller_paths:
         sites.extend(_call_sites(pth, target))
     if not sites:
         return {}
-    # Collect all input names before counting omissions: counting in one pass let a composite called
-    # without `name`, then with `name: safe`, narrow to {'safe'} as fully resolved.
+    # Collect all input names first, or a call omitting one may go uncounted.
     names = {str(name) for site, _scope in sites for name in site}
-    # Maps input name to (wrapper's own input, wrapper scope) pairs: values a wrapper forwards from its own inputs, resolved against its call sites.
     forwarded_inputs: dict = {}
     for name in names:
         literals: set = set()
@@ -413,35 +342,23 @@ def _resolved_inputs(caller_paths: list, target: str, _depth: int = 0) -> dict:
         dynamic = 0
         for site, site_scope in sites:
             if name not in site:
-                # Omitted input: the action's declared default applies, and it settles only this omission, not an explicit value the check cannot expand.
                 omitted += 1
                 continue
             literal = str(site[name]).strip().strip("'\"")
             if re.fullmatch(r"[A-Za-z0-9][\w.-]*", literal):
                 literals.add(literal)
             elif _DELEGATED_KEY.fullmatch(literal):
-                # Delegated values are kept with their scope, since which producer supplies the value decides whether the delegation settles anything.
                 delegated.add((literal, site_scope))
             else:
                 forwarded = _INPUT_KEY.fullmatch(literal)
                 if forwarded is not None and site_scope is not None:
-                    # A WRAPPER forwarding its own input: `with: {name: ${{ inputs.name }}}`
-                    # inside another composite. The value is whatever that wrapper's own
-                    # callers pass, so it is resolvable one level up rather than unknown,
-                    # and counting it as dynamic left a nested composite undecidable and
-                    # rejected an unrelated publish key -- a false failure on a valid
-                    # arrangement.
-                    #
-                    # Recorded for the caller to resolve rather than followed here, which
-                    # would mean recursing while already inside the resolution it needs.
+                    # A wrapper's name: ${{ inputs.name }} resolves from its own callers, so is not dynamic.
                     forwarded_inputs.setdefault(name, set()).add(
                         (forwarded.group(1), site_scope)
                     )
                     continue
-                # Explicit unexpandable values are dynamic: the caller overrode any default.
                 dynamic += 1
         for wrapper_input, wrapper_scope in forwarded_inputs.get(name, ()):
-            # Forwards resolve via wrapper callers; one level, then _depth marks unresolved.
             outer = (
                 {}
                 if _depth
@@ -460,77 +377,39 @@ def _resolved_inputs(caller_paths: list, target: str, _depth: int = 0) -> dict:
 
 
 def _literal_prefix(key: str) -> str:
-    """Fixed-text head of a key, everything before the first ${{ expression; whole-string comparison would almost never match such keys."""
     return re.split(r"\$\{\{", key, maxsplit = 1)[0].strip().strip("'\"")
 
 
-# runner.os takes only Linux, Windows or macOS (case-sensitive), so expanding it decides keys.
 _RUNNER_OS_VALUES = ("Linux", "Windows", "macOS")
 _RUNNER_OS_EXPR = re.compile(r"\$\{\{\s*runner\.os\s*\}\}")
 
-# A key that is nothing but one expression naming a step output delegates its namespace rather than declaring one.
 _DELEGATED_KEY = re.compile(r"\$\{\{\s*(steps|needs)\.[^}]*\}\}")
 
-# inputs.X is not delegation: the value comes from the caller, so it is resolved against call sites rather than dismissed.
+# inputs.X is not delegation: resolve it against call sites.
 _INPUT_KEY = re.compile(r"\$\{\{\s*inputs\.([A-Za-z_][\w-]*)\s*\}\}")
 
 
 def _prefix_candidates(key: str) -> list[str]:
-    """Every literal head this key could have at runtime.
-
-    A key beginning with an expression has no literal head at all, and dropping it was a
-    hole: a PR writing `${{ runner.os }}-shared-abc` and a publish job restoring
-    `Linux-shared-` would never be compared, because the PR side reduced to the empty
-    string and was filtered out. Expanding `runner.os` first gives `Linux-shared-abc`,
-    which is comparable. Anything still expression-led afterwards is genuinely
-    undecidable and is reported rather than dropped.
-    """
+    """Expand runner.os, or ${{ runner.os }}-shared-abc has no literal head."""
     keys = [_RUNNER_OS_EXPR.sub(v, key) for v in _RUNNER_OS_VALUES] if _RUNNER_OS_EXPR.search(key) else [key]
     return [h for h in (_literal_prefix(k) for k in keys) if h]
 
 
 def _is_truncated(key: str) -> bool:
-    """Whether a key continues into an expression past its literal head; only then can a longer publish prefix still reach the runtime key."""
     keys = [_RUNNER_OS_EXPR.sub(v, key) for v in _RUNNER_OS_VALUES] if _RUNNER_OS_EXPR.search(key) else [key]
     return any("${{" in k for k in keys)
 
 def _prefix_compatible(pr_head: str, publish_prefix: str, truncated: bool = True) -> bool:
-    """Can a key with this literal head be restored by this prefix?
-
-    `restore-keys` matching is left-anchored and exact, with no globbing, so a publish
-    prefix restores a PR-written entry when the PR's runtime key starts with it.
-
-    A head is TRUNCATED when the key continued into an expression this check cannot
-    expand, and that is the only case where the reverse direction holds. A PR key
-    `pip-v2-${{ runner.os }}-abc` reduces to the head `pip-v2-`, and the publish prefix
-    `pip-v2-Linux-` is longer than that head, yet the runtime key `pip-v2-Linux-abc` does
-    start with it, so the pairing has to be treated as compatible.
-
-    For a head that is the WHOLE key, the reverse direction is simply wrong. A PR key
-    that is exactly `shared` is saved as `shared`, and `shared`.startswith(`shared-long`)
-    is false, so a publish fallback `shared-long` cannot reach it. Allowing the reverse
-    unconditionally rejected every longer fallback that merely shared an opening with a
-    complete key, which is a false failure on a correct configuration.
-    """
+    """Only a truncated head (pip-v2-${{ runner.os }}-abc) can be reached by a longer prefix."""
     if pr_head.startswith(publish_prefix):
         return True
     return truncated and publish_prefix.startswith(pr_head)
 
 
 def _shell_output_keys(text: str) -> list:
-    """Fully literal `key=<value>` values written to `$GITHUB_OUTPUT`.
-
-    The companion to `_shell_built_key_prefixes`, which recovers the literal HEAD of a
-    key whose tail is assembled at runtime and therefore finds nothing in a key that is
-    literal all the way through. Both are evidence that the producer was read; a step
-    emitting `key=own-v1-abc` is completely resolved, and treating "no dynamic head" as
-    "producer not understood" failed a correct configuration.
-
-    These are exact keys, so they join the comparison rather than only vouching for it.
-    """
     out = []
     for line in text.splitlines():
-        # Comments are stripped before matching, so a commented-out echo of key=safe-key above a real printf cannot mark an unreadable producer readable.
+        # A commented-out echo must not make an unreadable producer look readable.
         stripped = line.split("#", 1)[0]
         if "GITHUB_OUTPUT" not in stripped:
             continue
@@ -543,37 +422,8 @@ def _shell_output_keys(text: str) -> list:
 def _shell_built_key_prefixes(
     text: str, inputs: set | None = None, all_literal: bool = True,
 ) -> list[str]:
-    """Literal key heads assembled in a composite action's shell, not in its YAML.
-
-    The pip and uv caches build their key in a `run:` step and expose it as an output, so
-    the YAML `key:` is only `${{ steps.probe.outputs.key }}` and carries no namespace at
-    all. Reading YAML alone therefore learned nothing about the very composites this
-    check exists to cover: pip-cache-restore's real namespace is the `pip-v2-` in
-    `prefix="pip-v2-${name}-..."`, several lines away from any `key:`.
-
-    `inputs` are the values callers actually pass for the first shell variable in such a
-    prefix, which keeps the recorded namespace as narrow as the real one. See
-    `_local_action_inputs` for why a broader one is not the safe direction.
-
-    Only `key`-ish and `prefix`-ish variables are read. Taking every shell assignment
-    would invent namespaces that no cache uses, and each invented one is a potential
-    false rejection of a publish prefix.
-    """
+    """Shell-built key heads are hidden behind ${{ steps.probe.outputs.key }}."""
     heads: list[str] = []
-    # A shell value only becomes a cache key by leaving the step, and `$GITHUB_OUTPUT` is
-    # how it leaves. Every assignment named `key` or `prefix` was being treated as a cache
-    # namespace regardless, so an unrelated `key="shared-${RANDOM}"` in a workflow that
-    # caches nothing made a publish `restore-keys: shared-` fail the hard gate.
-    #
-    # Requiring the output channel rather than a cache step in the same file is
-    # deliberate: the composite that BUILDS the key and the workflow that CACHES with it
-    # are routinely different documents, which is the whole arrangement this function
-    # exists to read.
-    #
-    # Residual, stated rather than implied: a document that writes an unrelated `key=`
-    # value AND uses $GITHUB_OUTPUT elsewhere still over-collects. That direction is a
-    # false rejection rather than a bypass, and narrowing it further would mean tracing
-    # shell dataflow, which is past what this check should attempt.
     if "GITHUB_OUTPUT" not in text:
         return []
     pattern = re.compile(
@@ -583,13 +433,10 @@ def _shell_built_key_prefixes(
     )
     for m in pattern.finditer(text):
         heads.append(m.group(1))
-    # `echo "key=pip-v2-${hash}" >> "$GITHUB_OUTPUT"` is the same thing written inline.
     for m in re.finditer(
         r"""echo\s+["']?(?:key|prefix)=([A-Za-z0-9][A-Za-z0-9._-]*?-)(?=\$|\{)""", text
     ):
         heads.append(m.group(1))
-    # Heads after a ${name} variable are missed until caller values are substituted (needs alnum
-    # start); else steps.* keys are dismissed as delegation.
     for value in sorted(inputs or ()):
         substituted = re.sub(
             r"\$\{\s*[\w-]+\s*\}|\$\{\{\s*inputs\.[\w-]+\s*\}\}", value, text
@@ -601,11 +448,10 @@ def _shell_built_key_prefixes(
             if found not in heads:
                 heads.append(found)
     if inputs and all_literal:
-        # Narrowed heads, plus heads that already carry a caller value from substitution above and need no further narrowing.
         return [f"{h}{v}-" for h in heads for v in sorted(inputs)] + [
             h for h in heads if any(h.startswith(v) for v in inputs)
         ]
-    # An unresolved call site keeps the broad head, since narrowing it would silently drop the namespace that caller writes.
+    # Keep the broad head too, or an unresolved caller's namespace is dropped.
     return heads + [f"{h}{v}-" for h in heads for v in sorted(inputs or ())]
 
 
@@ -614,7 +460,6 @@ def _shell_built_key_prefixes(
 
 
 def _target_name(path: Path) -> str:
-    """Target name of a uses: ref is the directory for an action but the file for a reusable workflow; using the directory for both matched no call site."""
     directory = path.parent if path.name.startswith("action.") else path
     for parent in path.parents:
         if parent.name == ".github":
@@ -626,12 +471,10 @@ def _target_name(path: Path) -> str:
 
 
 def _namespaces_by_target(callers: list, targets: list) -> dict:
-    """Maps target, then input name, to (literal values, all call sites resolved), kept per target; pooling by input
-    name leaked values across targets and falsely rejected configs."""
     out: dict = {}
     for target in targets:
         resolved = _resolved_inputs(callers, _target_name(target))
-        # A declared default belongs in the namespace even if no call site mentions the input; it settles only the omission, not an explicit unexpandable value.
+        # A declared default settles only an omission, not an explicit unexpandable value.
         for field, value in _declared_defaults(target).items():
             entry = resolved.get(field, (set(), True, 0, 0, set()))
             vals, _ok, _omitted, dynamic, delegated = entry
@@ -643,20 +486,9 @@ def _namespaces_by_target(callers: list, targets: list) -> dict:
 def _expand_key(
     key: str, namespaces: dict, producers: dict | None = None, scope = None,
 ) -> tuple:
-    """(every literal key this can take, whether that list is complete).
-
-    Substitutes each `${{ inputs.X }}` OCCURRENCE, rather than only a key that is
-    nothing but one expression. `key: prefix-${{ inputs.name }}` called with
-    `name: shared` runs as `prefix-shared`, and matching only whole-key expressions left
-    that exact collision uncompared -- the commonest way a composite names a key, missed
-    because it had a prefix in front of it.
-
-    `runner.os` is expanded too, so the exact comparison sees the three keys a job really
-    writes instead of one expression that equals nothing.
-    """
+    """key: prefix-${{ inputs.name }} with name: shared gives prefix-shared."""
     out = {key.strip()}
     complete = True
-    # Delegated inputs: every call site hands the value off and `_shell_built_key_prefixes` records its namespace, so a leftover expression is not undecided.
     delegated_inputs: set = set()
     for _ in range(6):
         nxt: set = set()
@@ -671,11 +503,7 @@ def _expand_key(
             delegated = entry[2] if len(entry) > 2 else set()
             if not values:
                 nxt.add(k)
-                # Resolved with NO literals means every call site delegates. Only
-                # resolved-false is genuine doubt. Treating the two alike reported this
-                # repository's own pip-cache-save, whose every caller passes
-                # `${{ steps.pip-cache.outputs.key }}`, against every publish key in the
-                # tree -- a false failure on a correct configuration.
+                # Resolved without literals means all call sites delegate, so producers must be readable.
                 readable = bool(delegated) and all(
                     _delegation_is_read(expr, producers or {}, expr_scope)
                     for expr, expr_scope in delegated
@@ -683,12 +511,11 @@ def _expand_key(
                 if resolved and readable:
                     delegated_inputs.add(match.group(1))
                 else:
-                    # Delegation needs a recovered producer; printf-written keys are undecided.
                     complete = False
                 continue
             changed = True
             if not resolved:
-                # An unresolved call site keeps its raw expression next to the literals, or the caller this check cannot expand is silently dropped.
+                # Keep the raw expression, or an unexpandable caller is silently dropped.
                 complete = False
                 nxt.add(k)
             for value in sorted(values):
@@ -702,7 +529,6 @@ def _expand_key(
             expanded.update(_RUNNER_OS_EXPR.sub(v, k) for v in _RUNNER_OS_VALUES)
         else:
             expanded.add(k)
-    # Residue explained by a delegated input does not make a key undecided; any other surviving expression does, so mixed keys are still reported.
     for k in expanded:
         residue = k
         for name in delegated_inputs:
@@ -716,11 +542,10 @@ def _expand_key(
 
 
 def _input_namespaces(callers: list, targets: list) -> dict:
-    """Shell-head narrowing only: merged values are wrong for keys, but here they only widen."""
+    """Merges values across targets, so it is wrong for exact key comparison."""
     merged: dict = {}
     for target in targets:
         resolved = _resolved_inputs(callers, _target_name(target))
-        # Defaults are not blanket resolution: that hides callers passing unexpandable values.
         defaults = _declared_defaults(target)
         for field, value in defaults.items():
             entry = resolved.get(field, (set(), True, 0, 0, set()))
@@ -733,27 +558,18 @@ def _input_namespaces(callers: list, targets: list) -> dict:
 
 
 def _expand_input_key(key: str, namespaces: dict) -> list[str]:
-    """The literal keys a `key: ${{ inputs.X }}` can take, given its call sites.
-
-    Needed on BOTH sides of the exact comparison, not just the prefix one. A pull request
-    writing `shared-key` directly, against a dispatch workflow that calls a reusable
-    workflow whose key is `${{ inputs.cache_key }}` with `cache_key: shared-key`, is an
-    exact collision with no `restore-keys` anywhere, and comparing a literal against an
-    unexpanded expression never matches. Resolution reached the prefix comparison through
-    `pr_heads` and stopped there, so this plainest of all the shapes stayed open.
-    """
+    """Compare a caller's cache_key: shared-key as that literal on both sides."""
     match = _INPUT_KEY.fullmatch(key.strip())
     if match is None:
         return [key]
     values, resolved = namespaces.get(match.group(1), (set(), False))
     if not values:
         return [key]
-    # Keep unresolved expressions beside literals; dropping them hid matrix.cache_key callers.
+    # Keep the expression beside literals, or callers passing matrix values are hidden.
     return sorted(values) if resolved else sorted(values) + [key]
 
 
 def _declared_defaults(path: Path) -> dict:
-    """inputs.<name>.default applies when a caller omits the input; call sites alone miss it."""
     doc = _parse(path)
     out: dict = {}
     if not isinstance(doc, dict):
@@ -771,7 +587,6 @@ def _declared_defaults(path: Path) -> dict:
 
 
 def _local_ref_candidates(ref: str, root: Path) -> list:
-    """Paths for a ./ ref: as written, then from its .github part (subdirectory checkouts)."""
     ref = ref.strip()
     if ref.startswith("./"):
         ref = ref[2:]
@@ -784,7 +599,7 @@ def _local_ref_candidates(ref: str, root: Path) -> list:
 
 
 def _pr_reachable_action_dirs(workflows_dir: Path, pr_paths: list) -> set:
-    """PR-reachable composites only; all of .github/actions wrongly counted publish-only ones."""
+    """PR-reachable only: all of .github/actions would count publish-only composites."""
     root = workflows_dir.parent
     dirs: set = set()
     seen: set = set()
@@ -796,7 +611,6 @@ def _pr_reachable_action_dirs(workflows_dir: Path, pr_paths: list) -> set:
         seen.add(pth)
         for ref in _local_uses(pth):
             for cand in _local_ref_candidates(ref, root.parent):
-                # A local reusable workflow ref names the .yml file itself, not a directory holding an action.yml, so it must be followed as a file.
                 if cand.is_file() and cand.suffix in (".yml", ".yaml"):
                     dirs.add(cand)
                     queue.append(cand)
@@ -867,28 +681,18 @@ def main() -> int:
             publish_triggered.append((path, _extract_cache_keys(path)))
             publish_restore_prefixes.append((path, _extract_restore_key_prefixes(path)))
 
-    # A PR-triggered workflow usually delegates its key to a composite action, so the
-    # literal key lives in .github/actions/*/action.yml while the workflow carries only
-    # `${{ steps.x.outputs.key }}`. Those count as pull-request-reachable, because the
-    # workflow using them runs on pull requests. Without this the prefix rule below would
-    # compare against opaque expressions and match nothing.
     pr_workflow_paths = [pth for pth, _ in pr_triggered]
     pr_reachable = sorted(_pr_reachable_action_dirs(workflows_dir, pr_workflow_paths))
-    # Call sites come from every reachable document, workflows and composites alike, so a cache action behind a wrapper is narrowed by the wrapper's inputs too.
     pr_callers = pr_workflow_paths + pr_reachable
     composite_keys: list[str] = []
     shell_built: set = set()
-    # A workflow can build its key in one of its OWN `run:` steps and consume it as
-    # `${{ steps.probe.outputs.key }}`, with no composite involved at all. Only actions
-    # were read for shell-built heads, so that key hit the delegation branch with nothing
-    # recovered and a publish `restore-keys: shared-` had nothing to compare against.
+    # A run: step can build the key behind ${{ steps.probe.outputs.key }}.
     shell_literals: set = set()
     for pth in pr_workflow_paths:
         text = pth.read_text(ENC)
         built = _shell_built_key_prefixes(text)
         composite_keys.extend(built)
         shell_built.update(built)
-        # Literal keys the producer writes outright; they are exact, so they belong in the comparison and show the step was understood.
         shell_literals.update(_shell_output_keys(text))
     for action_path in pr_reachable:
         composite_keys.extend(_extract_cache_keys(action_path))
@@ -897,10 +701,8 @@ def main() -> int:
         built = _shell_built_key_prefixes(action_path.read_text(ENC), names, all_literal)
         composite_keys.extend(built)
         shell_literals.update(_shell_output_keys(action_path.read_text(ENC)))
-        # Shell-built heads are truncated; without them, longer publish prefixes go unexamined.
         shell_built.update(built)
 
-    # Publish-side composites hold actions/cache/restore keys too; an empty side would pass.
     for action_path in sorted(
         _pr_reachable_action_dirs(workflows_dir, [pth for pth, _ in publish_triggered])
     ):
@@ -909,21 +711,14 @@ def main() -> int:
             (action_path, _extract_restore_key_prefixes(action_path))
         )
 
-    # Composite keys belong in the exact comparison too, not only prefixes; an exact collision such as shared-key is the
-    # cache-poisoning shape. Input-backed keys resolve to callers' namespaces first.
     input_namespaces = _input_namespaces(pr_callers, pr_reachable)
     publish_callers = [pth for pth, _ in publish_triggered]
     publish_reachable = sorted(
         _pr_reachable_action_dirs(workflows_dir, publish_callers)
     )
     publish_namespaces = _input_namespaces(publish_callers, publish_reachable)
-    # The publish side builds keys in shell too, and its heads were never collected:
-    # `_shell_built_key_prefixes` ran over PR-reachable documents only. A publish
-    # workflow that emits `key=shared-key` and restores `${{ steps.probe.outputs.key }}`
-    # therefore had that key dismissed as delegated with nothing recovered to compare,
-    # while a pull request writing the literal `shared-key` passed.
+    # Publish shell also builds keys, read back as ${{ steps.probe.outputs.key }}.
     publish_shell: set = set()
-    # Keys are not unique per (path, key): keep every job's scope, not just the first.
     pub_scope_list: dict = {}
     for pth in publish_callers + publish_reachable:
         for jid, key in _scoped_cache_keys(pth):
@@ -939,15 +734,13 @@ def main() -> int:
     pr_by_target = _namespaces_by_target(pr_callers, pr_reachable)
     publish_by_target = _namespaces_by_target(publish_callers, publish_reachable)
 
-    # Entries are (namespace, key, scope): each key expands only with its declaring definition's inputs; scope is the
-    # document and job whose step ids a delegated key refers to.
+    # pr_sites entries are (input namespace, key, scope).
     pr_sites = [
         ({}, k, (pth.as_posix(), jid))
         for pth, _keys in pr_triggered
         for jid, k in _scoped_cache_keys(pth)
     ]
-    # Only shell-built heads belong here: YAML keys go in the target loop with their inputs;
-    # re-adding them made empty-namespace duplicates that rejected unrelated publish keys.
+    # Composite YAML keys need their target's inputs, so they are added below.
     pr_sites += [({}, k, None) for k in sorted(shell_built | shell_literals)]
     for target, namespace in pr_by_target.items():
         pr_sites += [
@@ -956,20 +749,14 @@ def main() -> int:
         ]
 
     pr_keys: set = set()
-    # PR keys this check could not settle, with their literal heads; only these can collide with a publish key unseen.
     pr_undecided: list = []
-    # Track readability per producing step, not per side: one readable `echo key=...` must not vouch for an unrecovered `printf` producer.
     pr_producers: dict = {}
     for pth in pr_workflow_paths + list(pr_reachable):
         pr_producers.update(_producer_steps(pth))
     for namespace, key, scope in pr_sites:
         literals, complete = _expand_key(key, namespace, pr_producers, scope)
         pr_keys.update(k for k in literals if "${{" not in k)
-        # Delegation is not indecision. A key that is nothing but
-        # `${{ steps.probe.outputs.key }}` names a value assembled in a shell step, and
-        # `_shell_built_key_prefixes` recovers its head and records that namespace
-        # separately; counting it here as well reported every publish key in the tree
-        # against it, which failed the live tree on a correct configuration.
+        # ${{ steps.probe.outputs.key }} is not undecided when its producer step was read.
         if not complete and not (
             _DELEGATED_KEY.fullmatch(key.strip())
             and _delegation_is_read(key.strip(), pr_producers, scope)
@@ -978,19 +765,10 @@ def main() -> int:
     pr_raw_unresolved = {raw.strip() for raw, _heads in pr_undecided}
 
     for pub_path, pub_keys in publish_triggered:
-        # This target's own inputs, not the merged view. Two publish-reachable actions
-        # sharing an input name had every key expanded with both their values, so a cache
-        # composite given `publish-key` was also expanded to an unrelated action's
-        # `safe-key` and reported as colliding with a PR cache of that name.
-        # A top-level workflow is not a target, and its `${{ inputs.X }}` is a
-        # workflow_dispatch input chosen by whoever dispatches it. Falling back to the
-        # merged CHILD namespace expanded that user-controlled value using an unrelated
-        # action's literal and then called it settled, so dispatching with
-        # `cache_key=shared-key` restored a pull request's cache with the lint green.
-        # An empty namespace leaves it undecidable, which is what it is.
+        # No merged-namespace fallback: a workflow_dispatch input is user-controlled and must stay undecided.
         pub_ns = publish_by_target.get(pub_path, {})
         for raw in pub_keys:
-            # Check every job declaring this key, not just the first; the key is settled only if every declaring scope's producer could be read.
+            # Prefer a scope with an unread producer: the key is settled only if all are.
             scopes = pub_scope_list.get((pub_path.as_posix(), raw)) or [None]
             pub_scope = next(
                 (
@@ -1006,13 +784,11 @@ def main() -> int:
                 raw, pub_ns, publish_producers, pub_scope
             )
             if _DELEGATED_KEY.fullmatch(raw.strip()):
-                # Compared as the heads its own shell produced, rather than skipped.
                 read = _delegation_is_read(
                     raw.strip(), publish_producers, pub_scope
                 )
                 literals = sorted(publish_shell) if read else [raw.strip()]
                 complete = read
-            # Identical unexpandable spellings match first; skipping `${{` keys hid collisions.
             if not complete and raw.strip() in pr_raw_unresolved:
                 findings.append(
                     f"{pub_path.name}: cache key {raw.strip()!r} is spelled identically "
@@ -1037,8 +813,7 @@ def main() -> int:
                         k.strip(), publish_producers, pub_scope
                     ):
                         continue
-                    # Unresolved publish keys fail closed: with no literal head, every PR key is a
-                    # candidate; requiring a head would exempt the least decidable keys.
+                    # Fail closed: with no literal head, every PR key is a candidate.
                     heads = [h for h in _prefix_candidates(k) if h]
                     reported = False
                     for literal in sorted(pr_keys):
@@ -1054,7 +829,6 @@ def main() -> int:
                             break
                     if reported:
                         continue
-                    # Resolved-only checks missed unresolved pairs; prefix test runs both ways.
                     for raw_pr, pr_heads in pr_undecided:
                         fixed = [h for h in pr_heads if h]
                         if (
@@ -1075,10 +849,8 @@ def main() -> int:
                             )
                             break
                     continue
-                # Fail closed: an unsettled PR key may equal this publish key, so it is checked outside the
-                # restore-prefix pass too; narrow to PR keys whose fixed head this key begins with.
+                # Fail closed: an unsettled PR key may equal this publish key.
                 for raw_pr, heads in pr_undecided:
-                    # Same rule the other way: a PR key with no literal head is unnarrowable rather than harmless, so it counts as a candidate.
                     fixed = [h for h in heads if h]
                     if not fixed or any(k.startswith(h) for h in fixed):
                         findings.append(
@@ -1089,9 +861,7 @@ def main() -> int:
                         )
                         break
 
-    # The same trust boundary, reached by prefix instead of by an equal key.
     pr_heads: set = set()
-    # Only heads whose key continued into an unexpandable expression may be reached by a publish prefix longer than the head itself.
     truncated_heads: set = set()
     undecidable_pr_keys: list[str] = []
     for k in list(pr_keys) + composite_keys:
@@ -1101,11 +871,7 @@ def main() -> int:
             if _is_truncated(k) or k in shell_built:
                 truncated_heads.update(cands)
         elif _INPUT_KEY.fullmatch(k.strip()):
-            # `key: ${{ inputs.cache_key }}` in a reusable workflow or composite names no
-            # namespace here, but unlike a `steps.*` reference it is not delegation
-            # either: the value comes from the CALLER, and a pull request caller passing
-            # `cache_key: shared-abc` writes the `shared-` namespace. Treating it as
-            # delegation dropped it silently and a publish `shared-` fallback passed.
+            # key: ${{ inputs.cache_key }} is decided by callers, e.g. cache_key: shared-abc.
             field = _INPUT_KEY.fullmatch(k.strip()).group(1)
             vals, resolved = input_namespaces.get(field, (set(), False))
             heads = [h for v in sorted(vals) for h in _prefix_candidates(v)]
@@ -1113,29 +879,17 @@ def main() -> int:
             truncated_heads.update(h for v in sorted(vals) if _is_truncated(v)
                                    for h in _prefix_candidates(v))
             if not resolved:
-                # Some call site passes a value this check cannot expand, such as
-                # `${{ matrix.cache_name }}`, or omits the input so the action default
-                # applies. Say so rather than assuming it is harmless. Resolved with no
-                # literals is the DELEGATION case and is fine: every live caller of
-                # pip-cache-save passes `key: ${{ steps.pip-cache.outputs.key }}`, whose
-                # real namespace was collected from the restoring action's shell.
+                # Resolved without literals is delegation: key: ${{ steps.pip-cache.outputs.key }}.
                 undecidable_pr_keys.append(k)
         elif _DELEGATED_KEY.fullmatch(k.strip()):
-            # `key: ${{ steps.pip-cache.outputs.key }}` names no namespace of its own; it
-            # hands the decision to a composite action, whose real prefix was collected
-            # above from that action's own YAML and shell. Reporting it as undecidable
-            # would flag every workflow that factors its cache out into an action.
+            # key: ${{ steps.pip-cache.outputs.key }} is delegation; its prefix is collected above.
             continue
         else:
             undecidable_pr_keys.append(k)
 
     for pub_path, prefixes in publish_restore_prefixes:
         for prefix in prefixes:
-            # Expanded with the declaring target's own inputs first, exactly as its
-            # exact keys are. Reducing `prefix-${{ inputs.name }}-` without them gave
-            # the broad head `prefix-`, which collides with everything under it, so a
-            # composite called with `name: publish` was reported against unrelated PR
-            # keys whose runtime fallback it could never reach.
+            # Expand first: prefix-${{ inputs.name }}- with name: publish must not shrink to prefix-.
             prefix_ns = publish_by_target.get(pub_path, {})
             expanded_prefixes, _ok = _expand_key(prefix, prefix_ns)
             pub_heads = [
@@ -1170,7 +924,6 @@ def main() -> int:
                     )
                     break
             else:
-                # Reached only when no PR key matched: an undecidable PR key could still expand into this prefix, so report it rather than pass silently.
                 for k in undecidable_pr_keys:
                     findings.append(
                         f"{pub_path.name}: restore-keys prefix {prefix!r} cannot be "

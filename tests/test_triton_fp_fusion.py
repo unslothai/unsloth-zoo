@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Every Triton launch states enable_fp_fusion explicitly: Triton 3.9 flips the default to False."""
 
 import ast
 import json
@@ -27,30 +12,24 @@ import pytest
 
 ZOO = pathlib.Path(__file__).resolve().parents[1] / "unsloth_zoo"
 
-# Subscript calls that are not Triton launches.
 _NOT_LAUNCHES = {
     "fused_losses/fused_linear.py": {"_OPS"},
     "temporary_patches/gpt_oss.py": {"self.gate_up_projs", "self.down_projs"},
     "temporary_patches/moe_grouped_modulelist.py": {"spec"},
     "temporary_patches/moe_utils.py": {"registry"},
-    # forward_moe_backend globals looked up by name, not kernels.
     "temporary_patches/deepseek_v41.py": {"backend"},
-    # Custom ops out of the pinned-op tuple, and a weakref read out of a cache entry.
     "temporary_patches/moe_utils_sonic.py": {"_pinned_ops()", "hit"},
-    # Lazy safetensors readers keyed by tensor name: `tensors[key]()` loads one tensor.
     "block_swap.py": {"tensors"},
-    # The routing weight formulas, plain torch functions keyed by name: `_formulas()[formula](logits, ids)`.
     "routing_replay.py": {"_formulas()"},
-    # The CPU backend mentions TRL's `_use_triton` (so it is scanned) but launches no kernel.
+    # cpu/ops.py is scanned for mentioning `_use_triton` but launches no kernel.
     "cpu/ops.py": {"ACT2FN", "_HEAD_METRICS", "self.lora_dropout", "self.lora_B"},
 }
-# PEFT keeps each adapter's modules in ModuleDicts keyed by adapter name: `self.lora_B[adapter](hidden)` calls
-# an nn.Module, never a kernel, in whichever file rewrites a LoRA forward (zoo#3608's cpu/ops.py).
+# PEFT adapter ModuleDict calls run nn.Modules, not kernels.
 _PEFT_ADAPTER_DICTS = {
     "self.lora_A", "self.lora_B", "self.lora_dropout", "self.lora_embedding_A", "self.lora_embedding_B",
     "self.lora_magnitude_vector",
 }
-# Launches that deliberately disable contraction to match an eager reference bit for bit.
+# These disable contraction to match an eager reference bit for bit.
 _DELIBERATE_FALSE = {
     "merged_rollout_exact.py:_exact_merge_kernel",
     "temporary_patches/gpt_oss_grouped_qlora.py:_nf4_dequant_stack_kernel",
@@ -66,14 +45,12 @@ _DELIBERATE_FALSE = {
     "temporary_patches/moe_triton_kernels.py:fwd",
     "temporary_patches/moe_triton_kernels.py:bwd_dy",
     "temporary_patches/moe_triton_kernels.py:bwd_dw",
-    # aten rounds every multiply before the add that follows it (_NO_FMA in that module).
+    "temporary_patches/moe_frozen_experts.py:kernel",
+    # aten rounds each multiply before the following add (_NO_FMA there).
     "gpt_oss_decode_fused.py:_add_rms_norm_kernel",
     "gpt_oss_decode_fused.py:_sink_scale_kernel",
-    # Replaces the compiled apply_rotary_pos_emb region and is checked against it bitwise.
     "gpt_oss_decode_fused.py:_rope_decode_kernel",
-    # Mirrors gguf_kernels/reference.py op for op and is checked against it bitwise.
     "gguf_kernels/ops.py:_tk.dequantize_kernel",
-    # dequantize_kernel over a window of experts: the same _tile3 decode, so the same reason.
     "gguf_kernels/ops.py:_tk.dequantize_experts_kernel",
 }
 
@@ -87,7 +64,6 @@ def _assigned_names(scope_body):
 
 
 def _kwargs_dicts(tree):
-    """Maps launch-call ids to their **name splat dicts; locals first; ternary arms both count."""
     module = _assigned_names(tree.body)
     out = {}
     for func in ast.walk(tree):
@@ -104,7 +80,6 @@ def _kwargs_dicts(tree):
 
 
 def _compiled_branches(value):
-    """`a if cond else b`: both branches, except the one taken only under TRITON_INTERPRET."""
     if not isinstance(value, ast.IfExp):
         return (value,)
     test = value.test
@@ -134,7 +109,6 @@ def _params(func):
 
 
 def _enclosing(tree):
-    """id(node) -> the innermost function holding it, and id(node) -> the `if` tests above it there."""
     func_of, tests_of = {}, {}
 
     def visit(node, func, tests):
@@ -153,16 +127,13 @@ def _enclosing(tree):
 
 
 def _options_names(tree):
-    """Names the module's functions collect launch options under (`def launch(..., **options)`)."""
     return {
         f.args.kwarg.arg for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.args.kwarg is not None
     }
 
 
 def _forwards_options(node, func, options):
-    """A launch inside a generic launcher: it splats the options the launcher was called with, so the
-    flag comes from the launcher's callers, which are checked instead. Splatting only constexprs
-    does not count."""
+    """Its callers are checked instead; splatting only constexprs doesn't count."""
     return func is not None and any(
         k.arg is None and isinstance(k.value, ast.Name) and k.value.id in options & _params(func)
         for k in node.keywords
@@ -170,7 +141,7 @@ def _forwards_options(node, func, options):
 
 
 def _interpreter_only(tests):
-    # TRITON_INTERPRET runs the kernel in Python: nothing is compiled, so there is no fusion to state.
+    # TRITON_INTERPRET compiles nothing, so there is no fusion to state.
     return any(isinstance(t, ast.Name) and "INTERPRET" in t.id for t in tests)
 
 
@@ -186,7 +157,6 @@ def _module_trees():
 
 
 def _launcher_entry_points(trees):
-    """Module -> {function} taking **options, where calls forward them and are launches."""
     out = {}
     for rel, _src, tree in trees:
         func_of, _ = _enclosing(tree)
@@ -205,7 +175,6 @@ def _launcher_entry_points(trees):
 
 
 def _launcher_aliases(rel, tree, entry_points):
-    """Local names bound to a launcher entry point by `from .module import f [as g]`."""
     package = rel.split("/")[:-1]
     aliases = {}
     for node in ast.walk(tree):
@@ -226,7 +195,6 @@ def _launch_sites():
         func_of, tests_of = _enclosing(tree)
         options = _options_names(tree)
         aliases = _launcher_aliases(rel, tree, entry_points)
-        # Bare-name calls to the module's own launchers.
         aliases.update({f: f for f in entry_points.get(rel[: -len(".py")].replace("/", "."), ())})
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
@@ -235,7 +203,7 @@ def _launch_sites():
                 name = ast.get_source_segment(src, node.func.value)
                 if name in _NOT_LAUNCHES.get(rel, ()) or name in _PEFT_ADAPTER_DICTS:
                     continue
-                # A Triton launch always passes its tensors: `ref[2]()` (a weakref read out of a tuple) is not one.
+                # A launch passes tensors; an empty call like `ref[2]()` is a weakref read.
                 if not node.args and not node.keywords:
                     continue
                 if _forwards_options(node, func_of.get(id(node)), options) or _interpreter_only(
@@ -252,7 +220,6 @@ def _launch_sites():
 
 
 def test_peft_adapter_calls_are_not_launches():
-    """The CPU LoRA forward calls its adapters through PEFT's ModuleDicts; the scan still covers that file."""
     calls = [
         (rel, ast.get_source_segment(src, node.func.value))
         for rel, src, tree in _module_trees()
@@ -260,7 +227,6 @@ def test_peft_adapter_calls_are_not_launches():
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)
         and ast.get_source_segment(src, node.func.value) in _PEFT_ADAPTER_DICTS
     ]
-    # Anchor on the file, not one dict name: #3672 bound `B = self.lora_B[adapter]` first, breaking a pinned name.
     assert any(rel == "cpu/ops.py" for rel, _ in calls), calls
     assert not [s for s in _launch_sites() if s[1] in _PEFT_ADAPTER_DICTS]
 
@@ -282,10 +248,9 @@ def test_every_launch_states_fp_fusion():
 
 
 @pytest.mark.parametrize("mutation, rejected", [
-    # The first branch states the right value: a guard reading only values[0] passed this vacuously.
+    # values[0] is right here, so a guard reading only it would pass vacuously.
     ('{"enable_fp_fusion": False} if _INTERPRET else {"enable_fp_fusion": True}', True),
     ('{"enable_fp_fusion": True} if not _INTERPRET else {"enable_fp_fusion": False}', True),
-    # Negative control: only the interpreter-only branch differs.
     ('{"enable_fp_fusion": False} if not _INTERPRET else {"enable_fp_fusion": True}', False),
 ])
 def test_guard_checks_every_compiled_branch(mutation, rejected, monkeypatch):
@@ -346,7 +311,7 @@ def exercise(device = "cuda"):
     if bf16:
         out["mxfp4_decode"] = (mxfp4_gemm._decode_for_test(blocks, scales),)
         out["mxfp4_dequant"] = (mxfp4_dequant.mxfp4_dequantize(blocks, scales, torch.bfloat16),)
-    # Triton 3.2 aborts the process (MLIR assertion) compiling the grouped MXFP4 GEMM, base included.
+    # Triton 3.2 aborts the process compiling the grouped MXFP4 GEMM.
     if bf16 and _triton_at_least(3, 3) and mxfp4_gemm.mxfp4_grouped_mm_available(torch.device(device)):
         counts = torch.tensor([3, 0, 9, 4], dtype = torch.int32, device = device)
         x = torch.randn(16, C, generator = g, device = device).to(torch.bfloat16)
@@ -426,8 +391,7 @@ def test_compiled_kernels_keep_fp_fusion(tmp_path, default):
     expected = ["gdn_causal_conv1d.fwd", "gdn_causal_conv1d.bwd_g", "gdn_causal_conv1d.bwd_dxdw"]
     import torch
 
-    # triton_grouped_available() is False on ROCm by design (the generic grouped GEMM is CUDA only), so its
-    # kernels are never compiled there.
+    # On ROCm the generic grouped GEMM is off by design and never compiles.
     if _triton_at_least(3, 3) and torch.version.hip is None:
         expected += ["moe_grouped_fp16._grouped_gemm_kernel", "moe_grouped_fp16._grouped_wgrad_kernel"]
     if _has_bf16():

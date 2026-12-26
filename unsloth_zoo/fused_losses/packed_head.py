@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Cross entropy over a packed LM head (GGUF output.weight), decoded in row chunks via its unsloth_* methods."""
 
@@ -32,8 +19,7 @@ from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
 
 PACKED_LM_HEAD_CE = 1
 _VOCAB_CHUNK = int(os.environ.get("UNSLOTH_PACKED_HEAD_VOCAB_CHUNK", "0") or 0)
-# Allowance for the fp32 [rows, hidden] gradient accumulator; past it rows run in tiles of a quarter of it, each
-# decoding the head once. 0 = an eighth of the chunked logprob budget (256 MiB at its 2 GB default).
+# Allowance for the fp32 gradient accumulator before rows tile; 0 = 1/8 of the chunked logprob budget.
 _ROW_TILE_BYTES = int(float(os.environ.get("UNSLOTH_PACKED_HEAD_ROW_TILE_MB", "0") or 0) * 1024 * 1024)
 _PACKED_HEAD_CE_CALLS = 0
 # Prescale so p ~ 1e-9 gradient terms do not underflow in fp16; a power of two divides back exactly.
@@ -111,8 +97,7 @@ def _row_tile(n_rows, hidden_size, dtype, device):
     need = n_rows * hidden_size * 4
     if need <= budget:
         return n_rows
-    # The saved 16-bit gradient alone is half the old accumulator, so tiles hold a quarter of the allowance:
-    # two tiles would save nothing, eight or more save most of it.
+    # Tiles hold a quarter of the allowance: the saved 16-bit gradient already takes half the accumulator.
     tiles = -(-need // max(budget // 4, 1))
     return max(1, -(-n_rows // tiles))
 
@@ -129,9 +114,7 @@ def _chunk_softmax(z, local, m, s, t, multiply: float, divide: float, softcap: f
     t = torch.where(inside, z.gather(1, local.clamp(0, width - 1).unsqueeze(1)).squeeze(1), t)
     new_m = torch.maximum(m, z.amax(1))
     alpha = torch.exp(m - new_m)
-    # Eager only (compiled code reuses buffers itself): the caller drops z after this call, so the exponential
-    # overwrites it instead of holding z, z - max and exp(z - max) at once. A softcap needs z for its derivative.
-    # Half z (CPU, ROCm, no fp32-out GEMM) must promote to fp32 before the exponential, so it is never reused.
+    # Eager only: overwrite z to save memory; softcap needs z later, and half z must promote to fp32 first.
     reuse = (z.dtype == torch.float32 and not softcap and not torch.is_grad_enabled()
              and not torch.compiler.is_compiling())
     if reuse:
@@ -199,7 +182,7 @@ def _packed_head_pass_impl(head, hidden, targets, dtype, chunk, multiply, divide
 
 
 def _scale_grad(grad, factor, dtype):
-    # Multiply in float32: float16 overflows past 65504 (GradScaler's 65536); a bfloat16 factor biases every element.
+    # Multiply in float32: float16 overflows past 65504, and a bfloat16 factor biases every element.
     factor = factor.to(grad.device)
     if torch.float16 in (grad.dtype, dtype) or grad.dtype == torch.bfloat16:
         if grad.dtype == torch.float32 or grad.dim() == 0:
@@ -210,7 +193,7 @@ def _scale_grad(grad, factor, dtype):
 
 
 class _PackedHeadCE(torch.autograd.Function):
-    """Hidden gradient built in forward at GradScaler's `scale` (no half precision underflow); backward divides it out."""
+    """Hidden gradient is built in forward at GradScaler's `scale` to avoid underflow; backward divides it out."""
 
     @staticmethod
     def forward(ctx, hidden, head, targets, divisor, scale, dtype, chunk, multiply, divide, softcap):
@@ -281,7 +264,7 @@ def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None
     softcap = float(kwargs.get("logit_softcapping", 0.0) or 0.0)
     chunk = _vocab_chunk(rows.shape[0], V, rows.shape[1], dtype, rows.device)
     if rows.shape[0] == 0:
-        # No labelled rows: zero loss still reaches hidden_states; one element so an fp16 sum cannot overflow (inf * 0 = NaN).
+        # Zero loss still reaches hidden_states; one element so an fp16 sum cannot overflow (inf * 0 = NaN).
         return hidden_states.reshape(-1)[:1].float().sum() * 0.0
     if not torch.is_grad_enabled() or not rows.requires_grad:
         with torch.no_grad():

@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import functools
 import os
@@ -85,7 +72,6 @@ def add_dtype_kwargs(dtype, kwargs_dict=None):
     return kwargs_dict
 
 def _dtype_stringify(x):
-    # Convert dtype *values* into JSON-safe strings ("torch.float16" -> "float16")
     try:
         if isinstance(x, torch.dtype):
             return str(x).split(".", 1)[-1]
@@ -111,23 +97,13 @@ def _normalize_dict_dtypes(obj):
 
 @functools.lru_cache(maxsize = 1)
 def _transformers_model_module_names() -> tuple:
-    """Names of every module under `transformers.models`, read once per process.
-
-    `dir()` on the lazy `transformers.models` module walks its whole import structure:
-    about 64ms for roughly 5400 names on transformers 4.57. `get_transformers_model_type`
-    is on the model-load path and called it on every invocation, so each call paid that
-    cost to answer a question whose answer cannot change once transformers is imported.
-
-    Order is preserved because the caller below takes the first name whose normalized
-    form matches, and a set would make that choice arbitrary.
-    """
+    """Order matters: the caller takes the first name whose normalized form matches."""
     import transformers.models
     return tuple(dir(transformers.models))
 
 
 @functools.lru_cache(maxsize = 1)
 def _transformers_model_module_name_set() -> frozenset:
-    """Membership form of the above: the two lookups below were linear scans."""
     return frozenset(_transformers_model_module_names())
 
 
@@ -183,15 +159,13 @@ NATIVE_MODEL_TYPES = set()
 
 
 def is_native_model_type(model_type):
-    """True for a model type whose modeling code is Unsloth's own and is already imported
-    (unsloth.models.<model_type>.modeling, or registered). Reads sys.modules only; never imports unsloth."""
+    """Reads sys.modules only; never imports unsloth."""
     import sys
     model_type = str(model_type)
     return model_type in NATIVE_MODEL_TYPES or f"unsloth.models.{model_type}.modeling" in sys.modules
 
 
 def get_transformers_model_type(config, trust_remote_code=False):
-    """ Gets model_type from config file - can be PEFT or normal HF """
     if config is None:
         raise RuntimeError(
             f"Unsloth: No config file found - are you sure the `model_name` is correct?\n"\
@@ -201,12 +175,7 @@ def get_transformers_model_type(config, trust_remote_code=False):
     model_types = None
 
     from peft import PeftConfig
-    # Handle model.peft_config, which maps adapter name -> config. "default" wins when
-    # present. Otherwise a single-adapter dict is unambiguous and unwraps whatever its
-    # key is, since get_peft_model(..., adapter_name = ...) names the adapter freely.
-    # A multi-adapter dict without "default" stays ambiguous - adapters may carry
-    # different base models - so leave it be and let the guard below raise rather than
-    # silently pick a winner.
+    # A multi-adapter dict without "default" is ambiguous, so the guard below raises.
     if type(config) is dict:
         if "default" in config:
             config = config["default"]
@@ -220,7 +189,6 @@ def get_transformers_model_type(config, trust_remote_code=False):
         if len(model_type_list) == 0:
             logger.info("*** `model_type_list` in `get_transformers_model_type` is None!")
         if len(model_type_list) != 0:
-            # e.g. transformers.models.gpt_oss.modeling_gpt_oss
             model_type = model_type_list[0].group(1)
             model_types = [model_type]
         elif getattr(config, "auto_mapping", None) is not None:
@@ -236,12 +204,10 @@ def get_transformers_model_type(config, trust_remote_code=False):
                 registered = [t for t, location in NATIVE_MODELING_MODULES.items() if location == parent]
                 if registered:
                     model_types = registered[:1]
-            # e.g. GptOssForCausalLM
             model_type = config.auto_mapping.get("base_model_class", None)
             if model_types is None and model_type is not None:
                 model_type = str(model_type)
                 model_type = model_type.rsplit("For", 1)[0].lower()
-                # Find exact modeling-path name
                 supported_model_types = _transformers_model_module_names()
                 for modeling_file in supported_model_types:
                     if model_type == modeling_file.lower().replace("_", "").replace(".", "_").replace("-", "_"):
@@ -250,15 +216,12 @@ def get_transformers_model_type(config, trust_remote_code=False):
             pass
         pass
 
-        # Get original base model
         base_model_name_or_path = getattr(config, "base_model_name_or_path", None)
         if base_model_name_or_path is None:
             raise TypeError("Unsloth: adapter_config.json's `base_model_name_or_path` is None?")
         base_model_name_or_path = str(base_model_name_or_path)
-        # Set model name for patching purposes
         os.environ["UNSLOTH_MODEL_NAME"] = base_model_name_or_path.lower()
 
-        # Last resort: derive from base model name via AutoConfig
         if model_types is None:
             from transformers import AutoConfig
             try:
@@ -284,7 +247,6 @@ def get_transformers_model_type(config, trust_remote_code=False):
         retry_config = True
     pass
 
-    # May have tried the AutoConfig fallback as a last resort for LoRA
     if retry_config:
         from collections.abc import Mapping, Sequence
         def find(data, target_key):
@@ -296,7 +258,6 @@ def get_transformers_model_type(config, trust_remote_code=False):
                         yield obj[target_key]
                     stack.extend(obj.values())
                 elif isinstance(obj, Sequence) and not isinstance(obj, (str, bytes, bytearray)):
-                    # Walk sequences but not strings/bytes
                     stack.extend(obj)
         model_types = list(find(getattr(config, "to_dict", lambda *args, **kwargs: {})(), "model_type"))
     pass
@@ -307,16 +268,13 @@ def get_transformers_model_type(config, trust_remote_code=False):
             _instance_attribute_model_types(config)
         )
         from_instance_attribute = bool(final_model_types)
-    # Every candidate was an empty sentinel, so the architecture is still unknown
     if not final_model_types:
         raise TypeError(f"Unsloth: Cannot determine model type for config file: {str(config)}")
     final_model_types = sorted(final_model_types)
 
-    # Check if model type is correct
-    # Gemma-3 270M has `gemma3_text` which is wrong
+    # Gemma-3 270M has the wrong model_type `gemma3_text`.
     all_model_types = _transformers_model_module_name_set()
-    # Models with trust_remote_code that are NOT in transformers.models
-    # but should be kept as-is (not truncated).
+    # trust_remote_code models not in transformers.models, kept untruncated.
     _REMOTE_CODE_MODEL_TYPES = {"nemotron_h", "nemotronh_nano_vl_v2",}
     found_type = False
     for j, model_type in enumerate(final_model_types):
@@ -353,7 +311,7 @@ def fix_lora_auto_mapping(model):
     peft_config = model.peft_config
     values = peft_config.values() if type(peft_config) is dict else [peft_config]
     for config in values:
-        # See https://github.com/huggingface/peft/blob/20a9829f76419149f5e447b856bc0abe865c28a7/src/peft/peft_model.py#L347
+        # https://github.com/huggingface/peft/blob/20a9829f76419149f5e447b856bc0abe865c28a7/src/peft/peft_model.py#L347
         if getattr(model, "_get_base_model_class", None) is not None:
             base_model_class = model._get_base_model_class(
                 is_prompt_tuning = getattr(config, "is_prompt_learning", False),
@@ -387,7 +345,6 @@ def get_auto_processor(name, **kwargs):
     processor_class = None
     model_type = None
 
-    # Find "processor_class" : "Gemma3Processor"
     for filename in [
         "processor_config.json",
         "preprocessor_config.json",
@@ -399,7 +356,7 @@ def get_auto_processor(name, **kwargs):
                 with open(processor_config, "r", encoding="utf-8") as f:
                     config = json.load(f)
                 processor_class = config["processor_class"]
-                # Strip _Unsloth_Patched_ prefix from old saves (unsloth issue 4085)
+                # Old saves have a _Unsloth_Patched_ prefix (unsloth issue 4085).
                 if processor_class.startswith("_Unsloth_Patched_"):
                     processor_class = processor_class[len("_Unsloth_Patched_"):]
                 model_type = reversal_map[processor_class]
@@ -407,11 +364,8 @@ def get_auto_processor(name, **kwargs):
             except:
                 pass
     pass
-    # model_module = __import__(f"transformers.models.{model_type}")
-    # processor = getattr(model_module, processor_class)
 
     if model_type is None:
-        # Try loading adapter_config.json
         adapter_config = os.path.join(name, "adapter_config.json")
         if os.path.exists(adapter_config):
             try:
@@ -422,7 +376,6 @@ def get_auto_processor(name, **kwargs):
                 pass
     pass
     if model_type is None:
-        # Try doing AutoTokenizer instead
         from transformers import AutoTokenizer
         try:
             return AutoTokenizer.from_pretrained(name, **kwargs)
@@ -430,16 +383,13 @@ def get_auto_processor(name, **kwargs):
             raise TypeError(f"Unsloth: Failed loading a AutoProcessor from `{name}`")
     pass
 
-    # Temp directory to copy all files into
     temp_directory = tempfile.TemporaryDirectory()
     temp_name = temp_directory.name
 
-    # Fake config.json with just the model_type
     config_file = {"model_type" : model_type}
     with open(os.path.join(temp_name, "config.json"), "w") as f:
         f.write(json.dumps(config_file))
 
-    # Copy other files
     filenames = os.listdir(name)
     for filename in filenames:
         if "model" not in filename and "safetensors" not in filename and "bin" not in filename:
@@ -449,7 +399,6 @@ def get_auto_processor(name, **kwargs):
                 pass
     pass
 
-    # Fix _Unsloth_Patched_ prefix in copied config files (unsloth issue 4085)
     for cfg_name in ["processor_config.json", "preprocessor_config.json", "tokenizer_config.json"]:
         cfg_path = os.path.join(temp_name, cfg_name)
         if os.path.exists(cfg_path):
@@ -463,7 +412,6 @@ def get_auto_processor(name, **kwargs):
             except:
                 pass
 
-    # Try importing again!
     from transformers import AutoProcessor
     try:
         processor = AutoProcessor.from_pretrained(temp_name, **kwargs)
@@ -471,7 +419,6 @@ def get_auto_processor(name, **kwargs):
         processor = None
     temp_directory.cleanup()
 
-    # Try doing AutoTokenizer instead
     if processor is None:
         from transformers import AutoTokenizer
         try:

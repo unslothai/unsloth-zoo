@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Pins bnb_4bit_use_double_quant as bool-only; other BitsAndBytesConfig fields fail loud; torch shim."""
 
 import pytest
 
@@ -37,12 +22,12 @@ def _reject(cfg):
     {"bnb_4bit_use_double_quant": None},
 ])
 def test_double_quant_accepted(cfg):
-    _reject(cfg)  # must not raise
+    _reject(cfg)
 
 
 @pytest.mark.parametrize("bad", ["true", 0, 1, 1.0, []])
 def test_non_bool_double_quant_rejected(bad):
-    """0/1 are ints, not bools, so numeric spellings raise too."""
+    """0/1 are ints, not bools."""
     with pytest.raises(ValueError, match="bnb_4bit_use_double_quant"):
         _reject({"bnb_4bit_use_double_quant": bad})
 
@@ -60,7 +45,6 @@ def test_other_fields_still_rejected(field, value):
 
 
 def test_double_quant_not_blamed_for_another_field():
-    """nf4 is rejected; the now-supported double_quant is not named."""
     with pytest.raises(ValueError) as exc:
         _reject({"bnb_4bit_quant_type": "nf4", "bnb_4bit_use_double_quant": True})
     assert "bnb_4bit_use_double_quant" not in str(exc.value)

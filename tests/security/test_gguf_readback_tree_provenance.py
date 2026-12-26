@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Child must not search cwd (planted gguf would reach the token); parent trusts Unsloth roots."""
+"""The child must not search cwd for gguf: a planted package would reach the token."""
 
 from __future__ import annotations
 
@@ -37,7 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.fixture(autouse = True)
 def _no_cached_gguf(monkeypatch):
-    """Drops cached gguf modules because find_spec checks sys.modules before sys.path, so an earlier import would refuse the planted trees in the full suite."""
+    """find_spec checks sys.modules first, so drop cached gguf."""
     monkeypatch.delitem(sys.modules, "gguf", raising = False)
     for cached in [name for name in sys.modules if name.startswith("gguf.")]:
         monkeypatch.delitem(sys.modules, cached, raising = False)
@@ -45,7 +32,6 @@ def _no_cached_gguf(monkeypatch):
 
 @pytest.fixture(scope = "module")
 def llama_cpp():
-    """Loaded by path: importing the package would run its device detection."""
     module_path = REPO_ROOT / "unsloth_zoo" / "llama_cpp.py"
     spec = importlib.util.spec_from_file_location("llama_cpp_readback_provenance", module_path)
     module = importlib.util.module_from_spec(spec)
@@ -55,12 +41,10 @@ def llama_cpp():
 
 
 def _ran(planted_dir):
-    """Checks EXECUTED in the package's own dir, the only place the payload can reach."""
     return (Path(planted_dir) / "gguf" / "EXECUTED").exists()
 
 
 def _gguf_package(directory, body = "# gguf\n"):
-    """A well-formed, importable `gguf` package under `directory`. Returns the tree."""
     package = Path(directory) / "gguf"
     package.mkdir(parents = True, exist_ok = True)
     (package / "__init__.py").write_text(body, encoding = "utf-8")
@@ -69,7 +53,6 @@ def _gguf_package(directory, body = "# gguf\n"):
 
 
 def test_a_tree_outside_every_chosen_root_is_refused(llama_cpp, tmp_path):
-    """The planted package passes every structural check, so only provenance, meaning the chosen root, separates it from the real gguf tree."""
     planted = _gguf_package(tmp_path / "writable-cwd")
     assert llama_cpp._gguf_tree_of_location(
         os.path.join(planted, "gguf", "__init__.py"),
@@ -80,7 +63,7 @@ def test_a_tree_outside_every_chosen_root_is_refused(llama_cpp, tmp_path):
 
 def test_a_relative_sys_path_entry_does_not_launder_the_working_directory(
         llama_cpp, tmp_path, monkeypatch):
-    """and '.' sys.path entries resolve to the CWD in an interactive parent, which is the entry the rule exists to exclude."""
+    """'' and '.' sys.path entries resolve to the CWD, which is untrusted."""
     planted = _gguf_package(tmp_path / "cwd")
     monkeypatch.chdir(tmp_path / "cwd")
     monkeypatch.syspath_prepend("")
@@ -93,11 +76,10 @@ def test_a_relative_sys_path_entry_does_not_launder_the_working_directory(
 
 def test_a_shadowed_sys_path_entry_is_not_the_one_we_would_import(
         llama_cpp, tmp_path, monkeypatch):
-    """That branch is allowed only because the swap changes nothing for the tree that wins, not one behind it: index 0 is what starts running it."""
     winner = _gguf_package(tmp_path / "winner")
     shadowed = _gguf_package(tmp_path / "shadowed")
     monkeypatch.syspath_prepend(shadowed)
-    monkeypatch.syspath_prepend(winner)      # ahead of it, so this is what imports
+    monkeypatch.syspath_prepend(winner)
 
     assert llama_cpp._trusted_gguf_tree(winner) == os.path.realpath(winner)
     assert llama_cpp._trusted_gguf_tree(shadowed) is None
@@ -105,7 +87,6 @@ def test_a_shadowed_sys_path_entry_is_not_the_one_we_would_import(
 
 @pytest.mark.parametrize("root", ["default_dir", "scripts_pin", "converter", "sys_path"])
 def test_a_tree_inside_a_chosen_root_is_kept(llama_cpp, tmp_path, monkeypatch, root):
-    """The ordinary export must still read back with the gguf that wrote the file."""
     install = tmp_path / "install"
     tree = _gguf_package(install / "gguf-py")
     converter = install / "convert_hf_to_gguf.py"
@@ -130,7 +111,7 @@ def test_a_tree_inside_a_chosen_root_is_kept(llama_cpp, tmp_path, monkeypatch, r
 
 def test_a_symlinked_converter_trusts_the_directory_it_resolves_to(
         llama_cpp, tmp_path, monkeypatch):
-    """Writer tree may sit beside the link or the resolved script; trusting one side refuses the tree really used and falls back to any gguf."""
+    """The writer tree may sit beside the link or the resolved script."""
     monkeypatch.setattr(llama_cpp, "LLAMA_CPP_DEFAULT_DIR", str(tmp_path / "unrelated"))
     monkeypatch.delenv("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR", raising = False)
 
@@ -155,7 +136,7 @@ def test_a_symlinked_converter_trusts_the_directory_it_resolves_to(
 
 
 def test_the_reported_tree_is_never_resolved_twice(llama_cpp, tmp_path, monkeypatch):
-    """Resolve the reported tree once: a path component the attacker can swap lets a second realpath land inside a root, returning an outside tree."""
+    """A swappable path component lets a second realpath land inside a root."""
     install = tmp_path / "install"
     inside = _gguf_package(install / "gguf-py")
     outside = _gguf_package(tmp_path / "attacker")
@@ -180,7 +161,6 @@ def test_the_reported_tree_is_never_resolved_twice(llama_cpp, tmp_path, monkeypa
 
 def test_the_checked_path_and_the_returned_path_cannot_diverge(
         llama_cpp, tmp_path, monkeypatch):
-    """The link belongs to the principal being screened, so the checked and returned paths may resolve differently; the returned one is what gets imported."""
     install = tmp_path / "install"
     inside = _gguf_package(install / "gguf-py")
     outside = _gguf_package(tmp_path / "attacker")
@@ -206,7 +186,7 @@ def test_the_checked_path_and_the_returned_path_cannot_diverge(
 
 
 def test_a_symlink_into_a_chosen_root_is_returned_resolved(llama_cpp, tmp_path, monkeypatch):
-    """Returning the link is undone when its owner re-points it before the caller imports that string; the resolved path must be returned."""
+    """The link can be re-pointed before import, so return the resolved path."""
     install = tmp_path / "install"
     tree = _gguf_package(install / "gguf-py")
     monkeypatch.setattr(llama_cpp, "LLAMA_CPP_DEFAULT_DIR", str(install))
@@ -225,7 +205,6 @@ def test_a_symlink_into_a_chosen_root_is_returned_resolved(llama_cpp, tmp_path, 
 
 
 def test_the_conversion_screens_the_tree_before_the_verifier_gets_it(llama_cpp):
-    """convert_to_gguf must apply the tree screen before the verifier gets the tree; checked via the AST so a refactor cannot silently drop it."""
     import ast
 
     tree = ast.parse(Path(llama_cpp.__file__).read_text(encoding = "utf-8"))
@@ -255,7 +234,6 @@ open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "EXECUTED"), "a").
                     reason = "PYTHONSAFEPATH is honored from 3.11")
 def test_the_probe_does_not_resolve_gguf_from_the_working_directory(
         llama_cpp, tmp_path, monkeypatch):
-    """`python -c` would put the CWD at sys.path[0] of the probe child, ahead of the converter's own tree and every installed one."""
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     _gguf_package(cwd, body = PROBE_PAYLOAD)
@@ -273,7 +251,6 @@ def test_the_probe_does_not_resolve_gguf_from_the_working_directory(
 
 
 def test_the_probe_still_finds_the_converter_own_gguf_py(llama_cpp, tmp_path):
-    """The probe must still report the tree the converter self-locates to, not a different gguf."""
     install = tmp_path / "install"
     _gguf_package(install / "gguf-py", body = "__version__ = '9.9.9'\n")
     converter = install / "convert_hf_to_gguf.py"
@@ -287,7 +264,7 @@ def test_the_probe_still_finds_the_converter_own_gguf_py(llama_cpp, tmp_path):
 
 
 def test_the_probe_environment_is_not_mutated_for_the_caller(llama_cpp, tmp_path):
-    """The probe must not leave PYTHONSAFEPATH in the caller's env: the converter child builds its env from the live environment."""
+    """The converter child inherits the live env, so PYTHONSAFEPATH must not leak."""
     env = dict(os.environ)
     env.pop("PYTHONSAFEPATH", None)
     llama_cpp._probe_child_gguf(sys.executable, env, (), None, timeout = 60)
@@ -295,7 +272,7 @@ def test_the_probe_environment_is_not_mutated_for_the_caller(llama_cpp, tmp_path
 
 
 def test_the_probe_models_the_converter_script_directory(llama_cpp, tmp_path):
-    """A script's directory is sys.path[0], so a gguf beside the converter outranks the sibling gguf-py inserted at index 1; the probe models that."""
+    """A script's dir is sys.path[0], so gguf there outranks sibling gguf-py."""
     install = tmp_path / "install"
     _gguf_package(install / "gguf-py", body = "__version__ = 'sibling'\n")
     beside = _gguf_package(install, body = "__version__ = 'beside'\n")
@@ -334,7 +311,7 @@ def test_the_probe_models_the_converter_script_directory(llama_cpp, tmp_path):
 
 
 def test_the_probe_models_a_symlinked_converter_from_its_target(llama_cpp, tmp_path):
-    """Through a symlink, __file__ stays the link while CPython prepends the resolved directory; each slot is modelled from its own path."""
+    """Through a symlink, sys.path[0] may be the resolved directory."""
     target = tmp_path / "target"
     target.mkdir()
     resolved_gguf = _gguf_package(target, body = "__version__ = 'target'\n")
@@ -360,7 +337,7 @@ def test_the_probe_models_a_symlinked_converter_from_its_target(llama_cpp, tmp_p
         stderr = subprocess.PIPE, encoding = "utf-8", timeout = 60,
     )
     actual = (run.stdout or "").strip().splitlines()[-1] if run.stdout else ""
-    # POSIX resolves the link, Windows keeps its dir: the test pins agreement, not a platform.
+    # POSIX resolves the link, Windows keeps its dir, so accept either.
     assert actual.startswith((str(resolved_gguf), str(linkdir))), actual
 
     probe_env = dict(env)
@@ -381,7 +358,6 @@ def test_the_probe_models_a_symlinked_converter_from_its_target(llama_cpp, tmp_p
 @pytest.mark.parametrize("pythonpath", [".", "", "/abs/one:"])
 def test_the_installed_probe_does_not_honour_a_relative_pythonpath(
         llama_cpp, tmp_path, monkeypatch, pythonpath):
-    """The installed-tree probe ignores relative PYTHONPATH entries: it asks what is installed, and empty or trailing elements mean the CWD too."""
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     _gguf_package(cwd, body = PROBE_PAYLOAD)
@@ -395,7 +371,7 @@ def test_the_installed_probe_does_not_honour_a_relative_pythonpath(
 
 
 def test_an_explicit_cwd_on_pythonpath_survives_the_drop(llama_cpp, tmp_path):
-    """Dropping the implicit -c cwd slot must not drop an explicit '.' on PYTHONPATH: the converter honours PYTHONPATH, so it really uses that package."""
+    """An explicit '.' on PYTHONPATH must survive: the converter uses it."""
     cwd = tmp_path / "cwd"
     _gguf_package(cwd, body = "__version__ = 'from-pythonpath'\n")
     install = tmp_path / "install"
@@ -434,14 +410,13 @@ def test_an_explicit_cwd_on_pythonpath_survives_the_drop(llama_cpp, tmp_path):
 
 def test_the_probe_drops_the_working_directory_without_interpreter_support(
         llama_cpp, tmp_path, monkeypatch):
-    """Without interpreter safe-path support (3.9/3.10) the probe drops the CWD entry itself: refusing the tree later is too late, the child already ran it."""
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     _gguf_package(cwd, body = PROBE_PAYLOAD)
 
     env = dict(os.environ)
     env["PYTHONPATH"] = ""
-    env.pop("PYTHONSAFEPATH", None)          # exactly what a pre-3.11 child sees
+    env.pop("PYTHONSAFEPATH", None)          # as a pre-3.11 child sees
     completed = subprocess.run(
         [sys.executable, "-c", llama_cpp._GGUF_PROBE_SOURCE, "", "0"],
         input = "[]", cwd = str(cwd), env = env, stdout = subprocess.PIPE,
@@ -462,7 +437,7 @@ def test_the_probe_drops_the_working_directory_without_interpreter_support(
 @pytest.mark.parametrize("caller_safe_path", [False, True])
 def test_the_probe_reports_the_tree_the_converter_will_actually_use(
         llama_cpp, tmp_path, caller_safe_path):
-    """PYTHONSAFEPATH also drops the leading entry for a script run, so insert(1, ...) lands the sibling behind PYTHONPATH; the probe must model that run."""
+    """PYTHONSAFEPATH drops the script dir, so the sibling lands behind PYTHONPATH."""
     ambient = tmp_path / "ambient"
     _gguf_package(ambient, body = "__version__ = 'ambient'\n")
     install = tmp_path / "install"
@@ -482,7 +457,6 @@ def test_the_probe_reports_the_tree_the_converter_will_actually_use(
     if caller_safe_path:
         env["PYTHONSAFEPATH"] = "1"
 
-    # What the real converter resolves, run exactly as convert_to_gguf runs it.
     run = subprocess.run(
         [sys.executable, "-S", str(converter)], env = env,
         stdout = subprocess.PIPE, stderr = subprocess.PIPE, encoding = "utf-8", timeout = 60,
@@ -511,7 +485,7 @@ def test_the_probe_reports_the_tree_the_converter_will_actually_use(
 @pytest.mark.skipif(sys.version_info < (3, 11),
                     reason = "PYTHONSAFEPATH is honored from 3.11")
 def test_the_probe_keeps_the_converter_gguf_ahead_of_pythonpath(llama_cpp, tmp_path):
-    """Sibling tree at index 1 outranks PYTHONPATH; -S avoids a site .pth hiding the inversion."""
+    """-S stops a site .pth from hiding the inversion."""
     ambient = tmp_path / "ambient"
     _gguf_package(ambient, body = "__version__ = 'ambient'\n")
     install = tmp_path / "install"

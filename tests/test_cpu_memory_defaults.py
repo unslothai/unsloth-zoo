@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU memory defaults: checkpointing off when activations fit, grouped K / V in masked SDPA, failed 4-bit load released."""
 
 import json
 import os
@@ -33,7 +18,7 @@ def _tiny_model():
     from transformers import AutoModelForCausalLM
     try:
         return AutoModelForCausalLM.from_pretrained(_TINY, dtype = torch.float32, attn_implementation = "sdpa")
-    except Exception as error:  # offline without the tiny model cached
+    except Exception as error:
         pytest.skip(f"{_TINY} unavailable: {error}")
 
 
@@ -52,10 +37,10 @@ def _gc_model(choice):
 
 
 @pytest.mark.parametrize("choice, ram, env, expect_off", [
-    ("unsloth", 1 << 40, None, True),   # fits: off
-    ("unsloth", 1 << 20, None, False),  # 1 MB free: keep recomputation
-    (True, 1 << 40, None, False),       # the user's explicit True
-    ("unsloth", 1 << 40, "0", False),   # UNSLOTH_CPU_AUTO_GC=0
+    ("unsloth", 1 << 40, None, True),
+    ("unsloth", 1 << 20, None, False),
+    (True, 1 << 40, None, False),
+    ("unsloth", 1 << 40, "0", False),
 ])
 def test_auto_gradient_checkpointing(monkeypatch, choice, ram, env, expect_off):
     from unsloth_zoo.cpu import trainer
@@ -93,7 +78,6 @@ def test_gradient_checkpointing_off_keeps_loss_and_grads():
 
 
 def test_use_gradient_checkpointing_false_beats_trl_default(monkeypatch):
-    """SFTConfig defaults gradient_checkpointing = True; the model's use_gradient_checkpointing = False wins."""
     from unsloth_zoo.cpu import trainer
     monkeypatch.setattr(trainer, "available_ram", lambda: 0)
     model = _tiny_model()
@@ -104,12 +88,12 @@ def test_use_gradient_checkpointing_false_beats_trl_default(monkeypatch):
 
 
 def test_cpu_sdpa_keeps_kv_grouped_with_a_mask(monkeypatch):
-    """Padded batches: K / V stay grouped (enable_gqa) instead of repeat_kv copies; fp32 logits / grads match."""
     import transformers
     from transformers.integrations import sdpa_attention
     from unsloth_zoo.cpu import ops
+    monkeypatch.setenv("UNSLOTH_CPU_SDPA_REPEAT_KV", "0")
     original = sdpa_attention.use_gqa_in_sdpa
-    # Another test may already have installed the patch (install_cpu_training_defaults): start from transformers' own.
+    # Another test may have installed the patch: start from transformers' own function.
     sdpa_attention.use_gqa_in_sdpa = getattr(original, "__wrapped__", original)
     config = transformers.LlamaConfig(hidden_size = 64, intermediate_size = 128, num_hidden_layers = 2,
                                       num_attention_heads = 8, num_key_value_heads = 2, vocab_size = 128,
@@ -130,7 +114,7 @@ def test_cpu_sdpa_keeps_kv_grouped_with_a_mask(monkeypatch):
     try:
         for patched in (False, True):
             if patched:
-                assert ops.patch_cpu_sdpa_gqa() and ops.patch_cpu_sdpa_gqa()  # idempotent
+                assert ops.patch_cpu_sdpa_gqa() and ops.patch_cpu_sdpa_gqa()
             calls.clear()
             model.zero_grad()
             out = model(input_ids = ids, attention_mask = mask, use_cache = False).logits
@@ -144,7 +128,7 @@ def test_cpu_sdpa_keeps_kv_grouped_with_a_mask(monkeypatch):
 
 
 def test_failed_4bit_load_is_released_before_the_16bit_retry(monkeypatch):
-    """The dense retry runs outside the except block, so the failed load's objects are already unreachable."""
+    """The dense retry runs outside the except block, so the failed load is already unreachable."""
     import gc
     import weakref
     import transformers
@@ -161,7 +145,7 @@ def test_failed_4bit_load_is_released_before_the_16bit_retry(monkeypatch):
             refs.append(weakref.ref(partial))
             raise RuntimeError("bitsandbytes packing rejects this layer")
         gc.collect()
-        attempts.append(refs[0]() is None)  # freed before the retry allocates
+        attempts.append(refs[0]() is None)
         raise _StopLoad
     class _StopLoad(Exception):
         pass
@@ -188,8 +172,7 @@ def _config_llama(attention, dropout = 0.0):
 
 @pytest.mark.parametrize("attention, expect_off", [("eager", False), ("sdpa", True)])
 def test_auto_gradient_checkpointing_counts_eager_attention_scores(monkeypatch, attention, expect_off):
-    """2 layers x 4 heads, batch 2 x 2048: eager keeps ~295 MB of scores / softmax for backward (the linear terms are
-    ~74 MB), so 512 MB free (a 128 MB budget) must keep checkpointing for eager; SDPA keeps no scores and turns it off."""
+    """512 MB free (128 MB budget) is too little only when eager keeps attention scores."""
     from unsloth_zoo.cpu import trainer
     monkeypatch.setattr(trainer, "available_ram", lambda: 512 << 20)
     monkeypatch.delenv("UNSLOTH_CPU_AUTO_GC", raising = False)
@@ -202,8 +185,6 @@ def test_auto_gradient_checkpointing_counts_eager_attention_scores(monkeypatch, 
 
 @pytest.mark.parametrize("dropout, expect_off", [(0.1, False), (0.0, True)])
 def test_auto_gradient_checkpointing_counts_sdpa_dropout_scores(monkeypatch, dropout, expect_off):
-    """SDPA with attention dropout runs CPU's math path, which keeps the quadratic scores like eager: same budget as
-    the eager test, checkpointing stays on with dropout and turns off without it."""
     from unsloth_zoo.cpu import trainer
     monkeypatch.setattr(trainer, "available_ram", lambda: 512 << 20)
     monkeypatch.delenv("UNSLOTH_CPU_AUTO_GC", raising = False)
@@ -276,7 +257,7 @@ def test_auto_gradient_checkpointing_rounds_up_to_pad_to_multiple_of(monkeypatch
 
 
 def test_available_ram_honours_a_cgroup_v1_container_limit(monkeypatch, tmp_path):
-    """cgroup v1 sees host MemAvailable: use the container limit, or a host-fitting model OOMs."""
+    """cgroup v1 sees host MemAvailable: use the container limit."""
     import types
     import psutil
     import unsloth_zoo.hf_xet_tuning as xet
@@ -324,8 +305,7 @@ def _stored_dtypes(model):
 
 
 def test_default_frozen_bf16_is_for_training_only():
-    """Frozen bf16 is train-only: upcasts slow decode without native bf16; generate()/for_inference
-    upcast once to fp32 (same outputs); for_training, get_peft_model restore bf16 exactly."""
+    """Without native bf16, decode is slow, so generate() upcasts frozen bf16 to fp32 once."""
     from unsloth_zoo.cpu import loader
     model, reference = _tiny_bf16_llama("training")
     original = {k: v.clone() for k, v in model.state_dict().items() if v.dtype == torch.bfloat16}
@@ -334,11 +314,11 @@ def test_default_frozen_bf16_is_for_training_only():
     assert _stored_dtypes(model) == {torch.float32}  # an inference-only load generates in fp32
     assert torch.equal(tokens, reference.generate(input_ids = ids, max_new_tokens = 6, do_sample = False, pad_token_id = 0))
     for param in model.parameters():
-        param.requires_grad_(False)  # frozen, as under LoRA
+        param.requires_grad_(False)
     loader.FastCPUModel.for_training(model)
     assert _stored_dtypes(model) == {torch.bfloat16}
     state = model.state_dict()
-    assert all(torch.equal(state[k], v) for k, v in original.items())  # the round trip is lossless
+    assert all(torch.equal(state[k], v) for k, v in original.items())
     model.generate(input_ids = ids, max_new_tokens = 2, do_sample = False, pad_token_id = 0)
     assert _stored_dtypes(model) == {torch.bfloat16}  # generating mid-training (train mode) keeps the RAM saving
     loader.FastCPUModel.for_inference(model)
@@ -351,7 +331,7 @@ def test_frozen_bf16_get_peft_model_restores_bf16_and_forced_storage_stays():
     loader.FastCPUModel.for_inference(model)
     assert _stored_dtypes(model) == {torch.float32}
     lora = loader.FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 4, use_gradient_checkpointing = False)
-    assert _stored_dtypes(lora) == {torch.bfloat16}  # PEFT froze the base: stored compactly for training
+    assert _stored_dtypes(lora) == {torch.bfloat16}
     forced, _ = _tiny_bf16_llama("forced")  # UNSLOTH_CPU_FROZEN_BF16=1 keeps bf16 for generation too
     forced.generate(input_ids = torch.tensor([[1, 2]]), max_new_tokens = 2, do_sample = False, pad_token_id = 0)
     loader.FastCPUModel.for_inference(forced)
@@ -359,17 +339,14 @@ def test_frozen_bf16_get_peft_model_restores_bf16_and_forced_storage_stays():
 
 
 @pytest.mark.parametrize("chunked, ram_mib, trainable, expect_off", [
-    (False, 4180, False, True), (False, 4180, True, False),  # stock CE: full logits budgeted
-    (True, 680, False, True), (True, 680, True, False),      # chunked CE: one chunk of logits
-    (False, 680, False, False),                              # same RAM without the chunked CE keeps checkpointing
+    (False, 4180, False, True), (False, 4180, True, False),
+    (True, 680, False, True), (True, 680, True, False),
+    (False, 680, False, False),
     ("smoothed", 680, False, False),                         # label smoothing pops labels: full logits again
     ("hooked_head", 680, False, False),                      # a hooked (e.g. adapted) head runs the stock forward
 ])
 def test_auto_gradient_checkpointing_budget_leaves_room_for_optimizer_states(monkeypatch, chunked, ram_mib, trainable,
                                                                               expect_off):
-    """2 x 2048 tokens of a 2 layer fp32 SDPA model with a 32k vocabulary budget ~78 MiB of activations plus ~1996 MiB
-    of stock CE logits (~250 MiB as one 1024-row CE chunk). Full fine-tuning first reserves a gradient and two AdamW moments for
-    its ~4.2M weights (~64 MiB), which leaves too little at the same free RAM."""
     from transformers import LlamaConfig, LlamaForCausalLM
     from unsloth_zoo.cpu import trainer
     monkeypatch.setattr(trainer, "available_ram", lambda: ram_mib << 20)

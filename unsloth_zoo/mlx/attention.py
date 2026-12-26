@@ -1,22 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Quantized-KV attention through `mx.fast.scaled_dot_product_attention` over a dequantized copy,
-once the `[B, HQ, L, S]` scores the runtimes materialize would cost more than the copy, and Metal kernels for
-Qwen Sparse Attention (QSA) in mlx-vlm's qwen4_exp."""
 import functools
 import hashlib
 import inspect
@@ -24,9 +8,11 @@ import itertools
 import math
 import os
 import re
+from threading import Lock
 from typing import NamedTuple
 
 import mlx.core as mx
+from . import nax
 from .nax import _source_probe_key
 
 
@@ -73,8 +59,7 @@ def dequantizing_is_smaller(queries, q_keys, q_values, group_size):
     return scores > copy + padding
 
 
-# Shapes of the calls mlx fuses, per ScaledDotProductAttention::has_fused_kernel and use_fallback (mlx 0.32.5);
-# elsewhere mlx builds the scores anyway, so a copy would add cost rather than replace it.
+# Shapes mlx fuses (has_fused_kernel and use_fallback, mlx 0.32.5); elsewhere a copy would add cost.
 _FUSED_FULL_HEAD_DIMS = frozenset((64, 72, 80, 96, 128))
 _FUSED_VECTOR_HEAD_DIMS = frozenset((64, 96, 128, 256))
 # mlx's sdpa_split serves 33 to 128 stacked query rows at these head dims (the vector kernels hold 32).
@@ -129,14 +114,14 @@ def _full_kernel_exists(queries, q_keys, head_dim, value_dim, dtype, mask):
             or (head_dim, value_dim) == (96, 64))
 
 
-def _vector_kernel_exists(queries, q_keys, head_dim, value_dim, dtype, mask):
+def _vector_kernel_exists(queries, q_keys, head_dim, value_dim, dtype, mask, sinks=None):
     L, S, HKV = queries.shape[-2], q_keys[0].shape[-2], q_keys[0].shape[-3]
     gqa = queries.shape[-3] // HKV
     if L > S:
         return False
     if L * gqa > 32:
-        return (L * gqa <= 128 and head_dim == value_dim and head_dim in _SPLIT_VECTOR_HEAD_DIMS and S >= 128
-                and not isinstance(mask, mx.array)
+        return (sinks is None and L * gqa <= 128 and head_dim == value_dim and head_dim in _SPLIT_VECTOR_HEAD_DIMS
+                and S >= 128 and not isinstance(mask, mx.array)
                 and (HKV > 1 or _stock_runs_nax() and (_tf32_enabled() or dtype != mx.float32)))
     if head_dim == value_dim == 512:
         # 0 also lifts the other defaults.
@@ -224,18 +209,30 @@ def fused_sdpa_over(stock):
     def sdpa(q, k, v, *, scale, mask=None, sinks=None, **kwargs):
         from .utils import mlx_training_patches_active
 
+        window = None
         if isinstance(mask, WindowMask):
             original, window = mask
-            if (native_window_supported(q, k, v) and not kwargs and sinks is None
+            if not (native_window_supported(q, k, v) and not kwargs and sinks is None
                     and not mlx_training_patches_active()):
-                try:
-                    return stock(q, k, v, scale=scale, mask="causal", window_size=window, force_fused=True)
-                except ValueError:   # mlx has no fused windowed backward, so a gradient trace refuses it
-                    pass
+                window = None
             # The model slices only array masks to the queries it keeps, so a descriptor arrives untrimmed.
             mask = original
             if isinstance(mask, mx.array) and mask.shape[-2] != q.shape[-2]:
                 mask = mask[..., -q.shape[-2]:, :]
+        elif (isinstance(mask, mx.array) and mask.dtype == mx.bool_
+                and mask.shape == (q.shape[-2], k.shape[-2]) and sinks is None and not kwargs
+                and native_window_supported(q, k, v, (128, 256)) and not mlx_training_patches_active()):
+            window = _band_window(mask)
+        if window is not None:
+            try:
+                return stock(q, k, v, scale=scale, mask="causal", window_size=window, force_fused=True)
+            except ValueError:   # mlx has no fused windowed backward
+                pass
+        if (not kwargs and (isinstance(mask, _VerifyWindowMask) or (isinstance(mask, str) and mask == "causal"))
+                and q.ndim == 4 and 2 <= q.shape[-2] <= _SPLIT_VERIFY_MAX_ROWS):
+            out = _split_verify_sdpa(q, k, v, scale, mask, sinks)
+            if out is not None:
+                return out
         if (sinks is None and not kwargs and q.dtype == k.dtype == v.dtype
                 and _forces_fused(q, k.shape[-2], k.shape[-1], v.shape[-1], q.dtype, mask)
                 and not mlx_training_patches_active()):
@@ -260,16 +257,34 @@ def native_window_available():
             and mx.metal.is_available() and mx.default_device() == mx.gpu)
 
 
-def native_window_supported(q, k, v):
-    """The large-row, head-dimension256 prefill cases qualified against FP32."""
+def native_window_supported(q, k, v, head_dims=(256,)):
     return (native_window_available() and q.dtype == k.dtype == v.dtype
             and q.dtype in (mx.bfloat16, mx.float16) and q.ndim == k.ndim == v.ndim == 4
             and _SPLIT_MIN_QUERIES <= q.shape[-2] <= k.shape[-2]
-            and q.shape[-1] == k.shape[-1] == v.shape[-1] == 256)
+            and q.shape[-1] == k.shape[-1] == v.shape[-1] and q.shape[-1] in head_dims)
+
+
+def _band_window(mask):
+    try:
+        mx.eval(mask)   # refuses a traced mask, whose buffer cannot be read
+        with memoryview(mask) as view:
+            # A proper band ends at the final key and starts after the first.
+            if view[-1, 0] or not view[-1, -1]:
+                return None
+        N, K = mask.shape
+        rows, cols = mx.arange(K - N, K)[:, None], mx.arange(K)[None]
+        window = mask[-1].astype(mx.int32).sum()
+        same = mx.array_equal(mask, (rows >= cols) & (rows < cols + window))
+        mx.eval(window, same)
+    except ValueError:   # a mask traced inside a function transformation
+        return None
+    return window.item() if same.item() else None
 
 
 def install_fused_attention():
     """Route eligible calls of every runtime onto the fused kernel, idempotently."""
+    from .inference import install_split_verify_masks
+
     global _FUSED_NATIVE_SDPA, _FUSED_GUARDED_SDPA
     stock = mx.fast.scaled_dot_product_attention
     if not getattr(stock, _FUSED_PATCH_FLAG, False):
@@ -280,6 +295,7 @@ def install_fused_attention():
         elif _GUARDED_SDPA is not None and stock is _GUARDED_SDPA[0]:
             _FUSED_GUARDED_SDPA = (patched, fused_sdpa_over(_GUARDED_SDPA[1]))
         mx.fast.scaled_dot_product_attention = patched
+    install_split_verify_masks()
 
 
 def dequantized_sdpa(queries, q_keys, q_values, scale, mask=None, group_size=64, bits=8):
@@ -298,8 +314,7 @@ def quantized_sdpa_over(unfused):
     @functools.wraps(unfused)
     def quantized_sdpa(queries, q_keys, q_values, scale, mask=None, group_size=64, bits=8,
                        **kwargs):
-        # An argument this wrapper predates has no fused equivalent: delegate, never drop it. mlx-vlm 0.8.4 passes
-        # `sinks` on every call, so an absent one (None) still fuses.
+        # Delegate arguments this wrapper predates; mlx-vlm 0.8.4 always passes `sinks`, so None still fuses.
         if (set(kwargs) <= {"sinks"} and kwargs.get("sinks") is None
                 and runtime_fuses(queries, q_keys, q_values, group_size, mask)
                 and dequantizing_is_smaller(queries, q_keys, q_values, group_size)):
@@ -376,8 +391,7 @@ def _qsa_attention_training_over(original):
 
 
 def _banded_mask_training_over(original):
-    """Inkling's relative-position mask is a Metal kernel with no VJP; training keeps its output and adds the transpose
-    of the gather that its non-Metal branch spells out: out[b, h, i, j] = (rel @ proj)[b, i, h, i + q_offset - j]."""
+    """Inkling's Metal mask kernel has no VJP; training adds the transpose of its non-Metal branch's gather."""
     @functools.wraps(original)
     def banded_additive_mask(rel, proj, q_offset, S, sliding, rel_extent, left_padding=None, shape_ref=None):
         from .utils import mlx_training_patches_active
@@ -486,9 +500,7 @@ inline uint qsa_order_key(float score) {
 }
 """
 
-# One threadgroup per query row: a radix select over order keys finds the top-k threshold; ties keep the highest-index
-# blocks (last k of MLX's stable argsort); -1s, then picks ascending. Ranking keeps each thread's hits as a bit mask
-# per chunk of TG blocks, so the simdgroup counts of up to 32 chunks meet at one barrier.
+# One threadgroup per query row: radix select finds the top-k threshold; ties keep the highest-index blocks.
 _SELECT_SOURCE = """
     constexpr uint NSG = TG / 32;
     constexpr uint G = 32;
@@ -668,8 +680,7 @@ _SELECT_MAX_HEADS = 31  # MLX col_reduce_small uses 8 partial accumulators for H
 
 
 def select_blocks(scores, complete, topk, head_dim, own = None):
-    """mlx-vlm QSA block selection on float32 [B, H, L, blocks] scores, one launch; returns [B, L, topk] int32:
-    argpartition's picks among each row's first complete blocks, -1 per missing pick first, then ascending; with `own`, a tree's [L, H, 1, extra] scores follow the prefix's."""
+    """Returns [B, L, topk] int32 picks: -1 per missing pick first, then ascending; `own` is [L, H, 1, extra]."""
     B, H, L, nb = scores.shape
     if not 1 <= H <= _SELECT_MAX_HEADS:
         raise ValueError(f"Unsloth: QSA block selection supports 1..{_SELECT_MAX_HEADS} heads, got {H}")
@@ -1029,8 +1040,7 @@ _PREFILL_HEADER = """
 
 """ + _ROW_REDUCE[1:]
 
-# Persistent 16x32x32 tensor-unit QSA prefill attention with packed half2 PV, one query per threadgroup,
-# one-step-ahead block prefetch, and unsorted-selection support (no host/device sort).
+# Tensor-unit QSA prefill attention in 16x32x32 matmuls with packed half2 PV; picks may be unsorted.
 _PREFILL_SOURCE = """
     constexpr int DH = D / 2;
     constexpr int TDH = DH / 16;
@@ -1516,9 +1526,7 @@ def simd_prefill_attention(queries, keys, values, block_indices, query_ends, sca
     )[0]
 
 
-# Indexed QSA attention for the few rows of a verify block, split over the picks so a short block fills the GPU: one
-# simdgroup per (SPLIT_BLOCKS picks, row, KV head) scores the KV head's query heads as one 8x8 fragment, fp32 online
-# softmax; a second pass merges the splits in order, so a row's bits depend only on its query, picks and keys.
+# One simdgroup per (SPLIT_BLOCKS picks, row, KV head), fp32 online softmax; splits merge in order.
 _SPLIT_SOURCE = """
     constexpr int D = D_SIZE;
     constexpr int BK = 32;
@@ -1728,31 +1736,327 @@ def split_attention_supported(queries, keys, values, block_size):
             and queries.dtype in (mx.bfloat16, mx.float16) and keys.dtype == values.dtype == queries.dtype)
 
 
-def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False):
-    """mlx-vlm's indexed QSA attention (inexact: fp32 sums in another order), for `split_attention_supported` calls. With
-    `rows` and `past` (a draft tree's path table and prefix), a key position p >= past reads past + rows[row, p - past]; `ascending` picks skip the sort that makes a row's sums independent of its picks' order."""
+_NAX_SPLIT_SOURCE = r"""
+    constexpr int DH = D / 2;
+    constexpr int NO = DH / 32;
+    constexpr int BS = 4;
+    constexpr int STEP_BLOCKS = 8;
+    const ushort dh = simdgroup_index_in_threadgroup;
+    const ushort lane = thread_index_in_simdgroup;
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+    const short fcol = 2 * fn;
+
+    const int L = queries_shape[2];
+    const int H = queries_shape[1];
+    const int g = int(threadgroup_position_in_grid.x);
+    const int kvh = g % KV_HEADS;
+    const int rem = g / KV_HEADS;
+    const int r = rem % L;
+    const int split = rem / L;
+    const int past = tree_past[0];
+    const int kL = keys_shape[2];
+    const float scale2 = scale[0] * 1.44269504089f;
+
+    const int qe = query_ends[r];
+    const int complete = qe >> 2;
+    const int ntail = qe - (complete << 2);
+    const int nsel = complete > 0 ? TOPK : 0;
+    const int U_total = nsel + (ntail > 0 ? 1 : 0);
+    const int u0_split = split * SPLIT_BLOCKS;
+    const int u1_split = (split == SPLITS - 1) ? U_total : min(u0_split + SPLIT_BLOCKS, U_total);
+    const int nsteps = u1_split > u0_split ? (u1_split - u0_split + STEP_BLOCKS - 1) / STEP_BLOCKS : 0;
+
+    const bool r_ok = fm < GQA;
+    const int h = kvh * GQA + (r_ok ? fm : 0);
+    const device T* qp = (const device T*)queries + (size_t(h) * L + r) * D + dh * DH + fcol;
+    const int ks = keys_strides[2], kd = keys_strides[3];
+    const int vs = values_strides[2], vd = values_strides[3];
+    const device T* kb = (const device T*)keys + size_t(kvh) * keys_strides[1] + (dh * DH + fcol) * kd;
+    const device T* vb = (const device T*)values + size_t(kvh) * values_strides[1] + (dh * DH + fcol) * vd;
+    const bool qvec = (reinterpret_cast<ulong>(qp) & (alignof(vec<T, 8>) - 1)) == 0;
+    const bool kvec = kd == 1 && ks % 8 == 0 && (reinterpret_cast<ulong>(kb) & (alignof(vec<T, 8>) - 1)) == 0;
+    const bool vvec = vd == 1 && vs % 8 == 0 && (reinterpret_cast<ulong>(vb) & (alignof(vec<T, 8>) - 1)) == 0;
+    auto blk = sel + size_t(r) * TOPK;
+    const int A = tree_rows_shape[1];
+    auto path = tree_rows + size_t(r) * A;
+
+    threadgroup float xchg[2][32 * 8];
+
+    constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
+    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+    auto qa_ct = qk_op.template get_left_input_cooperative_tensor<T, T, float>();
+    auto kb_ct = qk_op.template get_right_input_cooperative_tensor<T, T, float>();
+    using qa_t = metal::remove_addrspace_t<decltype(qa_ct)>;
+    using kb_t = metal::remove_addrspace_t<decltype(kb_ct)>;
+    auto pa_ct = pv_op.template get_left_input_cooperative_tensor<half, T, float>();
+    auto vb_ct = pv_op.template get_right_input_cooperative_tensor<half, T, float>();
+    using pa_t = metal::remove_addrspace_t<decltype(pa_ct)>;
+    using vb_t = metal::remove_addrspace_t<decltype(vb_ct)>;
+    auto of0 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of1 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of2 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of3 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    UNROLL for (short i = 0; i < 16; ++i) {
+      of0[i] = 0.0f;
+      if (NO > 1) of1[i] = 0.0f;
+      if (NO > 2) of2[i] = 0.0f;
+      if (NO > 3) of3[i] = 0.0f;
+    }
+    float max_s = -INFINITY;
+    float sum_s = 0.0f;
+
+    auto load_vec8 = [](const device T* ptr, int stride_d, bool aligned) -> vec<T, 8> {
+      if (aligned) return *(const device vec<T, 8>*)ptr;
+      vec<T, 8> out;
+      UNROLL for (short e = 0; e < 8; ++e) out[e] = ptr[e * stride_d];
+      return out;
+    };
+
+    vec<T, 8> qa_reg[NO];
+    UNROLL for (short jj = 0; jj < NO; ++jj) {
+      qa_reg[jj] = r_ok ? load_vec8(qp + 32 * jj, 1, qvec) : vec<T, 8>(0);
+    }
+
+    int nrow_b[4];
+    int nrow_n[4];
+    int ncol_b[2];
+    int ncol_n[2];
+    auto fetch = [&](int u0) {
+      UNROLL for (short rr = 0; rr < 4; ++rr) {
+        const int u = u0 + ((16 * (rr >> 1) + fm + 8 * (rr & 1)) >> 2);
+        if (u < u1_split) {
+          if (u < nsel) {
+            const int b = blk[u];
+            const bool valid = uint(b) < uint(complete);
+            nrow_b[rr] = valid ? b : 0;
+            nrow_n[rr] = valid ? BS : 0;
+          } else {
+            nrow_b[rr] = complete;
+            nrow_n[rr] = ntail;
+          }
+        } else {
+          nrow_b[rr] = 0;
+          nrow_n[rr] = 0;
+        }
+      }
+      UNROLL for (short f = 0; f < 2; ++f) {
+        const int u = u0 + ((16 * f + fn) >> 2);
+        if (u < u1_split) {
+          if (u < nsel) {
+            const int b = blk[u];
+            const bool valid = uint(b) < uint(complete);
+            ncol_b[f] = valid ? b : 0;
+            ncol_n[f] = valid ? BS : 0;
+          } else {
+            ncol_b[f] = complete;
+            ncol_n[f] = ntail;
+          }
+        } else {
+          ncol_b[f] = 0;
+          ncol_n[f] = 0;
+        }
+      }
+    };
+    if (nsteps > 0) fetch(u0_split);
+    const int tail_lim = min(past, kL);
+
+    for (int step = 0; step < nsteps; ++step) {
+      uint krow[4];
+      bool rvalid[4];
+      UNROLL for (short rr = 0; rr < 4; ++rr) {
+        const int k_in_blk = (16 * (rr >> 1) + fm + 8 * (rr & 1)) & 3;
+        int pos = nrow_b[rr] * BS + k_in_blk;
+        if (pos >= past) pos = (pos - past < A) ? past + path[pos - past] : kL;
+        rvalid[rr] = k_in_blk < nrow_n[rr] && pos >= 0 && pos < kL;
+        krow[rr] = rvalid[rr] ? uint(pos) : 0u;
+      }
+      uint col_mask[2];
+      UNROLL for (short f = 0; f < 2; ++f) {
+        const int n = ncol_n[f];
+        const long base = long(ncol_b[f]) * BS;
+        if (n <= 0) {
+          col_mask[f] = 0u;
+        } else if (base >= 0 && base + n <= tail_lim) {
+          col_mask[f] = (1u << uint(n)) - 1u;
+        } else {
+          uint m = 0u;
+          UNROLL for (short j = 0; j < 4; ++j) {
+            if (j < n) {
+              long pos = base + j;
+              if (pos >= past) pos = (pos - past < A) ? long(past) + path[pos - past] : long(kL);
+              if (pos >= 0 && pos < kL) m |= (1u << uint(j));
+            }
+          }
+          col_mask[f] = m;
+        }
+      }
+      if (step + 1 < nsteps) fetch(u0_split + (step + 1) * STEP_BLOCKS);
+      if (!simd_any((col_mask[0] | col_mask[1]) != 0u)) continue;
+
+      auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
+      UNROLL for (short i = 0; i < 16; ++i) s_ct[i] = 0.0f;
+      UNROLL for (short jj = 0; jj < NO; ++jj) {
+        const vec<T, 8> qa = qa_reg[jj];
+        const vec<T, 8> a0 = load_vec8(kb + size_t(krow[0]) * ks + 32 * jj * kd, kd, kvec);
+        const vec<T, 8> a1 = load_vec8(kb + size_t(krow[1]) * ks + 32 * jj * kd, kd, kvec);
+        const vec<T, 8> a2 = load_vec8(kb + size_t(krow[2]) * ks + 32 * jj * kd, kd, kvec);
+        const vec<T, 8> a3 = load_vec8(kb + size_t(krow[3]) * ks + 32 * jj * kd, kd, kvec);
+        UNROLL for (short j = 0; j < 4; ++j) {
+          qa_ct[j] = qa[j]; qa_ct[4 + j] = T(0); qa_ct[8 + j] = qa[4 + j]; qa_ct[12 + j] = T(0);
+          kb_ct[j] = a0[j]; kb_ct[4 + j] = a1[j]; kb_ct[8 + j] = a2[j]; kb_ct[12 + j] = a3[j];
+          kb_ct[16 + j] = a0[4 + j]; kb_ct[20 + j] = a1[4 + j]; kb_ct[24 + j] = a2[4 + j]; kb_ct[28 + j] = a3[4 + j];
+        }
+        qk_op.run(qa_ct, kb_ct, s_ct);
+      }
+
+      threadgroup float* mine = xchg[dh] + lane * 8;
+      const threadgroup float* peer = xchg[1 - dh] + lane * 8;
+      UNROLL for (short i = 0; i < 4; ++i) { mine[i] = s_ct[i]; mine[4 + i] = s_ct[8 + i]; }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float s[2][4];
+      UNROLL for (short i = 0; i < 4; ++i) { s[0][i] = s_ct[i] + peer[i]; s[1][i] = s_ct[8 + i] + peer[4 + i]; }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      float smax = -INFINITY;
+      UNROLL for (short f = 0; f < 2; ++f) {
+        const uint m = col_mask[f];
+        UNROLL for (short j = 0; j < 4; ++j) {
+          const float x = ((m >> uint(j)) & 1u) ? s[f][j] * scale2 : -INFINITY;
+          s[f][j] = x;
+          smax = metal::max(smax, x);
+        }
+      }
+      const float mnew = metal::max(max_s, row_max(smax));
+      const float mref = mnew == -INFINITY ? 0.0f : mnew;
+      const float factor = (max_s == -INFINITY || max_s == mref) ? 1.0f : fast::exp2(max_s - mref);
+      max_s = mnew;
+      float psum = 0.0f;
+      UNROLL for (short f = 0; f < 2; ++f) {
+        UNROLL for (short j = 0; j < 4; ++j) {
+          const float p = fast::exp2(s[f][j] - mref);
+          s[f][j] = p;
+          psum += p;
+        }
+      }
+      sum_s = sum_s * factor + row_sum(psum);
+
+      if (simd_any(factor != 1.0f)) {
+        UNROLL for (short h = 0; h < 2; ++h) {
+          UNROLL for (short j = 0; j < 4; ++j) {
+            of0[8 * h + j] *= factor;
+            if (NO > 1) of1[8 * h + j] *= factor;
+            if (NO > 2) of2[8 * h + j] *= factor;
+            if (NO > 3) of3[8 * h + j] *= factor;
+          }
+        }
+      }
+
+      UNROLL for (short f = 0; f < 2; ++f) {
+        UNROLL for (short i = 0; i < 4; ++i) {
+          const half hi = half(s[f][i]);
+          pa_ct[i] = hi;
+          pa_ct[4 + i] = half(0);
+          pa_ct[8 + i] = half(s[f][i] - float(hi));
+          pa_ct[12 + i] = half(0);
+        }
+        UNROLL for (short jj = 0; jj < NO; ++jj) {
+          const vec<T, 8> ra = rvalid[2 * f] ? load_vec8(vb + size_t(krow[2 * f]) * vs + 32 * jj * vd, vd, vvec) : vec<T, 8>(0);
+          const vec<T, 8> rb = rvalid[2 * f + 1] ? load_vec8(vb + size_t(krow[2 * f + 1]) * vs + 32 * jj * vd, vd, vvec) : vec<T, 8>(0);
+          UNROLL for (short j = 0; j < 4; ++j) {
+            vb_ct[j] = ra[j]; vb_ct[4 + j] = rb[j]; vb_ct[8 + j] = ra[4 + j]; vb_ct[12 + j] = rb[4 + j];
+            vb_ct[16 + j] = ra[j]; vb_ct[20 + j] = rb[j]; vb_ct[24 + j] = ra[4 + j]; vb_ct[28 + j] = rb[4 + j];
+          }
+          if (jj == 0) pv_op.run(pa_ct, vb_ct, of0);
+          else if (jj == 1 && NO > 1) pv_op.run(pa_ct, vb_ct, of1);
+          else if (jj == 2 && NO > 2) pv_op.run(pa_ct, vb_ct, of2);
+          else if (NO > 3) pv_op.run(pa_ct, vb_ct, of3);
+        }
+      }
+    }
+
+    if (r_ok) {
+      const size_t at = (size_t(split) * L + r) * H + h;
+      device float* orow = part_o + at * D + dh * DH + fcol;
+      UNROLL for (short jj = 0; jj < NO; ++jj) {
+        UNROLL for (short j = 0; j < 4; ++j) {
+          float e0, e1;
+          if (jj == 0) { e0 = of0[j]; e1 = of0[8 + j]; }
+          else if (jj == 1) { e0 = of1[j]; e1 = of1[8 + j]; }
+          else if (jj == 2) { e0 = of2[j]; e1 = of2[8 + j]; }
+          else { e0 = of3[j]; e1 = of3[8 + j]; }
+          orow[32 * jj + j] = e0;
+          orow[32 * jj + 4 + j] = e1;
+        }
+      }
+      if (dh == 0 && fn == 0) {
+        part_m[at] = max_s;
+        part_l[at] = sum_s;
+      }
+    }
+"""
+
+
+@functools.cache
+def _nax_split_kernel():
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name = "unsloth_qsa_nax_split",
+        input_names = ["queries", "keys", "values", "sel", "query_ends", "tree_rows", "tree_past", "scale"],
+        output_names = ["part_o", "part_m", "part_l"],
+        header = _PREFILL_HEADER,
+        source = _NAX_SPLIT_SOURCE,
+        ensure_row_contiguous = False,
+    )
+
+
+def _split_attention_uses_nax(head_dim, dtype, *, nax_ok = None):
+    from . import nax
+    if head_dim not in (64, 128, 256) or dtype != mx.bfloat16:
+        return False
+    return nax.nax_available() if nax_ok is None else (bool(nax_ok) and nax._nax_gpu() and nax._stock_nax_kernels())
+
+
+def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False, *, use_nax = None):
+    """With `rows` and `past`, key position p >= past reads past + rows[row, p - past]; `ascending`: sorted picks."""
     _, H, L, D = queries.shape
     topk, kv = block_indices.shape[-1], keys.shape[1]
-    splits = -(-(topk + 1) // SPLIT_BLOCKS)
     if rows is None:
         rows, past = mx.zeros((L, L), mx.int32), mx.array([keys.shape[2]], mx.int32)
+    sel = mx.contiguous(block_indices.astype(mx.int32) if ascending else mx.sort(block_indices.astype(mx.int32), axis = -1))
+    qends = mx.contiguous(query_ends.astype(mx.int32))
+    trows = mx.contiguous(rows.astype(mx.int32))
+    scale_arr = mx.array([scale], dtype = mx.float32)
     first, merge = _split_kernels()
-    # Wider staging halves the barriers but costs occupancy on short blocks.
-    dc = 64 if L >= 8 and D % 64 == 0 else 32
-    o, m, l = first(
-        inputs = [mx.contiguous(queries), keys, values, mx.contiguous(block_indices.astype(mx.int32) if ascending else mx.sort(block_indices.astype(mx.int32), axis = -1)),
-                  mx.contiguous(query_ends.astype(mx.int32)), mx.contiguous(rows.astype(mx.int32)), past,
-                  mx.array([scale], dtype = mx.float32)],
-        template = [("T", queries.dtype), ("D_SIZE", D), ("GQA", H // kv), ("TOPK", topk), ("SPLIT_BLOCKS", SPLIT_BLOCKS), ("DC", dc)],
-        grid = (32 * splits, L, kv), threadgroup = (32, 1, 1),
-        output_shapes = [(splits, L, H, D), (splits, L, H), (splits, L, H)], output_dtypes = [mx.float32] * 3)
+    if _split_attention_uses_nax(D, queries.dtype, nax_ok = use_nax) and (nax_k := _nax_split_kernel()) is not None:
+        split_blocks = 32
+        splits = max(1, (topk + split_blocks - 1) // split_blocks)
+        o, m, l = nax_k(
+            inputs = [mx.contiguous(queries), keys, values, sel, qends, trows, past, scale_arr],
+            template = [("T", queries.dtype), ("D", D), ("GQA", H // kv), ("TOPK", topk),
+                        ("SPLIT_BLOCKS", split_blocks), ("SPLITS", splits), ("KV_HEADS", kv)],
+            grid = (64 * splits * L * kv, 1, 1), threadgroup = (64, 1, 1),
+            output_shapes = [(splits, L, H, D), (splits, L, H), (splits, L, H)], output_dtypes = [mx.float32] * 3)
+    else:
+        splits = -(-(topk + 1) // SPLIT_BLOCKS)
+        # Wider staging halves the barriers but costs occupancy on short blocks.
+        dc = 64 if L >= 8 and D % 64 == 0 else 32
+        o, m, l = first(
+            inputs = [mx.contiguous(queries), keys, values, sel, qends, trows, past, scale_arr],
+            template = [("T", queries.dtype), ("D_SIZE", D), ("GQA", H // kv), ("TOPK", topk), ("SPLIT_BLOCKS", SPLIT_BLOCKS), ("DC", dc)],
+            grid = (32 * splits, L, kv), threadgroup = (32, 1, 1),
+            output_shapes = [(splits, L, H, D), (splits, L, H), (splits, L, H)], output_dtypes = [mx.float32] * 3)
     return merge(inputs = [o, m, l], template = [("T", queries.dtype), ("D_SIZE", D), ("SPLITS", splits)], grid = (D, L * H, 1),
                  threadgroup = (D, 1, 1), output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 
 
-# A draft tree's dense attention, its prefix read once for every 8 rows: a threadgroup per (8 rows, prefix split,
-# KV head) stages 16 keys and values at a time and each simdgroup scores one row's GQA heads as an 8x8-fragment row block, with fp32
-# online softmax. Padded rows keep a fragment's lanes on distinct banks.
+# One threadgroup per (8 rows, prefix split, KV head); padded rows keep a fragment's lanes on distinct banks.
 _TREE_SPLIT_SOURCE = """
     constexpr int D = D_SIZE;
     constexpr int BK = 16;
@@ -1870,8 +2174,7 @@ _TREE_SPLIT_SOURCE = """
         }
     }"""
 
-# A threadgroup per (row, head), a thread per dim: the row's own path keys (block row path[r, d] at depth d), then the
-# prefix splits in order, merged; the output rows land [L, H, D], the layout the output projection reads.
+# One threadgroup per (row, head), one thread per dim: the row's path keys, then prefix splits in order.
 _TREE_MERGE_SOURCE = """
     const int d = thread_position_in_threadgroup.x;
     const int at = threadgroup_position_in_grid.y;   // row * H + head
@@ -1947,9 +2250,7 @@ def tree_attention_supported(queries, keys, values, path):
 
 
 def tree_attention(queries, keys, values, scale, depth, path):
-    """Attention of a draft tree's `[1, H, L, D]` query rows over keys whose last L are the block's: row r attends the
-    prefix and its path, block rows `path[r, : depth[r] + 1]` in depth order. Inexact (fp32 sums in another order than
-    mlx-vlm's); a row's bits depend only on its query, the prefix and its path's keys, never on other rows."""
+    """Row r attends the prefix and block rows path[r, : depth[r] + 1]; its bits never depend on other rows."""
     _, H, L, D = queries.shape
     kv = keys.shape[1]
     splits = max(1, -(-(keys.shape[2] - L) // TREE_SPLIT_KEYS))
@@ -1981,8 +2282,6 @@ def _fp32_tree(queries, keys, values, scale, paths):
 
 
 def tree_attention_matches(dtype, heads, kv_heads, dim):
-    """Whether `tree_attention` keeps every row of forked trees its own (bit for bit the row alone, its path laid out as a
-    chain) and within rounding of fp32 attention, over strided cache-like keys, on both sides of a prefix split."""
     parents = [-1, 0, 1, 1, 0, 4, 5, 2, 7, 8, 9, 10, 11, 12, 13, 3]
     depth, paths = [], []
     for parent in parents:
@@ -2022,8 +2321,7 @@ def probe_simd_prefill():
 
 
 def _fp32_prefill(queries, keys, values, picks, ends, scale, block_size = 4):
-    """fp32 attention over each row's visible keys (picked complete blocks plus partial tail), on the CPU since some
-    GPUs run fp32 matmuls at reduced precision; no mlx-vlm import, which costs seconds."""
+    """Runs on the CPU since some GPUs run fp32 matmuls at reduced precision."""
     with mx.stream(mx.cpu):
         B, H, L, _ = queries.shape
         kL, nb = keys.shape[2], (keys.shape[2] + block_size - 1) // block_size
@@ -2061,8 +2359,7 @@ def _probe_cases():
 
 
 def rounding_close(got, want):
-    """Whether `got` differs from `want` (same dtype) only by rounding: fp32 summation order (the tensor units also round
-    P's last bits), so nearly every output matches."""
+    """Allows for fp32 summation order and the tensor units' rounding of P's last bits."""
     error = mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max().item()
     return error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item() and mx.mean(got == want).item() >= 0.99
 
@@ -2078,15 +2375,7 @@ def _probe_prefill(attend):
                                    _fp32_prefill(heads, k, v, picks, ends, 256 ** -0.5), heads.shape[1:3] + k.shape[2:3])
 
 
-# Causal attention whose every query row is computed the same way in whatever block it comes, so one-token decode
-# and a speculative verify block give each row the same bits. Keys are split every INVARIANT_KEYS from the first:
-# each split's fp32 softmax partials go out, and a row combines the splits its own keys reach, in split order. A
-# threadgroup serves FM rows of one KV head (its query heads' rows, head-major, read in place from a contiguous q)
-# over one split: each of its S / 32 simdgroups scores the rows against 32 keys over the whole head dim on matmul2d,
-# one softmax over the split's scores is shared, and the simdgroups then split the head dim to accumulate P.V.
-# A key past a row's own gets probability 0, which leaves that row's maximum, sum and output unchanged. A row reads its
-# last 16 to 47 keys, from a tile boundary set by its own position, one at a time in position order (_INVARIANT_TAIL),
-# so a draft tree's row can read its ancestors there wherever the block holds them.
+# Each row's bits are independent of its block: keys are split from the first key and merged in order.
 _INVARIANT_SOURCE = """
     constexpr int NS = S / 32;
     constexpr int DP = D / NS >= (FM < 16 ? 16 : 8) ? NS : D / 16;   // matmul2d needs a 16-wide side
@@ -2198,8 +2487,7 @@ _INVARIANT_REDUCE = """
     den += w * tail_stats[row * 2 + 1];
     out[ulong(row) * D + d] = T(num / den);
 """
-# A row's keys past `_invariant_bound` in fp32, one simdgroup per query head: position order, ancestors through `path`
-# (row r's key at depth d is block row path[r * A + d]) when TREE.
+# Row r's key at depth d is block row path[r * A + d] when TREE; keys are summed in position order.
 _INVARIANT_TAIL = """
     constexpr int QK = D / 32;
     const int h = threadgroup_position_in_grid.x;
@@ -2294,9 +2582,7 @@ _INVARIANT_NO_PATH = mx.zeros((1, 1), mx.int32)
 
 
 def invariant_attention(queries, keys, values, scale, depth = None, path = None, *, half_weights = False):
-    """Causal attention of a block's last rows over `keys` (row i sees the first N - L + i + 1), each row's bits those
-    of its own one-row call. Given a draft tree's `depth` per row and each row's `path` from the anchor (block rows
-    [L, A]), a row at depth d sees the prefix and its path instead: its bits are its path's chain's."""
+    """Each row's bits equal its one-row call's; with `depth` and `path`, a row sees the prefix and its path."""
     B, H, L, D = queries.shape
     kv_heads, N = keys.shape[1], keys.shape[2]
     G, frag = H // kv_heads, _invariant_frag()
@@ -2325,8 +2611,7 @@ def invariant_attention(queries, keys, values, scale, depth = None, path = None,
 invariant_half_attention = functools.partial(invariant_attention, half_weights = True)
 
 
-# A DFlash drafter layer's attention: every block row reads the whole held window in place, split as above, then the
-# block's own few keys, those not `valid` left out, and a sink per query head, which only takes probability.
+# DFlash drafter attention: rows read the held window, then `valid` block keys and a sink per query head.
 _DRAFT_TAIL = """
     constexpr int QK = D / 32;
     const int h = threadgroup_position_in_grid.x;
@@ -2395,8 +2680,7 @@ def draft_attention_supported(queries, keys, values, block_keys, block_values):
 
 
 def draft_attention(queries, keys, values, block_keys, block_values, valid, sinks, scale):
-    """Non-causal attention of `[1, H, L, D]` queries over a held window's `keys` and `values`, read in place, and a
-    block's own, of which only those `valid` count, with one sink per query head. Close to stock's, not its bits."""
+    """Non-causal attention over a held window and a block's `valid` keys; close to stock's, not its bits."""
     B, H, L, D = queries.shape
     kv_heads, N = keys.shape[1], keys.shape[2]
     G, frag = H // kv_heads, _invariant_frag()
@@ -2437,8 +2721,7 @@ def probe_draft_attention():
             assert error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item(), (n, error)
 
 
-# A causal drafter layer's rows: held ring slot c lies (c - written) mod N past the oldest held position, visible to a
-# row from `lo` on (its sliding window); the block's own keys by position, as in stock's positional mask.
+# Ring slot c lies (c - written) mod N past the oldest key; `lo` is where a row's sliding window starts.
 _DRAFT_CAUSAL_SOURCE = _INVARIANT_SOURCE.replace(
     "x[j] = j * 32 + lane < visible ?",
     "x[j] = j * 32 + lane < visible && (k0 + j * 32 + lane + N - written) % N >= lo[f % L] ?")
@@ -2463,10 +2746,7 @@ def _draft_causal_kernels():
 
 def draft_causal_attention(queries, keys, values, written, oldest, block_keys, block_values, valid, block_positions, position,
                            window, sinks, scale):
-    """Causal attention of `[1, H, L, D]` queries at positions `position + i` (`position` an int or device scalar) over a
-    held ring read in place, slot c at position `oldest + (c - written) mod N`, and a block's own keys at
-    `block_positions`, those not `valid` left out; a key counts when it is behind its query by less than `window`.
-    Close to stock's, not its bits."""
+    """Ring slot c holds position oldest + (c - written) mod N; keys count when behind by less than `window`."""
     B, H, L, D = queries.shape
     kv_heads, N = keys.shape[1], keys.shape[2]
     G, frag = H // kv_heads, _invariant_frag()
@@ -2493,8 +2773,6 @@ def draft_causal_attention(queries, keys, values, written, oldest, block_keys, b
 
 
 def probe_draft_causal_attention():
-    """Within 2% of stock's positionally masked attention's largest output, over wrapped rings whose window drops their
-    oldest keys row by row, on both sides of a key split and past a whole split."""
     H, KV, D, L, W = 16, 2, 128, 8, 600
     for dtype in (mx.bfloat16, mx.float16):
         k, v = (mx.random.normal((1, KV, W - 1, D), key = mx.random.key(i)).astype(dtype) for i in (1, 2))
@@ -2526,8 +2804,6 @@ def probe_invariant_half_attention():
 def probe_invariant_attention(invariant_attention = invariant_attention, cases = (
     ((24, 4, 256), mx.bfloat16), ((16, 2, 256), mx.float16), ((32, 8, 128), mx.bfloat16), ((16, 4, 64), mx.bfloat16), ((12, 12, 128), mx.bfloat16)),
     *, wide_tree = False):
-    """Every row of causal blocks, on both sides of key split boundaries and through cache-like views, bit for bit its
-    one-row call; each output within 2% of fp32 attention's largest."""
     for (H, KV, D), dtype in cases:
         k, v = (mx.random.normal((1, KV, 1024, D), key = mx.random.key(D + i)).astype(dtype) for i in (0, 1))
         for prefix, L in ((0, 1), (254, 5), (511, 17), (760, 2), (1007, 17)):
@@ -2564,8 +2840,7 @@ def probe_invariant_attention(invariant_attention = invariant_attention, cases =
                 assert mx.array_equal(one.view(mx.uint16), got[:, :, row:row + 1].view(mx.uint16)).item(), (H, KV, D, prefix, row)
 
 
-# Banded relative-bias attention with a per-query sink column (mlx-vlm's inkling2), computed inside mlx's own
-# full-attention kernels: the bodies below transcribe `attention` (steel_attention.h) and `attention_nax`
+# Transcribed from mlx steel_attention.h and steel_attention_nax.h (Copyright © 2024-26 Apple Inc., MIT).
 # (steel_attention_nax.h) from mlx (Copyright © 2024-26 Apple Inc., MIT) for an additive mask, with each mask read
 # replaced by the value inkling's mask builder writes, so no [B, H, L, S] mask is stored and every reduction is mlx's.
 _RELATIVE_COMMON = r"""
@@ -3046,12 +3321,10 @@ def _relative_kernel(family):
 
 
 def relative_attention_route(queries, keys, values, rel, proj, sinks, sliding, extent, left_padding):
-    """The dispatch class under which `relative_attention` reproduces mlx's full-attention kernel on inkling2's
-    proven banded mask with its sink column appended, or None. `keys`/`values` hold the zero sink row last."""
+    """Returns the dispatch class or None; `keys` and `values` hold the zero sink row last."""
     B, H, L, D = queries.shape
     S, dtype, d_rel, kv_heads = keys.shape[2], queries.dtype, rel.shape[3], keys.shape[1]
-    # Shapes mlx's attention rejects, or serves with another kernel, keep the native call. FP32's kernel follows
-    # MLX_ENABLE_TF32, which mx.config can change between building this graph and evaluating it.
+    # FP32's kernel follows MLX_ENABLE_TF32, which mx.config can change between graph building and evaluation.
     if not (L >= _RELATIVE_MIN_ROWS and D in _RELATIVE_HEAD_DIMS and dtype == mx.bfloat16
             and keys.shape == values.shape == (B, kv_heads, S, D) and H % kv_heads == 0
             and keys.dtype == values.dtype == rel.dtype == proj.dtype == sinks.dtype == dtype
@@ -3067,10 +3340,7 @@ def relative_attention_route(queries, keys, values, rel, proj, sinks, sliding, e
 
 
 def relative_attention(route, queries, keys, values, rel, proj, sinks, left_padding, scale, offset):
-    """`mx.fast.scaled_dot_product_attention(queries, keys, values, scale=scale, mask=mask)` for the mask inkling2
-    builds from `rel`/`proj` at query offset `offset` plus the `sinks`
-    column, without that mask, on a `relative_attention_route` call.
-    mlx copies any operand that is not row-contiguous, so one dispatch class has one memory layout."""
+    """Call only with a route from `relative_attention_route`; `sinks` is the mask's last column."""
     kernel = _relative_kernel(route.family)
     if kernel is None:
         return None
@@ -3088,3 +3358,792 @@ def relative_attention(route, queries, keys, values, rel, proj, sinks, left_padd
         grid = (-(-L // bq) * 32, H * 4, B), threadgroup = (32, 4, 1),
         output_shapes = [(B, L, H, route.head_dim)], output_dtypes = [route.dtype],
     )[0].transpose(0, 2, 1, 3)
+
+
+# Adapted from MLX Steel `attention_split` and `sdpa_split_reduce` (Copyright © 2024-26 Apple Inc., MIT).
+_SPLIT_VERIFY_STEEL_HELPER = r"""
+template <typename T, int BQ, int BK, int BD, int WM, int WN, bool ALIGNED_K, bool HAS_WINDOW, bool UNIT_KV, bool HAS_MASK = false>
+static void _unsloth_sv_steel_run(
+    threadgroup T* KV_smem,
+    const device T* q, const constant int* q_shape, const constant int64_t* q_strides,
+    const device T* k, const constant int* k_shape, const constant int64_t* k_strides,
+    const device T* v, const constant int* v_shape, const constant int64_t* v_strides,
+    const constant float& scale_in, const constant int& split_blocks, const constant int& win_size,
+    device float* partials, device float* sums, device float* maxs,
+    uint3 tid, uint3 tpg, uint simd_lane_id, uint simd_group_id,
+    const device bool* tree_mask = nullptr) {
+  using namespace mlx::steel;
+  typedef float AccumType;
+  constexpr short kFragSize = 8;
+  constexpr int BV = BD;
+
+  const int H = q_shape[1];
+  const int qL = q_shape[2];
+  const int kL = k_shape[2];
+  const int gqa = H / k_shape[1];
+  const int NK = (kL + BK - 1) / BK;
+  const int NK_aligned = kL / BK;
+  const int kL_rem = kL % BK;
+  const int qL_off = kL - qL;
+  const int n_rows = gqa * qL;
+  const int row_blocks = (n_rows + BQ - 1) / BQ;
+
+  const int split = tid.x / row_blocks;
+  const int blocks = tpg.x / row_blocks;
+  const int tq = BQ * (tid.x % row_blocks);
+  const int kv_head = tid.y;
+  const int batch = tid.z;
+
+  constexpr short padK = 16 / sizeof(T);
+  constexpr short padV = 16 / sizeof(T);
+  constexpr short LDK_tgp = BK + padK;
+  constexpr short LDV_tgp = BV + padV;
+
+  threadgroup T* Ks = KV_smem;
+  threadgroup T* Vs = KV_smem;
+
+  const int kb_start = split * split_blocks;
+  const int kb_end = min(kb_start + split_blocks, NK);
+
+  const device T* K = k + batch * k_strides[0] + kv_head * k_strides[1] +
+      int64_t(kb_start) * BK * k_strides[2];
+  const device T* V = v + batch * v_strides[0] + kv_head * v_strides[1] +
+      int64_t(kb_start) * BK * v_strides[2];
+
+  constexpr short kThreads = WM * WN * 32;
+  constexpr short kLoadThreads =
+      kThreads >= 256 ? 256 : (kThreads >= 128 ? 128 : kThreads);
+  const bool loads =
+      kThreads == kLoadThreads || simd_group_id * 32 < kLoadThreads;
+
+  using KBlockLoader = BlockLoaderT<T, BK, BD, 1, LDK_tgp, 0, kLoadThreads>;
+  using VBlockLoader = BlockLoaderT<T, BK, BV, LDV_tgp, 1, 0, kLoadThreads>;
+  KBlockLoader loader_k(K, k_strides[2], Ks, simd_group_id, simd_lane_id);
+  VBlockLoader loader_v(V, v_strides[2], Vs, simd_group_id, simd_lane_id);
+
+  const AccumType scale = scale_in * M_LOG2E_F;
+
+  using MMAFrag_acc_t = BaseMMAFrag<AccumType, kFragSize, kFragSize>;
+  using MMAFrag_in_t = BaseMMAFrag<T, kFragSize, kFragSize>;
+  constexpr int TK = BK / kFragSize;
+  constexpr int TDh = (BD / kFragSize) / WN;
+  constexpr int BDh = BD / WN;
+  constexpr int TVh = BV / (kFragSize * WN);
+  constexpr int BVh = BV / WN;
+
+  MMATile<T, 1, TK, MMAFrag_in_t> Ktile;
+  MMATile<AccumType, 1, TK, MMAFrag_acc_t> Stile;
+  MMATile<T, 1, 1, MMAFrag_in_t> Vtile;
+  MMATile<AccumType, 1, TVh, MMAFrag_acc_t> Otile;
+  MMATile<T, 1, 1, MMAFrag_in_t> Qtiles[TDh];
+  Otile.clear();
+
+  const short2 simd_coord = MMAFrag_acc_t::get_coord(simd_lane_id);
+  const short sm = simd_coord.y;
+  const short sn = simd_coord.x;
+  const short row_group = simd_group_id / WN;
+  const short d_half = simd_group_id % WN;
+  const short tm = kFragSize * row_group;
+
+  const short Ks_offset = d_half * BDh * LDK_tgp + sm * LDK_tgp + sn;
+  const short Vs_offset = sm * LDV_tgp + d_half * BVh + sn;
+  constexpr short Ks_tile_stride = kFragSize * LDK_tgp;
+
+  const int row = tq + tm + sm;
+  const int r = row % qL;
+  const int q_pos = qL_off + r;
+  const bool row_valid = row < n_rows;
+  const device T* q_src = q + batch * q_strides[0] +
+      (kv_head * gqa + row / qL) * q_strides[1] +
+      r * q_strides[2] + (d_half * BDh + sn) * q_strides[3];
+  STEEL_PRAGMA_UNROLL
+  for (short dd = 0; dd < TDh; dd++) {
+    if (row_valid) {
+      MMAFrag_in_t::load(
+          Qtiles[dd].frag_at(0, 0),
+          q_src + dd * kFragSize * q_strides[3],
+          q_strides[2],
+          q_strides[3]);
+    } else {
+      Qtiles[dd].frag_at(0, 0) = typename MMAFrag_in_t::frag_type(0);
+    }
+  }
+
+  constexpr auto neg_inf = Limits<AccumType>::finite_min;
+  AccumType max_score = neg_inf;
+  AccumType sum_score = 0;
+
+  for (int kb = kb_start; kb < kb_end; kb++) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (UNIT_KV) {
+      if (loads) {
+        if (!ALIGNED_K && kb == NK_aligned) {
+          loader_k.load_safe(short2(BD, kL_rem));
+        } else {
+          loader_k.load_unsafe();
+        }
+      }
+    } else {
+      const int row_lim = (!ALIGNED_K && kb == NK_aligned) ? kL_rem : BK;
+      for (int idx = int(simd_group_id) * 32 + int(simd_lane_id); idx < BK * BD; idx += kThreads) {
+        const int kr = idx / BD, kd = idx % BD;
+        Ks[kd * LDK_tgp + kr] = kr < row_lim ? K[int64_t(kr) * k_strides[2] + int64_t(kd) * k_strides[3]] : T(0);
+      }
+    }
+
+    Stile.clear();
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    STEEL_PRAGMA_UNROLL
+    for (short dd = 0; dd < TDh; dd++) {
+      simdgroup_barrier(mem_flags::mem_none);
+      Ktile.template load<T, 1, 1, LDK_tgp, 1>(&Ks[Ks_offset + dd * Ks_tile_stride]);
+      simdgroup_barrier(mem_flags::mem_none);
+      tile_matmad(Stile, Qtiles[dd], Ktile, Stile);
+    }
+
+    if constexpr (WN == 2) {
+      constexpr int s_xchg_stride = decltype(Stile)::kElemsPerTile * 32;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      threadgroup AccumType* s_xchg = reinterpret_cast<threadgroup AccumType*>(KV_smem);
+      threadgroup AccumType* slot = s_xchg + (row_group * WN + d_half) * s_xchg_stride;
+      const short base = short(simd_lane_id) * decltype(Stile)::kElemsPerTile;
+      STEEL_PRAGMA_UNROLL
+      for (short ii = 0; ii < decltype(Stile)::kElemsPerTile; ii++) {
+        slot[base + ii] = Stile.elems()[ii];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const threadgroup AccumType* peer = s_xchg + (row_group * WN + 1 - d_half) * s_xchg_stride;
+      STEEL_PRAGMA_UNROLL
+      for (short ii = 0; ii < decltype(Stile)::kElemsPerTile; ii++) {
+        Stile.elems()[ii] += peer[base + ii];
+      }
+    }
+
+    STEEL_PRAGMA_UNROLL
+    for (short ii = 0; ii < decltype(Stile)::kElemsPerTile; ii++) {
+      Stile.elems()[ii] *= scale;
+    }
+
+    using stile_t = decltype(Stile);
+    if (!ALIGNED_K && kb == NK_aligned) {
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < stile_t::kTileCols; j++) {
+        short col_pos = sn + (j * stile_t::kFragCols);
+        STEEL_PRAGMA_UNROLL
+        for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; jj++) {
+          if ((col_pos + jj) >= kL_rem) {
+            Stile.frag_at(0, j)[jj] = neg_inf;
+          }
+        }
+      }
+    }
+
+    if (HAS_MASK || (kb + 1) * BK > qL_off + 1) {
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < stile_t::kTileCols; j++) {
+        const int col_pos = kb * BK + sn + (j * stile_t::kFragCols);
+        STEEL_PRAGMA_UNROLL
+        for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; jj++) {
+          const int column = col_pos + jj;
+          const bool masked = HAS_MASK ? (column >= kL || !tree_mask[r * kL + column]) : q_pos < column;
+          if (masked) {
+            Stile.frag_at(0, j)[jj] = neg_inf;
+          }
+        }
+      }
+    }
+
+    if (HAS_WINDOW && kb * BK < qL_off + qL - win_size) {
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < stile_t::kTileCols; j++) {
+        const int col_pos = kb * BK + sn + (j * stile_t::kFragCols);
+        STEEL_PRAGMA_UNROLL
+        for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; jj++) {
+          if (q_pos - (col_pos + jj) >= win_size) {
+            Stile.frag_at(0, j)[jj] = neg_inf;
+          }
+        }
+      }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (UNIT_KV) {
+      if (loads) {
+        if (!ALIGNED_K && kb == NK_aligned) {
+          loader_v.load_safe(short2(BV, kL_rem));
+        } else {
+          loader_v.load_unsafe();
+        }
+      }
+    } else {
+      const int row_lim = (!ALIGNED_K && kb == NK_aligned) ? kL_rem : BK;
+      for (int idx = int(simd_group_id) * 32 + int(simd_lane_id); idx < BK * BV; idx += kThreads) {
+        const int vr = idx / BV, vd = idx % BV;
+        Vs[vr * LDV_tgp + vd] = vr < row_lim ? V[int64_t(vr) * v_strides[2] + int64_t(vd) * v_strides[3]] : T(0);
+      }
+    }
+
+    AccumType new_max = max_score;
+    Stile.template row_reduce<MaxOp>(&new_max);
+    Stile.template row_bin_op<ExpSubOp>(&new_max);
+    AccumType factor = fast::exp2(max_score - new_max);
+    max_score = new_max;
+
+    AccumType sum_score_tmp = 0;
+    Stile.template row_reduce<SumOp>(&sum_score_tmp);
+    sum_score = sum_score * factor + sum_score_tmp;
+    Otile.template row_bin_op<MulOp>(&factor);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    STEEL_PRAGMA_UNROLL
+    for (short id = 0; id < TVh; id++) {
+      STEEL_PRAGMA_UNROLL
+      for (short ik = 0; ik < TK; ik++) {
+        simdgroup_barrier(mem_flags::mem_none);
+        Vtile.template load<T, 1, 1, LDV_tgp, 1>(&Vs[Vs_offset + ik * kFragSize * LDV_tgp + id * kFragSize]);
+        simdgroup_barrier(mem_flags::mem_none);
+        MMAFrag_acc_t::mma(Otile.frag_at(0, id), Stile.frag_at(0, ik), Vtile.frag_at(0, 0), Otile.frag_at(0, id));
+      }
+    }
+
+    if constexpr (UNIT_KV) {
+      loader_k.next();
+      loader_v.next();
+    } else {
+      K += int64_t(BK) * k_strides[2];
+      V += int64_t(BK) * v_strides[2];
+    }
+  }
+
+  // Empty rows return zero. MLX 0.33 zeros fully masked boolean rows; 0.32.5's fallback averages V without sinks.
+  AccumType keep = (max_score == neg_inf) ? AccumType(0) : AccumType(1);
+  sum_score *= keep;
+  Otile.template row_bin_op<MulOp>(&keep);
+
+  if (!row_valid) {
+    return;
+  }
+
+  const int64_t idx = (int64_t(batch) * H + kv_head * gqa) * qL + row;
+  if (d_half == 0 && sn == 0) {
+    sums[idx * blocks + split] = sum_score;
+    maxs[idx * blocks + split] = max_score * M_LN2_F;
+  }
+
+  device float* O = partials + (idx * blocks + split) * BD + d_half * BVh + sn;
+  STEEL_PRAGMA_UNROLL
+  for (short id = 0; id < TVh; id++) {
+    STEEL_PRAGMA_UNROLL
+    for (short jj = 0; jj < 2; jj++) {
+      O[id * kFragSize + jj] = Otile.frag_at(0, id)[jj];
+    }
+  }
+}
+
+// Kept noinline outside the UNIT_KV=true hot loop so strided loads do not inflate unit-stride register pressure.
+template <typename T, int BQ, int BK, int BD, int WM, int WN, bool ALIGNED_K, bool HAS_WINDOW, bool HAS_MASK = false>
+__attribute__((noinline)) static void _unsloth_sv_steel_strided(
+    threadgroup T* KV_smem,
+    const device T* q, const constant int* q_shape, const constant int64_t* q_strides,
+    const device T* k, const constant int* k_shape, const constant int64_t* k_strides,
+    const device T* v, const constant int* v_shape, const constant int64_t* v_strides,
+    const constant float& scale_in, const constant int& split_blocks, const constant int& win_size,
+    device float* partials, device float* sums, device float* maxs,
+    uint3 tid, uint3 tpg, uint simd_lane_id, uint simd_group_id,
+    const device bool* tree_mask = nullptr) {
+  _unsloth_sv_steel_run<T, BQ, BK, BD, WM, WN, ALIGNED_K, HAS_WINDOW, false, HAS_MASK>(
+      KV_smem, q, q_shape, q_strides, k, k_shape, k_strides, v, v_shape, v_strides,
+      scale_in, split_blocks, win_size, partials, sums, maxs, tid, tpg, simd_lane_id, simd_group_id, tree_mask);
+}
+"""
+
+_SPLIT_VERIFY_STEEL_SOURCE = r"""
+  constexpr short padK = 16 / sizeof(T);
+  constexpr short padV = 16 / sizeof(T);
+  constexpr short tgp_mem_0 = (BK + padK) * BD;
+  constexpr short tgp_mem_1 = BK * (BD + padV);
+  constexpr short tgp_mem_s = tgp_mem_0 > tgp_mem_1 ? tgp_mem_0 : tgp_mem_1;
+  threadgroup T KV_smem[tgp_mem_s];
+  if (k_strides[3] != 1 || v_strides[3] != 1) {
+    _unsloth_sv_steel_strided<T, BQ, BK, BD, WM, WN, ALIGNED_K, HAS_WINDOW@MASK_TEMPLATE@>(
+        KV_smem, q, q_shape, q_strides, k, k_shape, k_strides, v, v_shape, v_strides,
+        scale_in, split_blocks, win_size, partials, sums, maxs,
+        threadgroup_position_in_grid, threadgroups_per_grid,
+        thread_index_in_simdgroup, simdgroup_index_in_threadgroup@MASK_INPUT@);
+    return;
+  }
+  _unsloth_sv_steel_run<T, BQ, BK, BD, WM, WN, ALIGNED_K, HAS_WINDOW, true@MASK_TEMPLATE@>(
+      KV_smem, q, q_shape, q_strides, k, k_shape, k_strides, v, v_shape, v_strides,
+      scale_in, split_blocks, win_size, partials, sums, maxs,
+      threadgroup_position_in_grid, threadgroups_per_grid,
+      thread_index_in_simdgroup, simdgroup_index_in_threadgroup@MASK_INPUT@);
+"""
+
+_SPLIT_VERIFY_REDUCE_SOURCE = r"""
+  constexpr int BN = 32;
+  constexpr int elem_per_thread = D / BN;
+  const uint simd_lid = thread_index_in_simdgroup;
+  const uint3 tid = threadgroup_position_in_grid;
+  const uint3 tpg = threadgroups_per_grid;
+
+  typedef float U;
+
+  const int q_seq_idx = tid.x;
+  const int head_idx = tid.y;
+  const int batch_idx = tid.z;
+  const int64_t row = (int64_t(batch_idx) * tpg.y + head_idx) * tpg.x + q_seq_idx;
+  const device float* pp = partials + row * blocks * D + simd_lid * elem_per_thread;
+  const device float* sp = sums + row * blocks;
+  const device float* mp = maxs + row * blocks;
+  device T* op = out + row * D + simd_lid * elem_per_thread;
+
+  U max_score = HAS_SINKS ? static_cast<U>(sinks[head_idx]) : -metal::numeric_limits<U>::max();
+  for (int b = simd_lid; b < blocks; b += BN) {
+    max_score = max(max_score, mp[b]);
+  }
+  max_score = simd_max(max_score);
+
+  U sum_exp_score = 0;
+  for (int b = simd_lid; b < blocks; b += BN) {
+    sum_exp_score += fast::exp(mp[b] - max_score) * sp[b];
+  }
+  sum_exp_score = simd_sum(sum_exp_score);
+  if (HAS_SINKS) {
+    sum_exp_score += fast::exp(static_cast<U>(sinks[head_idx]) - max_score);
+  }
+
+  U o[elem_per_thread] = {0};
+  for (int b = 0; b < blocks; b++) {
+    U factor = fast::exp(mp[b] - max_score);
+    for (int i = 0; i < elem_per_thread; i++) {
+      o[i] += factor * pp[i];
+    }
+    pp += D;
+  }
+
+  U inv = sum_exp_score == 0 ? 0 : 1 / sum_exp_score;
+  for (int i = 0; i < elem_per_thread; i++) {
+    op[i] = static_cast<T>(o[i] * inv);
+  }
+"""
+
+# Probabilities are half: rounding them to bfloat raises the output error.
+_SPLIT_TREE_NAX_SOURCE = r"""
+  using namespace mlx::steel;
+  using namespace mpp::tensor_ops;
+  constexpr int BK = 32, BQ = 16;
+  constexpr float NONE = -metal::numeric_limits<float>::max();
+  const int H = q_shape[1], qL = q_shape[2], kL = k_shape[2], gqa = H / k_shape[1];
+  const int n_rows = gqa * qL, row_blocks = (n_rows + BQ - 1) / BQ;
+  const int index = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup;
+  const int split = index / row_blocks, row0 = BQ * (index % row_blocks);
+  if (split >= blocks) return;
+  const int kv_head = threadgroup_position_in_grid.y, batch = threadgroup_position_in_grid.z;
+
+  constexpr auto score_desc = matmul2d_descriptor(BQ, BK, D, false, true, true, matmul2d_descriptor::mode::multiply);
+  constexpr auto value_desc = matmul2d_descriptor(BQ, D, BK, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<score_desc, execution_simdgroup> score_op;
+  matmul2d<value_desc, execution_simdgroup> value_op;
+  auto rows_of = [&](const device T* a, int64_t stride, int from) {
+    return tensor((device T*)a + from * stride, extents<int, D, BK>(), array<int, 2>{1, int(stride)});
+  };
+  const device T* K = k + batch * k_strides[0] + kv_head * k_strides[1];
+  const device T* V = v + batch * v_strides[0] + kv_head * v_strides[1];
+  auto keys = rows_of(K, k_strides[2], 0);
+  auto Q = score_op.template get_left_input_cooperative_tensor<T, T, float>();
+  auto S = score_op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(Q)>, metal::remove_addrspace_t<decltype(keys)>, float>();
+  auto P = value_op.template get_left_input_cooperative_tensor<half, T, float>();
+  auto O = value_op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(P)>, metal::remove_addrspace_t<decltype(keys)>, float>();
+
+  const device T* q_head = q + batch * q_strides[0] + kv_head * gqa * q_strides[1];
+  STEEL_PRAGMA_UNROLL
+  for (ushort e = 0; e < Q.get_capacity(); e++) {
+    const auto at = Q.get_multidimensional_index(e);
+    const int row = row0 + at[1];
+    Q[e] = row < n_rows ? q_head[(row / qL) * q_strides[1] + (row % qL) * q_strides[2] + at[0] * q_strides[3]] : T(0);
+  }
+  STEEL_PRAGMA_UNROLL
+  for (ushort e = 0; e < O.get_capacity(); e++) O[e] = 0;
+
+  const short2 coord = BaseNAXFrag::get_coord();
+  const int rows[2] = {row0 + coord.y, row0 + coord.y + 8};
+  const float scale2 = scale * M_LOG2E_F;
+  float2 max_score = NONE, sum_score = 0;
+  const int end = min((split + 1) * split_blocks * BK, kL);
+  for (int from = split * split_blocks * BK; from < end; from += BK) {
+    // The last block starts early and masks the columns the one before it took.
+    const int at = min(from, kL - BK);
+    auto ks = rows_of(K, k_strides[2], at);
+    score_op.run(Q, ks, S);
+    NAXTile<float, 1, BK / 16> s;
+    STEEL_PRAGMA_UNROLL
+    for (short t = 0; t < BK / 16; t++) {
+      STEEL_PRAGMA_UNROLL
+      for (short r = 0; r < 2; r++) {
+        const int column = at + 16 * t + coord.x;
+        const bool4 seen = rows[r] < n_rows
+            ? bool4(*(const device packed_uchar4*)(tree_mask + int64_t(rows[r] % qL) * kL + column)) : bool4(false);
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; j++)
+          s.frag_at(0, t)[4 * r + j] = seen[j] && column + j >= from ? S[8 * t + 4 * r + j] * scale2 : NONE;
+      }
+    }
+    float2 new_max = max_score, part = 0;
+    s.template row_reduce<MaxOp>(new_max);
+    s.template row_bin_op<ExpSubOp>(new_max);
+    s.template row_reduce<SumOp>(part);
+    const float2 factor = fast::exp2(max_score - new_max);
+    sum_score = sum_score * factor + part;
+    max_score = new_max;
+    if (simd_any(any(factor != 1.0f))) {
+      STEEL_PRAGMA_UNROLL
+      for (ushort e = 0; e < O.get_capacity(); e++) O[e] *= factor[int(O.get_multidimensional_index(e)[1]) != coord.y];
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short e = 0; e < BK / 2; e++) P[e] = half(s.frag_at(0, e / 8)[e % 8]);
+    auto vs = rows_of(V, v_strides[2], at);
+    value_op.run(P, vs, O);
+  }
+
+  // Empty rows return zero.
+  const int64_t first = (int64_t(batch) * H + kv_head * gqa) * qL;
+  STEEL_PRAGMA_UNROLL
+  for (short r = 0; r < 2; r++) {
+    if (coord.x == 0 && rows[r] < n_rows) {
+      const int64_t idx = (first + rows[r]) * blocks + split;
+      sums[idx] = max_score[r] == NONE ? 0 : sum_score[r];
+      maxs[idx] = max_score[r] * M_LN2_F;
+    }
+  }
+  STEEL_PRAGMA_UNROLL
+  for (ushort e = 0; e < O.get_capacity(); e++) {
+    const auto at = O.get_multidimensional_index(e);
+    if (row0 + int(at[1]) < n_rows)
+      partials[((first + row0 + at[1]) * blocks + split) * D + at[0]] = max_score[int(at[1]) != coord.y] == NONE ? 0 : O[e];
+  }
+"""
+
+# Trust boundary: the tag holds only while writes go through bound methods; unbound mx.array calls and NumPy buffer writes are out of scope.
+class _VerifyWindowMask(mx.array):
+    def __init__(self, arr, window, offset, rows):
+        super().__init__(arr)
+        self._unsloth_window = (window, offset, rows)
+
+    def __setitem__(self, key, value):
+        self._unsloth_window = None
+        return super().__setitem__(key, value)
+
+
+def _bind_mask_inplace(name):
+    parent = getattr(mx.array, name)
+
+    def _inplace(self, other):
+        self._unsloth_window = None
+        return parent(self, other)
+
+    setattr(_VerifyWindowMask, name, _inplace)
+
+
+_NON_INPLACE_I_DUNDERS = frozenset(("__init__", "__init_subclass__", "__index__", "__int__", "__invert__", "__iter__"))
+for _mask_op in dir(mx.array):
+    if (_mask_op.startswith("__i") and _mask_op.endswith("__")
+            and _mask_op not in _NON_INPLACE_I_DUNDERS and callable(getattr(mx.array, _mask_op, None))):
+        _bind_mask_inplace(_mask_op)
+del _mask_op
+
+_SPLIT_VERIFY_HEAD_DIMS = frozenset((64, 128, 256))
+_SPLIT_VERIFY_MAX_ROWS = 16
+_SPLIT_VERIFY_FULL_MIN_KEYS = 256
+_SPLIT_VERIFY_SHORT_MQA_MAX_KEYS = 1024
+SPLIT_VERIFY_PROBE_KEY = "split_verify_steel:" + hashlib.sha256(
+    (_SPLIT_VERIFY_STEEL_HELPER + _SPLIT_VERIFY_STEEL_SOURCE + _SPLIT_VERIFY_REDUCE_SOURCE).encode()).hexdigest()[:12]
+
+
+@functools.cache
+def _split_verify_kernels(masked = False):
+    from .nax import _mlx_kernel_header
+
+    if not mx.metal.is_available():
+        return None
+    header = _mlx_kernel_header("steel/attn/kernels/steel_attention.h", "attention")
+    if not header:
+        return None
+    source = _SPLIT_VERIFY_STEEL_SOURCE.replace("@MASK_TEMPLATE@", ", true" if masked else "")
+    source = source.replace("@MASK_INPUT@", ", tree_mask" if masked else "")
+    return (
+        mx.fast.metal_kernel(
+            name = "unsloth_split_verify_attention_steel",
+            input_names = ["q", "k", "v", "scale_in", "split_blocks", "win_size"] + (["tree_mask"] if masked else []),
+            output_names = ["partials", "sums", "maxs"],
+            header = header + _SPLIT_VERIFY_STEEL_HELPER, source = source,
+            ensure_row_contiguous = False,
+        ),
+        mx.fast.metal_kernel(
+            name = "unsloth_split_verify_attention_reduce",
+            input_names = ["partials", "sums", "maxs", "sinks", "blocks"],
+            output_names = ["out"], source = _SPLIT_VERIFY_REDUCE_SOURCE,
+        ),
+    )
+
+
+# Measured on NAX: fewer rows or keys, other head widths and FP16 (1.5 times the error) do better on the Steel kernel.
+_SPLIT_TREE_NAX_MIN_ROWS, _SPLIT_TREE_NAX_MIN_KEYS, _SPLIT_TREE_NAX_HEAD_DIM = 8, 2048, 128
+_SPLIT_TREE_NAX_BLOCKS, _SPLIT_TREE_NAX_SIMDGROUPS = 8, 8
+SPLIT_TREE_NAX_PROBE_KEY = "split_tree_nax:" + hashlib.sha256(
+    (_SPLIT_TREE_NAX_SOURCE + _SPLIT_VERIFY_REDUCE_SOURCE).encode()).hexdigest()[:12]
+
+
+@functools.cache
+def _split_tree_nax_kernel():
+    from .nax import _mlx_kernel_header
+
+    header = _mlx_kernel_header("steel/attn/kernels/steel_attention_nax.h", "attention_nax")
+    return header and mx.fast.metal_kernel(
+        name = "unsloth_split_tree_attention_nax",
+        input_names = ["q", "k", "v", "scale", "split_blocks", "blocks", "tree_mask"],
+        output_names = ["partials", "sums", "maxs"], header = header, source = _SPLIT_TREE_NAX_SOURCE,
+        ensure_row_contiguous = False,
+    )
+
+
+_SPLIT_VERIFY_PROBE = None
+_SPLIT_VERIFY_PROBE_LOCK = Lock()
+
+
+def split_verify_attention_available():
+    """Whether Steel split-K attention can build on the current Metal device."""
+    return mx.metal.is_available() and mx.default_device() == mx.gpu and _split_verify_kernels() is not None
+
+
+def split_verify_attention_ready():
+    global _SPLIT_VERIFY_PROBE
+    if _SPLIT_VERIFY_PROBE is None:
+        if not mlx_setting("MLX_METAL_RUNTIME_COMPILE", 1):
+            return False
+        with _SPLIT_VERIFY_PROBE_LOCK:
+            if _SPLIT_VERIFY_PROBE is None:
+                _SPLIT_VERIFY_PROBE = nax.kernel_probe_passed(
+                    SPLIT_VERIFY_PROBE_KEY, __name__, "probe_split_verify_steel", lambda: True,
+                )
+    return _SPLIT_VERIFY_PROBE
+
+
+_SPLIT_TREE_PROBES = {}
+
+
+def split_tree_attention_ready(rows = 8):
+    if (os.environ.get("UNSLOTH_MLX_SPLIT_VERIFY_ATTENTION", "1") == "0"
+            or not mlx_setting("MLX_METAL_RUNTIME_COMPILE", 1)
+            or not split_verify_attention_available() or not split_verify_attention_ready()):
+        return False
+    key, probe = (":tree", "probe_split_tree_attention") if rows <= 8 else (":tree16", "probe_wide_split_tree_attention")
+    if key not in _SPLIT_TREE_PROBES:
+        with _SPLIT_VERIFY_PROBE_LOCK:
+            if key not in _SPLIT_TREE_PROBES:
+                _SPLIT_TREE_PROBES[key] = nax.kernel_probe_passed(SPLIT_VERIFY_PROBE_KEY + key, __name__, probe, lambda: True)
+                if nax.nax_available() and ":nax" not in _SPLIT_TREE_PROBES:
+                    _SPLIT_TREE_PROBES[":nax"] = nax.kernel_probe_passed(
+                        SPLIT_TREE_NAX_PROBE_KEY, __name__, "probe_split_tree_nax", lambda: _split_tree_nax_kernel() is not None)
+    return _SPLIT_TREE_PROBES[key]
+
+
+def _split_tree_nax_serves(queries, keys):
+    return (queries.dtype == mx.bfloat16 and keys.shape[-1] == _SPLIT_TREE_NAX_HEAD_DIM
+            and queries.shape[2] >= _SPLIT_TREE_NAX_MIN_ROWS and keys.shape[2] >= _SPLIT_TREE_NAX_MIN_KEYS
+            and _SPLIT_TREE_PROBES.get(":nax", False) and nax.nax_available())
+
+
+def probe_wide_split_tree_attention():
+    probe_split_tree_attention(_SPLIT_VERIFY_MAX_ROWS)
+
+
+def probe_split_tree_nax():
+    for rows, length in ((8, 2055), (16, 2080)):
+        q, k, v = [mx.random.normal(shape, key = key).astype(mx.bfloat16)
+                   for shape, key in zip(((1, 32, rows, 128), *[(1, 2, length, 128)] * 2), mx.random.split(mx.random.key(rows), 3))]
+        mask = mx.arange(length)[None] <= mx.arange(rows)[:, None] + length - rows
+        got = _split_tree_nax(q, k, v, 128 ** -0.5, mask).astype(mx.float32)
+        with mx.stream(mx.cpu):
+            ref = _NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale = 128 ** -0.5, mask = mask)
+        assert mx.allclose(got, ref, atol = 0.002, rtol = 0.012).item(), rows
+
+
+def probe_split_tree_attention(rows = 8):
+    for dtype in (mx.bfloat16, mx.float16):
+        shapes = ((1, 32, rows, 128), (1, 2, 271 + rows, 128), (1, 2, 271 + rows, 128))
+        q, k, v = [mx.random.normal(shape, key = key).astype(dtype)
+                   for shape, key in zip(shapes, mx.random.split(mx.random.key(99), 3))]
+        prefix = mx.arange(271)[None] > mx.arange(rows)[:, None] + 235
+        mask = mx.concatenate([prefix, mx.eye(rows, dtype = mx.bool_) | (mx.arange(rows)[None] == 0)], axis = -1)
+        scale = 128 ** -0.5
+        got = split_verify_attention(q, k, v, scale, mask = mask)
+        with mx.stream(mx.cpu):
+            ref = _NATIVE_SDPA(q.astype(mx.float32), k.astype(mx.float32), v.astype(mx.float32), scale = scale, mask = mask)
+        assert mx.allclose(got.astype(mx.float32), ref, atol = 0.008, rtol = 0.012).item(), dtype
+
+
+def _needs_full_causal_split(queries, keys, sinks):
+    rows, head_dim = queries.shape[-2:]
+    kv_heads, key_count = keys.shape[1:3]
+    if rows > 8:
+        return key_count >= _SPLIT_VERIFY_FULL_MIN_KEYS
+    # Stock wins on long sinkless D=256 MQA once each KV head spans more than two 32-row tiles.
+    if (sinks is None
+            and head_dim == 256
+            and kv_heads == 1
+            and rows * queries.shape[1] > 64
+            and key_count > _SPLIT_VERIFY_SHORT_MQA_MAX_KEYS):
+        return False
+    return not _vector_kernel_exists(
+        queries, (keys,), head_dim, head_dim, queries.dtype, "causal", sinks,
+    )
+
+
+def split_verify_attention_supported(queries, keys, values, *, window_size = -1, sinks = None):
+    """Whether `split_verify_attention` covers these `[B, H, L, D]` arrays."""
+    if not all(isinstance(x, mx.array) and x.ndim == 4 for x in (queries, keys, values)):
+        return False
+    B, H, L, D = queries.shape
+    HKV, S = keys.shape[1], keys.shape[2]
+    return (B >= 1 and 2 <= L <= min(_SPLIT_VERIFY_MAX_ROWS, S) and D in _SPLIT_VERIFY_HEAD_DIMS and D % 32 == 0
+            and keys.shape == values.shape and keys.shape[0] == B and keys.shape[3] == D
+            and H >= HKV > 0 and H % HKV == 0
+            and queries.dtype in (mx.bfloat16, mx.float16) and queries.dtype == keys.dtype == values.dtype
+            and (window_size == -1 or (type(window_size) is int and window_size > 0))
+            and (sinks is None or (isinstance(sinks, mx.array) and sinks.ndim == 1 and sinks.shape[0] == H
+                                   and sinks.dtype == queries.dtype))
+            and split_verify_attention_available())
+
+
+def _split_verify_tiles(q_shape, k_shape, window_size):
+    B, H, qL, D = q_shape
+    HKV, kL = k_shape[1:3]
+    min_k = max(0, kL - qL - window_size + 1) if window_size > 0 else 0
+    n_rows = H // HKV * qL
+    bk = 16 if D == 256 else 32
+    wm = 4 if n_rows > 16 else (2 if n_rows > 8 else 1)
+    bq = wm * 8
+    row_blocks = (n_rows + bq - 1) // bq
+    key_tiles = (kL - min_k + bk - 1) // bk
+    blocks = max(1, min(key_tiles, 32, -(-128 // (B * HKV * row_blocks))))
+    split_blocks = (key_tiles + blocks - 1) // blocks
+    blocks = (key_tiles + split_blocks - 1) // split_blocks
+    return min_k, bk, wm, row_blocks, split_blocks, blocks
+
+
+def _split_verify_reduce(outputs, queries, sinks, blocks):
+    B, H, qL, D = queries.shape
+    return _split_verify_kernels()[1](
+        inputs = [*outputs, outputs[0] if sinks is None else sinks.astype(mx.float32), blocks],
+        template = [("T", queries.dtype), ("D", D), ("HAS_SINKS", sinks is not None)],
+        grid = (qL * 32, H, B), threadgroup = (32, 1, 1),
+        output_shapes = [(B, H, qL, D)], output_dtypes = [queries.dtype],
+    )[0]
+
+
+def _split_tree_nax(queries, keys, values, scale, mask):
+    B, H, qL, D = queries.shape
+    HKV, kL = keys.shape[1:3]
+    row_blocks, key_blocks = -(-(H // HKV * qL) // 16), -(-kL // 32)
+    split_blocks = -(-key_blocks // min(_SPLIT_TREE_NAX_BLOCKS, key_blocks))
+    blocks = -(-key_blocks // split_blocks)
+    threads, cells = 32 * _SPLIT_TREE_NAX_SIMDGROUPS, B * H * qL * blocks
+    outputs = _split_tree_nax_kernel()(
+        inputs = [queries, keys, values, float(scale), split_blocks, blocks, mx.contiguous(mask)],
+        template = [("T", queries.dtype), ("D", D)],
+        grid = (-(-row_blocks * blocks // _SPLIT_TREE_NAX_SIMDGROUPS) * threads, HKV, B), threadgroup = (threads, 1, 1),
+        output_shapes = [(cells * D,), (cells,), (cells,)], output_dtypes = [mx.float32] * 3,
+    )
+    return _split_verify_reduce(outputs, queries, None, blocks)
+
+
+def split_tree_attention(queries, keys, values, scale, mask):
+    """`split_verify_attention` under a boolean mask over a cache's own rows: the NAX kernel needs unit feature strides."""
+    if _split_tree_nax_serves(queries, keys):
+        return _split_tree_nax(queries, keys, values, scale, mask)
+    return split_verify_attention(queries, keys, values, scale, mask = mask)
+
+
+def split_verify_attention(queries, keys, values, scale, *, window_size = -1, sinks = None, mask = None):
+    """Fused split-K multi-row causal or causal-sliding-window attention."""
+    if mask is not None:
+        window_size = -1
+    first = _split_verify_kernels(mask is not None)[0]
+    B, H, qL, D = queries.shape
+    HKV = keys.shape[1]
+    min_k, bk, wm, row_blocks, split_blocks, blocks = _split_verify_tiles(queries.shape, keys.shape, window_size)
+    if min_k:
+        keys, values = keys[:, :, min_k:, :], values[:, :, min_k:, :]
+    kL = keys.shape[2]
+    has_window = window_size > 0 and kL > window_size
+    bq, wn = wm * 8, (1 if D == 64 else 2)
+    inputs = [queries, keys, values, float(scale), split_blocks, window_size if has_window else 0]
+    if mask is not None:
+        inputs.append(mx.contiguous(mask))
+    outputs = first(
+        inputs = inputs,
+        template = [("T", queries.dtype), ("BQ", bq), ("BK", bk), ("BD", D), ("WM", wm), ("WN", wn),
+                    ("ALIGNED_K", kL % bk == 0), ("HAS_WINDOW", has_window)],
+        grid = (blocks * row_blocks * 32, HKV * wm, B * wn), threadgroup = (32, wm, wn),
+        output_shapes = [(B * H * qL * blocks * D,), (B * H * qL * blocks,), (B * H * qL * blocks,)],
+        output_dtypes = [mx.float32, mx.float32, mx.float32],
+    )
+    return _split_verify_reduce(outputs, queries, sinks, blocks)
+
+
+def _split_verify_sdpa(q, k, v, scale, mask, sinks):
+    from .inference import _transformed
+    from .utils import mlx_training_patches_active
+
+    if (os.environ.get("UNSLOTH_MLX_SPLIT_VERIFY_ATTENTION", "1") == "0"
+            or not mlx_setting("MLX_METAL_RUNTIME_COMPILE", 1)
+            or mlx_training_patches_active()):
+        return None
+    tagged = isinstance(mask, _VerifyWindowMask)
+    window = -1
+    if tagged:
+        if mask._unsloth_window is None:
+            return None
+        window, offset, rows = mask._unsloth_window
+        if (q.ndim != 4 or k.ndim != 4 or q.shape[-2] != rows
+                or k.shape[-2] != offset + rows or k.shape[-2] <= window):
+            return None
+    if (not split_verify_attention_supported(q, k, v, window_size = window, sinks = sinks)
+            or (not tagged and not _needs_full_causal_split(q, k, sinks))
+            or _split_verify_tiles(q.shape, k.shape, window)[-1] == 1
+            or _transformed(q, k, v, {"scale": scale, "mask": mask, "sinks": sinks}, check_untraced_grad = False)
+            or not split_verify_attention_ready()):
+        return None
+    return split_verify_attention(q, k, v, scale, window_size = window, sinks = sinks)
+
+
+def probe_split_verify_steel():
+    """Subprocess probe: compile and check sliding-window and causal split verify kernels against FP32."""
+    for dtype in (mx.bfloat16, mx.float16):
+        for D, H, HKV in ((64, 16, 4), (128, 32, 2), (256, 16, 2)):
+            scale = D ** -0.5
+            k = mx.random.normal((1, HKV, 140, D), key = mx.random.key(D + 1)).astype(dtype)
+            v = mx.random.normal((1, HKV, 140, D), key = mx.random.key(D + 2)).astype(dtype)
+            q = mx.random.normal((1, H, 12, D), key = mx.random.key(D + 3)).astype(dtype)
+            sinks = mx.random.normal((H,), key = mx.random.key(D + 4)).astype(dtype)
+            for win, sink in ((64, None), (-1, sinks)):
+                got = split_verify_attention(q, k, v, scale, window_size = win, sinks = sink)
+                with mx.stream(mx.cpu):
+                    kf, vf = (mx.repeat(x.astype(mx.float32), H // HKV, axis = 1) for x in (k, v))
+                    s = (q.astype(mx.float32) @ kf.swapaxes(-1, -2)) * scale
+                    r, c = (mx.arange(12) + 128)[:, None], mx.arange(140)[None, :]
+                    mask = (c <= r) & ((r - c) < win) if win > 0 else (c <= r)
+                    s = mx.where(mask, s, -mx.inf)
+                    if sink is not None:
+                        s = mx.concatenate([s, mx.broadcast_to(sink.astype(mx.float32)[None, :, None, None], (1, H, 12, 1))], axis = -1)
+                        want = mx.softmax(s, axis = -1)[..., :-1] @ vf
+                    else:
+                        want = mx.softmax(s, axis = -1) @ vf
+                err = mx.abs(got.astype(mx.float32) - want).max().item()
+                assert err <= 0.02 * mx.abs(want).max().item(), (dtype, D, win, err)
+                if D == 128 and win == 64:
+                    kt, vt = (mx.contiguous(x.swapaxes(-1, -2)).swapaxes(-1, -2) for x in (k, v))
+                    got_s = split_verify_attention(q, kt, vt, scale, window_size = win)
+                    err_s = mx.abs(got_s.astype(mx.float32) - want).max().item()
+                    assert err_s <= 0.02 * mx.abs(want).max().item(), (dtype, "strided", err_s)
