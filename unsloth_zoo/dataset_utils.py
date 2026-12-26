@@ -1354,7 +1354,7 @@ def train_on_responses_only(
             if int(row[k]) in turn_end_ids: return True
             k -= 1
         return False
-    if _auto_parts and "<|call|>" in token_ids and "<|start|>" in token_ids:
+    if (_auto_parts or _detected_parts) and "<|call|>" in token_ids and "<|start|>" in token_ids:
         _assistant = tokenizer("<|start|>assistant", add_special_tokens = False).input_ids
         if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
             harmony_call = (token_ids["<|call|>"], token_ids["<|start|>"], _assistant)
