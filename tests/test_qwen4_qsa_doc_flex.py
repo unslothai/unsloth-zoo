@@ -270,3 +270,50 @@ def test_compiled_doc_flex_attention_keeps_one_graph_across_lengths(patched, mon
         frames.append(counter.frame_count)
     torch._dynamo.reset()
     assert frames[1] == frames[0] and frames[2] == frames[0], frames
+
+
+@pytest.mark.skipif(not hasattr(torch.compiler, "set_stance"), reason = "needs torch.compile stances")
+def test_doc_flex_retries_after_a_layer_major_cache_miss(patched, monkeypatch):
+    from torch._dynamo.testing import CompileCounter
+    from unsloth_zoo import block_swap_layer_major as lm, sparse_attention
+
+    # Exercise the real Dynamo guards and FlexAttention on CPU. Reentrant recompute uses dense CPU backward.
+    monkeypatch.delenv("UNSLOTH_QWEN4_QSA_DOC_FLEX", raising = False)
+    monkeypatch.setattr(zoo, "_DOC_FLEX_FAILED", {})
+    monkeypatch.setattr(zoo, "QWEN4_QSA_DOC_FLEX_STATS", dict.fromkeys(zoo.QWEN4_QSA_DOC_FLEX_STATS, 0))
+    monkeypatch.setattr(sparse_attention, "_flex_eligible", lambda q, kv_len = None: q.shape[:3] == (1, 1, 1))
+    counter = CompileCounter()
+    monkeypatch.setattr(sparse_attention, "_FLEX", torch.compile(flex_attention.flex_attention, backend = counter))
+    model = _model(layers = 1).train()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": True})
+
+    def step(n):
+        ids = torch.cat(_docs([32] * n))[None]
+        pos = torch.arange(32).repeat(n)[None]
+        cu = torch.arange(n + 1, dtype = torch.int32) * 32
+        out = model(input_ids = ids, position_ids = pos, cu_seq_lens_q = cu, use_cache = False)
+        loss = out.logits.square().mean()
+        loss.backward()
+        return loss.detach()
+
+    torch._dynamo.reset()
+    try:
+        step(8)
+        model.zero_grad(set_to_none = True)
+        calls = [lambda: step(16)] * 2
+        result, why = lm.run_layer_major(model.model.layers, calls, model = model)
+        assert not zoo._DOC_FLEX_FAILED
+        if result is None:
+            # Retry in standard order, where the new length can compile.
+            assert why.startswith(lm.COMPILED_IN_WINDOW), why
+            assert all(p.grad is None for p in model.parameters())
+            for call in calls:
+                call()
+        model.zero_grad(set_to_none = True)
+        before = zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"]
+        result, why = lm.run_layer_major(model.model.layers, calls, model = model)
+        assert why is None, why
+        assert zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] == before + 2
+        assert zoo.QWEN4_QSA_DOC_FLEX_STATS["fallback"] == 0
+    finally:
+        torch._dynamo.reset()

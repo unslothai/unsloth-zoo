@@ -1517,6 +1517,9 @@ def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling, car
                    enable_gqa = key.shape[1] != query.shape[1], **extra)
         QWEN4_QSA_DOC_FLEX_STATS["flex"] += 1
     except Exception as error:
+        # A layer-major window defers new graphs to its ordinary retry. Flex can still run there.
+        if isinstance(error, RuntimeError) and "torch.compile stance is 'fail_on_recompile'" in str(error):
+            raise
         if mode == "force" or isinstance(error, torch.OutOfMemoryError) or (
                 query.is_cuda and torch.cuda.is_current_stream_capturing()):
             raise
