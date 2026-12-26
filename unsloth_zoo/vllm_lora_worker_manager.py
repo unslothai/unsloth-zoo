@@ -251,6 +251,7 @@ class WorkerLoRAManager(AbstractWorkerManager):
                 kwargs["embedding_padding_modules"] = self.embedding_padding_modules
 
             lora = load_method(**kwargs)
+            if getattr(lora_request, "is_3d_lora_weight", False): lora.is_3d_lora_weight = True
 
         except FileNotFoundError as e:
             raise ValueError(
@@ -469,9 +470,11 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
             self.add_adapter(lora)
 
     def add_adapter(self, lora_request: LoRARequest) -> bool:
-        if lora_request.lora_int_id not in self.list_adapters():
+        known = lora_request.lora_int_id in self.list_adapters()
+        if not known or getattr(lora_request, "load_inplace", False):
             # Load before evicting to validate the adapter; this may briefly exceed `--max-cpu-loras`.
             lora = self._load_adapter(lora_request)
+            if known: self._adapter_manager.remove_adapter(lora_request.lora_int_id)
 
             if len(self._adapter_manager) + 1 > self._adapter_manager.capacity:
                 assert isinstance(self._adapter_manager,

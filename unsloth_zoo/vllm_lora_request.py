@@ -24,12 +24,12 @@ class LoRARequest(
     lora_int_id: int
     lora_path: str = ""
     lora_tensors: Optional[Dict[str, torch.Tensor]] = None
-    lora_config: Optional[Dict] = None,
+    lora_config: Optional[Dict] = None
     lora_local_path: Optional[str] = msgspec.field(default=None)
     long_lora_max_len: Optional[int] = None
     base_model_name: Optional[str] = msgspec.field(default=None)
     lora_embeddings: Optional[Dict[str, torch.Tensor]] = None
-    # vLLM after 0.36 reads these three on every request. They stay last: the class is packed by position.
+    # Keep these last: the class is packed by position.
     load_inplace: bool = False
     is_3d_lora_weight: bool = False
     lora_version: Optional[str] = None
