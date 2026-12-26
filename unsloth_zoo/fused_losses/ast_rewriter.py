@@ -706,7 +706,18 @@ def _build_replacement(cap: TripletCapture) -> list[ast.stmt]:
     return ast.parse(template).body
 
 
-def _plan(source: str, extended: bool):
+def _returns_hidden_states(cap: TripletCapture) -> bool:
+    """Whether the head's input alone gives the logits. A softcap is allowed when it is Inkling 2's, whose value the RL losses read from
+    the config and apply themselves, as for Gemma."""
+    return (
+        cap.head_attr == "lm_head" and not (cap.aligned or cap.aligned_target or cap.scale_kws)
+        and cap.logits_bias_src is None and cap.guarded_scale_expr is None
+        and all(name != "shift_labels" for name, _ in cap.extra_loss_kws)
+        and (cap.softcap_expr is None or ast.unparse(cap.softcap_expr).startswith("self.logit_softcap."))
+    )
+
+
+def _plan(source: str, extended: bool, hidden_states: bool = False):
     try:
         tree = ast.parse(textwrap.dedent(source))
     except SyntaxError:
@@ -726,12 +737,21 @@ def _plan(source: str, extended: bool):
         if idx is not None:
             delete_indices.add(idx)
             insert_at = cap.if_block_idx
-    return tree, fn, cap, _build_replacement(cap), delete_indices, insert_at
+    block = _build_replacement(cap)
+    if hidden_states and _returns_hidden_states(cap):
+        ask = ast.parse(
+            "if os.environ.get('UNSLOTH_RETURN_HIDDEN_STATES', '0') == '1':\n"
+            f"    {cap.logits_name} = {ast.unparse(cap.hidden_expr)}\n    {cap.loss_name} = None\nelse:\n    pass"
+        ).body
+        ask[0].orelse = block
+        block = ask
+    return tree, fn, cap, block, delete_indices, insert_at
 
 
-def rewrite_forward_source(source: str) -> tuple[str | None, TripletCapture | None]:
-    """Returns (new_source, capture), or (None, None) if the canonical triplet is missing."""
-    plan = _plan(source, extended = False)
+def rewrite_forward_source(source: str, hidden_states: bool = False) -> tuple[str | None, TripletCapture | None]:
+    """Returns (new_source, capture), or (None, None) if the canonical triplet is missing.
+    hidden_states: UNSLOTH_RETURN_HIDDEN_STATES=1 returns the head's input as the logits, where that is enough to build them."""
+    plan = _plan(source, extended = False, hidden_states = hidden_states)
     if plan is None:
         return (None, None)
     tree, fn, cap, new_block, delete_indices, insert_at = plan
@@ -759,9 +779,9 @@ def rewrite_forward_source(source: str) -> tuple[str | None, TripletCapture | No
     return (ast.unparse(tree), cap)
 
 
-def rewrite_forward_source_spliced(source: str) -> tuple[str | None, TripletCapture | None]:
+def rewrite_forward_source_spliced(source: str, hidden_states: bool = False) -> tuple[str | None, TripletCapture | None]:
     """Extended rewrite spliced by line span, so text `create_standalone_class` regex-parses is kept."""
-    plan = _plan(source, extended = True)
+    plan = _plan(source, extended = True, hidden_states = hidden_states)
     if plan is None:
         return (None, None)
     tree, fn, cap, new_block, delete_indices, insert_at = plan

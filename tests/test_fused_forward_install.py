@@ -101,9 +101,10 @@ def test_ast_rewriter_matches_keyword_form():
         and node.func.attr == "loss_function"
         for node in ast.walk(ast.parse(new_src))
     ) == 1
-    # RETURN_HIDDEN_STATES is handled in unsloth_zoo/compiler.py.
     assert "UNSLOTH_RETURN_LOGITS" in new_src
+    # Only when asked: the hook asks for decoders, whose RL losses read the hidden states.
     assert "UNSLOTH_RETURN_HIDDEN_STATES" not in new_src
+    assert "UNSLOTH_RETURN_HIDDEN_STATES" in rewrite_forward_source(CANONICAL_KW_SRC, hidden_states = True)[0]
 
 
 def test_ast_rewriter_matches_positional_with_float_wrapper():

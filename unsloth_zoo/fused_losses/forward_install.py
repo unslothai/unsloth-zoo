@@ -199,6 +199,11 @@ def _can_fuse_loss(loss_function):
     return loss_function is not None and getattr(loss_function, "_unsloth_fused_loss", _STOCK_CAUSAL_LM_LOSS) is loss_function
 
 
+def _decoder_only(cls):
+    # An encoder-decoder's RL losses do not read hidden states.
+    return not getattr(getattr(cls, "config_class", None), "is_encoder_decoder", False)
+
+
 def install_for_class(cls) -> bool:
     if not is_enabled():
         return False
@@ -239,7 +244,7 @@ def install_for_class(cls) -> bool:
             _UNMATCHED[qn] = f"source-unavailable: {exc}"
         return False
 
-    new_src, cap = rewrite_forward_source(inline_softcap_modules(src, cls))
+    new_src, cap = rewrite_forward_source(inline_softcap_modules(src, cls), hidden_states = _decoder_only(cls))
     # The materialised branches call the softcap module as upstream does (forward hooks run).
     new_src = restore_softcap_modules(new_src, cls)
     tier = "2-ast-triplet"
@@ -340,6 +345,9 @@ def install_for_class(cls) -> bool:
         return False
 
     cls.forward = new_forward
+    if "UNSLOTH_RETURN_HIDDEN_STATES" in new_src:
+        # Else GRPO's wrapper asks for the hidden states of every layer. On the function, so that a later forward does not inherit it.
+        new_forward.__UNSLOTH_SUPPORTS_RETURN_HIDDEN_STATES__ = new_forward
     if unshifted:
         cls._unsloth_counts_unshifted_labels = True
     with _REGISTRY_LOCK:
