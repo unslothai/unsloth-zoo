@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""CPU training of bfloat16 weights: a LayerNorm's weight and bias gradients are added up in float32. torch's CPU kernel
-adds them up in bfloat16, one sum per thread, which stops growing."""
+"""torch's CPU kernel sums a LayerNorm's weight and bias gradients in bfloat16, which stops growing."""
 
 import pytest
 import torch

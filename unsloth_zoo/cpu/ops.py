@@ -290,8 +290,7 @@ class _Float32SummedEmbedding(torch.autograd.Function):
 
 
 def _replace(name, patch):
-    """Puts `patch` in place of torch.<name>, which F.<name> calls. F.<name> itself stays torch's own function: torchao's
-    tensors look it up, and TorchScript compiles it."""
+    """Patches torch.<name>, not F.<name> that calls it: torchao looks F.<name> up and TorchScript compiles it."""
     patch._unsloth_float32_sum = True
     torch.jit._builtins._register_builtin(patch, f"aten::{name}")
     setattr(torch, name, patch)
@@ -342,8 +341,7 @@ class _Float32SummedLayerNorm(torch.autograd.Function):
 
 
 def sum_layer_norm_gradients_in_float32():
-    """Patches torch.layer_norm. torch's CPU kernel adds up the weight and bias gradients in the input's own dtype, one sum
-    per thread, and a bfloat16 sum stops growing after some hundred similar rows. Idempotent."""
+    """torch's CPU kernel sums these gradients in bfloat16, which stops growing after some hundred similar rows."""
     original = torch.layer_norm
     if hasattr(original, "_unsloth_float32_sum"):
         return
