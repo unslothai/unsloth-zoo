@@ -1036,6 +1036,34 @@ class _BiasCorrectedAdamax(optim.Adamax):
         return parameter - clr * m / (v + self.eps)
 
 
+class _PerExpertMuon(optim.Muon):
+    """mx.optim.Muon flattens stacked MoE experts to one row each: step every expert as its own matrix, as CUDA does."""
+
+    def apply_gradients(self, gradients, parameters):
+        # update() passes the model. Its switch layers and their LoRA wrappers declare num_experts.
+        self._expert_ids = {
+            id(value) for module in parameters.modules() if hasattr(module, "num_experts") for value in module.values()
+        }
+        return super().apply_gradients(gradients, parameters)
+
+    def apply_single(self, gradient, parameter, state):
+        step = super().apply_single
+        if gradient.ndim != 3 or id(parameter) not in self._expert_ids:
+            return step(gradient, parameter, state)
+
+        def one_expert(gradient, parameter, v):
+            state = {"v": v}
+            return step(gradient, parameter, state), state["v"]
+
+        # In float16 the norm of a rarely routed expert's gradient underflows to 0, and the step divides by it.
+        arrays = (gradient, parameter, state["v"])
+        if gradient.dtype == mx.float16:
+            arrays = tuple(array.astype(mx.float32) for array in arrays)
+        updated, v = mx.vmap(one_expert)(*arrays)
+        state["v"] = v.astype(state["v"].dtype)
+        return updated.astype(parameter.dtype)
+
+
 _part_is_norm = _mlx_norm_path_part_is_norm
 _iter_norm_output_cast_classes = iter_mlx_norm_output_cast_classes
 _set_norm_output_cast_to_input_dtype = set_mlx_norm_output_cast_to_input_dtype
@@ -4487,7 +4515,7 @@ class MLXTrainer:
             optimizer = optim.SGD(learning_rate=initial_lr, weight_decay=0.0)
         elif opt_name == "muon":
             self._manual_weight_decay = float(wd or 0.0)
-            optimizer = optim.Muon(learning_rate=initial_lr, weight_decay=0.0)
+            optimizer = _PerExpertMuon(learning_rate=initial_lr, weight_decay=0.0)
         elif opt_name == "lion":
             self._manual_weight_decay = float(wd or 0.0)
             # Unset betas keep MLX's Lion default (0.9, 0.99).
