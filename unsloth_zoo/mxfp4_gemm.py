@@ -3,6 +3,8 @@
 
 """Grouped GEMM that decodes MXFP4 per tile; packed stack is blocks (E, R, G, 16) + scales (E, R, G)."""
 
+import os
+
 import torch
 from unsloth_zoo.fake_tensors import dispatch_modes_active
 from unsloth_zoo.rocm_build import is_rocm_torch
@@ -374,10 +376,20 @@ if _HAS_TRITON:
     # Same fp32 decode as the packed_experts.py dequantize kernels; no fp8 instructions, so sm_80 works.
     from .packed_experts import _e2m1_value, _e4m3_value, _e8m0_value
 
+    # fp16 holds every FP4 value * 2^-14 in its top bits: shift the code there and let one conversion do the rest.
+    _HALF_DECODE = os.environ.get("UNSLOTH_NVFP4_GROUPED_HALF_DECODE", "1") != "0" and not is_rocm_torch(torch)
+
+    @triton.jit
+    def _e2m1_pair_scaled(byte):
+        low = ((byte & 7) << 9) | ((byte & 8) << 12)
+        high = ((byte & 0x70) << 5) | ((byte & 0x80) << 8)
+        both = tl.join(low, high).to(tl.int16)
+        return both.to(tl.float16, bitcast = True).to(tl.float32)
+
     @triton.jit
     def _decode_packed_tile(
         codes_ptr, scales_ptr, glob_ptr, e64, rows, col0, NR, KC, ROWS_PER_PART, PARTS,
-        ROWS: tl.constexpr, COLS: tl.constexpr, FMT: tl.constexpr, MULTIPLY: tl.constexpr,  # tile rows / decoded cols (% 32) / 0 NVFP4, 1 MXFP8 / global multiplies
+        ROWS: tl.constexpr, COLS: tl.constexpr, FMT: tl.constexpr, MULTIPLY: tl.constexpr, HALF_DECODE: tl.constexpr,  # tile rows / decoded cols (% 32) / 0 NVFP4, 1 MXFP8 / global multiplies
     ):
         """fp32 values of packed rows ``rows``, decoded columns ``col0 .. col0 + COLS``; out of range reads 0."""
         mask_r = rows < NR
@@ -400,7 +412,12 @@ if _HAS_TRITON:
                 group = scale * glob[:, None]
             else:
                 group = tl.math.div_rn(scale, glob[:, None])
-            values = tl.reshape(tl.join(_e2m1_value(byte & 15), _e2m1_value(byte >> 4)), (ROWS, COLS // 16, 16))
+            if HALF_DECODE:
+                values = _e2m1_pair_scaled(byte)
+                group = group * 16384.0
+            else:
+                values = tl.join(_e2m1_value(byte & 15), _e2m1_value(byte >> 4))
+            values = tl.reshape(values, (ROWS, COLS // 16, 16))
             values = tl.reshape(values * group[:, :, None], (ROWS, COLS))
         else:
             groups = KC // 32
@@ -426,6 +443,7 @@ if _HAS_TRITON:
         TRANS_B: tl.constexpr, E_POW2: tl.constexpr,  # x @ W[e]^T (W packed (E, NR, KC)) / num experts pow2
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M rows / N cols / K reduction
         FMT: tl.constexpr, MULTIPLY: tl.constexpr,  # 0 NVFP4, 1 MXFP8 / NVFP4 global multiplies (else divides)
+        HALF_DECODE: tl.constexpr,  # NVFP4 codes through fp16 bits
     ):
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
@@ -452,7 +470,7 @@ if _HAS_TRITON:
                 a = tl.load(x_rows + offs_k[None, :], mask = mask_m[:, None] & (offs_k[None, :] < K), other = 0.0)
                 w = _decode_packed_tile(
                     codes_ptr, scales_ptr, glob_ptr, e64, offs_n, k0, NR, KC, ROWS_PER_PART, PARTS,
-                    BLOCK_N, BLOCK_K, FMT, MULTIPLY,
+                    BLOCK_N, BLOCK_K, FMT, MULTIPLY, HALF_DECODE,
                 )
                 acc = tl.dot(a, tl.trans(w.to(a.dtype)), acc)
         else:
@@ -462,7 +480,7 @@ if _HAS_TRITON:
                 a = tl.load(x_rows + offs_k[None, :], mask = mask_m[:, None] & (offs_k[None, :] < K), other = 0.0)
                 w = _decode_packed_tile(
                     codes_ptr, scales_ptr, glob_ptr, e64, offs_k, pid_n * BLOCK_N, NR, KC, ROWS_PER_PART, PARTS,
-                    BLOCK_K, BLOCK_N, FMT, MULTIPLY,
+                    BLOCK_K, BLOCK_N, FMT, MULTIPLY, HALF_DECODE,
                 )
                 acc = tl.dot(a, w.to(a.dtype), acc)
         out = out_ptr + offs_m.to(tl.int64)[:, None] * stride_om + offs_n[None, :]
@@ -1090,6 +1108,18 @@ def _pick_packed_config(M, E, transpose_b):
     return (64, 128, 64, 4, 3)
 
 
+def _half_decode_pays(device, transpose_b, BM, NR, KC):
+    if not _HALF_DECODE:
+        return False
+    if device.type != "cuda":
+        return True
+    card = tuple(torch.cuda.get_device_capability(device))
+    if card in ((8, 6), (12, 0)):  # RTX 3090, 5060 Ti; a 16-row backward tile lost 3.5% on the 3090
+        return bool(transpose_b) or BM > 16
+    # RTX 4090: 12-34% faster when KC < NR (forward); up to 10% slower otherwise.
+    return card == (8, 9) and bool(transpose_b) and KC < NR
+
+
 def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, multiply = False, out = None, config = None):
     """x rows sorted by expert; NVFP4 low nibble = even column; glob is (E, P) NVFP4 scales, None for MXFP8."""
     f = _PACKED_FORMATS[fmt]
@@ -1112,13 +1142,14 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
         g, parts = x, 1
     BM, BN, BK, warps, stages = config or _pick_packed_config(M, E, transpose_b)
     grid = (-(-M // BM) + min(E, M), -(-N // BN))
+    half = f == 0 and _half_decode_pays(x.device, transpose_b, BM, NR, KC)
     with torch.cuda.device(x.device):
         _packed_grouped_mm_kernel[grid](
             x, codes.contiguous(), scales.contiguous(), g, out, counts.to(device = x.device, dtype = torch.int32).contiguous(),
             E, NR, KC, K, N, M, NR // parts, parts,
             x.stride(0), out.stride(0),
             TRANS_B = bool(transpose_b), E_POW2 = 1 << (E - 1).bit_length(),
-            BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, FMT = f, MULTIPLY = bool(multiply),
+            BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, FMT = f, MULTIPLY = bool(multiply), HALF_DECODE = half,
             num_warps = warps, num_stages = stages,
             enable_fp_fusion = True,
         )
