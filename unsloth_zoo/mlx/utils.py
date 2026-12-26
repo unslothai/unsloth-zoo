@@ -20605,7 +20605,8 @@ def save_pretrained_gguf(
                     print(f"Unsloth: Removed intermediate {Path(stale).name}")
 
     if has_mmproj:
-        produced_files = _prefix_mmproj_names(produced_files)
+        text_files = _gguf_shard_family(produced_files[0], produced_files)
+        produced_files = text_files + _prefix_mmproj_names([f for f in produced_files if f not in text_files])
 
     # Only what THIS export wrote: a *.gguf already in save_directory (an earlier export, another
     # model) is not part of it, and push_to_hub_gguf publishes exactly this list.

@@ -1237,6 +1237,21 @@ def test_gguf_exports_a_model_whose_own_name_looks_like_a_projector(
     ]
 
 
+def test_gguf_renames_only_the_projector_of_a_vlm_named_like_one(monkeypatch, tmp_path):
+    mutils, _ = _gguf_export_scaffold(monkeypatch, tmp_path, mmproj=True)
+    out = tmp_path / "out"
+    mutils.save_pretrained_gguf(
+        types.SimpleNamespace(_hf_repo="org/example-mmproj.gguf"),
+        tokenizer=object(),
+        save_directory=out,
+        quantization_method="not_quantized",
+    )
+    assert sorted(p.name for p in out.glob("*.gguf")) == [
+        "example-mmproj.gguf",
+        "mmproj-example-mmproj.BF16.gguf",
+    ]
+
+
 def test_gguf_keeps_a_projector_that_llama_cpp_sharded(monkeypatch, tmp_path):
     """The projector shards on its own stem, so it is not part of the model."""
     mutils, calls = _gguf_export_scaffold(
