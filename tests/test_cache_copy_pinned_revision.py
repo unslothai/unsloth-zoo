@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Export pinned to current commit copies unchanged shards from older cached main; no download."""
 
 import os
 import types
@@ -59,7 +44,7 @@ def test_pinned_commit_reuses_unchanged_cached_main_shard(tmp_path, monkeypatch)
 
 
 def test_pinned_commit_matches_a_xet_named_blob(tmp_path, monkeypatch):
-    # Caches that name blobs by xet hash instead of the LFS sha256.
+    # Some caches name blobs by xet hash, not the LFS sha256.
     cache = _cache(tmp_path)
     _hub_reports(monkeypatch, "d" * 64, xet_hash = ETAG)
     assert S._try_copy_all_from_cache("org/m", ["model.safetensors"], str(tmp_path / "out"), cache, None, revision = SHA2)

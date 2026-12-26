@@ -1,12 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team.
-#
-# This program is free software: you can redistribute it and/or modify it
-# under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or (at
-# your option) any later version.
-
-"""Pins importable upstream symbols from transformers, trl, peft, datasets, accelerate, vllm."""
 
 from __future__ import annotations
 
@@ -19,7 +12,7 @@ import pytest
 
 
 def _resolve(dotted: str) -> object:
-    """Resolves a dotted name via import_module and getattr; any failure (missing module, import error, or missing attribute) reports DRIFT, never SKIP."""
+    """Any failure (missing module, import error, missing attribute) reports DRIFT, never SKIP."""
     parts = dotted.split(".")
     obj: object = None
     consumed: list[str] = []
@@ -70,7 +63,6 @@ def _resolve(dotted: str) -> object:
 
 
 def _resolve_all(dotted_paths: Iterable[str]) -> None:
-    """Resolve every dotted path; collect misses into one AssertionError."""
     missing: list[str] = []
     for d in dotted_paths:
         try:
@@ -84,10 +76,7 @@ def _skip_if_missing(module_name: str) -> None:
     pytest.importorskip(module_name)
 
 
-# unsloth_zoo/compiler.py
-
 def test_compiler_modeling_flash_attention_utils_top_level():
-    """compiler.py:218 top-level unguarded import; removing it makes `import unsloth_zoo` fail."""
     _resolve_all([
         "transformers.modeling_flash_attention_utils",
         "transformers.modeling_flash_attention_utils.is_flash_attn_available",
@@ -95,32 +84,25 @@ def test_compiler_modeling_flash_attention_utils_top_level():
 
 
 def test_compiler_masking_utils():
-    """unsloth_zoo/compiler.py:372 -- ``import transformers.masking_utils``."""
     _resolve("transformers.masking_utils")
 
 
 def test_compiler_transformers_logging():
-    """unsloth_zoo/compiler.py:3145 -- ``from transformers import logging``."""
     _resolve("transformers.logging")
 
 
 def test_compiler_generation_mixin():
-    """Pins compiler.py:3781, which imports GenerationMixin from transformers.generation."""
     _resolve("transformers.generation.GenerationMixin")
 
 
 def test_compiler_trainer_module_and_class():
-    """Pins compiler.py:3963 and 3975, which import Trainer from transformers.trainer and import the transformers.trainer module itself."""
     _resolve_all([
         "transformers.trainer",
         "transformers.trainer.Trainer",
     ])
 
 
-# unsloth_zoo/loss_utils.py
-
 def test_loss_utils_training_args_parallel_mode():
-    """loss_utils.py:232 has a TOP-LEVEL unguarded import of ParallelMode from transformers.training_args; a removal silently breaks distributed loss aggregation."""
     _resolve_all([
         "transformers.training_args",
         "transformers.training_args.ParallelMode",
@@ -128,19 +110,14 @@ def test_loss_utils_training_args_parallel_mode():
 
 
 def test_loss_utils_modeling_utils():
-    """loss_utils.py:138 imports transformers.modeling_utils, which feeds the LOSS_MAPPING rebind path."""
     _resolve("transformers.modeling_utils")
 
 
 def test_loss_utils_loss_module():
-    """loss_utils.py:82 imports transformers.loss.loss_utils; that loss-helper subpackage moved into transformers 4.50."""
     _resolve("transformers.loss.loss_utils")
 
 
-# unsloth_zoo/training_utils.py
-
 def test_training_utils_top_level_transformers_surface():
-    """training_utils.py:20-23 has four top-level imports; any removal breaks `from unsloth_zoo import ...` at every site depending on training_utils."""
     _resolve_all([
         "transformers.set_seed",
         "transformers.get_scheduler",
@@ -150,36 +127,26 @@ def test_training_utils_top_level_transformers_surface():
 
 
 def test_training_utils_data_collator_for_lm():
-    """training_utils.py:345 imports DataCollatorForLanguageModeling from transformers."""
     _resolve("transformers.DataCollatorForLanguageModeling")
 
 
 def test_training_utils_peft_modules_to_save_wrapper():
-    """training_utils.py:239 imports ModulesToSaveWrapper from peft.utils, identifying non-LoRA trainable adapter weights for the saving path."""
     _resolve("peft.utils.ModulesToSaveWrapper")
 
 
-# unsloth_zoo/dataset_utils.py
-
 def test_dataset_utils_datasets_top_level():
-    """dataset_utils.py:594 has a module top-level import of Dataset and IterableDataset from datasets."""
     _resolve_all(["datasets.Dataset", "datasets.IterableDataset"])
 
 
 def test_dataset_utils_data_collator_for_seq2seq():
-    """dataset_utils.py:457 and 672 import DataCollatorForSeq2Seq from transformers."""
     _resolve("transformers.DataCollatorForSeq2Seq")
 
 
-# unsloth_zoo/saving_utils.py
-
 def test_saving_utils_pushtohubmixin():
-    """saving_utils.py:76 has a top-level unguarded PushToHubMixin import from transformers."""
     _resolve("transformers.modeling_utils.PushToHubMixin")
 
 
 def test_saving_utils_peft_top_level():
-    """saving_utils.py:82,270 unguarded top-level peft imports, incl. dequantize_module_weight."""
     _resolve_all([
         "peft.PeftModelForCausalLM",
         "peft.PeftModel",
@@ -188,14 +155,10 @@ def test_saving_utils_peft_top_level():
 
 
 def test_saving_utils_autoconfig():
-    """saving_utils.py:2101 imports AutoConfig from transformers."""
     _resolve("transformers.AutoConfig")
 
 
-# unsloth_zoo/patching_utils.py
-
 def test_patching_utils_pretrainedconfig_either_name():
-    """patching_utils.py:247-251 tries PreTrainedConfig (5.x) then PretrainedConfig (4.x) under try/except, so only one needs to resolve."""
     found = False
     for name in ("PreTrainedConfig", "PretrainedConfig"):
         try:
@@ -212,23 +175,19 @@ def test_patching_utils_pretrainedconfig_either_name():
 
 
 def test_patching_utils_peft_linear4bit():
-    """patching_utils.py:313 imports Linear4bit (as Peft_Linear4bit) from peft.tuners.lora, the 4-bit LoRA layer that zoo's dtype/dequant patch keys on."""
     _resolve("peft.tuners.lora.Linear4bit")
 
 
 def test_patching_utils_integrations_bitsandbytes_module():
-    """patching_utils.py:677 imports transformers.integrations.bitsandbytes at import time to introspect _replace_with_bnb_linear."""
     _resolve("transformers.integrations.bitsandbytes")
 
 
 def test_patching_utils_quantizers_utils_module():
-    """patching_utils.py:761 imports transformers.quantizers.quantizers_utils at top level on transformers 5.x."""
     _resolve("transformers.quantizers.quantizers_utils")
 
 
 
 def test_hf_utils_pretrainedconfig_either_name():
-    """hf_utils.py:25-28 tries PreTrainedConfig (5.x) then falls back to PretrainedConfig (4.x); at least one must exist on top-level transformers."""
     found = False
     for name in ("PreTrainedConfig", "PretrainedConfig"):
         try:
@@ -245,7 +204,6 @@ def test_hf_utils_pretrainedconfig_either_name():
 
 
 def test_hf_utils_auto_processor_and_tokenizer():
-    """hf_utils.py:322, 363 and 372 use AutoTokenizer and AutoProcessor, which drive zoo's unsloth_tokenizer_from_pretrained."""
     _resolve_all([
         "transformers.AutoTokenizer",
         "transformers.AutoProcessor",
@@ -253,54 +211,45 @@ def test_hf_utils_auto_processor_and_tokenizer():
 
 
 def test_hf_utils_processor_mapping_names():
-    """hf_utils.py:278 imports PROCESSOR_MAPPING_NAMES from transformers.models.auto.processing_auto to enumerate VLM processors."""
     _resolve(
         "transformers.models.auto.processing_auto.PROCESSOR_MAPPING_NAMES",
     )
 
 
 def test_hf_utils_peft_config_top_level():
-    """hf_utils.py:119 and 314 import PeftConfig from peft, both under try/except."""
     _resolve("peft.PeftConfig")
 
 
 
 def test_utils_auto_quantization_config():
-    """utils.py:197 imports AutoQuantizationConfig from transformers.quantizers."""
     _resolve("transformers.quantizers.AutoQuantizationConfig")
 
 
 
 def test_empty_model_accelerate_init_empty_weights():
-    """empty_model.py:238 and 322 import init_empty_weights from accelerate without try/except; removal makes meta-model loading crash."""
     _resolve("accelerate.init_empty_weights")
 
 
 def test_empty_model_siglip_vision_model():
-    """empty_model.py:307 imports SiglipVisionModel from transformers.models.siglip.modeling_siglip."""
     _resolve("transformers.models.siglip.modeling_siglip.SiglipVisionModel")
 
 
 def test_empty_model_auto_model_for_causal_lm():
-    """empty_model.py:237 imports AutoModelForCausalLM from transformers."""
     _resolve("transformers.AutoModelForCausalLM")
 
 
 
 def test_top_level_datasets_module():
-    """tokenizer_utils.py:21 and training_utils.py:19 import datasets at module top-level."""
     _resolve("datasets")
 
 
 
 def test_peft_utils_peft_tuners_lora_module():
-    """peft_utils.py:157 imports peft.tuners.lora to enumerate LoRA-eligible layers."""
     _resolve("peft.tuners.lora")
 
 
 
 def test_temporary_patches_utils_kwargs_typing():
-    """KWARGS_TYPE tries four transformers types; none resolving gives NameError at zoo import."""
     found_any = False
     for path in (
         "transformers.processing_utils.Unpack",
@@ -321,7 +270,6 @@ def test_temporary_patches_utils_kwargs_typing():
 
 
 def test_temporary_patches_utils_transformers_version():
-    """temporary_patches/utils.py:216 imports transformers __version__, which drives version gates."""
     _resolve("transformers.__version__")
 
 
@@ -332,41 +280,34 @@ def test_temp_patches_misc_loss_for_causal_lm_loss():
 
 
 def test_temp_patches_misc_modeling_layers_grad_ckpt():
-    """temporary_patches/misc.py:1121 imports GradientCheckpointingLayer from transformers.modeling_layers; the Mllama vision encoder patch subclasses it."""
     _resolve(
         "transformers.modeling_layers.GradientCheckpointingLayer",
     )
 
 
 def test_temp_patches_misc_all_attention_functions():
-    """temporary_patches/misc.py:526 imports ALL_ATTENTION_FUNCTIONS from transformers.modeling_utils; renamed in some transformers 5 pre-release tags."""
     _resolve("transformers.modeling_utils.ALL_ATTENTION_FUNCTIONS")
 
 
 def test_temp_patches_misc_import_utils():
-    """unsloth_zoo/temporary_patches/misc.py:834 imports transformers.utils.import_utils; that module path must resolve."""
     _resolve("transformers.utils.import_utils")
 
 
 def test_temp_patches_misc_peft_lora_bnb():
-    """unsloth_zoo/temporary_patches/misc.py:1289 BNB dtype-promotion patch imports peft.tuners.lora.bnb as peft_bnb; it must resolve."""
     _resolve("peft.tuners.lora.bnb")
 
 
 def test_temp_patches_misc_models_auto_modeling_auto():
-    """unsloth_zoo/temporary_patches/misc.py:1363 reads MODEL_FOR_*_MAPPING_NAMES from transformers.models.auto.modeling_auto (imported as auto_mod)."""
     _resolve("transformers.models.auto.modeling_auto")
 
 
 def test_temp_patches_misc_pretrained_tokenizer_base_top_level():
-    """unsloth_zoo/temporary_patches/misc.py:1438 needs PreTrainedTokenizerBase importable from the top-level transformers package."""
     _resolve("transformers.PreTrainedTokenizerBase")
 
 
 
 def test_temp_patches_gemma_processing_surface():
-    """gemma.py: all names must resolve except Gemma3ProcessorKwargs (deprecated 5.23, removed 5.29;
-    the patch falls back to ProcessingKwargs)."""
+    """Gemma3ProcessorKwargs is left out: it is gone in 5.29 and the patch falls back to ProcessingKwargs."""
     _resolve_all([
         "transformers.models.gemma3.processing_gemma3.Gemma3Processor",
         "transformers.processing_utils.ProcessingKwargs",
@@ -378,7 +319,6 @@ def test_temp_patches_gemma_processing_surface():
 
 
 def test_temp_patches_gemma4_cache_utils():
-    """unsloth_zoo/temporary_patches/gemma4.py:308, 334, 460 import DynamicCache and StaticCache from transformers.cache_utils; forward rewrite branches on them."""
     _resolve_all([
         "transformers.cache_utils.DynamicCache",
         "transformers.cache_utils.StaticCache",
@@ -387,18 +327,15 @@ def test_temp_patches_gemma4_cache_utils():
 
 
 def test_temp_patches_moe_utils_param_wrapper():
-    """unsloth_zoo/temporary_patches/moe_utils.py:897 imports peft.tuners.lora.layer.ParamWrapper, required by zoo PR 618's 3D-weight LoRA dispatch."""
     _resolve("peft.tuners.lora.layer.ParamWrapper")
 
 
 
 def test_logging_utils_utils_notebook():
-    """unsloth_zoo/logging_utils.py:50 imports IPython progress-bar helpers from transformers.utils.notebook; that module must resolve."""
     _resolve("transformers.utils.notebook")
 
 
 def test_logging_utils_trainer_progress_callback():
-    """unsloth_zoo/logging_utils.py:174-178 imports is_in_notebook and DEFAULT_PROGRESS_CALLBACK from transformers.trainer; both must exist."""
     _resolve_all([
         "transformers.trainer.is_in_notebook",
         "transformers.trainer.DEFAULT_PROGRESS_CALLBACK",
@@ -406,14 +343,12 @@ def test_logging_utils_trainer_progress_callback():
 
 
 def test_logging_utils_trl_trainer_module():
-    """unsloth_zoo/logging_utils.py:190 imports trl.trainer; the progress-callback override walks trl.trainer.*Trainer classes."""
     _skip_if_missing("trl")
     _resolve("trl.trainer")
 
 
 
 def test_temp_patches_pixtral_rotary_emb():
-    """unsloth_zoo/temporary_patches/pixtral.py:30 imports apply_rotary_pos_emb from transformers.models.pixtral.modeling_pixtral for the attention rewrite."""
     _resolve(
         "transformers.models.pixtral.modeling_pixtral.apply_rotary_pos_emb",
     )
@@ -421,8 +356,6 @@ def test_temp_patches_pixtral_rotary_emb():
 
 
 def test_vllm_lora_worker_manager_top_level():
-    """vllm_lora_worker_manager.py: five unguarded top-level vllm imports; module fails if any is
-    missing."""
     _skip_if_missing("vllm")
     _resolve_all([
         "vllm.config.LoRAConfig",
@@ -434,37 +367,31 @@ def test_vllm_lora_worker_manager_top_level():
 
 
 def test_vllm_lora_worker_manager_vllm_config_top_level():
-    """vllm_lora_worker_manager.py:315 imports VllmConfig from vllm.config; its constructor signature changed in vllm 0.10."""
     _skip_if_missing("vllm")
     _resolve("vllm.config.VllmConfig")
 
 
 
 def test_vllm_utils_top_level_peft_type():
-    """unsloth_zoo/vllm_utils.py:2520 imports PeftType from peft at module top level with no try/except guard."""
     _resolve("peft.PeftType")
 
 
 def test_vllm_utils_sampling_params_path():
-    """unsloth_zoo/vllm_utils.py:3107 -- ``from vllm import SamplingParams``."""
     _skip_if_missing("vllm")
     _resolve("vllm.SamplingParams")
 
 
 def test_vllm_utils_models_registry():
-    """unsloth_zoo/vllm_utils.py:1649 imports ModelRegistry from vllm.model_executor.models.registry; that symbol must resolve."""
     _skip_if_missing("vllm")
     _resolve("vllm.model_executor.models.registry.ModelRegistry")
 
 
 
 def test_temp_patches_mxfp4_module_path():
-    """unsloth_zoo/temporary_patches/mxfp4.py has three sites importing transformers.integrations.mxfp4; it must resolve so the patch can rebind FP4 conversion."""
     _resolve("transformers.integrations.mxfp4")
 
 
 def test_temp_patches_mxfp4_tensor_parallel_helper():
-    """unsloth_zoo/temporary_patches/mxfp4.py:181 and gpt_oss.py:467 import shard_and_distribute_module from transformers.integrations.tensor_parallel."""
     _resolve(
         "transformers.integrations.tensor_parallel.shard_and_distribute_module",
     )
@@ -472,8 +399,6 @@ def test_temp_patches_mxfp4_tensor_parallel_helper():
 
 
 def test_qwen2_vl_image_processor_class():
-    """misc.py:1485 patch is wrapped in try/except; Qwen2VLImageProcessor is reached on transformers >= 5.0, so the path
-    is pinned to make a rename fail cleanly, not as a silent no-op."""
     pytest.importorskip("torchvision")  # transformers qwen2_vl imports it
     _resolve(
         "transformers.models.qwen2_vl.image_processing_qwen2_vl.Qwen2VLImageProcessor",
@@ -481,9 +406,7 @@ def test_qwen2_vl_image_processor_class():
 
 
 def test_qwen2_5_vl_image_processor_class_gated_on_v5():
-    """misc.py:1501 Qwen2_5_VLImageProcessor: on 4.57.6 the path exists, so keep the strict drift check; on 5.x slow
-    processors are gone (Qwen2.5-VL reuses Qwen2VLImageProcessor, covered by misc.py:1485-1498 patch); zoo's
-    try/except import no-ops, so skip."""
+    """On 5.x Qwen2.5-VL reuses Qwen2VLImageProcessor, so zoo's try/except import no-ops."""
     import transformers
     from packaging.version import Version
     if Version(transformers.__version__) < Version("5.0.0"):

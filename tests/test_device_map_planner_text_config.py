@@ -2,7 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Planner can plan from a resolved config (e.g. a VLM's text_config) instead of the repo's own; meta-device models only, so no GPU, weights or network."""
 import pytest
 import torch
 
@@ -39,7 +38,6 @@ def _tiny_vlm_config():
 
 @pytest.fixture
 def no_hub(monkeypatch):
-    """Planning from a resolved config must not look the repo up again."""
 
     def _refuse(*args, **kwargs):
         raise AssertionError("AutoConfig.from_pretrained called despite config=")
@@ -93,7 +91,6 @@ def test_the_plan_names_the_modules_the_text_only_load_builds(no_hub):
 
 
 def test_without_config_the_repo_config_is_planned(monkeypatch):
-    """Unchanged default: the planner rebuilds the repo's own config from its name."""
     calls = []
 
     def _from_pretrained(name, **kwargs):

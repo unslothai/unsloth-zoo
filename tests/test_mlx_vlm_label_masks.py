@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
 import inspect
@@ -170,7 +171,6 @@ class _ConversationalPromptCompletionProcessor:
 
 
 def _finalized_collate(*args, **kwargs):
-    """Direct-collate tests exercise the production staged+finalize composition."""
     from unsloth_zoo.mlx.utils import _collate_vlm_batch, _finalize_vlm_batch
     result = _collate_vlm_batch(*args, **kwargs)
     if isinstance(result, tuple):
@@ -802,8 +802,6 @@ def test_vlm_phone_photo_files_are_turned_upright(tmp_path):
 
 
 def test_vlm_gemma4_images_reach_the_processor_unshrunk():
-    """Gemma 4's processor resizes to its soft-token budget (about 768 px square); its nominal 224 `size` used to
-    pre-shrink every training image to 224 px before that upsampling."""
     from types import SimpleNamespace
 
     processing = pytest.importorskip("mlx_vlm.models.gemma4.processing_gemma4")
@@ -875,7 +873,6 @@ def test_vlm_processor_inputs_retries_duplicate_add_special_tokens():
 def test_vlm_processor_inputs_skip_truncation_a_processor_does_not_take():
     from unsloth_zoo.mlx.utils import _processor_vlm_inputs
 
-    # A closed signature with no truncation keywords, as LFM3-Audio's processor.
     class ClosedSignatureProcessor:
         def __init__(self):
             self.calls = []
@@ -890,7 +887,6 @@ def test_vlm_processor_inputs_skip_truncation_a_processor_does_not_take():
     processor = ClosedSignatureProcessor()
     _processor_vlm_inputs(processor, ["a"], [["img0"]], 8)
 
-    # One call, keeping the keywords the processor does take.
     assert processor.calls == [{"padding": True, "return_tensors": "np"}]
 
 
@@ -923,7 +919,7 @@ def test_vlm_processor_inputs_retry_only_exact_pytorch_output_error():
     converted = _call_vlm_processor(
         pytorch_only, (), {"return_tensors": "mlx"}
     )
-    # A sibling module can swap the util's mx for a simulation stub whose array is a factory, not a type.
+    # A sibling test module may swap utils' mx for a simulation stub whose array is not a type.
     from unsloth_zoo.mlx import utils as mlx_utils
 
     if "mlx_simulation" not in str(getattr(mlx_utils.mx, "__file__", "")):
@@ -1185,7 +1181,6 @@ class _PlainModel:
     ["qwen4_exp", "glm5_next", "lfm2_vl", "mage_vl"],
 )
 def test_vlm_only_families_reach_the_text_path_without_being_listed(model_type):
-    """Against the installed packages rather than a monkeypatched resolver."""
     from unsloth_zoo.mlx import loader
 
     _skip_unless_mlx_vlm_ships(model_type)
@@ -1195,7 +1190,6 @@ def test_vlm_only_families_reach_the_text_path_without_being_listed(model_type):
 
 
 def test_a_capitalised_model_type_routes_like_its_lowercase_spelling():
-    """mlx-vlm lower-cases before it remaps, so a `Muse_Glimmer` config loads."""
     from unsloth_zoo.mlx import loader
 
     _skip_unless_mlx_vlm_ships("muse_glimmer")
@@ -1209,7 +1203,6 @@ def test_a_capitalised_model_type_routes_like_its_lowercase_spelling():
 
 @pytest.mark.parametrize("alias, target", [("qwen2_5_vl", "qwen2_vl"), ("llava", "mistral3")])
 def test_an_aliased_model_type_loads_like_the_architecture_it_aliases(alias, target):
-    """mlx_lm remaps before it imports, so both spellings must decide alike."""
     from unsloth_zoo.mlx import loader
 
     assert loader._get_mlx_lm_model_class(alias) is loader._get_mlx_lm_model_class(target)
@@ -1233,7 +1226,6 @@ def _sees_everything(values):
 
 
 class _PooledOutput:
-    """Shaped like mlx-vlm's pooled wrappers: no `logits` at all."""
     text_embeds = "embeddings"
 
 
@@ -1284,7 +1276,6 @@ class _PooledOutput:
     ],
 )
 def test_a_wrapper_that_cannot_be_trained_on_text_is_refused_by_name(call, expected):
-    """Only running one tells these apart, and the refusal has to name it."""
     from unsloth_zoo.mlx import loader
 
     cls = type("Wrapper", (), {"__call__": call})
@@ -1318,7 +1309,6 @@ def test_a_causal_wrapper_is_accepted_and_left_unpatched(call):
 
 
 def test_the_text_only_path_flags_the_model_makes_it_callable_and_checks_it():
-    """Checked but not bound, or bound but not flagged, fails on the first step."""
     from unsloth_zoo.mlx import loader
 
     class Wrapper:
@@ -1354,7 +1344,6 @@ def test_a_refused_wrapper_leaves_the_process_as_it_found_it():
 
 
 def test_a_wrapper_bound_for_text_still_takes_its_modalities_by_name():
-    """The image path names `pixel_values`; that must not become a duplicate."""
     from unsloth_zoo.mlx import loader
 
     class Wrapper:
@@ -1374,7 +1363,7 @@ def test_a_wrapper_bound_for_text_still_takes_its_modalities_by_name():
 
 
 def test_a_wrapper_whose_signature_hides_what_it_demands_is_still_called():
-    """`_install_paligemma_causal_mask` rewrites `__call__` as `(*args, **kwargs)`."""
+    """_install_paligemma_causal_mask rewrites __call__ as (*args, **kwargs)."""
     from unsloth_zoo.mlx import loader
 
     class Wrapper:
@@ -1679,7 +1668,7 @@ def test_a_released_model_skips_legacy_image_binding():
 
 
 def test_the_check_leaves_no_state_behind_for_the_first_training_batch():
-    """qwen2_vl reuses a cached `_position_ids` without checking it still fits."""
+    """qwen2_vl reuses a cached _position_ids without checking it still fits."""
     from unsloth_zoo.mlx import loader
 
     class Cacher(nn.Module):
@@ -1749,8 +1738,7 @@ def test_other_loads_keep_every_parameter_trainable(flags):
 
 @pytest.mark.parametrize("model_type", ["lfm2-vl", "lille-130m", "nemotron-nas"])
 def test_a_hyphenated_model_type_keeps_its_hyphens(model_type):
-    """mlx_lm names these modules after the raw config spelling; only the module name is asserted, since the class
-    lookup is None on Windows (mlx_lm/utils.py imports Unix-only resource)."""
+    """Only the module name is asserted: the class lookup is None on Windows (mlx_lm imports resource)."""
     from unsloth_zoo.mlx import loader
 
     assert loader._mlx_lm_module_name(model_type) == model_type
@@ -1763,7 +1751,6 @@ def test_a_hyphenated_model_type_keeps_its_hyphens(model_type):
 
 
 def test_vlm_generate_prefers_the_processor_over_the_published_tokenizer():
-    """A text-only multimodal load stays on the vision path but publishes its inner tokenizer, which cannot drive mlx-vlm preprocessing."""
     from types import SimpleNamespace
 
     from unsloth_zoo.mlx import loader
@@ -1793,7 +1780,6 @@ def test_vlm_generate_prefers_the_processor_over_the_published_tokenizer():
 
 
 def test_text_capable_mlx_lm_architecture_still_decides_by_its_sanitize(monkeypatch):
-    """An mlx_lm class keeps deciding on whether its sanitize strips towers."""
     assert _route_text_only(
         monkeypatch, mlx_lm_class=_StripSanitizeModel, vlm_class=_VLMOnlyClass
     ) is True
@@ -1810,7 +1796,6 @@ def test_a_tower_stripping_mlx_lm_class_stays_when_mlx_vlm_lacks_the_type(monkey
 
 
 def _mlx_lm_architecture(monkeypatch):
-    """A Model whose mlx_lm module's ModelArgs need rope_theta and refuse engram layers."""
     import dataclasses
     import sys
     import types
@@ -1844,7 +1829,6 @@ def _mlx_lm_architecture(monkeypatch):
 
 
 def test_mlx_lm_keeps_a_wrapper_only_while_its_model_args_take_the_config(monkeypatch):
-    """DeepSeek-V4.1: mlx_lm's ModelArgs refuse the published engram layers, which mlx-vlm builds."""
     model = _mlx_lm_architecture(monkeypatch)
     # rope_theta is backfilled from rope_parameters, as mlx_lm's load is handed it.
     takes = {**_VLM_CONFIG, "rope_parameters": {"rope_theta": 1e4}}
@@ -1861,7 +1845,7 @@ def test_mlx_lm_keeps_a_wrapper_only_while_its_model_args_take_the_config(monkey
 
 
 def test_mlx_lm_serves_images_by_its_own_processor_rule(monkeypatch):
-    """Muse Spark: mlx_lm.processors registers a processor per model module, keyed by processor_type if the config names one, and only for a populated vision_config."""
+    """mlx_lm keys processors by processor_type or model module, only with a populated vision_config."""
     import sys
     import types
     from unsloth_zoo.mlx import loader
@@ -1895,14 +1879,12 @@ def test_text_only_config_is_never_routed_to_the_vlm_loader(monkeypatch):
 
 
 def test_text_path_fallback_resolves_mlx_vlm_model_type_aliases():
-    """mlx-vlm maps several config spellings onto one module."""
     from unsloth_zoo.mlx import loader
 
     _skip_unless_mlx_vlm_ships("fastvlm")
     with mock.patch.dict(
         "mlx_vlm.utils.MODEL_REMAPPING", {"llava_qwen2": "fastvlm"}, clear = False,
     ):
-        # Only the remap reaches fastvlm, and only from the lower-cased spelling.
         fastvlm = loader._resolve_mlx_vlm_model_class("fastvlm")
         assert loader._resolve_mlx_vlm_model_class("llava_qwen2") is fastvlm
         assert loader._resolve_mlx_vlm_model_class("LLaVA_Qwen2") is fastvlm
@@ -2008,7 +1990,6 @@ def test_gemma3_vlm_hidden_stack_uses_image_mask_and_embed_scale():
 
 
 class _LifecycleVLMRows:
-    """Unsized replayable VLM source with consumption/epoch instrumentation."""
 
     def __init__(self, count=6):
         self.count, self.pulls, self.epochs = count, 0, []
@@ -2033,12 +2014,12 @@ def _lazy_vlm(dataset, **kwargs):
 def test_vlm_lazy_lifecycle_replay_oneshot_and_fast_forward():
     source = _LifecycleVLMRows(6)
     stream = _lazy_vlm(source)
-    assert source.pulls == 0 and source.epochs == []      # construction-lazy
+    assert source.pulls == 0 and source.epochs == []
     first = next(stream)["input_ids"].tolist()
-    assert source.pulls == 2 and source.epochs == [0]     # bounded first yield
+    assert source.pulls == 2 and source.epochs == [0]
     for _ in range(2):
         next(stream)
-    assert next(stream)["input_ids"].tolist() == first    # replay restart
+    assert next(stream)["input_ids"].tolist() == first
     assert source.epochs == [0, 1]
 
     rows = [{"text": str(101 + i)} for i in range(4)]
@@ -2055,7 +2036,7 @@ def test_vlm_lazy_lifecycle_replay_oneshot_and_fast_forward():
             yield row
     with pytest.raises(RuntimeError, match="replayable"):
         next(_lazy_vlm(counting(), require_replayable=True))
-    assert consumed == []                                  # rejected pre-consumption
+    assert consumed == []
 
     steady = _lazy_vlm(_LifecycleVLMRows(6))
     uninterrupted = [next(steady)["input_ids"].tolist() for _ in range(5)]
@@ -2068,13 +2049,13 @@ def test_vlm_lazy_lifecycle_replay_oneshot_and_fast_forward():
 def test_vlm_lazy_declared_epochs_and_pre_consumption_rejections():
     exact = _lazy_vlm(_LifecycleVLMRows(4), expected_rows_per_pass=4)
     seen = [next(exact)["input_ids"].tolist() for _ in range(4)]
-    assert seen[0] == seen[2]                              # deferred final + replay
+    assert seen[0] == seen[2]
 
     overrun, emitted = _lazy_vlm(_LifecycleVLMRows(4), expected_rows_per_pass=3), []
     with pytest.raises(ValueError, match="declared length"):
         while True:
             emitted.append(next(overrun))
-    assert len(emitted) == 1                               # deferred final withheld
+    assert len(emitted) == 1
 
     underrun = _lazy_vlm(_LifecycleVLMRows(4), expected_rows_per_pass=5)
     for _ in range(2):
@@ -2107,7 +2088,6 @@ def test_vlm_sized_index_routing_guard_and_cleanup():
     from unsloth_zoo.mlx.utils import create_vlm_batches, iterate_vlm_training_batches
 
     class SizedIterableMap:
-        """Map-style dataset that ALSO iterates (must stay on the sized path)."""
         def __init__(self):
             self.rows = [{"text": str(101 + i)} for i in range(4)]
         def __len__(self): return len(self.rows)
@@ -2115,15 +2095,13 @@ def test_vlm_sized_index_routing_guard_and_cleanup():
         def __iter__(self): return iter(self.rows)
 
 
-    # A sized iterable-map hybrid passes the DDP gate and batches via the sized path.
     sized_trainer = _vlm_trainer_shell_for(world_size=2, dataset=SizedIterableMap())
     _batches, sized_stream = sized_trainer._prepare_data(is_vlm=True)
     assert next(sized_stream)["input_ids"].shape[0] == 1
     knob_trainer = _vlm_trainer_shell_for(world_size=1, dataset=SizedIterableMap())
     knob_trainer.args.streaming_prefetch_batches = 1
-    _b2, s2 = knob_trainer._prepare_data(is_vlm=True)  # notice path must not crash
+    _b2, s2 = knob_trainer._prepare_data(is_vlm=True)
     assert next(s2)["input_ids"].shape[0] == 1
-    # A genuinely unsized source is rejected before consumption.
     lazy_probe = _LifecycleVLMRows(4)
     with pytest.raises(ValueError, match="DDP training"):
         _vlm_trainer_shell_for(world_size=2, dataset=lazy_probe)._prepare_data(is_vlm=True)
@@ -2144,7 +2122,6 @@ def test_vlm_sized_index_routing_guard_and_cleanup():
     assert next(_lazy_vlm(TorchStyleRows()))["input_ids"].shape[0] == 2
 
     class GetattrProxyRows(_LifecycleVLMRows):
-        """Instance __getattr__ proxies must not classify as sized."""
         def __len__(self): return self.count
         def __getattr__(self, name):
             if name == "__getitem__":
@@ -2152,7 +2129,7 @@ def test_vlm_sized_index_routing_guard_and_cleanup():
             raise AttributeError(name)
     proxied = GetattrProxyRows(4)
     assert next(_lazy_vlm(proxied))["input_ids"].shape[0] == 2
-    assert proxied.pulls == 2                              # iterated, not indexed
+    assert proxied.pulls == 2
 
     closed = []
     class RecordingCursor:
@@ -2182,7 +2159,7 @@ def test_vlm_sized_index_routing_guard_and_cleanup():
     with pytest.raises(RuntimeError, match="processor exploded"):
         next(stream)
     stream.close()
-    assert sorted(closed) == ["cached", "serving"]         # both closed, error kept
+    assert sorted(closed) == ["cached", "serving"]
 
 
 def test_vlm_host_label_authority_and_staged_finalize():
@@ -2194,7 +2171,6 @@ def test_vlm_host_label_authority_and_staged_finalize():
         _RAW_INPUT_IDS_FOR_LABELS,
     )
 
-    # Mask ignore ids, attention zeros and existing -100s; floats narrow as finalized.
     mask = _stage_vlm_label_mask_np(
         {"input_ids": np.array([[101, 200, 2, 7]]),
          "attention_mask": np.array([[1, 1, 0, 1]])},
@@ -2204,7 +2180,6 @@ def test_vlm_host_label_authority_and_staged_finalize():
         {"input_ids": [[7, 8, 9]], "attention_mask": [[1, 0.5, 0.99999999]]})
     assert fractional.tolist() == [[False, True, False]]
 
-    # Non-integer id streams never stage: legacy path in sync, reject in producer.
     from unsloth_zoo.mlx.utils import _vlm_ids_integer_host
     assert _vlm_ids_integer_host({"input_ids": np.array([[1, 2]])}) is True
     assert _vlm_ids_integer_host(
@@ -2228,7 +2203,7 @@ def test_vlm_host_label_authority_and_staged_finalize():
             out["input_ids"] = np.asarray(out["input_ids"], dtype=np.float32)
             return out
     floaty = _collate_vlm_batch([{"text": "101"}], FloatProcessor(), 8, None)
-    assert floaty.prefinalized is not None  # sync legacy route
+    assert floaty.prefinalized is not None
     with pytest.raises(ValueError, match="streaming_prefetch_batches=0"):
         _collate_vlm_batch([{"text": "101"}], FloatProcessor(), 8, None,
                            reject_mlx_valued=True)
@@ -2237,13 +2212,12 @@ def test_vlm_host_label_authority_and_staged_finalize():
             [{"prompt": "101", "completion": "102"}], FloatProcessor(), 8,
             None, reject_mlx_valued=True)
 
-    # Finalized values ride the same converted ids as legacy, incl. int64 widening.
     plain = _finalized_collate([{"text": "101"}], _FakeProcessor(), 8, None)
     assert plain["labels"].dtype == plain["input_ids"].dtype
     assert _RAW_INPUT_IDS_FOR_LABELS not in plain
     pc = _finalized_collate(
         [{"prompt": "101", "completion": "102"}], _FakeProcessor(), 8, None)
-    assert pc["labels"].dtype == mx.int64  # legacy completion branch widens
+    assert pc["labels"].dtype == mx.int64
     off = _finalized_collate(
         [{"prompt": "101", "completion": "102"}], _FakeProcessor(), 8, None,
         completion_only_loss=False)
@@ -2258,7 +2232,6 @@ def test_vlm_host_label_authority_and_staged_finalize():
         def __call__(self, text, **kwargs):
             out = super().__call__(text, **kwargs)
             return {k: mx.array(v) for k, v in out.items()}
-    # Processor-owned MLX outputs stage opaquely: labels defer to the finalizer.
     opaque = _collate_vlm_batch([{"text": "101"}], MxProcessor(), 8, None,
                                 reject_mlx_valued=True)
     assert opaque.host_valued is False and opaque.label_mask is None
@@ -2269,7 +2242,6 @@ def test_vlm_host_label_authority_and_staged_finalize():
         _brm([{"text": "101"}], _FakeProcessor(), {}, 8, None,
              response_mask_fn=lambda b: {"labels": b["input_ids"]},
              yield_host_staged=True)
-    # Zero-touch iterator rejection: no set_epoch, no pull, no processor call.
     from unsloth_zoo.mlx.utils import _iterate_lazy_vlm_training_batches
     probe = _LifecycleVLMRows(4)
     with pytest.raises(ValueError, match="streaming_prefetch_batches=0"):
@@ -2287,10 +2259,9 @@ def test_vlm_host_label_authority_and_staged_finalize():
         [{"text": "101"}], _FakeProcessor(), {}, 8, None,
         response_mask_fn=_value_closure,
     )
-    assert routed["labels"].tolist()[0][1] == 777  # custom value preserved
-    assert routed["labels"].dtype == mx.int64  # legacy value-pipeline dtype
+    assert routed["labels"].tolist()[0][1] == 777
+    assert routed["labels"].dtype == mx.int64
 
-    # The raw wide-id carrier survives finalize: the closure sees the uint32 id.
     class WideProcessor(_FakeProcessor):
         def __call__(self, text, **kwargs):
             out = super().__call__(text, **kwargs)
@@ -2336,7 +2307,6 @@ def test_vlm_prefetch_identity_laziness_and_masked_rejection():
     from unsloth_zoo.mlx.utils import iterate_vlm_training_batches
 
     class ContentProcessor(_FakeProcessor):
-        """Encodes each row's text so batch content tracks source order."""
         def __call__(self, text, **kwargs):
             out = super().__call__(text, **kwargs)
             ids = np.asarray(out["input_ids"]).copy()
@@ -2353,12 +2323,12 @@ def test_vlm_prefetch_identity_laziness_and_masked_rejection():
     sync = [b["input_ids"].tolist()
             for b in (lambda it: [next(it) for _ in range(4)])(
                 iter(stream(_LifecycleVLMRows(6))))]
-    assert sync[0] != sync[1]  # content varies with source rows
+    assert sync[0] != sync[1]
     control = {}
     prefetched_iter = iter(stream(_LifecycleVLMRows(6), prefetch_batches=2,
                                   prefetch_control=control))
     prefetched = [next(prefetched_iter)["input_ids"].tolist() for _ in range(4)]
-    assert prefetched == sync  # bit-for-bit consumer-visible sequence
+    assert prefetched == sync
     assert control["prefetcher"].close()
 
     shell_probe = _LifecycleVLMRows(6)
@@ -2374,7 +2344,7 @@ def test_vlm_prefetch_identity_laziness_and_masked_rejection():
 
     probe = _LifecycleVLMRows(6)
     lazy = iter(stream(probe, prefetch_batches=2))
-    assert probe.pulls == 0  # construction-lazy at P>0
+    assert probe.pulls == 0
     next(lazy)
     assert probe.pulls >= 2
 
@@ -2386,9 +2356,7 @@ def test_vlm_prefetch_identity_laziness_and_masked_rejection():
 
 
 def test_vlm_prefetch_opaque_lazy_mx_processor_paths(monkeypatch):
-    """Lazy processor-owned MLX graphs must cross the prefetch boundary: without the producer-side materialization
-    barrier, consumer evaluation raises 'There is no Stream ... in current thread'; label decisions for both opaque
-    routes run on the consumer thread only."""
+    """Without producer-side materialization, consumer eval of lazy MLX graphs raises "no Stream" errors."""
     import threading
 
     import mlx.core as mx
@@ -2421,11 +2389,11 @@ def test_vlm_prefetch_opaque_lazy_mx_processor_paths(monkeypatch):
 
     it = iter(stream(_LifecycleVLMRows(4), prefetch_batches=1))
     batch = next(it)
-    mx.eval(batch["input_ids"], batch["labels"])  # consumer-side evaluation
+    mx.eval(batch["input_ids"], batch["labels"])
     assert np.asarray(batch["input_ids"]).tolist() == [[1, 2, 3, 4, 5]] * 2
     it.close()
 
-    class _PCRows:  # replayable unsized source
+    class _PCRows:
         def __iter__(self):
             return iter([{"prompt": "101", "completion": "102"},
                          {"prompt": "103", "completion": "104"}])
@@ -2443,11 +2411,10 @@ def test_vlm_prefetch_opaque_lazy_mx_processor_paths(monkeypatch):
             _PCRows(), batch_size=1, completion_only_loss=pc_loss)), 2)
         pf_it = iter(stream(_PCRows(), batch_size=1, prefetch_batches=1,
                             completion_only_loss=pc_loss))
-        assert take(pf_it, 2) == sync_seq  # parity incl. label dtypes
+        assert take(pf_it, 2) == sync_seq
         pf_it.close()
     assert label_threads and set(label_threads) == {threading.main_thread()}
 
-    # pc_opaque holds no live tokenizer: finalize works after it is torn down.
     class _PoisonedTokenizer:
         def __getattr__(self, name):
             raise AssertionError(f"finalize dereferenced tokenizer.{name}")
@@ -2463,7 +2430,6 @@ def test_vlm_prefetch_opaque_lazy_mx_processor_paths(monkeypatch):
 
 
 def test_gemma3n_token_type_ownership_survives_module_relocation():
-    """Gemma3n builds token types itself however its module is named."""
     from unsloth_zoo.mlx.utils import _vlm_processor_requests_mm_token_type_ids
 
     def processor(module, name="Gemma3nProcessor"):
@@ -2480,23 +2446,18 @@ def test_gemma3n_token_type_ownership_survives_module_relocation():
     ):
         assert _vlm_processor_requests_mm_token_type_ids(processor(module)) is False
 
-    # Gemma3 proper still asks the processor for the multimodal token types.
     assert _vlm_processor_requests_mm_token_type_ids(
         processor("transformers.models.gemma3.processing_gemma3", "Gemma3Processor")
     ) is True
 
 
-# --- causality: a padding mask must never become the attention mask ---------
-
 
 def _utils_mx():
-    """The mlx the module under test is bound to (a sibling test may shim it)."""
     from unsloth_zoo.mlx import utils
     return utils.mx
 
 
 def _run_loss(model_type, kv_shared=0):
-    """Run the baseline loss and report what the model was handed."""
     from types import SimpleNamespace
     from unsloth_zoo.mlx.utils import make_vlm_baseline_loss_fn
 
@@ -2509,11 +2470,10 @@ def _run_loss(model_type, kv_shared=0):
     class _Model:
         config = SimpleNamespace(model_type=model_type)
 
-        # Declared and never read, exactly as molmo_point declares it.
         def get_input_embeddings(self, input_ids=None, pixel_values=None, mask=None):
             return None
 
-        # Keyword-only required mask in thirteen families; omitting it is a TypeError, so each case sends it.
+        # Thirteen families require a keyword-only mask, so each case sends it.
         def __call__(self, inputs, pixel_values=None, *, mask, cache=None, **kw):
             seen["mask"], seen["cache"] = mask, cache
             return SimpleNamespace(
@@ -2537,14 +2497,13 @@ _MASK_KEEPING_FAMILIES = (
 
 @pytest.mark.parametrize("model_type,keeps", [
     *[(family, True) for family in _MASK_KEEPING_FAMILIES],
-    # mlx-vlm resolves the module case-insensitively, the config keeps its own.
     ("Gemma3", True), ("FALCON-PERCEPTION", True),
     ("qwen2_vl", False),
     ("molmo_point", False),
 ])
 def test_baseline_loss_fn_sends_the_padding_mask_only_where_it_is_read(
         model_type, keeps):
-    # Elsewhere a forwarded padding mask would replace causality and let positions read their own target.
+    # Elsewhere a forwarded padding mask replaces causality, letting positions read their own target.
     seen, batch = _run_loss(model_type)
     assert seen["mask"] is (batch["attention_mask"] if keeps else None)
 
@@ -2552,7 +2511,7 @@ def test_baseline_loss_fn_sends_the_padding_mask_only_where_it_is_read(
 def test_mask_keeping_allowlist_is_exactly_these_families_and_all_their_aliases():
     from unsloth_zoo.mlx.utils import _VLM_FAMILIES_KEEPING_FORWARDED_MASK as listed
     assert set(listed) == set(_MASK_KEEPING_FAMILIES)
-    # Config model_type survives mlx-vlm's remap, so an alias onto a listed module must be listed too.
+    # Config model_type survives mlx-vlm's remap, so aliases of listed modules must be listed too.
     remap = pytest.importorskip("mlx_vlm.utils").MODEL_REMAPPING
     assert not {a for a, t in remap.items() if t in listed and a not in listed}
 
@@ -2562,8 +2521,7 @@ class _NoPadIdTokenizer(_FakeTokenizer):
 
 
 class _LayoutProcessor(_FakeProcessor):
-    """Emits one fixed layout, honouring padding_side only when asked; Instruct checkpoints ship padding_side: left, and
-    deepseek_vl_v2 and the falcon pair always left-pad multimodal rows."""
+    """deepseek_vl_v2 and the falcon pair always left-pad multimodal rows."""
 
     def __init__(self, rows, masks, honours_side=False, tokenizer=None, **extras):
         self.rows, self.masks, self.extras = rows, masks, extras
@@ -2584,7 +2542,6 @@ class _LayoutProcessor(_FakeProcessor):
         return out
 
 
-# One row already flush, one left-padded, so a repair has something to move.
 _RAGGED = ([[101, 10, 200, 11], [0, 0, 101, 200]],
            [[1, 1, 1, 1], [0, 0, 1, 1]])
 _MARKS = np.array([[0, 0, 1, 0], [0, 0, 0, 1]], dtype=np.int32)
@@ -2603,9 +2560,6 @@ def test_collation_delivers_content_then_padding(honours_side):
 
 @pytest.mark.parametrize("key", ["mm_token_type_ids", "images_seq_mask"])
 def test_collation_moves_token_aligned_sidecars_with_their_tokens(key):
-    # gemma4 builds its bidirectional multimodal blocks from
-    # `mm_token_type_ids`, the deepseek pair place image embeddings at
-    # `images_seq_mask` indices; left behind, row 1's mark sits on a pad.
     batch = _finalized_collate(
         [{"text": "a"}] * 2,
         _LayoutProcessor(*_RAGGED, mm_token_type_ids=_MARKS,
@@ -2632,7 +2586,6 @@ def test_collation_leaves_an_unlisted_field_alone(key):
 
 @pytest.mark.parametrize("key", ["position_ids", "rope_deltas"])
 def test_collation_refuses_a_processor_authored_layout_coordinate(key, monkeypatch):
-    # Layout coordinates such as rope_deltas are refused; the pipeline injects it into its own set.
     from unsloth_zoo.mlx import utils
 
     monkeypatch.setattr(utils, "_VLM_WIDTH_GENERATED_KEYS",
@@ -2645,7 +2598,7 @@ def test_collation_refuses_a_processor_authored_layout_coordinate(key, monkeypat
 
 @pytest.mark.parametrize("honours_side", [True, False])
 def test_collation_does_not_require_a_pad_id(honours_side):
-    # falcon_ocr and falcon_perception ship no pad id and pad with 0, so a pad id must not be required.
+    # falcon_ocr and falcon_perception have no pad id and pad with 0, so none may be required.
     batch = _finalized_collate(
         [{"text": "a"}] * 2,
         _LayoutProcessor(*_RAGGED, honours_side=honours_side,
@@ -2654,11 +2607,9 @@ def test_collation_does_not_require_a_pad_id(honours_side):
     assert mask[:, 0].tolist() == [1, 1] and (ids[mask == 0] == 0).all()
 
 
-# --- KV-shared layers borrow their K/V through the cache --------------------
-
 
 def test_baseline_loss_fn_forwards_real_shared_kv_slots():
-    # Shared layers need one real slot per producer; Nones rebuild K/V; a repeated slot reads the last.
+    # Shared layers need one real slot per producer; a repeated slot reads the last.
     from unsloth_zoo.mlx.utils import _SharedKVSlot
 
     seen, _batch = _run_loss("gemma4", kv_shared=20)
@@ -2667,15 +2618,13 @@ def test_baseline_loss_fn_forwards_real_shared_kv_slots():
     assert all(isinstance(c, _SharedKVSlot) for c in caches)
     assert len({id(c) for c in caches}) == 15
     keys, values = object(), object()
-    # The producer stores through `update_and_fetch`, shared layers read `state`.
     assert caches[0].offset == 0 and caches[0].borrow() is None
     assert caches[0].update_and_fetch(keys, values) == (keys, values)
     assert caches[0].state == (keys, values)
 
 
 def test_a_natively_shared_backbone_gets_no_legacy_slots():
-    """mlx-vlm 0.5.0+ shares K/V itself so _fix_gemma4_kv_sharing skips it; the legacy slot list is short by
-    num_kv_shared_layers, so passing it as cache truncates the layer zip and drops the shared tail."""
+    """mlx-vlm 0.5.0+ shares K/V itself; a short legacy slot list as cache would drop the shared tail layers."""
     from types import SimpleNamespace
 
     from unsloth_zoo.mlx.utils import _build_shared_kv_caches
@@ -2687,11 +2636,10 @@ def test_a_natively_shared_backbone_gets_no_legacy_slots():
                                    model_type="gemma4_text"),
             first_kv_shared_layer_idx=layers - shared,
         )
-        if native:                       # the marker mlx-vlm 0.5.0+ exposes
+        if native:
             backbone.previous_kvs = [None] * layers
         return SimpleNamespace(language_model=SimpleNamespace(model=backbone))
 
-    # Native: no slots at all, so `cache` stays unset and every layer runs.
     assert _build_shared_kv_caches(_model(4, 2, native=True)) is None
 
     legacy = _build_shared_kv_caches(_model(4, 2, native=False))
@@ -2701,11 +2649,8 @@ def test_a_natively_shared_backbone_gets_no_legacy_slots():
     assert _build_shared_kv_caches(_model(4, 0, native=True)) is None
 
 
-# --- gemma3n: the ids-path embedding scale a merge leaves off ---------------
-
 
 def _scale_probe(model_type, hidden_size=16):
-    """Middle position carries a merged feature; the others are plain tokens."""
     from types import SimpleNamespace
     from unsloth_zoo.mlx import utils
 
@@ -2728,20 +2673,18 @@ def _scale_probe(model_type, hidden_size=16):
 
 @pytest.mark.parametrize("model_type,scaled", [
     ("gemma3n_text", True),
-    # gemma3_text is compensated in _run_hidden_stack; scaling it here would apply the factor twice.
+    # gemma3_text is compensated in _run_hidden_stack; scaling here would apply the factor twice.
     ("qwen2_vl", False), ("gemma3_text", False), ("gemma4_text", False),
 ])
 def test_embed_scale_lifts_only_gemma3n_plain_tokens(model_type, scaled):
     out, scale = _scale_probe(model_type)
     assert out[0][0] == pytest.approx(scale if scaled else 1.0)
     assert out[2][0] == pytest.approx(scale if scaled else 1.0)
-    # Merged features already carry the scaled magnitude; rescaling inflates.
     assert out[1][0] == pytest.approx(9.0)
 
 
 def _baseline_scale_model(model_type, hidden_size=16):
-    """Models mlx-vlm 0.4.4, whose __call__ re-embeds ids and drops supplied
-    inputs_embeds, losing the sqrt(hidden_size) scale the ids path applies; 0.5.0+ forwards them."""
+    """Mimics mlx-vlm 0.4.4, whose __call__ re-embeds ids and drops supplied inputs_embeds."""
     from types import SimpleNamespace
 
     mx_ = _utils_mx()
@@ -2773,7 +2716,6 @@ def _baseline_scale_model(model_type, hidden_size=16):
 
         def __call__(self, inputs, pixel_values=None, **kwargs):
             seen["outer"] = kwargs
-            # mlx-vlm 0.4.4 re-embeds from ids whatever it is handed; embed here so merged marks the loss merge.
             return self.language_model(
                 inputs, inputs_embeds=_Backbone().embed_tokens(inputs),
             )
@@ -2787,9 +2729,6 @@ def _baseline_scale_model(model_type, hidden_size=16):
 ])
 def test_the_baseline_loss_backend_restores_the_gemma3n_embed_scale(
         model_type, rescaled):
-    """use_cce={True,False} must agree: _vlm_cce_forward merges and rescales itself, but ids on the baseline path
-    skipped the factor, leaving text embeddings ~sqrt(hidden_size) times too small beside merged audio or image
-    features."""
     from unsloth_zoo.mlx.utils import make_vlm_baseline_loss_fn
 
     mx_ = _utils_mx()
@@ -2803,7 +2742,6 @@ def test_the_baseline_loss_backend_restores_the_gemma3n_embed_scale(
     })
 
     if not rescaled:
-        # Other families keep the untouched ids path; the outer model is entered and does the embedding.
         assert "outer" in seen and "merged" not in seen
         assert seen["forwarded"] is not None
         assert np.asarray(seen["forwarded"])[0][0][0] == pytest.approx(1.0)
@@ -2812,7 +2750,6 @@ def test_the_baseline_loss_backend_restores_the_gemma3n_embed_scale(
     assert seen.get("merged"), "the loss backend never merged"
     embeds = seen.get("forwarded")
     assert embeds is not None, "the language model still received bare ids"
-    # mlx-vlm 0.4.4 Model.__call__ drops rescaled embeddings, re-embeds from ids; factor arrives as 1.0.
     assert np.asarray(embeds)[0][0][0] == pytest.approx(scale)
     assert "outer" not in seen, (
         "the rescaled embeddings went through Model.__call__, which drops them "
@@ -2825,7 +2762,6 @@ def test_the_baseline_loss_backend_restores_the_gemma3n_embed_scale(
     ("gemma4_unified", False, False), ("qwen3_vl", True, False),
 ])
 def test_cce_forwards_mm_token_types_where_the_model_does(model_type, call_forwards, forwarded):
-    """CCE loss passes `mm_token_type_ids` only where `Model.__call__` does."""
     from types import SimpleNamespace
     from unsloth_zoo.mlx.utils import _vlm_cce_forward
 
@@ -2866,17 +2802,14 @@ def test_cce_forwards_mm_token_types_where_the_model_does(model_type, call_forwa
         assert seen["ids"] is None
 
 
-# --- paligemma: a prefix-LM mask, not a padding outer product ---------------
-
 
 def test_paligemma_mask_is_bidirectional_on_the_prefix_and_causal_on_the_suffix():
-    """PaliGemma's own mask is an outer product of the padding mask, so with nothing padded the trained suffix reads the tokens after it (not causal)."""
+    """PaliGemma's own mask is a padding outer product, so the trained suffix would read ahead."""
     from unsloth_zoo.mlx.loader import (
         _VLM_MODEL_FIXUPS, _fix_paligemma_multimodal_causal_mask,
         _paligemma_prefix_lm_mask,
     )
 
-    # Loading a VLM has to apply the correction, not just define it.
     assert _fix_paligemma_multimodal_causal_mask in _VLM_MODEL_FIXUPS
 
     mx_ = _utils_mx()
@@ -2894,18 +2827,14 @@ def test_paligemma_mask_is_bidirectional_on_the_prefix_and_causal_on_the_suffix(
     both_real = real[q_idx] & real[kv_idx]
     both_prefix = prefix[q_idx] & prefix[kv_idx]
     ahead = q_idx < kv_idx
-    # The suffix must stay causal: an outer-product mask would make every future position visible.
     assert not m[ahead & ~both_prefix & both_real].any()
-    # The prefix stays bidirectional, which is what PaliGemma is trained for.
     assert m[both_prefix].all()
-    # The past is always visible, so this is a mask and not all-zeros.
     assert m[(q_idx >= kv_idx) & both_real].all()
-    # And the pads are excluded, which the outer product did do and this must too.
     assert not m[~both_real].any()
 
 
 def test_paligemma_mask_is_left_alone_without_token_types():
-    """Model.__call__ forwards no extra kwargs, so on the plain loss path token types never arrive and there is no prefix boundary to derive."""
+    """Model.__call__ forwards no kwargs, so the plain loss path gets no token types."""
     from types import SimpleNamespace
     from unsloth_zoo.mlx.loader import (
         _paligemma_causal_mask_wrapper, _paligemma_replace_mask,
@@ -2934,7 +2863,6 @@ def test_paligemma_mask_is_left_alone_without_token_types():
 
 @pytest.mark.parametrize("has_native_mask", [False, True])
 def test_paligemma_embedder_wrapper_replaces_the_mask_it_wrapped(has_native_mask):
-    """The wrapper is what reaches a loaded model, so it must pass the token types on rather than return upstream's mask untouched."""
     from types import SimpleNamespace
     from unsloth_zoo.mlx.loader import _paligemma_causal_mask_wrapper
 
@@ -2951,14 +2879,12 @@ def test_paligemma_embedder_wrapper_replaces_the_mask_it_wrapped(has_native_mask
                   mx_.ones((1, 4), dtype=mx_.int32),
                   token_type_ids=mx_.array([[0, 0, 1, 1]], dtype=mx_.int32))
     assert "token_type_ids" in seen["kwargs"]
-    # And its all-visible mask does not survive: the suffix cannot read ahead.
     assert got.attention_mask_4d is not outer_product
     assert not np.asarray(got.attention_mask_4d).reshape(4, 4)[2, 3]
 
 
 @pytest.mark.parametrize("has_native_mask", [False, True])
 def test_paligemma_plain_loss_path_also_gets_the_causal_suffix(has_native_mask):
-    """Upstream's call embeds with three fixed arguments and drops the token types, so without threading them the use_cce=False path keeps leaking."""
     from types import SimpleNamespace
     from unsloth_zoo.mlx.loader import (
         _paligemma_call_wrapper, _paligemma_causal_mask_wrapper,
@@ -2977,7 +2903,6 @@ def test_paligemma_plain_loss_path_also_gets_the_causal_suffix(has_native_mask):
         get_input_embeddings = _paligemma_causal_mask_wrapper(upstream_embed)
 
         def __call__(self, input_ids, pixel_values=None, mask=None, **kwargs):
-            # Upstream drops kwargs here, exactly as PaliGemma does.
             seen["mask"] = self.get_input_embeddings(
                 input_ids, pixel_values, mask).attention_mask_4d
             return seen["mask"]
@@ -2993,9 +2918,9 @@ def test_paligemma_plain_loss_path_also_gets_the_causal_suffix(has_native_mask):
 
 
 class _FakePaligemma:
-    """Upstream's __call__ embeds with three fixed arguments, so token types it is given never reach the embedder on their own."""
+    """Upstream's __call__ embeds with three fixed arguments, dropping token types."""
 
-    outer_product = None          # set per test, so identity can be compared
+    outer_product = None
     seen = None
 
     def get_input_embeddings(self, input_ids=None, pixel_values=None, mask=None,
@@ -3013,7 +2938,6 @@ class _FakePaligemma:
 
 
 def test_paligemma_install_puts_both_wrappers_on_the_class():
-    """Removing either assignment leaves its production loss path unfixed, so the install itself must be checked, not just the wrappers."""
     from unsloth_zoo.mlx.loader import _install_paligemma_causal_mask
 
     mx_ = _utils_mx()
@@ -3027,17 +2951,15 @@ def test_paligemma_install_puts_both_wrappers_on_the_class():
     assert _install_paligemma_causal_mask(_Model)
     model, ids = _Model(), mx_.zeros((1, 4), dtype=mx_.int32)
 
-    # The plain path: the call wrapper has to carry the token types across.
     plain = model(ids, None, padding, token_type_ids=token_type_ids)
     assert not np.asarray(plain.attention_mask_4d).reshape(4, 4)[2, 3]
-    # The cross-entropy path: the embedder wrapper receives them itself.
     direct = model.get_input_embeddings(
         ids, None, padding, token_type_ids=token_type_ids).attention_mask_4d
     assert not np.asarray(direct).reshape(4, 4)[2, 3]
 
 
 def test_paligemma_token_types_do_not_cross_between_concurrent_callers():
-    """One model can serve several concurrent callers, so token types must not live on the model, or one caller would read another's batch."""
+    """Token types must not live on the model, or concurrent callers would read each other's batch."""
     import threading
     from unsloth_zoo.mlx.loader import (
         _install_paligemma_causal_mask, _paligemma_pending_token_types,
@@ -3052,7 +2974,7 @@ def test_paligemma_token_types_do_not_cross_between_concurrent_callers():
         seen = {}
 
         def __call__(self, *args, **kwargs):
-            entered.wait(timeout=5)      # both callers inside their own call
+            entered.wait(timeout=5)
             return _FakePaligemma.__call__(self, *args, **kwargs)
 
     assert _install_paligemma_causal_mask(_Model)
@@ -3076,7 +2998,6 @@ def test_paligemma_token_types_do_not_cross_between_concurrent_callers():
 
 
 class _FakeGemmaAudioProcessor(_ConversationalPromptCompletionProcessor):
-    """Gemma-style: one delimited soft-token run per clip."""
     tokenizer = type("_AudioTok", (_FakeTokenizer,), {
         "audio_token": "<audio_soft_token>",
         "_vocab": dict(_FakeTokenizer._vocab, **{"<audio_soft_token>": 300})})()
@@ -3087,7 +3008,6 @@ class _FakeGemmaAudioProcessor(_ConversationalPromptCompletionProcessor):
         self.truncates = truncates
     def apply_chat_template(self, messages, tokenize=False,
                             add_generation_prompt=False):
-        # Real templates emit a placeholder per audio part.
         marked = [dict(m, content=[
             {"type": "text", "text": "<audio>"} if p.get("type") == "audio" else p
             for p in m.get("content", [])
@@ -3108,14 +3028,14 @@ class _FakeGemmaAudioProcessor(_ConversationalPromptCompletionProcessor):
             "attention_mask": np.array(
                 [pad([1] * len(r), 0) for r in rows], np.int32)[:, :cut],
         }
-        if audio:  # equal-length clips; ragged batches are qualification work
+        if audio:
             feats = np.stack([np.asarray(c) for c in audio]).astype(np.float32)
             out["input_features"] = feats
             out["input_features_mask"] = np.ones(feats.shape, dtype=bool)
         return out
 
 
-class _FakeAudioDecoder:  # datasets 4.x: output rate fixed at construction
+class _FakeAudioDecoder:
     def __init__(self, data, sample_rate=16000):
         self._s = type("_D", (), {"data": data, "sample_rate": sample_rate})()
     def get_all_samples(self):
@@ -3146,7 +3066,7 @@ def _qualify(monkeypatch, processor=None, version=None):
 ])
 def test_audio_gate_refuses_unverified_family_or_version(monkeypatch, gate, message):
     from unsloth_zoo.mlx import utils as mlx_utils
-    if gate is None:  # this family, but a version nothing was probed on
+    if gate is None:
         _qualify(monkeypatch, version="0.0.1-never")
     else:
         monkeypatch.setattr(mlx_utils, "_AUDIO_QUALIFIED_FAMILIES", gate)
@@ -3177,7 +3097,6 @@ def _audio_hiding_plan_kwargs(**extra):
 
 
 def test_batch_plan_gates_audio_a_formatter_hides_under_response_masking():
-    """With a response mask the plan filters rows first, formatting there and collating with no formatter, so it needs the same audio gate."""
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
     with pytest.raises((NotImplementedError, ValueError), match="audio"):
@@ -3187,7 +3106,6 @@ def test_batch_plan_gates_audio_a_formatter_hides_under_response_masking():
 
 
 def test_batch_plan_gates_audio_that_a_formatter_would_hide():
-    """The plan formats at construction and collates with no formatter, so the collation gate never sees the audio the user supplied."""
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
     dataset = [
@@ -3206,7 +3124,6 @@ def test_batch_plan_gates_audio_that_a_formatter_would_hide():
         )
 
 
-# Channel-first stereo averages to one mono waveform, never a concatenation of both channels.
 @pytest.mark.parametrize("clip", [_CLIP, _FakeAudioDecoder(_MONO),
                                   _FakeAudioDecoder(_STEREO)],
                          ids=["datasets3_mapping", "datasets4_decoder", "stereo"])
@@ -3216,7 +3133,6 @@ def test_audio_source_forms_reach_the_processor_as_mono(monkeypatch, clip):
     feats = np.asarray(_finalized_collate([row], _FakeGemmaAudioProcessor(),
                                           16, None)["input_features"])
     assert feats.shape == (1, 10) and np.allclose(feats[0], 0.5)
-    # A bare message list must reach extraction; a dict rendering with no audio placeholder is refused.
     bare = _finalized_collate([row["messages"]], _FakeGemmaAudioProcessor(), 16, None)
     assert np.asarray(bare["input_features"]).shape[0] == 1
     with pytest.raises(ValueError, match="0 placeholder run"):
@@ -3234,14 +3150,13 @@ def test_multiple_clips_keep_their_order_and_untyped_parts_count(monkeypatch):
         {"type": "text", "text": "hi"}]}, {"role": "assistant", "content": "ok"}]}
     feats = np.asarray(_finalized_collate([row], _FakeGemmaAudioProcessor(),
                                           32, None)["input_features"])
-    # Clip order must survive extraction, or features pair with the wrong runs.
     assert np.allclose(feats[0], 0.25) and np.allclose(feats[1], 0.75)
 
 
 # over_cap models a processor diverting truncation to its audio extractor.
 @pytest.mark.parametrize("clip,message,max_len", [
     ({"path": "a.wav", "bytes": b""}, "datasets.Audio", 16),
-    (_MONO, "must carry their sampling rate", 16),  # no rate: untrustworthy
+    (_MONO, "must carry their sampling rate", 16),
     ({"array": _MONO, "sampling_rate": 8000}, "8000 Hz", 16),
     (None, "no audio data", 16),
     (_CLIP, "did not apply truncation", 3),
@@ -3255,9 +3170,7 @@ def test_unusable_audio_rows_are_rejected(monkeypatch, clip, message, max_len):
 
 
 def test_an_audio_free_row_over_the_cap_still_collates(monkeypatch):
-    """over_cap refusal is for audio rows; an omni checkpoint resolves its soft token regardless, so without a
-    clip-count guard the cap would refuse text and image training too; rows wider than max_seq_length are planned
-    for, not rejected."""
+    """Without a clip-count guard, an omni checkpoint's soft token would make the cap refuse text rows."""
     processor = _FakeGemmaAudioProcessor()
     _qualify(monkeypatch, processor=processor)
     row = {"messages": [
@@ -3278,14 +3191,12 @@ def test_fixed_budget_families_reject_shortened_runs(monkeypatch):
 
     processor = _Budgeted(truncates=True)
     _qualify(monkeypatch, processor=processor)
-    # Truncation leaves 2 of 3 placeholders, one run survives, so only the budget reveals the clipping.
+    # Truncation leaves one short run per clip, so only the fixed budget reveals the clipping.
     with pytest.raises(ValueError, match="merges 3 per clip"):
         _finalized_collate([_audio_row(_CLIP)], processor, 4, None)
 
 
 def test_a_prompt_completion_combine_cannot_clip_a_fixed_budget_run(monkeypatch):
-    """The combine truncates after the halves are checked, so it can cut a run short; one run per clip still survives,
-    so the budget must reach the post-combine check too."""
     class _Budgeted(_FakeGemmaAudioProcessor):
         audio_seq_length = 3
 
@@ -3298,15 +3209,12 @@ def test_a_prompt_completion_combine_cannot_clip_a_fixed_budget_run(monkeypatch)
 
 
 def test_processors_taking_audio_pairs_are_accommodated(monkeypatch):
-    """Some processors want (samples, rate) pairs and reject add_special_tokens."""
     class _PairsOnly(_FakeGemmaAudioProcessor):
-        """Takes (samples, rate) pairs, no add_special_tokens, like phi4mm; rate comes only from extraction."""
         feature_extractor = None
         seen = {}
 
         def __call__(self, text, audio=None, padding=True, return_tensors="np",
                      truncation=False, max_length=None):
-            # Accepts neither add_special_tokens nor padding_side, like phi4mm.
             self.seen["pairs"] = [isinstance(c, tuple) for c in (audio or [])]
             if audio and not all(self.seen["pairs"]):
                 raise ValueError("too many values to unpack (expected 2)")
@@ -3318,7 +3226,6 @@ def test_processors_taking_audio_pairs_are_accommodated(monkeypatch):
     _qualify(monkeypatch, processor=processor)
     batch = _finalized_collate([_audio_row(_CLIP)], processor, 16, None)
     assert "input_features" in batch
-    # The paired form is retried with the rate extraction verified.
     assert processor.seen["pairs"] == [True] and processor.seen["rates"] == [16000]
     # Prompt/completion also sends padding_side: one-at-a-time recovery fails.
     pc_row = {"prompt": _audio_row(_CLIP)["messages"][:1],
@@ -3330,20 +3237,17 @@ def test_processors_taking_audio_pairs_are_accommodated(monkeypatch):
 
 def test_placeholders_without_features_are_rejected(monkeypatch):
     _qualify(monkeypatch)
-    # Pre-rendered text can keep the placeholder after the clip is gone.
     with pytest.raises(ValueError) as caught:
         _finalized_collate([{"raw": "x"}], _FakeGemmaAudioProcessor(), 16, None,
                            formatting_func=lambda _: {"text": "<audio>hi"})
     message = str(caught.value)
     assert "returned no audio features" in message
-    # The processor is healthy and never saw a clip, so the message has to reach that cause; only the hedge introducing
-    # the checkpoint as an example is pinned, not every blame wording.
+    # Only the hedge naming the checkpoint as an example is pinned, not every blame wording.
     assert "never received" in message
     assert "for instance the checkpoint" in message
 
 
 def test_a_checkpoint_that_drops_its_audio_is_named_as_the_cause(monkeypatch):
-    """An export whose preprocessor config omits its audio half accepts audio and skips it, so the refusal must name the checkpoint, not the dataset."""
     class _Drops(_FakeGemmaAudioProcessor):
         def __call__(self, text, audio=None, max_length=None, **kwargs):
             out = super().__call__(text, audio, max_length, **kwargs)
@@ -3359,9 +3263,8 @@ def test_a_checkpoint_that_drops_its_audio_is_named_as_the_cause(monkeypatch):
     message = str(caught.value)
     assert "preprocessor configuration" in message
     assert "audio feature extractor" in message
-    # Actionable, not just diagnostic.
     assert "train on the text and image parts" in message
-    # One message serves both callers; the other has a healthy processor, so the checkpoint stays introduced as an example.
+    # One message serves both callers, so the checkpoint stays introduced as an example.
     assert "for instance the checkpoint" in message
     assert "never received" in message
 
@@ -3375,7 +3278,6 @@ def test_audio_placeholders_masked_and_mixed_batches_collate(monkeypatch):
         [audio_row, _audio_row(None, text="plain")], processor, 16, None,
         ignore_token_ids=_get_vlm_ignore_token_ids(processor=processor))
     ids, labels = np.asarray(batch["input_ids"]), np.asarray(batch["labels"])
-    # The column feeds only the row carrying the placeholder.
     assert ids.shape[0] == 2 and np.asarray(batch["input_features"]).shape[0] == 1
     assert (ids[1] != 300).all() and (labels[ids == 300] == -100).all()
 
@@ -3393,11 +3295,9 @@ def test_prompt_completion_audio_rides_the_prompt_half(monkeypatch):
     batch, is_pc = _finalized_collate([_PC_AUDIO_ROW], _FakeGemmaAudioProcessor(),
                                       16, None, return_prompt_completion=True)
     assert is_pc and "input_features" in batch
-    # The host combine re-verifies after truncating: here the run is dropped.
     with pytest.raises(ValueError, match="0 placeholder run"):
         _finalized_collate([_PC_AUDIO_ROW], _FakeGemmaAudioProcessor(truncates=True),
                            2, None, return_prompt_completion=True)
-    # Audio may not sit in the completion half, payload or not.
     for part in ({"type": "audio", "audio": _CLIP}, {"type": "audio"}):
         moved = {"prompt": [{"role": "user",
                              "content": [{"type": "text", "text": "q"}]}],
@@ -3408,8 +3308,6 @@ def test_prompt_completion_audio_rides_the_prompt_half(monkeypatch):
 
 
 def test_prompt_completion_refuses_audio_stated_as_spans(monkeypatch):
-    """A span is an absolute coordinate into the half it was measured on, yet the combine joins halves before flushing
-    and truncating, so stated spans would misplace audio."""
     class _Spans(_FakeGemmaAudioProcessor):
         def __call__(self, text, audio=None, max_length=None, **kwargs):
             out = super().__call__(text, audio, max_length, **kwargs)
@@ -3424,7 +3322,6 @@ def test_prompt_completion_refuses_audio_stated_as_spans(monkeypatch):
                        match="spans, which prompt/completion collation can move"):
         _finalized_collate([_PC_AUDIO_ROW], processor, 16, None,
                            return_prompt_completion=True)
-    # Only audio rows are refused; the format itself still works for this family.
     text_only = {"prompt": [{"role": "user", "content": "q"}],
                  "completion": [{"role": "assistant", "content": "a"}]}
     _finalized_collate([text_only], processor, 16, None,
@@ -3439,7 +3336,6 @@ def test_prompt_completion_refuses_audio_stated_as_spans(monkeypatch):
 
 
 def test_the_deferred_combine_carries_the_fixed_budget_too(monkeypatch):
-    """MLX-valued halves defer the combine to the consumer thread, so the fixed budget must survive the carrier too; the count check alone would accept a cut run."""
     import mlx.core as current_mx
     if current_mx is not mx:
         pytest.skip("requires real MLX runtime without mlx_simulation monkeypatch")
@@ -3458,13 +3354,11 @@ def test_the_deferred_combine_carries_the_fixed_budget_too(monkeypatch):
                                    reject_mlx_valued=True,
                                    return_prompt_completion=True)
     assert staged.pc_audio == ([1], [300], 3)
-    # The combine truncates to 4, cutting the run to 2 of 3.
     with pytest.raises(ValueError, match="merges 3 per clip"):
         _finalize_vlm_batch(staged)
 
 
 def test_deferred_prompt_completion_staging_rechecks_audio_runs(monkeypatch):
-    """Production must build the pc_audio carrier and honor it at finalize."""
     import mlx.core as current_mx
     if current_mx is not mx:
         pytest.skip("requires real MLX runtime without mlx_simulation monkeypatch")
@@ -3480,26 +3374,22 @@ def test_deferred_prompt_completion_staging_rechecks_audio_runs(monkeypatch):
     staged, _ = _collate_vlm_batch([_PC_AUDIO_ROW], processor, 2, None,
                                    reject_mlx_valued=True,
                                    return_prompt_completion=True)
-    # MLX-valued halves defer the combine, so the counts must ride pc_audio for the post-combine check on the consumer
-    # thread; this family has no fixed budget, so the third slot is empty.
+    # This family has no fixed budget, so the third pc_audio slot is None.
     assert staged.pc_opaque is not None
     assert staged.pc_audio == ([1], [300], None)
-    # Truncation drops the run; the deferred check must catch it.
     with pytest.raises(ValueError, match="0 placeholder run"):
         _finalize_vlm_batch(staged)
 
 
 def test_audio_merge_compacts_valid_features_per_row():
-    """Padded rows must not spill their tails into the next row's placeholders."""
     import mlx.core as mx_
     from unsloth_zoo.mlx.utils import _compact_audio_features
 
     embeds = mx_.array([[[1.0], [2.0], [9.0]], [[3.0], [4.0], [5.0]]])
     padded = mx_.array([[False, False, True], [False, False, False]])
-    # Row 0 keeps 2 of 3 positions and row 1 keeps 3; compaction takes the valid positions in row order so the merge's running count lines up.
     out = _compact_audio_features(embeds, padded, [2, 3])
     assert out.flatten().tolist() == [1.0, 2.0, 3.0, 4.0, 5.0]
-    # Each row must pair exactly: clip counts [2, 3] against rows [3, 2] sum to five either way, yet everything after the first position is mispaired.
+    # Clip counts [2, 3] against rows [3, 2] still sum to five but are mispaired.
     with pytest.raises(ValueError, match="cannot be paired for this row"):
         _compact_audio_features(embeds, padded, [3, 2])
     with pytest.raises(ValueError, match="cannot be paired for this row"):
@@ -3507,8 +3397,7 @@ def test_audio_merge_compacts_valid_features_per_row():
 
 
 def test_qualified_families_carry_their_probed_requirements():
-    """Gemma 4 floor is 0.6.2: below it mlx-vlm cannot load E2B, whose KV-shared layers ship no k_proj/v_proj/k_norm;
-    mlx-vlm built those regardless until Blaizzy/mlx-vlm 1301."""
+    """gemma4 floor 0.6.2: older mlx-vlm cannot load E2B's KV-shared layers (Blaizzy/mlx-vlm 1301)."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
     versions = mlx_utils._AudioVersions
@@ -3526,28 +3415,19 @@ def test_qualified_families_carry_their_probed_requirements():
 
 
 @pytest.mark.parametrize("installed,admitted", [
-    ("0.4.4", False),        # loads nothing: 60 KV-shared tensors missing
+    ("0.4.4", False),
     ("0.5.0", False),
     ("0.6.0", False),
-    ("0.6.1", False),        # last release before #1301
-    ("0.6.2", True),         # #1301: KV-shared layers stop building k/v proj
+    ("0.6.1", False),
+    ("0.6.2", True),         # 1301: KV-shared layers stop building k/v proj
     ("0.6.3", True),
     ("0.6.4", True),         # double conv transpose, undone by loader.py (PR 879)
-    ("0.6.5", True),         # later compatible final releases follow the floor
-    ("0.6.2.post1", False),  # post-releases and prereleases were not probed
+    ("0.6.5", True),
+    ("0.6.2.post1", False),
     ("0.6.2rc1", False),
 ])
 def test_gemma4_admits_final_releases_from_the_loadable_floor(
         installed, admitted):
-    """The boundary, measured rather than argued.
-
-    Every released row from 0.4.4 to 0.6.4 was run end to end on macos-14
-    against mlx-community/gemma-4-e2b-it-4bit: model load, placeholder counts
-    against what the audio tower returns, and two clips giving two losses.
-    0.6.1 red, 0.6.2 green.
-
-    Later compatible final releases follow the package resolver policy.
-    """
     from unsloth_zoo.mlx import utils as mlx_utils
 
     floor = mlx_utils._AUDIO_QUALIFIED_FAMILIES["gemma4"]
@@ -3555,18 +3435,18 @@ def test_gemma4_admits_final_releases_from_the_loadable_floor(
 
 
 @pytest.mark.parametrize("installed,admitted", [
-    ("0.4.3", False),        # below the probed floor
-    ("0.4.4", True),         # the probed version
+    ("0.4.3", False),
+    ("0.4.4", True),
     ("0.5.0", True),
     ("0.6.4", True),
     ("0.6.5", True),
-    ("99.0.0", True),        # no manually maintained release ceiling
-    ("0.5.0rc1", False),     # prereleases above the floor: never qualified
+    ("99.0.0", True),
+    ("0.5.0rc1", False),
     ("0.4.5.dev0", False),
-    ("0.4.4.post1", False),  # nor post-releases or local builds
+    ("0.4.4.post1", False),
     ("0.6.4.post1", False),
     ("0.4.4+local", False),
-    ("", False),             # unreadable: not evidence of anything
+    ("", False),
     ("not-a-version", False),
 ])
 def test_the_gate_admits_final_releases_at_or_above_its_floor(installed, admitted):
@@ -3588,7 +3468,6 @@ def test_the_gate_admits_final_releases_at_or_above_its_floor(installed, admitte
 ])
 def test_the_gate_itself_honours_the_floor_not_just_the_version_object(
         monkeypatch, installed, allowed):
-    """Drives _check_audio_family_gate, not _AudioVersions.admits, because whether an audio row trains or is refused is decided in the gate."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
     monkeypatch.setattr(mlx_utils, "_AUDIO_MIN_TRANSFORMERS", {})
@@ -3605,8 +3484,7 @@ def test_the_gate_itself_honours_the_floor_not_just_the_version_object(
 
 
 def test_only_a_published_final_release_is_at_or_above_the_floor():
-    """Only final releases qualify: post-releases and local builds are not enforced to match the code, and mlx-vlm has
-    published no prerelease, post-release or local build across 73 releases."""
+    """mlx-vlm publishes only final releases; post and local builds are not enforced to match the code."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
     gemma4 = mlx_utils._AUDIO_QUALIFIED_FAMILIES["gemma4"]
@@ -3614,7 +3492,6 @@ def test_only_a_published_final_release_is_at_or_above_the_floor():
     for unqualified in ("0.6.2.post1", "0.6.2.post2", "0.6.2+local",
                         "0.6.2rc1", "0.6.2.dev0"):
         assert gemma4.admits(unqualified) is False, unqualified
-    # The measured floor stays closed while later compatible finals stay open.
     assert gemma4.admits("0.6.1") is False
     assert gemma4.admits("99.0.0") is True
 
@@ -3661,8 +3538,7 @@ def test_diffusion_gemma_uses_the_generic_unsupported_family_refusal():
 
 def test_the_transformers_floor_refuses_a_prerelease_for_the_right_reason(
         monkeypatch):
-    """Parsing with int() per version part rejected 5.5rc1 and v5.5.0 as unreadable; prereleases stay refused as the
-    older version they sort to, since older transformers expand audio tokens differently."""
+    """Prereleases are refused as older: older transformers expand audio tokens differently."""
     import sys
     import types
 
@@ -3677,24 +3553,20 @@ def test_the_transformers_floor_refuses_a_prerelease_for_the_right_reason(
 
     for spelling in ("5.5.0", "v5.5.0", "5.6.0", "5.5.1"):
         _pin(spelling)
-        mlx_utils._check_audio_transformers_floor("gemma4")  # must not raise
+        mlx_utils._check_audio_transformers_floor("gemma4")
 
-    # Older releases, and prereleases of the floor, are refused as such.
     for spelling in ("4.57.6", "5.4.0", "5.5rc1", "5.5.0.dev0"):
         _pin(spelling)
         with pytest.raises(NotImplementedError, match="was verified on"):
             mlx_utils._check_audio_transformers_floor("gemma4")
 
-    # Only an unreadable version reports that reason now.
     _pin("not-a-version")
     with pytest.raises(NotImplementedError, match="could not be determined"):
         mlx_utils._check_audio_transformers_floor("gemma4")
 
 
 class _Gemma4Extractor:
-    """Gemma 4 framing for mlx-vlm 0.4.4 and 0.5.0, both padding to a multiple of 128 samples; 0.5.0 adds semicausal
-    left-pad and marks a frame valid only if its whole window is real audio. Frame counts and mask sums match; mel
-    values are not modelled."""
+    """Mimics mlx-vlm 0.4.4/0.5.0 Gemma 4 framing (pad to 128 samples); mel values are not modelled."""
     sampling_rate = 16000
     frame_length, hop_length, pad_multiple = 320, 160, 128
 
@@ -3749,7 +3621,7 @@ class Gemma4Processor:  # named as mlx-vlm's, so the family resolves to gemma4
 
 
 class _ForwardsTheHook(Gemma4Processor):
-    """Keeps its own attributes but forwards writes to _compute_audio_num_tokens to the origin; any other attribute name stays an independent copy."""
+    """Forwards only _compute_audio_num_tokens writes to the origin, so the copy is not independent."""
     def __setattr__(self, name, value):
         origin = self.__dict__.get("_origin")
         if origin is not None and name == "_compute_audio_num_tokens":
@@ -3769,11 +3641,11 @@ class _ForwardsTheHook(Gemma4Processor):
 
 
 @pytest.mark.parametrize("samples,reference,floor_044,mask_blind", [
-    # At 5.855 s, ceil(duration / 40 ms) gives 147 like the reference, but 0.4.4 emits 146, so copying the formula predicts a frame never produced.
+    # ceil(duration / 40 ms) gives 147, but 0.4.4 emits 146 frames.
     (93680, 147, 146, 147),
-    # 2.245 s: both extractors emit 56; only the duration rule is over, at 57.
+    # Only the duration rule overcounts here, giving 57.
     (35920, 56, 56, 56),
-    # The reference's trailing frames are all padding at this length, so counting frames instead of the mask gives two, not one.
+    # Trailing frames are all padding, so ignoring the mask gives 2, not 1.
     (769, 1, 1, 2),
 ])
 def test_gemma4_audio_placeholders_track_the_installed_extractor(
@@ -3788,11 +3660,10 @@ def test_gemma4_audio_placeholders_track_the_installed_extractor(
         counts.append(processor._compute_audio_num_tokens(clip, 16000))
     assert counts == [reference, floor_044]
 
-    # mask_blind is what a count ignoring the mask would produce; the cases where it differs from the reference show the mask is load-bearing.
     frames = _Gemma4Extractor(True)([clip])["input_features"].shape[1]
     assert mlx_utils._gemma4_audio_encoder_positions(
         np.ones(frames, dtype=bool)) == mask_blind
-    # With no mask from the extractor the encoder has none either, so every frame counts and gives the same number as the mask-blind count.
+    # With no mask from the extractor, every frame counts, as in the mask-blind count.
     maskless = Gemma4Processor(_Gemma4Extractor(True, emit_mask=False))
     mlx_utils._repair_gemma4_audio_processor(maskless)
     assert maskless._compute_audio_num_tokens(clip, 16000) == mask_blind
@@ -3801,10 +3672,9 @@ def test_gemma4_audio_placeholders_track_the_installed_extractor(
 @pytest.mark.parametrize("order", [(93680, 35920), (35920, 93680)])
 @pytest.mark.parametrize("emit_mask", [True, False])
 def test_padded_audio_batch_masks_each_clip_to_its_own_audio(order, emit_mask):
-    """Batch padding must not hand a short clip frames that are silence."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
-    # Covers the 0.4.4 mask rule being corrected and an extractor reporting no mask: once a batch is padded, padding looks like real audio either way.
+    # Once a batch is padded, padding looks like real audio, with or without an extractor mask.
     extractor = _Gemma4Extractor(False, emit_mask=emit_mask)
     processor = Gemma4Processor(extractor)
     clips = [np.zeros(samples, np.float32) for samples in order]
@@ -3814,24 +3684,21 @@ def test_padded_audio_batch_masks_each_clip_to_its_own_audio(order, emit_mask):
     as_collated = batched.get("input_features_mask")
     features = batched["input_features"]
     if emit_mask:
-        # The short clip keeps two frames of pure padding, and how many it keeps depends on what it was batched against.
+        # The short clip keeps two frames of pure padding, depending on its batch partner.
         assert sorted(int(m.sum()) for m in as_collated) == [225, 584]
 
     corrected = mlx_utils._audio_repaired_processor(processor)
     repaired = mlx_utils._repair_audio_batch(batched, clips, corrected)
     counts = [corrected._compute_audio_num_tokens(clip, 16000) for clip in clips]
     mask = repaired["input_features_mask"]
-    # Checks the kept frames, not just the count: they must be that clip's own at its own offsets, or the encoder reads silence for real audio.
     assert mask.shape == (2, 584) and mask.dtype == np.dtype(bool)
     for row, keep in enumerate(solo):
         assert mask[row][:keep].all() and not mask[row][keep:].any()
-    # Each row's surviving positions match the run written for its clip, and the feature rows those positions index are still present.
     assert [mlx_utils._gemma4_audio_encoder_positions(row)
             for row in mask] == counts
     assert repaired["input_features"] is features
 
-    # The mask is left alone when the processor's count is; a clip list that does not pair with the feature rows, in
-    # either direction, is left alone too, so collation reports the mismatch instead of a plausible mask hiding it.
+    # A clip list not pairing with the feature rows is left alone, so collation reports the mismatch.
     three = [*clips, np.zeros(74000, np.float32)]
     left_alone = [
         mlx_utils._repair_audio_batch(dict(extractor(clips)), clips, processor),
@@ -3844,7 +3711,7 @@ def test_padded_audio_batch_masks_each_clip_to_its_own_audio(order, emit_mask):
                 else untouched["input_features_mask"].tolist()
                 == expected.tolist())
 
-    # A mask that does not cover its features must not be left to broadcast, since no other check compares the two.
+    # No other check compares mask to features, so a short mask must not broadcast.
     if emit_mask:
         for batch_clips in (clips, clips[:1]):
             ragged = dict(extractor(batch_clips))
@@ -3867,14 +3734,13 @@ def test_collation_repairs_the_audio_batch_before_the_model_sees_it():
     )
     assert [int(m.sum()) for m in inputs["input_features_mask"]] == [584, 223]
     assert inputs["input_features"].shape[:2] == (2, 584)
-    # The shared processor is never touched: a corrected count on it would meet an uncorrected mask in other users, concurrently or later.
+    # A corrected count on the shared processor would meet an uncorrected mask in other users.
     assert "_compute_audio_num_tokens" not in vars(processor)
     assert not mlx_utils._audio_count_corrected(processor)
     pickle.loads(pickle.dumps(processor))
 
 
 def test_the_corrected_count_rides_a_copy_and_only_for_its_family(monkeypatch):
-    """The correction must not be observable through the shared processor."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
     monkeypatch.setattr(mlx_utils, "_AUDIO_MIN_TRANSFORMERS", {})
@@ -3891,10 +3757,9 @@ def test_the_corrected_count_rides_a_copy_and_only_for_its_family(monkeypatch):
     assert corrected.feature_extractor is processor.feature_extractor
     assert corrected._compute_audio_num_tokens(
         np.zeros(35920, dtype=np.float32), 16000) == 56
-    # Built on the copy, not installed on the original and moved across.
     assert corrected._compute_audio_num_tokens.args[0] is corrected
 
-    # Same family name so the repair is reached, but not independently copyable: correcting either would correct the caller's own processor.
+    # Not independently copyable: correcting either copy would correct the caller's processor.
     for cls in (type("Gemma4Processor", (Gemma4Processor,),
                      {"__copy__": lambda self: self}),
                 type("Gemma4Processor", (_ForwardsTheHook,), {})):
@@ -3905,12 +3770,10 @@ def test_the_corrected_count_rides_a_copy_and_only_for_its_family(monkeypatch):
             with pytest.raises(NotImplementedError, match="independent object"):
                 mlx_utils._audio_repaired_processor(shared)
             assert not mlx_utils._audio_count_corrected(shared)
-            # Refusing must leave the processor exactly as it was: its own attributes kept, and nothing set where it had been inheriting.
             if own is not None:
                 assert shared._compute_audio_num_tokens is own
             else:
                 assert "_compute_audio_num_tokens" not in vars(shared)
-    # The gate only decides support and changes nothing on the original, so a concurrent user cannot pick up half the correction.
     assert "_compute_audio_num_tokens" not in vars(processor)
     assert not mlx_utils._audio_count_corrected(processor)
 
@@ -3920,7 +3783,6 @@ def test_the_corrected_count_rides_a_copy_and_only_for_its_family(monkeypatch):
 
 
 def test_gemma4_repair_refuses_a_processor_it_cannot_correct():
-    """A renamed hook would silently restore the defect the gate says is fixed."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
     renamed = type("_Renamed", (), {})()
@@ -3935,21 +3797,19 @@ def test_gemma4_repair_refuses_a_processor_it_cannot_correct():
 
 
 def test_the_merge_correction_follows_the_family_not_its_spelling():
-    """mlx-vlm lowercases model_type when selecting the module, so any spelling loads the same family; an exact match would silently skip the merge correction."""
+    """mlx-vlm lowercases model_type, so any casing loads the same family."""
     from unsloth_zoo.mlx.utils import audio_merge_patch_needed
 
-    # Checks every casing of gemma4, not a sample: a short list could pass by matching those exact strings, the defect this guards against.
+    # Every casing, since a short list could pass by exact string matching.
     import itertools
     for chars in itertools.product(*({c.lower(), c.upper()} for c in "gemma4")):
         spelling = "".join(chars)
         assert audio_merge_patch_needed({"model_type": spelling}), spelling
-    # Families whose merge is already per row must still be left alone.
     for other in ("gemma3n", "phi4mm", "minicpmo", None):
         assert not audio_merge_patch_needed({"model_type": other}), other
 
 
 def test_audio_merge_patch_is_held_and_restored_exactly():
-    """Overlapping runs share the correction; the last one puts it back."""
     from unsloth_zoo.mlx.utils import (
         install_audio_merge_patch, remove_audio_merge_patch,
     )
@@ -3961,14 +3821,13 @@ def test_audio_merge_patch_is_held_and_restored_exactly():
     model = _Model()
     original = model.get_input_embeddings
     assert install_audio_merge_patch(model, 1) is True
-    assert install_audio_merge_patch(model, 1) is True    # second holder
-    assert remove_audio_merge_patch(model) is False       # first release
+    assert install_audio_merge_patch(model, 1) is True
+    assert remove_audio_merge_patch(model) is False
     assert model.get_input_embeddings.__name__ == "patched"
-    assert remove_audio_merge_patch(model) is True        # last release
+    assert remove_audio_merge_patch(model) is True
     assert model.get_input_embeddings() == original()
     assert remove_audio_merge_patch(model) is False
 
-    # Someone else's instance-level wrapper must survive.
     model.get_input_embeddings = lambda *a, **k: "instance wrapper"
     install_audio_merge_patch(model, 1)
     remove_audio_merge_patch(model)
@@ -3976,8 +3835,7 @@ def test_audio_merge_patch_is_held_and_restored_exactly():
 
 
 def test_concurrent_installs_take_one_wrapper_and_one_hold_each():
-    """The hold count read-decide-write is not atomic under the GIL: unlocked installs can both read zero, both wrap,
-    and leave the count at one, so the first finisher restores the embedder under the other."""
+    """Unlocked installs could both read zero and both wrap, leaving the hold count at one."""
     import threading
 
     from unsloth_zoo.mlx.utils import (
@@ -4007,11 +3865,8 @@ def test_concurrent_installs_take_one_wrapper_and_one_hold_each():
     assert granted == [True] * workers, "every caller must be told it holds"
     assert getattr(model, _AUDIO_MERGE_HOLDERS) == workers
     assert model.get_input_embeddings.__name__ == "patched", "exactly one wrapper"
-    # This alone does not prove serialization: the assertions above hold by luck even unlocked, as the read and write
-    # are adjacent and the GIL rarely switches; the regression guard is the test below, which checks the lock is
-    # entered.
+    # Passes by luck even unlocked; the lock-entry test below is the real regression guard.
 
-    # And the correction survives until the last release, not the first.
     for _ in range(workers - 1):
         assert remove_audio_merge_patch(model) is False
         assert model.get_input_embeddings.__name__ == "patched"
@@ -4020,7 +3875,6 @@ def test_concurrent_installs_take_one_wrapper_and_one_hold_each():
 
 
 def test_the_hold_count_is_only_touched_under_the_lock(monkeypatch):
-    """Counts lock acquisitions to assert the read/decide/write runs under the lock, which the threaded test cannot show; dropping the with leaves the count at zero."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
     acquired = []
@@ -4054,8 +3908,6 @@ def test_the_hold_count_is_only_touched_under_the_lock(monkeypatch):
 
 
 def test_the_wrapper_swap_happens_inside_the_critical_section(monkeypatch):
-    """Capture, install and restore must all sit inside the lock, or an installer can capture the outgoing wrapper and
-    the remover overwrites it; checked by comparing get_input_embeddings at lock entry and exit."""
     import threading
 
     from unsloth_zoo.mlx import utils as mlx_utils
@@ -4102,7 +3954,6 @@ def test_the_wrapper_swap_happens_inside_the_critical_section(monkeypatch):
 
 
 def test_patched_audio_merge_places_each_row_own_features():
-    """The correction must actually re-pair features, not just wrap the call."""
     import mlx.core as current_mx
     if current_mx is not mx:
         pytest.skip("requires real MLX runtime without mlx_simulation monkeypatch")
@@ -4115,7 +3966,6 @@ def test_patched_audio_merge_places_each_row_own_features():
 
     class _Tower:
         def __call__(self, features, padding):
-            # Row 0 has one valid frame, row 1 two; the tail is what leaks.
             return features, mx_.array([[False, True], [False, False]])
 
     class _Model:
@@ -4129,24 +3979,21 @@ def test_patched_audio_merge_places_each_row_own_features():
     model = _Model()
     install_audio_merge_patch(model, token)
     try:
-        # Row 0 wants 1 placeholder, row 1 wants 2.
         features = mx_.array([[[1.0], [99.0]], [[2.0], [3.0]]], dtype=mx_.float32)
         ids = mx_.array([[token, 0], [token, token]])
         out = model.get_input_embeddings(
             input_ids=ids, input_features=features,
             input_features_mask=mx_.array([[True, False], [True, True]]),
         )
-        # 99.0 is padding: it must not appear; row 1 keeps its own values.
+        # 99.0 is padding and must not appear.
         assert out.flatten().tolist() == [1.0, 0.0, 2.0, 3.0]
-        # Merging must not widen the LM input dtype.
         assert out.dtype == mx_.bfloat16
     finally:
         remove_audio_merge_patch(model)
 
 
 def test_phi4mm_token_ids_fall_back_to_the_mlx_vlm_defaults():
-    """Phi-4-multimodal's config.json declares neither token index, and training passes the checkpoint mapping, so the
-    ids are resolved from mlx-vlm's dataclass defaults."""
+    """Phi-4-multimodal's config.json declares neither token index; ids come from mlx-vlm's defaults."""
     from unsloth_zoo.mlx.utils import _phi4mm_token_ids
 
     config_cls = pytest.importorskip("mlx_vlm.models.phi4mm.config").ModelConfig
@@ -4154,12 +4001,10 @@ def test_phi4mm_token_ids_fall_back_to_the_mlx_vlm_defaults():
     expected = (int(fields["image_token_index"].default),
                 int(fields["audio_token_index"].default))
 
-    # The real checkpoint's shape: model_type present, neither index declared.
     assert _phi4mm_token_ids({"model_type": "phi4mm"}) == expected
     assert _phi4mm_token_ids(
         {"image_token_index": -7, "audio_token_index": 11}
     ) == (-7, 11)
-    # Only the missing index falls back when one is present and one absent, so neither explicit value is overwritten by the other's gap.
     assert _phi4mm_token_ids({"image_token_index": -7}) == (-7, expected[1])
     assert _phi4mm_token_ids({"audio_token_index": 11}) == (expected[0], 11)
 
@@ -4211,9 +4056,8 @@ def test_phi4mm_switches_to_its_speech_weights_under_lora_adapters():
     model._speech_lora_b = {key: mx.ones((2, 1)) for key in keys}
     model._speech_lora_scale, model._active_lora = 2.0, "vision"
     model.set_modality(has_audio=True)
-    # A fresh adapter adds nothing, so either linear computes with base + scale * B @ A = 3 everywhere.
+    # A fresh adapter adds nothing, so base + scale * B @ A = 3 everywhere.
     assert [layer(mx.ones((1, 2))).tolist() for layer in model.layers] == [[[6.0, 6.0]]] * 2
-    # A row of text alone switches back to the base weights, as the reference model's does.
     model.language_model = SimpleNamespace(model=SimpleNamespace(embed_tokens=lambda ids: mx.zeros((1, 2, 2))))
     model.get_input_embeddings(mx.array([[1, 2]]))
     assert [layer(mx.ones((1, 2))).tolist() for layer in model.layers] == [[[2.0, 2.0]]] * 2
@@ -4244,11 +4088,10 @@ def test_phi4mm_full_finetuning_keeps_one_set_of_decoder_weights(full_finetuning
     model._active_lora, model._unsloth_full_finetuning = "vision", full_finetuning
     model.language_model = SimpleNamespace(model=SimpleNamespace(embed_tokens=lambda ids: mx.zeros((1, 2, 2))))
     _finish_load(model, None)
-    # What training changed, then a row of text alone.
     model.layers[1].weight = model.layers[1].weight + 1
     model.get_input_embeddings(mx.array([[1, 2]]))
     outputs = [layer(mx.ones((1, 2))).tolist() for layer in model.layers]
-    # Base 1 with both adapters merged (+1, +2) is 4 everywhere; swapping sets the base 1 back.
+    # Base 1 with both adapters merged (+1, +2) is 4; swapping restores base 1.
     assert outputs == ([[[8.0, 8.0]], [[10.0, 10.0]]] if full_finetuning else [[[2.0, 2.0]]] * 2)
 
 
@@ -4268,7 +4111,7 @@ def test_phi4mm_weight_swaps_keep_the_requested_dtype(full_finetuning):
         _set_weight_by_key, get_input_embeddings = phi4mm._set_weight_by_key, phi4mm.get_input_embeddings
 
     model = Decoder()
-    # The loader has cast the decoder to float32; the copies the sanitizer kept are the checkpoint's bfloat16.
+    # The loader casts the decoder to float32; the sanitizer's copies stay bfloat16.
     model.layers = [nn.Linear(2, 2, bias=False)]
     model.layers[0].weight = mx.ones((2, 2), dtype=mx.float32)
     key = "layers.0.weight"
@@ -4306,7 +4149,7 @@ def test_phi4mm_weight_swaps_run_on_a_thread_other_than_the_loader():
     key = "layers.0.weight"
 
     def load():
-        # The tables a checkpoint load leaves lazy on the loading thread's stream.
+        # Lazy on the loading thread's stream, as a checkpoint load leaves them.
         model.layers[0].weight = mx.ones((2, 2), dtype=mx.float32)
         model._base_weights = {key: mx.ones((2, 2), dtype=mx.bfloat16) * 1}
         model._speech_lora_a, model._speech_lora_b = {key: mx.ones((1, 2), dtype=mx.bfloat16) * 1}, {key: mx.ones((2, 1), dtype=mx.bfloat16) * 1}
@@ -4354,7 +4197,7 @@ def test_phi4mm_keeps_a_merged_decision_adapter_across_its_weight_swaps(tmp_path
     def layer():
         return model.language_model.model.layers[0](mx.ones((1, 2))).tolist()
 
-    # Base 1, vision +1, adapter +5: a row of text runs on base and adapter, an image adds the vision weights back.
+    # Base 1, vision +1, adapter +5: text uses base and adapter; an image adds vision back.
     assert layer() == [[14.0, 14.0]]
     model.get_input_embeddings(mx.array([[1, 2]]))
     assert layer() == [[12.0, 12.0]]
@@ -4363,8 +4206,6 @@ def test_phi4mm_keeps_a_merged_decision_adapter_across_its_weight_swaps(tmp_path
 
 
 def test_compile_preparation_finds_phi4mm_positions_without_token_indices():
-    """Guards the compile-preparation branch: the checkpoint mapping declares neither index and int(None) raised before
-    the first step; positions must land on the real marker ids."""
     from unsloth_zoo.mlx.utils import _prepare_vlm_batch_for_compile
 
     config_cls = pytest.importorskip("mlx_vlm.models.phi4mm.config").ModelConfig
@@ -4378,15 +4219,13 @@ def test_compile_preparation_finds_phi4mm_positions_without_token_indices():
             "attention_mask": mx.array([[1] * len(ids)], dtype=mx.int32),
         }, config)
 
-    # The real checkpoint's config.json shape: model_type only.
     prepared = _prepared({"model_type": "phi4mm"}, [7, image_id, 8, audio_id, 9])
     assert prepared["image_token_positions"] == ((1,),)
     assert prepared["audio_token_spans"] == (((3, 4),),)
-    # Markers are also resolved a second time to rewrite the ids; a pair corrupted only there would leave the metadata above intact.
+    # Markers are resolved again to rewrite ids, which the metadata above would not reveal.
     assert np.asarray(prepared["input_ids"]).tolist() == [
         [7, image_id, 8, audio_id, 9]
     ]
-    # An explicit config must win at the call site and in both resolutions, not only in the helper; ignoring it in the rewrite restores the defaults.
     declared = _prepared({"model_type": "phi4mm", "image_token_index": 7,
                           "audio_token_index": 9}, [7, image_id, 8, audio_id, 9])
     assert declared["image_token_positions"] == ((0,),)
@@ -4430,18 +4269,16 @@ def _prepared_positions(model_type):
 
 
 def test_qwen_mrope_families_get_pipeline_built_position_ids():
-    """Without pipeline-built position ids the decoder falls back to mlx-vlm's get_rope_index, which calls .item() on grid entries given as plain ints."""
+    """Without them, mlx-vlm's get_rope_index calls .item() on plain-int grid entries."""
     for model_type in ("qwen2_vl", "qwen3_vl", "qwen3_5", "qwen4_exp"):
         prepared = _prepared_positions(model_type)
         assert prepared["_unsloth_collated_position_ids"] is True, model_type
         assert np.asarray(prepared["position_ids"]).shape == (3, 1, 6), model_type
 
-    # GLM-5.x reaches its vision grid directly instead, so it must not be here.
     assert "position_ids" not in _prepared_positions("glm5_next")
 
 
 def test_qwen3_omni_pipeline_positions_equal_its_upstream_rope_index():
-    """qwen3_omni_moe has no builder of its own, so the qwen builder must reproduce upstream rope index across rows, several images and right padding."""
     from types import SimpleNamespace
 
     arch = "qwen3_omni_moe"
@@ -4474,7 +4311,6 @@ def test_qwen3_omni_pipeline_positions_equal_its_upstream_rope_index():
 
 @pytest.mark.parametrize("arch", ["glm4v", "glm4v_moe"])
 def test_glm4v_pipeline_positions_equal_its_upstream_rope_index(arch):
-    """glm4v has no builder of its own, so the qwen builder must reproduce upstream rope index across rows, several images and right padding."""
     from types import SimpleNamespace
 
     language = pytest.importorskip(f"mlx_vlm.models.{arch}.language")
@@ -4503,7 +4339,6 @@ def test_glm4v_pipeline_positions_equal_its_upstream_rope_index(arch):
 
 
 def test_glm_ocr_pipeline_positions_cover_every_image_in_a_row():
-    """Every image in a row gets its own grid, not just the first."""
     from unsloth_zoo.mlx.utils import _vlm_positions_for_compile
 
     start, end, image = 59256, 59257, 59280
@@ -4532,11 +4367,9 @@ def test_glm_ocr_pipeline_positions_cover_every_image_in_a_row():
         np.testing.assert_array_equal(built[:, row, :len(rows[row])], positions)
 
 
-# --- audio alignment from stated spans, for families whose run carries no id ---
-
 
 def _bounds_inputs(bounds, width=8, rows=1, features=1):
-    """MiniCPM-o-shaped output with audio_bounds spans, not identifiable runs; ids are one repeated token, so tests needing ordinary text overwrite them."""
+    """ids are one repeated token, so tests needing ordinary text must overwrite them."""
     return {
         "input_ids": np.zeros((rows, width), dtype=np.int32),
         "attention_mask": np.ones((rows, width), dtype=np.int32),
@@ -4546,7 +4379,6 @@ def _bounds_inputs(bounds, width=8, rows=1, features=1):
 
 
 def test_the_delimiters_around_an_audio_run_are_not_targets():
-    """A stated span covers only the run interior, so the processor's delimiters around it would otherwise stay supervised, since they are generated the same way."""
     from unsloth_zoo.mlx.utils import _get_vlm_ignore_token_ids
 
     class _Delimited(_FakeProcessor):
@@ -4563,8 +4395,6 @@ def test_nemotron_declares_its_sampling_rate_on_the_processor():
 
 
 def test_a_bare_message_list_row_is_scanned_for_audio(monkeypatch):
-    """A message-list row is a supported shape and must be scanned before the formatter, or a formatting_func that drops
-    clips leaves the family gate nothing to refuse."""
     from unsloth_zoo.mlx.utils import (
         _format_vlm_row_gating_audio, _raw_row_has_audio,
     )
@@ -4592,7 +4422,6 @@ def test_a_bare_message_list_row_is_scanned_for_audio(monkeypatch):
 
 
 def test_a_row_that_is_one_message_dict_is_scanned_for_audio(monkeypatch):
-    """A single role/content message dict is a supported row too; a `candidate is item` guard dropped it unscanned, so the audio gate never ran."""
     from unsloth_zoo.mlx.utils import (
         _format_vlm_row_gating_audio, _normalize_vlm_messages,
         _raw_row_has_audio,
@@ -4622,8 +4451,7 @@ def test_a_row_that_is_one_message_dict_is_scanned_for_audio(monkeypatch):
 
 
 def test_gemma4_audio_delimiters_are_not_targets():
-    """Gemma 4 spells audio delimiters boa/eoa, not audio_start/audio_end, wrapping each clip (boa_token_id,
-    eoa_token_id in gemma4/config.py); without them they stay supervised."""
+    """Gemma 4 names its audio delimiters boa/eoa, not audio_start/audio_end."""
     from unsloth_zoo.mlx.utils import _get_vlm_ignore_token_ids
 
     class _Gemma4(_FakeProcessor):
@@ -4637,7 +4465,6 @@ def test_gemma4_audio_delimiters_are_not_targets():
     by_token = set(_get_vlm_ignore_token_ids(processor=_Gemma4()))
     assert {256000, 258883} <= by_token, "resolved from the tokenizer attributes"
 
-    # And from the checkpoint config, which is where gemma4 actually declares them.
     by_config = set(_get_vlm_ignore_token_ids(
         processor=_FakeProcessor(),
         config={"boa_token_id": 256000, "eoa_token_id": 258883},
@@ -4646,21 +4473,18 @@ def test_gemma4_audio_delimiters_are_not_targets():
 
 
 def test_an_audio_part_canonicalizes_whichever_alias_it_uses(monkeypatch):
-    """Audio parts are canonicalized to type 'audio'; untyped aliases skip the family gate and extractor, and explicit ones reach them but render no placeholder."""
     from unsloth_zoo.mlx.utils import (
         _extract_vlm_audio, _normalize_vlm_messages, _raw_row_has_audio,
     )
 
     processor = _FakeGemmaAudioProcessor()
     _qualify(monkeypatch, processor=processor)
-    # Uses a ramp rather than the shared constant clip, so a clip substituted for the caller's cannot coincide with it.
+    # A ramp, so a clip substituted for the caller's cannot coincide with it.
     ramp = {"array": np.linspace(-0.5, 0.5, 16, dtype=np.float32),
             "sampling_rate": 16000}
     text = {"type": "text", "text": "hi"}
     for alias in ("audio", "audio_url", "input_audio"):
         for part in ({alias: ramp}, {"type": alias, alias: ramp}):
-            # Clips at the first, an interior and the last position on both axes (entry within a message, message within
-            # the conversation); two-clip layouts catch partial, tied or early-stopping walks.
             for content in ([[dict(part), text]],
                             [[text, dict(part)]],
                             [[text, dict(part), text]],
@@ -4674,8 +4498,6 @@ def test_an_audio_part_canonicalizes_whichever_alias_it_uses(monkeypatch):
                 row = {"messages": [{"role": "user", "content": entries}
                                     for entries in content]}
                 messages = _normalize_vlm_messages(row["messages"])
-                # Normalization retypes in place: the conversation keeps its shape and every clip keeps its coordinates,
-                # so a pass that relocated or dropped one fails here.
                 at = [(index, position)
                       for index, entries in enumerate(content)
                       for position, entry in enumerate(entries) if alias in entry]
@@ -4686,11 +4508,10 @@ def test_an_audio_part_canonicalizes_whichever_alias_it_uses(monkeypatch):
                         for position, entry in enumerate(message["content"])
                         if alias in entry] == at, (part, content)
                 for index, position in at:
-                    # The type must be audio, not the alias: Gemma 3n's template renders a placeholder for that spelling alone.
+                    # Gemma 3n's template renders a placeholder for type "audio" alone, not for the alias.
                     assert messages[index]["content"][position]["type"] == \
                         "audio", (part, content)
                 assert _raw_row_has_audio(row) is True, (part, content)
-                # The caller's own clips still reach the extractor, which reads the payload from the key the caller used.
                 clips = _extract_vlm_audio(row, messages, processor)
                 assert len(clips) == len(at), (part, content)
                 for clip in clips:
@@ -4703,10 +4524,9 @@ def test_an_audio_part_canonicalizes_whichever_alias_it_uses(monkeypatch):
 
 
 def test_a_fixed_budget_row_cannot_hide_a_short_run_behind_a_long_one():
-    """Runs of wrong lengths can still total correctly and start once per clip, so the total cannot replace per-run checks; a clip then spills into the next run."""
     from unsloth_zoo.mlx.utils import _assert_audio_runs_intact_ids
 
-    # Runs of 3, 2 and 4 pass the total and run-count checks; the aligned row comes first so a check reading only row 0 cannot pass.
+    # The aligned row comes first so a check reading only row 0 cannot pass.
     ids = np.array([[1, 7, 7, 7, 1, 7, 7, 7, 1, 7, 7, 7, 1],
                     [1, 7, 7, 7, 1, 7, 7, 1, 7, 7, 7, 7, 1]])
     with pytest.raises(ValueError,
@@ -4714,8 +4534,6 @@ def test_a_fixed_budget_row_cannot_hide_a_short_run_behind_a_long_one():
         _assert_audio_runs_intact_ids(
             ids, np.ones_like(ids), [3, 3], [7], None, budget=3)
 
-    # One wrong run in each position catches skipped positions; case four puts bad runs past a three-run prefix, which
-    # prefix-only checks would clear; the uniformly wrong last case would pass a check comparing runs to each other.
     for lengths in ([2, 3, 3], [3, 2, 3], [3, 3, 2], [3, 3, 3, 2, 4], [4, 4]):
         row = [1]
         for length in lengths:
@@ -4740,14 +4558,13 @@ def test_audio_bounds_are_read_per_row():
 
 
 @pytest.mark.parametrize("bounds, counts, message", [
-    ([[[1, 5]]], [2], "none may be dropped by truncation"),   # a clip lost its run
-    ([[[1, 3], [4, 6]]], [1], "no extra may be added"),       # one clip, two spans
-    ([[[3, 3]]], [1], "does not run forwards"),          # a run with no positions
-    ([[[5, 3]]], [1], "does not run forwards"),          # ends before it starts
-    ([[[1, 99]]], [1], "outside its 8 position"),        # truncation cut the run
+    ([[[1, 5]]], [2], "none may be dropped by truncation"),
+    ([[[1, 3], [4, 6]]], [1], "no extra may be added"),
+    ([[[3, 3]]], [1], "does not run forwards"),
+    ([[[5, 3]]], [1], "does not run forwards"),
+    ([[[1, 99]]], [1], "outside its 8 position"),
     # A negative start slices empty, which reads as "every position attended".
     ([[[-1, 3]]], [1], "outside its 8 position"),
-    # The mismatch is on row 1: a check reading only the first row misses it.
     ([[[1, 3]], [[1, 3]]], [1, 2], "row 1 carries 2 audio clip"),
 ])
 def test_audio_bounds_reject_a_batch_that_cannot_be_aligned(bounds, counts, message):
@@ -4761,7 +4578,6 @@ def test_audio_bounds_reject_a_batch_that_cannot_be_aligned(bounds, counts, mess
 
 
 def test_the_projection_after_the_audio_tower_is_frozen_too():
-    """Freezing only the encoder leaves its projection into the language model trainable, pulling it into the optimizer; families name that layer differently."""
     from unsloth_zoo.mlx.utils import freeze_audio_modules
 
     class _Module:
@@ -4805,10 +4621,8 @@ def test_connectors_between_a_tower_and_the_decoder_are_not_quantized():
     predicate = mlx_loader._compose_mlx_quant_predicate(object(), mlx_loader._MLXQuantizationSpec(), is_vlm=True)
     kept = ("resampler.attn.q_proj", "audio_projection_layer.linear1", "resampler_model.mlp", "mlp1.layers.1", "mlp1.3", "model.mlp1.1")
     assert [path for path in kept if predicate(path, object())] == []
-    # Whole path components only: a decoder layer whose name merely contains one is still quantized.
     quantized = ("language_model.model.layers.0.mlp.down_proj", "language_model.model.layers.0.mlp1x.proj", "language_model.upsampler.proj")
     assert all(predicate(path, object()) for path in quantized)
-    # A text model's own layers of the same names are still quantized.
     text = mlx_loader._compose_mlx_quant_predicate(object(), mlx_loader._MLXQuantizationSpec(), is_vlm=False)
     assert all(text(path, object()) for path in kept)
 
@@ -4858,7 +4672,7 @@ def test_a_quantizing_load_skips_whatever_sits_beside_the_text_decoder():
     class _Nested(nn.Module):
         language_model = property(lambda self: self.thinker.language_model)
 
-    # A decoder may hold layers named like a connector or a speech module (Gemma's `per_layer_projection`).
+    # A decoder may hold layers named like a connector or speech module (per_layer_projection).
     decoder = _module_tree(per_layer_projection=linear(), image_proj=linear(), tts=linear(), layers=[_module_tree(q_proj=linear())])
     model = _module_tree(
         _Nested,
@@ -4875,15 +4689,14 @@ def test_a_quantizing_load_skips_whatever_sits_beside_the_text_decoder():
         return {path for path, module in model.named_modules() if hasattr(module, "to_quantized") and predicate(path, module)}
 
     inside = {f"thinker.language_model.{leaf}" for leaf in ("per_layer_projection", "image_proj", "tts", "layers.0.q_proj")}
-    # Speech generators are quantized like the decoder, wherever they sit; mlx-vlm keeps the code predictor dense.
+    # mlx-vlm keeps the code predictor dense; other speech generators are quantized.
     assert quantized(model) == inside | {"talker.text_projection", "wrapper.tts.head"}
-    # Naming a module beside the decoder does not bring it back.
     assert quantized(model, mlx_loader._MLXQuantizationSpec(quantize_modules=("image_proj",))) == {"thinker.language_model.image_proj"}
     assert "image_proj.linear1" in quantized(model, is_vlm=False)
     predicate =mlx_loader._compose_mlx_quant_predicate(model, mlx_loader._MLXQuantizationSpec(), is_vlm=True)
     assert predicate("thinker.language_model.layers.0.q_proj", linear())
 
-    # Without a decoder of its own to go by (Molmo Point), only names are skipped.
+    # Without a separate decoder (Molmo Point), only names are skipped.
     class _Flat(nn.Module):
         language_model = property(lambda self: self)
 
@@ -4912,7 +4725,6 @@ def test_qwen3_omni_audio_output_modules_are_frozen():
 
 
 def test_every_owner_of_an_audio_name_is_frozen_not_just_the_first():
-    """Stopping at the first owner left a distinct nested tower trainable."""
     from unsloth_zoo.mlx.utils import freeze_audio_modules
 
     outer, nested = _FrozenAudioModule(), _FrozenAudioModule()
@@ -4926,7 +4738,6 @@ def test_every_owner_of_an_audio_name_is_frozen_not_just_the_first():
 
 
 def test_a_module_shared_by_two_owners_is_frozen_once():
-    """Identity dedupe: an alias must not be reported as a second module."""
     from unsloth_zoo.mlx.utils import freeze_audio_modules
 
     shared = _FrozenAudioModule()
@@ -4970,7 +4781,7 @@ def test_a_loaded_model_freezes_modules_built_without_init():
 
 
 def test_nemotron_floor_clears_the_unconditional_sound_conv_sanitize():
-    """Below 0.6.10, sanitize_audio_weights double-transposes a pre-converted sound conv ((128,3,3,1) -> (128,3,1,3)) so the checkpoint cannot load."""
+    """Below 0.6.10, sanitize_audio_weights double-transposes a pre-converted sound conv."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
     floor = mlx_utils._AUDIO_QUALIFIED_FAMILIES["nemotron_h_nano_omni"]
@@ -4980,7 +4791,6 @@ def test_nemotron_floor_clears_the_unconditional_sound_conv_sanitize():
 
 
 def test_a_turn_without_content_is_returned_untouched():
-    """A message dict without a content key must come back unchanged; indexing it raised KeyError, unlike every other shape check in this helper."""
     from unsloth_zoo.mlx.loader import _normalize_qwen3_omni_counted_message
 
     for message in ({"role": "user"}, {"role": "assistant", "content": None}):
@@ -4988,7 +4798,6 @@ def test_a_turn_without_content_is_returned_untouched():
 
 
 def test_stated_spans_refuse_the_left_padding_repair():
-    """The left-padding repair moves tokens but re-derives nothing, so stated spans keep stale positions and misplace audio; no later check would catch it."""
     from unsloth_zoo.mlx.utils import _right_pad_vlm_rows
 
     left_padded = _bounds_inputs([[[4, 6]]], width=8)
@@ -4996,32 +4805,28 @@ def test_stated_spans_refuse_the_left_padding_repair():
     with pytest.raises(ValueError, match=r"row\(s\) \[0\] content-first"):
         _right_pad_vlm_rows(left_padded, _FakeProcessor())
 
-    # Interior padding moves tokens just as leading padding does, so the refusal covers it and must not call the layout merely left-padded.
     interior = _bounds_inputs([[[5, 7]]], width=8)
     interior["attention_mask"] = np.array([[1, 1, 0, 0, 1, 1, 1, 1]], np.int32)
     with pytest.raises(ValueError, match=r"row\(s\) \[0\] content-first"):
         _right_pad_vlm_rows(interior, _FakeProcessor())
 
-    # Already content-first: the repair is a no-op and must not refuse.
     right_padded = _bounds_inputs([[[1, 3]]], width=8)
     right_padded["attention_mask"] = np.array([[1, 1, 1, 1, 1, 1, 0, 0]], np.int32)
     _right_pad_vlm_rows(right_padded, _FakeProcessor())
 
-    # These processors report the field on every batch, empty without audio, so keying the refusal on the field would strand text-only rows.
+    # These processors report the field on every batch, empty without audio.
     no_audio = _bounds_inputs([[], []], width=8, rows=2, features=0)
     no_audio["attention_mask"] = np.array([[0, 0, 1, 1, 1, 1, 1, 1],
                                            [0, 1, 1, 1, 1, 1, 1, 1]], np.int32)
     repaired = _right_pad_vlm_rows(no_audio, _FakeProcessor())
     assert np.asarray(repaired["attention_mask"])[:, 0].tolist() == [1, 1]
 
-    # Only the text-only row moves; the audio row keeps its layout, so its spans keep naming the same tokens and the batch stays repairable.
     neighbour_moves = _bounds_inputs([[[1, 3]], []], width=8, rows=2)
     neighbour_moves["attention_mask"] = np.array([[1, 1, 1, 1, 1, 1, 0, 0],
                                                   [0, 0, 1, 1, 1, 1, 1, 1]], np.int32)
     repaired = _right_pad_vlm_rows(neighbour_moves, _FakeProcessor())
     assert np.asarray(repaired["attention_mask"])[:, 0].tolist() == [1, 1]
 
-    # The moving span-bearing row is not row 0; checking only the first row's spans would repair this batch and strand row 1's coordinates.
     later_row = _bounds_inputs([[[1, 3]], [[4, 6]]], width=8, rows=2, features=2)
     later_row["attention_mask"] = np.array([[1, 1, 1, 1, 1, 1, 0, 0],
                                             [0, 0, 1, 1, 1, 1, 1, 1]], np.int32)
@@ -5030,7 +4835,6 @@ def test_stated_spans_refuse_the_left_padding_repair():
 
 
 def _image_bound_inputs(bounds, mask):
-    """A MiniCPM-shaped batch: per-row (images, 2) columns into the ids."""
     mask = np.array(mask, np.int32)
     return {
         "input_ids": np.arange(1, mask.size + 1, dtype=np.int32).reshape(mask.shape),
@@ -5043,8 +4847,6 @@ def _image_bound_inputs(bounds, mask):
 
 
 def test_stated_image_bounds_refuse_the_left_padding_repair():
-    """image_bound, like audio_bounds, holds absolute columns that the sidecar relocation leaves stale, so the repair
-    refuses it rather than scatter images onto moved tokens."""
     from unsloth_zoo.mlx.utils import _right_pad_vlm_rows
 
     moved = _image_bound_inputs([[[2, 4]]], [[0, 0, 1, 1, 1]])
@@ -5054,28 +4856,23 @@ def test_stated_image_bounds_refuse_the_left_padding_repair():
         _right_pad_vlm_rows(
             _image_bound_inputs([[[2, 4]]], [[0, 0, 1, 1, 1]]), _FakeProcessor())
 
-    # Interior padding moves tokens exactly as leading padding does.
     with pytest.raises(ValueError, match=r"row\(s\) \[0\] content-first"):
         _right_pad_vlm_rows(
             _image_bound_inputs([[[3, 4]]], [[1, 0, 0, 1, 1]]), _FakeProcessor())
 
-    # Already content-first: the repair is a no-op and must not refuse.
     _right_pad_vlm_rows(
         _image_bound_inputs([[[0, 2]]], [[1, 1, 1, 0, 0]]), _FakeProcessor())
 
-    # Reported on every batch and empty when the row has no image, so keying the refusal on the field would strand text-only rows.
     repaired = _right_pad_vlm_rows(
         _image_bound_inputs([[], []], [[0, 0, 1, 1, 1], [0, 1, 1, 1, 1]]),
         _FakeProcessor())
     assert np.asarray(repaired["attention_mask"])[:, 0].tolist() == [1, 1]
 
-    # Only the bound-free row moves, so the batch is still repairable.
     repaired = _right_pad_vlm_rows(
         _image_bound_inputs([[[0, 2]], []], [[1, 1, 1, 0, 0], [0, 0, 1, 1, 1]]),
         _FakeProcessor())
     assert np.asarray(repaired["attention_mask"])[:, 0].tolist() == [1, 1]
 
-    # The moving bound-bearing row is not row 0.
     with pytest.raises(ValueError, match=r"row\(s\) \[1\] content-first"):
         _right_pad_vlm_rows(
             _image_bound_inputs([[[0, 2]], [[2, 4]]],
@@ -5084,8 +4881,6 @@ def test_stated_image_bounds_refuse_the_left_padding_repair():
 
 
 def test_spans_that_do_not_name_a_placeholder_run_are_refused():
-    """Processors pair the n-th opening delimiter with the n-th closing one, so a delimiter in the rendered text shifts
-    later pairs onto ordinary tokens; only the named tokens reveal it."""
     from unsloth_zoo.mlx.utils import _assert_audio_runs_intact
 
     shifted = _bounds_inputs([[[1, 4]]], width=8)
@@ -5094,20 +4889,17 @@ def test_spans_that_do_not_name_a_placeholder_run_are_refused():
     with pytest.raises(ValueError, match="does not name a placeholder run"):
         _assert_audio_runs_intact(shifted, [1], _FakeProcessor(), 8)
 
-    # Two rows whose runs disagree: one of them is not the placeholder token.
     mixed = _bounds_inputs([[[1, 3]], [[1, 3]]], width=8, rows=2, features=2)
     mixed["input_ids"] = np.array([[9, 0, 0, 8, 6, 6, 6, 6],
                                    [9, 4, 4, 8, 6, 6, 6, 6]], dtype=np.int32)
     with pytest.raises(ValueError, match="does not name a placeholder run"):
         _assert_audio_runs_intact(mixed, [1, 1], _FakeProcessor(), 8)
 
-    # Two spans in one row, the second naming a different repeated token; comparing only each row's first span would wrongly accept this.
     within_row = _bounds_inputs([[[1, 3], [4, 6]]], width=8, features=2)
     within_row["input_ids"] = np.array([[9, 0, 0, 9, 4, 4, 8, 6]], dtype=np.int32)
     with pytest.raises(ValueError, match="does not name a placeholder run"):
         _assert_audio_runs_intact(within_row, [2], _FakeProcessor(), 8)
 
-    # And the batch this is all protecting: two rows, two clips, one marker.
     valid = _bounds_inputs([[[1, 3]], [[1, 3], [4, 6]]], width=8, rows=2,
                            features=3)
     valid["input_ids"] = np.array([[9, 0, 0, 8, 6, 6, 6, 6],
@@ -5116,8 +4908,7 @@ def test_spans_that_do_not_name_a_placeholder_run_are_refused():
 
 
 def test_clips_the_extractor_would_truncate_are_refused():
-    """Clips past the extractor window are refused; a run sized from the waveform sits a position or two above the
-    embeddings on ordinary clips (upstream rounding) and must still be accepted."""
+    """A run may exceed the embeddings by a position or two (upstream rounding); accept it."""
     from unsloth_zoo.mlx.utils import _assert_audio_runs_intact
 
     class _Windowed(_FakeProcessor):
@@ -5128,7 +4919,6 @@ def test_clips_the_extractor_would_truncate_are_refused():
         _assert_audio_runs_intact(inputs, [0, 1], _Windowed(), 8,
                                   clips=[[], [np.zeros(17, np.float32)]])
 
-    # The second clip is the long one: checking only the first would miss it.
     two_clips = _bounds_inputs([[], [[1, 3], [4, 6]]], width=8, rows=2, features=2)
     with pytest.raises(ValueError, match="row 1 carries a 17-sample audio clip"):
         _assert_audio_runs_intact(
@@ -5141,8 +4931,6 @@ def test_clips_the_extractor_would_truncate_are_refused():
 
 
 def test_text_carrying_the_audio_delimiters_itself_is_refused(monkeypatch):
-    """Text carrying the audio delimiters itself is refused before expansion: the processor pairs delimiters across the
-    row, so a foreign one can stand in for the generated span."""
     class _Delimited(_FakeGemmaAudioProcessor):
         tokenizer = type("_Tok", (_FakeGemmaAudioProcessor.tokenizer.__class__,), {
             "audio_start_id": 301, "audio_end_id": 302,
@@ -5152,7 +4940,7 @@ def test_text_carrying_the_audio_delimiters_itself_is_refused(monkeypatch):
 
     processor = _Delimited()
     _qualify(monkeypatch, processor=processor)
-    # Either delimiter alone is enough to shift the pairing, so each is refused on its own, not only a well-formed pair.
+    # Either delimiter alone is enough to shift the pairing.
     for text, named in (("<|audio_start|>x<|audio_end|> hi", "<|audio_start|>"),
                         ("<|audio_start|> hi", "<|audio_start|>"),
                         ("<|audio_end|> hi", "<|audio_end|>")):
@@ -5161,19 +4949,17 @@ def test_text_carrying_the_audio_delimiters_itself_is_refused(monkeypatch):
         with pytest.raises(ValueError, match=f"already contains {re.escape(named)}"):
             _finalized_collate([row], processor, 16, None)
 
-    # The delimiter is on the second audio row; a check reading only the first would let it through and shift that row's spans.
     later = _audio_row(_CLIP)
     later["messages"][0]["content"][1]["text"] = "<|audio_start|> hi"
     with pytest.raises(ValueError, match="row 1 already contains"):
         _finalized_collate([_audio_row(_CLIP), later], processor, 16, None)
 
-    # Pairing is per row, so a row with no clip has none to disturb: a text-only sibling may say whatever it likes beside an audio row.
+    # Pairing is per row, so a text-only row beside an audio row may contain delimiters.
     sibling = _audio_row(None, text="<|audio_start|> plain")
     _finalized_collate([_audio_row(_CLIP), sibling], processor, 16, None)
 
 
 def test_ragged_image_metadata_survives_an_audio_batch():
-    """Audio rows may carry images; their per-row image coordinates are ragged like audio spans, and the model indexes both by row, so both must survive batching."""
     from unsloth_zoo.mlx.utils import _to_mx_vlm_batch
 
     batch = _to_mx_vlm_batch({
@@ -5191,7 +4977,6 @@ def test_ragged_image_metadata_survives_an_audio_batch():
 
 
 def test_clips_of_unequal_duration_all_reach_the_model():
-    """Audio features are ragged (one array per clip) and cannot stack; keeping only the first silently trains other clips against features from another clip."""
     from unsloth_zoo.mlx.utils import (
         _assert_audio_features_present, _to_mx_vlm_batch,
         _vlm_batch_carries_audio,
@@ -5202,16 +4987,14 @@ def test_clips_of_unequal_duration_all_reach_the_model():
         "input_features": [np.zeros((80, 300), np.float32),
                            np.zeros((80, 137), np.float32)],
     }
-    # The count the collation established, before the conversion touches it.
     _assert_audio_features_present(inputs, 2, _FakeProcessor())
 
     features = _to_mx_vlm_batch(inputs)["input_features"]
     assert len(features) == 2, "a clip was dropped by the conversion"
     assert [tuple(f.shape) for f in features] == [(80, 300), (80, 137)]
-    # The batch still reports itself as audio, so it is routed eagerly rather than into a compiled signature with no fixed shape.
+    # Audio batches run eagerly: ragged features have no fixed shape for a compiled signature.
     assert _vlm_batch_carries_audio({"input_features": features}) is True
 
-    # Equal-length clips stack as before -- the fallback is not the usual path.
     stacked = _to_mx_vlm_batch({
         "input_features": [np.zeros((80, 300), np.float32)] * 2,
     })["input_features"]
@@ -5219,7 +5002,6 @@ def test_clips_of_unequal_duration_all_reach_the_model():
 
 
 def test_nemotron_sound_clips_stay_a_list_even_when_shapes_match():
-    """Equal-length Nemotron waveforms must retain the list contract."""
     from unsloth_zoo.mlx.utils import (
         _assert_audio_features_present, _to_mx_vlm_batch,
         _vlm_batch_carries_audio,
@@ -5234,7 +5016,6 @@ def test_nemotron_sound_clips_stay_a_list_even_when_shapes_match():
 
 
 def test_mixed_aspect_ratio_images_all_reach_the_model():
-    """Gemma 4 keeps differently shaped images as a ragged list; the generic conversion must keep every image in row order, not only the first tensor."""
     from unsloth_zoo.mlx.utils import _to_mx_vlm_batch
 
     source = (
@@ -5264,8 +5045,6 @@ def test_equal_shape_images_stack_without_data_loss():
 
 
 def test_nested_audio_rows_are_paired_clip_by_clip():
-    """Processors wanting (samples, rate) pairs may nest audio per row (MiniCPM-o); pairing must go clip by clip, or
-    rows fuse into one rateless 2-D clip, or numpy raises when clip lengths differ."""
     from unsloth_zoo.mlx.utils import (
         _AudioClip, _audio_payload_as_pairs, _format_vlm_audio_for_processor,
     )
@@ -5289,7 +5068,6 @@ def test_nested_audio_rows_are_paired_clip_by_clip():
 
 
 def test_collation_hands_the_clip_lengths_to_the_window_check(monkeypatch):
-    """The window check can only see clips that collation passes it, so dropping that wiring would leave it live but blind."""
     class _Spans(_FakeGemmaAudioProcessor):
         audio_processor = type("_Ex", (), {"n_samples": 4, "sampling_rate": 16})()
 
@@ -5328,8 +5106,7 @@ def _run_capped_processor(window=None, n_samples=None, cap=True):
 @pytest.mark.parametrize("window", [None, 16])
 def test_a_clip_longer_than_its_capped_run_is_refused_when_its_audio_is_kept(
         monkeypatch, window):
-    """Gemma 4 unified caps the run but keeps every frame, and placeholders fill in order, so surplus frames would merge
-    into the next clip's positions; refuse when audio is kept."""
+    """Gemma 4 unified caps the run but keeps all frames, so surplus spills into the next clip."""
     from unsloth_zoo.mlx import utils
 
     monkeypatch.setattr(utils, "_reported_cut_audio", set())
@@ -5350,7 +5127,6 @@ def test_a_clip_longer_than_its_capped_run_is_refused_when_its_audio_is_kept(
     dict(window=8, cap=False),
 ])
 def test_a_clip_its_extractor_cuts_is_warned_about_once(monkeypatch, kwargs):
-    """Gemma 4, Gemma 3n and Qwen3-Omni cut the waveform and size the run from what remains, so rows stay aligned and only lose audio."""
     from unsloth_zoo.mlx import utils
 
     monkeypatch.setattr(utils, "_reported_cut_audio", set())
@@ -5368,7 +5144,7 @@ def test_a_clip_its_extractor_cuts_is_warned_about_once(monkeypatch, kwargs):
 
 
 def test_a_cap_the_corrected_count_ignores_refuses_nothing(monkeypatch):
-    """Gemma 4's placeholder count is read off the extractor's frames instead of the configured cap, so clips past the cap are still fully covered."""
+    """Gemma 4's placeholder count comes from the extractor's frames, not the configured cap."""
     from unsloth_zoo.mlx import utils
 
     monkeypatch.setattr(utils, "_reported_cut_audio", set())
@@ -5433,7 +5209,6 @@ def test_a_clip_past_the_window_is_split_into_near_equal_pieces():
 
 @pytest.mark.parametrize("row", ["messages", "bare_list", "prompt_completion"])
 def test_collation_gives_each_piece_of_a_long_clip_its_own_run(monkeypatch, row):
-    """Otherwise the audio past the window is never trained on."""
     seen = {}
 
     class _Capped(_FakeGemmaAudioProcessor):  # a cap of 16 samples
@@ -5463,7 +5238,6 @@ def test_collation_gives_each_piece_of_a_long_clip_its_own_run(monkeypatch, row)
 
 
 def test_ids_the_run_path_rejects_are_rejected_on_the_bounds_path_too():
-    """Rows and width must not be read from shape[0] and shape[1], which would take a 3-D batch for an 8-wide one and pass its extra axis on."""
     from unsloth_zoo.mlx.utils import _assert_audio_runs_intact
 
     inputs = _bounds_inputs([[[1, 3]]], width=8)
@@ -5474,13 +5248,11 @@ def test_ids_the_run_path_rejects_are_rejected_on_the_bounds_path_too():
 
 
 def test_audio_clips_are_grouped_per_row_when_the_processor_assigns_them():
-    """A flat audio list leaves row assignment to a marker count in the rendered text, which a chat template need not emit, so clips land on row 0; group per row."""
     from unsloth_zoo.mlx.utils import _format_vlm_audio_for_processor
 
     class _MiniCPMOProcessor(_FakeProcessor):  # matched by class name, as images are
         pass
 
-    # A row with two clips: keeping only the first would drop one, and the span count would then disagree with what the row carries.
     clips = [[], ["one", "two"]]
     assert _format_vlm_audio_for_processor(clips, _MiniCPMOProcessor()) == [
         [], ["one", "two"]
@@ -5490,7 +5262,6 @@ def test_audio_clips_are_grouped_per_row_when_the_processor_assigns_them():
 
 
 def test_collation_hands_the_processor_the_grouping_it_assigns_by(monkeypatch):
-    """The grouping the helper decides is lost if collation calls it without the processor; the payload then silently reverts to flat and rows are guessed."""
     seen = {}
 
     class _MiniCPMOish(_FakeGemmaAudioProcessor):
@@ -5507,7 +5278,7 @@ def test_collation_hands_the_processor_the_grouping_it_assigns_by(monkeypatch):
 
 
 def test_stated_spans_are_checked_instead_of_soft_token_runs():
-    """Run interiors need not be audio-specific tokens, so stated spans are checked rather than counted runs; spans with no payload behind them must fail."""
+    """Run interiors need not be audio-specific tokens, so stated spans are checked."""
     from unsloth_zoo.mlx.utils import _assert_audio_runs_intact
 
     _assert_audio_runs_intact(_bounds_inputs([[[1, 5]]]), [1], _FakeProcessor(), 8)
@@ -5517,7 +5288,6 @@ def test_stated_spans_are_checked_instead_of_soft_token_runs():
     with pytest.raises(ValueError, match="audio"):
         _assert_audio_runs_intact(without_payload, [1], _FakeProcessor(), 8)
 
-    # Presence is not enough: the payload needs exactly one entry per span, or a clip's placeholders would be filled from another clip's features.
     for features in (1, 3):
         with pytest.raises(ValueError, match="audio"):
             _assert_audio_runs_intact(
@@ -5530,7 +5300,7 @@ def test_stated_spans_are_checked_instead_of_soft_token_runs():
 
 
 def test_audio_span_positions_are_excluded_from_the_loss():
-    """Placeholder positions are inputs, not targets, and cannot be masked by id when the marker is the unknown token; each row must be masked by its own spans."""
+    """Placeholders cannot be masked by id when the marker is the unknown token."""
     from unsloth_zoo.mlx.utils import _stage_vlm_label_mask_np
 
     inputs = _bounds_inputs([[[2, 5]], [], [[0, 1], [6, 8]]], width=8, rows=3)
@@ -5541,10 +5311,7 @@ def test_audio_span_positions_are_excluded_from_the_loss():
 
 
 @pytest.mark.parametrize("bounds, expected", [
-    # Rows with different clip counts cannot be stacked; keeping only the first row would tell later rows they have no
-    # audio while placeholders still occupy the sequence.
     ([np.array([[1, 3]]), np.array([[1, 3], [4, 7]])], [[[1, 3]], [[1, 3], [4, 7]]]),
-    # A row without audio beside one with it: the empty row must stay empty and stay a row, or the audio row's index moves.
     ([np.zeros((0, 2), np.int32), np.array([[1, 3]])], [[], [[1, 3]]]),
 ])
 def test_ragged_audio_bounds_survive_conversion_to_mlx(bounds, expected):
@@ -5553,7 +5320,7 @@ def test_ragged_audio_bounds_survive_conversion_to_mlx(bounds, expected):
     batch = _to_mx_vlm_batch({
         "input_ids": np.zeros((2, 8), dtype=np.int32),
         "audio_bounds": bounds,
-        # Nested ints, the shape MiniCPM-o reports: no array to stack, so this rides the ordinary passthrough with no per-row handling.
+        # Nested ints, the shape MiniCPM-o reports.
         "audio_feature_lens": [[9], [9, 4]],
     })
     assert [np.asarray(r).tolist() for r in batch["audio_bounds"]] == expected
@@ -5561,7 +5328,6 @@ def test_ragged_audio_bounds_survive_conversion_to_mlx(bounds, expected):
 
 
 def test_audio_spans_are_masked_on_the_deferred_label_path_too():
-    """Labels decided at finalize must also exclude audio spans; masking only in host staging would supervise audio under train_on_responses_only."""
     import mlx.core as current_mx
     if current_mx is not mx:
         pytest.skip("requires real MLX runtime without mlx_simulation monkeypatch")
@@ -5579,7 +5345,6 @@ def test_audio_spans_are_masked_on_the_deferred_label_path_too():
     responses_only = np.asarray(_apply_vlm_label_masks(batch, supplied)).tolist()
     assert responses_only == [[-100, -100, -100, -100, -100, 10]]
 
-    # Each row uses its own spans: broadcasting row 0's would supervise row 1's audio positions and mask text it should be learning.
     rows = {
         "input_ids": mx.array([[5, 6, 7, 8, 9, 10]] * 2, dtype=mx.int32),
         "attention_mask": mx.array([[1] * 6] * 2, dtype=mx.int32),
@@ -5592,22 +5357,19 @@ def test_audio_spans_are_masked_on_the_deferred_label_path_too():
 
 
 def test_an_empty_audio_payload_is_not_audio():
-    """MiniCPM-o hands text-only batches audio_features shaped (0, 80, 0); treating that as audio would route the run eagerly and abort a strict one."""
+    """MiniCPM-o hands text-only batches audio_features shaped (0, 80, 0)."""
     from unsloth_zoo.mlx.utils import _vlm_batch_carries_audio
 
     assert not _vlm_batch_carries_audio({"audio_features": np.zeros((0, 80, 0), np.float32)})
     assert _vlm_batch_carries_audio({"audio_features": np.zeros((1, 80, 4), np.float32)})
-    # A payload can arrive as a plain sequence too, and an empty one is no more audio than an empty array is.
     assert not _vlm_batch_carries_audio({"input_audio_embeds": []})
     assert _vlm_batch_carries_audio({"input_audio_embeds": [object()]})
     assert not _vlm_batch_carries_audio({"sound_clips": []})
 
 
 def test_audio_spans_are_checked_against_attended_positions():
-    """A span covering padding is not placed on attended tokens; rows arrive content-first, so the check runs per row over the positions each span names."""
     from unsloth_zoo.mlx.utils import _assert_audio_runs_intact
 
-    # Row 1's span starts on content and runs into padding; row 0 attends everything, and a check of only the first span position also misses it.
     straddling = _bounds_inputs([[[1, 3]], [[3, 6]]], width=8, rows=2, features=2)
     straddling["attention_mask"] = np.array([[1, 1, 1, 1, 1, 1, 1, 1],
                                              [1, 1, 1, 1, 0, 0, 0, 0]], np.int32)
@@ -5616,33 +5378,27 @@ def test_audio_spans_are_checked_against_attended_positions():
 
 
 def test_audio_bounds_require_a_row_per_tokenized_row():
-    """Bounds are indexed per row by the model, so a row count that disagrees with the tokenized rows silently leaves audio unplaced; all three counts must agree."""
     from unsloth_zoo.mlx.utils import _assert_audio_runs_intact
 
-    # Dataset rows and tokenized rows agree; only the bounds disagree, so a check comparing just those two would pass this batch.
     inputs = _bounds_inputs([[[1, 3]]], width=8, rows=2, features=2)
     with pytest.raises(ValueError, match="tokenized row"):
         _assert_audio_runs_intact(inputs, [1, 1], _FakeProcessor(), 8)
 
-    # Bounds and dataset rows agree; the tokenized rows do not.
     fewer_ids = _bounds_inputs([[[1, 3]], [[1, 3]]], width=8, rows=1, features=2)
     with pytest.raises(ValueError, match="tokenized row"):
         _assert_audio_runs_intact(fewer_ids, [1, 1], _FakeProcessor(), 8)
 
-    # And the other direction: more bounds rows than the batch has.
     extra_bounds = _bounds_inputs([[[1, 3]], [[1, 3]], [[1, 3]]], width=8,
                                   rows=2, features=2)
     with pytest.raises(ValueError, match="tokenized row"):
         _assert_audio_runs_intact(extra_bounds, [1, 1], _FakeProcessor(), 8)
 
-    # Bounds and tokenized rows agree but dataset rows do not; a check comparing only those two would accept this.
     extra_counts = _bounds_inputs([[[1, 3]], [[1, 3]]], width=8, rows=2, features=2)
     with pytest.raises(ValueError, match="dataset row"):
         _assert_audio_runs_intact(extra_counts, [1, 1, 1], _FakeProcessor(), 8)
 
 
 def test_overlong_rows_are_refused_by_what_the_model_attends():
-    """Caps each row's attended tokens, not padded width, since padding is not the row's own length."""
     from unsloth_zoo.mlx.utils import _assert_audio_runs_intact
 
     padded = _bounds_inputs([[[1, 3]]], width=12)
@@ -5653,14 +5409,11 @@ def test_overlong_rows_are_refused_by_what_the_model_attends():
         _assert_audio_runs_intact(_bounds_inputs([[[1, 3]]], width=12), [1],
                                   _FakeProcessor(), 8)
 
-    # Row 1 is the one over the cap; reading row 0's mask every time would accept it, since row 0 stays under.
     later_row = _bounds_inputs([[[1, 3]], [[1, 3]]], width=12, rows=2, features=2)
     later_row["attention_mask"] = np.array([[1] * 6 + [0] * 6, [1] * 12], np.int32)
     with pytest.raises(ValueError, match="row 1 is 12 tokens"):
         _assert_audio_runs_intact(later_row, [1, 1], _FakeProcessor(), 8)
 
-
-# --- can this checkpoint take audio at all: behaviour, not configuration ---
 
 
 class _ProbeProcessor:
@@ -5691,11 +5444,10 @@ class _AudioModel:
 
 
 def test_the_mlx_vlm_boundary_reshapes_audio_a_processor_cannot_unpack():
-    """mlx-vlm sends bare waveforms and refuses tuples, so pair-taking processors are adapted here."""
     from unsloth_zoo.mlx.utils import _mlx_vlm_process_inputs_adapter
 
     class _Processor:
-        # A rate mlx-vlm never consults, to catch a pairing that resolves the rate itself instead of using the samples' actual rate.
+        # A rate mlx-vlm never consults, to catch pairing with the processor's own rate.
         sampling_rate = 22050
 
     def pairs_only(processor, prompts, images=None, audio=None, **kwargs):
@@ -5708,12 +5460,11 @@ def test_the_mlx_vlm_boundary_reshapes_audio_a_processor_cannot_unpack():
     patched = _mlx_vlm_process_inputs_adapter(pairs_only)
     clip = np.zeros(4, dtype=np.float32)
     out = patched(_Processor(), ["hi"], audio=[clip])
-    # mlx-vlm resamples a decoded file to feature_extractor.sampling_rate and falls back to 16 kHz, so that is the rate it assumes.
+    # mlx-vlm resamples files to feature_extractor.sampling_rate, falling back to 16 kHz.
     assert [(int(np.asarray(s).size), r)
             for s, r in out["input_audio_embeds"]] == [(4, 16000)]
     assert len(calls) == 2, "the pair shape is a retry, not the first guess"
 
-    # ...and when mlx-vlm has a rate of its own, that one is used.
     class _Resampled(_Processor):
         feature_extractor = type("_FE", (), {"sampling_rate": 24000})()
 
@@ -5722,7 +5473,7 @@ def test_the_mlx_vlm_boundary_reshapes_audio_a_processor_cannot_unpack():
         _Resampled(), ["hi"], audio=[clip])
     assert [r for _s, r in out["input_audio_embeds"]] == [24000]
 
-    # A request with no audio must not touch audio attributes at all, since processors expose some through properties that warn or raise.
+    # Some processors expose audio attributes through properties that warn or raise.
     class _Hostile:
         @property
         def feature_extractor(self):
@@ -5734,7 +5485,7 @@ def test_the_mlx_vlm_boundary_reshapes_audio_a_processor_cannot_unpack():
     assert _mlx_vlm_process_inputs_adapter(text_only)(
         _Hostile(), ["hi"])["input_ids"] == ["hi"]
 
-    # Only a ValueError is a payload-shape refusal; another exception type carrying the same word is the processor's own failure, raised on the first call.
+    # Only a ValueError is treated as a payload-shape refusal.
     seen = []
 
     def wrong_type(processor, prompts, images=None, audio=None, **kwargs):
@@ -5746,7 +5497,6 @@ def test_the_mlx_vlm_boundary_reshapes_audio_a_processor_cannot_unpack():
             _Processor(), ["hi"], audio=[clip])
     assert len(seen) == 1
 
-    # Neither guard may go: a non-unpacking refusal, or an unpacking refusal with no audio to reshape, raises on the first call instead of retrying.
     for label, message, audio in (("not an unpacking refusal", "some other complaint", [clip]),
                                   ("nothing to reshape", "too many values to unpack", [])):
         seen = []
@@ -5761,8 +5511,6 @@ def test_the_mlx_vlm_boundary_reshapes_audio_a_processor_cannot_unpack():
                 _Processor(), ["hi"], audio=audio)
         assert len(seen) == 1, label
 
-    # Only the retried call is answered with the first refusal; a failure while building the pairs says nothing about
-    # what the processor wanted, so it is raised as itself.
     from unsloth_zoo.mlx.utils import _call_pairing_audio_on_refusal
 
     def always_refuses(call_kwargs):
@@ -5775,7 +5523,6 @@ def test_the_mlx_vlm_boundary_reshapes_audio_a_processor_cannot_unpack():
         _call_pairing_audio_on_refusal(
             always_refuses, {"audio": [clip]}, "audio", cannot_pair)
 
-    # Every other argument the caller passed survives the retry, or a mixed image-and-audio request would silently lose its image.
     retries = []
 
     def records(processor, prompts, images=None, audio=None, **kwargs):
@@ -5800,7 +5547,6 @@ def test_the_mlx_vlm_boundary_reshapes_audio_a_processor_cannot_unpack():
 
 
 def test_a_pair_taking_processor_is_not_reported_unusable():
-    """A pair-taking processor's first refusal of a bare waveform is not proof it is unusable (Phi-4)."""
     from unsloth_zoo.mlx.utils import (
         _AUDIO_PROBE_RATE, _AUDIO_PROBE_TONES, _audio_payload_as_pairs,
         _audio_probe_tone, audio_input_capability,
@@ -5813,18 +5559,17 @@ def test_a_pair_taking_processor_is_not_reported_unusable():
 
         def __call__(self, text, audio=None, **kwargs):
             for entry in audio or ():
-                samples, rate = entry  # a bare waveform raises here
+                samples, rate = entry
                 self.seen.append((len(samples), rate))
             return super().__call__(text, audio=audio, **kwargs)
 
     processor = _PairsOnly()
     verdict = audio_input_capability(_AudioModel(), processor)
     assert verdict.capable is True and verdict.processor_ok is True
-    # The whole waveform arrives, with the rate it was built at alongside it.
     whole = len(_audio_probe_tone(_AUDIO_PROBE_RATE, _AUDIO_PROBE_TONES[0]))
     assert processor.seen and set(processor.seen) == {(whole, _AUDIO_PROBE_RATE)}
 
-    # A clip with no rate of its own, as a dataset column yields, takes the extractor's rate; Phi-4 keeps that on a separate audio extractor, not the processor.
+    # Phi-4 keeps the sampling rate on a separate audio extractor, not on the processor.
     rated = type("_Rated", (_ProbeProcessor,), {
         "audio_processor": type("_Extractor", (), {"sampling_rate": 22050})(),
     })()
@@ -5833,7 +5578,6 @@ def test_a_pair_taking_processor_is_not_reported_unusable():
 
 
 def test_a_checkpoint_that_drops_its_audio_is_not_capable():
-    """Audio dropped from preprocessor config raises nothing; only a content differential catches it."""
     from unsloth_zoo.mlx.utils import audio_input_capability
 
     class _Drops(_ProbeProcessor):
@@ -5844,12 +5588,10 @@ def test_a_checkpoint_that_drops_its_audio_is_not_capable():
     verdict = audio_input_capability(_AudioModel(), _Drops())
     assert verdict.capable is False and verdict.processor_ok is False
     assert "no audio-dependent output" in verdict.reason
-    # The model half is not what refused it; the audio modules are present.
     assert verdict.model_ok is True
 
 
 def test_output_that_follows_only_the_clip_length_is_not_capable():
-    """Both probe tones have equal duration, so a length-only processor matches one that ignores audio."""
     from unsloth_zoo.mlx.utils import audio_input_capability
 
     class _LengthOnly(_ProbeProcessor):
@@ -5861,20 +5603,19 @@ def test_output_that_follows_only_the_clip_length_is_not_capable():
 
 
 def test_a_processor_that_cannot_repeat_itself_is_not_capable():
-    """Repeated calls on one tone must agree; alternating outputs would read as an audio difference."""
     from unsloth_zoo.mlx.utils import audio_input_capability
 
     class _Alternates(_ProbeProcessor):
         def __call__(self, text, audio=None, **kwargs):
             self.calls += 1
-            # A period that also makes the two tones' outputs differ, so only the same-tone agreement check can refuse this.
+            # This period makes the two tones differ, so only the same-tone agreement check can refuse.
             return {"input_ids": np.full((1, 8), self.calls % 3, np.int32)}
 
     assert audio_input_capability(_AudioModel(), _Alternates()).capable is False
 
 
 def test_keying_on_the_buffer_instead_of_its_samples_is_not_capable():
-    """Fresh buffer per call exposes identity-keyed processors; one buffer per tone would hide them."""
+    """A fresh buffer per call exposes processors keyed on buffer identity."""
     from unsloth_zoo.mlx.utils import audio_input_capability
 
     class _KeysOnIdentity(_ProbeProcessor):
@@ -5892,7 +5633,6 @@ def test_keying_on_the_buffer_instead_of_its_samples_is_not_capable():
 
 
 def test_a_processor_that_warms_up_on_its_first_call_is_still_capable():
-    """Discarded first call absorbs one-time state; processors differing only on call one stay capable."""
     from unsloth_zoo.mlx.utils import audio_input_capability
 
     class _Warms(_ProbeProcessor):
@@ -5906,7 +5646,6 @@ def test_a_processor_that_warms_up_on_its_first_call_is_still_capable():
 
 
 def test_a_caller_supplied_text_answers_for_a_processor_that_needs_a_marker():
-    """Marker candidates come from the caller; a lone string is one candidate, not a char sequence."""
     from unsloth_zoo.mlx.utils import audio_input_capability
 
     processor = _ProbeProcessor(needs_text="<|audio|> transcribe")
@@ -5919,7 +5658,6 @@ def test_a_caller_supplied_text_answers_for_a_processor_that_needs_a_marker():
 
 
 def test_a_processor_that_raises_answers_not_capable_without_escaping():
-    """Totality: this runs at model-load time and may never fail a load."""
     from unsloth_zoo.mlx.utils import audio_input_capability
 
     class _Raises(_ProbeProcessor):
@@ -5929,7 +5667,7 @@ def test_a_processor_that_raises_answers_not_capable_without_escaping():
     verdict = audio_input_capability(_AudioModel(), _Raises())
     assert verdict.capable is False and "raised" in verdict.reason
 
-    # A model that raises escapes the probe's own guards, so only the outer guard keeps this total.
+    # A raising model escapes the probe's own guards, so only the outer guard catches it.
     class _BrokenModel:
         def named_modules(self):
             raise RuntimeError("this model cannot be walked")
@@ -5939,7 +5677,6 @@ def test_a_processor_that_raises_answers_not_capable_without_escaping():
 
 
 def test_audio_modules_are_found_wherever_the_family_nests_them():
-    """Audio modules are matched by name, not a fixed attribute list that would miss nested layouts."""
     from unsloth_zoo.mlx.utils import audio_input_capability
 
     for names in (("audio_tower", "embed_audio"),
@@ -5954,8 +5691,6 @@ def test_audio_modules_are_found_wherever_the_family_nests_them():
 
 
 def test_without_a_model_the_check_can_refute_but_never_affirm():
-    """A processor-only call still answers for an unloadable export, and says
-    plainly that it did not look at a model."""
     from unsloth_zoo.mlx.utils import audio_input_capability
 
     verdict = audio_input_capability(None, _ProbeProcessor())
@@ -5964,7 +5699,6 @@ def test_without_a_model_the_check_can_refute_but_never_affirm():
 
 
 def test_mlx_array_outputs_are_fingerprinted_by_their_own_values():
-    """Real processors return MLX arrays; exact integer outputs must not pass through a lossy cast."""
     from unsloth_zoo.mlx.utils import audio_input_capability
 
     class _MXOut(_ProbeProcessor):
@@ -5978,7 +5712,6 @@ def test_mlx_array_outputs_are_fingerprinted_by_their_own_values():
 
 
 def test_a_later_candidate_text_still_answers():
-    """A marker found only in a later candidate still counts; the contract takes a sequence."""
     from unsloth_zoo.mlx.utils import audio_input_capability
 
     processor = _ProbeProcessor(needs_text="second <|audio|>")
@@ -5989,7 +5722,6 @@ def test_a_later_candidate_text_still_answers():
 
 
 def test_a_processor_taking_only_audios_is_called_with_that_keyword():
-    """Families disagree on the keyword; a wrong choice refuses capable checkpoints for non-audio reasons."""
     from unsloth_zoo.mlx.utils import audio_input_capability
 
     class _AudiosOnly(_ProbeProcessor):
@@ -6002,7 +5734,6 @@ def test_a_processor_taking_only_audios_is_called_with_that_keyword():
 
 
 def test_even_a_base_exception_cannot_escape_the_capability_check():
-    """Runs at model load, so no exception may escape, even interrupt-shaped BaseException subclasses."""
     from unsloth_zoo.mlx.utils import audio_input_capability
 
     class _Interrupts:
@@ -6014,13 +5745,12 @@ def test_even_a_base_exception_cannot_escape_the_capability_check():
 
 
 def test_the_repeated_audio_placeholder_is_never_a_target(monkeypatch):
-    """Undeclared Phi-4 <|endoftext11|> audio placeholder was supervised; resolve it as run counting does."""
     from unsloth_zoo.mlx.utils import (
         _get_vlm_audio_soft_token_ids, _get_vlm_ignore_token_ids,
     )
 
     class _UndeclaredPlaceholder(_FakeProcessor):
-        # Phi-4's shape: the placeholder is in the vocabulary and nowhere else, with no audio_token attribute or config index, only the spelling.
+        # Phi-4's placeholder exists only in the vocabulary, with no audio_token or config index.
         tokenizer = type("_Tok", (_FakeTokenizer,), {
             "_vocab": dict(_FakeTokenizer._vocab, **{"<|endoftext11|>": 200011}),
         })()
@@ -6035,8 +5765,7 @@ def test_the_repeated_audio_placeholder_is_never_a_target(monkeypatch):
 
 
 class _TruncationDivertingAudioProcessor:
-    """Mimics _merge_kwargs fanning flat max_length into the audio extractor; an empty audio_kwargs stops it, but the
-    text side must keep reading its flat keywords or padding and add_special_tokens go"""
+    """Mimics _merge_kwargs fanning a flat max_length into the audio extractor."""
 
     tokenizer = _FakeTokenizer()
     image_processor = object()
@@ -6047,7 +5776,6 @@ class _TruncationDivertingAudioProcessor:
         self.text_saw = {}
 
     def __call__(self, text, audio=None, **kwargs):
-        # The `_merge_kwargs` rule, both ways round.
         audio_reads_flat = "audio_kwargs" not in kwargs
         text_reads_flat = "text_kwargs" not in kwargs
         self.text_saw = {
@@ -6064,7 +5792,6 @@ class _TruncationDivertingAudioProcessor:
         }
         clips = len(audio) if audio is not None else 0
         if clips:
-            # The waveform is cut to the cap when the audio side reads it.
             frames = 0 if (audio_reads_flat and cap is not None) else 97
             out["input_features"] = np.zeros((clips, frames, 128), np.float32)
             out["input_features_mask"] = np.ones((clips, frames), np.int32)
@@ -6072,7 +5799,6 @@ class _TruncationDivertingAudioProcessor:
 
 
 def test_a_text_cap_does_not_reach_the_audio_extractor():
-    """max_length is a token budget; if it reaches audio, clips lose their audio but keep placeholders."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
     processor = _TruncationDivertingAudioProcessor()
@@ -6087,7 +5813,7 @@ def test_a_text_cap_does_not_reach_the_audio_extractor():
 
 
 def test_shielding_the_audio_side_leaves_the_text_side_flat():
-    """Shield audio_kwargs only: text_kwargs would drop padding and add_special_tokens, doubling the BOS."""
+    """Shield audio_kwargs only: text_kwargs would drop padding and add_special_tokens, doubling BOS."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
     processor = _TruncationDivertingAudioProcessor()
@@ -6099,7 +5825,6 @@ def test_shielding_the_audio_side_leaves_the_text_side_flat():
 
 
 def test_processor_forwarding_kwargs_to_its_tokenizer_drops_audio_shield():
-    """Drop Gemma 4's modality shield before its tokenizer sees it."""
     from unsloth_zoo.mlx.utils import _processor_vlm_inputs
     class _Gemma4Style(_FakeProcessor):
         feature_extractor = type("_Extractor", (), {"sampling_rate": 16000})()
@@ -6128,7 +5853,6 @@ def test_processor_forwarding_kwargs_to_its_tokenizer_drops_audio_shield():
 
 
 def test_a_text_only_batch_is_collated_exactly_as_before():
-    """The shield applies only to batches with audio; text-only batches are collated exactly as before."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
     processor = _TruncationDivertingAudioProcessor()
@@ -6137,7 +5861,6 @@ def test_a_text_only_batch_is_collated_exactly_as_before():
 
 
 def test_qwen3_omni_counts_video_url_as_video():
-    """video_url must count as video; grouping only, since the native template renders no placeholder."""
     from unsloth_zoo.mlx.loader import (
         _qwen3_omni_media_counts,
         _normalize_qwen3_omni_counted_message,
@@ -6146,7 +5869,6 @@ def test_qwen3_omni_counts_video_url_as_video():
 
     item = {"type": "video_url", "video_url": "v.mp4"}
     assert _qwen3_omni_media_counts([item]) == (0, 0, 1)
-    # Agrees with the structured counter, which already accepted the alias.
     assert _structured_multimodal_counts(item) == (0, 0, 1)
 
     message = {"role": "user", "content": [item, {"type": "text", "text": "describe"}]}
@@ -6155,7 +5877,6 @@ def test_qwen3_omni_counts_video_url_as_video():
 
 
 def test_qwen3_omni_normalizes_media_turns_after_the_first():
-    """Later turns must be normalized too, or a text-then-audio turn drops audio's Thinker conditioning."""
     from mlx_vlm import prompt_utils
     from unsloth_zoo.mlx.loader import _prepare_vlm_template_messages
 
@@ -6172,7 +5893,6 @@ def test_qwen3_omni_normalizes_media_turns_after_the_first():
     )
 
     assert [part.get("type") for part in template[2]["content"]] == ["audio", "text"]
-    # The assistant turn is left alone and the caller's list is not mutated.
     assert [part.get("type") for part in template[1]["content"]] == ["text"]
     assert [part.get("type") for part in messages[2]["content"]] == ["text", "audio"]
 
@@ -6204,7 +5924,6 @@ def test_dots_ocr_system_and_assistant_parts_render_as_mlx_vlm_formats_them():
 
 
 def test_qwen3_omni_deficit_still_lands_only_on_the_anchor():
-    """Normalizing every turn must not scatter the conversation-wide deficit."""
     from mlx_vlm import prompt_utils
     from unsloth_zoo.mlx.loader import _prepare_vlm_template_messages
 
@@ -6227,7 +5946,6 @@ def test_qwen3_omni_deficit_still_lands_only_on_the_anchor():
 
 
 def test_key_only_audio_parts_are_extracted_like_the_template_renders_them():
-    """Key-only audio parts get a placeholder from Qwen's template, so extraction must read them too."""
     import numpy as np
     from unsloth_zoo.mlx.loader import _qwen3_omni_media_counts
     from unsloth_zoo.mlx.utils import _vlm_audio_part_state
@@ -6236,17 +5954,15 @@ def test_key_only_audio_parts_are_extracted_like_the_template_renders_them():
     for part in (
         {"type": "audio", "audio": clip},
         {"type": "input_audio", "audio": clip},
-        {"audio": clip},                          # key-only, the regression
+        {"audio": clip},
     ):
         messages = [{"role": "user", "content": [part, {"type": "text", "text": "t"}]}]
         bare, payloads = _vlm_audio_part_state(messages)
-        # Whatever the counter counts, the extractor must supply.
         assert _qwen3_omni_media_counts([part])[1] == len(payloads) == 1
         assert bare is False
 
 
 def test_a_bare_audio_placeholder_still_reports_itself_as_bare():
-    """A typed part with no payload still signals a bare placeholder; non-audio parts are ignored."""
     from unsloth_zoo.mlx.utils import _vlm_audio_part_state
 
     bare, payloads = _vlm_audio_part_state(
@@ -6264,7 +5980,7 @@ def test_a_bare_audio_placeholder_still_reports_itself_as_bare():
 
 
 def test_qwen3_omni_normalizes_embedded_media_without_scalar_counts():
-    """Embedded media leaves num_images/num_audios at zero, so normalization must not depend on counts."""
+    """Embedded media leaves num_images and num_audios at zero."""
     from mlx_vlm import prompt_utils
     from unsloth_zoo.mlx.loader import _prepare_vlm_template_messages
 
@@ -6277,12 +5993,10 @@ def test_qwen3_omni_normalizes_embedded_media_without_scalar_counts():
     )
 
     assert [part.get("type") for part in template[0]["content"]] == ["audio", "text"]
-    # Counts still drive the deficit, they just no longer gate the reordering.
     assert [part.get("type") for part in messages[0]["content"]] == ["text", "audio"]
 
 
 def test_qwen3_omni_leaves_assistant_turns_alone_without_counts():
-    """Reordering must skip non-user roles, or assistant history gets rewritten."""
     from mlx_vlm import prompt_utils
     from unsloth_zoo.mlx.loader import _prepare_vlm_template_messages
 
@@ -6408,7 +6122,6 @@ def test_crop_arrays_reach_the_image_tower_without_boolean_conversion(monkeypatc
 
 
 class _PairTokenizer:
-    """Tokenizer with real `text_pair` semantics: 1 marks the second segment."""
     eos_token = "<eos>"
     pad_token_id = None
     pad_token = None
@@ -6438,8 +6151,7 @@ def _suffix_pair_batch(suffixes=("answer",)):
 
 
 def test_suffix_pair_markers_never_reach_the_text_stack():
-    """Pair-encoded token_type_ids (1 = suffix) must not reach the text stack: Gemma3 reads 1 as image and makes marked
-    spans bidirectional, so the answer sees its own future tokens; model-level kwargs keep them for PaliGemma"""
+    """Gemma3 reads pair token_type_ids 1 as image, making the answer bidirectional; PaliGemma needs them."""
     from unsloth_zoo.mlx.utils import _drop_pair_token_type_ids
 
     batch = _suffix_pair_batch()
@@ -6448,13 +6160,11 @@ def test_suffix_pair_markers_never_reach_the_text_stack():
     assert "token_type_ids" not in _drop_pair_token_type_ids(batch, forwarded)
     assert "position_ids" in _drop_pair_token_type_ids(batch, forwarded)
 
-    # Real image markers, from a processor rather than a pair, still go through.
     image_batch = {k: v for k, v in batch.items() if k != "_unsloth_suffix_only_loss"}
     assert "token_type_ids" in _drop_pair_token_type_ids(image_batch, forwarded)
 
 
 def test_gemma_image_mask_is_bidirectional_over_a_marked_span():
-    """Pins why the test above matters, independently of the collator."""
     from unsloth_zoo.mlx.utils import _build_gemma_image_attention_mask
 
     token_type_ids = mx.array([[0, 0, 0, 1, 1, 1, 1]], dtype=mx.int32)
@@ -6465,15 +6175,12 @@ def test_gemma_image_mask_is_bidirectional_over_a_marked_span():
 
 
 @pytest.mark.parametrize("template,expected", [
-    # Qwen3 / QwQ / DeepSeek-R1 strip <think> from history.
     ("{% for m in messages %}{{ m['content'].split('</think>')[-1] }}{% endfor %}",
      "answer"),
-    # Templates that transform the case of what they render.
     ("{% for m in messages %}{{ m['content']|upper }}{% endfor %}",
      "<THINK>R</THINK>ANSWER"),
 ])
 def test_a_template_that_transforms_content_still_renders(template, expected):
-    """Content-preservation checks pick between candidates and never fail a render the template accepted."""
     from unsloth_zoo.mlx.utils import _render_vlm_messages
 
     class _Processor:
@@ -6506,7 +6213,6 @@ def test_a_template_that_renders_nothing_is_still_an_error():
 
 
 def test_rendering_does_not_copy_the_row_media():
-    """Rendering runs per training sample, so deep-copying the message list would clone every image."""
     from unsloth_zoo.mlx.utils import _render_vlm_messages
 
     copied = []
@@ -6538,7 +6244,6 @@ def test_rendering_does_not_copy_the_row_media():
 ])
 def test_string_only_templates_number_the_audio_parts_a_processor_declares(
         monkeypatch, stem, expected):
-    """String-only templates see audio parts only as the <|audio_N|> tokens the processor declares."""
     import sys
     from unsloth_zoo.mlx.utils import _render_vlm_messages
 
@@ -6570,7 +6275,6 @@ def test_string_only_templates_number_the_audio_parts_a_processor_declares(
 
 
 def test_compile_preparation_adds_no_metadata_key_without_metadata():
-    """Every VLM batch goes through compile prep, so no metadata key may enter text-only batches."""
     from unsloth_zoo.mlx.utils import _prepare_vlm_batch_for_compile
 
     text_only = _prepare_vlm_batch_for_compile(
@@ -6604,7 +6308,6 @@ def test_grid_form_follows_the_family_when_the_processor_emits_a_list(model_type
 
 
 def test_a_processor_emitted_grid_array_is_never_downgraded():
-    """A grid array the processor built stays an array, even for families whose default form is a tuple."""
     from unsloth_zoo.mlx.utils import _prepare_vlm_batch_for_compile
 
     out = _prepare_vlm_batch_for_compile(
@@ -6632,8 +6335,7 @@ def test_a_processor_emitted_grid_array_is_never_downgraded():
 def test_a_family_without_a_patched_embedder_still_gets_its_static_metadata(
     model_type, declared, undeclared,
 ):
-    """Towers with no patched embedder still get static metadata, read on the host where an array is a tracer under
-    mx.compile; keys the family does not read stay as the processor emitted them"""
+    """Static metadata is read on the host because under mx.compile an array is a tracer."""
     from types import SimpleNamespace
 
     from unsloth_zoo.mlx.utils import _apply_static_vlm_metadata
@@ -6654,15 +6356,13 @@ def test_a_family_without_a_patched_embedder_still_gets_its_static_metadata(
 @pytest.mark.parametrize("ids,rows,expected_rows", [
     ([[10, 20, 10]], 2, [0, None, 1]),
     ([[20, 5, 20]], 2, [0, None, 1]),
-    # One image placeholder, so one feature row: the video token stays text.
     ([[10, 20, 20]], 1, [0, None, None]),
-    # Image token away from position zero: reading presence off the first token alone would pick the video placeholders here.
+    # Image token is not first, so checking only the first token would wrongly pick video.
     ([[20, 10, 10]], 2, [None, 0, 1]),
 ])
 def test_the_exclusive_merge_fills_video_placeholders_only_without_images(
     ids, rows, expected_rows,
 ):
-    """Upstream dots_ocr and glm_ocr fill video placeholders only in sequences with no image placeholder."""
     from unsloth_zoo.mlx.compile import _merge_exclusive_special_token_features
 
     inputs_embeds = mx.zeros((1, 3, 2))
@@ -6699,7 +6399,6 @@ def test_the_exclusive_merge_carries_the_dots_ocr_count_contract():
 @pytest.mark.parametrize("key", ["grid_thws", "image_grid_hws", "video_grid_hws"])
 @pytest.mark.parametrize("row", [[1, 16, 16], [16, 16]])
 def test_the_kimi_grid_key_names_are_measured_too(key, row):
-    """Kimi's grid key differs and stills drop the frame axis, so measure at the row's own width."""
     from unsloth_zoo.mlx.utils import _prepare_vlm_batch_for_compile
 
     raw = mx.array([row])
@@ -6713,7 +6412,7 @@ def test_the_kimi_grid_key_names_are_measured_too(key, row):
 
 
 def test_a_tower_that_indexes_the_grid_as_an_array_is_left_alone():
-    """glm4v indexes the grid as an array (.tolist() and mx.max), so a Python value would break it."""
+    """glm4v indexes the grid as an array, so a Python value would break it."""
     from types import SimpleNamespace
 
     from unsloth_zoo.mlx.utils import _apply_static_vlm_metadata
@@ -6729,13 +6428,12 @@ def test_a_tower_that_indexes_the_grid_as_an_array_is_left_alone():
     assert isinstance(kwargs["image_grid_thw"], mx.array)
 
 
-# Two placeholders two elements wide: every layout holding four elements can fill them, but (2, 1) cannot however its axes are read.
 @pytest.mark.parametrize("shape,fills", [
     ((2, 2), True), ((1, 2, 2), True), ((2, 1, 2), True), ((4,), True),
     ((1, 4), True), ((2, 1), False), ((1, 1, 2), False),
 ])
 def test_the_count_is_of_placeholders_the_features_can_fill(shape, fills):
-    """minimax_m3_vl compares scattered elements, not rows; measuring an axis would refuse valid batches."""
+    """minimax_m3_vl compares scattered elements, not rows."""
     from unsloth_zoo.mlx.compile import _raise_on_feature_count_mismatch
 
     mask, inputs_embeds = mx.array([[True, True, False]]), mx.zeros((1, 3, 2))
@@ -6748,7 +6446,6 @@ def test_the_count_is_of_placeholders_the_features_can_fill(shape, fills):
 
 
 def test_a_block_that_does_not_divide_into_rows_fills_nothing():
-    """Three elements cannot be rows two wide; as one row they would pass the check and fail in the merge."""
     from unsloth_zoo.mlx.compile import _raise_on_feature_count_mismatch
 
     with pytest.raises(ValueError, match="tokens=1, features=0"):
@@ -6759,7 +6456,6 @@ def test_a_block_that_does_not_divide_into_rows_fills_nothing():
 
 @pytest.mark.parametrize("shape", [(2, 2), (1, 2, 2), (2, 1, 2), (4,), (1, 4)])
 def test_the_merge_indexes_a_folded_feature_block_by_its_elements(shape):
-    """Merge indexes by element, as upstream scatters; accepting a block it then cannot index is worse."""
     from unsloth_zoo.mlx.compile import _merge_sequence_mask_features
 
     merged, _ = _merge_sequence_mask_features(
@@ -6772,7 +6468,7 @@ def test_the_merge_indexes_a_folded_feature_block_by_its_elements(shape):
 
 
 def test_the_shared_merge_itself_refuses_nothing():
-    """Idefics gives every padded image slot a feature row; the count belongs to its tower, not the merge."""
+    """Idefics gives padded image slots feature rows; its tower, not the merge, owns the count."""
     from unsloth_zoo.mlx.compile import _merge_sequence_mask_features
 
     merged, _ = _merge_sequence_mask_features(
@@ -6785,7 +6481,6 @@ def test_the_shared_merge_itself_refuses_nothing():
 
 
 def test_the_count_check_steps_aside_for_a_mask_it_cannot_read():
-    """A mask derived from compiled inputs is a tracer with no host value, so the count check is skipped."""
     from unsloth_zoo.mlx.compile import _raise_on_feature_count_mismatch
 
     features = mx.array([[1.0, 1.0], [2.0, 2.0]])
@@ -6801,7 +6496,7 @@ def test_the_count_check_steps_aside_for_a_mask_it_cannot_read():
 
 @pytest.mark.parametrize("decision", [None, "disabled"])
 def test_the_family_table_stays_off_when_compile_is_not_running(decision):
-    """Keys name what patched towers read; unpatched upstream towers still call .tolist() on the array."""
+    """Unpatched upstream towers still call .tolist() on the grid array."""
     from types import SimpleNamespace
 
     from unsloth_zoo.mlx.utils import _apply_static_vlm_metadata
@@ -6818,7 +6513,6 @@ def test_the_family_table_stays_off_when_compile_is_not_running(decision):
 
 
 def test_a_patched_embedder_declaration_still_applies_without_a_decision():
-    """The patch declaring keys is the tower reading them, so the declaration cannot outlive the patch."""
     from types import SimpleNamespace
 
     from unsloth_zoo.mlx.utils import _apply_static_vlm_metadata
@@ -6838,7 +6532,6 @@ def test_a_patched_embedder_declaration_still_applies_without_a_decision():
 
 
 def test_a_patched_embedder_declaration_wins_over_the_family_table():
-    """A compile patch knows which keys its own rewritten tower reads."""
     from types import SimpleNamespace
 
     from unsloth_zoo.mlx.utils import _apply_static_vlm_metadata
@@ -6847,7 +6540,7 @@ def test_a_patched_embedder_declaration_wins_over_the_family_table():
         raise AssertionError("never called")
 
     embedder._unsloth_static_vlm_metadata = ("image_grid_thw",)
-    # With an enabled compile decision the competing table path is live; pixtral's entry names `image_sizes`, which the declaration must keep out of kwargs.
+    # pixtral's table entry names image_sizes, which the declaration must keep out of kwargs.
     model = SimpleNamespace(
         config=SimpleNamespace(model_type="pixtral"), get_input_embeddings=embedder,
         _unsloth_compile_decision=SimpleNamespace(enabled=True))
@@ -6862,7 +6555,6 @@ def test_a_patched_embedder_declaration_wins_over_the_family_table():
 
 
 def test_a_sidecar_symlink_out_of_the_model_is_not_dereferenced(tmp_path):
-    """Symlinked sidecars pointing outside the model must not be followed, or credentials get published."""
     from unsloth_zoo.mlx.utils import _save_vlm_processor_assets
 
     secret = tmp_path / "credentials.json"
@@ -6883,7 +6575,7 @@ def test_a_sidecar_symlink_out_of_the_model_is_not_dereferenced(tmp_path):
 
 
 def test_a_hugging_face_snapshot_symlink_is_still_followed(tmp_path):
-    """Snapshot files symlink into a sibling blobs/ dir, so the source-confinement rule cannot apply."""
+    """HF snapshot files symlink into a sibling blobs/ dir, outside the snapshot."""
     from unsloth_zoo.mlx.utils import _save_vlm_processor_assets
 
     repo = tmp_path / "models--org--name"
@@ -7174,7 +6866,6 @@ def test_image_capability_includes_nested_encoders_and_pixel_projections(path):
 
 @pytest.mark.parametrize("supports_images, message", [
     (False, "`text_wrapper` has no vision path"),
-    # An mlx_lm image model (not built by mlx-vlm) takes images in generation only.
     (True, "`text_wrapper` takes images in generation only"),
 ])
 def test_text_training_checks_model_capability_with_a_replacement_tokenizer(tmp_path, supports_images, message):

@@ -17409,11 +17409,17 @@ def _prepare_mlx_gguf_export_directory(
 
     rewritten = 0
     name_map = {}
-    for file in sorted(path.glob("*.safetensors")):
+    files = sorted(path.glob("*.safetensors"))
+    # Left for the MoE pass, which finds them by the model's own names.
+    held = (_mlx_experts_to_split(model, files) if sanitize_steps else None) or ()
+    for file in files:
         tensors = mx.load(str(file))
         updated = {}
         file_rewritten = 0
         for name, tensor in tensors.items():
+            if name in held or _NGRAM_PARTS in name:
+                updated[name] = tensor
+                continue
             original_tensor = tensor
             # An empty measurement is ambiguous: an already-converted MLX source shifts nothing at load yet still holds shifted norms.
             offset = 1.0 if not norm_offsets else norm_offsets.get(name, 0.0)
@@ -17516,13 +17522,21 @@ def _mlx_stacked_expert_tensor_names(model, tensor_names):
 
 @contextlib.contextmanager
 def _mlx_module_state_restored(modules):
-    """Restores each mlx module's dict entries (parameters and children) and plain attributes on exit; state inside
-    plain objects it merely references is not reached."""
+    """Restores each mlx module's dict entries (also inside plain lists and dicts) and plain attributes on exit; state
+    inside plain objects it merely references is not reached."""
     state = [(module, dict(module) if isinstance(module, dict) else None,
               dict(vars(module))) for module in modules]
+    pending, held = [value for _, items, _ in state for value in (items or {}).values()], []
+    while pending:
+        if isinstance(value := pending.pop(), list) or type(value) is dict:  # a Module is a dict too
+            held.append((value, value.copy()))
+            pending += value.values() if type(value) is dict else value
     try:
         yield
     finally:
+        for value, items in held:
+            value.clear()
+            (value.update if type(value) is dict else value.extend)(items)
         for module, items, attributes in state:
             if items is not None:
                 # Through `dict`: `Module.update` reads a nested parameter tree.
@@ -17609,6 +17623,8 @@ def _mlx_moe_expert_names(name, num_experts, group, leaf_alias, parent=("", ""))
 
 
 _GGUF_TEXT_TOWER_NAMESPACE = "language_model.model"
+_GGUF_TEXT_TOWER_ON_THE_HUB = (f"{_GGUF_TEXT_TOWER_NAMESPACE}.", "model.language_model.")
+_NGRAM_PARTS, _NGRAM_PARTS_ON_THE_HUB = ".ngram_embedding.shards.", ".ngram_embedding.shard_"
 
 
 def _mlx_moe_dropped_the_gguf_namespace_in_the_tower(name, renamed):
@@ -18802,6 +18818,13 @@ def _mlx_staged_tensor_stubs(files):
     return staged
 
 
+def _mlx_experts_to_split(model, files):
+    staged = _mlx_staged_tensor_stubs(files)
+    stacked = _mlx_stacked_expert_tensor_names(model, staged)
+    return _build_mlx_moe_expert_unstack_plan(
+        model, stacked, staged, [_GGUF_TEXT_TOWER_ON_THE_HUB]) if stacked else None
+
+
 def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
                                source_layouts=()):
     staged = _mlx_staged_tensor_stubs(files)
@@ -18810,6 +18833,8 @@ def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
     parents = _mlx_moe_parent_substitutions(
         _build_mlx_moe_rename_plan(model, staged, None, exclude=stacked)[0]
     )
+    # The pass before named everything else the Hub's way, so no rename marks where experts go.
+    parents = [*parents, *({_GGUF_TEXT_TOWER_ON_THE_HUB} - set(parents))]
     # Architectures llama.cpp already maps stacked (Llama 4) have no names to recover.
     split = (
         _build_mlx_moe_expert_unstack_plan(model, stacked, staged, parents)
@@ -18823,6 +18848,10 @@ def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
     renames, offsets, layouts = _build_mlx_moe_rename_plan(
         model, staged, split, exclude=consumed
     )
+    for name in staged:
+        if _NGRAM_PARTS in name:
+            renames[name] = renames.get(name, name).replace(_NGRAM_PARTS, _NGRAM_PARTS_ON_THE_HUB).replace(
+                *_GGUF_TEXT_TOWER_ON_THE_HUB)
     # Splitting plus relocating needs the relocation proved first.
     late = _build_mlx_moe_renamed_merge_plan(model, staged, renames)
     # A part enters its merge as the checkpoint holds it, so drop its own rename.
@@ -18943,6 +18972,17 @@ def _prepare_moe_gguf_export_directory(
         index_data["weight_map"] = dict(sorted(weight_map.items()))
         with open(index_path, "w") as f:
             json.dump(index_data, f, indent=4)
+
+    # Some repos hold fewer parts per table than their config says, and the converter counts them.
+    parts = len({name.partition(_NGRAM_PARTS_ON_THE_HUB)[2] for names in name_map.values() for name in names
+                 if _NGRAM_PARTS_ON_THE_HUB in name})
+    config_path = path / "config.json"
+    if parts and config_path.exists():
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        text = config.get("text_config") or config
+        if text.get("split_ngram_parts") not in (None, parts):
+            text["split_ngram_parts"] = parts
+            config_path.write_text(json.dumps(config, indent=4), encoding="utf-8")
 
     return len(name_map)
 
@@ -19463,31 +19503,6 @@ def _quantize_merged_model_for_save(model):
 _ABSENT = object()
 
 
-def _snapshot_mlx_model_state(model):
-    """Hold references to the live model's modules, parameters and config for undoing a save-time cast and quantize;
-    holding them keeps originals alive beside the copies, raising peak save memory."""
-    return (model.leaf_modules(), model.parameters(),
-            getattr(model, "_config", _ABSENT))
-
-
-def _restore_mlx_model_state(model, snapshot):
-    """Undo the save-time cast and quantize, else a merged_4bit save leaves a 4-bit model for later merged_16bit exports
-    and training; the deliberate LoRA fuse stays."""
-    leaf_modules, parameters, config = snapshot
-    model.update_modules(leaf_modules)
-    model.update(parameters)
-    if config is _ABSENT:
-        # Quantizing sets `_config` unconditionally, so a model that had none must lose it again or saves write 4-bit
-        # metadata over full-precision weights; use delattr since mlx Modules subclass dict.
-        try:
-            delattr(model, "_config")
-        except AttributeError:
-            pass
-    else:
-        model._config = config
-    mx.clear_cache()
-
-
 def live_state(model):
     """`model.state` without the modules a text-only load left unread: a compiled step or an mx.eval that takes them
     in reads them. An array held by the model itself needs `model.state`: a step's update to it would stay in the copy."""
@@ -19512,23 +19527,70 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
         model._unsloth_batch_rows.put_back()
 
 
+_SAVED_AT_ONCE = 128 << 20  # bytes
+
+
+def _save_model_files(path, model):
+    """mlx-lm's save_model, computing a few layers at a time instead of a 5 GB file. Takes the arrays out of `model`."""
+    from mlx_lm.utils import get_total_parameters, make_shards
+
+    names = {mx.bool_: "BOOL", mx.float16: "F16", mx.bfloat16: "BF16", mx.float32: "F32", mx.uint8: "U8", mx.uint16: "U16",
+             mx.uint32: "U32", mx.uint64: "U64", mx.int8: "I8", mx.int16: "I16", mx.int32: "I32", mx.int64: "I64"}
+    path, weights = Path(path), dict(mlx.utils.tree_flatten(model.parameters()))
+    size, count = sum(value.nbytes for value in weights.values()), get_total_parameters(model)
+    model.update(mlx.utils.tree_map(lambda _: mx.array([]), model.parameters()))
+    shards, weight_map = make_shards(weights), {}
+    weights.clear()
+    for index in range(len(shards)):
+        shard, shards[index] = shards[index], None
+        file = f"model-{index + 1:05d}-of-{len(shards):05d}.safetensors" if len(shards) > 1 else "model.safetensors"
+        header, end = {"__metadata__": {"format": "mlx"}}, 0
+        for name, value in shard.items():
+            header[name] = {"dtype": names[value.dtype], "shape": list(value.shape), "data_offsets": [end, end := end + value.nbytes]}
+        weight_map.update(dict.fromkeys(shard, file))
+        header = json.dumps(header).encode()
+        header += b" " * (-len(header) % 8)
+        with open(path / file, "wb") as stream:
+            stream.write(len(header).to_bytes(8, "little") + header)
+            batch = []
+            for name in list(shard):
+                batch.append(shard.pop(name))
+                if shard and sum(value.nbytes for value in batch) < _SAVED_AT_ONCE:
+                    continue
+                mx.eval(batch)
+                for value in batch:
+                    if value.size:
+                        # Not flat: a dimension is an int32, and one tensor can be over 2 GB.
+                        stream.write(memoryview(mx.contiguous(mx.atleast_1d(value)).view(mx.uint8)))
+                batch, value = [], None
+    index = {"metadata": {"total_size": size, "total_parameters": count}, "weight_map": dict(sorted(weight_map.items()))}
+    (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))
+
+
 def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False):
     """Fuse LoRA and save an HF-style merged dir (sharded safetensors, config, tokenizer, card); dequantize=True writes
     fp16/bf16 for GGUF; quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False
-    (push_to_hub_merged's default, which must keep precision)."""
-    from mlx_lm.utils import save_model, create_model_card, dequantize_model
-    from mlx.utils import tree_unflatten
-
+    (push_to_hub_merged's default, which must keep precision). The caller's model keeps its adapters and quantization."""
     refuse_released_vision(model, "saving")
     if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
         repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
+    model.eval()
+    try:
+        with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
+            _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
+    finally:
+        mx.clear_cache()
+
+
+def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized):
+    from mlx_lm.utils import create_model_card, dequantize_model
+    from mlx.utils import tree_unflatten
+
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
-    restore_after_save = None
 
     # Fuse LoRA weights into base model (mlx-lm pattern)
-    model.eval()
     packed_only = _packed_only_modules(model)
     fused_linears = [
         (n, _fuse_mlx_module(m, dequantize and id(m) not in packed_only, key=n))
@@ -19562,39 +19624,15 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
             if isinstance(cfg, dict):
                 model._config = _strip_mlx_quantization_metadata(cfg)
         else:
-            # Quantizing rewrites the caller's live model; snapshot it before the try and restore it even when the quantize itself fails.
-            restore_after_save = _snapshot_mlx_model_state(model)
-
-    # `model` is rebound below; this is what the caller still holds.
-    caller_model = model
-    # Float32 masters of float16 full modules save at the checkpoint's float16.
-    full_module_params = [
-        (m, m.parameters()) for _, m in model.named_modules()
-        if getattr(m, "_unsloth_full_module_dtype", None) is not None
-    ]
-    for m, params in full_module_params:
-        m.update(mlx.utils.tree_map(
-            lambda v, d=m._unsloth_full_module_dtype: v.astype(d) if v.dtype == mx.float32 else v,
-            params,
-        ))
-
-    try:
-        if restore_after_save is not None:
             model = _quantize_merged_model_for_save(model)
 
-        de_lora_model = model
+    # Float32 masters of float16 full modules save at the checkpoint's float16.
+    for _, m in model.named_modules():
+        if (dtype := getattr(m, "_unsloth_full_module_dtype", None)) is not None:
+            m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
-        # Save sharded safetensors + index.json
-        save_model(path, de_lora_model, donate_model=False)
-
-        # Save config.json
-        config = _get_model_config(model)
-    finally:
-        if restore_after_save is not None:
-            _restore_mlx_model_state(caller_model, restore_after_save)
-            restore_after_save = None
-        for m, params in full_module_params:
-            m.update(params)
+    _save_model_files(path, model)
+    config = _get_model_config(model)
 
     if config:
         is_vlm = _is_vlm_model(model) or _has_vision_config(config)

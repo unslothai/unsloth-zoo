@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Qwen3-ASR checkpoints use thinker.* names; a merged export must map adapters back or refuse."""
 
 from __future__ import annotations
 
@@ -46,7 +31,6 @@ def _to_package(key):
 
 
 def _package_checkpoint(base_dir):
-    """A tiny native Qwen3-ASR, re-saved the way the qwen-asr package does."""
     import transformers as T
     from safetensors.torch import save_file
 
@@ -93,7 +77,7 @@ def test_package_layout_merge_writes_the_trained_weights(tmp_path):
     base_dir.mkdir()
     peft_model = _trained(base_dir)
     adapted = H.extract_adapted(peft_model)
-    # The audio projector is a rename, not a prefix move: thinker.audio_tower.proj1 -> multi_modal_projector.linear_1.
+    # A rename, not a prefix move: thinker.audio_tower.proj1 -> multi_modal_projector.linear_1.
     assert any(".multi_modal_projector.linear_1." in k for k in adapted)
     assert any(k.startswith("model.audio_tower.") for k in adapted)
     assert any(k.startswith("model.language_model.") for k in adapted)
@@ -117,7 +101,7 @@ def test_merge_with_no_placeable_adapter_is_refused(tmp_path, monkeypatch):
     base_dir, out_dir = tmp_path / "base", tmp_path / "out"
     base_dir.mkdir()
     peft_model = _trained(base_dir)
-    # Without the layout's mapping no adapter has a checkpoint tensor; 0 placed must not pass as 0 expected.
+    # 0 placed must not pass as 0 expected.
     monkeypatch.setattr(SU, "_LOADER_CHECKPOINT_CONVERSION_MAPPINGS", {}, raising = False)
     monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
     with pytest.raises(SU.PartialLoraMergeError, match = "(?i)none of the"):

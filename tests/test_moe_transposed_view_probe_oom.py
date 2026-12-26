@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""An out-of-memory error inside the transposed-view grouped_mm probe is no verdict: it must not latch the
-contiguous copy, else every later grouped_mm call copies the whole expert stack."""
+"""An OOM in the probe is no verdict and must not latch the contiguous copy."""
 import pytest
 import torch
 
@@ -31,7 +17,6 @@ def _reference_grouped_mm(x, w, offs):
 
 
 class _FlakyGroupedMM:
-    """torch._grouped_mm stand-in: raises `exc` for the first `fail` calls, then computes; records operand layouts."""
 
     def __init__(self, fail, exc):
         self.fail, self.exc, self.calls, self.weight_contiguous = fail, exc, 0, []
@@ -49,7 +34,7 @@ def cpu_probe(monkeypatch):
     monkeypatch.setattr(M, "_TORCH_GROUPED_MM_AVAILABLE", True)
     monkeypatch.setattr(M, "_TRANSPOSED_VIEW_GROUPED_MM_SAFE", None)
     monkeypatch.setattr(M, "_TRANSPOSED_VIEW_SAFE_BY_KIND", {})
-    # Earlier GPU tests in the session anchor a real home card; start from an unprobed, mixed-host state.
+    # Earlier GPU tests anchor a real home card; reset to an unprobed state.
     monkeypatch.setattr(M, "_TORCH_GROUPED_MM_SUPPORTED", None)
     monkeypatch.setattr(M, "_GROUPED_MM_HOME", None, raising = False)
     monkeypatch.setattr(M, "_GROUPED_MM_HOMOGENEOUS", False, raising = False)
@@ -67,7 +52,6 @@ def cpu_probe(monkeypatch):
 def test_probe_returns_none_on_out_of_memory(cpu_probe):
     cpu_probe(fail = 1)
     assert M._transposed_view_probe(torch.device("cpu")) is None
-    # A RuntimeError carrying the allocator message is the same transient condition.
     cpu_probe(fail = 1, exc = RuntimeError("CUDA error: out of memory"))
     assert M._transposed_view_probe(torch.device("cpu")) is None
 
@@ -112,7 +96,6 @@ def test_supported_probe_does_not_latch_view_on_out_of_memory(cpu_probe, monkeyp
 
 
 def test_grouped_mm_native_keeps_the_view_after_one_out_of_memory(cpu_probe, monkeypatch):
-    """The product effect: after one OOM in the probe, later calls feed the transposed view, not a copy."""
     monkeypatch.setattr(M, "_GROUPED_MM_HOMOGENEOUS", True)
     monkeypatch.setattr(M, "_native_backward_pad", lambda inputs, weight: 0)
     monkeypatch.setattr(M, "_count_grouped_mm_sync", lambda *args, **kwargs: None)
@@ -127,6 +110,6 @@ def test_grouped_mm_native_keeps_the_view_after_one_out_of_memory(cpu_probe, mon
         fake.weight_contiguous.clear()
         torch.testing.assert_close(M._grouped_mm_native(x, weight, offs), want)
         last = fake.weight_contiguous[-1]
-    # First call: probe OOMed, safe copy for that call only. Later calls: probe passed, view kept.
+    # The first call copies because the probe OOMed; later calls keep the view.
     assert last is False, "grouped_mm still receives a contiguous copy of the expert stack after a transient OOM"
     assert M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is True

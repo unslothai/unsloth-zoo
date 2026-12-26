@@ -1,24 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Triton GGUF kernels: per-element block decoders shared by a dequantize kernel, a fused GEMV (one row)
-and a fused tile GEMM (tl.dot, dense or grouped by expert, forward ``x @ W^T`` or backward ``g @ W``).
-
-The decoders mirror ``reference.py`` operation for operation in float32; launched with fp fusion off they
-are bitwise equal to it."""
+"""Launched with fp fusion off, the decoders are bitwise equal to reference.py: keep both in sync."""
 
 import triton
 import triton.language as tl
@@ -110,7 +93,7 @@ def _lut(tab, idx, m):
 
 @triton.jit
 def _neg(v):
-    # sign-bit flip: exact IEEE negation, -0.0 for +0.0 (Triton 3.2 lowers -v to 0 - v, which keeps +0.0)
+    # Sign-bit flip gives -0.0 for +0.0: Triton 3.2 lowers -v to 0 - v, which keeps +0.0.
     return (v.to(tl.uint32, bitcast = True) ^ 0x80000000).to(tl.float32, bitcast = True)
 
 
@@ -124,9 +107,7 @@ def _decode(
     b, j, jh, m, tab,
     TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
 ):
-    """Values of element ``j`` (int32, 0 <= j < block size) of the blocks starting at byte pointer ``b``.
-    ``jh`` is ``j`` rounded down to a multiple of 8 (same shape or broadcastable): every field that depends on
-    ``j // 8`` or coarser is indexed by it, so it loads once per 8 values."""
+    """jh is j rounded down to a multiple of 8, so fields indexed by it load once per 8 values."""
     if TYPE == _Q8_0:
         v = _i8(b + 2 + j, m).to(tl.float32) * _f16(b, m)
     elif TYPE == _Q4_0:
@@ -311,10 +292,7 @@ def _tile3(
     NB: tl.constexpr,  # ggml blocks per tile along the value axis
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
 ):
-    """Decoded float32 tile (rows, NB blocks, G groups, QK // G values) of a packed matrix starting at block
-    ``blk0``. SPLIT: 8-value groups, so group fields load once per 8 values; else one group of the whole block on
-    the last axis (cheaper to reshape into a dot operand; group fields then load per value). Block fields load once
-    per (row, block); index math runs on the in-block index only."""
+    """Decoded float32 tile (rows, NB blocks, G groups, QK // G values) starting at block blk0."""
     G: tl.constexpr = QK // 8 if (QK >= 8 and SPLIT) else 1  # groups per block
     W: tl.constexpr = QK // G  # values per group, on the last (contiguous) axis
     blk = blk0 + tl.arange(0, NB)
@@ -336,7 +314,7 @@ def _cols(
     NB: tl.constexpr,  # ggml blocks per tile along the value axis
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
 ):
-    """Column index of every value of a ``_tile3`` tile, shape (1, NB, G, QK // G)."""
+    """Column index of every _tile3 value, shape (1, NB, G, QK // G)."""
     G: tl.constexpr = QK // 8 if (QK >= 8 and SPLIT) else 1
     W: tl.constexpr = QK // G
     jh = (tl.arange(0, G) * W)[None, None, :, None]
@@ -363,7 +341,7 @@ def dequantize_kernel(
     tl.store(out, w.to(OUT.dtype.element_ty), mask = rmask[:, None, None, None] & (cols < K))
 
 
-# E_OFF changes per window: unspecialised, Triton compiles once instead of once per 1 / multiple-of-16 value.
+# E_OFF changes per window: unspecialised, Triton compiles once.
 @triton.jit(do_not_specialize = ["E_OFF"])
 def dequantize_experts_kernel(
     P, OUT, tab, COUNTS, ROWS, K, row_bytes, ROWS_PER_E, E_OFF,
@@ -374,8 +352,7 @@ def dequantize_experts_kernel(
     NB: tl.constexpr,  # ggml blocks per tile along the value axis
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
 ):
-    """dequantize_kernel over a window of experts (ROWS_PER_E packed rows each, the first being expert E_OFF) that
-    skips the rows of experts with COUNTS[e] == 0: nothing reads them, so they are neither loaded nor written."""
+    """Rows of experts with COUNTS[e] == 0 are not written."""
     rows = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
     blk0 = tl.program_id(1) * NB
     nblk = K // QK
@@ -410,7 +387,7 @@ def gemv_kernel(
         x = tl.load(X + cols, mask = cols < K, other = 0.0).to(tl.float32)
         w = _tile3(P, rows, blk0, rmask, row_bytes, nblk, tab, TYPE, QK, BS, NB, SPLIT)
         acc += w * x
-    # one reduction over a 2-D view: Triton 3.2 maps nested 4-D reductions back to the wrong rows (duplicated pairs)
+    # Reduce over a 2-D view: Triton 3.2 maps nested 4-D reductions back to the wrong rows.
     out = tl.sum(tl.reshape(acc, (BLOCK_N, NB * QK)), axis = 1)
     if HAS_BIAS:
         out += tl.load(BIAS + rows, mask = rmask, other = 0.0).to(tl.float32)
@@ -429,9 +406,7 @@ def gemv_grouped_kernel(
     NB: tl.constexpr,  # ggml blocks per tile along the value axis
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
 ):
-    """out[m, n] = sum_k x[m, k] * W[e(m)][n, k], one row of x per program (rows sorted by expert, COUNTS[e] rows
-    each). Decode routes about one row per expert: no tile rows are padded. Per row the same loop and reduction as
-    gemv_kernel, so each row is bitwise that kernel's product with its expert's weight."""
+    """out[m, n] = sum_k x[m, k] * W[e(m)][n, k]; rows of x sorted by expert, COUNTS[e] rows each."""
     m = tl.program_id(0)
     e_offs = tl.arange(0, E_POW2)
     if HOST_SCHED:
@@ -453,7 +428,7 @@ def gemv_grouped_kernel(
         x = tl.load(x_row + cols, mask = cols < K, other = 0.0).to(tl.float32)
         w = _tile3(Pe, rows, blk0, rmask, row_bytes, nblk, tab, TYPE, QK, BS, NB, SPLIT)
         acc += w * x
-    # one reduction over a 2-D view (see gemv_kernel)
+    # 2-D view: see gemv_kernel
     out = tl.sum(tl.reshape(acc, (BLOCK_N, NB * QK)), axis = 1)
     tl.store(OUT + m.to(tl.int64) * stride_om + rows, out.to(OUT.dtype.element_ty), mask = rmask)
 
@@ -484,7 +459,7 @@ def gemv_rows_kernel(
         x = tl.load(x_rows + cols[None], mask = (cols < K)[None], other = 0.0)
         w = _tile3(P, cols_n, blk0, nmask, row_bytes, nblk, tab, TYPE, QK, BS, NB, SPLIT)
         acc += w[None] * x.to(tl.float32)
-    # one reduction over a 2-D view (see gemv_kernel)
+    # 2-D view: see gemv_kernel
     out = tl.reshape(tl.sum(tl.reshape(acc, (ROWS * BLOCK_N, NB * QK)), axis = 1), (ROWS, BLOCK_N))
     if HAS_BIAS:
         out += tl.load(BIAS + cols_n, mask = nmask, other = 0.0).to(tl.float32)[None, :]
@@ -509,11 +484,7 @@ def mm_kernel(
     BLOCK_K: tl.constexpr,  # reduction elements per loop step
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
 ):
-    """Packed weight ``W[e]`` is (R, C) with C values per packed row (R rows per expert).
-    TRANS_B: out (M, N = R) = x (M, K = C) @ W[e]^T.  Else: out (M, N = C) = x (M, K = R) @ W[e].
-    GROUPED: rows of x sorted by expert, ``COUNTS[e]`` rows each. HOST_SCHED: the tile / row prefix sums come
-    precomputed in ``SCHED`` (2, E) instead of a tl.cumsum (Triton < 3.3 scans a replicated layout wrongly). The packed-row axis of a tile is
-    BLOCK_N (TRANS_B) or BLOCK_K wide; the value axis is the other one, a whole number of blocks."""
+    """W[e] is (R, C): TRANS_B gives x (M, K = C) @ W[e]^T, else x (M, K = R) @ W[e]."""
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
     if GROUPED:

@@ -1,31 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Triton causal depthwise conv (+ SiLU) for GatedDeltaNet and Mamba2 when `causal_conv1d` is missing.
-
-Replaces the transformers `F.conv1d` fallback (Qwen3.5/3.6, Qwen3-Next, Qwen3.8-Flash-Next; on
-transformers >= 5.15 also the Mamba2 mixers of Nemotron-H, Falcon-H1, Granite-4.0-H, Bamba, Zamba2),
-reading and writing channel-last directly to skip the transpose copies. Layout follows fla's
-`causal_conv1d` (fla-org/flash-linear-attention, MIT), without initial state; `seq_idx`
-(B, T) keeps taps inside one packed sequence.
-Cached decode gets a Triton `causal_conv1d_update` too (in-place conv state, one launch instead
-of torch's cat / copy / conv / SiLU chain), so these models need no causal-conv1d binary.
-``UNSLOTH_DISABLE_TRITON_CAUSAL_CONV1D=1`` keeps the torch fallback; a usable
-`causal_conv1d` package always wins.
-"""
+"""Triton causal depthwise conv (+ SiLU) for GDN and Mamba2 when `causal_conv1d` is missing."""
 
 __all__ = [
     "patch_gdn_causal_conv1d",
@@ -52,9 +28,7 @@ _MARK = "_unsloth_triton_causal_conv1d"
 _HUB_MARK = "_unsloth_triton_causal_conv1d_hub"
 
 _GDN_MODELING = ("qwen3_5", "qwen3_5_moe", "qwen3_next", "qwen4_exp", "qwen4_moe")
-# Mamba2 mixers call the same depthwise causal conv (x (B, D, T), weight (D, W), SiLU) through the
-# same hub decorator, so they share the dispatch on transformers >= 5.15. Older releases gate the
-# whole Mamba2 fast path on the causal_conv1d package itself, so there is nothing to rebind there.
+# Mamba2 shares the dispatch only on transformers >= 5.15; older releases have nothing to rebind.
 _MAMBA2_MODELING = ("nemotron_h", "falcon_h1", "granitemoehybrid", "bamba", "zamba2", "mamba2")
 _GDN_LEAVES = frozenset(
     f"{prefix}_{package}" for package in _GDN_MODELING + _MAMBA2_MODELING
@@ -70,7 +44,7 @@ _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _MAX_WIDTH = 8
 _ACTIVATIONS = (None, "silu", "swish")
 
-# Decode steps feed one token, speculative / chunked ones a few; longer runs use torch.
+# Longer updates than this use torch; decode feeds only one or a few tokens.
 _MAX_UPDATE_T = 64
 
 _kernels = None
@@ -106,7 +80,7 @@ def _build_kernels():
     import triton
     import triton.language as tl
 
-    # T (sequence length) runtime: no %16 variant per length; varlen vs dense stays the only split.
+    # T is a runtime value: no %16 specialization per sequence length.
     @triton.jit(do_not_specialize = ["T"])
     def _causal_conv1d_fwd_kernel(
         x, weight, bias, y, seq_idx,
@@ -147,10 +121,10 @@ def _build_kernels():
         if HAS_BIAS:
             acc += tl.load(bias + o_d, mask = m_d, other = 0).to(tl.float32)[None, :]
         if ACTIVATION:
-            # SiLU on the fp32 accumulator, then one cast; rounding first sends pre-activation < -65504 to -inf, then NaN.
+            # SiLU before the cast: rounding first sends pre-activation < -65504 to -inf, then NaN.
             acc = acc * tl.sigmoid(acc)
         if PAD_NEG:
-            # causal_conv1d's rule: padding (seq_idx < 0) outputs 0; it never feeds a real position.
+            # causal_conv1d's rule: padding (seq_idx < 0) outputs 0.
             acc = tl.where((b_s >= 0)[:, None], acc, 0.0)
         p_y = y + tl.cast(i_b, tl.int64) * T * D + o_t.to(tl.int64)[:, None] * D + o_d[None, :]
         tl.store(p_y, acc.to(y.dtype.element_ty), mask = (o_t < T)[:, None] & m_d[None, :])
@@ -270,7 +244,7 @@ def _build_kernels():
     return _kernels
 
 
-# (BT, BD, num_warps); backward is two forward-sized passes with one W-tap recompute per position.
+# (BT, BD, num_warps)
 _FWD_CONFIG = (32, 64, 2)
 _BWD_CONFIG = (32, 64, 2)
 # CUDA caps grid dims 1 and 2 at 65535: T tiles ride dim 1, batch rides dim 2.
@@ -278,7 +252,7 @@ _MAX_GRID_YZ = 65535
 
 
 def _act_dtype(x_dtype, w_dtype):
-    # Never narrower than either operand: fp16 weights with fp32 / bf16 x would overflow to -inf before SiLU.
+    # Never narrower than either operand: fp16 weights with fp32 / bf16 x would overflow before SiLU.
     return torch.promote_types(x_dtype, w_dtype)
 
 
@@ -336,7 +310,7 @@ def _launch_bwd(x_btd, weight, bias, dy_btd, activation, need_dx, need_dw, need_
     return dx, dw, db
 
 
-# Triton 3.6+ cached launches, FIFO-capped: bitwise self-check; unaligned/off-device/profiled go full
+# Triton 3.6+ cached launches, FIFO-capped; unaligned, off-device or profiled calls launch fully.
 _conv_plans = {}
 _CONV_PLANS_MAX = 256
 _conv_fast_ok = {}
@@ -360,7 +334,7 @@ def _conv_fast_launch(plan, ptrs, ints, consts):
 
 
 def _conv_launch(name, kernel, grid, ptrs, ints, consts, num_warps, outs):
-    """Launch conv via cached launcher when safe; write-only outs are bitwise-checked on first launch."""
+    """Write-only outs are bitwise-checked on the first cached launch."""
     aligned = not (functools.reduce(lambda acc, t: acc | t.data_ptr(), ptrs, 0) & 15)
     key = (name, grid, ints, consts, tuple(t.dtype for t in ptrs), ptrs[0].get_device())
     plan = _conv_plans.get(key) if aligned else None
@@ -479,7 +453,7 @@ def _build_update_kernel():
     return _update_kernel
 
 
-# (BD, num_warps): a decode step is a few KB, so this is launch bound.
+# (BD, num_warps)
 _UPDATE_CONFIG = (128, 4)
 
 
@@ -508,7 +482,7 @@ def _hook_active(hook):
 
 
 def triton_causal_conv1d_update(x, conv_state, weight, bias = None, activation = None):
-    """x (B,D,T), conv_state (B,D,L) in place, weight (D,W) -> (B,D,T) in x's layout; uncached launch."""
+    """x (B,D,T), conv_state (B,D,L) updated in place, weight (D,W) -> (B,D,T) in x's layout."""
     return _launch_update(x, conv_state, weight, bias, activation)[0]
 
 
@@ -532,7 +506,7 @@ def _launch_update(x, conv_state, weight, bias, activation, y = None):
     return y, (grid, compiled, ints, ints + tail)
 
 
-# Decode plan cache: key -> (grid, kernel, ints, constexprs), None = ineligible; FIFO-capped.
+# key -> (grid, kernel, ints, ints + constexprs); None = ineligible.
 _update_plans = {}
 _UPDATE_PLANS_MAX = 256
 
@@ -541,12 +515,12 @@ def _remember_update_plan(key, plan):
     if key not in _update_plans and len(_update_plans) >= _UPDATE_PLANS_MAX:
         _update_plans.pop(next(iter(_update_plans)), None)
     _update_plans[key] = plan
-# Launcher arg list on this Triton: None unchecked, 'all' (every param, 3.6+), False = full only.
+# None = unchecked, "all" = every param is passed to the launcher, False = full launches only.
 _fast_launch_mode = None
 
 
 def _update_key(x, conv_state, weight, bias, activation):
-    # Key: shapes, strides, dtypes, devices, int values (==1, %16); caller checks pointer alignment.
+    # The caller must check pointer alignment, which the key omits.
     return (
         x.shape, x.stride(), x.dtype, x.get_device(),
         conv_state.shape, conv_state.stride(), conv_state.dtype, conv_state.get_device(),
@@ -589,7 +563,6 @@ def _fast_launch(mode, plan, x, conv_state, weight, bias, y):
 
 
 def _triton_launcher_verified():
-    """Triton 3.6+ (torch 2.10+): the launcher convention _fast_launch uses was checked there."""
     try:
         import triton
         major, minor = (int(part) for part in triton.__version__.split(".")[:2])
@@ -599,14 +572,14 @@ def _triton_launcher_verified():
 
 
 def _check_fast_launch(plan, x, conv_state, weight, bias, activation):
-    """Once per process: pick cached launcher's arg convention by checking copies; else keep full launches"""
+    """Once per process: verify the cached launcher on state copies, else keep full launches."""
     global _fast_launch_mode
     if not _triton_launcher_verified():
-        # Wrong arg list may fault the device (unrecoverable); only hardware-verified conventions tried
+        # A wrong arg list may fault the device unrecoverably: try only hardware-verified conventions.
         _fast_launch_mode = False
         return _launch_update(x, conv_state, weight, bias, activation)[0]
     if torch.cuda.is_current_stream_capturing():
-        # Same as _conv_launch: no host readback while capturing. Full launch, mode stays None.
+        # No host readback while capturing a CUDA graph; the mode stays None.
         return _launch_update(x, conv_state, weight, bias, activation)[0]
     state_before = conv_state.clone()
     for mode in ("all",):
@@ -627,7 +600,7 @@ def _check_fast_launch(plan, x, conv_state, weight, bias, activation):
 
 
 def _run_update(x, conv_state, weight, bias, activation):
-    """Decode-step update via cached plan: dict lookup, direct launcher call; None = torch fallback."""
+    """None means use the torch fallback."""
     try:
         key = _update_key(x, conv_state, weight, bias, activation)
     except (AttributeError, TypeError):
@@ -660,7 +633,7 @@ def _unaligned(x, conv_state, weight, bias):
     return (x.data_ptr() | conv_state.data_ptr() | weight.data_ptr() | (0 if bias is None else bias.data_ptr())) & 15
 
 
-# Read once: the decode path runs per token per layer. `_refresh_kill_switch` re-reads it.
+# Read once because decode is hot; `_refresh_kill_switch` re-reads it.
 _update_disabled = _disabled()
 
 
@@ -670,7 +643,6 @@ def _refresh_kill_switch():
 
 
 def _try_fast_update(x, conv_state, weight, bias, activation):
-    """Run the Triton update, or return None to use the torch fallback."""
     global _update_broken
     if _update_broken or _update_disabled or torch.compiler.is_compiling():
         return None
@@ -709,7 +681,6 @@ def causal_conv1d_update_reference(hidden_states, conv_state, weight, bias = Non
 
 
 def _make_update_dispatch(torch_function):
-    """Wrap a torch `causal_conv1d_update` fallback with the Triton update."""
     @functools.wraps(torch_function)
     def causal_conv1d_update(hidden_states, conv_state, weight, bias = None, activation = None):
         out = _try_fast_update(hidden_states, conv_state, weight, bias, activation)
@@ -729,7 +700,7 @@ def _act(activation):
 
 
 def causal_conv1d_reference(x, weight, bias = None, activation = None):
-    """The transformers torch fallback: x (B, D, T), weight (D, W)."""
+    """x (B, D, T), weight (D, W)."""
     import torch.nn.functional as F
     D, T = x.shape[1], x.shape[2]
     dtype = _act_dtype(x.dtype, weight.dtype)
@@ -743,7 +714,7 @@ def causal_conv1d_reference(x, weight, bias = None, activation = None):
 
 
 def _check_seq_idx(x, seq_idx):
-    """Validate seq_idx (B, T); raise rather than silently drop a mis-shaped one."""
+    """Raise rather than silently drop a mis-shaped seq_idx (B, T)."""
     if seq_idx is None:
         return None
     if (
@@ -761,8 +732,7 @@ def _check_seq_idx(x, seq_idx):
 
 
 def _eligible(x, weight, bias, activation, seq_idx = None, mixed_dtypes = False):
-    # mixed_dtypes: weight / bias may differ from x (one dtype between them), as causal_conv1d's
-    # entry points allow under autocast; the kernels load every operand in its own dtype.
+    # mixed_dtypes: weight / bias may share a dtype unlike x's, as under autocast.
     wdtype = weight.dtype if mixed_dtypes else x.dtype
     if not (
         x.is_cuda and x.dim() == 3 and x.numel() > 0 and x.dtype in _SUPPORTED_DTYPES
@@ -786,7 +756,7 @@ def triton_causal_conv1d(x, weight, bias = None, activation = None, seq_idx = No
     """x (B, D, T), weight (D, W), seq_idx (B, T) -> (B, D, T) stored channel-last."""
     if seq_idx is not None:
         seq_idx = _check_seq_idx(x, seq_idx)
-        # IDs compared for equality only: never narrow (0 == 2**32 in int32); widen others to int64.
+        # IDs are only compared for equality: never narrow them (0 == 2**32 in int32).
         if seq_idx.dtype not in (torch.int32, torch.int64):
             seq_idx = seq_idx.to(torch.int64)
         seq_idx = seq_idx.contiguous()
@@ -794,9 +764,8 @@ def triton_causal_conv1d(x, weight, bias = None, activation = None, seq_idx = No
 
 
 def _try_fast(x, weight, bias, activation, seq_idx = None):
-    """Run the Triton kernel, or return None to use the torch fallback."""
     global _broken
-    # Under torch.compile (decode regions) trace the torch path, never the launcher.
+    # Under torch.compile trace the torch path, never the launcher.
     if _broken or torch.compiler.is_compiling() or _disabled():
         return None
     if not _eligible(x, weight, bias, activation, seq_idx):
@@ -804,7 +773,7 @@ def _try_fast(x, weight, bias, activation, seq_idx = None):
     try:
         return triton_causal_conv1d(x, weight, bias, activation, seq_idx)
     except torch.cuda.OutOfMemoryError:
-        # Not a kernel fault: a caught OOM (batch size finders) must not disable it for good.
+        # A caught OOM (batch size finders) must not disable the kernel for good.
         raise
     except Exception as e:
         _broken = True
@@ -837,8 +806,8 @@ def _own_signature(fn):
 
 
 def _make_hub_dispatch(torch_function):
-    """Wrap the transformers torch fallback; names `seq_idx` for the hub wrapper and packing gate."""
-    # `dilation` named: the hub forwards only named parameters; the Triton kernel is undilated.
+    """Names `seq_idx` for the hub wrapper and Unsloth's packing gate."""
+    # `dilation` is named because the hub forwards only named parameters.
     @functools.wraps(torch_function)
     def causal_conv1d_fn(hidden_states, weight, bias = None, activation = None, seq_idx = None, dilation = 1, **kwargs):
         if seq_idx is not None:
@@ -857,8 +826,7 @@ def _make_hub_dispatch(torch_function):
 
 
 def _causal_conv1d_reference_seq_idx(x, weight, bias, activation, seq_idx, pad_negative = False, dilation = 1):
-    """Torch causal conv whose taps do not cross `seq_idx` (B, T) boundaries. *pad_negative*:
-    causal_conv1d's rule that seq_idx < 0 marks padding, whose output is 0."""
+    """Taps do not cross seq_idx (B, T) boundaries; pad_negative zeroes outputs where seq_idx < 0 (padding)."""
     import torch.nn.functional as F
     seq_idx = _check_seq_idx(x, seq_idx)
     if seq_idx is None:
@@ -888,7 +856,7 @@ def _causal_conv1d_reference_seq_idx(x, weight, bias, activation, seq_idx, pad_n
 
 
 def _legacy_causal_conv1d_fn(x, weight, bias = None, activation = None, seq_idx = None, **kwargs):
-    """`causal_conv1d_fn` stand-in for transformers < 5.15; names `seq_idx` for the packing gate."""
+    """For transformers < 5.15; names `seq_idx` for the packing gate."""
     dilation = kwargs.pop("dilation", None) or 1
     unsupported = sorted(k for k, v in kwargs.items() if v is not None and v is not False)
     if unsupported:
@@ -914,9 +882,7 @@ def _hub_gdn_function(decorator, torch_function):
     names = frozenset(inspect.signature(dispatch).parameters)
 
     if isinstance(hub_fn, torch.nn.Module):
-        # Hub yields a layer (kernel_layer_name on its class). Route on a subclass, not the instance:
-        # kernelize's fallback resets the instance forward to type(layer).forward, and a mapped
-        # kernel still replaces the instance forward.
+        # Subclass, don't patch the instance: kernelize's fallback resets instance forward to the class's.
         hub_class = type(hub_fn)
 
         class Func(hub_class):
@@ -927,8 +893,7 @@ def _hub_gdn_function(decorator, torch_function):
 
         Func.__name__, Func.__qualname__ = hub_class.__name__, hub_class.__qualname__
         Func.__module__ = hub_class.__module__
-        # kernelize (default at load from transformers 5.25) rejects a hub kernel whose forward differs from
-        # type(layer).forward in argument count or kinds: mirror the torch function; seq_idx rides **kwargs.
+        # kernelize rejects a hub kernel whose forward args differ from type(layer).forward; mirror torch_function.
         try:
             sig = inspect.signature(torch_function)
             Func.forward.__signature__ = sig.replace(parameters = [
@@ -937,7 +902,7 @@ def _hub_gdn_function(decorator, torch_function):
         except (TypeError, ValueError):
             pass
         hub_fn.__class__ = Func
-        # Signature checks (Unsloth's packing gate looks for `seq_idx`) see the dispatch, not (*args, **kwargs).
+        # Signature checks, like Unsloth's packing gate for `seq_idx`, must see the dispatch.
         hub_fn.__signature__ = inspect.signature(dispatch)
         setattr(hub_fn, _MARK, True)
         return hub_fn
@@ -953,7 +918,7 @@ def _hub_gdn_function(decorator, torch_function):
 
 
 def _hub_gdn_update(decorator, torch_function):
-    """With kernels installed the hub result is a layer instance that does not inherit the mark."""
+    """With kernels installed, the hub result is a layer instance that does not inherit the mark."""
     hub_fn = decorator(_make_update_dispatch(torch_function))
     if isinstance(hub_fn, torch.nn.Module):
         setattr(hub_fn, _MARK, True)
@@ -961,7 +926,7 @@ def _hub_gdn_update(decorator, torch_function):
 
 
 def _patch_hub_decorator():
-    """transformers >= 5.15: hook hub decorator so later GDN convs (incl. compiled copies) get Triton."""
+    """transformers >= 5.15: hooking the hub decorator also covers later imports and compiled copies."""
     try:
         import transformers.integrations as integrations
         from transformers.integrations import hub_kernels
@@ -991,15 +956,13 @@ def _patch_hub_decorator():
 
 
 def _legacy_update(module):
-    """`causal_conv1d_update` stand-in for transformers < 5.15, falling back to the module's own
-    torch update (4.57's `torch_causal_conv1d_update` always applies SiLU)."""
+    """For transformers < 5.15; falls back to the module's own torch update (4.57's always applies SiLU)."""
     torch_function = vars(module).get("torch_causal_conv1d_update") or causal_conv1d_update_reference
     return _make_update_dispatch(torch_function)
 
 
 def _hub_layer_torch_function(current):
-    """The torch fallback inside a kernels hub layer (kernels turns a decorated function into a
-    ``Func()`` module whose class forward closes over the transformers wrapper), else None."""
+    """A kernels hub layer's class forward closes over the wrapper holding the torch fallback."""
     if not isinstance(current, torch.nn.Module):
         return None
     for cell in getattr(getattr(type(current), "forward", None), "__closure__", None) or ():
@@ -1041,15 +1004,12 @@ def _rebind_module(module, patched_decorator):
     return _rebind_name(module, "causal_conv1d_fn", lambda: _legacy_causal_conv1d_fn, patched_decorator)
 
 
-# mamba_ssm's fused split path (`mamba_split_conv1d_scan_combined`, the training fast path of every
-# Mamba2 mixer) calls causal_conv1d's C++ entry points directly. These keep their signatures so the
-# fused path, with its recompute-in-backward memory savings, runs on the Triton conv instead.
+# mamba_ssm's fused path calls causal_conv1d's C++ entry points; these replacements keep signatures.
 _MAMBA_FUSED_MARK = "_unsloth_triton_mamba_fused"
 
 
 def _mamba_conv_operands(x_bds, weight, bias):
-    # Kept in their own dtype (an fp32 parameter under bf16 autocast): the kernels accumulate in
-    # fp32 and dW / db come back in the parameter dtype, as causal_conv1d's entry points do.
+    # Weight and bias keep their own dtype, which may differ from x's under bf16 autocast.
     return weight.contiguous(), (bias.contiguous() if bias is not None else None)
 
 
@@ -1064,8 +1024,7 @@ def mamba_causal_conv1d_fwd_function(x, weight, bias, seq_idx, initial_states, f
     w, b = _mamba_conv_operands(x, weight, bias)
     if seq_idx is not None and seq_idx.dtype not in (torch.int32, torch.int64):
         seq_idx = seq_idx.to(torch.int64)
-    # mamba_ssm calls this inside its autograd.Function (grad mode off); a raw launch has no backward, so tracked inputs
-    # take the differentiable torch reference.
+    # A raw launch has no backward, so tracked inputs take the differentiable torch reference.
     if _autograd_tracks(x, weight, bias) or not _eligible(x, w, b, activation, seq_idx, mixed_dtypes = True):
         return _causal_conv1d_reference_seq_idx(x, w, b, activation, seq_idx, pad_negative = True)
     GDN_CAUSAL_CONV1D_STATS["mamba_fused_fwd"] += 1
@@ -1113,8 +1072,7 @@ def mamba_fused_uses_triton_conv():
 
 
 def install_mamba_ssm_triton_conv():
-    """Point mamba_ssm's fused split path at the Triton conv when causal_conv1d is unusable.
-    True when installed (or already installed); False leaves the caller's fallback in charge."""
+    """True if mamba_ssm's fused path uses the Triton conv; False leaves the caller's fallback in charge."""
     if _disabled() or _real_causal_conv1d_available():
         return False
     if not torch.cuda.is_available() or is_rocm_torch(torch):
@@ -1162,7 +1120,6 @@ def patch_gdn_causal_conv1d():
                 importlib.import_module(name)
             except Exception:
                 pass
-    # On >= 5.15 modeling modules not imported yet are covered by the patched decorator.
     names += sorted(
         name for name in list(sys.modules)
         if name.rsplit(".", 1)[-1].startswith("unsloth_compiled_module_")

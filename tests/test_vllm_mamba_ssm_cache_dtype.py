@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""UNSLOTH_VLLM_MAMBA_SSM_CACHE_DTYPE -> vLLM mamba_ssm_cache_dtype. AST-level: load_vllm needs a GPU."""
+"""AST-level: load_vllm needs a GPU."""
 
 import ast
 import os
@@ -116,7 +103,6 @@ def test_latest_vllm_accepts(monkeypatch, fake_vllm, value, expected):
 
 @pytest.mark.parametrize("value, passed", [("float32", True), ("auto", True), ("bfloat16", False), ("fp16", False)])
 def test_vllm_0_11_2_only_takes_auto_and_float32(monkeypatch, fake_vllm, value, passed):
-    # The value set alone (0.11.2 Gated DeltaNet ignores the field: next test).
     fake_vllm(VLLM_0_11_2, gdn = GDN_NEW)
     monkeypatch.setenv(ENV, value)
     args, message = NS["_vllm_mamba_ssm_cache_dtype_args"](QWEN3_NEXT, KEYS, True)
@@ -157,7 +143,6 @@ def test_load_vllm_applies_it_after_the_engine_arg_filter():
     call = source.index("_vllm_mamba_ssm_cache_dtype_args(config, good_keys, training)")
     assert source.index("good_keys = inspect.signature(AsyncEngineArgs if use_async else EngineArgs)") < call
     assert call < source.index("engine_args.update(ssm_dtype_args)") < source.index("if return_args:")
-    # Engines are built only after the update, so every LLM / LLMEngine / AsyncLLMEngine gets it.
     assert source.index("engine_args.update(ssm_dtype_args)") < source.index("llm = LLM(**engine_args)")
 
 

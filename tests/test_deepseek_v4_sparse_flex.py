@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""DeepSeek-V4 flex attention vs transformers eager: routing, block mask, fp32 and bf16 parity."""
 
 import copy
 
@@ -33,7 +18,7 @@ if Version(transformers.__version__).release < (5, 17):
 from unsloth_zoo.temporary_patches import deepseek_v4_sparse_flex as F4  # noqa: E402
 
 F4.patch_deepseek_v4_sparse_flex()
-# The patch declines on torch < 2.10, without a flex BlockMask, or on changed upstream source; then there is nothing to test.
+# The patch declines on torch < 2.10, without a flex BlockMask, or on changed upstream source.
 if not hasattr(modeling.eager_attention_forward, "_unsloth_original"):
     pytest.skip("the DeepSeek-V4 flex patch did not install here", allow_module_level = True)
 ORIGINAL = modeling.eager_attention_forward._unsloth_original
@@ -57,7 +42,6 @@ def _reset(monkeypatch):
     getattr(F4, "_FAILED", {}).clear()
     from unsloth_zoo.flex_attention import sparse as sparse_gates
     getattr(sparse_gates, "_BACKWARD_OK", set()).clear()
-    # Small shapes keep the tests fast; the default policy is checked on its own below.
     monkeypatch.setattr(F4, "_MIN_KEYS", {8: {None: 16}, 9: {None: 16}, 10: {None: 16}})
     yield
 
@@ -70,8 +54,7 @@ class _Attn(torch.nn.Module):
 
 
 def _mask(bsz, q_len, window, compressed, rate, topk, dtype, device, pad = 0, seed = 0):
-    """Additive [B, 1, S, S + C] mask like V4's: sliding window and left padding over tokens, then causal top-k over
-    compressed entries; 0 attends, finfo.min or -inf masks."""
+    """Additive [B, 1, S, S + C] mask as in V4; 0 attends, finfo.min or -inf masks."""
     g = torch.Generator(device = "cpu").manual_seed(seed)
     q = torch.arange(q_len)[:, None]
     k = torch.arange(q_len)[None]
@@ -218,7 +201,6 @@ def _run(fn, attn, q, kv, mask, grad):
 
 @needs_flex_gpu
 def test_flex_equals_eager_in_float32():
-    """Same math in fp32 (window, padding, top-k compressed entries, sink): flex and eager differ only in reduction order, including fully masked left-padded rows."""
     attn, q, kv, mask, grad = _function_case(torch.float32)
     scale = q.shape[-1] ** -0.5
     ref = _run(lambda: ORIGINAL(attn, q, kv, kv, mask, scale)[0], attn, q, kv, mask, grad)
@@ -230,7 +212,6 @@ def test_flex_equals_eager_in_float32():
 
 @needs_flex_gpu
 def test_flex_keeps_finite_mask_biases_in_float32():
-    """A custom additive mask with finite biases (here -1 and +0.5 on visible keys) adds to the logits like eager."""
     attn, q, kv, mask, grad = _function_case(torch.float32)
     torch.manual_seed(1)
     visible = mask > torch.finfo(mask.dtype).min / 2
@@ -246,7 +227,7 @@ def test_flex_keeps_finite_mask_biases_in_float32():
 
 @needs_flex_gpu
 def test_flex_compiles_fullgraph_with_a_biased_mask():
-    """Fullgraph compile: bias check must not branch on data; no_grad inference goes eager."""
+    """The bias check must not branch on data under fullgraph compile."""
     attn, q, kv, mask, _ = _function_case(torch.bfloat16)
     visible = mask > torch.finfo(mask.dtype).min / 2
     mask = torch.where(visible, mask - 0.5, mask)
@@ -311,7 +292,6 @@ def _to(x, dtype):
 
 
 def _captured_layers(monkeypatch):
-    """Inputs every attention layer of the shrunk model receives on a left-padded batch."""
     model = _tiny_model()
     bsz, q_len, pad = 2, 1280, 200
     ids = torch.randint(0, 512, (bsz, q_len), device = "cuda")
@@ -337,7 +317,7 @@ def _run_layer(monkeypatch, attn, args, kwargs, dtype, flex, weight):
     attn.zero_grad(set_to_none = True)
     hidden = _to(args[0] if args else kwargs["hidden_states"], dtype).detach().requires_grad_(True)
     kw = {k: _to(v, dtype) for k, v in kwargs.items() if k != "hidden_states"}
-    kw["past_key_values"] = None  # training: no cache
+    kw["past_key_values"] = None
     out = attn(hidden, **kw)[0]
     (out.float() * weight).sum().backward()
     grads = {n: p.grad.float() for n, p in attn.named_parameters() if p.grad is not None}
@@ -347,8 +327,6 @@ def _run_layer(monkeypatch, attn, args, kwargs, dtype, flex, weight):
 
 @needs_flex_gpu
 def test_layers_equal_eager_in_float32(monkeypatch):
-    """Sliding, CSA and HCA layers at real head count and dim on a left-padded batch, dtype gate opened to fp32: flex
-    matches eager on output and all grads up to reduction order, covering block mask, compressed entries and sink."""
     model, seen, _, weight = _captured_layers(monkeypatch)
     real_applies = F4._flex_applies
     monkeypatch.setattr(F4, "_flex_applies", lambda module, query, *a: query.is_cuda and real_applies(
@@ -358,7 +336,7 @@ def test_layers_equal_eager_in_float32(monkeypatch):
         F4.DEEPSEEK_V4_FLEX_STATS.update(flex = 0, eager = 0)
         o_eager, g_eager = _run_layer(monkeypatch, layer.self_attn, args, kwargs, torch.float32, False, weight)
         o_flex, g_flex = _run_layer(monkeypatch, layer.self_attn, args, kwargs, torch.float32, True, weight)
-        # fp32 head_dim 512 flex backward needs ~200 KB smem (A100 has 163 KB): needs H100 / B200.
+        # fp32 flex backward needs ~200 KB shared memory, more than an A100 has.
         oor = [e for e in F4._FAILED.values() if "out of resource" in e]
         if oor:
             assert F4.DEEPSEEK_V4_FLEX_STATS == {"flex": 0, "eager": 2}
@@ -371,7 +349,7 @@ def test_layers_equal_eager_in_float32(monkeypatch):
 
 @needs_flex_gpu
 def test_layers_in_bf16_stay_close_to_an_fp32_oracle(monkeypatch):
-    """The bf16 flex layer is about as far from an fp32 eager oracle as transformers' own bf16 eager layer; a wrong mask or sink would be off by O(1)."""
+    """A wrong mask or sink would be off by O(1)."""
     model, seen, mask, weight = _captured_layers(monkeypatch)
     keep = mask.bool()
     for idx, layer in enumerate(model.model.layers):
@@ -390,7 +368,6 @@ def test_layers_in_bf16_stay_close_to_an_fp32_oracle(monkeypatch):
 
 @needs_flex_gpu
 def test_prefill_on_flex_then_decode_through_the_cache(monkeypatch):
-    """Prefill with a cache engages flex; decode steps (q_len 1) stay eager on the same cache, so logits track the all-eager run."""
     model = _tiny_model().to(torch.bfloat16)
     ids = torch.randint(0, 512, (1, 600), device = "cuda")
 
@@ -410,8 +387,8 @@ def test_prefill_on_flex_then_decode_through_the_cache(monkeypatch):
     eager = run(False)
     F4.DEEPSEEK_V4_FLEX_STATS.update(flex = 0, eager = 0)
     flex = run(True)
-    assert F4.DEEPSEEK_V4_FLEX_STATS["flex"] == 4  # one prefill call per layer
-    assert F4.DEEPSEEK_V4_FLEX_STATS["eager"] == 4 * 5  # every decode step stays eager
+    assert F4.DEEPSEEK_V4_FLEX_STATS["flex"] == 4
+    assert F4.DEEPSEEK_V4_FLEX_STATS["eager"] == 4 * 5
     assert _rel(flex, eager) < 0.02
 
 
@@ -425,7 +402,6 @@ def test_older_torch_keeps_eager(monkeypatch):
 @needs_flex_gpu
 @pytest.mark.parametrize("rate", [0, 4, 128])
 def test_flex_graphs_stay_bounded_over_lengths(rate):
-    """Sliding (rate 0), CSA (4), HCA (128) masks: at most four graphs, none added per length."""
     import torch._dynamo
     torch._dynamo.reset()
     torch._dynamo.utils.counters.clear()
@@ -450,8 +426,7 @@ def test_flex_graphs_stay_bounded_over_lengths(rate):
 
 @needs_flex_gpu
 def test_packed_sequences_match_upstream(monkeypatch):
-    """Padding-free packing (position_ids reset, no attention_mask): upstream mixes documents via absolute-slot
-    compressor windows, so flex must match its packed result (additive mask read as is); then each document alone."""
+    """Upstream mixes packed documents via absolute-slot compressor windows, so flex must match that."""
     model = _tiny_model().to(torch.bfloat16)
     docs = [300, 100, 250]
     ids = torch.randint(0, 512, (1, sum(docs)), device = "cuda", generator = torch.Generator("cuda").manual_seed(0))
@@ -499,8 +474,7 @@ print("SHORT_DOC_OK")
 
 @needs_flex_gpu
 def test_short_document_after_longer_ones():
-    """A 100-token doc (under one 128 tile) after longer ones: torch 2.10 sent it to the flex decoding kernel once
-    compiled flex went dynamic, and that failed to lower (S <= BLOCK_M, 32-wide tiles)."""
+    """torch 2.10 sent a sub-tile doc to the flex decoding kernel, which failed to lower."""
     import os
     import subprocess
     import sys
@@ -512,8 +486,7 @@ def test_short_document_after_longer_ones():
 
 @needs_flex_gpu
 def test_device_probe_traces_without_graph_break():
-    """The first flex check can run inside a compiled graph with an empty device cache, so the probe must trace whole;
-    dynamo skips importlib find_spec and broke the graph on torch 2.10."""
+    """dynamo skips importlib find_spec, which graph-broke the device probe on torch 2.10."""
     import torch._dynamo
     torch._dynamo.reset()
     F4._DEVICE_OK.clear()
@@ -527,7 +500,6 @@ def test_device_probe_traces_without_graph_break():
 
 
 def _capture(fn):
-    """fn() warmed up on a side stream, captured into a CUDA graph and replayed: (replayed output, eager output)."""
     eager = fn().clone()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -547,8 +519,7 @@ def _capture(fn):
 @needs_flex_gpu
 @pytest.mark.parametrize("finite_bias", [False, True])
 def test_cuda_graph_capture_matches_eager(finite_bias):
-    """The finite-bias check is a host sync that invalidates CUDA stream capture (cudaErrorStreamCaptureInvalidated), so
-    capturing keeps the bias; replay matches the eager call."""
+    """The finite-bias host sync breaks CUDA stream capture, so capturing keeps the bias."""
     torch.manual_seed(0)
     attn = _Attn(4, "cuda").to(torch.bfloat16)
     q = torch.randn(1, 4, 256, 64, device = "cuda", dtype = torch.bfloat16)
@@ -564,7 +535,7 @@ def test_cuda_graph_capture_matches_eager(finite_bias):
 
 @needs_flex_gpu
 def test_cold_fullgraph_compile_is_one_graph(monkeypatch):
-    """Cold fullgraph compile is one graph; lazily setting _FLEX inside the trace recompiles."""
+    """Lazily setting _FLEX inside the trace recompiles."""
     import torch._dynamo
     monkeypatch.setattr(modeling, "eager_attention_forward", ORIGINAL)
     monkeypatch.setattr(F4, "_FLEX", None)
@@ -587,7 +558,6 @@ def test_cold_fullgraph_compile_is_one_graph(monkeypatch):
 
 
 class _BackwardFails(torch.autograd.Function):
-    """Flex kernel whose forward runs and backward fails."""
 
     @staticmethod
     def forward(ctx, query):
@@ -599,7 +569,6 @@ class _BackwardFails(torch.autograd.Function):
 
 
 def test_flex_backward_failure_latches_eager(monkeypatch):
-    """A failing flex backward is caught by the probe and latches eager."""
     calls = []
 
     def flex(module, query, key, attention_mask, scaling):
@@ -616,7 +585,7 @@ def test_flex_backward_failure_latches_eager(monkeypatch):
     torch.testing.assert_close(out.detach(), ref)
     assert len(F4._FAILED) == 1 and F4.DEEPSEEK_V4_FLEX_STATS == {"flex": 0, "eager": 1}
     modeling.eager_attention_forward(attn, q, kv, kv, mask, 0.125)
-    assert len(calls) == 1  # latched: not tried again (the failing probe was the only flex call)
+    assert len(calls) == 1
 
 
 def test_flex_forward_failure_latches_eager(monkeypatch):
@@ -633,13 +602,12 @@ def test_flex_forward_failure_latches_eager(monkeypatch):
 
 
 def test_flex_failure_does_not_keep_its_tensors_alive(monkeypatch):
-    """A flex failure raised from a frame cycle must not keep its tensors alive until a full gc."""
     import gc
     import weakref
     held = []
 
     def flex(module, query, key, attention_mask, scaling):
-        workspace = torch.empty(1 << 20)  # stands in for the inputs / buffers a failed compile references
+        workspace = torch.empty(1 << 20)
         held.append(weakref.ref(workspace))
         try:
             raise RuntimeError("No valid triton configs")

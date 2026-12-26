@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""In-budget Qwen4 QSA runs SDPA is_causal and matches the stock masked path; ineligible calls keep it bit for bit."""
 
 import importlib
 from types import SimpleNamespace
@@ -142,7 +127,7 @@ def test_patch_is_idempotent(monkeypatch, family, prefix, local):
         pytest.skip(f"transformers without the top-k {family} indexer")
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
     stock = lambda *args, **kwargs: None
-    # Earlier test files may leave patched functions; setitem on the registry itself would leave a local override behind.
+    # setitem on the registry itself would leave a local override behind.
     monkeypatch.setattr(ALL_ATTENTION_FUNCTIONS, "_local_mapping", {"sdpa": stock} if local else {})
     monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS._global_mapping, "sdpa", stock)
     assert q4.patch_qwen4_qsa_dense_causal(modeling, prefix)
@@ -209,7 +194,7 @@ def test_selection_is_the_causal_prefix_within_budget():
 
 
 def test_decision_declines_packed_cached_and_non_sdpa(monkeypatch):
-    """Tested on the decision: a full forward with cu_seq_lens needs flash-linear-attention for the GDN layers."""
+    """A full forward with cu_seq_lens needs flash-linear-attention for the GDN layers."""
     modeling = _modeling("qwen4_moe")
     if modeling is None:
         pytest.skip("transformers without the top-k qwen4_moe indexer")
@@ -233,7 +218,7 @@ def test_decision_declines_packed_cached_and_non_sdpa(monkeypatch):
 
 
 def test_live_indexer_budget_wins_over_the_config(monkeypatch):
-    """transformers copies indexer_budget at construction; a later config edit must not make sparse selection look causal."""
+    """transformers copies indexer_budget at construction; the live value wins over later config edits."""
     model, calls = _model("qwen4_moe", "Qwen4Moe", budget = 8)
     model.config.indexer_budget = 32
     ids = torch.randint(3, 1000, (1, 32), generator = torch.Generator().manual_seed(2))
@@ -303,7 +288,7 @@ def test_probe_cache_keys_on_grad_mode(monkeypatch):
 
 @pytest.mark.parametrize("family,prefix", FAMILIES)
 def test_reset_position_ids_match_stock(monkeypatch, family, prefix):
-    # Stock mask ignores position_ids (only cu_seq_lens_q splits documents), so position-id packing is one causal row there too.
+    # Stock mask ignores position_ids, so position-id packing is one causal row there too.
     model, calls = _model(family, prefix, budget = 32)
     ids = torch.randint(3, 1000, (1, 20), generator = torch.Generator().manual_seed(7))
     position_ids = torch.cat([torch.arange(12), torch.arange(8)])[None]
@@ -316,7 +301,7 @@ def test_reset_position_ids_match_stock(monkeypatch, family, prefix):
 
 
 def test_quantized_q_proj_probes_hidden_dtype(monkeypatch):
-    # bnb 4-bit q_proj stores uint8: the probe must see the hidden-state dtype, not decline on the storage dtype.
+    # bnb 4-bit q_proj stores uint8: the probe must see the hidden-state dtype.
     model, _ = _model("qwen4_moe", "Qwen4Moe", budget = 32)
     text = model.model.language_model if hasattr(model.model, "language_model") else model.model
     text.embed_tokens.to(torch.bfloat16)

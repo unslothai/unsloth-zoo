@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Kept-set backward on W[kept ids] (CSR saved ids) vs the dense backward and a float64 oracle."""
 
 import os
 import sys
@@ -32,10 +17,10 @@ CASES = [
     # temperature, top_k, top_p, min_p, softcap
     (1.0, 1, 1.0, 0.0, 0.0),     # singleton kept sets (target forced in)
     (1.0, 8, 1.0, 0.0, 0.0),
-    (0.7, 64, 0.95, 0.0, 0.0),   # the GRPO setting
+    (0.7, 64, 0.95, 0.0, 0.0),
     (1.0, 0, 0.5, 0.0, 0.0),
     (0.9, 0, 0.95, 0.02, 30.0),
-    (1.0, 0, 0.999, 0.0, 0.0),   # dense kept sets
+    (1.0, 0, 0.999, 0.0, 0.0),
 ]
 
 
@@ -112,24 +97,21 @@ def test_sparse_backward_matches_dense_and_float64(monkeypatch, temperature, top
     if top_k > 0 or top_p < 0.99:
         assert cs["kept_set_sparse_bwd"] > 0 and cs["kept_set_dense_bwd"] == 0
     else:
-        # Kept sets denser than ~1/64 (CSR ids + float32 z) are saved as the bit mask: dense backward, bit-equal.
+        # Kept sets denser than ~1/64 are saved as a bit mask: dense backward, bit-equal.
         assert cs["kept_set_sparse_bwd"] == 0 and torch.equal(gs, gd)
     assert torch.equal(out_d, out_s)
     ref, kept, h64 = _oracle(*args)
     (ref * weights.double()).sum().backward()
-    # Each path against the float64 oracle on its own, then against each other: the relative bound allows the dh
-    # GEMM's blocking to round either way (torch 2.15 CPU: 1.85e-5 vs 1.80e-5) but not a wrong p or kept set.
+    # The relative bound lets dh GEMM blocking round either way, but not a wrong p or kept set.
     torch.testing.assert_close(gd.double(), h64.grad, atol = 2e-5, rtol = 1e-4)
     torch.testing.assert_close(gs.double(), h64.grad, atol = 2e-5, rtol = 1e-4)
     err_dense = (gd.double() - h64.grad).abs().max().item()
     err_sparse = (gs.double() - h64.grad).abs().max().item()
     assert err_sparse <= 1.25 * err_dense + 1e-7, (err_sparse, err_dense)
-    # Same z and p as the dense backward (the forward's z is saved): only the dh GEMM blocking differs.
     torch.testing.assert_close(gs, gd, atol = 1e-6, rtol = 1e-6)
 
 
 def test_float64_inputs_agree_to_float32_rounding(monkeypatch):
-    # The kept-set math runs in float32 whatever the inputs; sparse and dense differ only by GEMM order.
     hidden, head, index, _ = _inputs(seed = 3)
     args = (hidden.double(), head.double(), index, 0.8, 64, 0.95, 0.0, 0.0)
     _, gd, _, _, _ = _run(monkeypatch, "dense", *args)
@@ -139,17 +121,15 @@ def test_float64_inputs_agree_to_float32_rounding(monkeypatch):
 
 
 def test_full_rows_and_excluded_ids(monkeypatch):
-    # top_k = 0, top_p = 1 with excluded ids: nearly every id kept. Default crossover runs dense; forced sparse agrees.
     hidden, head, index, _ = _inputs(seed = 5)
     excluded = torch.arange(V - 30, V)
-    index[0, :4] = V - 1  # an excluded target is still scored
+    index[0, :4] = V - 1
     args = (hidden, head, index, 1.0, 0, 1.0, 0.0, 0.0)
     _, gd, _, _, _ = _run(monkeypatch, "dense", *args, excluded = excluded)
     _, g_default, _, c_default, _ = _run(monkeypatch, "sparse", *args, excluded = excluded)
     _, g_full, _, c_full, _ = _run(monkeypatch, "sparse_full", *args, excluded = excluded)
-    assert c_default["kept_set_sparse_bwd"] == 0  # packed mask (density > ~1/64): dense backward
+    assert c_default["kept_set_sparse_bwd"] == 0
     assert torch.equal(g_default, gd)
-    # density > ~1/64 is saved packed, so even a forced crossover stays dense here
     assert c_full["kept_set_sparse_bwd"] == 0
     torch.testing.assert_close(g_full, gd, atol = 0, rtol = 0)
 
@@ -164,7 +144,6 @@ def test_singleton_kept_sets_have_zero_gradient(monkeypatch):
 
 @pytest.mark.parametrize("temperature, top_k, top_p, min_p, softcap", CASES)
 def test_trainable_head_sparse_matches_dense_and_float64(monkeypatch, temperature, top_k, top_p, min_p, softcap):
-    # A trainable head takes the W[U] backward too: dW is g_U^T @ x on the union rows, zero elsewhere.
     hidden, head, index, _ = _inputs(seed = 9)
     args = (hidden, head, index, temperature, top_k, top_p, min_p, softcap)
     out_d, gd, wd, cd, weights = _run(monkeypatch, "dense", *args, head_grad = True)
@@ -184,7 +163,6 @@ def test_trainable_head_sparse_matches_dense_and_float64(monkeypatch, temperatur
         err_sparse = (got_s.double() - want).abs().max().item()
         assert err_sparse <= 1.25 * err_dense + 1e-7, (err_sparse, err_dense)
         torch.testing.assert_close(got_s, got_d, atol = 1e-6, rtol = 1e-6)
-    # Rows outside every kept set get exactly zero.
     untouched = ~kept.any(0)
     assert untouched.any() or top_k == 0
     assert ws[untouched].abs().max() == 0 if untouched.any() else True
@@ -192,7 +170,6 @@ def test_trainable_head_sparse_matches_dense_and_float64(monkeypatch, temperatur
 
 @pytest.mark.parametrize("head_dtype", [torch.bfloat16, torch.float32])
 def test_trainable_head_bf16_autocast_matches_dense(monkeypatch, head_dtype):
-    # bf16 head: one addmm rounding per chunk, as the dense addmm_. float32 head: float32 grad from bf16 GEMMs.
     hidden, head, index, _ = _inputs(seed = 11)
     outs = {}
     for mode in ("dense", "sparse_full"):
@@ -215,7 +192,6 @@ def test_trainable_head_bf16_autocast_matches_dense(monkeypatch, head_dtype):
 
 
 def test_tied_head_takes_the_sparse_backward(monkeypatch):
-    # A tied embedding / head that trains is one leaf: its grad is the dense grad, from the W[U] backward.
     hidden, head, index, _ = _inputs(seed = 10)
     grads = {}
     for mode in ("dense", "sparse"):
@@ -251,7 +227,6 @@ def test_csr_saves_less_than_the_bit_mask():
     # Declined: None, so the forward frees z before packing the mask.
     assert rr._kept_set_save(dense_mask, True, z) is None
     assert rr._kept_set_save(sparse_mask, False, z) is None
-    # A softcap also keeps the raw logits there, for the float32 tanh derivative.
     raw_logits = z.to(torch.bfloat16)
     saved = rr._kept_set_save(sparse_mask, True, z, raw_logits, raw_logits.dtype)
     assert saved[0] == "csr" and torch.equal(saved[4], raw_logits[sparse_mask]) and saved[5] == torch.bfloat16
@@ -270,7 +245,7 @@ def test_ragged_chunks(monkeypatch, chunks):
 @pytest.mark.parametrize("limit, sparse_calls", [("0.001", 0), ("1.0", 1)])
 @pytest.mark.parametrize("softcap", [0.0, 30.0])
 def test_crossover_routes_by_union_density(monkeypatch, limit, sparse_calls, softcap):
-    # Union ~25% of V: cutoff 0.001 gives full-width CSR, 1.0 gives W[U]; both match dense.
+    # Union ~25% of V: cutoff 0.001 gives full-width CSR, 1.0 gives W[U].
     hidden, head, index, _ = _inputs(seed = 15)
     _, gd, _, _, _ = _run(monkeypatch, "dense", hidden, head, index, 1.0, 8, 1.0, 0.0, softcap, chunks = 1)
     monkeypatch.delenv("UNSLOTH_GRPO_KEPT_SET_SPARSE", raising = False)
@@ -287,7 +262,7 @@ def test_crossover_routes_by_union_density(monkeypatch, limit, sparse_calls, sof
 
 
 def test_wide_head_short_chunk_stays_dense(monkeypatch):
-    # 4 rows, 4096-wide head: gathering W[U] costs more than 4 x V; byte guard keeps it dense.
+    # Gathering W[U] would cost more than 4 x V here, so the byte guard keeps it dense.
     g = torch.Generator().manual_seed(21)
     hidden = torch.randn(1, 4, 4096, generator = g)
     head = torch.randn(V, 4096, generator = g) * 0.05
@@ -344,7 +319,6 @@ def test_bf16_autocast_matches_dense(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["sparse_full", "dense"])
 def test_kept_sets_go_through_saved_tensor_hooks(monkeypatch, mode):
-    # save_on_cpu / offload hooks must see the kept-set tensors in both layouts (CSR int32 ids, packed uint8 bits).
     monkeypatch.setenv("UNSLOTH_GRPO_KEPT_SET_SPARSE", "0" if mode == "dense" else "1")
     monkeypatch.setenv("UNSLOTH_GRPO_KEPT_SET_SPARSE_MAX_DENSITY", "1.0")
     hidden, head, index, _ = _inputs(seed = 27)
@@ -360,7 +334,7 @@ def test_kept_sets_go_through_saved_tensor_hooks(monkeypatch, mode):
 
 
 def test_outer_compile_traces_one_graph(monkeypatch):
-    # Outer compile: no CSR size check or counter write while tracing; else fullgraph breaks.
+    # No CSR size check or counter write while tracing, else fullgraph breaks.
     monkeypatch.delenv("UNSLOTH_GRPO_KEPT_SET_SPARSE", raising = False)
     monkeypatch.delenv("UNSLOTH_GRPO_KEPT_SET_SPARSE_MAX_DENSITY", raising = False)
     torch._dynamo.reset()
@@ -385,7 +359,6 @@ def test_outer_compile_traces_one_graph(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["sparse_full", "dense"])
 def test_retain_graph_backward_runs_twice(monkeypatch, mode):
-    # The kept sets live in save_for_backward, so a retained graph can be differentiated again with equal grads.
     if mode == "dense":
         monkeypatch.setenv("UNSLOTH_GRPO_KEPT_SET_SPARSE", "0")
     else:
@@ -403,12 +376,12 @@ def test_retain_graph_backward_runs_twice(monkeypatch, mode):
 
 
 @pytest.mark.parametrize("head_dtype, autocast_dtype, fp32_head, autocast_forward", [
-    (torch.bfloat16, torch.bfloat16, "1", True),   # fp32 lm_head copy, backward under bf16 autocast
-    (torch.float32, torch.bfloat16, "0", False),   # only the backward under autocast
-    (torch.float32, torch.float16, "0", True),     # float16 autocast, float32 head
+    (torch.bfloat16, torch.bfloat16, "1", True),
+    (torch.float32, torch.bfloat16, "0", False),
+    (torch.float32, torch.float16, "0", True),
 ])
 def test_trainable_head_backward_under_autocast(monkeypatch, head_dtype, autocast_dtype, fp32_head, autocast_forward):
-    # A backward inside an active autocast must not downcast the head-gradient GEMM (index_put_ needs equal dtypes).
+    # A backward under autocast must not downcast the head GEMM: index_put_ needs equal dtypes.
     hidden, head, index, _ = _inputs(seed = 31)
     monkeypatch.setenv("UNSLOTH_VLLM_FP32_LM_HEAD", fp32_head)
     monkeypatch.setenv("UNSLOTH_GRPO_KEPT_SET_SPARSE_MAX_DENSITY", "1.0")
@@ -426,8 +399,6 @@ def test_trainable_head_backward_under_autocast(monkeypatch, head_dtype, autocas
         assert sparse_calls == (0 if mode == "dense" else 3)
         assert w.grad.dtype == head_dtype
         grads[mode] = (h.grad.float(), w.grad.float())
-        # The same forward with the backward outside autocast: the backward GEMMs ignore an active autocast, so
-        # both gradients match it (dh too, which ran in the autocast dtype before).
         h2 = hidden.to(head_dtype).requires_grad_(True)
         w2 = head.to(head_dtype).requires_grad_(True)
         with torch.autocast("cpu", dtype = autocast_dtype, enabled = autocast_forward):
@@ -440,7 +411,6 @@ def test_trainable_head_backward_under_autocast(monkeypatch, head_dtype, autocas
 
 
 class _NewBytesPeak(torch.utils._python_dispatch.TorchDispatchMode):
-    # Peak bytes of storages first produced inside the mode (inputs and saved tensors are not counted).
     def __init__(self):
         super().__init__()
         self.inputs, self.tracked, self.live, self.peak = set(), {}, 0, 0
@@ -470,8 +440,6 @@ class _NewBytesPeak(torch.utils._python_dispatch.TorchDispatchMode):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 def test_trainable_head_peak_not_above_dense(monkeypatch, dtype):
-    # A union of ~1/6 of a wide head: W[U] gradient rows go in blocks no larger than the R x (V - |U|) logit
-    # gradients the dense backward holds, so the sparse peak stays at the dense one.
     g = torch.Generator().manual_seed(33)
     Vw, Hw, rows = 9497, 256, 28
     hidden = torch.randn(1, rows, Hw, generator = g).to(dtype)
@@ -508,8 +476,6 @@ class _CountOps(torch.utils._python_dispatch.TorchDispatchMode):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
 def test_trainable_head_frozen_hidden_short_chunk(monkeypatch, dtype):
-    # Only the head trains (no dh), 2-row chunks under a wide head: few head-gradient blocks,
-    # not one per kept id, and the dense gradient.
     g = torch.Generator().manual_seed(35)
     Vw, Hw = 3001, 2048
     hidden = torch.randn(1, 4, Hw, generator = g).to(dtype)

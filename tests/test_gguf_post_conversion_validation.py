@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Post-conversion GGUF checks (unsloth 6056, unsloth 8360, unsloth 8513); needs no llama.cpp."""
 
 import importlib.util
 import os
@@ -82,10 +67,7 @@ def write_gguf(path, architecture = "llama", keys = None, tensors = None,
     return str(path)
 
 
-# --- The required metadata gate (unsloth#8360, unsloth#8513) ---
-
 def test_complete_file_has_no_problems(llama_cpp, tmp_path):
-    """The gate must be silent on a correct file."""
     path = write_gguf(tmp_path / "ok.gguf", keys = UNIVERSAL,
                       tensors = {"blk.0.attn_q.weight": None})
     assert llama_cpp.gguf_metadata_problems(path) == []
@@ -101,7 +83,6 @@ def test_missing_universal_key_is_reported(llama_cpp, tmp_path, missing):
 
 
 def test_missing_architecture_is_reported(llama_cpp, tmp_path):
-    """Without `general.architecture` llama.cpp cannot pick a loader at all."""
     path = write_gguf(tmp_path / "noarch.gguf", architecture = "",
                       keys = UNIVERSAL, tensors = {"blk.0.attn_q.weight": None})
     problems = llama_cpp.gguf_metadata_problems(path)
@@ -109,7 +90,6 @@ def test_missing_architecture_is_reported(llama_cpp, tmp_path):
 
 
 def test_indexer_tensor_without_indexer_metadata_is_reported(llama_cpp, tmp_path):
-    """unsloth 8360 / unsloth 8513: `blk.N.indexer.*` tensors without `{arch}.attention.indexer.head_count` must be reported."""
     path = write_gguf(
         tmp_path / "indexer.gguf", keys = UNIVERSAL,
         tensors = {"blk.0.attn_q.weight": None, "blk.0.indexer.k_proj.weight": None},
@@ -122,7 +102,7 @@ def test_indexer_tensor_without_indexer_metadata_is_reported(llama_cpp, tmp_path
 
 
 def test_the_minimax_shape_is_still_refused_for_a_requiring_architecture(llama_cpp, tmp_path):
-    """The exemption must not weaken the case the gate exists for: minimax-m3.cpp:21-25 reads all three keys with no trailing `false`."""
+    """minimax-m3.cpp:21-25 reads all three indexer keys with no trailing `false`, so they are required."""
     path = write_gguf(
         tmp_path / "minimax.gguf", architecture = "minimax-m3", keys = {
             "minimax-m3.context_length": 8,
@@ -136,7 +116,7 @@ def test_the_minimax_shape_is_still_refused_for_a_requiring_architecture(llama_c
 
 
 def test_an_architecture_that_reads_the_indexer_keys_optionally_is_exempt(llama_cpp, tmp_path):
-    """src/models/hy-v4.cpp:46-48 reads the three keys with a trailing `false`, so a `hy_v4` file without them loads and the gate must not fire."""
+    """src/models/hy-v4.cpp:46-48 reads the three indexer keys as optional (trailing `false`)."""
     path = write_gguf(
         tmp_path / "hyv4.gguf", architecture = "hy_v4", keys = {
             "hy_v4.context_length": 8,
@@ -149,7 +129,6 @@ def test_an_architecture_that_reads_the_indexer_keys_optionally_is_exempt(llama_
 
 
 def test_every_conditional_entry_declares_its_exempt_architectures(llama_cpp):
-    """Shape guard: the exempt set is the fourth element of every entry."""
     tables = (
         llama_cpp.GGUF_CONDITIONAL_REQUIRED_KEYS,
         llama_cpp.GGUF_CONDITIONAL_ADVISORY_KEYS,
@@ -172,7 +151,7 @@ def test_indexer_metadata_present_is_accepted(llama_cpp, tmp_path):
 
 
 def test_indexer_compressor_tensors_also_imply_the_keys(llama_cpp, tmp_path):
-    """llama.cpp spells some tensors with an underscore (`blk.N.indexer_compressor_kv`), so an `indexer.` prefix test would miss them."""
+    """llama.cpp also spells tensors `indexer_compressor_kv`, which an `indexer.` prefix test would miss."""
     path = write_gguf(
         tmp_path / "compressor.gguf", keys = UNIVERSAL,
         tensors = {"blk.0.indexer_compressor_kv.weight": None},
@@ -189,7 +168,7 @@ def test_ssm_tensor_implies_conv_kernel(llama_cpp, tmp_path):
 
 
 def test_expert_tensors_imply_expert_counts_as_a_warning(llama_cpp, tmp_path):
-    """Without `expert_count` the model loads but is silently wrong; a converter can legitimately reach that state, so it is a warning, not a refusal."""
+    """A missing `expert_count` is only a warning because a converter can legitimately reach that state."""
     path = write_gguf(tmp_path / "moe.gguf", keys = UNIVERSAL,
                       tensors = {"blk.0.ffn_gate_exps.weight": None})
     assert llama_cpp.gguf_metadata_problems(path) == []
@@ -200,7 +179,6 @@ def test_expert_tensors_imply_expert_counts_as_a_warning(llama_cpp, tmp_path):
 
 
 def test_an_moe_export_missing_expert_count_is_not_refused(llama_cpp, tmp_path, caplog):
-    """The gate must publish it and say so, not raise."""
     import logging
     path = write_gguf(tmp_path / "moe_ok.gguf", keys = UNIVERSAL,
                       tensors = {"blk.0.ffn_gate_exps.weight": None})
@@ -210,14 +188,12 @@ def test_an_moe_export_missing_expert_count_is_not_refused(llama_cpp, tmp_path, 
 
 
 def test_mmproj_is_exempt(llama_cpp, tmp_path):
-    """`load_hparams` reads no hparam for the `clip` architecture every mmproj carries."""
     path = write_gguf(tmp_path / "mmproj.gguf", architecture = "clip", keys = {},
                       tensors = {"blk.0.attn_q.weight": None, "mm.0.weight": None})
     assert llama_cpp.gguf_metadata_problems(path) == []
 
 
 def test_file_without_blocks_is_exempt(llama_cpp, tmp_path):
-    """A vocabulary-only GGUF has no blocks and llama.cpp skips the hparams."""
     path = write_gguf(tmp_path / "vocab.gguf", keys = {},
                       tensors = {"token_embd.weight": None})
     assert llama_cpp.gguf_metadata_problems(path) == []
@@ -232,7 +208,7 @@ def test_unreadable_file_is_reported_not_raised(llama_cpp, tmp_path):
 
 
 def test_any_shard_resolves_to_the_whole_set(llama_cpp, tmp_path):
-    """Only shard 1 carries the KV metadata, so given shard 2 the gate must read shard 1 for metadata and still check shard 2's tensors."""
+    """Only shard 1 carries the KV metadata."""
     write_gguf(tmp_path / "m-00001-of-00002.gguf", keys = UNIVERSAL,
                tensors = {"blk.0.attn_q.weight": None})
     second = write_gguf(tmp_path / "m-00002-of-00002.gguf", architecture = "llama",
@@ -254,7 +230,7 @@ def test_a_lone_file_is_its_own_shard_set(llama_cpp, tmp_path):
 
 
 def test_a_missing_middle_shard_is_reported(llama_cpp, tmp_path):
-    """Shard 1 present does not mean the set is complete; the declared shard count lives only in the `-of-NNNNN` suffix of the filename."""
+    """The declared shard count lives only in the `-of-NNNNN` filename suffix."""
     first = write_gguf(tmp_path / "m-00001-of-00003.gguf", keys = UNIVERSAL,
                        tensors = {"blk.0.attn_q.weight": None})
     write_gguf(tmp_path / "m-00003-of-00003.gguf", architecture = "llama",
@@ -264,7 +240,6 @@ def test_a_missing_middle_shard_is_reported(llama_cpp, tmp_path):
     problems = llama_cpp.gguf_metadata_problems(first)
     assert any("m-00002-of-00003.gguf" in problem for problem in problems), problems
     assert any("incomplete" in problem for problem in problems), problems
-    # Reported from any member of the set, not only from shard 1.
     third = tmp_path / "m-00003-of-00003.gguf"
     assert any(
         "m-00002-of-00003.gguf" in problem
@@ -273,7 +248,6 @@ def test_a_missing_middle_shard_is_reported(llama_cpp, tmp_path):
 
 
 def test_a_corrupt_later_shard_is_reported_as_a_problem(llama_cpp, tmp_path):
-    """Present but unreadable is as unloadable as absent, and an empty problem list is what a caller uses to accept a set."""
     first = write_gguf(tmp_path / "b-00001-of-00002.gguf", keys = UNIVERSAL,
                        tensors = {"blk.0.attn_q.weight": None})
     corrupt = tmp_path / "b-00002-of-00002.gguf"
@@ -283,12 +257,10 @@ def test_a_corrupt_later_shard_is_reported_as_a_problem(llama_cpp, tmp_path):
     assert any("b-00002-of-00002.gguf" in problem for problem in problems), problems
     assert any("could not be read" in problem for problem in problems), problems
 
-    # The fatal pass has it, so reporting it twice would read like two faults.
     assert llama_cpp.gguf_metadata_warnings(first) == []
 
 
 def test_a_complete_shard_set_reports_nothing_missing(llama_cpp, tmp_path):
-    """The control: the check must not fire on a set that is all there."""
     first = write_gguf(tmp_path / "c-00001-of-00002.gguf", keys = UNIVERSAL,
                        tensors = {"blk.0.attn_q.weight": None})
     write_gguf(tmp_path / "c-00002-of-00002.gguf", architecture = "llama",
@@ -296,14 +268,12 @@ def test_a_complete_shard_set_reports_nothing_missing(llama_cpp, tmp_path):
 
     assert llama_cpp._gguf_missing_shards(first) == []
     assert llama_cpp.gguf_metadata_problems(first) == []
-    # A file that is not part of a split set has no declared count to be short of.
     solo = write_gguf(tmp_path / "solo2.gguf", keys = UNIVERSAL,
                       tensors = {"blk.0.attn_q.weight": None})
     assert llama_cpp._gguf_missing_shards(solo) == []
 
 
 def test_assert_correct_gguf_checks_each_split_set_once(llama_cpp, tmp_path, monkeypatch):
-    """A caller may pass the whole shard list, so each split set must be validated once, not reparsed once per member."""
     shards = [
         str(write_gguf(tmp_path / f"m-{index:05d}-of-00004.gguf",
                        keys = UNIVERSAL if index == 1 else {},
@@ -320,7 +290,6 @@ def test_assert_correct_gguf_checks_each_split_set_once(llama_cpp, tmp_path, mon
 
     assert seen == [shards[0]], seen
 
-    # Two genuinely different models are still both checked.
     other = str(write_gguf(tmp_path / "other.gguf", keys = UNIVERSAL,
                            tensors = {"blk.0.attn_q.weight": None}))
     seen.clear()
@@ -328,10 +297,7 @@ def test_assert_correct_gguf_checks_each_split_set_once(llama_cpp, tmp_path, mon
     assert seen == [shards[0], other], seen
 
 
-# --- Tensor sanity (unsloth#6056) ---
-
 def test_a_damaged_non_final_tensor_is_caught(llama_cpp, tmp_path):
-    """unsloth 6056: the reader only saw `tensors_fields[-1:]`, so only the last tensor was checked and a zeroed text tower went unnoticed."""
     path = write_gguf(
         tmp_path / "zeroed.gguf", keys = UNIVERSAL,
         tensors = {
@@ -364,7 +330,6 @@ def test_non_finite_values_are_caught(llama_cpp, tmp_path):
 
 
 def test_a_zero_bias_is_not_a_problem(llama_cpp, tmp_path):
-    """A zero bias is normal; a zero weight matrix is not."""
     path = write_gguf(
         tmp_path / "bias.gguf", keys = UNIVERSAL,
         tensors = {
@@ -376,7 +341,7 @@ def test_a_zero_bias_is_not_a_problem(llama_cpp, tmp_path):
 
 
 def test_a_zeroed_identity_projection_is_not_a_problem(llama_cpp, tmp_path):
-    """LLaMA Pro block expansion (arXiv 2401.02415) leaves o_proj and down_proj at exactly zero, and llama.cpp loads that file."""
+    """LLaMA Pro block expansion (arXiv 2401.02415) leaves o_proj and down_proj exactly zero."""
     path = write_gguf(
         tmp_path / "identity.gguf", keys = UNIVERSAL,
         tensors = {
@@ -389,7 +354,6 @@ def test_a_zeroed_identity_projection_is_not_a_problem(llama_cpp, tmp_path):
 
 
 def test_an_ordinary_zeroed_block_weight_is_still_refused(llama_cpp, tmp_path):
-    """The exemption above must not turn the all-zero check off elsewhere."""
     path = write_gguf(
         tmp_path / "damaged.gguf", keys = UNIVERSAL,
         tensors = {
@@ -404,7 +368,7 @@ def test_an_ordinary_zeroed_block_weight_is_still_refused(llama_cpp, tmp_path):
 
 
 def test_a_zeroed_f16_tensor_is_caught(llama_cpp, tmp_path):
-    """gguf-py can return half precision tensors as raw bytes, which a plain `np.issubdtype(..., np.floating)` guard skipped."""
+    """gguf-py can return half precision as raw bytes, which an `np.floating` guard skips."""
     path = write_gguf(
         tmp_path / "f16.gguf", keys = UNIVERSAL,
         tensors = {
@@ -466,7 +430,7 @@ def test_the_gate_accepts_a_good_file(llama_cpp, tmp_path):
 
 
 def test_a_legitimately_zero_tensor_outside_the_blocks_is_allowed(llama_cpp, tmp_path):
-    """BERT-family `token_types.weight` is legitimately all zeros; outside `blk.` tensors, zero is a real weight."""
+    """BERT-family `token_types.weight` is legitimately all zeros."""
     path = write_gguf(
         tmp_path / "bert.gguf", keys = UNIVERSAL, tensors = {
             "blk.0.attn_q.weight": np.ones((8, 8), dtype = np.float32),
@@ -478,7 +442,6 @@ def test_a_legitimately_zero_tensor_outside_the_blocks_is_allowed(llama_cpp, tmp
 
 
 def test_a_zero_block_weight_is_still_caught(llama_cpp, tmp_path):
-    """The complement, and the unsloth#6056 detection itself."""
     path = write_gguf(
         tmp_path / "damaged.gguf", keys = UNIVERSAL, tensors = {
             "blk.0.attn_q.weight": np.ones((8, 8), dtype = np.float32),
@@ -490,7 +453,6 @@ def test_a_zero_block_weight_is_still_caught(llama_cpp, tmp_path):
 
 
 def test_a_non_finite_value_outside_the_blocks_is_still_caught(llama_cpp, tmp_path):
-    """Narrowing the all-zero test must not narrow the NaN test."""
     bad = np.ones((8, 8), dtype = np.float32)
     bad[0, 0] = np.nan
     path = write_gguf(
@@ -504,7 +466,7 @@ def test_a_non_finite_value_outside_the_blocks_is_still_caught(llama_cpp, tmp_pa
 
 
 def test_f16_takes_the_float_dtype_path(llama_cpp, tmp_path):
-    """gguf-py returns a real float16 dtype; if that changes, every F16 tensor would silently stop being checked."""
+    """If gguf-py stops returning a float16 dtype, F16 tensors would silently go unchecked."""
     bad = np.ones((8, 8), dtype = np.float16)
     bad[0, 0] = np.nan
     path = write_gguf(tmp_path / "f16.gguf", keys = UNIVERSAL,
@@ -517,13 +479,11 @@ def test_f16_takes_the_float_dtype_path(llama_cpp, tmp_path):
 
 
 def test_the_gate_skips_tensor_values_on_a_quantized_export(llama_cpp, tmp_path):
-    """Quantized block formats are bytes, not values, so tensor checks run only for float tensors, judged from the file rather than the caller's dtype."""
     zeros = np.zeros((32, 32), dtype = np.float32)
     plain = write_gguf(tmp_path / "plain.gguf", keys = UNIVERSAL,
                        tensors = {"blk.0.attn_q.weight": zeros})
     with pytest.raises(RuntimeError, match = "entirely zero"):
         llama_cpp._verify_converted_gguf([plain])
-    # The same bytes declared as a quantized type: no float view exists.
     quant = write_gguf(tmp_path / "quant.gguf", keys = UNIVERSAL,
                        tensors = {"blk.0.attn_q.weight": zeros},
                        raw_dtype = GGMLQuantizationType.Q8_0)
@@ -531,7 +491,6 @@ def test_the_gate_skips_tensor_values_on_a_quantized_export(llama_cpp, tmp_path)
 
 
 def test_the_dtype_argument_is_ignored(llama_cpp, tmp_path):
-    """`quantization_type` is accepted for compatibility and ignored; the file is the authority on what it holds."""
     zeros = np.zeros((32, 32), dtype = np.float32)
     path = write_gguf(tmp_path / "ignored.gguf", keys = UNIVERSAL,
                       tensors = {"blk.0.attn_q.weight": zeros})
@@ -551,11 +510,8 @@ def test_a_quantized_file_is_detected_from_its_own_tensors(llama_cpp, tmp_path):
     assert not llama_cpp._gguf_holds_any_float_tensor(llama_cpp._gguf_open_shards(quant))
 
 
-# --- Mixed files: float tensors stay checked, quantized blocks stay unchecked ---
-
 def write_mixed_gguf(path, float_tensors, quantized_tensors, architecture = "llama",
                      keys = None, raw_dtype = GGMLQuantizationType.Q8_0):
-    """One GGUF holding float tensors and quantized tensors together."""
     writer = GGUFWriter(str(path), architecture)
     for key, value in (keys or {}).items():
         if isinstance(value, str):
@@ -574,7 +530,6 @@ def write_mixed_gguf(path, float_tensors, quantized_tensors, architecture = "lla
 
 
 def test_a_nan_projector_beside_quantized_blocks_is_still_caught(llama_cpp, tmp_path):
-    """A `q4_k_m` VLM writes `mm.0.weight` at f16, and NaN there is just as fatal."""
     nan = np.full((32, 32), np.nan, dtype = np.float32)
     ones = np.ones((32, 32), dtype = np.float32)
     path = write_mixed_gguf(
@@ -599,7 +554,6 @@ def test_a_nan_float_block_weight_beside_quantized_blocks_is_caught(llama_cpp, t
 
 
 def test_a_mixed_file_is_not_counted_as_value_skipped(llama_cpp, tmp_path, caplog):
-    """A mixed file still gets a value check, so the closing log line must not claim the tensor pass was skipped."""
     ones = np.ones((32, 32), dtype = np.float32)
     path = write_mixed_gguf(
         tmp_path / "clean_mixed.gguf", keys = UNIVERSAL,
@@ -612,7 +566,6 @@ def test_a_mixed_file_is_not_counted_as_value_skipped(llama_cpp, tmp_path, caplo
 
 
 def test_quantized_block_bytes_are_left_alone_in_a_mixed_file(llama_cpp, tmp_path):
-    """A quantized tensor whose block bytes are all zero must not be refused just because a float tensor brings the file back in scope."""
     zeros = np.zeros((32, 32), dtype = np.float32)
     ones = np.ones((32, 32), dtype = np.float32)
     path = write_mixed_gguf(
@@ -632,7 +585,6 @@ def test_a_fully_quantized_file_still_gets_the_metadata_gate_only(llama_cpp, tmp
 
 
 def test_verify_gguf_still_checks_quantized_tensors_by_default(llama_cpp, tmp_path):
-    """`float_tensors_only` is the export gate's choice, not the default."""
     zeros = np.zeros((32, 32), dtype = np.float32)
     path = write_gguf(tmp_path / "user.gguf", keys = UNIVERSAL,
                       tensors = {"blk.0.attn_q.weight": zeros},
@@ -650,7 +602,6 @@ def test_the_gate_can_be_turned_off(llama_cpp, tmp_path, monkeypatch):
 
 
 def test_the_gate_checks_a_split_set_once(llama_cpp, tmp_path):
-    """Handed every shard of one export, the gate reads the set once."""
     first = write_gguf(tmp_path / "m-00001-of-00002.gguf", keys = UNIVERSAL,
                        tensors = {"blk.0.attn_q.weight": None})
     second = write_gguf(tmp_path / "m-00002-of-00002.gguf", keys = {},
@@ -670,7 +621,7 @@ def test_the_gate_checks_a_split_set_once(llama_cpp, tmp_path):
 
 
 def test_the_reader_is_no_longer_rebuilt_with_exec(llama_cpp):
-    """The validator must not rebuild `GGUFReader.__init__` through exec (it read only the final tensor); ast-parsed because the docstrings still name exec."""
+    """Parsed with ast because docstrings in the module still name exec."""
     import ast
     source = Path(llama_cpp.__file__).read_text()
     tree = ast.parse(source)
@@ -696,7 +647,6 @@ def test_the_public_surface_is_exported(llama_cpp):
 
 
 def test_an_unreadable_output_warns_rather_than_refusing(llama_cpp, tmp_path, caplog):
-    """The installed `gguf` can be older than the converter that wrote the file, so a reader failure alone is not evidence the export is bad."""
     import logging
     path = tmp_path / "stub.gguf"
     path.write_bytes(b"not a gguf")
@@ -708,7 +658,7 @@ def test_an_unreadable_output_warns_rather_than_refusing(llama_cpp, tmp_path, ca
 def test_an_unreadable_output_is_refused_when_its_own_writer_cannot_reopen_it(
     llama_cpp, tmp_path, monkeypatch
 ):
-    """Version skew is the only reason an unreadable output is just a warning; a file its own writer cannot reopen is malformed or truncated."""
+    """Only version skew makes unreadable output a warning; the writer's own gguf must reopen it."""
     import contextlib
     path = tmp_path / "stub.gguf"
     path.write_bytes(b"not a gguf")
@@ -725,7 +675,7 @@ def test_an_unreadable_output_is_refused_when_its_own_writer_cannot_reopen_it(
 def test_a_writer_tree_that_cannot_be_imported_warns_rather_than_refusing(
     llama_cpp, tmp_path, monkeypatch, caplog
 ):
-    """An ImportError never reached the file's bytes: a writer tree that imports in the child can still fail in the parent over a dependency the child had."""
+    """An ImportError never reached the file's bytes."""
     import contextlib, logging
     path = tmp_path / "fine.gguf"
     write_gguf(path, keys = UNIVERSAL, tensors = {"blk.0.attn_q.weight": None})
@@ -748,7 +698,6 @@ def test_a_writer_tree_that_cannot_be_imported_warns_rather_than_refusing(
 def test_a_quantized_export_does_not_claim_its_values_were_checked(
     llama_cpp, tmp_path, capsys
 ):
-    """The tensor pass does not run on quantized exports, so a bare "Verified" would claim a value check that never happened."""
     path = write_gguf(
         tmp_path / "quant.gguf", keys = UNIVERSAL,
         tensors = {"blk.0.attn_q.weight": np.zeros((32, 32), dtype = np.float32)},
@@ -761,7 +710,6 @@ def test_a_quantized_export_does_not_claim_its_values_were_checked(
 
 
 def test_the_refusal_names_the_file_and_the_way_out(llama_cpp, tmp_path, monkeypatch):
-    """The refusal names the file and the opt-out."""
     import contextlib
     path = tmp_path / "broken-model.gguf"
     path.write_bytes(b"not a gguf")
@@ -779,7 +727,6 @@ def test_the_refusal_names_the_file_and_the_way_out(llama_cpp, tmp_path, monkeyp
 
 
 def test_a_split_set_missing_its_first_shard_says_so(llama_cpp, tmp_path):
-    """Without shard 1 every required key reads as missing, so the report must name the absent file instead."""
     second = write_gguf(tmp_path / "m-00002-of-00002.gguf", keys = {},
                         tensors = {"blk.1.attn_q.weight": None})
     problems = llama_cpp.gguf_metadata_problems(second)
@@ -789,7 +736,6 @@ def test_a_split_set_missing_its_first_shard_says_so(llama_cpp, tmp_path):
 
 
 def test_the_read_back_announces_itself_and_reports_its_cost(llama_cpp, tmp_path, capsys, monkeypatch):
-    """A silent stall after Successfully saved reads like a hang, so the read-back announces itself, says its cost is flat, and says how to turn it off."""
     path = tmp_path / "m.gguf"
     path.write_bytes(b"not a gguf")
     monkeypatch.setattr(llama_cpp, "_gguf_open_shards", lambda f: [(str(path), None)])
@@ -800,13 +746,11 @@ def test_the_read_back_announces_itself_and_reports_its_cost(llama_cpp, tmp_path
     assert "Reading the GGUF back" in out
     assert "UNSLOTH_GGUF_VERIFY=0" in out, "the opt-out must be named where the cost is paid"
     assert "does not grow with the model" in out
-    # Not "Verified 1": this file could not be read, so no check ran on it.
     assert "Verified" not in out, out
     assert "No GGUF file could be read back, so none was verified." in out
 
 
 def test_a_file_that_was_really_checked_is_the_one_counted(llama_cpp, tmp_path, capsys):
-    """The other half: a readable export still reports its count and its cost."""
     path = write_gguf(tmp_path / "ok.gguf", keys = UNIVERSAL,
                       tensors = {"blk.0.attn_q.weight": None})
     llama_cpp._verify_converted_gguf([path], "bf16", print_output = True)
@@ -817,7 +761,6 @@ def test_a_file_that_was_really_checked_is_the_one_counted(llama_cpp, tmp_path, 
 def test_an_unreadable_shard_is_not_counted_alongside_a_readable_file(
     llama_cpp, tmp_path, capsys, monkeypatch
 ):
-    """Two exports, one readable and one not: the count is one, not two."""
     good = write_gguf(tmp_path / "good.gguf", keys = UNIVERSAL,
                       tensors = {"blk.0.attn_q.weight": None})
     bad = tmp_path / "bad.gguf"
@@ -847,7 +790,6 @@ def test_the_announcement_is_not_printed_when_verification_is_off(llama_cpp, tmp
 
 
 def test_the_announcement_is_printed_once_for_a_split_set(llama_cpp, tmp_path, capsys, monkeypatch):
-    """One announcement per export, not one per shard."""
     paths = []
     for i in (1, 2, 3):
         p = tmp_path / f"m-{i:05d}-of-00003.gguf"
@@ -858,15 +800,12 @@ def test_the_announcement_is_printed_once_for_a_split_set(llama_cpp, tmp_path, c
     assert capsys.readouterr().out.count("Reading the GGUF back") == 1
 
 
-# --- The shape comparison covers the whole model, not just the first shard ---
-
 class _FakeParameter:
     def __init__(self, shape):
         self.shape = shape
 
 
 class _FakeModel:
-    """Just enough of a torch model for `_model_tensor_shapes`."""
 
     def __init__(self, shapes):
         self._shapes = shapes
@@ -876,7 +815,7 @@ class _FakeModel:
 
 
 def _two_shard_readers(llama_cpp, tmp_path, second_shape):
-    """Two-shard set with one block each, the second sized by the caller; a second set needs its own directory, as Windows refuses to rewrite mapped files."""
+    """A second set needs its own directory, as Windows refuses to rewrite mapped files."""
     tmp_path = pathlib.Path(tmp_path)
     tmp_path.mkdir(parents = True, exist_ok = True)
     shapes = {
@@ -899,7 +838,6 @@ def _two_shard_readers(llama_cpp, tmp_path, second_shape):
 
 
 def test_a_wrong_shape_past_the_first_shard_is_reported(llama_cpp, tmp_path):
-    """A wrong shape past the first shard must be compared with the model; passing only readers[0][1] to the shape check missed it."""
     model, readers = _two_shard_readers(llama_cpp, tmp_path, (2, 2))
     problems = llama_cpp._gguf_shape_problems(model, readers, sample_size = 8)
     assert any("blk.1.attn_q.weight" in problem for problem in problems), problems
@@ -907,14 +845,13 @@ def test_a_wrong_shape_past_the_first_shard_is_reported(llama_cpp, tmp_path):
 
 
 def test_a_correct_split_export_reports_nothing(llama_cpp, tmp_path):
-    """Walking every shard must not start reporting problems on a good export."""
     model, readers = _two_shard_readers(llama_cpp, tmp_path, (4, 4))
     assert llama_cpp._gguf_shape_problems(model, readers, sample_size = 8) == []
 
 
 @pytest.mark.parametrize("wrong", [False, True])
 def test_a_file_from_a_current_llama_quantize_has_the_models_shapes(llama_cpp, tmp_path, wrong):
-    """Since December 2026 llama-quantize stores 4 dimensions for every tensor: a (4, 8) weight as (1, 1, 4, 8)."""
+    """Since December 2026 llama-quantize stores 4 dimensions for every tensor."""
     path = write_gguf(
         tmp_path / "model.Q4_K_M.gguf", keys = UNIVERSAL,
         tensors = {
@@ -957,22 +894,18 @@ def test_only_a_fully_padded_file_gets_padded_shapes(llama_cpp, tmp_path, stored
 
 
 def test_an_unreadable_later_shard_does_not_break_the_shape_pass(llama_cpp, tmp_path):
-    """An unreadable shard is already fatal in the metadata pass, so the shape pass skips it and still checks the readable shards."""
     model, readers = _two_shard_readers(llama_cpp, tmp_path, (2, 2))
     readers = [readers[0], (readers[1][0], None)]
     assert llama_cpp._gguf_shape_problems(model, readers, sample_size = 8) == []
 
-    # Unreadable-only: nothing to compare, no exception; 2nd set needs own dir, 1st is mapped.
+    # The second set needs its own directory because the first is still mapped.
     model, readers = _two_shard_readers(llama_cpp, tmp_path / "second", (2, 2))
     assert llama_cpp._gguf_shape_problems(
         model, [(readers[0][0], None)], sample_size = 8,
     ) == []
 
 
-# --- The read-back uses the gguf that wrote the file, not whatever the parent has ---
-
 def _fake_gguf_tree(tmp_path, name = "gguf-py"):
-    """A directory laid out the way an importable gguf-py tree is."""
     package = tmp_path / name / "gguf"
     package.mkdir(parents = True)
     (package / "__init__.py").write_text("", encoding = "utf-8")
@@ -986,7 +919,6 @@ def test_the_tree_is_derived_from_the_probe_report(llama_cpp, tmp_path):
 
 @pytest.mark.parametrize("location", [None, "", 5, "/nowhere/gguf/__init__.py"])
 def test_a_location_that_is_not_a_package_is_refused(llama_cpp, location):
-    """Putting the wrong directory on the parent's sys.path is worse than not pinning."""
     assert llama_cpp._gguf_tree_of_location(location) is None
 
 
@@ -999,7 +931,7 @@ def test_a_location_outside_a_gguf_package_is_refused(llama_cpp, tmp_path):
 
 
 def test_the_readback_always_uses_the_tree_that_wrote_the_file(llama_cpp, tmp_path):
-    """No version comparison: the package that wrote the bytes is the only known fact, and version ordering cannot establish compatibility."""
+    """No version comparison: version ordering cannot establish gguf compatibility."""
     tree, location = _fake_gguf_tree(tmp_path)
     import sys as _sys
     import types as _types
@@ -1012,7 +944,6 @@ def test_the_readback_always_uses_the_tree_that_wrote_the_file(llama_cpp, tmp_pa
         finally:
             _sys.modules.pop("gguf", None)
 
-    # And with no version reported by the child either.
     _sys.modules["gguf"] = _types.SimpleNamespace(__version__ = "0.17.1")
     try:
         assert llama_cpp._gguf_readback_tree({"location": location}) == tree
@@ -1021,14 +952,13 @@ def test_the_readback_always_uses_the_tree_that_wrote_the_file(llama_cpp, tmp_pa
 
 
 def test_a_report_with_no_usable_location_still_changes_nothing(llama_cpp, tmp_path):
-    """A location that is not a `gguf` package directory is still refused."""
     assert llama_cpp._gguf_readback_tree(None) is None
     assert llama_cpp._gguf_readback_tree({}) is None
     assert llama_cpp._gguf_readback_tree({"location": "/nowhere/gguf/__init__.py"}) is None
 
 
 def test_the_conversion_passes_the_derived_tree_to_the_verifier(llama_cpp):
-    """The derived tree only matters if convert_to_gguf uses it; checked through the AST so a call-site refactor does not fail the test."""
+    """Checked through the AST so a call-site refactor does not fail the test."""
     import ast as _ast
     tree = _ast.parse(Path(llama_cpp.__file__).read_text())
     fn = next(n for n in _ast.walk(tree)
@@ -1043,7 +973,6 @@ def test_the_conversion_passes_the_derived_tree_to_the_verifier(llama_cpp):
             derived.update(t.id for t in node.targets if isinstance(t, _ast.Name))
     assert derived, "convert_to_gguf never derives a read-back tree"
 
-    # Every verification call must be handed one of those names, or the expression.
     calls = [n for n in _ast.walk(fn) if isinstance(n, _ast.Call)
              and isinstance(n.func, _ast.Name)
              and n.func.id in ("_verify_converted_gguf", "_verify_run_outputs")]
@@ -1059,8 +988,6 @@ def test_the_conversion_passes_the_derived_tree_to_the_verifier(llama_cpp):
 
 
 
-# --- A projector has no vocabulary, and that is not a defect ---
-
 class _BareTokenizer:
     bos_token_id = 1
     eos_token_id = 2
@@ -1069,17 +996,14 @@ class _BareTokenizer:
 
 
 def test_a_projector_gguf_is_not_rejected_for_having_no_vocabulary(llama_cpp, tmp_path):
-    """An mmproj holds a vision encoder, not a vocabulary, so a missing tokenizer.ggml.tokens key is legitimate for it."""
     path = write_gguf(
         tmp_path / "model.F16-mmproj.gguf", architecture = "clip",
         tensors = {"v.blk.0.attn_q.weight": None},
     )
-    # No raise: this is the whole assertion.
     llama_cpp.assert_correct_gguf(path, _FakeModel({}), _BareTokenizer(), sample_size = 4)
 
 
 def test_the_text_model_still_has_its_vocabulary_checked(llama_cpp, tmp_path):
-    """A text GGUF with no vocabulary is still a defect."""
     path = write_gguf(
         tmp_path / "text.gguf", architecture = "llama", keys = UNIVERSAL,
         tensors = {"blk.0.attn_q.weight": None},
@@ -1090,7 +1014,6 @@ def test_the_text_model_still_has_its_vocabulary_checked(llama_cpp, tmp_path):
 
 
 def test_the_exemption_is_read_from_the_metadata_pass_constant(llama_cpp):
-    """Spelled once: a second copy of "clip" would drift."""
     source = Path(llama_cpp.__file__).read_text()
     body = source[source.index("def _assert_correct_gguf("):source.index("def assert_correct_gguf(")]
     assert "GGUF_METADATA_EXEMPT_ARCHITECTURES" in body
@@ -1098,7 +1021,7 @@ def test_the_exemption_is_read_from_the_metadata_pass_constant(llama_cpp):
 
 
 def test_the_named_tree_takes_precedence_over_every_other_path_entry(llama_cpp, tmp_path):
-    """The named gguf tree is not searched for, so it must win over an ambient gguf-py checkout sitting at sys.path[0]."""
+    """sys.path[0] may hold an ambient gguf-py checkout, which the named tree must beat."""
     tree, _location = _fake_gguf_tree(tmp_path)
     decoy = tmp_path / "decoy"
     (decoy / "gguf").mkdir(parents = True)
@@ -1116,7 +1039,7 @@ def test_the_named_tree_takes_precedence_over_every_other_path_entry(llama_cpp, 
 
 
 def test_two_threads_cannot_swap_gguf_trees_at_once(llama_cpp, tmp_path):
-    """sys.path and sys.modules are process-global, so the gguf tree swap must be serialised or two conversions interleave."""
+    """sys.path and sys.modules are process-global, so the gguf tree swap must be serialised."""
     import threading
 
     first, _location = _fake_gguf_tree(tmp_path / "one")
@@ -1153,7 +1076,6 @@ def test_two_threads_cannot_swap_gguf_trees_at_once(llama_cpp, tmp_path):
 
 
 class _RecordingNameMap:
-    """Stands in for gguf-py's TensorNameMap and records how it was sized."""
 
     calls: list = []
 
@@ -1163,7 +1085,6 @@ class _RecordingNameMap:
 
 
 def _many_parameter_model(llama_cpp, tmp_path, block_count_key = True):
-    """Two blocks, and a great many separately named MoE expert parameters."""
     shapes = {
         "model.layers.0.self_attn.q_proj.weight": (4, 4),
         "model.layers.1.self_attn.q_proj.weight": (4, 4),
@@ -1185,7 +1106,7 @@ def _many_parameter_model(llama_cpp, tmp_path, block_count_key = True):
 def test_the_name_map_is_sized_by_the_blocks_not_the_parameters(
     llama_cpp, tmp_path, monkeypatch, block_count_key,
 ):
-    """TensorNameMap: block count not param count (names absent layers); param names fallback."""
+    """TensorNameMap must be sized by block count; a parameter count names absent layers."""
     import gguf.tensor_mapping as tensor_mapping
 
     _RecordingNameMap.calls = []
@@ -1196,7 +1117,6 @@ def test_the_name_map_is_sized_by_the_blocks_not_the_parameters(
 
 
 def test_a_corrupt_shard_is_reported_for_a_projector_too(llama_cpp, tmp_path):
-    """The architecture exemption only covers which metadata keys a loader reads; a projector with a corrupt shard is still unloadable."""
     first = write_gguf(tmp_path / "p-00001-of-00002.gguf", architecture = "clip", keys = {},
                        tensors = {"blk.0.attn_q.weight": None, "mm.0.weight": None})
     (tmp_path / "p-00002-of-00002.gguf").write_bytes(b"not a gguf at all")
@@ -1205,15 +1125,12 @@ def test_a_corrupt_shard_is_reported_for_a_projector_too(llama_cpp, tmp_path):
     assert any("p-00002-of-00002.gguf" in problem for problem in problems), problems
     assert any("could not be read" in problem for problem in problems), problems
 
-    # An intact projector is still exempt.
     ok_first = write_gguf(tmp_path / "q-00001-of-00002.gguf", architecture = "clip", keys = {},
                           tensors = {"blk.0.attn_q.weight": None, "mm.0.weight": None})
     write_gguf(tmp_path / "q-00002-of-00002.gguf", architecture = "clip", keys = {},
                tensors = {"mm.1.weight": None})
     assert llama_cpp.gguf_metadata_problems(ok_first) == []
 
-
-# --- A failed OPTIONAL run is a text-only downgrade, not an aborted export ---
 
 def test_a_required_run_that_fails_verification_raises(llama_cpp, tmp_path):
     keys = {k: v for k, v in UNIVERSAL.items() if k != "llama.block_count"}
@@ -1227,7 +1144,6 @@ def test_a_required_run_that_fails_verification_raises(llama_cpp, tmp_path):
 
 
 def test_a_failed_optional_run_is_dropped_and_the_export_continues(llama_cpp, tmp_path, capsys):
-    """The projector is an optional run; aborting on its failure would throw away a present and valid text model."""
     keys = {k: v for k, v in UNIVERSAL.items() if k != "llama.block_count"}
     path = write_gguf(tmp_path / "mmproj.gguf", keys = keys,
                       tensors = {"blk.0.attn_q.weight": None})
@@ -1251,7 +1167,6 @@ def test_a_clean_optional_run_is_kept(llama_cpp, tmp_path):
 
 
 def test_the_conversion_drops_only_the_failed_optional_runs_files(llama_cpp):
-    """The failed optional run's files are removed and is_vlm is flipped instead of aborting; pinned through the AST."""
     import ast as _ast
     tree = _ast.parse(Path(llama_cpp.__file__).read_text())
     fn = next(n for n in _ast.walk(tree)

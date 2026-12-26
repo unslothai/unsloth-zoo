@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""merged_16bit of a checkpoint saved with load_in_8bit = True (bitsandbytes LLM.int8): `<base>.weight` holds int8 codes
-and `<base>.SCB` each row's absmax. The codes went into the merged model as if they were the weight."""
 from __future__ import annotations
 
 import json
@@ -31,7 +16,6 @@ _SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors
 
 
 def _checkpoint(root, spec, sharded):
-    """(LLM.int8 folder, folder holding the same weights decoded to bf16)."""
     plain, packed, decoded_dir = (os.path.join(root, n) for n in ("plain", "tiny-8bit", "decoded"))
     H.set_offline_cpu_env()
     H.build_and_save_base(spec, plain, dtype = torch.bfloat16)
@@ -60,7 +44,7 @@ def _checkpoint(root, spec, sharded):
     if not sharded:
         save_file(tensors, os.path.join(packed, "model.safetensors"), metadata = {"format": "pt"})
         return packed, decoded_dir
-    # Scales of the attention in the shard before their codes, those of the MLP in the one after them.
+    # MLP scales go in the shard after their codes, attention scales in the shard before.
     where = {k: _SHARDS[("mlp" in k) == k.endswith(".SCB")] for k in tensors}
     for shard in _SHARDS:
         save_file({k: v for k, v in tensors.items() if where[k] == shard}, os.path.join(packed, shard), metadata = {"format": "pt"})
@@ -84,7 +68,7 @@ def test_the_codes_are_decoded_before_the_merge(family, sharded, scenario, tmp_p
     out = str(tmp_path / "out")
     H.run_merge(peft, packed, out, save_dtype = torch.bfloat16)
     decoded = H.read_safetensors_dir(decoded_dir)
-    assert set(H.read_safetensors_dir(out)) == set(decoded)  # no SCB, no weight_format
+    assert set(H.read_safetensors_dir(out)) == set(decoded)
     with open(os.path.join(out, "config.json")) as f:
         assert "quantization_config" not in json.load(f)
     if sharded:

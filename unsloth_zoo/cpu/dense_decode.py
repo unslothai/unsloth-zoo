@@ -1,21 +1,12 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import atexit
 import copy
 import os
+import sys
+import threading
+import time
 import weakref
 
 import torch
@@ -91,13 +82,14 @@ _FBGEMM_MAX_ROWS = 256
 _FP16_ROW_ERROR = 2 ** -10  # fp16 rounds within 2^-11 relative; more row error means values underflow
 
 
+_TRAINING = [0]
 _TRAINING_BYTES = [0]  # held by kept_weights.py while a model trains: both share _KEPT_RAM_SHARE
 
 
 def _kept_room(temporary = False):
     from .runtime import room_for_copies
     held = _TRAINING_BYTES[0] + sum(2 * module.in_features * module.out_features
-                                    for module, entry in _KEPT.items() if entry[2] is not None)
+                                    for kept in (_KEPT, _ANSWERS) for module, entry in kept.items() if entry[2] is not None)
     return room_for_copies(_KEPT_RAM_SHARE, held, temporary = temporary)
 
 
@@ -133,13 +125,93 @@ def _drop(module):
 
 def release_kept_packs(model):
     from .runtime import kept_beside_steps
+    release_answer_weights(model)
     freed = sum(map(_drop, model.modules()))
     kept_beside_steps.changed(-freed)
     return freed
 
 
+# layer -> (key, dtype, weight, packed ref): the last answer's unpacked bf16 weights, in eval mode.
+_ANSWERS = weakref.WeakKeyDictionary()
+_ANSWERED = weakref.WeakKeyDictionary()
+_PACKING_SHARE = 0.1  # of the time of an answer: packing all layers takes about as long as a short answer
+_PAUSE_S = 0.3
+_BACKGROUND = [None, None]
+_BACKGROUND_LOCK = threading.Lock()
+_ANSWERING = [0]
+
+
+def stop_packing():
+    with _BACKGROUND_LOCK:
+        thread, stop = _BACKGROUND
+        if thread is not None:
+            stop.set()
+            thread.join()
+            _BACKGROUND[:] = None, None
+
+
+atexit.register(stop_packing)  # a thread inside of torch must not outlive the interpreter
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(before = stop_packing)
+
+
+def _packs_in_pauses():
+    """Off unless asked for: on 2 cores, matrix products beside it took 1.2 to 1.5 times as long, large copies up to 2.6."""
+    return os.environ.get("UNSLOTH_CPU_PACK_IN_PAUSES", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _lowest_priority():
+    """Of this thread and the ones that it starts (on Windows only this one): the user's own work goes first."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            kernel32 = ctypes.WinDLL("kernel32")
+            kernel32.GetCurrentThread.restype = ctypes.c_void_p
+            kernel32.SetThreadPriority(ctypes.c_void_p(kernel32.GetCurrentThread()), -2)
+        elif sys.platform.startswith("linux"):
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 19)
+    except Exception:
+        pass
+
+
+def _pack_in_the_pause(found, rows):
+    """Holds the layers weakly: a deleted model is gone at once; a changed weight has another key."""
+    stop, group = threading.Event(), max(1, torch.get_num_threads())
+    layers = [(weakref.ref(module), kind) for module, kind in found]
+
+    def work():
+        if stop.wait(_PAUSE_S):
+            return
+        try:
+            _lowest_priority()
+            for start in range(0, len(layers), group):
+                there = [(module, kind) for ref, kind in layers[start:start + group] if (module := ref()) is not None]
+                if stop.is_set() or not there or 2 * _numel(there) > _kept_room():
+                    break
+                with torch.no_grad():
+                    _build_fbgemm(there, rows, prepare = _lowest_priority)
+                there = None
+        except Exception:
+            pass  # they are packed later, or unpacked for each answer as before
+    with _BACKGROUND_LOCK:
+        if _BACKGROUND[0] is None and not _ANSWERING[0]:
+            _BACKGROUND[:] = threading.Thread(target = work, daemon = True, name = "unsloth-pack-weights"), stop
+            _BACKGROUND[0].start()
+
+
+def release_answer_weights(model = None):
+    stop_packing()
+    if model is None:
+        _ANSWERS.clear()
+        if not _TRAINING[0]:
+            _KEPT.clear()
+        return
+    for module in model.modules():
+        _ANSWERS.pop(module, None)
+
+
 def _fits_fp16(weight):
-    for rows in weight.split(64):  # in the cache: over ten times faster than the whole weight at once
+    for rows in weight.split(64):  # in cache: ten times faster than the whole weight at once
         error = rows.half().float().sub_(rows)
         if not bool((error.norm(dim = 1) <= _FP16_ROW_ERROR * rows.norm(dim = 1)).all()):  # an infinity gives NaN
             return False
@@ -147,7 +219,7 @@ def _fits_fp16(weight):
 
 
 def _pack_library(dtype, model, rows):
-    if not _kept_enabled() or not model.training or rows is None or not 1 <= rows <= 64:
+    if not _kept_enabled() or rows is None or not 1 <= rows <= 64:
         return None
     from .runtime import cpu_bf16_supported
     if cpu_bf16_supported():
@@ -166,11 +238,15 @@ def _dense_head(model):
         and not weight.is_inference() else []
 
 
+def _without_pack(found, library):
+    return [(module, kind) for module, kind in found
+            if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
+
+
 def _kept_packs(found, library, rows):
     from .runtime import kept_beside_steps
     kept_beside_steps.shrink([module for module, _ in found], _drop)
-    missing = [(module, kind) for module, kind in found
-               if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
+    missing = _without_pack(found, library)
     if missing:
         kept_beside_steps.changed(-sum(_drop(module) for module, _ in missing))
         # The output layer is the last one: it saves the least per byte.
@@ -192,7 +268,7 @@ def _build_onednn(missing, rows):
         _keep(module, _key(module, kind), "onednn", pack, _packed(module, kind))
 
 
-def _build_fbgemm(missing, rows):
+def _build_fbgemm(missing, rows, unpacked = {}, until = float("inf"), prepare = None):
     from collections import deque
     from concurrent.futures import ThreadPoolExecutor
     from .fp16_decode import _fbgemm_engine, _quantized_engine
@@ -201,9 +277,13 @@ def _build_fbgemm(missing, rows):
     def finish():
         module, key, source, result = waiting.popleft()
         _keep(module, key, "fbgemm", result.result(), source)
-    with _quantized_engine(_fbgemm_engine()), ThreadPoolExecutor(workers) as pool:
+    with _quantized_engine(_fbgemm_engine()), ThreadPoolExecutor(workers, initializer = prepare) as pool:
         for module, kind in missing:
-            weight, key, source = _decode(module, kind, torch.float32), _key(module, kind), _packed(module, kind)
+            if time.perf_counter() > until:
+                break
+            key, source = _key(module, kind), _packed(module, kind)
+            weight = unpacked.pop(module, None)
+            weight = _decode(module, kind, torch.float32) if weight is None else weight
             if not _fits_fp16(weight):
                 _keep(module, key, "fbgemm", None, source)
                 continue
@@ -214,25 +294,67 @@ def _build_fbgemm(missing, rows):
             finish()
 
 
-class _rollout_packs:
-    """Looks up or builds the packs at the first call: only then is the autocast dtype known."""
+class _packs_in_use:
+    """Builds the packs at the first call: only then is the autocast dtype known."""
 
-    def __init__(self, model, found, rows, room):
-        self.model, self.found, self.rows, self.room = model, found, rows, room
-        self.dtype, self.library, self.packs = None, None, {}
+    def __init__(self, model, found, rows, new_tokens, room):
+        self.model, self.found, self.rows, self.new_tokens, self.room = model, found, rows, new_tokens, room
+        self.dtype, self.library, self.packs, self.stay, self.start = None, None, {}, 0, time.perf_counter()
 
     def get(self, module, dtype):
         if self.dtype is None:
             self.dtype = dtype
             try:
                 self.library = _pack_library(dtype, self.model, self.rows)
+                if not self.model.training and _kept_enabled() and not _TRAINING[0]:
+                    self.stay = _kept_room()
                 if self.library is not None:
                     found = self.found if self.library == "onednn" else [f for f in self.found if f[1] != "head"]
-                    self.packs = _kept_packs(found, self.library, self.rows)
+                    if self.model.training or self._worth_packing(found):
+                        self.packs = _kept_packs(found, self.library, self.rows)
+                    else:
+                        from .runtime import kept_beside_steps
+                        kept_beside_steps.changed(-sum(_drop(module) for module, _ in _without_pack(found, self.library)))
+                        self.packs = {module: _KEPT[module] for module, _ in found if module in _KEPT}
                     self.room[0] = min(self.room[0], _temporary_room(self.found))
             except Exception:
                 self.packs = {}
         return self.packs.get(module) if dtype == self.dtype else None
+
+    def _worth_packing(self, found):
+        """Packs before the answer only if the unpacked weights do not fit: unpacking them for each token costs more."""
+        if self.library != "fbgemm" or _TRAINING[0]:
+            return False
+        size = 4 * _numel(_without_pack(found, self.library))
+        return (size - self.room[0]) * (self.new_tokens or 32) > 2 * size
+
+    def keep_for_the_next_answer(self, dense):
+        until = time.perf_counter() + _PACKING_SHARE * (time.perf_counter() - self.start)
+        pack = self.library == "fbgemm" and _ANSWERED.get(self.model, 0) > 1
+        if self.library == "fbgemm":
+            _ANSWERED[self.model] = _ANSWERED.get(self.model, 0) + 1
+        unpacked, found = {}, []
+        with torch.inference_mode(False), torch.no_grad():
+            while dense:
+                module, kind, kept = dense.pop()
+                size = 2 * module.in_features * module.out_features
+                for (dtype, key), weight in kept.items():
+                    if module in _ANSWERS or module in _KEPT or size > self.stay or key != _key(module, kind):
+                        continue
+                    if dtype == torch.bfloat16:
+                        weight = weight.clone() if weight.is_inference() else weight
+                        _ANSWERS[module] = key, dtype, weight, weakref.ref(_packed(module, kind))
+                    elif pack and dtype == torch.float32:
+                        unpacked[module] = weight
+                        found.append((module, kind))
+                    else:
+                        continue
+                    self.stay -= size
+                kept.clear()
+            if found:
+                _build_fbgemm(found, self.rows, unpacked, until)
+        if self.library == "fbgemm" and _packs_in_pauses() and (rest := _without_pack([f for f in self.found if f[1] != "head"], "fbgemm")):
+            _pack_in_the_pause(rest, self.rows)
 
 
 def _kept_forward(module, kind, own, dense, packs):
@@ -270,9 +392,8 @@ def _autocast_dtype():
         return torch.get_autocast_cpu_dtype() if torch.is_autocast_cpu_enabled() else None
 
 
-def _dense_forward(module, kind, forward, room):
+def _dense_forward(module, kind, forward, room, kept):
     """``room``: bytes that may still be unpacked, bytes that are."""
-    kept = {}
     numel = module.in_features * module.out_features
 
     def wrapped(x, *args, **kwargs):
@@ -290,10 +411,16 @@ def _dense_forward(module, kind, forward, room):
                 size = numel * next(iter(kept))[0].itemsize
                 room[:] = room[0] + size, room[1] - size
                 kept.clear()
-            if numel * dtype.itemsize > room[0]:
-                return forward(x)
-            room[:] = room[0] - numel * dtype.itemsize, room[1] + numel * dtype.itemsize
-            weight = kept[key] = _decode(module, kind, dtype)
+            entry = _ANSWERS.get(module)
+            if entry is not None and entry[1] == dtype and _is_current(entry, module, kind):
+                weight = entry[2]
+            else:
+                _ANSWERS.pop(module, None)
+                if numel * dtype.itemsize > room[0]:
+                    return forward(x)
+                room[:] = room[0] - numel * dtype.itemsize, room[1] + numel * dtype.itemsize
+                weight = _decode(module, kind, dtype)
+            kept[key] = weight
         ENGAGED[0] += 1
         bias = None if module.bias is None else module.bias.to(dtype)
         y = F.linear(x.to(dtype), weight, bias)
@@ -305,11 +432,11 @@ class dense_decode:
     def __init__(self, model, new_tokens = None, rows = None):
         self.model, self.new_tokens, self.rows = model, new_tokens, rows
         self.active = 0
-        self._patched, self._room = [], [0, 0]
+        self._patched, self._room, self._dense, self._packs = [], [0, 0], [], None
 
     def _eligible(self):
         if not _enabled() or not isinstance(self.model, torch.nn.Module) or \
-                (self.new_tokens is not None and self.new_tokens < _MIN_NEW_TOKENS):
+                (self.new_tokens is not None and self.new_tokens < _MIN_NEW_TOKENS and self.model.training):
             return [], 0
         found = [(module, kind) for module in self.model.modules() if (kind := _kind(module)) is not None]
         if not found:
@@ -324,13 +451,16 @@ class dense_decode:
         return found, room
 
     def __enter__(self):
+        with _BACKGROUND_LOCK:
+            _ANSWERING[0] += 1
+        stop_packing()
         try:
             found, room = self._eligible()
         except Exception:
             found, room = [], 0
         room = self._room = [room, 0]
         head = _dense_head(self.model) if found and _kept_enabled() and self.model.training else []
-        packs = _rollout_packs(self.model, found + head, self.rows, room)
+        packs = self._packs = _packs_in_use(self.model, found + head, self.rows, self.new_tokens, room)
         from .runtime import WRAP_LOCK
         with WRAP_LOCK:
             for module, kind in found + head:
@@ -338,19 +468,31 @@ class dense_decode:
                 if _kind(module) is None if kind != "head" else before is not None:
                     continue  # another thread has wrapped it
                 unpacked = kind == "head" or getattr(before, "_unsloth_kept_weight", (None,) * 3)[2] is not None
-                dense = module.forward if unpacked else _dense_forward(module, kind, module.forward, room)
+                dense = module.forward
+                if not unpacked:
+                    kept = {}
+                    dense = _dense_forward(module, kind, dense, room, kept)
+                    self._dense.append((module, kind, kept))
                 module.forward = _kept_forward(module, kind, module.forward, dense, packs)
                 self._patched.append((module, before))
         self.active = len(self._patched)
         return self
 
     def __exit__(self, *exc):
+        with _BACKGROUND_LOCK:
+            _ANSWERING[0] -= 1
         from .runtime import WRAP_LOCK, _trim_if_idle, kept_beside_steps
         with WRAP_LOCK:
             for module, before in self._patched:
                 module.__dict__.pop("forward", None)
                 if before is not None:
                     module.forward = before
+        if self._dense and exc[0] is None and self._packs.stay:
+            try:
+                self._packs.keep_for_the_next_answer(self._dense)
+            except Exception:
+                pass
+        self._dense, self._packs = [], None
         if self._patched:
             kept_beside_steps.unpacked = self._room[1]
             _trim_if_idle()  # glibc keeps freed blocks this size; inside Trainer.train the next step reuses them

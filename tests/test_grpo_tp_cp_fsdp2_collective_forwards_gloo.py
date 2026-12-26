@@ -1,30 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GRPO under Unsloth's tensor parallel, Unsloth's DPO / GRPO context parallel and accelerate's FSDP2: every
-forward is a collective (tp all-reduces per block, Ulysses cp all-to-alls per attention layer, FSDP2 all-gathers
-per unit), so the ranks must run the same number of forwards. grpo_forwards_are_collective must say so, else the
-mini-batch planner sizes each rank on its own (free memory, sequence length) and the rank with fewer chunks leaves
-the other blocked in its next collective (a hang).
-
-The toy below stands in for those layouts: one collective per forward. Each layout is marked the way Unsloth /
-accelerate mark it: `_unsloth_tp` on the model levels (apply_tensor_parallel), an active context parallel
-manager (unsloth.context_parallel.get_cp_manager inside compute_loss) and `_unsloth_cp_rl_manager` on the hooked
-decoder (attach_rl_hooks), and a real fully_shard root (accelerate's fsdp2_prepare_model), which carries no
-Unsloth marker."""
+"""Collective forwards (tp, cp, FSDP2) need equal counts on every rank, else GRPO hangs."""
 
 import json
 import os
