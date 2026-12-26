@@ -3768,9 +3768,7 @@ class _ForwardStartCache:
 
 
 def _fix_gemma3n_generation(model):
-    """Makes mlx-vlm's cached Gemma 3n forwards match the one training runs. A prompt's embeddings came back without the
-    sqrt(hidden_size) the ids path applies, and KV-shared layers read the cache offset after the layer that owns the
-    cache advanced it, so their queries rotated one forward too far."""
+    """mlx-vlm's cached forwards leave out the sqrt(hidden_size) scale and rotate KV-shared layers one forward too far."""
     from .utils import _SharedKVSlot, _apply_vlm_embed_scale, _vlm_embed_scale
     model_cls = type(model)
     if _vlm_embed_scale(model) is None or getattr(model_cls, "_unsloth_generation_patched", False):
