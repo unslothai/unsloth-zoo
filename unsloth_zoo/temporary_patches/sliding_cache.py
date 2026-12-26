@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""After a long prompt, sliding window layers cached a slice whose storage was the whole prompt, until the next token."""
+"""Clone sliding window cache slices that would otherwise pin the whole prompt's storage."""
 import functools
 
 import torch
@@ -41,7 +41,6 @@ def patch_sliding_cache_storage():
     @functools.wraps(original)
     def update(self, key_states, value_states, *args, **kwargs):
         out = original(self, key_states, value_states, *args, **kwargs)
-        # A single new token leaves one spare row, which is not worth a copy.
         if key_states.shape[-2] > 1 and not torch.compiler.is_compiling():
             if _holds_too_much(self.keys):
                 self.keys = self.keys.clone()

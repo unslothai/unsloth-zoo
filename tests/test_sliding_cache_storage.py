@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Sliding window layers keep only their window after a long prompt, and the answers stay the same."""
 
 import pytest
 import torch
@@ -60,7 +59,6 @@ def test_the_cache_owns_only_its_window(patched, prompt):
 
 
 def test_transformers_still_needs_the_patch(patched):
-    """When this fails, transformers keeps no slice of the prompt any more and the patch can go."""
     layer = cache_utils.DynamicSlidingWindowLayer(sliding_window = WINDOW)
     states = torch.randn(1, 1, 100, 4)
     patched(layer, states, states.clone())
