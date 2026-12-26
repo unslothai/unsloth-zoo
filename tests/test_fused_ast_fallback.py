@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Compiler AST fallback for forwards the regex patterns miss; fixtures are verbatim upstream loss regions."""
 
 import os
 import textwrap
@@ -51,7 +36,7 @@ COHERE_COMPASS = """
         return loss, logits
 """
 
-# transformers 5.15.0+ PPFormulaNetForConditionalGeneration: aligned targets via shift_labels.
+# transformers 5.15.0+ PPFormulaNet: aligned targets via shift_labels.
 PP_FORMULANET = """
     def forward(self, hidden_states=None, labels=None, logits_to_keep=0, **kwargs):
         shift_labels = kwargs.pop("shift_labels", None)
@@ -223,7 +208,7 @@ def test_spliced_rewrite_keeps_signature_and_parses(name):
 
 @pytest.mark.parametrize("name", EXTENDED_ONLY)
 def test_import_hook_shapes_unchanged(name):
-    # The hook keeps its narrower match set, so no class changes route at import time.
+    # The import hook keeps its narrower match set.
     assert rewrite_forward_source(textwrap.dedent(FIXTURES[name])) == (None, None)
 
 
@@ -236,7 +221,7 @@ def test_fused_matches_original(name, logit_scale, monkeypatch):
     fused = _compile(rewrite_forward_source_spliced(src)[0])
     model = _model(logit_scale)
     if name in ("mamba", "clvp"):
-        del model.loss_function  # Legacy CE does not consult this attribute.
+        del model.loss_function
     torch.manual_seed(1)
     hidden = torch.randn(2, 9, H)
     labels = torch.randint(0, V, (2, 9))
@@ -307,7 +292,6 @@ def test_compiler_fallback_only_for_unfused_lm_head_sources():
 
 
 def test_legacy_ce_requires_exact_shape():
-    # Any change to the reduction / ignore_index / extra statement keeps the original forward.
     for old, new in (
         ("CrossEntropyLoss()", "CrossEntropyLoss(reduction=\"sum\")"),
         ("CrossEntropyLoss()", "CrossEntropyLoss(ignore_index=0)"),

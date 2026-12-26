@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Re-exports over a user-restricted file keep its mode: the staging temp is private while written,
-GPU shards never publish the base's wider mode; first exports keep the umask."""
 
 import ast, json, os, shutil, stat, struct, tempfile, time, types
 from pathlib import Path
@@ -68,7 +52,7 @@ def _tiny_peft():
 
 def test_cpu_streamed_resave_temp_is_private_while_written(tmp_path, umask022, monkeypatch):
     from unsloth_zoo.cpu import loader
-    assert Path(loader.__file__).resolve() == ROOT / "cpu" / "loader.py"  # this arm's own tree
+    assert Path(loader.__file__).resolve() == ROOT / "cpu" / "loader.py"
     model = _tiny_peft()
     out = tmp_path / "merged"
     seen = []
@@ -81,7 +65,7 @@ def test_cpu_streamed_resave_temp_is_private_while_written(tmp_path, umask022, m
 
     assert loader._stream_merged_save(model, str(out), "merged_16bit")
     weights = out / "model.safetensors"
-    assert seen == [0o644] and stat.S_IMODE(os.stat(weights).st_mode) == 0o644  # first export: umask default
+    assert seen == [0o644] and stat.S_IMODE(os.stat(weights).st_mode) == 0o644
 
     os.chmod(weights, 0o600)
     seen.clear()
@@ -104,7 +88,7 @@ def test_single_pass_writer_keeps_restricted_output_mode(tmp_path, umask022):
     dest = out / "model.safetensors"
 
     w = Writer(source, str(dest)); w.commit()
-    assert stat.S_IMODE(os.stat(dest).st_mode) == 0o644  # first export: same as copy2, unchanged
+    assert stat.S_IMODE(os.stat(dest).st_mode) == 0o644
 
     os.chmod(dest, 0o600)
     w = Writer(source, str(dest)); w.commit()
@@ -129,7 +113,7 @@ def test_mlx_optimizer_resave_temp_is_private_while_written(tmp_path, umask022):
     target = tmp_path / "optimizer_state.safetensors"
 
     ns["save_optimizer_state"](opt, str(tmp_path))
-    assert seen == [0o644] and stat.S_IMODE(os.stat(target).st_mode) == 0o644  # first save: umask default
+    assert seen == [0o644] and stat.S_IMODE(os.stat(target).st_mode) == 0o644
 
     os.chmod(target, 0o600); seen.clear()
     ns["save_optimizer_state"](opt, str(tmp_path))
@@ -141,7 +125,7 @@ def test_precreate_is_idempotent_and_noop_on_first_export(tmp_path, umask022):
     from unsloth_zoo.private_staging import precreate_private_temp
     tmp, final = tmp_path / ".x.tmp", tmp_path / "x"
     precreate_private_temp(tmp, final)
-    assert not tmp.exists()  # no final: nothing staged, umask default stands
+    assert not tmp.exists()
     final.write_bytes(b"old")
     tmp.write_bytes(b"stale"); os.chmod(tmp, 0o644)
     precreate_private_temp(tmp, final); precreate_private_temp(tmp, final)

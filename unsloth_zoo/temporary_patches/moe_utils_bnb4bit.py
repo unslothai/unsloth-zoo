@@ -1,26 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""bitsandbytes 4-bit support for transformers v5 MoE expert parameters.
-
-transformers' bnb integration only quantizes nn.Linear. In v5 the MoE expert
-weights are bare 3-D nn.Parameters (gate_up_proj / down_proj on the experts
-module), so the integration skips them. These patches teach it to recognize
-and quantize those parameters and route the experts forward through the
-standard backend after on-the-fly dequantization.
-"""
+"""bitsandbytes 4-bit support for transformers v5 MoE experts, whose bare 3-D nn.Parameters its integration skips."""
 
 import functools
 import os
@@ -45,10 +25,7 @@ from .utils import patch_function, raise_error
 try:
     import bitsandbytes as bnb
     from bitsandbytes.nn import Params4bit
-    # The zoo injects a permissive bitsandbytes stub wherever the real package is absent,
-    # macOS arm64 among others, and every attribute of that stub is a placeholder object
-    # rather than a class. `isinstance(x, Params4bit)` against one raises TypeError, so a
-    # non-class Params4bit has to count as no bitsandbytes at all.
+    # The zoo's bitsandbytes stub has placeholder objects, not classes: a non-class means no bitsandbytes.
     HAS_BNB = isinstance(Params4bit, type)
     if not HAS_BNB:
         Params4bit = None
@@ -75,12 +52,7 @@ __all__ = [
 ]
 
 
-# ============================================================================
-# Detection
-# ============================================================================
-
 def _is_bnb4bit_param(param) -> bool:
-    """True iff `param` is a Params4bit with a populated quant_state."""
     return (
         HAS_BNB
         and isinstance(param, Params4bit)
@@ -89,7 +61,6 @@ def _is_bnb4bit_param(param) -> bool:
 
 
 def _moe_uses_bnb4bit_expert_weights(self) -> bool:
-    """True iff this experts module's gate_up_proj / down_proj are bnb 4-bit."""
     if not HAS_BNB:
         return False
     return _is_bnb4bit_param(getattr(self, "gate_up_proj", None)) or _is_bnb4bit_param(
@@ -98,7 +69,6 @@ def _moe_uses_bnb4bit_expert_weights(self) -> bool:
 
 
 def _is_expert_module(module: nn.Module) -> bool:
-    """True iff gate_up_proj and down_proj are both nn.Parameter (v5 MoE experts)."""
     return (
         hasattr(module, "gate_up_proj")
         and hasattr(module, "down_proj")
@@ -133,36 +103,14 @@ def _log_unhandled_expert_module_once(module_name: str, module: nn.Module):
     )
 
 
-# ============================================================================
-# Quantization of oversized expert stacks
-# ============================================================================
-
-# bitsandbytes counts elements with a signed 32-bit int inside the 4-bit
-# quantize kernel, so handing it a tensor of 2**31 elements or more does not
-# raise: csrc/ops.cu prints "Error invalid argument at line 74" and the process
-# dies. One stacked MoE expert parameter crosses that line easily.
-# thinkingmachines/Inkling-Small ships gate_up_proj as (256, 6144, 4096), about
-# 6.4e9 elements, three times over. Quantize such a stack in expert-major
-# slices and splice the results instead.
+# bitsandbytes 4-bit kernels count elements in int32: 2**31 or more aborts the process without raising.
 _BNB_MAX_QUANTIZE_NUMEL = 2 ** 31
 
-# Module level so the read path below runs no import statement per call.
 from math import prod as _prod
 
 
 def _quantize_expert_stack_in_slices(value, blocksize, quant_type, quant_storage = torch.uint8, module = None):
-    """Params4bit for a stack too large for one bitsandbytes quantize call.
-
-    Each slice holds whole experts, and one expert is a whole number of blocks
-    for every MoE shape shipped so far, so the packed bytes and the absmax
-    blocks concatenate exactly and nothing is requantized. Returns None when
-    that does not hold, leaving the caller on the unsliced path.
-
-    `quant_storage` is honoured: FSDP needs a floating point parameter storage
-    dtype, and silently handing it back uint8 breaks the wrap it asked for. A
-    slice must still be a whole number of storage elements for the packed
-    pieces to concatenate, which is why it is checked rather than assumed.
-    """
+    """Quantize whole-expert slices so packed bytes and absmax concatenate exactly; None when they would not."""
     from bitsandbytes.functional import QuantState
 
     if value.ndim < 2:
@@ -177,7 +125,6 @@ def _quantize_expert_stack_in_slices(value, blocksize, quant_type, quant_storage
         return None
     experts_per_slice = (_BNB_MAX_QUANTIZE_NUMEL - 1) // per_expert
     if experts_per_slice < 1:
-        # A single expert already overflows, which slicing by expert cannot fix.
         return None
 
     packed, absmax, code, dtype = [], [], None, None
@@ -187,9 +134,7 @@ def _quantize_expert_stack_in_slices(value, blocksize, quant_type, quant_storage
             blocksize = blocksize,
             quant_type = quant_type,
             quant_storage = quant_storage,
-            # Double quantization nests absmax per call, and the nested states
-            # of separate calls do not concatenate. Keep the slices flat; the
-            # absmax of one expert stack is small next to its weights.
+            # Double quantization nests absmax per call, and nested states of separate calls do not concatenate.
             compress_statistics = False,
         )
         packed.append(data.reshape(-1))
@@ -212,17 +157,12 @@ def _quantize_expert_stack_in_slices(value, blocksize, quant_type, quant_storage
     new_param.quant_type = quant_type
     new_param.quant_storage = quant_storage
     new_param.bnb_quantized = True
-    # Params4bit.__torch_function__ reads .module on torch.chunk/torch.split, so
-    # leaving it undefined makes a sliced stack raise AttributeError where an
-    # unsliced one shards fine. The prequantized path below sets it for the same
-    # reason; the constructor defaults it to None.
+    # Params4bit.__torch_function__ reads .module on torch.chunk/torch.split, so it must be defined.
     new_param.module = module
     return new_param
 
 
 def _make_expert_params4bit(value, **kwargs):
-    """Params4bit on the value's own device, slicing the quantization when the
-    stack is too large for bitsandbytes to count in 32 bits."""
     if value.numel() >= _BNB_MAX_QUANTIZE_NUMEL and value.is_cuda:
         sliced = _quantize_expert_stack_in_slices(
             value,
@@ -242,26 +182,9 @@ def _make_expert_params4bit(value, **kwargs):
     return Params4bit(value, **kwargs).to(value.device)
 
 
-# ============================================================================
-# Dequantization
-# ============================================================================
-
 def _dequantize_4bit_in_slices(weight):
-    """Dequantize an expert stack whose element count overflows bitsandbytes'
-    32-bit counter, in expert-major slices. Returns None when the stack is
-    small enough for one call, or when it cannot be split on a block boundary,
-    so the caller keeps the ordinary path.
-
-    The quantize kernel is not the only one that counts in 32 bits: dequantize
-    aborts the same way, at csrc/ops.cu line 93, and it runs on every forward
-    rather than once at load.
-    """
-    # Nothing above the size check runs an import or touches the data: this
-    # function is called on EVERY forward read of a 4-bit expert stack, and
-    # almost every such stack is under the cap, so the declining path is the
-    # hot one. torch.Size.numel() rather than math.prod over a tuple, and the
-    # QuantState import deferred past the return, keep it to a few attribute
-    # reads.
+    """Dequantize in expert slices, as bitsandbytes counts in int32; None when one call suffices or it cannot split."""
+    # Runs on every forward read: keep imports and data access below the size check.
     quant_state = weight.quant_state
     shape = getattr(weight, "_original_shape", None) or quant_state.shape
     numel = shape.numel() if isinstance(shape, torch.Size) else _prod(shape)
@@ -275,11 +198,7 @@ def _dequantize_4bit_in_slices(weight):
     per_expert = _prod(shape[1:])
     if per_expert == 0 or per_expert % blocksize != 0:
         return None
-    # The packed tensor is not necessarily uint8: bnb_4bit_quant_storage may be
-    # float16/bfloat16/float32, and a prequantized checkpoint keeps whatever it
-    # was saved with. Slice in ELEMENTS of that dtype, not in bytes, or every
-    # slice after the first starts two or four times too far in and the read
-    # runs off the end of the tensor.
+    # Storage may be uint8 or a float dtype (bnb_4bit_quant_storage): slice in elements of it, not bytes.
     flat = weight.data.reshape(-1)
     weights_per_element = 2 * flat.element_size()
     if per_expert % weights_per_element != 0:
@@ -292,11 +211,7 @@ def _dequantize_4bit_in_slices(weight):
     blocks_per_expert = per_expert // blocksize
     elements_per_expert = per_expert // weights_per_element
 
-    # Written into a preallocated output rather than collected and concatenated:
-    # keeping every slice alive and then calling torch.cat costs two full dense
-    # stacks at once, about 24 GiB rather than 12 GiB for Inkling-Small's
-    # (256, 6144, 4096) bfloat16 projection, and the recompute path pays that
-    # peak on every forward and backward. Only one slice is extra now.
+    # Preallocated because torch.cat over collected slices would hold two full dense stacks at once.
     out = torch.empty(shape, dtype = quant_state.dtype, device = weight.data.device)
     for start in range(0, shape[0], experts_per_slice):
         stop = min(start + experts_per_slice, shape[0])
@@ -316,9 +231,7 @@ def _dequantize_4bit_in_slices(weight):
 
 
 def _dequantize_bnb4bit_expert_weights(weight, target_dtype: torch.dtype):
-    """Dequantize a packed Params4bit MoE expert to its logical 3D shape at
-    `target_dtype`. Returns None if `weight` isn't a quantized Params4bit.
-    """
+    """Dequantize a packed Params4bit expert to its logical 3-D shape; None if it is not quantized."""
     if not _is_bnb4bit_param(weight):
         return None
     if not torch.compiler.is_compiling():
@@ -350,10 +263,6 @@ def _dequantize_bnb4bit_expert_weights_once(weight, target_dtype):
     return dequant.to(target_dtype)
 
 
-# ============================================================================
-# Forward dispatcher
-# ============================================================================
-
 _LOGGED_BACKENDS = set()
 
 
@@ -377,8 +286,7 @@ def _in_caller_dtype(output, hidden_states):
 
 
 def _tag_expert_cache_default(experts_module):
-    """Mark the packed stacks of an experts class declaring `_unsloth_expert_cache_default` (once per module), so the
-    expert cache can default on for them alone (moe_expert_cache.default_requested; env unset only)."""
+    """Tag packed stacks of `_unsloth_expert_cache_default` classes: the cache defaults on for them if env is unset."""
     if not getattr(type(experts_module), "_unsloth_expert_cache_default", False):
         return
     if getattr(experts_module, "_unsloth_expert_cache_tagged", False):
@@ -399,12 +307,7 @@ def _tag_expert_cache_default(experts_module):
 
 
 def forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights):
-    """bnb 4-bit MoE forward: dequantize experts to the half compute dtype (W4A16), then
-    dispatch to the standard MoE backend (grouped_mm / triton / native).
-
-    Mirrors `forward_moe_backend_fp8`. Base weights stay in 4-bit Params4bit
-    storage; dequantized copies are temporary.
-    """
+    """Dequantize bnb 4-bit experts to temporary half-precision copies, then run the standard MoE backend."""
     from .moe_utils import (
         select_moe_backend_without_sonic,
         forward_native_grouped_mm,
@@ -420,7 +323,7 @@ def forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights)
 
     _tag_expert_cache_default(self)
 
-    # Decode-sized no-grad calls: only the routed experts (moe_routed.py).
+    # Decode-sized no-grad calls dequantize only the routed experts.
     routed = routed_moe_forward(self, hidden_states, top_k_index, top_k_weights)
     if routed is not None:
         return routed
@@ -444,7 +347,7 @@ def forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights)
     gate_up_weight = _dequantize_bnb4bit_expert_weights(self.gate_up_proj, target_dtype)
     down_weight = _dequantize_bnb4bit_expert_weights(self.down_proj, target_dtype)
     if gate_up_weight is None or down_weight is None:
-        return None  # not bnb4bit (mixed state) — fall through to caller
+        return None  # not bnb4bit (mixed state): fall through to caller
 
     backend = select_moe_backend_without_sonic(hidden_states.device)
     if backend == "grouped_mm":
@@ -484,14 +387,10 @@ def forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights)
     return _in_caller_dtype(output, hidden_states)
 
 
-# ============================================================================
-# transformers integration patches
-# ============================================================================
-
 # Unpatched families (tencent/Hy3) keep transformers' generic experts forward, which matmuls packed uint8.
 _GENERIC_EXPERTS_FORWARD_FILE = ("transformers", "integrations", "moe.py")
 
-# Module global, passed as an argument below: _forward_statically_reads_stash only follows global names the forward calls.
+# Passed as an argument below: _forward_statically_reads_stash only follows global names the forward calls.
 from . import moe_utils as _moe_utils
 from .moe_utils import get_forward_moe_backend
 
@@ -532,11 +431,7 @@ def _experts_layout_is_standard(module: nn.Module) -> bool:
 
 
 def _forward_generic_experts_eagerly(resolve_backend, self, hidden_states, top_k_index, top_k_weights):
-    """Kept out of compiled regions: traced there, the backend recomputed a different graph under
-    gradient checkpointing (CheckpointError). Unsloth's per-layer block compile keeps one graph per
-    layer across the recompute, so inside it (UNSLOTH_DECODE_COMPILE set) the backend is traced,
-    resolved ahead of time: the resolver's cache-file checks are not traceable. Eager calls reuse it
-    too: the resolver re-reads moe_utils.py per call."""
+    """Not compiled unless UNSLOTH_DECODE_COMPILE is set: tracing the backend can break checkpoint recompute."""
     backend = _moe_utils._CACHED_FORWARD_MOE_BACKEND
     if backend is None:
         backend = resolve_backend()
@@ -596,7 +491,6 @@ def replace_expert_params_with_bnb_params(
     quantization_config = None,
     pre_quantized: bool = False,
 ) -> nn.Module:
-    """Replace MoE gate_up_proj / down_proj nn.Parameters with Params4bit."""
 
     try:
         from transformers.quantizers.quantizers_utils import should_convert_module
@@ -655,9 +549,7 @@ def replace_expert_params_with_bnb_params(
 
 
 def patch_bnb4bit_quantize_convert():
-    """Convert nn.Parameter experts to Params4bit during weight loading,
-    preserving original shape for PEFT LoRA compatibility.
-    """
+    """Convert expert parameters to Params4bit during loading, keeping the original shape for PEFT LoRA."""
 
     try:
         from transformers.integrations.bitsandbytes import Bnb4bitQuantize
@@ -672,10 +564,7 @@ def patch_bnb4bit_quantize_convert():
     def patched_convert(
         self,
         input_dict: dict[str, Union[list[torch.Tensor], torch.Tensor]],
-        # typing.Optional, not `str | None`: PEP 604 evaluates at def time and raises
-        # on the 3.9 floor, and deferring it with `from __future__ import annotations`
-        # would stringify every annotation in this module, which patch_function's
-        # default strict signature match compares against the live upstream ones.
+        # Not `str | None` (fails on Python 3.9) nor a __future__ import (breaks patch_function's signature match).
         full_layer_name: Optional[str] = None,
         model: Optional[torch.nn.Module] = None,
         **kwargs,
@@ -712,7 +601,6 @@ pass
 
 
 def patch_bnb4bit_quantizer_param_needs_quantization():
-    """Recognize MoE expert modules of Params4bit type as needing quantization."""
 
     try:
         from transformers.quantizers.quantizer_bnb_4bit import Bnb4BitHfQuantizer
@@ -727,7 +615,6 @@ def patch_bnb4bit_quantizer_param_needs_quantization():
     if getattr(original_param_needs_quantization, "_unsloth_moe_patched", False):
         return
 
-    # PreTrainedModel is a string annotation, never imported or evaluated here.
     def patched_param_needs_quantization(self, model: "PreTrainedModel", param_name: str, **kwargs) -> bool:  # noqa: F821
         if original_param_needs_quantization(self, model, param_name, **kwargs):
             return True
@@ -780,10 +667,7 @@ pass
 
 
 def patch_transformers_weight_converter_kwargs():
-    """Drop kwargs PEFT 0.19 passes to WeightConverter (distributed_operation,
-    quantization_operation, ...) that transformers 5.6.2's __init__ rejects,
-    which otherwise raises TypeError in PeftModel.from_pretrained for MoE 4-bit.
-    """
+    """Drop kwargs PEFT 0.19 passes to WeightConverter that transformers 5.6.2 rejects with TypeError."""
     try:
         from transformers.core_model_loading import WeightConverter
     except ImportError:
@@ -812,12 +696,9 @@ def patch_transformers_weight_converter_kwargs():
 pass
 
 
-# ============================================================================
-# PEFT LoRA for stacked-MoE bnb 4-bit experts: logical 3-D shape; merge dequant-add-requant.
-# ============================================================================
+# PEFT LoRA for stacked-MoE bnb 4-bit experts: logical 3-D shape; merge dequantizes, adds, requantizes.
 
 class _ParamShapeProxy:
-    """Expose 4bit MoE param attributes correctly for PEFT LoRA; delegate the rest."""
 
     def __init__(self, param, shape):
         self._param = param
@@ -846,9 +727,7 @@ class _ParamShapeProxy:
 
 
 def patch_peft_param_wrapper_4bit_expert_shape():
-    """Patch ParamWrapper.get_param() to return a proxy exposing
-    .shape = _original_shape for 4bit MoE params (param.shape is wrong for them).
-    """
+    """Make get_param() expose _original_shape for 4-bit MoE params, whose param.shape is the packed one."""
     try:
         from peft.tuners.lora.layer import ParamWrapper
         from peft.utils.integrations import get_bnb_param_type
@@ -865,8 +744,7 @@ def patch_peft_param_wrapper_4bit_expert_shape():
         if get_bnb_param_type(param) == "4bit":
             shape = getattr(param, "_original_shape", None)
             if shape is not None and len(shape) == 3:
-                # Don't touch in_features/out_features: PEFT 0.19's update_layer
-                # swaps them for 3D params and calls get_param() again afterwards.
+                # Leave in_features/out_features: PEFT 0.19's update_layer swaps them for 3-D params, then calls get_param().
                 self.num_experts = shape[0]
                 return _ParamShapeProxy(param, shape)
             raise ValueError(
@@ -884,12 +762,7 @@ pass
 
 
 def patch_peft_param_wrapper_merge_4bit():
-    """Override ParamWrapper.merge/unmerge with a dequantize -> add ->
-    re-quantize cycle for Params4bit MoE experts with a 3D _original_shape.
-
-    PEFT's in-place `param.data += delta_weight` fails here: `param.data` is
-    packed (N_packed, 1) uint8 storage while `delta_weight` is the logical 3D.
-    """
+    """PEFT's in-place merge fails on packed 4-bit storage: dequantize, add the 3-D delta, then requantize."""
     try:
         from peft.tuners.lora.layer import ParamWrapper, check_adapters_to_merge
     except (ImportError, AttributeError):
@@ -897,7 +770,7 @@ def patch_peft_param_wrapper_merge_4bit():
     try:
         import bitsandbytes as bnb
         from bitsandbytes.nn import Params4bit
-    except ImportError:
+    except Exception:  # also one that does not fit this torch
         return
 
     if getattr(ParamWrapper.merge, "_unsloth_4bit_moe_patched", False):
@@ -910,8 +783,6 @@ def patch_peft_param_wrapper_merge_4bit():
         return isinstance(param, Params4bit) and getattr(param, "_original_shape", None) is not None
 
     def _dequant_param_for_merge(param, parameter_name):
-        """Dequantize a Params4bit MoE expert to logical 3D at the compute
-        dtype; raises if `quant_state` is unpopulated. Shared by merge/unmerge."""
         quant_state = getattr(param, "quant_state", None)
         if quant_state is None:
             raise RuntimeError(
@@ -935,10 +806,7 @@ def patch_peft_param_wrapper_merge_4bit():
         if device.type == "meta":
             device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
         if device.type == "cuda" and new_data.numel() >= _BNB_MAX_QUANTIZE_NUMEL:
-            # merge_and_unload() re-quantizes the very stack that had to be
-            # sliced to be quantized at all, so the same 32-bit element count
-            # aborts here. Route it through the sliced path too; below the
-            # threshold the original single call is unchanged.
+            # The merged stack can hit the same 32-bit element limit in bitsandbytes, so quantize it in slices.
             new_param = _make_expert_params4bit(
                 new_data.detach().to(device).contiguous(),
                 requires_grad = False,
@@ -950,6 +818,23 @@ def patch_peft_param_wrapper_merge_4bit():
             new_param = Params4bit(new_data.detach().to("cpu").contiguous(), **kwargs).to(device)
         new_param._original_shape = torch.Size(original_shape)
         return new_param
+
+    def _merge_on_own_grid(layer, param, shape, adapter):
+        """Requantizing the sum rounds away an update below half a 4-bit step, so write it into the codes."""
+        try:
+            from unsloth.models.lora_merge import merge_nf4_stack
+        except ImportError:
+            return False
+        if getattr(param, "quant_state", None) is None:
+            return False
+        delta = layer.get_delta_weight(adapter)
+        if tuple(delta.shape) != tuple(shape):
+            return False
+        merged = merge_nf4_stack(param, delta, layer)
+        if merged is None:
+            return False
+        param.data = merged
+        return True
 
     def _patched_merge(self, safe_merge=False, adapter_names=None):
         adapter_names = check_adapters_to_merge(self, adapter_names)
@@ -967,6 +852,9 @@ def patch_peft_param_wrapper_merge_4bit():
                 continue
             param = getattr(base_layer, self.parameter_name)
             original_shape = torch.Size(getattr(param, "_original_shape"))
+            if len(adapter_names) == 1 and _merge_on_own_grid(self, param, original_shape, active_adapter):
+                self.merged_adapters.append(active_adapter)
+                continue
             dequant, compute_dtype = _dequant_param_for_merge(param, self.parameter_name)
             delta_weight = self.get_delta_weight(active_adapter).to(
                 device=dequant.device, dtype=compute_dtype
@@ -1020,17 +908,8 @@ def patch_peft_param_wrapper_merge_4bit():
 pass
 
 
-# ============================================================================
-# Prequantized checkpoint loading (transformers v5)
-# ============================================================================
-
 def _bnb4bit_expert_weight_conversions(hf_quantizer):
-    """WeightConverters for prequantized bnb 4-bit MoE expert params.
-
-    The stock quantizer registers Bnb4bitDeserialize only for params named
-    `weight`, so fused expert params (gate_up_proj/down_proj) load as raw
-    packed uint8 and their aux keys are dropped. Register equivalents here.
-    """
+    """The stock quantizer registers Bnb4bitDeserialize only for params named `weight`, so add fused experts here."""
     from transformers.core_model_loading import WeightConverter
     from transformers.integrations.bitsandbytes import Bnb4bitDeserialize
     from transformers.quantizers.quantizers_utils import get_module_from_name
@@ -1044,14 +923,12 @@ def _bnb4bit_expert_weight_conversions(hf_quantizer):
             if len(input_dict) == 1:
                 # no quant stats collected -> not prequantized
                 return _cast_unquantized_passthrough(self, input_dict)
-            input_dict = dict(input_dict)  # avoid mutating the caller's dict
+            input_dict = dict(input_dict)
             for key, value in list(input_dict.items()):
                 if isinstance(value, list):
                     input_dict[key] = value[0]
             weight = input_dict.pop(self.param_name)
-            # A floating-point expert in its logical 3-D shape is dense: stale stats
-            # beside it would make from_prequantized read its bytes as packed nf4.
-            # Packed payloads are flattened to [n, 1], also under a float quant_storage.
+            # A float 3-D expert is dense: ignore stale stats beside it. Packed payloads are flattened to [n, 1].
             if weight.is_floating_point() and weight.dim() == 3:
                 if UNSLOTH_ENABLE_LOGGING:
                     logger.info(
@@ -1067,7 +944,7 @@ def _bnb4bit_expert_weight_conversions(hf_quantizer):
                 device=weight.device,
                 module=module,
             )
-            # _original_shape is needed by PEFT LoRA to recover the logical 3D shape.
+            # PEFT LoRA needs _original_shape to recover the logical 3D shape.
             if getattr(new_value, "quant_state", None) is not None:
                 new_value._original_shape = new_value.quant_state.shape
             module._is_hf_initialized = True
@@ -1094,7 +971,6 @@ def _bnb4bit_expert_weight_conversions(hf_quantizer):
 
 
 def patch_bnb4bit_quantizer_weight_conversions():
-    """Extend get_weight_conversions so prequantized MoE expert params deserialize."""
     try:
         from transformers.quantizers.quantizer_bnb_4bit import Bnb4BitHfQuantizer
     except Exception as e:
@@ -1132,7 +1008,7 @@ _AUX_SUFFIXES = (
 
 
 def _quantstate_absmax_fp32(qs):
-    """Materialize a QuantState's absmax as flat fp32 (denesting double-quant)."""
+    """Return a QuantState's absmax as flat fp32, undoing double quantization."""
     if getattr(qs, "nested", False):
         absmax = bnb.functional.dequantize_blockwise(qs.absmax, qs.state2)
         absmax = absmax + qs.offset
@@ -1141,8 +1017,7 @@ def _quantstate_absmax_fp32(qs):
 
 
 def _cast_dense_experts_to_param_dtype(out, model, full_layer_name):
-    """Cast an unquantized expert fallback to the destination param dtype: `hf_quantizer` on the twins makes
-    transformers skip the model-dtype cast (`get_new_dtype` returns None) and `set_param_for_module` never recasts."""
+    """With `hf_quantizer` set on the twins, transformers skips the model-dtype cast, so cast dense experts here."""
     if model is None or not full_layer_name:
         return out
     module_path, _, param_name = full_layer_name.rpartition(".")
@@ -1163,17 +1038,7 @@ def _cast_dense_experts_to_param_dtype(out, model, full_layer_name):
 
 
 def _bnb4bit_per_expert_conversions(model_conversions, hf_quantizer):
-    """Quantized twins of the model's per-expert MoE merge converters.
-
-    Old checkpoints store one quantized tensor per expert per projection; the
-    model's MergeModulelist converters byte-concat the packed uint8 as if bf16
-    and drop the absmax/quant_map aux keys. Each twin also collects the aux
-    keys and rebuilds one stacked Params4bit (byte concat is exact when each
-    segment fills whole quant blocks; otherwise it repacks from dequantized
-    values to keep block boundaries aligned). Twins must be PREPENDED to
-    win the first-match scan; bare-weight patterns are `$`-anchored so they do
-    not shadow the model converter in pattern_to_converter.
-    """
+    """Quantized twins of the model's per-expert merge converters; prepend them to win the first-match scan."""
     from transformers.core_model_loading import WeightConverter, ConversionOps
     from transformers.quantizers.quantizers_utils import get_module_from_name
     from bitsandbytes.functional import QuantState
@@ -1183,7 +1048,7 @@ def _bnb4bit_per_expert_conversions(model_conversions, hf_quantizer):
         def __init__(self, base_sources, anchored_sources, original_ops, hf_quantizer = None):
             # transformers >= 5.21 keeps checkpoint dtypes only for converters whose op has `hf_quantizer`.
             self.hf_quantizer = hf_quantizer
-            self.base_sources = base_sources          # e.g. ["mlp.experts.*.gate_proj.weight", ...]
+            self.base_sources = base_sources
             self.anchored_sources = anchored_sources  # same, "$"-anchored (collection keys)
             self.original_ops = original_ops          # model's ops, for unquantized fallback
 
@@ -1195,8 +1060,7 @@ def _bnb4bit_per_expert_conversions(model_conversions, hf_quantizer):
                 for suf in _AUX_SUFFIXES
             )
             if not has_aux:
-                # Unquantized experts in this layer (e.g. dynamic-quant skip layers):
-                # replicate the model's own merge exactly.
+                # Unquantized experts in this layer (e.g. dynamic-quant skip layers): replicate the model's own merge.
                 out = {
                     orig: input_dict[anch]
                     for orig, anch in zip(self.base_sources, self.anchored_sources)
@@ -1214,12 +1078,11 @@ def _bnb4bit_per_expert_conversions(model_conversions, hf_quantizer):
                     )
                 return _cast_dense_experts_to_param_dtype(out, model, full_layer_name)
 
-            input_dict = dict(input_dict)  # avoid mutating the caller's dict
+            input_dict = dict(input_dict)
             for key, value in list(input_dict.items()):
                 if not isinstance(value, list):
                     input_dict[key] = [value]
 
-            # Only keep sources actually present; guard against missing/mismatched keys.
             present_sources = [
                 (base, anch)
                 for base, anch in zip(self.base_sources, self.anchored_sources)
@@ -1241,7 +1104,7 @@ def _bnb4bit_per_expert_conversions(model_conversions, hf_quantizer):
             first_qs = None
             src_shapes = []
             per_src_absmax = []  # [src][expert] fp32 absmax
-            per_src_qs = []      # [src][expert] QuantState (for the misaligned fallback)
+            per_src_qs = []      # [src][expert] QuantState
             for base, anch in present_sources:
                 absmax_list, qs_list = [], []
                 for e in range(num_experts):
@@ -1280,12 +1143,7 @@ def _bnb4bit_per_expert_conversions(model_conversions, hf_quantizer):
                     for e in range(num_experts)
                 ])
                 full = full.to(device, first_qs.dtype).contiguous()
-                # Repacking means one quantize call over the WHOLE stack, so this
-                # branch reaches the same 32-bit element count that the load path
-                # has to slice around. Reached by an old per-expert checkpoint
-                # whose segments end mid-block; nothing else about it is
-                # oversized-specific, so it would abort inside bitsandbytes on a
-                # stack the ordinary path handles. Slice it the same way.
+                # Repacking quantizes the whole stack at once, so it can hit the bitsandbytes 32-bit element limit.
                 sliced = None
                 if full.numel() >= _BNB_MAX_QUANTIZE_NUMEL:
                     sliced = _quantize_expert_stack_in_slices(
@@ -1335,13 +1193,7 @@ def _bnb4bit_per_expert_conversions(model_conversions, hf_quantizer):
             return {target_patterns[0]: new_param}
 
     class _FusedExpertDeserialize(ConversionOps):
-        """Quantized twin of a model's fused expert converter (e.g. a Transpose).
-
-        A fused prequantized checkpoint stores packed uint8 + aux keys that the
-        model's own converter would mangle (ops like Transpose cannot apply to
-        packed data). With aux keys, rebuild the Params4bit directly; without
-        them, replicate the model's ops so unquantized checkpoints are untouched.
-        """
+        """Quantized twin of a model's fused expert converter: ops like Transpose cannot apply to packed data."""
 
         def __init__(self, base_source, anchored_source, original_ops, hf_quantizer = None):
             self.hf_quantizer = hf_quantizer
@@ -1366,7 +1218,7 @@ def _bnb4bit_per_expert_conversions(model_conversions, hf_quantizer):
                     )
                 return _cast_dense_experts_to_param_dtype(out, model, full_layer_name)
 
-            input_dict = dict(input_dict)  # avoid mutating the caller's dict
+            input_dict = dict(input_dict)
             for key, value in list(input_dict.items()):
                 if isinstance(value, list):
                     input_dict[key] = value[0]
@@ -1387,8 +1239,7 @@ def _bnb4bit_per_expert_conversions(model_conversions, hf_quantizer):
             # Logical 3D shape for PEFT LoRA's ParamWrapper.get_param.
             if getattr(new_value, "quant_state", None) is not None:
                 new_value._original_shape = new_value.quant_state.shape
-                # Orientation is baked in at quantize time (converters run before the quant op, so saves are model
-                # layout); a same-rank mismatch is unsupported and cannot be transposed, so fail loudly.
+                # Packed data cannot be transposed, so a same-rank shape mismatch must fail loudly.
                 try:
                     expected = tuple(model.get_parameter(full_layer_name).shape)
                 except Exception:
@@ -1412,7 +1263,7 @@ def _bnb4bit_per_expert_conversions(model_conversions, hf_quantizer):
     for conv in model_conversions:
         if not isinstance(conv, WeightConverter):
             continue
-        # Single-target only: a twin returns target_patterns[0] alone, so a many-to-many mapping would leave its remaining targets unloaded.
+        # A twin returns target_patterns[0] alone, so a multi-target mapping would leave targets unloaded.
         if len(conv.target_patterns) != 1:
             continue
         target = conv.target_patterns[0]
@@ -1437,9 +1288,7 @@ def _bnb4bit_per_expert_conversions(model_conversions, hf_quantizer):
             len(conv.source_patterns) == 1
             and conv.source_patterns[0].endswith(("gate_up_proj", "down_proj"))
         ):
-            # Fused passthrough converter (e.g. qwen3_vl_moe's Transpose): the model converter precedes appended
-            # quantizer conversions and matching stops at the first hit, so without this twin packed uint8 reaches the
-            # model's ops.
+            # The model's own converter matches before the quantizer's, so without this twin its ops get packed uint8.
             base = conv.source_patterns[0]
             anchored = base + "$"
             aux_sources = [base + suf for suf in _AUX_SUFFIXES]
@@ -1455,7 +1304,7 @@ def _bnb4bit_per_expert_conversions(model_conversions, hf_quantizer):
     return twins
 
 
-# Unsloth Llama-4 bnb-4bit uploads store fused experts as split gate/up/down; `(?:^|\.)` excludes `shared_experts.`.
+# Unsloth Llama-4 bnb-4bit uploads split gate/up/down; `(?:^|\.)` excludes `shared_experts.`.
 _FUSED_EXPERT_KEY_RE = re.compile(r"(?:^|\.)experts\.(?:gate_up_proj|gate_proj|up_proj|down_proj)(?:\.|$)")
 _PER_EXPERT_KEY_RE = re.compile(r"(?:^|\.)experts\.\d+\.")
 
@@ -1616,7 +1465,7 @@ def _bnb4bit_split_fused_expert_conversions(hf_quantizer = None):
 
     class _SplitFusedExpertDeserialize(ConversionOps):
         def __init__(self, bases, anchored, hf_quantizer = None):
-            # Else transformers >= 5.21 (`HfQuantizer.get_new_dtype`) casts the fp32 quant_map / nested_absmax to the model dtype.
+            # Without hf_quantizer, transformers >= 5.21 casts the fp32 quant_map / nested_absmax to the model dtype.
             self.hf_quantizer = hf_quantizer
             self.bases = bases
             self.anchored = anchored
@@ -1730,7 +1579,6 @@ def _bnb4bit_split_fused_expert_conversions(hf_quantizer = None):
 
 
 def patch_bnb4bit_model_conversion_mapping():
-    """Prepend per-expert quantized-MoE converters to the model conversion mapping."""
     try:
         import transformers.conversion_mapping as conversion_mapping
         import transformers.modeling_utils as modeling_utils
@@ -1758,13 +1606,7 @@ def patch_bnb4bit_model_conversion_mapping():
         return conversions
 
     patched_get_model_conversion_mapping._unsloth_moe_patched = True
-    # Publish the link to what we wrapped, so a later reader can walk past this wrapper. Without
-    # it this closure is an opaque lid: `conversion_mapping_rescope.py` installs underneath us on
-    # the same function, and its "am I already installed" probe and the one in `bitsandbytes.py`
-    # both walk the chain, find no link here, and conclude the repair is absent. Measured on
-    # transformers 5.5.4 before this line existed: pass 1 left the repair invisible, so the
-    # Linear4bit error still blamed the transformers version for a load the repair had fixed,
-    # and pass 2 stacked a second rescope wrapper on top.
+    # Link to the wrapped function, so install probes walking the chain can see past this wrapper.
     setattr(patched_get_model_conversion_mapping, WRAPPER_INNER_ATTR, original)
     conversion_mapping.get_model_conversion_mapping = patched_get_model_conversion_mapping
     if getattr(modeling_utils, "get_model_conversion_mapping", None) is original:
@@ -1823,7 +1665,7 @@ def _patch_prequantized_plain_weight_dtype(quantizer_cls, deserialize_cls):
 
 
 def patch_bnb4bit_prequantized_plain_weight_dtype():
-    """get_new_dtype cannot tell the plain weight from its quant stats, so its None is kept and the lone passthrough casts."""
+    """get_new_dtype cannot tell plain weights from quant stats, so its None is kept and the passthrough casts."""
     try:
         from transformers.integrations.bitsandbytes import Bnb4bitDeserialize
         from transformers.quantizers.quantizer_bnb_4bit import Bnb4BitHfQuantizer
@@ -1844,13 +1686,7 @@ pass
 
 
 def patch_bnb4bit_dequantize_plain_params():
-    """Dequantize prequantized Params4bit left on plain nn.Parameter slots.
-
-    Old checkpoints quantize small non-Linear weights too (e.g. the MoE
-    router), which under v5 live on bare nn.Parameter slots, so a packed
-    Params4bit lands where a float weight is expected. After loading,
-    dequantize any such param on a non-Linear4bit, non-experts module.
-    """
+    """Old checkpoints also quantize non-Linear weights (e.g. the MoE router) whose plain slots expect floats."""
     try:
         from transformers.quantizers.quantizer_bnb_4bit import Bnb4BitHfQuantizer
     except Exception as e:
@@ -1881,8 +1717,7 @@ pass
 
 
 def _is_bnb_module(module: nn.Module) -> bool:
-    """Any bitsandbytes module (Linear4bit, Embedding4bit, ...) or subclass:
-    their forwards consume quant_state, so their weights must stay quantized."""
+    """bitsandbytes module forwards consume quant_state, so their weights must stay quantized."""
     return any(
         getattr(klass, "__module__", "").startswith("bitsandbytes")
         for klass in type(module).__mro__

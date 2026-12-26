@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""NVFP4 / MXFP8 expert stacks through the MoE backend with PEFT LoRA on the experts: one training step is bitwise
-equal to the same model holding the dense dequantized stacks; merge, unmerge and a full save write dense experts."""
 
 import os
 
@@ -27,10 +25,9 @@ QUANTIZE = {"nvfp4": quantize_experts_nvfp4, "mxfp8": quantize_experts_mxfp8}
 
 @pytest.fixture(autouse = True)
 def _dequantize_path(monkeypatch):
-    # These pin the dequantize + grouped GEMM path bitwise; the fused decode-in-GEMM path is covered by
-    # test_packed_experts_fused.py.
+    # Pin the dequantize path; test_packed_experts_fused.py covers the fused one.
     monkeypatch.setenv("UNSLOTH_PACKED_EXPERTS_FUSED", "0")
-    # The dense arm folds the LoRA into its Triton base GEMM (sm80+); the packed arm does not: equal only up to rounding.
+    # The dense arm folds LoRA into its GEMM, the packed arm does not: equal only to rounding.
     monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "0")
 
 
@@ -47,7 +44,7 @@ def grouped_mm_device(monkeypatch):
 
 
 class _QwenExperts(nn.Module):
-    """transformers 5 fused experts layout: gate_up_proj (E, 2I, H), down_proj (E, H, I), F.linear per expert."""
+    """transformers 5 layout: gate_up_proj (E, 2I, H), down_proj (E, H, I)."""
 
     def __init__(self, gate_up, down, E, hidden, inter):
         super().__init__()
@@ -141,7 +138,7 @@ def test_packed_lora_step_bitwise_vs_dense(monkeypatch, grouped_mm_device, fmt):
     x, idx, w = _route(grouped_mm_device)
     before = dict(pe.PACKED_EXPERT_STATS)
     out_p, grads_p = _train_step(packed_model, x, idx, w)
-    # Engaged: both projections went through the packed op (the first wrapped call also probes the LoRA stash).
+    # The first wrapped call also probes the LoRA stash.
     assert pe.PACKED_EXPERT_STATS["calls"] - before["calls"] >= 2
     assert pe.PACKED_EXPERT_STATS["chunks"] - before["chunks"] >= 4
     out_d, grads_d = _train_step(dense_model, x, idx, w)
@@ -169,11 +166,10 @@ def test_packed_lora_step_close_to_dense_with_the_lora_fold(monkeypatch, grouped
     assert set(grads_p) == set(grads_d) and len(grads_p) == 5
     for name, got, want in [("out", out_p, out_d)] + [(n, grads_p[n], grads_d[n]) for n in grads_p]:
         got, want = got.float(), want.float()
-        # Both sides finite: an infinite reference would pass the bound below as inf <= inf.
+        # An infinite reference would pass the bound below as inf <= inf.
         assert torch.isfinite(got).all() and torch.isfinite(want).all(), name
         assert (got - want).abs().max() <= 2e-2 * want.abs().max(), name
     if folded["fold"] == 0:
-        # Fold declined (CPU, T4, H100, B200 defaults): closeness held but this is not a fold result.
         pytest.skip(reason=f"the dense LoRA fold declined on this device ({folded}); compared separated LoRA only")
     assert folded["fold"] >= 2 and folded["backward"] >= 2, folded
 
@@ -210,7 +206,7 @@ def test_shape_helpers_see_the_logical_stack():
 
 
 def test_layout_and_compute_dtype_trace_without_a_graph_break():
-    """Both run per MoE layer in a compiled block; an untraceable builtin there breaks the graph at every layer."""
+    """Both run per MoE layer in a compiled block, where a graph break would hit every layer."""
     gate_up, down = _stacks("nvfp4", "cpu", 4, 64, 32, torch.bfloat16)
     experts = _QwenExperts(gate_up, down, 4, 64, 32)
     eager = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts)
@@ -219,7 +215,7 @@ def test_layout_and_compute_dtype_trace_without_a_graph_break():
         layout = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts)
         return x.to(mu.moe_compute_dtype(x)) * (2 if layout[1] else 3)
 
-    # torch 2.6 breaks once on the first trace of is_packed_expert_param (base too); the cached trace is clean.
+    # torch 2.6 breaks once on the first trace of is_packed_expert_param; the cached trace is clean.
     for fresh in (True, False) if mu._torch_version_tuple() >= (2, 7) else (False,):
         if fresh:
             experts.__dict__.pop("_unsloth_mxfp4_layout", None)
@@ -282,7 +278,9 @@ def test_warm_layout_skips_an_untraceable_registered_preprocessor_under_fullgrap
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
-def test_merge_and_unmerge(grouped_mm_device, fmt):
+def test_merge_and_unmerge(monkeypatch, grouped_mm_device, fmt):
+    # With unsloth loaded, the default merges the exact float32 weights; the dense twin starts from rounded ones.
+    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest")
     packed_model, dense_model = _pair(fmt, grouped_mm_device)
     base = _base(packed_model)
     packed = {n: getattr(base, n) for n in ("gate_up_proj", "down_proj")}
@@ -309,7 +307,7 @@ def test_full_save_writes_dense_experts(tmp_path):
     model.experts = _QwenExperts(gate_up, down, 2, 64, 32)
     try:
         model.save_pretrained(tmp_path)
-    except Exception as exc:  # a bare PreTrainedModel may not save on every transformers release
+    except Exception as exc:
         pytest.skip(f"bare PreTrainedModel cannot save here: {exc}")
     saved = {}
     for file in os.listdir(tmp_path):
@@ -323,7 +321,7 @@ def test_full_save_writes_dense_experts(tmp_path):
 
 
 class _GptOssLayoutExperts(_QwenExperts):
-    """(E, K, N) stacks (contraction on dim 1), as gpt-oss stores them."""
+    """(E, K, N) stacks, contraction on dim 1, as gpt-oss stores them."""
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -358,7 +356,6 @@ def test_load_time_rtn_quantizes_along_the_contraction_dim(grouped_mm_device, fm
         assert transposed == (layout == "gpt_oss")
         back = param.dequantize(torch.float32).cpu()
         assert float((back - dense).norm() / dense.norm()) < 0.16
-    # Nothing left to quantize, and the quantized model still runs close to the 16-bit one.
     assert pe.quantize_moe_expert_stacks(model, fmt) == 0
     x, idx, w = _route(grouped_mm_device, hidden = H)
     with torch.no_grad():
@@ -381,7 +378,6 @@ def test_rtn_env_parsing(monkeypatch):
 
 @pytest.mark.parametrize("layout", ["qwen", "gpt_oss"])
 def test_load_time_mxfp4_follows_the_exponent_search_env(monkeypatch, layout):
-    """UNSLOTH_MXFP4_WEIGHT_QUANT (unset = mse, or rtn) reaches the load-time stack quantizer."""
     E, H, I = 4, 128, 64
     g = torch.Generator().manual_seed(5)
     shapes = ((E, 2 * I, H), (E, H, I)) if layout == "qwen" else ((E, H, 2 * I), (E, I, H))

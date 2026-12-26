@@ -1,13 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
 
-"""Shared-memory gate in temporary_patches.flex_attention_bwd: its estimate scales with num_stages (fitted on sm8x), so
-sm10x-sm12x at num_stages=1 undercounted, letting GB10 head_dim 256 bf16 block 64 through; tests are GPU-free."""
+"""The shmem estimate scaled with num_stages, so sm10x-sm12x undercounted at num_stages=1."""
 
 from __future__ import annotations
 
@@ -19,7 +13,6 @@ torch = pytest.importorskip("torch")
 
 
 def _dtypes():
-    """Every dtype the backward is reached with, including any float8 this torch has."""
     out = [torch.bfloat16, torch.float16, torch.float32]
     for name in ("float8_e4m3fn", "float8_e5m2"):
         dt = getattr(torch, name, None)
@@ -29,7 +22,6 @@ def _dtypes():
 
 
 def _staged(block, stages, head_dim, dtype):
-    """Shipped formula kept as the floor: any dtype but bf16/fp16 counts as 4 bytes."""
     size = 2 if dtype in (torch.bfloat16, torch.float16) else 4
     return stages * block * head_dim * size * 2 + flex._SHMEM_OVERHEAD
 
@@ -50,7 +42,6 @@ class TestTheEstimateIsNeverLowerThanItWas:
 
 
 class TestTheMeasuredRequirementIsCovered:
-    """The numbers Triton itself reported on GB10, head_dim 256 bf16."""
 
     # (block, num_stages, what Triton said it Required)
     MEASURED = [(64, 1, 114688), (64, 2, 114688), (128, 1, 229376)]
@@ -64,17 +55,14 @@ class TestTheMeasuredRequirementIsCovered:
         )
 
     def test_the_stage_one_case_that_slipped_through(self):
-        """The exact config GB10 was handed, against the limit Triton enforces."""
         assert flex._estimate_shmem(64, 1, 256, torch.bfloat16) > 101376
-        # And the old formula, which is why it slipped: 1 * 64 * 256 * 2 * 2 + 10240.
         assert _staged(64, 1, 256, torch.bfloat16) == 75776
 
     def test_a_head_dim_that_fits_still_fits(self):
-        """head_dim 128 compiles on GB10 today, so the gate must stay shut for it."""
         assert flex._estimate_shmem(64, 1, 128, torch.bfloat16) <= 101376
 
     def test_a_large_shared_memory_gpu_is_untouched(self):
-        """A100 opt-in is 166,912, so nothing here fires and autotune time is unchanged."""
+        """A100 opt-in limit is 166,912 bytes."""
         assert flex._estimate_shmem(64, 2, 256, torch.bfloat16) <= 166912
 
 
@@ -142,7 +130,6 @@ class TestTheFallbackLadder:
 
 
 class TestFewConfigsInsteadOfTheLadder:
-    """Without max_autotune a GeForce card compiles one or three backward kernels per attention, not nine."""
 
     LIMIT = 101376
     C = TestTheFallbackLadder.FakeConfig
@@ -204,6 +191,54 @@ class TestFewConfigsInsteadOfTheLadder:
         monkeypatch.delenv("UNSLOTH_FLEX_BWD_FULL_SEARCH")
         monkeypatch.setattr(inductor_config, "max_autotune", True)
         assert len(pick()) == 9
+
+    @pytest.mark.parametrize("extra", [{}, {"v_head_dim": 256}], ids = ["positional", "keyword"])
+    def test_extra_arguments_reach_torch(self, monkeypatch, extra):
+        triton = pytest.importorskip("torch._inductor.template_heuristics.triton")
+        if not hasattr(triton, "FlexBwDConfig"):
+            pytest.skip(reason = "FlexBwDConfig only exists on torch >= 2.10")
+        Config, seen = triton.FlexBwDConfig, []
+
+        class Heuristic:
+            def get_flex_attn_bwd_configs(self, head_dim, dtype, v_head_dim = None):
+                seen.append(v_head_dim)
+                return [Config(64, 64, 64, 64, 2, 4)]
+
+        for name in [n for n in dir(triton) if hasattr(getattr(triton, n), "get_flex_attn_bwd_configs")]:
+            monkeypatch.setattr(triton, name, Heuristic)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(flex, "_shmem_limit", lambda device: self.LIMIT)
+        monkeypatch.delenv("UNSLOTH_FLEX_BWD_FULL_SEARCH", raising = False)
+        assert flex.patch_flex_attention_bwd_configs()
+        args = () if extra else (256,)
+        out = Heuristic().get_flex_attn_bwd_configs(256, torch.bfloat16, *args, **extra)
+        assert out == [Config(32, 32, 32, 32, 1, 4)] and seen == [256]
+
+    def test_the_lowering_call_of_the_installed_torch_works(self, monkeypatch):
+        import importlib.util
+        import inspect
+        import sys
+
+        triton = pytest.importorskip("torch._inductor.template_heuristics.triton")
+        if importlib.util.find_spec("torch._inductor.heuristics") is not None:
+            monkeypatch.setitem(sys.modules, "torch._inductor.template_heuristics.triton", None)
+        choices = pytest.importorskip("torch._inductor.choices").InductorChoices()
+        if not hasattr(choices, "get_flex_attention_bwd_configs"):
+            pytest.skip(reason = "no flex backward configs on this torch")
+        for cls in {c for c in vars(triton).values() if isinstance(c, type) and hasattr(c, "get_flex_attn_bwd_configs")}:
+            original = cls.get_flex_attn_bwd_configs
+            monkeypatch.setattr(cls, "get_flex_attn_bwd_configs", original)  # no-op set: monkeypatch restores the original at teardown
+        monkeypatch.setattr(torch.version, "hip", None)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (8, 9))
+        monkeypatch.setattr(flex, "_shmem_limit", lambda device: self.LIMIT)
+        assert flex.patch_flex_attention_bwd_configs()
+        assert triton.CUDAConfigHeuristic.get_flex_attn_bwd_configs._unsloth_flex_bwd
+        args = [256, torch.bfloat16, "cuda", 256]
+        args = args[:len(inspect.signature(choices.get_flex_attention_bwd_configs).parameters)]
+        assert choices.get_flex_attention_bwd_configs(*args)
 
 
 class TestThePatchIsSafeToApplyTwice:

@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Label masks: assistant calls and answers trained; tool results, user and system turns masked. The
-messages path uses assistant_only_loss with TRL's template, else train_on_responses_only."""
+"""Assistant calls and answers are trained; tool results, user and system turns are masked."""
 
 from types import SimpleNamespace
 
@@ -66,7 +52,7 @@ CONVERSATION = [
 def _tokenizer(repo):
     try:
         return transformers.AutoTokenizer.from_pretrained(repo)
-    except Exception as e:  # offline runner
+    except Exception as e:
         pytest.skip(f"cannot load {repo}: {e}")
 
 
@@ -184,7 +170,7 @@ def test_assistant_only_loss_reads_messages_beside_a_text_column():
     input_ids, labels = _prepare(tokenizer, fallback = True, text = text)
     _assert_trajectory_masks(_trained_text(tokenizer, input_ids, labels))
     input_ids, labels = _prepare(tokenizer, assistant_only_loss = False, text = "plain text row")
-    # Without assistant_only_loss the text column wins; plain-text rows end in one EOS, as in TRL (#2558).
+    # Without assistant_only_loss text wins; plain-text rows end in one EOS, as in TRL (#2558).
     assert input_ids[-1] == tokenizer.eos_token_id and input_ids.count(tokenizer.eos_token_id) == 1
     assert tokenizer.decode(input_ids[:-1]).endswith("plain text row")
 
@@ -253,10 +239,10 @@ def test_messages_truncation_honours_keep_end_and_no_limit():
     "repo", ["trl-internal-testing/tiny-Gemma3ForConditionalGeneration", "trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration"]
 )
 def test_text_only_messages_dataset_with_a_processor(repo):
-    # Gemma 3 / Qwen-VL load with a processor; a text-only messages dataset used to demand a formatting_func.
+    # Gemma 3 / Qwen-VL load with a processor, even for text-only data.
     try:
         processor = transformers.AutoProcessor.from_pretrained(repo)
-    except Exception as e:  # offline runner
+    except Exception as e:
         pytest.skip(f"cannot load {repo}: {e}")
     messages = [
         {"role": "system", "content": "You are helpful."},

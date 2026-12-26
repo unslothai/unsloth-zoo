@@ -1,32 +1,14 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Vendored gather_attn reverse map at long context: its CSR offsets reach seq_len * topk and must not wrap.
-
-Qwen4 QSA selects 2051 tokens per query, padded to topk 4096 for the gather kernel, so the offsets pass int32 at
-524,288 tokens; the deterministic backward reads them. Shape math runs on the meta device (no memory)."""
 
 import pytest
 import torch
 
-# First: with UNSLOTH_ZOO_DISABLE_GPU_INIT=1 and no unsloth to import it earlier, this swaps in the Triton stub.
+# Import first: it may swap in the Triton stub.
 import unsloth_zoo  # noqa: F401
 
 triton = pytest.importorskip("triton")
-# Version, not hasattr: unsloth_zoo's Triton stub (MLX / no-GPU hosts, reports 3.0.0) answers any attribute.
+# unsloth_zoo's Triton stub answers any attribute, so hasattr cannot check.
 if tuple(int(x) for x in triton.__version__.split(".")[:2]) < (3, 5):
     pytest.skip("vendored gather_attn needs Triton >= 3.5 (triton.constexpr_function)", allow_module_level = True)
 
@@ -44,7 +26,7 @@ def test_offset_dtype_boundary():
     headroom = utils.QUERY_MAP_TILE_HEADROOM
     assert utils.query_map_offset_dtype((1 << 31) - headroom, 1) == torch.int32
     assert utils.query_map_offset_dtype((1 << 31) - headroom + 1, 1) == torch.int64
-    assert utils.query_map_offset_dtype(((1 << 26) - 1), 32) == torch.int64  # 2**31 - 32
+    assert utils.query_map_offset_dtype(((1 << 26) - 1), 32) == torch.int64
     with pytest.raises(ValueError):
         utils.query_map_offset_dtype((1 << 31) + 1, 1)
 
@@ -74,7 +56,7 @@ def _reference_map(kv_indices, sparse_seq_len):
                 key = int(kv_indices[b, q, slot])
                 if 0 <= key < sparse_seq_len:
                     rows[key].append(q)
-        # Offsets index the sorted flat selections, so the negative (unused) slots come first.
+        # Offsets index the sorted flat selections, so negative (unused) slots come first.
         offsets.append([int((kv_indices[b] < 0).sum())])
         for r in rows:
             offsets[-1].append(offsets[-1][-1] + len(r))
@@ -155,7 +137,7 @@ def test_chunked_reverse_map_matches_single_sort(monkeypatch, chunk):
 
 
 def test_long_row_never_sorts_past_cuda_limit(monkeypatch):
-    # 2**31 selections: CUDA torch.sort rejects a dimension longer than INT_MAX.
+    # CUDA torch.sort rejects a dimension longer than INT_MAX.
     real_sort = torch.sort
     sizes = []
 

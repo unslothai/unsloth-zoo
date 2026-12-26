@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Batched generation primitives for training-resident MLX models."""
 
@@ -124,6 +111,9 @@ class _GenerationModeLock:
 _GENERATION_MODE_LOCK = _GenerationModeLock()
 _GENERATION_MODE_DEPTH = 0
 _GENERATION_LIMIT_SNAPSHOT: dict[str, int] | None = None
+_LIMIT_LOCK = threading.Lock()
+_WIRED_USERS = 0
+_WIRED_BEFORE = 0
 
 
 _KV_QUANT_CONTROLS = ("kv_bits", "kv_group_size", "kv_quant_scheme", "quantized_kv_start")
@@ -165,9 +155,7 @@ class SamplingParams:
 
 @dataclass(frozen=True)
 class GenerationDefaults:
-    """stop_token_ids replaces the EOS set; token_ids_only skips detokenizing and log-prob reads;
-    logits_warp applies to rows without logits processors; batched_draws needs one shared
-    temperature and no other filter; share_prompt_prefill prefills shared prompts once."""
+    """stop_token_ids replaces the EOS set; batched_draws needs one shared temperature and no other filter."""
 
     max_tokens: int = 256
     sampling: SamplingParams = field(default_factory=SamplingParams)
@@ -259,51 +247,7 @@ class GenerationDefaults:
 
 @dataclass(frozen=True)
 class GenerationRequest:
-    """One generation request.
-
-    Exactly one of ``prompt`` and ``prompt_token_ids`` must be provided, and a
-    vision request with ``image`` or ``audio`` must use ``prompt``. Rendered prompt strings are
-    encoded as-is; chat templating belongs to the caller. ``image`` (vision models, and image models
-    loaded through mlx-lm) accepts a PIL image, an array, or a
-    str/os.PathLike filesystem path or URL, decoded once before grouping; raw
-    bytes and file-like objects are rejected. ``audio`` (vision models only) is
-    accepted but decodes one request at a time, since no supported mlx-vlm
-    release batches it, and takes no other medium beside it. ``videos`` (vision models
-    only) are clip paths the processor samples at ``fps`` (its own rate when None); rows
-    batch together only with rows of the same clips and rate.
-
-    A vision prompt given as ``prompt_token_ids`` to ``generate_batch`` or
-    ``stream_batch`` may carry its media prepared: ``vision_inputs`` holds the
-    processor's other outputs for this prompt alone (such as ``pixel_values`` or
-    ``image_grid_thw``), prefilled as given instead of re-encoded. Rows batch
-    together by concatenating them along the first axis; a row with a
-    list-valued input runs alone.
-
-    ``logits_processors`` are this row's own ``(tokens, logits) -> logits`` callables,
-    run in order on its slice before it draws, and shown the same history on every path
-    so a row answers the same batched or alone. They keep state: never share them.
-
-    ``prompt_cache_state`` (a vision ``BatchStream`` row only) owns the row's cache.
-    ``open(token_ids)`` is handed the prepared prompt and returns ``(cache,
-    checkpoint_lengths)``: the cache the row prefills into, whose ``offset`` tokens are
-    reused rather than prefilled, and the prompt lengths at which ``checkpoint(
-    token_count, cache)`` is called with the live cache. A checkpoint fires where a
-    prefill chunk ends; a chunk that would step over one, without ending on another, ends at it. Rows decoding together merge
-    by cache class, so every row of one batch needs a state building the same layout.
-    Where ``row_retire_unavailable_reason()`` is None, an optional ``retire(take)`` is called
-    as the row leaves decoding; ``take()``, valid only during the call, returns the row's own
-    cache entries.
-
-    ``drafts=False`` keeps a row of a speculative batch off the draft: its tokens are the
-    target's own, as a reply decoded without speculation draws them. Other batches ignore it.
-
-    ``logprobs=False``: the caller never reads this row's per-token logprobs; a speculative ``BatchStream`` then reports none, and under Fast Verify a greedy row's 8-bit target head may be shortlisted.
-
-    ``prompt_progress(processed, total, cached)`` is called per prefill chunk, counting columns past
-    the ``cached`` prefix; chunks run on join (speculative or image text rows) report from ``add``.
-    Unchunked vision prefills, and vision batches whose ``PromptProcessingBatch`` another library
-    overrides, report nothing. The callback cannot change the ``BatchStream`` reporting to it.
-    """
+    """audio and videos need vision models; never share logits_processors between rows, since they keep state."""
 
     prompt: str | None = None
     prompt_token_ids: Sequence[int] | None = None
@@ -504,8 +448,7 @@ def capped_prefill_step(model, step):
 
 
 def _batch_kv_quant_options(defaults: GenerationDefaults) -> dict:
-    """Options a batch cache is built with; a batch decides quantization at construction, so
-    mlx-vlm's default start (5000) would leave a shorter batch unquantized, hence start at 0."""
+    """mlx-vlm's default start (5000) would leave a shorter batch unquantized, so TurboQuant starts at 0."""
     options = _kv_quant_options(defaults)
     if "quantized_kv_start" not in options and _vlm_turboquant(defaults):
         options["quantized_kv_start"] = 0
@@ -540,8 +483,7 @@ def _vlm_kv_controls_refused(defaults: GenerationDefaults) -> list[str]:
         refused += [name for name in requested if name != "kv_bits" and name not in refused]
         return refused
     turbo = _vlm_turboquant(defaults)
-    # Fractional bits make the cache turboquant whatever the scheme says; a turboquant cache
-    # takes no group size; quantized_kv_start gates only a turboquant cache.
+    # A turboquant cache takes no group size; quantized_kv_start gates only a turboquant cache.
     dropped = ["kv_group_size"] if turbo else ["quantized_kv_start"]
     if turbo and scheme is not None and scheme != "turboquant":
         dropped.append("kv_quant_scheme")
@@ -560,8 +502,7 @@ def _vlm_kv_quant_schemes() -> tuple[str, ...]:
 
 
 def vlm_batch_adds_special_tokens(model, processor) -> bool:
-    """Whether a batched prompt is tokenized with special tokens; Gemma with a chat template writes
-    <bos> itself, so this is False; when True, a caller whose prompt opens with BOS strips it."""
+    """Whether to add special tokens; Gemma with a chat template writes <bos> itself, so False there."""
     model_type = getattr(getattr(model, "config", None), "model_type", None)
     try:
         from mlx_vlm.utils import should_add_special_tokens
@@ -576,8 +517,7 @@ def vlm_batch_adds_special_tokens(model, processor) -> bool:
 
 
 def _vlm_quantized_cache_gap(model, defaults: GenerationDefaults) -> str | None:
-    """Why mlx-vlm would refuse to quantize this model's batch cache, or None; it refuses after rows
-    are admitted, for a cache that converts itself (`to_batch`), so a caller can decline first."""
+    """Why mlx-vlm would refuse to quantize this batch cache, or None; it refuses only after admitting rows."""
     if defaults.kv_bits is None:
         return None
     make_cache = getattr(getattr(model, "language_model", model), "make_cache", None)
@@ -586,8 +526,7 @@ def _vlm_quantized_cache_gap(model, defaults: GenerationDefaults) -> str | None:
     try:
         from mlx_vlm.models.cache import should_quantize_kv_layer
     except ImportError:
-        # Fallback for mlx-vlm before 0.6.6, which inlines this rule in generate/ar.py as
-        # quantize=(i < n - 1 if n > 2 else True), so refusals match the installed release.
+        # mlx-vlm before 0.6.6 inlines this rule in generate/ar.py; keep the two in sync.
         def should_quantize_kv_layer(index, count):
             return True if count <= 2 else index < count - 1
     try:
@@ -612,8 +551,7 @@ def _shared_prompt_key(request: GenerationRequest, row: int):
 
 
 def _unpadded_lengths(mask) -> list[int] | None:
-    """Each row's own prompt length from the attention mask, or None without one; padded width is
-    not what a shorter row cost, since mlx-vlm left-pads prefill batches to the widest prompt."""
+    """mlx-vlm left-pads prefill batches, so the padded width overstates a shorter row's prompt."""
     if mask is None:
         return None
     try:
@@ -723,8 +661,7 @@ def _vision_inputs_layout(inputs):
 
 
 def _prepared_vlm_inputs(chunk):
-    """Batches prepare_inputs results: equal-length ids unpadded, array inputs joined along axis 0,
-    scalar or list inputs kept as given, since the group key makes them agree."""
+    """Scalar and list inputs are taken from the first row: the group key makes them agree."""
     import mlx.core as mx
 
     input_ids = mx.array([list(request.prompt_token_ids) for request in chunk])
@@ -953,8 +890,7 @@ def _sampler_for(sample_utils_module, params: SamplingParams, make_sampler):
 
 
 def _sequential_history(processor):
-    """Shows a processor only the last prompt token and what follows, since prefill would otherwise
-    decide how much prompt it sees, and a repetition penalty windows recent tokens."""
+    """Shows only the last prompt token onward, so prefill chunking cannot change what a processor sees."""
     state = {"offset": None}
 
     def _shown(tokens, logits):
@@ -1009,8 +945,7 @@ def _draw_rows(keys, logprobs, temperature):
 
 @functools.cache
 def _row_reductions_match(rows: int, n: int) -> bool:
-    """Whether the device reduces each row of a ``[rows, n]`` array bitwise as one-row categorical reduces it alone:
-    Metal can pick another summation order per shape, and at vocab scale that moves sampled tokens."""
+    """Metal may sum in another order per shape, which at vocab scale changes sampled tokens."""
     import mlx.core as mx
 
     x = mx.random.normal((rows, n), key=mx.random.key(0))
@@ -1091,8 +1026,6 @@ class _RowKeys:
 
 
 class _BatchedDraws(_RowKeys):
-    """One sampler for every row of an mlx-lm batch. mlx-lm names no rows, so they are read off the batch drawing: the
-    generation batch, or the one just split off the prompt batch."""
 
     def __init__(self, generator):
         super().__init__()
@@ -1134,8 +1067,7 @@ def _width_scoped(model, *args, **kwargs):
 
 
 class _ForwardWidth(_Delegate):
-    """The model as a batch generator calls it, each forward scoped by its tokens per sequence: int8 prefill's row
-    minimums count the batch's rows flattened, which a decode step's one token per row also reaches."""
+    """int8 prefill's row minimums count flattened batch rows, so a decode step could reach them unscoped."""
 
     def __call__(self, *args, **kwargs):
         return _width_scoped(self._target, *args, **kwargs)
@@ -1378,9 +1310,37 @@ def _restore_metal_limits(snapshot: dict[str, int] | None):
         raise first_error
 
 
+def _raised_wired_limit():
+    import mlx.core as mx
+
+    return int(mx.device_info(mx.gpu)["max_recommended_working_set_size"])
+
+
+@contextmanager
+def shared_wired_limit():
+    """Keeps memory wired inside; threads share the raised limit, and the last to finish restores it."""
+    global _WIRED_USERS, _WIRED_BEFORE
+    import mlx.core as mx
+
+    if not mx.metal.is_available():
+        yield
+        return
+    limit = _raised_wired_limit()
+    with _LIMIT_LOCK:
+        found = mx.set_wired_limit(limit)
+        if not _WIRED_USERS:
+            _WIRED_BEFORE = _GENERATION_LIMIT_SNAPSHOT["wired"] if _GENERATION_LIMIT_SNAPSHOT else found
+        _WIRED_USERS += 1
+    try:
+        yield
+    finally:
+        with _LIMIT_LOCK:
+            _WIRED_USERS -= 1
+            if not _WIRED_USERS and not _GENERATION_LIMIT_SNAPSHOT:
+                mx.set_wired_limit(_WIRED_BEFORE)
+
+
 def _already_evaluating(model, modules, states) -> bool:
-    """Whether `model.eval()` would change nothing: every walked module reports `training` off, and neither the model's
-    walk and switches nor any module's mode setter is overridden."""
     import mlx.nn as nn
 
     bound = lambda owner, name: getattr(owner, name, None)
@@ -1402,10 +1362,7 @@ def _require_evaluable(model):
 
 @contextmanager
 def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None, fast_verify = None):
-    """Sets model to eval mode; outermost context snapshots and restores MLX memory, cache and wired
-    limits after nested work; nested contexts track only their own flags; checkpointing patches
-    stay installed (class-level, may be in a live compiled training step); call selects inference
-    scopes"""
+    """Checkpointing patches stay installed: they are class-level and may be in a live compiled training step."""
 
     global _GENERATION_MODE_DEPTH, _GENERATION_LIMIT_SNAPSHOT
 
@@ -1415,9 +1372,12 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
     active_error = None
     try:
         if _GENERATION_MODE_DEPTH == 0:
-            _GENERATION_LIMIT_SNAPSHOT = _snapshot_metal_limits()
+            with _LIMIT_LOCK:
+                _GENERATION_LIMIT_SNAPSHOT = _snapshot_metal_limits()
+                if _WIRED_USERS:
+                    _GENERATION_LIMIT_SNAPSHOT["wired"] = _WIRED_BEFORE
         from .inference import _RESIDENT_SCOPES, _fusion_modules, inference_scopes
-        from .utils import gradient_checkpointing_bypassed
+        from .utils import gradient_checkpointing_bypassed, lean_lora_calls
         switch = _require_evaluable(model)
         modules = None
         if getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES) is None or getattr(model, "training", True):
@@ -1428,7 +1388,7 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
         _GENERATION_MODE_DEPTH += 1
         entered = True
         with inference_scopes(model, call, int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify,
-                              _modules = modules), gradient_checkpointing_bypassed():
+                              _modules = modules), gradient_checkpointing_bypassed(), lean_lora_calls(call):
             yield model
     except BaseException as exc:
         active_error = exc
@@ -1444,10 +1404,13 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
             _GENERATION_MODE_DEPTH -= 1
         try:
             if _GENERATION_MODE_DEPTH == 0:
-                snapshot = _GENERATION_LIMIT_SNAPSHOT
-                _GENERATION_LIMIT_SNAPSHOT = None
                 try:
-                    _restore_metal_limits(snapshot)
+                    with _LIMIT_LOCK:
+                        snapshot = _GENERATION_LIMIT_SNAPSHOT
+                        _GENERATION_LIMIT_SNAPSHOT = None
+                        if _WIRED_USERS and snapshot:
+                            snapshot["wired"] = _raised_wired_limit()
+                        _restore_metal_limits(snapshot)
                 except BaseException as exc:
                     if restoration_error is None:
                         restoration_error = exc
@@ -1475,9 +1438,7 @@ def _drain_stream_modules():
 
 
 def _drain_generation_streams(mx):
-    """Best-effort drain of generation streams before a cache clear; a no-argument mx.synchronize()
-    waits only on the default stream; failures must not block the clear; off the generating
-    thread a thread-local stream drains nothing rather than raising."""
+    """mx.synchronize() without arguments waits only on the default stream; failures must not block the clear."""
 
     drained = []
     for name in _drain_stream_modules():
@@ -1539,8 +1500,7 @@ _VLM_ARRAYS_CACHE_ADVANCE_RESOLVED = False
 
 
 def _adopt_deferred_metadata(cache):
-    """Moves a pre-patch cache's mediated fields onto the deferred slots; properties are installed
-    one at a time, and moving the other mid-window would strip it into an unread slot."""
+    """Moves only fields whose property is installed; any other would land in an unread slot."""
 
     state = cache.__dict__
     for name in ("lengths", "left_padding"):
@@ -1637,10 +1597,7 @@ def _install_deferred_metadata(arrays_cache):
 
 
 def _install_arrays_cache_advance_fix():
-    """Keeps mlx-lm's ArraysCache.advance from stranding a Metal buffer per call: -= rebinds to an
-    unevaluated subtract, so a Python counter keeps the arithmetic and allocates nothing; mlx-vlm
-    vendors the same body and defers itself from 0.6.17; it is visited only once already
-    imported."""
+    """ArraysCache.advance's -= strands a Metal buffer per call; mlx-vlm defers it itself from 0.6.17."""
 
     global _ARRAYS_CACHE_ADVANCE_RESOLVED, _VLM_ARRAYS_CACHE_ADVANCE_RESOLVED
     with _ARRAYS_CACHE_ADVANCE_LOCK:
@@ -1667,7 +1624,7 @@ def _install_arrays_cache_advance_fix():
             _VLM_ARRAYS_CACHE_ADVANCE_RESOLVED = True
 
 
-# mlx_vlm.generate.common.maybe_quantize_kv_cache (0.8.5) has its uniform path descend into CacheList entries; deepseek_v32, hy_v4, inkling and zaya1_vl read those as plain arrays.
+# mlx-vlm 0.8.5 quantizes inside CacheList entries, which deepseek_v32 and others read as plain arrays.
 _NESTED_UNIFORM_KV_QUANT_BODY = "a5977b8a5612ec6c"
 _NESTED_KV_QUANT_LOCK = threading.Lock()
 
@@ -1718,9 +1675,7 @@ def _install_nested_kv_quant_guard():
 
 @dataclass(frozen=True)
 class GenerationEvent:
-    """One row's progress event: prompt and generated counts ride on each event for early-stopping
-    callers; result only on a natural end; token_ids are the ids sampled since the previous
-    event, including a stop id that result.token_ids omits, untrimmed by stop strings."""
+    """token_ids are those sampled since the last event, stop id included, untrimmed by stop strings."""
 
     index: int
     delta: str = ""
@@ -1735,8 +1690,7 @@ class BatchRowRefused(ValueError):
 
 
 def _text_events(index: int, state: "_PendingResult") -> Iterator[GenerationEvent]:
-    # Yielded even when the token decodes to no text, since a tokenizer buffering partial bytes is
-    # ordinary; counts ride on every event so a cancelled caller still reports usage.
+    # Yielded even without text, since a tokenizer may buffer partial bytes.
     yield GenerationEvent(
         index=index,
         delta=state.release(),
@@ -1849,8 +1803,7 @@ class _NoText:
 
 
 def _new_detokenizer(tokenizer, *, require_independent: bool = False):
-    """A detokenizer owned by one sequence, since some processors return one shared instance that
-    would interleave concurrent sequences in one text buffer."""
+    """Some processors return one shared detokenizer, which would interleave concurrent sequences."""
 
     try:
         detokenizer = tokenizer.detokenizer
@@ -2054,9 +2007,7 @@ def _warn_preserving(
 
 
 def image_prompt_embeddings(model, tokenizer, prompt: str, images, *, add_special_tokens = None):
-    """``(token_ids, input_embeddings)`` of a rendered prompt for an image model loaded through
-    mlx-lm, with the tokenizer returned with it, for ``mlx_lm.stream_generate(..., input_embeddings=)``.
-    ``add_special_tokens=None`` adds them unless the prompt starts with the BOS."""
+    """Token ids and input embeddings of a rendered prompt for an image model loaded through mlx-lm."""
     import mlx.core as mx
     from .loader import _mlx_lm_image_inputs
 
@@ -2075,8 +2026,7 @@ def prefill_image_prompt(
     model, tokenizer, prompt: str, images, cache, *, prefill_step_size: int = 2048, add_special_tokens = None,
     progress = None,
 ) -> list[int]:
-    """Prefill ``cache`` with all but the last token of an image prompt and return its token ids: mlx-lm's
-    ``BatchGenerator`` takes ids only, so the row joins as ``insert([ids[-1:]], caches=[cache], all_tokens=[ids[:-1]])``."""
+    """Join the row with mlx-lm's BatchGenerator.insert([ids[-1:]], caches=[cache], all_tokens=[ids[:-1]])."""
     import mlx.core as mx
 
     with mx.stream(importlib.import_module("mlx_lm.generate").generation_stream):
@@ -2441,8 +2391,7 @@ class _TextBatchAdapter:
         try:
             alone = self.prefill_alone
             sharing = session.prefix_counts(requests, alone) if self.defaults.share_prompt_prefill or alone else {}
-            # Rows join while the decode batch has room; a prefix is kept only while a row within the next window
-            # reuses it, else prefilled again, so retained prefixes stay bounded by the window.
+            # A prefix is kept only while a row within the next window reuses it, which bounds retained prefixes.
             window = max(1, int(self.defaults.completion_batch_size)) if sharing else len(requests)
             pending = collections.deque(
                 (request, tuple(_encode_prompt(self.tokenizer, request)) if sharing and request.image is None else None)
@@ -2527,8 +2476,7 @@ def _vlm_api_shape_error(details: str) -> RuntimeError:
 
 
 def _resolve_module_attr(candidates: Sequence[str], attribute: str):
-    """First importable candidate module exposing attribute; candidates are imported by name, since
-    attribute access on the package can shadow the submodule."""
+    """Imported by name: attribute access on the package can shadow the submodule."""
 
     broken = None
     for name in candidates:
@@ -2611,9 +2559,7 @@ def _install_prefill_bar() -> None:
 
 @contextmanager
 def vlm_prefill_progress(callback: Callable[[int, int], None]):
-    """While open, mlx-vlm's ``generate_step`` in this context calls ``callback(processed, total)``
-    after each prefill chunk it evaluates, over the prompt past any reused prefix, like mlx-lm's
-    ``prompt_progress_callback``; the last token runs with the first decode step, unreported."""
+    """callback(processed, total) excludes any reused prefix and never reports the last token."""
     if not callable(callback):
         raise TypeError("callback must be callable.")
     _install_prefill_bar()
@@ -2637,7 +2583,7 @@ _CHUNK_SETTLE = "mx.eval([c.state for c in prompt_cache])"
 
 @functools.cache
 def _overlapped_prefill(generate_step):
-    """``generate_step`` that submits, rather than awaits, its last prefill chunk and releases the buffer cache after the first-token step is submitted; None if the source differs. Only submission timing changes."""
+    """Submits the last prefill chunk without awaiting it; None if the generate_step source differs."""
     from .inference import _function_from_ast
 
     body = getattr(generate_step, "__wrapped__", None)
@@ -2897,9 +2843,7 @@ def _binds_self(function):
 
 
 def _keeps_what_it_prepared(model, method = "get_input_embeddings") -> bool:
-    """Whether preparing a request leaves anything on the model: follows self-helpers, skips
-    self.<name>(...) submodule calls, counts bindings leading back to self; mutating a held
-    container or reaching self indirectly does not"""
+    """Mutating a held container or reaching self indirectly is not detected."""
 
     seen = set()
 
@@ -3053,8 +2997,7 @@ def _checked_int8_cache_state(cache):
 
 
 def _checked_int8_prefill(model, cache_only, /, *args, cache, **kwargs):
-    """`cache_only`: the caller keeps nothing of this forward but its cache, so work past the last cache update need not
-    pass the checks. Positional so that no model kwarg can collide with it."""
+    """cache_only: the caller keeps only the cache. Positional so no model kwarg can collide with it."""
     return _int8_prefill(model, cache_only, None, args, cache, kwargs)
 
 
@@ -3109,8 +3052,7 @@ def _int8_prefill(model, cache_only, unread, args, cache, kwargs):
         _INT8_PREFILL_CHECKS.reset(token)
 
 
-# mlx-vlm <= 0.8.4, 0.8.5 (checkpoints skip image blocks; padded rows keep more logits: neither reaches one unpadded row).
-# SpeculativePrefill.append: mlx-vlm <= 0.8.5, 0.8.6 (crops kept features to a sliding drafter's context_limit).
+# Fingerprints: prompt_step of mlx-vlm <= 0.8.4 and 0.8.5; append of <= 0.8.5 and 0.8.6.
 _CACHE_ONLY_STEP_CONTRACT = {"mlx_vlm.generate.ar": {"PromptProcessingBatch.prompt_step": ("09adc871ae3fc44f", "37678e231bb0c366")},
                              "mlx_vlm.speculative.utils": {"SpeculativePrefill.append": ("100db78da92c9911", "7a2fd221e76fbd67")}}
 _HOST_IDS_STEP_CONTRACT = {"mlx_vlm.generate.ar": _CACHE_ONLY_STEP_CONTRACT["mlx_vlm.generate.ar"]}
@@ -3187,9 +3129,6 @@ _PROMPT_STEP_FIELDS = frozenset({"_processed_prompt_columns", "_inputs_embeds", 
 
 
 def _row_prefill_batch_class(base):
-    """Subclass of base that prefills a row carrying _ROW_PREFILL_KEY into its own cache; mlx-vlm
-    builds every cold prompt batch through its PromptProcessingBatch override seam, so this class
-    sees them all; keyless rows build as base does."""
 
     class RowPrefillBatch(base):
         def __init__(self, *args, **kwargs):
@@ -3220,8 +3159,7 @@ def _row_prefill_batch_class(base):
             row = self._unsloth_row
             given = step = getattr(self, "prefill_step_size", None)
             if row is not None and step:
-                # mlx-vlm 0.7.12 shrinks chunks to 256 while peers decode; a row's own cache keeps the configured
-                # chunks, so its checkpoints match a cold prefill bitwise.
+                # mlx-vlm 0.7.12 shrinks chunks while peers decode; configured chunks match a cold prefill bitwise.
                 step = row.step or step
                 done = self._unsloth_done
                 embeds = getattr(self, "_inputs_embeds", None)
@@ -3234,8 +3172,7 @@ def _row_prefill_batch_class(base):
                 host = (ids, ids.tolist(), 0) if _host_ids_step(self, base) else None
             guarded = _INT8_PREFILL_CHECKS.get() is True
             cache_only = guarded and _cache_only_step(self, base)
-            # Prefix-cache bookkeeping and a row's quantized cache are not rolled back; a chunk read late should not be
-            # the first to check the long-prompt kernels (QSA block selection); a discard drops verdicts recorded since.
+            # Prefix-cache bookkeeping and quantized caches do not roll back; a discard drops verdicts recorded since.
             unread = [] if (cache_only and getattr(self, "_apc_coordinator", None) is None
                             and getattr(self, "_apc_manager", None) is None
                             and (row is None or row.quantize is None)
@@ -3594,8 +3531,7 @@ def _media_token_ids(config) -> set[int]:
 
 
 def _splices_alike(rows, config, prepared: bool) -> bool:
-    """Whether every row gains the same spliced columns: prompt-encoded rows with equal placeholder
-    counts. Prepared vision inputs group by layout only, so their image shapes may differ."""
+    """Prepared vision inputs group by layout only, so their image shapes may differ."""
     if len(rows) == 1:
         return True
     media = _media_token_ids(config)
@@ -3612,9 +3548,7 @@ _SINGLE_ROW_BYPASS = threading.local()
 
 
 def _single_row_predicate(call):
-    """Predicate for mlx-vlm single-row shortcut call, or None; its global is swapped for a wrapper
-    that answers the same unless single_row_batch_decode asked to skip it on this thread, and the
-    row extractor's records on this thread that it ran"""
+    """The swapped global answers as the native one unless single_row_batch_decode bypasses it on this thread."""
 
     code = getattr(call, "__code__", None)
     if code is None or not {_SINGLE_ROW_PREDICATE, _SINGLE_ROW_EXTRACT} <= set(code.co_names):
@@ -3749,9 +3683,7 @@ def _single_row_decode_class(base, native_predicate):
 
 @contextmanager
 def single_row_batch_decode(model):
-    """Decodes one-row batch caches in place, not via mlx-vlm shortcut (about three full-attention
-    KV copies per token); no-left-padding rows take the batched path; first step per model class
-    also runs the shortcut on a copy and keeps it unless output and cache state match bit for bit"""
+    """mlx-vlm's shortcut copies the KV cache per token; it is kept unless the first step matches bit for bit."""
 
     changed = []
     try:
@@ -3783,9 +3715,7 @@ def single_row_batch_decode(model):
 
 
 class _VLMBatchAdapter:
-    """Event-level adapter over mlx-vlm BatchGenerator; bypasses its public batch helper (templates
-    prompts, drops per-token data) and reproduces image-shape grouping, chunked prefill and
-    wired-limit window"""
+    """Bypasses mlx-vlm's public batch helper, which templates prompts and drops per-token data."""
 
     def __init__(
         self, model, processor, defaults: GenerationDefaults, *, audio_warn_stacklevel = 3,
@@ -3816,8 +3746,7 @@ class _VLMBatchAdapter:
         module = self.stream_module
         if module is None:
             return _null_context()
-        # Set unconditionally: chunked-prefill embeds before the generator exists, so the limit
-        # cannot wait.
+        # Set before the generator exists, because chunked prefill embeds earlier.
         stream = getattr(module, "generation_stream", None)
         from .inference import _sized_wired_limit
 
@@ -3860,8 +3789,7 @@ class _VLMBatchAdapter:
         return rows if any(rows) else None
 
     def _admission_stalled(self, generator) -> bool | None:
-        """True when no prompt can ever be admitted, None when batch state is unreadable; a stall is
-        judged by a prompt batch in flight, never by counting empty prefill polls"""
+        """None when batch state is unreadable; empty prefill polls do not prove a stall."""
 
         try:
             return (
@@ -3882,8 +3810,7 @@ class _VLMBatchAdapter:
         )
 
     def _group_key(self, request: GenerationRequest):
-        # Prompt length is in the key: mixed lengths raise when stacked unpadded; groups get
-        # smaller.
+        # Prompt length is in the key: mixed lengths raise when stacked unpadded.
         ids = request.prompt_token_ids
         if ids is not None:
             inputs = request.vision_inputs or {}
@@ -3920,8 +3847,7 @@ class _VLMBatchAdapter:
         )
 
     def _decode_image(self, request: GenerationRequest) -> GenerationRequest:
-        """Fetch once, before grouping: a second fetch would break one-use URLs or return a
-        different size."""
+        """Fetch once, before grouping: a second fetch could break one-use URLs or change the size."""
 
         image = request.image
         if image is None or not isinstance(image, (str, bytes)):
@@ -3992,8 +3918,7 @@ class _VLMBatchAdapter:
         index: int,
         request: GenerationRequest,
     ) -> Iterator[GenerationEvent]:
-        """An event is committed only once its successor arrives: the terminal event carries no new
-        token."""
+        """An event is committed only once its successor arrives: the terminal event carries no new token."""
 
         stream = getattr(self.stream_module, "stream_generate", None)
         if not callable(stream):
@@ -4071,8 +3996,7 @@ class _VLMBatchAdapter:
         token = getattr(event, "token", None)
         if token is None:
             return "length"
-        # Ask the criteria object: processors hold stop ids EOS attributes omit, else a stop reads
-        # as length.
+        # Processors hold stop ids that EOS attributes omit, so ask the criteria object first.
         criteria = getattr(tokenizer, "stopping_criteria", None)
         if callable(criteria):
             try:
@@ -4335,8 +4259,7 @@ def generate_batch(
     *,
     defaults: GenerationDefaults | None = None,
 ) -> list[GenerationResult]:
-    """Results keep input order; token_ids come straight from the backend sampled-token events, and
-    logprobs are aligned one-to-one with them."""
+    """Results keep input order; logprobs align one-to-one with token_ids."""
 
     results: list[GenerationResult | None] = [None] * len(requests)
     for event in _stream_batch(
@@ -4856,8 +4779,7 @@ class _VLMBatchSession:
         _report_row_prefill(self._progress, queued)
 
     def _schedule_prefill(self) -> None:
-        """Run the prefill with the fewest prompt tokens left, queued rows included. Batches park
-        only between steps (chunks unchanged); one parked `cap` times runs to its end."""
+        """Fewest prompt tokens left runs first; a batch parked `cap` times runs to its end."""
         generator, parked = self.generator, self._parked
         current = generator._prompt_batch
         cap = generator.completion_batch_size
@@ -5142,9 +5064,7 @@ class _SpeculativeBatchSession:
         return row
 
     def _resume(self, state, prompt: list[int], input_ids, mask, extra: dict) -> int:
-        """Open the row's own prompt cache into ``extra`` as ``generate_step`` takes it, and return
-        the prefix it already holds. Position metadata is derived from the whole prompt first, as
-        mlx-vlm does before it trims a cached prefix."""
+        """Position metadata is derived from the whole prompt before the cached prefix is trimmed."""
         if state is None:
             return 0
         cache, lengths = state.open(list(prompt))
@@ -5324,9 +5244,7 @@ def stream_unavailable_reason(
 
 
 class BatchStream:
-    """Rows join and leave mid-decode; mlx-lm takes them in arrival order, mlx-vlm sorts unprocessed
-    prompts shortest-first so a long vision prompt waits; with speculative each row prefills
-    alone as it joins, then the speculative engine verifies all drafts together."""
+    """Decodes a batch whose rows can join and leave mid-decode."""
 
     def __init__(
         self,
@@ -5445,8 +5363,7 @@ class BatchStream:
         self._stack.close()
 
     def __del__(self):
-        # Abandoned streams unwind here; on the owner closing repairs it; off-owner the RLock leaks,
-        # so its release error is swallowed rather than surfaced, and the leak is named.
+        # Off the owner thread the RLock leaks: swallow the release error and warn.
         if self.__dict__.get("_closed", True):
             return
         self._closed = True
@@ -5499,8 +5416,7 @@ class BatchStream:
 
 
 class _OwnedStream:
-    """Pinned to the opening thread and task: a release elsewhere raises before decrementing depth,
-    so the RLock is never dropped and every later generation blocks forever."""
+    """Pinned to the opening thread and task, since only they can release the generation lock."""
 
     def __init__(self, events: Iterator[GenerationEvent]):
         self._events = events
@@ -5535,17 +5451,14 @@ class _OwnedStream:
         self._events.close()
 
     def __del__(self):
-        # Last-reference drop finalizes in any thread, bypassing close(); off-owner the release
-        # raises before dropping the RLock and leaves depth inconsistent; refcounting usually
-        # collects on the dropping thread, so closing repairs ordinary abandonment.
+        # The last reference may drop in any thread, bypassing close().
         events = self.__dict__.pop("_events", None)
         if events is None:
             return
         if (threading.get_ident(), _current_async_task()) == self._owner:
             events.close()
             return
-        # Only the holder can release an RLock; off-owner, swallow the RuntimeError from close() so
-        # it does not surface as an unraisable exception from unrelated code, and name what leaked.
+        # Only the owner can release an RLock, so swallow the error and name the leak.
         try:
             events.close()
         except RuntimeError:
@@ -5659,9 +5572,7 @@ def fast_generate(
     completion_batch_size=32,
     max_kv_size=None,
 ):
-    """Batch-generate rendered prompts from a training-resident MLX model; always returns a list of
-    GenerationResult in input order; token-id prompts, images, audio or per-request controls need
-    generate_batch; KV-cache quantisation is not forwarded, use model.generate."""
+    """Results keep input order; KV-cache quantisation is not forwarded, use model.generate."""
 
     tokenizer = getattr(self, "_tokenizer", None)
     if tokenizer is None:

@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU chunked CE default chunks: ~64 MB of fp32 logits, and at least 1024 rows for fp32 head GEMMs (small chunks
-re-stream the head per chunk and were slower than the unchunked loss there); bf16 head GEMMs keep the small chunks. An
-explicit UNSLOTH_CPU_CE_CHUNK_ELEMENTS keeps its exact rows."""
 
 from __future__ import annotations
 
@@ -108,7 +91,7 @@ def _gc_llama(monkeypatch, ram_mib):
 
 @pytest.mark.parametrize("bf16, expect_off", [(True, True), (False, False)])
 def test_fp32_weights_under_bf16_autocast_budget_small_chunks(monkeypatch, bf16, expect_off):
-    """600 MiB fits 2 x 2048 tokens with a ~125 MiB small chunk, not with a ~250 MiB 1024-row chunk."""
+    """600 MiB fits 2 x 2048 tokens with a ~125 MiB chunk, not a ~250 MiB 1024-row one."""
     trainer, model, args = _gc_llama(monkeypatch, 600)
     args.bf16 = bf16
     assert bool(trainer._auto_cpu_gradient_checkpointing(model, args)) is expect_off
@@ -117,10 +100,9 @@ def test_fp32_weights_under_bf16_autocast_budget_small_chunks(monkeypatch, bf16,
 
 @pytest.mark.parametrize("ram_mib, rows", [(520, 16 * 1024 * 1024 // 32000), (680, None)])
 def test_fp32_floor_falls_back_when_it_cannot_fit(monkeypatch, ram_mib, rows):
-    """Checkpointing cannot shrink the loss: a 1024-row chunk that does not fit even with every layer recomputed
-    keeps the small chunks, and the patched forward runs them."""
+    """Checkpointing cannot shrink the loss, so an unfitting 1024-row chunk falls back to small ones."""
     trainer, model, args = _gc_llama(monkeypatch, ram_mib)
-    model._unsloth_cpu_ce_chunk_rows = 7  # a previous trainer's choice is cleared first
+    model._unsloth_cpu_ce_chunk_rows = 7
     trainer._auto_cpu_gradient_checkpointing(model, args)
     assert vars(model).get("_unsloth_cpu_ce_chunk_rows") == rows
     del model._unsloth_cpu_chunked_ce

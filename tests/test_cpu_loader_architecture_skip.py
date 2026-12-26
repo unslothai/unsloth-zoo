@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import json
 import os
@@ -106,7 +93,7 @@ def _tiny_qwen4(path):
     return str(path)
 
 
-def test_real_cpu_nf4_load_keeps_hyper_connections_bf16(tmp_path, monkeypatch):
+def test_real_cpu_nf4_load_keeps_hyper_connections_dense(tmp_path, monkeypatch):
     from unsloth_zoo.cpu import loader
 
     if not loader.cpu_bnb_4bit_supported():
@@ -119,6 +106,8 @@ def test_real_cpu_nf4_load_keeps_hyper_connections_bf16(tmp_path, monkeypatch):
     nf4 = {n for n, m in model.named_modules() if type(m).__name__ == "Linear4bit"}
     dense = {n: m.weight.dtype for n, m in model.named_modules() if type(m) is torch.nn.Linear}
     hyper = [n for n in dense if n.rsplit(".", 1)[-1] in HYPER]
-    assert hyper and all(dense[n] == torch.bfloat16 for n in hyper), dense
+    # A CPU without native bf16 computes the unquantized layers in float32.
+    kept = torch.bfloat16 if loader.cpu_bf16_supported() else torch.float32
+    assert hyper and all(dense[n] == kept for n in hyper), dense
     assert not any(n.rsplit(".", 1)[-1] in HYPER for n in nf4), nf4
     assert {"model.layers.0.linear_attn.in_proj_qkv", "model.layers.0.mlp.shared_expert.down_proj"} <= nf4, nf4

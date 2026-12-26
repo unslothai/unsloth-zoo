@@ -23,7 +23,7 @@ def _scheduler_kwargs(monkeypatch, tmp_path, **args):
 
     def fake_get_scheduler(**kwargs):
         seen.update(kwargs)
-        seen["scheduler"] = get_scheduler(**kwargs)  # the real signature must accept the call
+        seen["scheduler"] = get_scheduler(**kwargs)
         raise _Stop
 
     monkeypatch.setattr(training_utils, "transformers_get_scheduler", fake_get_scheduler)

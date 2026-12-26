@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-# Pure-Python supply-chain audit for unsloth_zoo. Mirrors unslothai/unsloth's
-# security-audit.yml with npm/Cargo/Unsloth jobs stripped (zoo is pure Python).
-# Jobs: advisory-audit (pip-audit + trufflehog), pip-scan-packages (transitive
-# closure pattern scan), tests-security (regressions + workflow-trigger lint).
-
 name: Security audit
 
 on:
@@ -19,25 +14,17 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: '13 4 * * *'   # 04:13 UTC daily, off the cron rush
+    - cron: '13 4 * * *'
   workflow_dispatch:
 
 concurrency:
-  # The event is part of the group so a scheduled run and a push to main cannot
-  # coalesce. Both resolve to refs/heads/main, and the default queue: single keeps
-  # only one pending run, so without this a merge burst silently drops the nightly:
-  # cancel-in-progress protects the running run, never the pending one.
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  # Latest-only on branches, never on main. Pushes to main land in bursts, so
-  # cancelling superseded runs there throws away the run that would have
-  # reported a regression, and the run that writes the shared caches.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
-  # Advisory-DB audit: pip-audit + trufflehog. Non-blocking while baseline settles.
   advisory-audit:
     name: advisory audit (pip + secrets)
     runs-on: ubuntu-latest
@@ -58,7 +45,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 0   # trufflehog needs full history for diff scans
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -69,8 +56,6 @@ jobs:
         run: python -m pip install --upgrade pip pip-audit
 
       - name: Build filtered requirements set
-        # Reads pyproject.toml deps + extras into a flat requirements file.
-        # git+ specs are skipped (advisory-DB can't resolve them).
         run: |
           mkdir -p audit-reqs
           python <<'PY' > audit-reqs/zoo-deps.txt
@@ -102,8 +87,6 @@ jobs:
           head: HEAD
           extra_args: --only-verified
 
-  # pip-scan-packages: downloads every PyPI archive in zoo's transitive closure and
-  # pattern-scans (catches the malicious-upload class that precedes CVE publication).
   pip-scan-packages:
     name: pip scan-packages (zoo transitive closure)
     runs-on: ubuntu-latest
@@ -130,8 +113,6 @@ jobs:
         with:
           python-version: '3.12'
 
-      # requests + packaging are pinned nowhere but this file, so it keys itself.
-      # A small entry, so rolling it on any edit here is cheap.
       - id: pip-cache
         uses: ./.github/actions/pip-cache-restore
         with:
@@ -140,8 +121,6 @@ jobs:
             .github/workflows/security-audit.yml
 
       - name: Install scan_packages.py runtime deps
-        # requests + packaging for PyPI's JSON API. Scanned packages are
-        # downloaded raw and inspected, never `pip install`-ed.
         run: python -m pip install --upgrade pip requests packaging
 
       - uses: ./.github/actions/pip-cache-save
@@ -171,17 +150,11 @@ jobs:
 
       - name: scan-packages (with deps)
         continue-on-error: true
-        # --with-deps makes scan transitive. Archives are downloaded and
-        # pattern-scanned WITHOUT installing -- malicious wheels cannot execute.
         run: python3 scripts/scan_packages.py --requirements audit-reqs/zoo-deps.txt --with-deps
 
-  # HARD GATE: regression tests for scanner + lint scripts. Drift in IOC tables
-  # or scanner exit semantics fails this PR at review time.
   tests-security:
     name: pytest tests/security
     runs-on: ubuntu-latest
-    # 10 was sized for the pytest-and-pyyaml install this job used to do. Importing
-    # the real torch/transformers stack costs several minutes on its own.
     timeout-minutes: 25
     steps:
       - name: Harden runner (egress block)
@@ -189,12 +162,6 @@ jobs:
         with:
           egress-policy: block
           disable-sudo: true
-          # Both PyTorch hosts. download.pytorch.org hands the actual wheel fetch
-          # off to PyTorch's R2-backed download-r2.pytorch.org, so allow-listing
-          # only the first fails the install with a bare connection refused that
-          # reads like an upstream outage rather than an egress denial. Upstream's
-          # own guidance is to allow-list the pair:
-          # https://dev-discuss.pytorch.org/t/heads-up-libtorch-downloads-now-redirect-to-download-r2-pytorch-org-by-default-use-curl-l/3395
           allowed-endpoints: >
             api.github.com:443
             github.com:443
@@ -214,46 +181,23 @@ jobs:
           python-version: '3.12'
 
       - name: Install pytest + PyYAML
-        # PyYAML needed by scripts/lint_workflow_triggers.py, exercised via subprocess
-        # by tests/security/test_lint_workflow_triggers.py. (See unsloth PR #5397: without
-        # pyyaml the lint script exits 2.)
         run: pip install pytest==9.0.3 pyyaml==6.0.2
 
       - name: Run workflow-trigger lint
         id: trigger-lint
-        # Gated by the last step, so a lint failure still runs the regressions.
         continue-on-error: true
         run: python3 scripts/lint_workflow_triggers.py
 
       - name: Install unsloth_zoo so tests/security can import what it guards
-        # tests/security was dependency-free until #1083 added
-        # test_model_type_import_guard.py, which imports unsloth_zoo.hf_utils to
-        # exercise get_transformers_model_type, the choke point that keeps a
-        # config-supplied model_type out of an import path. unsloth_zoo/__init__.py
-        # requires unsloth and torch, so on the bare install this job has been
-        # failing collection, and with it every push to main since 2026-08-22.
-        #
-        # CPU torch from download.pytorch.org rather than the CUDA build on PyPI:
-        # the CUDA wheel is multiple GB and nothing here needs a device.
-        #
-        # Deliberately NOT the `unsloth @ git+...@main` install that
-        # consolidated-tests-ci.yml's copy of this lane uses. This is a hard
-        # security gate: a mutable branch ref means any upstream commit changes
-        # what the gate runs without touching the revision under test, and a VCS
-        # operand runs that project's build backend at install time, inside the
-        # one job whose whole purpose is supply-chain hygiene. The env var below
-        # removes the need for it entirely.
+        # Do not install unsloth from @main: a moving ref would change what this gate runs.
         run: |
           pip install --index-url https://download.pytorch.org/whl/cpu \
-            "torch>=2.4.0,<2.16.0"
+            "torch>=2.4.0,<2.17.0"
           pip install -e .[core]
 
       - name: Run security regression tests
         env:
-          # Skips the GPU/device init that ends in `find_spec("unsloth") is None
-          # -> ImportError`, which is the only reason this job would need unsloth
-          # present. tests/security exercises pure-Python guards, so nothing here
-          # touches what that init sets up.
+          # Skips the GPU init that requires unsloth to be installed.
           UNSLOTH_ZOO_DISABLE_GPU_INIT: "1"
         run: python3 -m pytest tests/security -v
 

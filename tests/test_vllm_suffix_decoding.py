@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""UNSLOTH_VLLM_SUFFIX_DECODING, off by default, needs vLLM >= 0.11.1 and Arctic Inference."""
 
 import ast
 import json
@@ -60,7 +45,7 @@ def test_off_by_default(monkeypatch, value):
         monkeypatch.delenv("UNSLOTH_VLLM_SUFFIX_DECODING", raising = False)
     else:
         monkeypatch.setenv("UNSLOTH_VLLM_SUFFIX_DECODING", value)
-    # Off must not even probe vLLM: an old vLLM without arctic-inference stays untouched.
+    # Off must not even probe vLLM.
     assert _helper(monkeypatch, None, has_arctic = False)() is None
 
 
@@ -126,7 +111,7 @@ def _fit():
 
 
 @pytest.mark.parametrize("seqs, tokens, config, expected", [
-    # >80 GiB tier: 256 seqs, 8192 tokens. vLLM needs tokens >= seqs * (k + 1) with LoRA.
+    # >80 GiB tier. vLLM needs tokens >= seqs * (k + 1) with LoRA.
     (256, 8192, {"method": "suffix", "num_speculative_tokens": 32}, 248),
     (256, 8192, {"method": "suffix"}, 256),  # default k = 24 already fits (256 * 25 = 6400)
     (256, 4096, {"method": "suffix"}, 163),
@@ -188,7 +173,7 @@ def test_return_args_callers_get_no_speculative_config():
         n for n in ast.walk(load_vllm)
         if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "user_speculative_config" for t in n.targets)
     ]
-    # The first assignment decides; later ones only narrow it (replay drop, bnb draft loader, resolved depth).
+    # The first assignment decides; later ones only narrow it.
     assert len(assigns) >= 1
     value = ast.unparse(assigns[0].value)
     assert all("return_args" not in ast.unparse(a.value) or a is assigns[0] for a in assigns)
@@ -196,7 +181,7 @@ def test_return_args_callers_get_no_speculative_config():
 
 
 @pytest.mark.parametrize("seqs, tokens, config, expected", [
-    # A budget below k + 1 cannot be met by max_num_seqs = 1: vLLM needs tokens >= seqs * (k + 1).
+    # vLLM needs tokens >= seqs * (k + 1), even with max_num_seqs = 1.
     (4, 16, {"method": "suffix"}, (1, 25)),
     (4, 16, {"method": "suffix", "num_speculative_tokens": 32}, (1, 33)),
     (256, 8192, {"method": "suffix"}, (256, 8192)),
@@ -223,7 +208,6 @@ def test_memory_retry_raises_a_budget_below_lookahead():
     {"method": "suffix", "num_speculative_tokens": float("inf")},
 ])
 def test_malformed_lookahead_is_left_to_vllm(config):
-    # Was TypeError / ZeroDivisionError from the fitter; now vLLM's own validation reports the value.
     ns = _fit_ns()
     assert ns["_fit_max_num_seqs_to_speculation"](8, 512, config) == 8
     assert ns["_fit_max_num_batched_tokens_to_speculation"](8, 512, config) == 512

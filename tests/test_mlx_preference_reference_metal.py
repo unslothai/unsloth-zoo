@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Real-runtime contracts of MLX preference training."""
 
 import functools
 
@@ -89,7 +74,6 @@ def _build(model, **options):
     "synced_adapter", "synced_dora", "synced_adapted_model",
 ])
 def test_reference_overrides_hold_inside_a_compiled_step(mode):
-    """The compiled step scores against the initial weights or the synced mix."""
     import mlx.nn as nn
     import mlx.optimizers as optim
     from mlx.utils import tree_map
@@ -219,7 +203,7 @@ def _tiny_gemma4_vlm(seed):
 
 
 def _tiny_vision_batches(objective):
-    """Two rows of an image pooled to 4 tokens per branch (chosen/rejected, or completion/KL), laid out as _vision_batch does."""
+    """Each image pools to 4 tokens per branch, laid out as _vision_batch does."""
     ids, pixels = mx.array([[3, *[500] * 4, 7, 8 + row, 9] for row in range(4)]), mx.random.normal((2, 3, 96, 96))
     if objective == "dpo":
         return {"input_ids": ids, "pixel_values": mx.concatenate([pixels] * 2), "_unsloth_image_copies": 2}, {}
@@ -256,12 +240,10 @@ def test_vision_preference_reuses_image_features_exactly(tower, objective, monke
         "kto" if objective == "kto" else "sigmoid")), reference_policy=policy)
     args = [mx.array(value) for value in ([[6, 8]] * 4, [0, 2, 1], [True, False])][:2 + (objective == "kto")]
     if objective == "dpo":
-        # One copy's features repeated for both branches, one row per image token.
         tiled = utils._vlm_image_features(model, batch, 2)
         assert tiled.shape[-2] == (batch["input_ids"] == 500).sum().item() == 16 and mx.array_equal(tiled[:, :8], tiled[:, 8:]).item()
     rows, call = [], type(model.vision_tower).__call__
     monkeypatch.setattr(type(model.vision_tower), "__call__", lambda self, x, *a, **k: rows.append(len(x)) or call(self, x, *a, **k))
-    # A KTO precompute scores the same split dicts, one chunk of two rows.
     plan = types.SimpleNamespace(rows=[0, 1], pack=lambda chunk: (None, [[6, 8]] * 4), set_reference_logps=lambda table: None,
                                  _scored_inputs=lambda *_a, **_k: [batch, kl["kl_batch"]])
 
@@ -279,7 +261,7 @@ def test_vision_preference_reuses_image_features_exactly(tower, objective, monke
     monkeypatch.setattr(utils, "_VLM_IMAGE_ENCODERS", {})
     recomputed = step()
     assert "cached_image_features" not in {**batch, **kl.get("kl_batch", {})}
-    # Today every forward runs the tower: 4 forwards x 2 images. KTO's KL forwards read their completion's features.
+    # KTO's KL forwards read their completion's features.
     assert recomputed.tower_rows == 8 and reused.tower_rows == (2 if tower == "frozen" else 4)
     if kl:
         assert recomputed.precompute_rows == 4 and reused.precompute_rows == 2
@@ -302,7 +284,7 @@ def test_vision_image_features_refuse_active_dropout():
     model.eval()
     assert utils._vlm_image_encoder(model) is not None
     model.train()
-    # Toggled in place, as PreferenceRunContext.restore() does, with no change of mode or frozen keys.
+    # Toggled in place, as PreferenceRunContext.restore() does.
     lora.dropout._p_1 = 1.0
     assert utils._vlm_image_encoder(model) is not None
     lora.dropout._p_1 = 0.5
@@ -323,14 +305,13 @@ def test_qwen35_image_features_match_the_tower_over_every_copy():
         vision_config=config.VisionConfig(depth=1, hidden_size=32, intermediate_size=64, out_hidden_size=32, num_heads=2, patch_size=16,
                                           num_position_embeddings=64)))
     model.vision_tower.set_dtype(mx.bfloat16)
-    # Per copy, one row of two images of 16 and 32 patches merged 2x2 into 4 + 8 tokens; float32 pixels as the processor returns them.
+    # Grid is per copy; 2x2 merging gives 4 + 8 tokens; pixels are float32, as from the processor.
     grid, pixels = mx.array([[1, 4, 4], [1, 4, 8]]), mx.random.normal((48, 3 * 2 * 16 * 16))
     ids = mx.array([[62, *[60] * 4, 63, 62, *[60] * 8, 63, 5, 6]] * 2)
     batch = {"input_ids": ids, "pixel_values": mx.concatenate([pixels] * 2), "image_grid_thw": mx.concatenate([grid] * 2)}
     features = utils._vlm_image_features(model, batch, 2)
     expected = model.vision_tower(batch["pixel_values"].astype(mx.bfloat16), batch["image_grid_thw"])[0]
     assert features.dtype == expected.dtype == mx.bfloat16 and features.shape == expected.shape == (24, 32)
-    # Through the embedder's cached-features path, as the preference forwards hand them over.
     fresh = model.get_input_embeddings(ids, batch["pixel_values"], image_grid_thw=batch["image_grid_thw"])
     cached = model.get_input_embeddings(ids, batch["pixel_values"], image_grid_thw=batch["image_grid_thw"], cached_image_features=features)
     assert mx.array_equal(features, expected).item() and mx.array_equal(fresh.inputs_embeds, cached.inputs_embeds).item()

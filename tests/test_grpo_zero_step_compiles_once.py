@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Zero-advantage skip steps must share one compiled loss graph; a mid-run recompile costs 15-25 s."""
 
 import ast
 import builtins
@@ -78,22 +63,20 @@ def _skip(advantages, loss_type, seed, splits = None):
         "completion_mask": mask, "kept_completion_rows": None,
         "old_logps": old, "ref_logps": None, "sampling_per_token_logps": None,
         "left_pad_tokens_per_prompt": torch.zeros(ROWS, dtype = torch.long), "pad_eos_rows": None,
-        # With old_logps from a pass that did not mark its prompt layout, grpo_accumulated_loss sets this to None.
-        "prompt_real_mask": None,
+        # grpo_accumulated_loss sets this to None if the old_logps pass did not mark its prompt layout.
+        "prompt_real_mask": None, "_sampling_support": None,
         "autotune_batch_and_chunks": rr.autotune_batch_and_chunks,
         "logits_to_keep": COLS, "seq_len": COLS + 3, "hidden_dim": 8, "vocab_dim": 50, "dtype_bytes": 32, "B": splits or 1, "multiplier": 1,
     }
     block = _skip_block()
     missing = sorted(_free_names(block) - set(ns) - set(dir(builtins)))
-    # The block is cut out of grpo_accumulated_loss, so a local it starts reading has to be added
-    # above; say which, instead of a NameError from inside the exec.
+    # The block is cut from grpo_accumulated_loss, so add any new local it reads above.
     assert not missing, f"the skip block now reads locals this test does not set: {missing}"
     exec(block, ns)
     return ns
 
 
 def _free_names(source):
-    """Names the block reads before (or without) assigning them itself."""
     tree = ast.parse(source)
     assigned = {
         node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
@@ -183,7 +166,7 @@ def test_keep_at_least_two_rows():
 
 @pytest.mark.parametrize("splits", range(1, ROWS + 1))
 def test_an_all_zero_step_keeps_the_rows_per_forward_with_a_set_mini_batch(splits):
-    # unsloth_grpo_mini_batch is a split count; the kept two rows must not run as one-row forwards.
+    # unsloth_grpo_mini_batch is a split count; two kept rows must not run as one-row forwards.
     ns = _skip(_advantages("zero", 0), "grpo", 0, splits = splits)
     assert ns["total_rows"] == 2
     ordinary = -(-ROWS // splits)
@@ -191,7 +174,7 @@ def test_an_all_zero_step_keeps_the_rows_per_forward_with_a_set_mini_batch(split
 
 
 def test_sliced_logps_offset_does_not_recompile_the_loss(monkeypatch):
-    # An offset equal to ROWS is duck-sized with the row count; the later offsets must not recompile the loss.
+    # An offset equal to ROWS is duck-sized with the row count and must not cause recompiles.
     def eager_compile(fullgraph = False, **kw):
         kw.pop("options", None)
         return lambda f: torch.compile(f, fullgraph = fullgraph, backend = "eager", **kw)

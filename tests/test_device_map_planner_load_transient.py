@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """The device map planner keeps room for tensors transformers 5 merges on the card while loading."""
 import importlib.util
@@ -34,8 +21,7 @@ from unsloth_zoo.device_map_planner import (
 )
 
 def _has_conversion_mapping() -> bool:
-    """Whether transformers ships its own conversion_mapping (the one that merges on load); on 4.x a __spec__-less
-    stand-in from unsloth's import fixes makes find_spec raise ValueError, so it counts as absent."""
+    """On 4.x, find_spec may raise ValueError on unsloth's stand-in module."""
     module = sys.modules.get("transformers.conversion_mapping")
     if module is not None:
         return getattr(module, "__spec__", None) is not None

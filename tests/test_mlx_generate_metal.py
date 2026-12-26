@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 import contextlib
 from contextvars import ContextVar
 import functools
@@ -3412,9 +3413,7 @@ def test_vlm_cache_materialization_spaces_out_the_default_interval(monkeypatch, 
 
 
 def _settled_active_memory():
-    """Active Metal memory once released buffers have been returned: Metal hands a finished command buffer's
-    inputs back from its completion handler, which can run just after `mx.eval` returns, so a single reading
-    can still count a buffer that is already free. A buffer something still holds never leaves the count."""
+    """Metal may free finished buffers shortly after mx.eval returns, so poll until the reading settles."""
     import time
 
     mx.synchronize()
@@ -3884,8 +3883,7 @@ def test_nax_int8_prefill_routes_dense_and_expert_calls_from_their_row_minimum(m
             assert (type(model.moe).__name__ != "SwitchGLU") is packed
             for rows, native in natives.items():
                 routed = run(rows)
-                # Dense projections route from 64 rows; the 2 * rows expert rows sort from 32 and route from 30 per
-                # expert (240), or 20 (160) where packed gate and up quantize each token once.
+                # Dense routes from 64 rows; 2*rows expert rows route from 30 per expert, or 20 when packed.
                 T = 2 * rows
                 down = [("gather", T, 256)] * (T >= 240)
                 unpacked = [("gather", T, 128)] * 2 * (T >= 240)
@@ -5842,8 +5840,7 @@ def test_repacked_lane_splits_and_shared_launches(monkeypatch):
     for m in (p, q, k):
         m._unsloth_lane_qmm = m._unsloth_lane_verify_scopes = 1
     bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
-    # 32+8 served, a 32+1 split declined whole by its low-row tail, and 40 rows in one slice left native:
-    # a declined call is stock's on one borrow.
+    # A declined call is stock's on one borrow.
     for shape, launches in (((5, 8), 2), ((3, 11), 1), ((1, 40), 0)):
         x = mx.random.normal((*shape, 1024), key = mx.random.key(shape[1])).astype(q.dtype)
         with (patch.object(matmul, "lane_packed_qmms", wraps = matmul.lane_packed_qmms) as lane,

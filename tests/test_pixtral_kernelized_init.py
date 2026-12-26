@@ -2,8 +2,6 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""The Pixtral attention patch must run the stock (possibly kernels-decorated) __init__."""
-
 import os
 import subprocess
 import sys
@@ -25,7 +23,6 @@ def test_pixtral_patched_init_runs_stock_init_once(monkeypatch):
     stock_init = cls.__init__
     calls = []
 
-    # Stand-in for transformers' use_kernelized_func, which sets per-instance state in __init__.
     def kernelized_init(self, *args, **kwargs):
         stock_init(self, *args, **kwargs)
         calls.append(1)
@@ -43,7 +40,6 @@ def test_pixtral_patched_init_runs_stock_init_once(monkeypatch):
     assert attn.scale == attn.scaling == 8 ** -0.5
     assert attn.is_causal is False
 
-    # Same projection order as stock, so seeded init is unchanged.
     torch.manual_seed(0)
     ref = object.__new__(cls)
     stock_init(ref, config)
@@ -74,7 +70,7 @@ print("OK")
 
 
 def test_pixtral_patch_applies_through_the_real_patch_function():
-    # Real patch_function: with kernels installed the stock __init__ is (self, *args, **kwargs).
+    # With kernels installed the stock __init__ is (self, *args, **kwargs).
     pytest.importorskip("transformers.models.pixtral.modeling_pixtral")
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ, UNSLOTH_IS_PRESENT = "1", UNSLOTH_ALLOW_CPU = "1",

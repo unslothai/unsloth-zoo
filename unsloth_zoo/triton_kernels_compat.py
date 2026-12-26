@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Compat for OpenAI triton_kernels packed MXFP4 experts across three upstream API generations: matmul_ogs+routing
-(release/3.5.x), matmul_ogs+ragged (routing.py removed in 30ede52, ref 8375), matmul+ragged (renamed in d8119d5, ref
-8765; no scatter reduction, b_mx_scale)"""
 
 import contextlib
 import dataclasses
@@ -220,8 +203,7 @@ class TritonKernelsBackend:
                 x, weight, bias, a_ragged_metadata = routing_data.expt_data,
                 precision_config = precision_config, **kwargs,
             )
-        # matmul leaves the k-sum to the caller; as matmul_ogs (split_k = 1) rows are in the output dtype with an fp32
-        # sum; torch sums bf16/fp16 in fp32 and rounds once, so no (tokens, hidden) fp32 temporary is needed
+        # matmul leaves the k-sum to the caller; torch sums bf16/fp16 in fp32 and rounds once.
         rows = self.mm.matmul(
             x, weight, bias, a_ragged_metadata = routing_data.expt_data, scatter_indx = scatter_indx.dst_indx,
             precision_config = precision_config, **kwargs,
@@ -357,16 +339,14 @@ def triton_kernels_alias():
 
 
 def convert_layout_shared(tensor_module, tensor, layout, **layout_opts):
-    """Wraps convert_layout to skip the copy release/3.7.x makes when tensor already has layout; that copy duplicates
-    every expert stack and leaks into the CUDA graph pool"""
+    """release/3.7.x convert_layout copies even when tensor already has layout."""
     if not layout_opts and not isinstance(layout, type) and getattr(tensor.storage, "layout", None) == layout:
         return tensor
     return tensor_module.convert_layout(tensor, layout, **layout_opts)
 
 
 def mxfp4_ogs_weight(blocks, scales):
-    """GPT-OSS checkpoint blocks (E, out, in / 32, 16) and scales (E, out, in / 32) become (weight, PrecisionConfig) for
-    matmul_ogs in (E, in, out) shape; copies only when the layout swizzles"""
+    """blocks (E, out, in / 32, 16) and scales (E, out, in / 32) become an (E, in, out) weight for matmul_ogs."""
     from unsloth_zoo.temporary_patches.gpt_oss import _mxfp4_layout_arguments
     E, N, G, _ = blocks.shape
     with triton_kernels_alias() as tk:

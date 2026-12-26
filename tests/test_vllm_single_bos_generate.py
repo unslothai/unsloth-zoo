@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Text prompts that already carry the chat template's BOS reach vLLM's tokenizer with exactly one BOS."""
 
 import types
 
@@ -25,7 +10,6 @@ BOS = "<|begin_of_text|>"
 
 
 class _Tok:
-    """Llama 3 style: prepends BOS (id 1) unless add_special_tokens = False; BOS text maps to id 1."""
 
     def __init__(self, bos = BOS, adds = True):
         self.bos_token, self.bos_token_id, self.adds = bos, (1 if bos else None), adds
@@ -42,7 +26,6 @@ class _Tok:
 
 
 class _LLM:
-    """Stands in for vllm.LLM: tokenizes text prompts with special tokens, as vLLM does."""
 
     def __init__(self, tok):
         self.tok, self.seen = tok, []
@@ -85,12 +68,9 @@ def test_chat_text_prompt_gets_one_bos_and_matches_trainer_tokenization():
 def test_unchanged_inputs():
     tok = _Tok()
     llm = vu._install_single_bos_generate(_LLM(tok))
-    # no BOS in the text: vLLM's own BOS stays; token id prompts are passed through as is
     assert llm.generate(["hi"])[0].prompt_token_ids == [1] + [ord("h"), ord("i")]
     assert llm.generate([{"prompt_token_ids": [1, 1, 5]}])[0].prompt_token_ids == [1, 1, 5]
-    # an explicit double BOS in the text keeps two
     assert _bos_count(llm.generate([BOS + BOS + "x"])[0].prompt_token_ids) == 2
-    # caller already turned vLLM's BOS off: the prompt's BOS stays
     assert llm.generate([BOS + "x"], tokenization_kwargs = {"add_special_tokens": False})[0].prompt_token_ids == [1, ord("x")]
 
 
@@ -99,20 +79,17 @@ def test_opt_out_and_tokenizers_without_bos(monkeypatch):
     llm = vu._install_single_bos_generate(_LLM(tok))
     monkeypatch.setenv("UNSLOTH_VLLM_SINGLE_BOS", "0")
     assert _bos_count(llm.generate([BOS + "x"])[0].prompt_token_ids) == 2
-    # Qwen style (no BOS) and a tokenizer that does not prepend BOS: not wrapped
     for t in (_Tok(bos = None), _Tok(adds = False)):
         raw = _LLM(t)
         gen = raw.generate
         assert vu._install_single_bos_generate(raw).generate == gen
-    # idempotent
     assert vu._install_single_bos_generate(llm).generate is llm.generate
-    # LLMEngine (add_request / step) has no generate: returned as is
     engine = types.SimpleNamespace(add_request = lambda *a, **k: None, step = lambda: [])
     assert vu._install_single_bos_generate(engine) is engine and not hasattr(engine, "generate")
 
 
 class _RendererLLM(_LLM):
-    """vLLM >= 0.2x: the renderer's completion default decides add_special_tokens; RequestOutput.prompt echoes the text."""
+    """vLLM >= 0.2x: the renderer's default decides add_special_tokens."""
 
     def __init__(self, tok, default_add):
         super().__init__(tok)
@@ -135,7 +112,7 @@ class _RendererLLM(_LLM):
 
 
 def test_renderer_without_special_tokens_keeps_the_prompt_bos():
-    # Gemma 4 IT / PaliGemma style: vLLM already adds no BOS, so stripping would leave none.
+    # Gemma 4 IT / PaliGemma style: vLLM adds no BOS, so stripping would leave none.
     tok = _Tok(bos = "<bos>")
     llm = vu._install_single_bos_generate(_RendererLLM(tok, default_add = False))
     text = "<bos><|turn>user"
@@ -143,9 +120,7 @@ def test_renderer_without_special_tokens_keeps_the_prompt_bos():
     out = llm.generate([text, {"prompt": text, "multi_modal_data": {}}])
     assert [o.prompt_token_ids for o in out] == [trainer_ids, trainer_ids]
     assert _bos_count(trainer_ids) == 1
-    # a BOS only prompt is not emptied
     assert llm.generate("<bos>")[0].prompt_token_ids == [1]
-    # an explicit add_special_tokens = True still gets exactly one BOS
     ids = llm.generate([text], tokenization_kwargs = {"add_special_tokens": True})[0].prompt_token_ids
     assert ids == trainer_ids
 
@@ -158,7 +133,6 @@ def test_renderer_with_special_tokens_restores_output_prompt_and_takes_any_seque
     trainer_ids = tok(text, add_special_tokens = False).input_ids
     out = llm.generate(collections.UserList([text]))
     assert out[0].prompt_token_ids == trainer_ids
-    # the caller sees its own prompt text back, as without the wrapper
     assert out[0].prompt == text
     assert llm.generate({"prompt": text})[0].prompt == text
 
