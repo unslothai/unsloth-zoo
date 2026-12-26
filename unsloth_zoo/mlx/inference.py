@@ -19704,6 +19704,9 @@ _QSA_INDEX_PREP_SOURCE = """
     const int s = threadgroup_position_in_grid.x;
     const int r = threadgroup_position_in_grid.y;
     const int N = EMPTY ? 0 : keys_shape[1];
+    // Rows and path blocks change from round to round, so one pipeline reads them off the shapes.
+    const int ROWS = qk_shape[0];
+    const int EXTRA = gather_shape[1] / RATIO;
     const bool is_q = s < H;
     const int e = s - H;
     constexpr int BLOCKS = W / 128;
@@ -19762,7 +19765,7 @@ _QSA_INDEX_PREP_SOURCE = """
     }
 """
 _QSA_INDEX_PREP_VERDICTS = {}
-_QSA_NO_GATHER = mx.zeros((1, 1), mx.int32)
+_QSA_NO_GATHER = mx.zeros((8, 1), mx.int32)   # MLX builds another pipeline for an input under eight elements
 
 
 def _qsa_tree_fused():
@@ -19812,7 +19815,7 @@ def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra, prefix = N
                   q_norm.weight, k_norm.weight, _prep_qk_eps(q_norm.eps), positions, positions if empty else past_ids, rotary.inv_freq,
                   rotary.position_selector],
         template = [("T", qk.dtype), ("WT", q_norm.weight.dtype), ("H", heads), ("W", width), ("RATIO", ratio), ("EMPTY", empty),
-                    ("MEAN_Y", min(8, ratio)), ("EXTRA", extra), ("ROWS", rows), ("ROT", rotary.dim), ("POS3", pos3)],
+                    ("MEAN_Y", min(8, ratio)), ("ROT", rotary.dim), ("POS3", pos3)],
         grid = (32 * (heads + extra), rows, 1), threadgroup = (32, 1, 1),
         output_shapes = [(1, heads, rows, width), (rows, 1, max(extra, 1), width)], output_dtypes = [mx.float32] * 2)
     path = path if extra else None
@@ -19960,16 +19963,16 @@ def _qsa_prefix_blocks(indexer, keys, ids, count, fused):
     if not fused or count > 8:
         return reference()
     rotary, norm = indexer.rotary_emb, indexer.k_layernorm
-    key = ("prefix", count, width, ratio, keys.dtype, ids.ndim, ids.dtype, norm.weight.dtype, norm.eps, rotary.dim)
+    key = ("prefix", ids.size < 8, width, ratio, keys.dtype, ids.ndim, ids.dtype, norm.weight.dtype, norm.eps, rotary.dim)
     verdict = _QSA_INDEX_PREP_VERDICTS.get(key)
     if verdict is False:
         return reference()
     # With no query heads, one path per row pools consecutive committed keys.
     _, path = _qsa_index_prep_kernel()(
-        inputs = [keys, keys, mx.arange(count * ratio, dtype = mx.int32), norm.weight, norm.weight, _prep_qk_eps(norm.eps),
+        inputs = [keys, keys, mx.arange(8 * ratio, dtype = mx.int32).reshape(8, ratio), norm.weight, norm.weight, _prep_qk_eps(norm.eps),
                   ids, ids, rotary.inv_freq, rotary.position_selector],
         template = [("T", keys.dtype), ("WT", norm.weight.dtype), ("H", 0), ("W", width), ("RATIO", ratio), ("EMPTY", False),
-                    ("MEAN_Y", min(8, ratio)), ("EXTRA", 1), ("ROWS", count), ("ROT", rotary.dim), ("POS3", ids.ndim == 3)],
+                    ("MEAN_Y", min(8, ratio)), ("ROT", rotary.dim), ("POS3", ids.ndim == 3)],
         grid = (32, count, 1), threadgroup = (32, 1, 1),
         output_shapes = [(1,), (count, 1, 1, width)], output_dtypes = [mx.float32] * 2)
     pooled = path.reshape(1, 1, count, width).astype(keys.dtype)
@@ -20187,6 +20190,41 @@ def _qsa_tree_admit(language_model, cache, rows):
             if not verdict:
                 logger.warning("QSA draft tree rows past the sparse start differ from their paths' chains for %s; such trees "
                                "verify as chains", (geometry, rows, route))
+
+
+def warm_tree_select(cache, layers, widths):
+    """Build the pipelines a sparse tree's select reaches only at some prefix lengths, so no reply waits for one."""
+    warmed = set()
+    for layer, entry in zip(layers, cache):
+        indexer, ids = getattr(getattr(layer, "self_attn", None), "indexer", None), getattr(entry, "index_position_ids", None)
+        if indexer is None or ids is None or not _qsa_tree_fused():
+            continue
+        ratio, heads, width, dtype = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, entry.index_keys.dtype
+        if (geometry := (ratio, heads, width, dtype, ids.ndim, ids.dtype)) in warmed:
+            continue
+        warmed.add(geometry)
+        out, axes = [], ids.shape[:-1]
+        at = lambda n: mx.broadcast_to(mx.arange(n, dtype = ids.dtype), (*axes, n))
+        for rows, past in itertools.product((min(widths), max(widths)), (0, 1, 2 * ratio)):
+            qk = mx.random.normal((1, rows, (heads + indexer.kv_heads) * width), key = mx.random.key(rows)).astype(dtype)
+            keys = mx.random.normal((1, past, width), key = mx.random.key(past)).astype(dtype)
+            joined = mx.concatenate([keys, qk[..., -width:]], axis = 1), at(past + rows)
+            gather = mx.broadcast_to(mx.arange(ratio, dtype = mx.int32) % (past + rows), (rows, ratio))
+            for extra in (0, 1):
+                out.append(_qsa_index_prep(indexer, qk, *joined, at(rows), gather if extra else None, extra, (keys, at(past))))
+        for count in (1, 2):
+            keys = mx.random.normal((1, count * ratio, width), key = mx.random.key(count)).astype(dtype)
+            out.append(_qsa_prefix_blocks(indexer, keys, at(count * ratio), count, out[0] is not None))
+        # MLX's matmul picks a pipeline by the row count, by whether its tile divides rows and blocks, and a smaller tile from 2048 blocks.
+        top = 2 * indexer.block_topk
+        for rows, count in itertools.product(range(min(widths), max(widths) + 1), (top, top + 1, 2 * top, 2 * top + 1)):
+            out.append(mx.zeros((1, heads, rows, width)) @ mx.zeros((1, 1, count, width)).transpose(0, 1, 3, 2))
+        # The selector has a form with path blocks and one without, and MLX binds fewer than 8 rows' counts another way.
+        if True in _qsa_tree_pick_routes(heads):
+            for rows, own in itertools.product((min(widths), max(widths)), (False, True)):
+                out.append(attention.select_blocks(mx.zeros((1, heads, rows, top)), mx.zeros((1, rows), mx.int32), indexer.block_topk, width,
+                                                   mx.zeros((rows, heads, 1, 1)) if own else None))
+        mx.eval(out)
 
 
 @functools.cache

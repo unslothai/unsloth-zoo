@@ -3724,7 +3724,7 @@ def test_sized_tree_warmup_prices_and_settles_without_device_queries(monkeypatch
                               tree_widths=(3, 4, 5, 8), sized_trees=True, fast_verify=False)
     lm._unsloth_warm_drafter = lambda: drafter
     engine = Mock(lm=lm, _exact=False, _invariant=True, _rows=[Mock()], _stream=mx.default_stream(mx.gpu))
-    monkeypatch.setattr(S, "SpeculativeEngine", lambda *_: engine)
+    monkeypatch.setattr(S, "SpeculativeEngine", lambda *_, **__: engine)
     monkeypatch.setattr(S, "_warm_tree_transitions", lambda *_: None)
     monkeypatch.setattr(I, "_tree_rows_exact", lambda _: False)
     monkeypatch.setattr(I, "tree_verify_matches", lambda *_: True)
@@ -3761,6 +3761,9 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
     _tree_mode(model, monkeypatch, held = False)
     drafter = _tree_drafter(model)
     drafter._tree = lambda anchor, context, cache, width, scan = None, **_: _crafted_tree(drafter, anchor, list(range(2, 9)), width, context, cache)
+    served, target, selects, warm_select = [], S.SpeculativeEngine._greedy_tree_target, [], inference.warm_tree_select
+    monkeypatch.setattr(inference, "warm_tree_select", lambda *args: selects.append(args[2]) or warm_select(*args))
+    monkeypatch.setattr(S.SpeculativeEngine, "_greedy_tree_target", lambda self, row, logits: served.append(row.greedy and row.normalizes) or target(self, row, logits))
     for predrafts in (True, False):
         if not predrafts:
             drafter, drafter._tree = monkeypatch.setattr(inference, "predraft_attention", lambda model: 0) or _tree_drafter(model), drafter._tree
@@ -3768,6 +3771,7 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
         budget = drafter.tree_budget
         assert drafter.sized_trees and isinstance(budget, S.SizedTreeBudget) and list(budget.prior_work) == list(range(3, 9)), predrafts
         assert (budget._plain_prior is not None) == drafter.fast_verify
+    assert served and all(served) and selects   # as a batch stream's rows take their targets
 
     def fail_plain(*args):
         raise RuntimeError("plain timing failed")
@@ -3937,6 +3941,10 @@ def test_qsa_pools_complete_prefix_blocks_only_after_a_bitwise_check(qwen4, monk
         for _ in range(2):
             assert _bits(inference._qsa_prefix_blocks(*args, True), want)
         assert len(launches) == (0 if count > 8 else 1 if corrupt else 2)
+        if not corrupt and count <= 8:   # one verdict and one pipeline serve every block count
+            for fewer in range(1, count):
+                assert _bits(inference._qsa_prefix_blocks(*args[:3], fewer, True), want[:, :, :fewer])
+            assert len(inference._QSA_INDEX_PREP_VERDICTS) == 1 and all(kw["template"] == launches[0]["template"] for kw in launches)
 
 
 def test_qsa_path_blocks_read_prefix_and_projected_keys(qwen4, monkeypatch):
@@ -3975,6 +3983,8 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
     monkeypatch.setattr(attention, "select_blocks", lambda *args: owns.append(args[4] is not None) or blocks.append(
         args[0].shape[-1]) or select(*args))
     monkeypatch.setattr(inference, "_qsa_tree_kernel_picks", lambda indexer: picks)
+    selector, selected = attention._select_kernel, []
+    monkeypatch.setattr(attention, "_select_kernel", lambda own = False: lambda **kw: selected.append(kw) or selector(own)(**kw))
     (block, _), tokens, layers = _tree_block(QWEN4_TREES[8]), ids[1][:8], sum(not layer.is_linear for layer in lm.layers)
     with _tree_mode(model, monkeypatch, held = False):
         _qwen4_trees_settled(model, ids[1], 8)
@@ -3990,7 +4000,7 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
             logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
             transaction.abort()
             assert _bits(logits, stock)
-        assert len(launches) == 2 * layers and all(dict(kw["template"])["EXTRA"] == 2 for kw in launches)
+        assert len(launches) == 2 * layers and all(kw["inputs"][2].shape[1] == 2 * indexer.compress_ratio for kw in launches)
         suffix = past % indexer.compress_ratio
         assert all(kw["inputs"][1].shape[1] == kw["inputs"][7].shape[-1] == suffix + len(tokens) for kw in launches)
         assert owns == [True] * 2 * layers * picks and inference._QSA_INDEX_PREP_VERDICTS and all(
@@ -4012,6 +4022,25 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
         blocks.clear(), launches.clear()
         assert _bits(_qwen4_verified(lm, run, tokens, block)[0], want) and blocks == [(past + 1) // indexer.compress_ratio] * picks
         assert sum(dict(kw["template"])["H"] == 0 for kw in launches) == layers
+        # Warm-up leaves no tree width or prefix length a pipeline of its own.
+        def built():
+            pipelines = {(tuple(kw["template"]), *((x.dtype, x.size < 8) for x in kw["inputs"])) for kw in launches + selected}
+            launches.clear(), selected.clear()
+            return pipelines
+        built()
+        inference.warm_tree_select(run, lm.model.layers, (3, 8))
+        warmed = built()
+        assert {dict(template).get("EMPTY") for template, *_ in warmed} == {None, False, True}
+        assert sum(key[0] == "prefix" for key in inference._QSA_INDEX_PREP_VERDICTS) == 2   # one per way MLX binds the positions
+        for width in (3, 5, 8):
+            if width != 8:
+                _qwen4_trees_settled(model, ids[1], width)
+            built()
+            for committed in ([0], [0, 1], [0]):
+                _qwen4_verified(lm, _clone(run), tokens[:width], _tree_block(QWEN4_TREES[width])[0])[1].abort()
+                inference.tree_commit(_qwen4_verified(lm, run, tokens, block)[1], run, committed)
+            seen = built()
+            assert seen and seen <= warmed
         qk, keys, ids = mx.zeros((1, 3, 5 * 128), mx.bfloat16), mx.zeros((1, 8, 128), mx.bfloat16), mx.arange(8)[None]
         assert inference._qsa_index_prep(indexer, qk, keys, ids, ids[:, :3], None, 0) is not None
         with monkeypatch.context() as patch:
