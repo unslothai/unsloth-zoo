@@ -446,10 +446,8 @@ def _env_triton_38(name):
 _PAIR_Q4_K = _env_triton_38("UNSLOTH_GGUF_Q4_K_PAIRS")
 _IQ_GROUPS = _env_triton_38("UNSLOTH_GGUF_IQ_GROUPS")
 _PAIR_Q4_K_ARCHS = frozenset(((8, 6), (12, 0)))
-# {card: {type: (x @ W^T, x @ W)}}, each the decoder for tiles of 16, 32, 64 and 128 rows: 0 the general one, 1 reads what values share
-# once per group, 2 (IQ3_XXS) also reads grid rows as words. The fastest of each on RTX 3090 (sm86), 4060 Ti and 4090 (sm89), 5060 Ti
-# (sm120) with the experts of Qwen4-35B-A3B; one that lost on either RTX 40 card is not used on sm89,
-# and neither is one that lost in a whole training step.
+# {card: {type: (x @ W^T, x @ W)}}, per tile of 16/32/64/128 rows: 0 general, 1 reads what a group shares once, 2 (IQ3_XXS) also grid rows as words.
+# Fastest on RTX 3090, 4060 Ti, 4090, 5060 Ti (Qwen4-35B-A3B experts); sm89 keeps only what won on both RTX 40 cards and in a training step.
 _IQ_DECODERS = {
     (8, 6): {
         T.IQ1_S: ((0, 1, 1, 0), (0, 0, 0, 0)),
@@ -984,7 +982,6 @@ _GROUPED_CAP_DEVICE = {
     (8, 9): {True: (96, 64, 128, 80), False: (320, 160, 112, 256)},
     (12, 0): {True: (96, 64, 96, 64), False: (224, 96, 96, 224)},
 }
-# x @ W^T of single types: above these rows, decoding first is faster than for the others.
 _GROUPED_CAP_DEVICE_FORWARD = {
     (8, 6): {T.IQ2_XXS: 32, T.IQ4_XS: 32},
     (8, 9): {T.IQ4_XS: 64},

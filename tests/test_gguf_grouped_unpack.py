@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Grouped GGUF experts: the Q4_K and i-quant tiles that read each field once give the same bits."""
 
 import pytest
 import torch
