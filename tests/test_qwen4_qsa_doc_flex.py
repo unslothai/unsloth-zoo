@@ -273,7 +273,8 @@ def test_compiled_doc_flex_attention_keeps_one_graph_across_lengths(patched, mon
 
 
 @pytest.mark.skipif(not hasattr(torch.compiler, "set_stance"), reason = "needs torch.compile stances")
-def test_doc_flex_retries_after_a_layer_major_cache_miss(patched, monkeypatch):
+@pytest.mark.parametrize("layers", [1, 3])
+def test_doc_flex_retries_after_a_layer_major_cache_miss(patched, monkeypatch, layers):
     from torch._dynamo.testing import CompileCounter
     from unsloth_zoo import block_swap_layer_major as lm, sparse_attention
 
@@ -284,7 +285,7 @@ def test_doc_flex_retries_after_a_layer_major_cache_miss(patched, monkeypatch):
     monkeypatch.setattr(sparse_attention, "_flex_eligible", lambda q, kv_len = None: q.shape[:3] == (1, 1, 1))
     counter = CompileCounter()
     monkeypatch.setattr(sparse_attention, "_FLEX", torch.compile(flex_attention.flex_attention, backend = counter))
-    model = _model(layers = 1).train()
+    model = _model(layers = layers).train()
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": True})
 
     def step(n):
@@ -313,7 +314,7 @@ def test_doc_flex_retries_after_a_layer_major_cache_miss(patched, monkeypatch):
         before = zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"]
         result, why = lm.run_layer_major(model.model.layers, calls, model = model)
         assert why is None, why
-        assert zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] == before + 2
+        assert zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] == before + 2 * layers
         assert zoo.QWEN4_QSA_DOC_FLEX_STATS["fallback"] == 0
     finally:
         torch._dynamo.reset()
