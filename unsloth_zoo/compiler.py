@@ -434,10 +434,7 @@ def model_function_source_rewrites(modeling_file, model_type):
 
 
 def calls_disable_compile_function(source, disable_compile_functions):
-    """Names from `DISABLE_COMPILE_FUNCTIONS` that `source` CALLS: a superset of the
-    `called_functions` test above, which also wants `def <name>` locally and so misses
-    imported-only helpers. `[^\\w.]` excludes attribute calls: qwen3_vl, glm4v and
-    qwen2_5_vl define a method of the same name."""
+    """Attribute calls are excluded: qwen3_vl, glm4v and qwen2_5_vl define a method of the same name."""
     return sorted(
         name
         for name in disable_compile_functions
@@ -2918,9 +2915,7 @@ pass
 
 
 def _standalone_compile_options(module):
-    """A norm compiled on its own (the last norm of a model) sums its squares in one fixed block size. Inductor would
-    time two sizes at first use, once for the graph with gradients and once without: chance decides, and a DPO policy
-    and its reference could round apart. Unsloth's _block_compile.py reads this option and fixes the size."""
+    """Inductor would time two block sizes, so a DPO policy and its reference could round apart."""
     if (
         module.endswith("Norm")
         and os.environ.get("UNSLOTH_BLOCK_FIXED_SUM_BLOCKS", "1").strip() != "0"
