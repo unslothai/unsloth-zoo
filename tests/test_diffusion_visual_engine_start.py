@@ -74,6 +74,7 @@ def _alive(pid):
         return False
 
 
+@pytest.mark.skipif(sys.version_info < (3, 10), reason = "Popen uses vfork, which skips fork hooks, since 3.10")
 def test_a_fork_hook_that_crashes_does_not_stop_the_server(parent):
     _, pid, seen, gguf = parent("hook")
     assert seen == {"argv": [gguf], "pid": pid}  # the process we hold is the server itself
