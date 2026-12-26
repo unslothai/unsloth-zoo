@@ -217,7 +217,7 @@ def _patch_causal_lm_forward_for_hidden_states(
 
 
 def patch_qwen3_moe():
-    # https://github.com/huggingface/transformers v4.57.3 models/qwen3_moe/modeling_qwen3_moe.py#L213
+    # https://github.com/huggingface/transformers/blob/v4.57.3/src/transformers/models/qwen3_moe/modeling_qwen3_moe.py#L213
 
     # unsloth.models captures get_peft_model at import: call this unconditionally, before the qwen3 check.
     patch_param_wrapper_for_moe()

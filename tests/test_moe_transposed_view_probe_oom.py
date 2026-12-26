@@ -110,6 +110,6 @@ def test_grouped_mm_native_keeps_the_view_after_one_out_of_memory(cpu_probe, mon
         fake.weight_contiguous.clear()
         torch.testing.assert_close(M._grouped_mm_native(x, weight, offs), want)
         last = fake.weight_contiguous[-1]
-    # The first call copies because the probe OOMed; later calls keep the view.
+    # The probe OOM makes the first call copy; later calls keep the view.
     assert last is False, "grouped_mm still receives a contiguous copy of the expert stack after a transient OOM"
     assert M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is True

@@ -12,6 +12,7 @@ import mmap
 import os
 import platform
 import re
+import signal
 import subprocess
 import sys
 from contextvars import ContextVar
@@ -205,7 +206,11 @@ def _run_probe(module, function):
         return f"{type(error).__name__}: {error}"
     if result.returncode == 0:
         return ""
-    lines = (result.stderr or result.stdout or "").strip().splitlines()
+    said = result.stderr or result.stdout or ""
+    # macOS kills a process when memory is short: that says nothing about the kernel. A Metal abort is another signal.
+    if result.returncode == -signal.SIGKILL or "insufficient memory" in said.lower():
+        return None
+    lines = said.strip().splitlines()
     return lines[-1] if lines else f"exit code {result.returncode}"
 
 
@@ -227,11 +232,11 @@ def kernel_probe_passed(key: str, module: str, function: str, available = None) 
                 if not isinstance(passed, bool):
                     failure = _run_probe(module, function)
                     passed = failure == ""
-                    if failure is not None:  # a timeout is retried by the next process
+                    if failure is not None:  # a check without an answer is repeated by the next process
                         _store_probe(entry, passed)
                     if not passed:
                         logger.warning("kernel %s failed its probe (%s); the native path stays in use",
-                                       key, failure or "timed out")
+                                       key, failure or "no answer: too slow or too little memory")
                 _PROBES[entry] = passed
             return _PROBES[entry]
     except Exception as error:

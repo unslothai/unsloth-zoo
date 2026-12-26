@@ -190,6 +190,7 @@ def load_allowlist() -> dict[str, dict]:
     return {key_of(entry): entry for entry in data.get("allowed", [])}
 
 
+# The hash alone would approve byte-identical calls elsewhere.
 def key_of(finding: dict) -> str:
     return f"{finding['path']}::{finding['qualname']}::{finding['hash']}"
 

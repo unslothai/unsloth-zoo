@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-import os
 import inspect
 from types import SimpleNamespace
-
-os.environ.setdefault("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
-os.environ.setdefault("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", "0")
 
 import pytest
 import torch
@@ -17,6 +13,13 @@ import unsloth_zoo.fused_losses.fused_grpo as fg
 VOCAB, HIDDEN, KEEP = 24, 6, 4
 EOS = 2          # pad == eos, also every chat turn end
 DISTINCT_PAD = 0
+
+
+@pytest.fixture(autouse = True)
+def _score_every_row(monkeypatch):
+    # Per test: set at import, these reached every later test of the process (collection imports all files first).
+    monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
+    monkeypatch.setenv("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", "0")
 
 
 class _CausalModel(torch.nn.Module):
