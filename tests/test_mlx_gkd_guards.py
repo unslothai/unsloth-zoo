@@ -72,6 +72,8 @@ class VocabTokenizer(FakeTokenizer):
     def get_vocab(self):
         return dict(self.vocab)
 
+    added_tokens_decoder = get_vocab  # a method on Mistral's
+
 
 def test_unprobed_vocabulary_difference_is_rejected():
     d = _distill()
@@ -90,10 +92,19 @@ def test_added_token_difference_is_rejected():
         d.assert_tokenizers_compatible(student, teacher, VOCAB, VOCAB)
 
 
-def test_width_matches_but_ids_differ_is_rejected():
+def test_same_vocabulary_with_other_special_tokens_only_warns(monkeypatch):
+    """As CUDA Unsloth: a student-only pad token is ignored; encodings and bos/eos/pad ids that differ warn."""
     d = _distill()
-    with pytest.raises(ValueError, match="encode text differently"):
+    with pytest.raises(ValueError, match="encodes differently"):  # with no vocabulary to compare
         d.assert_tokenizers_compatible(FakeTokenizer(0), FakeTokenizer(1), VOCAB, VOCAB)
+    student, teacher = VocabTokenizer({"a": 0, "<pad>": 1}), VocabTokenizer({"a": 0})
+    student.pad_token, student.bos_token_id, student.offset, teacher.bos_token_id = "<pad>", 0, 1, 5
+    with pytest.warns(UserWarning, match="bos_token_id student 0 vs teacher 5.*encodes differently"):
+        d.assert_tokenizers_compatible(student, teacher, VOCAB, VOCAB)
+    monkeypatch.setenv("UNSLOTH_DISTILLATION_SKIP_TOKENIZER_CHECK", "1")
+    assert d.assert_tokenizers_compatible(VocabTokenizer({"a": 0}), VocabTokenizer({"a": 1}), VOCAB, VOCAB)
+    with pytest.raises(ValueError, match="logit widths differ"):
+        d.assert_tokenizers_compatible(None, None, 1, 2)
 
 
 def test_probe_set_covers_more_than_plain_ascii():

@@ -19,6 +19,7 @@
 # Bound at import: a deferred `import mlx.core` would resolve to the tests/mlx_simulation stub once that has replaced sys.modules["mlx.core"].
 import functools
 import os
+from contextlib import nullcontext
 from typing import NamedTuple
 
 import mlx.core as mx
@@ -84,9 +85,15 @@ def _jsd_per_position(student_logits, teacher_logits, beta, temperature):
 
 
 @functools.lru_cache(maxsize = None)
-def _jsd_chunk_kernel(beta, temperature):
+def _jsd_chunk_kernel(beta, temperature, candidate_k = None):
     @mx.compile
     def chunk_value_and_grad(student_logits, teacher_logits, weights):
+        full = student_logits
+        if candidate_k:
+            # Both distributions renormalized over the teacher's top-K ids, from the gathered logits themselves.
+            ids = mx.argpartition(-teacher_logits, kth = candidate_k - 1, axis = -1)[..., :candidate_k]
+            student_logits = mx.take_along_axis(student_logits, ids, axis = -1)
+            teacher_logits = mx.take_along_axis(teacher_logits, ids, axis = -1)
         student_log_probs = nn.log_softmax(student_logits.astype(mx.float32) / temperature, axis=-1)
         teacher_log_probs = nn.log_softmax(teacher_logits.astype(mx.float32) / temperature, axis=-1)
         p = mx.exp(student_log_probs)
@@ -113,9 +120,12 @@ def _jsd_chunk_kernel(beta, temperature):
         value = (per_token.sum(axis=-1) * weights).sum()
         # Most entries times weights / temperature are below float16's smallest step (6e-8), so there _scale_grad applies
         # both in the vjp, together with the loss scale that lifts them.
-        if student_logits.dtype != mx.float16:
+        if full.dtype != mx.float16:
             grad = grad * (weights.astype(mx.float32) / temperature)[..., None]
-        return value, grad.astype(student_logits.dtype)
+        grad = grad.astype(full.dtype)
+        if candidate_k:
+            grad = mx.put_along_axis(mx.zeros_like(full), ids, grad, axis = -1)
+        return value, grad
 
     return chunk_value_and_grad
 
@@ -132,9 +142,9 @@ def _spans(chunk_size, sequence_length):
 
 
 @functools.lru_cache(maxsize = None)
-def _chunked_jsd_sum(beta, temperature, chunk_size):
+def _chunked_jsd_sum(beta, temperature, chunk_size, candidate_k = None):
     """Analytic gradient: autodiff would keep every chunk's log-probs alive."""
-    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature)
+    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature, candidate_k)
 
     @mx.custom_function
     def forward(student_logits, teacher_logits, weights):
@@ -254,8 +264,8 @@ def _project_back(grad, head, spec):
 
 
 @functools.lru_cache(maxsize = None)
-def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher):
-    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature)
+def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher, candidate_k = None):
+    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature, candidate_k)
 
     @mx.custom_function
     def forward(student_hidden, teacher_hidden, weights, student_head, teacher_head):
@@ -305,26 +315,42 @@ def generalized_jsd_loss(
     beta = 0.5,
     temperature = 1.0,
     chunk_size = DEFAULT_CHUNK_SIZE,
+    candidate_k = None,
 ):
     """MLX port of TRL's GKDTrainer.generalized_jsd_loss: beta 0 is forward KL, 1 reverse KL; mean over non -100
     positions (TRL's labels=None batchmean divides by batch size); chunk_size positions at a time (0 is unchunked);
-    teacher logits are constants."""
+    teacher logits are constants; candidate_k K compares both distributions renormalized over each position's
+    teacher top-K ids."""
     if labels is None:
         mask = mx.ones(student_logits.shape[:2])
     else:
         mask = (labels != -100)
     weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
-    loss_sum = _chunked_jsd_sum(float(beta), float(temperature), int(chunk_size or 0))
+    loss_sum = _chunked_jsd_sum(float(beta), float(temperature), int(chunk_size or 0), _candidate_k(candidate_k))
     return loss_sum(student_logits, teacher_logits, weights)[0]
+
+
+def _candidate_k(candidate_k, vocab_size = None):
+    if candidate_k is None:
+        return None
+    if isinstance(candidate_k, bool) or not float(candidate_k).is_integer() or int(candidate_k) < 1:
+        raise ValueError(f"Unsloth: gkd_candidate_k must be a positive integer or None, got {candidate_k!r}.")
+    count = int(candidate_k)
+    return count if vocab_size is None else min(count, vocab_size)
 
 
 def _is_chunked(chunk_size, sequence_length):
     return chunk_size is not None and 0 < chunk_size < sequence_length
 
 
+SKIP_TOKENIZER_CHECK = "UNSLOTH_DISTILLATION_SKIP_TOKENIZER_CHECK"
+
+
 def assert_tokenizers_compatible(student_tokenizer, teacher_tokenizer,
                                  student_vocab_size = None, teacher_vocab_size = None):
-    """Raise unless vocab widths match and both tokenizers encode the probes identically: equal widths alone still permit misaligned targets."""
+    """Raise unless logit widths and token ids match, as CUDA Unsloth checks; other differences warn. The skip env keeps widths."""
+    import warnings
+
     if (student_vocab_size is not None and teacher_vocab_size is not None
             and student_vocab_size != teacher_vocab_size):
         raise ValueError(
@@ -334,8 +360,9 @@ def assert_tokenizers_compatible(student_tokenizer, teacher_tokenizer,
             "remapping, which is not implemented. Pick a teacher from the "
             "student's family (e.g. Qwen2.5-3B for a Qwen2.5/Qwen3 student)."
         )
+    if os.environ.get(SKIP_TOKENIZER_CHECK, "0").strip().lower() in ("1", "true", "yes", "on"):
+        return True
     if student_tokenizer is None or teacher_tokenizer is None:
-        import warnings
         warnings.warn(
             "Unsloth: GKD could not compare the student and teacher tokenizers "
             "(no tokenizer given); only the logit widths were checked. Token ids "
@@ -345,32 +372,43 @@ def assert_tokenizers_compatible(student_tokenizer, teacher_tokenizer,
         )
         return True
 
-    _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer)
+    compared = _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer)
+    notes = list(compared or ())
+    for role in ("bos", "eos", "pad"):
+        student_id = getattr(student_tokenizer, f"{role}_token_id", None)
+        teacher_id = getattr(teacher_tokenizer, f"{role}_token_id", None)
+        if student_id is not None and teacher_id is not None and student_id != teacher_id:
+            notes.append(f"{role}_token_id student {student_id} vs teacher {teacher_id}")
     for probe in TOKENIZER_PROBES:
-        student_ids = student_tokenizer.encode(probe)
-        teacher_ids = teacher_tokenizer.encode(probe)
-        if list(student_ids) != list(teacher_ids):
-            raise ValueError(
-                "Unsloth: GKD needs the teacher and student to share a tokenizer. "
-                "Their logit widths match but they encode text differently, so the "
-                "teacher's distribution would not line up with the student's "
-                f"tokens. First disagreement on {probe!r}: student produced "
-                f"{len(student_ids)} ids, teacher produced {len(teacher_ids)}. "
-                "Training would silently optimise against misaligned targets."
-            )
+        if list(student_tokenizer.encode(probe)) != list(teacher_tokenizer.encode(probe)):
+            if compared is None:
+                raise ValueError(
+                    f"Unsloth: GKD needs the teacher and student to share a tokenizer, but {probe!r} encodes differently. "
+                    f"Set {SKIP_TOKENIZER_CHECK}=1 to skip this check.")
+            notes.append(f"{probe!r} encodes differently")
+            break
+    if notes:
+        warnings.warn(
+            "Unsloth: the distillation teacher's tokenizer shares the student's vocabulary but differs in "
+            f"{'; '.join(notes)}. Each token id still means the same token to both models.",
+            UserWarning,
+            stacklevel = 2,
+        )
     return True
 
 
 def _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer):
-    """Every token must map to the same id: the divergence compares every vocab column, so even an added token absent
-    from the data (Qwen3's <think> vs a Qwen2.5 teacher) moves targets; tokenizers without get_vocab skip this."""
+    """Every token but a student-only pad must map to the same id (Qwen3's <think> vs a Qwen2.5 teacher moves targets);
+    returns notes on added-token registrations that differ, None when a vocabulary cannot be read."""
     try:
         student_vocab = student_tokenizer.get_vocab()
         teacher_vocab = teacher_tokenizer.get_vocab()
-    except Exception:
-        return
+    except Exception:  # noqa: BLE001 - a tokenizer without a vocabulary: only its encodings can be compared
+        return None
+    pad = getattr(student_tokenizer, "pad_token", None)
+    ignore = {pad} if isinstance(pad, str) and pad not in teacher_vocab else set()
     differing = sorted(
-        token for token in student_vocab.keys() | teacher_vocab.keys()
+        token for token in (student_vocab.keys() | teacher_vocab.keys()) - ignore
         if student_vocab.get(token) != teacher_vocab.get(token)
     )
     if differing:
@@ -378,8 +416,15 @@ def _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer):
             "Unsloth: GKD needs the teacher and student to share a tokenizer, but "
             f"{len(differing)} tokens map to different ids (e.g. {differing[:5]!r}). "
             "The divergence compares every vocabulary column, so the student "
-            "would be trained toward the teacher's probability for other tokens."
+            f"would be trained toward the teacher's probability for other tokens. Set {SKIP_TOKENIZER_CHECK}=1 to skip "
+            "this check."
         )
+    added = [getattr(tokenizer, "added_tokens_decoder", None) for tokenizer in (student_tokenizer, teacher_tokenizer)]
+    added = [found if isinstance(found, dict) else {} for found in added]  # a method on Mistral's tokenizers
+    shown = lambda token: getattr(token, "content", token)  # noqa: E731
+    differ = sorted(i for i in added[0].keys() | added[1].keys()
+                    if shown(added[0].get(i)) != shown(added[1].get(i)) and shown(added[0].get(i)) not in ignore)
+    return [f"added tokens at ids {differ[:5]}"] if differ else []
 
 
 def estimate_distillation_peak_bytes(batch_size, sequence_length, vocab_size,
@@ -470,6 +515,38 @@ def validate_gkd_config(gkd_beta, gkd_temperature, gkd_lmbda):
     return True
 
 
+ADAPTER_OFF_TEACHER = "base"
+
+
+def is_adapter_off_teacher(name):
+    """True for ``"base"``, the student's own base weights with its adapters off (a local folder named base is ``"./base"``)."""
+    return isinstance(name, str) and name.strip().lower() == ADAPTER_OFF_TEACHER
+
+
+def adapter_off_teacher(model, neftune=(), who="GKD"):
+    """The student with its LoRA adapters (and NEFTune) off, as a ``ReferencePolicy`` to score the teacher under."""
+    import warnings
+
+    from .preference import build_reference_policy
+    from .utils import iter_mlx_lora_modules
+
+    if next(iter(iter_mlx_lora_modules(model)), None) is None:
+        raise ValueError(
+            f"Unsloth: the {who} teacher 'base' is the student's base model with its LoRA adapters off, "
+            "but this model has no adapters. Load the student with LoRA, or pass a separate teacher."
+        )
+    try:
+        with warnings.catch_warnings():
+            # A loaded adapter's delta is exactly what the base teacher leaves out.
+            warnings.filterwarnings("ignore", message=r".*already carries a delta.*")
+            policy, _ = build_reference_policy(
+                model, reference_free=False, resume_provenance=None, neftune=neftune, objective_name=who,
+            )
+    except ValueError as error:
+        raise ValueError(f"Unsloth: the {who} teacher 'base' cannot recover the base model. {error}") from error
+    return policy
+
+
 def load_teacher(model_name_or_path):
     """Load a teacher in eval mode (mlx_lm.load already sets it; explicit so dropout-bearing teachers stay deterministic) and freeze it."""
     from mlx.utils import tree_flatten
@@ -502,11 +579,13 @@ def load_teacher(model_name_or_path):
 
 
 def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
-                      resident_bytes, system_bytes, student_model = None):
+                      resident_bytes, system_bytes, student_model = None, teacher_policy = None):
+    """``teacher_policy``: score the teacher as the student under it (the adapter-off base); ``teacher_model`` is then unused."""
     beta = float(getattr(args, "gkd_beta", 0.5))
     temperature = float(getattr(args, "gkd_temperature", 1.0))
     chunk_size = int(getattr(args, "gkd_chunk_size", DEFAULT_CHUNK_SIZE))
     validate_gkd_config(beta, temperature, getattr(args, "gkd_lmbda", 0.0))
+    candidate_k = _candidate_k(getattr(args, "gkd_candidate_k", None), vocab_size)
 
     # <= max_seq_length - 1 positions; a one-chunk batch runs unchunked: budget the costlier.
     sequence_length = max(1, int(getattr(args, "max_seq_length", 512)) - 1)
@@ -525,9 +604,13 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
 
     hidden_route = None
     if student_model is not None:
-        student_spec, teacher_spec = _gkd_head_spec(student_model), _gkd_head_spec(teacher_model)
+        student_spec = _gkd_head_spec(student_model)
+        teacher_spec = student_spec if teacher_policy is not None else _gkd_head_spec(teacher_model)
         if student_spec is not None and teacher_spec is not None:
             hidden_route = (student_spec, teacher_spec._replace(trainable = False))
+
+    def teacher_of(model):
+        return teacher_policy.activate(model) if teacher_policy is not None else nullcontext(teacher_model)
 
     def loss_fn(model, batch, lengths, labels=None):
         # Same positions as make_baseline_loss_fn: lengths window AND labels != -100.
@@ -538,19 +621,21 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
             mask = mx.logical_and(mask, _normalize_cce_label_dtype(labels[:, 1:]) != -100)
         if hidden_route is not None:
             weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
+            with teacher_of(model) as teacher:
+                teacher_hidden, teacher_head = _head_inputs(teacher, hidden_route[1], inputs)
             student_hidden, student_head = _head_inputs(model, hidden_route[0], inputs)
-            teacher_hidden, teacher_head = _head_inputs(teacher_model, hidden_route[1], inputs)
             teacher_hidden = mx.stop_gradient(teacher_hidden)
             teacher_head = tuple(mx.stop_gradient(a) for a in teacher_head)
-            loss_sum = _hidden_chunked_jsd_sum(beta, temperature, chunk_size, *hidden_route)
+            loss_sum = _hidden_chunked_jsd_sum(beta, temperature, chunk_size, *hidden_route, candidate_k)
             loss = loss_sum(student_hidden, teacher_hidden, weights, student_head, teacher_head)[0]
             return loss, mask.sum()
         shifted_labels = mx.where(mask, mx.zeros_like(inputs), mx.full(inputs.shape, -100))
+        with teacher_of(model) as teacher:
+            teacher_logits = mx.stop_gradient(_model_logits(teacher(inputs)))
         student_logits = _model_logits(model(inputs))
-        teacher_logits = mx.stop_gradient(_model_logits(teacher_model(inputs)))
         loss = generalized_jsd_loss(
             student_logits, teacher_logits, shifted_labels,
-            beta = beta, temperature = temperature, chunk_size = chunk_size,
+            beta = beta, temperature = temperature, chunk_size = chunk_size, candidate_k = candidate_k,
         )
         return loss, mask.sum()
 
