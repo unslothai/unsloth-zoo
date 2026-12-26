@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""vLLM's own LoRA: an update under half a step of a layer's output still reaches it on average."""
-
 import importlib
 import importlib.util
 import inspect
@@ -40,7 +38,6 @@ def _lora_expand(*args):
 
 @pytest.fixture
 def add(monkeypatch):
-    """The module, as vLLM's worker processes load it, with nothing installed."""
     path = ROOT / "unsloth_zoo_downloads" / "vllm_lora_add.py"
     spec = importlib.util.spec_from_file_location("_vllm_lora_add_under_test", path)
     module = importlib.util.module_from_spec(spec)
@@ -52,7 +49,6 @@ def add(monkeypatch):
 
 @pytest.fixture
 def op(tmp_path, monkeypatch, add):
-    """A module with vLLM's structure, kernels that only say who ran, and the text `with_text` for the addition."""
     calls = []
 
     class Jit:
@@ -118,7 +114,7 @@ def test_a_failed_launch_goes_to_vllms_kernel(add, op, capsys):
     (1, 1, 16, (16, 16, 4)), (64, 1, 8, (16, 16, 4)), (65, 1, 16, (32, 16, 4)), (16, 3, 16, (16, 16, 4)),
     (32, 2, 32, (32, 16, 4)), (64, 2, 16, (64, 16, 2)), (4096, 3, 32, (64, 16, 2)),
     (1, 1, 64, (16, 32, 4)), (2048, 1, 64, (32, 32, 4)), (1, 2, 64, (16, 32, 4)), (256, 2, 64, (64, 16, 2)),
-    (64, 3, 32, None), (32, 3, 64, None),  # vLLM's is as fast
+    (64, 3, 32, None), (32, 3, 64, None),
 ])
 def test_the_tile_fits_the_rows(add, monkeypatch, rows, slices, rank, tile):
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation = True: True)
@@ -127,7 +123,7 @@ def test_the_tile_fits_the_rows(add, monkeypatch, rows, slices, rank, tile):
 
     def configs(op_type, max_loras, batch, hidden_size, rank, num_slices, add_inputs = None):
         asked.append(op_type)
-        warps = 8 if max_loras == 9 else 4  # a tile that somebody tuned
+        warps = 8 if max_loras == 9 else 4
         return dict(block_m = 64, block_n = 64, block_k = 32, num_warps = warps, num_ctas = 1, num_stages = 2)
 
     def ask(op_type = "expand", max_loras = 2):
@@ -160,7 +156,7 @@ def test_vllm_finds_the_plugin_and_children_inherit_it(add, op, monkeypatch):
     op()
     monkeypatch.setenv(add._INHERITED, "0")
     add.install()
-    assert os.environ[add._INHERITED] == "0"  # a user's choice stays
+    assert os.environ[add._INHERITED] == "0"
     monkeypatch.delenv(add._INHERITED)
     add.install()
     assert os.environ[add._INHERITED] == "1"
@@ -178,11 +174,11 @@ def test_the_switch_is_the_one_of_the_merges(add, monkeypatch, mode):
 
 @pytest.mark.parametrize("dtype, experts, fused, dual, dense, installed, keeps", [
     (BF16, False, True, False, None, True, True),
-    (BF16, True, True, False, None, True, False),   # fused experts have a LoRA kernel of their own
+    (BF16, True, True, False, None, True, False),
     (BF16, True, False, False, None, True, True),
     (torch.float16, False, False, False, None, True, False),
-    (BF16, False, False, True, None, True, False),  # two streams: vLLM adds the finished term itself
-    (BF16, False, False, False, "1", True, False),  # torch's matmul in place of the kernel
+    (BF16, False, False, True, None, True, False),
+    (BF16, False, False, False, "1", True, False),
     (BF16, False, False, False, None, False, False),
 ])
 def test_when_the_trainer_may_keep_the_whole_lora(monkeypatch, dtype, experts, fused, dual, dense, installed, keeps):
@@ -210,7 +206,6 @@ def test_the_installed_vllm_has_the_text_that_is_replaced(add):
 
 
 def _reference(out, term):
-    """The kernel's addition in torch."""
     word = 0xFFFFFFFF
     bits = lambda t: t.float().view(torch.int32).to(torch.int64) & word
     columns = torch.arange(1, out.shape[1] + 1, device = out.device)[None]
@@ -227,12 +222,11 @@ def test_a_small_update_arrives_on_average(size):
     term = (torch.randn(512, 384, generator = g) * size).to(BF16)
     new = _reference(out, term)
     moved, want = (new.float() - out.float()).double(), term.double()
-    # The noise of one rounding step per value, averaged over all of them.
-    noise = ((new.float() - out.float() - term.float()).double() * want).square().sum().sqrt()
+    noise =((new.float() - out.float() - term.float()).double() * want).square().sum().sqrt()
     assert ((moved * want).sum() - want.square().sum()).abs() < 5 * noise
     exact = out.float() + term.float()
     assert ((new.float() - exact).abs() <= torch.maximum(out.float().abs(), exact.abs()) * 2.0 ** -7).all()
-    if size == 1e-4:  # vLLM's own order
+    if size == 1e-4:
         assert (((out + term).float() - out.float()).double() * want).sum() < 0.1 * want.square().sum()
 
 
@@ -315,8 +309,7 @@ def test_vllms_kernel_with_several_loras(add, monkeypatch, widths, rows, adapter
     slots, total = 4, sum(widths)
     B = [(rand(slots, n, rank) * 1e-3).to(BF16) for n in widths]
     x = rand(len(widths), rows, rank) * 0.1
-    # One row in seven has no LoRA; the others are dealt to the adapters.
-    mapping = torch.arange(rows, device = "cuda") % adapters
+    mapping =torch.arange(rows, device = "cuda") % adapters
     mapping[3::7] = -1
     ids = torch.unique(mapping)
     pad = lambda t, fill: torch.cat([t, t.new_full((slots + 1 - len(t),), fill)])
