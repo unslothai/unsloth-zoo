@@ -61,6 +61,14 @@ def test_a_call_in_a_row_that_was_left_out_does_not_count(make):
     assert standardize_data_formats(make(25).select(kept + [25]))[-1]["conversations"][1]["tool_calls"]
 
 
+def test_a_call_that_was_left_out_does_not_allow_tool_roles():
+    rows = _openai(25).to_list()
+    rows[0]["conversations"][1]["role"] = "tool"
+    dataset = Dataset.from_list(rows, features = OPENAI).select([i for i in range(30) if i != 25])
+    with pytest.raises(TypeError, match = "not in aliases"):
+        standardize_data_formats(dataset)
+
+
 def test_null_turns_and_formatted_datasets_keep_the_row_by_row_answer(scans):
     rows = _openai().to_list()
     rows[20]["conversations"][0] = None
