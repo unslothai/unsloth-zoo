@@ -432,7 +432,7 @@ class OffloadedExperts:
     def _copy(self, dst, to, src, at):
         device = dst[0].device
         pair = torch.from_numpy(self.np.stack((to, at))).to(device, non_blocking = True)
-        # Cache and scratch are disjoint. Each destination occurs once, even when the slot and expert ids match.
+        # Cache and scratch never alias and destination rows are unique, so the parallel copy has no races.
         if _expert_copy_enabled(pair) and all(d.dtype == torch.int64 for d in dst):
             with torch.cuda.device_of(pair):
                 if not torch.cuda.is_current_stream_capturing() and _expert_copy_ready(device):
