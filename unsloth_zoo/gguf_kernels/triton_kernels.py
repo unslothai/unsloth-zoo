@@ -6,6 +6,7 @@
 import triton
 import triton.language as tl
 
+from ..mxfp4_gemm import _mxfp4_scale_factors
 from .formats import GGMLType as _T, TABLE_OFFSETS as _OFF
 
 __all__ = ["dequantize_experts_kernel", "dequantize_kernel", "gemv_grouped_kernel", "gemv_kernel", "gemv_rows_kernel", "mm_kernel"]
@@ -459,6 +460,30 @@ def _iq3_s_groups(b, m, tab):
 
 
 @triton.jit
+def _mxfp4_groups(b, m, NB: tl.constexpr, MODE: tl.constexpr):  # NB: blocks per tile; MODE as below
+    """One MXFP4 block per group, each byte read once for its two values. MODE: 1 computes in fp32, 2 sets bf16 bits."""
+    R: tl.constexpr = b.shape[0]
+    q = tl.load(b + 1 + tl.arange(0, 16)[None, None, None, :], mask = m, other = 0).to(tl.int32)
+    e = tl.load(b, mask = m, other = 0).to(tl.int32)
+    if MODE == 1:
+        d = _bits2f(tl.where(e < 2, 0x00200000 << e, (e - 1) << 23))
+        lo = _mxfp4_f32(q & 15) * d
+        hi = _mxfp4_f32(q >> 4) * d
+    else:
+        f1, f2 = _mxfp4_scale_factors(e)
+        lo = (((q & 0x07) << 6) | ((q & 0x08) << 12)).to(tl.uint16).to(tl.bfloat16, bitcast = True) * f1 * f2
+        hi = (((q & 0x70) << 2) | ((q & 0x80) << 8)).to(tl.uint16).to(tl.bfloat16, bitcast = True) * f1 * f2
+    return tl.reshape(tl.permute(tl.join(lo, hi), (0, 1, 2, 4, 3)), (R, NB, 1, 32))
+
+
+@triton.jit
+def _mxfp4_f32(q):
+    # 2 * |value| of code n is nibble n of the constant.
+    mag = (tl.full(q.shape, 0xC8643210, tl.uint32) >> ((q & 7) * 4).to(tl.uint32)) & 15
+    return _signed(mag.to(tl.int32).to(tl.float32), q & 8)
+
+
+@triton.jit
 def _tile3(
     P, rows, blk0, rmask, row_bytes, nblk, tab,
     TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
@@ -475,20 +500,23 @@ def _tile3(
     blk = blk0 + tl.arange(0, NB)
     b = P + rows.to(tl.int64)[:, None, None, None] * row_bytes + (blk * BS)[None, :, None, None]
     m = rmask[:, None, None, None] & (blk < nblk)[None, :, None, None]
-    if IQ_GROUPS:
+    if IQ_GROUPS and TYPE == _MXFP4:
+        return _mxfp4_groups(b, m, NB, IQ_GROUPS)
+    elif IQ_GROUPS:
         if TYPE == _IQ1_S or TYPE == _IQ1_M:
             return _iq1_groups(b, m, tab, TYPE)
         elif TYPE == _IQ3_S:
             return _iq3_s_groups(b, m, tab)
         else:
             return _iq_groups(b, m, tab, TYPE, IQ_GROUPS == 2, G, W)
-    if G > 1:
-        jh = (tl.arange(0, G) * W)[None, None, :, None]
-        j = jh + tl.arange(0, W)[None, None, None, :]
     else:
-        j = tl.arange(0, W)[None, None, None, :]
-        jh = j
-    return _decode(b, j, jh, m, tab, TYPE, PAIR_Q4_K)
+        if G > 1:
+            jh = (tl.arange(0, G) * W)[None, None, :, None]
+            j = jh + tl.arange(0, W)[None, None, None, :]
+        else:
+            j = tl.arange(0, W)[None, None, None, :]
+            jh = j
+        return _decode(b, j, jh, m, tab, TYPE, PAIR_Q4_K)
 
 
 @triton.jit
