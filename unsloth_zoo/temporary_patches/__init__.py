@@ -73,6 +73,7 @@ from .inductor_nonowning_inplace import *
 from unsloth_zoo.inductor_thread_compile import patch_inductor_threaded_kernels
 from unsloth_zoo.inductor_partition_outputs import patch_inductor_partition_outputs
 from .remote_code_vlm import *
+from .sliding_cache import *
 from .vl_video_rope_index import *
 # Eager fallback for backward in checkpointing; imported by name as utils exports extra names.
 from .utils import (

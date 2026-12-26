@@ -449,6 +449,11 @@ if not _SKIP_GPU_INIT:
         DEVICE_COUNT,
         ALLOW_PREQUANTIZED_MODELS,
     )
+
+    # RTX Spark and DGX Spark: bf16 products of a few rows (batch decode) are wrong with cuBLASLt before 13.11.
+    from unsloth_zoo_downloads.biased_linear import register_reduction as _register_reduction
+    _register_reduction()
+    del _register_reduction
     IS_HIP_RUNTIME = (DEVICE_TYPE == "hip") or bool(is_hip())
     _IS_CPU_BACKEND = DEVICE_TYPE == "cpu"
 
