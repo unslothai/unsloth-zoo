@@ -821,10 +821,11 @@ def test_lora_pad_checks_both_gemms(monkeypatch):
 
 
 @pytest.mark.parametrize("platform", ["linux", "win32"])
-@pytest.mark.parametrize("cap", [(11, 5), (9, 4), (11, 0), (12, 0)])
+@pytest.mark.parametrize("cap", [(11, 5), (9, 4), (11, 0), (12, 0), (12, 1)])
 @pytest.mark.parametrize("kind", ["lora", "many", "mid", "few", "dw", "dw_few"])
 def test_gate_table_rocm(monkeypatch, platform, cap, kind):
-    """ROCm: auto routes only gfx1151 (11, 5) LoRA and many-expert base GEMMs (<= 64 rows/expert) on Linux to Triton;
+    """ROCm on Linux: auto routes LoRA GEMMs on gfx1151 (11, 5) and every gfx12 card to Triton, many-expert base GEMMs
+    (<= 64 rows/expert) on gfx1151 only;
     forcing it on works on any arch and OS, and UNSLOTH_MOE_GROUPED_TRITON=0 / UNSLOTH_DISABLE_MOE_TRITON=1 keep every
     GEMM on torch._grouped_mm."""
     if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None:
@@ -832,8 +833,11 @@ def test_gate_table_rocm(monkeypatch, platform, cap, kind):
     monkeypatch.setattr(MU, "is_rocm_torch", lambda *a, **k: True)
     monkeypatch.setattr(MU.sys, "platform", platform)
     _mock_cap(cap)
-    gfx1151_linux = cap == (11, 5) and platform == "linux"
-    auto = (-1 if kind == "lora" else 64 if kind == "many" else 0) if gfx1151_linux else 0
+    auto = 0
+    if platform == "linux" and kind == "lora" and (cap == (11, 5) or cap[0] == 12):
+        auto = -1
+    elif platform == "linux" and kind == "many" and cap == (11, 5):
+        auto = 64
     assert MU._triton_grouped_mm_max_rows(0, kind) == auto
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
     assert MU._triton_grouped_mm_max_rows(0, kind) == -1
@@ -842,6 +846,22 @@ def test_gate_table_rocm(monkeypatch, platform, cap, kind):
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "auto")
     monkeypatch.setenv("UNSLOTH_DISABLE_MOE_TRITON", "1")
     assert MU._triton_grouped_mm_max_rows(0, kind) == 0
+
+
+def test_the_rocm_gfx12_row_leaves_nvidia_alone(monkeypatch):
+    # RTX PRO 6000 and RTX 50 report (12, 0) as an RX 9000 does, and (12, 1) has its own row: both keep NVIDIA's table.
+    if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None:
+        pytest.skip("gate is off without Triton / custom_op")
+    monkeypatch.setattr(MU, "is_rocm_torch", lambda *a, **k: False)
+    monkeypatch.delenv("UNSLOTH_MOE_GROUPED_TRITON", raising = False)
+    monkeypatch.delenv("UNSLOTH_DISABLE_MOE_TRITON", raising = False)
+    monkeypatch.delenv("UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS", raising = False)
+    for cap in ((12, 0), (12, 1), (12, 7), (8, 9)):
+        MU._TRITON_GROUPED_MM_POLICY.clear()
+        _mock_cap(cap)
+        for kind in ("lora", "many", "mid", "few", "dw", "dw_few"):
+            want = MU._TRITON_GROUPED_MM_AUTO_ROWS.get(cap, {}).get(kind, 0)
+            assert MU._triton_grouped_mm_max_rows(0, kind) == want
 
 
 @pytest.mark.parametrize("mode, flash_next, e128", [("auto", True, False), ("1", True, True), ("0", False, False)])

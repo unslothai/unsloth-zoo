@@ -746,10 +746,13 @@ _TRITON_GROUPED_MM_LARGE_EXPERT = 24 << 20
 # Linux gfx1151 "many" base GEMMs up to 64 rows/expert on Triton: 21% faster step on Qwen3.8-Flash-Next UD-IQ1_S GGUF
 # LoRA (E 512, ~40 rows/expert), same losses. At E 128 / 256 rows/expert the loop wins (Triton fwd 0.66-0.75x), hence
 # the cap. Other base classes and ROCm archs keep the loop. =1 forces Triton anywhere, =0 keeps torch.
+# RX 9000 and AI PRO R9700 cards (every gfx12, so a key of the major alone), LoRA only. Whole SFT step on an R9700, UD-Q4_K_XL
+# GGUF, r16: Gemma 4 26B 1.35 to 0.70 s, Qwen4 35B-A3B 4.6 to 2.4-2.8 s. The loop is about 49k and 169k matmuls per step there.
 # ROCm auto also needs a K-major base weight (HF's [E, out, in] stack seen as [E, K, N]): gfx1151 bf16 Triton over the
 # loop was 0.83-2.5x there, 0.11-0.58x on an N-major stack, which a backward dX reads, so the op itself checks too.
 _TRITON_GROUPED_MM_AUTO_ROWS_ROCM = {
     (11, 5): {"lora": -1, "many": 64, "mid": 0, "few": 0, "dw": 0, "dw_few": 0},
+    (12,): {"lora": -1, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0},
 }
 _TRITON_GROUPED_MM_CAPABILITY = {}
 _TRITON_GROUPED_MM_POLICY = {}
@@ -809,7 +812,7 @@ def _triton_grouped_mm_policy(index, kind, mode, disabled, override, standin = F
             table = {} if sys.platform == "win32" else _TRITON_GROUPED_MM_AUTO_ROWS_ROCM
         else:
             table = _TRITON_GROUPED_MM_AUTO_ROWS
-        limit = table.get(cap, {}).get(kind, 0)
+        limit = (table.get(cap) or table.get(cap[:1]) or {}).get(kind, 0)
     if limit != 0 and override:
         try:
             limit = int(override)
