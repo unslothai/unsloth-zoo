@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Disk tier layers read in place from the checkpoint's safetensors files instead of a spill copy.
-CPU tests cover the byte matching and the region reads; GPU tests train through it bitwise against the spill path
-and check that no layer bytes were written to disk."""
 
 import copy
 import importlib.util
@@ -41,7 +24,7 @@ _mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_mod)
 _disk = _mod._disk()
 BlockSwap = _mod.BlockSwap
-# The disk tier's codec (on by default): standalone, block_swap gets the copy loaded here.
+# block_swap gets the standalone codec copy loaded here.
 _cspec = importlib.util.spec_from_file_location(
     "block_swap_codec_inplace_under_test", os.path.join(_HERE, "unsloth_zoo", "block_swap_codec.py"))
 _cmod = importlib.util.module_from_spec(_cspec)
@@ -71,15 +54,12 @@ def _save(folder, tensors, name = "model.safetensors"):
 
 
 class _Named(nn.Module):
-    """A model whose checkpoint is `folder` (what from_pretrained records as name_or_path)."""
 
     def __init__(self, layers, folder):
         super().__init__()
         self.layers = layers
         self.name_or_path = folder
 
-
-# CPU -------------------------------------------------------------------------------------------------------------
 
 @_linux
 def test_match_finds_whole_stacked_and_partial_tensors(tmp_path):
@@ -96,16 +76,13 @@ def test_match_finds_whole_stacked_and_partial_tensors(tmp_path):
     def flat(t):
         return t.contiguous().reshape(-1).view(torch.uint8)
 
-    # One tensor, any dtype.
     ext = index.match(flat(bf))
     assert ext is not None and len(ext) == 1 and ext[0][2] == bf.nbytes
-    # Experts stacked the way a loader restacks them (cat(w1_e, w3_e) per expert): several file ranges.
+    # Experts restacked as a loader does, cat(w1_e, w3_e), span several file ranges.
     stacked = torch.stack([torch.cat([w1[i], w3[i]]) for i in range(3)])
     ext = index.match(flat(stacked))
     assert ext is not None and sum(n for _, _, n, _ in ext) == stacked.nbytes
-    # A leading part of one tensor.
     assert index.match(flat(w1[1])[:1000]) is not None
-    # Transformed bytes are not in the file.
     assert index.match(flat(bf.float())) is None
     assert index.match(flat(w1[0].t())) is None
 
@@ -126,7 +103,6 @@ def test_region_reads_mapped_bytes_zero_holes_and_redirects_writes(tmp_path, mon
     layout = [0, 8192, 12288]
     region = _disk.inplace_region(index, [pa, pb, pc], layout, 16384)
     assert isinstance(region, _disk.CheckpointRegion)
-    # a and b come from the checkpoint; c (not in it) went to the spill file.
     assert region.ckpt_bytes == a.nbytes + b.nbytes
     assert region.written == _disk._round_up(pc.nbytes) and _disk.live_spill() is not None
     out = torch.full((16384,), 7, dtype = torch.uint8)
@@ -139,7 +115,6 @@ def test_region_reads_mapped_bytes_zero_holes_and_redirects_writes(tmp_path, mon
     piece = torch.empty(4321, dtype = torch.uint8)
     region.read(3333, piece)
     assert torch.equal(piece, out[3333:3333 + 4321])
-    # A write over mapped bytes lands in the spill file; the checkpoint file is untouched.
     before = open(index.files[0].path, "rb").read()
     new = torch.randint(0, 255, (100,), dtype = torch.uint8)
     region.write_region([(new, 0)], new.numel(), at = 40)
@@ -179,12 +154,9 @@ def test_nothing_in_the_checkpoint_or_switched_off_means_the_usual_spill(tmp_pat
     assert _disk.inplace_region(index, [p], [0], p.nbytes) is None
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", "0")
     assert _disk.checkpoint_index(model) is None
-    # No checkpoint recorded on the model: no index.
     monkeypatch.delenv("UNSLOTH_OFFLOAD_DISK_INPLACE")
     assert _disk.checkpoint_index(_Named(nn.ModuleList(), str(tmp_path / "missing"))) is None
 
-
-# GPU -------------------------------------------------------------------------------------------------------------
 
 class _Layer(nn.Module):
     def __init__(self, w, quant = False):
@@ -214,7 +186,6 @@ def _stack(n = 10, w = 256, quant = False, seed = 0):
 
 
 def _checkpoint(layers, folder):
-    """The frozen weights as a checkpoint would hold them, split over two shards like a real upload."""
     frozen = {n: p.data for n, p in layers.named_parameters() if not p.requires_grad}
     names = sorted(frozen)
     _save(folder, {n: frozen[n] for n in names[:len(names) // 2]}, "model-00001-of-00002.safetensors")
@@ -286,10 +257,9 @@ def test_install_time_disk_layers_read_in_place_train_like_the_spill(monkeypatch
     st = sw.stats()
     assert st["disk_layers"] == 7, st
     if compress == "1":
-        # bf16 blocks keep the codec (fewer bytes read per step): encoded into the spill file.
+        # bf16 blocks keep the codec, so they are encoded into the spill file.
         assert any(b.compressed() for b in sw.blocks if b.disk is not None), st
     else:
-        # Every disk layer's bytes come from the checkpoint files: nothing written.
         assert st["disk_inplace_bytes"] >= 7 * 256 * 256 * 2 and st["disk_spill_written"] == 0, st
         assert _disk.live_spill() is None, "no spill file should exist"
     out = _train(layers)
@@ -304,7 +274,6 @@ def test_install_time_disk_layers_read_in_place_train_like_the_spill(monkeypatch
 
 @_cuda
 def test_load_time_spill_reads_in_place_and_trains_like_the_spill(monkeypatch, tmp_path):
-    """The from_pretrained path: _HostLoad finds the layer bytes in the checkpoint and writes only the small tail."""
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_COMPRESS", "0")
     base = _stack()
     folder = str(tmp_path / "ck")
@@ -339,14 +308,13 @@ def test_load_time_spill_reads_in_place_and_trains_like_the_spill(monkeypatch, t
     n1, st1, out = run(True)
     assert n0 == n1
     assert st0["disk_inplace_bytes"] == 0 and st0["disk_spill_written"] >= n0 * per, st0
-    # Only the norms (kept in RAM at load, one 4 KiB tail page per layer) were written.
+    # Only the norms are written, one 4 KiB tail page per layer.
     assert st1["disk_inplace_bytes"] >= n1 * 256 * 256 * 2 and st1["disk_spill_written"] <= n1 * 4096, st1
     _equal(spill_out, out)
 
 
 @_cuda
 def test_prequantized_4bit_layers_read_in_place(monkeypatch, tmp_path):
-    """Packed 4-bit bytes as saved are what the layer holds: served from the checkpoint, quant state on the card."""
     pytest.importorskip("bitsandbytes")
     base = _stack(quant = True)
     folder = str(tmp_path / "ck")
@@ -370,8 +338,6 @@ def test_prequantized_4bit_layers_read_in_place(monkeypatch, tmp_path):
 
 @_cuda
 def test_load_time_in_place_layers_stay_raw_when_the_spill_has_no_room_to_encode(monkeypatch, tmp_path):
-    """Disk compression on (the default): a layer read in place whose encoding has no spill room stays raw, read
-    from the checkpoint, instead of failing the install."""
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_COMPRESS", "1")
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", "1")
     base = _stack()
@@ -433,7 +399,7 @@ def test_direct_reads_span_the_bounce_buffer_at_odd_offsets(tmp_path, monkeypatc
 @_linux
 @pytest.mark.parametrize("off, n", [(9000, 3000), (0, 12_000), (4096, 8192), (9999, 2)])
 def test_direct_read_past_the_end_of_a_truncated_file_raises(tmp_path, monkeypatch, off, n):
-    # Truncated shard: the header promises bytes the file lacks; must raise, not return stale bounce bytes.
+    # A truncated shard must raise, not return stale bounce-buffer bytes.
     monkeypatch.setattr(_disk, "_BOUNCE_BYTES", 16384)
     monkeypatch.setattr(_disk, "_BOUNCE", __import__("threading").local())
     path = tmp_path / "trunc.bin"
@@ -455,8 +421,7 @@ def test_direct_read_past_the_end_of_a_truncated_file_raises(tmp_path, monkeypat
 
 @_cuda
 def test_default_spills_where_the_disk_has_room_and_reads_in_place_when_it_is_short(monkeypatch, tmp_path):
-    """UNSLOTH_OFFLOAD_DISK_INPLACE unset: the spill copy while the spill directory holds it (its aligned reads
-    measured a little faster), the checkpoint in place when it cannot; both train like no offload."""
+    """UNSLOTH_OFFLOAD_DISK_INPLACE unset: spill if the spill directory has room, else read in place."""
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_COMPRESS", "0")
     base = _stack()
     folder = str(tmp_path / "ck")
@@ -487,15 +452,13 @@ def test_default_spills_where_the_disk_has_room_and_reads_in_place_when_it_is_sh
     assert st["disk_layers"] == 7 and st["disk_inplace_bytes"] >= 7 * 256 * 256 * 2, st
     _equal(ref, _train(short))
     sw.remove()
-    # Without a checkpoint to read from, a short disk still refuses as before.
     _disk._SPILL[:] = []
     with pytest.raises(ValueError, match = "more disk"):
         BlockSwap(copy.deepcopy(base), 9, prefetch_depth = 1, placement = "tail")
 
 
 class _ConvLayer(nn.Module):
-    """A float16 linear plus a bfloat16 [w, 1, 4] depthwise-conv-like weight (a hybrid model's short conv) that the
-    float16 pass of a load on a GPU without bfloat16 casts after the load-time spill."""
+    """The bfloat16 conv weight is cast by the float16 pass after the load-time spill."""
 
     def __init__(self, w):
         super().__init__()
@@ -514,8 +477,7 @@ class _ConvLayer(nn.Module):
 
 
 def _float16_pass(layers):
-    """What patch_model_and_tokenizer does to a float16 load's leftover bfloat16 parameters (patching_utils._cast_data):
-    a storage-free stand-in is recast as a new expanded scalar, anything else converted."""
+    """Mimics patching_utils._cast_data: a storage-free stand-in is recast as a new expanded scalar."""
     for p in layers.parameters():
         if p.dtype != torch.bfloat16:
             continue
@@ -528,9 +490,6 @@ def _float16_pass(layers):
 @_cuda
 @pytest.mark.parametrize("inplace", ["0", "1"])
 def test_load_time_spill_then_float16_pass_trains_like_the_cast_in_ram(monkeypatch, tmp_path, inplace):
-    """A load on a GPU without bfloat16 casts the leftover bfloat16 weights to float16 after offload_layers spilled
-    some layers at load. Those weights are placeholders by then: BlockSwap must serve the spilled bytes in the new
-    dtype (not refuse the load), and on a region read in place only the recast weights go to the spill file."""
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_COMPRESS", "0")
     torch.manual_seed(0)
     w = 256
@@ -563,7 +522,7 @@ def test_load_time_spill_then_float16_pass_trains_like_the_cast_in_ram(monkeypat
         p.requires_grad_("lora_" in name)
     spill = _disk.live_spill()
     size = spill.size if spill is not None else None
-    # An install refused after the recast wrote the new bytes: the retry must read those, not the bfloat16 ones.
+    # The refused install already wrote the recast bytes; the retry must read those.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", "4096")
     with pytest.raises(Exception):
         BlockSwap(layers, state.indices, prefetch_depth = 1, placement = "tail")
@@ -572,11 +531,10 @@ def test_load_time_spill_then_float16_pass_trains_like_the_cast_in_ram(monkeypat
     st = sw.stats()
     assert st["disk_layers"] >= len(state.disk)
     if inplace == "0":
-        # Recast where it was spilled: the spill file does not grow by a second copy of the layers.
+        # The recast must not add a second copy of the layers to the spill file.
         assert spill is not None and _disk.live_spill() is spill and spill.size == size, (size, spill and spill.size)
     if inplace == "1":
-        # The float16 linears stay read in place; only the recast conv weights (once) and the norm tails (once per
-        # install attempt) were written.
+        # Only the recast conv weights (once) and norm tails (once per install attempt) are written.
         assert st["disk_inplace_bytes"] >= len(state.disk) * w * w * 2, st
         assert st["disk_spill_written"] <= len(state.disk) * 3 * 4096, st
     _equal(ref, _train(layers))
@@ -591,7 +549,6 @@ def test_disk_ref_accepts_a_recast_placeholder_and_refuses_a_rewritten_weight():
     assert _disk.disk_ref(p) is ref
     p.data = p.data.as_strided((), (), p.data.storage_offset()).to(torch.float16).expand(p.shape)
     assert _disk.disk_ref(p) is ref and ref.dtype == torch.bfloat16
-    # Real data written over the placeholder is still refused: the spill no longer describes the weight.
     p.data = torch.tensor(2.0, dtype = torch.float16).expand(64, 1, 4)
     with pytest.raises(RuntimeError, match = "was rewritten"):
         _disk.disk_ref(p)
@@ -601,7 +558,7 @@ def test_disk_ref_accepts_a_recast_placeholder_and_refuses_a_rewritten_weight():
 
 
 def test_a_one_element_weight_of_any_rank_stays_in_ram():
-    # A float16 pass casts it by value (not as a storage-free stand-in): a spilled placeholder could not follow.
+    # A float16 pass casts one-element weights by value, which a spilled placeholder cannot follow.
     assert _mod._stays_in_ram(torch.empty(1, 1, dtype = torch.bfloat16))
     assert _mod._stays_in_ram(torch.empty(1, 1, 1, dtype = torch.bfloat16))
     assert not _mod._stays_in_ram(torch.empty(2, 2, dtype = torch.bfloat16))

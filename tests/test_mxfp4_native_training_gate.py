@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Native MXFP4 training gate: sm_12x with release/3.6.x trips assert num_stages >= 1 in opt_flags, so training falls back to bf16 decodes there; CPU only."""
+"""sm_12x with release/3.6.x asserts in opt_flags, so training falls back to bf16 decodes."""
 
 import types
 
@@ -75,7 +62,6 @@ def test_capability_is_read_once_per_device(monkeypatch):
 
 
 class _Recorder:
-    """Backend stand-in: counts native launches and answers them with the dequant math."""
 
     def __init__(self, api):
         self.api, self.name, self.calls = api, "fake_triton_kernels", 0
@@ -92,7 +78,7 @@ class _Recorder:
 def _problem(seed = 0):
     gen = torch.Generator().manual_seed(seed)
     module = types.SimpleNamespace(alpha = ALPHA, limit = LIMIT, num_experts = E)
-    # Dense (E, in, out) bf16 stacks: the still-packed transformers 5 path hands _OgsGateUp / _OgsDown these.
+    # Dense (E, in, out) bf16 stacks, as the still-packed transformers 5 path passes them.
     module.gate_up_proj = (torch.randn(E, H, 2 * I, generator = gen) * 0.1).to(torch.bfloat16)
     module.down_proj = (torch.randn(E, I, H, generator = gen) * 0.1).to(torch.bfloat16)
     module.gate_up_proj_precision_config = module.down_proj_precision_config = None
@@ -191,7 +177,7 @@ def test_the_fallback_returns_the_native_shapes_and_dtypes(monkeypatch):
 
 
 def _cancelling_problem(device = "cpu", terms = 2, value = 1.0):
-    """Every expert's product is 256 + 1 = 257 (not a bf16 value) and its bias -256: the exact answer is 1."""
+    """Each expert's product is 257 (not a bf16 value) and its bias -256: the exact answer is 1."""
     module, x, logits = _problem(seed = 8)
     x = torch.zeros(T, H, dtype = torch.bfloat16)
     x[:, 0], x[:, 1] = 256, 1
@@ -207,7 +193,7 @@ def _cancelling_problem(device = "cpu", terms = 2, value = 1.0):
 
 
 def test_the_fallback_adds_the_bias_before_rounding():
-    # The native epilogue adds the fp32 bias to the fp32 accumulator; rounding 257 to bf16 (256) first gave 0.
+    # Rounding 257 to bf16 (256) before adding the bias gave 0.
     module, x, h, logits = _cancelling_problem()
     routing, gather, scatter, _, _ = _routing(logits)
     gate_up = go._ogs_dequant_gate_up(x, module.gate_up_proj, module.gate_up_proj_bias, routing, gather, None)
@@ -229,7 +215,6 @@ def test_the_fallback_routing_weight_grad_uses_the_same_epilogue(monkeypatch):
 
 
 class _NoGradExperts:
-    """The LoRA-patched experts forward's view of a module: dense stacks, no adapters, a recording native forward."""
 
     def __init__(self, module):
         self.__dict__.update(module.__dict__)
@@ -297,7 +282,7 @@ def test_lora_patched_forward_returns_the_fp16_input_dtype(monkeypatch, grad):
         out = go.forward_mxfp4_gpt_oss_with_lora(experts, x, routing, gather, scatter)
         residual = x + out
         assert out.dtype == torch.float16 and residual.dtype == torch.float16
-        torch.nn.Linear(H, H, dtype = torch.float16)(residual)  # the next layer, no autocast
+        torch.nn.Linear(H, H, dtype = torch.float16)(residual)
         if grad:
             out.float().sum().backward()
             assert x.grad is not None and x.grad.dtype == torch.float16
@@ -321,7 +306,7 @@ def test_matmul_ogs_available_rejects_the_cell_without_probing(monkeypatch):
 
 
 def _overflowing_problem():
-    # x @ W_gate_up = 131072, exact in bf16 and MXFP4 but past fp16's 65504; the bias cancels it to small pre-activations, so the result stays finite in fp16.
+    # x @ W_gate_up = 131072 overflows fp16; the bias cancels it, so the result stays finite.
     module, _, logits = _problem(seed = 7)
     gen = torch.Generator().manual_seed(8)
     module.gate_up_proj = torch.ones(E, H, 2 * I, dtype = torch.bfloat16)
@@ -331,7 +316,7 @@ def _overflowing_problem():
 
 
 def test_fallback_ignores_fp16_autocast_and_matches_the_fp32_reference(monkeypatch):
-    # The fallback's explicit bf16 matmuls must not be recast to fp16 by the caller's autocast (T4 / fp16 runs).
+    # The caller's fp16 autocast must not recast the fallback's bf16 matmuls.
     monkeypatch.setattr(compat, "_device_capability", lambda device: (12, 0))
     monkeypatch.setattr(go, "_OGS_NATIVE_REJECT_WARNED", False)
     monkeypatch.setattr(go.logger, "warning", lambda *args, **kwargs: None)
@@ -364,7 +349,7 @@ def test_fallback_ignores_fp16_autocast_and_matches_the_fp32_reference(monkeypat
 
 
 def test_fallback_down_does_not_overflow_before_the_routing_weight():
-    # h @ W_down = 32 * 32 * 64 = 65536 overflows fp16; the 0.25 routing weight brings it back to 16384.
+    # 32 * 32 * 64 = 65536 overflows fp16; the 0.25 routing weight brings it back.
     module, _, _ = _problem()
     routing = compat.RoutingData(torch.full((1,), 0.25), torch.tensor([1, 0, 0, 0]), E, 1)
     scatter = compat.ScatterIndx(src_indx = torch.tensor([0]), dst_indx = torch.tensor([0]))

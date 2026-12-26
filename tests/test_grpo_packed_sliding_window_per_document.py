@@ -1,24 +1,9 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""GRPO packed logp keeps its sliding-window length cap, except for models that split packed rows into one row per
-document themselves (Unsloth's DeepSeek-V4.1 sets _unsloth_packed_rows_per_document)."""
 
 import ast
 import inspect
+import sys
 from types import SimpleNamespace
 
 import unsloth_zoo.rl_replacements as rr
@@ -63,9 +48,35 @@ def test_models_that_split_rows_per_document_skip_the_cap():
     assert _gate()(_model(128, per_document = True), 300) is True
 
 
+def test_checked_models_skip_the_cap():
+    model = _model(128)
+    model.config._attn_implementation = "sdpa"
+    model._unsloth_packed_rows_keep_window = False
+    assert _gate()(model, 300) is False
+    model._unsloth_packed_rows_keep_window = "sdpa"
+    assert _gate()(model, 300) is True
+    model.config._attn_implementation = "eager"
+    assert _gate()(model, 300) is False
+
+
+def test_reference_rows_run_through_unsloths_uncompiled_forward(monkeypatch):
+    calls = []
+
+    def model(**inputs):
+        calls.append(("plain", inputs))
+        return "plain"
+
+    monkeypatch.delitem(sys.modules, "unsloth.utils.packing", raising = False)
+    assert rr.grpo_packing_reference_forward(model, input_ids = 1) == "plain"
+    assert rr.grpo_first_packed_batch_diff(model, None, None, None) is None
+    packing = SimpleNamespace(packing_reference_forward = lambda model, **inputs: calls.append(("once", inputs)) or "once")
+    monkeypatch.setitem(sys.modules, "unsloth.utils.packing", packing)
+    assert rr.grpo_packing_reference_forward(model, input_ids = 1) == "once"
+    assert calls == [("plain", {"input_ids": 1}), ("once", {"input_ids": 1})]
+
+
 def test_per_document_bins_cap_the_repadded_tokens():
-    # The model re-pads a bin to (documents, longest): one long row beside short ones must not share a forward
-    # sized for the flattened sum.
+    # The model re-pads a bin to (documents, longest), so size bins by that, not the flattened sum.
     lengths = [2000, 250, 250, 250, 250, 250, 250, 250]
     assert rr.grpo_packing_bins(lengths, 4096) == [(0, 8)]
     bins = rr.grpo_packing_bins(lengths, 4096, padded = True)
@@ -88,7 +99,6 @@ def test_per_document_forward_tokens_count_the_repadding():
 
 
 def _bin_plan():
-    """The grad path's bin plan as written: flag -> bins -> _pack_T."""
     tree = ast.parse(inspect.getsource(rr))
     body = []
     for node in ast.walk(tree):
@@ -119,5 +129,5 @@ def test_grad_path_bins_and_sizes_flagged_models_by_repadded_tokens():
     lengths = [2000, 250, 250, 250, 250, 250, 250, 250]
     assert plan(_model(128), lengths, 4096) == ([(0, 8)], 3750)
     assert plan(_model(128, per_document = True), lengths, 4096) == ([(0, 2), (2, 8)], 4000)
-    # one bin: _pack_T is still the re-padded size, so an OOM / envelope mark compares like with like
+    # One bin: _pack_T is still the re-padded size, so OOM / envelope marks compare like with like.
     assert plan(_model(128, per_document = True), [8, 3, 3, 3], 64) == ([(0, 4)], 32)

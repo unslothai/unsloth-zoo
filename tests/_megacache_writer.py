@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Mega-cache writer process for test_compile_cache_concurrency.py; fakes torch's artifact manager (no torch import)
-and, when paused, waits for <sync>/go after writing <sync>/paused; every writer writes <sync>/entered.<pid> on
-entering megacache_save."""
-
 import importlib.util
 import json
 import os
@@ -29,7 +25,7 @@ class CacheArtifactManager:
 
 
 def save_cache_artifacts():
-    # Like torch: moves what was recorded (incl. merged) into the appending serializer and returns everything serialized so far.
+    # Like torch, returns everything serialized so far, not just new artifacts.
     manager = CacheArtifactManager
     for items in manager._new_cache_artifacts.values():
         manager._serialized.extend(items)

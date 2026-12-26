@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""GRPO adaptive entropy control (TRL use_adaptive_entropy) against a port of TRL 1.20's controller:
-the coefficient each accumulation window applies and its per-optimizer-step update."""
 
 import types
 from collections import defaultdict
@@ -43,7 +27,7 @@ def _trainer(coef = 0.01, target = 1.0, delta = 0.005, lo = 0.0, hi = 0.02):
 
 
 class _TRLController:
-    """TRL 1.20 GRPOTrainer._compute_loss, adaptive branch, verbatim logic."""
+    """TRL 1.20 GRPOTrainer._compute_loss, adaptive branch."""
 
     def __init__(self, coef, target, delta, lo, hi):
         self.coef, self.target, self.delta, self.lo, self.hi = coef, target, delta, lo, hi
@@ -68,7 +52,6 @@ def test_coefficient_and_updates_match_trl_over_a_run():
     ga = 3
     for step in range(12):
         for micro in range(ga):
-            # Entropy drifts down over the run, crossing the target.
             entropies = torch.rand(4, 7, dtype = torch.float64) * (2.2 - 0.15 * step)
             mask = (torch.rand(4, 7) > 0.2).to(torch.float64)
             assert rr.grpo_adaptive_entropy_coef(trainer) == ref.apply_coef()
@@ -76,11 +59,11 @@ def test_coefficient_and_updates_match_trl_over_a_run():
             rr.grpo_adaptive_entropy_update(trainer, entropies, mask)
             ref.step(entropies, mask, micro == ga - 1)
             assert trainer.entropy_coef == pytest.approx(ref.coef, abs = 1e-15)
-            # Entropy statistics are accumulated in float32, as the scored entropies are.
+            # Entropy statistics are accumulated in float32.
             assert trainer._last_world_entropy == pytest.approx(ref.last, rel = 1e-6) or ref.last == float("inf")
     logged = trainer._metrics["train"]["entropy_coef"]
     assert len(logged) == 12 and 0.0 <= min(logged) and max(logged) <= 0.02
-    assert any(c > 0 for c in logged) and ref.apply_coef() > 0  # entropy fell below the target late in the run
+    assert any(c > 0 for c in logged) and ref.apply_coef() > 0
 
 
 def test_no_bonus_before_the_first_measurement():
@@ -96,7 +79,7 @@ def test_window_is_token_weighted_and_reset_at_the_boundary():
     rr.grpo_adaptive_entropy_update(trainer, torch.zeros(1, 12), torch.ones(1, 12))
     assert trainer._last_world_entropy == pytest.approx(4 / 16)
     assert trainer._entropy_window_stats is None
-    assert trainer.entropy_coef == pytest.approx(0.015)  # 0.25 <= 0.5: one delta up
+    assert trainer.entropy_coef == pytest.approx(0.015)
 
 
 def test_excluded_rows_do_not_switch_off_the_next_entropy_bonus():
@@ -136,10 +119,10 @@ def test_adaptive_entropy_is_no_longer_reported_unsupported(monkeypatch):
 def test_coefficient_is_clamped_to_min_and_max():
     trainer = _trainer(coef = 0.004, target = 0.5, delta = 0.003, lo = 0.002, hi = 0.008)
     trainer.accelerator.sync_gradients = True
-    for _ in range(3):  # entropy 1.0 > target 0.5: down, clamped at the floor
+    for _ in range(3):
         rr.grpo_adaptive_entropy_update(trainer, torch.ones(1, 4), torch.ones(1, 4))
     assert trainer.entropy_coef == pytest.approx(0.002)
-    for _ in range(4):  # entropy 0.0 <= target: up, clamped at the ceiling
+    for _ in range(4):
         rr.grpo_adaptive_entropy_update(trainer, torch.zeros(1, 4), torch.ones(1, 4))
     assert trainer.entropy_coef == pytest.approx(0.008)
     assert trainer._metrics["train"]["entropy_coef"][:3] == pytest.approx([0.002, 0.002, 0.002])
@@ -181,7 +164,6 @@ def _parity_trainer(quantile, loss_type, beta, ga, trl_grpo):
     (1.0, "grpo", 0.0, 1), (1.0, "dapo", 0.04, 2), (0.2, "grpo", 0.04, 3), (1.0, "dr_grpo", 0.0, 2),
 ])
 def test_losses_grads_and_coefficient_match_trl_compute_loss(quantile, loss_type, beta, ga):
-    """Every micro-batch's loss and grads, and the coefficient after every step, against unmodified TRL."""
     import inspect
     trl_grpo = pytest.importorskip("trl.trainer.grpo_trainer")
     if "entropy_target" not in {f.name for f in __import__("dataclasses").fields(trl_grpo.GRPOConfig)}:
@@ -198,7 +180,6 @@ def test_losses_grads_and_coefficient_match_trl_compute_loss(quantile, loss_type
             logps = (-torch.rand(rows, cols, generator = gen, dtype = torch.float64) * 3).requires_grad_(True)
             old = logps.detach() + torch.randn(rows, cols, generator = gen, dtype = torch.float64) * 0.1
             ref = logps.detach() + torch.randn(rows, cols, generator = gen, dtype = torch.float64) * 0.1
-            # Entropy drifts down over the run, crossing the 1.0 target.
             entropies = (torch.rand(rows, cols, generator = gen, dtype = torch.float64) * (2.4 - 0.3 * step)).requires_grad_(True)
             mask = (torch.rand(rows, cols, generator = gen) > 0.25).long()
             mask[0] = 0
@@ -216,7 +197,6 @@ def test_losses_grads_and_coefficient_match_trl_compute_loss(quantile, loss_type
             want = trl_grpo.GRPOTrainer._compute_loss(trl_side, None, inputs)
             want_grads = torch.autograd.grad(want, [logps, entropies], allow_unused = True)
 
-            # grpo_accumulated_loss's adaptive flow: TRL's coefficient into the bonus weights, then the controller.
             kwargs = dict(loss_type = loss_type, epsilon_low = 0.2, epsilon_high = 0.28, max_completion_length = cols,
                           current_gradient_accumulation_steps = ga, num_items_in_batch = mask.sum(),
                           steps_per_generation = ga, num_processes = 1, importance_sampling_level = "token")
@@ -242,4 +222,4 @@ def test_losses_grads_and_coefficient_match_trl_compute_loss(quantile, loss_type
             assert ours._last_world_entropy == pytest.approx(trl_side._last_world_entropy, rel = 1e-6)
     assert ours._metrics["train"]["entropy_coef"] == pytest.approx(trl_side._metrics["train"]["entropy_coef"])
     assert len(ours._metrics["train"]["entropy_coef"]) == 8
-    assert applied[0] == 0.0 and max(applied) > 0.0  # off before the first measurement, on once entropy fell below target
+    assert applied[0] == 0.0 and max(applied) > 0.0

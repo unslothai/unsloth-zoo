@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""A packed expert stack of a format this module does not know (a subclass with its own `_decode`, as Unsloth's
-GGUF stacks are) runs forward and dX through the chunked dequantize + grouped GEMM, bitwise vs its dense value."""
 
 import pytest
 import torch
@@ -14,7 +12,7 @@ DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
 
 class _ScaledInt8ExpertParam(pe._PackedExpertParam):
-    """Toy format: int8 codes (E, N, K) times one fp32 scale per row, held in `packed_scales` (E, N)."""
+    """int8 codes (E, N, K), one fp32 scale per row in packed_scales (E, N)."""
 
     packed_format = "toy_int8"
 
@@ -72,7 +70,6 @@ def test_own_format_multi_chunk_matches_single_chunk(monkeypatch):
 
 
 class _OwnGemmExpertParam(_ScaledInt8ExpertParam):
-    """Brings its own grouped GEMM; records each call. Declines (None) when asked to."""
 
     calls = []
     decline = False

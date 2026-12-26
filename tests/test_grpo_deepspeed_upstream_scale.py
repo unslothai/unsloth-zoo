@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Under DeepSpeed, upstream_scale must undo the 1/GAS division only when it happened: transformers >= 5.19 skips it if
-loss_is_scaled_for_ga is True (TRL >= 1.15), otherwise multiplying by GAS scales grads up GAS times."""
 import inspect
 import types
 
@@ -28,7 +13,6 @@ import unsloth_zoo.rl_replacements as _rl
 
 @pytest.fixture(autouse = True)
 def _log_prob_route(monkeypatch):
-    # These stub UnslothEfficientGRPO, the log-prob route; test_grpo_fused_route.py covers the forward-gradient one.
     import unsloth_zoo.fused_losses.fused_grpo as _fused_grpo
     monkeypatch.setattr(_fused_grpo, "GRPO_FWD_GRAD", False)
 
@@ -104,7 +88,7 @@ def trainer_ignores_the_flag(monkeypatch):
 
 
 def test_trl_1_15_grpo_on_transformers_5_19_is_not_scaled_up(monkeypatch, trainer_reads_the_flag):
-    # TRL >= 1.15 GRPO: loss_is_scaled_for_ga = True, compute_loss_func left None; training_step does not divide.
+    # TRL >= 1.15 GRPO sets loss_is_scaled_for_ga, so training_step does not divide.
     assert _upstream_scale(monkeypatch, loss_is_scaled_for_ga = True, compute_loss_func = None) == 1.0
 
 
@@ -114,20 +98,19 @@ def test_trainer_declaring_unscaled_loss_gets_gas_back(monkeypatch, trainer_read
 
 @pytest.mark.parametrize("flag", ["reads", "ignores"])
 def test_trl_0_22_to_1_14_unchanged(monkeypatch, request, flag):
-    # TRL 0.22 .. 1.14 GRPO passes a non-None compute_loss_func: training_step never divides.
+    # TRL 0.22 to 1.14 passes a compute_loss_func, so training_step never divides.
     request.getfixturevalue(f"trainer_{flag}_the_flag")
     assert _upstream_scale(monkeypatch, compute_loss_func = "non-None value to disable scaling") == 1.0
 
 
 @pytest.mark.parametrize("flag", ["reads", "ignores"])
 def test_trl_0_21_unchanged(monkeypatch, request, flag):
-    # TRL <= 0.21: compute_loss_func None and no flag, so training_step divides by GAS and it is undone.
+    # TRL <= 0.21: training_step divides by GAS, so it is undone.
     request.getfixturevalue(f"trainer_{flag}_the_flag")
     assert _upstream_scale(monkeypatch, compute_loss_func = None) == float(GAS)
 
 
 def test_flag_ignored_when_this_transformers_does_not_read_it(monkeypatch, trainer_ignores_the_flag):
-    # Older transformers: the class attribute alone changes nothing in training_step, so follow compute_loss_func.
     assert _upstream_scale(monkeypatch, loss_is_scaled_for_ga = True, compute_loss_func = None) == float(GAS)
 
 

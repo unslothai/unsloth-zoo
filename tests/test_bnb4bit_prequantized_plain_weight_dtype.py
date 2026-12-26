@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Unquantized weights of a prequantized bnb-4bit checkpoint must load in the requested dtype (transformers >= 5.21)."""
 
 from __future__ import annotations
 
@@ -54,7 +39,6 @@ class _KeepNormsFp32(LlamaForCausalLM):
 
 
 def _checkpoint(root, ckpt_dtype):
-    """Tiny Llama with nf4 (double quant) attention; mlp / embed / norms / lm_head unquantized in `ckpt_dtype`."""
     cfg = LlamaConfig(
         vocab_size = 128, hidden_size = 64, intermediate_size = 128, num_hidden_layers = 2,
         num_attention_heads = 4, num_key_value_heads = 2, max_position_embeddings = 64,
@@ -94,7 +78,6 @@ def _checkpoint(root, ckpt_dtype):
 
 
 def _check(model, raw, expected):
-    """Every unquantized floating param / persistent buffer has its expected dtype; quantized storage untouched."""
     n_q = n_plain = 0
     persistent = {n for n, _ in model.named_buffers() if n in model.state_dict()}
     for name, tensor in list(model.named_parameters()) + [
@@ -139,7 +122,6 @@ def test_keep_in_fp32_modules_stay_float32(tmp_path, ckpt):
 
 
 def test_unquantized_fused_expert_passthrough_loads_in_slot_dtype():
-    """Fused experts with no model converter pass through `_ExpertDeserialize`."""
 
     class _Model(torch.nn.Module):
         base_model_prefix = ""

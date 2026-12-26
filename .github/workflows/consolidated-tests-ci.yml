@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-# Python compatibility + repo test gate. Adapted from unsloth's consolidated-tests-ci.yml.
-# Jobs: python-version-collect (pytest --collect-only on 3.10-3.13), repo-tests-cpu
-# (tests/security HARD GATE + CPU-pure zoo tests), core-upstream-matrix (HF/TRL/peft
-# drift detector across 3 cells -- the high-value zoo coverage).
-
 name: Tests CI
 
 on:
@@ -15,40 +10,20 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Latest-only on branches, never on main. Pushes to main land in bursts, so
-  # cancelling superseded runs there throws away the run that would have
-  # reported a regression, and the run that writes the shared caches.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
-  # Python compatibility: pytest --collect-only per interpreter.
-  #
-  # Was a four-cell matrix, which is four runners for four interpreters that share
-  # every input but the interpreter. Measured on a main run: 118-132s of execution
-  # each, of which 71-83s is the identical torch-CPU + .[core] install, behind a
-  # queue whose median is 3986-5025s. Four slots, four queues, ~100s of actual work
-  # apiece -- and the assertion is `--collect-only`, so no wheel is even exercised.
-  #
-  # One runner now, four venvs, run concurrently. The concurrency is what keeps the
-  # wall clock near a single cell's rather than four times it, and these lanes are
-  # genuinely independent: separate venvs, no ports, no shared state but pip's HTTP
-  # cache, which is written through atomic renames.
-  #
-  # The lanes are collected rather than backgrounded-and-forgotten. A bare `&` would
-  # make the step's exit status the LAST lane's, so 3.10 could fail and the step
-  # still pass; every lane records its own status and the collect step reads all four.
+  # One runner, concurrent venvs; each lane records its status, as a bare `&` step would report only the last.
   python-version-collect:
     name: (Python 3.10-3.13 collect)
     runs-on: ubuntu-latest
-    # Four serial installs would be ~7 minutes; concurrently they are closer to one.
-    # Budgeted for the serial worst case so a slow mirror degrades to slow, not red.
     timeout-minutes: 25
     steps:
       - name: Harden runner (audit)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c  # v2.24.1
         with:
           egress-policy: audit
 
@@ -56,23 +31,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # Four interpreters on one runner. Each `id` exposes python-path, which is how
-      # a lane addresses an interpreter that is no longer the one on PATH -- only the
-      # last of these wins PATH, and that is fine because no lane uses it.
-      #
-      # None of them carries `cache: 'pip'`, and none should. All four interpreters
-      # share one `~/.cache/pip` on the runner, so four cache-enabled steps do not
-      # cache four things: they save the identical directory four times under four
-      # python-version keys. Observed on main 2026-08-23, where the 3.10 and 3.11
-      # entries were byte-identical at 2011216266 and 3.13 differed by 1524 bytes
-      # -- 3.7 GiB of exact duplicates, against a 20 GiB repo ceiling. (3.12 looked
-      # small only because repo-tests-cpu had already written that key four minutes
-      # earlier and the duplicate save was skipped; same-key saves are
-      # first-writer-wins.)
-      #
-      # One restore for the whole job, from the pip-cache pair below, which also
-      # keeps the save on main. It lands in the shared directory ahead of the
-      # install step, so every lane reads the wheels of every interpreter from it.
+      # No `cache: 'pip'`: the interpreters share ~/.cache/pip and would each save a duplicate.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         id: py310
         with:
@@ -93,8 +52,6 @@ jobs:
         with:
           python-version: '3.13'
 
-      # After all four interpreters, before the one step that installs. The lanes
-      # install `.[core]`, so pyproject.toml is what describes their downloads.
       - id: pip-cache
         uses: ./.github/actions/pip-cache-restore
         with:
@@ -111,12 +68,7 @@ jobs:
         run: |
           mkdir -p .lanes
 
-          # `&&`-chained, not newline-separated: a brace group reports only its LAST
-          # command, and `set -e` would be ignored here because the group sits on
-          # the left of `|| rc=$?`. Chaining makes the first failure the lane's rc.
-          #
-          # retry(): pip's --retries only covers ESTABLISHING a connection, so a
-          # body truncated mid-download (IncompleteRead) is never retried.
+          # `&&`-chained so the first failure sets rc; pip --retries misses truncated downloads.
           retry() {
             attempt=1
             until "$@"; do
@@ -130,14 +82,12 @@ jobs:
             done
           }
 
-          # CPU index avoids the multi-GB CUDA wheel set. `--no-deps unsloth`
-          # satisfies the find_spec("unsloth") guard in unsloth_zoo/__init__.py.
+          # `--no-deps unsloth` satisfies the find_spec guard.
           lane() {
             version="$1"; interpreter="$2"
             venv=".lanes/venv-$version"
             log=".lanes/$version.log"
             (
-              # Per-lane generated-source dir: else 3.10 imports a cache 3.13 wrote.
               export UNSLOTH_COMPILE_LOCATION="$PWD/.lanes/compiled-$version"
               mkdir -p "$UNSLOTH_COMPILE_LOCATION"
               rc=0
@@ -153,12 +103,16 @@ jobs:
               } > "$log" 2>&1 || rc=$?
               echo "$rc" > ".lanes/$version.install"
 
-              # Only if the environment stood up: collecting in a half-built venv
-              # reports an import error that says nothing about this interpreter.
               if [ "$rc" -eq 0 ]; then
                 crc=0
                 "$venv/bin/python" -m pytest tests/ --collect-only -q >> "$log" 2>&1 || crc=$?
                 echo "$crc" > ".lanes/$version.collect"
+                if [ "$version" = 3.10 ]; then
+                  trc=0
+                  timeout 300 "$venv/bin/python" -m pytest tests/test_cpu_heap_reuse.py -v -rs --durations=5 \
+                    -k "process_ends or shuts_down or scope_end" >> "$log" 2>&1 || trc=$?
+                  echo "$trc" > ".lanes/$version.tests"
+                fi
               else
                 echo "skipped" > ".lanes/$version.collect"
               fi
@@ -172,11 +126,6 @@ jobs:
           wait
           echo "all four lanes finished"
 
-      # Immediately after the install, not at the end of the job. A composite step
-      # with no `if:` is SKIPPED once an earlier step has failed, so the action's
-      # own always() only covers steps between the restore and here. Placed after
-      # the lanes, the wheels are saved whenever they were actually downloaded --
-      # including when the next step exits 1 because one interpreter failed.
       - uses: ./.github/actions/pip-cache-save
         with:
           dir: ${{ steps.pip-cache.outputs.dir }}
@@ -192,8 +141,6 @@ jobs:
             cat ".lanes/$version.log" 2>/dev/null || echo "no log: the lane never started"
             echo "::endgroup::"
 
-            # A lane that dies without recording a status is a failure, not a pass.
-            # Backgrounding is only safe if a missing result is loud.
             install="$(cat ".lanes/$version.install" 2>/dev/null || echo missing)"
             collect="$(cat ".lanes/$version.collect" 2>/dev/null || echo missing)"
             echo "python $version: install=$install collect=$collect"
@@ -202,22 +149,23 @@ jobs:
               echo "::error::python $version: the environment could not be built (status $install)"
               failed=1
             elif [ "$collect" != "0" ]; then
-              # Same severity as the `continue-on-error: true` this replaces: a
-              # collection failure is reported, and does not fail the job. Changing
-              # that is a real decision and does not belong in a CI-shape change.
+              # Like `continue-on-error: true`, collection failures only warn.
               echo "::warning::python $version: pytest --collect-only exited $collect"
+            fi
+            if [ "$version" = 3.10 ] && [ "$install" = 0 ] && [ "$(cat .lanes/3.10.tests 2>/dev/null)" != 0 ]; then
+              echo "::error::python 3.10: tests/test_cpu_heap_reuse.py exited $(cat .lanes/3.10.tests), 124 is a hang"
+              failed=1
             fi
           done
           [ "$failed" -eq 0 ] || exit 1
 
-  # CPU-only repo tests. HARD GATE on tests/security.
   repo-tests-cpu:
     name: Repo tests (CPU)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - name: Harden runner (audit)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c  # v2.24.1
         with:
           egress-policy: audit
 
@@ -237,26 +185,20 @@ jobs:
             pyproject.toml
 
       - name: Install runtime + test deps
-        # --no-deps unsloth satisfies the find_spec("unsloth") guard in unsloth_zoo/__init__.py.
+        # --no-deps unsloth satisfies the find_spec guard.
         run: |
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu \
             "torch>=2.4.0,<2.11.0"
           pip install -e .[core]
-          # Retried, then fatal: with `|| true` a failed install left unsloth absent, and every
-          # test that needs it skipped while the job stayed green.
           for attempt in 1 2 3; do
             pip install --no-deps "unsloth @ git+https://github.com/unslothai/unsloth@main" && break
             if [ "$attempt" = 3 ]; then echo "::error::installing unsloth@main failed 3 times"; exit 1; fi
             echo "unsloth install attempt $attempt failed, retrying in 15s"; sleep 15
           done
           pip install pytest==9.0.3 pyyaml==6.0.2
-          # gguf is not a dependency of the zoo, and unsloth goes in --no-deps, so
-          # without this every test that reads a GGUF back skips at
-          # `pytest.importorskip("gguf")`: 73 of them, the whole post conversion
-          # verification file, silently and with the job still green.
+          pip install msgspec
           pip install gguf
-          # For the planner compressed-tensors gate; torch cap repeated or a newer release swaps in CUDA torch.
           pip install compressed-tensors "torch>=2.4.0,<2.11.0"
 
       - uses: ./.github/actions/pip-cache-save
@@ -267,189 +209,8 @@ jobs:
 
       - name: pytest CPU gates (two process lanes)
         id: cpu-gates
-        # Under the job's 25: a hung test fails this step, and the next step still prints the lane logs.
         timeout-minutes: 20
-        # Deterministic, CPU-pure, sub-second files executed as a gate.
-        # test_mlx_finetune_last_n_layers was born broken in #669 and stayed
-        # invisible until #739 because no job executed it (collect-only plus
-        # the macOS shim smoke). test_training_utils_use_cache pins the
-        # use_cache disable/restore contract for gradient checkpointing
-        # (#715). test_hf_xet_fallback exercises the Xet->HTTP stall fallback
-        # + cache-completeness gate (CPU-pure; collect-only would let it
-        # regress silently), and test_hf_xet_fallback_blob_scoped_redownload
-        # pins that the same transition clears the blob at fault instead of
-        # every completed shard (#9094). test_train_on_responses_list_labels pins the
-        # tensor-vs-list labels contract for response masking (stub tokenizer,
-        # no weights); test_train_on_responses_mask_out_tokens pins mask_out_tokens on
-        # the list, tensor, vision-collator and MLX routes (unsloth#6695).
-        # The preference suite pins token boundaries, scheduling,
-        # objective normalization, and reference lifecycle without model weights.
-        # test_mlx_quantized_optimizer_routing pins which optim
-        # names reach the 8-bit path; it runs under the torch shim so it
-        # EXECUTES here rather than skipping (the numerics need real MLX and run
-        # in the mlx-cpu job below and on the Apple Silicon job).
-        # test_find_common_token_ids_no_match pins the no-match contract for
-        # chat-marker core recovery (stub tokenizer, no weights).
-        # test_vllm_direct_lora_loading pins the vLLM direct hot-load slot
-        # mapping (no GPU, no vLLM needed). test_sft_prepare_dataset_double_bos
-        # pins add_special_tokens for text that already carries BOS.
-        # test_compile_cache_concurrency pins the Mega-cache key, save lock and union.
-        #
-        # The two MoE registry files pin preprocess_weight's layout resolution (#849)
-        # and that the weight-preprocessor registry is one dict across the package
-        # module and its unsloth_compiled_cache copies. CPU-pure torch, no weights;
-        # neither was executed by any job before.
-        #
-        # The four bnb expert-stack files pin that a stack bitsandbytes cannot count in
-        # 32 bits is quantized and read in slices, and that the slice boundaries are
-        # exact. test_bnb_expert_stack_slicing_cpu is the one that actually executes
-        # here: it drives the arithmetic against a bitsandbytes stand-in, so it needs
-        # neither a GPU nor the package, while the other three carry the CUDA marker
-        # and skip. Collect-only proved only that they import, and a decline condition
-        # can be deleted without any of them going red.
-        #
-        # test_moe_bnb4bit_per_expert_conversions is deliberately NOT here. It needs
-        # bitsandbytes, which this runner does not install, so it could only ever skip
-        # and a gate entry that cannot execute is noise. Adding it did surface a real
-        # latent fault in it, though: six of its tests imported bitsandbytes without a
-        # guard and so failed rather than skipped, which is now fixed in the file.
-        #
-        # test_fp8_expert_dequant_tile_limit pins that a per-expert per-tensor FP8 scale
-        # derives a Triton tile larger than Triton will compile and is declined rather
-        # than launched, and that the limit is read out of Triton instead of copied.
-        # Three of its cases need no GPU, so they are a real gate on this runner; the
-        # rest carry the CUDA marker and skip here. Collect-only would have proved only
-        # that the file imports, which is how the guard could be removed and CI stay
-        # green.
-        #
-        # test_moe_router_not_a_lora_target pins that the automatic LoRA target search
-        # skips the MoE router leaf. Collect-only stays green with the skip reverted,
-        # which is the one state these assertions exist to catch.
-        #
-        # test_moe_stacked_expert_lora_reaches_forward pins that an expert LoRA reaches
-        # the forward of a stacked-expert family Unsloth has no forward for, which is
-        # what stops an adapter that looks healthy in named_parameters from having no
-        # effect on the output. It belongs in a gate and not in collect-only because
-        # half of it is a fullgraph torch.compile of the fold that replaces PEFT's
-        # parametrization, and that fold is version-sensitive: the first version of it
-        # removed a shadowing entry with `experts_module.__dict__.pop`, which Dynamo
-        # refuses to trace on the torch floor this job installs (>=2.4, <2.11) while
-        # tracing it fine on 2.13. Collecting the file proves only that it imports, so
-        # the compile error was invisible on every check.
-        #
-        # The seven base-model-source files are here for the same reason. They pin
-        # that an unreachable Hub is never reported as a missing or unquantized
-        # model, which is what stops save_pretrained_merged from writing nothing
-        # (or writing a 16bit merge over 4bit weights) after a 429. They are
-        # CPU-pure and monkeypatch every Hub entry point, so they cost under two
-        # seconds. Left out of a gate they would have been collected but never
-        # run: `pytest tests/ --collect-only` above proves only that they import.
-        # Executing these files here keeps fixture/source drift visible.
-        #
-        # test_python39_compatibility pins the package to the floor pyproject
-        # declares. No job here runs that floor -- the matrix above starts at 3.10 --
-        # so a 3.10-only `match` and a module-level `str | Path` both reached main and
-        # made the package un-importable on 3.9. It reads the floor from pyproject, so
-        # raising requires-python relaxes it rather than making it lie.
-        # test_wheel_top_level_packages pins that discovery ships unsloth_zoo,
-        # unsloth_zoo_downloads and nothing else; collect-only would let the
-        # packaging config regress.
-        # test_safe_serialization_none pins that `safe_serialization = None` means the
-        # safetensors default rather than a pickle, and carries a drift gate over the whole
-        # package for any future save entry point that forwards the argument unnormalised.
-        # CPU-pure and stdlib-only, so it belongs in a gate rather than in collect-only.
-        #
-        # test_disabled_hook_checkpoint_guard pins the disabled-hook arm of the
-        # eager fallback: still falls back on a first-call refusal, ends the step
-        # when a compiled pack is outstanding, latches only its own label. CPU-pure.
-        #
-        # test_loss_normalization_contract pins num_items_in_batch: the grad-accum
-        # guard, and the packed / padding-free boundary count. The second one
-        # shipped broken for the same reason this comment keeps repeating -- the
-        # file was in NO job, so `--collect-only` proved only that it imports while
-        # the count double-removed every document boundary a collator had already
-        # masked, inflating loss and every gradient. `.[core]` resolves a trl that
-        # masks the document boundary itself (trl added that in 0.23.1 and every
-        # release since keeps it), so this job exercises the regressed regime on
-        # every pull request. Stated as the mechanism rather than as a version
-        # number, because the number moves with the cap and a stale one here reads
-        # like a guarantee that the lane no longer provides.
-        #
-        # test_hip_bf16_offload_dtype pins that the HIP branch ASKS whether bf16 is
-        # supported rather than hardcoding True, which is what kills an RDNA 1/2 card
-        # at step 0. No job here has an AMD runner, so it stubs device_count to 0 and
-        # runs the dtype decision alone on CPU; left to --collect-only it would prove
-        # only that it imports, which is the failure this comment already lists twice.
-        #
-        # test_offload_recompute_dtype: follow-up; GPU cases skip here, the CPU byte-view
-        # and rounding checks still guard against a refactor reintroducing the cast.
-        #
-        # The two compiled-cache files cover create_new_function's distributed
-        # protocol: the rank-local guard that let one rank skip a broadcast and
-        # hang the group under torchrun, and the digest agreement that stops two
-        # ranks importing different generated implementations. They are CPU-pure
-        # (the gloo file spawns two local ranks over a file:// rendezvous, no
-        # ports and no GPU) and take about 15 seconds together. Listing them here
-        # is the whole point of this block: 42 of the 44 fail against the code
-        # they fix, so left to --collect-only they would prove only that they
-        # import, which is the failure every paragraph above already describes.
-        #
-        # test_published_version_window.py asserts the published window matches what the
-        # caps admit. Left to --collect-only it proves only that it imports, so a later cap
-        # regression would keep CI green. Stdlib plus packaging, reads files only.
-        #
-        # The last two are here because `--collect-only` is exactly what missed
-        # the bug they cover. `tests/` is not a package, so `from tests.x import
-        # y` binds to whatever `tests` package is importable; unsloth's CI runs
-        # these files with its own repo root on sys.path and it DOES ship
-        # `tests/__init__.py`, so the import resolved there and took the module
-        # out at collection, ending that job at exit 2 on every unsloth pull
-        # request. Collecting the drift file here proves it still imports under
-        # a plain root, and the sweep is a stdlib-only grep that refuses the
-        # pattern anywhere in the suite.
-        # The two vision URL files gate the SSRF guard for dataset-supplied media
-        # URLs: the static bypass forms and, in the rebinding file, that the fetch
-        # connects to the address the guard actually validated. Neither was executed
-        # by any job before, so the guard could regress while CI stayed green.
-        # test_merge_index_weight_map_traversal pins that shard names taken from a
-        # local index cannot resolve outside save_directory, neither by creating a
-        # file through copy2 nor by the in-place r+b merge of one that exists.
-        #
-        # The three GGUF export files are the same story once more. They gate the
-        # converter child's `gguf` pin, the post conversion verification that
-        # decides whether an export is published at all, and the MTP config
-        # reconcile shared with unsloth. All three are CPU-pure, need no network
-        # and no llama.cpp toolchain, and they refuse a bad export, so a regression
-        # here silently publishes a broken GGUF. Left to --collect-only they would
-        # prove only that they import.
-        #
-        # test_llama_cpp_converter_scan pins that the scan stays quiet on the real
-        # upstream converter and still flags a planted payload. A scan that warns on
-        # every export is one users learn to ignore, so both directions are gated.
-        # test_compiled_cache_fail_closed pins that the compiled cache refuses bytes
-        # it did not generate, bytecode included: the digest covers the .py, so the
-        # pyc has to be dropped before every verified import.
-        # test_device_map_planner_compressed_tensors: pack-quantized checkpoints planned at packed bytes.
-        # test_grpo_mask_truncated_rows: truncated completions stay out of the GRPO loss; its UnslothEfficientGRPO stubs bind to the real forward.
-        # test_mlx_embedding_guards: sentence-transformers layout shim and pooling-mode map, under the torch shim.
-        # test_output_collector_compile: the capture_outputs collector mirror compiles fullgraph and stays per thread / context.
-        # test_top_level_imports_are_declared: every package a zoo module imports at module level is a declared dependency.
-        # test_custom_op_annotations: torch.library.custom_op functions keep real annotations, which torch 2.4 / 2.6 require.
-        # test_triton_constexpr_comments: every owned tl.constexpr has a comment and no per-call size is a constexpr.
-        # test_triton_specialize_moe: MoE per-call counts keep no % 16 Triton class; routing scratch slices stay 16-byte aligned.
-        # test_xpu_device_typed_autocast: nested bnb offset, Gemma3n fp32 regions and unsloth_train autocast follow the accelerator, not "cuda".
-        # test_cpu_rollout_threads: CPU generate decodes on the SMT siblings on AMD x86 without native bf16, restores the training count after (also on error); other hosts, user / launcher / quota counts and UNSLOTH_CPU_ROLLOUT_THREADS=0 keep it.
-        # test_cpu_fast_multinomial: CPU one-draw torch.multinomial without the serial exponential_ fill; same samples and RNG state, torch's errors and other calls unchanged.
-        # test_cpu_fp32_rollout_avx2: on AVX2-only x86 without native bf16, train-mode rollouts of 8+ rows x 32+ tokens decode through an fp32 copy of the frozen bf16 projections and store bf16 again, same tokens; narrower rollouts and other CPUs keep bf16.
-        # test_cpu_fp16_decode: on x86 without native bf16, train-mode rollouts decode the frozen projections and the LM head through FBGEMM fp16 packs (fp32 math), same greedy tokens, packs rebuilt when a weight changes, forwards restored; autograd, long prefills, eval generate and other CPUs keep the stock path.
-        # test_cpu_bf16_sdpa_fp32: bf16 CPU training on Arm runs attention calls that need a gradient through the fp32 SDPA kernel (same result as fp32 SDPA on the bf16 values); no-grad and fp32 calls, other CPUs and UNSLOTH_CPU_SDPA_FP32=0 keep the stock function.
-        # test_cpu_compile_default: CPU auto compile covers the checked dense families (Gemma 3 text included, its 4.x decoder found), stays eager on Windows, for dropout and MoE configs; compiled fp32 loss / grads equal eager.
-        # test_cpu_get_peft_model_lora_dtype: CPU get_peft_model(lora_dtype = torch.bfloat16) trains bf16 adapters with stochastically rounded AdamW updates; refused with rounding off, float32 adapters on a float32 model or under an optimizer that cannot round stochastically.
-        # test_cpu_rollout_bf16_weight_cache: CPU train-mode rollouts of float32 weights under bf16 autocast cast each projection to bf16 once, same tokens.
-        # test_cpu_growable_kv: CPU generate appends KV in place (no per-token torch.cat of the whole cache), same greedy / sampled tokens; sliding, hybrid and beam keep the stock cache.
-        # test_xpu_empty_cache_arms: gradient checkpointing buffers and patch_model_and_tokenizer release cached memory through torch.xpu on XPU.
-        # One pytest process per group: MLX export shims replace sys.modules globally,
-        # and the security network blocker would break the advisory PyPI test.
+        # unsloth-zoo gates run here as collection only imports; MLX shims and the network blocker need separate runs.
         run: |
           set -euo pipefail
           logs="$RUNNER_TEMP/zoo-cpu-gates"
@@ -463,6 +224,7 @@ jobs:
           behavioral() {
             run_gate behavioral python -m pytest \
               tests/test_ci_cpu_gate_results.py \
+              tests/test_ci_affected_tests.py \
               tests/test_flex_rocm_static_compile.py \
               tests/test_compile_cache_concurrency.py \
               tests/test_top_level_imports_are_declared.py \
@@ -509,6 +271,7 @@ jobs:
               tests/test_vllm_direct_lora_loading.py \
               tests/test_vllm_flashinfer_block_reversible.py \
               tests/test_vllm_flashinfer_survives_spawn.py \
+              tests/test_vllm_lora_request_identity.py \
               tests/test_vllm_weights_memory_usage.py \
               tests/test_sft_prepare_dataset_double_bos.py \
               tests/test_sft_prepare_dataset_prompt_completion_boundary.py \
@@ -584,6 +347,9 @@ jobs:
               tests/test_cpu_full_finetuning_precision.py \
               tests/test_cpu_merged_checkpoint_dtype.py \
               tests/test_fp8_partial_block_dequant.py \
+              tests/test_compressed_int_pack_merge.py \
+              tests/test_float32_export_of_quantized_checkpoints.py \
+              tests/test_merged_save_stacks_experts.py \
               tests/test_block_swap_layer_major.py \
               tests/test_block_swap_layer_major_moe.py \
               tests/test_block_swap_layer_major_structure.py \
@@ -617,7 +383,6 @@ jobs:
             cat "$logs/$name.log" || failed=1
             rc=$(cat "$logs/$name.status" 2>/dev/null) || rc=missing
             if [ "$rc" != 0 ]; then
-              # Preserve the pre-existing continue-on-error on these CPU tests.
               if [ "$name" = cpu-advisory ] && [ "$rc" != missing ]; then
                 echo "::warning::$name exited $rc"
               else
@@ -642,25 +407,13 @@ jobs:
             echo "::endgroup::"
           done
 
-  # Real MLX numerics on Linux. mlx-cpu publishes a manylinux x86-64 wheel and
-  # mx.quantize/dequantize/compile all run on it, so the 8-bit optimizer state
-  # is gated on every PR instead of only on the opt-in Apple Silicon job.
-  # Separate job: tests/mlx_simulation/ must never be in sys.modules here.
-  # Both Linux CPU MLX suites. One runner, two venvs, run concurrently.
-  #
-  # These were two jobs, 158s and 164s of execution, ~85s of it the same
-  # torch-CPU + zoo install, behind ~4000s queues. They must keep SEPARATE
-  # ENVIRONMENTS and the source says why: the suites need mlx-lm and mlx-vlm,
-  # which the numerics job deliberately omits because resolving them there could
-  # move transformers. That is an argument about environments, not about runners,
-  # so a venv each satisfies it exactly while costing one slot instead of two.
   mlx-cpu-linux:
     name: "MLX (Linux CPU: numerics + suites)"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Harden runner (audit)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c  # v2.24.1
         with:
           egress-policy: audit
 
@@ -672,8 +425,6 @@ jobs:
         with:
           python-version: '3.12'
 
-      # One restore for both venvs: they share the runner's pip cache even though
-      # they must not share an environment.
       - id: pip-cache
         uses: ./.github/actions/pip-cache-restore
         with:
@@ -685,10 +436,7 @@ jobs:
         run: |
           mkdir -p .lanes
 
-          # See the interpreter lane for why these are `&&`-chained and what retry()
-          # is for: a brace group reports only its last command, `set -e` is
-          # ignored on the left of `|| rc=$?`, and pip's --retries does not cover a
-          # download truncated mid-body.
+          # `&&`-chained as `set -e` is ignored left of `||`; pip --retries misses truncated downloads.
           retry() {
             attempt=1
             until "$@"; do
@@ -702,7 +450,6 @@ jobs:
             done
           }
 
-          # numerics: minimal on purpose -- mlx core only, no mlx-lm / mlx-vlm.
           (
             rc=0
             {
@@ -718,13 +465,6 @@ jobs:
             echo "$rc" > .lanes/numerics.install
           ) < /dev/null > /dev/null 2>&1 &
 
-          # suites: the MLX packages MUST resolve in the SAME pip call as .[core], so
-          # pip honours the transformers cap while picking mlx-vlm.
-          #
-          # The mlx-lm and mlx-vlm bounds are repeated here because pyproject's are
-          # marker-gated to darwin + arm64 and so constrain nothing on this Linux lane.
-          # They mirror pyproject's ranges; without them the lane resolved mlx-lm and
-          # mlx-vlm releases above pyproject's ceilings.
           (
             rc=0
             {
@@ -755,9 +495,6 @@ jobs:
           cache-hit: ${{ steps.pip-cache.outputs.cache-hit }}
 
       - name: Assert the real MLX runtime is what got installed
-        # All the MLX files importorskip mlx.core, and a module that skips
-        # wholesale still exits 0, so without this the job could go green having
-        # run nothing. tests/mlx_simulation/ is the torch-backed shim.
         run: |
           for venv in .lanes/venv-numerics .lanes/venv-suites; do
             echo "== $venv"
@@ -770,16 +507,6 @@ jobs:
           PY
           done
           .lanes/venv-suites/bin/python -c "import mlx_vlm, mlx_lm; print('mlx-vlm', mlx_vlm.__version__)"
-          # If the joint resolution missed the transformers cap, this job is
-          # gating an environment the package forbids.
-          #
-          # Read the cap off our own installed metadata rather than repeating it
-          # as a literal. A literal here says "<=5.5.0" and means "whatever
-          # pyproject pins": the moment pyproject legitimately moves the cap the
-          # gate reports drift that does not exist, which is exactly how #1144
-          # went red. It also only ever checked the ceiling, so a resolution
-          # landing on one of the excluded releases (4.57.4, 5.0.0, ...) passed.
-          # The whole specifier set is the contract, so assert the whole thing.
           .lanes/venv-suites/bin/python - <<'PY'
           from importlib.metadata import metadata, requires, version
           from packaging.requirements import Requirement
@@ -862,18 +589,8 @@ jobs:
               print("declared ceiling", where, declared, "<=", CEILING)
           PY
 
-      # The five "Fail if ... skipped" gates below used to re-run their pytest
-      # file a second time and grep the output, which cost 51-62s of a ~290s job
-      # to learn what the first run already knew. Each gated run now writes a
-      # JUnit XML report and the gate reads it. Same policies, one execution:
-      # scripts/pytest_junit_gate.py documents which policy is which and fails
-      # loudly if the report is missing, empty, truncated or records no tests.
-      # The pytest step itself still decides on its own exit status, and the
-      # files still run one process each -- tests/mlx_simulation/ replaces
-      # sys.modules["mlx.core"] process-wide.
+      # The skip gates read each pytest run's JUnit XML, so no test file is run a second time.
       - name: pytest tests/test_mlx_quantized_optimizer_state.py (HARD GATE)
-        # -rs surfaces skips in the log; the next step fails the job if the file
-        # skipped, because a skipped numeric suite is not a gate.
         run: >-
           .lanes/venv-numerics/bin/python -m pytest tests/test_mlx_quantized_optimizer_state.py -v -rs
           --junitxml="$RUNNER_TEMP/mlx-reports/quantized_optimizer_state.xml"
@@ -886,7 +603,6 @@ jobs:
             --message "real mlx is installed but the numeric tests skipped"
 
       - name: pytest tests/test_mlx_optimizer_defaults.py (HARD GATE)
-        # rmsprop/adamax/adagrad/adadelta defaults and Adamax bias correction vs torch.optim; shim cannot answer.
         run: >-
           .lanes/venv-numerics/bin/python -m pytest tests/test_mlx_optimizer_defaults.py -v -rs
           --junitxml="$RUNNER_TEMP/mlx-reports/optimizer_defaults.xml"
@@ -911,16 +627,11 @@ jobs:
             --message "real mlx is installed but the GKD numeric tests skipped"
 
       - name: tests/test_mlx_neftune_quant_map.py (mlx_only half, HARD GATE)
-        # Embedding identification, embed-scale resolution and probe cleanup are
-        # pure logic over a synthetic module tree: real mlx, no Metal, no
-        # downloads. The metal_only half skips here and runs on the mlx job.
         run: >-
           .lanes/venv-numerics/bin/python -m pytest tests/test_mlx_neftune_quant_map.py -v -rs
           --junitxml="$RUNNER_TEMP/mlx-reports/neftune_quant_map.xml"
 
       - name: Fail if the NEFTune logic tests all skipped
-        # one-passed, not no-skips: the metal_only half of this file is expected
-        # to skip here.
         run: |
           python3 scripts/pytest_junit_gate.py \
             --report "$RUNNER_TEMP/mlx-reports/neftune_quant_map.xml" \
@@ -928,9 +639,6 @@ jobs:
             --message "real mlx is installed but no NEFTune logic test ran"
 
       - name: tests/test_mlx_rng_rewind.py (HARD GATE)
-        # PRNG capture/rewind across the compile fallbacks. Needs mlx core, not
-        # Metal, so it gates here; the Apple Silicon lane is opt-in and usually
-        # skipped, which guards nothing on a pull request.
         run: >-
           .lanes/venv-numerics/bin/python -m pytest tests/test_mlx_rng_rewind.py -v -rs
           --junitxml="$RUNNER_TEMP/mlx-reports/rng_rewind.xml"
@@ -942,15 +650,17 @@ jobs:
             --require no-skips \
             --message "real mlx is installed but the RNG rewind tests skipped"
 
-      # One pytest process per file: tests/mlx_simulation/ replaces
-      # sys.modules["mlx.core"] process-wide, disarming whatever runs after it.
       - name: tests/test_mlx_lora_group_selection.py
-        # Group-flag selection is structural, so real Metal adds nothing to it
-        # and the CPU backend is a full gate.
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_lora_group_selection.py -v -rs
 
       - name: tests/test_mlx_resume_adapter_mismatch.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_resume_adapter_mismatch.py -v -rs
+
+      - name: tests/test_mlx_lean_lora.py
+        run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_lean_lora.py -v -rs
+
+      - name: tests/test_mlx_keep_layers.py
+        run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_keep_layers.py -v -rs
 
       - name: tests/test_mlx_shape_guard.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_shape_guard.py -v -rs
@@ -968,11 +678,9 @@ jobs:
             --message "real mlx and mlx-lm are installed but the GKD hidden route tests skipped"
 
       - name: tests/test_mlx_decision.py
-        # Decision request validation, prompts and answers; needs no weights.
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_decision.py -v -rs
 
       - name: tests/test_mlx_vlm_label_masks.py
-        # Audio collation, label masking and the family/version gate.
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_vlm_label_masks.py -v -rs
 
       - name: tests/test_mlx_vlm_video_batch.py
@@ -984,31 +692,18 @@ jobs:
       - name: tests/test_mlx_batching_and_decay.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_batching_and_decay.py -v -rs
 
-      # Needs the real mlx runtime but not Metal, so the merged_4bit quantize is
-      # gated on every PR here rather than only in the label-gated Apple Silicon
-      # lane; the Metal-only half is that lane's job.
       - name: tests/test_mlx_quantized_merge_save.py
         run: >-
           .lanes/venv-suites/bin/python -m pytest tests/test_mlx_quantized_merge_save.py -v -rs
           --junitxml="$RUNNER_TEMP/mlx-reports/quantized_merge_save.xml"
 
       - name: Fail if the merged_4bit quantize tests skipped
-        # The file skips wholesale on anything that stops mlx_lm.tuner.lora
-        # importing, so without this the gate can go green having run nothing.
-        # That whole-module skip is one <skipped> testcase in the report, so
-        # one-passed catches it; "no failures" would not.
         run: |
           python3 scripts/pytest_junit_gate.py \
             --report "$RUNNER_TEMP/mlx-reports/quantized_merge_save.xml" \
             --require one-passed \
             --message "real mlx is installed but no merged_4bit quantize test ran"
 
-      # The three gated-delta files ran in no workflow at all: this lane's list
-      # omitted them and the Apple Silicon lane, which is opt-in behind the `mlx`
-      # label, names only test_qwen35_vjp_metal.py. So the ops VJP, the batched
-      # gradient regression from #776 and the consumer-binding sweep shipped
-      # ungated. They need mlx core plus mlx-lm, not Metal, so they belong here;
-      # the Metal-only halves skip and stay the macOS lane's job.
       - name: tests/test_mlx_qat.py
         run: >-
           .lanes/venv-suites/bin/python -m pytest tests/test_mlx_qat.py -v -rs
@@ -1028,9 +723,6 @@ jobs:
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_gated_delta_vjp.py -v -rs
 
       - name: tests/test_mlx_gated_delta_batch_grad.py
-        # Gradient parity vs plain autodiff at B >= 2. Every test here needs the
-        # real runtime, so under the torch shim the file skips wholesale -- which
-        # is exactly what the gate below refuses to accept as a pass.
         run: >-
           .lanes/venv-suites/bin/python -m pytest tests/test_mlx_gated_delta_batch_grad.py -v -rs
           --junitxml="$RUNNER_TEMP/mlx-reports/gated_delta_batch_grad.xml"
@@ -1042,8 +734,6 @@ jobs:
             --require one-passed \
             --message "real mlx is installed but no gated-delta gradient test ran"
 
-      # Pooling and contrastive losses need mlx core, not Metal; the real-checkpoint
-      # tests skip unless Qwen3-Embedding-0.6B is cached, hence one-passed.
       - name: tests/test_mlx_embedding_pooling.py
         run: >-
           .lanes/venv-suites/bin/python -m pytest tests/test_mlx_embedding_pooling.py -v -rs
@@ -1055,54 +745,29 @@ jobs:
             --report "$RUNNER_TEMP/mlx-reports/embedding_pooling.xml" \
             --require one-passed \
             --message "real mlx is installed but no embedding pooling test ran"
-  # Core (HF/TRL/peft) drift matrix. Three cells: HF=4.57.6+TRL<1, HF=latest+TRL=latest,
-  # and pyproject defaults.
-  #
-  # Was a three-cell matrix: three runners, 171-176s of execution each, of which
-  # 90-94s is an install that differs only in three version specs, behind a queue
-  # whose median is 4577-5115s. The cells cannot share an ENVIRONMENT -- the whole
-  # point is that they pin conflicting upstream versions -- but nothing required
-  # them to occupy three runners. One runner, three venvs, run concurrently.
-  #
-  # fail-fast is gone with the matrix and its intent is kept explicitly: drift in
-  # one cell must not stop the others being reported, so every lane runs to
-  # completion and the collect step names each one.
   core-upstream-matrix:
     name: "Core drift (3 upstream pins)"
     runs-on: ubuntu-latest
-    # Three concurrent installs, budgeted for the serial worst case so a slow
-    # index degrades to slow rather than to red.
     timeout-minutes: 45
     env:
-      # Pure-Python protobuf parser; transformers' bundled *_pb2.py is rejected by C++ protobuf 4+/5+.
       PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
       UNSLOTH_COMPILE_DISABLE: '1'
-      # Secondary handshake after the find_spec("unsloth") guard in unsloth_zoo/__init__.py.
       UNSLOTH_IS_PRESENT: '1'
     steps:
       - name: Harden runner (audit)
-        # audit (not block): the cells pull arbitrary transformers/TRL/peft pins.
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c  # v2.24.1
         with:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
 
-      # pyproject.toml only, even though the transformers/trl/peft specs for two
-      # of the three lanes are written inline below. Adding this workflow file to
-      # the key would roll the cache on every edit to it, including edits to the
-      # other three jobs and to comments -- and buy nothing, because a pip HTTP
-      # cache is addressed by URL and content hash and cannot serve the wrong
-      # wheel. Changing an inline spec just misses on the wheels that actually
-      # changed and still hits on the rest. The hash exists to roll the entry
-      # forward occasionally so stale wheels do not accumulate, not to protect
-      # correctness.
       - id: pip-cache
         uses: ./.github/actions/pip-cache-restore
         with:
@@ -1114,9 +779,6 @@ jobs:
         run: |
           mkdir -p .lanes
 
-          # Resolve the __from_pyproject__ sentinel. Was a separate step writing
-          # $GITHUB_ENV, which is per-job and so cannot carry three different
-          # answers; it takes the specs as arguments and prints them instead.
           resolve() {
             python - "$@" <<'PY'
           import re, sys, tomllib
@@ -1176,8 +838,6 @@ jobs:
           PY
           }
 
-          # See the interpreter lane for why these are `&&`-chained and what retry()
-          # is for.
           retry() {
             attempt=1
             until "$@"; do
@@ -1191,15 +851,11 @@ jobs:
             done
           }
 
-          # Two-phase install, exactly as the matrix job did it: `-e .[core]` for the
-          # pyproject defaults, then `-U <resolved>` to override. The -U is what lets
-          # pip DOWNGRADE transformers for the 4.57.6 cell.
+          # `-U <resolved>` lets pip downgrade transformers.
           lane() {
             id="$1"; shift
             venv=".lanes/venv-$id"; log=".lanes/$id.log"
             (
-              # Per-lane generated-source dir, absolute (compiler.py puts it on sys.path):
-              # concurrent lanes sharing one checkout rewrite the default cache under a reader.
               export UNSLOTH_COMPILE_LOCATION="$PWD/.lanes/compiled-$id"
               mkdir -p "$UNSLOTH_COMPILE_LOCATION"
               rc=0
@@ -1212,19 +868,12 @@ jobs:
                 echo "resolved: $spec_t | $spec_r | $spec_p" &&
                 python -m venv "$venv" &&
                 retry "$venv/bin/python" -m pip install --upgrade pip &&
-                # torchvision: transformers' qwen2_vl / qwen2_5_vl image processors
-                # import it at module top, so without it the existence probes go red
-                # on ModuleNotFoundError rather than on drift. CPU build is plenty.
                 retry "$venv/bin/pip" install --index-url https://download.pytorch.org/whl/cpu \
                   "torch>=2.4.0,<2.11.0" "torchvision<0.26" &&
                 retry "$venv/bin/pip" install -e .[core] &&
                 retry "$venv/bin/pip" install --no-deps \
                   "unsloth @ git+https://github.com/unslothai/unsloth@main" &&
                 retry "$venv/bin/pip" install -U "$spec_t" "$spec_r" "$spec_p" &&
-                # bitsandbytes: imported at module scope in saving_utils.py.
-                # IPython + ipywidgets: logging_utils.py:50 imports
-                # transformers.utils.notebook. Both so the drift detector fires on
-                # real drift and not on a missing CI dep.
                 retry "$venv/bin/pip" install 'bitsandbytes>=0.45' 'ipython>=8' 'ipywidgets>=8' &&
                 retry "$venv/bin/pip" install pytest==9.0.3 packaging &&
                 set +x &&
@@ -1234,30 +883,7 @@ jobs:
 
               if [ "$rc" -eq 0 ]; then
                 trc=0
-                # test_mxfp4_load_path_layout runs here, not in repo-tests-cpu, for
-                # two reasons. It is version-aware by construction -- red on 5.5.0
-                # and 5.16.x, skipped on 4.57.6 -- so it only means anything across
-                # more than one pin, and these lanes are the only ones that provide
-                # them. And its probe runs in a subprocess, which conftest does not
-                # reach, so it sets its own environment rather than relying on this
-                # job's `env`. The binding constraint there is find_spec("unsloth"),
-                # not the UNSLOTH_IS_PRESENT set below: unsloth is installed with
-                # `|| true` above, and unsloth_zoo raises on the missing spec before
-                # it ever reaches the UNSLOTH_IS_PRESENT check. The probe therefore
-                # sets UNSLOTH_ZOO_DISABLE_GPU_INIT so a failed optional checkout
-                # cannot turn these lanes red.
-                # test_merge_e2e_partial_refusal is here for the same reason: the bridge
-                # to a composite model's on-disk weights is a class attribute in
-                # transformers 4 and a registry in 5, and losing it merges nothing
-                # silently, so one pinned version cannot show the merge finds it.
-                # test_fused_ce_coverage: a model that loses fused CE still trains (full
-                # logits), so each pin is checked against its release in the baseline.
-                # test_deepseek_v3_grpo_hidden_states: the GRPO wrapper must install on 4.x
-                # and >= 5.13 too, where DeepseekV3NaiveMoe does not exist.
-                # test_moe_hidden_states_wrapper: the Qwen3 MoE wrapper stays transparent to the
-                # compiler, wraps once and carries the marker unsloth's GRPO reads.
-                # test_fp16_casts_leftover_bf16_params: needs bitsandbytes, which only these
-                # lanes install, so in repo-tests-cpu it could only skip.
+                # These run in the pinned lanes because they vary by transformers version or need bitsandbytes.
                 "$venv/bin/python" -m pytest -v --tb=short -rs \
                   tests/test_upstream_pinned_symbols_transformers.py \
                   tests/test_torchvision_video_removed_message.py \
@@ -1296,6 +922,7 @@ jobs:
                   tests/test_moe_merge_e2e_cpu.py \
                   tests/test_merge_e2e_hub_unreachable.py \
                   tests/test_merge_e2e_partial_refusal.py \
+                  tests/test_merge_e2e_csm_codec_lora.py \
                   tests/test_fix_untrained_tokens_composite_models.py \
                   tests/test_gemma4_dtype_drift_guards.py \
                   tests/test_gemma4_unified_forced_float32.py \
@@ -1310,7 +937,6 @@ jobs:
           }
 
           lane t4576-trl0latest "transformers==4.57.6" "trl>=0.18.2,<1.0.0" "peft>=0.18,<0.20"
-          # Held below 5.24 until the patches are ported: 5.24.0 rewrote the sources they match.
           lane tlatest5-trl1latest "transformers>=5,<5.24" "trl>=1,<2" "peft"
           lane pyproject __from_pyproject__ __from_pyproject__ __from_pyproject__
           wait
@@ -1332,8 +958,6 @@ jobs:
             cat ".lanes/$id.log" 2>/dev/null || echo "no log: the lane never started"
             echo "::endgroup::"
 
-            # A lane that dies without recording a status is a failure, not a pass:
-            # that is the whole risk of backgrounding, so it is made loud.
             install="$(cat ".lanes/$id.install" 2>/dev/null || echo missing)"
             tests="$(cat ".lanes/$id.tests" 2>/dev/null || echo missing)"
             echo "$id: install=$install tests=$tests"
@@ -1342,10 +966,23 @@ jobs:
               echo "::error::$id: the environment could not be built (status $install)"
               failed=1
             elif [ "$tests" != "0" ]; then
-              # HARD GATE, as it was per-cell: a red lane means real upstream drift.
               echo "::error::$id: the upstream-regression suite failed (status $tests)"
               failed=1
             fi
           done
           [ "$failed" -eq 0 ] || exit 1
 
+      - name: Tests this pull request can affect
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: |
+          if [ "$(cat .lanes/pyproject.install 2>/dev/null)" != 0 ]; then
+            echo "no environment to run in; the step above says why"
+            exit 0
+          fi
+          files="$(python scripts/affected_tests.py)"
+          if [ -z "$files" ]; then
+            echo "no other test names what this pull request changes"
+            exit 0
+          fi
+          .lanes/venv-pyproject/bin/pip install -q gguf compressed-tensors scipy "torch>=2.4.0,<2.11.0"
+          python scripts/affected_tests.py --python "$PWD/.lanes/venv-pyproject/bin/python"

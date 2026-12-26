@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""8-bit first-moment optimizer state for MLX, tested on real mlx (Metal or mlx-cpu); routing runs under the torch shim, which cannot implement mx.quantize."""
 
 import tempfile
 
@@ -25,7 +10,7 @@ _SKIP = "Requires a real mlx runtime (Apple Silicon Metal, or Linux mlx-cpu)"
 mx = pytest.importorskip("mlx.core", reason=_SKIP)
 nn = pytest.importorskip("mlx.nn", reason=_SKIP)
 optim = pytest.importorskip("mlx.optimizers", reason=_SKIP)
-# importorskip alone is not enough: another test module may have installed the mlx-on-torch shim first, and the shim raises on mx.quantize.
+# The mlx-on-torch shim another test may install raises on mx.quantize.
 if "mlx_simulation" in (getattr(mx, "__file__", "") or ""):
     pytest.skip(_SKIP, allow_module_level=True)
 
@@ -45,7 +30,7 @@ from unsloth_zoo.mlx.utils import load_optimizer_state, save_optimizer_state
 
 @pytest.fixture(autouse=True)
 def _reject_shimmed_session():
-    """Other modules install the mlx-on-torch shim at test time, which then owns mx.quantize; CI runs this file in its own pytest run and fails if it skips."""
+    """CI runs this file in its own pytest run and fails if it skips."""
     import sys
     if "mlx_simulation" in sys.modules:
         pytest.skip("the mlx-on-torch shim is active in this process")
@@ -62,7 +47,7 @@ def _build_model(width=256):
 
 
 def _build_ineligible_model():
-    """Nothing is quantization-eligible: eligibility counts elements, not axes, so weights must be under MIN_QUANTIZE_SIZE and not whole groups of 64 (30*50 = 1500)."""
+    """Eligibility counts elements, not axes (30*50 = 1500)."""
     mx.random.seed(0)
     model = nn.Sequential(nn.Linear(50, 30), nn.ReLU(), nn.Linear(30, 50))
     mx.eval(model.parameters())
@@ -75,7 +60,7 @@ def _batch(width=256, rows=32):
 
 
 def _build_bottleneck_model(width=256, hidden=64):
-    """Both weights stay quantization-eligible, but the model has fewer parameters than _underdetermined_batch has targets, so loss floors above zero."""
+    """Fewer parameters than targets, so loss floors above zero."""
     mx.random.seed(0)
     model = nn.Sequential(nn.Linear(width, hidden), nn.ReLU(), nn.Linear(hidden, width))
     mx.eval(model.parameters())
@@ -93,7 +78,7 @@ def _mse(model, x, y):
 
 def _train(optimizer, model, x, y, steps=STEPS, compiled=False):
     grad_fn = nn.value_and_grad(model, _mse)
-    # Mirrors MLXTrainer: state = [model.state, optimizer.state, mx.random.state]
+    # Mirrors MLXTrainer's compiled state list.
     state = [model.state, optimizer.state, mx.random.state]
 
     def step_fn(x, y):
@@ -112,7 +97,6 @@ def _train(optimizer, model, x, y, steps=STEPS, compiled=False):
 
 
 def _state_bytes(state):
-    """Sums every array in the state tree using default traversal; treating tuple/list as leaves would stop at the top-level layers list."""
     return sum(v.nbytes for _, v in tree_flatten(state) if isinstance(v, mx.array))
 
 
@@ -131,7 +115,7 @@ def test_loss_decreases_with_quantized_first_moment():
 
 
 def test_loss_trajectory_tracks_fp32_baseline():
-    """Compares the whole trajectory on a target the model cannot fit; the overparameterised fixture hits ~1e-9, where a relative comparison is only float noise."""
+    """An overparameterised fit hits ~1e-9, where relative comparison is float noise."""
     x, y = _underdetermined_batch()
     steps = 200
     fp32 = _train(optim.Adam(learning_rate=1e-3, bias_correction=True),
@@ -167,7 +151,7 @@ def test_optimizer_state_is_measurably_smaller():
 
 
 def test_quantized_state_saves_reloads_and_resumes_identically():
-    """Compares post-update parameters and every state leaf; _train returns the pre-update loss, which passes even with load_optimizer_state removed."""
+    """_train returns the pre-update loss, so compare post-update parameters and state."""
     x, y = _batch()
     model = _build_model()
     opt = QuantizedMomentAdam(1e-3, bias_correction=True)
@@ -184,7 +168,7 @@ def test_quantized_state_saves_reloads_and_resumes_identically():
     resumed_model = _build_model()
     resumed_model.update(tree_unflatten(list(weights.items())))
     resumed_opt = QuantizedMomentAdam(1e-3, bias_correction=True)
-    # Materialise the state tree, then overwrite weights and optimizer state so only the checkpoint contributes to the next step.
+    # Overwrite weights and state so only the checkpoint affects the next step.
     _train(resumed_opt, resumed_model, x, y, steps=1)
     resumed_model.update(tree_unflatten(list(weights.items())))
     load_optimizer_state(resumed_opt, checkpoint)
@@ -205,7 +189,7 @@ def test_quantized_state_saves_reloads_and_resumes_identically():
 
 
 def test_second_moment_is_never_quantized():
-    """Quantizing v diverges to NaN; it must not be silently enabled."""
+    """Quantizing v diverges to NaN."""
     x, y = _batch()
     opt = QuantizedMomentAdam(1e-3, bias_correction=True)
     _train(opt, _build_model(), x, y, steps=2)
@@ -215,7 +199,6 @@ def test_second_moment_is_never_quantized():
         f"second moment must stay a single unquantized array, got {type(second).__name__} "
         "(a tuple/list means it was quantized)"
     )
-    # This fixture is fp32; dtype tracking in general is test_moments_follow_the_parameter_dtype.
     assert second.dtype == mx.float32, f"second moment dtype is {second.dtype}, expected float32"
 
     first = _moment(opt, "m")
@@ -232,12 +215,11 @@ def test_compiled_and_uncompiled_agree():
     )
 
     worst = max(abs(a - b) for a, b in zip(plain, compiled))
-    # mx.compile reassociates ops, so 1e-6 (~8 fp32 ULP) tolerates rounding; real drift grows.
+    # mx.compile reassociates ops, so 1e-6 tolerates rounding.
     assert worst <= 1e-6, f"mx.compile changed the loss trajectory by {worst:.3e}: {plain} vs {compiled}"
 
 
 def test_model_with_no_quantizable_parameters_still_trains():
-    """Nothing eligible -> every moment fp32, must still train."""
     model = _build_ineligible_model()
     opt = QuantizedMomentAdam(1e-3, bias_correction=True)
 
@@ -259,7 +241,6 @@ def test_model_with_no_quantizable_parameters_still_trains():
 
 @pytest.mark.parametrize("bits", [2, 4, 16, 32])
 def test_bit_widths_other_than_8_are_rejected(bits):
-    """Narrower widths are refused, not offered untested."""
     with pytest.raises(ValueError, match=r"supports bits=8 only"):
         QuantizedMomentAdam(1e-3, bits=bits)
     with pytest.raises(ValueError, match=r"supports bits=8 only"):
@@ -286,9 +267,9 @@ def test_unsupported_group_size_is_rejected(group_size):
 
 
 def test_zero_gradient_coordinates_never_move():
-    """Zero-gradient coordinates must not move: v == 0, so dequant residue is amplified ~1e8x."""
+    """v == 0 on zero gradients, so dequantization residue is amplified ~1e8x."""
     steps, lr = 500, 1e-3
-    # Width is MIN_QUANTIZE_SIZE elements so the moment really is packed; a smaller parameter is ineligible and the test would never reach the residue.
+    # MIN_QUANTIZE_SIZE elements, so the moment is packed.
     width = MIN_QUANTIZE_SIZE
     grad = mx.array([[1.0] + [0.0] * (width - 1)])
 
@@ -313,7 +294,6 @@ def test_zero_gradient_coordinates_never_move():
 
 
 def test_plain_checkpoint_migrates_to_packed_on_resume():
-    """A plain AdamW checkpoint, as adamw_8bit once wrote, must migrate to packed moments on resume rather than leave the moment full width for the rest of the run."""
     x, y = _batch()
     model = _build_model()
     plain = optim.Adam(learning_rate=1e-3, bias_correction=True)
@@ -334,7 +314,6 @@ def test_plain_checkpoint_migrates_to_packed_on_resume():
 
 
 def test_packed_checkpoint_loads_into_plain_optimizer():
-    """Switching back to optim="adamw" must not hand a list to mlx's b1 * m."""
     x, y = _batch()
     model = _build_model()
     packed = QuantizedMomentAdam(1e-3, bias_correction=True)
@@ -351,7 +330,6 @@ def test_packed_checkpoint_loads_into_plain_optimizer():
 
 
 def test_unpacking_does_not_carry_the_zero_residue_out():
-    """Dequantization leaves a residue where the true moment is zero; handing it to a plain optimizer would divide by eps while v == 0, reintroducing the blow-up."""
     steps, lr = 200, 1e-3
     width = MIN_QUANTIZE_SIZE
     grad = mx.array([[1.0] + [0.0] * (width - 1)])
@@ -384,7 +362,6 @@ def test_unpacking_does_not_carry_the_zero_residue_out():
 
 @pytest.mark.parametrize("saved,resumed", [(32, 128), (128, 32)])
 def test_group_size_is_read_back_from_the_checkpoint(saved, resumed):
-    """group_size is an instance attribute, so it rides in safetensors metadata."""
     x, y = _batch()
     opt = QuantizedMomentAdam(1e-3, bias_correction=True, group_size=saved)
     _train(opt, _build_model(), x, y, steps=2)
@@ -401,13 +378,11 @@ def test_group_size_is_read_back_from_the_checkpoint(saved, resumed):
 
 @pytest.mark.parametrize("kwargs", [{"bits": 8.9}, {"group_size": 64.9}, {"bits": True}])
 def test_non_integral_settings_are_rejected(kwargs):
-    """int() truncates, so bits=8.9 would silently pass the bits == 8 check."""
     with pytest.raises(ValueError, match="must be an integer"):
         QuantizedMomentAdam(1e-3, **kwargs)
 
 
 def test_moments_follow_the_parameter_dtype():
-    """The saving is 8-bit against the parameter dtype, not against float32."""
     mx.random.seed(0)
     model = nn.Sequential(nn.Linear(256, 256), nn.ReLU(), nn.Linear(256, 256))
     model.set_dtype(mx.bfloat16)
@@ -436,7 +411,6 @@ def test_adamw_variant_also_quantizes():
     assert (DEFAULT_GROUP_SIZE, DEFAULT_BITS) == (opt.group_size, opt.bits)
 
 
-# Eligibility counts elements, not axes; the old 2-D rule split LoRA pairs, saving half.
 @pytest.mark.parametrize(
     "shape, eligible, why",
     [
@@ -454,7 +428,6 @@ def test_eligibility_counts_elements_not_axes(shape, eligible, why):
 
 
 def test_flat_packing_round_trips_every_eligible_shape():
-    """Pack/unpack must return the parameter's own shape, not the flat view."""
     opt = QuantizedMomentAdam(1e-3)
     for shape in [(2048, 16), (8, 512, 512), (4096,), (256, 256)]:
         mx.random.seed(0)
@@ -466,18 +439,15 @@ def test_flat_packing_round_trips_every_eligible_shape():
 
 
 def test_small_parameters_keep_full_width_moments():
-    """Norms and biases sit under the threshold and must not be packed."""
     opt = QuantizedMomentAdam(1e-3)
     assert not opt.is_quantizable(mx.zeros((MIN_QUANTIZE_SIZE - 64,)))
     assert opt.is_quantizable(mx.zeros((MIN_QUANTIZE_SIZE,)))
 
 
 def test_lora_b_at_rank_16_trains_and_is_packed():
-    """Regression guard: a (512, 16) matrix was ineligible under the old rule, so its moment stayed full width while lora_a next to it was packed."""
     mx.random.seed(0)
     model = nn.Sequential(nn.Linear(512, 16, bias=False), nn.Linear(16, 512, bias=False))
     mx.eval(model.parameters())
-    # (16,512) passed the old rule, (512,16) did not, though both are 8192 elements.
     shapes = [model.layers[i].weight.shape for i in (0, 1)]
     assert shapes == [(16, 512), (512, 16)], shapes
 
@@ -496,7 +466,6 @@ def test_lora_b_at_rank_16_trains_and_is_packed():
 
 
 def test_reads_a_checkpoint_written_in_the_old_per_row_layout():
-    """mx.dequantize is self-describing, so a moment packed per row (the old layout) still loads; only the packed triple's own shape changes."""
     mx.random.seed(0)
     parameter = mx.random.normal((256, 256))
     moment = mx.random.normal((256, 256)) * 0.01

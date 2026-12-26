@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Deeper MLX component tests (trainer, compile discovery, cce backward, quantization helpers) beyond imports; a failing test identifies the next gap."""
 
 from __future__ import annotations
 
@@ -38,9 +23,7 @@ def _install_shim():
             or any(name == prefix or name.startswith(f"{prefix}.") for prefix in shim_prefixes)
         )
 
-    # Saves unsloth_zoo.mlx.* entries too: dropping them lets the next importer build a new module, so earlier
-    # from-imports keep the old copy and gated-delta takes the cached path, not the VJP; serial runs never hit it, but
-    # under -n N --dist loadfile it depends on the worker.
+    # Snapshot unsloth_zoo.mlx.* too, or earlier from-imports keep stale copies under xdist loadfile.
     from mlx_simulation import (
         restore_modules,
         simulate_mlx_on_torch,
@@ -153,8 +136,7 @@ def test_finite_text_training_plan_keeps_long_schedule_cpu_only():
 
 
 def test_default_text_plan_uses_mlx_lm_padding():
-    # Regression: the default (non-pretokenized) finite text plan must pad to mlx-lm's 1 + 32*ceil(len/32) width, not
-    # the raw row length; this keeps the causal-shift contract and bounded compile signatures.
+    # Regression: the default finite text plan pads to mlx-lm's 1 + 32*ceil(len/32) width.
     from unsloth_zoo.mlx.utils import _create_default_text_plan
 
     class _DS:
@@ -240,7 +222,6 @@ def test_single_process_text_shape_guard_buckets_and_validates_before_materializ
     ((30, 10, 10, 10, 10, 10, 30, 10), False, 4, True),
 ])
 def test_length_sorted_windows_never_add_compiled_signatures(monkeypatch, widths, keeps_sorted, signatures, refuse_sorted):
-    # Equal signature counts keep the sorted cut; a sorted cut the planner refuses falls back to the original.
     import unsloth_zoo.mlx.trainer as trainer_module
     from unsloth_zoo.mlx.compile import build_compile_policy
     from unsloth_zoo.mlx.trainer import MLXTrainingConfig, _plan_single_process_text_shapes
@@ -362,7 +343,7 @@ def test_ddp_automatic_shape_guard_reuses_frontier_at_shared_maximum_cap():
 
 
 def test_ddp_vlm_exact_rank_keeps_local_plan_and_neutral_cap_share():
-    """An exact rank must not export its catalog size as the shared cap, which would widen budget-bucketed peers; it keeps its local plan."""
+    """An exact rank must not export its catalog size as the shared cap, widening peers."""
     from unsloth_zoo.mlx import shape_guard as sg
     from unsloth_zoo.mlx.compile import build_compile_policy
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -631,10 +612,8 @@ def test_text_shape_guard_dispositions_for_vlm_streaming_and_clipped_accum():
     )
 
     cases = (
-        # VLM with no resolved compile decision: planning must not run before qualification.
         (True, None, MLXTrainingConfig(), "vlm_compile_unqualified"),
         (False, iter(()), MLXTrainingConfig(), "streaming"),
-        # Compiled global-norm clipping with gradient accumulation is eligible, so the guard plans instead of declining.
         (False, None, MLXTrainingConfig(gradient_accumulation_steps=2,
                                         max_grad_norm=1.0), None),
     )
@@ -876,7 +855,6 @@ def test_mlx_training_config_is_dataclass_with_all_fields():
     assert dataclasses.is_dataclass(MLXTrainingConfig)
     field_names = [f.name for f in dataclasses.fields(MLXTrainingConfig)]
     fields = set(field_names)
-    # Required SFT-compat fields
     for must_have in (
         "per_device_train_batch_size",
         "gradient_accumulation_steps",
@@ -901,7 +879,7 @@ def test_mlx_training_config_is_dataclass_with_all_fields():
         "assistant_only_loss",
     ):
         assert must_have in fields, f"missing field: {must_have}"
-    # dataset_text_field follows the eval block; newer eval knobs such as load_best_model_at_end may sit between them, so order is checked, not adjacency.
+    # Newer eval knobs may sit between these fields, so order is checked, not adjacency.
     assert field_names.index("dataset_text_field") > field_names.index("eval_steps")
     assert field_names[field_names.index("append_eos") + 1] == "train_on_completions"
     assert field_names.index("per_device_eval_batch_size") > field_names.index("vlm_chat_template")
@@ -946,10 +924,7 @@ def test_mlx_trainer_distributed_defaults_world_size_one():
 
     trainer = MLXTrainer(DummyModel(), None, [], args=MLXTrainingConfig())
 
-    # Seeding the on_init_end process-zero flags resolves the rank at
-    # construction (mirroring HF, which knows its rank via the accelerator at
-    # Trainer.__init__), so distributed metadata is initialized here. The shim's
-    # mx.distributed.init() returns None, so this stays rank 0 / world size 1.
+    # The shim's mx.distributed.init() returns None, so this stays rank 0 of world size 1.
     assert trainer._distributed_initialized is True
     assert trainer.distributed_rank == 0
     assert trainer.distributed_world_size == 1
@@ -1022,7 +997,7 @@ def test_distributed_text_batches_use_tokenizer_pad_without_global_rng():
     class Tokenizer:
         pad_token_id = 99
 
-    # Shortest row has 2 tokens so it survives the sub-two-token filter yet is padded to block length, exercising the pad id path.
+    # The 2-token row survives filtering but is padded, exercising the pad id.
     dataset = [([5, 6], 0), ([7, 8, 9], 0)]
     np.random.seed(123)
     expected = np.random.random(3)
@@ -1054,7 +1029,7 @@ def test_distributed_text_batches_filter_sub_two_token_rows():
     class Tokenizer:
         pad_token_id = 99
 
-    # The length-1 row (token 5) has no causal target and must be filtered, so every batch draws only from the length-2 row (tokens 6, 7).
+    # The length-1 row has no causal target and must be filtered.
     dataset = [([5], 0), ([6, 7], 0)]
     batches = _create_distributed_text_batches(
         dataset,
@@ -1074,8 +1049,7 @@ def test_distributed_text_batches_filter_sub_two_token_rows():
 
 
 def test_distributed_text_batches_use_token_length_not_cache_itemlen(monkeypatch):
-    # Regression: real mlx_lm CacheDataset.itemlen returns len(raw_row), the dict key count (1) for text rows; an
-    # itemlen-based filter would drop every row and raise, so measure processed token length.
+    # Real mlx_lm itemlen returns len(raw_row), 1 for text rows, so measure token length.
     import sys
 
     from unsloth_zoo.mlx.utils import _create_distributed_text_batches
@@ -1096,7 +1070,6 @@ def test_distributed_text_batches_use_token_length_not_cache_itemlen(monkeypatch
             return len(self._rows)
 
         def itemlen(self, idx):
-            # Matches real mlx_lm: length of the RAW row (dict key count == 1).
             return len(self._rows[idx])
 
         def __getitem__(self, idx):
@@ -1109,7 +1082,6 @@ def test_distributed_text_batches_use_token_length_not_cache_itemlen(monkeypatch
     )
 
     dataset = CacheDataset([{"ids": [5, 6]}, {"ids": [7, 8, 9]}])
-    # itemlen reports 1 for each row; an itemlen-based filter would drop both.
     assert dataset.itemlen(0) == 1
 
     batches = _create_distributed_text_batches(
@@ -1133,7 +1105,6 @@ def test_distributed_text_batches_use_token_length_not_cache_itemlen(monkeypatch
 
 @pytest.mark.parametrize("optim_name", ["adamw", "adam", "sgd", "adafactor"])
 def test_mlx_training_config_each_optim(optim_name):
-    """Every supported optim string constructs cleanly in config."""
     from unsloth_zoo.mlx.trainer import MLXTrainingConfig
     cfg = MLXTrainingConfig(optim=optim_name)
     assert cfg.optim == optim_name
@@ -1197,7 +1168,7 @@ def test_trainer_drives_dynamic_lr_outside_optimizer_scheduler():
     legacy_values = [getattr(MLXTrainingConfig(), field.name) for field in legacy_fields]
     _legacy_names = [field.name for field in legacy_fields]
     legacy_values[_legacy_names.index("warmup_ratio")] = 0.1
-    # image_size is no longer the last legacy field, so set it by name.
+    # image_size is not the last legacy field, so set it by name.
     legacy_values[_legacy_names.index("image_size")] = (128, 256)
     copied_ratio_trainer.args = MLXTrainingConfig(*legacy_values)
     assert copied_ratio_trainer.args.image_size == (128, 256)
@@ -1220,7 +1191,7 @@ def test_trainer_drives_dynamic_lr_outside_optimizer_scheduler():
     )
     assert clamped_trainer._resolve_warmup_steps(total_steps=8) == 8
 
-    # Explicit warmup_steps=0 must not disable a positive warmup_ratio (HF parity): zero steps means use the ratio, not no warmup.
+    # HF parity: warmup_steps=0 must not disable a positive warmup_ratio.
     zero_steps_ratio_trainer = MLXTrainer.__new__(MLXTrainer)
     zero_steps_ratio_trainer.args = MLXTrainingConfig(
         learning_rate=5e-5,
@@ -1274,7 +1245,6 @@ def test_adamw_weight_decay_uses_hf_bias_norm_filter():
 
 @pytest.mark.parametrize("optim_name", ["muon", "lion"])
 def test_decoupled_optimizers_use_hf_parity_manual_decay(optim_name):
-    """Muon and Lion mirror AdamW: built-in `weight_decay` is zeroed and `_apply_manual_weight_decay` owns the decoupled decay, excluding bias and norm params."""
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     class DummyModel:
@@ -1297,7 +1267,6 @@ def test_decoupled_optimizers_use_hf_parity_manual_decay(optim_name):
 
 
 def test_adafactor_applies_hf_weight_decay():
-    """HF Adafactor decays p -= wd * lr * p via param groups, skipping bias and norms."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -1331,7 +1300,6 @@ def test_adafactor_applies_hf_weight_decay():
 
 
 def test_sgd_weight_decay_is_coupled_not_decoupled():
-    """SGD must use coupled decay (folded into the gradient before momentum) to match HF/PyTorch SGD, not the AdamW-style decoupled parameter shrink."""
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     class DummyModel:
@@ -1352,7 +1320,6 @@ def test_sgd_weight_decay_is_coupled_not_decoupled():
 
 @pytest.mark.parametrize("optim_name", ["adam", "adam_8bit"])
 def test_adam_weight_decay_is_coupled(optim_name):
-    """Adam weight decay is coupled L2 (torch.optim.Adam), never dropped."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -1373,7 +1340,6 @@ def test_adam_weight_decay_is_coupled(optim_name):
 
     grad = {"proj": {"weight": mx.array([[1.0, 1.0]]), "bias": mx.array([1.0])}}
     flat = dict(tree_flatten(trainer._apply_coupled_weight_decay(trainer.model, grad)))
-    # Bias exempt, as in HF param groups.
     assert flat["proj.weight"].tolist()[0] == pytest.approx([1.0 + wd * 2.0, 1.0 + wd * -4.0])
     assert flat["proj.bias"].tolist() == pytest.approx([1.0])
 
@@ -1426,7 +1392,6 @@ def test_norm_clip_keeps_small_gradients():
 
 
 def test_global_norm_clip_reduces_across_every_leaf():
-    """Norms 5 and 12 give global norm 13: global mode scales both by 5/13, leaf mode only the 12."""
     import mlx.core as mx
     import numpy as np
     from unsloth_zoo.mlx.trainer import _clip_grad_by_leaf_norm, _clip_grad_norm_fp32
@@ -1476,7 +1441,7 @@ def test_scheduler_lr_matches_expected_optimizer_update_steps(scheduler, warmup)
     ]
 
     if scheduler == "linear" and warmup == 0:
-        # Matches transformers get_scheduler linear with num_warmup_steps=0 on Transformers 4.56.1 through 5.5.0: step 1 uses base LR, then decays.
+        # Matches transformers 4.56.1-5.5.0 linear with zero warmup: step 1 uses base LR.
         lr = trainer.args.learning_rate
         expected = [lr * (total_steps - step) / total_steps for step in range(total_steps)]
         assert values == pytest.approx(expected)
@@ -1488,7 +1453,6 @@ def test_scheduler_lr_matches_expected_optimizer_update_steps(scheduler, warmup)
 
 
 def test_mlx_text_dataset_does_not_append_eos(monkeypatch):
-    """Unsloth formatting owns EOS decisions; MLX batching must not add one."""
     import sys
 
     class CacheDataset:
@@ -1519,11 +1483,10 @@ def test_mlx_text_dataset_does_not_append_eos(monkeypatch):
             assert text == "hello"
             return [1, 2, 3]
 
-    # append_eos=False is what Unsloth passes (chat-template renders EOS).
     dataset = _prepare_dataset([{"text": "hello"}], Tokenizer(), append_eos=False)
     assert dataset[0] == ([1, 2, 3], 0)
 
-    # Default appends the tokenizer EOS (mlx-lm parity for direct MLX callers) so a raw text row still trains the model to predict EOS.
+    # The default appends EOS for mlx-lm parity with direct MLX callers.
     dataset_default = _prepare_dataset([{"text": "hello"}], Tokenizer())
     assert dataset_default[0] == ([1, 2, 3, 99], 0)
 
@@ -1551,7 +1514,6 @@ def test_encode_mlx_text_keeps_raw_text_bos_when_template_has_bos():
 
 
 def _make_mlx_text_trainer(**config_kwargs):
-    """Build the smallest MLXTrainer shell needed for data-routing tests."""
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
     class Tokenizer:
         chat_template = None
@@ -1638,7 +1600,7 @@ def test_text_conversational_prompt_completion_uses_generation_boundary():
 
 
 class _TextChatTemplateTokenizer:
-    """Renders text; 9 is the default system turn a template opens every conversation with, 30 the tool schema."""
+    """9 is the template's default system turn, 30 the tool schema."""
 
     chat_template = "{{ messages }}"
     eos_token_id = 99
@@ -1651,7 +1613,7 @@ class _TextChatTemplateTokenizer:
         tools=None,
         extra_token=0,
     ):
-        # Like Llama 3.2: an empty tools list still renders the tool block; a JSON string is rejected.
+        # Like Llama 3.2: an empty tools list still renders the tool block.
         if tools is not None and not all(isinstance(tool, dict) for tool in tools):
             raise ValueError("Tools should either be a JSON schema, or a callable function")
         ids = [9] + ([30] if tools is not None else []) + ([extra_token] if extra_token else [])
@@ -2139,7 +2101,6 @@ def test_response_only_eval_batches_stay_a_finite_plan():
     )
     train_on_responses_only(trainer, instruction_part="10", response_part="20")
 
-    # Evaluation compacts CCE supervision only for finite plans.
     eval_batches = trainer._eval_batches_labeled
     assert isinstance(eval_batches, FiniteTextBatchPlan)
     batch = next(iter(eval_batches))
@@ -2148,7 +2109,6 @@ def test_response_only_eval_batches_stay_a_finite_plan():
 
 
 def test_response_only_fractional_epochs_match_transformers_step_budget():
-    # int(num_train_epochs) ran 0.5 and 1.5 epochs as one; HF: ceil(epochs * updates).
     from unsloth_zoo.mlx.trainer import (
         MLXTrainer, MLXTrainingConfig, _resolve_training_steps,
         train_on_responses_only,
@@ -2701,7 +2661,7 @@ def _token_accuracy_loss_fn(correct, ntoks):
 def test_evaluate_reports_token_accuracy_reduced_across_ranks():
     import mlx.core as mx
 
-    # Peer rank adds 10 loss, 15 tokens, 4 correct: 7 / 20 only if summed before dividing.
+    # The peer's counts make 7/20 only if summed before dividing.
     peer = iter([mx.array(10.0), mx.array(15), mx.array([4.0])])
     trainer = _token_accuracy_eval_trainer(
         lambda value, stream=None: value + next(peer),
@@ -2730,7 +2690,7 @@ def test_evaluate_reports_token_accuracy_per_split():
 def test_evaluate_skips_token_accuracy_for_loss_fns_without_it():
     import mlx.core as mx
 
-    # CCE and user loss fns take no return_correct kwarg: passing it would raise.
+    # CCE and user loss fns take no return_correct kwarg.
     def loss_fn(_model, _batch, _lengths, _labels):
         return mx.array(1.0), mx.array(5)
 
@@ -2778,20 +2738,18 @@ def test_evaluate_batch_totals_uses_single_eval_status_collective():
 
 
 def test_check_all_masked_reduces_counts_across_ranks(monkeypatch):
-    # In DDP a fully masked local shard must not raise alone (peers hang at the next collective); counts are all-summed so the decision is global.
+    # A fully masked DDP shard must not raise alone, or peers hang.
     import mlx.core as mx
 
     import unsloth_zoo.mlx.trainer as trainer_mod
     from unsloth_zoo.mlx.trainer import _check_all_masked
 
     def fake_all_sum(value, group=None, stream=None):
-        # Simulate a peer rank that contributed trainable (good) rows.
         return value + mx.array([0, 5], dtype=mx.int32)
 
     monkeypatch.setattr(trainer_mod.mx.distributed, "all_sum", fake_all_sum)
 
     all_bad = [("ids", None, mx.array([[-100, -100]]))]
-    # Local shard is fully masked but the global reduction sees good rows, so no rank raises (ZeroDivisionError without the reduction).
     _check_all_masked(all_bad, comm_group=object(), world_size=2)
 
 
@@ -2814,13 +2772,12 @@ def test_eval_callback_stop_request_synced_before_best_model_track():
     cb_idx = src.index("for cb in self._eval_callbacks")
     track_idx = src.index("_track = not self.stop_requested")
     assert cb_idx < track_idx
-    # A rank-wide stop sync must sit between rank-0-only eval callbacks and the _track branch, else a rank-0-only stop_requested hangs peers at the save.
+    # A rank-wide stop sync must precede _track, else rank-0-only stop_requested hangs peers.
     assert src.find("self._distributed_should_stop()", cb_idx, track_idx) != -1
 
 
 def _all_masked_vlm_plan():
-    # Mask filtering drops all-masked rows, so an all-bad plan only comes from bypassing rows (pad slots,
-    # prompt/completion); model it via checker_good=False rows.
+    # All-bad plans only arise from rows that bypass mask filtering, modelled by checker_good=False.
     from unsloth_zoo.mlx.utils import FiniteVLMBatchPlan, _FiniteVLMRow
 
     return FiniteVLMBatchPlan(
@@ -2835,7 +2792,6 @@ def _all_masked_vlm_plan():
 
 
 def test_check_vlm_all_masked_reduces_counts_across_ranks(monkeypatch):
-    # VLM mirror of the text-path mask check: a fully-masked local shard must not raise alone in DDP; counts are all-summed first.
     import mlx.core as mx
 
     import unsloth_zoo.mlx.trainer as trainer_mod
@@ -2862,7 +2818,6 @@ def test_reset_run_state_clears_last_eval_metrics():
     from unsloth_zoo.mlx.trainer import MLXTrainer
 
     trainer = MLXTrainer.__new__(MLXTrainer)
-    # A prior run's eval metrics must not leak into a reused trainer that then runs without eval (eval_steps=0 or no eval dataset).
     trainer._last_eval_metrics = {"eval_loss": 1.23, "eval_perplexity": 4.5}
     trainer._reset_run_state()
     assert trainer._last_eval_metrics == {}
@@ -2875,7 +2830,7 @@ def test_distributed_diagnostics_per_rank_tokens_use_local_history():
     from unsloth_zoo.mlx.trainer import MLXTrainer
 
     src = inspect.getsource(MLXTrainer._distributed_training_diagnostics)
-    # per_rank_tokens must come from this rank's LOCAL token total, not the all-reduced global trained_tokens (which would inflate by world_size).
+    # per_rank_tokens must use the local total; the global one inflates by world_size.
     m = re.search(
         r"per_rank_tokens\s*=\s*self\._distributed_rank_vector\(\s*([A-Za-z_]+)",
         src,
@@ -2885,22 +2840,19 @@ def test_distributed_diagnostics_per_rank_tokens_use_local_history():
 
 
 def test_mlx_batch_input_token_count_counts_all_positions():
-    # num_input_tokens_seen counts every input position (prompt, response, padding) like HF input_ids.numel(); returns 0, never raises, when no input ids.
     import mlx.core as mx
     from unsloth_zoo.mlx.trainer import _mlx_batch_input_token_count
 
     # tuple batch: (input_ids[B, L], lengths/aux, labels) -> B*L
     tup = (mx.zeros((3, 5), dtype=mx.int32), mx.zeros((3, 2)), mx.zeros((3, 5)))
     assert _mlx_batch_input_token_count(tup) == 15
-    # dict (VLM) batch keyed by input_ids -> numel
     assert _mlx_batch_input_token_count({"input_ids": mx.zeros((2, 7))}) == 14
-    # no input ids present -> 0, never raises
     assert _mlx_batch_input_token_count({"pixel_values": mx.zeros((2, 3))}) == 0
     assert _mlx_batch_input_token_count(None) == 0
 
 
 def test_on_init_end_dispatch_uses_distributed_failure_consensus():
-    # A rank-0-only failure in on_init_end must use the same DDP failure consensus as _fire, or rank 0 unwinds __init__ while peers hang at the next collective.
+    # A rank-0-only on_init_end failure needs DDP consensus, or peers hang.
     import inspect
     from unsloth_zoo.mlx.trainer import MLXTrainer
 
@@ -2908,13 +2860,11 @@ def test_on_init_end_dispatch_uses_distributed_failure_consensus():
     assert '"on_init_end"' in src
     oi = src.index('"on_init_end"')
     tail = src[oi:]
-    # The dispatch is caught and OR-reduced across ranks before continuing.
     assert "_init_error" in tail
     assert "_raise_distributed_failure(" in tail
 
 
 def test_num_input_tokens_seen_persisted_and_restored_across_resume():
-    # num_input_tokens_seen is checkpointed and restored like HF's trainer_state.json; else a token-budget callback restarts at 0 on resume and overruns.
     import inspect
     from unsloth_zoo.mlx.trainer import MLXTrainer
 
@@ -2928,7 +2878,6 @@ def test_num_input_tokens_seen_persisted_and_restored_across_resume():
 
 
 def test_should_epoch_stop_field_reset_and_honored():
-    # HF's TrainerControl.should_epoch_stop must exist, reset at on_epoch_begin, and end the current epoch early by skipping to the next boundary, rank-synced.
     import inspect
     from unsloth_zoo.mlx.trainer import MLXTrainer, _MLXTrainerControl
 
@@ -2939,20 +2888,16 @@ def test_should_epoch_stop_field_reset_and_honored():
     assert "def _sync_epoch_stop" in src
     assert "_distributed_any_flag(self.control.should_epoch_stop)" in src
     assert "_sync_epoch_stop()" in src
-    # Epoch-stop honor fast-forwards to the next boundary for any known epoch length (shared skip helper); materialized
-    # batches advance the index and declared-length streams drain the producer; gating on batch_iter is None dropped
-    # stream requests.
+    # Gating the skip on batch_iter is None would drop stream requests.
     assert "def _honor_epoch_stop_skip" in src
     assert "batch_idx += next_boundary - it_val" in src
     assert "for _ in range(next_boundary - it_val):" in src
     assert "batch_idx = next_boundary" in src
     assert "if batches_per_epoch and _sync_epoch_stop():" in src
     assert "batches_per_epoch and batch_iter is None" not in src
-    # On epoch-count runs an early epoch stop also shrinks the step budget so it does not overtrain past
-    # num_train_epochs; the remaining micro-batches are _epoch_stop_total_microbatches minus the cursor, covering both
-    # the cycled and torch_randperm layouts.
+    # Early epoch stop must shrink the step budget, or training overruns num_train_epochs.
     assert "_remaining = _epoch_stop_total_microbatches - batch_idx" in src
-    # The skip lands on an epoch boundary, so the remainder is whole epochs, each a ceil'd step count; flooring micro-batches shortens untruncated epochs.
+    # Remainder is whole epochs of ceil'd steps; flooring micro-batches shortens them.
     assert "(_remaining // _epoch_flush_microbatches)" in src
     assert "_mlx_steps_per_epoch(" in src
     assert "_remaining // grad_accum" in src
@@ -2960,7 +2905,7 @@ def test_should_epoch_stop_field_reset_and_honored():
 
 
 def test_reset_run_state_does_not_own_stop_requested_attr():
-    # _reset_run_state must not touch stop_requested; with the attribute absent it stays absent, since train() entry is its sole owner.
+    # train() entry is the sole owner of stop_requested.
     from unsloth_zoo.mlx.trainer import MLXTrainer
 
     trainer = MLXTrainer.__new__(MLXTrainer)
@@ -2973,8 +2918,7 @@ def test_reset_run_state_preserves_callbacks_and_batches():
 
     trainer = MLXTrainer.__new__(MLXTrainer)
 
-    # Callbacks from add_step_callback/add_eval_callback/report_to must survive the per-run reset in _train_inner, else
-    # eval hooks and W&B/TensorBoard are dropped.
+    # Registered callbacks must survive the per-run reset, else eval hooks and W&B are dropped.
     step_cb, eval_cb = object(), object()
     prebuilt = ["batch"]
     trainer._batches = prebuilt
@@ -3009,7 +2953,6 @@ def test_resolved_best_metric_name_mirrors_hf_lookup():
 
 
 def test_best_metric_direction_is_inferred_when_it_is_not_set():
-    # A preference run selects on rewards/accuracies where higher is better, so an unset direction defaulting to False would keep the worst checkpoint.
     from unsloth_zoo.mlx.trainer import _resolve_greater_is_better
 
     class Args:
@@ -3032,7 +2975,7 @@ def test_best_metric_direction_is_inferred_when_it_is_not_set():
 
 
 def test_perplexity_is_inferred_as_lower_is_better():
-    # Perplexity must infer lower-is-better: HF never emits it, so its bare loss suffix rule misses it; reading it upward inverts best-checkpoint selection.
+    # HF never emits perplexity, so its loss-suffix rule would read it as higher-is-better.
     from unsloth_zoo.mlx.trainer import _resolve_greater_is_better
 
     class Args:
@@ -3045,7 +2988,7 @@ def test_perplexity_is_inferred_as_lower_is_better():
 
 
 def test_the_resolved_direction_is_not_written_to_the_callers_config():
-    # The resolved direction must be a real boolean before callbacks read it, but args belongs to the caller and must come back unchanged.
+    # args belongs to the caller and must come back unchanged.
     import dataclasses
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
@@ -3071,7 +3014,6 @@ def test_vlm_cce_prefers_collated_position_ids_for_cuda_parity():
 
     forward_source = inspect.getsource(mlx_utils._vlm_hidden_states)
     unpack_source = inspect.getsource(mlx_utils._unpack_embed_result)
-    # The marker is set by the position-recording prepare phase.
     prepare_source = inspect.getsource(mlx_utils._vlm_positions_for_compile)
     assert '"_unsloth_collated_position_ids"' in prepare_source
     assert 'not k.startswith("_unsloth_")' in forward_source
@@ -3543,9 +3485,7 @@ def test_qwen3_vl_vision_rotary_uses_transformers_fp32_math():
 
 
 def test_qwen3_vl_vision_block_mlp_fp32_guard_for_fp16():
-    """Pins the fp16 MLP overflow guard in patched_qwen3_vision_block_call: M1/M2 default the vision tower to fp16,
-    linear_fc1 can exceed 65504 and go inf/NaN in backward, so fp16 MLP input is upcast to run the MLP in fp32 and
-    cast back at the residual add; bf16/fp32 unchanged."""
+    """fp16 MLP can overflow (>65504) in backward, so it runs in fp32; M1/M2 vision defaults to fp16."""
     import inspect
     import unsloth_zoo.mlx.compile as mc
 
@@ -3889,8 +3829,9 @@ def test_qwen_installers_bind_exact_release_owners(monkeypatch):
     monkeypatch.setattr(mc, "list_compile_pattern_bundles", lambda: ())
     monkeypatch.setattr(mc, "_install_qwen_video_tensor_patches", lambda: called.append(True))
     monkeypatch.setattr(mc, "_invalidate_qualification_cache", lambda: None)
-    monkeypatch.setattr(mc, "build_compile_qualifications", lambda: {})
-    assert mc.install_mlx_compile_patches() == {} and called == [True]
+    monkeypatch.setattr(mc, "_read_architecture_source", lambda arch: pytest.fail(f"scanned {arch}"))
+    mc.install_mlx_compile_patches()
+    assert called == [True] and mc._PATCHES_INSTALLED
 
 
 def test_vlm_compile_patches_preserve_current_upstream_contracts(monkeypatch):
@@ -3992,14 +3933,12 @@ def test_gemma4_unified_installer_survives_an_mlx_vlm_without_it(monkeypatch):
 
 
 def test_compile_discovers_no_archs_under_shim():
-    """No real mlx_vlm.models.* installed -> empty discovery, not crash."""
     import unsloth_zoo.mlx.compile as mc
     archs = mc.discover_architectures()
     assert isinstance(archs, tuple)
 
 
 def test_compile_scan_lists_architectures_once(monkeypatch, tmp_path):
-    """The scan reads every architecture, so listing them per read made it quadratic."""
     import sys
 
     import unsloth_zoo.mlx.compile as mc
@@ -4063,7 +4002,7 @@ def test_shared_family_installers_import_only_allowlisted_models(monkeypatch):
         parts = name.split(".")
         return modules.get(parts[-1]) if parts[-2:] == [parts[-1], parts[-1]] else None
     monkeypatch.setattr(mc, "_try_import_module", import_module)
-    monkeypatch.setattr(mc, "build_compile_trait_reports", lambda: pytest.fail("runtime traits"))
+    monkeypatch.setattr(mc, "_trait_report", lambda arch: pytest.fail("runtime traits"))
     monkeypatch.setattr(mc, "_PATCHED_ARCHES", set())
     monkeypatch.setattr(mc, "_PATCH_BINDINGS", set())
     monkeypatch.setattr(mc, "_VERIFIED_TRAINING_ARCHES", set(mc._VERIFIED_TRAINING_ARCHES))
@@ -4091,7 +4030,6 @@ def test_compile_summarize_qualifications_returns_dict():
 
 
 def test_cce_backward_via_torch_autograd():
-    """Build a tiny CCE forward and verify torch.autograd traverses it."""
     from unsloth_zoo.mlx.cce.runtime_cce import _forward_chunked_fused_finalize
 
     torch.manual_seed(0)
@@ -4179,14 +4117,12 @@ def test_quantized_linear_forward():
     layer.biases = biases
 
     x = torch.ones((1, 8), dtype=torch.float32)
-    # x @ W.T  with W = [[0,1,2,3,4,5,6,7], [0,1,2,3,4,5,6,7]] = [28, 28]
+    # x @ W.T with both rows of W = 0..7 gives [28, 28]
     out = layer(x)
     torch.testing.assert_close(out, torch.tensor([[28.0, 28.0]]))
 
 
 def test_on_log_eval_request_or_syncs_onto_peer_ddp(monkeypatch):
-    # At world_size 2, a should_evaluate set in on_log on rank 0 only is OR-ed onto rank 1 by
-    # _distributed_sync_control_actions so both enter the collective eval.
     import mlx.core as mx
 
     import unsloth_zoo.mlx.trainer as trainer_mod
@@ -4209,24 +4145,20 @@ def test_on_log_eval_request_or_syncs_onto_peer_ddp(monkeypatch):
 
     base = 2 + 1  # _distributed_sync_control_actions packs flags base-(world+1)
 
-    # Rank 0's on_log requested an eval; the peer requested nothing this step.
     rank0 = make_trainer(rank=0)
     rank0.control.should_evaluate = True
     peer["value"] = base  # rank 1 contributes 0 to the should_evaluate digit
     rank0._distributed_sync_control_actions()
     assert rank0.control.should_evaluate is True
 
-    # Rank 1 saw no local request but must adopt rank 0's eval after the sync, so it enters the same collective eval instead of hanging.
     rank1 = make_trainer(rank=1)
     rank1.control.should_evaluate = False
-    peer["value"] = base  # rank 0 contributes its should_evaluate into the OR
+    peer["value"] = base  # rank 0's should_evaluate digit
     rank1._distributed_sync_control_actions()
     assert rank1.control.should_evaluate is True
 
 
 def test_on_evaluate_save_request_or_syncs_onto_peer_ddp(monkeypatch):
-    # At world_size 2, a should_save set in on_evaluate on rank 0 only is OR-ed onto rank 1 by
-    # _distributed_sync_control_actions so both enter the collective save.
     import mlx.core as mx
 
     import unsloth_zoo.mlx.trainer as trainer_mod
@@ -4249,24 +4181,20 @@ def test_on_evaluate_save_request_or_syncs_onto_peer_ddp(monkeypatch):
 
     base = 2 + 1  # flags pack base-(world+1); should_save is the base*base digit
 
-    # Rank 0's on_evaluate requested a save; the peer requested nothing.
     rank0 = make_trainer(rank=0)
     rank0.control.should_save = True
-    peer["value"] = 0  # rank 1's code contributes 0 to the should_save digit
+    peer["value"] = 0
     rank0._distributed_sync_control_actions()
     assert rank0.control.should_save is True
 
-    # Rank 1 saw no local request but must adopt rank 0's save after the sync, so it joins the same collective checkpoint instead of hanging.
     rank1 = make_trainer(rank=1)
     rank1.control.should_save = False
-    peer["value"] = base * base  # rank 0 contributes its should_save into the OR
+    peer["value"] = base * base  # rank 0's should_save digit
     rank1._distributed_sync_control_actions()
     assert rank1.control.should_save is True
 
 
 def test_fire_rank_zero_callback_failure_syncs_across_ranks(monkeypatch):
-    # A callback raising on rank 0 must not unwind rank 0 alone (peers would hang at the next collective); _fire routes
-    # the failure through _raise_distributed_failure so every rank raises together.
     import inspect
 
     import mlx.core as mx
@@ -4274,17 +4202,14 @@ def test_fire_rank_zero_callback_failure_syncs_across_ranks(monkeypatch):
     import unsloth_zoo.mlx.trainer as trainer_mod
     from unsloth_zoo.mlx.trainer import MLXTrainer
 
-    # Source-level check: _fire wraps the rank-0 call_event and routes failures through the distributed consensus path, not rank 0 alone.
     src = inspect.getsource(MLXTrainer._train_inner)
     fire_def = src.index("def _fire(event, **kwargs):")
     fire_body = src[fire_def:src.index("def _sync_stop():", fire_def)]
     assert "call_event" in fire_body
-    # Catches BaseException, not Exception: an interrupt (KeyboardInterrupt, SystemExit) in a callback must reach the
-    # same consensus or peers strand; see test_callback_interrupt_joins_the_ddp_failure_consensus.
+    # BaseException on purpose: an interrupt in a callback must reach consensus or peers strand.
     assert "except BaseException" in fire_body
     assert "self._raise_distributed_failure(" in fire_body
 
-    # Behavioral world_size 2 consensus: rank 0 failed and the peer succeeded, so both must raise and no peer is left waiting at the collective.
     peer = {"value": 0}
     def fake_all_sum(value, group=None, stream=None):
         return value + mx.array(peer["value"], dtype=value.dtype)
@@ -4300,23 +4225,19 @@ def test_fire_rank_zero_callback_failure_syncs_across_ranks(monkeypatch):
         t.stop_requested = False
         return t
 
-    # Rank 0's callback raised; its failure flag is 1, the peer contributes 0.
     rank0 = make_trainer(rank=0)
     peer["value"] = 0
     with pytest.raises(RuntimeError, match="callback"):
         rank0._raise_distributed_failure(True, "on_log callback", ValueError("boom"))
 
-    # Rank 1 saw no local failure but the reduced consensus is non-zero, so it aborts too rather than hang at the next all-reduce.
     rank1 = make_trainer(rank=1)
-    peer["value"] = 1  # rank 0 contributes its failure into the reduction
+    peer["value"] = 1
     with pytest.raises(RuntimeError, match="peer rank failed"):
         rank1._raise_distributed_failure(False, "on_log callback")
 
 
 def test_on_save_requires_a_resumable_checkpoint(monkeypatch):
-    # A failed save_optimizer_state/save_trainer_state must not advertise checkpoint-N via on_save: trainer_state.json
-    # is left truncated; HF propagates before on_save (verified on transformers 5.14.1 and 4.57.6);
-    # _prune_stale_checkpoints gates on the same completeness flag.
+    # A failed state save must not fire on_save for checkpoint-N, matching HF.
     import json
 
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -4324,7 +4245,6 @@ def test_on_save_requires_a_resumable_checkpoint(monkeypatch):
     _patch_value_and_grad_with_aux(monkeypatch)
 
     class SaveSpy:
-        """Shape of a stock integration reacting to on_save."""
         def __init__(self):
             self.advertised = []
 
@@ -4333,8 +4253,7 @@ def test_on_save_requires_a_resumable_checkpoint(monkeypatch):
             return control
 
     class UnserializableState:
-        """A callback exporting bookkeeping that json.dump cannot encode; _export_callback_states is duck-typed on
-        state(), so this reaches the stateful_callbacks payload."""
+        """json.dump cannot encode datetime; duck-typed state() puts it into stateful_callbacks."""
         def state(self):
             import datetime
 
@@ -4371,18 +4290,15 @@ def test_on_save_requires_a_resumable_checkpoint(monkeypatch):
         trainer.train()
         return spy, os.path.join(out_dir, "checkpoint-2")
 
-    # Control: nothing fails, so the checkpoint is resumable and on_save fires.
     healthy, healthy_dir = run([])
     assert healthy.advertised == ["checkpoint-2"]
     with open(os.path.join(healthy_dir, "trainer_state.json")) as fh:
         assert json.load(fh)["global_step"] == 2
 
-    # The resume state could not be written, so nothing may advertise it.
     broken, broken_dir = run([UnserializableState()])
     assert broken.advertised == []
-    # Adapters stay on disk and the swallow is deliberate; only the on_save advertisement of the checkpoint was wrong.
+    # Adapters stay on disk and the swallow is deliberate.
     assert os.path.exists(os.path.join(broken_dir, "adapters.safetensors"))
-    # ... and the directory really is unresumable, which is what on_save claimed.
     with open(os.path.join(broken_dir, "trainer_state.json")) as fh:
         with pytest.raises(json.JSONDecodeError):
             json.load(fh)
@@ -4441,7 +4357,7 @@ def test_streaming_window_identity_grouping_padding_gate_and_ddp_slice():
     assert grouped == _window_batches(rows, window=4) != baseline
     assert [ids for ids, _ in _window_batches(rows, window=4, seed=1)] != [ids for ids, _ in grouped]
 
-    # Single process: pad_source must be empty (cycle padding is multi-rank only) and the partial tail stays short.
+    # Single process: pad_source must be empty; cycle padding is multi-rank only.
     from unsloth_zoo.mlx import utils as mlx_utils
     odd, seen_pads = _window_rows(_WINDOW_LENGTHS[:7]), []
     original = mlx_utils._rank_slice_distributed_batch
@@ -4572,14 +4488,13 @@ def test_host_staging_seam_parity_and_host_valued_flag():
     mx_staged = next(_iterate_lazy_text_training_batches(
         MxRows(), _streaming_text_tokenizer(), 2, 8,
         repeat=False, yield_host_staged=True))
-    assert mx_staged.host_valued is False       # flagged for the prefetch producer
+    assert mx_staged.host_valued is False
     ids, _lengths, _labels = _finalize_text_batch(mx_staged)
-    assert ids.tolist()[0][:3] == [7, 8, 9]     # sync mode still accepts it
+    assert ids.tolist()[0][:3] == [7, 8, 9]
 
     assert not _stage_tokenized_text_batch(
         [(mx.array([7, 8]), None), ([1, 2], None)], 8).host_valued
 
-    # An mx-returning tokenizer must stage host_valued=False end to end.
     class MxRawTok(_StreamingTextTokenizer):
         def encode(self, text, add_special_tokens=True):
             return mx.array(super().encode(text, add_special_tokens))
@@ -4606,7 +4521,7 @@ def test_streaming_prefetch_identity_laziness_and_knob():
     rows = _window_rows(_WINDOW_LENGTHS)
     sync = _window_batches(rows, window=4)
     prefetched = _window_batches(rows, window=4, prefetch_batches=2)
-    assert prefetched == sync  # bit-for-bit consumer-visible sequence
+    assert prefetched == sync
 
     probe = _CountingTextRows(rows)
     from unsloth_zoo.mlx.utils import iterate_training_batches
@@ -4614,7 +4529,7 @@ def test_streaming_prefetch_identity_laziness_and_knob():
         dataset=probe, tokenizer=_streaming_text_tokenizer(), batch_size=2,
         max_seq_length=64, seed=3407, dataset_order="default", repeat=False,
         length_window_batches=4, prefetch_batches=2)
-    assert probe.pulls == 0  # construction-lazy at P>0
+    assert probe.pulls == 0
     first = next(iter(stream))
     assert first[0].shape[0] == 2 and probe.pulls >= 2
 
@@ -4624,16 +4539,14 @@ def test_streaming_prefetch_identity_laziness_and_knob():
 
     from unsloth_zoo.mlx.trainer import MLXTrainingConfig, _MLX_CONFIG_OPTIONAL_COPY_FIELDS
     assert "streaming_prefetch_batches" in _MLX_CONFIG_OPTIONAL_COPY_FIELDS
-    assert MLXTrainingConfig().streaming_prefetch_batches == 0  # default OFF
+    assert MLXTrainingConfig().streaming_prefetch_batches == 0
 
-    # Resume skip parity: first batch equals sync at the skip offset, once only.
     sync_all = _window_batches(rows, window=4)
     skipped = _window_stream(rows, window=4, prefetch_batches=2,
                              prefetch_skip_batches=2)
     first_after_skip = [row[0] for row in next(iter(skipped))[0].tolist()]
     assert first_after_skip == sync_all[2][0]
 
-    # Eligibility is recorded synchronously and the orphan gate survives teardown.
     _T, trainer = _streaming_text_trainer(
         per_device_train_batch_size=2, max_seq_length=64,
         streaming_prefetch_batches=2)
@@ -4647,7 +4560,7 @@ def test_streaming_prefetch_identity_laziness_and_knob():
         def orphan_alive(self): return True
     trainer._mlx_prefetch_control = {"prefetcher": FakeOrphan()}
     trainer._active_batch_iter = None
-    trainer._close_active_batch_iterator()  # exceptional-teardown path
+    trainer._close_active_batch_iterator()
     assert trainer._mlx_prefetch_orphan.orphan_alive()
 
 
@@ -4664,7 +4577,6 @@ def test_prefetcher_lifecycle_quiescence_orphan_and_positioned_error():
             _CountingTextRows(rows), tok, 1, 64, repeat=False,
             yield_host_staged=True, **kwargs)
 
-    # Quiesce/resume mid-stream, then clean terminal close (no orphan).
     pf = _LazyTextPrefetcher(staged(["1 2", "3 4", "5 6"]), depth=1)
     next(pf)
     pf.quiesce()
@@ -4688,7 +4600,7 @@ def test_prefetcher_lifecycle_quiescence_orphan_and_positioned_error():
     stuck._JOIN_TIMEOUT = 0.2
     try:
         stuck._ensure_started()
-        assert entered.wait(timeout=2.0)  # deterministically inside the pull
+        assert entered.wait(timeout=2.0)
         assert not stuck.close() and stuck.orphan_alive()
         from unsloth_zoo.mlx.trainer import MLXTrainer
         trainer = MLXTrainer.__new__(MLXTrainer)
@@ -4700,9 +4612,8 @@ def test_prefetcher_lifecycle_quiescence_orphan_and_positioned_error():
         gate.set()
         assert stuck._done.wait(timeout=2.0)
         stuck._thread.join(timeout=2.0)
-        assert not stuck._thread.is_alive()  # no daemon leak beyond the test
+        assert not stuck._thread.is_alive()
 
-    # Producer exceptions arrive positioned after prior good batches.
     class Exploding(_StreamingTextTokenizer):
         def __init__(self): super().__init__(); self.count = 0
         def encode(self, text, add_special_tokens=True):
@@ -4762,7 +4673,7 @@ def test_distributed_failure_reraises_interrupts_unwrapped():
     for interrupt in (KeyboardInterrupt, SystemExit):
         with pytest.raises(interrupt):
             trainer._raise_distributed_failure_from_any(True, "save", interrupt())
-        assert not trainer.stop_requested  # reuse must not inherit a stop
+        assert not trainer.stop_requested
     with pytest.raises(RuntimeError, match="failed during save"):
         trainer._raise_distributed_failure_from_any(True, "save", ValueError("x"))
     assert trainer.stop_requested
@@ -4789,7 +4700,6 @@ def test_eval_batch_totals_aborts_before_pull_when_stopped():
 
 
 def test_epoch_permuted_visits_are_deterministic_and_guard_enumerated():
-    # Golden pure epoch permutations; guard raw catalog equals resolved visits.
     import numpy as np
     from unsloth_zoo.mlx.compile import build_compile_policy
     from unsloth_zoo.mlx.shape_guard import phase_for_microstep
@@ -4829,9 +4739,7 @@ def test_epoch_permuted_visits_are_deterministic_and_guard_enumerated():
 
 
 def test_wandb_artifact_mode_suppressed_for_on_train_end():
-    # WandbCallback.on_train_end builds a torch Trainer that raises AttributeError on MLX configs (full_determinism in
-    # 5.x, batch_eval_metrics in 4.57.x); clear artifact mode for that dispatch and restore it, since the adapters are
-    # already on disk.
+    # MLX artifact mode is cleared because on_train_end builds a torch Trainer that rejects MLX configs.
     import enum
     import inspect
 
@@ -4842,7 +4750,7 @@ def test_wandb_artifact_mode_suppressed_for_on_train_end():
     )
 
     class _LogModel(str, enum.Enum):
-        # Mirrors transformers' WandbLogModel (a str Enum with .is_enabled).
+        # Mirrors transformers' WandbLogModel.
         CHECKPOINT = "checkpoint"
         END = "end"
         FALSE = "false"
@@ -4892,34 +4800,28 @@ def test_wandb_artifact_mode_suppressed_for_on_train_end():
     assert [cb for cb, _ in suppressed] == [
         artifact_cb, checkpoint_cb, subclass_cb,
     ]
-    # Both artifact modes are cleared for the dispatch...
     assert artifact_cb._log_model.is_enabled is False
     assert checkpoint_cb._log_model.is_enabled is False
-    # Only WandbCallbacks with artifact logging enabled are changed; a WandbCallback with it off and a same-shaped non-Wandb callback are left alone.
     assert off_cb._log_model is _LogModel.FALSE
     assert other_cb._log_model is _LogModel.END
 
-    # The on_train_end dispatch now completes instead of raising.
     trainer.callback_handler.call_event(
         "on_train_end", trainer.args, object(), object(),
     )
     assert artifact_cb.saw_enabled is False
     assert checkpoint_cb.saw_enabled is False
 
-    # The user's callbacks get their requested mode back afterwards.
     trainer._restore_final_artifact_modes(suppressed)
     assert artifact_cb._log_model is _LogModel.END
     assert checkpoint_cb._log_model is _LogModel.CHECKPOINT
 
-    # The training loop wires the artifact-mode suppression around the real dispatch, with a restore that survives a callback raising.
     source = inspect.getsource(MLXTrainer._train_inner)
     assert "_suppress_torch_only_final_artifacts()" in source
     assert 'finally:\n            self._restore_final_artifact_modes(' in source
 
 
 def test_wandb_watch_is_neutralized_for_the_on_train_begin_dispatch():
-    # WandbCallback.setup on the first on_train_begin calls wandb.watch when WANDB_WATCH is gradients/parameters/all,
-    # which raises TypeError and aborts training on an MLX module; upstream reads that env var, so it is the lever.
+    # wandb.watch raises TypeError on MLX modules; upstream reads WANDB_WATCH, so that is the lever.
     import inspect
 
     from unsloth_zoo.mlx.trainer import (
@@ -4958,11 +4860,9 @@ def test_wandb_watch_is_neutralized_for_the_on_train_begin_dispatch():
         trainer._restore_wandb_watch(mode)
         assert os.environ["WANDB_WATCH"] == "gradients"
 
-        # No WandbCallback in the handler: the environment is left alone.
         assert _trainer([object()])._suppress_torch_only_wandb_watch() is None
         assert os.environ["WANDB_WATCH"] == "gradients"
 
-        # An opt-out is not something to suppress.
         os.environ["WANDB_WATCH"] = "false"
         assert _trainer([WandbCallback()])._suppress_torch_only_wandb_watch() is None
     finally:
@@ -4971,29 +4871,26 @@ def test_wandb_watch_is_neutralized_for_the_on_train_begin_dispatch():
         else:
             os.environ["WANDB_WATCH"] = previous
 
-    # The loop wires the WANDB_WATCH suppression around the real dispatch and restores it even if a callback raises.
     source = inspect.getsource(MLXTrainer._train_inner)
     assert "_suppress_torch_only_wandb_watch()" in source
     assert "finally:\n            self._restore_wandb_watch(" in source
 
 
 def test_best_checkpoint_survives_save_total_limit_rotation(tmp_path):
-    # Like HF's _rotate_checkpoints, pruning must never delete best_model_checkpoint; age-only pruning left callbacks a dangling path with save_total_limit=1.
     from unsloth_zoo.mlx.trainer import _prune_stale_checkpoints
 
     for step in (1, 2, 3):
         (tmp_path / f"checkpoint-{step}").mkdir()
 
-    # limit 1 keeps the best AND the latest, as HF does by raising its own limit.
+    # Limit 1 keeps both the best and the latest, as HF does.
     _prune_stale_checkpoints(str(tmp_path), 1, keep_step=1)
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         "checkpoint-1", "checkpoint-3",
     ]
-    # No protected step: unchanged behaviour, newest only.
     _prune_stale_checkpoints(str(tmp_path), 1)
     assert [p.name for p in tmp_path.iterdir()] == ["checkpoint-3"]
 
-    # Protecting an old best must not stop the limit binding; excluding it from the stale slice retained save_total_limit + 1 checkpoints.
+    # Protecting an old best must not stop the limit binding.
     for step in (1, 2, 3, 4):
         (tmp_path / f"checkpoint-{step}").mkdir(exist_ok=True)
     _prune_stale_checkpoints(str(tmp_path), 2, keep_step=1)
@@ -5003,7 +4900,6 @@ def test_best_checkpoint_survives_save_total_limit_rotation(tmp_path):
 
 
 def test_save_total_limit_one_keeps_a_single_checkpoint_when_best_is_the_latest(tmp_path):
-    # HF protects {latest, best} as a set, so one checkpoint survives when they coincide (eval loss improving at every save).
     from unsloth_zoo.mlx.trainer import _prune_stale_checkpoints
 
     for step in (1, 2, 3):
@@ -5015,7 +4911,6 @@ def test_save_total_limit_one_keeps_a_single_checkpoint_when_best_is_the_latest(
 
 
 def test_final_metrics_separate_sample_and_token_throughput(monkeypatch):
-    # train_samples_per_second is HF's sample-throughput key and reaches integration callbacks, so tokens/s must not be published under it.
     _patch_value_and_grad_with_aux(monkeypatch)
 
     trainer, _batches = _epoch_flush_loop_trainer(
@@ -5033,8 +4928,7 @@ def test_final_metrics_separate_sample_and_token_throughput(monkeypatch):
 
 
 def test_pre_loop_stop_still_reports_a_numeric_epoch(monkeypatch):
-    # A stop from on_train_begin exits before the loop sets state.epoch; HF's TrainerState defaults it to 0 and
-    # NotebookProgressCallback.on_train_end calls int(state.epoch), so it must stay numeric.
+    # HF's NotebookProgressCallback calls int(state.epoch), so it must stay numeric.
     _patch_value_and_grad_with_aux(monkeypatch)
 
     class _StopAtBegin:
@@ -5061,8 +4955,6 @@ def test_pre_loop_stop_still_reports_a_numeric_epoch(monkeypatch):
 
 
 def test_best_checkpoint_path_is_recorded_for_callbacks(monkeypatch):
-    # HF's _save_checkpoint records checkpoint-<best_global_step> on state so on_save and on_train_end callbacks can
-    # find the best checkpoint; ours stayed None under callback-side best tracking.
     _patch_value_and_grad_with_aux(monkeypatch)
 
     class _SaveSpy:
@@ -5070,7 +4962,7 @@ def test_best_checkpoint_path_is_recorded_for_callbacks(monkeypatch):
             self.paths = []
 
         def on_step_end(self, args, state, control, **kwargs):
-            # Stands in for an improving evaluation: HF's _determine_best_metric advances best_global_step and nothing else.
+            # Stands in for an improving eval: HF only advances best_global_step.
             state.best_global_step = state.best_global_step or state.global_step
             return control
 
@@ -5088,13 +4980,11 @@ def test_best_checkpoint_path_is_recorded_for_callbacks(monkeypatch):
 
     expected = os.path.join(out_dir, "checkpoint-1")
     assert os.path.isdir(expected)
-    # Visible to on_save at the time it fires, not only afterwards.
     assert spy.paths[-1] == expected
     assert trainer.state.best_model_checkpoint == expected
 
 
 def _tiny_lm_for_loop_tests():
-    """Minimal MLX module the training loop can run end to end."""
     import mlx.nn as nn
 
     class TinyLM(nn.Module):
@@ -5118,7 +5008,7 @@ def _tiny_lm_for_loop_tests():
 
 
 def _frozen_optimizer():
-    """Optimizer stub that never changes weights, so two runs see identical per-batch losses and differ only in log cadence."""
+    """Never changes weights, so two runs see identical per-batch losses."""
     import mlx.core as mx
 
     return lambda _total_steps: types.SimpleNamespace(
@@ -5129,8 +5019,7 @@ def _frozen_optimizer():
 
 
 def _patch_value_and_grad_with_aux(monkeypatch):
-    """The shim's nn.value_and_grad has no aux support, so the trainer's (loss, tokens) return unpacks wrong; return the
-    real loss with zero gradients, since the frozen optimizer keeps weights fixed anyway."""
+    """The shim's nn.value_and_grad has no aux support, so return the real loss with zero gradients."""
     import mlx.core as mx
     import mlx.nn as nn
     from mlx.utils import tree_map
@@ -5144,8 +5033,6 @@ def _patch_value_and_grad_with_aux(monkeypatch):
 
 
 def test_resume_mid_epoch_fires_epoch_begin(monkeypatch):
-    # HF fires on_epoch_begin at the top of every epoch, including a resumed partial one, before skipping trained
-    # batches; MLX fired it only at exact boundaries, leaving on_epoch_end unpaired.
     import tempfile
 
     import mlx.core as mx
@@ -5209,7 +5096,6 @@ def test_resume_mid_epoch_fires_epoch_begin(monkeypatch):
     resumed = EpochOrderCallback()
     build(resumed).train(resume_from_checkpoint=ckpt)
 
-    # Every on_epoch_end must have a preceding on_epoch_begin, including the resumed partial epoch.
     assert resumed.events, resumed.events
     assert resumed.events[0] == "begin", resumed.events
     depth = 0
@@ -5219,7 +5105,6 @@ def test_resume_mid_epoch_fires_epoch_begin(monkeypatch):
 
 
 def test_train_bumps_run_generation_in_finally():
-    # The generation stamp only separates runs if every train() closes its generation, raising ones included, else a failed run's stop blocks the next run.
     import inspect
 
     from unsloth_zoo.mlx.trainer import MLXTrainer
@@ -5231,7 +5116,7 @@ def test_train_bumps_run_generation_in_finally():
 
 
 def test_stateful_callbacks_exported_into_checkpoints(monkeypatch):
-    # Checkpoints must export stateful_callbacks: HF fills it in _save_checkpoint unconditionally, and the opt-in flag gates only restore.
+    # HF exports stateful_callbacks unconditionally; the opt-in flag gates only restore.
     import json
 
     import mlx.core as mx
@@ -5241,7 +5126,6 @@ def test_stateful_callbacks_exported_into_checkpoints(monkeypatch):
     _patch_value_and_grad_with_aux(monkeypatch)
 
     class Patience:
-        """Shaped like transformers' ExportableState callbacks."""
         def __init__(self):
             self.counter = 0
 
@@ -5294,20 +5178,16 @@ def test_stateful_callbacks_exported_into_checkpoints(monkeypatch):
 
     with open(os.path.join(out_dir, "checkpoint-4", "trainer_state.json")) as fh:
         saved = json.load(fh)
-    # Exporting callbacks are recorded by class name, and one whose state() raises NotImplementedError is skipped rather than aborting the save.
     assert saved["stateful_callbacks"] == {
         "Patience": {"args": {}, "attributes": {"counter": 4}}
     }
     assert "NotExportable" not in saved["stateful_callbacks"]
 
-    # Resuming mirrors the checkpoint into the callback-visible state instead of leaving the declared field empty.
     resumed = build([Patience()])
     resumed.train(resume_from_checkpoint=os.path.join(out_dir, "checkpoint-2"))
     assert resumed.state.stateful_callbacks["Patience"]["attributes"]["counter"] == 2
 
-    # A fresh train() on a reused trainer must not serve run-1's bookkeeping: _resume_stateful_callbacks is cached and
-    # restore is unconditional; HF rebuilds TrainerState from live callbacks each run and loads trainer_state.json only
-    # with resume_from_checkpoint.
+    # A fresh train() on a reused trainer must not serve the previous run's callback state.
     seen = []
 
     class Recorder:
@@ -5322,8 +5202,6 @@ def test_stateful_callbacks_exported_into_checkpoints(monkeypatch):
 
 
 def test_checkpoint_epoch_reaches_resumed_lifecycle_events(monkeypatch):
-    # Checkpoints must carry state.epoch, not only global_step: otherwise resumed runs open at epoch=None, and a no-op
-    # resume keeps None through on_train_end, where NotebookProgressCallback calls int(state.epoch).
     import json
 
     import mlx.core as mx
@@ -5354,7 +5232,7 @@ def test_checkpoint_epoch_reaches_resumed_lifecycle_events(monkeypatch):
 
     def build(spy):
         args = MLXTrainingConfig(
-            # 4 rows at batch size 1 give 4 micro-batches per epoch, so the step-2 checkpoint sits exactly half way through epoch 1.
+            # 4 micro-batches per epoch, so the step-2 checkpoint is half way through epoch 1.
             per_device_train_batch_size=1,
             max_steps=4,
             gradient_accumulation_steps=1,
@@ -5387,36 +5265,30 @@ def test_checkpoint_epoch_reaches_resumed_lifecycle_events(monkeypatch):
     with open(os.path.join(out_dir, "checkpoint-2", "trainer_state.json")) as fh:
         assert json.load(fh)["epoch"] == pytest.approx(0.5)
 
-    # Mid-epoch resume: on_train_begin reports the checkpoint's progress, as HF's restored TrainerState does.
     mid = EpochSpy()
     build(mid).train(
         resume_from_checkpoint=os.path.join(out_dir, "checkpoint-2"))
     assert mid.begin == [pytest.approx(0.5)], mid.begin
 
-    # No-op resume: the loop body never runs, so nothing else supplies the epoch and it must stay the checkpoint's through on_train_end.
+    # No-op resume: the loop never runs, so only the checkpoint can supply the epoch.
     noop = EpochSpy()
     reused = build(noop)
     reused.train(resume_from_checkpoint=os.path.join(out_dir, "checkpoint-4"))
     assert noop.begin == [pytest.approx(1.0)], noop.begin
     assert noop.end == [pytest.approx(1.0)], noop.end
 
-    # A fresh train() on a reused trainer must not serve the checkpoint's epoch (HF reads trainer_state.json only with
-    # resume_from_checkpoint); it opens at TrainerState's default, not None, so a run cancelled before the loop still
-    # gives callbacks a number.
     reused.train()
     assert noop.begin[1] == pytest.approx(0.0), noop.begin
 
 
 def _periodic_log_steps(state):
-    """Steps of per-window training logs, excluding the final run-summary on_log that train() emits (train_loss, train_runtime) before on_train_end."""
+    """Excludes the final run-summary log that train() emits."""
     entries = list(state.log_history)
     assert entries and "train_runtime" in entries[-1], entries[-1:]
     return [entry["step"] for entry in entries[:-1]]
 
 
 def test_log_history_persisted_and_restored_across_resume(monkeypatch):
-    # trainer_state.json must persist log_history, which _init_callback_state reset to [] so resumed runs reported only
-    # post-resume entries; HF restores the whole TrainerState from it.
     import json
 
     import mlx.core as mx
@@ -5470,11 +5342,10 @@ def test_log_history_persisted_and_restored_across_resume(monkeypatch):
     resumed.train(resume_from_checkpoint=os.path.join(out_dir, "checkpoint-2"))
     assert _periodic_log_steps(resumed.state) == [1, 2, 3, 4]
 
-    # A reused trainer's fresh run must start from an empty history; HF loads trainer_state.json only when resume_from_checkpoint is given.
     resumed.train()
     assert _periodic_log_steps(resumed.state) == [1, 2, 3, 4]
 
-    # A pre-fix checkpoint has no log_history key and must stay resumable.
+    # A checkpoint without the log_history key must stay resumable.
     legacy_dir = os.path.join(out_dir, "checkpoint-2")
     with open(os.path.join(legacy_dir, "trainer_state.json")) as fh:
         legacy = json.load(fh)
@@ -5487,16 +5358,13 @@ def test_log_history_persisted_and_restored_across_resume(monkeypatch):
 
 
 def test_fractional_step_intervals_resolve_against_total_steps(monkeypatch):
-    # Fractional step intervals in (0, 1) resolve against total steps as in TrainerState.compute_steps; int(ratio)
-    # turned 0.5 into 0, silently disabling logging and saving while the strategy still said steps, and making
-    # DefaultFlowCallback compute global_step % 0.
     import mlx.core as mx
 
     from unsloth_zoo.mlx.trainer import (
         MLXTrainer, MLXTrainingConfig, _resolve_interval_steps,
     )
 
-    # Mirrors transformers' TrainerState.compute_steps: ceil(max_steps * ratio), with plain counts passed through untouched.
+    # Mirrors TrainerState.compute_steps: ceil(max_steps * ratio); plain counts pass through.
     assert _resolve_interval_steps(0.1, 20) == 2
     assert _resolve_interval_steps(0.25, 20) == 5
     assert _resolve_interval_steps(0.5, 20) == 10
@@ -5512,7 +5380,6 @@ def test_fractional_step_intervals_resolve_against_total_steps(monkeypatch):
         return (ids, lengths, None)
 
     class Flow:
-        """Shaped like transformers' DefaultFlowCallback."""
         def __init__(self):
             self.logged_at = []
 
@@ -5549,7 +5416,6 @@ def test_fractional_step_intervals_resolve_against_total_steps(monkeypatch):
     trainer.save_model = lambda *_a, **_kw: None
     trainer.train()
 
-    # 0.5 of 4 steps is every 2 steps, not "never" (and not a modulo by zero).
     assert trainer.state.logging_steps == 2
     assert trainer.state.save_steps == 2
     assert trainer.state.eval_steps == 1
@@ -5562,8 +5428,7 @@ def test_fractional_step_intervals_resolve_against_total_steps(monkeypatch):
 
 
 class _FakeClock:
-    """Fake clock that moves only when a micro-batch is consumed (perf_counter() is a pure read), charging exactly
-    COST[i] seconds to micro-batch i, so reported tokens/s and step times are exact."""
+    """The clock moves only when a micro-batch is consumed; perf_counter() is a pure read."""
 
     def __init__(self, real):
         self._real = real
@@ -5577,9 +5442,6 @@ class _FakeClock:
 
 
 def test_forced_epoch_log_splits_pending_wall_clock_from_committed(monkeypatch):
-    # train_time must follow the committed/pending split: a forced epoch-end log on a non-update microstep
-    # (grad_accum=2, batches-per-epoch=3) reported committed tokens but was charged the pending micro-batch's duration,
-    # understating tokens/s and hiding it from its owning window.
     import tempfile
     import time as _time
 
@@ -5588,12 +5450,12 @@ def test_forced_epoch_log_splits_pending_wall_clock_from_committed(monkeypatch):
 
     _patch_value_and_grad_with_aux(monkeypatch)
 
-    # With grad_accum=2 updates land at micro-batches 2, 4 and 6; epoch boundaries at 3 and 6, and microstep 3 is an expensive non-update substep.
+    # grad_accum=2 updates at micro-batches 2, 4, 6; epochs end at 3, 6; micro-batch 3 is slow.
     costs = [1.0, 1.0, 10.0, 1.0, 1.0, 1.0]
     clock = _FakeClock(_time)
     monkeypatch.setattr(trainer_mod, "time", clock)
 
-    # The per-micro-batch input-token count is this test's clock hook and only runs when include_num_input_tokens_seen is enabled, so opt in explicitly.
+    # The token count is the clock hook and runs only with include_num_input_tokens_seen.
     consumed = {"i": 0}
     real_count = trainer_mod._mlx_batch_input_token_count
 
@@ -5638,21 +5500,18 @@ def test_forced_epoch_log_splits_pending_wall_clock_from_committed(monkeypatch):
 
     trainer.train()
 
-    # Two logs are expected: a forced epoch-end log at microstep 3 (committed micro 1+2) and a final-step log (committed micro 3+4 and 5+6).
     assert len(trainer._tokens_per_second_history) == 2
     tokens = trainer._global_token_count_history
     assert len(tokens) == 2
 
-    # Window 1 owns micro-batches 1-2 (2.0 s); window 2 owns micro-batches 3-6 (13.0 s, including the expensive micro-batch 3).
+    # Window 1 owns micro-batches 1-2 (2 s); window 2 owns micro-batches 3-6 (13 s).
     assert trainer._tokens_per_second_history[0] == pytest.approx(
         tokens[0] / 2.0, rel=1e-9,
     )
     assert trainer._tokens_per_second_history[1] == pytest.approx(
         tokens[1] / 13.0, rel=1e-9,
     )
-    # _step_times is the window's wall clock over its micro-batch count.
     assert trainer._step_times == pytest.approx([2.0 / 2, 13.0 / 4], rel=1e-9)
-    # Guards the split: an unsplit clock would charge window 1 all 12.0 s (micro 3 included) and leave window 2 only 3.0 s.
     assert trainer._tokens_per_second_history[0] != pytest.approx(
         tokens[0] / 12.0, rel=1e-9,
     )
@@ -5662,8 +5521,6 @@ def test_forced_epoch_log_splits_pending_wall_clock_from_committed(monkeypatch):
 
 
 def test_eval_request_from_eval_log_is_cleared_before_on_evaluate(monkeypatch):
-    # _run_eval must clear control.should_evaluate inside on_evaluate as HF does; an early reset let an on_log request
-    # survive into a second eval at the same step.
     import inspect
     import tempfile
 
@@ -5716,7 +5573,6 @@ def test_eval_request_from_eval_log_is_cleared_before_on_evaluate(monkeypatch):
     trainer._callback_batches_per_epoch = lambda _batches: 4
     trainer.eval_dataset = [{"input_ids": [1, 2, 3, 4]}]
     trainer._eval_batches_labeled = ["batch-0"]
-    # Eval maths is covered elsewhere; this test checks only the control-flag lifecycle around the on_log/on_evaluate dispatch.
     evaluations = []
 
     def _fake_evaluate(batches, loss_fn, is_vlm=False):
@@ -5730,7 +5586,6 @@ def test_eval_request_from_eval_log_is_cleared_before_on_evaluate(monkeypatch):
 
     trainer.train()
 
-    # Expects one eval at the boundary step, and HF's flag state inside on_evaluate already cleared, not the stale True.
     assert spy.evaluates == [(4, False)]
     assert evaluations == [1], "the eval ran once, not twice at the same step"
     eval_records = [
@@ -5741,7 +5596,6 @@ def test_eval_request_from_eval_log_is_cleared_before_on_evaluate(monkeypatch):
 
 
 def test_callback_num_train_epochs_mirrors_hf_arithmetic():
-    # Unit coverage for paths one run cannot reach: epoch-count runs pass through untouched; streaming or length-less plans stay at 0.
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     trainer = MLXTrainer.__new__(MLXTrainer)
@@ -5754,15 +5608,11 @@ def test_callback_num_train_epochs_mirrors_hf_arithmetic():
     trainer.train_dataset = trainer._mlx_train_dataset_for_batches
     trainer._prepared_batches_include_epochs = False
 
-    # grad_accum=1 -> 4 updates/epoch -> ceil(50 / 4) = 13.
     assert trainer._callback_num_train_epochs(50, list(range(100))) == 13
-    # grad_accum=3 -> ceil(4 / 3) = 2 updates/epoch -> ceil(50 / 2) = 25.
     trainer.args.gradient_accumulation_steps = 3
     assert trainer._callback_num_train_epochs(50, list(range(100))) == 25
-    # A run shorter than one epoch still reports one epoch, like HF's max_steps // nupe + int(max_steps % nupe > 0) for max_steps < nupe.
     trainer.args.gradient_accumulation_steps = 1
     assert trainer._callback_num_train_epochs(2, list(range(100))) == 1
-    # Streaming: no finite plan, no epoch events, field left alone.
     assert trainer._callback_num_train_epochs(50, None) == 0
 
     epochs = MLXTrainer.__new__(MLXTrainer)
@@ -5772,7 +5622,7 @@ def test_callback_num_train_epochs_mirrors_hf_arithmetic():
 
 
 def test_callback_num_train_epochs_honors_max_steps_over_configured_epochs():
-    # HF takes the total from max_steps whenever it is set, ignoring num_train_epochs (3.0 in TrainingArguments); MLXTrainingConfig.max_steps defaults to 60.
+    # HF takes the total from max_steps when set; MLXTrainingConfig.max_steps defaults to 60.
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     trainer = MLXTrainer.__new__(MLXTrainer)
@@ -5785,19 +5635,14 @@ def test_callback_num_train_epochs_honors_max_steps_over_configured_epochs():
     trainer.train_dataset = trainer._mlx_train_dataset_for_batches
     trainer._prepared_batches_include_epochs = False
 
-    # ceil(8 / 4) = 2 updates per epoch -> ceil(60 / 2) = 30, not the configured 3.
     assert trainer._callback_num_train_epochs(60, list(range(240))) == 30
-    # A max_steps run cut short of one pass reports the truncated total, not 3.
     trainer.args.gradient_accumulation_steps = 1
     assert trainer._callback_num_train_epochs(3, list(range(3))) == 1
-    # Streaming has no boundaries to derive from, so keep the configured value rather than falling back to the ZeroDivisionError-prone 0.
+    # Streaming keeps the configured value, since 0 can cause ZeroDivisionError.
     assert trainer._callback_num_train_epochs(60, None) == 3
 
 
 def test_fractional_num_train_epochs_reports_a_ceiled_callback_total(monkeypatch):
-    # HF reports the ceiled num_train_epochs (math.ceil, the same rounding as its max_steps budget, identical in
-    # transformers 5.14.1 and 4.57.6); truncating advertised 1 epoch for a 1.5-epoch run, so callbacks normalizing
-    # progress read 150 percent.
     _patch_value_and_grad_with_aux(monkeypatch)
 
     class EpochTotalSpy:
@@ -5820,19 +5665,16 @@ def test_fractional_num_train_epochs_reports_a_ceiled_callback_total(monkeypatch
     )
     trainer.train()
 
-    # Golden values from transformers 5.14.1 and 4.57.6 (4 rows, batch 1, grad_accum 2, num_train_epochs=1.5); max_steps 3, num_train_epochs 2, state.epoch 1.5.
+    # Golden values from transformers 5.14.1 and 4.57.6.
     assert trainer.state.max_steps == 3
     assert spy.at_train_begin == 2
     assert trainer.state.num_train_epochs == 2
     assert trainer.state.epoch == pytest.approx(1.5)
-    # Progress stays at or below 100 percent because the callback total covers the epochs the run actually reports.
     assert spy.progress == [pytest.approx(0.5), pytest.approx(0.75)]
     assert max(spy.progress) <= 1.0
 
 
 def test_callback_best_metric_persisted_across_resume_without_native_tracking(monkeypatch):
-    # best_metric advances with metric_for_best_model alone, but native best fields need load_best_model_at_end or
-    # early_stopping_patience; HF checkpoints the whole TrainerState, so best_metric must survive resume.
     import json
 
     import mlx.core as mx
@@ -5847,7 +5689,7 @@ def test_callback_best_metric_persisted_across_resume_without_native_tracking(mo
         return (ids, lengths, None)
 
     class BestSpy:
-        """Records the watermark callbacks see, before it is updated for this eval."""
+        """Records the best_metric callbacks see before this eval updates it."""
         def __init__(self):
             self.seen = []
 
@@ -5866,7 +5708,7 @@ def test_callback_best_metric_persisted_across_resume_without_native_tracking(mo
             logging_steps=100,
             eval_steps=2,
             save_steps=2,
-            # Native best tracking OFF: only the callback-visible watermark moves.
+            # Native best tracking is off: only the callback-visible best moves.
             load_best_model_at_end=False,
             early_stopping_patience=0,
             metric_for_best_model="eval_loss",
@@ -5906,7 +5748,6 @@ def test_callback_best_metric_persisted_across_resume_without_native_tracking(mo
 
     first, first_spy = build(2, [0.9])
     first.train()
-    # Native tracking never ran; only the callback-visible watermark advanced.
     assert first._best_metric is None and first._best_step is None
     assert first.state.best_metric == 0.9
     assert first.state.best_global_step == 2
@@ -5918,14 +5759,12 @@ def test_callback_best_metric_persisted_across_resume_without_native_tracking(mo
     assert saved["callback_best_metric"] == pytest.approx(0.9)
     assert saved["callback_best_step"] == 2
 
-    # On resume the first eval (1.5) is worse than the restored 0.9 watermark; callbacks must see 0.9 and it must survive the worse metric.
     resumed, resumed_spy = build(4, [1.5])
     resumed.train(resume_from_checkpoint=ckpt)
     assert resumed_spy.seen == [(4, pytest.approx(0.9), 2)]
     assert resumed.state.best_metric == pytest.approx(0.9)
     assert resumed.state.best_global_step == 2
 
-    # A fresh run on the same trainer must not carry the watermark over; HF only loads trainer_state.json when resume_from_checkpoint is given.
     fresh_spy = BestSpy()
     resumed.callback_handler.callbacks = [
         cb for cb in resumed.callback_handler.callbacks
@@ -5943,7 +5782,7 @@ def test_callback_best_metric_persisted_across_resume_without_native_tracking(mo
     resumed.train()
     assert fresh_spy.seen == [(2, None, None)], "no phantom best on a fresh run"
 
-    # Checkpoints lacking callback_best_* keys must stay resumable and fall back to the native best value.
+    # Checkpoints lacking callback_best_* keys must stay resumable.
     saved.pop("callback_best_metric")
     saved.pop("callback_best_step")
     with open(os.path.join(ckpt, "trainer_state.json"), "w") as fh:
@@ -5955,9 +5794,6 @@ def test_callback_best_metric_persisted_across_resume_without_native_tracking(mo
 
 @pytest.mark.parametrize("best_weights_present", [False, True])
 def test_missing_best_weights_clears_callback_best_state(monkeypatch, best_weights_present):
-    # Without best/ the restored callback watermark must be cleared: early stopping would measure evals against missing
-    # weights, and native tracking would overwrite the watermark with a worse value; HF keeps one watermark that only
-    # improves.
     import json
     import shutil
 
@@ -6038,7 +5874,7 @@ def test_missing_best_weights_clears_callback_best_state(monkeypatch, best_weigh
         saved = json.load(fh)
     assert saved["callback_best_metric"] == pytest.approx(0.9)
 
-    # Copy the checkpoint alone into a fresh output_dir; best/ follows only in the control leg.
+    # best/ is copied only in the control leg.
     shutil.copytree(ckpt, os.path.join(dir_b, "checkpoint-2"))
     if best_weights_present:
         shutil.copytree(os.path.join(dir_a, "best"), os.path.join(dir_b, "best"))
@@ -6049,17 +5885,14 @@ def test_missing_best_weights_clears_callback_best_state(monkeypatch, best_weigh
     resumed.train(resume_from_checkpoint=os.path.join(dir_b, "checkpoint-2"))
 
     if best_weights_present:
-        # With best/ present the restored watermark is real: the first worse eval exhausts patience and the best stays where it was.
         assert spy.seen == [(4, pytest.approx(0.9), 2, f"{dir_b}/best")]
         assert resumed.state.global_step == 4
         assert (resumed._best_metric, resumed._best_step) == (0.9, 2)
         assert resumed.state.best_metric == pytest.approx(0.9)
     else:
-        # Tracking restarted without best/, so callbacks must see no watermark and the run must not stop against a model it cannot restore.
         assert spy.seen[0] == (4, None, None, None)
         assert resumed.state.global_step == 8
         assert [step for step, *_ in spy.seen] == [4, 6, 8]
-        # Native and callback best stay in lockstep, and the watermark only improves.
         assert (resumed._best_metric, resumed._best_step) == (1.3, 8)
         assert resumed.state.best_metric == pytest.approx(1.3)
         assert resumed.state.best_global_step == 8
@@ -6067,9 +5900,6 @@ def test_missing_best_weights_clears_callback_best_state(monkeypatch, best_weigh
 
 
 def test_externally_cancelled_eval_is_not_dispatched_to_callbacks(monkeypatch):
-    # External stop_requested (set by a controller such as the Studio cancel button) skips every eval batch; the phantom
-    # 0.0 eval_loss must not reach callbacks or checkpoints, since it reset early-stopping patience and latched the best
-    # watermark; a callback stop keeps its real eval.
     import inspect
     import json
 
@@ -6082,7 +5912,7 @@ def test_externally_cancelled_eval_is_not_dispatched_to_callbacks(monkeypatch):
     _patch_value_and_grad_with_aux(monkeypatch)
 
     def eval_capable_lm():
-        """_tiny_lm_for_loop_tests' train() takes no mode argument, so nn.Module.eval() (which calls train(False)) raises; the real _evaluate needs both."""
+        """The real _evaluate needs eval() and train(False), which _tiny_lm_for_loop_tests lacks."""
         class TinyLM(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -6125,7 +5955,7 @@ def test_externally_cancelled_eval_is_not_dispatched_to_callbacks(monkeypatch):
             return control
 
     class StopAtLastEval:
-        """external=True stands in for a controller cancelling the run; external=False is an ordinary callback stop."""
+        """external=True mimics a controller cancel; False is an ordinary callback stop."""
         def __init__(self, step, external):
             self.step = step
             self.external = external
@@ -6152,7 +5982,6 @@ def test_externally_cancelled_eval_is_not_dispatched_to_callbacks(monkeypatch):
             save_steps=6,
             metric_for_best_model="eval_loss",
             greater_is_better=False,
-            # Native tracking off: this pins the callback-visible state only.
             load_best_model_at_end=False,
             early_stopping_patience=0,
             use_cce=False,
@@ -6177,7 +6006,7 @@ def test_externally_cancelled_eval_is_not_dispatched_to_callbacks(monkeypatch):
         trainer._prepare_data = lambda _is_vlm: (
             [make_batch(10) for _ in range(6)], None,
         )
-        # Keep real eval batches: the abort under test lives in _evaluate_batch_totals, so _evaluate must not be stubbed out.
+        # The abort under test is in _evaluate_batch_totals, so _evaluate must not be stubbed.
         trainer._eval_batches_labeled = [make_batch(10)]
         trainer._build_optimizer = _frozen_optimizer()
         trainer.save_model = lambda *_a, **_kw: None
@@ -6187,26 +6016,20 @@ def test_externally_cancelled_eval_is_not_dispatched_to_callbacks(monkeypatch):
         return trainer, spy, early, output, saved
 
     cancelled, spy, early, output, saved = run(external=True)
-    # Steps 2 and 4 scored real batches; the frozen optimizer makes them equal.
     real_loss = spy.evaluated[0][1]
     assert real_loss > 0.0
-    # Step 6 evaluated nothing, so it must not reach on_log or on_evaluate.
     assert spy.evaluated == [(2, real_loss), (4, real_loss)]
     assert spy.logged == [(2, real_loss), (4, real_loss)]
-    # The watermark stays on the last real evaluation instead of a phantom 0.0.
     assert cancelled.state.best_metric == pytest.approx(real_loss)
     assert cancelled.state.best_global_step == 2
-    # Step 4 failed to improve on step 2, and no phantom improvement reset it.
     assert early.early_stopping_patience_counter == 1
     assert output["eval_metrics"]["eval_loss"] == pytest.approx(real_loss)
-    # None of it reaches the checkpoint a resume would restore from.
     assert saved["callback_best_metric"] == pytest.approx(real_loss)
     assert saved["callback_best_step"] == 2
     assert saved["stateful_callbacks"]["EarlyStoppingCallback"]["attributes"] == {
         "early_stopping_patience_counter": 1,
     }
 
-    # A callback stop is untouched: step 6 still runs and dispatches a real eval.
     _, cb_spy, cb_early, cb_output, cb_saved = run(external=False)
     assert cb_spy.evaluated == [
         (2, real_loss), (4, real_loss), (6, real_loss),
@@ -6217,8 +6040,7 @@ def test_externally_cancelled_eval_is_not_dispatched_to_callbacks(monkeypatch):
         "early_stopping_patience_counter": 2,
     }
 
-    # World size 1 hides rank agreement, so pin it in source: suppression must come from the OR-reduce, else a cancel
-    # landing on one rank after the last _evaluate eval-status collective strands peers in _fire.
+    # World size 1 hides rank agreement, so pin in source that suppression uses the OR-reduce.
     src = inspect.getsource(MLXTrainer._train_inner)
     eval_body = src[src.index("def _run_eval("):src.index("def _run_best_tracking(")]
     guard = eval_body.index("if self._distributed_should_stop():")
@@ -6227,8 +6049,6 @@ def test_externally_cancelled_eval_is_not_dispatched_to_callbacks(monkeypatch):
 
 
 def test_checkpoint_includes_committed_unlogged_loss_totals(monkeypatch):
-    # train_loss_token_sum/_total are written only by _run_training_log; the checkpoint folds in the committed but
-    # unlogged window (else resume loses it) without mutating live totals, which would double count.
     import json
 
     import mlx.core as mx
@@ -6243,7 +6063,6 @@ def test_checkpoint_includes_committed_unlogged_loss_totals(monkeypatch):
         return (ids, lengths, None)
 
     class StopAfter:
-        """Stands in for a crash/cancel right after the step-2 checkpoint."""
         def __init__(self, step):
             self.step = step
 
@@ -6258,7 +6077,7 @@ def test_checkpoint_includes_committed_unlogged_loss_totals(monkeypatch):
         args = MLXTrainingConfig(
             max_steps=4,
             gradient_accumulation_steps=1,
-            # No log cadence, so only the final step is logged; the step-2 checkpoint lands with steps 1-2 committed but unlogged.
+            # No log cadence, so the step-2 checkpoint has steps 1-2 committed but unlogged.
             logging_steps=100,
             save_steps=2,
             use_cce=False,
@@ -6270,7 +6089,7 @@ def test_checkpoint_includes_committed_unlogged_loss_totals(monkeypatch):
             disable_memory_limits=True,
             output_dir=out_dir,
         )
-        # Same init in every run so frozen-weight losses are comparable across the reference run and the interrupted/resumed pair.
+        # Same seed in every run so frozen-weight losses are comparable.
         mx.random.seed(1234)
         trainer = MLXTrainer(
             _tiny_lm_for_loop_tests(),
@@ -6286,7 +6105,6 @@ def test_checkpoint_includes_committed_unlogged_loss_totals(monkeypatch):
         trainer.save_model = lambda *_a, **_kw: None
         return trainer
 
-    # Reference is one uninterrupted 4-step run; the frozen optimizer keeps per-batch losses identical, so its totals are exactly twice a 2-step run's.
     whole = build()
     whole.train()
     assert whole._train_loss_token_total > 0
@@ -6295,12 +6113,10 @@ def test_checkpoint_includes_committed_unlogged_loss_totals(monkeypatch):
         saved = json.load(fh)
     assert saved["global_step"] == 2
     assert saved["log_history"] == [], "the step-2 window was never logged"
-    # The checkpoint covers the two applied steps, not zero of them ...
     assert saved["train_loss_token_total"] == whole._train_loss_token_total // 2
     assert saved["train_loss_token_sum"] == pytest.approx(
         whole._train_loss_token_sum / 2
     )
-    # ... and folding it into the payload must not double count in the live run: the final totals still cover exactly the 4 applied steps.
     assert whole._train_loss_token_total == 2 * saved["train_loss_token_total"]
 
     interrupted = build(stop_after=2)
@@ -6319,8 +6135,6 @@ def test_checkpoint_includes_committed_unlogged_loss_totals(monkeypatch):
 
 
 def test_integration_callback_args_cover_stock_trackio_and_swanlab():
-    # Stock TrackioCallback and SwanLabCallback read TrainingArguments fields in on_train_begin, so any field this shim
-    # omits aborts the run with AttributeError.
     import inspect
     import re
 
@@ -6336,7 +6150,7 @@ def test_integration_callback_args_cover_stock_trackio_and_swanlab():
     trainer._ensure_callback_args_compat()
     args = trainer.args
 
-    # Uses HF's own TrainingArguments defaults, so an unconfigured run reaches the tracking SDK exactly as it would from a Torch Trainer.
+    # Expected values are HF's TrainingArguments defaults.
     assert args.project == "huggingface"
     for name in (
         "trackio_space_id", "trackio_bucket_id", "trackio_static_space_id",
@@ -6360,9 +6174,7 @@ def test_integration_callback_args_cover_stock_trackio_and_swanlab():
 
 
 def test_callback_events_dispatch_on_every_rank(monkeypatch):
-    # Callbacks fire on every rank as in HF, whose host I/O self-gates on state.is_world_process_zero; rank-0-only
-    # dispatch let an on_pre_optimizer_step callback overriding optimizer.learning_rate silently diverge the replicas
-    # and hid per-rank flags from peers.
+    # Callbacks must fire on every rank: LR overrides on rank 0 alone would diverge the replicas.
     import mlx.core as mx
 
     import unsloth_zoo.mlx.trainer as trainer_mod
@@ -6370,7 +6182,7 @@ def test_callback_events_dispatch_on_every_rank(monkeypatch):
 
     _patch_value_and_grad_with_aux(monkeypatch)
 
-    # Homogeneous world of 2: identical values per rank make all_sum the local value doubled and average_gradients the identity.
+    # Homogeneous world of 2: all_sum doubles the local value and average_gradients is the identity.
     monkeypatch.setattr(
         trainer_mod.mx.distributed, "all_sum",
         lambda value, group=None, stream=None: value * mx.array(2, dtype=value.dtype),
@@ -6391,7 +6203,6 @@ def test_callback_events_dispatch_on_every_rank(monkeypatch):
             return control
 
     class GatedHostIO:
-        """Stock-callback shape: host I/O gated on the per-rank flag."""
 
         def __init__(self):
             self.writes = 0
@@ -6444,7 +6255,7 @@ def test_callback_events_dispatch_on_every_rank(monkeypatch):
             optimizer = types.SimpleNamespace(
                 learning_rate=mx.array(base_lr), state={},
             )
-            # The fused update reads optimizer.learning_rate, so the value recorded here is what actually moves this rank's parameters.
+            # The fused update reads optimizer.learning_rate, so this records the LR that moves the parameters.
             optimizer.update = lambda _model, _grad: seen_lr.append(
                 round(float(mx.array(optimizer.learning_rate).item()), 6)
             )
@@ -6461,20 +6272,17 @@ def test_callback_events_dispatch_on_every_rank(monkeypatch):
     assert rank1_lr_cb.calls == 4
     assert rank0_seen == [override_lr] * 4
     assert rank1_seen == rank0_seen
-    # Guard the guard: rank-0-only dispatch left the peer on the un-overridden LR.
     assert rank1_seen != [base_lr] * 4
 
-    # Cost check: the peer sees the real flag, so a stock-shaped callback still does its host I/O exactly once across the world.
     assert rank0_io_cb.peer_flags and all(rank0_io_cb.peer_flags)
     assert rank1_io_cb.peer_flags and not any(rank1_io_cb.peer_flags)
-    # Writes are two cadence logs (logging_steps=2 over 4 steps) plus the run summary that train() dispatches before on_train_end.
+    # Two cadence logs plus the run summary train() dispatches before on_train_end.
     assert rank0_io_cb.writes == 3
     assert rank1_io_cb.writes == 0
 
 
 def test_training_config_exposes_sanitized_dict_for_integration_callbacks():
-    # NeptuneCallback reads args.to_sanitized_dict() by bare attribute access, so omitting it aborts on_train_begin;
-    # like HF, report resolved batch sizes and keep only exact bool/int/float/str, stringifying the rest.
+    # NeptuneCallback reads args.to_sanitized_dict() by bare attribute access.
     import json
 
     from unsloth_zoo.mlx.trainer import MLXTrainingConfig
@@ -6490,17 +6298,14 @@ def test_training_config_exposes_sanitized_dict_for_integration_callbacks():
     assert sanitized["eval_batch_size"] == 3
     assert set(config.to_dict()) <= set(sanitized)
     assert all(type(value) in (bool, int, float, str) for value in sanitized.values())
-    # A tracker must be able to serialize the whole payload.
     json.dumps(sanitized)
     assert sanitized["compile_arch_overrides"] == str({"a": "b"})
     assert isinstance(sanitized["packing"], bool)
 
-    # Unset eval batch size falls back to the train batch size, as HF reports it.
     assert MLXTrainingConfig(
         per_device_train_batch_size=4,
     ).to_sanitized_dict()["eval_batch_size"] == 4
 def test_vlm_checker_consumes_plan_metadata_only():
-    """The all-masked VLM checker reads construction-time plan supervision counts and no longer iterates materialized batch dicts."""
     import inspect
 
     from unsloth_zoo.mlx.trainer import _check_vlm_all_masked
@@ -6514,11 +6319,11 @@ def test_vlm_checker_consumes_plan_metadata_only():
 def test_concat_streaming_eval_is_infinite_when_any_child_is():
     from unsloth_zoo.mlx.trainer import _mlx_stream_declares_infinite
 
-    class RepeatExamplesIterable:  # HF infinite marker: num_times=None
+    class RepeatExamplesIterable:
         num_times = None
         ex_iterable = None
 
-    class _FiniteChild:  # no infinite markers -> finite
+    class _FiniteChild:
         ex_iterable = None
 
     class HorizontallyConcatenatedMultiSourcesExamplesIterable:
@@ -6531,21 +6336,18 @@ def test_concat_streaming_eval_is_infinite_when_any_child_is():
         def __init__(self, ex): self._ex_iterable = ex
 
     inf, fin = RepeatExamplesIterable(), _FiniteChild()
-    # Horizontal concat ends with the longest child, so any infinite child wins.
     assert _mlx_stream_declares_infinite(
         _Src(HorizontallyConcatenatedMultiSourcesExamplesIterable([inf, fin]))) is True
     assert _mlx_stream_declares_infinite(
         _Src(HorizontallyConcatenatedMultiSourcesExamplesIterable([fin, inf]))) is True
     assert _mlx_stream_declares_infinite(
         _Src(HorizontallyConcatenatedMultiSourcesExamplesIterable([fin, fin]))) is False
-    # Vertical (sequential) is infinite if any child is.
     assert _mlx_stream_declares_infinite(
         _Src(VerticallyConcatenatedMultiSourcesExamplesIterable([inf, fin]))) is True
 
 
 @pytest.mark.parametrize("axis", [0, 1])
 def test_real_hf_concat_infinite_detection_matches_actual_termination(axis):
-    """Pin the detector against real ``datasets`` concat termination."""
     from datasets import IterableDataset, concatenate_datasets
     from unsloth_zoo.mlx.trainer import _mlx_stream_declares_infinite
 
@@ -6562,9 +6364,9 @@ def test_real_hf_concat_infinite_detection_matches_actual_termination(axis):
     ):
         combined = concatenate_datasets(list(children), axis=axis)
         assert _mlx_stream_declares_infinite(combined) is expected
-        if not expected:  # a finite stream must actually terminate
+        if not expected:
             assert sum(1 for _ in combined) < 1000
-        else:  # an infinite stream must keep producing past every child's length
+        else:
             produced = 0
             for _ in combined:
                 produced += 1
@@ -6574,8 +6376,7 @@ def test_real_hf_concat_infinite_detection_matches_actual_termination(axis):
 
 
 def test_appended_config_fields_union_keeps_legacy_dumps_wholesale():
-    # The appended-field set must be the union of fields either side added; otherwise a full dump from an older release
-    # is not treated as wholesale and default warmup_steps overrides warmup_ratio.
+    # Appended fields must be unioned, or old full dumps let default warmup_steps override warmup_ratio.
     from unsloth_zoo.mlx.trainer import MLXTrainingConfig
 
     appended = (
@@ -6602,7 +6403,6 @@ def test_appended_config_fields_union_keeps_legacy_dumps_wholesale():
         assert restored._unsloth_mlx_warmup_steps_explicit is False, dropped
         assert restored.warmup_ratio == 0.1, dropped
 
-    # And every appended field dropped at once (the oldest dump we still accept).
     legacy = {
         f.name: getattr(source, f.name)
         for f in dataclasses.fields(MLXTrainingConfig)
@@ -6612,20 +6412,15 @@ def test_appended_config_fields_union_keeps_legacy_dumps_wholesale():
 
 
 def test_resume_cursor_is_epoch_aligned_for_ragged_epochs():
-    # With a forced epoch-tail step, global_step * grad_accum skips the next epoch's first micro-batch; HF rebuilds the
-    # cursor per epoch as epochs_trained * steps_in_epoch + global_step % num_update_steps_per_epoch * grad_accum.
     from unsloth_zoo.mlx.trainer import _mlx_microstep_for_step
 
     # 3 micro-batches at grad_accum=2: steps consume 2, 1, 2, 1 micro-batches.
     consumed = [_mlx_microstep_for_step(step, 3, 2) for step in range(5)]
     assert consumed == [0, 2, 3, 5, 6]
-    # The flat rule would have produced 4 at step 2, skipping micro-batch 3.
     assert consumed[2] != 2 * 2
-    # 2 micro-batches at grad_accum=4: one step per epoch.
     assert [_mlx_microstep_for_step(s, 2, 4) for s in range(5)] == [
         0, 2, 4, 6, 8,
     ]
-    # Divisible epochs keep the flat mapping exactly.
     assert [_mlx_microstep_for_step(s, 6, 2) for s in range(4)] == [0, 2, 4, 6]
     assert [_mlx_microstep_for_step(s, 4, 2) for s in range(5)] == [
         0, 2, 4, 6, 8,
@@ -6633,16 +6428,13 @@ def test_resume_cursor_is_epoch_aligned_for_ragged_epochs():
 
 
 def test_max_steps_ragged_pass_flushes_before_the_epoch_callbacks(monkeypatch):
-    # FiniteTextBatchPlan cycle_length must be the exact one-pass micro-batch count; a pass ending on a non-update
-    # microstep must flush before on_epoch_end or its gradient leaks into the next pass; goldens match transformers
-    # 5.14.1 and 4.57.6.
+    # A pass ending on a non-update microstep must flush before on_epoch_end, or its gradient leaks.
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
     from unsloth_zoo.mlx.utils import FiniteTextBatchPlan
 
     _patch_value_and_grad_with_aux(monkeypatch)
 
     class RecordingPlan(FiniteTextBatchPlan):
-        """FiniteTextBatchPlan that records the micro-batches the loop visits."""
 
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -6678,7 +6470,6 @@ def test_max_steps_ragged_pass_flushes_before_the_epoch_callbacks(monkeypatch):
 
     from unsloth_zoo.mlx.utils import _FiniteTextRow
 
-    # Two passes of 3 micro-batches; cycle_length records the one-pass count.
     rows = tuple(
         _FiniteTextRow(tuple(range(1, 7)), offset=1, labels=tuple(range(1, 7)))
         for _ in range(6)
@@ -6726,12 +6517,10 @@ def test_max_steps_ragged_pass_flushes_before_the_epoch_callbacks(monkeypatch):
     # The pass's 3rd micro-batch forced its own update, so it is NOT a substep.
     assert spy.substep_end == [0, 2]
     assert spy.saves == [(2, 1.0), (3, 1.666667)]
-    # The epoch checkpoint lands where HF's does, with the model having seen the pass's last micro-batch; the flat model wrote checkpoint-1 instead.
     assert sorted(
         entry for entry in os.listdir(args.output_dir)
         if entry.startswith("checkpoint-")
     ) == ["checkpoint-2", "checkpoint-3"]
-    # Step 1 took micro-batches 0+1, step 2 the pass tail (2) alone, step 3 opened the next pass with 3+4; the tail never mixed across the boundary.
     assert plan.visits == [0, 1, 2, 3, 4]
 
 
@@ -6739,9 +6528,7 @@ def _epoch_flush_loop_trainer(
     out_dir, *, microbatches_per_epoch, grad_accum, epochs, save_steps=0,
     callbacks=(), cycle_length=None,
 ):
-    """Trainer running the real loop over recorded micro-batch visits; cycle_length makes the plan a prebuilt
-    multi-epoch schedule (torch_randperm path): microbatches_per_epoch is then the whole schedule and cycle_length is
-    one pass through the dataset."""
+    """cycle_length means a prebuilt multi-epoch plan; microbatches_per_epoch is then the whole schedule."""
     import mlx.core as mx
 
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -6795,14 +6582,13 @@ def _epoch_flush_loop_trainer(
     trainer.save_model = lambda *_a, **_kw: None
     if cycle_length is not None:
         RecordingBatches.cycle_length = int(cycle_length)
-        # Sets _batches so train() keeps the prebuilt-epoch flag, which it clears on the freshly-prepared path.
+        # train() clears the prebuilt-epoch flag on freshly prepared batches, so set _batches too.
         trainer._batches = batches
         trainer._prepared_batches_include_epochs = True
     return trainer, batches
 
 
 class _EpochScheduleSpy:
-    """Records the (global_step, epoch) pairs HF callbacks observe."""
 
     def __init__(self):
         self.epoch_end = []
@@ -6828,8 +6614,7 @@ class _EpochScheduleSpy:
 
 
 def test_ragged_epoch_schedule_matches_transformers(monkeypatch):
-    # Golden values from transformers 5.14.1 and 4.57.6: 3 micro-batches per epoch at grad_accum=2 over 2 epochs give 4
-    # optimizer steps and on_epoch_end at (2, 1.0), (4, 2.0).
+    # Golden values from transformers 5.14.1 and 4.57.6.
     _patch_value_and_grad_with_aux(monkeypatch)
 
     spy = _EpochScheduleSpy()
@@ -6845,14 +6630,11 @@ def test_ragged_epoch_schedule_matches_transformers(monkeypatch):
     assert spy.step_end == [
         (1, 0.666667), (2, 1.0), (3, 1.666667), (4, 2.0),
     ]
-    # Each micro-batch is visited once per epoch and no step straddles the boundary: visits 0,1 -> step 1; visit 2 -> step 2 (forced).
     assert batches.visits == [0, 1, 2, 0, 1, 2]
 
 
 def test_fractional_prebuilt_schedule_keeps_every_pass_boundary(monkeypatch):
-    # torch_randperm prebuilds every epoch, so 1.5 epochs of a 5-micro-batch pass is one plan that int(num_train_epochs)
-    # does not divide; pass length must come from cycle_length, not len(plan) // 1 (which dropped the boundary);
-    # transformers shape: 5 optimizer steps over 9 micro-batches.
+    # Pass length must come from cycle_length: int(1.5) does not divide the prebuilt plan.
     _patch_value_and_grad_with_aux(monkeypatch)
 
     spy = _EpochScheduleSpy()
@@ -6863,14 +6645,11 @@ def test_fractional_prebuilt_schedule_keeps_every_pass_boundary(monkeypatch):
     trainer.train()
 
     assert trainer.state.max_steps == 5 == trainer._global_step
-    # The pass boundary at micro-batch 5 forces its own update (step 3).
     assert spy.epoch_end == [(3, 1.0), (5, 1.8)]
     assert batches.visits == [0, 1, 2, 3, 4, 5, 6, 7, 8]
 
 
 def test_divisible_epoch_schedule_is_unchanged(monkeypatch):
-    # When the epoch divides evenly by grad_accum, ceil equals floor and no forced flush is added; the schedule is
-    # unchanged and matches transformers (8 rows at batch 2, grad_accum=2, 2 epochs -> 4).
     _patch_value_and_grad_with_aux(monkeypatch)
 
     spy = _EpochScheduleSpy()
@@ -6887,9 +6666,6 @@ def test_divisible_epoch_schedule_is_unchanged(monkeypatch):
 
 
 def test_epoch_aligned_resume_consumes_each_microbatch_once(monkeypatch):
-    # A ragged-epoch resume must restart at the epoch boundary: the flat cursor global_step * grad_accum skipped an
-    # epoch's first micro-batch and ran two micro-batches into an unauthorised third pass; transformers uses
-    # epochs_trained = global_step // num_update_steps_per_epoch.
     _patch_value_and_grad_with_aux(monkeypatch)
 
     out_dir = tempfile.mkdtemp()
@@ -6908,7 +6684,6 @@ def test_epoch_aligned_resume_consumes_each_microbatch_once(monkeypatch):
     )
     resumed.train(resume_from_checkpoint=ckpt)
 
-    # Resumes epoch 2 only: 3 micro-batches and 2 optimizer steps, with no repeat of epoch 1 and no third pass.
     assert resumed_batches.visits == [0, 1, 2]
     assert resumed._global_step == 4
     assert spy.step_end == [(3, 1.666667), (4, 2.0)]
@@ -6916,8 +6691,6 @@ def test_epoch_aligned_resume_consumes_each_microbatch_once(monkeypatch):
 
 
 def test_epoch_stop_budget_keeps_untruncated_epochs_whole(monkeypatch):
-    # should_epoch_stop truncates only that epoch; recomputing budget with a flat floor silently dropped the last
-    # micro-batch of untruncated epochs (HF runs 5 steps: 2 + a full 3).
     _patch_value_and_grad_with_aux(monkeypatch)
 
     class StopEpochAtStepTwo:
@@ -6935,26 +6708,19 @@ def test_epoch_stop_budget_keeps_untruncated_epochs_whole(monkeypatch):
 
     assert trainer._global_step == 5
     assert spy.epoch_end == [(2, 0.8), (5, 2.0)]
-    # Epoch 1 abandoned its 5th micro-batch; epoch 2 ran all five of its own.
     assert batches.visits == [0, 1, 2, 3, 0, 1, 2, 3, 4]
 
 
 @pytest.mark.parametrize(
     "microbatches_per_epoch,epochs,stop_at,expect_steps,expect_epoch_end,expect_visits",
     [
-        # 10 rows at batch 2 is 5 micro-batches per epoch, grad_accum=2 (3 steps per epoch), num_train_epochs=1.5 gives
-        # max_steps = ceil(1.5 * 3) = 5; stopping epoch 1 after its first update leaves the whole second epoch, so HF
-        # runs 1 + 3 = 4 steps.
+        # 5 micro-batches per epoch, 1.5 epochs: max_steps = ceil(1.5 * 3) = 5, and HF runs 1 + 3 steps.
         (5, 1.5, 1, 4, [(1, 0.4), (4, 2.0)], [0, 1, 0, 1, 2, 3, 4]),
-        # num_train_epochs=2.5 gives ceil(2.5 * 3) = 8 authorized steps; the stop forfeits only epoch 1's tail, so HF runs 1 + 3 + 3 = 7.
         (5, 2.5, 1, 7, [(1, 0.4), (4, 2.0), (7, 3.0)],
          [0, 1, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4]),
-        # A divisible epoch (4 micro-batches, grad_accum=2) is hit too: the defect is the truncated epoch count, not the
-        # ragged tail; ceil(1.5 * 2) = 3 authorized, HF runs 1 + 2 = 3.
+        # A divisible epoch is hit too: the defect is the truncated epoch count, not the ragged tail.
         (4, 1.5, 1, 3, [(1, 0.5), (3, 2.0)], [0, 1, 0, 1, 2, 3]),
-        # The ceiled horizon must never grow the budget past the fractional run's authorization: 7 micro-batches per
-        # epoch at grad_accum=2 give 4 steps per epoch and ceil(1.5 * 4) = 6 authorized; HF stops at max_steps with the
-        # last epoch partial at 1.857143.
+        # The ceiled horizon must never grow the budget past the fractional run's max_steps.
         (7, 1.5, 3, 6, [(3, 0.857143), (6, 1.857143)],
          [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]),
     ],
@@ -6963,9 +6729,7 @@ def test_fractional_epoch_stop_keeps_the_authorized_tail_epochs(
     monkeypatch, microbatches_per_epoch, epochs, stop_at, expect_steps,
     expect_epoch_end, expect_visits,
 ):
-    # A should_epoch_stop horizon that truncated num_train_epochs (int(1.5) == 1) ended fractional runs at the stop; HF
-    # ceils num_train_epochs for its epoch loop and max_steps, so the horizon must ceil and the budget be clamped;
-    # golden values from transformers 5.14.1 and 4.57.6.
+    # Golden values from transformers 5.14.1 and 4.57.6.
     _patch_value_and_grad_with_aux(monkeypatch)
 
     class StopEpochAtStep:
@@ -6987,8 +6751,6 @@ def test_fractional_epoch_stop_keeps_the_authorized_tail_epochs(
 
 
 def test_mlx_batch_input_token_count_non_padding_ladder():
-    # Mirrors HF's non_padding ladder: attention mask, then the text-tuple lengths column (exclusive real-token end),
-    # then pad-token comparison, then every position.
     import mlx.core as mx
 
     from unsloth_zoo.mlx.trainer import _mlx_batch_input_token_count
@@ -6997,7 +6759,6 @@ def test_mlx_batch_input_token_count_non_padding_ladder():
     mask = mx.array([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=mx.int32)
     lengths = mx.array([[1, 3], [1, 2]], dtype=mx.int32)
 
-    # VLM dict batch: the processor's attention mask wins.
     dict_batch = {"input_ids": ids, "attention_mask": mask}
     assert _mlx_batch_input_token_count(dict_batch) == 8
     assert _mlx_batch_input_token_count(dict_batch, mode="all") == 8
@@ -7008,21 +6769,18 @@ def test_mlx_batch_input_token_count_non_padding_ladder():
     assert _mlx_batch_input_token_count(tuple_batch) == 8
     assert _mlx_batch_input_token_count(tuple_batch, mode="non_padding") == 5
 
-    # Neither mask nor lengths: pad id is used when known, else every position (HF's warning path); 99 appears only as
-    # padding, so both rungs agree with the mask.
+    # 99 appears only as padding, so the pad-id and mask counts agree.
     bare = {"input_ids": ids}
     assert _mlx_batch_input_token_count(
         bare, mode="non_padding", pad_token_id=99,
     ) == 5
     assert _mlx_batch_input_token_count(bare, mode="non_padding") == 8
 
-    # A tuple whose second element is not a (B, 2) lengths array falls through.
     assert _mlx_batch_input_token_count(
         (ids, None, None), mode="non_padding", pad_token_id=99,
     ) == 5
     assert _mlx_batch_input_token_count((ids,), mode="non_padding") == 8
 
-    # No input ids at all still degrades to 0 rather than raising, in every mode.
     assert _mlx_batch_input_token_count(None, mode="non_padding") == 0
     assert _mlx_batch_input_token_count(
         {"pixel_values": mx.zeros((2, 3))}, mode="non_padding",
@@ -7031,8 +6789,7 @@ def test_mlx_batch_input_token_count_non_padding_ladder():
 
 @pytest.mark.parametrize("interrupt", [SystemExit, KeyboardInterrupt])
 def test_callback_interrupt_joins_the_ddp_failure_consensus(monkeypatch, interrupt):
-    # _fire must catch BaseException, not just Exception: a KeyboardInterrupt or SystemExit from a callback skipped the
-    # DDP failure consensus and left peers blocked forever, since MLX collectives have no timeout.
+    # BaseException: an interrupt skipping DDP consensus hangs peers, as MLX collectives have no timeout.
     import mlx.core as mx
 
     import unsloth_zoo.mlx.trainer as trainer_mod
@@ -7040,7 +6797,7 @@ def test_callback_interrupt_joins_the_ddp_failure_consensus(monkeypatch, interru
 
     _patch_value_and_grad_with_aux(monkeypatch)
 
-    # Homogeneous world of 2: all-sum doubles the local value, so _distributed_any_flag(True) aborts and _distributed_any_flag(False) does not.
+    # World of 2: all_sum doubles, so _distributed_any_flag(True) aborts and (False) does not.
     monkeypatch.setattr(
         trainer_mod.mx.distributed, "all_sum",
         lambda value, group=None, stream=None: value * mx.array(2, dtype=value.dtype),
@@ -7061,7 +6818,6 @@ def test_callback_interrupt_joins_the_ddp_failure_consensus(monkeypatch, interru
             return control
 
     def run(raising):
-        """Return (consensus contexts joined, outcome, stop_requested)."""
         contexts = []
         original = MLXTrainer._raise_distributed_failure
 
@@ -7116,14 +6872,12 @@ def test_callback_interrupt_joins_the_ddp_failure_consensus(monkeypatch, interru
     raiser_contexts, raiser_outcome, raiser_stop = run(raising=True)
 
     assert peer_outcome is None
-    # The interrupt reaches the caller unwrapped, as HF's callback_handler.call_event lets it propagate (trainer_callback.py wraps nothing).
+    # HF's call_event lets the interrupt propagate unwrapped.
     assert type(raiser_outcome) is interrupt
     assert str(raiser_outcome) == "callback interrupt"
     # The interrupt branch must not latch a stop into a reusable trainer.
     assert raiser_stop is False
 
-    # The interrupted rank must join every consensus its peer joins, ending with the on_step_end dispatch that raised;
-    # skipping that last one left the peer blocked.
     assert raiser_contexts, "the interrupted rank joined no consensus at all"
     assert raiser_contexts[-1] == "on_step_end callback"
     assert raiser_contexts == peer_contexts[:len(raiser_contexts)]
@@ -7131,8 +6885,7 @@ def test_callback_interrupt_joins_the_ddp_failure_consensus(monkeypatch, interru
 
 
 def test_declared_length_streaming_dispatches_callback_epochs(monkeypatch):
-    # Declared-length streams must build epoch metadata too, else on_epoch_begin/on_epoch_end never fire and state.epoch
-    # stays None; HF gets steps_in_epoch from len(epoch_dataloader), per transformers 5.14.1 and 4.57.6.
+    # Golden values from transformers 5.14.1 and 4.57.6.
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     _patch_value_and_grad_with_aux(monkeypatch)
@@ -7189,11 +6942,9 @@ def test_declared_length_streaming_dispatches_callback_epochs(monkeypatch):
     trainer._build_optimizer = _frozen_optimizer()
     trainer.train()
 
-    # The stream declares its length, the case this branch serves; run length is unchanged and only the callback lifecycle was missing.
     assert trainer._streaming_epoch_batch_count == 3
     assert trainer.state.max_steps == 6
     assert trainer.state.num_train_epochs == 2
-    # state.epoch is numeric and complete, so round(state.epoch, 2) cannot raise.
     assert trainer.state.epoch == 2.0
     assert trainer.train_dataset.epochs == [0, 1]
 
@@ -7209,8 +6960,7 @@ def test_declared_length_streaming_dispatches_callback_epochs(monkeypatch):
 
 
 def test_declared_length_streaming_honors_should_epoch_stop(monkeypatch):
-    # should_epoch_stop was only honored on materialized batches, so declared-length streams dropped it; HF abandons the
-    # pass tail, giving 7 optimizer steps of max_steps 9 (transformers 5.14.1 and 4.57.6).
+    # Golden values from transformers 5.14.1 and 4.57.6.
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     _patch_value_and_grad_with_aux(monkeypatch)
@@ -7270,8 +7020,6 @@ def test_declared_length_streaming_honors_should_epoch_stop(monkeypatch):
 
     assert trainer._streaming_epoch_batch_count == 3
     assert trainer.state.max_steps == 9
-    # Epoch 1 gave up its last two micro-batches, so the run is a whole epoch's worth of steps shorter than the
-    # untruncated 9 and does not borrow from later passes.
     assert trainer._global_step == 7
     assert spy.epoch_end == [(1, 0.333333), (4, 2.0), (7, 3.0)]
     assert spy.step_end == [
@@ -7279,15 +7027,12 @@ def test_declared_length_streaming_honors_should_epoch_stop(monkeypatch):
         (5, 2.333333), (6, 2.666667), (7, 3.0),
     ]
     assert spy.saves == [(2, 1.333333), (4, 2.0), (6, 2.666667)]
-    # Epochs after the truncated one start on a fresh pass: draining the producer keeps set_epoch advancing once per
-    # pass, so no epoch starts part way through the source.
+    # Draining the producer keeps set_epoch advancing once per pass.
     assert trainer.train_dataset.epochs == [0, 1, 2]
 
 
 def test_no_consensus_site_captures_bare_exception():
-    # A rank catching only Exception skips _raise_distributed_failure on an interrupt while peers block in it with no
-    # way out; the collective holds the GIL so Ctrl-C never reaches Python, hence every consensus site must catch
-    # BaseException.
+    # The collective holds the GIL, so Ctrl-C cannot free peers: every consensus site needs BaseException.
     import inspect
     import re
 
@@ -7312,9 +7057,7 @@ def _hf_flow_args(
     logging_strategy="steps", logging_steps=10 ** 6, logging_first_step=False,
     save_strategy="no", save_steps=10 ** 6,
 ):
-    """Stand-in for TrainingArguments: Apple Silicon omits accelerate, which the constructor hard-requires as
-    accelerate>=1.1.0 whenever torch is importable; IntervalStrategy/SaveStrategy compare equal to plain strings;
-    test_hf_flow_args_stand_in_matches_real_training_arguments pins parity."""
+    """Stands in for TrainingArguments, which needs accelerate>=1.1.0, omitted on Apple Silicon."""
     return types.SimpleNamespace(
         eval_strategy=eval_strategy,
         eval_steps=eval_steps,
@@ -7328,13 +7071,11 @@ def _hf_flow_args(
 
 
 def test_hf_flow_args_stand_in_matches_real_training_arguments():
-    # The stand-in must match the real TrainingArguments on every field DefaultFlowCallback reads, including the
-    # __post_init__ enum normalization; skipped on the platform that forces it, where it cannot be checked.
     import tempfile
 
     from transformers.utils import is_accelerate_available
 
-    # Uses the same predicate the constructor raises on, so it also skips for a too-old accelerate, not only a missing one.
+    # Same predicate the constructor raises on, so a too-old accelerate also skips.
     if not is_accelerate_available():
         pytest.skip("TrainingArguments needs accelerate, omitted on arm64 macOS")
     from transformers import TrainingArguments
@@ -7343,7 +7084,6 @@ def test_hf_flow_args_stand_in_matches_real_training_arguments():
         "eval_strategy", "eval_delay", "logging_strategy",
         "logging_first_step", "save_strategy",
     )
-    # Every strategy on every axis, which pins the stand-in for the log and save cadences as well as the eval one.
     for strategy, steps, delay in (
         ("no", 2, 0), ("steps", 2, 0), ("epoch", 2, 0), ("steps", 2, 3),
     ):
@@ -7360,7 +7100,7 @@ def test_hf_flow_args_stand_in_matches_real_training_arguments():
             assert getattr(stub, field) == getattr(real, field), (
                 strategy, delay, field,
             )
-        # Equal as strings is not enough: the flow compares against enum members, so the stub must land on the same side of those tests.
+        # The flow compares against enum members, so equal strings are not enough.
         for action in ("evaluate", "log", "save"):
             assert (
                 _flow_fires(
@@ -7373,7 +7113,6 @@ def test_hf_flow_args_stand_in_matches_real_training_arguments():
 
 
 def _flow_fires(args, *, total_steps, steps_per_epoch, action="evaluate"):
-    """Steps DefaultFlowCallback asks to log/evaluate/save, for an args object."""
     from transformers.trainer_callback import (
         DefaultFlowCallback,
         TrainerControl,
@@ -7391,7 +7130,7 @@ def _flow_fires(args, *, total_steps, steps_per_epoch, action="evaluate"):
         state.global_step = step
         state.epoch = step / steps_per_epoch
         control = flow.on_step_end(args, state, TrainerControl())
-        # HF clears the flag when it runs the action, so a step runs it only once however many hooks asked for it.
+        # HF clears the flag when it runs the action, so each step runs it only once.
         if not getattr(control, flag) and step % steps_per_epoch == 0:
             control = flow.on_epoch_end(args, state, TrainerControl())
         if getattr(control, flag):
@@ -7402,8 +7141,7 @@ def _flow_fires(args, *, total_steps, steps_per_epoch, action="evaluate"):
 def _hf_eval_steps_from_default_flow(
     *, total_steps, steps_per_epoch, eval_strategy, eval_steps, eval_delay=0,
 ):
-    """Asks the installed transformers DefaultFlowCallback which steps evaluate rather than hardcoding, since 5.x adds a
-    final-step evaluation for the steps strategy."""
+    """Asked of the installed flow because 5.x adds a final-step evaluation for the steps strategy."""
     return _flow_fires(
         _hf_flow_args(
             eval_strategy=eval_strategy,
@@ -7416,7 +7154,6 @@ def _hf_eval_steps_from_default_flow(
 
 
 def _run_eval_cadence_probe(monkeypatch, *, eval_steps, **arg_overrides):
-    """Run the real loop for 4 steps / 2 epochs and report the eval steps."""
     import tempfile
 
     from transformers.trainer_callback import DefaultFlowCallback
@@ -7447,8 +7184,7 @@ def _run_eval_cadence_probe(monkeypatch, *, eval_steps, **arg_overrides):
         args=args,
         callbacks=[DefaultFlowCallback()],
     )
-    # Eval is live, so the bridge already synthesized eval_strategy="steps"; the override below is a genuine
-    # caller-supplied strategy that _sync_synthesized_arg preserves.
+    # The override below counts as caller-supplied, so _sync_synthesized_arg preserves it.
     assert trainer.args.eval_strategy == "steps"
     for name, value in arg_overrides.items():
         setattr(trainer.args, name, value)
@@ -7472,9 +7208,6 @@ def _run_eval_cadence_probe(monkeypatch, *, eval_steps, **arg_overrides):
 
 
 def test_static_eval_cadence_honors_caller_supplied_eval_strategy(monkeypatch):
-    # Regression: the static eval cadence ignored a caller-supplied eval_strategy that _sync_synthesized_arg preserves;
-    # "no" still evaluated on steps and "epoch" double-counted with DefaultFlowCallback's epoch end, skewing early
-    # stopping and best-model tracking.
     for strategy in ("no", "epoch"):
         expected = _hf_eval_steps_from_default_flow(
             total_steps=4, steps_per_epoch=2,
@@ -7484,7 +7217,6 @@ def test_static_eval_cadence_honors_caller_supplied_eval_strategy(monkeypatch):
             monkeypatch, eval_steps=2, eval_strategy=strategy,
         )
         assert got == expected, (strategy, got, expected)
-    # The steps strategy is unchanged and still deduplicated against the identical request DefaultFlowCallback raises on the same step.
     expected = _hf_eval_steps_from_default_flow(
         total_steps=4, steps_per_epoch=2, eval_strategy="steps", eval_steps=2,
     )
@@ -7495,7 +7227,6 @@ def test_static_eval_cadence_honors_caller_supplied_eval_strategy(monkeypatch):
 
 
 def test_static_eval_cadence_honors_eval_delay(monkeypatch):
-    # DefaultFlowCallback gates step evaluation on args.eval_delay <= state.global_step; the loop's own cadence bypassed that and evaluated from step 1.
     expected = _hf_eval_steps_from_default_flow(
         total_steps=4, steps_per_epoch=2,
         eval_strategy="steps", eval_steps=2, eval_delay=3,
@@ -7511,9 +7242,6 @@ def _run_log_save_cadence_probe(
     steps_per_epoch=3, eval_steps=None, with_flow=True, extra_callbacks=(),
     eval_losses=None, **arg_overrides,
 ):
-    """Runs the real loop and reports logged, saved and evaluated steps (6 steps, 2 epochs of 3); eval_steps adds an
-    eval set and stub _evaluate; with_flow=False drops DefaultFlowCallback (MLXTrainer does not install one itself),
-    and each cadence must hold in both."""
     import tempfile
 
     from transformers.trainer_callback import (
@@ -7546,7 +7274,7 @@ def _run_log_save_cadence_probe(
     class _Spy:
         def on_log(self, args, state, control, logs=None, **kwargs):
             payload = logs or {}
-            # The train_runtime run summary dispatched before on_train_end is not a cadence log, and eval metrics also arrive via on_log; keep all three apart.
+            # The train_runtime summary and eval metrics also arrive via on_log but are not cadence logs.
             if "train_runtime" in payload:
                 summaries.append((state.global_step, dict(payload)))
             elif "eval_loss" in payload:
@@ -7571,14 +7299,12 @@ def _run_log_save_cadence_probe(
         eval_dataset=(
             [{"input_ids": [1, 2, 3, 4]}] if eval_steps is not None else None
         ),
-        # ProgressCallback is a stock transformers consumer of on_log, so the payloads are exercised through shipped code, not only a spy.
         callbacks=(
             ([DefaultFlowCallback()] if with_flow else [])
             + [ProgressCallback(), _Spy()] + list(extra_callbacks)
         ),
     )
-    # Both strategies were synthesized from the positive MLX intervals, so an override below is a genuine
-    # caller-supplied strategy that _sync_synthesized_arg preserves.
+    # The overrides below count as caller-supplied, so _sync_synthesized_arg preserves them.
     assert trainer.args.logging_strategy == "steps"
     assert trainer.args.save_strategy == "steps"
     if eval_steps is not None:
@@ -7592,7 +7318,7 @@ def _run_log_save_cadence_probe(
     trainer.save_model = lambda *_a, **_kw: None
     if eval_steps is not None:
         trainer._eval_batches_labeled = ["batch-0"]
-        # eval_losses drives a controlled improve/worsen sequence, which the "best" save strategy keys on; the default is a flat metric.
+        # The "best" save strategy keys on the eval_losses improve/worsen sequence.
         losses = list(eval_losses or ())
 
         def _fake_evaluate(batches, loss_fn, is_vlm=False):
@@ -7620,7 +7346,6 @@ def _run_log_save_cadence_probe(
 
 
 def _hf_flow_steps(action, *, total_steps=6, steps_per_epoch=3, **fields):
-    """Ask the installed DefaultFlowCallback which steps run `action`."""
     return _flow_fires(
         _hf_flow_args(**fields),
         total_steps=total_steps, steps_per_epoch=steps_per_epoch,
@@ -7629,8 +7354,6 @@ def _hf_flow_steps(action, *, total_steps=6, steps_per_epoch=3, **fields):
 
 
 def test_static_save_cadence_honors_caller_supplied_save_strategy(monkeypatch):
-    # Regression: the static save cadence ignored a caller-supplied save_strategy that _sync_synthesized_arg preserves;
-    # "no" still checkpointed every save_steps (HF default save_steps=500) and "epoch" doubled on_save at each boundary.
     for strategy in ("no", "epoch", "steps"):
         expected = _hf_flow_steps(
             "save", save_strategy=strategy, save_steps=2,
@@ -7640,23 +7363,18 @@ def test_static_save_cadence_honors_caller_supplied_save_strategy(monkeypatch):
             save_strategy=strategy,
         )
         assert probe["saved"] == expected, (strategy, probe["saved"], expected)
-        # on_save must advertise exactly the checkpoints that exist on disk.
         assert probe["checkpoints"] == sorted(set(expected)), strategy
-    # The three strategies are distinguishable at these parameters, so the assertions above cannot pass by coincidence.
     assert _hf_flow_steps("save", save_strategy="no", save_steps=2) == []
     assert _hf_flow_steps("save", save_strategy="epoch", save_steps=2) == [3, 6]
     assert _hf_flow_steps("save", save_strategy="steps", save_steps=2) == [2, 4, 6]
 
 
 def test_static_log_cadence_honors_caller_supplied_logging_strategy(monkeypatch):
-    # Regression: the static log cadence ignored a caller-supplied logging_strategy; "no" still logged every
-    # logging_steps and "epoch" logged on both the step cadence and the epoch end.
     for strategy in ("no", "epoch", "steps"):
         expected = _hf_flow_steps(
             "log", logging_strategy=strategy, logging_steps=2,
         )
-        # The loop always flushes the last log window at the final step so the returned train_loss covers it, whatever
-        # the strategy; HF folds that window in silently, and it is the one entry MLX adds.
+        # The loop always flushes the last log window at the final step; HF does not log it.
         expected = sorted(set(expected) | {6})
         probe = _run_log_save_cadence_probe(
             monkeypatch, logging_steps=2, save_steps=10 ** 6,
@@ -7670,7 +7388,7 @@ def test_static_log_cadence_honors_caller_supplied_logging_strategy(monkeypatch)
     assert _hf_flow_steps("log", logging_strategy="steps", logging_steps=2) == [2, 4, 6]
 
 
-# The three cadence axes, each a tuple of (DefaultFlowCallback action name, args field selecting its strategy, probe key recording where it fired).
+# (DefaultFlowCallback action, args strategy field, probe result key)
 _CADENCE_AXES = (
     ("log", "logging_strategy", "logged"),
     ("save", "save_strategy", "saved"),
@@ -7686,11 +7404,9 @@ _CADENCE_INTERVAL_FIELD = {
 def _run_one_axis_cadence_probe(
     monkeypatch, action, strategy, *, with_flow, interval=2, **extra,
 ):
-    """Probe one cadence axis at one strategy, with/without the HF flow."""
     field = dict((a, f) for a, f, _ in _CADENCE_AXES)[action]
     key = dict((a, k) for a, _, k in _CADENCE_AXES)[action]
-    # Sweeps interval 2 and 4 over 6 steps; only non-divisor 4 exposes the final-step save DefaultFlowCallback forces
-    # (4.x and 5.x) and, on 5.x, final evaluation; other axes use huge intervals.
+    # Only the non-divisor interval 4 exposes the forced final-step save and, on 5.x, final eval.
     kwargs = dict(logging_steps=10 ** 6, save_steps=10 ** 6, with_flow=with_flow)
     kwargs[_CADENCE_INTERVAL_FIELD[action]] = interval
     kwargs[field] = strategy
@@ -7699,23 +7415,19 @@ def _run_one_axis_cadence_probe(
 
 
 def _hf_cadence_reference(action, strategy, interval=2, **fields):
-    """HF's cadence for one axis, from the installed DefaultFlowCallback."""
     field = dict((a, f) for a, f, _ in _CADENCE_AXES)[action]
     fields = {
         field: strategy, _CADENCE_INTERVAL_FIELD[action]: interval, **fields,
     }
     expected = _hf_flow_steps(action, **fields)
     if action == "log":
-        # The loop always flushes the run's last log window at the final step so the returned train_loss covers it,
-        # whatever the strategy (see test_static_log_cadence_honors_caller_supplied_logging_strategy).
+        # The loop always flushes the run's last log window at the final step, whatever the strategy.
         expected = sorted(set(expected) | {6})
     return expected
 
 
 def test_epoch_cadence_fires_without_a_default_flow_callback(monkeypatch):
-    # MLXTrainer installs no flow callback, unlike transformers' Trainer, so a hand-set "epoch" strategy lost all
-    # periodic save, log and eval; the loop must raise the epoch action itself; interval 4 exposes the final-step force,
-    # see test_step_cadence_forces_the_final_step_action.
+    # MLXTrainer installs no flow callback, so the loop must raise the epoch actions itself.
     mismatches = []
     for action, _field, _key in _CADENCE_AXES:
         for strategy in ("steps", "epoch", "no"):
@@ -7733,7 +7445,6 @@ def test_epoch_cadence_fires_without_a_default_flow_callback(monkeypatch):
                              got, expected)
                         )
     assert mismatches == [], mismatches
-    # The strategies are distinguishable at these parameters on every axis, so the assertions above cannot pass by coincidence.
     for action in ("log", "save", "evaluate"):
         assert _hf_cadence_reference(action, "steps") == [2, 4, 6], action
         assert _hf_cadence_reference(action, "epoch") == [3, 6], action
@@ -7741,15 +7452,11 @@ def test_epoch_cadence_fires_without_a_default_flow_callback(monkeypatch):
         assert _hf_cadence_reference(action, "no") == (
             [6] if action == "log" else []
         ), action
-        # The non-divisible interval keeps the epoch cadence distinct from the steps one, so the added cells test what the old divisible-only matrix could not.
         assert _hf_cadence_reference(action, "epoch", 4) == [3, 6], action
         assert 4 in _hf_cadence_reference(action, "steps", 4), action
 
 
 def test_step_cadence_forces_the_final_step_action(monkeypatch):
-    # MLXTrainer installs no DefaultFlowCallback, so a non-divisor save interval lost the forced final
-    # checkpoint-<max_steps> (save_strategy steps, 4.x and 5.x), the last resumable one with optimizer state; on 5.x the
-    # final eval was lost too.
     mismatches = []
     for action in ("save", "evaluate"):
         expected = _hf_cadence_reference(action, "steps", 4)
@@ -7763,7 +7470,6 @@ def test_step_cadence_forces_the_final_step_action(monkeypatch):
                      got, expected)
                 )
     assert mismatches == [], mismatches
-    # on_save must advertise exactly the checkpoints on disk, and the final one is the point of the fix.
     for with_flow in (True, False):
         probe = _run_log_save_cadence_probe(
             monkeypatch, logging_steps=10 ** 6, save_steps=4,
@@ -7771,10 +7477,8 @@ def test_step_cadence_forces_the_final_step_action(monkeypatch):
         )
         assert probe["saved"] == [4, 6], (with_flow, probe["saved"])
         assert probe["checkpoints"] == [4, 6], (with_flow, probe["checkpoints"])
-    # The save axis forces the final step on every supported transformers, so this cell pins the fix's shape and cannot pass by coincidence.
     assert _hf_cadence_reference("save", "steps", 4) == [4, 6]
-    # The eval axis is the 4.x/5.x split, so it stays derived: 5.x forces the final evaluation and 4.x has no such
-    # block; the loop must match the installed callback.
+    # 5.x forces a final-step evaluation and 4.x does not, so the reference stays derived.
     from unsloth_zoo.mlx.trainer import _default_flow_evaluates_final_step
 
     eval_reference = _hf_cadence_reference("evaluate", "steps", 4)
@@ -7783,8 +7487,6 @@ def test_step_cadence_forces_the_final_step_action(monkeypatch):
 
 
 def test_step_cadence_honors_logging_first_step(monkeypatch):
-    # With logging_first_step, DefaultFlowCallback raises should_log at step 1 before checking logging_strategy, so
-    # strategies no and epoch log step 1 too; the loop dropped it when logging_steps > 1.
     mismatches = []
     for strategy in ("steps", "no", "epoch"):
         expected = _hf_cadence_reference(
@@ -7801,8 +7503,7 @@ def test_step_cadence_honors_logging_first_step(monkeypatch):
                      got, expected)
                 )
     assert mismatches == [], mismatches
-    # First-step logging is not gated on the strategy, the flag is off by default, and the three strategies stay
-    # distinguishable; the trailing 6 is the loop's own final-window flush.
+    # The trailing 6 is the loop's own final-window flush.
     assert _hf_cadence_reference(
         "log", "steps", 4, logging_first_step=True) == [1, 4, 6]
     assert _hf_cadence_reference(
@@ -7813,9 +7514,7 @@ def test_step_cadence_honors_logging_first_step(monkeypatch):
 
 
 def test_default_flow_final_step_eval_probe_matches_the_installed_flow():
-    # The loop asks the shipped DefaultFlowCallback whether it forces a final-step evaluation instead of pinning a
-    # transformers version; a future release reading an argument the stand-in lacks falls back to "no forced
-    # evaluation", which this test makes visible.
+    # A probe the stand-in cannot satisfy silently falls back to no forced eval; this exposes it.
     from unsloth_zoo.mlx import trainer as trainer_mod
 
     trainer_mod._DEFAULT_FLOW_FINAL_STEP_EVAL = None
@@ -7824,12 +7523,10 @@ def test_default_flow_final_step_eval_probe_matches_the_installed_flow():
     reference = _hf_flow_steps("evaluate", eval_strategy="steps", eval_steps=4)
     assert reference[:1] == [4], reference
     assert probed is (reference == [4, 6]), (probed, reference)
-    # Probed once per process: the loop reads it on every final step.
     assert trainer_mod._DEFAULT_FLOW_FINAL_STEP_EVAL is probed
 
 
 def test_step_cadence_request_reads_the_same_fields_as_the_static_cadence():
-    # Unit contract for the helper the loop calls before every on_step_end.
     from transformers.trainer_callback import TrainerControl
 
     from unsloth_zoo.mlx.trainer import MLXTrainer
@@ -7848,43 +7545,30 @@ def test_step_cadence_request_reads_the_same_fields_as_the_static_cadence():
             trainer.control.should_save,
         )
 
-    # Away from step 1 and the final step the helper asks for nothing.
     assert _requested(global_step=3, max_steps=6) == (False, False, False)
-    # An unknown budget has no final step to force.
     assert _requested(
         global_step=3, max_steps=0, save_strategy="steps",
     ) == (False, False, False)
-    # logging_first_step fires at step 1 whatever the logging strategy, and only when the caller asked for it.
     assert _requested(
         global_step=1, max_steps=6,
         logging_first_step=True, logging_strategy="no",
     )[0] is True
     assert _requested(global_step=1, max_steps=6, logging_strategy="no")[0] is False
-    # The final save follows save_strategy, and only steps triggers it; HF leaves epoch to on_epoch_end and no to nobody.
+    # HF leaves the "epoch" final save to on_epoch_end; only "steps" triggers it here.
     for strategy, expected in (("steps", True), ("epoch", False), ("no", False)):
         assert _requested(
             global_step=6, max_steps=6, save_strategy=strategy,
         )[2] is expected, strategy
-    # A 0 eval interval means "never" for the loop's own cadence, so it must not reach HF's unguarded modulo.
+    # An eval interval of 0 must not reach HF's unguarded modulo.
     assert _requested(
         global_step=6, max_steps=6, eval_strategy="steps", eval_steps=0,
     )[1] is False
-    # An args object that skipped _ensure_callback_args_compat keeps the legacy answer on both halves:
-    # _static_save_cadence_enabled() applies, so its final step does too; train() always populates the field.
+    # Args that skipped _ensure_callback_args_compat keep the legacy static save cadence.
     assert _requested(global_step=6, max_steps=6)[2] is True
 
 
 def test_save_strategy_best_checkpoints_every_improving_evaluation(monkeypatch):
-    # Regression: gating the static save cadence on save_strategy left "best"
-    # -- the third SaveStrategy member, shipped since transformers 4.47 -- with
-    # no cadence at all, because it is neither "steps" nor "epoch" and
-    # DefaultFlowCallback never raises it. Before the gate the run at least
-    # checkpointed on the save_steps interval; after it, a caller who hand-set
-    # "best" got no resumable checkpoint and no on_save for the whole run, while
-    # the adapters-only final save_model() carries no optimizer or trainer state.
-    # HF writes a normal checkpoint-<global_step> at every improving evaluation
-    # (Trainer._maybe_log_save_evaluate), so mirror that.
-    # Evaluations land on steps 2/4/6; losses improve, worsen, improve.
+    # save_strategy="best" (transformers 4.47+) must checkpoint at each improving evaluation, as HF does.
     for with_flow in (True, False):
         probe = _run_log_save_cadence_probe(
             monkeypatch, logging_steps=10 ** 6, save_steps=10 ** 6,
@@ -7897,7 +7581,6 @@ def test_save_strategy_best_checkpoints_every_improving_evaluation(monkeypatch):
         assert probe["checkpoints"] == [2, 6], (with_flow, probe["checkpoints"])
         assert probe["state"].best_metric == 0.5
         assert probe["state"].best_global_step == 6
-    # The other loss order pins that the improvement, not the step index, is what triggers the save.
     probe = _run_log_save_cadence_probe(
         monkeypatch, logging_steps=10 ** 6, save_steps=10 ** 6,
         eval_steps=2, save_strategy="best", with_flow=False,
@@ -7905,7 +7588,6 @@ def test_save_strategy_best_checkpoints_every_improving_evaluation(monkeypatch):
         eval_losses=[1.0, 0.5, 2.0],
     )
     assert probe["saved"] == [2, 4], probe["saved"]
-    # And greater_is_better inverts it, so the comparison is not hardcoded.
     probe = _run_log_save_cadence_probe(
         monkeypatch, logging_steps=10 ** 6, save_steps=10 ** 6,
         eval_steps=2, save_strategy="best", with_flow=False,
@@ -7916,9 +7598,6 @@ def test_save_strategy_best_checkpoints_every_improving_evaluation(monkeypatch):
 
 
 def test_save_strategy_best_without_a_usable_metric_writes_nothing(monkeypatch):
-    # An unresolvable metric_for_best_model reports no improvement, as HF's _determine_best_metric does, so nothing is
-    # saved; HF's Trainer.__init__ rejects "best" without a metric, so MLXTrainer must at least not checkpoint
-    # indiscriminately.
     for metric in (None, "does_not_exist"):
         probe = _run_log_save_cadence_probe(
             monkeypatch, logging_steps=10 ** 6, save_steps=10 ** 6,
@@ -7928,8 +7607,7 @@ def test_save_strategy_best_without_a_usable_metric_writes_nothing(monkeypatch):
         assert probe["evaluated"] == [2, 4, 6], (metric, probe["evaluated"])
         assert probe["saved"] == [], (metric, probe["saved"])
         assert probe["checkpoints"] == [], (metric, probe["checkpoints"])
-    # MLXTrainingConfig defaults metric_for_best_model to "eval_loss", so "best" works out of the box; the empty results
-    # above come from an unusable metric, not an inert strategy.
+    # metric_for_best_model defaults to "eval_loss".
     probe = _run_log_save_cadence_probe(
         monkeypatch, logging_steps=10 ** 6, save_steps=10 ** 6,
         eval_steps=2, save_strategy="best", with_flow=False,
@@ -7939,8 +7617,7 @@ def test_save_strategy_best_without_a_usable_metric_writes_nothing(monkeypatch):
 
 
 def test_epoch_cadence_request_is_deduplicated_against_default_flow(monkeypatch):
-    # Epoch actions must share the control.should_* request that the loop clears when it runs them; a direct call at the
-    # boundary double-fires on_save and eval_loss.
+    # Epoch actions must share control.should_* requests, or on_save and eval_loss double-fire.
     probe = _run_log_save_cadence_probe(
         monkeypatch, logging_steps=2, save_steps=2, eval_steps=2,
         logging_strategy="epoch", save_strategy="epoch", eval_strategy="epoch",
@@ -7949,7 +7626,6 @@ def test_epoch_cadence_request_is_deduplicated_against_default_flow(monkeypatch)
     assert probe["checkpoints"] == [3, 6], probe["checkpoints"]
     assert probe["evaluated"] == [3, 6], probe["evaluated"]
     assert probe["logged"] == [3, 6], probe["logged"]
-    # One evaluation record per boundary in the history the callbacks read.
     history = list(probe["state"].log_history)
     assert [
         entry["step"] for entry in history if "eval_loss" in entry
@@ -7957,7 +7633,7 @@ def test_epoch_cadence_request_is_deduplicated_against_default_flow(monkeypatch)
 
 
 def test_epoch_cadence_closes_a_truncated_final_epoch(monkeypatch):
-    # A truncated final epoch must still raise its epoch action, as HF does; raising it only at natural boundaries would drop the run's last checkpoint.
+    # A truncated final epoch must still raise its epoch action, or the last checkpoint is lost.
     for action, field, key, interval in (
         ("log", "logging_strategy", "logged", "logging_steps"),
         ("save", "save_strategy", "saved", "save_steps"),
@@ -7979,7 +7655,7 @@ def test_epoch_cadence_closes_a_truncated_final_epoch(monkeypatch):
 
 
 def test_epoch_cadence_closes_a_callback_stopped_epoch(monkeypatch):
-    # A mid-epoch should_epoch_stop closes the epoch at its fractional position, and the epoch action must fire there like HF, or the cut's checkpoint is lost.
+    # A mid-epoch should_epoch_stop must still fire the epoch action, as in HF.
     class _EndEpochAtStep2:
         def on_step_end(self, args, state, control, **kwargs):
             if state.global_step == 2:
@@ -7992,7 +7668,7 @@ def test_epoch_cadence_closes_a_callback_stopped_epoch(monkeypatch):
             save_strategy="epoch", with_flow=with_flow,
             extra_callbacks=[_EndEpochAtStep2()],
         )
-        # Step 2 is the truncated first epoch (2 of 3 micro-batches), and the skip lands the loop on the next boundary.
+        # Step 2 is the truncated first epoch: 2 of 3 micro-batches.
         assert probe["saved"][0] == 2, (with_flow, probe["saved"])
         assert probe["checkpoints"][0] == 2, (with_flow, probe["checkpoints"])
     runs = [
@@ -8007,8 +7683,7 @@ def test_epoch_cadence_closes_a_callback_stopped_epoch(monkeypatch):
 
 
 def test_final_training_metrics_dispatch_survives_logging_strategy_no(monkeypatch):
-    # The run summary is not a DefaultFlowCallback cadence, so logging_strategy "no" must not suppress it: HF calls
-    # Trainer.log(metrics) unconditionally, and "no" is the case where it is the run's only log.
+    # HF logs the run summary even with logging_strategy "no".
     probe = _run_log_save_cadence_probe(
         monkeypatch, logging_steps=2, save_steps=10 ** 6,
         logging_strategy="no",
@@ -8019,8 +7694,7 @@ def test_final_training_metrics_dispatch_survives_logging_strategy_no(monkeypatc
 
 
 def test_eval_dataloader_tracks_the_split_being_evaluated():
-    # HF rebuilds eval_dataloader per split, so on_prediction_step reports the split being consumed; a dict's len is the
-    # split count, which would give ProgressCallback a nonsense bar total.
+    # A dict's len is the split count, so eval_dataloader must be set per split.
     import mlx.core as mx
 
     from unsloth_zoo.mlx.trainer import (
@@ -8060,13 +7734,11 @@ def test_eval_dataloader_tracks_the_split_being_evaluated():
 
     trainer._evaluate(splits, _loss_fn)
     assert spy.seen == [splits["a"], splits["b"], splits["b"]]
-    # Restored afterwards, so a later single-split eval is not left pointing at the last split.
     assert trainer.callback_handler.eval_dataloader is splits
 
 
 def test_dict_eval_rebuilds_the_prediction_bar_per_split(monkeypatch):
-    # Stock ProgressCallback sizes the eval bar from the first on_prediction_step and only tears it down in on_evaluate,
-    # which MLX fires once for the dict, so bars overran (2/2 reached 9/2); HF recurses per split and rebuilds the bar.
+    # ProgressCallback sizes the bar once per on_evaluate, which MLX fires once for a whole dict.
     import mlx.core as mx
     from transformers.trainer_callback import ProgressCallback
 
@@ -8143,13 +7815,11 @@ def test_dict_eval_rebuilds_the_prediction_bar_per_split(monkeypatch):
         (4, 1), (4, 2), (4, 3), (4, 4),
     ], bar.geometry
     assert all(seen <= total for total, seen in bar.geometry), bar.geometry
-    # The last split's bar is still torn down by on_evaluate, exactly as in HF.
     assert bar.closing == (4, 4), bar.closing
     assert bar.prediction_bar is None
 
 
 def test_restored_callback_states_are_visible_to_callbacks_after_resume():
-    """A checkpoint's stateful_callbacks must reach TrainerState on resume; the restore side was not covered, so dropping the assignment went unnoticed."""
     from unsloth_zoo.mlx.trainer import MLXTrainer
 
     trainer = MLXTrainer.__new__(MLXTrainer)
@@ -8158,20 +7828,17 @@ def test_restored_callback_states_are_visible_to_callbacks_after_resume():
     saved = {"EarlyStoppingCallback": {"early_stopping_patience_counter": 2}}
     trainer._restore_callback_states(saved)
     assert trainer.state.stateful_callbacks == saved
-    # Mirrored, not aliased: mutating the checkpoint payload afterwards must not reach into live state.
     saved["EarlyStoppingCallback"] = {"early_stopping_patience_counter": 99}
     assert trainer.state.stateful_callbacks["EarlyStoppingCallback"] == {
         "early_stopping_patience_counter": 2
     }
 
-    # An absent or empty section leaves whatever the run already had.
     for empty in (None, {}, "not-a-dict"):
         trainer._restore_callback_states(empty)
         assert trainer.state.stateful_callbacks == {
             "EarlyStoppingCallback": {"early_stopping_patience_counter": 2}
         }
 def test_qwen3_visual_window_keeps_features_when_mask_spans_whole_window():
-    """A reused prompt cache must not shift the feature window off the mask."""
     import mlx.core as mx
     import unsloth_zoo.mlx.compile as mc
 
@@ -8179,7 +7846,7 @@ def test_qwen3_visual_window_keeps_features_when_mask_spans_whole_window():
     embeds = [mx.array([[1], [2]])]
     packed, positions = mc._pack_qwen3_visual_state(masks, embeds)
 
-    # The mask already covers only the new turn, so an offset carried over from an earlier turn must not be applied to it again.
+    # The mask covers only the new turn, so a carried offset must not be applied again.
     for carried_offset in (0, 6, 20):
         window_masks, window_embeds = mc._qwen3_visual_window(
             masks,
@@ -8193,8 +7860,6 @@ def test_qwen3_visual_window_keeps_features_when_mask_spans_whole_window():
 
 
 def test_qwen3_prompt_rows_defer_to_the_native_deepstack_path():
-    """A row carrying mlx-vlm's own deepstack features keeps them; synthesizing empty compact state would hand the
-    language call zeros in place of its real visual features."""
     import mlx.core as mx
     import unsloth_zoo.mlx.compile as mc
 
@@ -8209,7 +7874,7 @@ def test_qwen3_prompt_rows_defer_to_the_native_deepstack_path():
     native_row = {
         "inputs_embeds": mx.zeros((1, 4, 1)),
         "visual_pos_masks": masks,
-        # A bare array is what _pack_qwen3_visual_state declines to compact.
+        # _pack_qwen3_visual_state declines to compact a bare array.
         "deepstack_visual_embeds": mx.array([[7.0], [8.0]]),
     }
 
@@ -8230,7 +7895,7 @@ def test_qwen3_prompt_rows_defer_to_the_native_deepstack_path():
     )
     assert seen[0].tolist() == [[7.0], [8.0]]
 
-    # A mask-only row owns no features, so it still gets an empty state to keep its slot in the batch.
+    # A mask-only row still gets an empty state to keep its slot in the batch.
     mask_only = {"inputs_embeds": mx.zeros((1, 4, 1)), "visual_pos_masks": masks}
     filled = mc._pad_qwen3_prompt_rows([mask_only, compact_row])[0]
     assert not filled[mc._QWEN3_VISUAL_STATE_KEY].any().item()
@@ -8263,7 +7928,6 @@ _PRE_PR_LR_SCHEDULER_TYPE_INDEX = 7
 
 
 def test_new_scheduler_fields_do_not_shift_existing_positional_slots():
-    """New scheduler knobs must be append-only in MLXTrainingConfig."""
     import dataclasses
 
     from unsloth_zoo.mlx.trainer import (
@@ -8347,7 +8011,6 @@ def _mlx_lr_curve(total_steps, **config_kwargs):
 
 
 def test_mlx_schedules_match_transformers_lr_lambdas():
-    """Every ported schedule must track HF's own lambda."""
     optimization = pytest.importorskip("transformers.optimization")
 
     lr, total, warmup = 2e-4, 60, 5
@@ -8426,7 +8089,6 @@ def test_mlx_schedules_match_transformers_lr_lambdas():
 
 
 def test_constant_schedule_ignores_warmup_like_hf():
-    """HF's get_scheduler("constant") never ramps; constant_with_warmup does."""
     optimization = pytest.importorskip("transformers.optimization")
 
     lr, total, warmup = 2e-4, 20, 5
@@ -8448,7 +8110,6 @@ def test_constant_schedule_ignores_warmup_like_hf():
 
 
 def test_wsd_num_cycles_is_the_hf_wave_count_not_the_decay_window():
-    """WSD: num_decay_steps sizes the window, num_cycles is the wave count."""
     optimization = pytest.importorskip("transformers.optimization")
 
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -8492,7 +8153,6 @@ def test_wsd_num_cycles_is_the_hf_wave_count_not_the_decay_window():
 
 
 def test_wsd_tail_holds_at_min_lr_ratio():
-    """Past warmup+stable+decay HF returns min_lr_ratio, flat."""
     optimization = pytest.importorskip("transformers.optimization")
 
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -8534,7 +8194,6 @@ def test_wsd_tail_holds_at_min_lr_ratio():
 
 
 def test_lr_scheduler_kwargs_json_string_must_parse():
-    """A malformed CLI JSON string must raise, not fall back to defaults."""
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     lr, total = 2e-4, 40
@@ -8568,7 +8227,6 @@ def test_lr_scheduler_kwargs_json_string_must_parse():
 
 
 def test_build_schedule_reads_hf_lr_scheduler_kwargs():
-    """Scheduler knobs in lr_scheduler_kwargs are honored."""
     optimization = pytest.importorskip("transformers.optimization")
 
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -8606,7 +8264,6 @@ def test_build_schedule_reads_hf_lr_scheduler_kwargs():
 
 
 def test_unsupported_scheduler_kwargs_are_rejected_not_ignored():
-    """Silently dropping a scheduler knob is the bug class; fail loudly."""
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     trainer = MLXTrainer.__new__(MLXTrainer)
@@ -8625,7 +8282,6 @@ def test_unsupported_scheduler_kwargs_are_rejected_not_ignored():
 
 @pytest.mark.parametrize("kwargs", [None, {}, {"num_stable_steps": 10}])
 def test_warmup_stable_decay_requires_num_decay_steps_like_hf(kwargs):
-    """HF get_wsd_schedule raises TypeError without num_decay_steps; never guess a window."""
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     trainer = MLXTrainer.__new__(MLXTrainer)
@@ -8638,7 +8294,6 @@ def test_warmup_stable_decay_requires_num_decay_steps_like_hf(kwargs):
 
 
 def test_cosine_warmup_with_min_lr_is_not_silently_aliased():
-    """cosine_warmup_with_min_lr must not map onto cosine."""
     from unsloth_zoo.mlx.trainer import _normalize_mlx_scheduler_type
 
     assert _normalize_mlx_scheduler_type("cosine_with_min_lr") == "cosine"
@@ -8650,7 +8305,6 @@ def test_cosine_warmup_with_min_lr_is_not_silently_aliased():
 
 
 def test_cosine_warmup_with_min_lr_matches_its_own_hf_lambda():
-    """cosine_warmup_with_min_lr: off-by-one ramp and progress, warmup_lr_rate floor."""
     optimization = pytest.importorskip("transformers.optimization")
 
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -8709,7 +8363,6 @@ def test_cosine_warmup_with_min_lr_matches_its_own_hf_lambda():
 
 
 def test_cosine_with_min_lr_requires_a_floor_like_hf():
-    """HF raises when neither min_lr nor min_lr_rate is given."""
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     trainer = MLXTrainer.__new__(MLXTrainer)
@@ -8732,7 +8385,6 @@ def test_cosine_with_min_lr_requires_a_floor_like_hf():
 
 
 def test_cosine_with_restarts_does_not_wrap_to_full_lr_past_the_end():
-    """cosine_with_restarts returns 0 at progress 1, not a fresh cycle."""
     optimization = pytest.importorskip("transformers.optimization")
 
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -8758,7 +8410,6 @@ def test_cosine_with_restarts_does_not_wrap_to_full_lr_past_the_end():
 
 
 def test_stream_width_policy_and_registry_contracts():
-    """Disarmed policy is byte-identical; registry separates every keyed axis."""
     import numpy as np
 
     from unsloth_zoo.mlx.shape_guard import StreamShapeGrid
@@ -8829,7 +8480,6 @@ def test_stream_width_policy_and_registry_contracts():
 
 
 def test_streaming_guard_admission_protocol_is_one_collective_per_fetch():
-    """One reduction per fetch; failure outranks a trip; idle microsteps participate."""
     import numpy as np
 
     from unsloth_zoo.mlx.shape_guard import FULL_STEP_SCOPE
@@ -8899,7 +8549,6 @@ def test_streaming_guard_admission_protocol_is_one_collective_per_fetch():
 
 @pytest.mark.parametrize("as_json", [False, True])
 def test_lr_scheduler_kwargs_is_a_constructor_argument(as_json):
-    """HF WSD windows reach the schedule through the public config, dict or JSON string."""
     import json
 
     optimization = pytest.importorskip("transformers.optimization")
@@ -8923,7 +8572,7 @@ def test_lr_scheduler_kwargs_is_a_constructor_argument(as_json):
 
 @pytest.mark.parametrize("stable,decay", [(0, 100), (None, 100), (None, 20), (10, 20), (70, 5)])
 def test_warmup_stable_decay_keeps_hf_step_windows(stable, decay):
-    """A decay window longer than the run is followed, not rescaled to max_steps (HF parity)."""
+    """As in HF, a decay window longer than the run is not rescaled to max_steps."""
     optimization = pytest.importorskip("transformers.optimization")
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
@@ -8957,7 +8606,7 @@ def test_sft_dft_loss_is_refused_off_the_fused_text_path():
 
 
 def test_train_refuses_dft_when_the_cce_head_falls_back(monkeypatch):
-    # The model has no lm_head to split, so CCE falls back to the full-logit loss, which has no dft reduction.
+    # With no lm_head to split, CCE falls back to full-logit loss, which has no dft reduction.
     import mlx.core as mx
 
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -8979,3 +8628,34 @@ def test_train_refuses_dft_when_the_cce_head_falls_back(monkeypatch):
     trainer.save_model = lambda *_a, **_kw: None
     with pytest.raises(ValueError, match="fused CCE"):
         trainer.train()
+
+
+@pytest.mark.parametrize("rows, func, warns", [
+    ([{"text": "w1 w2"}], None, True),
+    ([{"x": "w1 w2"}], lambda row: row["x"], True),
+    ([{"prompt": "w1", "completion": "w2"}], None, True),
+    ([{"text": "<bos> w1"}], None, False),
+    ([{"messages": [{"role": "user", "content": "w1"}, {"role": "assistant", "content": "w2"}]}], None, False),
+    ([{"input_ids": [1, 2], "text": "w1"}], None, False),
+    ([{"x": "w1"}], lambda row: row["missing"], False),
+    ([], None, False),
+])
+def test_gemma4_plain_text_without_bos_warns_once(rows, func, warns, capsys, monkeypatch):
+    import sys
+    from test_sft_plain_text_bos_warning import _tokenizer
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.dataset_utils", None)
+
+    class Wrapper:
+        def __init__(self, inner): self._inner = inner
+        def __getattr__(self, name): return getattr(self._inner, name)
+
+    class Model:
+        _config = {}
+
+        def trainable_parameters(self):
+            return {}
+
+    MLXTrainer(Model(), Wrapper(_tokenizer()), rows, args=MLXTrainingConfig(max_steps=1), formatting_func=func)
+    assert capsys.readouterr().out.count("plain-text rows have no <bos>") == int(warns)

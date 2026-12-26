@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import math
 
@@ -26,7 +13,7 @@ XS = (-25.0, -15.0, -11.5, -8.0, -1.0, -1e-3, 0.0, 0.5, 2.0, 2.6, 2.62, 3.0, 4.0
 
 
 def _zoo_kl_grad(x, kl_cap, use_bias_correction_kl = False, old_shift = None):
-    """Returns (sum KL, per-token d loss / d new) for ref - new = x, beta = 1, zero advantages; coef_1 = e^old_shift."""
+    """Returns (sum KL, d loss / d new) for ref - new = x, beta 1, zero advantages; coef_1 = e^old_shift."""
     ref = torch.zeros(1, len(x), dtype = torch.float64)
     new = (ref - torch.tensor([x], dtype = torch.float64)).requires_grad_(True)
     old = None if old_shift is None else new.detach() - old_shift
@@ -96,7 +83,6 @@ def test_linear_is_continuous_at_threshold():
 
 @pytest.mark.parametrize("old_shift", [None, 0.1, -0.1])
 def test_linear_keeps_clamp_with_bias_correction(old_shift):
-    # coef_1 != 1 too: the tangent line times coef_1 would differ from the clamp.
     linear, clamp = _zoo_kl_grad(XS, "linear", True, old_shift), _zoo_kl_grad(XS, "clamp", True, old_shift)
     assert linear[0] == clamp[0] and torch.equal(linear[1], clamp[1])
 
@@ -109,7 +95,6 @@ def test_fused_route_off_for_non_default_cap():
 
 @pytest.mark.parametrize("x", [-11.5, -15.0])
 def test_negative_side_cap_only_under_clamp(x):
-    # k3 = e^x - 1 - x > 10 for x < -11: only clamp caps it.
     value, grad = _zoo_kl_grad([x], "clamp")
     assert value == pytest.approx(10.0, rel = 1e-12) and grad.item() == 0.0
     for cap in ("linear", "none"):

@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Route transformers @use_experts_implementation experts through Unsloth's MoE forward; tell the 4-bit quantizer which it may pack."""
+"""Routes transformers experts through Unsloth's MoE forward and tells the 4-bit quantizer what it may pack."""
 import contextlib
 import sys
 import functools
@@ -22,6 +9,8 @@ import weakref
 
 import torch
 import torch.nn as nn
+
+from unsloth_zoo.packed_experts import is_new_packed_expert_param
 
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING
 from .utils import patch_function, logger
@@ -31,6 +20,7 @@ UNSLOTH_EXPERTS_IMPLEMENTATION = "unsloth"
 __all__ = [
     "UNSLOTH_EXPERTS_IMPLEMENTATION",
     "expert_forward_is_handled",
+    "runs_packed_ungated_experts",
     "unsloth_experts_forward",
     "patch_experts_interface",
 ]
@@ -71,6 +61,26 @@ def expert_forward_is_handled(module: nn.Module) -> bool:
     config = getattr(module, "config", None)
     implementation = getattr(config, "_experts_implementation", None)
     return implementation == UNSLOTH_EXPERTS_IMPLEMENTATION
+
+
+def runs_packed_ungated_experts(module) -> bool:
+    """Ungated experts routed through unsloth's forward: their packed stacks (NVFP4 / FP8) may stay packed."""
+    return (
+        hasattr(getattr(type(module), "forward", None), "__wrapped__")
+        and getattr(module, "has_gate", True) is False
+        and not getattr(module, "has_bias", False)
+        and not getattr(module, "has_post_expert_norm", False)
+        and getattr(getattr(module, "config", None), "_experts_implementation", None) == UNSLOTH_EXPERTS_IMPLEMENTATION
+        and _moe_utils_module().is_ungated_experts(module)
+    )
+
+
+def _packed_ungated_experts(module) -> bool:
+    # Merging a LoRA held by one stack only decodes that stack.
+    params = module._parameters
+    return "up_proj" in params and "gate_proj" not in params and any(
+        is_new_packed_expert_param(params.get(name)) for name in ("up_proj", "down_proj")
+    )
 
 
 _LAZY = {}
@@ -134,14 +144,14 @@ def _holds_packed_4bit_experts(model) -> bool:
         for module in model.modules():
             for name in _EXPERT_STACK_NAMES:
                 param = module._parameters.get(name) if hasattr(module, "_parameters") else None
-                if param is not None and type(param).__name__ == "Params4bit":
+                if param is not None and (type(param).__name__ == "Params4bit" or is_new_packed_expert_param(param)):
                     return True
     except Exception:
         return False
     return False
 
 
-# Sub-config ids under expert parallelism (distributed_config is set on the outer config only); kept off configs so never serialized.
+# Ids of sub-configs under expert parallelism, kept off the configs so they are never serialized.
 _EXPERT_PARALLEL_SUBCONFIGS = set()
 
 
@@ -223,7 +233,7 @@ def interface_route_reads_stash(module) -> bool:
     config = getattr(module, "config", None)
     if getattr(config, "_experts_implementation", None) != UNSLOTH_EXPERTS_IMPLEMENTATION:
         return False
-    return _dense_standard_experts(module)
+    return _dense_standard_experts(module) or _packed_ungated_experts(module)
 
 
 def _checkpoint_routing(module, top_k_index, top_k_weights):
@@ -270,8 +280,13 @@ def unsloth_experts_forward(
         if _DECODING_DEPTH and _TRANSFORMERS_BATCHED_MM is not None and not torch.is_grad_enabled():
             return _TRANSFORMERS_BATCHED_MM(self, hidden_states, top_k_index, top_k_weights)
         return _TRANSFORMERS_GROUPED_MM(self, hidden_states, top_k_index, top_k_weights)
+    if _packed_ungated_experts(self):
+        moe_utils = _moe_utils_module()
+        top_k_index, top_k_weights = _checkpoint_routing(self, top_k_index, top_k_weights)
+        out = moe_utils.forward_native_grouped_mm(self, hidden_states, top_k_index, top_k_weights)
+        return out.to(hidden_states.dtype)
     if _dense_standard_with_expert_lora(self):
-        # transformers' grouped_mm ignores the expert LoRA stash; the moe_utils backends apply it (with any own gate).
+        # transformers' grouped_mm ignores the expert LoRA stash; the moe_utils backends apply it.
         return _forward_dense_with_expert_lora(self, hidden_states, top_k_index, top_k_weights)
     return _unsloth_experts_dispatch(self, hidden_states, top_k_index, top_k_weights)
 
@@ -284,7 +299,7 @@ def _grouped_mm_supported() -> bool:
     return bool(supported)
 
 
-# Out of Dynamo: inlining the dispatch made AOT autograd save every dequantized expert stack (OOM on Inkling-Small).
+# Kept out of Dynamo: inlining it makes AOT autograd save every dequantized expert stack.
 @torch.compiler.disable
 def _unsloth_experts_dispatch(
     self: nn.Module,
@@ -325,7 +340,7 @@ def _implementation_values(model):
 
 
 def _warm_moe_backend(model) -> None:
-    """Resolve the MoE backend and run its grouped_mm probes eagerly: first reached inside a trace they break the graph."""
+    """Runs the grouped_mm probes eagerly: first reached inside a trace, they break the graph."""
     if torch.compiler.is_compiling():
         return
     can_set = getattr(type(model), "_can_set_experts_implementation", None)
@@ -345,7 +360,7 @@ def _warm_moe_backend(model) -> None:
                 getattr(module, probe)()
             except Exception:
                 pass
-        # Mixed host: only the GPU models the experts sit on, never a card this process does not use.
+        # Mixed host: warm only the GPU models the experts sit on.
         warm = getattr(module, "_warm_grouped_mm_devices", None)
         if devices and callable(warm):
             try:
@@ -358,10 +373,7 @@ _EXPERT_WEIGHT_NAMES = ("gate_up_proj", "down_proj", "w1", "w2", "w3")
 
 
 def _expert_devices(model) -> list:
-    """Accelerator cards holding the stacked expert weights (meta / CPU while still loading: none).
-
-    Only expert stacks: a wrapper exposing num_experts (GptOssForCausalLM) must not pull in the cards
-    holding its embeddings, attention or LM head, nor a dense MLP's down_proj submodule."""
+    """Only expert stacks: a wrapper exposing num_experts must not pull in cards of its embeddings or LM head."""
     is_experts = getattr(_moe_utils_module(), "_is_moe_experts_module", None)
     devices = set()
     try:
@@ -398,12 +410,7 @@ def _accelerator_count() -> int:
 
 
 def warm_moe_probes_on_expert_devices(model) -> None:
-    """Run the per-GPU-model grouped_mm probes eagerly for every card the experts sit on.
-
-    device_map over two GPU models (H100 + A100): the no-arg warmup resolves only the home card, and the
-    other card's first support query inside a compiled forward reaches the compiler-disabled probe
-    (a graph break, or Unsupported under fullgraph=True). Cards without experts are never probed, and a
-    card of the home model is answered by the home flag (no extra probe)."""
+    """On mixed GPU models, a first support query inside a compiled forward breaks the graph: probe eagerly."""
     if torch.compiler.is_compiling():
         return
     try:
@@ -459,7 +466,6 @@ def _patch_decode_switch():
 
 
 def _patch_transformers_grouped_mm():
-    """Route transformers' moe._grouped_mm through moe_utils' Triton grouped GEMM where its gate picks it."""
     try:
         import transformers.integrations.moe as transformers_moe
         moe_utils = _moe_utils_module()
@@ -494,7 +500,7 @@ def _patch_transformers_grouped_mm():
 
 
 def _warm_lazy_lookups():
-    # Filled here, eagerly: a first fill inside a compiled MoE layer guards on the key being absent, so the next call recompiles every compiled layer once.
+    # Filled eagerly: a first fill inside a compiled MoE layer recompiles every compiled layer on the next call.
     _default_apply_gate_or_none()
     _experts_layout_is_standard_or_none()
     if "moe_utils" not in _LAZY and __name__.rsplit(".", 1)[0] + ".moe_utils" in sys.modules:

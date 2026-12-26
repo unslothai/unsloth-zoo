@@ -1,5 +1,4 @@
-"""Regression: NEFTune's embed_tokens __class__ swap must not drop the quantized embedding from the saved quantization
-map; class-name matching did, so scans now use isinstance; needs Metal and a real quantized model."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 import pytest
 
@@ -7,24 +6,22 @@ try:
     import mlx.core as mx
     from mlx_simulation import mlx_is_simulated
 
-    # Needs real mlx: another test's shim can win the import, making results order-dependent.
+    # Needs real mlx: another test's shim can win the import.
     _MLX = not mlx_is_simulated()
     _METAL = _MLX and mx.metal.is_available()
 except Exception:
     _MLX = _METAL = False
 
 metal_only = pytest.mark.skipif(not _METAL, reason="requires Apple Silicon Metal")
-# Identification, scale resolution and cleanup are pure logic over a synthetic tree, so they need real mlx but not Metal or downloads.
 mlx_only = pytest.mark.skipif(not _MLX, reason="requires the real mlx runtime")
 
-# mlx 0.32 made mx.random.state a sentinel refusing item assignment, so tests rewind through the same reseed pair the production code uses.
+# mlx 0.32 made mx.random.state a sentinel that refuses item assignment.
 _RNG_STATE_WRITABLE = _MLX and isinstance(mx.random.state, list)
 
 MODEL = "mlx-community/SmolLM-135M-Instruct-4bit"
 
 
 def _neftune_swap(emb):
-    """Mimic MLXTrainer._install_neftune's ``__class__`` reassignment."""
     base = type(emb)
     emb.__class__ = type("_NEFTuneEmbed", (base,), {})
     return base
@@ -32,7 +29,6 @@ def _neftune_swap(emb):
 
 @metal_only
 def test_neftune_subclass_kept_in_quantization_map():
-    """Both scans must still recognise a subclassed quantized embedding."""
     from unsloth_zoo.mlx import loader as mlx_loader
     from unsloth_zoo.mlx import utils as mlx_utils
     from unsloth_zoo.mlx.loader import FastMLXModel
@@ -63,7 +59,6 @@ def test_neftune_subclass_kept_in_quantization_map():
 
 @metal_only
 def test_neftune_saved_map_reloads_against_base():
-    """A map saved while NEFTune is active must validate against the unmodified base, guarding the reload ValueError."""
     from unsloth_zoo.mlx.loader import (
         FastMLXModel,
         _effective_mlx_quantization_map,
@@ -81,12 +76,11 @@ def test_neftune_saved_map_reloads_against_base():
         emb.__class__ = original
 
     adapter_cfg = {"base_resolved_quantization_map": saved_map}
-    _validate_mlx_adapter_base(model, adapter_cfg)  # must not raise
+    _validate_mlx_adapter_base(model, adapter_cfg)
 
 
 @metal_only
 def test_neftune_subclass_is_name_transparent():
-    """The real _install_neftune subclass must report the base class name so every save-time name-based check sees through the stand-in."""
     import mlx.nn as nn
     from unsloth_zoo.mlx.loader import FastMLXModel
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -94,7 +88,7 @@ def test_neftune_subclass_is_name_transparent():
 
     model, tok = FastMLXModel.from_pretrained(MODEL, max_seq_length=128)
     emb = _get_text_model(model).model.embed_tokens
-    base_name = type(emb).__name__  # QuantizedEmbedding
+    base_name = type(emb).__name__
 
     tr = MLXTrainer(
         model=model, tokenizer=tok, train_dataset=[{"text": "x"}],
@@ -113,7 +107,6 @@ def test_neftune_subclass_is_name_transparent():
 
 @metal_only
 def test_neftune_preserves_dora_name_detection():
-    """A DoRA-adapted embed_tokens must still pass the save-time check on type(module).__name__ starting with DoRA while NEFTune is active."""
     from unsloth_zoo.mlx.loader import FastMLXModel
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
     from unsloth_zoo.mlx.utils import _get_text_model
@@ -121,7 +114,7 @@ def test_neftune_preserves_dora_name_detection():
     model, tok = FastMLXModel.from_pretrained(MODEL, max_seq_length=128)
     emb = _get_text_model(model).model.embed_tokens
     real_base = type(emb)
-    # A DoRA-named class exercises the name check; real DoRA wraps by composition instead, which the wrapped-embedding test below covers.
+    # A DoRA-named class exercises the name check; real DoRA uses composition.
     emb.__class__ = type("DoRAEmbedding", (real_base,), {})
     try:
         tr = MLXTrainer(
@@ -142,7 +135,6 @@ def test_neftune_preserves_dora_name_detection():
 
 @metal_only
 def test_lora_wrapped_embedding_map_key_and_reload():
-    """Wrapped quantized embed_tokens keeps its canonical map key, not embed_tokens.embedding."""
     from mlx_lm.tuner.dora import DoRAEmbedding
     from mlx_lm.tuner.lora import LoRAEmbedding
     from unsloth_zoo.mlx import loader as mlx_loader
@@ -170,10 +162,8 @@ def test_lora_wrapped_embedding_map_key_and_reload():
         fresh, _ = FastMLXModel.from_pretrained(MODEL, max_seq_length=128)
         _validate_mlx_adapter_base(
             fresh, {"base_resolved_quantization_map": wrapped_map}
-        )  # must not raise
+        )
 
-
-# --- VLM NEFTune: which module the noise lands on -------------------------
 
 VLM_MODEL = "mlx-community/SmolVLM-256M-Instruct-4bit"
 H, V = 4, 32
@@ -181,7 +171,7 @@ H, V = 4, 32
 
 @pytest.fixture(scope="module")
 def vlm():
-    """Needs a real 4-bit VLM; construction failures (cold download, processor lookup) skip, so a real probe regression still fails loudly."""
+    """Only construction failures skip, so probe regressions fail loudly."""
     from unsloth_zoo.mlx.loader import FastMLXModel
     try:
         return FastMLXModel.from_pretrained(VLM_MODEL, max_seq_length=128)[0]
@@ -190,7 +180,6 @@ def vlm():
 
 
 def _install(model, alpha=5.0, is_vlm=None):
-    """Drive the real installer without building a whole trainer."""
     from types import SimpleNamespace
     from unsloth_zoo.mlx.trainer import MLXTrainer
     trainer = MLXTrainer.__new__(MLXTrainer)
@@ -202,7 +191,6 @@ def _install(model, alpha=5.0, is_vlm=None):
 
 
 def _tree(**o):
-    """A wrapper whose embed path can be given each awkward topology."""
     import mlx.core as mx, mlx.nn as nn
 
     class Adapter(nn.Module):
@@ -225,7 +213,7 @@ def _tree(**o):
             if o.get("per_layer"):
                 bb.embed_tokens_per_layer(input_ids)
             if o.get("sibling"):
-                h = bb.embed_norm(h)            # same shape, encloses nothing
+                h = bb.embed_norm(h)
             return h
 
     model = Wrapper()
@@ -241,7 +229,6 @@ def _tree(**o):
     if o.get("adapter"):
         bb.embed_tokens = Adapter(bb.embed_tokens)
     if o.get("renamed"):
-        # florence2 calls its embedding `shared`; nothing may key on the name
         bb.shared = bb.embed_tokens
         del bb.embed_tokens
     if o.get("alias"):
@@ -252,7 +239,6 @@ def _tree(**o):
 
 @metal_only
 def test_vlm_neftune_lands_on_the_module_the_embed_path_uses(vlm):
-    """A quantized embedding behind an untied head of identical weight shape."""
     import mlx.core as mx
     from unsloth_zoo.mlx.utils import _probe_vlm_embedding_module
 
@@ -281,12 +267,11 @@ def test_vlm_neftune_lands_on_the_module_the_embed_path_uses(vlm):
         trainer._remove_neftune()
     assert type(selected) is base_cls
 
-    # Eval gave the clean reference, so a training draw is the noise itself.
     scale = alpha / ((clean.shape[-1] * clean.shape[-2]) ** 0.5)
     assert mx.max(mx.abs(noise)).item() <= scale * 1.02
     rms = mx.sqrt(mx.mean(noise * noise)).item()
     assert rms == pytest.approx(scale / (3 ** 0.5), rel=0.15), rms
-    # Aggregates can hide a clean row or a constant offset, so require every row to carry noise and be redrawn per call.
+    # Aggregates can hide a clean row, so require noise in every row, redrawn per call.
     assert mx.min(mx.max(mx.abs(noise), axis=-1)).item() > 0
     assert not mx.array_equal(noise, again), "noise is redrawn per call"
     distinct = len({round(v, 6) for v in noise.flatten().tolist()})
@@ -317,15 +302,12 @@ def test_probe_picks_the_embedding_or_declines(opts, expected):
 @mlx_only
 @pytest.mark.parametrize("opts,resolves", [
     ({}, True), ({"sibling": True}, False), ({"raises": True}, False),
-    # florence2 hands one embedding to encoder and decoder alike
     ({"alias": True}, True),
 ])
 def test_probe_leaves_no_trace(opts, resolves):
-    """Cleanup has to hold on the declining and raising paths too."""
     import mlx.core as mx, mlx.nn as nn
     from unsloth_zoo.mlx.utils import _probe_vlm_embedding_module
     class Noisy(nn.Module):
-        """Draws noise in any mode and counts training-mode flips, so the assertions cannot pass vacuously."""
         def __init__(self, inner):
             super().__init__()
             self.inner, self.flips = inner, 0
@@ -372,21 +354,18 @@ def test_neftune_declines_for_value_comparing_families():
     assert getattr(_install(model), "_neftune_emb", None) is None
 
 
-# --- NEFTune noise magnitude on families that scale after the embedding ----
-
 GEMMA3_TEXT = "mlx-community/gemma-3-270m-it-4bit"
 
 
 @mlx_only
 @pytest.mark.parametrize("model_type,inside,scaled", [
-    # transformers moved gemma/gemma2 scaling into the embedding partway through the supported range; follow the installed version, not a fixed list.
+    # transformers moved gemma/gemma2 scaling into the embedding; follow the installed one.
     ("gemma", True, True),
     ("gemma", False, False),
     ("gemma2", True, True),
     ("gemma2", False, False),
     ("gemma3_text", True, True),
     ("gemma3n_text", True, True),
-    # nothing multiplies after the embedding here, so there is nothing to cancel
     ("qwen3", True, False),
 ])
 def test_embed_scale_follows_the_installed_transformers(monkeypatch, model_type, inside, scaled):
@@ -404,29 +383,25 @@ def test_embed_scale_follows_the_installed_transformers(monkeypatch, model_type,
 
 @mlx_only
 def test_embed_scale_probe_reads_the_installed_transformers():
-    """The probe must answer from the installed package, not a table."""
     import importlib.util
     import pathlib
     import sys
     from unittest import mock
     from unsloth_zoo.mlx.utils import _transformers_scales_inside_embedding as probe
 
-    # gemma3 has scaled inside the embedding in every transformers that has it.
     assert probe("gemma3_text") is True
     assert probe("qwen3") is False
     assert probe("not_a_real_architecture") is None
-    # The probe must answer without importing the modeling module, since it needs torch, which is not installed alongside MLX on macOS arm64.
+    # The probe must not import modeling code: it needs torch, absent on MLX macOS arm64.
     sys.modules.pop("transformers.models.gemma3.modeling_gemma3", None)
     probe.cache_clear()
     with mock.patch.dict(sys.modules, {"torch": None}):
         assert probe("gemma3_text") is True, "the probe needs torch importable"
     probe.cache_clear()
 
-    # The probe must go through the module loader so packages not stored as loose files still answer instead of silently reporting absence.
     spec = importlib.util.find_spec("transformers.models.gemma3.modeling_gemma3")
     assert spec.loader.get_source(spec.name).count("ScaledWordEmbedding") > 0
 
-    # A package shipped without source still answers, from the compiled code.
     loader = type(spec.loader)
     with mock.patch.object(loader, "get_source", lambda self, name: None):
         assert probe("gemma3_text") is True, "source-less package must still answer"
@@ -441,11 +416,11 @@ def test_embed_scale_probe_reads_the_installed_transformers():
 
 @mlx_only
 @pytest.mark.parametrize("model_type,scaled", [
-    # transformers 4.x predates these architectures, so the probe cannot answer; they are scaled inside the embedding in every transformers that has them.
+    # transformers 4.x predates these; versions with them scale inside the embedding.
     ("gemma4_text", True),
     ("gemma4_unified_text", True),
-    ("gemma", False),      # genuinely version-dependent, so not assumed
-    # minicpm3 has no built-in arch in the supported range, so the reference is trust_remote_code, which scales outside the embedding like mlx-lm.
+    ("gemma", False),      # version-dependent, so not assumed
+    # minicpm3's trust_remote_code reference scales outside the embedding, like mlx-lm.
     ("minicpm3", False),
 ])
 def test_embed_scale_falls_back_when_transformers_cannot_be_asked(
@@ -484,7 +459,6 @@ def test_embed_scale_reads_a_non_sqrt_factor(monkeypatch, key, value, expected):
 
 @mlx_only
 def test_embed_scale_prefers_the_backbone_attribute():
-    """gemma4 exposes the multiply it uses; a derived value could disagree."""
     from types import SimpleNamespace
     from unsloth_zoo.mlx.utils import _neftune_embed_scale
 
@@ -497,7 +471,6 @@ def test_embed_scale_prefers_the_backbone_attribute():
 
 @metal_only
 def test_neftune_noise_is_divided_by_a_post_embedding_scale():
-    """On families that scale after the embedding returns, injected noise must be smaller by that factor to land where transformers puts it."""
     import mlx.core as mx
     from unsloth_zoo.mlx.loader import FastMLXModel
     from unsloth_zoo.mlx.utils import _neftune_embed_scale
@@ -523,7 +496,7 @@ def test_neftune_noise_is_divided_by_a_post_embedding_scale():
 
 @metal_only
 def test_compiled_step_carries_the_rng_so_noise_is_redrawn():
-    """A compiled step traces once, so the RNG state must be a compiled input and output, or every step replays one draw as a fixed offset."""
+    """RNG state must be a compiled input and output, or every step replays one draw."""
     import mlx.core as mx
     from unittest import mock
     from unsloth_zoo.mlx.loader import FastMLXModel
@@ -558,7 +531,6 @@ def test_compiled_step_carries_the_rng_so_noise_is_redrawn():
 @mlx_only
 @pytest.mark.parametrize("state", [(), None])
 def test_probe_survives_a_backend_without_a_list_random_state(monkeypatch, state):
-    """A backend whose random state is not a mutable list must still be identified; the RNG snapshot is a courtesy, not a precondition."""
     import mlx.core as mx
     from unsloth_zoo.mlx.utils import _probe_vlm_embedding_module
 
@@ -570,13 +542,12 @@ def test_probe_survives_a_backend_without_a_list_random_state(monkeypatch, state
 
 @mlx_only
 @pytest.mark.parametrize("family,embed_scale,expected", [
-    ("gemma3", None, H ** 0.5),           # sqrt(hidden_size), computed inline
+    ("gemma3", None, H ** 0.5),
     ("gemma3n", None, H ** 0.5),
-    ("gemma4_unified", 7.0, 7.0),         # scale carried by the backbone
+    ("gemma4_unified", 7.0, 7.0),
 ])
 def test_embed_scale_reads_both_spellings_of_a_family(
         monkeypatch, family, embed_scale, expected):
-    """A tower may arrive as `<family>` or `<family>_text`; the transformers lookup normalises first, so fallback family sets must answer both alike."""
     from types import SimpleNamespace
     from unsloth_zoo.mlx import utils as mlx_utils
 
@@ -595,14 +566,13 @@ def test_embed_scale_reads_both_spellings_of_a_family(
 
 @mlx_only
 def test_probe_survives_the_backends_own_random_state():
-    """Uses the real mlx random state with no monkeypatching; identification and the RNG rewind must work against whatever this mlx exposes."""
     import mlx.core as mx
     from unsloth_zoo.mlx.utils import _probe_vlm_embedding_module
 
     model = _tree()
     found = _probe_vlm_embedding_module(model)
     assert found is model.language_model.model.embed_tokens
-    # The mx.random.state sentinel must survive: rebinding it to a list shadows the object mx.compile captured, which stops a compiled step redrawing noise.
+    # A list rebound over the sentinel shadows mx.compile's capture; noise stops redrawing.
     assert isinstance(mx.random.state, list) is _RNG_STATE_WRITABLE
 
     import mlx.nn as nn
@@ -632,8 +602,6 @@ def test_probe_survives_the_backends_own_random_state():
 
 @mlx_only
 def test_minicpm3_keeps_the_scale_transformers_actually_applies():
-    """minicpm3 is not corrected while transformers has no built-in arch: trust_remote_code scales outside the embedding
-    like mlx-lm; a transformers carrying the scaled class flips it."""
     import importlib.util
     from types import SimpleNamespace
     from unsloth_zoo.mlx import utils as mlx_utils
@@ -660,7 +628,6 @@ def test_minicpm3_keeps_the_scale_transformers_actually_applies():
 
 @mlx_only
 def test_neftune_forwards_extra_call_arguments():
-    """The probe may return a wrapper taking several arguments, so the swapped __call__ must forward all of them."""
     import mlx.core as mx
     import mlx.nn as nn
     from types import SimpleNamespace
@@ -689,7 +656,6 @@ def test_neftune_forwards_extra_call_arguments():
 @mlx_only
 @pytest.mark.parametrize("model_type", ["gemma3n_text", "gemma3n"])
 def test_refusal_covers_both_spellings_of_a_value_comparing_family(model_type):
-    """The refusal must cover both spellings: _vlm_embed_scale compares the raw model type, so the bare name slips past; a spurious refusal is the safer error."""
     from types import SimpleNamespace
     from unsloth_zoo.mlx.utils import _vlm_compares_embedding_values
 
@@ -701,7 +667,6 @@ def test_refusal_covers_both_spellings_of_a_value_comparing_family(model_type):
 
 @mlx_only
 def test_neftune_noise_is_zero_mean():
-    """RMS and max survive a sign change, so only the mean separates transformers' U(-m, m) noise from a positively shifted U(0, m) draw."""
     import mlx.core as mx
     from types import SimpleNamespace
 
@@ -721,7 +686,7 @@ def test_neftune_noise_is_zero_mean():
         mx.eval(noise)
         total += float(mx.mean(noise).item())
     mean = total / draws
-    # Tolerance is 6 sigma of the mean over draws*3*H samples of U(-m, m), still tiny next to the m/2 offset a one-sided draw would give.
+    # Tolerance is 6 sigma of the mean of U(-m, m).
     m = 15.0 / ((3 * H) ** 0.5)
     tolerance = 6.0 * m / (3.0 ** 0.5) / ((draws * 3 * H) ** 0.5)
     assert abs(mean) < tolerance, (
@@ -731,7 +696,6 @@ def test_neftune_noise_is_zero_mean():
 
 @mlx_only
 def test_embed_scale_failure_does_not_abort_training():
-    """An unreducible embed-scale config degrades to uncorrected noise, like other _install_neftune lookups, instead of aborting train()."""
     import mlx.core as mx
     from types import SimpleNamespace
 

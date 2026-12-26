@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU from_pretrained(num_labels = 1) loads a sequence classifier, as the GPU route does, so RewardTrainer gets one
-scalar per sequence and LoRA trains and saves the score head. Before, the CPU route loaded the causal LM: the
-"reward" was a [batch, seq, vocab] logit tensor and the pairwise loss averaged over every position and token."""
 
 import os
 import sys
@@ -49,7 +32,6 @@ def test_num_labels_loads_a_scalar_reward_head(lora, tmp_path):
     batch = _batch(model.config.vocab_size)
     rewards = model(**batch).logits
     assert tuple(rewards.shape) == (4, 1), f"reward shape {tuple(rewards.shape)}, expected one scalar per sequence"
-    # RewardTrainer's objective on two chosen / rejected pairs.
     loss = -torch.nn.functional.logsigmoid(rewards[:2] - rewards[2:]).mean()
     loss.backward()
     score = [p for n, p in model.named_parameters() if "score" in n and p.requires_grad]

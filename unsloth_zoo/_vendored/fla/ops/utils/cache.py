@@ -10,6 +10,7 @@ import enum
 import inspect
 import json
 import logging
+import math
 import os
 import re
 from functools import cache, lru_cache
@@ -85,11 +86,9 @@ def _cpu_budget() -> int:
         n = len(os.sched_getaffinity(0))
     except Exception:
         n = os.cpu_count() or 1
-    try:  # cgroup v2 CPU quota (containers), which affinity does not show
-        with open("/sys/fs/cgroup/cpu.max") as f:
-            quota, period = f.read().split()[:2]
-        if quota != "max":
-            n = min(n, max(1, -(-int(quota) // int(period))))
+    try:
+        from unsloth_zoo_downloads.hf_xet_tuning import cgroup_cpu_limit
+        n = min(n, max(1, math.ceil(cgroup_cpu_limit() or n)))
     except Exception:
         pass
     return n
@@ -334,6 +333,67 @@ def _drop_never_win(autotuner, configs, kwargs, capability = None, repeats = Non
             repeats.clear()
         return configs
     return kept
+
+
+# Unsloth: autotune winners per gated delta kernel, measured at K = V = 128 on an RTX 3090, 4090 and 5090 (Triton 3.8),
+# so a cold cache compiles one config, not all. Triton skips the benchmark then, so a pick must fit shared memory.
+_SHARED_PICKS = {
+    "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64": ({"BV": 32}, 4, 1),
+    "chunk_bwd_kernel_dqkwg": ({}, 4, 2),
+    "chunk_local_cumsum_scalar_kernel": ({}, 1, 3),
+    "l2norm_fwd_kernel": ({"BT": 16}, 4, 3),
+    "l2norm_bwd_kernel": ({"BT": 16}, 4, 3),
+}
+_MEASURED_PICKS = {
+    (8, 6): {
+        **_SHARED_PICKS,
+        "chunk_gated_delta_rule_fwd_kernel_h_blockdim64": ({"BV": 32}, 4, 2),
+        "recompute_w_u_fwd_kernel": ({}, 4, 3),
+        "chunk_gated_delta_rule_fwd_kkt_solve_kernel": ({"BK": 64}, 1, 3),
+        "chunk_fwd_kernel_o": ({"BK": 32, "BV": 32}, 2, 3),
+        "chunk_bwd_kernel_dv_local": ({}, 4, 2),
+        "prepare_wy_repr_bwd_kernel": ({}, 4, 3),
+    },
+    (8, 9): {
+        **_SHARED_PICKS,
+        "chunk_gated_delta_rule_fwd_kernel_h_blockdim64": ({"BV": 64}, 4, 1),
+        "recompute_w_u_fwd_kernel": ({}, 4, 3),
+        "chunk_gated_delta_rule_fwd_kkt_solve_kernel": ({"BK": 64}, 2, 3),
+        "chunk_fwd_kernel_o": ({"BK": 64, "BV": 64}, 4, 3),
+        "chunk_bwd_kernel_dv_local": ({}, 4, 3),
+        "prepare_wy_repr_bwd_kernel": ({}, 4, 2),
+    },
+    (12, 0): {
+        **_SHARED_PICKS,
+        "chunk_gated_delta_rule_fwd_kernel_h_blockdim64": ({"BV": 32}, 2, 2),
+        "recompute_w_u_fwd_kernel": ({}, 2, 2),
+        "chunk_gated_delta_rule_fwd_kkt_solve_kernel": ({"BK": 64}, 1, 3),
+        "chunk_fwd_kernel_o": ({"BK": 64, "BV": 64}, 4, 3),
+        "chunk_bwd_kernel_dv_local": ({}, 4, 3),
+        "prepare_wy_repr_bwd_kernel": ({}, 2, 3),
+    },
+}
+
+
+def _measured_pick(autotuner, configs, kwargs, capability = None):
+    """The one config worth compiling, or None to time them all; only a config this call offers is returned."""
+    name = getattr(autotuner, "kernel_name", None)
+    if len(configs) < 2 or name not in _MEASURED_PICKS[8, 6] or not _autotune_prune_enabled() \
+            or getattr(torch.version, "hip", None):
+        return None
+    if capability is None:
+        device = _operand_device(autotuner, kwargs)
+        if device is None or device.type != "cuda":
+            return None
+        capability = torch.cuda.get_device_capability(device)
+    pick = _MEASURED_PICKS.get(tuple(capability), {}).get(name)
+    call = {**(getattr(autotuner, "nargs", None) or {}), **kwargs}
+    if pick is None or any(isinstance(call.get(k), int) and call[k] != 128 for k in ("K", "V", "D")):
+        return None
+    for config in configs:
+        if (config.kwargs, config.num_warps, config.num_stages) == pick and config.pre_hook is None:
+            return config
+    return None
 
 
 def sanitize_gpu_name(gpu_name: str) -> str:
@@ -661,6 +721,9 @@ class CachedAutotuner(Autotuner):
         configs = _drop_stage_only_twins(self, super().prune_configs(kwargs, *args, **kw), kwargs)
         self._unsloth_bench_repeats = {}
         configs = _drop_never_win(self, configs, kwargs, repeats = self._unsloth_bench_repeats)
+        pick = _measured_pick(self, configs, kwargs)
+        if pick is not None:
+            configs = [pick]
         self._unsloth_to_compile = configs
         return configs
 

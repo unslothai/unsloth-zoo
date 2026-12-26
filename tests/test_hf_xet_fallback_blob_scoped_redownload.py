@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Xet -> HTTP transition scopes a forced re-download to the blob at fault (issue 9094); force_download is repo-wide and refetches all completed shards."""
 
 from __future__ import annotations
 
@@ -51,7 +36,6 @@ def _blob_name(filename: str) -> str:
 
 
 def _file_bytes(name: str) -> bytes:
-    """Real content: the ladder's completeness judgement parses the shard index."""
     if name == "config.json":
         return json.dumps({"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]}).encode()
     if name == "model.safetensors.index.json":
@@ -78,7 +62,6 @@ def _build_cache(root: Path, *, partial_age_s: float, extra_partial: str = None)
     partial = blobs / (_blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX)
     partial.write_bytes(b"\xa5" * 512)
     os.utime(partial, (time.time() - partial_age_s, time.time() - partial_age_s))
-    # Dangles: the in-flight blob was never finalized.
     (snap / IN_FLIGHT).symlink_to(os.path.relpath(blobs / _blob_name(IN_FLIGHT), snap))
     if extra_partial is not None:
         other = blobs / (_blob_name(extra_partial) + xf.INCOMPLETE_SUFFIX)
@@ -88,7 +71,6 @@ def _build_cache(root: Path, *, partial_age_s: float, extra_partial: str = None)
 
 
 def _held(root: Path, name: str, repo_dir: str = REPO_DIR) -> str:
-    """What the live-writer walk reports for a partial: where it is, not what it is called."""
     return xf._normalized_partial_key(root / repo_dir / "blobs" / name)
 
 
@@ -105,7 +87,7 @@ def _identity(root: Path) -> dict:
 
 
 class _Attempt:
-    """Hub skips an already-resolvable pointer only while `force_download` is unset (huggingface_hub 1.31 `file_download.py` :1204 / :1248)."""
+    """Hub skips a resolvable pointer only without force_download (huggingface_hub 1.31 file_download.py)."""
 
     def __init__(self, root: Path, results, owned = None):
         self.root = root
@@ -118,6 +100,7 @@ class _Attempt:
                  cancel_event, stall_timeout, interval, grace_period, on_status):
         self.calls.append(_types.SimpleNamespace(
             disable_xet = disable_xet, force_download = params.get("force_download"),
+            restart_partials = bool(params.get("_restart_partials")),
         ))
         kind_result, payload = self._results[len(self.calls) - 1]
         if self.owned is not None and kind_result == "stall":
@@ -172,7 +155,7 @@ def _run_ladder(
         owned = owned,
     )
     monkeypatch.setattr(xf, "_run_download_attempt", attempt)
-    # Stub the walk for ladder tests; a real walk is not neutral since sd-pam is non-dumpable.
+    # The walk is stubbed because a real one is not neutral: sd-pam is non-dumpable.
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", lambda: set())
     monkeypatch.setattr(xf, "_live_writer_walk_was_complete", lambda: True)
     monkeypatch.setattr(xf, "_live_writer_walk_missed_our_own_uid", lambda: False)
@@ -220,7 +203,6 @@ def _partials(root: Path) -> list:
 def test_stale_partial_outside_the_ownership_set_does_not_force_the_whole_repo(
     monkeypatch, tmp_path
 ):
-    """#9094: the purge skips blobs outside the ownership set at any age, so an earlier crash's partial forced a repo-wide re-download."""
     snap = _build_cache(tmp_path, partial_age_s = 1800.0, extra_partial = "vocab.json")
     before = _identity(tmp_path)
     attempt = _run_ladder(
@@ -235,7 +217,6 @@ def test_stale_partial_outside_the_ownership_set_does_not_force_the_whole_repo(
 
 
 def test_injected_prepare_hook_declining_still_scopes_the_force_to_the_blob(monkeypatch, tmp_path):
-    """An injected ``prepare_for_http_fn`` (the Studio path) replaces the zoo purge and never sees the ownership set."""
     snap = _build_cache(tmp_path, partial_age_s = 20.0)
     before = _identity(tmp_path)
     attempt = _run_ladder(
@@ -250,17 +231,19 @@ def test_injected_prepare_hook_declining_still_scopes_the_force_to_the_blob(monk
     assert _identity(tmp_path) == before
 
 
-def test_a_partial_that_may_belong_to_a_live_sibling_still_forces(monkeypatch, tmp_path):
-    """No ownership evidence, younger than the grace: deleting it could destroy a live sibling's blob."""
+def test_a_partial_that_may_belong_to_a_live_sibling_is_kept_and_its_file_restarted(monkeypatch, tmp_path):
     _build_cache(tmp_path, partial_age_s = 10.0)
+    before = _identity(tmp_path)
     attempt = _run_ladder(monkeypatch, tmp_path, owned = None)
-    assert _http_force(attempt) is True
+    assert _http_force(attempt) is False, "completed files must not be fetched again"
+    assert attempt.calls[-1].restart_partials is True, "the partial must never be resumed"
+    assert _identity(tmp_path) == before
     assert _partials(tmp_path) == [_blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX], (
         "a possibly-live sibling's partial must survive"
     )
 
 
-def test_an_unclearable_partial_still_forces(monkeypatch, tmp_path):
+def test_an_unclearable_partial_restarts_its_file(monkeypatch, tmp_path):
     _build_cache(tmp_path, partial_age_s = 1800.0)
     real_unlink = Path.unlink
 
@@ -274,12 +257,12 @@ def test_an_unclearable_partial_still_forces(monkeypatch, tmp_path):
         monkeypatch, tmp_path, owned = [_blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX],
     )
     monkeypatch.undo()
-    assert _http_force(attempt) is True
+    assert _http_force(attempt) is False
+    assert attempt.calls[-1].restart_partials is True
     assert _partials(tmp_path) == [_blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX]
 
 
 def test_an_uninspectable_cache_after_the_clear_still_forces(monkeypatch, tmp_path):
-    """``None`` means the cache could not be READ, never "no partials left"."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     monkeypatch.setattr(xf, "_incomplete_partial_names", lambda *a, **k: None)
     attempt = _run_ladder(monkeypatch, tmp_path, inject_hook = True, owned = None)
@@ -295,19 +278,18 @@ def test_the_scoped_clear_keeps_a_caller_requested_force_download(monkeypatch, t
     assert [c.force_download for c in attempt.calls] == [True, True]
 
 
-def test_the_latch_still_holds_force_download_while_a_partial_survives(monkeypatch, tmp_path):
-    """Only the partial's ABSENCE proves a resume is safe, so the force latches."""
-    _build_cache(tmp_path, partial_age_s = 10.0)          # unremovable: possibly a live sibling's
+def test_the_latch_still_holds_while_a_partial_survives(monkeypatch, tmp_path):
+    _build_cache(tmp_path, partial_age_s = 10.0)
     snap = tmp_path / REPO_DIR / "snapshots" / REV
     attempt = _run_ladder(
         monkeypatch, tmp_path, owned = None,
         results = [("stall", STALL), ("crashed", "died in HEAD"), ("ok", str(snap))],
     )
-    assert [c.force_download for c in attempt.calls] == [False, True, True]
+    assert [c.restart_partials for c in attempt.calls] == [False, True, True]
+    assert [c.force_download for c in attempt.calls] == [False, False, False]
 
 
 def test_a_cancel_at_the_stall_runs_no_clearance_at_all(monkeypatch, tmp_path):
-    """Cancellation wins BEFORE the transition: an abandoned download buys no destructive purge."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     before = _identity(tmp_path)
     attempt = _Attempt(tmp_path, [("stall", STALL)])
@@ -338,7 +320,6 @@ def test_a_cancel_at_the_stall_runs_no_clearance_at_all(monkeypatch, tmp_path):
 
 
 class _StalledQueue:
-    """Never yields a result, so the attempt loop runs until the watchdog fires."""
 
     def get(self, timeout = None):
         raise queue.Empty
@@ -373,7 +354,6 @@ class _StalledProc:
 
 
 def test_a_stalled_snapshot_child_publishes_its_own_new_partial_as_owned(monkeypatch, tmp_path):
-    """Snapshots used to claim no ownership at all, so the reporter's cached shards were re-downloaded (#9094)."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     blobs = tmp_path / REPO_DIR / "blobs"
     pre_existing = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
@@ -391,7 +371,7 @@ def test_a_stalled_snapshot_child_publishes_its_own_new_partial_as_owned(monkeyp
 
     monkeypatch.setattr(xf, "_CTX", _Ctx())
     monkeypatch.setattr(xf, "_terminate_process_group", lambda proc, grace: None)
-    # Stubbed walk is authoritative; real walks decline as sd-pam is non-dumpable on systemd.
+    # Stubbed because real walks decline, as sd-pam is non-dumpable on systemd.
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", lambda: set())
     monkeypatch.setattr(xf, "_live_writer_walk_was_complete", lambda: True)
     monkeypatch.setattr(xf, "_live_writer_walk_missed_our_own_uid", lambda: False)
@@ -409,7 +389,6 @@ def test_a_stalled_snapshot_child_publishes_its_own_new_partial_as_owned(monkeyp
 
 
 def test_the_snapshot_watchdog_still_measures_the_whole_repo(monkeypatch, tmp_path):
-    """Narrowing what a SNAPSHOT measures would let a sibling's growth mask a wedged child."""
     _build_cache(tmp_path, partial_age_s = 10.0)
     seen: list = []
 
@@ -470,7 +449,6 @@ def test_the_snapshot_watchdog_still_measures_the_whole_repo(monkeypatch, tmp_pa
 
 
 def test_an_aged_partial_a_live_process_still_holds_open_is_not_cleared(monkeypatch, tmp_path):
-    """Age is not proof a writer exited: a paused sibling leaves a partial older than any grace and still finishes it, so the open-file table decides."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     stranger = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
     monkeypatch.setattr(
@@ -485,7 +463,6 @@ def test_an_aged_partial_a_live_process_still_holds_open_is_not_cleared(monkeypa
 
 
 def test_an_unreadable_open_file_table_declines_the_unscoped_pass(monkeypatch, tmp_path):
-    """With the open-file table unreadable, the purge is not widened on age alone, or the least inspectable hosts become the most destructive."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     stranger = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", lambda: None)
@@ -498,7 +475,6 @@ def test_an_unreadable_open_file_table_declines_the_unscoped_pass(monkeypatch, t
 
 
 def test_our_own_partial_is_cleared_even_with_the_table_unreadable(monkeypatch, tmp_path):
-    """The ownership set is separate evidence: our own dead child wrote the partial, so no live writer needs protecting; this pass fixes issue 9094."""
     _build_cache(tmp_path, partial_age_s = 5.0)
     mine = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", lambda: None)
@@ -512,7 +488,6 @@ def test_our_own_partial_is_cleared_even_with_the_table_unreadable(monkeypatch, 
 
 
 def test_a_writer_busy_in_another_repo_does_not_shield_this_one(monkeypatch, tmp_path):
-    """Another repo's live writer on the same etag must not shield this repo's dead partial."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     stale = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
     elsewhere = tmp_path / "models--acme--twin" / "blobs"
@@ -535,8 +510,6 @@ def test_a_writer_busy_in_another_repo_does_not_shield_this_one(monkeypatch, tmp
 
 
 def test_the_stall_paths_writer_set_is_projected_onto_this_repo(tmp_path):
-    """Ownership still compares names, since the listing is this repo's own; the host-wide writer walk is projected onto
-    this repo's blobs dirs first, so a writer elsewhere cannot drop an owned name."""
     _build_cache(tmp_path, partial_age_s = 5.0)
     name = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
     here = _held(tmp_path, name)
@@ -563,7 +536,6 @@ def test_the_live_writer_probe_finds_this_processs_own_open_partial(tmp_path):
 
 
 def test_clear_unsafe_partials_reports_survivors_and_spares_a_fresh_stranger(monkeypatch, tmp_path):
-    """Ours go at any age, a stranger only past the grace AND with no live writer; the return names what survived; the open-file table is pinned empty."""
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", lambda: set())
     _build_cache(tmp_path, partial_age_s = 5.0, extra_partial = "vocab.json")
     blobs = tmp_path / REPO_DIR / "blobs"
@@ -586,19 +558,16 @@ def test_clear_unsafe_partials_reports_survivors_and_spares_a_fresh_stranger(mon
 
 
 def test_a_baseline_scan_that_failed_is_unknown_rather_than_empty(tmp_path, monkeypatch):
-    """Ownership is current minus baseline, and owned blobs skip the grace; a failed scan read as empty would unlink a live sibling's partial; None means unknown."""
     _build_cache(tmp_path, partial_age_s = 5.0)
 
     present = xf._baseline_incomplete_blob_names("model", REPO, cache_dir = str(tmp_path))
     assert isinstance(present, set) and present, "a readable cache reports the names it has"
 
-    # Absent cache: a genuinely empty baseline, not a failure.
     assert xf._baseline_incomplete_blob_names(
         "model", REPO, cache_dir = str(tmp_path / "no-such-cache"),
     ) == set()
 
-    # A raising scan must be UNKNOWN; patch _strict_repo_cache_dirs, not iter_active_repo_cache_dirs, which catches the
-    # root's OSError and yields nothing, hiding a permission flap as empty.
+    # Patch _strict_repo_cache_dirs: iter_active_repo_cache_dirs swallows the root's OSError.
     def _boom(*args, **kwargs):
         raise OSError("cache temporarily unreadable")
 
@@ -607,11 +576,9 @@ def test_a_baseline_scan_that_failed_is_unknown_rather_than_empty(tmp_path, monk
     assert xf._baseline_incomplete_blob_names("model", REPO, cache_dir = str(tmp_path)) is None, (
         "a failed baseline scan must be unknown, not an empty ownership baseline"
     )
-    # The sizes scan means bytes in flight, where unreadable is honestly zero.
     assert xf._active_incomplete_blob_sizes("model", REPO, cache_dir = str(tmp_path)) == {}
     monkeypatch.undo()
 
-    # An unlistable cache root is unknown, but a root that is merely absent is the honestly empty baseline of a first download.
     unreadable = tmp_path / "locked"
     unreadable.mkdir()
     (unreadable / REPO_DIR).mkdir()
@@ -627,7 +594,6 @@ def test_a_baseline_scan_that_failed_is_unknown_rather_than_empty(tmp_path, monk
 
 
 def test_a_link_that_stops_dangling_before_the_unlink_is_left_alone(monkeypatch, tmp_path):
-    """Old revision links are not recreated, so a link that resolves again must be kept."""
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", lambda: set())
     snap = _build_cache(tmp_path, partial_age_s = 5.0)
     blobs = tmp_path / REPO_DIR / "blobs"
@@ -640,7 +606,7 @@ def test_a_link_that_stops_dangling_before_the_unlink_is_left_alone(monkeypatch,
     scanned = xf._orphan_snapshot_links_safe_to_clear("model", REPO, str(tmp_path))
     assert "tokenizer.model" in [link.name for link in scanned]
 
-    # Pins the link scan to what it found: a sibling may finish the blob in the window between the eligibility list and the unlink.
+    # Pinning the scan mimics a sibling finishing the blob between eligibility and unlink.
     monkeypatch.setattr(
         xf, "_orphan_snapshot_links_safe_to_clear", lambda *args, **kwargs: [orphan],
     )
@@ -650,7 +616,6 @@ def test_a_link_that_stops_dangling_before_the_unlink_is_left_alone(monkeypatch,
         "a pointer that had become valid was unlinked, so the cached blob lost its only name"
     )
 
-    # A partial appearing beside the target between scan and unlink names a download in progress, so the link must be kept.
     target.unlink()
     (blobs / (_blob_name("tokenizer.model") + xf.INCOMPLETE_SUFFIX)).write_bytes(b"\xa5" * 32)
     assert xf._clear_orphan_snapshot_links("model", REPO, str(tmp_path)) == set()
@@ -666,7 +631,6 @@ def test_a_nonce_suffixed_partial_still_says_the_blob_is_being_written(monkeypat
     orphan = snap / "tokenizer.model"
     target_name = _blob_name("tokenizer.model")
     orphan.symlink_to(os.path.relpath(blobs / target_name, snap))
-    # What a sibling downloading that blob leaves on disk on this hub generation.
     (blobs / f"{target_name}.a1b2c3d4{xf.INCOMPLETE_SUFFIX}").write_bytes(b"\xa5" * 64)
 
     scanned = [link.name for link in xf._orphan_snapshot_links_safe_to_clear(
@@ -675,13 +639,11 @@ def test_a_nonce_suffixed_partial_still_says_the_blob_is_being_written(monkeypat
     assert "tokenizer.model" not in scanned, scanned
     assert xf._clear_orphan_snapshot_links("model", REPO, str(tmp_path)) == set()
     assert orphan.is_symlink(), "a link whose blob a sibling was writing was unlinked"
-    # And the same name is recognised as a fresh partner by the purge's own spare rule.
     assert xf._broken_link_has_active_partner(orphan, active_grace = 180.0) is True
 
 
 def test_a_container_that_cannot_see_the_other_pods_processes_declines(monkeypatch, tmp_path):
-    """process_iter walks only this PID namespace: a sibling container sharing the cache volume is absent with no error,
-    so an aged partial it still writes must not be unlinked."""
+    """process_iter walks only this PID namespace, so it misses sibling containers sharing the cache."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     blobs = tmp_path / REPO_DIR / "blobs"
     stale = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
@@ -710,22 +672,18 @@ def test_the_namespace_test_reads_containerisation_and_the_caches_mount(monkeypa
         "an ordinary host lost the purge it is entitled to"
     )
 
-    # Containerised, cache carried by the container's own root mount: nobody outside is here.
     monkeypatch.setattr(xf, "_running_in_a_container", lambda: True)
     assert xf._process_walk_sees_every_writer(str(tmp_path)) is True
 
-    # A bind mount from the host has the root's device even in a directory-backed container, yet a sibling can still write into it, so the walk is not complete.
     monkeypatch.setattr(xf, "_read_proc_text", lambda path: BIND)
     assert xf._process_walk_sees_every_writer(str(tmp_path)) is False
 
-    # A mount table we cannot read is not proof of anything.
     monkeypatch.setattr(xf, "_read_proc_text", lambda path: None)
     assert xf._process_walk_sees_every_writer(str(tmp_path)) is False
 
 
 def test_containerisation_is_not_read_off_optional_markers_alone(monkeypatch, tmp_path):
-    """A cgroup-v2 container can leave no marker file and show `0::/` in /proc/1/cgroup; PID 1's own name decides (init
-    system is host, entrypoint is container), and unreadable is not host."""
+    """PID 1's name decides, since a cgroup-v2 container may leave no marker; unreadable is not host."""
     if os.name == "nt" or not os.path.isdir("/proc"):
         pytest.skip("POSIX /proc only")
 
@@ -751,8 +709,6 @@ def test_containerisation_is_not_read_off_optional_markers_alone(monkeypatch, tm
 
 
 def test_a_deletion_time_walk_that_could_not_read_every_process_declines(monkeypatch, tmp_path):
-    """The deletion-time re-scan must apply the same gate as eligibility: a walk that could not read every process is
-    only a lower bound, and an unreadable process on a shared cache may be a writer."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     blobs = tmp_path / REPO_DIR / "blobs"
     stale = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
@@ -761,9 +717,9 @@ def test_a_deletion_time_walk_that_could_not_read_every_process_declines(monkeyp
     def _walk():
         seen["scans"] += 1
         if seen["scans"] == 1:
-            xf._LIVE_WRITER_WALK.complete = True     # the eligibility scan read everything
+            xf._LIVE_WRITER_WALK.complete = True
         else:
-            xf._LIVE_WRITER_WALK.complete = False    # a process it could not read, at deletion
+            xf._LIVE_WRITER_WALK.complete = False
         return set()
 
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", _walk)
@@ -782,8 +738,7 @@ def test_a_deletion_time_walk_that_could_not_read_every_process_declines(monkeyp
 
 
 def test_a_partial_a_sibling_reopens_after_the_scan_is_not_unlinked(monkeypatch, tmp_path):
-    """Ownership exempts a blob from age and live-writer guards, so only our dead child's partial
-    qualifies; hub reuses a deterministic `<etag>.incomplete`, so a sibling can reopen it."""
+    """Hub reuses `<etag>.incomplete`, so a sibling can reopen our dead child's partial."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     blobs = tmp_path / REPO_DIR / "blobs"
     stale = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
@@ -791,7 +746,6 @@ def test_a_partial_a_sibling_reopens_after_the_scan_is_not_unlinked(monkeypatch,
     seen = {"scans": 0}
 
     def _walk():
-        # Nobody is writing when eligibility is decided, but a sibling has the partial open by the time the deletion runs.
         seen["scans"] += 1
         return set() if seen["scans"] == 1 else {_held(tmp_path, stale)}
 
@@ -808,18 +762,16 @@ def test_a_partial_a_sibling_reopens_after_the_scan_is_not_unlinked(monkeypatch,
 def test_an_orphan_snapshot_link_is_cleared_instead_of_forcing_the_whole_repo(
     monkeypatch, tmp_path
 ):
-    """Dangling links with no partial must go, else a repo-wide force_download (issue 9094)."""
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", lambda: set())
     snap = _build_cache(tmp_path, partial_age_s = 5.0)
     blobs = tmp_path / REPO_DIR / "blobs"
     mine = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
     (blobs / mine).unlink()
-    # An older crash can leave a link whose blob was never written, with no partial left to show a download is in progress.
     orphan = snap / "tokenizer.model"
     orphan.symlink_to(os.path.relpath(blobs / _blob_name("tokenizer.model"), snap))
     assert orphan.is_symlink() and not orphan.exists()
 
-    # Load by handle: unsloth_zoo/__init__ raises without unsloth; CI installs it best-effort.
+    # Load by handle: unsloth_zoo/__init__ raises without unsloth.
     assert hcs.has_active_incomplete_blobs("model", REPO, cache_dir = str(tmp_path)) is True
     before = _identity(tmp_path)
 
@@ -829,14 +781,12 @@ def test_an_orphan_snapshot_link_is_cleared_instead_of_forcing_the_whole_repo(
     assert survivors == set(), survivors
     assert not orphan.is_symlink(), "the orphan link survived, so the caller still forces"
     assert hcs.has_active_incomplete_blobs("model", REPO, cache_dir = str(tmp_path)) is False
-    # And nothing that was verified was touched: that is the whole point of staying blob-scoped.
     assert _identity(tmp_path) == before
     for name in INTACT:
         assert (snap / name).exists(), name
 
 
 def test_a_dangling_link_whose_partial_is_still_being_written_is_kept(monkeypatch, tmp_path):
-    """A dangling link with a live `.incomplete` partner is kept: hub creates links on finalise."""
     stranger = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
     monkeypatch.setattr(
         xf, "_partial_paths_with_a_live_writer", lambda: {_held(tmp_path, stranger)}
@@ -854,7 +804,6 @@ def test_a_dangling_link_whose_partial_is_still_being_written_is_kept(monkeypatc
 
 
 def test_an_unremovable_orphan_link_is_reported_as_a_survivor(monkeypatch, tmp_path):
-    """Absence is the only evidence the caller accepts, so a link this pass could not remove must be reported as a survivor rather than silently omitted."""
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", lambda: set())
     snap = _build_cache(tmp_path, partial_age_s = 5.0)
     blobs = tmp_path / REPO_DIR / "blobs"
@@ -874,7 +823,6 @@ def test_an_unremovable_orphan_link_is_reported_as_a_survivor(monkeypatch, tmp_p
 def test_a_process_we_cannot_read_stops_the_unowned_purge_on_a_shared_cache(
     monkeypatch, tmp_path
 ):
-    """The open-file walk is a lower bound, not proof of absence: another UID's writer raises AccessDenied on open_files(), and age cannot rule out a paused writer."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     stranger = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
 
@@ -894,7 +842,6 @@ def test_a_process_we_cannot_read_stops_the_unowned_purge_on_a_shared_cache(
             return [_Proc()]
 
     monkeypatch.setitem(sys.modules, "psutil", _FakePsutil)
-    # Shared cache: another user can write into it, so a process we could not read may be a writer.
     monkeypatch.setattr(xf, "_cache_is_private_to_this_user", lambda _cache_dir = None, **_kwargs: False)
     assert xf._partial_paths_with_a_live_writer() == set()
     assert xf._live_writer_walk_was_complete() is False
@@ -903,13 +850,11 @@ def test_a_process_we_cannot_read_stops_the_unowned_purge_on_a_shared_cache(
     ) is None
     assert (tmp_path / REPO_DIR / "blobs" / stranger).exists()
 
-    # Private cache: no other user can write here, so unreadable processes cannot be writing into it and the lower bound is exact for it.
     monkeypatch.setattr(xf, "_cache_is_private_to_this_user", lambda _cache_dir = None, **_kwargs: True)
     assert xf._unowned_partials_safe_to_clear(
         "model", REPO, str(tmp_path), 180.0, None,
     ) == {stranger}
 
-    # A process that exited between listing and read holds nothing, so it does not make the walk incomplete.
     class _Gone:
         def open_files(self):
             raise _FakePsutil.NoSuchProcess("gone")
@@ -920,7 +865,6 @@ def test_a_process_we_cannot_read_stops_the_unowned_purge_on_a_shared_cache(
 
 
 def test_the_private_cache_test_is_about_who_can_write_into_it(tmp_path):
-    """The predicate itself, since the case above pins it to a fixed answer."""
     cache = tmp_path / "cache"
     cache.mkdir(mode = 0o700)
     if hasattr(os, "geteuid"):
@@ -931,19 +875,16 @@ def test_the_private_cache_test_is_about_who_can_write_into_it(tmp_path):
         )
         os.chmod(cache, 0o750)
         assert xf._cache_is_private_to_this_user(str(cache)) is True
-        # Group-writable is shared only if others are in the group; user-private groups (Fedora,
-        # RHEL, umask 002) are private, so declining would switch off the purge there.
+        # Group-writable can still be private with user-private groups (Fedora, RHEL, umask 002).
         os.chmod(cache, 0o770)
         assert xf._cache_is_private_to_this_user(str(cache)) is (
             xf._group_is_private_to_this_user(os.getegid())
         )
-    # A cache that is not there at all cannot be established as private.
     assert xf._cache_is_private_to_this_user(str(tmp_path / "no-such-cache")) is False
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid"), reason = "POSIX permissions only")
 def test_a_shared_directory_under_a_private_root_is_still_shared(monkeypatch, tmp_path):
-    """A group-writable repo under a 0700 root is still shared, as partials live in blobs."""
     monkeypatch.setattr(xf, "_group_is_private_to_this_user", lambda _gid: False)
     cache = tmp_path / "cache"
     _build_cache(cache, partial_age_s = 1800.0)
@@ -970,14 +911,13 @@ def test_a_shared_directory_under_a_private_root_is_still_shared(monkeypatch, tm
 
 
 def test_a_repo_directory_that_cannot_be_read_is_unknown_not_empty(tmp_path):
-    """Path.is_dir() answers False for unreadable dirs too; only ENOENT and ENOTDIR mean absence, and 3.9-3.12 swallow other errors (3.13 propagates them)."""
+    """Path.is_dir() may answer False for an unreadable directory, which is not the same as absent."""
     _build_cache(tmp_path, partial_age_s = 5.0)
     repo = tmp_path / REPO_DIR
     os.chmod(repo, 0o000)
     try:
         if os.access(repo, os.R_OK):
             pytest.skip("this user can read a 0o000 directory (root), so the flap cannot be posed")
-        # On every supported version the helper answers absence and raises otherwise, so callers report None rather than an empty set for an unreadable repo.
         with pytest.raises(OSError):
             xf._blobs_dir_is_absent(repo / "blobs")
         assert xf._incomplete_partial_names("model", REPO, str(tmp_path)) is None, (
@@ -987,14 +927,12 @@ def test_a_repo_directory_that_cannot_be_read_is_unknown_not_empty(tmp_path):
     finally:
         os.chmod(repo, 0o755)
     assert xf._blobs_dir_is_absent(repo / "no-such-blobs") is True
-    # And a repo that simply has no blobs directory yet is honestly empty, not unknown.
     (tmp_path / REPO_DIR / "blobs").rename(tmp_path / REPO_DIR / "blobs-moved")
     assert xf._incomplete_partial_names("model", REPO, str(tmp_path)) == set()
 
 
 def test_a_baseline_entry_that_cannot_be_inspected_is_unknown(monkeypatch, tmp_path):
-    """Ownership is current minus baseline, so a missing baseline name is credited to our child: exempt from age and
-    live-writer guards and unlinked; an unreadable entry makes the baseline unknown."""
+    """A name missing from the baseline is credited to our child and unlinked without age or writer guards."""
     _build_cache(tmp_path, partial_age_s = 5.0)
     assert xf._baseline_incomplete_blob_names("model", REPO, cache_dir = str(tmp_path))
 
@@ -1010,8 +948,6 @@ def test_a_baseline_entry_that_cannot_be_inspected_is_unknown(monkeypatch, tmp_p
 
 
 def test_a_siblings_new_partial_is_not_claimed_by_the_stalled_child(monkeypatch, tmp_path):
-    """Subtraction is the fallback when the child's open files are unreadable; a same-repo sibling's new partial must
-    not be claimed, or the purge skips its guards and deletes it mid-write."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     blobs = tmp_path / REPO_DIR / "blobs"
     mine = _blob_name("model-00001-of-00002.safetensors") + ".child" + xf.INCOMPLETE_SUFFIX
@@ -1046,7 +982,6 @@ def test_a_siblings_new_partial_is_not_claimed_by_the_stalled_child(monkeypatch,
         "a partial a live sibling holds open was claimed as this child's"
     )
 
-    # With the writer walk unusable nothing is claimed by subtraction; the purge falls back to unscoped, where the age and live-writer guards still apply.
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", lambda: None)
     params = {"repo_id": REPO, "revision": REV, "cache_dir": str(tmp_path)}
     xf._run_download_attempt(
@@ -1058,8 +993,6 @@ def test_a_siblings_new_partial_is_not_claimed_by_the_stalled_child(monkeypatch,
 
 
 def test_the_walk_completeness_is_per_thread(monkeypatch):
-    """Walk completeness must be per-thread; a shared module global let one thread's complete walk overwrite another
-    thread's unread incomplete verdict, and that thread would unlink an uninspectable partial."""
     import threading
 
     class _Denied(Exception):
@@ -1128,7 +1061,6 @@ def test_a_dangling_snapshot_link_holds_the_force_with_no_partial_to_find(monkey
 
 
 def test_the_release_after_the_scoped_clear_asks_the_confirmation_probe():
-    """Placement: the probe above proves only what it does once reached."""
     import inspect
 
     source = inspect.getsource(xf)
@@ -1159,7 +1091,6 @@ def test_a_sibling_that_reopened_our_partials_name_is_not_unlinked(monkeypatch, 
 
 
 def test_our_own_partial_still_goes_when_nobody_holds_it(monkeypatch, tmp_path):
-    """The other half of the same guard: #9094 is this deletion, and it must still happen."""
     _build_cache(tmp_path, partial_age_s = 5.0)
     mine = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", lambda: set())
@@ -1173,15 +1104,13 @@ def test_our_own_partial_still_goes_when_nobody_holds_it(monkeypatch, tmp_path):
 
 
 def test_a_partner_scan_that_could_not_read_the_blobs_dir_spares_the_link(monkeypatch, tmp_path):
-    """If _partial_partners_of swallows a read error it reports no partner, so a dangling link is judged an orphan and
-    removed while a sibling finishes its blob; an older revision's link is not recreated."""
     _build_cache(tmp_path, partial_age_s = 5.0)
     snapshot = tmp_path / REPO_DIR / "snapshots" / REV
     orphan = snapshot / "orphan.safetensors"
     orphan.symlink_to(tmp_path / REPO_DIR / "blobs" / "deadbeef")
 
     class _DeniedStat:
-        """Stubs only this module's os lookups, and only stat: patching the real os.stat breaks pytest, which stats the files it reads back for its own reporting."""
+        """Stubs only this module's os.stat, since patching the real one breaks pytest."""
 
         def __getattr__(self, name):
             return getattr(os, name)
@@ -1197,14 +1126,12 @@ def test_a_partner_scan_that_could_not_read_the_blobs_dir_spares_the_link(monkey
 
 
 def test_a_partner_that_is_honestly_absent_is_still_absent(monkeypatch, tmp_path):
-    """Absence and unreadability are different answers; only the second one spares."""
     _build_cache(tmp_path, partial_age_s = 5.0)
     assert xf._partial_partners_of(tmp_path / REPO_DIR / "blobs" / "deadbeef") == []
 
 
 def test_a_blobs_dir_that_cannot_be_listed_is_unknown_not_partnerless(tmp_path):
-    """Path.glob swallows a directory read error and returns an empty list; with execute without read, a sibling's
-    nonce-spelled partial is invisible and its link gets unlinked as an orphan."""
+    """Path.glob swallows directory read errors and returns an empty list."""
     _build_cache(tmp_path, partial_age_s = 5.0)
     blobs = tmp_path / REPO_DIR / "blobs"
     target = blobs / _blob_name(IN_FLIGHT)
@@ -1221,8 +1148,6 @@ def test_a_blobs_dir_that_cannot_be_listed_is_unknown_not_partnerless(tmp_path):
 def test_a_reopened_owned_name_is_spared_when_the_walk_cannot_see_every_writer(
     monkeypatch, tmp_path,
 ):
-    """On a cache other UIDs can write, an empty lower bound from a walk that missed processes proves nothing; a sibling
-    can reopen the older hub's `<etag>.incomplete` after our purge, and unlinking it deletes that live download."""
     _build_cache(tmp_path, partial_age_s = 5.0)
     mine = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", lambda: set())
@@ -1254,7 +1179,6 @@ def test_a_sibling_container_on_a_shared_volume_keeps_its_reopened_name(monkeypa
         "a volume shared with another namespace is not answered by file ownership"
     )
 
-    # Where the walk sees every writer, privacy still covers the cache, so the fix costs the single-user host of issue 9094 nothing.
     monkeypatch.setattr(xf, "_process_walk_sees_every_writer", lambda cache_dir = None: True)
     xf._clear_partials(
         "model", REPO, cache_dir = str(tmp_path), active_grace = 180.0,
@@ -1264,8 +1188,7 @@ def test_a_sibling_container_on_a_shared_volume_keeps_its_reopened_name(monkeypa
 
 
 def test_the_stalled_child_is_killed_before_the_live_writer_walk(monkeypatch, tmp_path):
-    """Kill the stalled child before the live-writer walk: it holds its own partial open, and the per-pid probe answers
-    nothing on Windows or for macOS children, causing the repo-wide re-download of issue 9094."""
+    """The stalled child holds its partial open, so kill it before the live-writer walk (issue 9094)."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     blobs = tmp_path / REPO_DIR / "blobs"
     child_partial = _blob_name("model-00001-of-00002.safetensors") + ".child" + xf.INCOMPLETE_SUFFIX
@@ -1303,8 +1226,7 @@ def test_the_stalled_child_is_killed_before_the_live_writer_walk(monkeypatch, tm
 def test_a_process_of_our_own_that_nothing_can_describe_raises_the_age_bar(
     monkeypatch, tmp_path,
 ):
-    """A process of ours nothing can describe (macOS TCC, non-dumpable Linux) may hold the partial;
-    declining would leave issue 9094 unfixed, so the age bar rises past 171s."""
+    """An undescribable process of ours may hold the partial, so the age bar is raised (issue 9094)."""
     _build_cache(tmp_path, partial_age_s = 200.0)
     partial = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
 
@@ -1339,7 +1261,6 @@ def test_a_process_of_our_own_that_nothing_can_describe_raises_the_age_bar(
     monkeypatch.setattr(xf, "_proc_fd_partial_paths", lambda pid: None)
     monkeypatch.setattr(xf, "_cache_is_private_to_this_user", lambda *a, **k: True)
 
-    # Past the ordinary grace but well short of the raised bar, the partial stays uncleared while that undescribable process could be its writer.
     assert xf._unowned_partials_safe_to_clear("model", REPO, str(tmp_path), 180.0, None) == set()
     assert xf._live_writer_walk_missed_our_own_uid() is True
 
@@ -1350,8 +1271,6 @@ def test_a_process_of_our_own_that_nothing_can_describe_raises_the_age_bar(
         "model", REPO, str(tmp_path), 180.0, None,
     ) == {partial}
 
-    # Privacy does answer for another user's unreadable process at the normal grace; where there is no uid to compare,
-    # as on Windows, every unreadable process counts as possibly ours.
     if hasattr(os, "geteuid"):
         _FakePsutil.procs = [theirs]
         fresh = time.time() - 200.0
@@ -1362,7 +1281,6 @@ def test_a_process_of_our_own_that_nothing_can_describe_raises_the_age_bar(
     else:
         assert xf._process_may_be_this_user(theirs, _FakePsutil) is True
 
-    # And with an fd table that answers, our own denied process is not a miss at all.
     _FakePsutil.procs = [ours]
     fresh = time.time() - 200.0
     os.utime(blobs / partial, (fresh, fresh))
@@ -1376,8 +1294,7 @@ def test_a_process_of_our_own_that_nothing_can_describe_raises_the_age_bar(
 def test_the_studio_path_forces_when_a_writer_we_cannot_describe_could_hold_the_legacy_name(
     monkeypatch, tmp_path,
 ):
-    """Hub 0.36's deterministic `<etag>.incomplete` can be recreated by an undescribable same-uid
-    sibling, so it is spared and forced; nonce partials cannot, so scoped re-download stays."""
+    """Hub 0.36's `<etag>.incomplete` can be recreated by a same-uid sibling; nonce names cannot."""
     snap = _build_cache(tmp_path, partial_age_s = 20.0)
     legacy = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", lambda: set())
@@ -1391,7 +1308,6 @@ def test_the_studio_path_forces_when_a_writer_we_cannot_describe_could_hold_the_
     )
     assert survivors == {legacy}, "a name that sibling could have reopened must survive"
 
-    # The same situation with current hub's spelling: nobody can have recreated it.
     (tmp_path / REPO_DIR / "blobs" / legacy).unlink()
     nonce = _blob_name(IN_FLIGHT) + ".a1b2c3d4" + xf.INCOMPLETE_SUFFIX
     (tmp_path / REPO_DIR / "blobs" / nonce).write_bytes(b"\xa5" * 512)
@@ -1403,17 +1319,14 @@ def test_the_studio_path_forces_when_a_writer_we_cannot_describe_could_hold_the_
 
 
 def test_a_link_whose_partial_was_kept_is_kept_too(monkeypatch, tmp_path):
-    """A kept partial's link must be kept too, or the blob strands; no sibling recreates it."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     blobs = tmp_path / REPO_DIR / "blobs"
     partial = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
-    # An older revision pointing at the same blob, dangling because the blob is not finalized.
     old_snapshot = tmp_path / REPO_DIR / "snapshots" / ("c" * 40)
     old_snapshot.mkdir(parents = True)
     link = old_snapshot / IN_FLIGHT
     link.symlink_to(os.path.relpath(blobs / _blob_name(IN_FLIGHT), old_snapshot))
 
-    # The writer reappears after the scan whitelisted the partial.
     monkeypatch.setattr(
         xf, "_partial_paths_with_a_live_writer", lambda: {_held(tmp_path, partial)},
     )
@@ -1429,7 +1342,6 @@ def test_a_link_whose_partial_was_kept_is_kept_too(monkeypatch, tmp_path):
 
 
 def test_a_link_whose_partial_really_went_is_still_cleared(monkeypatch, tmp_path):
-    """The negative control: nothing above may stop the sweep doing its job."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     blobs = tmp_path / REPO_DIR / "blobs"
     partial = _blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX
@@ -1453,8 +1365,6 @@ def test_a_link_whose_partial_really_went_is_still_cleared(monkeypatch, tmp_path
 def test_a_snapshot_claims_nothing_when_a_process_of_ours_cannot_be_described(
     monkeypatch, tmp_path,
 ):
-    """A wrong ownership claim exempts a live download from the age guard: if a process of ours is unreadable, a
-    sibling's fresh partial looks owned, and privacy does not exclude it; claiming nothing costs only a re-download."""
     _build_cache(tmp_path, partial_age_s = 1800.0)
     blobs = tmp_path / REPO_DIR / "blobs"
     sibling = _blob_name("model-00001-of-00002.safetensors") + ".sibling" + xf.INCOMPLETE_SUFFIX
@@ -1490,13 +1400,10 @@ def test_a_snapshot_claims_nothing_when_a_process_of_ours_cannot_be_described(
 
 
 def test_an_unreadable_cache_at_the_transition_forces_rather_than_resuming(monkeypatch, tmp_path):
-    """has_active_incomplete_blobs returns False for an unreadable cache, which skips clearance and confirmation and
-    lets HTTP resume a sparse Xet partial; only a positive clean confirmation may skip the block."""
     _build_cache(tmp_path, partial_age_s = 20.0)
     monkeypatch.setattr(xf, "_partial_paths_with_a_live_writer", lambda: set())
     monkeypatch.setattr(xf, "_live_writer_walk_was_complete", lambda: True)
     monkeypatch.setattr(xf, "_live_writer_walk_missed_our_own_uid", lambda: False)
-    # The shape of a permission flap: the walk yields nothing, the name probe cannot read.
     monkeypatch.setattr(xf, "has_active_incomplete_blobs", lambda *a, **k: False)
     monkeypatch.setattr(xf, "_incomplete_partial_names", lambda *a, **k: None)
 
@@ -1507,7 +1414,6 @@ def test_an_unreadable_cache_at_the_transition_forces_rather_than_resuming(monke
 
 
 def test_a_cache_confirmed_clean_still_skips_the_clearance(monkeypatch, tmp_path):
-    """The control: the common path must not start paying for the case above."""
     _build_cache(tmp_path, partial_age_s = 20.0)
     for name in _partials(tmp_path):
         (tmp_path / REPO_DIR / "blobs" / name).unlink()
@@ -1522,7 +1428,6 @@ def test_a_cache_confirmed_clean_still_skips_the_clearance(monkeypatch, tmp_path
 
 
 class _NoMarkers:
-    """Stubs os.path for the container gate with every runtime marker absent, so only its cgroup logic is tested, not the host running the suite."""
 
     _SIMULATED = frozenset({
         "/.dockerenv", "/run/.containerenv", "/run/systemd/container", "/run/host",
@@ -1546,8 +1451,7 @@ class _NoMarkers:
 
 
 def test_an_init_based_container_is_not_read_as_the_host(monkeypatch, tmp_path):
-    """systemd-nspawn runs systemd as PID 1 in /init.scope with no runtime marker, so PID 1's name proves nothing; check
-    the markers systemd writes, since answering host lets an aged partial be unlinked."""
+    """systemd-nspawn runs systemd as PID 1 in /init.scope, so PID 1's name does not prove a host."""
     if os.name == "nt" or not os.path.isdir("/proc"):
         pytest.skip("POSIX containers only")
 
@@ -1562,7 +1466,7 @@ def test_an_init_based_container_is_not_read_as_the_host(monkeypatch, tmp_path):
     })
 
     class _WithMarkers:
-        """Patches only this module's os lookups, not os.path itself, since pytest stats the files it is about to report on."""
+        """Patches only this module's os lookups, since pytest stats the files it reports on."""
 
         class path:
             @staticmethod
@@ -1589,7 +1493,6 @@ def test_an_init_based_container_is_not_read_as_the_host(monkeypatch, tmp_path):
         present.add(marker)
         assert xf._running_in_a_container() is True, f"{marker} names an init-based container"
 
-    # And the gate then consults the mount table rather than returning True on PID 1's name.
     present.clear()
     present.add("/run/systemd/container")
     monkeypatch.setattr(xf, "hf_cache_root", lambda cache_dir = None: Path("/cache"))
@@ -1602,7 +1505,6 @@ def test_an_init_based_container_is_not_read_as_the_host(monkeypatch, tmp_path):
 
 
 def test_a_root_cgroup_under_a_non_systemd_init_is_still_the_host(monkeypatch, tmp_path):
-    """`0::/` under a non-systemd init is still the host; misreading it declines clearance."""
     if os.name == "nt" or not os.path.isdir("/proc"):
         pytest.skip("POSIX containers only")
 
@@ -1624,16 +1526,13 @@ def test_a_root_cgroup_under_a_non_systemd_init_is_still_the_host(monkeypatch, t
     monkeypatch.setattr(xf, "os", _NoMarkerOs())
     assert xf._running_in_a_container() is False, "a non-systemd host is not a container"
 
-    # An entrypoint that is not an init still reads as a container on the same line.
     proc_text["/proc/1/comm"] = "python3\n"
     assert xf._running_in_a_container() is True
 
-    # A supported init with a non-initial cgroup namespace also reads as a container, as an unshared container looks when it runs one.
     proc_text["/proc/1/comm"] = "openrc-init\n"
     links["/proc/1/ns/cgroup"] = "cgroup:[4026533112]"
     assert xf._running_in_a_container() is True
 
-    # An unreadable link is not evidence of the host either.
     links.clear()
 
     class _DeniedLink(_NoMarkerOs):

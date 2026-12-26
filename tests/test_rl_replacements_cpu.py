@@ -1,13 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-
-"""CPU-pure tests pinning unsloth_zoo.rl_replacements GRPO helpers: shape and mask contracts, warn-once options, k3 and
-bias-corrected KL clamps, loss and gradient vs TRL-mirror and naive references, RL_REPLACEMENTS keys."""
 
 from __future__ import annotations
 
@@ -45,7 +37,7 @@ def test_grpo_small_kl_matches_second_order_limit(difference):
 
 
 def _verl_low_var_kl(new, ref):
-    # verl core_algos.kl_penalty_forward "low_var_kl" / SkyRL ppo_utils.compute_approx_kl "k3".
+    # Mirrors verl kl_penalty_forward "low_var_kl" and SkyRL compute_approx_kl "k3".
     kl = torch.clamp(ref - new, min=-20, max=20)
     return torch.clamp(torch.exp(kl) - kl - 1, min=-10, max=10)
 
@@ -98,8 +90,7 @@ def test_grpo_kl_clamp_follows_bias_correction_before_beta(use_bias_correction_k
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_grpo_saturated_bias_corrected_kl_descends_true_reverse_kl(dtype):
-    # Two outcomes, on-policy: the expected gradient must point the same way as the exact reverse KL's; clamping k3
-    # before the ratio left 10 * grad(ratio) on the saturated outcome.
+    # Clamping k3 before the ratio left 10 * grad(ratio) on the saturated outcome.
     beta, p_ref, p_pol = 0.01, [0.8, 0.2], [0.04, 0.96]
     logits = torch.tensor(p_pol, dtype=dtype).log().requires_grad_()
     grad = torch.zeros_like(logits)
@@ -148,7 +139,6 @@ def test_grpo_sequence_level_beta_zero_mean_kl_still_zero():
 
 def test_calculate_pad_tokens_in_prompt_counts_left_pads():
     PAD = 0
-    # batch=2, seq_len=6, logits_to_keep=3: prompt_section is the first 3 cols; row 0 has 3 pads, row 1 has 1 pad.
     input_ids = torch.tensor(
         [
             [PAD, PAD, PAD, 7, 8, 9],
@@ -170,8 +160,6 @@ def test_calculate_pad_tokens_in_prompt_rejects_invalid_keep():
 
 def test_create_completion_attention_mask_zeros_left_prompt_and_right_pads():
     PAD = 0
-    # batch=2, completion_len=6; left_pad_tokens_per_prompt gives row 0 zero and row 1 two left pads; max_left_pad=3
-    # means zeroing (max - row_pad) extra leading cols per row.
     completion_input_ids = torch.tensor(
         [
             [10, 11, 12, 13,  PAD, PAD],
@@ -211,8 +199,6 @@ def test_left_pack_padding_idempotent_on_already_packed():
 
 
 def test_align_logprobs_with_mask_inserts_per_row_left_padding():
-    # Each row's left-pad count in attention_mask sets where its logprob block starts: row 0 has 1 leading 0 then 3
-    # ones, row 1 has none; logprob_seq_len=2 for both.
     attention_mask = torch.tensor(
         [
             [0, 1, 1, 1],
@@ -247,7 +233,6 @@ def test_sanitize_logprob_returns_none_for_nan():
 
 
 def test_RL_REPLACEMENTS_values_are_callables_or_source_strings():
-    """RL_REPLACEMENTS values are callables or raw `def` source strings injected into generated modules; None, ints or tensors would be a registration bug."""
     table = rr.RL_REPLACEMENTS
     assert isinstance(table, dict)
     assert len(table) >= 5, (
@@ -262,7 +247,6 @@ def test_RL_REPLACEMENTS_values_are_callables_or_source_strings():
 
 
 def test_RL_REPLACEMENTS_contains_public_api_keys():
-    # Keys that downstream unsloth and Unsloth code calls by name; if any goes missing the consumer side breaks.
     expected = {
         "calculate_pad_tokens_in_prompt",
         "create_completion_attention_mask",
@@ -346,8 +330,6 @@ def test_warn_unsupported_grpo_options_registered():
     assert rr.RL_REPLACEMENTS.get("_warn_unsupported_grpo_options") is rr._warn_unsupported_grpo_options
 
 
-# unsloth_num_chunks is accepted but ignored; non-defaults warn once per process.
-
 
 def test_warn_deprecated_n_chunks_silent_on_defaults(caplog, monkeypatch):
     monkeypatch.setattr(rr, "_n_chunks_deprecation_warned", False)
@@ -390,8 +372,7 @@ def test_grpo_accumulated_loss_does_not_forward_n_chunks():
     assert "n_chunks" not in apply_args
 
 
-# unsloth text-copies these bodies into its generated trainer cache, so a new cache can run against an older unsloth_zoo
-# lacking them; the calls must no-op, not raise.
+# unsloth copies these bodies into its trainer cache; with an older unsloth_zoo, calls must no-op.
 
 
 def _helper_call_snippets():
@@ -464,7 +445,7 @@ def test_warn_unsupported_grpo_options_fires_for_the_zero_quantile(caplog):
 
 
 def test_bias_correction_follows_the_installed_trl_default():
-    # TRL's own default is False through 1.9.x and True from 1.10.0; we follow it.
+    # TRL's default is False through 1.9.x and True from 1.10.0.
     trl_config = pytest.importorskip("trl.trainer.grpo_config")
     fields = {f.name: f for f in dataclasses.fields(trl_config.GRPOConfig)}
     if "use_bias_correction_kl" not in fields:
@@ -478,8 +459,6 @@ def test_bias_correction_defaults_off_without_the_trl_field():
     args = SimpleNamespace()
     assert getattr(args, "use_bias_correction_kl", False) is False
 
-
-# n_chunks=1 is the only path grpo_accumulated_loss uses.
 
 
 @pytest.fixture
@@ -495,7 +474,6 @@ def disable_dynamo():
 
 def _vespo_gamma_weights(advantages, log_ratio_per_token, mask, importance_sampling_ratio,
                          k_pos=2.0, lambda_pos=3.0, k_neg=3.0, lambda_neg=2.0):
-    # Per-sequence VESPO gamma weights, mirroring TRL GRPOTrainer.get_gamma_weights.
     lower = math.log(1e-8)
     seq_log_ratio = (torch.clamp(log_ratio_per_token, -20.0, 20.0) * mask).sum(-1, keepdim=True)
     if importance_sampling_ratio is not None:
@@ -516,7 +494,7 @@ def _grpo_loss_fixture(loss_type, B=6, T=5, V=17):
     ref = new + 0.05 * torch.randn(B, T, dtype=torch.float64)
     input_ids = torch.randint(0, V, (B, T))
     mask = (torch.rand(B, T) > 0.3).to(torch.float64)
-    mask[:, 0] = 1.0  # guarantee at least one active token per row
+    mask[:, 0] = 1.0
     advantages = torch.randn(B, dtype=torch.float64)
     kwargs = dict(
         loss_type=loss_type,
@@ -526,7 +504,6 @@ def _grpo_loss_fixture(loss_type, B=6, T=5, V=17):
         max_completion_length=T,
     )
     if loss_type == "vespo":
-        # vespo raises without a get_gamma_weights callable.
         kwargs["get_gamma_weights"] = _vespo_gamma_weights
     return new, old, ref, input_ids, mask, advantages, kwargs
 
@@ -536,7 +513,7 @@ def _grpo_loss_fixture(loss_type, B=6, T=5, V=17):
 )
 def test_efficient_grpo_single_chunk_matches_naive(loss_type, disable_dynamo):
     beta = 0.04
-    lm_head = torch.randn(17, 8, dtype=torch.float64)  # unused on the logps-in path
+    lm_head = torch.randn(17, 8, dtype=torch.float64)
     new, old, ref, input_ids, mask, advantages, kwargs = _grpo_loss_fixture(loss_type)
 
     new_ref = new.clone().requires_grad_(True)
@@ -577,7 +554,7 @@ def test_efficient_grpo_backward_ignores_grad_output_by_default(disable_dynamo):
 
 
 def test_efficient_grpo_backward_applies_deepspeed_loss_scale(disable_dynamo):
-    """DeepSpeed FP16 multiplies the loss by its scale S; dropping it leaves ZeRO unscaling g to g / S."""
+    """DeepSpeed FP16 scales the loss by S; dropping it leaves ZeRO unscaling g to g / S."""
     base = _efficient_grpo_grad(1.0)
     assert torch.allclose(_efficient_grpo_grad(128.0, 1.0), 128.0 * base, rtol=1e-12)
     assert torch.allclose(_efficient_grpo_grad(128.0 / 4, 4.0), 128.0 * base, rtol=1e-12)
@@ -586,7 +563,6 @@ def test_efficient_grpo_backward_applies_deepspeed_loss_scale(disable_dynamo):
 @pytest.mark.parametrize("loss_type", ["dapo", "cispo", "vespo"])
 @pytest.mark.parametrize("items", [0.0, torch.tensor(0.0)], ids=["python", "tensor"])
 def test_grpo_generation_normalizer_survives_an_empty_batch(loss_type, items):
-    """A fully masked generation batch (count 0) must contribute 0, not nan."""
     new, old, ref, input_ids, mask, advantages, kwargs = _grpo_loss_fixture(loss_type)
     mask = torch.zeros_like(mask)
     kwargs["num_items_in_batch"] = items
@@ -601,7 +577,6 @@ def test_grpo_generation_normalizer_survives_an_empty_batch(loss_type, items):
 
 @pytest.mark.parametrize("loss_type", ["dapo", "cispo", "vespo"])
 def test_grpo_generation_normalizer_unchanged_on_a_normal_batch(loss_type):
-    """The floor must only bite at 0: a real token count still divides the sum as before."""
     new, old, ref, input_ids, mask, advantages, kwargs = _grpo_loss_fixture(loss_type)
     new = new.clone().requires_grad_(True)
     loss = rr.grpo_compute_loss(ref, new, old, None, input_ids, mask, 0.04, advantages, **kwargs)[0]
@@ -622,7 +597,7 @@ def test_grpo_generation_normalizer_unchanged_on_a_normal_batch(loss_type):
 def test_grpo_generation_normalizer_covers_one_accumulation_window(
     loss_type, steps_per_generation, grad_accum,
 ):
-    """dapo/cispo window loss = token mean over that window (TRL #6024); 10 tokens per micro-batch."""
+    """dapo/cispo window loss is the token mean over that window (TRL #6024)."""
     torch.manual_seed(0)
     B, T = 3, 5
     micro = []
@@ -641,14 +616,13 @@ def test_grpo_generation_normalizer_covers_one_accumulation_window(
             current_gradient_accumulation_steps = grad_accum,
             steps_per_generation = steps_per_generation,
         )[0]
-    # old is None and beta is 0, so coef_1 == 1: dapo's per-token loss is -A, cispo's -A * logp.
+    # old is None and beta is 0, so coef_1 == 1.
     per_token = [-a[:, None] * (1 if loss_type == "dapo" else new) * m for new, m, a in window]
     expected = sum(x.sum() for x in per_token) / sum(m.sum() for _, m, _ in window)
     torch.testing.assert_close(accumulated, expected)
 
 
-# Per TRL _compute_loss (main @ f782735): kl_i is multiplied by the pre-clamp non-detached coef_1 before loss_type
-# dispatch, feeding the beta term and the kl metric.
+# TRL (main @ f782735) multiplies KL by the pre-clamp, non-detached coef_1.
 
 
 def _trl_mirror_grpo_loss(
@@ -656,7 +630,6 @@ def _trl_mirror_grpo_loss(
     importance_sampling_level="token", use_bias_correction_kl=False,
     epsilon_low=0.2, epsilon_high=0.2, vllm_is_ratio=None,
 ):
-    # Independent of unsloth_zoo; mean_kl follows unsloth's per-row masked mean.
     if advantages.dim() == 1:
         advantages = advantages.unsqueeze(1)
     log_ratio = new - old
@@ -668,12 +641,12 @@ def _trl_mirror_grpo_loss(
     coef_1 = torch.exp(log_importance_weights)
     per_token_kl = torch.exp(ref - new) - (ref - new) - 1
     if use_bias_correction_kl:
-        # TRL ef530179 (#8664): the per-token ratio at any importance_sampling_level, not GSPO's (B, 1) one.
+        # TRL ef530179 (#8664): per-token ratio at any importance_sampling_level.
         per_token_kl = per_token_kl * torch.exp(log_ratio)
     coef_2 = torch.clamp(coef_1, 1 - epsilon_low, 1 + epsilon_high)
     per_token_loss = -torch.min(coef_1 * advantages, coef_2 * advantages)
     if vllm_is_ratio is not None:
-        # TRL v1.12.0 grpo_trainer.py:3236 then :3239: the vLLM ratio scales the policy term only, and the KL is added after it.
+        # TRL v1.12.0 grpo_trainer.py:3236,3239: vLLM ratio scales only the policy term, not the KL.
         per_token_loss = per_token_loss * vllm_is_ratio
     per_token_loss = per_token_loss + beta * per_token_kl
     loss = ((per_token_loss * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)).mean()
@@ -684,16 +657,13 @@ def _trl_mirror_grpo_loss(
 @pytest.mark.parametrize("mode", ["sequence_mask", "token_truncate"])
 @pytest.mark.parametrize("use_bias_correction_kl", [False, True])
 def test_bias_correction_kl_is_not_scaled_by_the_vllm_ratio(mode, use_bias_correction_kl):
-    # fast_inference=True feeds sampling_per_token_logps; the vLLM ratio must reach only the policy term, since
-    # multiplying the corrected KL too applies the correction twice with the wrong ratio.
     beta = 0.04
     new, old, ref, input_ids, mask, advantages, kwargs = _grpo_loss_fixture("grpo")
     sampling = old - 0.3 * torch.randn(old.shape, generator=torch.Generator().manual_seed(5),
                                        dtype=old.dtype)
     kwargs.update(
         use_vllm=True,
-        # The ratio applies only when the correction is on; the off-policy mask consumes the same sampling logprobs with
-        # the correction off, so this states which path is under test.
+        # The off-policy mask uses sampling logprobs even with correction off, so set it on.
         vllm_importance_sampling_correction=True,
         vllm_importance_sampling_mode=mode,
         vllm_importance_sampling_clip_min=0.0,
@@ -732,7 +702,7 @@ def test_bias_correction_kl_is_not_scaled_by_the_vllm_ratio(mode, use_bias_corre
     "mode", ["token_mask", "token_truncate", "sequence_mask", "sequence_truncate"]
 )
 def test_unscored_vllm_token_does_not_nan_the_loss(mode):
-    # clamp passes nan and `nan < min` is False, so no IS mode caught an unscored token.
+    # clamp passes nan and `nan < min` is False.
     beta = 0.04
     new, old, ref, input_ids, mask, advantages, kwargs = _grpo_loss_fixture("grpo")
     sampling = old - 0.01
@@ -765,7 +735,6 @@ def test_unscored_vllm_token_does_not_nan_the_loss(mode):
 
 
 def test_unscored_vllm_token_is_neutral_not_dropped():
-    # A zero ratio would drop the token from the policy term; TRL applies no correction instead.
     beta = 0.0
     new, old, ref, input_ids, mask, advantages, kwargs = _grpo_loss_fixture("grpo")
     sampling = old.clone()
@@ -856,12 +825,11 @@ def test_grpo_compute_loss_bias_correction_kl_matches_trl_mirror(
 
     assert torch.allclose(loss.detach(), loss_trl.detach(), atol=1e-10, rtol=1e-8)
     assert torch.allclose(mean_kl.detach(), mean_kl_trl.detach(), atol=1e-10, rtol=1e-8)
-    # Gradient must flow through the NON-detached coef_1 in the corrected KL term.
     assert torch.allclose(new_ours.grad, new_trl.grad, atol=1e-10, rtol=1e-8)
 
 
 def test_grpo_compute_loss_bias_correction_kl_changes_loss_and_mean_kl():
-    # Shift old so coef_1 != 1 everywhere; symmetric noise would average the effect away.
+    # Shift old so coef_1 != 1; symmetric noise would average the effect away.
     beta = 0.04
     new, old, ref, input_ids, mask, advantages, kwargs = _grpo_loss_fixture("grpo")
     old = old - 0.5
@@ -907,7 +875,7 @@ def test_grpo_compute_loss_bias_correction_kl_noop_when_beta_zero():
 )
 def test_efficient_grpo_forwards_use_bias_correction_kl(loss_type, disable_dynamo):
     beta = 0.04
-    lm_head = torch.randn(17, 8, dtype=torch.float64)  # unused on the logps-in path
+    lm_head = torch.randn(17, 8, dtype=torch.float64)
     new, old, ref, input_ids, mask, advantages, kwargs = _grpo_loss_fixture(loss_type)
     old = old - 0.5
     kwargs["use_bias_correction_kl"] = True
@@ -949,8 +917,6 @@ def test_grpo_accumulated_loss_forwards_use_bias_correction_kl():
     assert 'getattr(trainer.args, "use_bias_correction_kl", False)' in src
 
 
-# backward + leaf .grad double-counts through the outer AccumulateGrad.
-
 
 def test_offloaded_log_softmax_uses_autograd_grad_not_backward():
     src = inspect.getsource(rr.grpo_accumulated_loss)
@@ -961,7 +927,6 @@ def test_offloaded_log_softmax_uses_autograd_grad_not_backward():
 
 
 def _recompute_fn(use_backward):
-    # Recompute-in-backward mirror; use_backward=True is the buggy variant.
     class _Fn(torch.autograd.Function):
         @staticmethod
         def forward(ctx, x, W):
@@ -1006,7 +971,6 @@ def test_offloaded_recompute_weight_grad_not_double_counted(shared, preexisting)
     ref = _weight_grad(lambda x, W: x @ W, shared, preexisting)
     fixed = _recompute_fn(use_backward=False)
     assert torch.allclose(_weight_grad(fixed.apply, shared, preexisting), ref, atol=1e-6)
-    # Buggy variant must diverge, or this test proves nothing.
     buggy = _recompute_fn(use_backward=True)
     assert not torch.allclose(_weight_grad(buggy.apply, shared, preexisting), ref, atol=1e-4)
 
@@ -1017,7 +981,6 @@ def test_offloaded_recompute_weight_grad_not_double_counted(shared, preexisting)
 def _eager_selective_log_softmax(hidden_states, lm_head, index, chunks,
                                  logit_scale_multiply, logit_scale_divide,
                                  logit_softcapping, temperature):
-    # Eager mirror of chunked_hidden_states_selective_log_softmax (no compile).
     logits = hidden_states.reshape(-1, hidden_states.shape[-1]).to(lm_head.dtype) @ lm_head.t()
     if logit_scale_multiply != 0.0:
         logits = logits * logit_scale_multiply
@@ -1035,7 +998,6 @@ def _eager_selective_log_softmax(hidden_states, lm_head, index, chunks,
 
 
 def _line_at(src, needle):
-    """Start of the line holding `needle`, so the slice dedents at any body indent."""
     return src.rindex("\n", 0, src.index(needle)) + 1
 
 
@@ -1046,7 +1008,6 @@ def _offloaded_block_source():
 
 
 def _exec_offloaded_block(inner_fn):
-    # Exec the real block against `inner_fn` instead of the compiled kernel.
     ns = {"torch": torch, "chunked_hidden_states_selective_log_softmax": inner_fn}
     exec(_offloaded_block_source(), ns)
     return ns
@@ -1092,12 +1053,10 @@ def test_offloaded_log_softmax_pinned_offload_is_event_synced_and_guarded():
 @pytest.mark.parametrize(
     "vendor,hip_version,device,expect",
     [
-        # torch.cuda is also the HIP backend, so ROCm reports device.type "cuda" with no branch needed;
-        # gradient_checkpointing.py treats DEVICE_TYPE in ("cuda", "hip") alike.
+        # torch.cuda is also the HIP backend, so ROCm reports device.type "cuda".
         ("nvidia", None, "cuda", "torch.cuda"),
         ("amd_rocm", "6.2.41134", "cuda", "torch.cuda"),
         ("intel", None, "xpu", "torch.xpu"),
-        # anything else must return None and take the pageable copy, not crash
         ("cpu_only", None, "cpu", None),
         ("meta", None, "meta", None),
     ],
@@ -1117,13 +1076,10 @@ def test_offloaded_log_softmax_stream_module_dispatch(monkeypatch, vendor, hip_v
 
 
 def test_offloaded_log_softmax_releases_clone_before_forward_compute():
-    # hidden_states is a [:, :-1, :] slice, so .contiguous() copies it; holding that copy across the no-grad forward
-    # raises the forward peak; record_stream blocks reuse until the D2H lands, so the early del is safe.
     block = _offloaded_block_source()
     released = block.index("del detached_hidden_states")
     compute = block.index("with torch.no_grad():")
     assert released < compute, "clone must be released before the forward compute"
-    # and nothing may use it after the release
     assert "detached_hidden_states" not in block[released + 30:compute]
 
 
@@ -1134,25 +1090,21 @@ def test_offloaded_log_softmax_stream_module_accepts_tensor_or_device():
 
 
 def test_offloaded_log_softmax_never_retains_hidden_states_on_gpu():
-    # The caller is already memory bound, so retaining hidden states on device would raise the free VRAM needed to finish a step.
     block = _offloaded_block_source()
     assigns = [ln.strip() for ln in block.splitlines()
                if "saved_hidden_states =" in ln and "ctx.saved_hidden_states" not in ln]
-    # Any number of "= None" resets is fine; the only values ever stored are the pinned host buffer and the CPU copy, never the device tensor.
     stored = [a for a in assigns if a != "saved_hidden_states = None"]
     assert stored == [
         "saved_hidden_states = pinned_buffer",
         'saved_hidden_states = detached_hidden_states.to("cpu", non_blocking = True)',
     ], stored
-    # No memory-budget heuristic may decide to keep the tensor on device.
     assert "mem_get_info" not in block
     assert "offload_retained_bytes" not in block
 
 
 @pytest.mark.parametrize("head", ["leaf", "nonleaf"])
 def test_offloaded_log_softmax_runs_head_hook_once(head):
-    # Tensor.register_hook fires for tensors named in autograd.grad inputs, so recomputing with the real lm_head would
-    # apply a user's grad mask or scaler twice; use a private detached leaf.
+    # register_hook fires for autograd.grad inputs, so recompute must use a private detached lm_head leaf.
     Fn = _extract_offloaded_log_softmax(_eager_selective_log_softmax)
     args = (4, 0.0, 0.0, 0.0, 1.0)
 
@@ -1176,7 +1128,6 @@ def test_offloaded_log_softmax_runs_head_hook_once(head):
 
 
 def test_offloaded_log_softmax_preserves_preexisting_head_grad():
-    # Accumulation must leave lm_head.grad at P + g, not 2*P + 2*g.
     Fn = _extract_offloaded_log_softmax(_eager_selective_log_softmax)
     args = (4, 0.0, 0.0, 0.0, 1.0)
 
@@ -1199,7 +1150,6 @@ def test_offloaded_log_softmax_preserves_preexisting_head_grad():
 
 @pytest.mark.parametrize("lm_requires_grad", [False, True])
 def test_offloaded_log_softmax_recompute_restores_forward_autocast(lm_requires_grad):
-    # Forward under autocast, backward outside it: an fp32 head must not recompute in fp32.
     Fn = _extract_offloaded_log_softmax(_eager_selective_log_softmax)
     args = (4, 0.0, 0.0, 0.0, 1.0)
 
@@ -1239,21 +1189,17 @@ def test_offloaded_log_softmax_recompute_keeps_autocast_off_when_forward_had_non
 
 
 
-# get_off_policy_mask adapter: TRL renamed its 3rd parameter old_per_token_logps to sampling_per_token_logps in 0.27.1
-# (huggingface/trl 4857); the old hardcoded keyword crashes on TRL >= 0.27.1, so grpo_accumulated_loss adapts the name.
+# TRL 0.27.1 renamed old_per_token_logps to sampling_per_token_logps (huggingface/trl 4857).
 
 
 def test_grpo_compute_loss_uses_version_stable_off_policy_keyword():
     src = inspect.getsource(rr.grpo_compute_loss)
     flat = src.replace(" ", "")
-    # The off-policy branch calls get_off_policy_mask with the mismatch logprobs.
     assert "get_off_policy_mask(" in src
     assert "sampling_per_token_logps=sampling_per_token_logps" in flat, (
         "grpo_compute_loss must pass the version-stable keyword; the adapter in "
         "grpo_accumulated_loss maps it to the installed TRL parameter name."
     )
-    # The removed TRL 0.27.0 keyword must not be passed here: it is the crash source on TRL >= 0.27.1, and branching on
-    # it would live inside the compiled function.
     assert "old_per_token_logps=" not in src, (
         "grpo_compute_loss must not hardcode the old_per_token_logps= keyword "
         "(TypeError on TRL >= 0.27.1)."
@@ -1263,16 +1209,12 @@ def test_grpo_compute_loss_uses_version_stable_off_policy_keyword():
 def test_grpo_accumulated_loss_adapts_both_trl_off_policy_signatures():
     src = inspect.getsource(rr.grpo_accumulated_loss)
     flat = src.replace(" ", "")
-    # Version detection happens here (eager, outside torch.compile), not in the loss.
     assert "signature(" in src and "get_off_policy_mask" in src
-    # The adapter forwards the stable arg to both the TRL 0.27.0 and TRL >= 0.27.1 parameter names, so it works across the rename in huggingface/trl 4857.
     assert "old_per_token_logps=sampling_per_token_logps" in flat
     assert "sampling_per_token_logps=sampling_per_token_logps" in flat
 
 
 def test_installed_trl_get_off_policy_mask_needs_signature_adapter():
-    """Pins the installed TRL: get_off_policy_mask raises TypeError on the renamed-away keyword but returns the (B, 1)
-    Keep/Drop mask under the installed name; the adapter routes around it."""
     pytest.importorskip("trl")
     try:
         from trl.trainer.grpo_trainer import GRPOTrainer
@@ -1301,22 +1243,13 @@ def test_installed_trl_get_off_policy_mask_needs_signature_adapter():
     )
     mismatch = torch.randn(B, T)
 
-    # Hardcoding the wrong keyword is the bug.
     with pytest.raises(TypeError):
         fn(**common, **{wrong_kw: mismatch})
 
-    # Routing to the installed name (what the adapter does) works.
     out = fn(**common, **{mismatch_kw: mismatch})
     assert out.shape == (B, 1)
     assert set(out.unique().tolist()) <= {0.0, 1.0}
 
-
-# ---------------------------------------------------------------------------
-# off-policy mask None fallback (num_iterations == 1, no vLLM)
-# ---------------------------------------------------------------------------
-# TRL defaults old_per_token_logps to per_token_logps.detach() when absent (num_iterations == 1); grpo_compute_loss
-# falls back to new.detach() when both sampling and old are None, since get_off_policy_mask would crash on None;
-# new.detach() gives a zero-KL keep-all mask.
 
 
 def _trl_faithful_off_policy_mask(
@@ -1339,7 +1272,6 @@ def test_grpo_compute_loss_off_policy_mask_falls_back_to_new_when_old_absent():
     mask = torch.ones(B, T, dtype=torch.float64)
     advantages = torch.randn(B, dtype=torch.float64)
 
-    # num_iterations == 1 with no vLLM: old and sampling are both None.
     loss, *_ = rr.grpo_compute_loss(
         None, new, None, None, input_ids, mask, 0.0, advantages,
         loss_type="grpo",
@@ -1350,22 +1282,16 @@ def test_grpo_compute_loss_off_policy_mask_falls_back_to_new_when_old_absent():
         get_off_policy_mask=_trl_faithful_off_policy_mask,
         off_policy_mask_threshold=0.5,
     )
-    # No TypeError from a None mismatch, and a real finite loss came out.
     assert torch.isfinite(loss)
 
 
 def test_grpo_compute_loss_source_has_new_detach_off_policy_fallback():
     flat = inspect.getsource(rr.grpo_compute_loss).replace(" ", "")
-    # The mismatch logprobs fall back to new.detach() when old is also None, matching TRL's old_per_token_logps = per_token_logps.detach() default.
     assert "new.detach()" in flat
     assert "oldifoldisnotNoneelsenew.detach()" in flat
 
 
-# ---------------------------------------------------------------------------
-# off-policy mask uses vLLM sampling logps independently of IS correction
-# ---------------------------------------------------------------------------
-# TRL feeds vLLM sampling logprobs to get_off_policy_mask whenever present, even with
-# vllm_importance_sampling_correction off; that flag only gates the IS ratio.
+# TRL feeds vLLM sampling logps to get_off_policy_mask even with IS correction off.
 
 
 def _grpo_vllm_kwargs(mask, **extra):
@@ -1389,7 +1315,7 @@ def test_opsm_uses_vllm_sampling_when_is_correction_off():
     torch.manual_seed(0)
     new = torch.randn(B, T, dtype=torch.float64, requires_grad=True)
     old = new.detach() + 0.1
-    sampling = new.detach() + 0.3  # distinct from old and new.detach()
+    sampling = new.detach() + 0.3
     input_ids = torch.randint(0, V, (B, T))
     mask = torch.ones(B, T, dtype=torch.float64)
     advantages = torch.randn(B, dtype=torch.float64)
@@ -1405,7 +1331,6 @@ def test_opsm_uses_vllm_sampling_when_is_correction_off():
         get_off_policy_mask=recording_mask, off_policy_mask_threshold=0.5,
         **_grpo_vllm_kwargs(mask, vllm_importance_sampling_correction=False),
     )
-    # With correction off, the mask must still receive the real vLLM sampling logps.
     assert torch.equal(captured["sampling"], sampling)
 
 
@@ -1425,51 +1350,40 @@ def test_grpo_compute_loss_is_ratio_gated_on_correction_flag():
             **_grpo_vllm_kwargs(mask, vllm_importance_sampling_correction=correction),
         )[0]
 
-    # No OPSM here (off_policy_mask_threshold defaults to None), so only the IS ratio matters.
     loss_off = loss_for(sampling, False)
     loss_none = loss_for(None, False)
     loss_on = loss_for(sampling, True)
-    # Correction off: IS ratio not applied, so sampling present matches sampling absent.
     assert torch.allclose(loss_off, loss_none)
-    # Correction on: IS ratio applied, so the loss changes.
     assert not torch.allclose(loss_on, loss_none)
 
 
 def test_grpo_compute_loss_is_ratio_blocks_gated_on_correction_flag_source():
     flat = inspect.getsource(rr.grpo_compute_loss).replace(" ", "")
-    # Both IS-ratio blocks must require the correction flag; the off-policy mask call must not.
     assert flat.count("sampling_per_token_logpsisnotNoneandvllm_importance_sampling_correction") >= 2
 
 
 def test_off_policy_adapter_cache_compares_bound_method_by_value():
-    # trainer.get_off_policy_mask returns a fresh bound method per access, so the adapter cache must compare
-    # _unsloth_wrapped by value (!=), not identity; otherwise the cache never hits and torch.compile re-triggers every
-    # step.
+    # Bound methods are fresh per access; comparing by identity would re-trigger torch.compile every step.
     src = inspect.getsource(rr.grpo_accumulated_loss)
     assert 'getattr(_adapter, "_unsloth_wrapped", None) != _off_policy_mask_fn' in src
     assert 'getattr(_adapter, "_unsloth_wrapped", None) is not _off_policy_mask_fn' not in src
 
-    # Behavioral proof of the underlying semantics the fix relies on.
     class _T:
         def get_off_policy_mask(self):  # pragma: no cover - only identity/eq is exercised
             pass
 
     t = _T()
-    assert t.get_off_policy_mask is not t.get_off_policy_mask  # fresh object each access
-    assert t.get_off_policy_mask == t.get_off_policy_mask      # but equal by value
-    assert (None != t.get_off_policy_mask) is True             # first-call guard still rebuilds
+    assert t.get_off_policy_mask is not t.get_off_policy_mask
+    assert t.get_off_policy_mask == t.get_off_policy_mask
+    assert (None != t.get_off_policy_mask) is True
 
 
 def test_sampling_logps_gated_on_actual_consumer():
-    # grpo_accumulated_loss keeps vLLM sampling logps only if off_policy_mask_threshold or
-    # vllm_importance_sampling_correction consumes them; otherwise the plain vLLM path pays for an unused
-    # aligned/compiled input and UnslothEfficientGRPO returns empty (not None) delta/flat_is_ratio.
     src = inspect.getsource(rr.grpo_accumulated_loss)
     flat = src.replace(" ", "")
     assert "_sampling_logps_used" in src
     assert "vllm_importance_sampling_correction" in src
     assert 'getattr(trainer.args,"off_policy_mask_threshold",None)isnotNone' in flat
-    # The gate must actually condition the read (not keep sampling unconditionally).
     assert 'kwargs.get("sampling_per_token_logps",None)if_sampling_logps_usedelseNone' in flat
 
 
@@ -1489,7 +1403,7 @@ def _luspo_reference(ref, new, old, mask, advantages, beta, level):
 @pytest.mark.parametrize("level", ["token", "sequence"])
 @pytest.mark.parametrize("beta", [0.0, 0.04])
 def test_luspo_matches_trl_aggregation(level, beta, disable_dynamo):
-    # `loss_i * mask.sum(1)` only equals TRL when loss_i is (B, 1); token level or beta > 0 make it (B, T).
+    # `loss_i * mask.sum(1)` only equals TRL when loss_i is (B, 1), not (B, T).
     new, old, ref, input_ids, mask, advantages, kwargs = _grpo_loss_fixture("luspo")
     kwargs["importance_sampling_level"] = level
 
@@ -1505,7 +1419,6 @@ def test_luspo_matches_trl_aggregation(level, beta, disable_dynamo):
 @pytest.mark.parametrize("level", ["token", "sequence"])
 @pytest.mark.parametrize("beta", [0.0, 0.04])
 def test_luspo_ignores_fully_masked_columns(level, beta, disable_dynamo):
-    # Padding a batch out to a longer completion length must not move the loss.
     new, old, ref, input_ids, mask, advantages, kwargs = _grpo_loss_fixture("luspo")
     kwargs["importance_sampling_level"] = level
     loss, *_ = rr.grpo_compute_loss(
@@ -1559,7 +1472,7 @@ def test_efficient_grpo_backward_applies_upstream_gradient(scaler_scale, upstrea
 
 
 def test_warn_unsupported_grpo_options_fires_for_adaptive_entropy_without_entropy_target(caplog):
-    # Without entropy_target only the controller is dropped; entropy_coef still applies, so it isn't reported.
+    # Without entropy_target only the controller is dropped; entropy_coef still applies.
     trainer = _make_grpo_trainer(top_entropy_quantile=1.0, entropy_coef=0.5, use_adaptive_entropy=True)
     with caplog.at_level(logging.WARNING, logger="unsloth_zoo.log"):
         rr._warn_unsupported_grpo_options(trainer)

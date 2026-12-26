@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Gemma 4 vision pooling in fp16 (M1/M2 default) must not overflow to NaN soft tokens (unsloth#15473)."""
 
 import pytest
 
@@ -15,7 +14,7 @@ from mlx_vlm.models.gemma4 import vision
 from mlx_vlm.models.gemma4.config import ModelConfig, TextConfig, VisionConfig
 from unsloth_zoo.mlx.loader import _convert_mlx_dtype, _fix_gemma4_vision_pooler_fp32
 
-# trl-internal-testing/tiny-Gemma4ForConditionalGeneration, vocabulary trimmed, standardize on.
+# Config from trl-internal-testing/tiny-Gemma4ForConditionalGeneration, vocabulary trimmed.
 _VISION = {
     "model_type": "gemma4_vision", "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 2,
     "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64, "global_head_dim": 64,
@@ -45,8 +44,7 @@ def _model(dtype):
     mx.random.seed(3407)
     model = gemma4.Model(config)
     tower = model.vision_tower
-    # 768 patch values x 26 embed near 2e4: pooled x sqrt(16) reaches 8e4, as the 26B tower's ~2.5e3 x sqrt(1152) does;
-    # std_scale brings it back to the real tower's single digits.
+    # These values make fp16 pooling overflow like the 26B tower; std_scale restores real magnitudes.
     embedder = tower.patch_embedder
     embedder.input_proj.weight = mx.full(embedder.input_proj.weight.shape, 26.0)
     tower.std_scale = mx.full(tower.std_scale.shape, 1e-4)

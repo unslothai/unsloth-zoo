@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import glob
 import json
@@ -102,6 +89,76 @@ def test_dequant_export_embedding_lora(tmp_path, monkeypatch, quant_type):
     assert torch.equal(base, layer.base_layer.weight) and not layer.merged
     with model.disable_adapter():
         assert loader._stream_merge_source(model) is None
+
+
+def _gemma_base(folder, monkeypatch, arch, tied):
+    import transformers
+
+    text = arch if arch in ("Gemma", "Gemma2") else arch + "Text"
+    if not hasattr(transformers, text + "Config"):
+        pytest.skip(reason = f"this transformers has no {arch}")
+    monkeypatch.setattr(transformers, arch + "Config", getattr(transformers, text + "Config"), raising = False)
+    _base(folder, arch, tied = tied, head_dim = 32)
+
+
+@pytest.mark.parametrize("arch", ["Gemma", "Gemma2", "Gemma3", "Gemma4"])
+@pytest.mark.parametrize("tied", [True, False], ids = ["tied", "untied"])
+def test_dequant_export_scaled_vocabulary(tmp_path, monkeypatch, arch, tied):
+    import transformers
+    from unsloth_zoo.cpu import loader
+
+    _gemma_base(tmp_path / "base", monkeypatch, arch, tied)
+    model, tokenizer = _qlora(tmp_path / "base", "nf4", add_tokens = True)
+    inputs = model.get_input_embeddings()
+    with torch.no_grad():
+        inputs.weight[256:].add_(1)
+    ids = torch.tensor([[4, 256, 257, 9]])
+    with torch.no_grad():
+        expected = model.eval()(input_ids = ids).logits
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    out = tmp_path / "merged"
+    model.save_pretrained_merged(str(out), tokenizer, dtype = torch.float32, max_shard_size = "64KB")
+    dense = transformers.AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True, dtype = torch.float32)
+    assert torch.equal(dense.get_input_embeddings().weight, inputs.weight)
+    assert torch.equal(dense.get_output_embeddings().weight, model.get_output_embeddings().weight)
+    with torch.no_grad():
+        torch.testing.assert_close(dense(input_ids = ids).logits, expected, atol = 1e-4, rtol = 1e-4)
+    table = inputs.modules_to_save["default"]
+    if type(table) is not torch.nn.Embedding:
+        table.register_buffer("extra_state", torch.tensor(1.0))
+        assert loader._stream_merge_source(model) is None
+
+
+@pytest.mark.parametrize("load_in_4bit", [True, False], ids = ["4bit", "dense"])
+@pytest.mark.parametrize("trained", ["embed_tokens", "lm_head", "rows"])
+def test_export_scaled_vocabulary_trained_in_part(tmp_path, monkeypatch, trained, load_in_4bit):
+    from transformers import AutoModelForCausalLM
+    from unsloth_zoo.cpu.loader import FastCPUModel
+
+    _gemma_base(tmp_path / "base", monkeypatch, "Gemma3", True)
+    kwargs = {"trainable_token_indices": [7, 9]} if trained == "rows" else {"modules_to_save": [trained]}
+    if load_in_4bit:
+        model, tokenizer = _qlora(tmp_path / "base", "nf4", **kwargs)
+    else:
+        model, tokenizer = FastCPUModel.from_pretrained(
+            str(tmp_path / "base"), max_seq_length = 64, load_in_4bit = False, dtype = torch.float32,
+            local_files_only = True, use_gradient_checkpointing = False)
+        model = FastCPUModel.get_peft_model(model, r = 8, target_modules = ["q_proj", "v_proj"], **kwargs)
+    with torch.no_grad():
+        if trained == "rows":
+            model.get_input_embeddings().token_adapter.trainable_tokens_delta["default"].add_(1)
+        else:
+            table = model.get_input_embeddings() if trained == "embed_tokens" else model.get_output_embeddings()
+            table.weight[7].add_(1)
+        ids = torch.tensor([[4, 7, 9, 11]])
+        expected = model.eval()(input_ids = ids).logits
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    out = tmp_path / "merged"
+    model.save_pretrained_merged(str(out), tokenizer, dtype = torch.float32)
+    dense = AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True, dtype = torch.float32)
+    assert dense.config.tie_word_embeddings == (trained == "rows")
+    with torch.no_grad():
+        torch.testing.assert_close(dense(input_ids = ids).logits, expected, atol = 1e-4, rtol = 1e-4)
 
 
 def test_dequant_export_checkpoint_rename(tmp_path, monkeypatch):
@@ -720,8 +777,7 @@ def _check_saved_norms(tmp_path, monkeypatch, arch, quant_type, norms, with_bias
 
 
 def _expert_reference(model):
-    """Independent dense experts: the whole bank dequantized by bitsandbytes plus PEFT's own get_delta_weight,
-    renamed to checkpoint keys by transformers' own reverse conversion."""
+    """Oracle: bitsandbytes dequant plus PEFT get_delta_weight."""
     from peft.tuners.lora.layer import ParamWrapper
 
     hf = model.get_base_model()
@@ -817,3 +873,41 @@ def test_dequant_export_refuses_unsupported_expert_layouts(tmp_path, monkeypatch
     assert not (tmp_path / "out").exists()
     with pytest.raises(NotImplementedError, match = "merging LoRA into a 4-bit model"):
         model.save_pretrained_merged(str(tmp_path / "out"), tokenizer, dtype = torch.float32)
+
+
+@pytest.mark.parametrize("stream", ["1", "0"], ids = ["streamed", "copied"])
+@pytest.mark.parametrize("merged", [True, False], ids = ["merged", "no_adapter"])
+@pytest.mark.parametrize("export", ["save", "push", "gguf"])
+def test_an_unloaded_4bit_model_is_exported_dense(tmp_path, monkeypatch, stream, merged, export):
+    # merge_and_unload() keeps the merged weights in 4 bits: the exports must not write those codes.
+    from transformers import AutoModelForCausalLM
+    from unsloth_zoo.cpu import loader
+
+    _base(tmp_path / "base", "Llama")
+    model, tokenizer = _qlora(tmp_path / "base", "nf4")
+    model = (model.merge_and_unload() if merged else model.unload()).eval()
+    ids = torch.arange(4, 36).view(2, 16)
+    with torch.no_grad():
+        # Before the save, as a user checks the model first.
+        expected = model(input_ids = ids).logits
+    monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", stream)
+    monkeypatch.delenv("UNSLOTH_QLORA_MERGE_BASE", raising = False)
+    out, method = str(tmp_path / "out"), "merged_float32" if export == "gguf" else "merged_16bit"
+    if export == "save":
+        loader.save_pretrained_merged(model, out, tokenizer)
+    elif export == "push":
+        with loader._pushes_merged(model, method) as pushed:
+            pushed.save_pretrained(out)
+    else:
+        loader._save_merged(model, out, method, grid = torch.bfloat16)
+    state = _read(tmp_path / "out")
+    assert set(state) == set(_read(tmp_path / "base"))
+    assert all(tensor.is_floating_point() for tensor in state.values())
+    config = json.loads((tmp_path / "out" / "config.json").read_text())
+    assert "quantization_config" not in config
+    dense = AutoModelForCausalLM.from_pretrained(out, local_files_only = True, dtype = torch.float32)
+    with torch.no_grad():
+        torch.testing.assert_close(dense(input_ids = ids).logits, expected, atol = 0.02, rtol = 0.02)
+        # The live model is untouched and still 4-bit.
+        assert torch.equal(model(input_ids = ids).logits, expected)
+    assert any(type(p).__name__ == "Params4bit" for p in model.parameters())
