@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""GRPO's log probabilities over a packed output head: same values and gradients as with its decoded matrix."""
 
 import pytest
 import torch

@@ -282,14 +282,12 @@ def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None
     return _PackedHeadCE.apply(rows, head, targets, divisor, scale, dtype, chunk, multiply, divide, softcap)
 
 
-# 0 scores a PackedHeadWeight with its decoded matrix.
-_LOGPROBS = os.environ.get("UNSLOTH_PACKED_HEAD_LOGPROBS", "1").strip().lower() not in ("0", "false", "off", "no")
+_LOGPROBS =os.environ.get("UNSLOTH_PACKED_HEAD_LOGPROBS", "1").strip().lower() not in ("0", "false", "off", "no")
 PACKED_HEAD_LOGPROB_STATS = {"packed": 0, "dense": 0}
 
 
 class PackedHeadWeight(torch.Tensor):
-    """A packed head's weight that is decoded only when an operator needs its values, once, and freed with this tensor.
-    Size, dtype and device are read for free, and packed_head_logprobs scores it without the decoded matrix."""
+    """A packed head's weight, decoded once when an operator first needs its values, and freed with this tensor."""
 
     @staticmethod
     def __new__(cls, head):
@@ -322,7 +320,6 @@ class PackedHeadWeight(torch.Tensor):
 
 def _chunk_logprob(z, local, m, s, q, t, d, multiply: float, divide: float, softcap: float, temperature: float,
                    need_grad: bool, need_entropy: bool, out_dtype):
-    """One vocabulary chunk of the sums over all tokens but the target: s = sum exp(z - m), q = sum exp(z - m) (z - m)."""
     if multiply:
         z = z * multiply
     if divide:
@@ -360,7 +357,6 @@ def _chunk_logprob(z, local, m, s, q, t, d, multiply: float, divide: float, soft
 
 
 def _logprob_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap, temperature, need_grad, need_entropy):
-    """(log probability of each target, entropy or None, d log probability / d hidden in float32 or None)."""
     from unsloth_zoo.fused_losses.fused_linear import _addmm_fp32, _mm_fp32
 
     n, H = hidden.shape
@@ -446,8 +442,7 @@ class _PackedHeadLogprobs(torch.autograd.Function):
 @torch.compiler.disable
 def packed_head_logprobs(weight, hidden, targets, dtype, temperature = 1.0, logit_scale_multiply = 0.0,
                          logit_scale_divide = 0.0, logit_softcapping = 0.0, return_entropy = False):
-    """Per-row float32 log probabilities of `targets` [N] (and entropies, no gradient) for `hidden` [N, H] over a
-    PackedHeadWeight, decoded one vocabulary chunk at a time."""
+    """Per-row float32 log probabilities of `targets` and their entropies (no gradient) over a PackedHeadWeight."""
     PACKED_HEAD_LOGPROB_STATS["packed"] += 1
     head = weight.head
     args = (float(logit_scale_multiply or 0.0), float(logit_scale_divide or 0.0), float(logit_softcapping or 0.0),
