@@ -16,6 +16,7 @@
 
 __all__ = [
     "cpu_flags",
+    "cpu_bf16_crashes",
     "cpu_bf16_supported",
     "cpu_fp16_supported",
     "cpu_autocast_dtype",
@@ -116,6 +117,13 @@ def cpu_bf16_supported():
     return native
 
 
+def cpu_bf16_crashes():
+    """The bf16 probe died with an illegal instruction, so not even emulated bf16 may run. False under
+    UNSLOTH_CPU_BF16, which skips the probe."""
+    return not cpu_bf16_supported() and _BF16_CRASHES[0]
+
+
+_BF16_CRASHES = [False]
 _ONEDNN_ISA_CAP_VARS = ("ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA")
 
 
@@ -276,6 +284,7 @@ def _bf16_autocast_is_fast():
         cached = _probe_cache_lookup(path, key)
         if cached is not None:
             fast, illegal_instruction = cached
+            _BF16_CRASHES[0] = illegal_instruction
             if illegal_instruction:
                 warnings.warn(_ILLEGAL_INSTRUCTION_WARNING)
             return fast
@@ -283,6 +292,7 @@ def _bf16_autocast_is_fast():
     if verdict is None:
         return False
     fast, illegal_instruction, settled = verdict
+    _BF16_CRASHES[0] = illegal_instruction
     if settled and path is not None:
         _probe_cache_store(path, key, fast, illegal_instruction)
     return fast
@@ -548,6 +558,8 @@ def _linux_physical_cores(cpus, root = "/sys/devices/system/cpu"):
 
 def _cgroup_cpu_limit(proc_cgroup = "/proc/self/cgroup", root = "/sys/fs/cgroup"):
     """CPUs the cgroup quota allows (cgroup v2 cpu.max up the hierarchy, else v1 cfs), None when unlimited."""
+    from unsloth_zoo_downloads.hf_xet_tuning import cgroup_path_in_mount
+
     limits = []
     try:
         with open(proc_cgroup) as f:
@@ -557,8 +569,8 @@ def _cgroup_cpu_limit(proc_cgroup = "/proc/self/cgroup", root = "/sys/fs/cgroup"
     for line in lines:
         hierarchy, _, path = line.partition(":")[2].partition(":")
         # Own cgroup and ancestors up to the mount root bound it; absent paths are skipped.
-        parts = [p for p in path.split("/") if p]
         if hierarchy == "":  # v2 unified
+            parts = [p for p in cgroup_path_in_mount(root, path).split("/") if p]
             for depth in range(len(parts), -1, -1):
                 try:
                     with open(os.path.join(root, *parts[:depth], "cpu.max")) as f:
@@ -571,6 +583,7 @@ def _cgroup_cpu_limit(proc_cgroup = "/proc/self/cgroup", root = "/sys/fs/cgroup"
             for v1 in (f"{root}/cpu,cpuacct", f"{root}/cpu"):
                 if not os.path.isdir(v1):
                     continue
+                parts = [p for p in cgroup_path_in_mount(v1, path).split("/") if p]
                 for depth in range(len(parts), -1, -1):
                     try:
                         with open(os.path.join(v1, *parts[:depth], "cpu.cfs_quota_us")) as f:
@@ -993,6 +1006,9 @@ _GLIBC_TRIM_THRESHOLD, _GLIBC_MMAP_MAX = 128 * 1024, 65536
 _PRELOADED_ALLOCATORS = ("jemalloc", "tcmalloc", "mimalloc", "hoard", "snmalloc")
 _GLIBC_MALLOC_ENV = ("MALLOC_MMAP_MAX_", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_", "MALLOC_TOP_PAD_")
 _HEAP_REUSE_LOCK = threading.Lock()
+# Two threads that answer at once must not wrap the same layer: the second would put the first one's wrapper back at its
+# end, and the layer would stay wrapped, with its unpacked weight in RAM.
+WRAP_LOCK = threading.Lock()
 _ELIGIBLE_LOCK = threading.Lock()
 _HEAP_REUSE_DEPTH = 0
 
@@ -1135,6 +1151,26 @@ def _trim_if_idle():
         if _HEAP_REUSE_DEPTH > 0 or (_ALLOCATOR_FITTED is not None and _ALLOCATOR_FITTED[0]):
             return
         libc.malloc_trim(0)
+
+
+_TRIM_ALLOWED = [True]
+
+
+def allow_heap_trim():
+    """At the start of a rollout or a training step: each may trim once, also when free RAM stays short."""
+    _TRIM_ALLOWED[0] = not kept_beside_steps.as_before
+
+
+def _trim_reused_heap():
+    """Inside a heap reuse scope: whether malloc_trim(0) gave the system memory that nobody uses, but that counts as used."""
+    libc, _ = _heap_reuse_eligible()
+    if libc is None or not _TRIM_ALLOWED[0]:
+        return False
+    with _HEAP_REUSE_LOCK:
+        if _HEAP_REUSE_DEPTH == 0 and not (_ALLOCATOR_FITTED is not None and _ALLOCATOR_FITTED[0]):
+            return False
+        _TRIM_ALLOWED[0] = False
+        return libc.malloc_trim(0) == 1
 
 
 def _schedule_heap_trim():
@@ -1304,7 +1340,8 @@ _PROC_SELF_CGROUP = "/proc/self/cgroup"
 
 
 def _cgroup_memory_headroom():
-    """Min memory.max - memory.current over cgroup v2 and ancestors; None if no finite limit."""
+    """Min memory.max - memory.current over cgroup v2 and ancestors; None if no finite limit. Files read once and not
+    used since (inactive_file, such as the model file) are no use: the kernel drops them before it ends a process."""
     try:
         with open(_PROC_SELF_CGROUP) as f:
             path = next((line.split(":", 2)[2].strip() for line in f if line.startswith("0::")), None)
@@ -1312,8 +1349,10 @@ def _cgroup_memory_headroom():
         return None
     if path is None:
         return None
+    from unsloth_zoo_downloads.hf_xet_tuning import cgroup_path_in_mount
+
     headroom = None
-    parts = [part for part in path.strip("/").split("/") if part]
+    parts = [part for part in cgroup_path_in_mount(_CGROUP_ROOT, path).split("/") if part]
     for depth in range(len(parts), -1, -1):
         base = os.path.join(_CGROUP_ROOT, *parts[:depth])
         try:
@@ -1323,7 +1362,12 @@ def _cgroup_memory_headroom():
                 continue
             with open(os.path.join(base, "memory.current")) as f:
                 used = int(f.read())
-            room = max(0, int(limit) - used)
+            try:
+                with open(os.path.join(base, "memory.stat")) as f:
+                    used -= next((int(line.split()[1]) for line in f if line.startswith("inactive_file ")), 0)
+            except OSError:
+                pass
+            room = max(0, int(limit) - max(0, used))
         except (OSError, ValueError):
             continue  # not mounted here (container without a cgroup namespace) or the root, which has no limit
         headroom = room if headroom is None else min(headroom, room)
@@ -1363,6 +1407,200 @@ def available_ram():
     return available
 
 
+_COPY_RESERVE_MAX, _TRAINING_RESERVE_MAX, _COPY_RESERVE_MIN, _COPY_RESERVE_SHARE = 2 << 30, 3 << 30, 1 << 30, 0.2
+_COPY_GIVE_BACK = 3 << 29  # 1.5 GB
+_FEW_COPIES = 0.1  # of the wanted bytes
+
+
+def _usable_ram():
+    from unsloth_zoo.memory_budget import host_memory_bytes
+    return host_memory_bytes()[0]
+
+
+def _reserve(most):
+    try:
+        return int(min(most, max(_COPY_RESERVE_MIN, _COPY_RESERVE_SHARE * _usable_ram())))
+    except Exception:
+        return most
+
+
+def copy_ram_reserve():
+    """Bytes that weights kept for rollouts leave free: 1.6 GB on an 8 GB laptop, 2 GB from 10 GB of RAM on. More would
+    cost RAM instead of saving it: the temporary float32 copy that replaces them is twice as large."""
+    return _reserve(_COPY_RESERVE_MAX)
+
+
+def training_ram_reserve():
+    """Bytes that weights kept for training leave free at the peak of a step: 1.6 GB on an 8 GB laptop, at most 3 GB."""
+    return _reserve(_TRAINING_RESERVE_MAX)
+
+
+def room_for_copies(share, held = 0, available = None, temporary = False):
+    """Bytes for second copies of frozen weights; a ``temporary`` one, gone after the rollout, leaves 1 GB free."""
+    available = available_ram() if available is None else available
+    if available is None:
+        return 0
+    world = _local_world_size()  # every training process on this host reads the same free RAM
+    reserve = min(_COPY_RESERVE_MIN, copy_ram_reserve()) if temporary else copy_ram_reserve()
+    return max(0, min(share * (available / world + held) - held, (available - reserve) / world))
+
+
+def room_for(wanted, read):
+    """The room ``read()`` finds; if ``wanted`` bytes do not fit, once more after the unused heap went to the system."""
+    room = read()
+    return read() if room < wanted and _trim_reused_heap() else room
+
+
+def _step_leaves():
+    """Bytes that a training step should leave free at its lowest moment: 0.5 GB with 4 GB of RAM, 1 GB from 10 GB on."""
+    return copy_ram_reserve() // 2
+
+
+class _KeptBesideSteps:
+    """Free RAM before a rollout does not tell what the training after it needs. Where RAM is tight, the lowest free RAM
+    of each training step is noted, without its rollout: a GRPO trainer generates inside of the step. The next rollout
+    keeps as many layers as would have left the training ``_step_leaves()``. In the same way the lowest free RAM of a
+    rollout decides how much the next one may unpack for its own length.
+
+    If hardly any copy fits (``_FEW_COPIES``), all of this costs more than it saves. Until the training ends, copies are
+    then made ``as_before`` it existed: all or none, within their share of the free RAM, and they stay."""
+
+    def __init__(self):
+        self.watcher = None
+        self.reset()
+
+    def reset(self, training = False):
+        self._stop()
+        self.training = training
+        self.low, self.new, self.partial, self.in_step = None, True, False, False
+        self.expected, self.futile = None, False
+        self.rollout_low, self.unpacked, self.depth, self.as_before = None, 0, 0, False
+
+    def _stop(self):
+        watcher, self.watcher = self.watcher, None
+        if watcher is not None:
+            watcher.close()
+        return watcher
+
+    def _watch_if_tight(self, every = 0.05):
+        """Some layers did not fit, or it starts with less than twice the RAM that copies leave free."""
+        if self.as_before:
+            return False
+        available = None if self.partial else available_ram()
+        if self.partial or available is not None and available < 2 * copy_ram_reserve():
+            _trim_reused_heap()  # the rollout's freed copies would count as used in the readings
+            from .kept_weights import _Room
+            self.watcher = _Room(every)
+            self.watcher.watch()
+        return self.watcher is not None
+
+    def start_step(self):
+        self._stop()
+        self.in_step = True
+        self._watch_step()
+
+    def _watch_step(self):
+        if not self._watch_if_tight() and self.new:
+            self.low = None
+
+    def end_step(self):
+        self.in_step, watcher = False, self._stop()
+        if watcher is not None:
+            self.note(watcher.low)
+
+    def start_rollout(self):
+        self.depth += 1
+        if self.depth > 1:  # PEFT's generate calls the model's
+            return
+        self._stop()
+        self.as_before &= self.training
+        if self.in_step:
+            self._watch_if_tight(0.25)  # what a rollout unpacks stays until its end
+        self.new, self.partial = True, False
+
+    def end_rollout(self):
+        self.depth = max(0, self.depth - 1)
+        if self.depth:
+            return
+        watcher = self._stop()
+        self.rollout_low = None if watcher is None else watcher.low
+        if self.in_step:
+            allow_heap_trim()
+            self._watch_step()
+
+    def temporary_room(self, room):
+        """Of the ``room`` for weights unpacked for one rollout, what would have left the last one ``_step_leaves()``."""
+        if self.rollout_low is None:
+            return room
+        return max(0, min(room, self.unpacked + (self.rollout_low - _step_leaves()) / _local_world_size()))
+
+    def note(self, low):  # gradient accumulation: several steps between two rollouts
+        self.low = low if self.new else min(self.low, low)
+        self.new = False
+        if self.expected is not None and low < self.expected:
+            self.futile = True  # something else took the RAM of the dropped copies: dropping more only costs time
+        self.expected = None
+
+    def changed(self, size):
+        """Copies of ``size`` bytes were made, or dropped if negative, since that step: by each local process."""
+        size *= _local_world_size()
+        if self.low is not None:
+            self.low -= size
+        if self.rollout_low is not None:
+            self.rollout_low -= size
+
+    def room(self, room):
+        return room if self.low is None else max(0, min(room, (self.low - _step_leaves()) / _local_world_size()))
+
+    def fitting(self, missing, held, room, partly = True, partly_before = False):
+        """The layers of ``missing``, (layer, bytes), that get a copy beside ``held`` bytes: all or none if not
+        ``partly``. ``room(temporary)`` reads the room for them, with only 1 GB left free if ``temporary``."""
+        wanted = sum(size for _, size in missing)
+
+        def fit(left, partly):
+            found = set()
+            for layer, size in missing if partly or wanted <= left else ():
+                if size <= left:
+                    left -= size
+                    found.add(layer)
+            return found, sum(size for layer, size in missing if layer in found)
+        if not self.as_before:
+            found, made = fit(self.room(room_for(wanted, lambda: room(False))), partly)
+            self.partial |= made < wanted
+            # A single one, the output layer, decides only before the first measured step: it is also dropped first.
+            if held + made < _FEW_COPIES * (held + wanted) and \
+                    (len(missing) > 1 or self.low is None and wanted <= room(True)):
+                self._stop()
+                self.as_before, self.low, self.rollout_low, _TRIM_ALLOWED[0] = True, None, None, False
+        if self.as_before:
+            found, made = fit(room(True), partly and partly_before)
+        self.changed(made)
+        return found
+
+    def shrink(self, modules, drop):
+        """Drops copies, the last layer first, until the last step would have left enough."""
+        if self.low is None or self.futile:
+            return
+        before = self.low
+        for module in reversed(modules):
+            if self.low >= _step_leaves():
+                break
+            self.changed(-drop(module))
+        if self.low > before:
+            self.expected = (before + self.low) / 2
+
+
+kept_beside_steps = _KeptBesideSteps()
+
+
+def ram_is_short():
+    """Free RAM fell since the copies were made: they are given back. Always under the reserve, or copies churn."""
+    if kept_beside_steps.as_before:
+        return False
+    line = min(_COPY_GIVE_BACK, 0.9 * copy_ram_reserve())
+    return room_for(line, lambda: line if (available := available_ram()) is None else available) < line
+
+
 def cpu_capabilities():
     import torch
     return {
@@ -1387,7 +1625,7 @@ def apply_cpu_security_patches():
     # Guards: deepseek_v41 (DeepSeek-V4.1 port fixes; no-op without it), fp8_partial_block_dequant
     # and hybrid_sliding_masks, fp8_unscaled_guard, nvfp4_expert_global_scale and gemma3_text_rows (only once the module
     # they patch, or import, is imported).
-    names = ["datasets_folder_metadata", "deepseek_v41", "fp8_partial_block_dequant", "hybrid_sliding_masks"]
+    names = ["datasets_folder_metadata", "datasets_same_rows", "datasets_batched_tokenize", "datasets_token_columns", "deepseek_v41", "fp8_partial_block_dequant", "hybrid_sliding_masks"]
     if "transformers.modeling_utils" in sys.modules:
         names += ["fp8_unscaled_guard", "nvfp4_expert_global_scale"]
     if "transformers.models.gemma3.modeling_gemma3" in sys.modules:
@@ -1468,10 +1706,50 @@ def _file_page_runs(pagemap, start, end, page):
         yield run, end
 
 
+def _release_mapped_files_windows(pointers):
+    """Drops mappings holding ``pointers`` from the working set; VirtualUnlock's ERROR_NOT_LOCKED failure is expected."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Region(ctypes.Structure):
+        _fields_ = [("base", ctypes.c_void_p), ("allocation", ctypes.c_void_p), ("allocation_protect", wintypes.DWORD),
+                    ("partition", wintypes.WORD), ("size", ctypes.c_size_t), ("state", wintypes.DWORD),
+                    ("protect", wintypes.DWORD), ("type", wintypes.DWORD)]
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.VirtualQuery.argtypes = (ctypes.c_void_p, ctypes.POINTER(Region), ctypes.c_size_t)
+    kernel32.VirtualQuery.restype = ctypes.c_size_t
+    kernel32.VirtualUnlock.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+
+    def query(address):
+        region = Region()
+        return region if kernel32.VirtualQuery(address, ctypes.byref(region), ctypes.sizeof(region)) else None
+    committed, mapped, released = 0x1000, 0x40000, 0
+    files = set()
+    for pointer in pointers:
+        region = query(pointer)
+        if region is not None and region.type == mapped:
+            files.add(region.allocation)
+    for start in files:
+        region = query(start)
+        while region is not None and region.allocation == start:
+            if region.state == committed:
+                kernel32.VirtualUnlock(region.base, region.size)
+                released += region.size
+            region = query(region.base + region.size)
+    return released
+
+
 def release_checkpoint_pages(model):
     """Linux: MADV_DONTNEED the clean safetensors mmap pages no tensor of ``model`` still covers; returns the bytes
     released. A 4-bit load reads the whole file to quantize it, and the 16-bit embeddings keep the mapping alive.
     Copy-on-write pages are skipped, so no reader of the mapping sees different bytes."""
+    if sys.platform == "win32":
+        try:
+            return _release_mapped_files_windows({
+                tensor.untyped_storage().data_ptr() for tensor in itertools.chain(model.parameters(), model.buffers())
+                if tensor.device.type == "cpu" and tensor.numel()})
+        except Exception:
+            return 0
     if not sys.platform.startswith("linux"):
         return 0
     try:

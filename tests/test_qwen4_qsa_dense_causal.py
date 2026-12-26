@@ -17,6 +17,7 @@
 """In-budget Qwen4 QSA runs SDPA is_causal and matches the stock masked path; ineligible calls keep it bit for bit."""
 
 import importlib
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -134,11 +135,16 @@ def test_ineligible_keeps_stock_path(monkeypatch, family, prefix, case):
 
 
 @pytest.mark.parametrize("family,prefix", FAMILIES)
-def test_patch_is_idempotent(family, prefix):
+@pytest.mark.parametrize("local", [False, True])
+def test_patch_is_idempotent(monkeypatch, family, prefix, local):
     modeling = _modeling(family)
     if modeling is None:
         pytest.skip(f"transformers without the top-k {family} indexer")
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    stock = lambda *args, **kwargs: None
+    # Earlier test files may leave patched functions; setitem on the registry itself would leave a local override behind.
+    monkeypatch.setattr(ALL_ATTENTION_FUNCTIONS, "_local_mapping", {"sdpa": stock} if local else {})
+    monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS._global_mapping, "sdpa", stock)
     assert q4.patch_qwen4_qsa_dense_causal(modeling, prefix)
     text_forward = getattr(modeling, f"{prefix}TextModel").forward
     sdpa = ALL_ATTENTION_FUNCTIONS["sdpa"]
@@ -147,7 +153,7 @@ def test_patch_is_idempotent(family, prefix):
     assert ALL_ATTENTION_FUNCTIONS["sdpa"] is sdpa
     assert q4._sdpa_unwraps_to_dense(sdpa)
     assert not getattr(text_forward.__wrapped__, "_unsloth_qsa_dense", False)
-    assert not getattr(sdpa.__wrapped__, "_unsloth_qsa_dense", False)
+    assert sdpa.__wrapped__ is stock
     # indexer and mask builder stay stock: Unsloth's compiled copies use them unchanged
     assert not getattr(getattr(modeling, f"{prefix}TextQSAIndexer").forward, "_unsloth_qsa_dense", False)
 
@@ -320,3 +326,25 @@ def test_quantized_q_proj_probes_hidden_dtype(monkeypatch):
     monkeypatch.setattr(q4, "_qsa_dense_backend_ok", lambda config, device, dtype, dropout = 0.0: seen.append(dtype) or True)
     assert q4._layers_dense_ok(text, "1", None) == 32
     assert seen and all(d == torch.bfloat16 for d in seen)
+
+
+@pytest.mark.parametrize("base, lora, runs_on", [
+    ("cuda:1", "cuda:1", "cuda:1"),   # 16-bit
+    ("cpu", "cuda:1", "cuda:1"),   # int8 / FP8 LoRA base: the 16-bit weight waits in host RAM
+    ("cpu", "cpu", "cpu"),   # a layer that really is on the CPU
+])
+def test_offloaded_base_weight_does_not_turn_the_dense_path_off(monkeypatch, base, lora, runs_on):
+    class Weight:
+        def __init__(self, device):
+            self.device, self.dtype = torch.device(device), torch.bfloat16
+
+    weight, adapter = Weight(base), Weight(lora)
+    attn = SimpleNamespace(
+        indexer = SimpleNamespace(token_budget = 32), is_causal = True, attention_dropout = 0.0, training = True,
+        config = None, q_proj = SimpleNamespace(weight = weight), parameters = lambda: iter((weight, adapter)))
+    model = SimpleNamespace(layers = [SimpleNamespace(self_attn = attn)])
+    asked = []
+    monkeypatch.setattr(q4, "_qsa_dense_backend_ok",
+                        lambda config, device, *rest: asked.append(device) or device.type == "cuda")
+    assert q4._layers_dense_ok(model, "1", torch.bfloat16) == (32 if runs_on != "cpu" else 0)
+    assert asked == [torch.device(runs_on)]

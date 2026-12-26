@@ -26,6 +26,7 @@ import contextlib
 import contextvars
 import copy
 import dis
+import functools
 import inspect
 import itertools
 import importlib
@@ -947,6 +948,18 @@ def gradient_checkpointing_bypassed():
         _GC_BYPASS_DEPTH.set(depth)
 
 
+_CHECKPOINTED_LAYERS = contextvars.ContextVar("unsloth_mlx_checkpointed_layers", default=float("inf"))
+
+
+@contextlib.contextmanager
+def checkpointed_layers(count):
+    token = _CHECKPOINTED_LAYERS.set(count)
+    try:
+        yield
+    finally:
+        _CHECKPOINTED_LAYERS.reset(token)
+
+
 def exempt_from_gradient_checkpointing(model):
     """Layers of ``model`` skip the class-level checkpoint wrapper, which an inference engine sharing the layer classes
     would otherwise run, re-assigning its parameters, on every forward."""
@@ -998,7 +1011,8 @@ def _patch_layer_class_for_gc(layer_cls):
     fn = layer_cls.__call__
 
     def checkpointed_fn(self, *args, **kwargs):
-        if getattr(self, "_unsloth_no_checkpoint", False) or (_GC_BYPASS_DEPTH.get() and not self.training):
+        if (getattr(self, "_unsloth_no_checkpoint", False) or (_GC_BYPASS_DEPTH.get() and not self.training)
+                or getattr(self, "_unsloth_layer_index", -1) >= _CHECKPOINTED_LAYERS.get()):
             return fn(self, *args, **kwargs)
         slot = next((a for a in args if isinstance(a, (_SharedKVSlot, _PrefixKVSlot, _PrefixStateSlot))), None)
         if slot is None and isinstance(kwargs.get("cache"), (_PrefixKVSlot, _PrefixStateSlot)):
@@ -1088,6 +1102,8 @@ def apply_gradient_checkpointing(model):
     lm_layers = _get_transformer_layers(model)
     if lm_layers is not None and len(lm_layers) > 0:
         _patch_layer_class_for_gc(type(lm_layers[0]))
+        for index, layer in enumerate(lm_layers):
+            layer._unsloth_layer_index = index
 
     vt_layers = _get_vision_encoder_layers(model)
     if vt_layers is not None and len(vt_layers) > 0:
@@ -1108,6 +1124,112 @@ def remove_gradient_checkpointing(model):
     vt_layers = _get_vision_encoder_layers(model)
     if vt_layers is not None and len(vt_layers) > 0:
         _unpatch_layer_class_gc(type(vt_layers[0]))
+
+
+@functools.lru_cache(maxsize=None)
+def _add_lora():
+    return mx.compile(lambda y, z, scale: y + (scale * z).astype(y.dtype), shapeless=True)
+
+
+# One threadgroup per row: its threads add up x @ A, then each writes y + scale * (z @ B) for its share of the outputs.
+_LORA_SOURCE = """
+    uint t = thread_position_in_threadgroup.x, row = threadgroup_position_in_grid.y;
+    device const T* values = x + row * D;
+    float z[R];
+    for (uint k = 0; k < R; k++) z[k] = 0;
+    for (uint d = t; d < D; d += THREADS) {
+        float v = float(values[d]);
+        for (uint k = 0; k < R; k++) z[k] = fma(v, a[d * R + k], z[k]);
+    }
+    threadgroup float sums[32 * R];
+    for (uint k = 0; k < R; k++) sums[simdgroup_index_in_threadgroup * R + k] = simd_sum(z[k]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 0; k < R; k++) {
+        z[k] = 0;
+        for (uint g = 0; g < simdgroups_per_threadgroup; g++) z[k] += sums[g * R + k];
+    }
+    for (uint n = t; n < N; n += THREADS) {
+        float delta = 0;
+        for (uint k = 0; k < R; k++) delta = fma(z[k], b[k * N + n], delta);
+        out[row * N + n] = T(float(y[row * N + n]) + float(T(scale[0] * delta)));
+    }
+"""
+_LORA_THREADS, _LORA_ROWS, _LORA_MAX_RANK = 256, range(2, 65), 64  # mx.matmul is as fast on a single row
+_LORA_DRAFTING = [0]  # open contexts that draft tokens: a nested one also stops the launches of the context around it
+
+
+@functools.lru_cache(maxsize=None)
+def _lora_kernel():
+    return mx.fast.metal_kernel(name="unsloth_lora_decode", input_names=["x", "y", "a", "b", "scale"],
+                                output_names=["out"], source=_LORA_SOURCE)
+
+
+def _lora_launch(x, y, a, b, scale):
+    (width, rank), outputs = a.shape, y.shape[-1]
+    return _lora_kernel()(
+        inputs=[x, y, a, b, mx.array([scale], mx.float32)],
+        template=[("T", y.dtype), ("D", width), ("N", outputs), ("R", rank), ("THREADS", _LORA_THREADS)],
+        grid=(_LORA_THREADS, x.size // width, 1), threadgroup=(_LORA_THREADS, 1, 1),
+        output_shapes=[y.shape], output_dtypes=[y.dtype])[0]
+
+
+@functools.lru_cache(maxsize=None)
+def _lora_launch_works(dtype, rank):
+    """Whether this GPU runs the kernel for `rank` and agrees with mx.matmul to the rounding of `dtype`."""
+    if not mx.metal.is_available() or mx.default_device().type != mx.gpu:
+        return False
+    x, y, a, b = (mx.random.normal(shape, key=mx.random.key(i))
+                  for i, shape in enumerate(((3, 1, 320), (3, 1, 352), (320, rank), (rank, 352))))
+    x, y = x.astype(dtype), y.astype(dtype)
+    try:
+        want = y.astype(mx.float32) + 0.01 * ((x.astype(mx.float32) @ a) @ b)
+        off = mx.abs(_lora_launch(x, y, a, b, 0.01).astype(mx.float32) - want).max() / mx.abs(want).max()
+        return off.item() < 0.01
+    except Exception:
+        return False
+
+
+@contextlib.contextmanager
+def lean_lora_calls(call=None):
+    """Run mlx-lm's LoRALinear with fewer Metal launches: each one waits for the one before, and on a few rows those
+    waits take longer than the arithmetic. One-token steps of 2 to 64 rows apply the adapter in one launch (`_LORA_SOURCE`), which
+    rounds differently from mx.matmul but not worse; UNSLOTH_MLX_LORA_KERNEL=0 turns that off. Elsewhere, and where
+    `call` drafts tokens and needs every block width to agree, the bits are mlx-lm's own: the scale, cast and sum fuse
+    into one, and projections that share an input (q / k / v, gate / up) share its cast to float32. Layers in training,
+    which draw dropout, run mlx-lm's own call. UNSLOTH_MLX_LEAN_LORA=0 turns all of this off. The caller holds the
+    generation lock."""
+    from mlx_lm.tuner.lora import LoRALinear
+    stock = LoRALinear.__call__
+    install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0"
+               and (stock.__module__, stock.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__"))
+    add, last = _add_lora() if install else None, [None, None]
+    single = install and os.environ.get("UNSLOTH_MLX_LORA_KERNEL", "1") != "0" and mx.default_device().type == mx.gpu
+    drafts = "speculative" in ((call,) if isinstance(call, str) else call or ())
+
+    def lean(self, x):
+        # A 16-bit adapter (kept as saved) may promote with x to float32, so casting x to its dtype would round.
+        if self.training or self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:
+            return stock(self, x)
+        y = self.linear(x)
+        if (single and not _LORA_DRAFTING[0] and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] in _LORA_ROWS and y.dtype == x.dtype
+                and self.lora_b.dtype == mx.float32 and self.lora_a.shape[1] <= _LORA_MAX_RANK
+                and _lora_launch_works(x.dtype, self.lora_a.shape[1])):
+            return _lora_launch(x, y, self.lora_a, self.lora_b, self.scale)
+        if last[0] is not x:
+            last[:] = x, x.astype(mx.float32)
+        z = (last[1] @ self.lora_a) @ self.lora_b
+        return add(y, z, self.scale) if y.dtype == x.dtype else y + (self.scale * z).astype(x.dtype)
+
+    _LORA_DRAFTING[0] += drafts
+    if install:
+        LoRALinear.__call__ = lean
+    try:
+        yield
+    finally:
+        _LORA_DRAFTING[0] -= drafts
+        if LoRALinear.__call__ is lean:
+            LoRALinear.__call__ = stock
+        last[:] = None, None
 
 
 # Families whose decoder layers mix tokens only inside one of these children, with no position-dependent backbone input.
@@ -7399,6 +7521,15 @@ def _vlm_size_factor(processor):
     return None
 
 
+def _vlm_clip_frames(processor):
+    """Frames per clip the processor takes at inference (Gemma 4: 32); None reads clips at 2 frames per second."""
+    video_processor = getattr(processor, "video_processor", None)
+    if video_processor is None:
+        return None
+    from unsloth_zoo.vision_utils import _fixed_frame_count
+    return _fixed_frame_count(video_processor)
+
+
 def _extract_vlm_media(
     item,
     messages,
@@ -7406,9 +7537,12 @@ def _extract_vlm_media(
     *,
     suppress_process_errors=False,
     size_factor=None,
+    clip_frames=None,
 ):
     """Returns (images, videos, video_kwargs); videos are decoded frame arrays, never paths."""
     factor_kwargs = {} if size_factor is None else {"size_factor": size_factor}
+    if clip_frames:
+        factor_kwargs["clip_frames"] = clip_frames
     images = []
     videos = []
     video_kwargs = {}
@@ -7538,6 +7672,7 @@ def _extract_vlm_media(
                 frames, fps = fetch_video(
                     _video_element_dict(video), return_video_sample_fps=True,
                     **({"image_factor": size_factor} if size_factor is not None else {}),
+                    **({"clip_frames": clip_frames} if clip_frames else {}),
                 )
                 decoded.append(frames)
                 sampled_fps.append(fps)
@@ -7569,7 +7704,9 @@ def _extract_vlm_images(
     return images
 
 
-def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size, size_factor=None):
+def _extract_vlm_pc_media(
+    item, prompt_messages, completion_messages, image_size, size_factor=None, clip_frames=None,
+):
     """Extract VLM PC media with CUDA's embedded-then-top-level preference."""
     messages = (prompt_messages or []) + (completion_messages or [])
     if messages:
@@ -7581,6 +7718,7 @@ def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size
             }
         images, videos, video_kwargs = _extract_vlm_media(
             item, messages, image_size, suppress_process_errors=True, size_factor=size_factor,
+            clip_frames=clip_frames,
         )
         if images or videos:
             return images, videos, video_kwargs
@@ -7608,7 +7746,7 @@ def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size
     clips = item.get("videos") if item.get("videos") is not None else item.get("video")
     if clips is not None:
         _, videos, video_kwargs = _extract_vlm_media(
-            {"videos": clips}, [], image_size, size_factor=size_factor,
+            {"videos": clips}, [], image_size, size_factor=size_factor, clip_frames=clip_frames,
         )
     return _resize_vlm_images(images, image_size), videos, video_kwargs
 
@@ -9908,7 +10046,7 @@ def _collate_vlm_prompt_completion_batch(
             prompt_completion_text = _render_vlm_messages(processor, combined)
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
-                size_factor=_vlm_size_factor(processor),
+                size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
             )
             prompt_text = _common_text_prefix(
                 prompt_text, prompt_completion_text,
@@ -9917,7 +10055,7 @@ def _collate_vlm_prompt_completion_batch(
         else:
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
-                size_factor=_vlm_size_factor(processor),
+                size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
             )
             completion_text = str(completion)
 
@@ -10174,6 +10312,7 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
             )
         images, videos, video_kwargs = _extract_vlm_media(
             item, messages, image_size, size_factor=_vlm_size_factor(processor),
+            clip_frames=_vlm_clip_frames(processor),
         )
         audio = _extract_vlm_audio(item, messages, processor)
         if raw is not item or isinstance(item, list):
@@ -19347,6 +19486,15 @@ def _restore_mlx_model_state(model, snapshot):
     mx.clear_cache()
 
 
+def live_state(model):
+    """`model.state` without the modules a text-only load left unread: a compiled step or an mx.eval that takes them
+    in reads them. An array held by the model itself needs `model.state`: a step's update to it would stay in the copy."""
+    unread = getattr(model, "_unsloth_unread_modules", ())
+    if not unread or any(isinstance(value, mx.array) for value in model.values()):
+        return model.state
+    return {name: child for name, child in model.state.items() if name not in unread}
+
+
 def refuse_released_vision(model, action, *, whole_model=True) -> None:
     adapter_state = getattr(model, "_unsloth_released_adapter_state", False)
     if getattr(model, "_unsloth_vision_released", False) and (whole_model or adapter_state):
@@ -19355,6 +19503,11 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
             f"Unsloth: this model's {what} were released for text-only use; "
             f"{action} needs the model loaded without drop_vision_weights."
         )
+    if whole_model and getattr(model, "_unsloth_unread_modules", ()):
+        from .loader import read_unread_weights
+        read_unread_weights(model)
+    if whole_model and getattr(model, "_unsloth_batch_rows", None) is not None:
+        model._unsloth_batch_rows.put_back()
 
 
 def save_merged_model(model, tokenizer, path, dequantize=False,

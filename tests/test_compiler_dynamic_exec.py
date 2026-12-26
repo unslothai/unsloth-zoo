@@ -371,11 +371,6 @@ def test_convert_attention_masks_to_bool_passthrough(gemma3_full_source):
     _assert_parseable(out, "convert_attention_masks_to_bool(gemma3, full)")
 
 
-def test_patch_residual_stream_full_module(gemma3_full_source):
-    out = compiler.patch_residual_stream(gemma3_full_source)
-    _assert_parseable(out, "patch_residual_stream(gemma3)")
-
-
 def test_replace_with_grouped_query_attention_attention_method(gemma3_mod):
     """GQA rewriter on real Gemma3Attention.forward."""
     attn_src = inspect.getsource(gemma3_mod.Gemma3Attention.forward)
@@ -533,7 +528,6 @@ PASSTHROUGH_SOURCE = (
         "fix_rotary_embedding_dtype",
         "fix_attention_dtype_consistency",
         "apply_mask_attention_mask_out",
-        "patch_residual_stream",
         "fixup_fused_lm_head",
     ],
 )
@@ -693,6 +687,18 @@ def test_unsloth_compile_transformers_emits_parseable_cache(
             f"produced invalid Python at {cache_path}: "
             f"{type(exc).__name__}: {exc}"
         )
+
+
+def test_a_compile_leaves_the_names_of_the_compiler_module_alone(monkeypatch):
+    from unsloth_zoo.log import logger
+    trainer = importlib.import_module("transformers.trainer")
+    before = {name: value for name, value in vars(compiler).items() if name in vars(trainer) and not name.startswith("__")}
+    _compile_and_get_cache("llama", monkeypatch)
+    assert [name for name, value in before.items() if vars(compiler)[name] is not value] == []
+    assert compiler.logger is logger
+    loop = trainer.Trainer._inner_training_loop
+    assert loop.__name__ == "_fast_inner_training_loop" and "logger" in loop.__code__.co_names
+    assert loop.__globals__["logger"] is trainer.logger
 
 
 # Headline smoke test: gemma3 end-to-end on installed transformers.

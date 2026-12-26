@@ -45,10 +45,7 @@ from .utils import patch_function, raise_error
 try:
     import bitsandbytes as bnb
     from bitsandbytes.nn import Params4bit
-    # The zoo injects a permissive bitsandbytes stub wherever the real package is absent,
-    # macOS arm64 among others, and every attribute of that stub is a placeholder object
-    # rather than a class. `isinstance(x, Params4bit)` against one raises TypeError, so a
-    # non-class Params4bit has to count as no bitsandbytes at all.
+    # The zoo's bitsandbytes stub has placeholder objects, not classes: a non-class means no bitsandbytes.
     HAS_BNB = isinstance(Params4bit, type)
     if not HAS_BNB:
         Params4bit = None
@@ -897,7 +894,7 @@ def patch_peft_param_wrapper_merge_4bit():
     try:
         import bitsandbytes as bnb
         from bitsandbytes.nn import Params4bit
-    except ImportError:
+    except Exception:  # also one that does not fit this torch
         return
 
     if getattr(ParamWrapper.merge, "_unsloth_4bit_moe_patched", False):
@@ -951,6 +948,23 @@ def patch_peft_param_wrapper_merge_4bit():
         new_param._original_shape = torch.Size(original_shape)
         return new_param
 
+    def _merge_on_own_grid(layer, param, shape, adapter):
+        """Requantizing the sum rounds away an update below half a 4-bit step, so write it into the codes."""
+        try:
+            from unsloth.models.lora_merge import merge_nf4_stack
+        except ImportError:
+            return False
+        if getattr(param, "quant_state", None) is None:
+            return False
+        delta = layer.get_delta_weight(adapter)
+        if tuple(delta.shape) != tuple(shape):
+            return False
+        merged = merge_nf4_stack(param, delta, layer)
+        if merged is None:
+            return False
+        param.data = merged
+        return True
+
     def _patched_merge(self, safe_merge=False, adapter_names=None):
         adapter_names = check_adapters_to_merge(self, adapter_names)
         if not adapter_names:
@@ -967,6 +981,9 @@ def patch_peft_param_wrapper_merge_4bit():
                 continue
             param = getattr(base_layer, self.parameter_name)
             original_shape = torch.Size(getattr(param, "_original_shape"))
+            if len(adapter_names) == 1 and _merge_on_own_grid(self, param, original_shape, active_adapter):
+                self.merged_adapters.append(active_adapter)
+                continue
             dequant, compute_dtype = _dequant_param_for_merge(param, self.parameter_name)
             delta_weight = self.get_delta_weight(active_adapter).to(
                 device=dequant.device, dtype=compute_dtype

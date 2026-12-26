@@ -21,6 +21,7 @@ import numpy as np
 # on the missing file. See tests/test_relative_imports_resolve.py.
 from unsloth_zoo.mlx.cce.runtime_cce import _apply_softcap, _chunk_matmul, _resolve_chunk_size
 from .utils import (
+    live_state,
     _RAW_INPUT_IDS_FOR_LABELS,
     _VIDEO_PART_TYPES,
     _VLM_POSITION_GENERATING_MODEL_TYPES,
@@ -60,6 +61,7 @@ from .utils import (
     _vlm_image_features,
     _vlm_media_bytes_digest,
     _vlm_pipeline_disposable_keys,
+    _vlm_clip_frames,
     _vlm_size_factor,
     _vlm_token_aligned_sidecars,
     _vlm_vision_part_state,
@@ -800,7 +802,7 @@ _VIDEO_KEYS = ("video", "videos", "video_url", "input_video", "pixel_values_vide
 _IMAGE_KEYS = ("image", "images", "image_url", "input_image", "pixel_values")
 
 
-def _vision_prompt_images(row, image_size, size_factor=None):
+def _vision_prompt_images(row, image_size, size_factor=None, clip_frames=None):
     """The prompt's images and PromptVideo clips, refusing media the model would not condition on."""
     filled = lambda item, *keys: any(
         item.get(key) is not None and (not isinstance(item[key], list) or item[key])
@@ -826,7 +828,9 @@ def _vision_prompt_images(row, image_size, size_factor=None):
     messages = (
         _normalize_mlx_messages(prompt, is_vlm=True) if _is_messages(prompt) else []
     )
-    images, videos, video_kwargs = _extract_vlm_media(row, messages, image_size, size_factor=size_factor)
+    images, videos, video_kwargs = _extract_vlm_media(
+        row, messages, image_size, size_factor=size_factor, clip_frames=clip_frames,
+    )
     rates = list(video_kwargs.get("fps") or ())
     media = (*images, *(
         PromptVideo(frames, rates[i] if len(rates) == len(videos) else None)
@@ -862,7 +866,7 @@ def tokenize_vision_preference_row(
     tokenizer = _get_processor_tokenizer(processor)
     _require_preference_fields(row)
     row, extracted = _maybe_extract_prompt(row)
-    images = _vision_prompt_images(row, image_size, _vlm_size_factor(processor))
+    images = _vision_prompt_images(row, image_size, _vlm_size_factor(processor), _vlm_clip_frames(processor))
     if rendered is None:
         rendered = _render_preference_row(
             processor, row, extracted=extracted, is_vlm=True,
@@ -1538,9 +1542,9 @@ def _dataset_image_reader(dataset, formatting_func, row_images):
     return lambda index: row_images(dataset[index])
 
 
-def _preference_row_images(row, image_size, size_factor=None):
+def _preference_row_images(row, image_size, size_factor=None, clip_frames=None):
     _require_preference_fields(row)
-    return _vision_prompt_images(_maybe_extract_prompt(row)[0], image_size, size_factor)
+    return _vision_prompt_images(_maybe_extract_prompt(row)[0], image_size, size_factor, clip_frames)
 
 
 def create_preference_batch_plan(
@@ -1577,7 +1581,10 @@ def create_preference_batch_plan(
         ))
         image_reader = _dataset_image_reader(
             *(images_from or (dataset, formatting_func)),
-            partial(_preference_row_images, image_size=image_size, size_factor=_vlm_size_factor(processor)),
+            partial(
+                _preference_row_images, image_size=image_size, size_factor=_vlm_size_factor(processor),
+                clip_frames=_vlm_clip_frames(processor),
+            ),
         )
     rows = []
     for index, raw in enumerate(dataset):
@@ -1825,21 +1832,21 @@ def _with_trl_image_parts(row):
     return row
 
 
-def _kto_row_images(row, image_size, size_factor=None):
+def _kto_row_images(row, image_size, size_factor=None, clip_frames=None):
     if "chosen" in row or "rejected" in row:
         row = _maybe_extract_prompt(row)[0]
-    return _vision_prompt_images(_with_trl_image_parts(row), image_size, size_factor)
+    return _vision_prompt_images(_with_trl_image_parts(row), image_size, size_factor, clip_frames)
 
 
-def _kto_row_is_vision(row, image_size, size_factor=None):
-    return "image" in row or "images" in row or bool(_kto_row_images(row, image_size, size_factor))
+def _kto_row_is_vision(row, image_size, size_factor=None, clip_frames=None):
+    return "image" in row or "images" in row or bool(_kto_row_images(row, image_size, size_factor, clip_frames))
 
 
 def _encode_vision_kto_row(processor, row, *, extracted, image_size, image_reader):
     """Mirrors TRL's vision KTO collator: the prompt goes through the processor with its images and the completion as plain text, neither adding special tokens."""
     tokenizer = _get_processor_tokenizer(processor)
     row = _with_trl_image_parts(row)
-    images = _vision_prompt_images(row, image_size, _vlm_size_factor(processor))
+    images = _vision_prompt_images(row, image_size, _vlm_size_factor(processor), _vlm_clip_frames(processor))
     prompt_text, (full_text,) = _render_completions(
         processor, row, ("completion",), extracted=extracted, is_vlm=True, trl_vision=True,
     )
@@ -1938,7 +1945,10 @@ def create_kto_batch_plan(
         tokenizer = _get_processor_tokenizer(processor)
         image_reader = _dataset_image_reader(
             *(images_from or (dataset, formatting_func)),
-            partial(_kto_row_images, image_size=image_size, size_factor=_vlm_size_factor(processor)),
+            partial(
+                _kto_row_images, image_size=image_size, size_factor=_vlm_size_factor(processor),
+                clip_frames=_vlm_clip_frames(processor),
+            ),
         )
     bos_id = getattr(tokenizer, "bos_token_id", None)
     bos_id = None if bos_id is None else int(bos_id)
@@ -2376,7 +2386,7 @@ class ReferencePolicy:
     @property
     def state(self):
         """What a compiled step captures to read the reference afresh each call."""
-        return self.values if self.model is None else self.model.state
+        return self.values if self.model is None else live_state(self.model)
 
     @contextmanager
     def activate(self, model):
@@ -2528,6 +2538,14 @@ def _preference_hidden(model, batch):
 _SHARED_PROMPT_MODEL_TYPES = ("llama", "qwen2", "qwen3")
 # mlx-vlm stacks whose caches it covers: qwen3_5's linear-attention state, gemma4's windows and shared K/V.
 _SHARED_PROMPT_VLM_MODEL_TYPES = ("qwen3_5", "gemma4")
+
+
+def shared_prompt_rung(tokens):
+    """The most leading tokens to share out of `tokens`: a multiple of 32, from 128 on one of four lengths per doubling,
+    so that prompts of every length up to 8192 tokens add at most 28 compiled shapes per width."""
+    tokens = max(tokens, 0)
+    step = 1 << max(tokens.bit_length() - 3, 5)
+    return tokens // step * step
 
 
 def _warn_shared_prompt(message):

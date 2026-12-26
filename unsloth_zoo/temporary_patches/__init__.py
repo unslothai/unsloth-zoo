@@ -82,6 +82,7 @@ from .flex_attention_bwd import *
 from .inductor_stride_guard import *
 from .grouped_mm_fallback_backward import *
 from .inductor_nonowning_inplace import *
+from unsloth_zoo.inductor_thread_compile import patch_inductor_threaded_kernels
 from .remote_code_vlm import *
 from .vl_video_rope_index import *
 # Eager fallback for backward in checkpointing; imported by name as utils exports extra names.
@@ -91,3 +92,6 @@ from .utils import (
     apply_pending_eager_fallbacks,
 )
 from .datasets_folder_metadata import *
+from .datasets_same_rows import *
+from .datasets_batched_tokenize import *
+from .datasets_token_columns import *

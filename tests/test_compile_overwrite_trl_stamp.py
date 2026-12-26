@@ -92,19 +92,19 @@ def test_an_unchanged_stamp_still_leaves_a_hand_edited_cache_alone(tmp_path, mon
     assert marker in path.read_text()
 
 
-def test_the_warning_names_the_library_that_moved(tmp_path, monkeypatch, caplog):
+def test_the_warning_names_the_library_that_moved(tmp_path, monkeypatch):
     """Silently recompiling would leave the user guessing why their edit went."""
     path = _emit(tmp_path, monkeypatch, overwrite=True)
     stale_trl = _stamp_lines(path)[3]
     _rewrite_trl_stamp(path, "0.0.1-stale")
 
     monkeypatch.setenv("UNSLOTH_COMPILE_OVERWRITE", "0")
-    # warning_once dedupes process wide, so clear whatever it remembers.
-    getattr(compiler.logger.warning_once, "cache_clear", lambda: None)()
-    with caplog.at_level("WARNING", logger="unsloth_zoo.log"):
-        _emit(tmp_path, monkeypatch, overwrite=False)
+    # Not caplog: what caplog sees depends on process-wide logging state and earlier warnings.
+    seen = []
+    monkeypatch.setattr(compiler.logger, "warning_once", lambda message, *args: seen.append(message), raising=False)
+    _emit(tmp_path, monkeypatch, overwrite=False)
 
-    assert f"trl 0.0.1-stale -> {stale_trl}" in caplog.text
+    assert len(seen) == 1 and f"trl 0.0.1-stale -> {stale_trl}" in seen[0], seen
 
 
 def test_a_default_overwrite_caller_is_invalidated_too(tmp_path, monkeypatch):

@@ -833,7 +833,10 @@ _PACKED_EXPERT_KEY = re.compile(
     r"^(?P<prefix>.+)\.experts\.(?P<idx>\d+)\.(?P<proj>[A-Za-z0-9_]+)\."
     r"(?P<suffix>weight_packed|weight_scale_2|weight_scale|weight_global_scale|weight)$"
 )
-_SAFETENSORS_BYTES = {"U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F16": 2, "BF16": 2, "F32": 4, "I32": 4, "I64": 8}
+_SAFETENSORS_BYTES = {
+    "U8": 1, "I8": 1, "BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1, "F16": 2, "BF16": 2, "I16": 2, "U16": 2,
+    "F32": 4, "I32": 4, "U32": 4, "F64": 8, "I64": 8, "U64": 8,
+}
 
 
 def _packed_stack_bytes(model: nn.Module) -> dict[str, tuple[int, int]]:
@@ -2934,6 +2937,10 @@ def _uncounted_embedding_bytes(model: nn.Module, hf_quantizer: Any, sizes: Mappi
         return 0
 
 
+# training_step_bytes came out up to 14% above a measured step; unsloth refuses a trainer's batch at the same share.
+_STEP_SURELY_TAKES = 0.85
+
+
 def plan_block_swap(
     model_name_or_path: str | None = None,
     *,
@@ -2983,7 +2990,7 @@ def plan_block_swap(
     """
     from .block_swap import (
         find_decoder_layers, estimate_training_reserve_bytes, lora_param_count, _pool_bytes, _layer_signature,
-        extra_input_embeddings, swap_indices, tables_load_straight_to_host, remember_small_logits,
+        extra_input_embeddings, swap_indices, tables_load_straight_to_host, remember_small_logits, training_step_bytes,
     )
 
     config = None
@@ -3042,7 +3049,8 @@ def plan_block_swap(
     dense_reserve = small_reserve = None
     small_logits = False
     expert_reserves = []
-    if reserve_bytes is None:
+    estimated = reserve_bytes is None
+    if estimated:
         lora_params = lora_param_count(layers, lora_rank)
         reserve_bytes, small_reserve = (estimate_training_reserve_bytes(
             config, seq_len, batch_size, extra_bytes = _lora_training_bytes(lora_params), device = devices[0],
@@ -3213,6 +3221,38 @@ def plan_block_swap(
         except DeviceMapInfeasible as error:
             return 0, None, error
 
+    def tight(error):
+        # The reserve estimate runs high: refuse only a step that surely does not fit.
+        nonlocal use_embedding, reserve_bytes
+        # A dense model was already planned with the smaller logits charge.
+        if (not estimated or dense_reserve is None or len(devices) != 1 or L < 2
+                or os.environ.get("UNSLOTH_OFFLOAD_AUTO_TIGHT", "1").strip().lower() in ("0", "false", "no", "off")):
+            raise error
+        use_embedding = bool(embedding or streamed)
+        out = swapped(L - 1)
+        pool = _pool_bytes(out, prefetch_depth, [layer_sigs[i] for i in swap_indices(L, L - 1, placement)])
+        resident = total - sum(out) - (streamed if use_embedding else 0)
+        off = embedding if use_embedding else 0
+        left = budgets[devices[0]] - (resident - off + pool)
+        try:
+            step = training_step_bytes(
+                config, seq_len, batch_size, device = devices[0],
+                extra_bytes = _lora_training_bytes(dense_params),
+                logit_rows = 2048,   # also the room expert stacks are decoded in
+            )
+        except Exception:
+            raise error
+        if (left < _STEP_SURELY_TAKES * step or over_host(L - 1)
+                or resident + max(pool, largest_table if use_embedding else 0) > budgets[devices[0]]):
+            raise error
+        notes.append(
+            f"a training step of {seq_len * batch_size} tokens may take up to {reserve_bytes / _GiB:.2f} GiB, and "
+            f"{left / _GiB:.2f} GiB stays free with {L - 1} of {L} decoder layers in host RAM: lower max_seq_length "
+            "or the batch size if training runs out of memory"
+        )
+        reserve_bytes = left
+        return L - 1, None
+
     n, plan, full_error = attempt()
     if (full_error is not None or over_host(n)) and small_reserve is not None and small_reserve < reserve_bytes:
         # Any other load keeps the full charge: larger batches rely on that room.
@@ -3274,9 +3314,12 @@ def plan_block_swap(
                 else ""
             )
         )
-        n, plan = capped_search()
+        try:
+            n, plan = capped_search()
+        except DeviceMapInfeasible as error:
+            n, plan = tight(error)
     elif full_error is not None:
-        raise full_error
+        n, plan = tight(full_error)
     if over_host(n):
         moved = f"{n} of {L} decoder layers" + (" and the input embedding" if use_embedding else "")
         raise DeviceMapInfeasible(

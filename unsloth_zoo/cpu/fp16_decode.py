@@ -226,8 +226,11 @@ def _packable(weight):
     return True
 
 
-def _prepare(model):
-    """Packs for every eligible module (built in parallel where missing or stale), or None when they do not fit."""
+def _prepare(model, partial = False):
+    from .runtime import kept_beside_steps, ram_is_short, room_for_copies
+    if ram_is_short():
+        release_fp16_decode(model)
+    kept_beside_steps.shrink(list(model.modules()), _drop)
     stale, ready = [], []
     for module, is_head, owner in _candidates(model):
         key = _key(module, owner)
@@ -236,16 +239,16 @@ def _prepare(model):
             if cached[1] is not None:  # None: checked before and not packable (fp32 values, out of range)
                 ready.append((module, owner, key, cached[1]))
             continue
-        if cached is not None:  # the weight changed (merged, reloaded, edited in place): pack it again
-            del _PACKS[module]
+        kept_beside_steps.changed(-_drop(module))  # the weight changed (merged, reloaded, edited in place): pack it again
         stale.append((module, is_head, key, owner))
     if stale:
         # RAM first: before any check or pack allocates, for every weight that would need one.
-        from .runtime import _local_world_size, available_ram
-        extra = 2 * sum(module.weight.numel() for module, _, _, _ in stale)
-        available = available_ram()
-        # Every training process on this host reads the same free RAM and builds its own packs.
-        if available is None or extra * _local_world_size() > _RAM_SHARE * available:
+        held = 2 * sum(module.weight.numel() for module, *_ in ready)
+        stale.sort(key = lambda entry: entry[1])  # the output layer last: it saves the least per byte
+        fitting = kept_beside_steps.fitting([(entry[0], 2 * entry[0].weight.numel()) for entry in stale], held,
+                                            lambda temporary: room_for_copies(_RAM_SHARE, held, temporary = temporary), partial)
+        stale = [entry for entry in stale if entry[0] in fitting]
+        if not stale:
             return ready or None
     todo = []
     for entry in stale:
@@ -253,6 +256,7 @@ def _prepare(model):
             todo.append(entry)
         else:
             _PACKS[entry[0]] = (entry[2], None)  # checked once while the weight is unchanged
+            kept_beside_steps.changed(-2 * entry[0].weight.numel())
     if todo:
         jobs = []
         for module, is_head, _, _ in todo:
@@ -323,41 +327,46 @@ def _decode_forward(module, owner, key, parts, forward):
     return wrapped
 
 
+def _drop(module):
+    """The bytes that are free then."""
+    entry = _PACKS.pop(module, None)
+    return 0 if entry is None or entry[1] is None else 2 * module.weight.numel()
+
+
 def release_fp16_decode(model):
     """Drops the packs of ``model``'s modules (for_inference: eval-mode generate never reads them)."""
-    dropped = 0
-    for module in model.modules() if isinstance(model, torch.nn.Module) else ():
-        if _PACKS.pop(module, None) is not None:
-            dropped += 1
-    return dropped
+    from .runtime import kept_beside_steps
+    if isinstance(model, torch.nn.Module):
+        kept_beside_steps.changed(-sum(map(_drop, model.modules())))
 
 
 class fp16_decode:
     """Context manager: inside, eligible modules of ``model`` answer no-grad calls of at most _MAX_ROWS rows from
     their fp16 packs; on exit each module's own forward is back. ``active`` is False when nothing was packed."""
 
-    def __init__(self, model):
-        self.model = model
+    def __init__(self, model, partial = False):
+        self.model, self.partial = model, partial
         self.active = False
         self._patched = []
 
     def __enter__(self):
         try:
-            ready = _prepare(self.model) if fp16_decode_wanted(self.model) else None
+            ready = _prepare(self.model, self.partial) if fp16_decode_wanted(self.model) else None
         except Exception:
             ready = None
-        for module, owner, key, parts in ready or ():
-            own = module.__dict__.get("forward", None)
-            module.forward = _decode_forward(module, owner, key, parts, module.forward)
-            self._patched.append((module, own))
-        self.active = bool(self._patched)
+        from .runtime import WRAP_LOCK
+        with WRAP_LOCK:
+            for module, owner, key, parts in ready or ():
+                if "forward" not in module.__dict__:  # else another thread has wrapped it
+                    module.forward = _decode_forward(module, owner, key, parts, module.forward)
+                    self._patched.append(module)
+        self.active = bool(ready)  # also on another thread's wrappers: the fp32 copy would change weights it reads
         return self
 
     def __exit__(self, *exc):
-        for module, own in self._patched:
-            if own is None:
+        from .runtime import WRAP_LOCK
+        with WRAP_LOCK:
+            for module in self._patched:  # _candidates leaves modules with an instance forward out
                 module.__dict__.pop("forward", None)
-            else:
-                module.forward = own
         self._patched = []
         return False

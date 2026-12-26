@@ -212,9 +212,10 @@ def test_disabled_adapter_unmerged_mid_rollout_uses_the_unmerged_weight(no_bf16)
 @needs_fbgemm
 def test_rollout_without_packs_keeps_the_fp32_copy(no_bf16, monkeypatch):
     """No packs (RAM short for them): a wide rollout on an AVX2 host still decodes through the fp32 copy."""
+    monkeypatch.setenv("UNSLOTH_CPU_ONEDNN_DECODE", "0")
     from unsloth_zoo.cpu import loader
     model = _tiny_llama()
-    monkeypatch.setattr(no_bf16, "_prepare", lambda model: None)
+    monkeypatch.setattr(no_bf16, "_prepare", lambda model, partial: None)
     monkeypatch.setattr(loader, "_fp32_rollout_fits", lambda model, rows = None, new_tokens = None: True)
     seen = []
     stored = [m for m in model.modules() if type(m).__name__ == "Bf16StoredLinear"]
@@ -231,6 +232,7 @@ def test_rollout_without_packs_keeps_the_fp32_copy(no_bf16, monkeypatch):
 @needs_fbgemm
 def test_rollout_wider_than_the_pack_limit_keeps_the_fp32_copy(no_bf16, monkeypatch):
     """More rows per decoded token than the packs serve: no packs, the fp32 copy (AVX2 hosts) as before."""
+    monkeypatch.setenv("UNSLOTH_CPU_ONEDNN_DECODE", "0")
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(no_bf16, "_MAX_ROWS", 4)
     monkeypatch.setattr(loader, "_fp32_rollout_fits", lambda model, rows = None, new_tokens = None: rows == 8)
@@ -397,10 +399,11 @@ def test_ram_check_counts_every_local_rank(no_bf16, monkeypatch):
     from unsloth_zoo.cpu import runtime
     model = _tiny_llama()
     need = 2 * sum(m.weight.numel() for m, _, _ in no_bf16._candidates(model))
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     monkeypatch.setattr(runtime, "available_ram", lambda: int(need / no_bf16._RAM_SHARE) + 1)
     monkeypatch.setattr(runtime, "_local_world_size", lambda: 2)
     _generate(model)
-    assert not _packed(model)
+    assert 0 < 2 * sum(m.weight.numel() for m in _packed(model)) <= need // 2 + 1
     monkeypatch.setattr(runtime, "_local_world_size", lambda: 1)
     _generate(model)
     assert len(_packed(model)) == 15
@@ -463,3 +466,27 @@ def test_gate(monkeypatch, env, machine, bf16, available, expected):
     model = torch.nn.Linear(4, 4).train()
     assert fp16_decode.fp16_decode_wanted(model) is expected
     assert fp16_decode.fp16_decode_wanted(model.eval()) is False
+
+
+def test_packs_of_changed_weights_take_the_room_of_the_old_ones(no_bf16, monkeypatch):
+    from unsloth_zoo.cpu import runtime
+    model, kept = _tiny_llama(), runtime._KeptBesideSteps()
+    monkeypatch.setattr(runtime, "kept_beside_steps", kept)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    kept.reset(training = True)
+    kept.note(runtime._step_leaves() + 2 * sum(m.weight.numel() for m, _, _ in no_bf16._candidates(model)))
+    for _ in range(3):
+        assert len(no_bf16._prepare(model)) == 15 and kept.low == runtime._step_leaves() and not kept.as_before
+        for module, entry in no_bf16._PACKS.items():
+            no_bf16._PACKS[module] = (None, entry[1])
+
+
+def test_weights_that_fp16_cannot_hold_take_no_room(no_bf16, monkeypatch):
+    from unsloth_zoo.cpu import runtime
+    model, kept = _tiny_llama(bf16_stored = False), runtime._KeptBesideSteps()
+    monkeypatch.setattr(runtime, "kept_beside_steps", kept)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    monkeypatch.setattr(no_bf16, "_packable", lambda weight: False)
+    kept.reset(training = True)
+    kept.note(low := runtime._step_leaves() + 2 * sum(m.weight.numel() for m, _, _ in no_bf16._candidates(model)))
+    assert not no_bf16._prepare(model) and no_bf16._PACKS and kept.low == low

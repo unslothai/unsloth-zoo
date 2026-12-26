@@ -221,6 +221,30 @@ def _disk():
     return _DISK[0]
 
 
+class _PlainCopies:
+    """Stands in when host_copy cannot be imported (this file loaded on its own)."""
+    fast_copies_to_ram = nullcontext
+
+    @staticmethod
+    def to_ram(t, out = None):
+        return t.to("cpu") if out is None else out.copy_(t)
+
+
+_COPIES = []
+
+
+def _copies():
+    if not _COPIES:
+        mod = None
+        if __package__ == "unsloth_zoo":
+            try:
+                from unsloth_zoo import host_copy as mod
+            except Exception:
+                pass
+        _COPIES.append(mod if mod is not None else _PlainCopies)
+    return _COPIES[0]
+
+
 def _consume_cuda_error():
     """Clear this thread's pending CUDA / HIP error (block_swap_disk.consume_cuda_error). Never raises."""
     fn = getattr(_disk(), "consume_cuda_error", None)
@@ -240,7 +264,8 @@ def _has_disk_ref(p):
 
 
 def _host_copy(t):
-    return t.detach().to("cpu", copy = True).contiguous()
+    t = t.detach()
+    return (_copies().to_ram(t) if t.device.type == "cuda" else t.to("cpu", copy = True)).contiguous()
 
 
 def _pow2_ceil(n):
@@ -759,6 +784,7 @@ def _creditable_host_storages(swapped, layers, owner):
     else:
         everything = (q for layer in layers for q in itertools.chain(layer.parameters(), layer.buffers()))
     for q in everything:
+        q = _held(q)
         if q.device.type == "cpu" and id(q) not in swapped_ids:
             ptr = q.data.untyped_storage().data_ptr()
             if ptr in users:
@@ -941,13 +967,53 @@ def _place_buffers(layer, device):
                 module._buffers[name] = _moved(b, device)
 
 
+def _held(p):
+    """The tensor that owns p's bytes on this rank: the local shard of a DTensor (tensor parallel), else p itself."""
+    local = getattr(p, "_local_tensor", None)
+    return p if local is None else local
+
+
+def _as_held(p, value):
+    """`value`, a host copy of _held(p), as the kind of tensor p is: a DTensor's shard goes back into a DTensor."""
+    if _held(p) is p:
+        return value
+    return type(p)(value, p._spec, requires_grad = False)
+
+
+class _KeepShards:
+    """module._apply for a module with swapped DTensor shards: `.to(device)` gives a DTensor a new local tensor, which
+    the swap engine does not know. The old one goes back, so a move leaves swapped shards alone, as it does plain weights."""
+
+    def __init__(self, module, names):
+        self.module, self.names = module, names
+        module.__dict__["_apply"] = self
+
+    def __call__(self, fn, *args, **kwargs):
+        held = {n: _held(p) for n in self.names if (p := self.module._parameters.get(n)) is not None}
+        ids = {id(self.module._parameters[n]) for n in held}
+
+        def keep(t):
+            return _as_held(t, _held(t)) if id(t) in ids else fn(t)   # dtype and device metadata follow the shard
+
+        out = type(self.module)._apply(self.module, keep, *args, **kwargs)
+        for n, local in held.items():
+            p = self.module._parameters[n]
+            if _held(p) is not p:
+                p._local_tensor = local
+        return out
+
+    def remove(self):
+        if self.module.__dict__.get("_apply") is self:
+            del self.module.__dict__["_apply"]
+
+
 def _swappable(module):
     kept = {id(p) for m in module.modules() if getattr(m, "_unsloth_host_kept", False) for p in m.parameters()}
     out = []
     for name, p in module.named_parameters(recurse = True):
         if p.requires_grad or "lora_" in name or id(p) in kept:
             continue
-        out.append((name, p))
+        out.append((name, _held(p)))
     return out
 
 
@@ -992,6 +1058,11 @@ def _own_slot_weights(b):
     b.slot = None
 
 
+def _card(d):
+    d = torch.device(d)
+    return torch.device(d.type, torch.cuda.current_device()) if d.type == "cuda" and d.index is None else d
+
+
 class _GraphUse:
     # entered: a backward reached this call's output (else the input-grad hook is a partial backward).
     __slots__ = ("__weakref__", "entered")
@@ -1022,8 +1093,8 @@ class _Block:
             self.params.append(p)
             self.devices.append(device if p.data.device.type in ("cpu", "meta") else p.data.device)
         self.index = index
-        self.where = [(m, name, index[id(p)]) for m in layer.modules() for name, p in m._parameters.items()
-                      if p is not None and id(p) in index]
+        self.where = [(m, name, index[id(_held(p))]) for m in layer.modules() for name, p in m._parameters.items()
+                      if p is not None and id(_held(p)) in index]
         refs = [_disk().disk_ref(p) if getattr(p, "_unsloth_disk", None) is not None else None for p in self.params]
         # Small 1-D weights (norms, biases) go last, in every block alike so identical layers share one slot
         # signature: a layer spilled at load kept them in RAM (refs None), and they fill the tail its spill reserved.
@@ -1226,7 +1297,7 @@ class _Block:
         with torch.no_grad():
             for p, d, off in zip(self.params, self.devices, self.layout):
                 view = regions[d][off:off + p.data.nbytes].view(p.dtype).view(p.shape)
-                view.copy_(p.data)
+                _copies().to_ram(p.data, view)
                 self.host.append(view)
 
     def compressible(self):
@@ -1648,7 +1719,7 @@ def offload_active():
 
 
 def _swapped_blocks_of(params):
-    ids = {id(p) for p in params}
+    ids = {id(_held(p)) for p in params}
     if not ids:
         return []
     return [(sw, b) for sw in list(_LIVE_SWAPS) for b in list(sw.blocks) if any(id(p) in ids for p in b.params)]
@@ -1839,6 +1910,8 @@ class BlockSwap:
     _disk_seen = {}
     _disk_decoders = {}
     _owner = None
+    _experts = None
+    _experts_declined = False
     _ckpt_index = None
 
     def __init__(self, layers, n, prefetch_depth = 2, device = None, placement = "tail", model = None):
@@ -1878,6 +1951,11 @@ class BlockSwap:
             _begin_host_session()
             _end_host_session()
             return
+        try:
+            from .kept_outputs import layers_offloaded
+            layers_offloaded()
+        except ImportError:   # this file loaded on its own
+            pass
         swapped = [layers[i] for i in self.indices]
         # A param shared by two layers stays on the card: evicting it under one empties it for the other.
         owners = {}
@@ -2075,7 +2153,7 @@ class BlockSwap:
         self.layer_device = next(iter(homes)) if len(homes) == 1 else None
         for layer, b in zip(swapped, self.blocks):
             for name, p in layer.named_parameters():
-                if (p.device.type == "cpu") and (p.requires_grad or "lora_" in name or id(p) in shared):
+                if (p.device.type == "cpu") and (p.requires_grad or "lora_" in name or id(_held(p)) in shared):
                     p.data = p.data.to(self.device)
             # The block's home, not self.device: _move sends a block on another card its inputs there.
             _place_buffers(layer, torch.device(b.home) if b.home is not None else self.device)
@@ -2105,7 +2183,8 @@ class BlockSwap:
                     self.blocks[k].tier = self._disk_tier
                 if self._prespilled and getattr(self, "_host_own", None) is not None:
                     _publish_host_pending(self._host_walk.pending(-1))
-            self._pack()
+            with _copies().fast_copies_to_ram():
+                self._pack()
             if self._disk_tier is not None and not self._compress and _discrete_host():
                 self._recover_disk_layers()
             # After packing freed the originals, so setup never holds both on the card.
@@ -2205,6 +2284,39 @@ class BlockSwap:
         keys = [_pool_key(b) for b in self.blocks]
         for key in set(keys):
             self.free[key] = [self._new_slot(key) for _ in range(min(self.depth + 1, keys.count(key)))]
+
+    def pause(self):
+        """Between steps only. False, changing nothing, unless every layer is a plain host copy."""
+        if not self.can_extend():
+            return False
+        self.unlift()
+        self._sync_copies()
+        for b in self.blocks:
+            b.evict()
+        self._remove_hooks()
+        self.free, self._slab_views = {}, {}
+        return True
+
+    def resume(self, layers):
+        """After pause(), with the swapped weights back in `layers`."""
+        self._install_hooks(layers)
+        self._refill_pool()
+
+    def host_weights(self):
+        return [(m, name, b.params[k], b.host[k]) for b in self.blocks for m, name, k in b.where]
+
+    def discard(self):
+        """remove() for weights that go away with the swap: nothing is copied back to the card."""
+        self._sync_copies()
+        experts = self.__dict__.pop("_experts", None)
+        self.__dict__.pop("_lifted", None)
+        for b in self.blocks:
+            for t, e in zip(b.params, b.empties):
+                t.data = e
+        if experts is not None:
+            experts.close()
+        self.blocks = []
+        self.remove()
 
     def can_extend(self):
         """Every swapped layer is a plain copy in host RAM (no disk tier, no encoded or card-resident copy)."""
@@ -2842,21 +2954,28 @@ class BlockSwap:
         self._host_vram_promoted_bytes = max(0, getattr(self, "_host_vram_promoted_bytes", 0) - nbytes)
         return moved, nbytes
 
+    def _can_lift(self, disk = False):
+        """Every swapped layer is a plain copy in host RAM, in card memory or (`disk`) on disk, each on one card, and none
+        is in use."""
+        if not self.blocks or self.lifted or self._experts is not None or self.__dict__.get("_held") or os.environ.get(
+                "UNSLOTH_OFFLOAD_HOST_TO_VRAM", "1").strip().lower() in ("0", "false", "no", "off"):
+            return False
+        if getattr(self, "_disk_tier", None) is not None:
+            if not disk:
+                return False
+            self._disk_tier.drain()
+
+        def plain(b):
+            if b.disk_state or b.pending or b.compressed() or len(b.sizes) != 1 or _card(b.home).type != "cuda":
+                return False
+            return disk if b.disk is not None else len(b.host_buf) == 1 and len(b.host) == len(b.params)
+        return all(plain(b) for b in self.blocks)
+
     def lift(self, budgets):
         """Keep every swapped layer in card memory until unlift() (`budgets`: card -> bytes beside the slot pool, may
         be negative). All or nothing: (0, 0) when a layer is not a plain host RAM copy or they do not all fit."""
-        if not self.blocks or self.lifted or os.environ.get("UNSLOTH_OFFLOAD_HOST_TO_VRAM", "1").strip().lower() in (
-                "0", "false", "no", "off"):
-            return 0, 0
-
-        def card(d):
-            d = torch.device(d)
-            return torch.device(d.type, torch.cuda.current_device()) if d.type == "cuda" and d.index is None else d
-
-        if (getattr(self, "_disk_tier", None) is not None or self.__dict__.get("_held")
-                or any(b.disk is not None or b.disk_state or b.pending or b.compressed() or len(b.sizes) != 1
-                       or len(b.host_buf) != 1 or len(b.host) != len(b.params) or card(b.home).type != "cuda"
-                       for b in self.blocks)):
+        card = _card
+        if not self._can_lift():
             return 0, 0
         need, room = {}, {}
         for b in self.blocks:
@@ -2910,13 +3029,61 @@ class BlockSwap:
 
     def unlift(self):
         """Back to layers streamed from host RAM; the frozen host copies never left, so nothing is copied."""
-        if not self.__dict__.pop("_lifted", False):
+        experts = self.__dict__.pop("_experts", None)
+        if not self.__dict__.pop("_lifted", False) and experts is None:
             return 0
         for dev in self.streams:
             torch.cuda.synchronize(dev)
         for b in self.blocks:
             b.evict()
+        if experts is not None:
+            experts.close()
+            torch.cuda.empty_cache()   # its cache took all the free memory, in blocks no training step asks for
         self._refill_pool()
+        return len(self.blocks)
+
+    def lift_experts(self, budgets):
+        """For one generate: every swapped layer's weights but its expert stacks move to the card, and each forward
+        reads only the routed experts, from a cache in the rest of `budgets` (as in `lift`) or from where
+        the layer is stored. A layer without such stacks moves whole. The number of layers; 0 when none has any, one is stored
+        encoded, there is no room, or this model runs its experts past their module. unlift() undoes it."""
+        if self._experts_declined or not self._can_lift(disk = True) or any(b.in_vram() for b in self.blocks):
+            return 0
+        from .offloaded_experts import OffloadedExperts, expert_stacks, plan_scratch
+        stacks = [expert_stacks(b) for b in self.blocks]
+        if not any(stacks):
+            return 0
+        room = {}
+        for d, n in (*budgets.items(), *self._pool_sizes()):
+            room[_card(d)] = room.get(_card(d), 0) + int(n)
+        room = {b.home: room.get(_card(b.home), 0) for b in self.blocks}
+        if plan_scratch(self.blocks, stacks, room) is None:
+            return 0   # before the slots are given up: every GRPO rollout asks again
+        for dev in self.streams:
+            torch.cuda.synchronize(dev)
+        self._harvest()
+        for b in self.blocks:
+            b.evict()
+        self.free, self._slab_views = {}, {}
+        experts = None
+        try:
+            with _no_inference_mode():
+                experts = OffloadedExperts(self.blocks, room, stacks)
+            for dev in self.streams:
+                torch.cuda.synchronize(dev)
+        except (torch.cuda.OutOfMemoryError, MemoryError):
+            pass
+        finally:
+            if experts is None:
+                torch.cuda.empty_cache()
+                self._refill_pool()
+        if experts is None:
+            return 0
+        for b, views in zip(self.blocks, experts.views):
+            for p, t in zip(b.params, views):
+                p.data = t
+            b.resident = True
+        self._experts = experts
         return len(self.blocks)
 
     def _pool_sizes(self):
@@ -3156,16 +3323,17 @@ class BlockSwap:
         if not where:
             return
         for module, name, k in where:
-            cur = module._parameters.get(name)
+            whole = module._parameters.get(name)
             old = b.params[k]
+            cur = whole if whole is None or whole is old else _held(whole)
             if cur is None or cur is old:
                 continue
             shape, dt = torch.Size(b.sig[k][0]), b.sig[k][1]
             li = self.indices[self.blocks.index(b)] if b in self.blocks else "?"
-            if cur.requires_grad or cur.shape != shape or cur.dtype != dt or cur.device.type == "meta":
+            if whole.requires_grad or cur.shape != shape or cur.dtype != dt or cur.device.type == "meta":
                 raise ValueError(
                     f"Unsloth: offload_layers swaps {name} of layer {li} to host memory, but it was replaced "
-                    f"by a {'trainable ' if cur.requires_grad else ''}{tuple(cur.shape)} {cur.dtype} weight on "
+                    f"by a {'trainable ' if whole.requires_grad else ''}{tuple(cur.shape)} {cur.dtype} weight on "
                     f"{cur.device} (was {tuple(shape)} {dt}). Replace swapped weights only in place, with the same "
                     "shape and dtype, or turn offload_layers off for this model.")
             # A raw layer on its card (promote_host_to_vram) takes the value like a host RAM one; a reversible disk
@@ -3193,8 +3361,8 @@ class BlockSwap:
                 elif not b.resident:
                     cur.data = b.empties[k]
             for m, n, j in where:
-                if j == k and m._parameters.get(n) is old:
-                    m._parameters[n] = cur
+                if j == k and _held(m._parameters.get(n)) is old:
+                    m._parameters[n] = whole
             del b.index[id(old)]
             b.index[id(cur)] = k
             b.params[k] = cur
@@ -3398,6 +3566,8 @@ class BlockSwap:
 
     def _pre(self, i):
         def hook(module, args, kwargs):
+            if self._experts is not None and module.training:
+                self.unlift()   # a checkpointed training forward runs without gradients first
             if _checkpoints_in_forward(module) and self._wrap_checkpoint(module, i):
                 # The swap runs inside the checkpointed function (_wrap_checkpoint); here only the device move.
                 return self._move(i, args, kwargs)
@@ -3440,8 +3610,14 @@ class BlockSwap:
 
     @_opaque
     def _enter(self, i, args, kwargs):
-        if self.lifted:
-            return self._move(i, args, kwargs)
+        if self._experts is not None and torch.is_grad_enabled():
+            self.unlift()   # a backward reads the weights again, after other layers used the shared stack
+        if self.lifted or self._experts is not None:
+            moved = self._move(i, args, kwargs)
+            if self._experts is not None:
+                a, k = (args, kwargs) if moved is None else moved
+                self._experts.enter(i, next((t for t in a if isinstance(t, torch.Tensor)), k.get("hidden_states")))
+            return moved
         b = self.blocks[i]
         self.current = self.indices[i]
         tier = getattr(self, "_disk_tier", None)
@@ -3520,7 +3696,14 @@ class BlockSwap:
 
     @_opaque
     def _leave(self, i, module, output):
-        if self.lifted:
+        if self.lifted or self._experts is not None:
+            if self._experts is not None and not self._experts.served(i):
+                # The layer reached its experts past their module: this output is wrong, whole layers serve it instead.
+                self._experts_declined = True
+                error = RuntimeError("Unsloth: a layer read its offloaded experts without asking for them. Set "
+                                     "UNSLOTH_DECODE_EXPERT_CACHE=0 to stream whole layers instead.")
+                error._unsloth_needs_whole_layers = True
+                raise error
             return output
         b = self.blocks[i]
         use = self.__dict__.get("_open_use", {}).pop(i, None) if self._input_hooked[i] else None
@@ -3669,8 +3852,12 @@ class BlockSwap:
     def _hook_state(self, i, layer):
         self.handles.append(layer._register_state_dict_hook(self._state_dict(i)))
         for m in layer.modules():
-            if any(p is not None and id(p) in self.blocks[i].index for p in m._parameters.values()):
+            if any(p is not None and id(_held(p)) in self.blocks[i].index for p in m._parameters.values()):
                 self.handles.append(m._register_load_state_dict_pre_hook(self._load_state_dict(i), with_module = True))
+            shards = [n for n, p in m._parameters.items()
+                      if p is not None and _held(p) is not p and id(_held(p)) in self.blocks[i].index]
+            if shards:
+                self.handles.append(_KeepShards(m, shards))
 
     def _state_dict(self, i):
         def hook(module, state_dict, prefix, local_metadata):
@@ -3687,7 +3874,7 @@ class BlockSwap:
             def host_value(p, idx, packed):
                 nonlocal host
                 if use_placeholders and deferred is not None:
-                    stand_in = torch.empty(b.sig[idx][0], dtype = p.dtype, device = "meta")
+                    stand_in = torch.empty(b.sig[idx][0] if _held(p) is p else p.shape, dtype = p.dtype, device = "meta")
                     deferred[id(stand_in)] = (stand_in, b, p, packed)
                     return stand_in
                 if use_placeholders:
@@ -3698,20 +3885,20 @@ class BlockSwap:
                     if host is None:
                         host = b.host_views()
                     if not packed:
-                        return _own_storage(host[idx])
+                        return _as_held(p, _own_storage(host[idx]))
                     value = own.get(idx)
                     if value is None:
-                        value = own[idx] = _packed_value(p, _own_storage(host[idx]))
+                        value = own[idx] = _as_held(p, _packed_value(_held(p), _own_storage(host[idx])))
                     return value
 
             for name, p in module.named_parameters(remove_duplicate = False):
-                idx = b.index.get(id(p))
+                idx = b.index.get(id(_held(p)))
                 if idx is None:
                     continue
                 if prefix + name in state_dict:
                     state_dict[prefix + name] = host_value(p, idx, True)
                 else:
-                    renamed.append((p.data, p, idx))
+                    renamed.append((_held(p).data, p, idx))
             if not renamed:
                 return
             # A child's own state_dict hook ran first and saved p's data under another key (DeepSeek-V4.1's packed
@@ -3720,7 +3907,7 @@ class BlockSwap:
                 if not key.startswith(prefix) or not isinstance(v, torch.Tensor) or v.is_meta:
                     continue
                 for data, p, idx in renamed:
-                    if v.is_set_to(data):
+                    if _held(v).is_set_to(data):
                         state_dict[key] = host_value(p, idx, type(v) is type(p))
                         break
         return hook
@@ -3731,8 +3918,8 @@ class BlockSwap:
             if i >= len(self.blocks):
                 return
             b = self.blocks[i]
-            found = [(prefix + name, p, b.index[id(p)]) for name, p in module._parameters.items()
-                     if p is not None and id(p) in b.index and prefix + name in state_dict]
+            found = [(prefix + name, p, b.index[id(_held(p))]) for name, p in module._parameters.items()
+                     if p is not None and id(_held(p)) in b.index and prefix + name in state_dict]
             if not found:
                 return
             host = b.host if (b.disk is None and not b.compressed() and len(b.host) == len(b.params)) else None
@@ -3741,13 +3928,23 @@ class BlockSwap:
                 value = state_dict[key]
                 if not isinstance(value, torch.Tensor):
                     continue
+                whole, p = p, _held(p)
                 shape = torch.Size(b.sig[idx][0])
+                if p is not whole and _held(value) is not value:
+                    if value.shape != whole.shape:
+                        error_msgs.append(f"size mismatch for {key}: copying a param with shape {value.shape} from "
+                                          f"checkpoint, the shape in current model is {whole.shape}.")
+                        state_dict[key] = whole
+                        continue
+                    if value.placements != whole.placements:
+                        value = value.redistribute(placements = whole.placements)
+                value = _held(value)
                 # A packed stack's scales live on p, not in the host copy: checked here, set once the bytes are.
                 bad, companions = _companion_load(p, value, key) if value.shape == shape else (None, None)
                 if bad is not None:
                     # `p` so torch's own copy_ (laxer on scale dtype) cannot write a resident stack.
                     error_msgs.append(bad)
-                    state_dict[key] = p
+                    state_dict[key] = whole
                     continue
                 errors = len(error_msgs)
                 if value.shape != shape:
@@ -3776,12 +3973,16 @@ class BlockSwap:
                                            ", or set UNSLOTH_BLOCK_SWAP_COMPRESS=0 to keep host RAM layers raw") + ".")
                 if companions is not None and len(error_msgs) == errors:
                     companions()
-                state_dict[key] = p
+                state_dict[key] = whole
         return hook
 
     @_opaque
     def enter(self, idx):
         """Make layer `idx` resident for code that bypasses the forward hooks (fast decode)."""
+        if self._experts is not None:
+            # A decode loop of its own may run the experts past their module: it gets whole layers from here on.
+            self._experts_declined = True
+            self.unlift()
         i = -1 if self.lifted else self.pos.get(idx, -1)
         if 0 <= i < len(self.blocks):
             tier = getattr(self, "_disk_tier", None)
@@ -3813,7 +4014,7 @@ class BlockSwap:
         owner = self._owner() if getattr(self, "_owner", None) is not None else None
         if owner is not None and getattr(self, "_per_block_pack", False):
             owner.__dict__.pop("_unsloth_block_swap_per_block", None)
-        if self.__dict__.get("_lifted", False):
+        if self.__dict__.get("_lifted", False) or self.__dict__.get("_experts") is not None:
             BlockSwap.unlift(self)
         try:
             _LIVE_SWAPS.discard(self)
@@ -4505,19 +4706,25 @@ def _flash_backward_bytes_per_token(text, hidden):
 _MLP_BYTES_PER_TOKEN = 10
 _HIDDEN_BYTES_PER_TOKEN = 18
 _POST_NORM_BYTES_PER_TOKEN = 8
+# The MLP works on one residual stream. Qwen4-35B-A3B (4 streams) on an L4: the peak grows by 178 B/token/hidden over
+# 480 steps of 7,000 to 7,800 tokens. Rows past this length were measured higher (up to 235).
+_STREAM_WIDE_ROW_TOKENS = 16384
 _KNOWN_BATCH_FRAGMENTATION = 1 / 16
 _KNOWN_BATCH_SAFETY_BYTES = 128 << 20
 _KNOWN_BATCH_MARGIN_BYTES = 256 << 20
 
 
-def _known_batch_activations(text, tokens, hidden, flash_attention):
+def _known_batch_activations(text, tokens, hidden, flash_attention, seq_len = 0):
     wide = _config_get(text, "intermediate_size") or 0
     wide = max(int(w) for w in wide) if isinstance(wide, (list, tuple)) and wide else int(wide or 0)
     kind = str(_config_get(text, "model_type") or "")
-    per_token = _MLP_BYTES_PER_TOKEN * (wide or 4 * hidden) + _HIDDEN_BYTES_PER_TOKEN * hidden
+    mlp, streams = _MLP_BYTES_PER_TOKEN * (wide or 4 * hidden), residual_streams(text)
+    per_token = _HIDDEN_BYTES_PER_TOKEN * hidden
     if kind.startswith(("gemma2", "gemma3", "gemma4", "glm4")):
         per_token += _POST_NORM_BYTES_PER_TOKEN * hidden
-    per_token = max(per_token, _ACTIVATION_BYTES_PER_TOKEN_HIDDEN * hidden) * residual_streams(text)
+    if seq_len > _STREAM_WIDE_ROW_TOKENS:
+        mlp *= streams
+    per_token = max(mlp + per_token * streams, _ACTIVATION_BYTES_PER_TOKEN_HIDDEN * hidden * streams)
     if flash_attention:
         per_token += _flash_backward_bytes_per_token(text, hidden)
     if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1":
@@ -4539,7 +4746,7 @@ def training_step_bytes(config, seq_len, batch_size = 1, extra_bytes = 0, flash_
     if logit_rows is None:
         logit_rows = _fused_loss_rows(tokens, hidden, vocab) or 2048
     kernel, states = _linear_attention_bytes(text, seq_len, batch_size)
-    base = max(_known_batch_activations(text, tokens, hidden, flash_attention), min(tokens, logit_rows) * vocab * 4)
+    base = max(_known_batch_activations(text, tokens, hidden, flash_attention, int(seq_len)), min(tokens, logit_rows) * vocab * 4)
     base += int(extra_bytes) + states
     return int(base + base * _KNOWN_BATCH_FRAGMENTATION + _KNOWN_BATCH_SAFETY_BYTES + kernel)
 
@@ -5041,7 +5248,7 @@ def _spill_layer_weights(layer, shared_ids, need_bytes, index = None):
     with torch.no_grad():
         for p in layer.parameters():
             if id(p) not in spilled and p.device.type not in ("cpu", "meta"):
-                p.data = p.data.to("cpu")
+                p.data = _copies().to_ram(p.data)
     return off
 
 
@@ -5071,8 +5278,9 @@ def build_host_layers(make_layer, first_idx, count, tensors, device, compute_dty
     # Refuse before copying anything when the layers cannot fit in host RAM (sized on meta, no tensor read).
     _begin_host_session()
     try:
-        return _build_host_layers(make_layer, first_idx, count, tensors, device, compute_dtype, quantize_4bit,
-                                  skip_modules, prefix, bnb)
+        with _copies().fast_copies_to_ram():
+            return _build_host_layers(make_layer, first_idx, count, tensors, device, compute_dtype, quantize_4bit,
+                                      skip_modules, prefix, bnb)
     finally:
         _end_host_session()
 
@@ -5358,7 +5566,7 @@ class _HostLoad:
         with torch.no_grad():
             weight.requires_grad_(False)
             if weight.device.type != "cpu":
-                weight.data = weight.data.to("cpu")
+                weight.data = _copies().to_ram(weight.data)
         self.embeddings.append(module)
         self.embedding_bytes.append(weight.nbytes)
         if own is not None:
@@ -5402,7 +5610,7 @@ class _HostLoad:
                 if p.is_floating_point():
                     p.requires_grad_(False)
                 if p.device.type not in ("cpu", "meta"):
-                    p.data = p.data.to("cpu")
+                    p.data = _copies().to_ram(p.data)
         self.moved_storages.update(p.untyped_storage().data_ptr() for p in params
                                    if p.device.type != "meta" and id(p) in counted)
         self.done.add(i)
@@ -5529,6 +5737,13 @@ def _read_tables_on_host(state):
 
 @contextmanager
 def load_layers_to_host(n, placement = "spread", embeddings = False):
+    """Wrap `from_pretrained`: `_load_layers_to_host`, with the shared copy buffer for as long as the load runs."""
+    with _copies().fast_copies_to_ram(), _load_layers_to_host(n, placement, embeddings) as state:
+        yield state
+
+
+@contextmanager
+def _load_layers_to_host(n, placement, embeddings):
     """Wrap `from_pretrained`: each chosen layer moves to host RAM once its last (quantized) weight lands.
 
     Install `BlockSwap` on the yielded `.layers` / `.indices` afterwards; `embeddings` also streams

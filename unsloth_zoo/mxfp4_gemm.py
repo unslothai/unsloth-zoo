@@ -1191,9 +1191,17 @@ def _packed_default_max_rows(capability):
     return 32
 
 
-def packed_grouped_mm_max_rows(device = None):
+# Cards measured on their own, NVFP4 experts only (other sm_89 cards differ: the L4 gains nothing at 128 rows).
+# RTX 4090, LoRA steps of 8 Qwen4-35B-A3B layers: 28% less time at 32 rows per expert, 19% at 64, 10% at 128, 3% at
+# 256 (there with 1.1 GiB more peak memory, hence 192).
+# RTX 3090, the same experts alone (forward and input gradient): 7% less time at 64 rows, 14% at 96, 6% at 128, equal at
+# 160, 5% more at 192.
+_NVFP4_CARD_MAX_ROWS = {"NVIDIA GeForce RTX 4090": 192, "NVIDIA GeForce RTX 3090": 160}
+
+
+def packed_grouped_mm_max_rows(device = None, fmt = None):
     """Routed rows per expert below which the fused kernel runs under auto (UNSLOTH_PACKED_EXPERTS_FUSED_MAX_ROWS);
-    the per-architecture default is _packed_default_max_rows."""
+    the default is the card's own for NVFP4 (_NVFP4_CARD_MAX_ROWS), else its architecture's (_packed_default_max_rows)."""
     import os
     value = os.environ.get("UNSLOTH_PACKED_EXPERTS_FUSED_MAX_ROWS")
     if value is not None:
@@ -1206,9 +1214,13 @@ def packed_grouped_mm_max_rows(device = None):
         index = torch.device(device).index
     if index is None:
         index = torch.cuda.current_device()
-    rows = _PACKED_MAX_ROWS.get(index)
+    key = (index, fmt == "nvfp4")
+    rows = _PACKED_MAX_ROWS.get(key)
     if rows is None:
-        rows = _PACKED_MAX_ROWS[index] = _packed_default_max_rows(torch.cuda.get_device_capability(index))
+        rows = _packed_default_max_rows(torch.cuda.get_device_capability(index))
+        if fmt == "nvfp4":
+            rows = _NVFP4_CARD_MAX_ROWS.get(torch.cuda.get_device_name(index), rows)
+        _PACKED_MAX_ROWS[key] = rows
     return rows
 
 

@@ -142,6 +142,21 @@ jobs:
         # Real-runtime routed LoRA training and adapter lifecycle coverage.
         run: python -m pytest tests/test_mlx_switch_lora.py -v -rs
 
+      - name: tests/test_mlx_lean_lora.py
+        run: python -m pytest tests/test_mlx_lean_lora.py -v -rs
+
+      - name: tests/test_mlx_keep_layers.py
+        run: python -m pytest tests/test_mlx_keep_layers.py -v -rs
+
+      - name: tests/test_mlx_text_only_unread.py
+        run: python -m pytest tests/test_mlx_text_only_unread.py -v -rs
+
+      - name: tests/test_mlx_compile_reports.py
+        run: python -m pytest tests/test_mlx_compile_reports.py -v -rs
+
+      - name: tests/test_mlx_batch_rows.py
+        run: python -m pytest tests/test_mlx_batch_rows.py -v -rs
+
       - name: tests/test_mlx_save_over_source.py
         # Saving safetensors back over the file they were loaded from. mlx 0.32.1
         # made that fail, which is what took this job red on 2026-08-18.

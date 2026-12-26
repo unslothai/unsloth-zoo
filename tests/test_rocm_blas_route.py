@@ -245,6 +245,10 @@ def test_sdk_wheel_without_version_hip_is_rocm(monkeypatch):
     # Any non-RDNA device: leave torch's choice alone.
     (("gfx1151", "gfx942"), "", None, None),
     (("gfx942", "gfx1151"), "", None, None),
+    # The graphics of an older Ryzen does not count beside a Radeon card.
+    (("gfx1201", "gfx90c"), "gfx1201", "rocblas", None),
+    (("gfx90c", "gfx1151"), "gfx1151", "rocblas", "hipblaslt"),
+    (("gfx90c",), "gfx90c", None, None),
 ])
 def test_mixed_arch_host_decides_for_every_device(monkeypatch, archs, arch, imp, train):
     monkeypatch.setattr(rb.sys, "platform", "linux")
@@ -255,3 +259,88 @@ def test_mixed_arch_host_decides_for_every_device(monkeypatch, archs, arch, imp,
     assert rb.import_backend(arch) == imp
     monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {})
     assert rb.apply_training_blas_backend(torch) == train
+
+
+@pytest.mark.parametrize("second, cards, train", [
+    ("gfx1036", (0,), "hipblaslt"),   # the second card is only visible
+    ("gfx1036", (0,) * 32, "hipblaslt"),
+    ("gfx1036", (1,), None),
+    ("gfx1036", (0, 1), None),
+    ("gfx1036", (), None),            # nothing on a card yet: every visible card counts
+    ("gfx90c", (0,), "hipblaslt"),
+    ("gfx90c", (0, 1), None),         # layers on the Ryzen graphics: it counts
+])
+def test_the_cards_of_the_model_decide_for_training(monkeypatch, second, cards, train):
+    monkeypatch.setattr(rb.sys, "platform", "linux")
+    for k in ("UNSLOTH_ROCM_PREFER_ROCBLAS", "TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT"):
+        monkeypatch.delenv(k, raising = False)
+    torch, calls = _fake_torch(("gfx1151", second))
+    monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {"arch": rb.rocm_arch(torch), "user_pinned": False})
+    weights = [types.SimpleNamespace(device = types.SimpleNamespace(type = kind, index = index))
+               for kind, index in [("cpu", None), *(("cuda", i) for i in cards)]]
+    model = types.SimpleNamespace(parameters = lambda: iter(weights))
+    assert rb.apply_training_blas_backend(torch, model = model) == train
+    assert calls == (["cublaslt"] if train else [])
+
+
+def test_a_later_model_does_not_reuse_the_cards_of_the_first(monkeypatch):
+    monkeypatch.setattr(rb.sys, "platform", "linux")
+    for k in ("UNSLOTH_ROCM_PREFER_ROCBLAS", "TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT"):
+        monkeypatch.delenv(k, raising = False)
+    monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {})
+    torch, calls = _fake_torch(("gfx1151", "gfx1036"))
+    weight = types.SimpleNamespace(device = types.SimpleNamespace(type = "cuda", index = 0))
+    first = types.SimpleNamespace(parameters = lambda: iter([weight]))
+    assert rb.apply_training_blas_backend(torch, model = first) == "hipblaslt"
+    assert rb.apply_training_blas_backend(torch) is None
+    assert calls == ["cublaslt", "cublas"]
+
+
+def _gfx1151(monkeypatch, wired = True):
+    monkeypatch.setattr(rb.sys, "platform", "linux")
+    for k in ("UNSLOTH_ROCM_PREFER_ROCBLAS", "TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT"):
+        monkeypatch.delenv(k, raising = False)
+    monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {})
+    monkeypatch.setattr(rb.generation_blas, "wired", wired)
+    torch, calls = _fake_torch("gfx1151")
+    monkeypatch.setitem(rb.sys.modules, "torch", torch)
+    return torch, calls
+
+
+@pytest.mark.parametrize("wired", [False, True])
+def test_quantized_training_switches_only_when_generation_is_scoped(monkeypatch, wired):
+    torch, calls = _gfx1151(monkeypatch, wired)
+    q = types.SimpleNamespace(is_loaded_in_4bit = True, config = types.SimpleNamespace())
+    assert rb.apply_training_blas_backend(torch, model = q) == ("hipblaslt" if wired else None)
+    assert calls == (["cublaslt"] if wired else [])
+
+
+def test_generation_runs_on_rocblas_and_training_gets_hipblaslt_back(monkeypatch):
+    torch, calls = _gfx1151(monkeypatch)
+    pref = torch.backends.cuda.preferred_blas_library
+    with rb.generation_blas():
+        assert calls == []  # nothing was switched for training: nothing to do
+    rb.apply_training_blas_backend(torch)
+    with rb.generation_blas():
+        assert calls == ["cublaslt"]  # a 16-bit model generates on the library it trains on
+    q = types.SimpleNamespace(is_loaded_in_4bit = True, config = types.SimpleNamespace())
+    rb.apply_training_blas_backend(torch, model = q)
+    with rb.generation_blas():
+        with rb.generation_blas():
+            assert pref().endswith("Cublas")
+        assert pref().endswith("Cublas")  # the inner scope does not end the outer one
+    assert pref().endswith("Cublaslt")
+    with pytest.raises(ValueError), rb.generation_blas():
+        raise ValueError
+    assert pref().endswith("Cublaslt")
+    assert calls == ["cublaslt", "cublaslt", "cublas", "cublaslt", "cublas", "cublaslt"]
+
+
+def test_generation_leaves_an_explicit_choice_alone(monkeypatch):
+    torch, calls = _gfx1151(monkeypatch)
+    monkeypatch.setenv("UNSLOTH_ROCM_PREFER_ROCBLAS", "0")
+    q = types.SimpleNamespace(is_loaded_in_4bit = True, config = types.SimpleNamespace())
+    rb.apply_training_blas_backend(torch, model = q)
+    with rb.generation_blas():
+        pass
+    assert calls == ["cublaslt"]

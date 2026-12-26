@@ -34,17 +34,12 @@ __all__ = [
     "ExactFoldTarget",
     "exact_fold",
     "exact_unfold",
-    "fold_weight_",
-    "unfold_weight_",
-    "fold_weights_",
-    "unfold_weights_",
     "host_arena_stats",
 ]
 
 import contextlib
 import os
 import threading
-from typing import List
 
 import torch
 from unsloth_zoo.rocm_build import is_rocm_torch
@@ -909,34 +904,6 @@ def _unfolded(stores, members, pairs):
 pass
 
 
-# torch.compile entry points: opaque custom ops, so fold, run, unfold compiles without a graph break. Each returns a
-# status tensor to thread on (Inductor drops side-effect-only ops). Stores are kept under the caller's key, not the
-# weight's address: functionalization may hand the op a clone.
-_OP_LIVE = {}
-_OP_LOCK = threading.Lock()
-
-
-def _as_3d(w, a, b):
-    if w.dim() == 2:
-        return w.unsqueeze(0), a.unsqueeze(0), b.unsqueeze(0)
-    return w, a, b
-pass
-
-
-_OP_STREAMS = {}
-
-
-def _op_stream(device):
-    # Per-device side stream for the ops' store copies: the fold does not wait for the copy to host.
-    if device.type != "cuda":
-        return None
-    key = torch.device(device).index if torch.device(device).index is not None else torch.cuda.current_device()
-    if key not in _OP_STREAMS:
-        _OP_STREAMS[key] = torch.cuda.Stream(device = torch.device("cuda", key))
-    return _OP_STREAMS[key]
-pass
-
-
 def _status(rows, device):
     # Pinned (no host wait) unless pinning is disabled or refused. Runs after the fold, so it must not fail.
     out = torch.tensor(rows, dtype = torch.int64)
@@ -948,184 +915,4 @@ def _status(rows, device):
         except RuntimeError:
             pass
     return out.to(device)
-pass
-
-
-def _fold_weights_impl(
-    ws: List[torch.Tensor], as_: List[torch.Tensor], bs: List[torch.Tensor], scales: List[float], keys: List[int],
-) -> torch.Tensor:
-    if not ws or not (len(ws) == len(as_) == len(bs) == len(scales) == len(keys)):
-        raise ValueError("Unsloth: fold_weights_ needs one adapter, scale and key per weight (at least one weight).")
-    slots = [(int(k), tuple(w.shape), w.dtype) for w, k in zip(ws, keys)]
-    with _OP_LOCK:
-        busy = [s[0] for s in slots if s in _OP_LIVE]
-        if busy or len(set(slots)) != len(slots):
-            raise RuntimeError(f"Unsloth: weight keys {busy or keys} are already folded or repeated; unfold them first.")
-        for s in slots: _OP_LIVE[s] = None
-    targets = []
-    try:
-        targets = [ExactFoldTarget(*_as_3d(w, a, b), scale) for w, a, b, scale in zip(ws, as_, bs, scales)]
-        exact_fold(targets, stream = _op_stream(ws[0].device))
-        status = _status([[t.bad, t.host_store_bytes()] for t in targets], ws[0].device)
-    except BaseException:
-        # Undo a fold that failed after changing weights; if that undo fails too, the folded keys stay live for unfold.
-        folded = [t for t in targets if t.folded]
-        restored = True
-        if folded:
-            try:
-                exact_unfold(folded)
-            except Exception:
-                restored = False
-        with _OP_LOCK:
-            for i, s in enumerate(slots):
-                t = targets[i] if i < len(targets) else None
-                if not restored and t is not None and t.folded:
-                    _OP_LIVE[s] = t
-                else:
-                    _OP_LIVE.pop(s, None)
-        raise
-    for t in targets:
-        # Under compile w may be a functionalization clone: keeping it through the rollout would hold a second copy
-        # of every folded weight. Unfold rebinds w / a / b from its own arguments.
-        t.w, t.a, t.b = t.w.new_empty(0), None, None
-    with _OP_LOCK:
-        for s, t in zip(slots, targets): _OP_LIVE[s] = t
-    return status
-pass
-
-
-def _unfold_weights_impl(
-    ws: List[torch.Tensor], as_: List[torch.Tensor], bs: List[torch.Tensor], scales: List[float], keys: List[int],
-) -> torch.Tensor:
-    if not ws or not (len(ws) == len(as_) == len(bs) == len(scales) == len(keys)):
-        raise ValueError("Unsloth: unfold_weights_ needs one adapter, scale and key per weight (at least one weight).")
-    with _OP_LOCK:
-        found = [_OP_LIVE.pop((int(k), tuple(w.shape), w.dtype), None) for w, k in zip(ws, keys)]
-    missing = [k for k, t in zip(keys, found) if t is None]
-    if missing:
-        # Put back what was found so the caller can retry with the right keys.
-        with _OP_LOCK:
-            for w, k, t in zip(ws, keys, found):
-                if t is not None: _OP_LIVE[(int(k), tuple(w.shape), w.dtype)] = t
-        raise RuntimeError(f"Unsloth: weight keys {missing} were not folded by fold_weight_ / fold_weights_.")
-    for t, w, a, b, scale in zip(found, ws, as_, bs, scales):
-        # Read the folded bits from w as given now (functionalization may pass a copy); the adapter must be the folded one.
-        t.w, t.a, t.b = _as_3d(w, a, b)
-        t.scale = float(scale)
-    try:
-        # The status first: an allocation failure after the restore would lose the keys of verified weights.
-        status = _status([[t.bad, 0] for t in found], ws[0].device)
-        exact_unfold(found, stream = _op_stream(ws[0].device))
-    except BaseException:
-        # Raised before restoring (say an upload OOM): untouched folded targets keep their keys for a retry.
-        with _OP_LOCK:
-            for w, k, t in zip(ws, keys, found):
-                if t.folded and not t.restoring: _OP_LIVE[(int(k), tuple(w.shape), w.dtype)] = t
-        raise
-    return status
-pass
-
-
-def _fold_weight_impl(w: torch.Tensor, a: torch.Tensor, b: torch.Tensor, scale: float, key: int) -> torch.Tensor:
-    return _fold_weights_impl([w], [a], [b], [scale], [key])[0]
-pass
-
-
-def _unfold_weight_impl(w: torch.Tensor, a: torch.Tensor, b: torch.Tensor, scale: float, key: int) -> torch.Tensor:
-    return _unfold_weights_impl([w], [a], [b], [scale], [key])[0]
-pass
-
-
-def _status_fake(w, a, b, scale, key):
-    return w.new_empty((2,), dtype = torch.int64)
-pass
-
-
-def _statuses_fake(ws, as_, bs, scales, keys):
-    return ws[0].new_empty((len(ws), 2), dtype = torch.int64)
-pass
-
-
-def _register_weight_ops():
-    custom_op = getattr(getattr(torch, "library", None), "custom_op", None)
-    if custom_op is None:
-        return None, None, None, None
-    import inspect
-    params = frozenset(inspect.signature(custom_op).parameters)
-    # Host reads inside: keep the ops out of CUDA graphs (reduce-overhead) where the tag exists.
-    tag = getattr(torch.Tag, "cudagraph_unsafe", None)
-    kwargs = dict(tags = (tag,)) if tag is not None and "tags" in params else {}
-    ops = []
-    for name, impl, fake, mutated in (
-        ("exact_fold_weight_v1", _fold_weight_impl, _status_fake, "w"),
-        ("exact_unfold_weight_v1", _unfold_weight_impl, _status_fake, "w"),
-        ("exact_fold_weights_v1", _fold_weights_impl, _statuses_fake, "ws"),
-        ("exact_unfold_weights_v1", _unfold_weights_impl, _statuses_fake, "ws"),
-    ):
-        # A reloaded module copy may own the name already; registering twice segfaults on torch 2.10.
-        if hasattr(torch.ops.unsloth_zoo, name):
-            ops.append(getattr(torch.ops.unsloth_zoo, name).default)
-            continue
-        try:
-            op = custom_op(f"unsloth_zoo::{name}", mutates_args = (mutated,), **kwargs)(impl)
-            op.register_fake(fake)
-            ops.append(getattr(torch.ops.unsloth_zoo, name).default)
-        except Exception:
-            ops.append(None)
-    if None in ops[:2]:
-        return None, None, None, None
-    # torch 2.4 cannot functionalize a mutated Tensor[] (compiling the list ops fails): eager impls there.
-    try:
-        from torch._higher_order_ops.auto_functionalize import can_auto_functionalize
-        if not all(op is not None and can_auto_functionalize(op) for op in ops[2:]):
-            ops[2:] = [None, None]
-    except Exception:
-        ops[2:] = [None, None]
-    return tuple(ops)
-pass
-
-
-_FOLD_OP, _UNFOLD_OP, _FOLDS_OP, _UNFOLDS_OP = _register_weight_ops()
-
-
-def fold_weight_(w, a, b, scale, key):
-    """Fold scale * b @ a into w in place, exactly reversible by unfold_weight_ with the same key and adapter. w is
-    [N, K] (a [R, K], b [N, R]) or [E, N, K]; key is an int naming this weight (a layer index), unique among weights
-    folded at the same time. torch.compile traces it as one opaque op: no graph break, one compiled variant per key
-    set. Returns an int64 [2] tensor (elements that need the store, store bytes)."""
-    # All Unsloth Zoo code licensed under LGPLv3
-    if _FOLD_OP is None:
-        return _fold_weight_impl(w, a, b, float(scale), int(key))
-    return _FOLD_OP(w, a, b, float(scale), int(key))
-pass
-
-
-def unfold_weight_(w, a, b, scale, key):
-    """Undo fold_weight_ bit for bit (raises on a checksum mismatch). Returns an int64 [2] tensor."""
-    # All Unsloth Zoo code licensed under LGPLv3
-    if _UNFOLD_OP is None:
-        return _unfold_weight_impl(w, a, b, float(scale), int(key))
-    return _UNFOLD_OP(w, a, b, float(scale), int(key))
-pass
-
-
-def fold_weights_(ws, as_, bs, scales, keys):
-    """fold_weight_ for many weights in one op: one shared store, one count readback and one copy to host for all.
-    Lists of equal length, keys as in fold_weight_. Returns an int64 [len(ws), 2] tensor, one row per weight."""
-    # All Unsloth Zoo code licensed under LGPLv3
-    scales, keys = [float(x) for x in scales], [int(x) for x in keys]
-    if _FOLDS_OP is None:
-        return _fold_weights_impl(list(ws), list(as_), list(bs), scales, keys)
-    return _FOLDS_OP(list(ws), list(as_), list(bs), scales, keys)
-pass
-
-
-def unfold_weights_(ws, as_, bs, scales, keys):
-    """Undo fold_weight_ / fold_weights_ for many weights in one op (one upload, one checksum readback; raises on a
-    mismatch). Returns an int64 [len(ws), 2] tensor."""
-    # All Unsloth Zoo code licensed under LGPLv3
-    scales, keys = [float(x) for x in scales], [int(x) for x in keys]
-    if _UNFOLDS_OP is None:
-        return _unfold_weights_impl(list(ws), list(as_), list(bs), scales, keys)
-    return _UNFOLDS_OP(list(ws), list(as_), list(bs), scales, keys)
 pass

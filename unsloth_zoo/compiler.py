@@ -64,6 +64,7 @@ except ImportError:  # AMD Windows / CPU wheels ship no Triton
     triton = None
 import regex
 from .peft_utils import get_lora_layer_modules
+from .vision_lengths import read_vision_lengths_once
 from unsloth_zoo.temporary_patches.mhc_sinkhorn import (
     MHC_SINKHORN_SOURCE,
     MHC_SINKHORN_REPLACEMENT,
@@ -78,7 +79,7 @@ from importlib.metadata import version as importlib_version
 import functools
 from .compiler_replacements import compiler_replacements
 from . import DEVICE_TYPE
-from unsloth_zoo.temporary_patches.common import get_torch_compile_options, combo_kernels_supported
+from unsloth_zoo.temporary_patches.common import get_torch_compile_options, combo_kernels_supported, inductor_config_source
 from .hf_utils import get_transformers_model_type
 
 from .utils import _class_source
@@ -655,6 +656,15 @@ def has_data_dependent_call(source):
         or ".tolist()" in source
         or ".item()" in source
     )
+
+
+def splits_tokens_by_expert(cls):
+    """Reads the whole class: JetMoeMoA routes in helper methods."""
+    try:
+        source = inspect.getsource(cls)
+    except (OSError, TypeError):
+        return False
+    return "self.router(" in source and "expert_size" in source
 
 
 def loops_over_checkpointed_layers(modeling_file, init, forward):
@@ -3274,6 +3284,49 @@ def _def_parameter_names(source, variadic = False):
 pass
 
 
+def constant_topk_counts(source):
+    """Wrap self-rooted topk counts in len(range(...)) so Dynamo traces them as a guarded constant, not a symbolic size (108 s vs 1 s to compile)."""
+    if ".topk(" not in source or os.environ.get("UNSLOTH_CONSTANT_TOPK", "1").strip() == "0":
+        return source
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    spans = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "topk"):
+            continue
+        on_torch = isinstance(node.func.value, ast.Name) and node.func.value.id == "torch"
+        counts = [keyword.value for keyword in node.keywords if keyword.arg == "k"] or node.args[on_torch:][:1]
+        for count in counts:
+            root = count
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if root is not count and isinstance(root, ast.Name) and root.id == "self":
+                spans.append((count.lineno, count.col_offset, count.end_lineno, count.end_col_offset))
+    lines = source.encode("utf-8").split(b"\n")   # ast counts bytes
+    for first, start, last, end in sorted(spans, reverse = True):
+        if first != last:
+            continue
+        line = lines[first - 1]
+        lines[first - 1] = line[:start] + b"len(range(" + line[start:end] + b"))" + line[end:]
+    return b"\n".join(lines).decode("utf-8")
+pass
+
+
+def _standalone_compile_options(module):
+    """A norm compiled on its own (the last norm of a model) sums its squares in one fixed block size. Inductor would
+    time two sizes at first use, once for the graph with gradients and once without: chance decides, and a DPO policy
+    and its reference could round apart. Unsloth's _block_compile.py reads this option and fixes the size."""
+    if (
+        module.endswith("Norm")
+        and os.environ.get("UNSLOTH_BLOCK_FIXED_SUM_BLOCKS", "1").strip() != "0"
+        and "dynamic_scale_rblock" in inductor_config_source
+    ):
+        return "{**torch_compile_options, 'dynamic_scale_rblock': False}"
+    return "torch_compile_options"
+
+
 def create_standalone_class(
     module,
     model_location,
@@ -3438,7 +3491,7 @@ def create_standalone_class(
 
     if disable is not None:
         compile = (
-            f"@torch_compile_with_fallback(fullgraph = {fullgraph}, dynamic = True, options = torch_compile_options)"
+            f"@torch_compile_with_fallback(fullgraph = {fullgraph}, dynamic = True, options = {_standalone_compile_options(module)})"
             if not disable
             else (
                 "@inkling2_residual_eager_unless_decode"
@@ -3613,6 +3666,8 @@ def create_standalone_class(
     # Fix Q/K/V dtype consistency after RoPE (for 4-bit BNB mode)
     source = fix_attention_dtype_consistency(source)
 
+    source = read_vision_lengths_once(source)
+
     # Fix inplace ops on module outputs that have backward hooks (e.g. Gemma 3N
     # project_per_layer_inputs: per_layer_projection *= scale). Backward hooks
     # make the output a view, and inplace modification of such views is forbidden.
@@ -3635,6 +3690,9 @@ def create_standalone_class(
     if "_unsloth_gemma4_ple_cast_input(" in source and \
         "def _unsloth_gemma4_ple_cast_input" not in source:
         source += _GEMMA4_PLE_CAST_HELPER
+    if not disable:
+        # Whole text: DeepSeek routers call topk in a method that forward calls.
+        source = constant_topk_counts(source)
     return source
 
 
@@ -5687,57 +5745,6 @@ def patch_lora_forwards(torch_compile_options):
 pass
 
 
-def patch_residual_stream(source):
-    # All Unsloth Zoo code licensed under LGPLv3
-
-    # if self.is_gated: hidden_state = self.gate_ffn.tanh() * hidden_state
-    # if self.is_gated: hidden_state = self.gate_attn.tanh() * hidden_state
-    source = re.sub(
-        r"if self\.([^\(]{2,})\:\n"
-        r"[\s]{4,}"
-        r"(hidden\_state(?:s)?) \= ([^\s]{4,}) \* \2\n"
-        r"[\s]{4,}"
-        r"\2 \= residual \+ \2",
-        r"\2 = residual + \2 * (\3 if self.\1 else 1.0)",
-        source,
-    )
-
-    # hidden_states = residual + self.cross_attn_mlp_gate.tanh() * hidden_states
-    # hidden_states = residual + hidden_states * self.residual_multiplier
-    matches = re.findall(
-        r"[\s]{4,}"
-        r"((hidden\_state(?:s)?) \= residual \+ "
-        r"(?:"
-        r"(?:\2 \* ([^\n]{3,}))"
-        r"|"
-        r"(?:([^\n]{3,}) \* \2)"
-        r"))\n",
-        source,
-    )
-    if len(matches) == 0:
-        return source
-
-    for (
-        full_match,
-        h,
-        left,
-        right,
-    ) in matches:
-        s = left or right
-        replace = (
-            f"s = {s}; {h} = "
-            f"torch.add(residual, {h}, alpha = s) "
-            f"if type(s) is float else "
-            f"torch.addcmul(residual, {h}, s)\n"
-        )
-        source = source.replace(full_match, replace)
-    pass
-    return source
-
-
-pass
-
-
 def patch_gradient_accumulation(modeling_file, module):
     # All Unsloth Zoo code licensed under LGPLv3
 
@@ -6846,6 +6853,25 @@ _MODELING_FILE_ORIGINALS = {}
 _MODELING_FILE_KEYS = {}
 
 
+def _sync_package_classes(modeling_file, model_location, names):
+    """Point the packages above modeling_file at its current classes; lazy packages cache what they were asked for."""
+    parts = model_location.split(".")
+    for end in range(len(parts) - 1, 0, -1):
+        package = sys.modules.get(".".join(parts[:end]))
+        if package is None:
+            continue
+        # vars(), not getattr: a lazy package would import whatever it is asked for.
+        exported = vars(package)
+        for name in names:
+            held, current = exported.get(name), vars(modeling_file).get(name)
+            if held is current or not isinstance(held, type) or not isinstance(current, type):
+                continue
+            if held.__module__ == modeling_file.__name__ or held.__module__.rsplit(".", 1)[
+                -1
+            ].startswith("unsloth_compiled_module_"):
+                exported[name] = current
+
+
 def _compiled_source_key():
     """Env decisions baked into the generated module source at compile time."""
     return (
@@ -6868,6 +6894,11 @@ def _unpatch_modeling_file(modeling_file, model_location = None):
                 getattr(modeling_file, container)[key] = value
         except Exception:
             pass
+    _sync_package_classes(
+        modeling_file,
+        model_location or modeling_file.__name__,
+        [key for container, key in originals if container is None],
+    )
     vars(modeling_file).pop("__UNSLOTH_PATCHED__", None)
     from unsloth_zoo.temporary_patches import TEMPORARY_PATCHES
 
@@ -7624,6 +7655,12 @@ def unsloth_compile_transformers(
                 f"Unsloth: Will not compile {module} since data-dependent routing is done."
             )
             bad_torch_modules.add(module)
+        elif splits_tokens_by_expert(getattr(modeling_file, module, None)):
+            # Compiling it makes torch recompile the experts' forward for every new set of experts with 0 or 1 token.
+            print(
+                f"Unsloth: Will not compile {module} since it splits tokens by per-expert counts."
+            )
+            bad_torch_modules.add(module)
         pass
 
         # Tier 3: an imported-only callee is never in `called_functions`, so Dynamo inlines
@@ -7685,29 +7722,6 @@ def unsloth_compile_transformers(
             )
             bad_torch_modules.add(module)
             disable_modules.add(module)
-        pass
-
-        # Check for residual streams optimizations
-        if fast_residual_stream and "residual" in source:
-            new_source = patch_residual_stream(source)
-            if new_source != source:
-                try:
-                    new_module = create_standalone_class(
-                        module,
-                        model_location,
-                        functions,
-                        fullgraph=False,
-                        disable=disable,
-                        forward_source=new_source,
-                    )
-                    print(f"Unsloth: Faster residual stream for {module}")
-                    all_standalone_classes[module] = new_module
-                except Exception as e:
-                    print(
-                        f"Unsloth: Failed faster residual stream {module} with error = {str(e)}"
-                    )
-                    continue
-            pass
         pass
     pass
     # Import allow-list for the generated cache, not a compile list: the emitted
@@ -8051,16 +8065,10 @@ def unsloth_compile_transformers(
 
     import transformers.trainer
 
-    items_in_trainer = dir(transformers.trainer)
-    good_items = []
-    for item in items_in_trainer:
-        if not item.startswith("__") and item in inner_training_loop:
-            good_items.append(item)
-    pass
-    exec(
-        "from transformers.trainer import (" + ", ".join(x for x in good_items) + ")",
-        globals(),
-    )
+    # Not exec'd into this module's globals: Trainer's `logger` and `logging` would replace this module's.
+    loop_globals = globals() | {
+        name: value for name, value in vars(transformers.trainer).items() if not name.startswith("__")
+    }
 
     start = re.search(
         r"logger\.info\([\"\'].+?Running training", inner_training_loop
@@ -8123,9 +8131,8 @@ def unsloth_compile_transformers(
         "is_torch_xla_available()",
         "False",
     )
-    exec(inner_training_loop, globals())
-    # Defined by the exec(inner_training_loop, globals()) directly above.
-    Trainer._inner_training_loop = _fast_inner_training_loop  # noqa: F821
+    exec(inner_training_loop, loop_globals)
+    Trainer._inner_training_loop = loop_globals["_fast_inner_training_loop"]
 
     # All other functions
     if compile_function_calls:
@@ -8428,6 +8435,7 @@ def unsloth_compile_transformers(
         except:
             pass
     pass
+    _sync_package_classes(modeling_file, model_location, replacement_classes)
 
     patch_output_capture_targets(modeling_file, replacement_classes)
 

@@ -60,20 +60,21 @@ def _save_file_at_umask(seen):
     return save_file_
 
 
-def test_int_packed_rewrite_keeps_restricted_mode(tmp_path, umask022):
-    seen = []
-    ns = _extract(
-        ["_rewrite_compressed_int_shard"],
-        save_file = _save_file_at_umask(seen),
-        _active_merge_device = lambda: "cpu",
-        _INT_PACKED_SUFFIXES = ("weight_packed", "weight_scale"),
-        _decompress_int_packed = lambda state, scheme: torch.zeros(4),
-    )
+def test_int_packed_rewrite_keeps_restricted_mode(tmp_path, umask022, monkeypatch):
+    from unsloth_zoo import saving_utils as saving
+    assert Path(saving.__file__).resolve().parent == ROOT
+    seen, write = [], saving._ShardOnDisk.__setitem__
+    def spy(self, name, tensor):
+        write(self, name, tensor)
+        seen.append(_mode(self.path))
+    monkeypatch.setattr(saving._ShardOnDisk, "__setitem__", spy)
+    monkeypatch.setattr(saving, "_active_merge_device", lambda: "cpu")
+    monkeypatch.setattr(saving, "_decompress_int_packed", lambda state, scheme: torch.zeros(4))
     shard = tmp_path / "model.safetensors"
     save_file({"l.weight_packed": torch.zeros(4, dtype = torch.int32), "l.weight_scale": torch.ones(1)}, str(shard))
     os.chmod(shard, 0o600)
     plan = {"bases": {"l": None}, "elsewhere": {}, "logical": {"l": [4]}}
-    ns["_rewrite_compressed_int_shard"](str(tmp_path), "model.safetensors", plan)
+    saving._rewrite_compressed_int_shard(str(tmp_path), "model.safetensors", plan)
     with safe_open(str(shard), "pt") as f:
         assert "l.weight" in f.keys()  # the rewrite ran
     assert seen == [0o600], "dequantized shard was written readable to others"

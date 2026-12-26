@@ -23,8 +23,6 @@ import torch
 
 from unsloth_zoo.fused_losses import preference_loss as pl
 
-pytestmark = pytest.mark.skipif(not pl._HAS_CUSTOM_OP, reason = "torch.library.custom_op missing")
-
 N, H, V = 24, 16, 64
 
 

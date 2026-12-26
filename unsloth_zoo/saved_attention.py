@@ -825,8 +825,13 @@ def release_saved_attention_host_pool():
 
 def host_pool_bytes():
     """Idle bytes in the host pool."""
+    drops = []
     with _HOST_POOL_LOCK:
-        return sum(block.numel() for free in _HOST_POOL.values() for block, _ in free)
+        _drain_returns_locked(drops)
+        idle = sum(block.numel() for free in _HOST_POOL.values() for block, _ in free)
+    for block in drops:
+        _drop_block(block)
+    return idle
 
 
 class _OnHost:

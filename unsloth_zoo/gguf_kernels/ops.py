@@ -176,6 +176,28 @@ def _fused_max_rows(device, ggml_type):
     return min(cap, 16) if ggml_type == T.NVFP4 else cap
 
 
+# Compiled code: up to this many weight values the fused custom op's Python launch costs more than the product saves
+# (timed on T4, RTX 4060 Ti and 5060 Ti).
+_COMPILED_DENSE_ELEMS = 1 << 24
+# On an RTX 5060 Ti the fused product mostly lost at 128 rows and won at 64.
+_COMPILED_FUSED_MAX_ROWS = 64
+
+
+def _linear_fused_rows(x, ggml_type, shape, compiled = False):
+    """Rows up to which ``x @ W^T`` multiplies straight from the packed blocks; above it, dequantize + matmul.
+    Never depends on the row count: a dynamic graph compiles once per side of the limit, not per batch size.
+    One row (the GEMV) does not ask here."""
+    if x.dtype == torch.float32:
+        return 0
+    # ROCm: not timed compiled.
+    if compiled and (shape[0] * shape[1] <= _COMPILED_DENSE_ELEMS or is_rocm_torch()):
+        return 0
+    if _FUSED_MAX_ROWS is not None:
+        return _FUSED_MAX_ROWS
+    rows = max(_fused_max_rows(x.device, ggml_type), _gemv_rows_max(x.device))
+    return min(rows, _COMPILED_FUSED_MAX_ROWS) if compiled else rows
+
+
 def _env_on(name, default = "1"):
     return os.environ.get(name, default).strip().lower() not in ("0", "false", "no", "off")
 
@@ -430,14 +452,29 @@ def _out_of_resources(err):
     return type(err).__name__ == "OutOfResources"
 
 
+# Grouped x @ W above 32 rows per expert, 256-value blocks: 64-row tiles with 4 warps on these cards, else the tiles below.
+# RTX 3090 and 5060 Ti, 40 to 64 rows: IQ2_XXS 1.2 to 1.3 times as fast, IQ4_XS and Q4_K 1.4 to 1.6 times, the same output
+# bit for bit. At 32 rows and fewer the smaller tiles below are often faster. Other cards are not measured.
+_DX_FOUR_WARPS_ARCHS = frozenset(((8, 6), (12, 0)))
+
+
+def _dx_four_warps(device, ggml_type, rows_per_expert):
+    if rows_per_expert <= 32 or GGML_BLOCK[ggml_type][0] < 256 or is_rocm_torch():
+        return False
+    return tuple(torch.cuda.get_device_capability(device.index or 0)) in _DX_FOUR_WARPS_ARCHS
+
+
 def _mm_launch(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped):
     rows_per_tile = M / E if grouped else M
     BLOCK_M = 16 if rows_per_tile <= 16 else (32 if rows_per_tile <= 32 else (64 if rows_per_tile <= 64 else 128))
+    warps = None
+    if grouped and not trans_b and _dx_four_warps(x2.device, ggml_type, rows_per_tile):
+        BLOCK_M, warps = 64, 4
     key = (x2.device.index, ggml_type, trans_b)
     BLOCK_M = min(BLOCK_M, _MM_BLOCK_M_CAP.get(key, BLOCK_M))
     while True:
         try:
-            return _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M)
+            return _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M, warps)
         except Exception as err:
             if BLOCK_M <= 16 or not _out_of_resources(err):
                 raise
@@ -446,7 +483,7 @@ def _mm_launch(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b,
             _MM_BLOCK_M_CAP[key] = BLOCK_M
 
 
-def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M):
+def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M, num_warps = None):
     qk, bs = GGML_BLOCK[ggml_type]
     row_bytes = ggml_row_bytes(ggml_type, K if trans_b else N)
     # Two tile configs from an L4 sweep (17408 x 5120, M = 16 / 64 / 128); the value axis holds whole blocks.
@@ -456,6 +493,7 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         packed_rows, values, warps, stages = 128, 128, 8, 3
     else:
         packed_rows, values, warps, stages = 32, 256, 8, 2
+    warps = num_warps or warps
     BLOCK_N, BLOCK_K = (packed_rows, values) if trans_b else (values, packed_rows)
     tiles_m = (-(-M // BLOCK_M) + min(E, M)) if grouped else -(-M // BLOCK_M)
     grid = (tiles_m, -(-N // BLOCK_N))
@@ -577,11 +615,10 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
         bias = bias.reshape(outer)
     fused = M > 0 and (bias is None or (bias.dim() == 1 and bias.numel() == outer)) and _fused_ok(x, ggml_type)
     half = x.dtype != torch.float32
-    rows = (
-        fused and half and not gemv and trans_b and M <= _gemv_rows_max(x.device)
-        and (_FUSED_MAX_ROWS is None or M <= _FUSED_MAX_ROWS)
-    )
-    if fused and (gemv or rows or (half and M <= _fused_max_rows(x.device, ggml_type))):
+    if fused and not gemv:
+        fused = half and M <= (_linear_fused_rows(x, ggml_type, shape) if trans_b else _fused_max_rows(x.device, ggml_type))
+    rows = fused and not gemv and trans_b and M <= _gemv_rows_max(x.device)
+    if fused:
         try:
             x2 = x2.contiguous()
             # The kernels read the bias at unit stride: a strided view (bias[::2]) would add the wrong elements.
@@ -609,22 +646,25 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     return y
 
 
-def _traced_linear_ok(x, packed, ggml_type, bias, trans_b):
+def _traced_linear_ok(x, packed, ggml_type, shape, bias, trans_b):
     """Whether a compiled graph runs this linear as the traced dequantize + an aten matmul.
 
     - Only without autograd through it: a differentiable call keeps the custom op, whose backward saves just the
       packed bytes and decodes again (an aten matmul would keep the 16-bit weight alive until backward).
     - A single row keeps the fused GEMV (decode). Sizes 0 and 1 are static under torch.compile, so this adds no guard.
-      Every other row count runs dequantize + matmul, the dense model's product; eager picks the fused tile kernel
-      for rows up to the row cap, within bf16 rounding of it."""
+    - Up to _linear_fused_rows rows (batched decode) keep the custom op: this route decodes the whole weight per token."""
     if not _traced_ok(packed, ggml_type, x.dtype):
         return False
     if torch.is_grad_enabled() and (x.requires_grad or (bias is not None and bias.requires_grad)):
         return False
+    if not trans_b or not _fused_ok(x, ggml_type):
+        return True
     M = 1
     for d in x.shape[:-1]:
         M = M * d
-    return not (trans_b and M == 1 and _fused_ok(x, ggml_type))
+    if M == 1:
+        return False
+    return not M <= _linear_fused_rows(x, ggml_type, shape, compiled = True)
 
 
 @torch.library.custom_op("unsloth_zoo::gguf_linear", mutates_args = ())
@@ -687,7 +727,7 @@ def gguf_linear(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, bias: O
     # The kernels address blocks as contiguous rows of row_bytes: a strided view would be read as other bytes.
     packed = packed.contiguous()
     x = _autocast_input(x)
-    if _traced_linear_ok(x, packed, ggml_type, bias, True):
+    if _traced_linear_ok(x, packed, ggml_type, shape, bias, True):
         w = _dequant_traced(packed, ggml_type, shape, x.dtype)
         return torch.nn.functional.linear(x, w, _bias_like(bias, x))
     return _linear_op(x, packed, ggml_type, shape, bias)
@@ -702,7 +742,7 @@ def gguf_linear_backward_input(grad_out: torch.Tensor, packed: torch.Tensor, ggm
         raise ValueError(f"Unsloth: grad_out has {grad_out.shape[-1]} features, the GGUF weight has {shape[0]} rows")
     packed = packed.contiguous()
     grad_out = _autocast_input(grad_out)
-    if _traced_linear_ok(grad_out, packed, ggml_type, None, False):
+    if _traced_linear_ok(grad_out, packed, ggml_type, shape, None, False):
         return grad_out @ _dequant_traced(packed, ggml_type, shape, grad_out.dtype)
     return _linear_bwd_op(grad_out, packed, ggml_type, shape)
 
@@ -864,6 +904,9 @@ _GROUPED_CAP_DEVICE = {
     (8, 9): {True: (96, 64, 128, 80), False: (320, 160, 112, 256)},
     (12, 0): {True: (96, 64, 96, 64), False: (224, 96, 96, 224)},
 }
+# x @ W^T of IQ2_XXS: from 33 rows on, where the tiles grow to 64 rows, decoding first is faster. At 40 rows 1.1 to 1.3 times
+# on an RTX 3090 and 1.0 to 1.3 times on an RTX 5060 Ti, at 48 rows 1.3 to 1.4 times on both.
+_GROUPED_CAP_DEVICE_IQ2_XXS = {(8, 6): 32, (12, 0): 32}
 _I_QUANTS_256 = frozenset((T.IQ1_S, T.IQ1_M, T.IQ2_XXS, T.IQ2_XS, T.IQ2_S, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS))
 _DEVICE_CHUNK_ROW_CAPS = {}
 
@@ -873,11 +916,14 @@ def _device_chunk_row_cap(device, ggml_type, trans_b):
         return None
     key = (device.index or 0, ggml_type, bool(trans_b))
     if key not in _DEVICE_CHUNK_ROW_CAPS:
-        caps = _GROUPED_CAP_DEVICE.get(tuple(torch.cuda.get_device_capability(key[0])))
+        arch = tuple(torch.cuda.get_device_capability(key[0]))
+        caps = _GROUPED_CAP_DEVICE.get(arch)
         if caps is not None:
             caps = caps[key[2]]
             caps = (caps[1] if ggml_type == T.Q6_K else caps[3] if ggml_type in _I_QUANTS_256 else
                     caps[0] if GGML_BLOCK[ggml_type][0] >= 256 else caps[2])
+            if ggml_type == T.IQ2_XXS and key[2]:
+                caps = _GROUPED_CAP_DEVICE_IQ2_XXS.get(arch, caps)
         _DEVICE_CHUNK_ROW_CAPS[key] = caps
     return _DEVICE_CHUNK_ROW_CAPS[key]
 

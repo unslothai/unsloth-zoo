@@ -263,6 +263,8 @@ jobs:
             echo "unsloth install attempt $attempt failed, retrying in 15s"; sleep 15
           done
           pip install pytest==9.0.3 pyyaml==6.0.2
+          # Only vLLM brings msgspec; without it test_vllm_lora_request_identity skips.
+          pip install msgspec
           # gguf is not a dependency of the zoo, and unsloth goes in --no-deps, so
           # without this every test that reads a GGUF back skips at
           # `pytest.importorskip("gguf")`: 73 of them, the whole post conversion
@@ -459,6 +461,8 @@ jobs:
         # test_cpu_get_peft_model_lora_dtype: CPU get_peft_model(lora_dtype = torch.bfloat16) trains bf16 adapters with stochastically rounded AdamW updates; refused with rounding off, float32 adapters on a float32 model or under an optimizer that cannot round stochastically.
         # test_cpu_rollout_bf16_weight_cache: CPU train-mode rollouts of float32 weights under bf16 autocast cast each projection to bf16 once, same tokens.
         # test_cpu_growable_kv: CPU generate appends KV in place (no per-token torch.cat of the whole cache), same greedy / sampled tokens; sliding, hybrid and beam keep the stock cache.
+        # test_compressed_int_pack_merge, test_float32_export_of_quantized_checkpoints, test_merged_save_stacks_experts: merged saves of
+        # quantized checkpoints. They need compressed-tensors, which unsloth's Core CI does not install, so it skips them.
         # test_xpu_empty_cache_arms: gradient checkpointing buffers and patch_model_and_tokenizer release cached memory through torch.xpu on XPU.
         # One pytest process per group: MLX export shims replace sys.modules globally,
         # and the security network blocker would break the advisory PyPI test.
@@ -522,6 +526,7 @@ jobs:
               tests/test_vllm_direct_lora_loading.py \
               tests/test_vllm_flashinfer_block_reversible.py \
               tests/test_vllm_flashinfer_survives_spawn.py \
+              tests/test_vllm_lora_request_identity.py \
               tests/test_vllm_weights_memory_usage.py \
               tests/test_sft_prepare_dataset_double_bos.py \
               tests/test_sft_prepare_dataset_prompt_completion_boundary.py \
@@ -597,6 +602,9 @@ jobs:
               tests/test_cpu_full_finetuning_precision.py \
               tests/test_cpu_merged_checkpoint_dtype.py \
               tests/test_fp8_partial_block_dequant.py \
+              tests/test_compressed_int_pack_merge.py \
+              tests/test_float32_export_of_quantized_checkpoints.py \
+              tests/test_merged_save_stacks_experts.py \
               tests/test_block_swap_layer_major.py \
               tests/test_block_swap_layer_major_moe.py \
               tests/test_block_swap_layer_major_structure.py \
@@ -964,6 +972,12 @@ jobs:
 
       - name: tests/test_mlx_resume_adapter_mismatch.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_resume_adapter_mismatch.py -v -rs
+
+      - name: tests/test_mlx_lean_lora.py
+        run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_lean_lora.py -v -rs
+
+      - name: tests/test_mlx_keep_layers.py
+        run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_keep_layers.py -v -rs
 
       - name: tests/test_mlx_shape_guard.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_shape_guard.py -v -rs
@@ -1379,5 +1393,5 @@ jobs:
             echo "no other test names what this pull request changes"
             exit 0
           fi
-          .lanes/venv-pyproject/bin/pip install -q gguf compressed-tensors "torch>=2.4.0,<2.11.0"
+          .lanes/venv-pyproject/bin/pip install -q gguf compressed-tensors scipy "torch>=2.4.0,<2.11.0"
           python scripts/affected_tests.py --python "$PWD/.lanes/venv-pyproject/bin/python"

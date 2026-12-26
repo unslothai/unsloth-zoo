@@ -51,6 +51,8 @@ class _Anything:
 
 @pytest.fixture
 def device(monkeypatch):
+    # A busy runner can have less free RAM than the reserve, which refuses any offload.
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (64 << 30, 32 << 30))
     if torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
     monkeypatch.setenv("UNSLOTH_DISABLE_PINNED_MEMORY", "1")
@@ -108,10 +110,13 @@ def test_a_grown_swap_trains_like_one_built_that_size(device, depth, wide):
     assert [b.host_buf[device].data_ptr() for li, b in zip(swap.indices, swap.blocks) if li in (3, 7)] == host
     for _ in range(2):
         assert _same(want, _step(layers, device))
-    assert _same(state.values(), layers.state_dict().values())
+    # A swapped layer's entries come from its host copy, so on a card they are CPU tensors.
+    assert _same([v.cpu() for v in state.values()], [v.cpu() for v in layers.state_dict().values()])
     fresh_layers = _layers(device, wide)
     fresh = BlockSwap(fresh_layers, [0, 1, 3, 5, 7], prefetch_depth = depth, device = device)
-    assert swap.pool_bytes() == fresh.pool_bytes() and swap.ram_bytes() == fresh.ram_bytes()
+    # "auto" adds GPU slots once it has timed real steps, which only `swap` has run: compare the size per slot.
+    assert swap.pool_bytes() * (fresh.depth + 1) == fresh.pool_bytes() * (swap.depth + 1)
+    assert swap.ram_bytes() == fresh.ram_bytes()
     assert len(swap.handles) == len(fresh.handles)
     fresh.remove()
     swap.remove()

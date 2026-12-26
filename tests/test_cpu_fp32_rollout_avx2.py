@@ -27,8 +27,8 @@ import torch
 def avx2_host(monkeypatch):
     """Runs as on an AVX2-only x86 host without native bf16 (not Apple Silicon)."""
     from unsloth_zoo.cpu import loader, runtime
-    # The fp32 copy is the path when the fp16 decode packs are off or unavailable (test_cpu_fp16_decode covers those).
     monkeypatch.setenv("UNSLOTH_CPU_FP16_DECODE", "0")
+    monkeypatch.setenv("UNSLOTH_CPU_ONEDNN_DECODE", "0")
     monkeypatch.setattr(loader, "_slow_bf16_upcast", lambda: False)
     monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: False)
     monkeypatch.setattr(runtime, "cpu_flags", lambda: frozenset({"sse4_2", "avx", "avx2", "fma"}))
@@ -167,6 +167,8 @@ def test_fp32_rollout_copy_counts_every_local_training_process(avx2_host, monkey
     from unsloth_zoo.cpu.ops import Bf16StoredLinear
     model = _tiny_bf16_llama()
     extra = 2 * sum(m.weight.numel() for m in model.modules() if isinstance(m, Bf16StoredLinear))
+    from unsloth_zoo.cpu import runtime
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     monkeypatch.setattr(avx2_host, "available_ram", lambda: int(extra / avx2_host._FP32_ROLLOUT_RAM_SHARE) * 2)
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
     assert avx2_host._fp32_rollout_fits(model, 8, 64) is True

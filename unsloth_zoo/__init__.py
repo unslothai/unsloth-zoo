@@ -18,7 +18,7 @@
 # is a TypeError on the 3.9 floor pyproject declares.
 from __future__ import annotations
 
-__version__ = "2026.12.12"
+__version__ = "2026.12.13"
 
 import os
 import multiprocessing
@@ -99,6 +99,15 @@ if (
     and _hub_supports_hf_transfer()
 ):
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+elif (
+    not _hf_transfer_installed
+    and os.environ.get("HF_HUB_ENABLE_HF_TRANSFER", "").upper() in ("1", "ON", "YES", "TRUE")
+    and _hub_supports_hf_transfer()
+):
+    # Set by a notebook or a user, but Unsloth no longer installs hf_transfer: download without it instead of not at all.
+    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+    if "huggingface_hub.constants" in sys.modules: # Read once, when Hub was imported.
+        sys.modules["huggingface_hub.constants"].HF_HUB_ENABLE_HF_TRANSFER = False
 
 if os.environ.get("UNSLOTH_STABLE_DOWNLOADS", "0") == "1":
     os.environ["HF_HUB_ETAG_TIMEOUT"] = "30" # Default is 10 seconds
@@ -558,6 +567,10 @@ if not _SKIP_GPU_INIT:
             _torch = None
         _rocm_arch = _rocm_blas.rocm_arch(_torch) if _torch is not None else ""
         _rocm_blas.ROCM_BLAS_STATE["arch"] = _rocm_arch
+        if _torch is not None:
+            # RX 9070 / R9700: some matmul kernels of both libraries return wrong numbers now and then.
+            from . import rocm_gemm_tables as _rocm_gemm_tables
+            _rocm_gemm_tables.protect(_torch, _rocm_blas.visible_archs(_torch))
         # Before the setdefaults below, which training must not read as a user pin.
         _rocm_blas.ROCM_BLAS_STATE["user_pinned"] = _rocm_blas.user_pinned()
         _backend = _rocm_blas.import_backend(_rocm_arch)
@@ -579,6 +592,9 @@ if not _SKIP_GPU_INIT:
             _rocm_blas.ROCM_BLAS_STATE["applied"] = _rocm_blas.set_blas_backend(_torch, "hipblaslt")
             if not _rocm_blas.ROCM_BLAS_STATE["applied"]:
                 _rocm_blas._warn_not_applied("hipblaslt")
+        if _torch is not None:
+            _rocm_gemm_tables.check_late(_torch)
+            del _rocm_gemm_tables
         del _torch, _rocm_arch, _sys, _rocm_blas, _backend, _user_wants_lt
     del remove_expandable_segments, delete_key, IS_HIP_RUNTIME, IS_TORCH_2_10_OR_NEWER, IS_WSL_OR_WINDOWS, IS_TORCH_ROCM_BUILD, major_torch, minor_torch, torch_version, torch_version_raw, importlib_version, find_spec
     del clean_expandable_segments_value
@@ -601,6 +617,10 @@ if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
     from .triton_ptxas import keep_newest_blackwell_ptxas as _keep_newest_blackwell_ptxas
     _keep_newest_blackwell_ptxas()
     del _keep_newest_blackwell_ptxas
+    # After the pin, which picks the ptxas this one wraps.
+    from .triton_ptxas import fix_sm120_division as _fix_sm120_division
+    _fix_sm120_division()
+    del _fix_sm120_division
 
     try:
         from .triton_autotune_lock import install_autotune_lock as _install_autotune_lock
