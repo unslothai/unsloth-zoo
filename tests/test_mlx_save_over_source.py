@@ -174,3 +174,60 @@ def test_first_save_respects_the_umask(tmp_path, monkeypatch):
         os.umask(previous)
 
     assert _mode(tmp_path / "adapters.safetensors") == 0o644
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o644, 0o400], ids=oct)
+@pytest.mark.parametrize("before,after", [(1, 2), (2, 1), (2, 3)])
+def test_resaving_merged_weights_in_another_number_of_shards_keeps_their_permissions(
+    tmp_path, monkeypatch, before, after, mode
+):
+    import mlx.nn as nn
+    import mlx_lm.utils
+
+    from unsloth_zoo.mlx import utils as mlx_utils
+
+    def save(count):
+        model = nn.Module()
+        for index in range(count):
+            setattr(model, f"w{index}", mx.ones((4, 4)))
+        monkeypatch.setattr(mlx_lm.utils, "make_shards", lambda weights: [{name: value} for name, value in weights.items()])
+        mlx_utils._save_model_files(tmp_path, model)
+        return {tmp_path / (f"model-{i + 1:05d}-of-{count:05d}.safetensors" if count > 1 else "model.safetensors")
+                for i in range(count)}
+
+    first = save(before)
+    default = {_mode(path) for path in first}
+    (tmp_path / "unrelated").touch()
+    assert default == {_mode(tmp_path / "unrelated")}, "a first save follows the umask"
+    for path in first:
+        os.chmod(path, mode)
+
+    opened, write = [], mlx_utils._write_safetensors
+    monkeypatch.setattr(mlx_utils, "_write_safetensors", lambda path, *args: (
+        opened.append(_mode(path) if path.exists() else None), write(path, *args)))
+    for path in save(after):
+        assert _mode(path) == mode | stat.S_IWUSR
+        assert set(mx.load(str(path))) == {f"w{int(path.name[6:11]) - 1 if after > 1 else 0}"}
+    assert opened == [mode | stat.S_IWUSR] * after, "a shard was readable while it was written"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_replacing_merged_weights_keeps_them_private_while_written(tmp_path, monkeypatch):
+    import mlx.nn as nn
+
+    from unsloth_zoo.mlx import utils as mlx_utils
+
+    def model():
+        model = nn.Module()
+        model.w = mx.ones((4, 4))
+        model._unsloth_unread_tables = frozenset({"table"})
+        return model
+
+    mlx_utils._save_model_files(tmp_path, model())
+    os.chmod(tmp_path / "model.safetensors", 0o600)
+    written, write = [], mlx_utils._write_safetensors
+    monkeypatch.setattr(mlx_utils, "_write_safetensors", lambda path, *args: (write(path, *args), written.append((path.name, _mode(path)))))
+    mlx_utils._save_model_files(tmp_path, model())
+    assert written == [("model.tmp.safetensors", 0o600)]
+    assert _mode(tmp_path / "model.safetensors") == 0o600
