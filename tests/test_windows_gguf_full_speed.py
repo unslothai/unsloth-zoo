@@ -39,6 +39,17 @@ def test_the_program_behind_the_shell_is_reached_once(asked, monkeypatch):
     assert len(asked) == len(set(asked))
 
 
+def test_the_python_behind_a_virtual_environment_is_reached(asked, monkeypatch, tmp_path):
+    """On Windows its python.exe only starts the real Python, which is what converts."""
+    monkeypatch.setattr(L, "IS_WINDOWS", True)
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(tmp_path / "venv")], check = True)
+    python = tmp_path / "venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    run = L._run_at_full_speed([str(python), "-c", SLEEP], check = True, stdout = subprocess.PIPE, text = True)
+    assert int(run.stdout.split()[0]) in asked
+    if sys.platform == "win32":
+        assert len(asked) >= 2  # the launcher and the real one
+
+
 def test_programs_that_ran_before_are_left_alone(asked, monkeypatch):
     monkeypatch.setattr(L, "IS_WINDOWS", True)
     before = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
