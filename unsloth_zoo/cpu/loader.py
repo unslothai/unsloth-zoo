@@ -1853,8 +1853,8 @@ class FastCPUModel:
             packed_experts.finish(model, None if auto_dtype else dtype)
         if modelopt is not None:
             drop_modelopt_quantization_config(model)
-        _dequantize_compressed_linears(model)
-        _drop_reverse_fp8_conversions(model)
+        unpacked = _dequantize_compressed_linears(model)
+        unpacked = bool(_drop_reverse_fp8_conversions(model)) or unpacked
         model._unsloth_cpu_checkpoint_dtype = _stored_checkpoint_dtype(model_name, token = token, revision = revision,
                                                                        **probe_kwargs)
         # The load may import a modeling module for the first time (Unsloth's native DeepSeek-V4.1 is imported
@@ -1972,6 +1972,10 @@ class FastCPUModel:
         # Chunked CE is off with return_logits, so the GA-aware router loss carries the aux loss.
         patch_cpu_router_aux_ga(model)
         chunked = False if return_logits else patch_chunked_causal_lm_loss(model)
+        if unpacked:
+            size = sum(p.numel() * p.element_size() for p in model.parameters()) / 1024 ** 3
+            _print(f"{model_name} is stored in FP8 or FP4. CPUs cannot compute in these formats, so its weights were "
+                   f"unpacked and now take {size:.2f} GB of RAM.")
         _print(
             f"{type(model).__name__} on {torch.get_num_threads()} CPU threads. "
             f"dtype = {dtype}, 4-bit = {use_4bit}"
