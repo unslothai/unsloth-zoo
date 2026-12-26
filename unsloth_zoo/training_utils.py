@@ -539,7 +539,9 @@ def prepare_model_for_training(
 
     # ROCm gfx1151 Linux LoRA: training GEMMs on hipBLASLt; UNSLOTH_ROCM_PREFER_ROCBLAS=1 keeps rocBLAS (rocm_blas.py).
     try:
+        from . import rocm_gemm_tables
         from .rocm_blas import apply_training_blas_backend
+        rocm_gemm_tables.settle(torch, model)  # a model that no loader of ours has loaded
         apply_training_blas_backend(torch, model = model, full_finetuning = full_finetuning)
     except Exception:
         pass

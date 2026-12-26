@@ -14,6 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import threading
+
 import pytest
 import torch
 
@@ -204,3 +206,37 @@ def test_switching_the_stored_dtype_unpacks_no_packed_layer():
         m.decodes = 0
     assert [set_bf16_stored_dtype(model, dtype) for dtype in (torch.float32, torch.bfloat16)] == [1, 1]
     assert len(packed) == 14 and {m.decodes for m in packed} == {0}
+
+
+@pytest.mark.parametrize("first_out", [0, 1])
+@pytest.mark.parametrize("which", ["dense", "fp16"])
+def test_two_answers_that_start_at_once_leave_no_wrapper(monkeypatch, which, first_out):
+    """Both have looked for layers before one of them wraps. A wrapper that stays holds the unpacked weights."""
+    from unsloth_zoo.cpu import fp16_decode as f16
+    barrier = threading.Barrier(2, timeout = 60)
+    if which == "dense":
+        model = _model("gguf").eval()
+        look = dd.dense_decode._eligible
+        monkeypatch.setattr(dd.dense_decode, "_eligible", lambda self: (look(self), barrier.wait())[0])
+        answers = [dd.dense_decode(model, 8, 2) for _ in range(2)]
+    else:
+        if not f16.fp16_decode_available():
+            pytest.skip("this torch build has no FBGEMM fp16 kernel for this CPU")
+        monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: False)
+        model = _model("gguf").train()
+        model.lm_head.to(torch.bfloat16)
+        look = f16._prepare
+        monkeypatch.setattr(f16, "_prepare", lambda *args: (look(*args), barrier.wait())[0])
+        monkeypatch.setattr(f16, "fp16_decode_wanted", lambda *args: True)
+        answers = [f16.fp16_decode(model) for _ in range(2)]
+    threads = [threading.Thread(target = answer.__enter__) for answer in answers]
+    [t.start() for t in threads]
+    [t.join(120) for t in threads]
+    wrapped = sum("forward" in m.__dict__ for m in model.modules())
+    assert wrapped == (14 if which == "dense" else 1)
+    assert sorted(len(answer._patched) for answer in answers) == [0, wrapped]
+    if which == "fp16":
+        assert all(answer.active for answer in answers)  # else generate converts the weights the other one reads
+    answers[first_out].__exit__(None, None, None)
+    answers[1 - first_out].__exit__(None, None, None)
+    assert not any("forward" in m.__dict__ for m in model.modules())

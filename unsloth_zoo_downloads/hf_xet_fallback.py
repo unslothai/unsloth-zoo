@@ -47,7 +47,9 @@ from __future__ import annotations
 
 import builtins
 import errno
+import functools
 import importlib.util
+import inspect
 import math
 import multiprocessing as mp
 import logging
@@ -59,6 +61,7 @@ import signal
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -178,6 +181,8 @@ PEER_SUPPRESSION_CEILING = 3600.0
 DEFAULT_HEARTBEAT_INTERVAL = 30.0
 DEFAULT_GRACE_PERIOD = 10.0
 _POLL_INTERVAL = 0.5
+# Pauses before the same question goes to a silent Hub again; all of them end before DEFAULT_CONNECT_TIMEOUT.
+_ASK_AGAIN_PAUSES = (10.0, 20.0, 30.0)
 
 
 def _env_seconds(name: str, default: float) -> float:
@@ -214,7 +219,7 @@ def xet_attempts() -> int:
 
 
 def http_attempts() -> int:
-    """HTTP attempts from UNSLOTH_HTTP_ATTEMPTS; retry only transient failures, never a stall."""
+    """HTTP attempts from UNSLOTH_HTTP_ATTEMPTS; retry only transient failures and a Hub that never answered."""
     raw = os.environ.get("UNSLOTH_HTTP_ATTEMPTS")
     if not raw:
         return DEFAULT_HTTP_ATTEMPTS
@@ -251,6 +256,11 @@ def is_data_phase_stall(message: str) -> bool:
     """True if a watchdog verdict fired after bytes flowed; the pre-first-byte 'did not start' wording is excluded, so a
     reworded verdict fails cheaply (no retry); the health tracker shares this rule."""
     return "did not start" not in (message or "")
+
+
+def _is_silent_hub_stall(message: str) -> bool:
+    """True if a watchdog verdict fired while no file was in transfer: before the first byte or between two files."""
+    return "did not start" in message or "did not resume" in message
 
 
 # Serializes the parent env and __main__.__file__ mutation around a child spawn so concurrent downloads cannot see each other's transport env.
@@ -1816,8 +1826,39 @@ def _is_retryable_download_error(exc: BaseException, *, on_xet: bool) -> bool:
     return on_xet
 
 
+def _restart_files_with_a_partial() -> bool:
+    """Patch this process's hub: a leftover <etag>.incomplete restarts its file from byte 0, finished files stay. False if unpatchable."""
+    try:
+        from huggingface_hub import file_download
+
+        original = file_download._download_to_tmp_and_move
+        if not {"incomplete_path", "destination_path", "force_download"} <= set(
+            inspect.signature(original).parameters
+        ):
+            return False
+    except Exception:
+        return False
+
+    @functools.wraps(original)
+    def _download_to_tmp_and_move(*args, **kwargs):
+        # Older hubs append to that name (newer ones never open it); force_download makes the hub remove it first.
+        # A finished blob needs nothing: another download completed it while this one waited for the lock.
+        call = inspect.signature(original).bind(*args, **kwargs)
+        if (
+            os.path.lexists(call.arguments["incomplete_path"])
+            and not os.path.exists(call.arguments["destination_path"])
+        ):
+            call.arguments["force_download"] = True
+        return original(*call.args, **call.kwargs)
+
+    file_download._download_to_tmp_and_move = _download_to_tmp_and_move
+    return True
+
+
 def _child_download(*, kind: str, params: dict, token: Optional[str], repo_type: str) -> str:
     """Run the actual HF download for one attempt inside the spawn child."""
+    if params.get("_restart_partials") and not _restart_files_with_a_partial():
+        params = {**params, "force_download": True}
     if kind == "snapshot":
         from huggingface_hub import snapshot_download
 
@@ -1844,6 +1885,97 @@ def _child_download(*, kind: str, params: dict, token: Optional[str], repo_type:
         cache_dir = params.get("cache_dir"),
         force_download = params.get("force_download", False),
     )
+
+
+_ASKING = threading.local()
+
+
+def _the_hub_is_not_silent() -> None:
+    """Marks this thread's question as answered in part, or refused with a wait: asking beside it only adds load."""
+    not_silent = getattr(_ASKING, "not_silent", None)
+    if not_silent is not None:
+        not_silent.set()
+
+
+def _ask_again_while_silent(ask: Callable[[], Any]) -> Any:
+    """ask(), and once more beside it after each pause in which the Hub stayed silent. The first answer counts, so a
+    slow one is never cut; a transient error only counts once no other request is still waiting."""
+    outcomes: Any = queue.SimpleQueue()
+    not_silent = threading.Event()
+
+    def _run() -> None:
+        _ASKING.not_silent = not_silent
+        try:
+            value = ask()
+            # The hub returns the error of a file request as the last item
+            last = value[-1] if isinstance(value, tuple) and value else None
+            outcomes.put((value, last if isinstance(last, Exception) else None, False))
+        except BaseException as e:  # noqa: BLE001 - raised again below
+            outcomes.put((None, e, True))
+
+    waiting = 0
+    for pause in (*_ASK_AGAIN_PAUSES, None):
+        if not not_silent.is_set():
+            threading.Thread(target = _run, name = "unsloth-hf-ask", daemon = True).start()
+            waiting += 1
+        deadline = None if pause is None else time.monotonic() + pause
+        while True:
+            try:
+                value, error, raised = outcomes.get(
+                    timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+                )
+            except queue.Empty:
+                break
+            waiting -= 1
+            if error is not None and waiting and _is_retryable_download_error(error, on_xet = False):
+                continue
+            if raised:
+                raise error
+            return value
+
+
+def _ask_the_hub_again_while_silent() -> None:
+    """In the child: one hung connection must not cost the download. The hub lists a repo without any timeout, and after
+    a first silent request for a file (10 s) it waits 60 s on the next one. A name this hub lacks stays unpatched."""
+    try:
+        from huggingface_hub import HfApi, file_download
+        from huggingface_hub.utils import _http
+    except Exception:
+        return
+    repo_info = getattr(HfApi, "repo_info", None)
+    list_repo_tree = getattr(HfApi, "list_repo_tree", None)
+    metadata = getattr(file_download, "_get_metadata_or_catch_error", None)
+    hub_time = getattr(_http, "time", None)
+
+    if hasattr(hub_time, "sleep"):
+        # The hub sleeps here between its own retries, after a 429 for as long as the Hub asked for
+        def _sleep(seconds):
+            _the_hub_is_not_silent()
+            hub_time.sleep(seconds)
+
+        _http.time = types.SimpleNamespace(**{**vars(hub_time), "sleep": _sleep})
+
+    if repo_info is not None:
+        HfApi.repo_info = lambda *args, **kwargs: _ask_again_while_silent(lambda: repo_info(*args, **kwargs))
+
+    if list_repo_tree is not None:
+        def _list(*args, **kwargs):
+            entries = []
+            for entry in list_repo_tree(*args, **kwargs):
+                _the_hub_is_not_silent()
+                entries.append(entry)
+            return entries
+
+        HfApi.list_repo_tree = lambda *args, **kwargs: _ask_again_while_silent(lambda: _list(*args, **kwargs))
+
+    if metadata is not None:
+        def _get_metadata_or_catch_error(*args, **kwargs):
+            # Only hub >= 1 passes this, for its second and patient request; the first one ends by itself after 10 s.
+            if not kwargs.get("retry_on_errors"):
+                return metadata(*args, **kwargs)
+            return _ask_again_while_silent(lambda: metadata(*args, **kwargs))
+
+        file_download._get_metadata_or_catch_error = _get_metadata_or_catch_error
 
 
 def _download_child_entry(
@@ -1909,6 +2041,7 @@ def _download_child_entry(
         while True:
             time.sleep(3600)
 
+    _ask_the_hub_again_while_silent()
     try:
         path = _child_download(kind = kind, params = params, token = token, repo_type = repo_type)
         result_queue.put({"ok": True, "path": path})
@@ -2898,11 +3031,25 @@ def _download_with_xet_fallback(
                         "and keeping every completed one.", label
                     )
                 else:
-                    logger.warning(
-                        "Unsafe partial for '%s' could not be cleared; forcing a clean "
-                        "HTTP re-download instead of an unsafe resume.", label
+                    restart_files = (
+                        kind == "snapshot"
+                        and bool(survivors)
+                        and all(name.endswith(INCOMPLETE_SUFFIX) for name in survivors)
                     )
-                    params = {**params, "force_download": True}
+                    if survivors and all(_partial_name_is_process_unique(name) for name in survivors):
+                        logger.info("Another download of '%s' seems to be running (or was stopped).", label)
+                    elif restart_files:
+                        logger.warning(
+                            "Unsafe partial for '%s' could not be cleared; fetching its file from the start "
+                            "instead of an unsafe resume, and keeping every completed one.", label
+                        )
+                    else:
+                        logger.warning(
+                            "Unsafe partial for '%s' could not be cleared; forcing a clean "
+                            "HTTP re-download instead of an unsafe resume.", label
+                        )
+                    # Unique names too: an older hub would append to a shared-name partial that appears meanwhile
+                    params = {**params, "_restart_partials" if restart_files else "force_download": True}
                     forced_clean_redownload = True
         elif disable_xet:
             # Re-check before each HTTP child; the force is released only when no *.incomplete file remains
@@ -2910,10 +3057,10 @@ def _download_with_xet_fallback(
             if forced_clean_redownload:
                 if present is not None and not present:
                     forced_clean_redownload = False
-                    params = {**params, "force_download": caller_force_download}
+                    params = {**params, "force_download": caller_force_download, "_restart_partials": False}
                 else:
                     logger.debug(
-                        "Keeping force_download for '%s': %s",
+                        "Keeping the clean re-download for '%s': %s",
                         label,
                         "cache not inspectable" if present is None
                         else f"{len(present)} partial(s) still present",
@@ -2921,11 +3068,11 @@ def _download_with_xet_fallback(
             elif present:
                 # An uninspectable cache leaves the guard as it was; no forced re-download without positive proof
                 logger.warning(
-                    "Partial for '%s' appeared after the guard was released; forcing a clean "
-                    "HTTP re-download instead of an unsafe resume.", label
+                    "Partial for '%s' appeared after the guard was released; fetching its file from the "
+                    "start instead of an unsafe resume.", label
                 )
                 forced_clean_redownload = True
-                params = {**params, "force_download": True}
+                params = {**params, "_restart_partials" if kind == "snapshot" else "force_download": True}
 
         kind_result, payload = _run_download_attempt(
             repo_id,
@@ -3107,6 +3254,24 @@ def _download_with_xet_fallback(
             pending_xet_failure = pending_xet_failure or _xet_failure_reason("Xet download stalled")
             _flush_pending_failure()
             disable_xet = True
+            continue
+        # Silent with no file in transfer: a new process often gets an answer at once, and finished files stay. A download
+        # that began on Xet has had its second process by now; a frozen transfer waited out the patient HTTP threshold.
+        if (
+            not xet_used
+            and http_used < http_budget
+            and _is_silent_hub_stall(payload or "")
+            and not (cancel_event is not None and cancel_event.is_set())
+        ):
+            logger.warning(
+                "The Hub did not answer for '%s' -- trying again (attempt %d of %d)",
+                label, http_used + 1, http_budget,
+            )
+            _safe_status(
+                on_status,
+                f"{label}: no answer from the Hub, trying again (attempt {http_used + 1} of {http_budget})",
+            )
+            _wait_before_http_retry(cancel_event)
             continue
         # An HTTP stall says nothing about Xet; a held Xet stall still counts at the final exit
         if pending_needs_http_success:

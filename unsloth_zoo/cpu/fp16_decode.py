@@ -354,18 +354,19 @@ class fp16_decode:
             ready = _prepare(self.model, self.partial) if fp16_decode_wanted(self.model) else None
         except Exception:
             ready = None
-        for module, owner, key, parts in ready or ():
-            own = module.__dict__.get("forward", None)
-            module.forward = _decode_forward(module, owner, key, parts, module.forward)
-            self._patched.append((module, own))
-        self.active = bool(self._patched)
+        from .runtime import WRAP_LOCK
+        with WRAP_LOCK:
+            for module, owner, key, parts in ready or ():
+                if "forward" not in module.__dict__:  # else another thread has wrapped it
+                    module.forward = _decode_forward(module, owner, key, parts, module.forward)
+                    self._patched.append(module)
+        self.active = bool(ready)  # also on another thread's wrappers: the fp32 copy would change weights it reads
         return self
 
     def __exit__(self, *exc):
-        for module, own in self._patched:
-            if own is None:
+        from .runtime import WRAP_LOCK
+        with WRAP_LOCK:
+            for module in self._patched:  # _candidates leaves modules with an instance forward out
                 module.__dict__.pop("forward", None)
-            else:
-                module.forward = own
         self._patched = []
         return False

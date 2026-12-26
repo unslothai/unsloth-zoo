@@ -22,6 +22,10 @@ import gc
 import pytest
 
 mx = pytest.importorskip("mlx.core")
+from mlx_simulation import mlx_is_simulated
+
+if mlx_is_simulated():
+    pytest.skip("Requires native MLX", allow_module_level = True)
 nn = pytest.importorskip("mlx.nn")
 batch_rows = pytest.importorskip("unsloth_zoo.mlx.batch_rows")
 loader = pytest.importorskip("unsloth_zoo.mlx.loader")
