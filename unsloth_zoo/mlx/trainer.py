@@ -5000,8 +5000,8 @@ class MLXTrainer:
         return configured
 
     def _lift_memory_limit(self, needed, report=None):
-        """Give a run that needs more than the default limit the limit from before it. Over its limit MLX waits for the GPU
-        after every operation and keeps no freed buffer: up to 4.6 times the time per step, for 0.3 to 0.9 GB less."""
+        """Give a run that needs more than the default limit the limit from before it: over its limit MLX waits for the GPU
+        after every operation and keeps no freed buffer."""
         if self._default_memory_limit is None:
             return
         limit, recommended, told = self._default_memory_limit
