@@ -119,9 +119,12 @@ class _Kernel:
     def _launch(self, grid, args, kwargs):
         try:
             fitted, values, options = self._fit(grid, args, kwargs)
-            result = self.by_chance[fitted](*values, **options)
+            short = sys.modules.get("unsloth.kernels.triton_launch")
+            if short is not None:  # Unsloth's launch: the same kernel, without Triton's work on the CPU for each call
+                short.launch(self.by_chance, fitted, values, 0, {}, torch.cuda.current_device(), **options)
+            else:
+                self.by_chance[fitted](*values, **options)
             _state["launches"] += 1
-            return result
         except Exception as error:
             if "out of memory" in str(error).lower():
                 raise
