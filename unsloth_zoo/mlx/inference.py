@@ -5,6 +5,7 @@
 
 import ast
 import contextvars
+import ctypes
 import functools
 import copy
 import gc
@@ -23222,6 +23223,164 @@ inline void mc_post_rows(
 }
 """
 
+# Multi-row (2-8) controllers in stock's per-row order: the down projection as MLX's split-K steel GEMM (one
+# simdgroup per K partition, same MMA blocks, partials summed in order) or its gemv_wide, and the FP32 gates as
+# gemv_wide or steel GEMM over K = rank, reading the narrow weights without the cast.
+_MCV_HEADER = """
+template <typename WT>
+inline void mcv_down_splitk(
+    const device WT* pp, const device WT* bp, device float* hp, threadgroup float* tg_part,
+    int M, int N, int K, int iters, int parts, uint n_blk, uint sg, uint n_sg, uint lane) {
+  const short qid = lane / 4;
+  const short fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+  const int n0 = int(n_blk) * 8;
+  const device WT* ap = pp + size_t(fm) * K;
+  for (int p = int(sg); p < parts; p += int(n_sg)) {
+    const int kb0 = p * iters * 2, kb1 = p + 1 == parts ? 2 * ((K + 15) / 16) : kb0 + iters * 2;
+    simdgroup_matrix<float, 8, 8> a, b, acc;
+    acc.thread_elements()[0] = 0.0f; acc.thread_elements()[1] = 0.0f;
+    for (int kb = kb0; kb < kb1; ++kb) {
+      int ka = kb * 8 + fn, kr = kb * 8 + fm, nc = n0 + fn;
+      a.thread_elements()[0] = (fm < M && ka < K) ? float(ap[ka]) : 0.0f;
+      a.thread_elements()[1] = (fm < M && ka + 1 < K) ? float(ap[ka + 1]) : 0.0f;
+      b.thread_elements()[0] = (kr < K && nc < N) ? float(bp[size_t(kr) * N + nc]) : 0.0f;
+      b.thread_elements()[1] = (kr < K && nc + 1 < N) ? float(bp[size_t(kr) * N + nc + 1]) : 0.0f;
+      simdgroup_multiply_accumulate(acc, a, b, acc);
+    }
+    tg_part[p * 64 + fm * 8 + fn] = acc.thread_elements()[0];
+    tg_part[p * 64 + fm * 8 + fn + 1] = acc.thread_elements()[1];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint t = sg * 32 + lane;
+  int m = int(t) / 8, n = n0 + int(t) % 8;
+  if (t < 64 && m < M && n < N) {
+    float out = 0.0f;
+    for (int p = 0; p < parts; ++p) out += tg_part[p * 64 + t];
+    hp[size_t(m) * N + n] = float(WT(out));
+  }
+}
+
+template <typename WT>
+inline void mcv_down_wide(const device WT* pp, const device WT* wp, device float* hp,
+                          int M, int N, int K, int n, uint lane) {
+  const device vec<WT, 4>* w4 = (const device vec<WT, 4>*)(wp + size_t(n) * K);
+  const device vec<WT, 4>* x4 = (const device vec<WT, 4>*)pp;
+  const int n_v4 = K / 4, n_main = n_v4 - n_v4 % 256;
+  float result[8] = {0};
+  for (int base = 0; base < n_main; base += 256) {
+    vec<float, 4> wf[8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++) wf[i] = vec<float, 4>(w4[base + i * 32 + lane]);
+    #pragma unroll
+    for (int v = 0; v < 8; v++) {
+      if (v < M) {
+        float acc = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) acc += dot(wf[i], vec<float, 4>(x4[v * n_v4 + base + i * 32 + lane]));
+        result[v] += acc;
+      }
+    }
+  }
+  for (int idx = n_main + int(lane); idx < n_v4; idx += 32) {
+    const vec<float, 4> wf = vec<float, 4>(w4[idx]);
+    #pragma unroll
+    for (int v = 0; v < 8; v++) {
+      if (v < M) result[v] += dot(wf, vec<float, 4>(x4[v * n_v4 + idx]));
+    }
+  }
+  #pragma unroll
+  for (int v = 0; v < 8; v++) {
+    for (ushort off = 16; off >= 1; off >>= 1) result[v] += simd_shuffle_down(result[v], off);
+    if (lane == 0 && v < M) hp[size_t(v) * N + n] = float(WT(result[v]));
+  }
+}
+
+// gemv_wide, or (MMA_BK > 0) steel GEMM blocks for MLX releases or GPUs whose gemv_wide excludes FP32; steel takes a
+// partial MMA_BK-wide K tile first. Rank <= 64 puts K in 16 lanes, so gemv_wide's 32-lane split only adds zeros.
+template <typename WT, int MMA_BK, bool FUSE_NORM>
+inline void mcv_up_rows(
+    const device float* hp, const device WT* fwp, const device WT* gwp,
+    const device float* xp, const device float* msgs, device float* op, device float* prp,
+    threadgroup float* tg_f, threadgroup float* tg_g, int H, int R, int M, int n_simds, int msg_offset, int msg_slots,
+    uint c, uint s, uint sg, uint lane) {
+  if (MMA_BK) {
+    const short qid = lane / 4;
+    const short fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+    for (int nb = int(sg) * 2; nb < int(sg) * 2 + 2; nb++) {
+      int nc = int(s) * 128 + nb * 8 + fn;
+      simdgroup_matrix<float, 8, 8> a, bf, bg, cf, cg;
+      cf.thread_elements()[0] = cf.thread_elements()[1] = cg.thread_elements()[0] = cg.thread_elements()[1] = 0.0f;
+      for (int i = 0, nkb = (R + 7) / 8; i < nkb; i++) {
+        int kb = (i + R / MMA_BK * (MMA_BK / 8)) % nkb;
+        int ka = kb * 8 + fn, kr = kb * 8 + fm;
+        a.thread_elements()[0] = (fm < M && ka < R) ? hp[fm * R + ka] : 0.0f;
+        a.thread_elements()[1] = (fm < M && ka + 1 < R) ? hp[fm * R + ka + 1] : 0.0f;
+        bf.thread_elements()[0] = (kr < R && nc < H) ? float(fwp[size_t(nc) * R + kr]) : 0.0f;
+        bf.thread_elements()[1] = (kr < R && nc + 1 < H) ? float(fwp[size_t(nc + 1) * R + kr]) : 0.0f;
+        bg.thread_elements()[0] = (kr < R && nc < H) ? float(gwp[size_t(nc) * R + kr]) : 0.0f;
+        bg.thread_elements()[1] = (kr < R && nc + 1 < H) ? float(gwp[size_t(nc + 1) * R + kr]) : 0.0f;
+        simdgroup_multiply_accumulate(cf, a, bf, cf);
+        simdgroup_multiply_accumulate(cg, a, bg, cg);
+      }
+      for (int i = 0; i < 2; i++) {
+        tg_f[fm * 128 + nb * 8 + fn + i] = cf.thread_elements()[i];
+        tg_g[fm * 128 + nb * 8 + fn + i] = cg.thread_elements()[i];
+      }
+    }
+  } else {
+    const int kl = int(lane) % 16, hl = int(lane) / 16, nv4 = R / 4;
+    vec<float, 4> hv[8];
+    #pragma unroll
+    for (int m = 0; m < 8; m++) {
+      hv[m] = 0.0f;
+      if (m < M && kl < nv4) {
+        for (int i = 0; i < 4; i++) hv[m][i] = hp[m * R + kl * 4 + i];
+      }
+    }
+    for (int j = 0; j < 8; j++) {
+      int o = j * 16 + int(sg) * 2 + hl, nr = min(int(s) * 128 + o, H - 1);
+      vec<float, 4> wf = 0.0f, wg = 0.0f;
+      if (kl < nv4) {
+        wf = vec<float, 4>(*(const device vec<WT, 4>*)(fwp + size_t(nr) * R + kl * 4));
+        wg = vec<float, 4>(*(const device vec<WT, 4>*)(gwp + size_t(nr) * R + kl * 4));
+      }
+      #pragma unroll
+      for (int m = 0; m < 8; m++) {
+        if (m < M) {
+          float rf = 0, rg = 0;
+          if (kl < nv4) { rf += dot(wf, hv[m]); rg += dot(wg, hv[m]); }
+          for (ushort off = 8; off >= 1; off >>= 1) {
+            rf += simd_shuffle_down(rf, off);
+            rg += simd_shuffle_down(rg, off);
+          }
+          if (kl == 0) { tg_f[m * 128 + o] = rf; tg_g[m * 128 + o] = rg; }
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (int(sg) < M) {
+    int base = int(s) * 128 + int(lane) * 4;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float v = 0.0f;
+      int t = sg * 128 + lane * 4 + i;
+      if (base + i < H) {
+        v = mc_exact_blend(metal::precise::tanh(tg_f[t]), metal::precise::tanh(tg_g[t]), xp[size_t(sg) * H + base + i],
+                           msgs[(size_t(sg) * msg_slots + msg_offset + c) * H + base + i]);
+        op[size_t(sg) * H + base + i] = v;
+      }
+      acc += v * v;
+    }
+    if (FUSE_NORM) {
+      acc = simd_sum(acc);
+      if (lane == 0) prp[sg * n_simds + s] = acc;
+    }
+  }
+}
+"""
+
 _MC_T1_DOWN_HEADER = """
 template <typename WT, bool SHARED_X>
 inline void mc_t1_down_dual(
@@ -23614,6 +23773,58 @@ def _mc_post_kernel(n_ctrl, shared_x, shared_nw, fuse_norm):
     )
 
 
+def _mcv_names(name, n):
+    return [f"{name}{i}" for i in range(n)]
+
+
+def _mcv_pick(name, n):
+    return f"{name}0" if n == 1 else f"(c == 0 ? {name}0 : (c == 1 ? {name}1 : {name}2))"
+
+
+@functools.cache
+def _mcv_down_kernel(n_ctrl, wide):
+    call = ("if (int(n_blk) * 8 + int(sg) < N) mcv_down_wide<WT>(pp, bp, hp, M, N, K, int(n_blk) * 8 + int(sg), lane);"
+            if wide else "mcv_down_splitk<WT>(pp, bp, hp, tg_part, M, N, K, cfg[1], cfg[2], n_blk, sg, threads_per_threadgroup.x / 32, lane);")
+    return mx.fast.metal_kernel(
+        name = f"unsloth_inkling2_mcv_down_n{n_ctrl}_w{int(wide)}",
+        input_names = _mcv_names("p", n_ctrl) + _mcv_names("b", n_ctrl) + ["cfg"],
+        output_names = _mcv_names("h", n_ctrl), header = _MC_POST_HEADER + _MCV_HEADER,
+        source = f"""
+        uint n_blk = threadgroup_position_in_grid.y, c = threadgroup_position_in_grid.z;
+        uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        int M = cfg[0], K = p0_shape[p0_ndim - 1], N = {"b0_shape[0]" if wide else "b0_shape[1]"};
+        const device WT* pp = {_mcv_pick("p", n_ctrl)};
+        const device WT* bp = {_mcv_pick("b", n_ctrl)};
+        device float* hp = {_mcv_pick("h", n_ctrl)};
+        threadgroup float tg_part[{1 if wide else 2048}];
+        {call}
+        """,
+    )
+
+
+@functools.cache
+def _mcv_up_kernel(n_ctrl, shared_x, fuse_norm, mma_bk):
+    outs = _mcv_names("o", n_ctrl) + (_mcv_names("pr", n_ctrl) if fuse_norm else [])
+    return mx.fast.metal_kernel(
+        name = f"unsloth_inkling2_mcv_up_n{n_ctrl}_sx{int(shared_x)}_fn{int(fuse_norm)}_m{mma_bk}",
+        input_names = (_mcv_names("h", n_ctrl) + _mcv_names("fw", n_ctrl) + _mcv_names("gw", n_ctrl)
+                       + _mcv_names("x", 1 if shared_x else n_ctrl) + ["msgs", "cfg"]),
+        output_names = outs, header = _MC_POST_HEADER + _MCV_HEADER,
+        source = f"""
+        int H = x0_shape[x0_ndim - 1], M = h0_shape[0], R = h0_shape[1];
+        int n_simds = ((H + 3) / 4 + 31) / 32;
+        uint s = threadgroup_position_in_grid.y, c = threadgroup_position_in_grid.z;
+        uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        threadgroup float tg_f[1024], tg_g[1024];
+        mcv_up_rows<WT, {mma_bk}, {str(fuse_norm).lower()}>(
+            {_mcv_pick("h", n_ctrl)}, {_mcv_pick("fw", n_ctrl)}, {_mcv_pick("gw", n_ctrl)},
+            {_mcv_pick("x", 1 if shared_x else n_ctrl)}, msgs, {_mcv_pick("o", n_ctrl)},
+            {_mcv_pick("pr", n_ctrl) if fuse_norm else "static_cast<device float*>(nullptr)"},
+            tg_f, tg_g, H, R, M, n_simds, int(cfg[1]), int(cfg[2]), c, s, sg, lane);
+        """,
+    )
+
+
 @functools.cache
 def _mc_t1_down_kernel(n_ctrl, shared_x):
     inps = (["x0"] if (n_ctrl == 1 or shared_x) else ["x0", "x1", "x2"]) + ["msgs"]
@@ -23688,10 +23899,10 @@ def _mc_t1_fin_kernel(n_ctrl, shared_nw):
     inps += ["nw0"] if (n_ctrl == 1 or shared_nw) else ["nw0", "nw1", "nw2"]
     inps += ["cfg"]
     outs = ["out0"] if n_ctrl == 1 else ["out0", "out1", "out2"]
-    ba = "bl0, bl0, bl0" if n_ctrl == 1 else "bl0, bl1, bl2"
-    pr_expr = "pr0[lane]" if n_ctrl == 1 else "(c == 0 ? pr0[lane] : (c == 1 ? pr1[lane] : pr2[lane]))"
+    ba = "bl0 + ro, bl0 + ro, bl0 + ro" if n_ctrl == 1 else "bl0 + ro, bl1 + ro, bl2 + ro"
+    pr_expr = "pr0[pi]" if n_ctrl == 1 else "(c == 0 ? pr0[pi] : (c == 1 ? pr1[pi] : pr2[pi]))"
     na = "nw0, nw0, nw0" if (n_ctrl == 1 or shared_nw) else "nw0, nw1, nw2"
-    oa = "out0, out0, out0" if n_ctrl == 1 else "out0, out1, out2"
+    oa = "out0 + ro, out0 + ro, out0 + ro" if n_ctrl == 1 else "out0 + ro, out1 + ro, out2 + ro"
     sn = "true" if (n_ctrl == 1 or shared_nw) else "false"
     ci = "0" if n_ctrl == 1 else "c"
     c_decl = "" if n_ctrl == 1 else "uint c = threadgroup_position_in_grid.y;"
@@ -23702,6 +23913,8 @@ def _mc_t1_fin_kernel(n_ctrl, shared_nw):
         int H = bl0_shape[bl0_ndim - 1], n_simds = pr0_shape[pr0_ndim - 1];
         {c_decl}
         uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        uint row = threadgroup_position_in_grid.z, pi = row * n_simds + lane;
+        size_t ro = size_t(row) * H;
         float pr_lane = (sg == 0 && int(lane) < n_simds) ? {pr_expr} : 0.0f;
         threadgroup float tg_inv[1];
         mc_t1_fin<NWT, OUTT, {sn}>({ba}, pr_lane, {na}, {oa}, tg_inv, H, n_simds, cfg[0], {ci}, sg, lane);
@@ -23714,19 +23927,41 @@ def _mc_cfg(eps, msg_offset, msg_slots):
     return mx.array([float(eps), float(msg_offset), float(msg_slots)], mx.float32)
 
 
-def _mc_pre_post_launch(ctrls, xs, msgs, msg_offset, msg_slots, norm_weights, norm_eps, out_dtype, shared_x, shared_nw):
+@functools.cache
+def _mcv_cfg(*values):
+    return mx.array(values, mx.int32)
+
+
+def _mcv_splitk(rows, rank, k):
+    # MLX's steel_gemm_splitk partitioning: (gemm_k_iterations, split_k_partitions).
+    tiles = ((rows + 31) // 32) * ((rank + 31) // 32)
+    parts = min(max(2, 1 << max(k // 16 // tiles - 1, 0).bit_length()), 32)
+    return k // 16 // parts, parts
+
+
+def _mcv_simds(parts):
+    # Simdgroups take the partitions in turn; pipelines before M3 can cap below 1024 threads (see _launch_simds).
+    return min(parts, 32 if _gpu_generation() >= 15 else 16)
+
+
+def _mc_pre_post_launch(ctrls, xs, msgs, msg_offset, msg_slots, norm_weights, norm_eps, out_dtype, shared_x, shared_nw,
+                        mcv = None):
     n_ctrl = len(ctrls)
     hidden = xs[0].shape[-1]
     rows = xs[0].size // hidden
     wt = ctrls[0].down_weight.dtype
     eps = float(ctrls[0].eps)
     pshape = (*xs[0].shape[:-1], 2 * hidden)
+    if mcv is not None:
+        xs = [mx.contiguous(x) for x in ((xs[0],) if (n_ctrl == 1 or shared_x) else xs)]
     pre_in = ([xs[0]] if (n_ctrl == 1 or shared_x) else list(xs)) + [msgs, _mc_cfg(eps, msg_offset, msg_slots)]
     pairs = _mc_pre_kernel(n_ctrl, shared_x)(
         inputs = pre_in, template = [("WT", wt)],
         grid = (256, rows, n_ctrl), threadgroup = (256, 1, 1),
         output_shapes = [pshape] * n_ctrl, output_dtypes = [wt] * n_ctrl,
     )
+    if mcv is not None:
+        return _mcv_launch(ctrls, xs, pairs, msgs, msg_offset, msg_slots, norm_weights, norm_eps, out_dtype, shared_nw, mcv)
     hiddens = [(p @ c.down_weight.T).astype(mx.float32) for p, c in zip(pairs, ctrls)]
     fds = [h @ c.forget_weight.T for h, c in zip(hiddens, ctrls)]
     gds = [h @ c.gain_weight.T for h, c in zip(hiddens, ctrls)]
@@ -23740,6 +23975,44 @@ def _mc_pre_post_launch(ctrls, xs, msgs, msg_offset, msg_slots, norm_weights, no
         inputs = post_in, template = [("NWT", nwt), ("OUTT", out_dtype)],
         grid = (256, rows, n_ctrl), threadgroup = (256, 1, 1),
         output_shapes = [x.shape for x in xs], output_dtypes = [out_dtype] * n_ctrl,
+    )
+
+
+def _mcv_launch(ctrls, xs, pairs, msgs, msg_offset, msg_slots, norm_weights, norm_eps, out_dtype, shared_nw, mcv):
+    (down, up), n_ctrl, shape = mcv, len(ctrls), xs[0].shape
+    rank, hidden = ctrls[0].down_weight.shape[0], shape[-1]
+    rows, wt = xs[0].size // hidden, ctrls[0].down_weight.dtype
+    n_simds = ((hidden + 3) // 4 + 31) // 32
+    if down == "native":
+        hiddens = [(p @ c.down_weight.T).astype(mx.float32).reshape(rows, rank) for p, c in zip(pairs, ctrls)]
+    else:
+        iters, parts = _mcv_splitk(rows, rank, 2 * hidden) if down == "splitk" else (0, 0)
+        threads = 256 if down == "wide" else 32 * _mcv_simds(parts)
+        hiddens = _mcv_down_kernel(n_ctrl, down == "wide")(
+            inputs = [*pairs, *(c.down_weight if down == "wide" else c.down_weight.T for c in ctrls),
+                      _mcv_cfg(rows, iters, parts)],
+            template = [("WT", wt)], grid = (threads, (rank + 7) // 8, n_ctrl), threadgroup = (threads, 1, 1),
+            output_shapes = [(rows, rank)] * n_ctrl, output_dtypes = [mx.float32] * n_ctrl,
+        )
+    fuse_norm = norm_weights is not None
+    # MLX's K tile for these small transposed-B FP32 GEMMs: 32 on its small device class, else 16 (mlx 0.33 also
+    # forces 16 for H * R >= 2**18, which only rank 64 reaches, where both tiles divide K).
+    mma_bk = (32 if _gpu_class() in ("g", "p") else 16) if up == "mma" else 0
+    outs = _mcv_up_kernel(n_ctrl, len(xs) == 1, fuse_norm, mma_bk)(
+        inputs = [*hiddens, *(c.forget_weight for c in ctrls), *(c.gain_weight for c in ctrls), *xs, msgs,
+                  _mc_cfg(0.0, msg_offset, msg_slots)],
+        template = [("WT", wt)], grid = (256, n_simds, n_ctrl), threadgroup = (256, 1, 1),
+        output_shapes = [shape] * n_ctrl + ([(rows, n_simds)] * n_ctrl if fuse_norm else []),
+        output_dtypes = [mx.float32] * (2 * n_ctrl if fuse_norm else n_ctrl),
+    )
+    if not fuse_norm:
+        return outs
+    return _mc_t1_fin_kernel(n_ctrl, shared_nw)(
+        inputs = [*outs, *(norm_weights[:1] if (n_ctrl == 1 or shared_nw) else norm_weights),
+                  _mc_cfg(norm_eps, msg_offset, msg_slots)],
+        template = [("NWT", norm_weights[0].dtype), ("OUTT", out_dtype)],
+        grid = (256, n_ctrl, rows), threadgroup = (256, 1, 1),
+        output_shapes = [shape] * n_ctrl, output_dtypes = [out_dtype] * n_ctrl,
     )
 
 
@@ -23800,8 +24073,17 @@ def _mc_ref_out(native_mc_call, ctrl, x, msg, nw, norm_eps, out_dtype):
     return out
 
 
-def _mc_pre_post_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps, norm_eps):
-    key = (hidden, rank, wt, nwt, out_dtype, float(eps), float(norm_eps))
+def _mc_pre_post_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps, norm_eps, rows = 2, down = None,
+                          n_ctrl = 1, shared_x = True, shared_nw = True):
+    """With `down` (the 2-8-row path), the verdict is the up-projection order that matches stock (MLX releases route the
+    FP32 gates differently), or False. Stock's dispatch keys on the row count and the down weight's layout; that check
+    launches every controller of the group's own pipeline, which the controller count and input and norm sharing select.
+    Without `down`, one controller is checked as before."""
+    from .attention import _stock_runs_nax
+
+    shared_x, shared_nw = shared_x or n_ctrl == 1, shared_nw or n_ctrl == 1 or nwt is None
+    key = (hidden, rank, wt, nwt, out_dtype, float(eps), float(norm_eps)) + (
+        () if down is None else (rows, down, n_ctrl, shared_x, shared_nw))
     verdict = _MC_PRE_POST_VERIFIED.get(key)
     if verdict is not None:
         return verdict
@@ -23810,28 +24092,47 @@ def _mc_pre_post_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps,
         if verdict is not None:
             return verdict
         try:
-            ks = mx.random.split(mx.random.key(hidden ^ (rank * 37)), 6)
-            x = (mx.random.normal((2, 1, hidden), key = ks[0]) * 2.0).astype(mx.float32)
-            msgs = (mx.random.normal((2, 1, 4, hidden), key = ks[1]) * 2.0).astype(mx.float32)
-            stub = _MCStub(
-                down_weight = (mx.random.normal((rank, 2 * hidden), key = ks[2]) * 0.2).astype(wt),
-                forget_weight = (mx.random.normal((hidden, rank), key = ks[3]) * 0.2).astype(wt),
-                gain_weight = (mx.random.normal((hidden, rank), key = ks[4]) * 0.2).astype(wt),
+            ks = mx.random.split(mx.random.key(hidden ^ (rank * 37)), 6 * n_ctrl)
+            normal = lambda shape, i, scale = 0.2: mx.random.normal(shape, key = ks[i]) * scale
+            shape = (2, 1) if down is None else (1, rows)
+            xs = [normal((*shape, hidden), 6 * i, 2.0).astype(mx.float32) for i in range(1 if shared_x else n_ctrl)]
+            msgs = normal((*shape, 4, hidden), 1, 2.0).astype(mx.float32)
+            stubs = [_MCStub(
+                down_weight = (normal((rank, 2 * hidden), j + 2).astype(wt) if down in (None, "wide")
+                               else normal((2 * hidden, rank), j + 2).astype(wt).T),
+                forget_weight = normal((hidden, rank), j + 3).astype(wt),
+                gain_weight = normal((hidden, rank), j + 4).astype(wt),
                 eps = eps,
-            )
-            nw = (mx.random.normal((hidden,), key = ks[5]) + 1.0).astype(nwt) if nwt is not None else None
-            native = _mc_ref_out(native_mc_call, stub, x, msgs[..., 2, :], nw, norm_eps, out_dtype)
-            fused = _mc_pre_post_launch((stub,), (x,), msgs, 2, 4, (nw,) if nw is not None else None,
-                                        norm_eps, out_dtype, True, True)[0]
-            verdict = bool(_settled(mx.array_equal(fused.view(mx.uint8), native.view(mx.uint8)).item()))
-        except ValueError:  # inside a graph transformation: fall back without caching failure
-            return False
+            ) for j in range(0, 6 * n_ctrl, 6)]
+            nws = None if nwt is None else [(normal((hidden,), 6 * i + 5, 1.0) + 1.0).astype(nwt)
+                                            for i in range(1 if shared_nw else n_ctrl)]
+            # The FP32 output before the norm's rounding also tells apart reduction orders the rounding can hide.
+            slot = 2 if n_ctrl == 1 else 0
+            ins = [(s, xs[0 if shared_x else i], msgs[..., slot + i, :]) for i, s in enumerate(stubs)]
+            checks = [(None, mx.float32, [native_mc_call(*a) for a in ins])] + ([] if nws is None else [
+                (tuple(nws), out_dtype, [_mc_ref_out(native_mc_call, *a, nws[0 if shared_nw else i], norm_eps, out_dtype)
+                                         for i, a in enumerate(ins)])])
+            verdict = False
+            # On NAX stock's FP32 GEMM follows MLX_ENABLE_TF32 when evaluated, which can differ from when this graph is
+            # built; gemv_wide never reads it.
+            for up in ((None,) if down is None else ("wide",) if _stock_runs_nax() else ("wide", "mma")):
+                if all(_settled(mx.array_equal(out.view(mx.uint8), ref.view(mx.uint8)).item())
+                       for norm, dtype, refs in checks for out, ref in zip(_mc_pre_post_launch(
+                           stubs, xs, msgs, slot, 4, norm, norm_eps, dtype, shared_x, shared_nw, down and (down, up)), refs)):
+                    verdict = up or True
+                    break
+        except ValueError as error:
+            # MLX's "[eval] ... during function transformations like compile or vmap": fall back without caching failure.
+            if "transformation" in str(error):
+                return False
+            verdict = False  # a launch MLX refuses ("Thread group size (...) is greater than ...") fails every time
         except RuntimeError as error:
             _unless_failed_buffer(error)
             return False
         if not verdict:
-            logger.warning("fused MessageController pre/post differs from stock for H=%d R=%d (%s/%s); using stock",
-                           hidden, rank, wt, nwt)
+            (logger.warning if down is None else logger.info)(
+                "fused MessageController pre/post (%s, %d rows) does not match stock for H=%d R=%d (%s/%s); not using it",
+                down or "native projections", rows, hidden, rank, wt, nwt)
         _MC_PRE_POST_VERIFIED[key] = verdict
         return verdict
 
@@ -23899,6 +24200,35 @@ def _mc_t1_weights(dw, fw, gw, eps):
     return _MCStub(down, forget, gain, eps)
 
 
+def _mcv_down(ctrls, hidden, rank):
+    # The FP32 gates take gemv_wide only as the transpose of dense row-major weights. The down projection takes
+    # gemv_wide for a dense row-major weight, and split-K for a dense column-major one except on NAX.
+    if rank % 4 or rank > 64 or hidden % 2:
+        return None
+    from .attention import _stock_runs_nax
+
+    column, kinds = "native" if _stock_runs_nax() else "splitk", set()
+    for c in ctrls:
+        weights = (c.down_weight, c.forget_weight, c.gain_weight)
+        try:
+            mx.get_array_buffer_size(*weights)
+        except ValueError:
+            return None
+        unit, views = weights[0].itemsize, [memoryview(w) for w in weights]
+        down, forget, gain = (v.strides for v in views)
+        if forget != (rank * unit, unit) or gain != forget:
+            return None
+        # MLX runs gemv_wide from M3 (generation 15) on; this path declines a row-major down weight before that.
+        kind = ("wide" if down == (2 * hidden * unit, unit) and _gpu_generation() >= 15 else
+                column if down == (unit, rank * unit) else None)
+        # The kernels load the gates, and a wide down weight, as vec4; gemv_wide declines misaligned offsets too.
+        if any(ctypes.addressof(ctypes.c_char.from_buffer(v)) % (4 * unit)
+               for v in views[0 if kind == "wide" else 1:]):
+            return None
+        kinds.add(kind)
+    return kinds.pop() if len(kinds) == 1 else None
+
+
 def _try_fused_mc_group(native_mc_call, ctrls, xs, msgs, msg_offset, msg_slots, norms, out_dtype):
     n_ctrl = len(ctrls)
     if (n_ctrl not in (1, 3) or mx.default_device() != mx.gpu
@@ -23961,6 +24291,12 @@ def _try_fused_mc_group(native_mc_call, ctrls, xs, msgs, msg_offset, msg_slots, 
     # Under 8 elements MLX binds the hidden vector in constant memory, which the kernels do not take.
     if t1 and _mc_t1_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps, norm_eps):
         return _mc_t1_launch(weights, xs, msgs, msg_offset, msg_slots, norm_weights, norm_eps, out_dtype, shared_x, shared_nw)
+    down = _mcv_down(ctrls, hidden, rank) if 2 <= rows <= 8 else None
+    up = down and _mc_pre_post_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps, norm_eps, rows, down,
+                                        n_ctrl, shared_x, shared_nw)
+    if up:
+        return _mc_pre_post_launch(ctrls, xs, msgs, msg_offset, msg_slots, norm_weights, norm_eps, out_dtype, shared_x,
+                                   shared_nw, (down, up))
     if not _mc_pre_post_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps, norm_eps):
         return None
     return _mc_pre_post_launch(ctrls, xs, msgs, msg_offset, msg_slots, norm_weights, norm_eps, out_dtype, shared_x, shared_nw)
