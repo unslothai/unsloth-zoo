@@ -11,10 +11,12 @@ import inspect
 import linecache
 import os
 import sys
+import textwrap
 
 import torch
 
 _OP = "vllm.lora.ops.triton_ops.lora_expand_op"
+_LAYER = "vllm.lora.layers.base_linear"
 _INHERITED = "UNSLOTH_VLLM_LORA_ADD"  # set by Unsloth: the vLLM processes it starts install the kernel as well
 _VLLM_ADD = """\
         tiled_out = tl.load(c_ptr, mask=c_mask)
@@ -35,7 +37,10 @@ _ADD_BY_CHANCE = """\
         else:
             tiled_c += tiled_out
 """
-_state = {"kernel": None, "problem": "vLLM's LoRA kernels were not loaded", "launches": 0}
+_VLLM_ADD_STREAMS = """\
+        output.add_(lora_result)
+"""
+_state = {"kernel": None, "streams": False, "problem": "vLLM's LoRA kernels were not loaded", "launches": 0}
 
 
 def wanted():
@@ -46,6 +51,10 @@ def wanted():
 
 def installed():
     return _state["kernel"] is not None
+
+
+def adds_on_two_streams():
+    return bool(_state["streams"])
 
 
 def _recompiled(kernel, changes, **names):
@@ -132,6 +141,74 @@ class _Kernel:
             return self.original[grid](*args, **kwargs)
 
 
+_BLOCK = 1024
+
+
+def _streams_kernel():
+    """out += term for bfloat16, summed and rounded as in _ADD_BY_CHANCE. Built on first use: it needs Triton."""
+    global _streams_add
+    if _streams_add is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _add_streams_kernel(out_ptr, term_ptr, N, out_stride, term_stride, BLOCK: tl.constexpr):
+            row = tl.program_id(1).to(tl.int64)
+            offset_n = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offset_n < N
+            out_at = out_ptr + row * out_stride + offset_n
+            u_out = tl.load(out_at, mask = mask, other = 0.0).to(tl.float32)
+            u_term = tl.load(term_ptr + row * term_stride + offset_n, mask = mask, other = 0.0).to(tl.float32)
+            u_x = u_out.to(tl.uint32, bitcast = True) | (u_term.to(tl.uint32, bitcast = True) >> 16)
+            u_x = u_x.to(tl.int32) * -2048144777 + (offset_n + 1) * -1640531527
+            u_sum = (u_out + u_term).to(tl.uint32, bitcast = True) + (u_x.to(tl.uint32) >> 16)
+            tl.store(out_at, (u_sum & 0xFFFF0000).to(tl.float32, bitcast = True).to(tl.bfloat16), mask = mask)
+
+        _streams_add = _add_streams_kernel
+    return _streams_add
+
+
+_streams_add = None
+
+
+def add_streams(output, term):
+    """vLLM's `output.add_(lora_result)` where the layer and its LoRA run on two streams."""
+    if (
+        _state["streams"] and wanted() and output.dtype is torch.bfloat16 and term.dtype is torch.bfloat16 and output.dim() == 2
+        and output.shape == term.shape and output.stride(1) == 1 == term.stride(1) and output.is_cuda
+    ):
+        try:
+            rows, cols = output.shape
+            grid = (-(cols // -_BLOCK), rows)
+            _streams_kernel()[grid](output, term, cols, output.stride(0), term.stride(0), _BLOCK, num_warps = 4)
+            return
+        except Exception as error:
+            if "out of memory" in str(error).lower():
+                raise
+            _state["streams"], _state["problem"] = False, repr(error)
+    output.add_(term)
+
+
+def _install_streams(layer):
+    """vLLM after 0.36 runs small batches, so nearly every step of an answer, on two streams."""
+    owner = layer.BaseLinearLayerWithLoRA
+    method = owner.__dict__.get("_apply_async_impl")
+    if method is None or _state["streams"]:
+        return
+    source = textwrap.dedent(inspect.getsource(method))
+    old = textwrap.dedent(_VLLM_ADD_STREAMS)
+    if source.count("    " + old) != 1:
+        return
+    file = f"<unsloth {layer.__name__}._apply_async_impl>"
+    source = source.replace("    " + old, "    _unsloth_add_streams(output, lora_result)\n")
+    linecache.cache[file] = (len(source), None, source.splitlines(True), file)
+    layer._unsloth_add_streams = add_streams
+    scope = {}
+    exec(compile(source, file, "exec"), layer.__dict__, scope)
+    owner._apply_async_impl = scope["_apply_async_impl"]
+    _state["streams"] = True
+
+
 def _install(op):
     if isinstance(getattr(op, "_lora_expand_kernel", None), _Kernel):
         return
@@ -144,13 +221,17 @@ def _install(op):
         _state["problem"] = repr(error)
 
 
+_CHANGES = {_LAYER: _install_streams, _OP: _install}
+
+
 def install():
     """In this process, and in the vLLM processes that it starts."""
     os.environ.setdefault(_INHERITED, "1")
-    try:
-        _install(importlib.import_module(_OP))
-    except Exception as error:
-        _state["problem"] = repr(error)
+    for name, change in _CHANGES.items():
+        try:
+            change(importlib.import_module(name))
+        except Exception as error:
+            _state["problem"] = repr(error)
     return installed()
 
 
@@ -166,8 +247,11 @@ def say_not_installed():
 
 
 class _AfterImport:
+    def __init__(self, name):
+        self.name = name
+
     def find_spec(self, name, path = None, target = None):
-        if name != _OP:
+        if name != self.name:
             return None
         sys.meta_path.remove(self)
         spec = importlib.util.find_spec(name)
@@ -176,7 +260,7 @@ class _AfterImport:
 
             def exec_module(module):
                 run(module)
-                _install(module)
+                _CHANGES[name](module)
 
             spec.loader.exec_module = exec_module
         return spec
@@ -187,7 +271,8 @@ def register():
     UNSLOTH_VLLM_LORA_ADD=1, are changed, and only once vLLM has imported its own kernel."""
     if os.environ.get(_INHERITED, "0").strip().lower() in ("", "0", "false", "off", "no"):
         return
-    if _OP in sys.modules:
-        _install(sys.modules[_OP])
-    else:
-        sys.meta_path.insert(0, _AfterImport())
+    for name, change in _CHANGES.items():
+        if name in sys.modules:
+            change(sys.modules[name])
+        else:
+            sys.meta_path.insert(0, _AfterImport(name))

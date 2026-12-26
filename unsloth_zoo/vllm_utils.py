@@ -10329,8 +10329,8 @@ def _vllm_lora_keeps_updates(model):
         manager = _get_vllm_lora_manager(model)
         runner = _get_vllm_model_runner(model)
         if manager is None or runner.model_config.dtype is not torch.bfloat16: return False
-        # Two streams (a switch up to vLLM 0.36, the default after it): vLLM adds the finished LoRA itself, in 16 bit.
-        if any(getattr(module, "_enable_aux_cuda_stream", False) for module in manager.modules.values()): return False
+        # Two streams (a switch up to vLLM 0.36, the default after it) add the finished LoRA in a place of their own.
+        if not vllm_lora_add.adds_on_two_streams() and any(getattr(module, "_enable_aux_cuda_stream", False) for module in manager.modules.values()): return False
         # Fused experts have a LoRA kernel of their own; every other layer adds through lora_expand.
         if any("MoE" in type(module).__name__ for module in manager.modules.values()):
             if any("expert" in name for name, module in model.named_modules() if hasattr(module, "lora_A")): return False

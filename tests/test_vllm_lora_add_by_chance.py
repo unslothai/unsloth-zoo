@@ -69,7 +69,7 @@ def op(tmp_path, monkeypatch, add):
 
     monkeypatch.setitem(sys.modules, "fake_triton_jit", types.SimpleNamespace(jit = Jit))
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setattr(add, "_OP", "fake_vllm_kernels")
+    monkeypatch.setattr(add, "_CHANGES", {"fake_vllm_kernels": add._install})
 
     def with_text(text = OLD_ADD):
         (tmp_path / "fake_vllm_kernels.py").write_text(KERNELS.format(add = text), encoding = "utf-8")
@@ -201,7 +201,10 @@ def test_when_the_trainer_may_keep_the_whole_lora(monkeypatch, dtype, experts, f
 
 def test_the_installed_vllm_has_the_text_that_is_replaced(add):
     pytest.importorskip("vllm.lora.ops.triton_ops.lora_expand_op")
+    layer = importlib.import_module(add._LAYER).BaseLinearLayerWithLoRA
     assert add.install(), add._state["problem"]
+    done = "_unsloth_add_streams" in getattr(layer.__dict__.get("_apply_async_impl"), "__code__", add.wanted.__code__).co_names
+    assert done == ("_apply_async_impl" in layer.__dict__)
 
 
 def _reference(out, term):
@@ -229,6 +232,56 @@ def test_a_small_update_arrives_on_average(size):
     assert ((new.float() - exact).abs() <= torch.maximum(out.float().abs(), exact.abs()) * 2.0 ** -7).all()
     if size == 1e-4:  # vLLM's own order
         assert (((out + term).float() - out.float()).double() * want).sum() < 0.1 * want.square().sum()
+
+
+LAYER = """
+class BaseLinearLayerWithLoRA:
+    def _apply_async_impl(self, output, lora_result):
+        # output.add_(lora_result) below needs zeros
+{add}
+        return output
+"""
+
+
+@pytest.mark.parametrize("text, taken", [("        output.add_(lora_result)", True), ("        output = output + lora_result", False)])
+def test_the_addition_of_the_two_streams(add, op, tmp_path, monkeypatch, text, taken):
+    op()
+    (tmp_path / "fake_vllm_layer.py").write_text(LAYER.format(add = text), encoding = "utf-8")
+    monkeypatch.setitem(add._CHANGES, "fake_vllm_layer", add._install_streams)
+    seen = []
+    monkeypatch.setattr(add, "add_streams", lambda out, term: seen.append(1) or out.add_(term))
+    add.install()
+    layer = importlib.import_module("fake_vllm_layer").BaseLinearLayerWithLoRA()
+    assert layer._apply_async_impl(torch.ones(2, 3), torch.ones(2, 3)).tolist() == [[2.0] * 3] * 2
+    assert add.adds_on_two_streams() is taken and len(seen) == taken
+
+
+def test_the_two_streams_without_a_card_add_as_vllm_does(add):
+    add._state["streams"] = True
+    out, term = torch.randn(3, 5).to(BF16), torch.randn(3, 5).to(BF16)
+    want = out + term
+    add.add_streams(out, term)
+    assert torch.equal(out, want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
+@pytest.mark.parametrize("rows, cols, wider", [(1, 1024, 0), (7, 3000, 0), (128, 9216, 0), (5, 1500, 40)])
+def test_the_two_streams_on_a_card(add, monkeypatch, rows, cols, wider):
+    pytest.importorskip("triton")
+    add._state["streams"] = True
+    g = torch.Generator("cuda").manual_seed(rows)
+    whole = torch.randn(rows, cols + wider, device = "cuda", generator = g).to(BF16)
+    term = (torch.randn(rows, cols, device = "cuda", generator = g) * 1e-3).to(BF16)
+    term[::3] = 0
+    before = whole.clone()
+    add.add_streams(whole[:, :cols], term)
+    assert add.adds_on_two_streams(), add._state["problem"]
+    assert torch.equal(whole[:, :cols], _reference(before[:, :cols], term))
+    assert torch.equal(whole[:, cols:], before[:, cols:])
+    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest")
+    out = before.clone()
+    add.add_streams(out[:, :cols], term)
+    assert torch.equal(out[:, :cols], before[:, :cols] + term)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
