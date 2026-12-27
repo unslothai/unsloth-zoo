@@ -20607,6 +20607,7 @@ def _qsa_tree_admit(language_model, cache, rows):
 
 
 def warm_tree_select(cache, layers, widths):
+    """Build the pipelines a sparse tree's select reaches only at some prefix lengths, so no reply waits for one."""
     warmed = set()
     for layer, entry in zip(layers, cache):
         indexer, ids = getattr(getattr(layer, "self_attn", None), "indexer", None), getattr(entry, "index_position_ids", None)
