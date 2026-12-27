@@ -4195,6 +4195,35 @@ pass
 RL_REPLACEMENTS["grpo_zero_advantage_expand"] = grpo_zero_advantage_expand
 
 
+def grpo_no_signal(trainer, advantages):
+    """Every answer got the same reward: loss and gradients are 0. Not in the first steps, which other code measures."""
+    return (
+        torch.is_grad_enabled() and torch.is_tensor(advantages)
+        and os.environ.get("UNSLOTH_GRPO_EQUAL_REWARDS_NO_BACKWARD", "1") != "0"
+        and getattr(getattr(trainer, "state", None), "global_step", 0) >= 3
+        and bool((advantages == 0).all())
+    )
+pass
+
+
+def grpo_zero_gradient_loss(model, lm_head, lm_head_bias, input_ids):
+    """0 whose backward gives zeros, not None, to each weight a policy forward trains: AdamW still decays them."""
+    ids = input_ids[:1, :3].repeat(2, 1)   # two rows, as in every other policy forward: one row compiles new graphs
+    if getattr(model, "_unsloth_seq_packing_grad_ok", None) is True:
+        out = model(
+            input_ids = ids.reshape(1, -1), position_ids = torch.arange(ids.shape[1], device = ids.device).repeat(2)[None],
+            packed_seq_lengths = torch.tensor([ids.shape[1]] * 2, device = ids.device), use_cache = False,
+        ).logits
+    else:
+        out = model(input_ids = ids, attention_mask = torch.ones_like(ids)).logits
+    zero = (torch.nan_to_num(out.float()) * 0.0).sum()
+    for p in (lm_head, lm_head_bias):
+        if p is not None and p.requires_grad:
+            zero = zero + (p.float() * 0.0).sum().to(zero.device)
+    return zero
+pass
+
+
 def grpo_rollout_as_old_ratio_metrics(coef_1, mask, log_ratio = None):
     """log_ratio is the unclamped new - rollout (verl's KL metrics use it raw); coef_1 is clamped to +-20 in log space."""
     if coef_1 is None or coef_1.shape != mask.shape:
@@ -4622,6 +4651,7 @@ def grpo_accumulated_loss(
     _old_from_new = bool(kwargs.pop("old_logps_from_new", False)) and old_logps is None and not _rollout_logps_as_old
     _store_old = bool(kwargs.pop("store_old_logps", False)) and _old_from_new
     _row_keep = None
+    _no_signal = False
     # StableReinforce sampler KL: an explicit kwarg wins over the config field; 0 is off.
     _sampler_kl_coef = kwargs.get("sampler_kl_coef", None)
     if _sampler_kl_coef is None:
@@ -5151,6 +5181,12 @@ def grpo_accumulated_loss(
             _row_keep = None if not _row_any_zero else _grpo_zero_advantage_keep(
                 advantages, total_rows, prompt_groups = _row_groups,
             )
+            if _row_keep is not None or _row_groups is not None or total_rows <= 2:
+                from unsloth_zoo.rl_replacements import grpo_no_signal as _grpo_no_signal
+                if _grpo_no_signal(trainer, advantages):
+                    # The rows are still scored, for the metrics.
+                    _no_signal = True
+                    torch.set_grad_enabled(False)
             _row_metrics = getattr(trainer, "_metrics", None)
             if isinstance(_row_metrics, dict):
                 if "train" in _row_metrics:
@@ -6504,7 +6540,15 @@ def grpo_accumulated_loss(
                 new_entropies, _entropy_weights.to(new_entropies.device),
                 _scaler.get_scale() if _scaler is not None else 1.0, upstream_scale,
             )
+        if _no_signal:
+            from unsloth_zoo.rl_replacements import grpo_zero_gradient_loss as _grpo_zero_gradient_loss
+            torch.set_grad_enabled(True)
+            _refresh_lm_head()
+            with autocaster:
+                loss = loss + _grpo_zero_gradient_loss(unwrapped_model, lm_head, lm_head_bias, input_ids).to(loss.device)
     finally:
+        if _no_signal:
+            torch.set_grad_enabled(True)
         if _unsloth_prior_hidden_states is None:
             os.environ.pop("UNSLOTH_RETURN_HIDDEN_STATES", None)
         else:

@@ -918,3 +918,63 @@ def test_dict_ffn_config_counts_as_experts():
     model.config = types.SimpleNamespace(ffn_config = {"moe_jitter_eps": 0.01})
     assert not rr.grpo_policy_has_experts(model)
     assert rr.grpo_policy_is_stochastic(model)
+
+
+def _equal_rewards(monkeypatch, on, **kw):
+    """The rows each forward with gradients had, beside what _run returns."""
+    monkeypatch.setenv("UNSLOTH_GRPO_EQUAL_REWARDS_NO_BACKWARD", "1" if on else "0")
+    make, sizes = kw.pop("model_fn", _Model), []
+
+    def model_fn():
+        model = make()
+        model.head.bias = torch.nn.Parameter(torch.ones(V))
+        model.unused = torch.nn.Linear(2, 2)
+        model.register_forward_pre_hook(
+            lambda m, a, k: sizes.append(tuple(k["input_ids"].shape)) if torch.is_grad_enabled() else None, with_kwargs = True,
+        )
+        return model
+    out, grads, _, trainer = _run(monkeypatch, torch.zeros(6), model_fn = model_fn, **kw)
+    return out, grads, sizes, trainer
+
+
+@pytest.mark.parametrize("model_fn", [_Model, _MoEModel])
+@pytest.mark.parametrize("case", ["old", "old from new", "no vllm", "prefix grouper"])
+@pytest.mark.parametrize("loss_type", ["grpo", "bnpo", "dapo"])
+def test_equal_rewards_change_nothing_but_the_backward(monkeypatch, model_fn, case, loss_type):
+    kw = dict(loss_type = loss_type, model_fn = model_fn, trainer_attrs = {"state": types.SimpleNamespace(global_step = 3)})
+    if case == "old":
+        kw["old"] = _score_old(model_fn())
+    elif case == "old from new":
+        kw["old_from_new"] = True
+    else:
+        kw.update(use_vllm = False, correction = False, prefix_grouper = str(int(case == "prefix grouper")))
+    base, base_grads, base_sizes, base_trainer = _equal_rewards(monkeypatch, False, **kw)
+    head, head_grads, head_sizes, head_trainer = _equal_rewards(monkeypatch, True, **kw)
+    assert base_sizes and max(math.prod(x) for x in base_sizes) > 6 and head_sizes == [(2, 3)]
+    for a, b in zip(base, head):
+        assert (a is None) == (b is None) and (a is None or torch.equal(torch.nan_to_num(a.detach(), 7.0), torch.nan_to_num(b.detach(), 7.0)))
+    assert float(head[0]) == 0.0 and base_trainer._metrics == head_trainer._metrics
+    assert base_grads.keys() == head_grads.keys() and head_grads["unused.weight"] is None
+    for name, grad in base_grads.items():
+        assert (grad is None) == (head_grads[name] is None), name
+        assert grad is None or torch.equal(grad, head_grads[name]) and not grad.any(), name
+    old, new = _adamw_after(base_trainer.model)[0], _adamw_after(head_trainer.model)[0]
+    assert all(torch.equal(old[k], new[k]) for k in old)
+    assert torch.is_grad_enabled()
+
+
+@pytest.mark.parametrize("case", ["first steps", "one answer differs", "no gradients"])
+def test_the_full_backward_stays_otherwise(monkeypatch, case):
+    trainer = types.SimpleNamespace(state = types.SimpleNamespace(global_step = 2 if case == "first steps" else 9))
+    adv = torch.tensor([0.0, 1e-8 if case == "one answer differs" else 0.0])
+    with torch.set_grad_enabled(case != "no gradients"):
+        assert not rr.grpo_no_signal(trainer, adv)
+
+
+def test_gradients_come_back_on_when_the_scoring_fails(monkeypatch):
+    class Fails(_Model):
+        def forward(self, *args, **kwargs):
+            raise ValueError("no")
+    with pytest.raises(ValueError):
+        _equal_rewards(monkeypatch, True, model_fn = Fails, trainer_attrs = {"state": types.SimpleNamespace(global_step = 3)})
+    assert torch.is_grad_enabled()
