@@ -4817,7 +4817,6 @@ def make_vlm_cce_loss_fn(model, assistant_token_id=0, ignore_token_ids=None, los
 
 
 def _get_vlm_image_size(config, processor):
-    """Target size for uniform resizing: an int, a function that shrinks one image, or None to leave the size alone."""
     ip = getattr(processor, "image_processor", None)
     if _config_get(config, "model_type") in _FIXED_BUDGET_MODEL_TYPES \
         and getattr(ip, "max_soft_tokens", None) is None \

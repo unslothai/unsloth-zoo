@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Placeholder tokens and image sizes, shared by CUDA and MLX: import neither torch nor mlx here."""
+"""Shared by CUDA and MLX: import neither torch nor mlx here."""
 
 import sys
 from collections.abc import Mapping
@@ -91,17 +91,17 @@ def _processor_image_size(image_processor, width, height):
         except ValueError:
             return None
         return width, height
-    size = getattr(image_processor, "size", None)  # a dict, or transformers 5's SizeDict
+    size = getattr(image_processor, "size", None)
     size_of = size.get if isinstance(size, Mapping) else lambda k: getattr(size, k, None)
     longest = size_of("longest_edge")
     if longest and getattr(image_processor, "max_image_size", None):
-        # Idefics3 / SmolVLM scale the longer side to `longest_edge` and the other to an even number, then cut tiles.
+        # Matches Idefics3 / SmolVLM, which round the short side up to even.
         aspect = width / height
         side = int(longest / aspect if width >= height else longest * aspect)
         side = max(1, side + side % 2)
         return (longest, side) if width >= height else (side, longest)
     canvas = getattr(module, "get_optimal_tiled_canvas", None)
-    if canvas is not None:  # Mllama: `size` is one tile, and every image is padded to `max_image_tiles`
+    if canvas is not None:  # Mllama: `size` is one tile, not the output size
         tiles, tile = image_processor.max_image_tiles, size_of("height")
         grid = tuple(canvas(height, width, tiles, tile))
         height, width = module.get_image_size_fit_to_canvas(height, width, *grid, tile)
