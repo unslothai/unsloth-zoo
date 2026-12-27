@@ -24159,7 +24159,6 @@ def exact_inkling2_attn_res(model, *, _modules = None):
 
 @contextmanager
 def exact_inkling2_message_controller(model, *, _modules = None):
-    """Fuse Inkling 2 `MessageController` calls bit-identically, including Fast Verify blocks."""
     with _inkling2_scope(model, _modules, "mc", "UNSLOTH_MLX_INKLING2_MESSAGE_CTRL",
                          _INKLING2_MC_CONTRACT, "MessageController", _inkling2_mc_fusion):
         yield model

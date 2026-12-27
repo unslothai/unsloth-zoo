@@ -4046,7 +4046,6 @@ def test_exact_inkling2_message_controller_fuses_fast_verify_blocks(monkeypatch)
         with decode.verify_block_attention() if verify else contextlib.nullcontext():
             return model(ids)
     def engine_verify(ids, marked, target = lm):
-        # As SpeculativeEngine._verify: marked-width blocks pass speculative_verify, wider ones take verify_forward.
         cache = lm.make_cache()
         mx.eval(lm(mx.array([[1, 5, 7]], mx.int32), cache = cache).logits)
         seen.clear()
@@ -4119,7 +4118,6 @@ def test_exact_inkling2_message_controller_fuses_engine_fast_verify_blocks(monke
         pytest.skip(f"Fast Verify lanes are unavailable for this model here: {status.reason}")
     prompt, draft, seen = [1, 5, 7, 9, 3, 2, 8, 6], [4, 2, 6, 8, 10, 3, 9, 1, 7, 5, 11, 2], []
     def verify(width):
-        # A round as SpeculativeEngine.step runs it: the round budget sized to the verify's rows, then `_verify`.
         cache = lm.make_cache()
         mx.eval(lm(mx.array([prompt], mx.int32), cache = cache).logits)
         engine = speculative.SpeculativeEngine(lm, speculative.DraftController(max_depth = 15, max_copy = 16))
