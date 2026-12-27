@@ -197,7 +197,6 @@ def _equal_rewards(monkeypatch, on, old = None, model = None, no_state = ()):
     trainer = _trainer(model.train(), 2, 0.0, 0.0)
     trainer.state = types.SimpleNamespace(global_step = 503, _unsloth_grpo_first_step = 500)
     trainer._metrics = {"train": {}}
-    # As after the first steps: a weight that got a gradient has optimizer state.
     trainer.optimizer = types.SimpleNamespace(
         state = {p: {"step": 1} for n, p in model.named_parameters() if n.removesuffix(".weight") not in no_state})
     mask = (INPUT_IDS[:, -LTK:] != 0).long()

@@ -4218,7 +4218,7 @@ pass
 
 def grpo_zero_gradient_loss(model, lm_head, lm_head_bias, input_ids, pictures = False):
     """0 whose backward gives zeros, not None, to each weight a policy forward trains: AdamW still decays them."""
-    if pictures:   # grpo_pictures_reach_every_weight
+    if pictures:
         return sum((torch.nan_to_num(p) * 0.0).sum().float().to(input_ids.device) for p in model.parameters() if p.requires_grad)
     ids = input_ids[:1, :3].repeat(2, 1)   # two rows, as in every other policy forward: one row compiles new graphs
     if getattr(model, "_unsloth_seq_packing_grad_ok", None) is True:
