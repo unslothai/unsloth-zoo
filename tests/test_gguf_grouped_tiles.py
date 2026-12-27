@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -103,6 +104,34 @@ def test_tile_that_does_not_fit_falls_back_once(card, monkeypatch):
     assert [c["IQ_GROUPS"] for c in calls] == [first[4], 0, 0]
     assert ops._grouped_tile(GPU, T.MXFP4, 24, FORWARD) is None
     assert ops._grouped_tile(GPU, T.MXFP4, 24, BACKWARD) is not None
+
+
+@pytest.mark.parametrize("arch", [(8, 6), (8, 9), (12, 0)])
+def test_layers_above_the_general_cutoff_stay_on_the_kernel(card, monkeypatch, arch):
+    taken = []
+    for name, value in (("_grouped_gemv_ok", False), ("_fused_ok", True), ("_fma_dot", False), ("_no_host_sync", False),
+                        ("_device_chunks_ok", True), ("_device_chunk_row_cap", None)):
+        monkeypatch.setattr(ops, name, lambda *a, value = value: value)
+    monkeypatch.setattr(ops, "_GROUPED_ROW_CAPS", {})
+    monkeypatch.setattr(ops, "_GROUPED_MAX_ROWS_ENV", None)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(ops, "_mm_launch", lambda *a: taken.append("kernel"))
+    monkeypatch.setattr(ops, "_grouped_device_chunks", lambda *a: taken.append("chunks"))
+    E, N, K, rows, layers = 4, 64, 256, 96, 6
+    packed = random_packed(T.MXFP4, E * N, K, seed = 0, special = False)
+    counts = torch.full((E,), rows, dtype = torch.int32)
+
+    def step():
+        taken.clear()
+        for trans_b in [FORWARD] * layers + [BACKWARD] * layers:
+            x = torch.zeros(E * rows, K if trans_b else N, dtype = torch.float16)
+            ops._grouped_impl(x, packed, T.MXFP4, (E, N, K), counts, trans_b)
+        return taken
+
+    card(arch)
+    assert step() == ["kernel"] * 2 * layers
+    card(arch, on = False)
+    assert step() == ["chunks"] * 2 * layers
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")

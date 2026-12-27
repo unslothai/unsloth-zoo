@@ -6,7 +6,7 @@
 import triton
 import triton.language as tl
 
-from ..mxfp4_gemm import _mxfp4_scale_factors
+from unsloth_zoo.mxfp4_gemm import _mxfp4_scale_factors
 from .formats import GGMLType as _T, TABLE_OFFSETS as _OFF
 
 __all__ = ["dequantize_experts_kernel", "dequantize_kernel", "gemv_grouped_kernel", "gemv_kernel", "gemv_rows_kernel", "mm_kernel"]
