@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Guards: a non_blocking input_ids copy to the CPU-offloaded embedding raced generate()
-# on transformers 5 (no per-step sync), embedding the previous token: garbage output.
+# A non_blocking ids copy to the offloaded embedding raced generate() on transformers 5.
 from __future__ import annotations
 
 import json
@@ -94,15 +80,13 @@ def test_offloaded_embedding_reads_finished_input_ids():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
 @pytest.mark.parametrize("ids_in_graph", [True, False], ids = ["ids_from_graph", "ids_as_input"])
 def test_offloaded_embedding_op_under_cuda_graphs(ids_in_graph):
-    """Offloaded lookup op in a fullgraph CUDA-graph step must match eager as ids change; Inductor 2.13/2.14 memory
-    planning (set on by importing unsloth) overwrites argmax ids before the op runs, so ids_from_graph disables it
-    and ids_as_input (production shape) keeps it."""
+    """Inductor 2.13/2.14 memory planning, on via unsloth, overwrites argmax ids before the op."""
     from unsloth_zoo.temporary_patches.gpt_oss import _offloaded_embedding
     if _offloaded_embedding is None:
         pytest.skip("torch.library.custom_op unavailable")
     import torch._inductor.config as inductor_config
     torch.manual_seed(0)
-    # Inductor skips bf16 graphs on GPUs without native bf16 (T4), where models run in fp16 anyway.
+    # Inductor skips bf16 graphs on GPUs without native bf16 (T4).
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation = False) else torch.float16
     V, H = 50021, 64
     weight = torch.randn(V, H, dtype = dtype)
@@ -113,7 +97,6 @@ def test_offloaded_embedding_op_under_cuda_graphs(ids_in_graph):
         return (emb[:, 0].float() @ proj.float()).to(dtype)
 
     def step(logits):
-        # Next ids come from a GPU op, as in generate, then go through the CPU table.
         return lookup(logits.argmax(-1, keepdim = True))
 
     if ids_in_graph:
@@ -180,5 +163,5 @@ def test_compiled_training_keeps_offloaded_embedding_differentiable():
     lines = [l for l in proc.stdout.splitlines() if l.startswith("RESULT ")]
     assert proc.returncode == 0 and lines, proc.stdout[-2000:] + proc.stderr[-4000:]
     res = json.loads(lines[-1][len("RESULT "):])
-    # The lookup op has no backward: compiled and frozen-embedding training keep nn.Embedding (so enable_input_require_grads' hook runs); inference uses the op.
+    # The lookup op has no backward, so training keeps nn.Embedding.
     assert res["grad"] and res["train_calls"] == 0 and res["frozen_hooked"] > 0 and res["infer_calls"] > 0, res

@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# The token_logps_backward fake must report the strides the real op returns for a non-contiguous
-# lm_head weight / bias, on both the sliced and the chunked backward.
 import sys
 
 import pytest
@@ -38,7 +23,6 @@ def _inputs(dtype, need_bias):
     return hidden, weight, bias, labels, mask
 
 
-# float32 / bfloat16 with need_hidden=False keep sliced; bfloat16 + need_hidden on a long row count goes chunked.
 @pytest.mark.parametrize("sliced_ok", [True, False])
 @pytest.mark.parametrize("need_bias", [True, False])
 def test_backward_fake_matches_real(sliced_ok, need_bias):
@@ -84,7 +68,6 @@ def test_compiled_grads_match_eager(sliced_ok, backend, tmp_path, monkeypatch):
 
 
 def test_fused_linear_logprobs_backward_fake_matches_real():
-    # Same contract for the fused_linear logprobs backward op on a transposed head.
     from unsloth_zoo.fused_losses import fused_linear as fl
 
     captured = {}

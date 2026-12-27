@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from __future__ import annotations
 
@@ -543,8 +530,7 @@ def test_video_positions_match_mlx_vlm_rope_index(model_type, module):
     frame = [start] + [video] * 4 + [end]
     batch, timing = {}, ()
     if model_type == "qwen2_5_vl":
-        # Two clips sampled at different rates: each spaces its frames by its own seconds per grid. At 1.2 fps the
-        # fourth grid lands on 10 in float32 but 9 in float64.
+        # At 1.2 fps grid 4 is 10 in float32 but 9 in float64.
         ids = [1, 2] + [start] + [video] * 8 + [end] + [5] + [start] + [video] * 16 + [end] + [6]
         grid = np.array([[2, 4, 4], [4, 4, 4]], dtype = np.int32)
         timing = (1.0, float(np.float32(2 / 1.2)))

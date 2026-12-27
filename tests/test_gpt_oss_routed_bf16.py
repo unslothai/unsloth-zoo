@@ -1,29 +1,12 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Guards: routed gpt-oss BF16 expert inference (only the top-k experts, no host sync)
-# against an fp32 reference built from the effective weights (base + PEFT delta), under
-# eager, torch.compile(fullgraph) and CUDA graph replay with changed routes; and the
-# decode path that dropped expert LoRA (moe_forward_inference_bf16 read the base weights).
 import os
 
 import pytest
 import torch
 
-# T4 (sm75) has no bf16: run the same checks in fp16 there. UNSLOTH_TEST_DTYPE=float16 simulates it.
+# T4 (sm75) has no bf16, so use fp16; UNSLOTH_TEST_DTYPE=float16 simulates it.
 DT = getattr(torch, os.environ.get("UNSLOTH_TEST_DTYPE", "")) if os.environ.get("UNSLOTH_TEST_DTYPE") else (
     torch.bfloat16 if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8 else torch.float16)
 
@@ -32,7 +15,7 @@ SUB_SM80 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] <
 
 
 def _needs_16bit_routing(tokens):
-    # Below sm80 (T4) the 16-bit routed kernels take one-token decode only (they lose to grouped_mm above that).
+    # Below sm80 the 16-bit routed kernels only take one-token decode.
     if SUB_SM80 and tokens > 1:
         pytest.skip("below sm80 16-bit routed decode is one-token only")
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "Triton kernels need CUDA")
@@ -41,7 +24,6 @@ peft = pytest.importorskip("peft")
 from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
 import transformers.models.gpt_oss.modeling_gpt_oss as M
 
-# Non power-of-two sizes; E > top_k so most experts are unused per token.
 H, I, E, TOP_K = 96, 80, 8, 2
 
 
@@ -92,7 +74,6 @@ def _base_and_deltas(experts):
 
 
 def _reference(experts, x, idx, weights):
-    """fp32 per-token loop over the picked experts with effective weights."""
     base, deltas = _base_and_deltas(experts)
     w_gu = base.gate_up_proj.float() + deltas.get("gate_up_proj", 0)
     w_dn = base.down_proj.float() + deltas.get("down_proj", 0)
@@ -131,7 +112,6 @@ def test_routed_gemm_matches_reference(T):
     ref = torch.einsum("pk,pkn->pn", x.float().repeat_interleave(TOP_K, 0), w.float()[flat]) + b.float()[flat]
     got = routed_bf16_gemm(x, flat, w, b, row_div = TOP_K)
     torch.testing.assert_close(got, ref, atol = 2e-3, rtol = 2e-3)
-    # Transposed storage (2D weight with a recorded shape_3d) gives the same result.
     wt = w.transpose(1, 2).contiguous().transpose(1, 2)
     torch.testing.assert_close(routed_bf16_gemm(x, flat, wt, b, row_div = TOP_K), got, atol = 1e-4, rtol = 1e-4)
 
@@ -149,19 +129,18 @@ def test_routed_forward_matches_effective_weights(lora, T):
         ref = _reference(mlp.experts, x, idx, wts)
         torch.testing.assert_close(got, ref, atol = 2e-2, rtol = 2e-2)
         if lora:
-            # Dense [T, E] routing weights give the same answer as compact [T, top_k].
             dense = torch.zeros(T, E, device = "cuda").scatter_(1, idx, wts)
             torch.testing.assert_close(routed_bf16_forward(mlp.experts, x, idx, dense).float().reshape(T, H), got)
             with model.disable_adapter():
                 off = routed_bf16_forward(mlp.experts, x, idx, wts).float().reshape(T, H)
                 torch.testing.assert_close(off, _reference(mlp.experts, x, idx, wts), atol = 2e-2, rtol = 2e-2)
-            assert (off - got).abs().max() > 1e-2  # the adapter is really applied
+            assert (off - got).abs().max() > 1e-2
 
 
 def test_grad_enabled_fp32_and_kill_switch_are_not_eligible(monkeypatch):
     _, mlp = _toy(False)
     x = torch.randn(1, 1, H, device = "cuda").to(DT)
-    assert not routed_bf16_eligible(mlp.experts, x)  # grad enabled
+    assert not routed_bf16_eligible(mlp.experts, x)
     with torch.no_grad():
         assert not routed_bf16_eligible(mlp.float().experts, x.float())  # tl.dot would use TF32
         mlp.to(DT)
@@ -194,7 +173,7 @@ def test_fullgraph_compile_and_cuda_graph_replay_with_changed_routes(lora):
 
 
 def test_decode_path_applies_expert_lora():
-    """moe_forward_inference_bf16's compiled qlen == 1 decode branch must apply expert LoRA; unwrapping PEFT to read base expert weights made generation ignore it."""
+    """Unwrapping PEFT to read base expert weights made decode ignore expert LoRA."""
     from unsloth_zoo.temporary_patches.gpt_oss import moe_forward_inference_bf16
     model, mlp = _toy(True)
     x = torch.randn(1, 1, H, device = "cuda").to(DT)
@@ -225,14 +204,13 @@ def test_param_wrapper_hook_routes_only_at_the_outermost_wrapper():
     assert got is not None
     ref = _reference(outer, x, idx, weights)
     assert (got.float().reshape_as(ref) - ref).abs().max().item() < 2e-2 * max(1.0, ref.abs().max().item())
-    # Grad-enabled calls keep the module forward.
     assert _gpt_oss_routed_wrapper_forward(outer, base, x, (), {"router_indices": idx, "routing_weights": weights}) is None
 
 
 @pytest.mark.parametrize("lora", [False, True])
 @pytest.mark.parametrize("B", [1, 3])
 def test_routed_mlp_forward_matches_module_on_batched_decode(monkeypatch, lora, B):
-    """routed_mlp_forward gets [B, 1, H] decode states; transformers 5's router softmaxes top-k scores over dim=1, so it must see [tokens, H] or every pick weighs 1."""
+    """transformers 5's router softmaxes over dim=1, so it must see [tokens, H], not [B, 1, H]."""
     _needs_16bit_routing(B)
     from unsloth_zoo.temporary_patches.gpt_oss_routed import routed_mlp_forward
     model, mlp = _toy(lora)
@@ -256,7 +234,7 @@ def test_both_kill_switch_names_turn_routing_off(monkeypatch, env):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason = "needs two GPUs")
 def test_routed_kernels_launch_on_the_tensors_device():
-    # A multi-GPU device_map puts layers on a non-current GPU; the launch must follow the tensors.
+    # The kernel launch must follow the tensors to a non-current GPU.
     x = torch.randn(3, H, device = "cuda:1").to(DT)
     w = torch.randn(E, H, I, device = "cuda:1").to(DT)
     idx = torch.tensor([0, 3, 5], device = "cuda:1")

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Preference data tokenized a batch at a time equals TRL's own row by row result, column by column."""
 
 import importlib
 import inspect
@@ -94,7 +79,7 @@ def _class(name):
 
 
 def _behind_a_transform(name):
-    """TRL puts a transform on reward (0.24-0.29) and DPO (0.29) data, which the patch leaves alone."""
+    """TRL transforms reward (0.24-0.29) and DPO (0.29) data, which the patch leaves alone."""
     return not MODERN and "with_transform(" in inspect.getsource(_class(name)[0])
 
 
@@ -115,7 +100,6 @@ def _prepare(name, dataset, tokenizer, **config_kwargs):
 
 @pytest.fixture
 def together(monkeypatch):
-    """How many rows went through the batched form; the patch is on while the list is not None."""
     done, inner = [], batched._TokenizeBatch._together
 
     def spy(self, rows, *args):
@@ -198,7 +182,6 @@ def test_rows_with_pictures_are_left_alone(column, together):
 
 def test_another_tokenizer_goes_row_by_row(together, monkeypatch):
     class Odd(PreTrainedTokenizerFast):
-        """Its batch call differs from its single call."""
 
         def __call__(self, text = None, **kwargs):
             out = super().__call__(text, **kwargs)

@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Every name one unsloth_zoo module imports from another, or from the installed unsloth, exists there, and the other way
-round. Many of these imports run inside functions that only a GPU load or a multi-GPU launch reaches, so a function that
-moved or was removed shows nowhere else before a user does."""
+"""Imports inside GPU-only functions break unnoticed, so check statically that every name exists."""
 
 import ast
 import importlib.util
@@ -40,7 +25,7 @@ def _targets(node):
 
 
 def _defined(tree):
-    """(names a module binds at its top level, its star imports)."""
+    """Returns (top-level bound names, star imports)."""
     names, stars, todo = set(), [], list(tree.body)
     while todo:
         node = todo.pop()
@@ -65,12 +50,11 @@ def _defined(tree):
 
 
 def _open(text):
-    """A module that fills or replaces itself while it runs: its names cannot be read."""
+    """Names of a module that fills or replaces itself at runtime cannot be read."""
     return "globals().update(" in text or "sys.modules[__name__] =" in text
 
 
 class _Package:
-    """`roots`: the folder that holds each package. Names `package` imports from any of them are looked up."""
 
     def __init__(self, package, **roots):
         self.package, self.roots, self.modules = package, roots, {}
@@ -96,7 +80,6 @@ class _Package:
         return self.modules[name]
 
     def source(self, name, is_package, node):
-        """The absolute module `node` imports from, in module `name`."""
         if not node.level:
             return node.module
         parts = name.split(".")
@@ -129,7 +112,7 @@ class _Package:
         out, checked, root = [], 0, self.roots[self.package]
         for path in sorted((root / self.package).rglob("*.py")):
             parts = path.relative_to(root).with_suffix("").parts
-            if "_vendored" in parts:  # parts of other projects, without the branches Unsloth does not use
+            if "_vendored" in parts:  # Vendored code lacks branches Unsloth does not use.
                 continue
             name = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
             tree, _, _, is_package = self.module(name)
@@ -173,7 +156,6 @@ class _Package:
 
 
 def _installed(package):
-    """The folder that holds an installed package, or None. Nothing is imported."""
     try:
         spec = importlib.util.find_spec(package)
     except (ImportError, ValueError):

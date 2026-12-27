@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 __all__ = [
     "PatchRLStatistics",
@@ -26,8 +13,8 @@ METRICS_MOVE_TO_END = [
 ]
 
 REMOVED_METRICS = [
-    "num_tokens", # All extras - not necessary
-    "mean_token_accuracy", # SFT extras
+    "num_tokens",
+    "mean_token_accuracy",
     "entropy",  # TRL >= 0.22.0
     "aux_loss", # TRL >= 0.23.0
 
@@ -67,7 +54,7 @@ def NotebookProgressCallback_on_train_begin(Trainer_metrics):
         self.first_column = "Epoch" if args.eval_strategy == IntervalStrategy.EPOCH else "Step"
         self.training_loss = 0
         self.last_log = 0
-        # Don't pre-create metric columns: write_line adds them as metrics appear, avoiding empty columns for conditional metrics.
+        # Do not pre-create metric columns: conditional metrics would leave empty ones.
         column_names = [self.first_column] + ["Training Loss"]
         if args.eval_strategy != IntervalStrategy.NO:
             column_names.append("Validation Loss")
@@ -78,21 +65,19 @@ pass
 
 
 def NotebookProgressCallback_on_log(Trainer_metrics):
-    # Allowlist of metrics pre-extracted from TRL source; only these plus dynamic rewards/* keys pass through, blocking runtime-injected keys.
+    # Allowlist from the TRL source: only these and rewards/* keys pass, blocking keys injected at runtime.
     set_Trainer_metrics = frozenset(Trainer_metrics)
 
     def _NotebookProgressCallback_on_log(self, args, state, control, logs = None, **kwargs):
         if args.eval_strategy == IntervalStrategy.NO and "loss" in logs:
             values = {}
 
-            # 1) Pre-extracted metrics, only if present in logs
             for metric in Trainer_metrics:
                 if metric in logs:
                     values[metric.replace("/", " / ")] = logs[metric]
             pass
 
-            # 2) Dynamic per-reward-function metrics (rewards/*): user-defined
-            #    names, so sort for stable column ordering across steps.
+            # User-defined names, sorted for a stable column order across steps.
             dynamic_reward_keys = sorted(
                 k for k in logs
                 if k.startswith("rewards/") and k not in set_Trainer_metrics
@@ -103,7 +88,6 @@ def NotebookProgressCallback_on_log(Trainer_metrics):
                     values[display_key] = logs[key]
             pass
 
-            # 3) Prepend Training Loss + Step as first columns
             values = {"Training Loss": logs["loss"], **values}
             values[self.first_column] = state.global_step
             self.training_tracker.write_line(values)
@@ -115,18 +99,12 @@ pass
 
 def NotebookTrainingTracker_write_line(Trainer_metrics):
     def _NotebookTrainingTracker_write_line(self, values):
-        """
-        Write the values in the inner table.
-
-        Args:
-            values (`Dict[str, float]`): The values to display.
-        """
         if self.inner_table is None:
             self.inner_table = [list(values.keys()), list(values.values())]
         else:
             columns = self.inner_table[0]
 
-            # Add columns discovered in values later (e.g. per-reward-func metrics at step > 1), back-filling previous rows.
+            # Metrics may first appear at a later step: add the column and back-fill earlier rows.
             for key in values:
                 if key not in columns:
                     columns.append(key)
@@ -147,7 +125,6 @@ def NotebookTrainingTracker_write_line(Trainer_metrics):
                             new_values[c] = last_values[columns.index(c)]
                     self.inner_table[-1] = [new_values[c] for c in columns]
             else:
-                # First data row (after header)
                 self.inner_table.append([values[c] if c in values else "" for c in columns])
             pass
         pass
@@ -172,7 +149,6 @@ pass
 
 @functools.cache
 def get_trl_metrics():
-    # Gets metrics so we can output them in notebooks
 
     import trl.trainer
     trainers = dir(trl.trainer)
@@ -180,7 +156,7 @@ def get_trl_metrics():
     filepath = inspect.getfile(trl.trainer)
     filepath = os.path.split(filepath)[0]
 
-    # TRL >= 0.26.0 moved trainers to trl/experimental/*/ and left thin re-export shims in trl/trainer/; prefer the experimental file when both exist.
+    # TRL >= 0.26.0 moved trainers to trl/experimental/*/ and left thin shims in trl/trainer/.
     trl_root = os.path.split(filepath)[0]
     exp_dir = os.path.join(trl_root, "experimental")
     # TRL >= 0.29: ORPO, CPO, Online DPO, ... exist only as trl/experimental/{name}/{name}_trainer.py.
@@ -192,11 +168,9 @@ def get_trl_metrics():
     trainer_files = dict()
     for trainer in trainers:
         candidates = []
-        # trl/trainer/{trainer}.py (original or shim)
         c1 = os.path.join(filepath, f"{trainer}.py")
         if os.path.exists(c1):
             candidates.append(c1)
-        # trl/experimental/{name}/{trainer}.py (real code in >= 0.26.0)
         if os.path.isdir(exp_dir):
             name = trainer.replace("_trainer", "")
             c2 = os.path.join(exp_dir, name, f"{trainer}.py")
@@ -274,19 +248,3 @@ def PatchRLStatistics(algorithm = "grpo_trainer", other_metrics = []):
         return
     pass
     _PatchRLStatistics(all_metrics[algorithm] + other_metrics, algorithm)
-
-# Unsloth Zoo - Utilities for Unsloth
-# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.

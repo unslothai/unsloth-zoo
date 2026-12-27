@@ -1,5 +1,4 @@
-"""With UNSLOTH_LLAMA_CPP_SCRIPTS_DIR unset, the bundle converter is used only if conversion/__init__.py and base.py
-both exist; otherwise None, so monolith installs or hosts without a paired package fall through to the network."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -28,7 +27,6 @@ def mod():
 
 def _make_bundle(root, *, conversion=True, base=True,
                  converter="convert_hf_to_gguf.py"):
-    """Fake bundle dir: conversion writes conversion/__init__.py, base writes conversion/base.py, converter (or None) writes that filename at the bundle root."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     if conversion:
@@ -53,7 +51,6 @@ def test_returns_none_when_default_dir_empty_or_unset(mod, monkeypatch):
 
 
 def test_returns_none_without_conversion_package(mod, monkeypatch, tmp_path):
-    # Monolith install: converter present but no conversion/__init__.py.
     bundle = _make_bundle(tmp_path / "monolith", conversion=False)
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(bundle))
     assert mod._resolve_bundle_convert_script() is None
@@ -66,7 +63,7 @@ def test_returns_none_with_conversion_but_no_converter(mod, monkeypatch, tmp_pat
 
 
 def test_returns_none_when_base_py_missing(mod, monkeypatch, tmp_path):
-    # conversion/__init__.py without base.py must match _detect_converter_layout (which needs both) and fall through to the network, not mis-select.
+    # Both conversion/__init__.py and base.py are required, matching _detect_converter_layout.
     bundle = _make_bundle(tmp_path / "nobase", conversion=True, base=False)
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(bundle))
     assert mod._resolve_bundle_convert_script() is None
@@ -96,7 +93,6 @@ def test_resolves_hyphenated_converter(mod, monkeypatch, tmp_path):
 
 
 def test_underscore_wins_when_both_converters_present(mod, monkeypatch, tmp_path):
-    # LLAMA_CPP_CONVERTER_FILENAMES orders convert_hf_to_gguf.py first.
     bundle = _make_bundle(tmp_path / "both")
     (bundle / "convert-hf-to-gguf.py").write_text("# legacy name\n")
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(bundle))
@@ -107,9 +103,9 @@ def test_underscore_wins_when_both_converters_present(mod, monkeypatch, tmp_path
 
 
 def test_source_or_new_layout_checkout_also_resolves(mod, monkeypatch, tmp_path):
-    # New-layout checkout in LLAMA_CPP_DEFAULT_DIR also resolves by design; keys on file layout.
+    # A new-layout checkout also resolves by design, since the resolver keys on file layout.
     src = _make_bundle(tmp_path / "src_checkout")
-    (src / "ggml").mkdir()  # extra source-tree noise, ignored by the resolver
+    (src / "ggml").mkdir()
     monkeypatch.setattr(mod, "LLAMA_CPP_DEFAULT_DIR", str(src))
 
     result = mod._resolve_bundle_convert_script()
@@ -118,7 +114,6 @@ def test_source_or_new_layout_checkout_also_resolves(mod, monkeypatch, tmp_path)
 
 
 def test_env_pin_resolver_takes_precedence_over_bundle(mod, monkeypatch, tmp_path):
-    # Local resolver runs first; the bundle is a fallback, so an env pin leaves it unreached.
     scripts_dir = _make_bundle(tmp_path / "pinned", conversion=False)
     monkeypatch.setenv("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR", str(scripts_dir))
 

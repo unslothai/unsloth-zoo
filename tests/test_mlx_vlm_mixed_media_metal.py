@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """A batch holding images and videos embeds each row as that row alone would (HF encodes the two streams apart)."""
 
@@ -405,10 +392,8 @@ def test_muse_glimmer_fp16_vision_after_lora_merge(glimmer_checkpoint, tmp_path)
 
     merged = tmp_path / "merged"
     model.save_pretrained_merged(str(merged), save_method="merged_16bit")
-    assert type(mlp.fc2) is nn.Linear and mlp.fc2 is not adapter
-    after = _glimmer_embeddings(model, pixels)
-    assert mx.all(mx.isfinite(after)).item()
-    assert mx.allclose(after, before, atol=2e-3).item()
+    assert mlp.fc2 is adapter  # the live model keeps its adapter
+    assert mx.array_equal(_glimmer_embeddings(model, pixels).view(mx.uint16), before.view(mx.uint16)).item()
 
     saved_config = json.loads((merged / "config.json").read_text())
     assert saved_config["vision_config"]["use_ij_pos_encoding"] is True
@@ -417,4 +402,6 @@ def test_muse_glimmer_fp16_vision_after_lora_merge(glimmer_checkpoint, tmp_path)
     )
     reloaded_features = _glimmer_embeddings(reloaded, pixels)
     assert reloaded_features.dtype == mx.float16
-    assert mx.array_equal(reloaded_features.view(mx.uint16), after.view(mx.uint16)).item()
+    assert type(reloaded.vision_tower.layers[-1].mlp.fc2) is nn.Linear
+    assert mx.all(mx.isfinite(reloaded_features)).item()
+    assert mx.allclose(reloaded_features, before, atol=2e-3).item()

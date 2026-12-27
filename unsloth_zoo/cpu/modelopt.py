@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Decodes ModelOpt weights under their checkpoint names as transformers reads them, since transformers has no ModelOpt quantizer."""
 
@@ -111,12 +98,13 @@ def _decode_nvfp4(codes, scale, scale_2):
 
 def _shards_of(file):
     """All files of the checkpoint `file` belongs to; its folder may hold other variants with the same tensor names."""
+    from unsloth_zoo.shard_names import _shard_name_stays_inside
     path, name = os.path.split(file)
     for index in sorted(glob.glob(os.path.join(glob.escape(path), "*.safetensors.index*.json"))):
         with open(index, encoding = "utf-8") as f:
             names = set(json.load(f)["weight_map"].values())
         if name in names:
-            return [os.path.join(path, n) for n in sorted(names)]
+            return [os.path.join(path, n) for n in sorted(filter(_shard_name_stays_inside, names))]
     return [file]
 
 
@@ -239,8 +227,7 @@ def _install():
         with _LOCK:
             if file not in checkpoints:
                 files = _shards_of(file)
-                # Another thread may load a checkpoint of another format meanwhile. No ModelOpt marker is required: the
-                # caller's own `config` may be the only place that has it.
+                # No ModelOpt marker is required here: it may be only in the caller's own config.
                 checkpoint = None if _has_another_quantizer(os.path.dirname(file)) else _Checkpoint(files, original)
                 if checkpoint is not None and not any(map(checkpoint.is_stored, checkpoint.tensors)):
                     checkpoint = None

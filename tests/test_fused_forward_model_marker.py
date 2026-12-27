@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The fused forward replaces every transformers *ForCausalLM forward, so plain models got empty
-logits with labels; require_model_marker() fuses only mark_model models; without it all fuse."""
+"""require_model_marker() fuses only mark_model models; without it all fuse."""
 
 import json
 import os
@@ -80,11 +66,9 @@ def _run(arm):
 
 def test_marker_scopes_fused_branch_to_marked_models():
     out = _run("marker")
-    # A plain model keeps its logits, bitwise those of the unpatched forward.
     assert out["plain"]["numel"] > 0
     assert out["plain"]["logits_equal"]
     assert out["plain"]["loss_diff"] == 0.0
-    # A marked model still fuses: no logits, same loss to fp32 rounding.
     assert out["marked"]["numel"] == 0
     assert out["marked"]["loss_diff"] < 1e-4
 

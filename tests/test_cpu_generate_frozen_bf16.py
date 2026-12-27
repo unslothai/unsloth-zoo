@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU frozen bf16 storage: on Apple Silicon, generate() called in train mode (GRPO rollouts) decodes with fp32 frozen
-weights and stores them in bf16 again afterwards, bit for bit. Elsewhere it keeps decoding through the bf16 weights."""
 
 import pytest
 import torch
@@ -23,10 +7,9 @@ import torch
 
 @pytest.fixture(autouse = True)
 def _apple_silicon(monkeypatch):
-    """Every test runs as on Apple Silicon, where the rollout upcast applies."""
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(loader, "_slow_bf16_upcast", lambda: True, raising = False)
-    # Apple Silicon has no FBGEMM, so the x86 fp16 decode packs (test_cpu_fp16_decode) never take the rollout there.
+    # Apple Silicon has no FBGEMM, so disable the x86 fp16 decode packs.
     monkeypatch.setenv("UNSLOTH_CPU_FP16_DECODE", "0")
 
 
@@ -71,16 +54,15 @@ def test_train_mode_generate_decodes_in_fp32_and_restores_bf16():
     tokens = model.generate(input_ids = _IDS, **_GEN)
     for h in handles:
         h.remove()
-    assert seen and set(seen) == {torch.float32}  # no per-token bf16 upcast while decoding
-    assert {m.weight.dtype for m in _stored(model)} == {torch.bfloat16}  # the RAM saving is back for training
+    assert seen and set(seen) == {torch.float32}
+    assert {m.weight.dtype for m in _stored(model)} == {torch.bfloat16}
     state = model.state_dict()
-    assert all(torch.equal(state[k], v) for k, v in original.items())  # lossless round trip
+    assert all(torch.equal(state[k], v) for k, v in original.items())
     assert torch.equal(tokens, reference.generate(input_ids = _IDS, **_GEN))
     assert model.training
 
 
 def test_train_mode_generate_matches_bf16_stored_tokens():
-    """Same tokens as decoding through the bf16-stored projections (the upcast is exact)."""
     model, _ = _tiny_bf16_llama("training")
     model.train()
     fast = model.generate(input_ids = _IDS, **_GEN)
@@ -131,19 +113,17 @@ def test_lora_train_mode_generate_decodes_in_fp32_and_keeps_adapters():
     after = dict(lora.named_parameters())
     assert all(after[n].requires_grad and after[n].dtype == torch.float32 and torch.equal(after[n], v)
                for n, v in adapters.items())
-    # Training right after a rollout still runs through the bf16-stored projections.
     out = lora(input_ids = _IDS, labels = _IDS)
     out.loss.backward()
     assert all(after[n].grad is not None for n in adapters)
 
 
 def test_train_mode_generate_stays_bf16_without_ram_headroom(monkeypatch):
-    """No room for the fp32 copy (or RAM unknown): decode through the bf16-stored projections as before."""
     from unsloth_zoo.cpu import loader
     model, _ = _tiny_bf16_llama("training")
     model.train()
     stored = sum(m.weight.numel() for m in _stored(model))
-    for available in (None, 2 * stored):  # 2 * stored bytes < 2 * (2 * stored): over the 50% share
+    for available in (None, 2 * stored):  # 2 * stored bytes is over the 50% share
         monkeypatch.setattr(loader, "available_ram", lambda: available)
         seen, handles = _record_weight_dtypes(model)
         model.generate(input_ids = _IDS, **_GEN)
@@ -161,8 +141,7 @@ def test_train_mode_generate_stays_bf16_without_ram_headroom(monkeypatch):
 
 
 def test_lora_rollout_under_inference_mode_leaves_trainable_weights():
-    """A rollout inside torch.inference_mode() must not leave inference tensors behind: the next LoRA forward saves
-    the bf16 frozen weights for backward."""
+    """Inference tensors left by the rollout would break the next LoRA forward's backward."""
     from unsloth_zoo.cpu import loader
     model, _ = _tiny_bf16_llama("training")
     lora = loader.FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 4, use_gradient_checkpointing = False)
@@ -175,7 +154,7 @@ def test_lora_rollout_under_inference_mode_leaves_trainable_weights():
 
 
 def test_train_mode_generate_stays_bf16_off_apple_silicon(monkeypatch):
-    """x86 without native bf16 for a narrow, short rollout (1 row, 6 tokens): the fp32 copy would not pay back."""
+    """1 row, 6 tokens: too narrow and short for the fp32 copy to pay back."""
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(loader, "_slow_bf16_upcast", lambda: False, raising = False)
     model, _ = _tiny_bf16_llama("training")
@@ -191,7 +170,7 @@ def test_slow_bf16_upcast_is_apple_silicon_only(monkeypatch):
     import platform
     import sys
     from unsloth_zoo.cpu import loader
-    monkeypatch.undo()  # the real check, not the autouse stand-in
+    monkeypatch.undo()
     for plat, machine, expected in (("darwin", "arm64", True), ("darwin", "x86_64", False), ("linux", "aarch64", False),
                                     ("linux", "x86_64", False), ("win32", "AMD64", False)):
         monkeypatch.setattr(sys, "platform", plat)

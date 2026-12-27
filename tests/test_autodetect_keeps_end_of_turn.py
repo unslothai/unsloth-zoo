@@ -1,24 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Auto-detected train_on_responses_only markers must start at the role marker, never swallow the
-previous turn's end-of-message tokens. Otherwise every assistant turn's end tokens are masked and
-the model never learns to stop (Inkling-2 "<|end_message|><|content_model_end_sampling|>",
-gpt-oss "<|end|>"). Real templates come from cached tokenizers only (skipped when not cached);
-synthetic Inkling-shaped and ChatML templates run on a small base tokenizer."""
 import functools
 
 import pytest
@@ -28,8 +10,7 @@ ANSWERS = ("It is 4.", "It is 6.", "It is 8.")
 CONVO = [m for u, a in zip(USER_TEXTS, ANSWERS)
          for m in ({"role": "user", "content": u}, {"role": "assistant", "content": a})]
 
-# Same shape as the real Inkling-2 template: a generic <|end_message|> closes every message, the
-# assistant turn adds <|content_model_end_sampling|>, add_generation_prompt is a no-op.
+# Mimics Inkling-2: <|end_message|> closes every message, add_generation_prompt is a no-op.
 INKLING_LIKE = (
     "{{- '<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>' -}}"
     "{%- for m in messages -%}"
@@ -38,11 +19,11 @@ INKLING_LIKE = (
     "{%- else -%}{{- '<|message_model|><|content_text|>' + m.content + '<|end_message|><|content_model_end_sampling|>' -}}"
     "{%- endif -%}{%- endfor -%}"
 )
-# unsloth/Inkling-2-Mini at ae70da4f added a generation prompt; add_generation_prompt=False renders are unchanged.
+# unsloth/Inkling-2-Mini at ae70da4f added a generation prompt.
 INKLING_LIKE_GENPROMPT = INKLING_LIKE + "{%- if add_generation_prompt -%}{{- '<|message_model|>' -}}{%- endif -%}"
 INKLING_SPECIALS = ["<|message_system|>", "<|message_user|>", "<|message_model|>", "<|content_text|>",
                     "<|end_message|>", "<|content_model_end_sampling|>"]
-# GLM-4.x: every sample opens with "[gMASK]<sop>", no bos, no assistant end token.
+# GLM-4.x-like: no bos and no assistant end token.
 GLM_LIKE = (
     "[gMASK]<sop>{%- for m in messages -%}{{- '<|' + m.role + '|>' + m.content -}}{%- endfor -%}"
     "{%- if add_generation_prompt -%}{{- '<|assistant|>' -}}{%- endif -%}"
@@ -51,7 +32,7 @@ HUNYUAN_LIKE = (
     "{%- for m in messages -%}{%- if m.role == 'user' -%}{{- bos_token + m.content + '<|extra_0|>' -}}"
     "{%- else -%}{{- m.content + eos_token -}}{%- endif -%}{%- endfor -%}"
 )
-# Apriel: the per-message terminator "<|end|>" is plain text, followed by eos on assistant turns.
+# Apriel: "<|end|>" is plain text, followed by eos on assistant turns.
 APRIEL_LIKE = (
     "{{- bos_token + '<|system|>\\nBe brief.\\n<|end|>\\n' -}}{%- for m in messages -%}"
     "{%- if m.role == 'user' -%}{{- '<|user|>\\n' + m.content + '\\n<|end|>\\n' -}}"
@@ -64,7 +45,7 @@ CHATML = (
     "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}"
 )
 
-# family -> (repo, override template, extra special tokens, end-of-turn strings an assistant turn may end with)
+# family -> (repo, template override, extra specials, allowed end-of-turn strings)
 FAMILIES = {
     "inkling2":      ("thinkingmachines/Inkling-2-Mini", None, None, ("<|end_message|><|content_model_end_sampling|>",)),
     "inkling2_genprompt": ("unsloth/Inkling-2-Mini@ae70da4f", None, None, ("<|end_message|><|content_model_end_sampling|>",)),
@@ -140,7 +121,6 @@ def test_autodetect_keeps_assistant_end_of_turn(family):
 
     for t in USER_TEXTS + ("Thinking effort", "user", "system"):
         assert t not in kept, f"{family}: kept text leaks {t!r}: {kept!r}"
-    # Each answer is kept exactly once, inside its own segment
     for a in ANSWERS:
         assert kept.count(a) == 1, f"{family}: {a!r} not kept once: {kept!r}"
     for a in ANSWERS:
@@ -156,7 +136,6 @@ NEXT = [{"role": "system", "content": NEXT_SYS}, {"role": "user", "content": NEX
 
 @pytest.mark.parametrize("family", list(FAMILIES))
 def test_autodetect_packed_row_stops_at_next_sample(family):
-    """Packed: GLM-4.x has no assistant end token, so answers must stop at the next sample."""
     try:
         from unsloth_zoo.dataset_utils import train_on_responses_only
     except ImportError as e:

@@ -1,38 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""DeepSeek-V4.1 training fixes, for transformers.models.deepseek_v41 or Unsloth's native implementation
-(unsloth/models/deepseek_v41). No-ops without either.
-
-1. Gradient checkpointing. The decoder layers are GradientCheckpointingLayers, but the port leaves
-   `supports_gradient_checkpointing` False, and the CSA2 group state is one per-forward `shared` dict that KV / index
-   source layers write and later layers read. A checkpoint recompute of a reader runs after the later sources have
-   overwritten it (layer 3 recomputes with layer 4's compressed KV / indexer keys), so the replayed forward differs
-   from the original one. Each checkpointed layer call now gets a private copy of `shared` that is reset to the state
-   it saw in the first forward before every run (forward and recompute); its writes go back to the real dict once.
-   Compiled helpers run compiled in both passes. `prepare_compiled_checkpoint()` specializes floats so a compiled
-   region keeps one graph across the forward and the recompute (see there).
-2. Fake-quant gradients. `_fake_quant_fp8_block` (window KV, QAT) routes the backward through a float8 cast, so the
-   gradient itself is rounded to e4m3 and underflows to exactly zero (`kv_proj` / `kv_norm` never learn);
-   `_fake_quant_fp4_block` (compressed KV) passes a gradient only through the block amax. Training uses the
-   straight-through estimator; the forward values are unchanged (same function, same inputs).
-3. Grouped LoRA for `o_a_proj` (DeepseekV41GroupedLinear) when unsloth's own is not registered (plain PEFT, CPU).
-4. `config.num_experts` alias for TRL's MoE load-balancing path.
-5. LoRA on the pooled compressor's kv_proj / gate_proj, which the port reads as `.weight` (adapter never applied).
-"""
+"""DeepSeek-V4.1 training fixes; no-ops without transformers' or Unsloth's native deepseek_v41 module."""
 
 import importlib.util
 import logging
@@ -82,7 +51,6 @@ def _native_modeling():
     return None
 
 
-# Checkpointed layer runs (first forward + recompute), for tests and engagement checks.
 REPLAY_STATS = {"runs": 0, "compressor_lora": 0, "indexer": 0}
 
 
@@ -96,17 +64,12 @@ def prepare_compiled_checkpoint():
 
 
 class _ReplayShared(dict):
-    """The `shared` dict one checkpointed layer call sees; `_snapshot` is the state at its first forward."""
 
     __slots__ = ("_snapshot",)
 
 
 def _warm_triton_moe_configs(layer, hidden_states):
-    """Unsloth's Triton MoE backend tunes its kernel configs on an experts module's first forward. Inside a
-    torch.compile region that first call graph-breaks at the (compiler-disabled) tuner and later calls do not, so the
-    non-reentrant checkpoint's recompute traced a different graph than its forward and its saved tensors did not
-    match ("Recomputed values ... have different metadata"). One eager token through the experts before the first
-    checkpointed forward settles the configs, so both passes trace the same graph."""
+    """Tune Triton MoE configs eagerly first, else checkpoint forward and recompute trace different graphs."""
     if torch.compiler.is_compiling():
         return
     mlp = getattr(layer, "mlp", None)
@@ -135,7 +98,7 @@ def _warm_triton_moe_configs(layer, hidden_states):
         with torch.no_grad():
             backend["forward_triton_grouped_gemm"](experts, x, index, torch.zeros(1, top_k, device = weight.device))
     except Exception:
-        # Not ours to fail the step over: the first traced call then tunes as before.
+        # Warming may fail: the first traced call then tunes the configs.
         pass
 pass
 
@@ -149,8 +112,7 @@ def patch_deepseek_v41_gradient_checkpointing():
     if layer_cls is None or pretrained_cls is None:
         return
     if getattr(layer_cls.__call__, "_unsloth_patched", False):
-        # A compiled cache keeps the decoder layer but replaces the indexer class after this first ran: wrap the new
-        # one too (its post_compile run), else every recompute scores the indexer again.
+        # A compiled cache replaces the indexer class after the first run, so wrap the new one too.
         _replay_indexer_selection(getattr(modeling, "DeepseekV41Indexer", None))
         return
     try:
@@ -167,7 +129,7 @@ def patch_deepseek_v41_gradient_checkpointing():
 
     def stateful_call(*args, **kwargs):
         shared = kwargs.get("shared")
-        # The native module passes a DeepseekV41GroupState (not a dict, so FSDP2 cannot rebuild it); replay copies it alike.
+        # The native DeepseekV41GroupState is deliberately not a dict (FSDP2 would rebuild one), so accept it too.
         return shared is not None and (isinstance(shared, dict) or all(
             callable(getattr(shared, name, None)) for name in ("copy", "clear", "update", "items")
         ))
@@ -201,7 +163,7 @@ def patch_deepseek_v41_gradient_checkpointing():
             REPLAY_STATS["runs"] += 1
             replay.clear()
             replay.update(snapshot)
-            # transformers 5.23+ checkpoints `forward` itself: leaving the flag on would double-checkpoint and lose the group state.
+            # transformers 5.23+ checkpoints `forward` itself: leaving the flag on would double-checkpoint.
             previous = self.gradient_checkpointing
             self.gradient_checkpointing = False
             replaying = passes[0] > 0
@@ -212,9 +174,7 @@ def patch_deepseek_v41_gradient_checkpointing():
             finally:
                 self.gradient_checkpointing = previous
 
-        # Non-reentrant, always: the source layer's shared KV tensors leave through `replay`, not through the
-        # checkpoint's outputs. A reentrant checkpoint (Unsloth's smart checkpointer forces one) would make them
-        # under no_grad, and the layers that read them would send their source projections no gradient.
+        # Never reentrant: shared KV leaves through `replay` and would be made under no_grad, losing gradients.
         out = _non_reentrant_checkpoint(self)(partial(run, **kwargs), *args, use_reentrant = False)
         shared.clear()
         shared.update(replay)
@@ -243,7 +203,6 @@ def _no_selection_scope(frame, replay):
 
 
 def _gc_module():
-    """unsloth_zoo.gradient_checkpointing when it has the selection replay, else None (imported once)."""
     if not _GC_MODULE:
         try:
             from unsloth_zoo import gradient_checkpointing as gc_module
@@ -259,9 +218,7 @@ _GC_MODULE = []
 
 
 def _selection_frame():
-    """(frame, scope) for one checkpointed layer call: gradient_checkpointing's routing frame and scope, so a no-grad
-    selection op inside the layer (the indexer) runs once and its recompute reads the first pass. (None, no-op) when
-    no backward follows, UNSLOTH_GC_REPLAY_SELECTION=0, or that module is unavailable."""
+    """Routing frame and scope that let a no-grad selection op run once and its recompute reuse the result."""
     if not torch.is_grad_enabled() or os.environ.get("UNSLOTH_GC_REPLAY_SELECTION", "1") == "0":
         return None, _no_selection_scope
     gc_module = _gc_module()
@@ -271,8 +228,7 @@ def _selection_frame():
 
 
 def _replay_indexer_selection(indexer_cls):
-    """The indexer is a no-grad top-k of the layer input (an fp32 score GEMM per query chunk): under a checkpoint the
-    recompute returns the first pass's indices and replays its writes to `shared` (indexer keys, candidate blocks)."""
+    """Under a checkpoint the recompute reuses the first pass's top-k indices and replays its `shared` writes."""
     import inspect
 
     if indexer_cls is None or getattr(indexer_cls.forward, "_unsloth_selection_replay", False):
@@ -367,7 +323,6 @@ pass
 TEMPORARY_PATCHES.append(patch_deepseek_v41_fake_quant_ste)
 
 
-# Grouped LoRA for o_a_proj (if unsloth's is absent).
 def patch_deepseek_v41_grouped_lora():
     grouped_cls = getattr(_modeling(), "DeepseekV41GroupedLinear", None)
     if grouped_cls is None:
@@ -379,8 +334,7 @@ pass
 TEMPORARY_PATCHES.append(patch_deepseek_v41_grouped_lora)
 
 
-# 3b. Native routed experts through Unsloth's MoE backend. They keep transformers' layout and carry the reference's
-#     asymmetric SwiGLU clamps in `_apply_gate`, which the backend calls for `_unsloth_own_apply_gate` modules.
+# Native routed experts carry asymmetric SwiGLU clamps in `_apply_gate`, which the backend calls.
 def patch_deepseek_v41_moe():
     modeling = _native_modeling()
     if modeling is None:
@@ -391,7 +345,7 @@ def patch_deepseek_v41_moe():
     if os.environ.get("UNSLOTH_DSV41_MOE_BACKEND", "1") == "0":
         return
     if __package__ != "unsloth_zoo.temporary_patches":
-        # The CPU runtime loads this file standalone (no GPU kernels, `.moe_utils` unresolvable): keep the native loop.
+        # The CPU runtime loads this file standalone, where `.moe_utils` is unresolvable: keep the native loop.
         return
     try:
         from unsloth_zoo.temporary_patches.moe_utils import (
@@ -442,8 +396,7 @@ pass
 TEMPORARY_PATCHES.append(patch_deepseek_v41_moe)
 
 
-# 4. `num_experts`: the text config names its routed experts `n_routed_experts` (aliased only as `num_local_experts`),
-#    while TRL's MoE load-balancing path (and other MoE helpers) read `config.num_experts`.
+# TRL's MoE load-balancing path reads `num_experts`; the config names routed experts `n_routed_experts`.
 def patch_deepseek_v41_config_aliases():
     modeling = _modeling()
     if modeling is None:
@@ -464,8 +417,7 @@ pass
 TEMPORARY_PATCHES.append(patch_deepseek_v41_config_aliases)
 
 
-# Pooled (ratio > 1) compressor reads .weight, skipping LoRA on kv_proj/gate_proj; decoder layer
-# swaps in merged W+scaling*B@A views (fp32, no LoRA dropout) as compiled cache replaces classes.
+# The pooled compressor reads `.weight`, skipping LoRA: give it W + scaling * B @ A, without LoRA dropout.
 class _MergedLoraWeight:
     __slots__ = ("module",)
 
@@ -512,8 +464,7 @@ def _lora_active(module):
 
 
 class _compressor_lora:
-    """Swap a pooled compressor's adapted kv_proj / gate_proj for merged-weight views during one layer call (forward
-    or checkpoint recompute). Installed from the decoder layer's __call__, the one class the compiled cache keeps."""
+    """Merged LoRA weights for one layer call; set in the decoder layer's __call__, which the compiled cache keeps."""
 
     __slots__ = ("modules", "swapped")
 
@@ -547,8 +498,7 @@ _ORIGINAL_COMPRESSOR = []
 
 
 def _pooled_reads_weight(cls):
-    """Whether this compressor class's pooled branch reads `self.kv_proj.weight`. The compiled cache's copy forwards
-    to a module-level function, so the port's own class (read before the cache swaps it in) is checked too."""
+    """The compiled cache's copy forwards to a module-level function, so the port's own class is checked too."""
     if cls is None:
         return False
     if cls not in _POOLED_READS_WEIGHT:
@@ -580,7 +530,7 @@ def _engram_table_wanted(nbytes):
 
 
 def _fp8_weights_kept(model, quantizer=None):
-    """True when the load kept FP8 weights; `quantizer` is passed since model.hf_quantizer is set after loading."""
+    """`quantizer` is passed in because model.hf_quantizer is set after loading."""
     if quantizer is None:
         quantizer = getattr(model, "hf_quantizer", None)
     qc = getattr(quantizer, "quantization_config", None)
@@ -592,7 +542,7 @@ def _fp8_weights_kept(model, quantizer=None):
 
 
 def _frozen_engram(modeling, key, emb):
-    """Frozen-table replacement for one DeepseekV41EngramEmbedding: fp8 / MXFP4 rows x e8m0 scales, or bf16 rows."""
+    """Rows are fp8 or MXFP4 with e8m0 scales, or bf16."""
     from unsloth_zoo.frozen_table_store import UnslothFrozenTableEmbedding, make_fp4_block_decode, make_fp8_block_decode
     block = int(getattr(emb, "block_size", 32))
     table = UnslothFrozenTableEmbedding(
@@ -627,7 +577,7 @@ def _frozen_engram(modeling, key, emb):
         if _fp8_weights_kept(model, quantizer):
             table.table_dtype = torch.float32
         else:
-            # Dequantized rows: a save must write them, not fp8 rows + scales a reload would read as plain rows.
+            # A save must write the dequantized rows: a reload would read fp8 rows + scales as plain rows.
             table.export_decoded = "weight"
 
     table.after_bind = after_bind
@@ -651,8 +601,7 @@ def make_deepseek_v41_engram_table(layer_key, num_embeddings, head_dim, block_si
 
 
 def patch_deepseek_v41_engram_table():
-    """Stream the two ~98 GB engram tables from the checkpoint (mmap) instead of host RAM.
-    UNSLOTH_FROZEN_TABLE=gpu (or auto on a small table) keeps the port's DeepseekV41EngramEmbedding."""
+    """Stream engram tables by mmap, not host RAM; UNSLOTH_FROZEN_TABLE=gpu, or auto if small, keeps the port's."""
     modeling = _modeling()
     if modeling is None:
         return False

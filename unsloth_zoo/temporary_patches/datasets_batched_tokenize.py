@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import copy
 import functools
@@ -187,12 +174,15 @@ def patch_datasets_map_batched_tokenize():
         from datasets import Dataset
     except Exception:
         return
+    from unsloth_zoo.dataset_num_proc import workers_that_pay
     original = Dataset.map
     if getattr(original, "_unsloth_batched_tokenize", False):
         return
 
     @functools.wraps(original)
     def map(self, function = None, *args, **kwargs):
+        if kwargs.get("num_proc") is not None:
+            kwargs["num_proc"] = workers_that_pay(kwargs["num_proc"], self)
         together = None if args else _batched_form(function, kwargs)
         if together is None or self.format["type"] is not None or _has_media(self):
             return original(self, function, *args, **kwargs)

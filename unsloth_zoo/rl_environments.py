@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 __all__ = [
     "check_python_modules",
@@ -53,16 +40,10 @@ T = TypeVar("T")
 
 @functools.lru_cache
 def _stdlib_names():
-    """
-    Build a set of canonical stdlib top-level module/package names.
-    Uses sys.stdlib_module_names when available (3.10+), with a
-    filesystem fallback for older versions/edge cases.
-    """
     names = {m.lower() for m in getattr(sys, "stdlib_module_names", set())}
     names |= {m.lower() for m in sys.builtin_module_names}
-    names.add("__future__") # special-case
+    names.add("__future__")
 
-    # Fallback/augmentation: scan the stdlib directory
     try:
         stdlib_dir = Path(sysconfig.get_path("stdlib"))
         if stdlib_dir.exists():
@@ -74,24 +55,12 @@ def _stdlib_names():
                 elif p.is_dir() and (p / "__init__.py").exists():
                     names.add(p.name.lower())
     except Exception:
-        # conservative fallback; the names set above will still work well
         pass
     return names
 pass
 
 def check_python_modules(code: str):
-    """
-    Checks if function only calls Python standard library functions and nothing more
-    Return (ok: bool, details: dict)
-
-    ok == True  -> all absolute imports are from the stdlib.
-    ok == False -> details['non_stdlib'] lists offending top-level modules.
-
-    details includes:
-      - stdlib: sorted list of stdlib imports found
-      - non_stdlib: sorted list of non-stdlib imports found
-      - relative_imports: count of relative imports (always allowed here)
-    """
+    """Returns (ok, details); ok is False when an absolute import is not from the stdlib."""
     try:
         tree = ast.parse(code)
     except SyntaxError as e:
@@ -132,96 +101,7 @@ pass
 
 
 def check_signal_escape_patterns(code: str):
-    """
-    Check if code contains patterns that could escape signal-based timeouts.
-
-    This performs static analysis (no execution) to detect code patterns that
-    could bypass SIGALRM-based timeout enforcement. Use this to decide whether
-    to use backend="process" instead of backend="signal".
-
-    Returns (safe: bool, details: dict)
-
-    safe == True  -> no escape patterns detected (signal backend should work).
-    safe == False -> escape patterns found (recommend backend="process").
-
-    details includes:
-      - signal_tampering: list of signal manipulation patterns found
-      - exception_catching: list of exception catching patterns found
-      - warnings: list of warning messages
-
-    Signal Tampering Patterns (code can disable/ignore the timeout signal):
-    -----------------------------------------------------------------------
-    1. signal.signal(SIGALRM, SIG_IGN) - Ignores the alarm signal entirely
-       Example that escapes:
-           import signal
-           signal.signal(signal.SIGALRM, signal.SIG_IGN)
-           while True: pass  # Runs forever, timeout never fires
-
-    2. signal.setitimer(ITIMER_REAL, 0) - Disables the timer completely
-       Example that escapes:
-           import signal
-           signal.setitimer(signal.ITIMER_REAL, 0)
-           while True: pass  # Timer disabled, runs forever
-
-    3. signal.alarm(0) - Cancels any pending alarm
-       Example that escapes:
-           import signal
-           signal.alarm(0)
-           while True: pass  # Alarm cancelled, runs forever
-
-    4. signal.pthread_sigmask(SIG_BLOCK, [SIGALRM]) - Blocks signal delivery
-       Example that escapes:
-           import signal
-           signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM])
-           while True: pass  # Signal blocked, runs forever
-
-    Exception Catching Patterns (only dangerous INSIDE A LOOP):
-    -----------------------------------------------------------
-    The signal backend raises TimeoutError when time expires. If code catches
-    this exception INSIDE A LOOP, it can suppress the timeout and continue.
-
-    NOTE: Exception catching OUTSIDE a loop is safe because control returns
-    to the caller after the handler. These patterns are only flagged when
-    detected inside a while/for loop.
-
-    5. except TimeoutError in loop - Catches and continues looping
-       ESCAPES (inside loop):
-           while True:
-               try:
-                   do_work()
-               except TimeoutError:
-                   pass  # Caught! Loop continues, runs forever
-
-       SAFE (outside loop):
-           try:
-               do_work()
-           except TimeoutError:
-               return "default"  # Returns to caller, does NOT escape
-
-    6. except Exception in loop - Catches TimeoutError (inherits from Exception)
-       ESCAPES (inside loop):
-           while True:
-               try:
-                   do_work()
-               except Exception:
-                   pass  # TimeoutError caught, runs forever
-
-    7. except BaseException in loop - Catches everything including TimeoutError
-
-    8. Bare except: in loop - Catches all exceptions
-       ESCAPES (inside loop):
-           while True:
-               try:
-                   do_work()
-               except:
-                   pass  # All exceptions caught, runs forever
-
-    Why use backend="process" instead:
-    ----------------------------------
-    The process backend runs code in a subprocess and uses SIGKILL to terminate
-    it on timeout. SIGKILL cannot be caught, ignored, or blocked by any code,
-    making it immune to all escape patterns above.
-    """
+    """Static check for code that could escape SIGALRM timeouts; if not safe, use backend="process"."""
     try:
         tree = ast.parse(code)
     except SyntaxError as e:
@@ -240,7 +120,7 @@ def check_signal_escape_patterns(code: str):
         def __init__(self):
             self.imports_signal = False
             self.signal_aliases = {"signal"}
-            self.loop_depth = 0  # Track if we're inside a loop
+            self.loop_depth = 0
 
         def visit_Import(self, node: ast.Import):
             for alias in node.names:
@@ -280,7 +160,6 @@ def check_signal_escape_patterns(code: str):
                 elif isinstance(func.value, ast.Attribute):
                     pass
             elif isinstance(func, ast.Name):
-                # Direct call like setitimer(...) after from signal import setitimer
                 if func.id in ("signal", "setitimer", "alarm", "pthread_sigmask"):
                     func_name = func.id
 
@@ -322,7 +201,7 @@ def check_signal_escape_patterns(code: str):
             self.generic_visit(node)
 
         def visit_ExceptHandler(self, node: ast.ExceptHandler):
-            # Only flag except handlers inside a loop, where they can suppress the timeout; outside a loop the exception propagates after the handler.
+            # Only handlers inside a loop can swallow the timeout and keep running.
             if self.loop_depth == 0:
                 self.generic_visit(node)
                 return
@@ -352,7 +231,6 @@ def check_signal_escape_patterns(code: str):
             self.generic_visit(node)
 
     def _ast_name_matches(node, names):
-        """Check if an AST node matches any of the given names."""
         if isinstance(node, ast.Name):
             return node.id in names
         elif isinstance(node, ast.Attribute):
@@ -480,8 +358,7 @@ def validate_single_function_source(
 pass
 
 
-# Excludes os/subprocess/socket/ctypes; string's Formatter.get_field reaches builtins; str.format
-# checked in _reject_dunder_access; dataclasses sys.modules lookup fails for synthetic globals.
+# string is excluded because Formatter.get_field reaches builtins; dataclasses fails for synthetic globals.
 _SAFE_IMPORT_MODULES = frozenset({
     "abc", "array", "bisect", "cmath", "collections", "collections.abc", "copy",
     "decimal", "enum", "fractions", "functools", "heapq", "itertools", "math",
@@ -489,9 +366,7 @@ _SAFE_IMPORT_MODULES = frozenset({
     "typing", "unicodedata",
 })
 
-# Denied per member, module kept: operator.attrgetter walks dunders from a string; functools wraps/update_wrapper copy
-# assigned names like __globals__; get_type_hints and ForwardRef/evaluate_forward_ref run strings (denied on all
-# versions); clock_settime and enum.global_enum mutate host state; enum.pickle_by_enum_name returns the real getattr.
+# These members run strings, reach dunders or real builtins, or mutate host state; their modules stay allowed.
 _DENIED_MODULE_ATTRS = frozenset({
     "functools.update_wrapper",
     "functools.wraps",
@@ -523,7 +398,7 @@ _DENIED_ATTR_NAMES = frozenset({
     "f_locals", "f_trace",
     "gi_code", "gi_frame", "gi_running", "gi_yieldfrom",
     "tb_frame", "tb_lasti", "tb_lineno", "tb_next",
-    # ABCMeta.register adds a virtual subclass to a host ABC (collections.abc.Sequence, numbers.Number) for the whole process.
+    # ABCMeta.register would add a virtual subclass to a host ABC for the whole process.
     "register",
 })
 # 3.14 ForwardRef.evaluate runs its string with the real builtins; denied only where it exists.
@@ -542,14 +417,7 @@ _ALLOWED_DUNDER_DEFS = frozenset({
 
 
 class _SafeModule:
-    """
-    Facade over an allowlisted module.
-
-    Returning the real module is not enough: modules re-export other modules,
-    and `random._os` / `typing.sys` lead straight back to the capabilities the
-    allowlist removes. Denies private names, and nested modules unless their
-    dotted name is allowlisted too.
-    """
+    """Facade over an allowlisted module: real modules re-export others (random._os, typing.sys)."""
     __slots__ = ("_module", "_name")
 
     def __init__(self, module, name):
@@ -586,20 +454,14 @@ pass
 
 
 def _safe_import(name, globals = None, locals = None, fromlist = (), level = 0):
-    """
-    __import__ replacement for generated code: only _SAFE_IMPORT_MODULES
-    resolve, and always behind a _SafeModule facade.
-
-    Dotted names reach here in full (`import collections.abc` passes
-    "collections.abc"), so allowlist membership is checked on the whole name.
-    """
+    """__import__ replacement: only _SAFE_IMPORT_MODULES resolve, always behind a _SafeModule facade."""
     if level != 0:
         raise ImportError("Relative imports are not allowed in generated code.")
     if name not in _SAFE_IMPORT_MODULES:
         raise ImportError(f"Import of '{name}' is not allowed in generated code.")
     if fromlist:
         return _SafeModule(importlib.import_module(name), name)
-    # A bare `import a.b` binds `a`, so hand back the root; the facade re-checks `a.b` when the attribute is reached.
+    # A bare `import a.b` binds `a`, so return the root; the facade re-checks `a.b` on access.
     root = name.split(".")[0]
     importlib.import_module(name)
     return _SafeModule(importlib.import_module(root), root)
@@ -607,12 +469,7 @@ pass
 
 
 def _allowlist_builtins():
-    """
-    Safe builtins for generated code: enough for the list/numeric/sorting work
-    the RL prompts ask for, minus every capability primitive (open, eval, exec,
-    compile, input, getattr, globals, vars, breakpoint, and __import__ except
-    the shim above).
-    """
+    """Safe builtins for generated code, without capability primitives such as open, eval or getattr."""
     names = (
         "abs", "all", "any", "ascii", "bin", "bool", "bytes", "callable", "chr",
         "complex", "dict", "divmod", "enumerate", "filter", "float", "format",
@@ -623,7 +480,6 @@ def _allowlist_builtins():
         # hasattr is yes/no only; object/super expose nothing new without a rejected dunder.
         "bytearray", "classmethod", "hasattr", "object", "property",
         "staticmethod", "super",
-        # Generated code routinely uses try/except.
         "ArithmeticError", "AssertionError", "AttributeError", "BaseException",
         "Exception", "FloatingPointError", "IndexError", "KeyError",
         "MemoryError", "NotImplementedError", "OverflowError", "RecursionError",
@@ -642,9 +498,7 @@ def _allowlist_builtins():
 pass
 
 
-# Allowlisted modules expose real classes; type(x) reaches any host class, so `Counter.most_common =
-# f` would rewrite the host class for later evaluations and reward code; _guard_attribute_targets
-# refuses stores on classes generated code did not define (instances stay assignable).
+# Refuses attribute stores on host classes, which would leak into later evaluations and reward code.
 _ATTR_TARGET_GUARD = "__unsloth_attr_target__"
 
 
@@ -714,7 +568,7 @@ def _guard_attribute_targets(tree):
 pass
 
 
-# ast.Match* nodes are missing before 3.10 and this module imports on 3.9; an empty tuple makes the isinstance check false.
+# ast.Match* nodes are missing before Python 3.10; an empty tuple makes the isinstance check false.
 _MATCH_CLASS_NODES = tuple(
     node for node in (getattr(ast, "MatchClass", None),) if node is not None
 )
@@ -844,15 +698,10 @@ def _format_fields_are_safe(text, depth = 0):
 
 
 def _reject_dunder_access(tree):
-    """
-    Restricted builtins alone do not stop `().__class__.__bases__[0].__subclasses__()`,
-    which walks from any literal to already-imported classes (subprocess.Popen
-    included) using only attribute access. Generated code has no reason to touch
-    dunders, so refuse them outright.
-    """
+    """Restricted builtins alone do not stop `().__class__.__bases__[0].__subclasses__()` from reaching Popen."""
     bindings = None
     for node in ast.walk(tree):
-        # Definition names are plain strings on the node, invisible to the Name and Attribute checks below, so they get their own fail-closed rule.
+        # Definition names are plain strings on the node, invisible to the Name and Attribute checks below.
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if node.name.startswith("__") and node.name not in _ALLOWED_DUNDER_DEFS:
                 raise RuntimeError(
@@ -886,7 +735,7 @@ def _reject_dunder_access(tree):
                 raise RuntimeError(
                     "String annotations are not allowed in generated code."
                 )
-        # Names starting with two underscores are refused; a bare _ or _total local is ordinary and reaches nothing on its own.
+        # A bare _ or _total local is ordinary and reaches nothing on its own, so only two underscores are refused.
         if isinstance(node, ast.Name) and node.id.startswith("__"):
             raise RuntimeError(
                 f"Name '{node.id}' is not allowed in generated code."
@@ -918,13 +767,9 @@ def load_single_function(
     allow_decorators: bool = True,
     allow_nested_defs: bool = True,
     require_constant_defaults: bool = True,
-    builtins_policy: str = "full",  # "full" or "allowlist"
+    builtins_policy: str = "full",
 ):
-    """
-    builtins_policy:
-      - "full": expose the standard Python builtins (what you asked for).
-      - "allowlist": expose a small safe subset (shown below).
-    """
+    """builtins_policy: "full" exposes all Python builtins, "allowlist" a small safe subset."""
     tree, func_node = validate_single_function_source(
         source,
         allow_async = allow_async,
@@ -937,7 +782,6 @@ def load_single_function(
         exposed_builtins = _py_builtins.__dict__
     elif builtins_policy == "allowlist":
         exposed_builtins = _allowlist_builtins()
-        # Only meaningful alongside the restricted builtins above.
         _reject_dunder_access(tree)
         tree = _guard_attribute_targets(tree)
     else:
@@ -965,20 +809,9 @@ def load_single_function(
 pass
 
 def create_locked_down_function(function, *, builtins_policy: str = "allowlist"):
-    """
-    Creates a singular Python function which disallows globals.
-
-    Defaults to builtins_policy = "allowlist": generated code cannot reach
-    __import__ / open / eval / exec / compile, import outside
-    _SAFE_IMPORT_MODULES, or walk dunder attributes. Pass "full" for the old
-    permissive behaviour.
-
-    Defence in depth, not a real sandbox. It does not bound CPU or recursion, and
-    memory only when run in a child with memory_limit_mb / UNSLOTH_RL_REWARD_MAX_MEMORY_MB
-    set (see execute_with_time_limit). Run genuinely untrusted code in a container.
-    """
+    """Rebuild one function without globals; not a real sandbox, so run untrusted code in a container."""
     f = load_single_function(function, builtins_policy = builtins_policy)
-    # An empty dict is not enough: CPython injects the real builtins module into any globals without a __builtins__ key, undoing the policy.
+    # CPython injects the real builtins into any globals without a __builtins__ key, undoing the policy.
     exposed_builtins = (
         _py_builtins.__dict__ if builtins_policy == "full" else _allowlist_builtins()
     )
@@ -989,8 +822,7 @@ def create_locked_down_function(function, *, builtins_policy: str = "allowlist")
         f.__defaults__,
         f.__closure__,
     )
-    # Assigned because the constructor's kwdefaults parameter is recent, though __kwdefaults__ is writable on all
-    # supported versions; without it, def f(x, *, k = 1) loses k and raises TypeError.
+    # The constructor's kwdefaults parameter is recent; without this, keyword-only defaults are lost.
     locked.__kwdefaults__ = f.__kwdefaults__
     # Full builtins can reach signal itself, so only a separate process bounds them.
     if builtins_policy == "full" or _catches_everything(ast.parse(function)):
@@ -1037,15 +869,7 @@ def _timeout_unwinding():
 
 @contextmanager
 def time_limit(seconds: float, *, strict: bool = True, leeway: float = 0.05):
-    """
-    Enforce a wall-clock time limit using SIGALRM/ITIMER_REAL.
-
-    - Earliest deadline wins (respects any currently armed ITIMER_REAL).
-    - EINTR-safe setup/teardown; resists Ctrl+C during cleanup.
-    - strict=True: 'fail-closed' — if body returns after the deadline and the
-      SIGALRM handler didn't get to run, raise TimeoutError on exit anyway.
-    - Unix-like OS, main thread only. Process-wide SIGALRM: not composable with other users.
-    """
+    """SIGALRM wall-clock limit: Unix main thread only, not composable with other SIGALRM users."""
     if seconds <= 0:
         raise ValueError("seconds must be > 0")
     if not hasattr(signal, "setitimer"):
@@ -1059,10 +883,9 @@ def time_limit(seconds: float, *, strict: bool = True, leeway: float = 0.05):
     old_handler = signal.getsignal(signal.SIGALRM)
     prev_remaining, prev_interval = signal.getitimer(signal.ITIMER_REAL)
 
-    # Always respect any already-armed timer: take the earlier deadline.
     deadline = seconds if prev_remaining <= 0.0 else min(seconds, prev_remaining)
 
-    fired = False  # set by our handler
+    fired = False
     fired_at = 0.0
     stopping = False
 
@@ -1103,7 +926,7 @@ def time_limit(seconds: float, *, strict: bool = True, leeway: float = 0.05):
         try:
             _retry_eintr(signal.signal, signal.SIGINT, signal.SIG_IGN)
             try:
-                _retry_eintr(signal.setitimer, signal.ITIMER_REAL, 0.0)  # cancel ours
+                _retry_eintr(signal.setitimer, signal.ITIMER_REAL, 0.0)
             finally:
                 _retry_eintr(signal.signal, signal.SIGALRM, old_handler)
 
@@ -1114,11 +937,9 @@ def time_limit(seconds: float, *, strict: bool = True, leeway: float = 0.05):
         finally:
             _retry_eintr(signal.signal, signal.SIGINT, old_sigint)
 
-        # ---- Fail-closed check (only if no TimeoutError was raised inside) ----
         if strict and not fired:
             now = time.monotonic()
             if now > deadline_at + leeway:
-                # Wall time was exceeded but the handler never ran, typically because the body spent a long time in non-cooperative C code.
                 raise TimeoutError(
                     f"Exceeded time limit ({seconds:g}s) without interrupt; "
                     f"elapsed ≈ {now - start:.3f}s. "
@@ -1170,14 +991,7 @@ def _data_segment_bytes():
 pass
 
 def _apply_memory_limit(limit_bytes):
-    """
-    Caps new private memory in this (child) process at limit_bytes on top of what it already maps.
-
-    RLIMIT_DATA, not RLIMIT_AS: a child forked from a CUDA trainer inherits a huge virtual address space,
-    so an address space cap fails at once. Since Linux 4.7 RLIMIT_DATA also counts anonymous mmaps, which
-    is where large Python and numpy allocations go, and a refused allocation raises MemoryError.
-    The budget is relative because a forked child already holds the trainer's heap. Linux only.
-    """
+    """RLIMIT_DATA, not RLIMIT_AS: a child forked from a CUDA trainer already maps a huge address space."""
     if not limit_bytes or not sys.platform.startswith("linux"):
         return False
     try:
@@ -1223,7 +1037,6 @@ def _run_in_subprocess(func, seconds, args, kwargs, *, start_method="spawn", kil
             try:
                 data = parent_conn.recv_bytes()
             except EOFError:
-                # The child died without replying (killed, or out of memory while replying).
                 proc.join(kill_grace)
                 raise RemoteTracebackError(f"Child process exited with code {proc.exitcode} before replying")
             # Alive after replying means stuck past the deadline (e.g. an exit finalizer): kill it.
@@ -1243,12 +1056,11 @@ def _run_in_subprocess(func, seconds, args, kwargs, *, start_method="spawn", kil
             proc.join(kill_grace)
             if proc.is_alive():
                 try:
-                    proc.kill()  # POSIX+Py3.7+, Windows uses TerminateProcess under the hood
+                    proc.kill()
                 finally:
                     proc.join()
             raise TimeoutError(f"Timed out after {seconds:g}s")
     except KeyboardInterrupt:
-        # Ensure no orphan on Ctrl+C
         try:
             proc.terminate()
             proc.join(kill_grace)
@@ -1316,13 +1128,13 @@ def _runs_in_helper(value):
     )
 pass
 
-# (process, request conn, reply conn, owner pid, memory limit); replaced only after a timeout kills it.
+# (process, request conn, reply conn, owner pid, memory limit)
 _catch_all_helper = None
 _KEEP_LIMIT = object()
 # Last limit a caller asked for, so a restart after the helper dies keeps it.
 _catch_all_limit = _KEEP_LIMIT
 
-# The helper can write any bytes to the reply pipe: rebuild only plain data (pickle's "Restricting Globals").
+# The helper can write any bytes to the reply pipe: rebuild only plain data.
 _INERT_GLOBALS = _NARROW_EXCEPTIONS | {"complex", "set", "frozenset", "bytearray", "range", "slice"}
 
 class _InertUnpickler(pickle.Unpickler):
@@ -1386,7 +1198,6 @@ def _ensure_catch_all_helper(memory_limit = _KEEP_LIMIT):
     global _catch_all_helper, _catch_all_limit
     helper = _catch_all_helper
     if memory_limit is _KEEP_LIMIT:
-        # A restart keeps the last requested limit; a first start reads the environment.
         memory_limit = _catch_all_limit if _catch_all_limit is not _KEEP_LIMIT else _resolve_memory_limit()
     _catch_all_limit = memory_limit
     if (
@@ -1503,32 +1314,7 @@ def execute_with_time_limit(
     kill_grace: float = 1.0,
     memory_limit_mb: float = None,
 ) -> Callable[[Callable[..., T]], Callable[..., T]]:
-    """
-    Decorator that enforces a time limit.
-
-    backend:
-      - "signal": uses SIGALRM (fast, in-process; only cooperative C code).
-      - "process": runs function in a child and kills it on timeout (robust).
-      - "auto": uses signal backend if function source is safe, otherwise process.
-
-    If backend="signal" but the function contains patterns that could escape
-    signal-based timeouts (detected via check_signal_escape_patterns), or if
-    the function source cannot be inspected, automatically falls back to
-    the process backend.
-
-    start_method (only used when backend="process" or auto fallback):
-      - "fork": copies parent process memory (fast, works in notebooks/Colab).
-      - "spawn": starts fresh Python interpreter (slower, safer for CUDA).
-      - "forkserver": reuses a server process for forking (balance of both).
-
-    memory_limit_mb (default: the UNSLOTH_RL_REWARD_MAX_MEMORY_MB env var, else unbounded):
-      Linux only. Caps how much new memory the function may allocate when it runs in a
-      child process (the process backend, and the strategy helper used for generated code
-      that can catch every exception). Going over raises MemoryError in the child, which
-      comes back as RemoteTracebackError (process backend) or MemoryError (helper), and the
-      trainer process is untouched. Code run in-process by the signal backend is not capped:
-      a limit there would apply to the trainer itself.
-    """
+    """Enforce a time limit; memory_limit_mb is Linux only and does not cap code run in-process."""
     if seconds <= 0:
         raise ValueError("seconds must be > 0")
     if start_method not in _VALID_START_METHODS:
@@ -1547,7 +1333,6 @@ def execute_with_time_limit(
                 elif backend == "auto":
                     effective_backend = "signal"
             except (OSError, TypeError):
-                # Cannot inspect source (built-in, lambda, etc.) - use process
                 effective_backend = "process"
 
         @wraps(func)
@@ -1572,15 +1357,11 @@ def execute_with_time_limit(
 pass
 
 class Benchmarker:
-    """
-    Benchmarks functions correctly by wiping cache away
-    Benchmarker(trials = 1, timeout = 10).benchmark(output_function["matmul"], [(A_list, B_list)])
-    """
     def __init__(self, trials = 3, loops = 1, timeout = 30):
         self.buffer = np.zeros(2 * 1024 * 1024 * 1024, dtype = np.uint8)
         self.trials = trials
         self.loops = loops
-        assert timeout > 0 # Cannot be 0 since it won't work!
+        assert timeout > 0
         self.timeout = timeout
     def thrash(self):
         # Edit the buffer to wipe cache lines
@@ -1617,60 +1398,44 @@ class Benchmarker:
         }
 pass
 
-####################
-##### Open Env #####
-####################
 import socket
 import requests
 import random
 import subprocess
 
 def is_port_open(host, port):
-    """ Check if the port like localhost:8000 is open or closed
-
-    Family comes from getaddrinfo, not AF_INET, and every candidate is tried: an
-    IPv6 host is unreachable over AF_INET, and a dual-stack `localhost` resolves
-    to both families with the listener on only one.
-    """
+    """Tries every getaddrinfo family: a dual-stack localhost may listen on only one."""
     try:
         candidates = socket.getaddrinfo(host, port, type = socket.SOCK_STREAM)
     except socket.error as e:
         print(f"Socket error: {e}")
         return False
     for family, socktype, proto, _, sockaddr in candidates:
-        # AF_INET6 without IPv6 raises EAFNOSUPPORT inside the try; raising there would skip a reachable candidate behind it.
+        # AF_INET6 without IPv6 raises EAFNOSUPPORT, which must not skip a reachable candidate behind it.
         sock = None
         try:
             sock = socket.socket(family, socktype, proto)
-            sock.settimeout(1)  # Set a timeout for the connection attempt
+            sock.settimeout(1)
             # Unmodified: rebuilding (host, port) would drop an AF_INET6 scope_id.
             if sock.connect_ex(sockaddr) == 0:
-                return True  # Port is open
+                return True
         except socket.error as e:
             print(f"Socket error: {e}")
         finally:
             if sock is not None: sock.close()
-    return False # Port is closed or connection failed
+    return False
 pass
 
 
 def _get_openenv_pythonpath(working_directory: str) -> str:
-    """
-    Auto-detect OpenEnv version and return correct PYTHONPATH.
-
-    OpenEnv structure changed at commit 83dda10 ("move envs to root"):
-    - New structure (commit 151+): envs/ at root, openenv in src/
-    - Old structure (commits 514-152): envs/ in src/
-    """
+    """OpenEnv commit 83dda10 moved envs/ from src/ to the repo root; openenv stays in src/."""
     root_client = os.path.join(working_directory, "envs", "openspiel_env", "client.py")
     src_client = os.path.join(working_directory, "src", "envs", "openspiel_env", "client.py")
     src_path = os.path.join(working_directory, "src")
 
     if os.path.exists(root_client):
-        # New structure: envs at root + openenv in src
         return f"{working_directory}{os.pathsep}{src_path}"
     elif os.path.exists(src_client):
-        # Old structure: everything in src
         return src_path
     else:
         return f"{working_directory}{os.pathsep}{src_path}"
@@ -1682,20 +1447,14 @@ _OPENENV_CHILDREN = {}
 # Held on every access: poll() releases the GIL, so get-poll-pop races (python/cpython#87664).
 _OPENENV_CHILDREN_LOCK = threading.Lock()
 
-# Endpoints claimed but not yet spawned onto; the lock makes each operation atomic, not check-then-spawn-then-register;
-# without a claim two launches both spawn and orphan one child.
+# Endpoints claimed but not yet spawned onto; without a claim two launches both spawn and orphan one child.
 _OPENENV_RESERVED = set()
 
 _OPENENV_EXIT_PID = None
 
 
 def _reinit_openenv_lock_after_fork():
-    """ Replace the registry lock in a forked child.
-
-    fork copies the lock but not the thread owning it, so one held at fork time is
-    inherited locked forever and the child's first registry call blocks (CPython
-    bpo-6721). The notebook path forks per move, so this is reachable.
-    """
+    """A lock held by another thread at fork time stays locked forever in the child (CPython bpo-6721)."""
     global _OPENENV_CHILDREN_LOCK
     _OPENENV_CHILDREN_LOCK = threading.Lock()
 pass
@@ -1705,7 +1464,6 @@ pass
 
 
 def _reserve_openenv_endpoint(client_host, port):
-    """ Claim this endpoint for the caller, or report that someone already has. """
     with _OPENENV_CHILDREN_LOCK:
         key = (client_host, port)
         if key in _OPENENV_RESERVED or key in _OPENENV_CHILDREN:
@@ -1716,11 +1474,7 @@ pass
 
 
 def _register_openenv_child(client_host, port, child):
-    """ Hand the endpoint over from the reservation to the child now holding it.
-
-    The spawning pid is recorded because poll() only means anything in the process
-    that started the child; see _openenv_child_alive.
-    """
+    """The spawning pid is recorded because poll() only means anything in the process that started the child."""
     global _OPENENV_EXIT_PID
     with _OPENENV_CHILDREN_LOCK:
         _OPENENV_CHILDREN[(client_host, port)] = (child, os.getpid())
@@ -1741,12 +1495,7 @@ pass
 
 
 def _openenv_pid_is_alive(pid):
-    """ Does this pid still exist, without signalling or reaping it?
-
-    Windows needs the Win32 API instead: CPython maps every signal except
-    CTRL_C_EVENT and CTRL_BREAK_EVENT onto TerminateProcess(handle, sig), so
-    os.kill(pid, 0) there kills the server it was asked about.
-    """
+    """On Windows os.kill(pid, 0) would terminate the server, so the Win32 API is used there."""
     if os.name == "nt":
         import ctypes
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -1777,12 +1526,7 @@ pass
 
 
 def _openenv_pid_is_zombie(pid):
-    """ Has this pid exited without being reaped?
-
-    A zombie still answers os.kill(pid, 0) while its listening socket is long
-    gone, so pid existence alone re-opens the squatter hole a port away.
-    Windows has no such state, and would pay a `ps` process to learn that.
-    """
+    """A zombie still answers os.kill(pid, 0) although its listening socket is gone."""
     if os.name == "nt": return False
     try:
         with open(f"/proc/{pid}/stat", "rb") as file:
@@ -1802,11 +1546,7 @@ pass
 
 
 def _release_openenv_endpoint(client_host, port, child = None):
-    """ Give the endpoint up, removing the child record only if it is still `child`.
-
-    Compare-and-delete: an unconditional pop removes whatever is stored, which
-    after a lost spawn race is another launch's live child.
-    """
+    """Compare-and-delete: after a lost spawn race the stored child may be another launch's live one."""
     with _OPENENV_CHILDREN_LOCK:
         key = (client_host, port)
         _OPENENV_RESERVED.discard(key)
@@ -1817,7 +1557,6 @@ pass
 
 
 def _discard_openenv_child(client_host, port, child):
-    """ Free the endpoint and stop a child this launch gave up on, else it keeps serving untracked. """
     _release_openenv_endpoint(client_host, port, child)
     try:
         if child.poll() is None:
@@ -1828,33 +1567,20 @@ def _discard_openenv_child(client_host, port, child):
 pass
 
 
-# An open port plus a live child does not prove the child bound it: another process can take the port before uvicorn
-# binds, and uvicorn does not exit the instant it loses a bind; the child's own announcement is the proof.
+# An open port and a live child do not prove the child bound it; its own announcement does.
 _UVICORN_BOUND = ("Uvicorn running on",)
 _UVICORN_BIND_FAILED = ("address already in use", "error while attempting to bind")
-# Trials to wait for the uvicorn bound announcement on an already-open port before falling back; only a reworded startup
-# log reaches this, and failing a legitimate launch to close a race is worse.
+# Trials to wait on an open port for the bound announcement, in case uvicorn rewords its startup log.
 _UVICORN_BOUND_GRACE_TRIALS = 300
 _OPENENV_HEALTH_TIMEOUTS = (1, 5)
 
 
 def _watch_openenv_child_output(child):
-    """ Collect the child's stderr in a thread, returning the growing line list.
-
-    Draining matters on its own: stderr is a pipe nobody reads, so a chatty
-    uvicorn would eventually block on a full one.
-    """
     return _OpenEnvChildOutput(child)
 
 
 class _OpenEnvChildOutput:
-    """ Drain the child's stderr for its whole life, keeping only a bounded tail.
-
-    Draining stops a chatty uvicorn blocking on a full pipe, but the reader
-    outlives launch_openenv, so retaining every line would trade that bounded
-    backpressure for an OOM. The verdict is latched as each line arrives rather
-    than re-scanned, so a flood cannot evict the announcement before it is read.
-    """
+    """Drains stderr so a full pipe cannot block uvicorn; keeps a bounded tail to avoid an OOM."""
     def __init__(self, child, keep_lines = 50):
         self.bound = False
         self.bind_failed = False
@@ -1886,12 +1612,7 @@ pass
 
 
 def _reap_exited_openenv_children():
-    """ Drop and reap every registered child that has already exited.
-
-    poll() is what reaps, and an entry is otherwise only polled if its own
-    endpoint comes up again, which usually never happens. Holding the Popen also
-    suppresses the interpreter's own reaping, so an unswept registry leaves zombies.
-    """
+    """poll() is what reaps: without this sweep, exited children stay zombies."""
     with _OPENENV_CHILDREN_LOCK:
         for key, (child, owner_pid) in list(_OPENENV_CHILDREN.items()):
             # Only the spawning process can poll, and so only it can reap.
@@ -1902,27 +1623,14 @@ pass
 
 
 def _openenv_url(client_host, port):
-    """ http://host:port, bracketing an IPv6 literal as RFC 3986 3.2.2 requires
-
-    Unbracketed, `http://::1:9000` reads as host `` with the rest as the port.
-    A colon cannot appear in a DNS name, so it identifies the literal.
-    """
+    """Brackets an IPv6 literal as RFC 3986 3.2.2 requires."""
     if ":" in client_host: client_host = f"[{client_host}]"
     return f"http://{client_host}:{port}"
 pass
 
 
 def _openenv_child_alive(client_host, port):
-    """ Is the child we spawned on this endpoint still the process holding it?
-
-    A forked worker inherits this registry but is not the parent of anything in
-    it, so poll() there calls waitpid on a process that is not its child, gets
-    ECHILD, and CPython caches returncode 0 -- reporting a live server as dead.
-    The RL notebooks reach this on every move, because execute_with_time_limit
-    falls back to a forked process for a strategy with a bare except in a loop.
-    So off-process the question is put to the OS instead, and nothing is reaped
-    or removed, since neither is this process's to do.
-    """
+    """A forked worker is not the parent: poll() there gets ECHILD and reports a live server as dead."""
     with _OPENENV_CHILDREN_LOCK:
         entry = _OPENENV_CHILDREN.get((client_host, port), None)
         if entry is None: return False
@@ -1945,18 +1653,7 @@ def launch_openenv(
     openenv_class = None,
     host : str = "127.0.0.1",
 ):
-    """ Finds a new port or checks if the old open port actually works
-
-    `host` is the interface the server binds, defaulting to loopback because the
-    OpenEnv app authenticates nobody, so a wider bind publishes the training run's
-    environment to every network the host is on. Pass it if a remote worker must
-    reach the server.
-
-    `openenv_process` is reused ONLY when this process spawned the child holding
-    `port`. An externally managed server is therefore not adopted even when it is
-    healthy and yours: a second uvicorn is spawned and the passed client dropped.
-    /health cannot distinguish it from a process that took the port.
-    """
+    """Reuses openenv_process only if we spawned it, else starts a new one; host defaults to loopback (no auth)."""
     assert type(environment) is dict
     assert type(port) is int and port >= 0 and port <= (65535-1)
     assert type(working_directory) is str
@@ -1964,10 +1661,9 @@ def launch_openenv(
     assert type(server) is str
     assert type(host) is str and host != ""
 
-    # Auto-fix PYTHONPATH for OpenEnv compatibility
     correct_pythonpath = _get_openenv_pythonpath(working_directory)
     if environment.get("PYTHONPATH") != correct_pythonpath:
-        environment = dict(environment)  # Don't mutate original
+        environment = dict(environment)
         environment["PYTHONPATH"] = correct_pythonpath
 
     # Client shares server family, not localhost; a :: server (IPV6_V6ONLY) ignores 127.0.0.1.
@@ -2016,7 +1712,6 @@ def launch_openenv(
             raise TimeoutError(f"Unsloth: We tried launching a new OpenEnv process 30 times, but we still failed :({output}")
 
     while openenv_process is None:
-        # Port ID must be less than uint16_MAX
         port = random.randint(9000, 65535-1)
         localhost = _openenv_url(client_host, port)
         # A closed port may still be claimed by another launch of ours.

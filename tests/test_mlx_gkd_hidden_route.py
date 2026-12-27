@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import types
 
@@ -97,8 +84,7 @@ def test_hidden_route_matches_logits_route(monkeypatch, tied, frozen_head, beta,
 
 @pytest.mark.parametrize("route", [False, True])
 def test_float16_student_gets_the_float32_gradient(monkeypatch, route):
-    # Per logit it is (p - q) / (tokens * temperature): below float16's smallest step here, so it must not be rounded
-    # before the loss scale reaches it.
+    # Per-logit gradients are below float16's smallest step here; don't round them before loss scaling.
     grads = []
     for dtype in (mx.float32, mx.float16):
         student, teacher = _model(4096, False, 0), _model(4096, False, 1)
@@ -120,8 +106,7 @@ def test_hidden_route_lowers_the_peak(monkeypatch):
     mx.random.seed(3)
     batch = mx.random.randint(0, 32000, (2, 513))
     lengths = mx.array([[128, 512], [128, 512]])
-    # Without memory pressure MLX keeps finished chunks' buffers until their command buffers retire (Metal measured
-    # 0.95x here); under a limit eval waits for them, so the peak is the live set a memory-bound Mac sees.
+    # The memory limit makes eval free finished chunks, so the peak is the live set.
     previous = mx.set_memory_limit(64 << 20)
     try:
         base = _step(_loss_fn(monkeypatch, False, student, teacher, 0.5, 128, 1.0, 513), student, batch, lengths)

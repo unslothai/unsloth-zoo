@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Compile qualification, policy resolution, and runtime monkey patches for MLX.
 
@@ -63,9 +50,7 @@ def set_qwen3_vision_norm_cast_output(enabled: bool) -> None:
     global _QWEN3_VISION_NORM_CAST_OUTPUT
     _QWEN3_VISION_NORM_CAST_OUTPUT = bool(enabled)
 
-# mlx compile verified: qwen2_5_vl real training; gemma4_unified real training; gemma3, qwen3_vl, qwen3_5, qwen3_5_moe,
-# gemma4, paligemma, moondream3 synthetic only; SmolVLM patched, unqualified until a real run passes (mlx-vlm hits MLX
-# primitive-less-array failures after compiled calls).
+# SmolVLM is patched but unqualified: mlx-vlm hits MLX primitive-less-array failures after compiled calls.
 _VERIFIED_TRAINING_ARCHES: set[str] = {
     "aya_vision",
     "deepseekocr",
@@ -79,8 +64,7 @@ _VERIFIED_TRAINING_ARCHES: set[str] = {
     "dots_ocr",
     "ernie4_5_moe_vl",
     "glm4v",
-    # glm4v_moe stays eager: MLX 0.32 raises IndexError (_Map_base::at) compiling its decoder, which re-sections one
-    # cos/sin array per layer; the fallback misses it.
+    # glm4v_moe stays eager: MLX 0.32 raises IndexError compiling its decoder, and the fallback misses it.
     "glm5_next",
     "glm_ocr",
     "idefics2",
@@ -305,8 +289,6 @@ class MLXVLMTraitReport:
 
 @dataclass(frozen=True)
 class CompilePatternBundle:
-    """Reusable compile patch bundle keyed by architecture traits: declares its matcher, semantic primitives, family
-    adapter and runtime primitives; installed by a generic patch-plan executor, not per-architecture dispatch."""
 
     name: str
     description: str
@@ -371,8 +353,6 @@ class CompilePatchPrimitive:
 
 @dataclass(frozen=True)
 class CompilePatchAdapter:
-    """Thin family-level contract for shared patch primitives; prefer semantic matching (source traits or naming) over
-    explicit architecture lists so new families pick up existing adapters."""
 
     name: str
     description: str
@@ -580,8 +560,7 @@ def _support_state(
     patched: bool,
     matched_patterns: tuple[str, ...] = (),
 ) -> str:
-    """User-facing support state for one architecture; `supported_inferred` means patterns matched but the family is not
-    explicitly verified, so runtime policy stays conservative."""
+    """supported_inferred: patterns matched but the family is not explicitly verified."""
 
     if training_ok or generation_ok:
         return "supported_verified"
@@ -851,8 +830,6 @@ def _config_get(config, key, default=None):
 
 
 def _iter_backend_subconfigs(config) -> Iterable[tuple[str, object]]:
-    """Yield likely nested backend configs: the explicit `*_config` allowlist, then visible attributes or mapping keys
-    with a `model_type` to catch newer mlx-vlm families."""
 
     if config is None:
         return ()
@@ -1384,8 +1361,7 @@ def _defined_beside_gated_delta_update(module) -> bool:
 
 
 def _module_is_gated_delta(module) -> bool:
-    """Match gated-delta (GDN linear attention) layers structurally: most name
-    themselves after the recurrence, but GLM-5.x calls it `Glm5NextLinearAttention`."""
+    """Structural match, since GLM-5.x names its gated-delta layer `Glm5NextLinearAttention`."""
     if not (hasattr(module, "A_log") and hasattr(module, "dt_bias")):
         return False
     return (
@@ -1414,8 +1390,7 @@ def model_has_qwen35_attention_layers(model) -> bool:
 
 
 def _model_repo_training_compile_block_reason(model_or_arch) -> str | None:
-    """Repo-specific reason to stay eager for training; separate from arch qualification, since a patchable arch can
-    still fail real training on an unresolved runtime issue."""
+    """A patchable arch can still fail real training on an unresolved runtime issue."""
 
     if isinstance(model_or_arch, str):
         return None
@@ -1645,8 +1620,6 @@ def resolve_training_compile(
     args=None,
     use_cce=None,
 ) -> ResolvedTrainingCompileDecision:
-    """Resolve whether training uses `mx.compile`: normalize policy, check the repo blocklist, require main and backend
-    archs training-qualified, then enable it or fall back to eager or raise depending on policy strictness."""
 
     arch = model_or_arch if isinstance(model_or_arch, str) else get_model_architecture(model_or_arch)
     compiled_policy = build_compile_policy(policy=policy, args=args)
@@ -1883,8 +1856,6 @@ def _patch_method(cls, name, fn):
 
 
 def _try_import_module(module_name: str):
-    """Best-effort import of optional mlx_vlm modules, returning None silently since not every architecture is
-    installed; keeps the patch registry idempotent across environments."""
 
     try:
         return importlib.import_module(module_name)
@@ -1893,13 +1864,7 @@ def _try_import_module(module_name: str):
 
 
 def _install_safe_fused_sdpa_mask_patches():
-    """Work around MLX SDPA NaN gradients on fully masked query rows.
-
-    Patches `mx.fast.scaled_dot_product_attention` itself so every direct
-    mlx-vlm caller inherits the fix. Upstream bug: an additive float mask with
-    a fully `-inf` query row gives finite forward but non-finite backward.
-    Fix: clear fully masked rows before SDPA, zero those output rows after.
-    """
+    """MLX SDPA gives NaN gradients when a float mask has a fully -inf query row."""
     fast_ns = getattr(mx, "fast", None)
     current = getattr(fast_ns, "scaled_dot_product_attention", None) if fast_ns is not None else None
     if current is None or getattr(fast_ns, "_unsloth_safe_sdpa_mask_patch", False):
@@ -1907,15 +1872,12 @@ def _install_safe_fused_sdpa_mask_patches():
 
     original_fast_sdpa = current
 
-    # why: no @mx.compile — already reached from inside step_fn; nesting
-    # mx.compile around **kwargs corrupts VLM gradients.
+    # No @mx.compile: nesting it around **kwargs inside step_fn corrupts VLM gradients.
     @wraps(original_fast_sdpa)
     def safe_scaled_dot_product_attention(q, k, v, scale=1.0, mask=None, **kwargs):
         row_all_masked = None
         if mask is not None and hasattr(mask, "dtype") and mx.issubdtype(mask.dtype, mx.floating):
-            # Clear all-masked rows before SDPA (avoids the unstable backward),
-            # zero them in the output after. Only true -inf rows count: large
-            # finite negative biases (-1e9, -1e30) are valid and pass through.
+            # Only true -inf rows count: large finite negative biases (-1e9, -1e30) are valid.
             row_all_masked = mx.all(
                 mx.logical_and(mx.logical_not(mx.isfinite(mask)), mask < 0),
                 axis=-1,
@@ -1973,8 +1935,7 @@ def _flatten_feature_rows(feature_rows, hidden_dim):
 
 
 def _raise_on_feature_count_mismatch(mask, feature_rows, inputs_embeds, exact=True):
-    """Each tower's upstream count check: counts must be equal, or with exact=False no feature shortfall is allowed; a
-    traced mask is left alone since it needs host values."""
+    """A traced mask is left unchecked, since the count needs host values."""
 
     import mlx.core as mx
 
@@ -2049,8 +2010,7 @@ def _interleave_media_features(input_ids, image_token_id, video_token_id, image_
 
 
 def _encode_media_streams(encode, pixel_values, kwargs, input_ids, image_token_id, video_token_id):
-    """For a batch holding both images and videos, one tower pass per stream (as HF does), rows interleaved in
-    placeholder order; None otherwise. `encode(pixels, grid)` returns features, or (features, per-layer list)."""
+    """For a batch with both images and videos: one tower pass per stream, rows in placeholder order; else None."""
 
     # Grids, not pixels: a video-only batch arrives with its clips copied into `pixel_values`.
     if not _holds_both_media(kwargs) or kwargs.get("cached_image_features") is not None:
@@ -2495,8 +2455,7 @@ def _qwen3_visual_window(
     position_widths=None,
     window,
 ):
-    """Restore flattened Qwen3 features for one compact-state window; positions use the coordinates of the full packed
-    mask row, where a shorter live mask is a slice of it and a whole-row mask starts at zero."""
+    """Positions use the coordinates of the full packed mask row; a shorter live mask is a slice of it."""
 
     batch_size = int(visual_pos_masks.shape[0])
     mask_offsets = tuple(int(offset) for offset in mask_offsets)
@@ -2536,8 +2495,7 @@ def _qwen3_visual_window(
 
         row_positions = visual_positions[row]
         if whole_row and visual_pos_masks.shape[-1] >= position_width:
-            # The whole mask row is consumed, so the feature window spans the whole row too; a non-zero cache offset
-            # there belongs to an earlier prompt, not this mask.
+            # A non-zero cache offset here belongs to an earlier prompt, not this mask.
             feature_start, feature_stop = 0, int(visual_pos_masks.shape[-1])
         else:
             feature_start = max(0, mask_start)
@@ -2693,8 +2651,7 @@ def _pad_qwen3_prompt_rows(prompt_kwargs_list):
     if template is None:
         return prompt_kwargs_list
 
-    # A row still on mlx-vlm's native deepstack keys owns real features, so synthesizing an empty compact state would
-    # replace them with zeros; leave the batch unchanged.
+    # A row on native deepstack keys owns real features; an empty compact state would zero them.
     if any(
         kwargs
         and kwargs.get(_QWEN3_VISUAL_STATE_KEY) is None
@@ -3407,12 +3364,7 @@ def _install_qwen3_family_compile_patches():
         return rotated.astype(orig_dtype)
 
     def _qwen3_torch_like_layer_norm(norm, x):
-        """Match PyTorch bf16 LayerNorm: fp32 stats/affine, cast result back.
-
-        Honors the module-level `_QWEN3_VISION_NORM_CAST_OUTPUT` flag (set
-        from MLXTrainingConfig.cast_norm_output_to_input_dtype); when
-        disabled the fp32 result is returned without recasting.
-        """
+        """Matches PyTorch bf16 LayerNorm: fp32 stats/affine, cast back only if _QWEN3_VISION_NORM_CAST_OUTPUT is set."""
         import mlx.core as mx
 
         source_dtype = x.dtype
@@ -4137,8 +4089,6 @@ def _install_glm_ocr_compile_patches():
 
 
 def _install_dots_ocr_compile_patches():
-    """Install compile-safe dots_ocr vision and merge patches: the tower reads the grid on the host and reduces the same
-    array with mx.max; the merge counts placeholders on the device."""
 
     module = _try_import_module("mlx_vlm.models.dots_ocr.dots_ocr")
     vision_module = _try_import_module("mlx_vlm.models.dots_ocr.vision")
@@ -4306,8 +4256,7 @@ def _muse_glimmer_encode_chunked(tower, pixel_values, grid, pool):
 
 
 def _merged_muse_glimmer_modalities(model, input_ids, inputs_embeds, pixel_values, kwargs):
-    """mlx-vlm >= 0.8.6's Muse Glimmer merge, which encodes and inserts images and videos apart; its placeholder counts
-    go unchecked under a trace."""
+    """mlx-vlm >= 0.8.6's Muse Glimmer merge; placeholder counts go unchecked under a trace."""
 
     config = model.config
     video_values = kwargs.get("pixel_values_videos")
@@ -4412,8 +4361,6 @@ def _install_muse_glimmer_compile_patches():
 
 
 def _install_minimax_m3_vl_compile_patches():
-    """Install compile-safe minimax_m3_vl patches: host reads of the grid go through `_segment_grid_thw`, the encoder
-    splits on cumulative lengths read back, and the merge compares counts on the host."""
 
     module = _try_import_module("mlx_vlm.models.minimax_m3_vl.minimax_m3_vl")
     vision_module = _try_import_module("mlx_vlm.models.minimax_m3_vl.vision")
@@ -4444,8 +4391,7 @@ def _install_minimax_m3_vl_compile_patches():
         rotary_pos_emb = (mx.cos(rotary_pos_emb), mx.sin(rotary_pos_emb))
 
         seqlens = [t * h * w for t, h, w in self._segment_grid_thw(grid_thw)]
-        # A tuple instead of the upstream array: the attention below splits on
-        # these boundaries, which has to stay a host value under the tracer.
+        # A tuple, not an array: attention splits on these boundaries, which must stay host values under a trace.
         return self.encoder(
             hidden_states,
             tuple(accumulate(seqlens, initial=0)),
@@ -4555,8 +4501,6 @@ def _install_minimax_m3_vl_compile_patches():
 
 
 def _install_ernie4_5_moe_vl_compile_patches():
-    """Install compile-safe ernie4_5_moe_vl vision, resampler and merge patches; they take the grid as Python tuples
-    because each part otherwise reads it back on the host."""
 
     module = _try_import_module("mlx_vlm.models.ernie4_5_moe_vl.ernie4_5_moe_vl")
     vision_module = _try_import_module("mlx_vlm.models.ernie4_5_moe_vl.vision")
@@ -4619,9 +4563,7 @@ def _install_ernie4_5_moe_vl_compile_patches():
         k = vision_module.apply_rotary_pos_emb_vision(mx.expand_dims(k, 0), rotary_pos_emb)[0]
         q, k, v = (tensor.transpose(0, 2, 1, 3) for tensor in (q, k, v))
 
-        # Upstream splits at its first two boundaries only, which leaves empty
-        # segments for one or two images; an empty segment crashes the compiled
-        # attention kernel, so those are dropped and the rest kept as upstream has them.
+        # Empty segments crash the compiled attention kernel; upstream's split gives them for one or two images.
         lengths = [end - start for start, end in zip(cu_seqlens[:-1], cu_seqlens[1:])]
         split_points = sorted(
             {point for point in (lengths[0], sum(lengths[:2])) if 0 < point < seq_length}
@@ -5226,8 +5168,7 @@ def _install_paddleocr_vl_compile_patches():
 
 
 def _install_qwen_like_image_merge_patches():
-    """Patch qwen-style one-placeholder-per-image-segment merges with a shared helper; Qwen3 is excluded since it
-    returns an extra broadcast mask and has its own deepstack plumbing."""
+    """Qwen3 is excluded: it returns an extra broadcast mask and has its own deepstack plumbing."""
 
     for arch in sorted(_QWEN_LIKE_MERGE_ARCHES):
         module = _try_import_module(f"mlx_vlm.models.{arch}.{arch}")
@@ -7243,8 +7184,6 @@ def _resolve_compile_patch_plan(bundle: CompilePatternBundle) -> CompilePatchPla
 
 
 def _runtime_patch_primitive_installers() -> dict[str, Callable[[], None]]:
-    """Runtime primitive executor registry: small semantic units composed by bundle plans, so installation no longer
-    dispatches on architecture-local installer names."""
 
     return {
         "qwen_like_image_merge_runtime": _install_qwen_like_image_merge_patches,

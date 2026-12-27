@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU save_pretrained_merged(save_method = "merged_16bit", dtype = torch.float32) writes float32 weights with the
-merged LoRA delta unrounded, as the GPU export documents; without dtype the export stays 16-bit."""
 
 import copy
 import glob
@@ -109,8 +93,7 @@ def test_bf16_adapters_merge_in_float32(tmp_path, monkeypatch, stream):
 @pytest.mark.parametrize("host_bf16", [True, False], ids = ["bf16_host", "no_bf16_host"])
 @pytest.mark.parametrize("stream", [True, False])
 def test_default_merged_16bit_stays_16bit(tmp_path, monkeypatch, stream, host_bf16):
-    # Only dtype = torch.float32 widens the export. The 16-bit dtype follows the host (_merged_16bit_dtype): float16
-    # on a CPU without native bf16 (GitHub's AMD runners), so pin the host instead of reading the runner's.
+    # The 16-bit export dtype follows the host (float16 without native bf16), so pin the host.
     from unsloth_zoo.cpu import loader
     monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", "1" if stream else "0")
     monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: host_bf16)

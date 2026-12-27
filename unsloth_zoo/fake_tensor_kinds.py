@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Less Python time per traced operation, with the same graphs. UNSLOTH_FASTER_TRACING=0 turns it off."""
 
@@ -42,7 +29,7 @@ def _install():
     keys = torch._C._dispatch_key_set
 
     def sample(mode, metadata):
-        """A tensor of one element of that kind, tied to no other tensor's storage."""
+        """One element, tied to no other tensor's storage."""
         with in_kernel_invocation_manager(mode):
             empty = torch.empty((1,), dtype = metadata.dtype, device = "meta", requires_grad = metadata.requires_grad)
         if metadata.is_conj:
@@ -85,9 +72,7 @@ def _install():
 
 
 def patch_fake_tensor_kinds():
-    """For every new operation the FakeTensor cache builds the result a second time, symbolic shape included, only to
-    compare its dispatch keys with the first one: 0.3 ms, 21,700 times in a first step of Gemma 4 E2B. The keys do not
-    depend on the shape, so one small tensor per kind is enough. Idempotent; False where this torch does it otherwise."""
+    """FakeTensor's cache builds each result twice to compare dispatch keys; reuse one small tensor per kind."""
     from unsloth_zoo.faster_tracing import _enabled
 
     if not _enabled():

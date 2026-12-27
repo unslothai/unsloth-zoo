@@ -1,26 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Chunked linear token logps for preference trainers (DPO, ORPO, CPO / SimPO).
-
-``fused_linear_token_logps`` scores completion tokens from the final hidden states through
-the output head one chunk of rows at a time and recomputes each chunk in backward, so the
-``batch x seq_len x vocab`` logits are never materialised. The preference loss itself stays
-with TRL's trainer.
-"""
+"""Chunked linear token logps for preference trainers (DPO, ORPO, CPO / SimPO)."""
 
 __all__ = [
     "fused_linear_token_logps",
@@ -258,8 +239,7 @@ class _BackwardContext:
 
 def _compact_forward(hidden, weight, bias, labels, mask, chunk_size, transforms,
                      want_mean, want_lssp, sliced_ok, need_hidden):
-    # Eager body of the custom op: boolean compaction has a data-dependent row count, so it and the Python chunk loop
-    # stay behind the op; outputs are sized by hidden's row count (dynamic shape).
+    # Runs inside the custom op because boolean compaction has a data-dependent row count.
     n_all = hidden.shape[0]
     dtype = torch.promote_types(weight.dtype, torch.float32)
     selected_hidden = hidden[mask]
@@ -268,9 +248,7 @@ def _compact_forward(hidden, weight, bias, labels, mask, chunk_size, transforms,
     rows = _rows_per_chunk(n_rows, weight.shape[0], None if chunk_size <= 0 else chunk_size)
     sliced = sliced_ok
     if sliced and need_hidden:
-        # Sliced backward holds a float32 rows x hidden gradient plus its cast (6 N H bytes for half hidden) and a
-        # head-dtype grad (2 V H); the per-chunk loop holds float32 head-sized copies (10 V H) and a hidden-dtype grad,
-        # favoured for long contexts.
+        # Compares gradient bytes: sliced backward (left) against the per-chunk loop's float32 head copies (right).
         vocab_size = weight.shape[0]
         hidden_bytes = hidden.element_size()
         cast_bytes = hidden_bytes if hidden.dtype != torch.float32 else 0
@@ -449,16 +427,7 @@ def fused_linear_token_logps(
     return_mean_logits: bool = False,
     return_log_sum_sq_probs: bool = False,
 ) -> dict:
-    """Per-token ``log p(labels | hidden_states)`` through the output head, without full logits.
-
-    Position ``t`` of ``hidden_states`` ``[..., hidden]`` predicts ``labels[t]``. Only ``mask``
-    positions are projected; the rest are 0 in every output (float32, float64 for a float64 head).
-    Optional no-grad outputs: ``mean_logits`` (vocab mean of the transformed logits) and
-    ``log_sum_sq_probs`` (``log sum_v p_v^2``).
-
-    The selection and chunk loop run inside one custom op, so ``torch.compile`` (``fullgraph``,
-    ``dynamic``) sees a single node whose outputs are sized by ``mask``'s shape, not its count.
-    """
+    """Per-token log p(labels[t] | hidden_states[t]), labels already shifted; positions outside mask are 0."""
     if _use_fused_linear(lm_head_weight):
         return _fused_linear_engine_logps(
             hidden_states, lm_head_weight, lm_head_bias, labels, mask, logit_scale_multiply,
@@ -520,11 +489,7 @@ def linear_mean_logits(
     logit_softcapping: float = 0.0,
     chunk_size: Optional[int] = None,
 ) -> torch.Tensor:
-    """Vocab mean of the transformed logits at every position.
-
-    Without soft capping the head is affine, so the mean is ``h . mean(W) + mean(b)``; soft
-    capping is not, and is projected in chunks.
-    """
+    """Vocab mean of the logits; without soft capping the head is affine, so it is h . mean(W) + mean(b)."""
     shape = hidden_states.shape[:-1]
     flat = hidden_states.reshape(-1, hidden_states.shape[-1])
     if logit_softcapping == 0.0:
