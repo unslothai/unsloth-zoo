@@ -307,13 +307,15 @@ def _make_bf16_autocast_subclass(cls, compute_dtype, instance_forward=False):
 
     # __name__ stays the base class name so save_pretrained records the base in architectures.
     pickle_name = cls.__name__ + "WithUnslothBf16Autocast"
-    module = sys.modules[__name__]
+    # save_pretrained copies the file of `__module__` for a trust_remote_code model: it has to be the modeling file.
+    home = cls.__module__ if cls.__module__.startswith("transformers_modules") and cls.__module__ in sys.modules else __name__
+    module = sys.modules[home]
     if hasattr(module, pickle_name) and getattr(module, pickle_name) is not None:
         pickle_name = f"{pickle_name}_{len(_BF16_AUTOCAST_SUBCLASSES)}"
 
     new_cls = type(pickle_name, (cls,), {
         "forward": _wrapped,
-        "__module__": __name__,
+        "__module__": home,
         "__reduce__": _bf16_autocast_reduce,
         "_unsloth_autocast_base": cls,
         "_unsloth_autocast_dtype": compute_dtype,
