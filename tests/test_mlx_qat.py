@@ -82,6 +82,7 @@ def test_straight_through_gradients_match_the_dense_reference():
     from unsloth_zoo.mlx import qat
 
     layer = _lora(True, mx.float32)
+    layer.linear.scales[0, 0] = layer.linear.biases[0, 0] = layer.lora_a[:64] = 0
     x = mx.random.normal((3, 5, 128))
 
     def dense_ste(a, b, xx):
@@ -213,8 +214,59 @@ def test_text_only_vlm_trains_the_language_tower_with_qat():
     assert len(patched) == 14 and all(n.startswith("language_model.") for n in patched)
 
 
-def test_vlm_is_refused(monkeypatch):
-    from unsloth_zoo.mlx import utils
-    monkeypatch.setattr(utils, "_is_vlm_model", lambda model: True)
-    with pytest.raises(NotImplementedError, match="VLM"):
-        _peft(_tiny_llama())
+@pytest.mark.parametrize("language", [True, False])
+def test_vlm_trains_every_quantized_tower_with_qat(language):
+    model = _text_only_vlm()
+    model._unsloth_text_only_vlm, model.vision_tower = False, nn.Module()
+    peft = partial(_peft, target_modules=["q_proj", "fc1", "fc2"], finetune_vision_layers=True, finetune_language_layers=language)
+    refused = [nn.QuantizedLinear(128, 128, group_size=32, bits=4, mode="mxfp4"), nn.QuantizedLinear(128, 128, bits=8)]
+    for model.vision_tower.fc1 in refused:
+        with pytest.raises((NotImplementedError, ValueError), match="fc1 is"):
+            peft(model, qat_scheme="int4")
+        assert not any(isinstance(m, LoRALinear) for _, m in model.named_modules())
+    model.vision_tower.fc1, model.vision_tower.fc2 = nn.QuantizedLinear(128, 128), nn.Linear(128, 128)
+    for _ in range(2):
+        model = peft(model)
+        patched = [n for n, m in model.named_modules() if getattr(m, "_unsloth_mlx_qat_active", False)]
+        assert sorted(n.rpartition(".")[2] for n in patched) == ["fc1", *["q_proj"] * (2 * language)]
+    for model.vision_tower.fc1.linear in refused:
+        with pytest.raises((NotImplementedError, ValueError), match="fc1 is"):
+            peft(model, qat_scheme="int4")
+
+
+@pytest.mark.parametrize("language", [False, True])
+def test_vision_targets_keep_their_own_grids_without_decoder_matches(language):
+    model = _text_only_vlm()
+    model._unsloth_text_only_vlm = False
+    model.vision_tower = nn.Module()
+    model.vision_tower.fc1 = nn.QuantizedLinear(128, 128, bits=4)
+    model.multi_modal_projector = nn.QuantizedLinear(128, 128, bits=8)
+    peft = partial(_peft, target_modules=["fc1"], train_projector=True,
+                   finetune_vision_layers=True, finetune_language_layers=language)
+    with pytest.raises(ValueError, match="multi_modal_projector is 8-bit"):
+        peft(model, qat_scheme="int4")
+    assert not any(isinstance(m, LoRALinear) for _, m in model.named_modules())
+    for _ in range(2):
+        model = peft(model)
+        x = mx.random.normal((4, 128))
+        for layer in (model.vision_tower.fc1, model.multi_modal_projector):
+            assert layer._unsloth_mlx_qat_active
+            assert mx.array_equal(layer(x), layer.fuse()(x)).item()
+            _, grads = nn.value_and_grad(layer, lambda m: m(x).square().mean())(layer)
+            assert 0 < mx.linalg.norm(grads["lora_b"]).item() < float("inf")
+
+
+def test_quantized_experts_never_silently_fall_back_to_plain_lora():
+    from mlx_lm.models.switch_layers import QuantizedSwitchLinear
+
+    model = _text_only_vlm()
+    model._unsloth_text_only_vlm = False
+    model.vision_tower = nn.Module()
+    model.vision_tower.fc1 = QuantizedSwitchLinear(128, 128, 2)
+    peft = partial(_peft, target_modules=["q_proj", "fc1"], finetune_vision_layers=True)
+    with pytest.raises(NotImplementedError, match="vision_tower.fc1"):
+        peft(model)
+    assert isinstance(model.vision_tower.fc1, QuantizedSwitchLinear)
+    model = peft(model, qat_scheme=None)
+    with pytest.raises(NotImplementedError, match="vision_tower.fc1"):
+        peft(model)

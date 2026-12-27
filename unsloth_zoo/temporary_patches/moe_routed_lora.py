@@ -40,32 +40,33 @@ if triton is not None:
 
     @triton.jit
     def _add_kernel(base_ptr, t_ptr, w_ptr, e_ptr, out_ptr, scale, N, W_E, W_R, W_D,
-                    R: tl.constexpr, R2: tl.constexpr, BLOCK: tl.constexpr):  # as in _rank_kernel
+                    R: tl.constexpr, R2: tl.constexpr, BLOCK: tl.constexpr, BASE: tl.constexpr):  # as in _rank_kernel
         m = tl.program_id(0).to(tl.int64)
         r = tl.arange(0, R2)
         n = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
         w_ptr += tl.load(e_ptr + m).to(tl.int64) * W_E
         t = tl.load(t_ptr + m * R + r, mask = r < R, other = 0.0)
         w = tl.load(w_ptr + n[:, None] * W_D + r[None, :] * W_R, mask = (n[:, None] < N) & (r[None, :] < R), other = 0.0)
-        y = tl.load(base_ptr + m * N + n, mask = n < N, other = 0.0).to(tl.float32)
-        y += scale * tl.sum(w.to(tl.float32) * t[None, :], axis = 1)
+        y = scale * tl.sum(w.to(tl.float32) * t[None, :], axis = 1)
+        if BASE:
+            y += tl.load(base_ptr + m * N + n, mask = n < N, other = 0.0).to(tl.float32)
         tl.store(out_ptr + m * N + n, y.to(out_ptr.dtype.element_ty), mask = n < N)
 
 
-def _run(base, x, experts, first, second, first_strides, second_strides, rank, scale):   # rounds once, to x's dtype
+def _run(base, x, experts, first, second, first_strides, second_strides, rank, scale, N):   # rounds once, to x's dtype
     M, D = x.shape
-    N, R2 = base.shape[1], 1 << (rank - 1).bit_length()
+    R2 = 1 << (rank - 1).bit_length()
     t = torch.empty((M, rank), dtype = torch.float32, device = x.device)
-    out = torch.empty_like(base, dtype = x.dtype)
+    out = torch.empty((M, N), dtype = x.dtype, device = x.device)
     with torch.cuda.device(x.device):
         _rank_kernel[(M,)](x, first, experts, t, D, *first_strides, rank, R2, 256, num_warps = 4, enable_fp_fusion = True)
-        _add_kernel[(M, triton.cdiv(N, 256))](base, t, second, experts, out, scale, N, *second_strides, rank, R2, 256,
-                                              num_warps = 4, enable_fp_fusion = True)
+        _add_kernel[(M, triton.cdiv(N, 256))](out if base is None else base, t, second, experts, out, scale, N, *second_strides,
+                                              rank, R2, 256, base is not None, num_warps = 4, enable_fp_fusion = True)
     ROUTED_LORA_STATS["kernel"] += 1
     return out
 
 
-def _torch_run(base, x, experts, first, second, first_strides, second_strides, rank, scale):
+def _torch_run(base, x, experts, first, second, first_strides, second_strides, rank, scale, N):
     """The same on any device."""
     def pick(weight, strides, width):
         e = experts.view(-1, 1, 1).long() * strides[0]
@@ -74,8 +75,8 @@ def _torch_run(base, x, experts, first, second, first_strides, second_strides, r
 
     ROUTED_LORA_STATS["fallback"] += 1
     t = torch.einsum("mrd,md->mr", pick(first, first_strides, x.shape[1]), x.float())
-    y = torch.einsum("mrn,mr->mn", pick(second, second_strides, base.shape[1]), t)
-    return (base.float() + y * scale).to(x.dtype)
+    y = torch.einsum("mrn,mr->mn", pick(second, second_strides, N), t) * scale
+    return (y if base is None else base.float() + y).to(x.dtype)
 
 
 def _impl(*args):
@@ -97,21 +98,21 @@ def _register():
     if custom_op is None:
         return None
     try:
-        return torch.ops.unsloth_zoo.routed_lora_add_v1.default
+        return torch.ops.unsloth_zoo.routed_lora_add_v2.default
     except (AttributeError, RuntimeError):
         pass
-    from typing import List
+    from typing import List, Optional
 
-    @custom_op("unsloth_zoo::routed_lora_add_v1", mutates_args = ())
-    def op(base: torch.Tensor, x: torch.Tensor, experts: torch.Tensor, first: torch.Tensor, second: torch.Tensor,
-           first_strides: List[int], second_strides: List[int], rank: int, scale: float) -> torch.Tensor:
-        return _impl(base, x, experts, first, second, first_strides, second_strides, rank, scale)
+    @custom_op("unsloth_zoo::routed_lora_add_v2", mutates_args = ())
+    def op(base: Optional[torch.Tensor], x: torch.Tensor, experts: torch.Tensor, first: torch.Tensor, second: torch.Tensor,
+           first_strides: List[int], second_strides: List[int], rank: int, scale: float, N: int) -> torch.Tensor:
+        return _impl(base, x, experts, first, second, first_strides, second_strides, rank, scale, N)
 
     @op.register_fake
     def _(base, x, *args):
-        return torch.empty_like(base, dtype = x.dtype)
+        return x.new_empty((x.shape[0], args[-1]))
 
-    return torch.ops.unsloth_zoo.routed_lora_add_v1.default
+    return torch.ops.unsloth_zoo.routed_lora_add_v2.default
 
 
 try:
@@ -129,21 +130,23 @@ def _strides(weight, expert_rows, num_experts, rank, rank_major):
 
 
 def routed_lora_add(base, x, experts, weight_A, weight_B, num_experts, scale, rank_major, a_first):
-    """Row m uses expert experts[m]; None where it cannot run. a_first: lora_A is applied first, else lora_B."""
+    """Row m uses expert experts[m]; None where it cannot run. a_first: lora_A is applied first, else lora_B.
+    base None: the LoRA output alone."""
     if not (x.is_cuda and moe_triton_kernels_available(x.device)) or torch.is_grad_enabled() or triton is None:
         return None
     rank = weight_A.shape[0] // num_experts
-    width_in, width_out = x.shape[1], base.shape[1]
+    width_in, width_out = x.shape[1], weight_B.shape[0] if a_first else weight_A.shape[1]
     if not 0 < rank <= MAX_RANK or not isinstance(scale, (int, float)) \
-            or (weight_A.shape[1], weight_B.shape[0]) != ((width_in, width_out) if a_first else (width_out, width_in)) or x.dtype not in _DTYPES \
-            or base.dtype not in _DTYPES or weight_A.dtype not in _DTYPES or weight_B.dtype not in _DTYPES \
+            or (weight_A.shape[1] if a_first else weight_B.shape[0]) != width_in or x.dtype not in _DTYPES \
+            or base is not None and (base.dtype not in _DTYPES or base.shape[1] != width_out) or weight_A.dtype not in _DTYPES or weight_B.dtype not in _DTYPES \
             or weight_A.device != x.device or weight_B.device != x.device \
             or type(weight_A) not in _PLAIN or type(weight_B) not in _PLAIN:
         return None
     A = (weight_A, _strides(weight_A, True, num_experts, rank, rank_major))
     B = (weight_B, _strides(weight_B, False, num_experts, rank, rank_major))
     (first, first_strides), (second, second_strides) = (A, B) if a_first else (B, A)
-    args = (base.contiguous(), x.contiguous(), experts, first, second, first_strides, second_strides, rank, float(scale))
+    base = None if base is None else base.contiguous()
+    args = (base, x.contiguous(), experts, first, second, first_strides, second_strides, rank, float(scale), width_out)
     if torch.compiler.is_compiling():
         return None if _OP is None else _OP(*args)
     return _impl(*args)

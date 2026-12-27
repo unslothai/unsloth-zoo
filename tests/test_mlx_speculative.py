@@ -2994,6 +2994,32 @@ def test_attention_tree_prices_a_wide_copy_as_one_pass():
     assert engine._attention_copy_plan(state, budget, 16).rows == (RowPlan("copy", 7),)
 
 
+@pytest.mark.parametrize("batch, width, ready, calls", [
+    (2, 9, True, [9]), (2, 16, True, [16]), (3, 11, True, [8, 3]), (2, 16, False, [8, 8]),
+])
+def test_ragged_verify_respects_the_batch_budget(monkeypatch, batch, width, ready, calls):
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip(reason="Requires mlx-vlm's real block verifier")
+    engine = _attention_steps(None)
+    engine._ragged_batch_rounds = True
+    engine._kwargs, engine._hidden = dict, lambda out: None
+    seen = []
+
+    def forward(ids, cache):
+        seen.append(ids.shape[1])
+        return SimpleNamespace(logits=ids[..., None], hidden_states=None, shared_kv_states=None)
+
+    engine.lm, engine._cache = forward, []
+    monkeypatch.setattr(I, "submitting_cache_writes", lambda lm: lm)
+    monkeypatch.setattr(I, "split_tree_widths", lambda lm, cache, widths: widths if ready else ())
+    ids = S.mx.arange(batch * width).reshape(batch, width)
+    logits, _, txn = engine._verify_block(ids)
+    txn.abort()
+    assert seen == calls and logits[..., 0].tolist() == ids.tolist()
+
+
 @pytest.mark.parametrize("widths, shape, compare, calls", [
     ((8, 16), (1, 16), True, [16]), ((8, 16), (1, 9), True, [9]), ((8, 16), (1, 13), True, [13]), ((8, 16), (1, 8), True, [8]), ((8, 16), (1, 17), True, [8, 8, 1]),
     ((8, 16), (2, 12), True, [8, 4]), ((4, 8), (1, 12), True, [8, 4]), ((8, 16), (1, 12), False, [8, 4]),

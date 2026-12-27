@@ -108,6 +108,21 @@ def test_video_part_payload_decodes_through_fetch_video(monkeypatch):
     assert calls and calls[0][0] == {"type": "video", "video": "clips/a.mp4"}
 
 
+def test_a_missing_clip_file_names_its_path(monkeypatch, tmp_path):
+    import unsloth_zoo.vision_utils as vu
+
+    def unreadable(info, **kwargs):
+        raise ValueError("nframes should in interval [2, 0], but got 0.")
+
+    monkeypatch.setattr(vu, "fetch_video", unreadable)
+    with pytest.raises(FileNotFoundError, match = "video file not found: .*gone.mp4"):
+        _extract_vlm_media({}, _video_messages((tmp_path / "gone.mp4").as_uri()), None)
+    (tmp_path / "broken.mp4").write_bytes(b"")
+    for source in (str(tmp_path), str(tmp_path / "broken.mp4"), "concat:a.mp4|b.mp4", "file://host/share/gone.mp4"):
+        with pytest.raises(ValueError, match = "nframes"):
+            _extract_vlm_media({}, _video_messages(source), None)
+
+
 def test_top_level_videos_column_and_bare_placeholder(monkeypatch):
     import unsloth_zoo.vision_utils as vu
 
@@ -450,6 +465,17 @@ def test_video_refused_for_families_whose_embedder_drops_videos(model_type):
         _processor_vlm_inputs(processor, ["t1"], [[]], 32, all_videos = [["clip-a"]])
 
 
+def test_unknown_clip_rate_is_omitted_not_passed_as_none():
+    class Processor(_FakeVideoProcessor):
+        def __call__(self, **kwargs):
+            assert "fps" not in kwargs
+            return super().__call__(**kwargs)
+
+    processor = Processor()
+    _processor_vlm_inputs(processor, ["t1"], [[]], 32, all_videos = [["clip-a"]], all_video_kwargs = [{}])
+    assert processor.seen["videos"] == ["clip-a"]
+
+
 def test_video_accepted_for_qwen_vl_stamp():
     processor = _FakeVideoProcessor()
     processor._unsloth_model_type = "qwen2_5_vl"
@@ -459,10 +485,11 @@ def test_video_accepted_for_qwen_vl_stamp():
 
 @pytest.mark.parametrize("model_type", [None, "lfm3_vl", "qwen2_5_vl"])
 def test_mixed_image_and_video_batch_is_refused_for_single_stream_embedders(model_type, monkeypatch):
-    import unsloth_zoo.mlx.compile as mc
+    import sys
+    from types import SimpleNamespace
 
-    # An uninstalled Qwen replacement (patch_mode="unpatched") leaves upstream's one-stream embedder.
-    monkeypatch.setattr(mc, "_MIXED_MEDIA_ARCHES", set())
+    model = SimpleNamespace(get_input_embeddings=lambda: None)
+    monkeypatch.setitem(sys.modules, f"mlx_vlm.models.{model_type}", SimpleNamespace(Model=model))
     processor = _FakeVideoProcessor()
     processor._unsloth_model_type = model_type
     with pytest.raises(ValueError, match = "cannot mix images and videos"):
@@ -472,11 +499,14 @@ def test_mixed_image_and_video_batch_is_refused_for_single_stream_embedders(mode
         )
 
 
-@pytest.mark.parametrize("model_type", ["qwen2_5_vl", "qwen3_5", "gemma4"])
-def test_mixed_image_and_video_batch_reaches_two_stream_embedders(model_type, monkeypatch):
+@pytest.mark.parametrize("model_type", [
+    "qwen2_5_vl", "qwen3_5", "qwen3_vl_moe", "qwen4", "prism_hadamard_qwen35", "qwen3_omni_moe", "gemma4",
+])
+def test_mixed_image_and_video_batch_reaches_two_stream_embedders(model_type):
     import unsloth_zoo.mlx.compile as mc
 
-    monkeypatch.setattr(mc, "_MIXED_MEDIA_ARCHES", {"qwen2_5_vl", "qwen3_5"})
+    pytest.importorskip(f"mlx_vlm.models.{model_type}")
+    mc.install_mlx_compile_patches()
     processor = _FakeVideoProcessor()
     processor._unsloth_model_type = model_type
     _processor_vlm_inputs(processor, ["t1", "t2"], [["img"], []], 32, all_videos = [[], ["clip-a"]])
