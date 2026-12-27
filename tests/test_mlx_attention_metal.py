@@ -2299,7 +2299,6 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
         check(sliding_f32, False, size = 8, dtype = mx.float32, batch = 1)
         sliding_f32.rel_proj[1, 0] = mx.array(-0.25, mx.float32)
         check(sliding_f32, True, size = 8, dtype = mx.float32, batch = 1)
-        # Buffer-protocol writes keep the address; the guard must still catch the new -inf.
         f32_buf = np.frombuffer(memoryview(sliding_f32.rel_proj), np.float32)
         f32_buf[1 * 8] = -math.inf
         check(sliding_f32, False, size = 8, dtype = mx.float32, batch = 1)
@@ -2366,7 +2365,6 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
             assert (check(sliding_d32, False, setup = lambda: setattr(mut_cfg, "rel_l2_clip_threshold", 8.0),
                           size = 8, batch = 1) == 0).all().item()
 
-            # Conservative refusal, not a soundness requirement: a distinct config with the same threshold is refused.
             patch.setattr(sliding_d32, "rel_proj", mx.full((16, 8), 0.25, mx.bfloat16))
             mx.eval(sliding_d32.rel_proj)
             same_a = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 8.0})
