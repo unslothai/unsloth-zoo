@@ -1610,7 +1610,6 @@ def _merge_and_overwrite_lora(
 
                 is_save_mxfp4 = base_model_is_quantized and quant_type == "mxfp4" and save_method == "mxfp4"
                 if is_save_mxfp4 and (key.endswith("_blocks") or key.endswith("_scales")):
-                    # Not written here: the shard, or its single-pass copy, already holds these bytes.
                     if UNSLOTH_ENABLE_LOGGING:
                         logger.info(f"[DEBUG] Preserving MXFP4 tensor: {key}")
                     continue
@@ -6585,7 +6584,6 @@ def merge_and_overwrite_lora(
 
         # Stand-ins hold no weights: keep them out of `save_directory`, which `upload_folder` sends whole.
         _stand_ins, _stand_in_folder = {}, None
-        # This save leaves the packed experts as they are, so every tensor keeps its size.
         _push_packed_mxfp4 = (
             push_to_hub and low_disk_space_usage and save_method == "mxfp4"
             and base_model_is_quantized and quant_type == "mxfp4"

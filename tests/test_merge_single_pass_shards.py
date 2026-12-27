@@ -999,7 +999,6 @@ def test_two_uploads_at_once_each_remove_their_own_folder(tmp_path):
 
 
 def _split_like_gpt_oss_20b(path):
-    """Its index numbers the three files from 00000 through 00002, "of 00002"."""
     from safetensors.torch import load_file, save_file
 
     shards, weight_map = [{}, {}, {}], {}
@@ -1027,7 +1026,7 @@ def test_mxfp4_push_keeps_one_packed_shard(tmp_path, monkeypatch, source):
     _split_like_gpt_oss_20b(path)
     before = _digests(base)
     sizes = [p.stat().st_size for p in path.parent.glob("*.safetensors")]
-    quota = max(sizes) + 24 * 1024  # allow for the index, config and sparse headers
+    quota = max(sizes) + 24 * 1024
     assert quota < sum(sizes)
     with monkeypatch.context() as m:
         m.setenv("UNSLOTH_PUSH_ONE_SHARD", "0")
@@ -1059,7 +1058,7 @@ def test_mxfp4_push_keeps_one_packed_shard(tmp_path, monkeypatch, source):
     if source == "local":
         with monkeypatch.context() as m, pytest.raises(OSError, match = "network"):
             _counted_push(m, tmp_path, model, name, quota, failing = sorted(expected)[1], save_method = "mxfp4")
-        assert not (tmp_path / "me" / "out").exists()  # the next try needs no room for a second file
+        assert not (tmp_path / "me" / "out").exists()
         assert _digests(base) == before
 
 
