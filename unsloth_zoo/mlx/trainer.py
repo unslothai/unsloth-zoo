@@ -10396,10 +10396,9 @@ class MLXDecisionTrainer:
         order = list(range(len(lengths)))
         rng.shuffle(order)
         if accumulation > 1:
-            # The longest first, as when grouping by length, so an out-of-memory shows early.
             order.insert(0, order.pop(order.index(max(order, key = lengths.__getitem__))))
         batches = self._batches(order, size)
-        # A Clef or d1 runs one record at a time: micro-batches save no memory and skew a question's weight, so a step is one batch.
+        # Clef and d1 run one record at a time: micro-batches would save no memory and skew a question's weight.
         return [sum(batches[i : i + accumulation], []) for i in range(0, len(batches), accumulation)]
 
     def _train(self, resume = None):
@@ -10468,7 +10467,6 @@ class MLXDecisionTrainer:
                     # Seeded by epoch and record so a resumed run permutes each record identically.
                     rows = [self._permute(row, random.Random(f"{args.seed}-{epoch}-{i}")) for row, i in zip(rows, batch)]
                 loss, grads = step(step.collate(rows))
-                # A short last micro-batch counts by its rows.
                 share = len(batch) / batch_size if accumulation > 1 else 1
                 if share != 1:
                     loss, grads = loss * share, tree_map(lambda g: g * share, grads)
