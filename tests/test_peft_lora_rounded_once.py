@@ -356,6 +356,39 @@ def test_compiled_step_gives_the_same_gradients():
         assert (a.float() - b.float()).norm() <= 0.01 * b.float().norm()
 
 
+def test_a_compiled_layer_writes_both_products_to_one_buffer(monkeypatch):
+    if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
+        pytest.skip("this torch keeps PEFT's order while compiling")
+    layer, x = _layer(), _x(32)
+    want, calls = _grads(layer, x), []
+    if not hasattr(torch.ops.unsloth, "lora_first_addmm"):  # core's op
+
+        @torch.library.custom_op("unsloth::lora_first_addmm", mutates_args=())
+        def op(X: torch.Tensor, Wt: torch.Tensor, XA: torch.Tensor, Bt: torch.Tensor, alpha: float) -> torch.Tensor:
+            return torch.mm(XA, Bt).mul_(alpha).addmm_(X, Wt)
+
+        op.register_fake(lambda X, Wt, XA, Bt, alpha: X.new_empty((X.shape[0], Wt.shape[1])))
+        op.register_autograd(
+            lambda ctx, g: (g @ ctx.saved_tensors[0].t(), None, g @ ctx.saved_tensors[2].t(), ctx.saved_tensors[1].t() @ g, None),
+            setup_context=lambda ctx, inputs, output: ctx.save_for_backward(*inputs[1:4]),
+        )
+
+    def backend(graph, inputs):
+        calls.extend(str(node.target) for node in graph.graph.nodes if "addmm" in str(node.target))
+        return graph
+
+    utils = types.SimpleNamespace(
+        LORA_FUSED_PASSES=True, _HAS_LORA_FIRST_OP=True, _exporting=lambda: False,
+        _is_dynamo_compiling=torch.compiler.is_dynamo_compiling,
+    )
+    monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", utils)
+    compiled = torch.compile(layer, backend=backend, fullgraph=True)
+    compiled.parameters = layer.parameters
+    for a, b in zip(_grads(compiled, x), want):
+        assert (a.float() - b.float()).norm() <= 0.01 * b.float().norm()
+    assert len(calls) == 1 and "lora_first_addmm" in calls[0]
+
+
 def test_an_unknown_source_is_left_alone():
     source = "def unsloth_forward(self, x, *args, **kwargs):\n    return x\n"
     assert _patch_lora_first(source) == source

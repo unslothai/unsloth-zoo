@@ -4865,6 +4865,17 @@ def lora_first_wanted():
     utils = sys.modules.get("unsloth.kernels.utils")
     return torch_lora_first and (utils is None or getattr(utils, "LORA_FUSED_PASSES", True))
 
+def lora_first_op_ok(compiling, scaling):
+    # Core's op for both products of a compiled layer, the second one in place.
+    utils = sys.modules.get("unsloth.kernels.utils")
+    return (
+        compiling
+        and getattr(utils, "_HAS_LORA_FIRST_OP", False)
+        and type(scaling) in (int, float)
+        and utils._is_dynamo_compiling()
+        and not utils._exporting()
+    )
+
 def lora_plain_module(module):
     # Nothing replaced the module's forward or hooked it. An int8 base sets both forward and _unsloth_lora_add.
     state = module.__dict__
@@ -4968,6 +4979,9 @@ def lora_first_forward(self, x, args, kwargs):
             return decode._add_product(delta.addmm_, x2, W.t(), scaling).view(*x.shape[:-1], -1)
         # Core's product costs 8% more time per token from 8 rows on (RTX 3090) and keeps no more of the LoRA there.
         return delta.addmm_(x2, W.t(), beta = scaling).view(*x.shape[:-1], -1)
+    if bias is None and add is None and lora_first_op_ok(compiling, scaling):
+        # A traced addmm writes to a second buffer, for which cuBLAS picks a slower kernel on some GPUs (sm86).
+        return torch.ops.unsloth.lora_first_addmm(x2, W.t(), xA, Bt, scaling).view(*x.shape[:-1], -1)
     if bias is None:
         delta = torch_addmm(xA.new_zeros(1), xA, Bt, alpha = scaling, beta = 0)
     else:
