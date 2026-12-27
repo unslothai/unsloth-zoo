@@ -3,6 +3,7 @@
 """CPU tests of lift_experts; host tensors emulate the card."""
 
 import copy
+import inspect
 import sys
 import types
 from unittest.mock import patch
@@ -52,6 +53,7 @@ class _Loop(torch.nn.Module):
         super().__init__()
         self.base_layer = torch.nn.Linear(*weight.shape[::-1], bias = False).requires_grad_(False)
         self.base_layer.weight = torch.nn.Parameter(weight.clone(), requires_grad = False)
+        self.base_layer.weight.quant_state = types.SimpleNamespace()
 
     def forward(self, x):
         return self.base_layer.weight.float() @ x
@@ -269,6 +271,13 @@ def test_a_decode_loop_of_its_own_gets_whole_layers(card):
     assert sw.lift_experts({_CARD: 1 << 30}) == 0
 
 
+def test_unquantized_gpt_oss_experts_keep_whole_layers(card):
+    layers = [Layer(0, ListedExperts)]
+    del layers[0].experts.down_projs[3].base_layer.weight.quant_state
+    sw = _swap(layers)
+    assert oe.expert_stacks(sw.blocks[0]) == {} and sw.lift_experts({_CARD: 1 << 30}) == 0
+
+
 def test_a_decode_loop_that_runs_the_experts_module_keeps_the_cache(card):
     layers = [Layer(s, ListedExperts) for s in range(4)]
     x = torch.randn(2, _HIDDEN, generator = torch.Generator().manual_seed(1))
@@ -338,6 +347,21 @@ def test_a_layer_can_be_copied_after_a_generate(card, monkeypatch, experts):
     with torch.no_grad():
         _after_a_generate(monkeypatch, layers, torch.randn(2, _HIDDEN))
         assert copy.deepcopy(layers[0]).state_dict().keys() == layers[0].state_dict().keys()
+
+
+def test_a_compiled_grouped_forward_starts_to_ask_for_experts():
+    from unsloth_zoo.temporary_patches import moe_grouped_modulelist as grouped
+    source = inspect.getsource(grouped.grouped_moe_forward)
+    lines = source[source.index("    fill = getattr"):source.index("    rw = rw.to(dtype)")]
+    scope = {"FILL_EXPERTS": FILL_EXPERTS}
+    exec("def forward(self, sel):\n" + lines + "    return sel + 1", scope)
+    block, filled = torch.nn.Module(), []
+    block.forward = types.MethodType(scope["forward"], block)
+    compiled = torch.compile(block, backend = "eager")
+    compiled(torch.ones(2))
+    block.__dict__[FILL_EXPERTS] = lambda ids: filled.append(ids.tolist())
+    compiled(torch.ones(2))
+    assert filled == [[1.0, 1.0]]
 
 
 @pytest.mark.parametrize("offloaded", [False, True])

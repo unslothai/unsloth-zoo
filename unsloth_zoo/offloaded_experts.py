@@ -131,7 +131,10 @@ def _expert_lists(m):
         projs = [m.gate_up_projs, m.down_projs]
     else:
         return []
-    return [[getattr(p, "base_layer", p)._parameters.get("weight") for p in ps] for ps in projs]
+    lists = [[getattr(p, "base_layer", p)._parameters.get("weight") for p in ps] for ps in projs]
+    if spec is None and any(getattr(w, "quant_state", None) is None for ws in lists for w in ws):
+        return []   # gpt-oss may run all experts, weighted by 0: stale 4-bit codes stay finite, 16-bit bytes may be NaN
+    return lists
 
 
 def _listed_stacks(block):
