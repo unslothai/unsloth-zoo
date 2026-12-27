@@ -6978,8 +6978,6 @@ class MLXTrainer:
                             **(getattr(self, "_grpo_rollout_settings", None)
                                or self._grpo_rollout_options(args, objective.score_centering, objective.truncated_support)),
                         )
-                        if adaptive is not None:
-                            plan.entropy_bonus = adaptive.bonus(args)
                         plan.bind(
                             model, self.reward_funcs, trainer_state=self.state,
                             reward_weights=args.reward_weights,
@@ -7504,6 +7502,10 @@ class MLXTrainer:
             if not current_eval_batches:
                 self.control.should_evaluate = False
                 return False
+            if adaptive is not None:
+                plans = current_eval_batches.values() if isinstance(current_eval_batches, dict) else (current_eval_batches,)
+                for plan in plans:
+                    plan.entropy_bonus = batches.entropy_bonus
             # The prefetch producer shares the tokenizer/processor this eval pass re-enters.
             _pf = (
                 self._mlx_prefetch_control.get("prefetcher")

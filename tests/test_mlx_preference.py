@@ -4034,6 +4034,31 @@ def test_grpo_rollout_rejection_parses_and_warns_as_unsloth_cuda(monkeypatch, tm
     monkeypatch.setenv("UNSLOTH_GRPO_KL_CAP", "tight"), pytest.raises(ValueError, objective)
 
 
+@pytest.mark.parametrize("loss_type", ["dapo", "cispo", "vespo"])
+def test_grpo_eval_normalizes_by_the_tokens_it_keeps(loss_type):
+    import mlx.core as mx
+    from unsloth_zoo.mlx.grpo import GRPOObjective, make_grpo_eval_fn, parse_rollout_rs
+
+    def model(ids):
+        return mx.zeros((*ids.shape, 2))
+
+    evaluate = make_grpo_eval_fn(GRPOObjective(
+        loss_type, beta=0, importance_sampling_correction=True,
+        rollout_rs=parse_rollout_rs("token_k1", "0.5_2"), rollout_rs_retained=True,
+    ))
+
+    def loss(logps):
+        n = len(logps)
+        return evaluate(model, mx.zeros((1, n + 1), mx.int32), mx.array([[1, n + 1]]),
+                        mx.array([1., n]), mx.ones((1,)), mx.ones((1,)),
+                        None, None, None, None, None, mx.array([logps]))[0].item()
+
+    aligned = -math.log(2)
+    assert loss([aligned]) != 0
+    assert loss([aligned, -10.]) == pytest.approx(loss([aligned]))
+    assert loss([-10.]) == 0
+
+
 @pytest.mark.parametrize("masked", [False, True])
 def test_grpo_retained_count_is_the_tokens_the_loss_keeps(monkeypatch, masked):
     import numpy as np, torch  # noqa: E401
@@ -6001,6 +6026,8 @@ def test_grpo_adaptive_entropy_updates_once_per_window_and_resumes(tmp_path, mon
     _run_generation_trainer(trainer, monkeypatch, [])
     steps = [row for row in trainer.state.log_history if "entropy_coef" in row]
     assert [row["entropy_coef"] for row in steps] == [0.1, 0.15]
+    evaluated = [row for row in trainer.state.log_history if "eval_loss" in row]
+    assert [-row["eval_loss"] / row["eval_entropy"] for row in evaluated] == pytest.approx([0.1, 0.15])
     assert steps[0]["loss"] == 0.0 and steps[1]["loss"] == pytest.approx(-0.1 * steps[1]["entropy"], abs=1e-4)
     checkpoint = tmp_path / "checkpoint-1"
     assert json.loads((checkpoint / "trainer_state.json").read_text())["grpo_entropy"]["coefficient"] == 0.1

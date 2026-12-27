@@ -1114,6 +1114,9 @@ def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentia
             objective, new, advantages, mask, old=old, ref=ref, sampling=sampling, entropy_mask=entropy_mask,
             correction=correction, rs_keep=keep,
         )
+        if not differentiated and objective.rollout_rs_retained and keep is not None and objective.loss_type in TOKEN_NORMALIZED_LOSS_TYPES:
+            # An eval batch is a whole generation. Reuse its mask rather than scoring the old policy again.
+            normalizers = (normalizers[0], (mask * keep).sum())
         loss = _reduce(objective, per_token, mask, normalizers, weights, keep) + bonus
         stats = grpo_stats(objective, kl, coef_1, advantages, mask, entropies)
         if adaptive:
