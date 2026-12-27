@@ -24442,6 +24442,7 @@ class _BandedProof(NamedTuple):
 
 
 _RELATIVE_VERDICTS = {}
+_BANDED_MASK_VERDICTS = {}
 # A first use adds its output, a copy of each operand and one comparison tile to the native peak.
 _RELATIVE_PROBE_BYTES = 300 << 20
 _RELATIVE_PROBE_TILE = 1 << 24  # elements per comparison tile, whose boolean temporary takes one byte each
@@ -24731,11 +24732,41 @@ def _banded_attention_route(cls, language, producer):
                            and _bounded_proj_col0(proj, rel.shape[3], extent, rel_bound))))
         if (matched and not packed and rel.shape[1] == 1 and 0 < rel.shape[0] and 0 < rel.shape[2]
                 and 0 < rel.shape[3] <= attention._BANDED_MASK_T1_MAX_D_REL
-                and size < 2**31 - 1 and (left_padding is None or left_padding.dtype == mx.int32)):
+                and size < 2**31 - 1 and (left_padding is None or left_padding.dtype == mx.int32)
+                and os.environ.get("UNSLOTH_MLX_BANDED_MASK_T1", "1") != "0"):
             return None, _BandedProof(offset, rel, proj, sliding, extent, left_padding,
                                       size = size, unmasked = proven, shape_ref = shape_ref)
         result = native(rel, proj, offset, size, sliding, extent, left_padding = left_padding, shape_ref = shape_ref)
         return result, _BandedProof(offset, rel, proj, sliding, extent, left_padding) if proven else None
+
+    def with_sink(proof, sink):
+        rel, proj, pad = proof.rel, proof.proj, proof.left_padding
+        key = (rel.dtype, proj.dtype, rel.shape[3], proof.sliding, proof.extent, pad is not None)
+        verdict = _BANDED_MASK_VERDICTS.get(key)
+        if verdict is False or (verdict is None and (_SCOPED_MOE_TRACE.get() or
+                rel.shape[0] * rel.shape[2] * (proof.size + 1) * rel.dtype.size > _RELATIVE_PROBE_BYTES)):
+            return None
+        if verdict is None:
+            raw = builder(rel, proj, proof.offset, proof.size, proof.sliding, proof.extent,
+                          left_padding = pad, shape_ref = proof.shape_ref)
+            reference = _BANDED_CONCAT([raw, sink], axis = -1)
+            _staged_ready()
+            mx.eval(reference)
+        try:
+            mask = attention.banded_mask_with_sink(rel, proj, sink, proof.offset, proof.size,
+                                                   proof.sliding, proof.extent, pad)
+            if verdict:
+                return mask
+            mx.eval(mask)
+        except RuntimeError as error:
+            if not str(error).startswith(_FAILED_BUILD):
+                raise
+            _BANDED_MASK_VERDICTS[key] = False
+            return None
+        matches = _settled(_relative_matches(mask, reference))
+        with _BANDED_LOCK:
+            matches = _BANDED_MASK_VERDICTS[key] = matches and _BANDED_MASK_VERDICTS.get(key, True)
+        return mask if matches else reference
 
     def join(native, proven, columns, *, axis):
         if columns[0] is None:
@@ -24743,9 +24774,9 @@ def _banded_attention_route(cls, language, producer):
             if (native is _BANDED_CONCAT and axis in (-1, 3) and type(sink) is mx.array
                     and sink.shape == (rel.shape[0], rel.shape[2], rel.shape[1], 1) and sink.dtype == rel.dtype
                     and not _traced_arrays(*(a for a in (rel, proj, sink, proven.shape_ref, proven.left_padding) if a is not None))):
-                mask = attention.banded_mask_with_sink(rel, proj, sink, proven.offset, proven.size,
-                                                       proven.sliding, proven.extent, proven.left_padding)
-                return mask, proven._replace(sinks = sink) if proven.unmasked else None
+                mask = with_sink(proven, sink)
+                if mask is not None:
+                    return mask, proven._replace(sinks = sink) if proven.unmasked else None
             raw = builder(rel, proj, proven.offset, proven.size, proven.sliding, proven.extent,
                           left_padding = proven.left_padding, shape_ref = proven.shape_ref)
             columns, proven = [raw, *columns[1:]], proven if proven.unmasked else None
