@@ -1,20 +1,10 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """transpose_expert_bank must equal transpose(-2, -1).contiguous() bit for bit, values, strides and gradients."""
+
+import contextlib
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -196,3 +186,154 @@ def test_negative_view_takes_the_torch_copy(monkeypatch):
     assert torch.equal(out, (-src).transpose(-2, -1).contiguous())
     assert mwt.MOE_WEIGHT_TRANSPOSE_STATS == {"triton": 0, "torch": 1}
     _reset()
+
+
+@pytest.mark.skipif(not _GPU, reason = "needs a CUDA / HIP GPU and Triton")
+@pytest.mark.parametrize("enabled", [False, True])
+def test_rank_major_expert_lora_operand(monkeypatch, enabled):
+    from unsloth_zoo.temporary_patches import moe_utils as mu
+
+    on = "1" if torch.version.hip is not None else "auto"  # a Radeon that is not measured is off by default
+    monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", on if enabled else "0")
+    calls = []
+    original = mu._moe_lora_b_column_permutation
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mu, "_moe_lora_b_column_permutation", counted)
+    dim, rank, experts = 129, 16, 96
+    w = torch.nn.Parameter(torch.randn(dim, rank * experts, device = "cuda"))
+    out = mu._ExpertMajorGroupedOperand.apply(w, experts, rank, mu.LORA_B_LAYOUT_RANK_MAJOR)
+    assert out.is_contiguous() and torch.equal(out, w.view(dim, rank, experts).permute(2, 1, 0))
+    g = torch.randn_like(out)
+    out.backward(g)
+    assert torch.equal(w.grad, g.permute(2, 1, 0).reshape_as(w))
+    assert len(calls) == (0 if enabled else 2)
+
+
+@pytest.mark.skipif(mwt.triton is None, reason = "needs Triton")
+def test_every_layer_of_a_chain_launches_the_expert_lora_kernel(monkeypatch):
+    from unsloth_zoo.temporary_patches import moe_utils as mu
+
+    dim, rank, experts, layers = 96, 4, 40, 4
+    launches = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(src, dst, rows, cols, stride_batch, stride_row, **options):
+                launches.append(options)
+                view = src.as_strided((rows, rank, cols), (stride_row, stride_batch, 1))
+                dst.copy_(view.permute(2, 1, 0))
+            return launch
+
+    def run(declined):
+        monkeypatch.setattr(mwt, "_lora_b_decline", lambda *args: declined)
+        torch.manual_seed(0)
+        weights = [torch.nn.Parameter(torch.randn(dim, rank * experts)) for _ in range(layers)]
+        x = torch.randn(experts, 3, dim)
+        for w in weights:
+            b = mu._ExpertMajorGroupedOperand.apply(w, experts, rank, mu.LORA_B_LAYOUT_RANK_MAJOR)
+            x = x + torch.bmm(torch.bmm(x, b.transpose(1, 2)).tanh(), b)
+        x.sum().backward()
+        return [x.detach()] + [w.grad for w in weights]
+
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(mwt, "_transpose_last2_kernel", Kernel())
+    want = run(declined = True)
+    assert not launches
+    got = run(declined = False)
+    assert len(launches) == 2 * layers and not mwt._LORA_B_FAILED
+    assert all(o["INTERLEAVED"] and o["enable_fp_fusion"] for o in launches)
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+
+
+@pytest.mark.parametrize("arch,env,declined", [
+    ("gfx1201", None, False), ("gfx1201:sramecc-:xnack-", None, False), ("gfx1201", "0", True), ("gfx1200", None, False),
+    ("gfx1151", None, False), ("gfx1100", None, True), ("gfx1100", "1", False), ("", None, True), (None, None, False),
+])
+def test_expert_lora_kernel_runs_on_measured_radeon_cards(monkeypatch, arch, env, declined):
+    monkeypatch.delenv("UNSLOTH_MOE_TRITON_TRANSPOSE", raising = False)
+    if env is not None:
+        monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", env)
+    monkeypatch.setattr(mwt, "is_rocm_torch", lambda *a: arch is not None)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a: SimpleNamespace(gcnArchName = arch))
+    monkeypatch.setattr(mwt, "triton", object())
+    device = torch.device("cuda", 0)
+
+    class Weight:
+        dtype = torch.float32
+
+        def __init__(self):
+            self.device = device
+
+        def is_contiguous(self):
+            return True
+
+        def is_neg(self):
+            return False
+
+        is_conj = is_neg
+
+        def numel(self):
+            return 64 * 4 * 64
+
+    monkeypatch.setattr(mwt.torch, "Tensor", Weight)
+    monkeypatch.setattr(mwt, "is_cpp_fake_tensor", lambda w: False)
+    monkeypatch.setattr(mwt, "_traced", lambda: False)
+    assert mwt._lora_b_decline(Weight(), 64, 4, 64) is declined
+    if arch and env is None:
+        assert mwt._lora_b_decline(Weight(), 128, 4, 32) is True  # too few experts
+
+
+@pytest.mark.parametrize("rocm,arch,experts,launched", [
+    (True, "gfx1201", 64, True), (True, "gfx1200", 128, True), (True, "gfx1151", 256, True),
+    (True, "gfx1201", 32, False), (True, "gfx1151", 63, False), (True, "gfx1100", 128, False), (False, None, 32, True),
+])
+def test_value_and_gradient_take_the_same_path_in_a_chain(monkeypatch, rocm, arch, experts, launched):
+    from unsloth_zoo.temporary_patches import moe_utils as mu
+
+    dim, rank, layers = 96, 4, 4
+    launches = []
+    decline = mwt._lora_b_decline
+
+    class OnCard:
+        device = torch.device("cuda", 0)
+
+        def __init__(self, w):
+            self.w = w
+
+        def __getattr__(self, name):
+            return getattr(self.w, name)
+
+    class Torch:
+        Tensor = OnCard
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(src, dst, rows, cols, stride_batch, stride_row, **options):
+                launches.append((rows, cols))
+                dst.copy_(src.as_strided((rows, rank, cols), (stride_row, stride_batch, 1)).permute(2, 1, 0))
+            return launch
+
+    monkeypatch.delenv("UNSLOTH_MOE_TRITON_TRANSPOSE", raising = False)
+    monkeypatch.setattr(mwt, "torch", Torch())
+    monkeypatch.setattr(mwt, "triton", SimpleNamespace(cdiv = lambda a, b: -(-a // b)))
+    monkeypatch.setattr(mwt, "is_rocm_torch", lambda *a: rocm)
+    monkeypatch.setattr(mwt, "is_cpp_fake_tensor", lambda w: False)
+    monkeypatch.setattr(mwt, "_transpose_last2_kernel", Kernel(), raising = False)
+    monkeypatch.setattr(mwt, "_lora_b_decline", lambda w, *shape: decline(OnCard(w), *shape))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a: SimpleNamespace(gcnArchName = arch))
+
+    weights = [torch.nn.Parameter(torch.randn(dim, rank * experts)) for _ in range(layers)]
+    x = torch.randn(experts, 3, dim)
+    for w in weights:
+        b = mu._ExpertMajorGroupedOperand.apply(w, experts, rank, mu.LORA_B_LAYOUT_RANK_MAJOR)
+        x = x + torch.bmm(torch.bmm(x, b.transpose(1, 2)).tanh(), b)
+    x.sum().backward()
+    assert launches == ([(dim, experts)] * layers + [(experts, dim)] * layers if launched else [])

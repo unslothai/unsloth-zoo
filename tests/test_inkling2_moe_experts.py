@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Inkling 2 (transformers >= 5.24): MoE backends must run _apply_gate, not act_fn(gate) * up."""
+"""Inkling 2: MoE backends must run _apply_gate, not act_fn(gate) * up."""
 
 import pytest
 import torch
@@ -44,7 +31,6 @@ def _experts(loop, dtype):
 
 
 def _reference(experts, cfg, x, idx, w):
-    """Dense per-token sum of the routed experts, softcapped SwiGLU in fp32, fp32 accumulation."""
     out = torch.zeros(x.shape, dtype = torch.float32)
     for t in range(x.shape[0]):
         for k in range(idx.shape[1]):
@@ -65,7 +51,7 @@ def test_flags_declared_on_both_classes():
         klass = getattr(importlib.import_module(module_name), class_name)
         assert klass._unsloth_own_apply_gate is True
         assert klass._unsloth_moe_fp32_reference is True
-        # Training reads the frozen 4-bit stacks in bounded chunks (a whole Mini gate_up stack is 1.27 GiB).
+        # Training reads the frozen 4-bit stacks in bounded chunks.
         assert 0 < klass._unsloth_dequant_scratch_fraction < 0.1
 
 
@@ -86,7 +72,7 @@ def test_native_loop_matches_softcapped_reference(loop, dtype):
 
 
 def _nf4_experts(loop, dtype, h = 256, i = 192, e = 8):
-    """Inkling 2 experts with stacked NF4 [E, N, K] weights, as Unsloth's 4-bit load leaves them."""
+    """Stacked NF4 [E, N, K] weights, as Unsloth's 4-bit load leaves them."""
     bnb = pytest.importorskip("bitsandbytes")
     if loop:
         from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig as Cfg
@@ -118,7 +104,6 @@ def _dense_nf4(p):
 @pytest.mark.parametrize("T", [1, 4])
 @pytest.mark.parametrize("use_lora", [False, True])
 def test_nf4_decode_routes_only_the_routed_experts(loop, T, use_lora, monkeypatch):
-    # Decode routes own-gate experts only; matches dense reference on dequantized weights.
     pytest.importorskip("triton")
     from unsloth_zoo.temporary_patches import moe_routed as MR
     from unsloth_zoo.temporary_patches import moe_utils as MU
@@ -156,7 +141,6 @@ def test_nf4_decode_routes_only_the_routed_experts(loop, T, use_lora, monkeypatc
         cur = forward_moe_backend_bnb4bit(experts, x, idx, w)
         monkeypatch.setenv("UNSLOTH_MOE_ROUTED_KERNEL", "1")
     assert len(calls) == 1 and got.dtype == dtype and got.shape == x.shape
-    # fp64 reference on the dequantized weights, the experts' softcapped SwiGLU and fp32 accumulation
     Wg, Wd = _dense_nf4(experts.gate_up_proj).double(), _dense_nf4(experts.down_proj).double()
     ref = torch.zeros(T, 256, dtype = torch.float64, device = "cuda")
     for t in range(T):

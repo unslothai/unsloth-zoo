@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# flex_attention_with_sink reuses one BlockMask per (mask_mod, shape, device) for stateless masks.
 from __future__ import annotations
 
 import types
@@ -85,7 +71,7 @@ def test_reuse_bitwise_and_one_build_per_kind(builds, monkeypatch):
     builds.clear()
     monkeypatch.setenv("UNSLOTH_FLEX_MASK_REUSE", "1")
     out, grads = _run(layers)
-    out2, _ = _run(layers)  # second step reuses too
+    out2, _ = _run(layers)
     assert len(builds) == 2
     for a, b in zip(ref_out, out): assert torch.equal(a, b)
     for a, b in zip(ref_out, out2): assert torch.equal(a, b)
@@ -98,11 +84,11 @@ def test_new_shape_builds_new_mask(builds):
     _run([_attn(128)], seq = 256)
     _run([_attn(128)], seq = 384)
     _run([_attn(128)], seq = 256)
-    # Only the current shape's masks are kept (they grow ~quadratically with length)
+    # Only the current shape's masks are kept; they grow ~quadratically.
     assert [c[2] for c in builds] == [256, 384, 256]
 
 
-# ROCm: compiled create_block_mask fails in inference_mode (memory planning); reuse on/off.
+# ROCm: compiled create_block_mask fails in inference_mode (memory planning).
 @pytest.mark.skipif(torch.version.hip is not None, reason = "compiled create_block_mask under inference_mode fails on ROCm")
 def test_inference_mode_mask_kept_apart(builds):
     _, sink = _mods()
@@ -114,7 +100,7 @@ def test_inference_mode_mask_kept_apart(builds):
     _run([attn])  # must not reuse an inference tensor mask for backward
     assert len(builds) == 2
     utils, _ = _mods()
-    assert [k[6] for k in utils._BLOCK_MASK_CACHE] == [False]   # the inference-mode mask was freed
+    assert [k[6] for k in utils._BLOCK_MASK_CACHE] == [False]
 
 
 def test_cache_keeps_only_the_current_shape(builds):

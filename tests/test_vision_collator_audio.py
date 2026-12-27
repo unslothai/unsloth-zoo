@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Audio in UnslothVisionDataCollator (PRs 723 and follow-ups): audio extraction, mono and list-of-clips handling, and
-truncation that never slices audio feature tensors; CPU-only."""
 
 from __future__ import annotations
 
@@ -203,7 +187,7 @@ def test_top_level_list_of_flat_list_clips():
 
 
 def test_inline_nested_list_stereo_raises():
-    # stereo serialized as nested Python lists must hit the mono guard too
+    # Stereo as nested Python lists must hit the mono guard too.
     collator = make_collator()
     stereo = [[0.0] * 16, [1.0] * 16]
     with pytest.raises(ValueError, match="mono"):
@@ -261,7 +245,7 @@ def test_stereo_raises():
 
 
 def test_top_level_dict_path_resolved():
-    # datasets.Audio(decode=False) style payload: {"bytes": None, "path": ...}
+    # datasets.Audio(decode=False) style payload
     collator = make_collator()
     out = collator._extract_audio_for_example(
         {"audio": {"bytes": None, "path": "/tmp/a.wav"}}, [])
@@ -324,9 +308,7 @@ def test_feature_extractor_without_padding_side_noop():
 
 
 def _batch_left_padded():
-    # seq_len 6, max_seq_length 4. Row 0 is short (2 left pads + 2 audio + 2
-    # text tokens), row 1 is full length. input_features last dim deliberately
-    # equals seq_len to prove the old shape-collision bug stays fixed.
+    # input_features' last dim equals seq_len on purpose, to catch the shape-collision bug.
     return {
         "input_ids": torch.tensor([[PAD_ID, PAD_ID, AUDIO_ID, AUDIO_ID, 5, 6],
                                    [1, 2, 3, 4, 5, 6]]),
@@ -342,7 +324,6 @@ def _batch_left_padded():
 def test_truncation_left_padding_keeps_short_row_content():
     collator = make_collator(max_seq_length=4, padding_side="left")
     batch = collator._truncate_sequence_tensors(_batch_left_padded(), seq_len=6)
-    # Short row keeps its content (audio span intact), not its padding
     assert batch["input_ids"][0].tolist() == [AUDIO_ID, AUDIO_ID, 5, 6]
     assert batch["attention_mask"][0].tolist() == [1, 1, 1, 1]
     assert batch["input_ids"][1].tolist() == [1, 2, 3, 4]
@@ -377,19 +358,12 @@ def test_truncation_cutting_audio_span_raises():
         collator._truncate_sequence_tensors(batch, seq_len=6)
 
 
-# datasets >= 4 torchcodec AudioDecoder columns (unsloth/unsloth#7226)
-#
-# patch_torchcodec_audio_decoder grafts the mapping protocol onto AudioDecoder
-# rather than subclassing dict, so the gates' isinstance(x, dict) checks rejected
-# it, dropped it into the raw-waveform catch-all and blew up inside np.fft.rfft.
-# _FakeAudioDecoder mirrors the patched surface and runs in CI; the real-decoder
-# tests below need datasets >= 4 + torchcodec and skip otherwise.
+# datasets >= 4 AudioDecoder is patched with mapping methods, not a dict subclass (unsloth#7226).
 
 DECODED = np.linspace(-0.5, 0.5, 32, dtype=np.float32)
 
 
 class _FakeAudioDecoder:
-    """Same surface as a patched datasets.features._torchcodec.AudioDecoder."""
 
     def __getitem__(self, key):
         if key == "array":
@@ -413,7 +387,6 @@ class _FakeAudioDecoder:
 
 
 def test_fake_decoder_is_not_a_dict():
-    # Premise of the bug: the gates' isinstance check cannot see this object.
     decoder = _FakeAudioDecoder()
     assert not isinstance(decoder, dict)
     assert _is_audio_mapping(decoder)
@@ -429,7 +402,6 @@ def test_gate1_top_level_decoder_column_decoded():
 
 
 def test_gate2_list_of_decoders_is_list_of_clips():
-    # A list of decoders must not be collapsed into a single clip.
     collator = make_collator()
     clips = collator._extract_audio_for_example(
         {"audio": [_FakeAudioDecoder(), _FakeAudioDecoder()]}, msgs({"type": "text", "text": "hi"})
@@ -448,7 +420,6 @@ def test_gate3_inline_decoder_message_content_decoded():
 
 
 def test_decoder_sampling_rate_still_validated():
-    # The decoder must go through _resolve_audio_dict, not bypass its checks.
     with pytest.raises(ValueError, match="does not match the feature extractor"):
         extract_audio_info(msgs({"type": "audio", "audio": _FakeAudioDecoder()}), sampling_rate=24000)
 
@@ -456,14 +427,13 @@ def test_decoder_sampling_rate_still_validated():
 @pytest.mark.parametrize(
     "value",
     [
-        np.zeros(8, dtype=np.float32),          # bare ndarray
-        [0.0, 1.0, 2.0],                        # flat list
-        "clip.wav",                             # path string
-        torch.zeros(8),                         # torch tensor
+        np.zeros(8, dtype=np.float32),
+        [0.0, 1.0, 2.0],
+        "clip.wav",
+        torch.zeros(8),
     ],
 )
 def test_non_mapping_audio_values_are_not_treated_as_mappings(value):
-    # Ordinary waveform/path payloads still fall through to their own branches.
     assert not _is_audio_mapping(value)
 
 
@@ -512,20 +482,10 @@ def test_real_decoder_decodes_to_float32_at_every_gate(gate):
     assert clips[0].ndim == 1
 
 
-# Unpatched torchcodec AudioDecoder (unsloth/unsloth#7226, follow-up)
-#
-# Driving the collator without importing `unsloth` skips
-# patch_torchcodec_audio_decoder(), leaving a decoder with only __getitem__ (no
-# get/keys/__contains__) that a duck-typed gate misses. The gate now matches the
-# AudioDecoder type directly and _audio_get subscripts when .get is absent.
-# In CI (no torchcodec) a fake stands in as the decoder type via _audio_decoder_types;
-# the real-decoder variant runs in a fresh subprocess since the patch mutates the
-# class process-wide.
+# Without `import unsloth` the AudioDecoder is unpatched and has only __getitem__ (unsloth#7226).
 
 
 class _UnpatchedFakeAudioDecoder:
-    """Unpatched datasets torchcodec AudioDecoder surface: only __getitem__, lacking the get/keys/__contains__/__iter__
-    methods that patch_torchcodec_audio_decoder grafts on."""
 
     def __getitem__(self, key):
         if key == "array":
@@ -537,10 +497,7 @@ class _UnpatchedFakeAudioDecoder:
 
 @pytest.fixture
 def _recognize_unpatched_decoder(monkeypatch):
-    # Patch the imported module object directly rather than the
-    # "unsloth_zoo.vision_utils._audio_decoder_types" string path: the string
-    # form resolves unsloth_zoo through sys.modules at runtime, so a preceding
-    # test that swaps unsloth_zoo in sys.modules would break resolution here.
+    # Patch the module object: a string path breaks if an earlier test swaps unsloth_zoo in sys.modules.
     import unsloth_zoo.vision_utils as vision_utils
     monkeypatch.setattr(
         vision_utils,
@@ -551,7 +508,6 @@ def _recognize_unpatched_decoder(monkeypatch):
 
 def test_unpatched_decoder_is_recognized_by_type(_recognize_unpatched_decoder):
     decoder = _UnpatchedFakeAudioDecoder()
-    # Premise: not a dict and none of the grafted mapping methods exist.
     assert not isinstance(decoder, dict)
     assert not hasattr(decoder, "get")
     assert not hasattr(decoder, "keys")
@@ -589,7 +545,6 @@ def test_unpatched_decoder_inline_gate(_recognize_unpatched_decoder):
 
 
 def test_unpatched_decoder_sampling_rate_still_validated(_recognize_unpatched_decoder):
-    # Resolves via subscript through _resolve_audio_dict, so validation still fires.
     with pytest.raises(ValueError, match="does not match the feature extractor"):
         extract_audio_info(
             msgs({"type": "audio", "audio": _UnpatchedFakeAudioDecoder()}), sampling_rate=24000
@@ -597,7 +552,6 @@ def test_unpatched_decoder_sampling_rate_still_validated(_recognize_unpatched_de
 
 
 class _NonCallableMappingAttrs:
-    """get / keys / __contains__ exist as attributes but are not callable."""
 
     get = None
     keys = None
@@ -605,12 +559,12 @@ class _NonCallableMappingAttrs:
 
 
 def test_non_callable_mapping_attrs_are_not_treated_as_mappings():
-    # callable() gate rejects this up front (hasattr would accept, then fail on None .get).
+    # hasattr would accept these, then fail on the None .get; the gate needs callable().
     assert not _is_audio_mapping(_NonCallableMappingAttrs())
 
 
 def test_userdict_audio_payload_resolves():
-    # A non-dict collections.abc.Mapping still routes through _resolve_audio_dict.
+    # A non-dict Mapping must still route through _resolve_audio_dict.
     collator = make_collator()
     clips = collator._extract_audio_for_example(
         {"audio": UserDict({"array": DECODED, "sampling_rate": 16000})},
@@ -712,7 +666,7 @@ class _VoxtralLikeProcessor(_ChatTemplateMixin):
         self.tokenizer = _FakeTokenizer()
         self.feature_extractor = _FakeFeatureExtractor()
 
-    def __call__(self, text, **kwargs):  # no audio= -> unsupported by the collator
+    def __call__(self, text, **kwargs):
         raise AssertionError("collator must reject before ever calling __call__")
 
 
@@ -882,7 +836,7 @@ def test_real_audio_processor_constructs_and_round_trips(model_id):
     transformers = pytest.importorskip("transformers")
     try:
         proc = transformers.AutoProcessor.from_pretrained(model_id)
-    except Exception as e:  # offline, gated, or missing deps
+    except Exception as e:
         pytest.skip(f"real processor unavailable: {e}")
     assert getattr(proc, "image_processor", None) is None
     assert getattr(proc, "feature_extractor", None) is not None
@@ -901,13 +855,11 @@ def test_real_audio_processor_constructs_and_round_trips(model_id):
     n_audio = int((ids == audio_id).sum())
     assert n_audio > 0
     assert int(((ids == audio_id) & (labels == -100)).sum()) == n_audio
-    assert int((labels != -100).sum()) > 0  # real assistant tokens survive
+    assert int((labels != -100).sum()) > 0
 
 
 def test_real_unpatched_decoder_decodes_in_fresh_process():
-    # A REAL, never-patched torchcodec AudioDecoder through the collator in a clean
-    # interpreter (the patch mutates the class globally, so it can't share a process
-    # with the patched real-decoder tests above).
+    # A fresh interpreter is needed: the decoder patch mutates the class process-wide.
     pytest.importorskip("datasets", minversion="4.0.0")
     pytest.importorskip("torchcodec")
     code = textwrap.dedent(
@@ -1070,9 +1022,9 @@ def test_all_three_consumers_agree_on_an_audio_processor_only_shape():
     proc = _AudioProcessorAttrProcessor()
     proc.audio_processor.padding_side = "left"
 
-    collator = UnslothVisionDataCollator(model=_stub_model(), processor=proc)  # gate
-    assert proc.audio_processor.padding_side == "right"                        # padding
-    with pytest.raises(ValueError, match="sampling_rate"):                     # rate
+    collator = UnslothVisionDataCollator(model=_stub_model(), processor=proc)
+    assert proc.audio_processor.padding_side == "right"
+    with pytest.raises(ValueError, match="sampling_rate"):
         collator._extract_audio_for_example(
             {"audio": {"array": CLIP, "sampling_rate": 44100}}, [])
 

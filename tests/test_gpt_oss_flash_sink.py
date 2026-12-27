@@ -1,20 +1,8 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import inspect
+import itertools
 import types
 
 import pytest
@@ -54,7 +42,6 @@ def test_padding_layout_cpu():
     assert fs._padding_layout(hole, 8) is False
     empty = ones.clone(); empty[1] = 0
     assert fs._padding_layout(empty, 8) is False
-    # in-place edits must not hit the cache
     ones[0, :2] = 0
     assert fs._padding_layout(ones, 8) is not None
 
@@ -97,7 +84,7 @@ def test_counters_do_not_recompile(monkeypatch):
 
 def test_auto_policy_by_capability(monkeypatch):
     fs = _fs()
-    # Host independent: a CPU, ROCm or Windows wheel must not decide the capability table.
+    # Host independent: the capability table must not depend on the host's torch build.
     monkeypatch.setattr(fs, "_HAS_WINDOW", True)
     monkeypatch.setattr(fs, "_FLASH_BUILT", True)
     monkeypatch.setattr(fs, "_IS_ROCM", False)
@@ -134,7 +121,6 @@ def _fake_cuda_query():
 
 
 def _cuda_wheel(monkeypatch):
-    # A CUDA tagged wheel whatever the host build is (+rocm or +cpu tags, torch < 2.5 without the build probe).
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch, "__version__", torch.__version__.split("+")[0] + "+cu128")
 
@@ -147,7 +133,7 @@ def test_gate_needs_a_flash_attention_build(monkeypatch):
     fs = _fresh_flash_sink()
     monkeypatch.setattr(fs, "_HAS_WINDOW", True)
     assert fs.flash_sink_attention_available(_fake_cuda_query(), 64) is True
-    # CUDA wheels built without FlashAttention (MSVC): the native op throws, so stay on flex.
+    # CUDA wheels without FlashAttention (MSVC) throw in the native op.
     monkeypatch.setattr(torch.backends.cuda, "is_flash_attention_available", lambda: False, raising = False)
     fs = _fresh_flash_sink()
     monkeypatch.setattr(fs, "_HAS_WINDOW", True)
@@ -157,8 +143,7 @@ def test_gate_needs_a_flash_attention_build(monkeypatch):
 
 
 def test_gate_without_build_probe_asks_sdpa(monkeypatch):
-    # torch 2.4 (the declared floor) has the windowed flash ops but no is_flash_attention_available: a Linux build can
-    # still lack FlashAttention, so SDPA's own flash gate (build and GPU) decides, once per device.
+    # Without is_flash_attention_available (torch 2.4), SDPA's flash gate decides, per device.
     monkeypatch.delenv("UNSLOTH_FLASH_SINK_ATTENTION", raising = False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (8, 0))
     _cuda_wheel(monkeypatch)
@@ -211,7 +196,7 @@ def test_inference_mode_masks_do_not_break_training(monkeypatch):
     monkeypatch.setattr(fs, "flash_attention_with_sink", lambda q, k, v, sinks, **kw: q * 2)
     attn = _attn_stub()
     q = torch.randn(2, 4, 8, 64, requires_grad = True)
-    # Mask created under inference_mode (no version counter), used with gradients.
+    # An inference_mode mask has no version counter.
     with torch.inference_mode():
         inference_mask = _padded_mask(8)
     before = fs.FLASH_SINK_STATS["varlen"]
@@ -245,8 +230,6 @@ def test_mask_cache_is_keyed_on_q_len():
 
 @pytest.mark.parametrize("compiled", [False, True])
 def test_side_stream_keeps_tensor_masks_on_flex(monkeypatch, compiled):
-    # CUDA graph capture (and the side-stream warm-up before it) must take flex for a tensor mask, also under an
-    # enclosing torch.compile, which has no capture query of its own; a cached layout must never be handed out.
     fs = _fs()
     monkeypatch.setattr(fs, "_VARLEN_LSE_PACKED", True)
     monkeypatch.setattr(fs, "flash_sink_attention_available", lambda *a, **k: True)
@@ -263,17 +246,15 @@ def test_side_stream_keeps_tensor_masks_on_flex(monkeypatch, compiled):
         call = torch.compile(call, backend = "eager", dynamic = True)
     q = torch.randn(2, 4, 8, 64)
     mask = _padded_mask(8)
-    assert call(q, mask) is not None  # default stream: packed, and the layout is now cached
+    assert call(q, mask) is not None
     side[0] = True
     assert call(q, mask) is None
-    assert call(q, None) is not None  # no mask: nothing read on the host, so flash stays
+    assert call(q, None) is not None  # No mask means no host read, so flash stays.
     side[0] = False
     assert call(q, mask) is not None
 
 
 def test_decode_steps_never_reach_the_stream_routing(monkeypatch):
-    # Unsloth's decode CUDA graphs capture one-token steps over a KV cache: those decline before any mask or stream
-    # check, so their side-stream warm-up / capture never depends on the tensor mask routing.
     fs = _fs()
     monkeypatch.setattr(fs, "flash_sink_attention_available", lambda *a, **k: True)
 
@@ -286,9 +267,11 @@ def test_decode_steps_never_reach_the_stream_routing(monkeypatch):
     assert fs.flash_attention_with_sink_or_none(_attn_stub(), q, kv, kv, _padded_mask(9)) is None
 
 
+_PROBE_IDS = itertools.count()
+
+
 def _flex_modules_on_cpu(monkeypatch):
-    """Fresh copies of flex_attention.utils / attention_sink loaded on a CPU host (utils reads every GPU's memory at
-    import, and with no GPU the shared modules turn flex off)."""
+    """utils reads GPU memory at import, and with no GPU the shared modules turn flex off."""
     import importlib
     import importlib.util
     import os
@@ -299,15 +282,16 @@ def _flex_modules_on_cpu(monkeypatch):
         importlib.import_module("torch.nn.attention.flex_attention")
     except Exception:
         pytest.skip("FlexAttention needs torch 2.5+")
-    package = "unsloth_zoo.flex_attention._cpu_probe"
+    # A fresh name per probe: Dynamo caches modules by name.
+    package = f"unsloth_zoo.flex_attention._cpu_probe_{next(_PROBE_IDS)}"
     pkg = types.ModuleType(package)
     pkg.__path__ = [os.path.dirname(FA.__file__)]
     names = [package, package + ".utils", package + ".attention_sink"]
-    # Registered until teardown, not just while importing: Dynamo imports a module by name to build its guards.
+    # Registered until teardown: Dynamo imports modules by name to build guards.
     for name in names:
         monkeypatch.delitem(sys.modules, name, raising = False)
     monkeypatch.setitem(sys.modules, package, pkg)
-    # One fake GPU only while importing: later torch code must still see a CPU host.
+    # Fake a GPU only while importing; later torch code must see a CPU host.
     with pytest.MonkeyPatch.context() as fake_gpu:
         fake_gpu.setattr(torch.cuda, "device_count", lambda: 1)
         fake_gpu.setattr(torch.cuda, "get_device_properties",
@@ -324,7 +308,6 @@ def _flex_modules_on_cpu(monkeypatch):
     if not utils.HAS_FLEX_ATTENTION:
         pytest.skip("FlexAttention unavailable")
     from torch.nn.attention.flex_attention import create_block_mask
-    # The eager builder: no Inductor CPU compile in a unit test.
     monkeypatch.setattr(asink, "compiled_create_block_mask",
                         lambda mask_mod, bsz, head, M, N, device = "cuda":
                         create_block_mask(mask_mod, bsz, head, M, N, device = device, _compile = False))
@@ -332,7 +315,7 @@ def _flex_modules_on_cpu(monkeypatch):
 
 
 def _sink_oracle(q, k, v, sinks, scale, window, valid):
-    """fp64 sink attention; padded queries attend to nothing (output 0, as the packed flash path scatters)."""
+    """Padded queries output 0, as the packed flash path scatters."""
     q, k, v, sinks = (t.double() for t in (q, k, v, sinks))
     heads, seq = q.shape[1], q.shape[2]
     k = k.repeat_interleave(heads // k.shape[1], 1)
@@ -370,7 +353,7 @@ def _mask_case(kind, bsz, seq, device = "cpu", shift = 0):
 def _flex_fallback_check(asink, kind, window, device, dtype, tol, **kw):
     torch.manual_seed(0)
     bsz, heads, kv, seq, dim = 3, 4, 2, 40 if device == "cpu" else 300, 16 if device == "cpu" else 64
-    grads = device != "cpu"  # FlexAttention has no CPU backward
+    grads = device != "cpu"
     attn = types.SimpleNamespace(
         sinks = torch.randn(heads, device = device, requires_grad = grads), scaling = dim ** -0.5,
         sliding_window = window, training = True, num_key_value_groups = heads // kv,
@@ -397,7 +380,6 @@ def _flex_fallback_check(asink, kind, window, device, dtype, tol, **kw):
 @pytest.mark.parametrize("window", [None, 8])
 @pytest.mark.parametrize("kind", ["left", "right", "gap", "empty"])
 def test_flex_fallback_honours_the_mask(monkeypatch, kind, window):
-    # The fallback once kept only the first valid index (left padding): right padding, gaps and empty rows went wrong.
     asink = _flex_modules_on_cpu(monkeypatch)
     with torch.no_grad():
         _flex_fallback_check(asink, kind, window, "cpu", torch.float32, 1e-4, compile = False)
@@ -405,7 +387,7 @@ def test_flex_fallback_honours_the_mask(monkeypatch, kind, window):
 
 @pytest.mark.parametrize("window", [None, 8])
 def test_valid_token_masks_stay_in_bounds_past_the_sequence(monkeypatch, window):
-    # torch 2.5 builds block masks at block-rounded q / kv positions; an unpadded valid mask raised IndexError there.
+    # torch 2.5 builds block masks at block-rounded positions, past the sequence.
     utils = _flex_modules_on_cpu(monkeypatch)
     from torch.nn.attention.flex_attention import _DEFAULT_SPARSE_BLOCK_SIZE as block
 
@@ -437,7 +419,6 @@ def test_flex_fallback_honours_the_mask_cuda(kind, window):
 
 @pytest.mark.parametrize("padded", [False, True])
 def test_tensor_mask_compiled_backward_through_dispatcher(monkeypatch, padded):
-    # An enclosing torch.compile keeps the flash route for tensor masks (layout read eagerly at one graph break).
     fs = _fs()
     from torch._dynamo.utils import counters
 
@@ -462,7 +443,6 @@ def test_tensor_mask_compiled_backward_through_dispatcher(monkeypatch, padded):
         step(q2, mask).backward()
         torch.testing.assert_close(q.grad, q2.grad)
         graphs.append(counters["stats"]["unique_graphs"])
-    # dynamic shapes: no recompiles after the first length
     assert graphs[0] == graphs[-1], graphs
 
 
@@ -589,7 +569,6 @@ def _graph_check(packed):
 def test_one_graph_under_compile(packed):
     if packed and not _VARLEN_OK():
         pytest.skip("packed flash sink needs the torch 2.7+ varlen logsumexp layout")
-    # fresh process: no prior compile or cache state
     import os, subprocess, sys
 
     code = (
@@ -603,8 +582,6 @@ def test_one_graph_under_compile(packed):
 
 
 def _capture_replay_check(compiled, kind):
-    # The gpt-oss training branch, warmed on a side stream as torch.cuda.graph expects, captured, then replayed after
-    # the mask and values change in place: the replay must read the new mask.
     from unsloth_zoo.flex_attention import flex_attention_with_sink
 
     fs = _fs()
@@ -628,7 +605,7 @@ def _capture_replay_check(compiled, kind):
     v = torch.randn(bsz, kv, seq, dim, device = "cuda", dtype = torch.bfloat16)
     mask = _mask_case(kind, bsz, seq, "cuda")
     with torch.no_grad():
-        eager_first = caller(q, k, v, mask)  # default stream: the packed flash route for left / right padding
+        eager_first = caller(q, k, v, mask)
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
@@ -669,7 +646,7 @@ def _flex_ok():
 def test_cuda_graph_capture_replays_a_changed_mask(compiled, kind):
     if not _flex_ok():
         pytest.skip("needs FlexAttention")
-    # fresh process: the capture must not depend on flex having been compiled by an earlier test
+    # Fresh process: the capture must not rely on flex compiled by an earlier test.
     import os, subprocess, sys
 
     code = (
@@ -696,7 +673,6 @@ def _compiled_dispatch_check():
         torch._dynamo.reset()
         counters.clear()
         step = lambda q, k, v, mask: fs.flash_attention_with_sink_or_none(attn, q, k, v, mask).float().square().mean()
-        # No mask: one fullgraph graph. Padding mask: the layout is read eagerly at one graph break.
         compiled = torch.compile(step, fullgraph = not padded, dynamic = True)
         graphs = []
         for seq in (48, 80, 112, 144):
@@ -707,12 +683,11 @@ def _compiled_dispatch_check():
             if padded:
                 mask = torch.ones(2, seq, dtype = torch.long, device = "cuda")
                 mask[1, :seq // 3] = 0
-            # Compile (and Inductor's autotuning, which runs the ops too) happens on the first call of a length.
+            # Compile and Inductor autotuning, which also runs the ops, happen on a length's first call.
             compiled(q, k, v, mask).backward()
             graphs.append(counters["stats"]["unique_graphs"])
             for t in (q, k, v, attn.sinks):
                 t.grad = None
-            # Profile one compiled call alone: the eager reference below must not count towards engagement.
             with torch.profiler.profile(activities = [torch.profiler.ProfilerActivity.CPU]) as prof:
                 compiled(q, k, v, mask).backward()
             ops = {e.key: e.count for e in prof.key_averages() if "flash_attention" in e.key}
@@ -727,7 +702,7 @@ def _compiled_dispatch_check():
             for a, b in zip(got, want):
                 torch.testing.assert_close(a.float(), b.float(), atol = 2e-2, rtol = 2e-2)
         print("compiled dispatch padded=%s:" % padded, graphs, dict(counters["graph_break"]))
-        # The second length may recompile once (Dynamo makes the length dynamic there); none after it.
+        # Dynamo may recompile once at the second length, when it makes the length dynamic.
         assert graphs[1:] == [graphs[1]] * (len(graphs) - 1), graphs
         if padded:
             assert all("disable" in reason for reason in counters["graph_break"]), dict(counters["graph_break"])
@@ -760,12 +735,11 @@ def _inference_mask(length):
 
 @pytest.mark.parametrize("length", [255, 256])
 def test_inference_mode_mask_trains_through_flex(monkeypatch, length):
-    # A bool mask made under inference_mode, reused with gradients: at whole-block lengths the padded copy used to be
-    # the mask itself, and FlexAttention cannot save an inference tensor for backward.
+    # At whole-block lengths the padded mask must not be the inference tensor itself.
     asink = _flex_modules_on_cpu(monkeypatch)
     import torch.nn.attention.flex_attention as tflex
 
-    # FlexAttention has no CPU backward; skip only its device check so the forward-time autograd save still runs.
+    # Skip only the device check, so the forward-time autograd save still runs on CPU.
     monkeypatch.setattr(tflex, "_validate_device", lambda *a, **k: None, raising = False)
     attn = types.SimpleNamespace(sinks = torch.zeros(2), scaling = 0.125, sliding_window = 128, training = True,
                                  num_key_value_groups = 1)
@@ -776,7 +750,6 @@ def test_inference_mode_mask_trains_through_flex(monkeypatch, length):
 
 @pytest.mark.parametrize("window", [None, 128])
 def test_valid_token_mask_one_graph_across_block_alignment(monkeypatch, window):
-    # The block padding must not branch on the length: dynamic shapes keep one graph at and off 128 alignment.
     utils = _flex_modules_on_cpu(monkeypatch)
     from torch._dynamo.utils import counters
 
@@ -800,8 +773,6 @@ def test_valid_token_mask_one_graph_across_block_alignment(monkeypatch, window):
 
 
 class _FakeCudaDevices:
-    """CPU stand-in for the current-device state: torch.cuda.device switches it, and only the streams of the
-    devices in `capturing` are capturing."""
 
     def __init__(self, monkeypatch, current = 0, capturing = ()):
         import contextlib
@@ -809,7 +780,7 @@ class _FakeCudaDevices:
         self.current = current
         self.capturing = set(capturing)
         self.entered = []
-        self.streams = {}   # device index -> its current stream; "default" unless set
+        self.streams = {}
 
         @contextlib.contextmanager
         def device(d):
@@ -833,7 +804,6 @@ class _FakeCudaDevices:
 
 
 def test_host_mask_declines_inside_cuda_graph_capture(monkeypatch):
-    # A host-to-device copy cannot be captured: say so, and name the fix, instead of a CUDA capture error.
     asink = _flex_modules_on_cpu(monkeypatch)
     check = asink._mask_for_capture
     mask = torch.ones(2, 8, dtype = torch.long)
@@ -846,7 +816,6 @@ def test_host_mask_declines_inside_cuda_graph_capture(monkeypatch):
 
 
 def test_host_mask_check_reads_the_query_device_stream(monkeypatch):
-    # Capture on cuda:1 while cuda:0 is current: the query device's stream decides, not the current device's.
     asink = _flex_modules_on_cpu(monkeypatch)
     check = asink._mask_for_capture
     cuda = _FakeCudaDevices(monkeypatch, current = 0, capturing = {1})
@@ -904,10 +873,7 @@ def test_peer_cuda_mask_capture_copies_off_the_default_stream(monkeypatch):
 
 
 def test_peer_mask_capture_refuses_copies_it_cannot_hold(monkeypatch):
-    # Inside a capture a peer copy must run between the two streams' barriers. Without peer access the copy is staged
-    # through the host, and a strided mask is first made contiguous on the source GPU before its stream joins the
-    # capture, so the replay would copy a stale temporary: refused with the fix. With peer access a strided mask is
-    # one direct copy kernel and is copied; a non-strided layout always needs the temporary.
+    # In a capture, a peer copy needing a temporary would replay stale data, so it is refused.
     asink = _flex_modules_on_cpu(monkeypatch)
     check = asink._mask_for_capture
     cuda = _FakeCudaDevices(monkeypatch, current = 0)
@@ -918,7 +884,7 @@ def test_peer_mask_capture_refuses_copies_it_cannot_hold(monkeypatch):
     monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda d, p: (d, p) in peer_access)
     peer = _PeerMask(1, streams)
     peer.contiguous = False
-    assert check(peer, torch.device("cuda", 0)) is peer   # not capturing: unchanged, the eager copy handles strides
+    assert check(peer, torch.device("cuda", 0)) is peer
     cuda.capturing = {0}
     assert check(peer, torch.device("cuda", 0)).device == torch.device("cuda", 0)
     assert peer.copies == ["user"]
@@ -935,8 +901,6 @@ def test_peer_mask_capture_refuses_copies_it_cannot_hold(monkeypatch):
 
 
 def test_traced_caller_still_refuses_a_mask_the_capture_cannot_copy(monkeypatch):
-    # A traced caller cannot decide at trace time whether a capture is running: the check runs at call time inside
-    # an opaque op, with no graph break, and refuses the host mask as an eager caller does.
     asink = _flex_modules_on_cpu(monkeypatch)
     if asink._PEER_MASK_TO_DEVICE is None:
         pytest.skip("torch.library.custom_op unavailable")
@@ -963,11 +927,7 @@ _NO_CUDA_LINKED = "not linked with support for cuda"
 
 
 def _fake_cuda_index_unsupported():
-    """The reason a torch build cannot trace a tensor-indexed read of a fake cuda tensor, or None when it can.
-
-    A CPU-only torch build (the Core CI runners) raises "PyTorch is not linked with support for cuda devices" from
-    `aten.index` on a FakeTensor placed on cuda, while gather / index_select on the same tensors work. Only that
-    exact error is treated as "unsupported"; anything else propagates so a real tracing failure is never skipped."""
+    """CPU-only torch fails tensor-indexing a fake cuda tensor; other errors must propagate."""
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     try:
@@ -982,7 +942,7 @@ def _fake_cuda_index_unsupported():
 
 
 def test_fake_cuda_index_probe_only_fails_on_a_cpu_only_build():
-    # The traced padding-mask test skips on the probe: a CUDA-linked build must never take that skip.
+    # A CUDA-linked build must never take the probe's skip.
     reason = _fake_cuda_index_unsupported()
     if torch.backends.cuda.is_built():
         assert reason is None, reason
@@ -1034,7 +994,6 @@ def test_off_device_padding_mask_moves_only_its_indices_when_traced(monkeypatch)
 
 
 def test_off_device_padding_mask_moves_only_its_indices(monkeypatch):
-    # The eager half needs no fake-tensor indexing, so it runs on every build, CPU-only included.
     asink = _flex_modules_on_cpu(monkeypatch)
     if getattr(asink, "_PEER_MASK_TO_DEVICE", None) is None:
         pytest.skip("torch.library.custom_op unavailable")
@@ -1068,7 +1027,6 @@ def _pinned(pins):
 
 
 def test_captured_block_mask_outlives_cache_eviction(monkeypatch):
-    # The shape cache frees old shapes; a CUDA graph that captured one still replays its buffers, so it is kept.
     build, utils, pins = _pinning_build(monkeypatch)
     dev = torch.device("cuda", 0)
     cuda = _FakeCudaDevices(monkeypatch)
@@ -1085,7 +1043,6 @@ def test_captured_block_mask_outlives_cache_eviction(monkeypatch):
 
 
 class _FakeGraph:
-    """Stands in for the CUDAGraph being captured (weak referenceable, like torch.cuda.CUDAGraph)."""
 
     def __init__(self):
         self.callbacks = []
@@ -1095,7 +1052,7 @@ class _FakeGraph:
         self.synchronized |= synchronize_before_release
         self.callbacks.append(cb)
 
-    def reset(self):   # torch fires the cycle's destroy callbacks on reset; the graph may then be captured again
+    def reset(self):   # torch fires destroy callbacks on reset; the graph may then be captured again
         callbacks, self.callbacks = self.callbacks, []
         for cb in callbacks:
             cb()
@@ -1106,8 +1063,6 @@ class _FakeMask:
 
 
 def test_cold_capture_masks_are_shared_in_the_capture_and_die_with_its_graph(monkeypatch):
-    # A capture that misses the cache builds the mask inside the graph: one per key for that graph, not one per call,
-    # and freed with the graph, so repeated cold captures do not accumulate masks.
     import gc
     import weakref
     build, utils, pins = _pinning_build(monkeypatch)
@@ -1124,8 +1079,6 @@ def test_cold_capture_masks_are_shared_in_the_capture_and_die_with_its_graph(mon
     alive = []
     for cycle in range(20):
         utils.clear_block_mask_cache()
-        # The graph lives in a dict the patched lookup reads, so clearing it drops the last reference (a
-        # closure over a `del`eted local is F821 to ruff).
         current = {"graph": _FakeGraph()}
         monkeypatch.setitem(build.__globals__, "_capturing_graph", lambda: current["graph"])
         cuda.capturing = {0}
@@ -1187,8 +1140,7 @@ def test_warm_captured_mask_is_unpinned_when_its_last_graph_retires(monkeypatch)
 
 
 def test_recapture_after_reset_builds_a_fresh_mask(monkeypatch):
-    # reset() lets the same graph be captured again; the earlier cycle's mask is written only by that cycle's replay,
-    # so the new capture must build its own. A graph without a per-cycle release hook does not share at all.
+    # After reset(), the earlier cycle's mask is written only by that cycle's replay.
     build, utils, pins = _pinning_build(monkeypatch)
     monkeypatch.setitem(build.__globals__, "compiled_create_block_mask", lambda *a, **k: _FakeMask())
     built = build.__globals__["_CAPTURE_BUILT_BLOCK_MASKS"]
@@ -1214,9 +1166,7 @@ def test_recapture_after_reset_builds_a_fresh_mask(monkeypatch):
 
 
 def test_cold_capture_masks_are_not_shared_across_capturing_streams(monkeypatch):
-    # Two streams in one capture: a stream forked before the other built the mask has no captured dependency on that
-    # build, so its replay could read the mask before it is written. Each capturing stream builds its own; calls on one
-    # stream still share theirs.
+    # A stream forked before the build has no captured dependency on it, so it builds its own.
     build, utils, pins = _pinning_build(monkeypatch)
     monkeypatch.setitem(build.__globals__, "compiled_create_block_mask", lambda *a, **k: _FakeMask())
     dev = torch.device("cuda", 0)
@@ -1235,8 +1185,6 @@ def test_cold_capture_masks_are_not_shared_across_capturing_streams(monkeypatch)
 
 
 def test_cold_capture_without_a_graph_handle_keeps_nothing(monkeypatch):
-    # torch without CUDAGraph.get_currently_capturing_graph: each call builds its own mask, a graph temporary that
-    # nothing outside the caller keeps alive.
     import gc
     import weakref
     build, utils, pins = _pinning_build(monkeypatch)
@@ -1294,7 +1242,6 @@ def test_capture_takes_the_pinned_mask_over_a_concurrent_build(monkeypatch):
 
 
 def test_block_mask_pin_reads_the_mask_device_stream(monkeypatch):
-    # A capture on cuda:1 while cuda:0 is current must still pin the cuda:1 mask.
     build, utils, pins = _pinning_build(monkeypatch)
     monkeypatch.setitem(build.__globals__, "_MULTI_GPU", True)
     cuda = _FakeCudaDevices(monkeypatch, current = 0)
@@ -1305,8 +1252,6 @@ def test_block_mask_pin_reads_the_mask_device_stream(monkeypatch):
 
 
 def test_compiled_caller_pins_its_captured_mask(monkeypatch):
-    # Under an enclosing torch.compile the cache lookup must still run (and pin) at call time: a raw CUDA graph
-    # capturing the compiled caller replays the mask's buffers after the cache evicted it.
     build, utils, pins = _pinning_build(monkeypatch)
     dev = torch.device("cuda", 0)
     cuda = _FakeCudaDevices(monkeypatch)
@@ -1346,8 +1291,7 @@ def test_recaptured_shape_reuses_its_pinned_mask(monkeypatch):
 
 
 def test_mask_reuse_off_breaks_the_compiled_graph_no_more_than_reuse_on(monkeypatch):
-    # The real builder cannot be traced: create_block_mask(_compile = True) warns, and Dynamo breaks on the warning.
-    # With reuse off it must sit behind the same disabled lookup as reuse on, not be traced into.
+    # create_block_mask(_compile=True) warns, and Dynamo graph-breaks on the warning.
     import warnings
     from torch._dynamo.utils import counters
     build, utils, pins = _pinning_build(monkeypatch)
@@ -1371,13 +1315,12 @@ def test_mask_reuse_off_breaks_the_compiled_graph_no_more_than_reuse_on(monkeypa
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             assert torch.compile(step, backend = "eager")(torch.zeros(2)).tolist() == [1.0, 1.0]
-        # Same graph count and the same break (the disabled lookup), not a break inside the builder.
         graphs[reuse] = (counters["stats"]["unique_graphs"], sorted(counters["graph_break"]))
     assert graphs["0"] == graphs["1"], graphs
 
 
 def _fake_sdpa_gate(monkeypatch, flash_on = {1}):
-    # SDPA's flash gate as torch 2.4 runs it: it inspects the *current* device, not the operands'.
+    # torch 2.4's SDPA flash gate inspects the current device, not the operands'.
     cuda = _FakeCudaDevices(monkeypatch, current = 0)
     flips = []
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: torch.empty(0))
@@ -1389,7 +1332,6 @@ def _fake_sdpa_gate(monkeypatch, flash_on = {1}):
 
 
 def test_sdpa_flash_probe_runs_on_the_query_device(monkeypatch):
-    # cuda:0 (say a T4) current, the query on cuda:1 (an L4): the probe must judge, and cache, cuda:1 itself.
     fs = _fs()
     monkeypatch.setattr(fs, "_FLASH_RUNS_ON", {})
     cuda, _ = _fake_sdpa_gate(monkeypatch, flash_on = {1})
@@ -1400,7 +1342,6 @@ def test_sdpa_flash_probe_runs_on_the_query_device(monkeypatch):
 
 
 def test_sdpa_flash_probe_keeps_the_flash_toggle(monkeypatch):
-    # Flash SDPA on (the default): the probe must not toggle the process-wide flag; off: lifted and restored.
     fs = _fs()
     _, flips = _fake_sdpa_gate(monkeypatch, flash_on = {0})
     monkeypatch.setattr(torch.backends.cuda, "flash_sdp_enabled", lambda: True)
@@ -1410,7 +1351,6 @@ def test_sdpa_flash_probe_keeps_the_flash_toggle(monkeypatch):
 
 
 def test_sdpa_flash_probe_out_of_memory_is_not_cached(monkeypatch):
-    # A transient OOM declines this call only; the next call probes again.
     fs = _fs()
     monkeypatch.setattr(fs, "_FLASH_RUNS_ON", {})
 
@@ -1424,7 +1364,6 @@ def test_sdpa_flash_probe_out_of_memory_is_not_cached(monkeypatch):
 
 
 def test_cached_flash_probe_stays_in_a_fullgraph_compile(monkeypatch):
-    # torch < 2.5: once a device is probed, the gate's cached answer must trace, so fullgraph compiles keep working.
     fs = _fs()
     monkeypatch.setattr(fs, "_FLASH_RUNS_ON", {0: True})
     monkeypatch.setattr(fs, "_sdpa_flash_gate", lambda device: 1 / 0)
@@ -1480,8 +1419,7 @@ def test_mask_built_inside_a_real_capture_is_not_read_before_replay():
 
 
 def test_real_recapture_after_reset_does_not_read_the_earlier_cycle_mask():
-    # A capture that is never replayed (here: reset right away) leaves its cold-built mask unwritten. Captured again,
-    # the graph must build and write its own mask, not read that one.
+    # A capture that is never replayed leaves its cold-built mask unwritten.
     if not _flex_ok():
         pytest.skip("needs FlexAttention")
     from unsloth_zoo.flex_attention import utils
@@ -1512,9 +1450,7 @@ def test_real_recapture_after_reset_does_not_read_the_earlier_cycle_mask():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
 def test_real_capture_on_two_streams_orders_each_mask_after_its_build():
-    # Stream B forks from A before A builds the mask. B must read a mask its own branch wrote, not A's: A's build has
-    # no captured dependency for B, so B's replay could read it before it is written. The builder writes a value that
-    # changes per replay, so a read ahead of the write shows up as the previous replay's value.
+    # The mask value changes per replay, so a read before the write shows the previous value.
     graph_type = torch.cuda.CUDAGraph
     if not (hasattr(graph_type, "get_currently_capturing_graph") and hasattr(graph_type, "register_destroy_callback")):
         pytest.skip("needs torch 2.14 capture lifecycle hooks")
@@ -1560,10 +1496,7 @@ def test_real_capture_on_two_streams_orders_each_mask_after_its_build():
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "transposed"])
 @pytest.mark.parametrize("source_stream", ["default", "side"])
 def test_peer_mask_capture_on_a_real_second_gpu(layout, source_stream):
-    # Regression: a source GPU on its legacy default stream once broke the capture (cudaErrorStreamCaptureImplicit).
-    # Without peer access the capture refuses the mask with the fix instead; with it, a strided mask is a direct
-    # copy kernel the replay repeats. Training branch only: a generation prefill cannot be captured at all
-    # (FlexAttentionCache copies its offset from the host).
+    # A generation prefill cannot be captured: FlexAttentionCache copies its offset from the host.
     training = True
     if not _flex_ok():
         pytest.skip("needs FlexAttention")
@@ -1572,7 +1505,7 @@ def test_peer_mask_capture_on_a_real_second_gpu(layout, source_stream):
     d0, d1 = torch.device("cuda", 0), torch.device("cuda", 1)
     B, S, H, D = 2, 256, 4, 64
     qkv = [torch.randn(B, H, S, D, device = d1, dtype = torch.float16) for _ in range(3)]
-    q, k, v = (t.clone() for t in qkv)   # the graph's inputs; the generation branch pads them in place
+    q, k, v = (t.clone() for t in qkv)
     attn = types.SimpleNamespace(sinks = torch.zeros(H, device = d1, dtype = torch.float32), training = training,
                                  num_key_value_groups = 1, scaling = D ** -0.5, sliding_window = None)
     if layout == "strided":

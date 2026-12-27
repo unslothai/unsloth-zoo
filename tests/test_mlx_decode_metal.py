@@ -2,6 +2,7 @@
 import ast
 import contextlib
 import functools
+import gc
 import importlib
 import inspect
 import json
@@ -10,6 +11,7 @@ import os
 import textwrap
 from contextvars import ContextVar
 from types import FunctionType, SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -260,8 +262,6 @@ def test_overlapping_scopes_keep_the_module_fused_until_the_last_exit():
     finally:
         inner.__exit__(None, None, None)
     assert type(model) is native.Qwen3_5GatedDeltaNet
-    # Count and both class references live in __dict__ since nn.Module.__setattr__ diverts only
-    # mx.array/dict/list/tuple; also assert the mapping so a value landing there cannot leak past exit
     leftover = [key for key in (*model.__dict__, *dict.keys(model))
                 if key.startswith("_unsloth_decode")]
     assert leftover == []
@@ -492,8 +492,7 @@ try:
 except ImportError:  # mlx-vlm < 0.6 layers call mlx-lm's module
     vlm_gated_delta = lm_gated_delta
 
-# The scope leaves a module that packs on its own (mlx-vlm 0.7.8, mlx-lm 0.32) alone, so the route is exercised on one
-# that does not, when one is installed.
+# Exercise the route on a module that does not pack on its own.
 _PACKED_SOURCES = [case for case in [(native, vlm_gated_delta, native.Qwen3_5GatedDeltaNet, native.ArraysCache),
                                      (lm_qwen3_5, lm_gated_delta, lm_qwen3_5.GatedDeltaNet, lm_cache.ArraysCache)]
                    if not hasattr(case[1], "_gated_delta_kernel_packed")]
@@ -2221,8 +2220,7 @@ def _rounds_once(actual, exact, scale):
 
 @_needs_qwen4
 @_needs_stream
-# (8, 64) with lowrank 256 is a whole qmv_fast block for the up projection.
-# norm32 keeps hc_norm.weight in fp32 beside half-precision projections.
+# (8, 64) with lowrank 256 is a whole qmv_fast block.
 @pytest.mark.parametrize("dtype, fold, rows, lowrank, quant, norm32", [
     (mx.bfloat16, False, 3, 160, (4, 32), False), (mx.bfloat16, True, 9, 160, (4, 32), False),
     (mx.float16, False, 9, 160, (4, 32), False), (mx.float16, True, 3, 160, (4, 32), False),
@@ -2399,8 +2397,7 @@ def _logged_decode_kernels(monkeypatch, log, shift = 0):
 def test_qwen4_decode_read_matches_mlx_vlm_bitwise(dtype, bits, group_size, lowrank, combine, monkeypatch):
     mx.random.seed(0)
     module, forward = _qwen4_read(combine, lowrank, bits, group_size, dtype), qwen4._QWEN4_BATCH_INVARIANT_FORWARD
-    # Many one-row reads, then 2-5 row blocks: a spread row rounds differently across qmv and
-    # qmv_fast.
+    # A spread row rounds differently across qmv and qmv_fast.
     widths = [1] * 128 + [n for n in (2, 3, 4, 5) for _ in range(4)] + [32]
     inputs = [_qwen4_rows(rows, dtype) for rows in widths]
     spread = _qwen4_spread_row(*{mx.bfloat16: (1235, dtype, 3), mx.float16: (576, dtype, 1.5)}[dtype])
@@ -3244,8 +3241,7 @@ def test_padded_row_decode_leaves_short_plans_to_the_ragged_kernel(heads, kv_hea
     _equal(out, stock)
 
 
-# Rows sharing a pad attend in one call on MLX's split kernel (GQA past 32) or unfused (other head dims),
-# where a lone row would come out with different bits.
+# A lone row would get different bits on these attention paths.
 @pytest.mark.parametrize("heads, kv_heads, dim", [(80, 2, 128), (66, 2, 128), (16, 2, 192), (16, 2, 160)])
 def test_padded_row_decode_leaves_batch_dependent_attention_native(heads, kv_heads, dim, monkeypatch):
     queries, keys, values, cache = _padded_qkv(heads, kv_heads, dim, [9000, 9000, 700, 9000])
@@ -4832,6 +4828,121 @@ def test_centered_decoder_is_bitwise_on_quantized_16_to_1_attention(monkeypatch)
     assert launched == {"_query_scale", "_scaled_rope"} and len(verified) == 3 * (3 + 1) * verify
     for a, b in zip(actual, expected):
         _equal(a, b)
+
+
+def _joinable_attention(value_bits = 6, **quantization):
+    glimmer, model = _glimmer(heads = 16, kv_heads = 1, head_dim = 128)
+    nn.quantize(model, 64, 4, class_predicate = lambda path, module: isinstance(module, nn.Linear) and (
+        {"group_size": 64, "bits": value_bits} if path.endswith("v_proj") else quantization or True))
+    mx.eval(model.parameters())
+    return model, model.model.layers[1].self_attn
+
+
+@pytest.mark.parametrize("name,key", [("q_proj", "scales"), ("k_proj", "weight"), ("gate_proj", "biases")])
+def test_joined_projections_read_as_their_own_calls_and_join_replaced_arrays_once(name, key, tmp_path):
+    model, layer = _joinable_attention()
+    names, keys = ("q_proj", "k_proj", "gate_proj"), ("weight", "scales", "biases")
+    x = mx.random.normal((1, 5, 320), key = mx.random.key(3)).astype(mx.bfloat16)
+    before = {(n, k): mx.array(np.array(layer[n][k].view(mx.uint8))) for n in names for k in keys}
+    own = {n: layer[n](x) for n in names}
+    mx.eval(before, own)
+    gc.collect()
+    held = mx.get_active_memory()
+    work = decode.first_use_work()
+    products = decode._joined_products(layer, x)
+    mx.eval(products)
+    assert set(products) == set(names) and decode.first_use_work() == work + 1
+    for n in names:   # another stock kernel may serve the wider call, so the last bits can differ
+        assert mx.allclose(products[n], own[n], atol = 0.02, rtol = 0.02).item()
+    stack = sum(layer[n][k].nbytes for n in names for k in keys)
+    del products
+    gc.collect()
+    assert mx.get_active_memory() - held < stack / 4
+    mx.save_safetensors(str(tmp_path / "layer.safetensors"), {f"{n}.{k}": layer[n][k] for n in names for k in keys})
+    saved = mx.load(str(tmp_path / "layer.safetensors"))
+    for (n, k), array in before.items():
+        _equal(layer[n][k], array)
+        _equal(saved[f"{n}.{k}"], array)
+    with patch.object(mx, "concatenate", side_effect = AssertionError("joined twice")):
+        assert set(decode._joined_products(layer, x)) == set(names)
+        assert decode.first_use_work() == work + 1
+        for _ in range(3):
+            layer[name][key] = layer[name][key] + 1
+            assert decode._joined_products(layer, x) == {}
+    for _ in range(2):
+        products = decode._joined_products(layer, x)
+        assert set(products) == set(names) and decode.first_use_work() == work + 2
+        assert mx.allclose(products[name], layer[name](x), atol = 0.02, rtol = 0.02).item()
+
+
+@pytest.mark.parametrize("replace", ["modules", "arrays"])
+def test_joined_stacks_go_with_the_arrays_they_were_built_from(replace):
+    model, layer = _joinable_attention()
+    decode._joined_products(layer, mx.zeros((1, 5, 320), mx.bfloat16))
+    names = ("q_proj", "k_proj", "gate_proj")
+    new = {n: {k: mx.array(np.array(v)) if v.dtype == mx.uint32 else v + 0 for k, v in layer[n].items()} for n in names}
+    mx.eval(new)
+    gc.collect()
+    held, stack = mx.get_active_memory(), sum(v.nbytes for arrays in new.values() for v in arrays.values())
+    for n in names:
+        if replace == "arrays":
+            layer[n].update(new[n])
+        else:
+            layer[n] = nn.Linear(1, 1, bias = False)
+    del new
+    gc.collect()
+    assert held - mx.get_active_memory() > (0.9 if replace == "arrays" else 1.9) * stack
+
+
+def test_projections_that_cannot_share_a_stock_launch_stay_apart(monkeypatch):
+    from mlx_lm.tuner.lora import LoRALinear
+
+    x = mx.random.normal((1, 5, 320), key = mx.random.key(3)).astype(mx.bfloat16)
+    _, layer = _joinable_attention(group_size = 16, bits = 4, mode = "nvfp4")
+    assert decode._joined_products(layer, x) == {}
+    _, layer = _joinable_attention()
+    layer.gate_proj.bias = mx.ones((2048,), mx.bfloat16)
+    assert set(decode._joined_products(layer, x)) == {"q_proj", "k_proj"}
+    joined, layer.k_proj = layer.k_proj, LoRALinear.from_base(layer.k_proj)
+    assert decode._joined_products(layer, x) == {}
+    layer.k_proj = joined
+    assert set(decode._joined_products(layer, x)) == {"q_proj", "k_proj"}
+    routed = layer.gate_proj.__class__ = type("Routed", (nn.QuantizedLinear,), {"__call__": lambda self, x: x})
+    assert decode._joined_products(layer, x) == {}
+    monkeypatch.setattr(decode, "_ONE_ROW_STOCK_CALLS", {routed.__call__})
+    assert set(decode._joined_products(layer, x)) == {"q_proj", "k_proj"}
+
+
+@pytest.mark.parametrize("value_bits", [4, 6])
+def test_only_draft_tree_blocks_join_projections(value_bits, monkeypatch):
+    model, layer = _joinable_attention(value_bits)
+    tokens, calls, products = mx.random.randint(0, 64, (1, 30), key = mx.random.key(4)), [], decode._joined_products
+
+    def run(rows, tree = True):
+        calls.clear()
+        cache = model.make_cache()
+        mx.eval(model(tokens[:, :12], cache = cache).logits)
+        path = mx.arange(rows)
+        block = decode.TreeBlock(path, mx.broadcast_to(path, (rows, rows)), None, None)
+        out = (decode.verify_attention_tree(model, tokens[:, 12:12 + rows], cache, block)[0] if tree else
+               model(tokens[:, 12:12 + rows], cache = cache)).logits
+        mx.eval(out)
+        return out, len(calls)
+
+    monkeypatch.setattr(decode, "_joined_products", lambda layer, x: calls.append(x.shape) or products(layer, x))
+    with decode.inference_scopes(model):
+        joined, launched = run(9)
+        assert launched == 3 and run(17)[1] == run(9, tree = False)[1] == run(1, tree = False)[1] == 0
+        for name in ("q_proj", "k_proj", "gate_proj", *["v_proj"] * (value_bits == 4)):
+            monkeypatch.setattr(decode, "_joined_products", lambda layer, x: {
+                n: mx.roll(y, 1, axis = -1) if n == name else y for n, y in products(layer, x).items()})
+            assert not mx.allclose(joined, run(9)[0], atol = 0.02, rtol = 0.02).item()
+        monkeypatch.setattr(decode, "_joined_products", lambda *_: {})
+        assert mx.allclose(joined, run(9)[0], atol = 0.02, rtol = 0.02).item()
+        monkeypatch.setattr(decode, "_joined_products", products)
+        layer.k_proj = functools.partial(lambda projection, x: projection(x), layer.k_proj)   # MLX keeps it as an attribute
+        assert products(layer, mx.zeros((1, 9, 320), mx.bfloat16)) == {}
+        assert mx.allclose(joined, run(9)[0], atol = 0.02, rtol = 0.02).item()
 
 
 def test_centered_decoder_chains_match_native_in_fp32():

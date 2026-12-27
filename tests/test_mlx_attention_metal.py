@@ -1,24 +1,12 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Quantized-KV attention over a dequantized copy, against the runtime's own path, on real Metal."""
 
 from __future__ import annotations
 
 import functools
+import itertools
 import math
 import sys
 
@@ -27,22 +15,7 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 pytest.importorskip("mlx_lm")
 
-# "Is mlx importable" is not "is this real mlx", and this file needs the second.
-# simulate_mlx_on_torch() installs process-wide and one sibling module calls it
-# while being IMPORTED (test_mlx_arrays_cache_advance.py, which sorts just before
-# this one), so collection alone is enough to make the importorskip above succeed
-# against the shim. These tests then run against a simulation that refuses the
-# operation they are built on:
-#
-#     NotImplementedError: mlx-shim: mx.quantize is not implemented in the
-#     simulation. Use real MLX on a Mac to produce quantized weights.
-#
-# 40 failures, every one of them on a box that simply has no MLX. That is the
-# trap test_mlx_real_detection_is_order_independent.py documents; it guards the
-# find_spec spellings of it, and importorskip is a third spelling that lies the
-# same way. Alone this file skips and passes, which is why it stayed hidden here
-# while failing unsloth's Core job, the one place that runs this suite as a
-# whole directory rather than a curated list.
+# The mlx_simulation shim makes importorskip succeed, so also skip when mlx is simulated.
 from mlx_simulation import mlx_is_simulated  # noqa: E402
 
 if mlx_is_simulated():
@@ -348,13 +321,7 @@ def _assert_fuses_as_mlx_does(D, Dv, HQ, HKV, L, S, mask, dtype=mx.bfloat16):
 @pytest.mark.parametrize("runtime", ["mlx_lm", "mlx_vlm"])
 def test_matches_the_runtime_path_on_both_sides_of_the_threshold(runtime, mask, bits, group_size,
                                                                  last):
-    """mlx-vlm runs batched, as its array masks are; those masks also drop every seventh key.
-
-    Both array masks carry a leading 1: `mlx_vlm<0.6.5` -- which is what `mlx-vlm<=0.7.12` against
-    unsloth's `transformers<=5.5.0` resolves to -- broadcasts a `[B, 1, L, S]` mask against its own
-    5-D grouped scores only when B is 1. A per-row batched mask above the tie is covered by
-    `test_a_batched_mask_the_pinned_runtime_cannot_broadcast` below.
-    """
+    """mlx_vlm<0.6.5 broadcasts a [B, 1, L, S] mask against 5-D grouped scores only when B is 1."""
     unfused = _runtime(runtime)
     B, HQ, HKV, S, D = (2 if runtime == "mlx_vlm" else 1), 32, 8, 640, 128
     cache = _cache(B, HKV, S, D, bits, group_size)
@@ -382,8 +349,7 @@ def test_matches_the_runtime_path_on_both_sides_of_the_threshold(runtime, mask, 
 @pytest.mark.parametrize("lead,fused", [((), True), ((1,), True), ((2,), False), ((2, 1), True), ((1, 32), True),
                                         ((2, 8), False), ((1, 1, 1), False)])
 def test_fused_kernel_refuses_masks_it_would_broadcast_over_other_axes(lead, fused):
-    """mlx reads a mask from the right against [B, HQ, L, S]; a runtime aligning it to its own scores reads a 3-D
-    mask's leading axis as the batch."""
+    """mlx reads a mask from the right; a runtime may read a 3-D mask's leading axis as batch."""
     B, HQ, L, S = 2, 32, 16, 512
     mask = mx.ones((*lead, L, S), mx.bool_)
     assert fused_kernel_exists(_queries(B, HQ, L, 128), *_cache(B, 8, S, 128, 8, group_size=32), 32, mask) is fused
@@ -409,9 +375,7 @@ def test_a_batched_mask_on_a_fusible_wide_head_call_stays_on_the_runtime(monkeyp
 
 @pytest.mark.parametrize("runtime", ["mlx_lm", "mlx_vlm"])
 def test_a_batched_mask_the_pinned_runtime_cannot_broadcast(runtime):
-    """A per-row `[B, 1, L, S]` mask over grouped heads, which above the tie no longer reaches the
-    runtime. `mlx_lm` 0.31.3 and `mlx_vlm` 0.6.4 raise on it (mlx_lm 0.32 broadcasts it); the fused kernel takes it as
-    given, so gate on a float32 reference rather than on their answer."""
+    """mlx_lm 0.31.3 and mlx_vlm 0.6.4 raise on this mask, so gate on a float32 reference."""
     unfused = _runtime(runtime)
     B, HQ, HKV, S, L, D, bits = 2, 32, 8, 640, 256, 128, 4
     cache = _cache(B, HKV, S, D, bits)
@@ -492,8 +456,7 @@ def test_a_fused_call_returns_the_dtype_its_runtime_returns(monkeypatch, runtime
 
 @pytest.mark.parametrize("mask_dtype", [mx.bfloat16, mx.float16, mx.float32])
 def test_an_additive_mask_the_fused_kernel_would_reject_stays_on_the_runtime(mask_dtype):
-    """`scores += mask` widens the runtime's result, where the fused kernel refuses any mask that
-    does not promote to its output. Whichever it is, the caller must get the runtime's answer."""
+    """The fused kernel refuses masks that do not promote to its output dtype."""
     unfused = _runtime("mlx_lm")
     B, HQ, HKV, S, L, D, bits = 1, 32, 8, 256, 128, 128, 4
     cache = _cache(B, HKV, S, D, bits)
@@ -1060,8 +1023,7 @@ def test_installing_the_fused_route_twice_wraps_once(fused_attention):
 
 
 def test_every_model_load_path_installs_the_patch():
-    """Checked as a shape: every model-returning `return` in `from_pretrained` goes through
-    `_finish_load`, since reaching each branch needs repositories this suite lacks."""
+    """Checked by AST since reaching each loader branch needs repositories this suite lacks."""
     import ast
     import inspect
 
@@ -1662,6 +1624,14 @@ def test_qsa_split_attention_wide_rows_match_individual_rows(dim):
         assert mx.array_equal(out[:, :, i], single[:, :, 0]).item()
 
 
+def test_qsa_split_attention_keeps_its_sums_over_a_masked_step():
+    q, k, v = (mx.random.normal(shape, key = mx.random.key(i)).astype(mx.bfloat16)
+               for i, shape in enumerate(((1, 16, 1, 256), (1, 2, 33, 256), (1, 2, 33, 256))))
+    k = mx.concatenate([k[:, :, :32], 4 * k[:, :, 32:]], axis = 2)
+    args = q, k, v, mx.arange(16)[None, None], mx.array([[33]], mx.int32), 256 ** -0.5
+    _assert_rounding_close(split_attention(*args), _fp32_prefill(*args), "masked step")
+
+
 def test_qsa_split_attention_rows_read_their_paths_past_the_prefix():
     past, paths, scale = 4097, [[0], [0, 1], [0, 1, 2], [0, 3]], 256 ** -0.5
     q = mx.random.normal((1, 16, 4, 256), key = mx.random.key(1)).astype(mx.bfloat16)
@@ -1686,6 +1656,73 @@ def test_qsa_split_attention_covers_query_groups_up_to_8(change):
     }.get(change, (1, 16, 2, 256, 4, mx.bfloat16))
     queries, keys = mx.zeros((B, H, 4, D), dtype), mx.zeros((B, KV, 4096, D), dtype)
     assert split_attention_supported(queries, keys, keys, block) == (change in (None, "group", "width"))
+
+
+@pytest.mark.parametrize("dim, kv, gqa", [(64, 2, 1), (128, 2, 4), (256, 2, 8)])
+def test_qsa_split_attention_nax_multi_split_tail_and_fallback(monkeypatch, dim, kv, gqa):
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx import attention, inference, nax
+
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
+    H, L, klen, topk = kv * gqa, 6, 307, 64  # topk % 32 == 0 with 3-token tail block across 2 splits
+    q = mx.random.normal((1, H, L, dim), key = mx.random.key(dim + 1)).astype(mx.bfloat16)
+    k = mx.random.normal((1, kv, klen, dim), key = mx.random.key(dim + 2)).astype(mx.bfloat16)
+    v = mx.random.normal((1, kv, klen, dim), key = mx.random.key(dim + 3)).astype(mx.bfloat16)
+    ends = mx.array([[304, 305, 306, 307, 305, 307]], mx.int32)
+    picks = mx.stack([mx.arange(topk, dtype = mx.int32) + (i % 5) for i in range(L)])[None]
+    want = _fp32_prefill(q, k, v, picks, ends, dim ** -0.5)
+    calls, real_nax = [], attention._nax_split_kernel()
+    assert real_nax is not None
+    has_nax = nax.nax_available()
+    with monkeypatch.context() as patch:
+        def _wrapped_nax(*args, **kwargs):
+            calls.append(dict(kwargs.get("template", ())))
+            return real_nax(*args, **kwargs)
+        patch.setattr(attention, "_nax_split_kernel", lambda: _wrapped_nax)
+        q_unaligned = mx.pad(q.reshape(-1), [(1, 0)])[1:].reshape(q.shape)
+        got = split_attention(q_unaligned, k, v, picks, ends, dim ** -0.5)
+        _assert_rounding_close(got, want, (dim, kv, gqa))
+        assert (len(calls) == 1 and calls[0]["SPLITS"] == 2) if has_nax else not calls
+        # Out-of-range tail positions past kL and masked NaN values (including unselected row 0) must not leak.
+        z_q = mx.zeros((1, H, 1, dim), mx.bfloat16)
+        z_k = mx.zeros((1, kv, 5, dim), mx.bfloat16)
+        z_v = mx.concatenate([mx.zeros((1, kv, 4, dim), mx.bfloat16), mx.ones((1, kv, 1, dim), mx.bfloat16)], axis = 2)
+        calls.clear()
+        out_oob = split_attention(z_q, z_k, z_v, mx.zeros((1, 1, 1), mx.int32), mx.array([[7]], mx.int32), dim ** -0.5)
+        assert mx.allclose(out_oob.astype(mx.float32), mx.array(0.2, mx.float32), atol = 0.01).item()
+        out_past = split_attention(z_q, z_k, z_v, mx.ones((1, 1, 1), mx.int32), mx.array([[8]], mx.int32), dim ** -0.5, rows = mx.zeros((1, 1), mx.int32), past = mx.array([9], mx.int32))
+        assert mx.allclose(out_past.astype(mx.float32), mx.array(1.0, mx.float32), atol = 0.01).item()
+        assert bool(calls) == has_nax
+        calls.clear()
+        if has_nax:
+            nan_row0_v = mx.concatenate([mx.full((1, kv, 4, dim), float("nan"), mx.bfloat16), mx.ones((1, kv, 5, dim), mx.bfloat16)], axis = 2)
+            out_nan = split_attention(z_q, mx.zeros((1, kv, 9, dim), mx.bfloat16), nan_row0_v, mx.ones((1, 1, 1), mx.int32), mx.array([[9]], mx.int32), dim ** -0.5)
+            assert mx.allclose(out_nan.astype(mx.float32), mx.array(1.0, mx.float32), atol = 0.01).item()
+            assert len(calls) == 1
+            calls.clear()
+        with monkeypatch.context() as off:
+            off.setenv("UNSLOTH_MLX_NAX", "0")
+            got_off = split_attention(q_unaligned, k, v, picks, ends, dim ** -0.5)
+            _assert_rounding_close(got_off, want, (dim, "nax_off"))
+            assert not calls
+            if has_nax:
+                _assert_rounding_close(split_attention(q_unaligned, k, v, picks, ends, dim ** -0.5, use_nax = True), want, (dim, "pin_on"))
+                assert len(calls) == 1
+                calls.clear()
+            with monkeypatch.context() as no_hw:
+                no_hw.setattr(nax, "_nax_gpu", lambda: False)
+                _assert_rounding_close(split_attention(q_unaligned, k, v, picks, ends, dim ** -0.5, use_nax = True), want, (dim, "no_hw"))
+                assert not calls
+        got_back = split_attention(q_unaligned, k, v, picks, ends, dim ** -0.5)
+        _assert_rounding_close(got_back, want, (dim, "nax_on"))
+        assert bool(calls) == has_nax
+        calls.clear()
+        sel_off = SimpleNamespace(block_size = 4, split = True, split_nax = False, selected_blocks = picks, query_ends = ends, rows = None, past = None)
+        _assert_rounding_close(inference._qsa_tree_attention(q_unaligned, k, v, dim ** -0.5, sel_off), want, (dim, "pin_off"))
+        assert not calls
+        got_f16 = split_attention(q.astype(mx.float16), k.astype(mx.float16), v.astype(mx.float16), picks, ends, dim ** -0.5)
+        _assert_rounding_close(got_f16, _fp32_prefill(q.astype(mx.float16), k.astype(mx.float16), v.astype(mx.float16), picks, ends, dim ** -0.5), (dim, "f16"))
+        assert not calls
 
 @pytest.mark.parametrize("dtype, heads, kv_heads, dim", [(mx.bfloat16, 16, 2, 256), (mx.bfloat16, 8, 1, 128), (mx.bfloat16, 4, 4, 64)])
 def test_tree_attention_rows_are_their_paths_own_and_near_fp32(dtype, heads, kv_heads, dim):
@@ -2213,6 +2250,90 @@ def _relative_stock(q, k, v, rel, proj, sinks, sliding, extent, padding, offset 
     return mx.fast.scaled_dot_product_attention(q, k, v, scale = q.shape[-1] ** -0.5, mask = mask)
 
 
+def _relative_reference(sliding, extent):
+    return lambda q, k, v, rel, proj, sinks, offset, padding: _relative_stock(q, k, v, rel, proj, sinks, sliding,
+                                                                              extent, padding, offset = offset)
+
+
+_SWEEP_GEOMETRIES = {
+    "a": (128, 64, 64, 48, {}), "b": (130, 70, 0, 40, {}), "c": (64, 0, 0, 16, {}), "d": (192, 128, 32, 24, {}),
+    "e": (150, 90, 64, 48, {"strided": True, "padding": (0, 70, 5)}), "f": (77, 50, 32, 24, {"before": 30}),
+    "g": (200, 100, 0, 48, {"padding": (150, 3)}), "h": (300, 1023, 1024, 1024, {"before": 500}),
+}
+# Builds that compiled wrong on an M5 (NAX) under mlx 0.32.5 and 0.33.0, by (head_dim, d_rel).
+_NAX_WRONG_BUILDS = {(64, 16): "abdf", (64, 24): "acdef", (64, 31): "abcdefgh", (64, 32): "acdefg", (96, 24): "efh",
+                     (96, 31): "abcdefg", (96, 32): "bcefgh", (128, 31): "f", (128, 32): "bf"}
+
+
+def test_relative_probe_refuses_exactly_the_builds_that_differ_from_stock(monkeypatch):
+    pytest.importorskip("mlx_vlm.models.inkling.language")
+    from unsloth_zoo.mlx import attention
+
+    inkling = [(128, 16, geometry, True)
+               for geometry in ((130, 70, 512, 512, {}), (150, 90, 0, 1024, {}), (150, 90, 0, 1024, {"padding": (3, 0)}))]
+    builds = [(D, d_rel, _SWEEP_GEOMETRIES[g], False) for (D, d_rel), gs in _NAX_WRONG_BUILDS.items() for g in gs]
+    misjudged, launch = [], attention.relative_attention
+
+    def probe(route, batch, proj, sliding, extent):
+        seen, reference = [], _relative_reference(sliding, extent)
+        accepted = attention.relative_attention_probe(route, batch, proj, route.head_dim ** -0.5,
+                                                      lambda *args: seen.append(args) or reference(*args))
+        q, k, v, rel, _, sinks = seen[0][:6]
+        mask = q.nbytes // q.shape[3] * k.shape[2]
+        assert attention.relative_attention_probe_bytes(route, batch) == (
+            3 * q.nbytes + k.nbytes + v.nbytes + rel.nbytes + sinks.nbytes + 2 * mask)
+        return accepted
+
+    for D, d_rel, (tokens, history, sliding, extent, options), own in builds + inkling:
+        options = dict(options)
+        before = options.pop("before", 0)
+        route, exact = None, []
+        for more, extra in ((0, 0), (64, 32)):
+            operands = _relative_operands(tokens + more, history + extra, sliding, extent, head_dim = D, d_rel = d_rel,
+                                          **options)
+            q, k, v, rel, proj, sinks, _, _, padding = operands
+            call = attention.relative_attention_route(q, k, v, rel, proj, sinks, sliding, extent, padding)
+            assert route in (None, call)
+            route = call
+            offset = k.shape[2] - 1 - tokens - more - before
+            actual = attention.relative_attention(route, q, k, v, rel, proj, sinks, padding, D ** -0.5, offset)
+            expected = _relative_stock(*operands, offset = offset)
+            exact.append(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
+        accepted = probe(route, q.shape[0], proj, sliding, extent)
+        if accepted != all(exact) or not (accepted or (route.family == "nax" and not own)):
+            misjudged.append((route, accepted, exact))
+    assert not misjudged
+    monkeypatch.setattr(attention, "relative_attention", lambda *args: launch(*args).at[-1, 2, -2, 0].add(1))
+    for D, d_rel, (tokens, history, sliding, extent, options), _ in inkling:
+        q, k, v, rel, proj, sinks, _, _, padding = _relative_operands(tokens, history, sliding, extent, **options)
+        route = attention.relative_attention_route(q, k, v, rel, proj, sinks, sliding, extent, padding)
+        assert probe(route, q.shape[0], proj, sliding, extent) is False
+
+
+def test_relative_probe_reaches_every_key_block_and_tail():
+    from unsloth_zoo.mlx import attention
+
+    for (bq, bk), extent, sliding, align_q, align_k, padded, batch in itertools.product(
+            ((64, 32), (32, 32), (32, 16)), (16, 48, 1024), (0, 64, 1024), (False, True), (False, True), (False, True),
+            (1, 3, 8)):
+        route = attention.RelativeRoute("nax", mx.bfloat16, bq, bk, 128, 16, extent, sliding, align_q, align_k, padded, ())
+        B, heads, kv_heads, rows, keys, offset, padding = attention._relative_probe_geometry(route, batch)
+        band = max(extent, sliding)
+        assert heads % kv_heads == 0 and heads > kv_heads > 1
+        assert rows >= 2 * bq and offset - band + 1 >= bk
+        assert -(-(offset + bq) // bk) * bk + bk <= keys - 1
+        assert offset + rows - 1 >= (keys - 1) // bk * bk
+        assert (rows % bq == 0) == align_q and (keys % bk == 0) == align_k
+        assert align_q or rows % bq % 16 > 8
+        assert align_k or keys % bk > 1
+        assert B > 1
+        if padded:
+            assert len(padding) == B and (B < 8) == (batch < 8)
+            assert any(p % bk and p < offset - band for p in padding) and any(offset < p < offset + rows for p in padding)
+        else:
+            assert padding == ()
+
+
 @pytest.mark.parametrize("tokens,history,sliding,extent,options", [
     (9, 30, 16, 12, {}), (77, 50, 32, 24, {}), (128, 64, 64, 48, {}), (128, 63, 64, 48, {}), (300, 1023, 1024, 1024, {}),
     (200, 100, 0, 48, {"padding": (150, 3), "sink": math.nan}), (200, 100, 64, 48, {"padding": (37, 0), "sink": -math.inf}),
@@ -2221,6 +2342,7 @@ def _relative_stock(q, k, v, rel, proj, sinks, sliding, extent, padding, offset 
     (150, 90, 64, 48, {"strided": True, "head_dim": 64}), (77, 50, 32, 24, {"before": 30}), (128, 64, 64, 48, {"before": 32}),
     (130, 70, 50, 40, {"head_dim": 96, "d_rel": 5, "before": 9}), (200, 100, 0, 48, {"padding": (150, 3), "before": 64}),
     (150, 90, 64, 48, {"strided": True, "head_dim": 64, "before": 20}), (300, 1023, 1024, 1024, {"before": 500}),
+    (130, 70, 512, 512, {}), (150, 90, 0, 1024, {}),
 ])
 def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sliding, extent, options):
     pytest.importorskip("mlx_vlm.models.inkling.language")
@@ -2228,17 +2350,28 @@ def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sli
 
     options = dict(options)
     before = options.pop("before", 0)   # a query tile ending this many rows before the last query
-    operands = _relative_operands(tokens, history, sliding, extent, **options)
-    q, k, v, rel, proj, sinks, sliding, extent, padding = operands
-    offset = k.shape[2] - 1 - tokens - before
-    route = attention.relative_attention_route(q, k, v, rel, proj, sinks, sliding, extent, padding)
-    assert attention._relative_kernel(route.family) is not None, (
-        f"the installed mlx {route.family} attention headers no longer match their pin in _RELATIVE_FAMILIES")
-    actual = attention.relative_attention(route, q, k, v, rel, proj, sinks, padding, q.shape[-1] ** -0.5, offset)
-    expected = _relative_stock(*operands, offset = offset)
-    mx.eval(actual, expected)
-    assert actual.shape == expected.shape and actual.dtype == expected.dtype
-    assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+    route = None
+    for more, extra, earlier in ((0, 0, 0), (64, 32, 0), (0, 0, 7)):
+        if earlier > history - before:
+            continue
+        operands = _relative_operands(tokens + more, history + extra, sliding, extent, **options)
+        q, k, v, rel, proj, sinks, _, _, padding = operands
+        offset = k.shape[2] - 1 - tokens - more - before - earlier
+        call = attention.relative_attention_route(q, k, v, rel, proj, sinks, sliding, extent, padding)
+        if route is None:
+            route = call
+            assert attention._relative_kernel(route.family) is not None, (
+                f"the installed mlx {route.family} attention headers no longer match their pin in _RELATIVE_FAMILIES")
+            if not attention.relative_attention_probe(route, q.shape[0], proj, q.shape[-1] ** -0.5,
+                                                      _relative_reference(sliding, extent)):
+                assert route.family == "nax"
+                return
+        assert call == route
+        actual = attention.relative_attention(route, q, k, v, rel, proj, sinks, padding, q.shape[-1] ** -0.5, offset)
+        expected = _relative_stock(*operands, offset = offset)
+        mx.eval(actual, expected)
+        assert actual.shape == expected.shape and actual.dtype == expected.dtype
+        assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
 
 
 @pytest.mark.parametrize("tokens,options", [
@@ -2294,17 +2427,21 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
             patch.setattr(attention, "relative_attention_route", lambda *args: seen.append(args) or route(*args))
             patch.setattr(inference, "_RELATIVE_PROBE_BYTES", 0)
             run(1, 0, tokens = 40, size = 70)
-            # The probe fits exactly in its output, a copy of each operand and a one-byte-per-element tile.
+            assert list(inference._RELATIVE_VERDICTS.values()) == [False]
+            inference._RELATIVE_VERDICTS.clear()
             q, k, v, rel, proj, sinks, _, _, padding = seen[-1]
-            fits = q.nbytes + sum(a.nbytes for a in (q, k, v, rel, proj, sinks, padding)) + inference._RELATIVE_PROBE_TILE
-            patch.setattr(inference, "_RELATIVE_PROBE_BYTES", fits - 1)
-            run(1, 0, tokens = 40, size = 70)
+            probe = attention.relative_attention_probe_bytes(route(*seen[-1]), q.shape[0])
+            fits = q.nbytes + sum(a.nbytes for a in (q, k, v, rel, proj, sinks, padding)) + inference._RELATIVE_PROBE_TILE + probe
+            for budget in (probe, fits - 1):
+                patch.setattr(inference, "_RELATIVE_PROBE_BYTES", budget)
+                run(1, 0, tokens = 40, size = 70)
+                assert not inference._RELATIVE_VERDICTS
             patch.setattr(inference, "_RELATIVE_PROBE_BYTES", fits)
-            run(1, 1, tokens = 40, size = 70)
+            run(2, 2, tokens = 40, size = 70)
             patch.setattr(case.language, "_ATTENTION_TILE_BYTES", 20 * 2 * 2 * 71 * 2)  # two tiles at their own offsets
             run(0, 2, tokens = 40, size = 70)
         run(0, 1, tokens = 40, size = 70)
-        run(1, 1, tokens = 40, size = 70, padding = None)
+        run(2, 2, tokens = 40, size = 70, padding = None)
         base = nn.Linear(case.inputs()[0].shape[-1], 2)
         base.set_dtype(mx.bfloat16)
         layer.sink_proj = base.train()  # an unadapted submodule that is training
@@ -2315,7 +2452,7 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
         run(1, 0, tokens = 40, size = 70)
         layer.sink_proj = sink
         layer.sliding = 0
-        run(1, 1, tokens = 33, size = 60)
+        run(2, 2, tokens = 33, size = 60)
         run(0, 1, tokens = 33, size = 60)
         with monkeypatch.context() as patch:
             patch.setattr(layer, "modules", None)  # a refused call does not walk the layer
@@ -2324,7 +2461,7 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
             patch.setenv("UNSLOTH_MLX_INKLING2_ATTN", "0")
             run(1, 0, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)  # stock's libraries; device padding
         with mx.config.scoped_update(MLX_METAL_RUNTIME_COMPILE = 0):  # needs the fused library for it still unbuilt
-            run(1, 1, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)
+            run(2, 2, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)
             run(1, 0, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)
         with monkeypatch.context() as patch:
             trace = inference._SCOPED_MOE_TRACE.set(True)
@@ -2367,7 +2504,7 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
             assert not fused and verdicts == known
         # A warm call allocates less than one copy of the sink-extended mask it no longer builds.
         tokens, size = 2048, 2100
-        run(1, 1, tokens = tokens, size = size)
+        run(2, 2, tokens = tokens, size = size)
         x, cache = case.inputs(tokens = tokens, size = size)
         mx.eval(x)
         mx.synchronize()
@@ -2390,7 +2527,11 @@ def test_relative_inference_keeps_stock_after_a_mismatch(banded_case, monkeypatc
     case.install()
     launch, wrong, settled = attention.relative_attention, [not concurrent], inference._settled
     # Only the last request's last row differs, and every row is compared as its own tile.
-    monkeypatch.setattr(attention, "relative_attention", lambda *args: launch(*args).at[-1, :, -1].add(wrong[0]))
+    def mismatch(route, q, *args):
+        out = launch(route, q, *args)
+        return out.at[-1, :, -1].add(1) if wrong[0] and q.shape[2] == 40 else out
+
+    monkeypatch.setattr(attention, "relative_attention", mismatch)
     monkeypatch.setattr(inference, "_RELATIVE_PROBE_TILE", 2 * 128)
 
     def interleaved(verdict):
@@ -2403,13 +2544,37 @@ def test_relative_inference_keeps_stock_after_a_mismatch(banded_case, monkeypatc
 
     monkeypatch.setattr(inference, "_settled", interleaved)
     with inference.proven_banded_attention(layer):
-        for checks in (1 + concurrent, 1):
+        for checks in (2 * (1 + concurrent), 1):
             x, cache = case.inputs(tokens = 40, size = 70)
             case.delegates.clear()
             actual = layer(x, cache = cache)
             assert len(case.delegates) == checks
             assert mx.array_equal(actual.view(mx.uint8), case.stock(layer, x, cache).view(mx.uint8)).item()
     assert list(inference._RELATIVE_VERDICTS.values()) == [False]
+
+
+@pytest.mark.parametrize("banded_case", [128], indirect = True)
+def test_relative_inference_keeps_stock_when_its_class_probe_differs(banded_case, monkeypatch):
+    case = banded_case
+    layer, inference, attention = case.layer, case.inference, case.attention
+    monkeypatch.delenv("UNSLOTH_MLX_INKLING2_ATTN")
+    case.install()
+    launch, lengths = attention.relative_attention, []
+
+    def wrong_on_long_inputs(route, q, k, *args):
+        lengths.append(k.shape[2])
+        out = launch(route, q, k, *args)
+        return out if k.shape[2] == 71 else out.at[-1, 0, -1, 0].add(1)
+
+    monkeypatch.setattr(attention, "relative_attention", wrong_on_long_inputs)
+    with inference.proven_banded_attention(layer):
+        for size in (70, 134):
+            x, cache = case.inputs(tokens = 40, size = size)
+            case.delegates.clear()
+            actual = layer(x, cache = cache)
+            assert mx.array_equal(actual.view(mx.uint8), case.stock(layer, x, cache).view(mx.uint8)).item()
+    assert list(inference._RELATIVE_VERDICTS.values()) == [False]
+    assert len(lengths) == 2 and lengths[0] == 71 and lengths[1] > 71
 
 
 @pytest.mark.parametrize("banded_case", [128], indirect = True)
@@ -2525,6 +2690,18 @@ def split_verify_kernel():
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("D,H,HKV", [(64, 16, 4), (128, 32, 2), (256, 16, 2)])
 def test_split_verify_attention_matches_fp32_and_per_row_window(split_verify_kernel, dtype, D, H, HKV):
+    if D == 128 and dtype == mx.bfloat16:
+        from unittest.mock import patch
+
+        from unsloth_zoo.mlx import attention
+        with patch.object(attention, "split_verify_attention", wraps=split_verify_kernel) as fused:
+            attention.probe_split_tree_attention()
+            attention.probe_wide_split_tree_attention()
+        assert [call.args[0].shape[2] for call in fused.call_args_list] == [8, 8, 16, 16]
+        for wrong in (mx.bfloat16, mx.float16):
+            off = lambda q, *args, **kwargs: split_verify_kernel(q, *args, **kwargs) + (q.dtype == wrong)
+            with patch.object(attention, "split_verify_attention", off), pytest.raises(AssertionError):
+                attention.probe_wide_split_tree_attention()
     split = split_verify_kernel
     scale = D ** -0.5
     cases = ((2, 65, 64, False, False), (4, 67, 64, True, True), (8, 71, 64, False, False),
@@ -2540,6 +2717,41 @@ def test_split_verify_attention_matches_fp32_and_per_row_window(split_verify_ker
         sinks = _split_rn((H,), seed + 3, dtype) if use_sinks else None
         got = split(q, k, v, scale, window_size=W, sinks=sinks)
         _assert_no_worse_than_stock(got, q, k, v, scale, window_size=W, sinks=sinks, rows=(0, T - 1))
+
+
+@pytest.mark.skipif(not nax.nax_available(), reason="needs NAX")
+@pytest.mark.parametrize("B,HKV,T,S", [(1, 2, 16, 2063), (1, 8, 13, 2077), (2, 4, 9, 2049)])
+def test_split_tree_nax_reads_every_masked_key(monkeypatch, B, HKV, T, S):
+    from unsloth_zoo.mlx import attention
+
+    monkeypatch.setitem(attention._SPLIT_TREE_PROBES, ":nax", True)
+    monkeypatch.setattr(attention, "split_verify_attention", lambda *a, **k: pytest.fail("left the NAX kernel"))
+    q, k, v = (_split_rn(shape, S + i, mx.bfloat16) for i, shape in enumerate(((B, 32, T, 128), (B, HKV, S + 40, 128), (B, HKV, S + 40, 128))))
+    k, v = k[:, :, :S], v[:, :, :S]
+    mask = mx.random.uniform(shape=(T, S), key=mx.random.key(T)) < 0.5
+    mask[3], mask[5] = False, mx.arange(S) >= S - 5
+    got = attention.split_tree_attention(q, k, v, 128 ** -0.5, mask).astype(mx.float32)
+    with mx.stream(mx.cpu):
+        want = attention._NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale=128 ** -0.5, mask=mask)
+    kept = mx.array([i for i in range(T) if i != 3])
+    assert mx.allclose(got[:, :, kept], want[:, :, kept], atol=0.002, rtol=0.012).item()
+    assert mx.all(got[:, :, 3] == 0).item()
+
+
+@pytest.mark.parametrize("cell, taken", [
+    ({}, True), ({"T": 7}, False), ({"S": 2047}, False), ({"D": 64}, False), ({"dtype": mx.float16}, False),
+    ({"probe": False}, False), ({"on": False}, False),
+])
+def test_split_tree_attention_takes_nax_only_where_it_was_faster(monkeypatch, cell, taken):
+    from unsloth_zoo.mlx import attention
+
+    c = {"T": 8, "S": 2048, "D": 128, "dtype": mx.bfloat16, "probe": True, "on": True, **cell}
+    monkeypatch.setattr(attention.nax, "nax_available", lambda: c["on"])
+    monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {":nax": c["probe"]})
+    monkeypatch.setattr(attention, "_split_tree_nax", lambda *args: "nax")
+    monkeypatch.setattr(attention, "split_verify_attention", lambda *args, mask: "steel")
+    q, k = mx.zeros((1, 4, c["T"], c["D"]), c["dtype"]), mx.zeros((1, 2, c["S"], c["D"]), c["dtype"])
+    assert attention.split_tree_attention(q, k, k, 1.0, None) == ("nax" if taken else "steel")
 
 
 def test_split_verify_attention_supported_guards(split_verify_env, monkeypatch):

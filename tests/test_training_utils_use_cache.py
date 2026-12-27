@@ -1,12 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-
-"""prepare_model_for_training disables use_cache on every nested config; restore undoes it."""
 
 from __future__ import annotations
 
@@ -46,7 +39,6 @@ def _tiny_llama(**config_overrides):
 
 
 class _ConfigCarrier(nn.Module):
-    """Minimal module so the prepare step can run over an arbitrary config."""
 
     def __init__(self, config):
         super().__init__()
@@ -156,7 +148,6 @@ def test_restore_without_prepare_is_noop():
 
 @requires_none_use_cache
 def test_restore_preserves_falsy_values():
-    # falsy values are never recorded, so restore must not invent True
     model = _tiny_llama(use_cache = None)
     prepare_model_for_training(model, use_gradient_checkpointing = True)
     restore_use_cache(model)
@@ -164,7 +155,6 @@ def test_restore_preserves_falsy_values():
 
 
 def test_disable_restore_cycle_keeps_originals():
-    # for_inference -> for_training -> for_inference round trips.
     model = _tiny_llama(use_cache = True)
     prepare_model_for_training(model, use_gradient_checkpointing = True)
     restore_use_cache(model)
@@ -181,9 +171,6 @@ def test_double_prepare_keeps_first_originals():
     restore_use_cache(model)
     assert model.config.use_cache is True
 
-
-# Configs that never declare use_cache: transformers sub-configs inherit no default, so a forward reading
-# self.config.use_cache raised AttributeError; stepfun-ai/Step-3.7-Flash ships a text config of this shape.
 
 
 class _NoUseCacheConfig(PreTrainedConfig):
@@ -203,12 +190,11 @@ def test_absent_use_cache_is_set_so_forward_can_read_it():
     prepare_model_for_training(
         model, use_gradient_checkpointing = True, use_reentrant = False,
     )
-    # the attribute now exists, so the read returns False instead of raising
     assert config.text_config.use_cache is False
 
 
 def test_restore_removes_an_invented_use_cache_rather_than_inventing_False():
-    """Without _ABSENT, restore writes False back and disables the KV cache on a config the checkpoint never shipped one for."""
+    """Without _ABSENT, restore writes False into a config that never had use_cache."""
     config = _composite_without_use_cache()
     model = _ConfigCarrier(config)
     prepare_model_for_training(
@@ -217,7 +203,6 @@ def test_restore_removes_an_invented_use_cache_rather_than_inventing_False():
     assert config.text_config.use_cache is False
     restore_use_cache(model)
     assert not hasattr(config.text_config, "use_cache")
-    # the sibling that really had one is restored to its own value, not deleted
     assert config.use_cache is True
 
 
@@ -242,8 +227,7 @@ def test_absent_use_cache_survives_a_disable_restore_cycle():
     ],
 )
 def test_absent_marker_survives_copying_the_model(clone):
-    """The absent record must survive deepcopy, which TRL applies to a prepared model for its reference model; an
-    object() sentinel loses identity, so restore would write it, unserializable, into the config."""
+    """TRL deepcopies models; an object() sentinel loses identity and leaks into config."""
     config = _composite_without_use_cache()
     model = _ConfigCarrier(config)
     prepare_model_for_training(
@@ -252,7 +236,6 @@ def test_absent_marker_survives_copying_the_model(clone):
     copied = clone(model)
     restore_use_cache(copied)
     assert not hasattr(copied.config.text_config, "use_cache")
-    # and the config is still serializable, which the sentinel leak broke
     copied.config.text_config.to_json_string()
 
 
@@ -272,10 +255,10 @@ def test_config_first_seen_after_the_first_disable_is_restorable(initial):
     late = _NoUseCacheConfig()
     if initial is not _ABSENT_PARAM:
         late.use_cache = initial
-    model.config.text_config = late      # attached while already prepared
+    model.config.text_config = late
 
     disable_use_cache(model)
-    assert late.use_cache is False       # still disabled for training
+    assert late.use_cache is False
 
     restore_use_cache(model)
     if initial is _ABSENT_PARAM:
@@ -285,7 +268,6 @@ def test_config_first_seen_after_the_first_disable_is_restorable(initial):
 
 
 def test_late_config_does_not_disturb_the_first_baseline():
-    # the config recorded on the first pass keeps its own original value
     model = _tiny_llama(use_cache = True)
     prepare_model_for_training(model, use_gradient_checkpointing = True)
     model.config.text_config = _NoUseCacheConfig()

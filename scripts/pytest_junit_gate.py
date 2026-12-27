@@ -2,9 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Decide CI gates from a pytest --junitxml report: no-skips fails on any skip, one-passed needs a pass; they must not
-be merged; xfail satisfies neither; failures or errors must never pass, nor a missing, empty or inconsistent report;
-exit 0 satisfied, 1 violated or unusable, 2 bad usage."""
+"""Gate CI on pytest JUnit XML (keep no-skips and one-passed separate); exit 0 ok, 1 violated/unusable, 2 usage."""
 
 from __future__ import annotations
 
@@ -18,7 +16,7 @@ POLICIES = ("no-skips", "one-passed")
 
 
 class ReportUnusable(Exception):
-    """The report cannot answer the question. Always fatal, never a pass."""
+    """Always fatal, never a pass."""
 
 
 class Counts:
@@ -43,7 +41,6 @@ class Counts:
 
 
 def read_report(path: Path) -> Counts:
-    """Count outcomes in a pytest --junitxml report, or raise ReportUnusable."""
     if not path.exists():
         raise ReportUnusable(
             f"no report at {path}. The pytest step should have written it with "
@@ -78,7 +75,7 @@ def read_report(path: Path) -> Counts:
     passed = skipped = failed = errored = xfailed = 0
     declared = 0
     for suite in suites:
-        # The suite's tests attribute is checked against the testcase count, since a file that parses can still be a partial or merged report.
+        # A file that parses can still be a partial or merged report, so the counts must agree.
         attribute = suite.get("tests")
         if attribute is None:
             raise ReportUnusable(
@@ -98,8 +95,7 @@ def read_report(path: Path) -> Counts:
             elif case.find("failure") is not None:
                 failed += 1
             elif skip is not None:
-                # An xfail is recorded as a skipped element with type pytest.xfail, but pytest counts it as xfailed, so
-                # it satisfies neither policy and gets its own bucket.
+                # pytest writes an xfail as a skipped element; it satisfies neither policy.
                 if skip.get("type") == "pytest.xfail":
                     xfailed += 1
                 else:
@@ -123,7 +119,6 @@ def read_report(path: Path) -> Counts:
 
 
 def check(counts: Counts, policy: str) -> str | None:
-    """Return the violation for `policy`, or None when the gate is satisfied."""
     if policy not in POLICIES:
         raise ValueError(f"unknown policy {policy!r}; expected one of {POLICIES}")
     if counts.failed or counts.errored:

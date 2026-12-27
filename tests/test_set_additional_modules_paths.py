@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Tests set_additional_modules key walk: each key tries both candidates (model. prefix consumed or
-as is), and numeric segments like a.0.weight, which exec rejects; CPU-only, network-free."""
-
 import pytest
 import torch
 import torch.nn as nn
@@ -48,7 +45,6 @@ def _assign(model, key, value):
     "lm_head.weight",
 ])
 def test_matches_old_exec_placement(key):
-    """The value must land where `exec(f"new_model.{key} = val")` used to put it."""
     value = torch.nn.Parameter(torch.randn(3), requires_grad = False)
 
     reference = _build_model()
@@ -67,7 +63,6 @@ def test_matches_old_exec_placement(key):
 
 
 def test_numeric_index_now_assigned():
-    """`blocks.0.weight` cannot be expressed as an exec assignment."""
     key = "model.visual.blocks.0.weight"
     value = torch.nn.Parameter(torch.randn(8), requires_grad = False)
 
@@ -85,6 +80,5 @@ def test_numeric_index_now_assigned():
     "visual.blocks.x.weight",
 ])
 def test_unresolvable_path_raises(path):
-    """Failures must surface as catchable errors the caller can report, not be swallowed by a bare `except:`."""
     with pytest.raises((AttributeError, IndexError, KeyError, TypeError, ValueError)):
         _set_module_attribute(_build_model(), path, torch.zeros(1))
