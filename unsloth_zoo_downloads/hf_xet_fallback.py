@@ -56,6 +56,7 @@ import logging
 import os
 import stat
 import queue
+import random
 import re
 import signal
 import sys
@@ -583,6 +584,11 @@ def _clear_partials(
                                     or (
                                         rescanned_writers is not None
                                         and _normalized_partial_key(blob) in rescanned_writers
+                                    )
+                                    or (
+                                        sys.platform == "win32"
+                                        and rescanned_writers is None
+                                        and (_windows_pids_using(str(blob)) or set()) - {os.getpid()}
                                     )
                                 )
                             ):
@@ -1297,6 +1303,114 @@ def _child_open_incomplete_blobs(pid: int) -> Optional[set]:
     return open_blobs
 
 
+def _windows_pids_using(path: str) -> Optional[set]:
+    """Pids that hold path open, asked of the file system; unlike a walk over a process's handles this cannot hang.
+    None if it cannot say (FAT, some network shares), an empty set if the file is gone."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error = True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    query = ctypes.WinDLL("ntdll").NtQueryInformationFile
+    query.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.LPVOID, wintypes.ULONG, ctypes.c_int]
+    query.restype = ctypes.c_ulong
+    full = os.path.abspath(path)
+    if not full.startswith("\\\\"):
+        full = "\\\\?\\" + full
+    # FILE_READ_ATTRIBUTES and every share flag: neither a writer nor its final rename is in the way.
+    handle = kernel32.CreateFileW(full, 0x80, 0x7, None, 3, 0, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        return set() if ctypes.get_last_error() in (2, 3) else None
+    try:
+        words = 64
+        while words <= 65536:
+            buf = (ctypes.c_size_t * words)()
+            status_block = (ctypes.c_size_t * 2)()
+            # 47 = FileProcessIdsUsingFileInformation: a count, then that many pids.
+            status = query(handle, status_block, buf, ctypes.sizeof(buf), 47)
+            if status == 0:
+                return {int(pid) for pid in buf[1 : 1 + (buf[0] & 0xFFFFFFFF)]}
+            if status not in (0xC0000004, 0x80000005, 0xC0000023):
+                return None
+            words *= 8
+        return None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _started_by(pid: int, ancestor: int) -> bool:
+    """A venv's python.exe can be a launcher whose child does the work, so a file may be held by a child of the child."""
+    try:
+        import psutil  # type: ignore
+
+        return any(one.pid == ancestor for one in psutil.Process(pid).parents())
+    except Exception:
+        return False
+
+
+def _child_open_repo_partials(
+    pid: int,
+    repo_type: Optional[str],
+    repo_ids: Optional[list],
+    cache_dir: Optional[str] = None,
+    memory: Optional[dict] = None,
+) -> Optional[set]:
+    """_child_open_incomplete_blobs, and where Windows cannot list a child's files, each partial is asked for its users.
+    memory, kept by the caller between polls: a partial that grew while none is named as the child's makes the answer
+    unknown, not empty, or a good download would look like one without a byte."""
+    names = _child_open_incomplete_blobs(pid)
+    if names is not None or sys.platform != "win32":
+        return names
+    held: set = set()
+    others: dict = {}
+    grew = False
+    if memory is not None:
+        memory["not_ours"] = False
+    last_sizes = None if memory is None else memory.setdefault("sizes", {})
+    started = {} if memory is None else memory.setdefault("started", {})
+    try:
+        for one in repo_ids or []:
+            for entry in iter_active_repo_cache_dirs(repo_type, one, cache_dir = cache_dir):
+                blobs_dir = entry / "blobs"
+                if not blobs_dir.is_dir():
+                    continue
+                for blob in blobs_dir.iterdir():
+                    if not blob.name.endswith(INCOMPLETE_SUFFIX):
+                        continue
+                    pids = _windows_pids_using(str(blob))
+                    if pids is None:
+                        return None
+                    if pid in pids:
+                        held.add(blob.name)
+                    others[blob.name] = pids - {pid, os.getpid()}
+                    if last_sizes is not None:
+                        try:
+                            size = blob_bytes_present(blob)
+                        except OSError:
+                            continue
+                        grew = grew or size > last_sizes.get(str(blob), 0)
+                        last_sizes[str(blob)] = size
+        if not held:
+            # Only now: walking the process tree is the slow part.
+            for name, users in others.items():
+                for user in users:
+                    if user not in started:
+                        started[user] = _started_by(user, pid)
+                    if started[user]:
+                        held.add(name)
+    except Exception:
+        return None
+    if grew and not held:
+        if memory is not None:
+            memory["not_ours"] = True
+        return None
+    return held
+
+
 def get_hf_download_state(
     repo_ids: Optional[list[str]] = None,
     *,
@@ -1372,6 +1486,7 @@ def start_watchdog(
     baseline = set(baseline_incomplete_blobs or ())
     connect_clock = (child_pid is not None) if watch_connect is None else bool(watch_connect)
     single_repo_id = repo_ids[0] if repo_ids else ""
+    seen_when_measured: dict = {}
 
     def _partial_bytes(ids) -> int:
         """Bytes sitting in ACTIVE ``*.incomplete`` partials, nothing else."""
@@ -1384,14 +1499,20 @@ def start_watchdog(
         """Only the third tuple item shows a first byte; the first counts pre-download blobs."""
         if watch_new_partials_only:
             sizes = _active_incomplete_blob_sizes(repo_type, single_repo_id, cache_dir)
-            open_names = _child_open_incomplete_blobs(child_pid) if child_pid else None
+            open_names = (
+                _child_open_repo_partials(
+                    child_pid, repo_type, [single_repo_id], cache_dir, seen_when_measured
+                )
+                if child_pid
+                else None
+            )
             if open_names is not None:
                 # Only partials this child holds open; empty means none yet, not a sibling's.
                 owned = {name: n for name, n in sizes.items() if name in open_names}
                 owned_bytes = sum(owned.values())
                 return (owned_bytes, len(owned) > 0, owned_bytes)
             if child_pid:
-                # No psutil or /proc: child's open files unknown; name filtering would forever miss
+                # No psutil, /proc or answer from Windows: child's open files unknown; name filtering would forever miss
                 # resumed baseline partials; use repo-wide measure; siblings may mask stalls.
                 state = get_hf_download_state(
                     [single_repo_id], repo_type = repo_type, cache_dir = cache_dir
@@ -1414,7 +1535,8 @@ def start_watchdog(
         # which would give a slow connect the data deadline; a partial vanishing after bytes flowed means finished
         seen_bytes = bool(state[2]) if state is not None else False
         # Sticky for did-not-resume wording; must not reset when partials momentarily empty.
-        seen_bytes_ever = seen_bytes
+        # Growth that Windows ascribes to others must not turn a lock waiter into a download that has to resume.
+        seen_bytes_ever = seen_bytes and not seen_when_measured.get("not_ours")
         peer_wait_start: Optional[float] = None
         # Hold clock after bytes, as peer_wait_start is cleared; stale partials need a ceiling.
         peer_hold_start: Optional[float] = None
@@ -1489,10 +1611,17 @@ def start_watchdog(
             return False
 
         def _child_exited(pid: Optional[int]) -> bool:
-            """True once the supervised child has exited (False if no pid or no /proc); an exited child is not hung, so no connect trip should fire for it."""
-            if not pid or not os.path.isdir("/proc"):
+            """True once the supervised child has exited (False if unknown); an exited child is not hung, so no connect trip should fire for it."""
+            if not pid:
                 return False
-            return not os.path.isdir(f"/proc/{pid}")
+            if os.path.isdir("/proc"):
+                return not os.path.isdir(f"/proc/{pid}")
+            try:
+                import psutil  # type: ignore
+
+                return not psutil.pid_exists(pid)
+            except Exception:
+                return False
 
         def _peer_hold_ok(now: float) -> bool:
             """May a peer keep holding the clock off? Bounded by PEER_SUPPRESSION_CEILING."""
@@ -1534,7 +1663,7 @@ def start_watchdog(
             # .incomplete the data deadline; last_size and last_change stay repo-wide
             seen_bytes = bool(partial_bytes)
             if seen_bytes:
-                seen_bytes_ever = True
+                seen_bytes_ever = seen_bytes_ever or not seen_when_measured.get("not_ours")
                 peer_wait_start = None      # a byte landed: we are not a lock waiter
 
             elapsed = now - last_change
@@ -1978,6 +2107,48 @@ def _ask_the_hub_again_while_silent() -> None:
         file_download._get_metadata_or_catch_error = _get_metadata_or_catch_error
 
 
+_REF_PAUSES = (0.02, 0.05, 0.1, 0.2, 0.4, 0.8, 1.0)
+
+
+def _share_the_ref_on_windows() -> None:
+    """In the child: files of one repo that start together on an empty cache all replace refs/main, and Windows refuses
+    that while another process has it open. A folder that cannot be written still ends with its error."""
+    if sys.platform != "win32":
+        return
+    try:
+        from huggingface_hub import file_download
+        write = file_download._cache_commit_hash_for_specific_revision
+    except Exception:
+        return
+
+    def _cache_commit_hash_for_specific_revision(storage_folder, revision, commit_hash):
+        ref = Path(storage_folder) / "refs" / revision
+        refused_paths = set()
+        try:
+            for pause in (*_REF_PAUSES, None):
+                try:
+                    return write(storage_folder, revision, commit_hash)
+                except PermissionError as refused:
+                    refused_paths.add(Path(refused.filename or ""))
+                    try:
+                        if ref.read_text() == commit_hash:
+                            return None
+                    except OSError:
+                        pass
+                    if pause is None:
+                        raise
+                time.sleep(pause * random.uniform(0.5, 1.5))
+        finally:
+            for path in refused_paths:
+                if path.parent == ref.parent and path.name.startswith(ref.name + ".") and path.name.endswith(".tmp"):
+                    try:
+                        path.unlink(missing_ok = True)
+                    except OSError:
+                        pass  # a virus scanner can hold it, which is also why the write was refused
+
+    file_download._cache_commit_hash_for_specific_revision = _cache_commit_hash_for_specific_revision
+
+
 def _download_child_entry(
     *,
     kind: str,
@@ -2044,6 +2215,7 @@ def _download_child_entry(
             time.sleep(3600)
 
     _ask_the_hub_again_while_silent()
+    _share_the_ref_on_windows()
     try:
         path = _child_download(kind = kind, params = params, token = token, repo_type = repo_type)
         result_queue.put({"ok": True, "path": path})
@@ -2237,7 +2409,11 @@ def _run_download_attempt(
                     pass
                 # Capture this child's partials before killing it so the HTTP purge is scoped: per-pid open fds first,
                 # then post-baseline partials, else None for the coarser mtime guard
-                owned = _child_open_incomplete_blobs(proc.pid) if proc.pid else None
+                owned = (
+                    _child_open_repo_partials(proc.pid, repo_type, [repo_id], params.get("cache_dir"))
+                    if proc.pid
+                    else None
+                )
                 child_open = set(owned) if owned else set()
                 needs_inference = not owned and baseline_partials is not None
                 if needs_inference:
