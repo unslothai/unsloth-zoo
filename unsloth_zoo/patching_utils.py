@@ -625,15 +625,14 @@ def _swap_height_and_width(module, args, kwargs):
 
 
 def _use_muse_ij_positions(embedder):
-    """Transformers up to 5.27.1 ignores the flag of Muse Glimmer 1.5 and looks positions up as (width, height), as 1.0 does."""
-    if os.environ.get("UNSLOTH_MUSE_IJ_POSITIONS", "1") == "0": return False
-    if _swap_height_and_width in embedder._forward_pre_hooks.values(): return True
+    """Transformers 5.24.0 to 5.27.1 looks positions up as (width, height) for every version; Muse Glimmer 1.5 needs (height, width)."""
+    if os.environ.get("UNSLOTH_MUSE_IJ_POSITIONS", "1") == "0": return
+    if _swap_height_and_width in embedder._forward_pre_hooks.values(): return
     import inspect
     try: source = inspect.getsource(type(embedder).forward)
-    except (OSError, TypeError): return False
-    if "grid_thw[:, [0, 2, 1]]" not in source: return False
-    embedder.register_forward_pre_hook(_swap_height_and_width, with_kwargs = True)
-    return True
+    except (OSError, TypeError): return
+    if "grid_thw[:, [0, 2, 1]]" in source:
+        embedder.register_forward_pre_hook(_swap_height_and_width, with_kwargs = True)
 
 
 def _protect_muse_glimmer_vision(model):
@@ -642,8 +641,9 @@ def _protect_muse_glimmer_vision(model):
     tower = getattr(getattr(model, "model", None), "vision_tower", None)
     embedder = getattr(tower, "patch_embedder", None)
     has_ij = getattr(embedder, "use_ij_pos_encoding", None)
-    if has_ij is None and getattr(getattr(embedder, "config", None), "use_ij_pos_encoding", False):
-        has_ij = _use_muse_ij_positions(embedder)
+    if has_ij is None:
+        has_ij = getattr(getattr(embedder, "config", None), "use_ij_pos_encoding", False)
+        if has_ij: _use_muse_ij_positions(embedder)
     if not has_ij:
         return
     projection = tower.layers[-1].mlp.fc2

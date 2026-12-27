@@ -15,7 +15,6 @@ from transformers import MuseGlimmerConfig  # noqa: E402
 from unsloth_zoo.patching_utils import _protect_muse_glimmer_vision  # noqa: E402
 
 GRID = torch.tensor([[1, 4, 10], [2, 6, 2], [1, 8, 8]])
-NATIVE = hasattr(MuseGlimmerConfig().vision_config, "use_ij_pos_encoding")
 
 
 def _model(ij):
@@ -54,17 +53,21 @@ def test_each_version_gets_its_own_positions(ij, monkeypatch):
     model = _model(ij)
     embedder = model.model.vision_tower.patch_embedder
     before = _positions(embedder)
+    # Transformers 5.15 to 5.23 uses (height, width) for both versions, 5.24 to 5.27 (width, height).
+    mirrored = torch.allclose(before, _sampled(embedder, swap = True), atol = 1e-5, rtol = 0)
     monkeypatch.setenv("UNSLOTH_MUSE_IJ_POSITIONS", "0")
     _protect_muse_glimmer_vision(model)
     assert not embedder._forward_pre_hooks
     monkeypatch.delenv("UNSLOTH_MUSE_IJ_POSITIONS")
     for _ in range(2):
         _protect_muse_glimmer_vision(model)
-    assert len(embedder._forward_pre_hooks) == (bool(ij) and not NATIVE)
+    assert len(embedder._forward_pre_hooks) == (bool(ij) and mirrored)
     grid = GRID.clone()
     after = _positions(embedder, grid)
     assert torch.equal(grid, GRID)
-    torch.testing.assert_close(after, _sampled(embedder, swap = not ij), atol = 1e-5, rtol = 0)
+    # 5.15 samples the table with aligned corners.
+    if ij and hasattr(embedder, "interpolation_mode"):
+        torch.testing.assert_close(after, _sampled(embedder, swap = False), atol = 1e-5, rtol = 0)
     assert torch.equal(after, _positions(embedder, named = True))
     assert torch.equal(after, _positions(copy.deepcopy(embedder)))
     if not ij:
@@ -73,9 +76,16 @@ def test_each_version_gets_its_own_positions(ij, monkeypatch):
     assert torch.equal(after[-64:], before[-64:]) or ij
 
 
-def test_an_embedder_that_changed_is_left_alone(monkeypatch):
-    model = _model(True)
-    embedder = model.model.vision_tower.patch_embedder
-    monkeypatch.setattr(inspect, "getsource", lambda f: "def forward(self): ...")
+@pytest.mark.parametrize("ij", [True, False])
+@pytest.mark.parametrize("source", [None, "def forward(self): ..."])
+def test_fp16_protection_does_not_depend_on_the_position_order(ij, source, monkeypatch):
+    model = _model(ij).half()
+    tower = model.model.vision_tower
+    if source is None:
+        monkeypatch.setenv("UNSLOTH_MUSE_IJ_POSITIONS", "0")
+    else:
+        monkeypatch.setattr(inspect, "getsource", lambda f: source)
     _protect_muse_glimmer_vision(model)
-    assert not embedder._forward_pre_hooks
+    assert not tower.patch_embedder._forward_pre_hooks
+    expected = torch.float32 if ij else torch.float16
+    assert tower.layers[-1].mlp.fc2.weight.dtype == tower.ln_post.weight.dtype == expected
