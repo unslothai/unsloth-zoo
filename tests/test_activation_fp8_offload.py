@@ -197,16 +197,21 @@ def test_offloaded_parameters_never_quantized(G, monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
                     reason = "needs an sm89+ GPU")
-def test_cuda_offloader_fp8(G, monkeypatch):
+@pytest.mark.parametrize("stream_mode", [False, True])
+def test_cuda_offloader_fp8(G, monkeypatch, stream_mode):
     monkeypatch.setenv("UNSLOTH_ACTIVATION_FP8", "1")
     torch.manual_seed(0)
-    layer = torch.nn.Linear(1024, 1024).cuda().bfloat16()
+    layers = [torch.nn.Linear(1024, 1024).cuda().bfloat16() for _ in range(3)]
     x = torch.randn(256, 1024, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
-    off = G.NonReentrantActivationOffloader()
+    # Without the argument the free memory of the card decides.
+    off = G.NonReentrantActivationOffloader(stream_mode = stream_mode)
     with off.hooks():
-        y = ckpt.checkpoint(layer, x, use_reentrant = False)
+        y = x
+        for layer in layers:
+            y = ckpt.checkpoint(layer, y, use_reentrant = False)
     y.float().sum().backward()
-    assert off.stats["fp8"] == 1
+    # Streaming keeps the last activation on the card.
+    assert off.stats["fp8"] == (2 if stream_mode else 3)
     assert torch.isfinite(x.grad).all()
     big = torch.randn(1 << 20, device = "cuda", dtype = torch.bfloat16)
     big[5], big[77], big[300] = float("inf"), float("-inf"), float("nan")
