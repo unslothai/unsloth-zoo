@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""torch's CPU kernel sums a LayerNorm's weight and bias gradients in bfloat16, which stops growing."""
-
 import pytest
 import torch
 import torch.nn.functional as F
@@ -14,7 +12,6 @@ BF16, F32, F64 = torch.bfloat16, torch.float32, torch.float64
 
 
 class Nemotron(torch.nn.LayerNorm):
-    """Nemotron stores its weight minus 1, so F.layer_norm gets a computed tensor."""
 
     def forward(self, input):
         return F.layer_norm(input, self.normalized_shape, self.weight + 1, self.bias, self.eps)
@@ -33,7 +30,6 @@ def stock(monkeypatch):
 
 def _run(dtype, weight_dtype = None, cls = torch.nn.LayerNorm, bias = True, shape = (2, ROWS // 2, WIDTH),
          norm = WIDTH):
-    """Output, then the gradients of input, weight and bias. Part of each row's gradient is common to all rows."""
     g = torch.Generator().manual_seed(0)
     x = torch.randn(shape, generator = g)
     grad = (torch.randn(shape, generator = g) + x + 1).to(BF16)
@@ -101,7 +97,7 @@ def test_other_uses_keep_torchs_function(stock):
     (torch.nn.LayerNorm, (WIDTH,), torch.ones(8, WIDTH, dtype = BF16)),
 ])
 def test_functional_and_torchscript_stay_torchs_own(stock, kind, shape, x):
-    functions = F.embedding, F.layer_norm  # torchao's tensors look these up
+    functions = F.embedding, F.layer_norm
     ops.sum_embedding_gradients_in_float32()
     ops.sum_layer_norm_gradients_in_float32()
     assert (F.embedding, F.layer_norm) == functions

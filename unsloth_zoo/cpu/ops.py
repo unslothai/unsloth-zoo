@@ -297,7 +297,6 @@ def _replace(name, patch):
 
 
 def sum_embedding_gradients_in_float32():
-    """Patches torch.embedding, which scaled embeddings (Gemma) and direct callers of F.embedding go through as well."""
     original = torch.embedding
     if hasattr(original, "_unsloth_float32_sum"):
         return
@@ -332,14 +331,13 @@ class _Float32SummedLayerNorm(torch.autograd.Function):
         weight_grad = bias_grad = None
         width = math.prod(ctx.shape)
         grad, input = grad.reshape(-1, width), input.reshape(-1, width)
-        # Tensor.sum adds up in float32 and rounds once.
         if need_bias:
             bias_grad = grad.sum(0).view(ctx.shape).to(bias.dtype)
         if need_weight:
             weight_grad, rows = 0, max(1, 2**22 // width)
             for g, x in zip(grad.split(rows), input.split(rows)):
                 # Normalized again: the saved mean and rstd are rounded.
-                normalized = torch.native_layer_norm(x, (width,), None, None, ctx.eps)[0]
+                normalized =torch.native_layer_norm(x, (width,), None, None, ctx.eps)[0]
                 weight_grad = weight_grad + normalized.mul_(g).sum(0).float()
             weight_grad = weight_grad.view(ctx.shape).to(weight.dtype)
         return input_grad, None, weight_grad, bias_grad, None
@@ -354,7 +352,6 @@ def sum_layer_norm_gradients_in_float32():
     @functools.wraps(original)
     def layer_norm(input, normalized_shape, weight = None, bias = None, eps = 1e-5, cudnn_enable = True):
         params = [p for p in (weight, bias) if p is not None]
-        # Exact types, checked first: a DTensor, a fake tensor or an FX proxy keeps torch's own function.
         if type(input) is not torch.Tensor or any(type(p) not in (torch.nn.Parameter, torch.Tensor) for p in params) \
                 or input.device.type != "cpu" or input.dtype not in (torch.bfloat16, torch.float16) \
                 or not any(p.requires_grad for p in params) or not torch.is_grad_enabled() \
