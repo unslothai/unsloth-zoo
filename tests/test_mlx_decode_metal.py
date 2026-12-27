@@ -5042,7 +5042,7 @@ def test_prepared_heads_match_native(heads, kv_heads, dim, dtype):
         keys = mx.random.split(mx.random.key(rows), 2)
         shape = (batch, rows, (heads + kv_heads) * dim)
         q, k = mx.split((mx.random.normal(shape, key = keys[0]) * mx.exp(2 * mx.random.normal(shape, key = keys[1]))).astype(dtype), [heads * dim], axis = -1)
-        spaced =lambda a: mx.stack([a, -a], axis = -1).reshape(batch, rows, -1)[..., ::2]
+        spaced = lambda a: mx.stack([a, -a], axis = -1).reshape(batch, rows, -1)[..., ::2]
         flat = lambda a: mx.broadcast_to(a[..., :1], a.shape)
         for layer, (q, k) in itertools.product((turned, straight), ((q, k), (spaced(q), flat(k)), (flat(q), spaced(k)))):
             queries, native = ((layer.qk_norm(a.reshape(batch, rows, -1, dim))) for a in (q, k))

@@ -6515,7 +6515,7 @@ _CENTERED_JOIN = """
 
 
 def _transformable(fused, separate):
-    """`fused`, a Metal kernel's two outputs, with the vjp, jvp and vmap of `separate`, which computes the same ones."""
+    """Use the separate operations for differentiation and vectorization."""
     routed = mx.custom_function(fused)
 
     @routed.vjp
@@ -6552,7 +6552,6 @@ def _centered_join_plan(shape, dtype, post_eps, next_eps):
 
 
 def _centered_join(residual, x, post_weight, next_weight, post_eps, next_eps):
-    """`h = residual + centered norm(x)` and `h`'s own centered norm, in one launch; the native chain's bits."""
     return _centered_join_plan(x.shape, x.dtype, post_eps, next_eps)(residual, x, post_weight, next_weight)
 
 
@@ -6599,7 +6598,6 @@ def _centered_joins(residual, x, *weights):
 
 def _routed_norm(x, weight, eps):
     normed, _CENTERED_NATIVE.normed = getattr(_CENTERED_NATIVE, "normed", None), None
-    # Taken only for the array, weight and epsilon it was made with.
     if normed is not None and normed[0] is x and normed[2] is weight and normed[3] == eps:
         return normed[1]
     return _centered_norm(x, weight, eps)
@@ -6848,7 +6846,6 @@ _PREPARED_HEADS = """
 
 @functools.cache
 def _prepared_heads_kernel():
-    # A joined product's queries and keys are views of it, read in place.
     return mx.fast.metal_kernel(
         name = "unsloth_prepared_heads", input_names = ["q", "k", "eps", "factor", "position", "rope_scale", "frequencies"],
         output_names = ["queries", "keys"], source = _PREPARED_HEADS, ensure_row_contiguous = False)
@@ -6872,7 +6869,6 @@ def _prepared_heads_plan(batch, rows, heads, kv_heads, dim, dtype, eps, factor, 
 
 
 def _prepared_heads(layer, queries, keys, rope, offset, positions = None):
-    """`_gated_prologue` of the normed heads of (batch, length, heads * dim) products, in one launch; the native chain's bits."""
     batch, rows, _ = queries.shape
     if rope is None:
         rotation = [_epsilon(0.0).reshape(1)] * 3
