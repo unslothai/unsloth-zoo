@@ -251,8 +251,9 @@ def _flex_or_none(module, query, key, attention_mask, scaling):
         probe_flex_backward(_failure_key(query), deepseek_v4_flex_attention, args)
         return deepseek_v4_flex_attention(*args)
     except Exception as error:
+        from unsloth_zoo.block_swap_layer_major import compile_refused
         # Capture is already invalid and the shape class is not at fault: raise, don't latch.
-        if query.is_cuda and torch.cuda.is_current_stream_capturing():
+        if compile_refused(error) or (query.is_cuda and torch.cuda.is_current_stream_capturing()):
             raise
         _FAILED[_failure_key(query)] = repr(error)[:500]
         logger.warning(f"Unsloth: DeepSeek-V4 flex attention failed, using eager attention: {error}")

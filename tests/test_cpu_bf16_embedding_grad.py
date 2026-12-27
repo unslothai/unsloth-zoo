@@ -24,9 +24,7 @@ class Scaled(torch.nn.Embedding):
 
 @pytest.fixture
 def stock(monkeypatch):
-    original = getattr(F.embedding, "__wrapped__", F.embedding)
-    monkeypatch.setattr(F, "embedding", original)
-    return original
+    monkeypatch.setattr(torch, "embedding", getattr(torch.embedding, "__wrapped__", torch.embedding))
 
 
 @pytest.fixture
@@ -62,12 +60,13 @@ def test_repeated_tokens_keep_their_whole_gradient(stock, cls, padding_idx):
     assert got.dtype == torch.bfloat16 and torch.equal(got, want.to(torch.bfloat16))
 
 
-def test_output_and_other_uses_are_unchanged(stock, patched):
+def test_output_and_other_uses_are_unchanged(patched):
     module, ids = _embedding(), torch.arange(10)
-    once = F.embedding
+    once = torch.embedding
     ops.sum_embedding_gradients_in_float32()
-    assert F.embedding is once
-    assert torch.equal(module(ids), stock(ids, module.weight)) and torch.equal(module(input = ids), module(ids))
+    assert torch.embedding is once
+    assert torch.equal(module(ids), once.__wrapped__(module.weight, ids))
+    assert torch.equal(module(input = ids), module(ids))
     module(torch.zeros((1, 0), dtype = torch.long)).sum().backward()
     assert not module.weight.grad.any()
     buffer = io.BytesIO()

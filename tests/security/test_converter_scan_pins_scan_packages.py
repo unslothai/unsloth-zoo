@@ -19,7 +19,7 @@ from scripts import scan_packages as canonical  # noqa: E402
 
 
 def _load_converter_scan():
-    """Load by path: importing unsloth_zoo.converter_scan runs device detection."""
+    """Load by path: a package import runs device detection."""
     path = REPO_ROOT / "unsloth_zoo" / "converter_scan.py"
     spec = importlib.util.spec_from_file_location("converter_scan_under_test_pin", path)
     module = importlib.util.module_from_spec(spec)

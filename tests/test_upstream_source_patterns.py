@@ -29,7 +29,6 @@ def _skip_if_transformers_5x(reason: str) -> None:
 
 
 def _zoo_site(symbol: str) -> str:
-    """Resolved at runtime because hand-typed line numbers go stale."""
     import pathlib
 
     import unsloth_zoo.compiler as _compiler
@@ -882,7 +881,6 @@ def test_compiler_gemma3n_softcapping_divide_multiply_pins():
 
 
 def test_compiler_gemma4_flat_logits_flat_labels_pins():
-    """The rewriter is forward-looking for transformers >= 4.58."""
     pytest.importorskip("transformers")
     g4 = None
     for candidate in (
@@ -1330,7 +1328,6 @@ def test_compiler_softmax_higher_precision_finder_regex():
 
 
 def test_compiler_sqrt_mean_higher_precision_finder_regex():
-    """higher_precision_sqrt_mean is currently dormant on modern models."""
     pytest.importorskip("transformers")
     import importlib
     pattern = re.compile(
