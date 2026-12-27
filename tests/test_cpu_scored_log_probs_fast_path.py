@@ -55,6 +55,26 @@ def test_bf16_head_limits_fp32_scratch_without_shrinking_projection(monkeypatch,
             torch.testing.assert_close(a, b, rtol = tol, atol = tol)
 
 
+@pytest.mark.parametrize("training", [True, False])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_compiled_scoring_of_several_chunks_matches_eager(dtype, training):
+    gen = torch.Generator().manual_seed(0)
+    h, w = (torch.randn(rows, 8, generator = gen).to(dtype) for rows in (100, 5003))
+    targets = torch.randint(0, 5003, (100,), generator = gen)
+    outputs = ("mean_logits", "is_top1") + (("entropy",) if training else ())
+
+    def score(h):
+        return ops.cpu_chunked_log_probs(h, w, None, targets, 0.7, None, 20.0, 0.5, outputs, rows = 32)
+
+    def run(function):
+        x = h.clone().requires_grad_(training)
+        result = [value for value in function(x) if value is not None]
+        return result + ([torch.autograd.grad(result[0].sum(), x)[0]] if training else [])
+
+    for a, b in zip(run(torch.compile(score, backend = "aot_eager")), run(score)):
+        assert torch.equal(a, b)
+
+
 def _reference(hidden, weight, bias, targets, temperature, softcap, scale, dtype):
     # Same rounding of the logits to the head dtype, then float64.
     logits = (hidden.to(dtype) @ weight.to(dtype).t()).double()
