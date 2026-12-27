@@ -3972,6 +3972,25 @@ def get_torch_storage_id_new(x):
 pass
 
 
+def _prepare_shard_merge(*, model, **kwargs):
+    # The base shards supply frozen weights: only trained biases are read from this state dict.
+    scope = nullcontext()
+    configs = getattr(model, "peft_config", None)
+    if isinstance(configs, dict) and configs and os.environ.get("UNSLOTH_DEFER_SWAPPED_MERGE", "1") != "0":
+        from .block_swap import _adapter_save_keeps_no_frozen_weight, deferred_swapped_state_dict, offload_active
+        if offload_active() and all(
+            _adapter_save_keeps_no_frozen_weight(model, None, name)
+            and not getattr(config, "lora_bias", False)
+            for name, config in configs.items()
+        ) and not any(
+            # A meta stand-in misprices a wrapper's inner storage or a local shard.
+            is_traceable_wrapper_subclass(p) or hasattr(p, "_local_tensor") for p in model.parameters()
+        ):
+            scope = deferred_swapped_state_dict()
+    with scope:
+        return prepare_saving(model = model, **kwargs)
+
+
 def prepare_saving(
     model,
     save_directory,
@@ -6491,7 +6510,7 @@ def merge_and_overwrite_lora(
             lora_weights, state_dict, save_size, free,
             temp_file, save_directory, new_use_temp_file,
             low_disk_space_usage, max_shard_size_in_bytes,
-        ) = prepare_saving(
+        ) = _prepare_shard_merge(
             model = model,
             save_directory = save_directory,
             push_to_hub = push_to_hub,
