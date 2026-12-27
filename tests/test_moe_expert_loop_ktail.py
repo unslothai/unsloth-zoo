@@ -151,6 +151,27 @@ def test_traced_loops(padded, widths):
     _check(seen.behind, padded, widths, len(ENDS), w.grad, want)
 
 
+@pytest.mark.parametrize("dtypes", [(torch.float32, torch.float32), (torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16)])
+@pytest.mark.parametrize("path", ["loop", "traced", "backward"])
+def test_backward_inside_autocast(padded, monkeypatch, path, dtypes):
+    monkeypatch.setattr(mu, "_grouped_mm_supported_on", lambda device: False)
+    x, w, grad, offsets, want = _case(24, 20)
+    x, grad = x.to(dtypes[0]), grad.to(dtypes[1])
+    if path == "backward":
+        x, w = x.requires_grad_(), w.to(dtypes[0]).requires_grad_()
+        out = mu._manual_grouped_mm_eager(x, w, offsets)
+    with torch.autocast("cpu", dtype = torch.bfloat16), _RowSums(24, 20) as seen:
+        if path == "backward":
+            dw, = torch.autograd.grad(out, w, grad.to(out.dtype), create_graph = True)
+        else:
+            dw = (mu._grouped_mm_fp16_wgrad_eager if path == "loop" else mu._grouped_wgrad_traced)(x, grad, offsets)
+    assert len(seen.behind) == (len(ENDS) if path == "traced" else 3)
+    if padded:
+        assert min(min(pair) for pair in seen.behind) >= kt._SPARE, seen.behind
+    assert dw.dtype == dtypes[0]
+    torch.testing.assert_close(dw.double(), want, rtol = 0.03, atol = 0.05)
+
+
 _GUARDED = """
 import torch
 from unsloth_zoo.temporary_patches import moe_utils as mu
