@@ -16022,9 +16022,13 @@ def _build_exact_verify_class(base, name, *cache_key):
                 wide, hidden = input_ids.shape[1], _tree_head_rows(hidden, args[1])
                 if (rows := hidden.shape[1]) < wide:
                     input_ids = input_ids[:, :rows]
-                    held = _VERIFY_STATE.tree_head[2]   # one slice for every layer, so what they derive from it is one too
-                    args = tuple(held.setdefault(id(a), (a, a[..., :rows]))[1] if isinstance(a, mx.array) and a.shape[-1] == wide
-                                 else a for a in args)
+                    held = _VERIFY_STATE.tree_head[2]
+                    args = list(args)
+                    for i, a in enumerate(args):
+                        if isinstance(a, mx.array) and a.shape[-1] == wide:
+                            if (key := id(a)) not in held:
+                                held[key] = a, a[..., :rows]
+                            args[i] = held[key][1]
                     if (taps := getattr(_VERIFY_STATE, "layer_taps", None)) is not None:
                         taps.hidden[:] = [h if h is None or h.shape[1] != wide else h[:, :rows] for h in taps.hidden]
             return (inner_layer or base._layer)(self, layer, hidden, input_ids, *args)
