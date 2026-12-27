@@ -24429,7 +24429,6 @@ def _banded_call_sites(original, code):
 
 
 class _BandedProof(NamedTuple):
-    # Holds either the non-deferred proof inputs, or a deferred single-row mask recipe (proven or not) for join.
     offset: int
     rel: mx.array
     proj: mx.array
@@ -24478,7 +24477,6 @@ def _traced_arrays(*arrays):
 
 
 def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
-    """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
     arrays = (q, k, v)
     for operand in (kwargs["mask"], kwargs.get("sinks")):
         if isinstance(operand, mx.array):
@@ -24642,7 +24640,7 @@ def _banded_clipped_rel_hooks(cls, language, owns):
     except (OSError, TypeError, SyntaxError):
         return ()
 
-    # Object identity alone does not exclude an instance override that writes to r in place.
+    # Class identity alone misses an instance override that writes to r in place.
     @functools.wraps(orig_call)
     def call_route(self, /, *args, **kwargs):
         if (owns(self) and not any(name in vars(self) for name in _BANDED_HOOK_NAMES)
@@ -24713,9 +24711,7 @@ def _banded_attention_route(cls, language, producer):
                 and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0")
 
     def produce(native, packed, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
-        # A query before the last key has that key in its future; at the last key, key zero is beyond the band, or its
-        # dist=0 self-key cannot be -inf when `rel` came from bounded clipping and `proj[:, 0]` is bounded.
-        # Single-row as scope, not soundness: multi-row would route onto the fused kernel, verified on served shapes.
+        # Proven if the last query precedes the last key, key zero is beyond the band, or (T=1, bounded clipped rel) dist=0 is not -inf.
         rel_bound = getattr(_BANDED_REL_STATE, "bound", None)
         matched = (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
                    and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
@@ -24732,7 +24728,7 @@ def _banded_attention_route(cls, language, producer):
                        or (rel.shape[1] == 1 and rel_bound is not None
                            and not _traced_arrays(rel, proj, shape_ref)
                            and _bounded_proj_col0(proj, rel.shape[3], extent, rel_bound))))
-        # Defer T=1 mask creation to join; packed caches skip join and pass mask straight to SDPA.
+        # Defer T=1 masks to join; packed caches skip join and take the eager path.
         if (matched and not packed and rel.shape[1] == 1 and 0 < rel.shape[0] and 0 < rel.shape[2]
                 and 0 < rel.shape[3] <= attention._BANDED_MASK_T1_MAX_D_REL
                 and size < 2**31 - 1 and (left_padding is None or left_padding.dtype == mx.int32)):
