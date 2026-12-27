@@ -1010,6 +1010,7 @@ pass
 
 
 _IMAGE_FILE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif", ".heic")
+_WINDOWS = os.name == "nt"
 
 
 def _is_plain_text(value):
@@ -1022,7 +1023,12 @@ def _is_plain_text(value):
         return False
     if value.startswith("data:image/"):
         return False
-    if value.startswith(("http://", "https://")):
+    remote = value.startswith(("http://", "https://"))
+    if not remote and _WINDOWS:
+        # os.path.isfile would open the share and log in to it over SMB.
+        from .vision_utils import _is_network_share
+        remote = _is_network_share(value)
+    if remote:
         # A URL followed by words is a prompt, unless it names an image file.
         return len(value.split()) > 1 and not any(suffix in value.lower() for suffix in _IMAGE_FILE_SUFFIXES)
     # An image-suffixed name without spaces stays an image, so a typo still gets the loader's error.

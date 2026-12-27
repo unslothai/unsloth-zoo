@@ -105,6 +105,22 @@ def test_prompt_that_opens_with_a_link_is_text(text):
     assert processor([text], return_tensors = "pt") == _as_text([text])
 
 
+def test_windows_network_share_is_never_probed(monkeypatch):
+    from unsloth_zoo import tokenizer_utils, vision_utils
+    monkeypatch.setattr(tokenizer_utils, "_WINDOWS", True)
+    monkeypatch.setattr(vision_utils, "_WINDOWS", True)
+    probed, isfile = [], tokenizer_utils.os.path.isfile
+    monkeypatch.setattr(tokenizer_utils.os.path, "isfile", lambda path: probed.append(path) or isfile(path))
+    processor = patch_processor_call(_ImagesFirst())
+    for share in ("//host/share/notes.txt", r"\\host\share\my cat.png"):
+        assert processor(share, return_tensors = "pt") == _as_images(share)
+    comment = "// Write a function that adds two numbers."
+    assert processor(comment, return_tensors = "pt") == _as_text(comment)
+    assert not [path for path in probed if str(path).startswith(("//", "\\\\"))]
+    assert processor(PROMPT, return_tensors = "pt") == _as_text(PROMPT)
+    assert PROMPT in probed
+
+
 def test_plain_text_moves_only_without_text():
     processor = patch_processor_call(_ImagesFirst())
     assert processor(["not an image"], "hello", return_tensors = "pt")["images"] == ["not an image"]
