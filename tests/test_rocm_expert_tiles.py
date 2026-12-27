@@ -70,7 +70,7 @@ def test_radeon_8060s_has_the_gguf_tiles_only(card):
         if tile is None and other is not None:
             assert (t, d) == (T.Q3_K, BACKWARD) and rows <= 16 or (t, d) in {(T.Q8_0, FORWARD), (T.Q2_0, FORWARD), (T.IQ4_XS, FORWARD)} and rows > 32
             continue
-        if t == T.MXFP4:  # unpacked in fp32: Triton's kernels read bf16 numbers below 2^-126 as zero there
+        if t == T.MXFP4:
             assert tile[4] in (1, 3) and other[4] in (2, 4) and tile[4] == other[4] - 1
             tile, other = tile[:4] + tile[5:], other[:4] + other[5:]
         assert tile == other

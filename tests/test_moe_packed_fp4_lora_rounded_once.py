@@ -497,7 +497,7 @@ def test_radeon_adds_the_lora_afterwards_where_the_kernel_was_slower(monkeypatch
 
     gpu, cpu = torch.device("cuda", 0), torch.device("cpu")
     monkeypatch.setattr(ops, "is_rocm_torch", lambda *a: True)
-    monkeypatch.setattr(ops, "_grouped_tile", lambda *a: None)  # a size without a measured tile
+    monkeypatch.setattr(ops, "_grouped_tile", lambda *a: None)
     monkeypatch.setattr(ops, "_rocm_card", lambda index: "gfx1201")
     assert not ops._rocm_adds_after(gpu, T.Q4_K, 500, True) and not ops._rocm_adds_after(gpu, T.Q4_K, 500, False)
     assert not ops._rocm_adds_after(gpu, T.MXFP4, 40, True) and ops._rocm_adds_after(gpu, T.MXFP4, 40, False)

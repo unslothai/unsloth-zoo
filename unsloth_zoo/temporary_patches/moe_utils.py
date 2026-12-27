@@ -2356,8 +2356,6 @@ def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
 
 @_assume_constant_result
 def _rocm_joins_lora(index, gguf = False):
-    """Measured on an RX 9060 XT (gfx1200) and a Radeon AI PRO R9700, the same chip as RX 9070 (gfx1201); GGUF also on a Radeon
-    8060S (gfx1151)."""
     arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
     return arch.split(":")[0].strip().lower() in (("gfx1151", "gfx1200", "gfx1201") if gguf else ("gfx1200", "gfx1201"))
 
