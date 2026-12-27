@@ -1731,6 +1731,8 @@ def swapped_weights_resident(module):
     held = []
     try:
         for sw, b in _swapped_blocks_of(module.parameters()):
+            if getattr(sw, "_experts", None) is not None:
+                sw.unlift()   # a generate left scratch in the stacks: only its routed experts are current
             was = b.resident
             sw._fetch(b, steal = True)
             b.wait()
@@ -3864,6 +3866,8 @@ class BlockSwap:
                      if prefix + name in state_dict and (slots := _slots_of(b.index, p)) is not None]
             if not found:
                 return
+            if getattr(self, "_experts", None) is not None:
+                self.unlift()   # its cache holds the old experts
             host = b.host if (b.disk is None and not b.compressed() and len(b.host) == len(b.params)) else None
             stored = None
             for key, p, slots in found:
@@ -3927,8 +3931,12 @@ class BlockSwap:
         return hook
 
     @_opaque
-    def enter(self, idx):
-        """Make layer `idx` resident for code that bypasses the forward hooks (fast decode)."""
+    def enter(self, idx, hidden_states = None):
+        """Make layer `idx` resident; with `hidden_states`, only the routed experts need to be."""
+        if self._experts is not None and hidden_states is not None:
+            if idx in self.pos:
+                self._experts.enter(self.pos[idx], hidden_states)
+            return
         if self._experts is not None:
             # A decode loop of its own may run the experts past their module: it gets whole layers from here on.
             self._experts_declined = True
@@ -3949,7 +3957,9 @@ class BlockSwap:
     @_opaque
     def leave(self, idx):
         i = -1 if self.lifted else self.pos.get(idx, -1)
-        if 0 <= i < len(self.blocks):
+        if self._experts is not None and i >= 0:
+            self._leave(i, None, None)
+        elif 0 <= i < len(self.blocks):
             self._release(self.blocks[i])
             if i == len(self.blocks) - 1:
                 self._arm(forward = True)

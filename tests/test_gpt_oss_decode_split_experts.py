@@ -26,7 +26,7 @@ _LOOP = textwrap.dedent('''
             setattr(FA, name, None)
     from unsloth_zoo.temporary_patches import gpt_oss as G
     G.patch_GptOssModel()
-    split, calls = sys.argv[1] == "split", {"kernels": 0, "block": 0}
+    split, calls = sys.argv[1] == "split", {"kernels": 0, "block": 0, "entered": 0}
     def count(name):
         real = getattr(G, name)
         def kernel(mlp, *a, **k):
@@ -51,9 +51,11 @@ _LOOP = textwrap.dedent('''
     if sys.argv[1] == "offload":
         class Swap:   # offloaded layers whose routed experts a hook of the experts module copies in
             _experts = object()
-            def enter(self, i):
-                raise AssertionError("whole layers were asked for")
-            leave = enter
+            def enter(self, i, hidden_states = None):
+                assert hidden_states is not None, "whole layers were asked for"
+                calls["entered"] += 1
+            def leave(self, i):
+                pass
         model.model.layers._unsloth_block_swap = Swap()
     ids = torch.randint(1, 128, (2, 7), generator = torch.Generator().manual_seed(1))
     with torch.no_grad():
@@ -87,4 +89,5 @@ def test_split_experts_decode_through_the_block(tmp_path):
 def test_offloaded_experts_decode_through_the_block(tmp_path):
     whole, offload = _run(tmp_path, "whole"), _run(tmp_path, "offload")
     assert offload["kernels"] == 0 and offload["block"] == 10, offload
+    assert offload["entered"] == 10, offload
     assert whole["tokens"] == offload["tokens"]
