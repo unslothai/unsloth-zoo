@@ -51,6 +51,7 @@ def test_needs_k_major_only_in_rocm_auto(monkeypatch):
                                      (64, 2048, 2048), (64, 1024, 2048), (4, 40, 48)])
 def test_rocm_layout_gate(monkeypatch, E, K, N):
     _rocm(monkeypatch, True)
+    monkeypatch.setenv("UNSLOTH_ROCM_WIDE_LORA", "0")     # on an R9700 the smallest size counts as a LoRA product
     assert not MU._triton_grouped_mm_layout_declines(DEV, _k_major(E, K, N))
     assert MU._triton_grouped_mm_layout_declines(DEV, _n_major(E, K, N))
     # The backward dX operand of a K-major forward weight is N-major, and the other way round.
