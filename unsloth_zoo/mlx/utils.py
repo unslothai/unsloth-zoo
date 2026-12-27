@@ -18729,20 +18729,15 @@ def _merged_save_cast_dtype(config):
 def _cast_merged_model_to_config_dtype(model, config):
     """Cast before quantizing, as mlx_lm.convert does, so float32 scales and norms do not reach a 4-bit file."""
     from mlx.utils import tree_map_with_path
+    from .loader import _cast_dtype
 
     dtype = _merged_save_cast_dtype(config)
     if dtype is None:
         return model
-    cast_predicate = getattr(model, "cast_predicate", None)
-
-    def _set_dtype(key, value):
-        if cast_predicate is not None and not cast_predicate(key):
-            return value
-        if mx.issubdtype(value.dtype, mx.floating) and value.dtype != dtype:
-            return value.astype(dtype)
-        return value
-
-    model.update(tree_map_with_path(_set_dtype, model.parameters()))
+    cast_dtype = _cast_dtype(model, dtype)
+    model.update(tree_map_with_path(
+        lambda k, v: v if v.dtype == cast_dtype(k, v) else v.astype(cast_dtype(k, v)), model.parameters(),
+    ))
     return model
 
 

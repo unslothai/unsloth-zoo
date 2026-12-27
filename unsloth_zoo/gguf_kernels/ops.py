@@ -1120,6 +1120,55 @@ def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
     return rows_per_expert > _ROCM_ADDEND_ROWS.get(ggml_type, (0, 0))[0 if trans_b else 1]
 
 
+_SM75_CHECKED = set()
+_SM75_FAILED = set()
+
+
+def _sm75_check(device, ggml_type, block_bytes, trans_b, launch):
+    from .reference import dequantize_reference
+
+    g = torch.Generator("cpu").manual_seed(123)
+    p = torch.randint(256, (3, 64, block_bytes), generator = g, dtype = torch.uint8, device = "cpu")
+    if ggml_type == T.Q6_K:
+        p[..., 209] = 0x10
+    else:
+        p[..., 1] = 0x18
+        p[..., 3] = 0x24
+    w = dequantize_reference(p, ggml_type, (3, 64, 256), torch.float16).float()
+    if trans_b:
+        w = w.transpose(1, 2)
+    x = torch.randn(70, w.shape[1], device = "cpu", generator = g).half()
+    want = torch.cat((x[:5].float() @ w[0], x[5:].float() @ w[2]))
+    out = torch.empty_like(want, device = device, dtype = torch.float16)
+    counts = torch.tensor([5, 0, 65], device = device, dtype = torch.int32)
+    if not launch(x.to(device), p.to(device), out, counts, trans_b, block_bytes):
+        return False
+    return bool((out.cpu().float() - want).abs().max() <= 0.002 * want.abs().max())
+
+
+def _sm75_packed(x, packed, ggml_type, out, counts, trans_b):
+    key = (x.device.index, ggml_type, trans_b)
+    if key in _SM75_FAILED or not _env_on("UNSLOTH_GGUF_SM75"):
+        return False
+    try:
+        from unsloth_zoo.temporary_patches import moe_grouped_sm75 as sm
+        if not sm.sm75_on(x.device.index):
+            return False
+        block_bytes = GGML_BLOCK[ggml_type][1]
+        if key not in _SM75_CHECKED:
+            if not _sm75_check(x.device, ggml_type, block_bytes, trans_b, sm.sm75_gguf_mm):
+                raise RuntimeError("the packed sm75 product failed its self-check")
+            _SM75_CHECKED.add(key)
+        return sm.sm75_gguf_mm(x.contiguous(), packed, out, counts, trans_b, block_bytes)
+    except Exception as err:
+        if not _launch_ok(err):
+            raise
+        import warnings
+        _SM75_FAILED.add(key)
+        warnings.warn(f"Unsloth: sm75 packed experts failed ({type(err).__name__}: {err}), using decoded weights.")
+        return False
+
+
 def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     """addend: a tensor of the product's shape and dtype, added to it before the result is rounded."""
     E, N, K = shape
@@ -1153,6 +1202,12 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     fused = _fused_ok(x, ggml_type) and x.dtype != torch.float32
     if fused and _fma_dot(x.device):
         fused = _no_host_sync(x.device)
+        # On Turing tl.dot lowers to FMA. Read the GGUF blocks in the tensor-core kernel instead.
+        if (not fused and addend is None and x.dtype == torch.float16 and ggml_type in (T.Q4_K, T.Q5_K, T.Q6_K)
+                and E >= 64 and M <= 64 * E and 0 < N <= 8192 and 0 < K <= 8192 and N % 8 == 0
+                and x.data_ptr() % 16 == 0 and packed.data_ptr() % 8 == 0
+                and _sm75_packed(x, packed, ggml_type, out, counts, trans_b)):
+            return out
     elif fused and not _no_host_sync(x.device):
         cap = _grouped_row_cap(x.device, ggml_type)
         device_cap = _device_chunk_row_cap(x.device, ggml_type, trans_b)

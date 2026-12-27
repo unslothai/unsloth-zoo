@@ -3346,6 +3346,30 @@ def test_a_speculative_calls_decode_steps_run_as_plain_decode_steps(qwen4, monke
             assert seen and not any(seen), verified.shape
 
 
+@pytest.mark.parametrize("target, exact", [("qwen_4bit", True), ("qwen4", True), ("inkling2", False)])
+def test_a_speculative_calls_batched_steps_split_products_only_where_verify_rows_are_exact(target, exact, request, monkeypatch):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference
+    monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising = False)
+    model, ids = request.getfixturevalue(target)[:2]
+    model, multiply, rows = getattr(model, "language_model", model), mx.quantized_matmul, []
+    prompts, model._rope_deltas = [make_prompt_cache(model) for _ in range(3)], None   # an earlier test's batch can leave its own
+    for i, cache in enumerate(prompts):
+        mx.eval(model(mx.array([ids[0][i : 20 + i]]), cache = cache).logits)
+    tokens, batch = mx.array([[5], [9], [14]]), lambda: [type(entries[0]).merge(list(entries)) for entries in zip(*prompts)]
+    monkeypatch.setattr(mx, "quantized_matmul", lambda x, *args, **kwargs: (x.shape[:2] == (3, 1) and rows.append(3)) or multiply(x, *args, **kwargs))
+    with inference.inference_scopes(model, ("batch",)):
+        plain = model(tokens, cache = batch()).logits
+    whole = bool(rows)   # Qwen4's products run on kernels of its own
+    rows.clear()
+    with inference.inference_scopes(model, ("batch", "speculative")):
+        logits = model(tokens, cache = batch()).logits
+        assert bool(rows) == (whole and not exact)
+        assert any("_unsloth_singleton_scopes" in vars(module) for module in model.modules()) == exact
+        alone = [model(tokens[i : i + 1], cache = cache).logits for i, cache in enumerate(prompts)]
+    assert _bits(logits, mx.concatenate(alone) if exact else plain)
+
+
 @pytest.mark.parametrize("flag, prompt, batch", [("0", 40, False), ("0", 1200, False), ("1", 1200, False), ("low", 1200, False),
                                                  ("0", 2100, False), ("0", 2100, True), ("mid", 2100, False)])
 def test_a_qwen4_verify_block_attends_and_projects_as_its_decode_steps(qwen4, flag, prompt, batch, monkeypatch):
@@ -4309,6 +4333,37 @@ def test_glimmer_round_attends_each_requests_own_keys(dtype, lengths, pieces, ro
             txn.commit(keeps)
             histories = [tokens + ids[:keep] for tokens, ids, keep in zip(histories, block.tolist(), keeps)]
         seen.clear()
+
+
+@pytest.mark.parametrize("dtype, prompt, width, passes, split", [
+    (mx.bfloat16, 260, 16, [16], [16]), (mx.float16, 260, 11, [11], [11]), (mx.bfloat16, 23, 16, [16], []),
+    (mx.bfloat16, 260, 18, [8, 8, 2], []), (mx.float32, 260, 11, [8, 3], []),
+])
+def test_glimmer_round_of_one_request_reads_a_wide_block_in_one_pass(dtype, prompt, width, passes, split, monkeypatch):
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import inference, speculative as S
+
+    if not inference.attention.split_tree_attention_ready(16):
+        pytest.skip(reason="Needs the split kernel at 16 rows")
+    lm, seen = _glimmer_round_model(monkeypatch, dtype, heads = (32, 2, 128)), []
+    engine = S.SpeculativeEngine(lm, _rounds_only())
+    engine.add(row := _glimmer_round_row(lm, 0, prompt))
+    history, call, launched, kernel = list(row.prompt), type(lm).__call__, [], inference.attention.split_verify_attention
+    monkeypatch.setattr(inference.attention, "split_verify_attention", lambda q, *args, **kwargs: launched.append(q.shape[2]) or kernel(q, *args, **kwargs))
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", inference.attention.fused_sdpa_over(mx.fast.scaled_dot_product_attention))
+    monkeypatch.setattr(type(lm), "__call__", lambda self, ids, *args, **kwargs: seen.append(ids.shape[1]) or call(self, ids, *args, **kwargs))
+    for keep in (3, width):
+        block = mx.random.randint(1, 100, (1, width), key = mx.random.key(keep))
+        with inference.fused_centered_decoder(lm):
+            logits, _, txn = engine._verify(block)
+        assert seen == passes and launched == split
+        history += block[0].tolist()
+        want = lm(mx.array([history])).logits[0, -width:]
+        assert mx.allclose(logits[0], want, atol = 2e-5 if dtype == mx.float32 else 0.02).item()
+        txn.commit([keep])
+        history = history[: len(history) - width + keep]
+        seen.clear()
+        launched.clear()
 
 
 @pytest.mark.parametrize("change", ["lose", "gain"])
@@ -7168,6 +7223,7 @@ def test_fast_verify_takes_the_argument_then_the_env_and_the_outermost_scope_dec
         assert not _lanes_held(model) and inference._fast_verify_held(model)
         with generation_mode(model, call = speculative):
             assert _lanes_held(model)
+    monkeypatch.setattr(inference, "_verifies_row_exact", lambda modules: True)
     other = nn.Module()
     other.proj = nn.QuantizedLinear(512, 512, bias = False, group_size = 64, bits = 4)
     other.eval()
