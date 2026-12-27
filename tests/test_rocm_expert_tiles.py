@@ -297,7 +297,7 @@ def test_product_and_gradient_take_the_same_side(monkeypatch, ggml_type, rows):
         launches.clear()
         y = ops.gguf_grouped_mm(x, packed, ggml_type, (E, N, K), counts)
         y.backward(torch.ones_like(y))
-        assert launches == [(FORWARD, on), (BACKWARD, on)]
+        assert list(dict.fromkeys(launches)) == [(FORWARD, on), (BACKWARD, on)]  # the general rule tries a smaller tile where one does not fit
         seen[on] = y.detach().float(), x.grad.float()
     for a, b in zip(seen[True], seen[False]):
         assert (a - b).norm() < 0.01 * b.norm()

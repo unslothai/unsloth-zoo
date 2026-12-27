@@ -1156,7 +1156,6 @@ def _available(device, dtype, tiles):
 
 
 _PACKED_FORMATS = {"nvfp4": 0, "mxfp8": 1}
-_ROCM_MXFP8_AFTER = True  # MXFP8 on Radeon: the LoRA inside the kernel was up to a third slower than adding it afterwards
 
 
 def _pick_packed_config(M, E, transpose_b):
@@ -1205,8 +1204,6 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
         out = torch.empty((M, N), dtype = x.dtype, device = x.device)
     if M == 0:
         return out
-    if addend is not None and f == 1 and _ROCM_MXFP8_AFTER and is_rocm_torch(torch) and _rocm_config(x.device, fmt, M, E, transpose_b)[0] is None:
-        return packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b, multiply, out, config).add_(addend)
     if addend is not None:
         addend = _addend_for(addend, (M, N))
     if f == 0:
