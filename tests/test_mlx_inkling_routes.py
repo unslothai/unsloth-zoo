@@ -54,7 +54,8 @@ def test_combine_checks_each_metal_address_space(monkeypatch, fusion, k, width):
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
-def test_verify_checks_tied_expert_order(monkeypatch, fusion, corrupt):
+@pytest.mark.parametrize("grouped", [True, "runs"])
+def test_verify_checks_tied_expert_order(monkeypatch, fusion, corrupt, grouped):
     indices = mx.array([[[3, 1], [2, 1]]], dtype = mx.uint32)
     stock = indices, mx.ones(indices.shape)
     expected = tuple(mx.array(v, dtype = mx.uint32) for v in (
@@ -62,12 +63,34 @@ def test_verify_checks_tied_expert_order(monkeypatch, fusion, corrupt):
     ))
     order = mx.array([3, 1, 2, 0], dtype = mx.uint32) if corrupt else expected[-1]
     candidate = (*stock, *expected[:-1], order)
+    if grouped == "runs":
+        runs = mx.array([0x02000001, 0x01020002, 0x01030003, 0, 3], dtype = mx.uint32)
+        expected = (*expected, runs)
+        candidate = (*candidate, runs)
     monkeypatch.setattr(fusion, "_ROUTE_TOPK_VERDICTS", {})
     monkeypatch.setattr(fusion, "_route_topk_launch", lambda key: lambda *args: candidate)
     args = (lambda *args: stock, mx.ones((1, 2, 4)), mx.ones((32, 4)), mx.zeros(32), 2, 8.0)
-    first = fusion._route_topk(*args, grouped = True)
-    assert len(first) == 6
+    first = fusion._route_topk(*args, grouped = grouped)
+    assert len(first) == len(candidate)
     for actual, want in zip(first[2:], expected):
         assert mx.array_equal(actual, want).item()
     assert list(fusion._ROUTE_TOPK_VERDICTS.values()) == [not corrupt]
-    assert fusion._route_topk(*args, grouped = True) is (None if corrupt else candidate)
+    assert fusion._route_topk(*args, grouped = grouped) is (None if corrupt else candidate)
+
+
+@pytest.mark.parametrize("rows,k", [(4, 1), (7, 1), (8, 8)])
+def test_verify_run_layout(fusion, rows, k):
+    _, indices, grouping = fusion._verify_experts_probe_inputs(32, rows, k, 64)
+    experts, source, identity, order, runs = (a.tolist() for a in grouping)
+    flat = indices.reshape(-1).tolist()
+    assert order == sorted(range(rows * k), key = flat.__getitem__)
+    assert source == [i // k for i in order]
+    assert identity == list(range(rows * k))
+    assert experts == sorted(flat)
+    unique = sorted(set(flat), key = lambda e: (-flat.count(e), e))
+    assert runs[-1] == len(unique)
+    for word, expert in zip(runs, unique):
+        assert (word & 65535, (word >> 16) & 255, word >> 24) == (
+            expert, experts.index(expert), flat.count(expert)
+        )
+    assert not any(runs[len(unique):-1])
