@@ -446,7 +446,6 @@ def test_4096_forward_and_backward_on_the_card():
     said = {}
     for fast in ("0", "1"):
         env = {**os.environ, gt.ENV_FAST: fast, "PYTHONPATH": str(ROOT)}
-        gt.without_our_tables(env)
         out = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True, timeout = 300)
         said[fast] = json.loads(out.stdout.rsplit("SAID ", 1)[1]) if "SAID " in out.stdout else pytest.fail(out.stderr[-2000:])
     assert all(forward and backward for case in said.values() for forward, backward in case.values())
