@@ -67,7 +67,6 @@ from .utils import (
 
 CLIPPED_LOSS_TYPES = ("grpo", "bnpo", "dr_grpo", "dapo", "luspo")
 GRPO_LOSS_TYPES = (*CLIPPED_LOSS_TYPES, "cispo", "sapo", "vespo", "reinforce")
-# Normalized like dapo: by the generation's completion tokens.
 TOKEN_NORMALIZED_LOSS_TYPES = ("dapo", "cispo", "vespo")
 CLIP_METRICS = ("clip_ratio/low_mean", "clip_ratio/high_mean", "clip_ratio/region_mean")
 _FP32_MIN = -3.4028234663852886e38
@@ -84,8 +83,7 @@ def clamp(values, low, high):
 
 
 def vespo_gamma_weights(advantages, log_ratio, mask, objective, importance=None):
-    """TRL's get_gamma_weights: phi(w) = exp(lambda + k log w - lambda w) of each row's ratio w = prod_t pi/pi_old,
-    times the rollout importance weights when given, k and lambda by the advantage's sign; no gradient."""
+    """TRL's get_gamma_weights per row, times the rollout importance weights when given; no gradient."""
     lower = math.log(1e-8)
     log_w = (mx.clip(log_ratio, -20.0, 20.0) * mask).sum(-1, keepdims=True)
     if importance is not None:
@@ -102,10 +100,7 @@ def vespo_gamma_weights(advantages, log_ratio, mask, objective, importance=None)
 def rollout_mismatch_sums(
     old, sampling, mask, weights, clip_min=None, clip_max=None, logps=True, entropies=None, buckets=None, scored=None,
 ):
-    """CUDA Unsloth's grpo_rollout_mismatch_stats and grpo_rollout_bucket_stats (of buckets, else old and sampling) as
-    float32 sums without the max / min fields, then 1; chi2 is centred (expm1) and the weights' second moment kept raw
-    and about 1, for float32. logps=False takes a log ratio and zeros (no ppl fields); scored narrows the bucket and
-    entropy tokens. Exponents stop at 80, so float32 sums of thousands stay finite (CUDA's 670 is float64's)."""
+    """CUDA Unsloth's grpo_rollout_mismatch_stats as float32 sums. Exponents stop at 80, so sums of thousands stay finite (CUDA's 670 is float64's)."""
     zero, keep = _scalar(0.0), (mask > 0) & ~mx.isnan(old - sampling)
     maskd = keep.astype(mx.float32)
     log_ratio = mx.clip(mx.where(keep, old - sampling, zero), -670.0, 670.0)
@@ -153,8 +148,7 @@ def rollout_mismatch_sums(
 
 
 def rollout_ratio_sums(old, sampling, mask, weights, by_row=False):
-    """TRL's sampling_logp_difference mean and max and importance_sampling_ratio min, mean and max of one micro-step, as
-    CUDA Unsloth averages them over micro-steps, then 1; by_row takes one ratio per completion."""
+    """TRL's sampling_logp_difference and importance_sampling_ratio stats of one micro-step, as CUDA Unsloth averages them."""
     keep, zero, tokens = mask > 0, _scalar(0.0), mx.maximum(mask.sum(), _scalar(1.0))
     gap = mx.abs(old - sampling)
     gap = mx.where(keep & ~mx.isnan(gap), gap, zero)
@@ -169,8 +163,7 @@ def rollout_ratio_sums(old, sampling, mask, weights, by_row=False):
 
 
 def rollout_extremes(old, sampling, mask, weights, logps=True):
-    """grpo_rollout_mismatch_stats' fields that pool by max: k3, the weight and its negative, a row's mean log-prob gap
-    (without logps, -inf) and its negative; -inf where no token is scored."""
+    """grpo_rollout_mismatch_stats' fields that pool by max: k3, the weight and its negative, the row log-prob gap and its negative."""
     keep, none = (mask > 0) & ~mx.isnan(old - sampling), _scalar(-math.inf)
     log_ratio = mx.clip(mx.where(keep, old - sampling, _scalar(0.0)), -670.0, 670.0)
     w = mx.broadcast_to(weights, mask.shape)
@@ -196,8 +189,6 @@ def rollout_ratio_metrics(sums):
 
 
 def rollout_mismatch_metrics(sums, extremes):
-    """CUDA Unsloth's grpo_rollout_mismatch_metrics and grpo_rollout_bucket_metrics from pooled sums and rollout_extremes;
-    none when no micro-step had inputs."""
     s = [float(x) for x in sums]
     n, k1, k3, w1, w2, c2, rejected, rows, rejected_rows = s[:9]
     if s[34] <= 0:
@@ -210,7 +201,7 @@ def rollout_mismatch_metrics(sums, extremes):
         "sampling/rollout_kl_k3/max": float(extremes[0]),
     }
     if n > 0:
-        # The second moment nearer the weights; pooled float32 sums still blur a spread under ~1e-3 of the mean.
+        # c2 (about 1) near the weights' mean, else the raw second moment: float32 sums blur a spread under ~1e-3.
         mean = w1 / n
         variance = c2 / n - (mean - 1) ** 2 if mean > 0.5 else w2 / n - mean * mean
         metrics.update({
@@ -243,9 +234,7 @@ def rollout_mismatch_metrics(sums, extremes):
 
 
 def importance_weights(log_ratio, mask, mode, low, high):
-    """CUDA Unsloth's rollout importance weights: per-token log ratios summed (sequence) or averaged (geometric) over
-    the mask, exp bounded to exp(+-20), then clipped (*_truncate) or zeroed (*_mask) outside [low, high]; no gradient."""
-    # torch.nan_to_num as CUDA Unsloth: masked NaNs to 0, infinities to float32's limits so opposite ones cancel.
+    # As torch.nan_to_num on CUDA: infinities go to float32's limits, so opposite ones cancel.
     log_w = mx.clip(log_ratio * mask, -3.4028234663852886e38, 3.4028234663852886e38)
     log_w = mx.where(mx.isnan(log_w), _scalar(0.0), log_w)
     if not mode.startswith("token"):
@@ -264,13 +253,12 @@ SCORE_CENTERING_SUMS = 5
 
 
 def score_centering_correction(train_head, sampler_head, head_mask, weight, eps=1e-6):
-    """CUDA Unsloth's score centering (arXiv 2609.20807) per token: sum_H sg[q w(p / q) - alpha p] log p with
-    alpha = rho w(1 / rho), rho = (1 - q(H)) / (1 - p(H)), weight mapping log ratios to IS weights; and its sums."""
+    """CUDA Unsloth's score centering (arXiv 2609.20807), per token: sum_H sg[q w(p / q) - alpha p] log p."""
     zero = _scalar(0.0)
-    head_mask = head_mask & mx.isfinite(train_head)  # a masked vocabulary entry (-inf logit) is no head member
+    head_mask = head_mask & mx.isfinite(train_head)
     train = mx.where(head_mask, train_head, zero)
     p = mx.where(head_mask, mx.exp(mx.stop_gradient(train)), zero)
-    # A non-finite sampler entry has no sampler mass and adds no q w; its trainer mass stays, as CUDA's.
+    # A non-finite sampler entry has no sampler mass; its trainer mass stays, as CUDA's.
     q_valid = head_mask & mx.isfinite(sampler_head)
     sampler = mx.where(q_valid, sampler_head, zero)
     q = mx.where(q_valid, mx.exp(sampler), zero)
@@ -290,7 +278,6 @@ def score_centering_sums(correction, q_mass, p_mass, head_mask, mask):
 
 
 def score_centering_metrics(sums):
-    """CUDA Unsloth's score_centering/* metrics from pooled score_centering_sums."""
     tokens, matched, correction, q_mass, p_mass = (float(x) for x in sums)
     return {
         "score_centering/matched_token_frac": matched / max(tokens, 1.0),
@@ -301,9 +288,7 @@ def score_centering_metrics(sums):
 
 
 def policy_term(objective, new, coef_1, log_ratio, advantages, mask, reinforce_weight=None, importance=None):
-    """Per-token policy loss of objective.loss_type; coef_1 is the (token or sequence) importance weight, log_ratio
-    its per-token log, advantages [rows, 1]; importance holds the rollout importance weights, which VESPO reads in its
-    gamma weights, REINFORCE as its weight, and the others multiply."""
+    """Per-token policy loss of objective.loss_type; importance is the rollout IS weight: VESPO reads it, REINFORCE weights by it, others multiply."""
     loss_type = objective.loss_type
     if importance is not None and loss_type not in ("vespo", "reinforce"):
         return policy_term(objective, new, coef_1, log_ratio, advantages, mask) * importance
@@ -329,8 +314,7 @@ def policy_term(objective, new, coef_1, log_ratio, advantages, mask, reinforce_w
 
 
 def sampler_kl(objective, new, sampler, mask):
-    """StableReinforce's per-token KL(sampler || policy) on the sampled tokens, k1 or k3; sampler None is the policy
-    itself (on-policy), and tokens the sampler left unscored (NaN) or the mask drops add nothing."""
+    """StableReinforce's per-token KL(sampler || policy), k1 or k3; sampler None is the policy itself, and unscored or masked tokens add nothing."""
     valid = mask > 0
     if sampler is None:
         sampler = mx.stop_gradient(new)
@@ -361,9 +345,7 @@ def high_entropy_mask(entropies, mask, quantile):
 
 
 def entropy_terms(objective, entropies, mask, weights=None, keep=None, *, coefficient=None):
-    """(policy-term mask or None, bonus) over rows of nonzero sample weight; the bonus is TRL >= 1.10's -entropy_coef
-    times the mean entropy of the tokens the policy term acts on, k times CUDA Unsloth's micro-step bonus; tokens
-    rollout rejection drops (not keep) leave the bonus, and its count only where the normaliser retains tokens."""
+    """(policy-term mask or None, bonus): -entropy_coef times the mean entropy of the policy-term tokens; rollout-rejected tokens (not keep) leave it."""
     if weights is not None:
         mask = mask * (weights > 0)[:, None]
     entropy_mask = None
@@ -441,7 +423,6 @@ def parse_rollout_rs(options, thresholds):
 
 
 def rollout_rs_keep(log_ratio, mask, rollout_rs):
-    """CUDA Unsloth's grpo_rollout_rs_keep: the tokens every rejection option passes (verl's rollout_rs)."""
     valid = mask > 0
     log_ratio = mx.clip(mx.where(valid & ~mx.isnan(log_ratio), log_ratio, _scalar(0.0)), -20.0, 20.0)
     weight = valid.astype(mx.float32)
@@ -462,8 +443,7 @@ def rollout_rs_keep(log_ratio, mask, rollout_rs):
 
 
 def reference_kl(objective, log_ratio, ratio=None):
-    """k3 of the clamped reference log ratio, times the policy's token ratio under use_bias_correction_kl, capped at 10
-    as UNSLOTH_GRPO_KL_CAP asks: clamp, linear (its tangent past the cap) or none, as CUDA Unsloth."""
+    """k3 of the clamped reference log ratio, times the policy's token ratio under bias correction, capped per UNSLOTH_GRPO_KL_CAP."""
     tangent = objective.kl_cap == "linear" and ratio is None  # with bias correction, linear is clamp
     capped = mx.minimum(log_ratio, _scalar(_KL_CAP_LOG_RATIO)) if tangent else log_ratio
     kl = mx.expm1(capped) - capped
@@ -489,7 +469,6 @@ def reduce_policy_loss(objective, masked, mask, normalizers):
 
 
 def loss_metric_names(objective):
-    """Metrics CUDA Unsloth logs for objective.loss_type besides kl and completion_length."""
     if objective.loss_type in CLIPPED_LOSS_TYPES:
         return CLIP_METRICS
     if objective.loss_type == "cispo":
@@ -511,7 +490,7 @@ def loss_metric_values(objective, coef_1, advantages, mask, masked_mean):
 
 GRPO_SCALE_REWARDS = ("group", "batch", "none")
 
-# One value per micro-step, averaged over the micro-steps since the last log: these, then the loss type's own.
+# Per micro-step values, averaged over the log window; the loss type's own follow.
 GRPO_BASE_METRICS = ("kl", "completion_length")
 GRPO_LOSS_METRICS = (*GRPO_BASE_METRICS, *CLIP_METRICS)
 
@@ -538,18 +517,18 @@ class GRPOObjective:
     entropy_coef: float = 0.0
     rollout_logps_as_old: bool = False
     importance_sampling_correction: bool = False
-    rollout_metrics: bool = True  # the mismatch metrics, where rollout log-probs are corrected or bypassed
+    rollout_metrics: bool = True
     rollout_metrics_all_rows: bool = False  # also over micro-steps without an advantage
     vllm_importance_sampling_mode: str = "token_truncate"
     vllm_importance_sampling_clip_min: float | None = 0.0
     vllm_importance_sampling_clip_max: float | None = 2.0
-    score_centering: int = 0  # the sampler head size k, 0 = off
+    score_centering: int = 0
     use_bias_correction_kl: bool = False
     off_policy_mask_threshold: float | None = None
     rollout_rs: tuple | None = None
     rollout_rs_retained: bool = False  # token means divide by the tokens rollout_rs keeps
     kl_cap: str = "clamp"
-    truncated_support: "GRPOSampling | None" = None  # None scores the full vocabulary
+    truncated_support: "GRPOSampling | None" = None
     use_adaptive_entropy: bool = False
 
     @property
@@ -588,7 +567,6 @@ class GRPOObjective:
             raise ValueError(
                 f"Unsloth MLX GRPO: top_entropy_quantile must be in [0, 1], not {self.top_entropy_quantile!r}."
             )
-        # Checked only where a weight reads them, as CUDA Unsloth does.
         if self.reads_importance_sampling:
             mode, low, high = (self.vllm_importance_sampling_mode, self.vllm_importance_sampling_clip_min,
                                self.vllm_importance_sampling_clip_max)
@@ -641,8 +619,7 @@ _VLLM_UNREPLAYED = ("presence_penalty", "frequency_penalty", "logit_bias", "min_
 
 
 def grpo_vllm_bans_tokens(config):
-    """Whether the rollouts' log-probs may be normalised over a set of allowed tokens (any unreplayed option but the
-    penalties). CUDA Unsloth scores the policy over vLLM's own sets (``return_sampling_mask``); vllm-metal reports none."""
+    """Whether rollout log-probs may be normalised over an allowed-token set: any unreplayed option but the penalties; vllm-metal reports none."""
     user = _vllm_overrides(config.vllm_sampling_params)
     return any(user.get(name) for name in _VLLM_UNREPLAYED[2:])
 
@@ -667,8 +644,7 @@ def _vllm_overrides(vllm_sampling_params):
 
 
 def vllm_rollout_params(sampling, eos_id, vllm_sampling_params=None, *, captures=False):
-    """SamplingParams kwargs for GRPO rollouts: the config's sampling, then _vllm_overrides; a rollout that captures its
-    log-probs owns their format too."""
+    """SamplingParams kwargs for GRPO rollouts: the config's sampling, then _vllm_overrides; captures owns the log-prob format."""
     params = dict(
         temperature=sampling.temperature, top_p=sampling.top_p, top_k=sampling.top_k or -1,
         min_p=sampling.min_p or 0.0, repetition_penalty=sampling.repetition_penalty, stop_token_ids=[eos_id],
@@ -812,9 +788,8 @@ def scalerl_sample_weights(rewards, num_generations, lengths, exclude, prompt_le
 
 
 def completion_logps(model, batch, temperature, entropy=None, head=None, support=None):
-    """Per-token log probabilities of the batch's ids after the first, on logits divided by the sampling temperature as TRL scores them;
-    entropy True / False also returns the token entropies, with / without a gradient; head ids [rows, positions, k]
-    pair the result with the full-vocabulary log-probs at them; support scores over its kept set instead."""
+    """Per-token log-probs of the batch's ids after the first, at the sampling temperature as TRL scores them; entropy True / False
+    also returns token entropies, with / without a gradient; head pairs them with full-vocabulary log-probs; support scores its kept set."""
     logits = _preference_logits(model, batch).astype(mx.float32)
     if temperature != 1.0:
         logits = logits / temperature
@@ -869,8 +844,7 @@ def _shared_prefix_hidden(model, batch, prefix):
 
 
 def grpo_logps(temperature, scorer=None, *, differentiated, entropy=None, support=None):
-    """(model, batch, lengths, indices=None, prefix=None) -> log-probs: the logits path, or scorer's runtime CCE with its
-    own temperature over the flat positions in indices, through the shared prompt prefix; zero outside the response;
+    """(model, batch, lengths, indices=None, prefix=None) -> log-probs: the logits path, or scorer's runtime CCE over indices;
     differentiated=False keeps the scorer on its loss-only kernel; support (logits path only) scores its kept set."""
     if scorer is None:
         return lambda model, batch, _lengths, _indices=None, _prefix=None, head=None: completion_logps(
@@ -963,9 +937,7 @@ def grpo_terms(
     objective, new, advantages, mask, *, old=None, ref=None, sampling=None, entropy_mask=None, correction=None,
     rs_keep=None,
 ):
-    """Unsloth's ``grpo_compute_loss`` per-token loss, KL and importance weight, and the rollout diagnostics'
-    inputs when rollouts are measured; sampling holds the sampler's own log-probs when the rollout engine reported them,
-    correction REINFORCE's per-token score centering term, rs_keep grpo_rollout_rs_keep's mask."""
+    """Unsloth's ``grpo_compute_loss`` per-token loss, KL, importance weight and rollout diagnostics; sampling holds the sampler's own log-probs."""
     keep = mask > 0
     zero = mx.array(0.0, mx.float32)
     new = mx.where(keep, new, zero)
@@ -1037,15 +1009,14 @@ def grpo_terms(
         per_token = per_token + objective.sampler_kl_coef * sampler_kl(
             objective, new, marked if bypass else old if sampling is None else sampling, mask,
         )
-    if rs_keep is not None:  # every loss term and the KL metric
+    if rs_keep is not None:
         per_token = mx.where(rs_keep, per_token, zero)
         kl = mx.where(rs_keep, kl, zero) if objective.beta != 0.0 else kl
     return per_token, kl, coef_1, rollout
 
 
 def _reduce(objective, per_token, mask, normalizers, weights=None, keep=None):
-    """k times Unsloth's micro-step loss, k the window's micro-step count (it cancels); the trainer averages micro-step
-    gradients while TRL sums them; sample weights replace every loss type's normalizer, as Unsloth's do."""
+    """k times Unsloth's micro-step loss, which the trainer averages where TRL sums; sample weights replace the normalizer."""
     masked = per_token * mask
     if weights is not None:
         return normalizers[0] * (masked * weights[:, None]).sum()
@@ -1053,8 +1024,7 @@ def _reduce(objective, per_token, mask, normalizers, weights=None, keep=None):
 
 
 def grpo_score_centering(objective, train_head, head, mask, bypass):
-    """REINFORCE's score centering term and its sums against the sampler head (ids, log-probs); the head takes the
-    sampled token's IS rule entry by entry under the bypass, at every importance sampling level, as CUDA Unsloth."""
+    """REINFORCE's score-centering term and sums against the sampler head; under the bypass the head takes the sampled token's IS rule, as CUDA Unsloth."""
     ids, sampler_head = head
     mode = "token_" + objective.vllm_importance_sampling_mode.rsplit("_", 1)[-1]
     low, high = objective.vllm_importance_sampling_clip_min, objective.vllm_importance_sampling_clip_max
@@ -1065,7 +1035,6 @@ def grpo_score_centering(objective, train_head, head, mask, bypass):
 
 
 def grpo_rollout_stats(objective, rollout, mask, entropies=None):
-    """(rollout_mismatch_sums and rollout_ratio_sums, rollout_extremes)."""
     if rollout is None:
         return mx.zeros((ROLLOUT_MISMATCH_SUMS + ROLLOUT_RATIO_SUMS,)), mx.full((ROLLOUT_EXTREMES,), -math.inf)
     old, sampling, weights, options = rollout
@@ -1109,7 +1078,7 @@ def grpo_metric_values(summed, names=GRPO_LOSS_METRICS):
 
 
 def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentiated=True):
-    """GRPO loss over a micro-batch (tokens, lengths, normalizers, advantages, kept, old_logps or (them, whether they are known), ref_logps, cce_indices, sample weights, shared prompt ids, the sampler's own log-probs, the sampler's top-k (ids, log-probs)); kept zeroes rows TRL masks as truncated; report_logps pairs the stats with the per-token log-probs."""
+    """GRPO loss over a micro-batch; kept zeroes rows TRL masks as truncated; report_logps pairs the stats with the per-token log-probs."""
     adaptive = objective.use_adaptive_entropy
     entropy = (adaptive or objective.entropy_coef != 0.0) if objective.scores_entropy else None
     # These need the full logits.
@@ -1388,7 +1357,7 @@ class GRPOSampling:
     min_p: float | None = None
     repetition_penalty: float = 1.0
     min_p_first: bool = False  # vLLM's order: min-p before top-k and top-p
-    suppressed: tuple = ()  # token ids the sampler never draws
+    suppressed: tuple = ()
 
     def __post_init__(self):
         valid = {
@@ -1477,8 +1446,7 @@ def _rollout_sampling(sampling, prompt_ids, always_float32=False):
 
 
 def grpo_untruncated_logprobs(config):
-    """CUDA Unsloth's capture rule: rollout log-prob rows stop before top-k / top-p / min-p when importance sampling
-    correction is requested, unless UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS=0; otherwise the processed (renormalised) rows."""
+    """Rollout log-prob rows stop before top-k / top-p / min-p under importance sampling correction, unless UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS=0."""
     return bool(config.vllm_importance_sampling_correction) and os.environ.get("UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS", "1") != "0"
 
 
@@ -2111,7 +2079,6 @@ class GRPOBatchPlan:
         media = encoded[prompt][2] if encoded else ()
         if not media:
             return {"prompt_token_ids": list(self._prompt_ids[prompt])}
-        # vLLM's own processor expands each image's placeholder.
         ids = encode_mlx_text(self._tokenizer, encoded[prompt][1], add_special_tokens=False)
         return {"prompt_token_ids": [int(token) for token in ids], "multi_modal_data": {"image": list(media)}}
 
@@ -2146,7 +2113,7 @@ class GRPOBatchPlan:
                     [self._vllm_prompt(prompt, encoded) for prompt in prompts],
                     params, lora_request=request, use_tqdm=False,
                 )
-        except Exception as error:  # vLLM's image processing raises its own, ValueError and RuntimeError
+        except Exception as error:
             # A failed step, unlike a refusal, leaves requests in the engine that the next generation would run into.
             if not encoded or self._model.vllm_engine.llm_engine.has_unfinished_requests():
                 raise
@@ -2298,7 +2265,6 @@ class GRPOBatchPlan:
         )
 
     def _retained_tokens(self, old, sampling, prompt_lengths, kept):
-        """The generation's completion tokens rollout rejection keeps, by the loss's own rule on the same log-probs."""
         width = max(map(len, old))
         table = lambda rows: mx.array(np.stack([np.pad(row, (0, width - len(row))) for row in rows]))  # noqa: E731
         mask = table([(np.arange(len(row)) >= prompt - 1) * np.float32(keep) for row, prompt, keep in zip(old, prompt_lengths, kept)])
@@ -2357,8 +2323,7 @@ class GRPOBatchPlan:
             )
 
     def _warn_truncation(self, rate):
-        """CUDA Unsloth's UNSLOTH_GRPO_TRUNCATION_WARN: a clipped share above it (default 0.10, 0 is off) warns at most
-        every 50 steps; a generation masked whole, once."""
+        """Warn when the clipped share exceeds UNSLOTH_GRPO_TRUNCATION_WARN, at most every 50 steps; a generation masked whole, once."""
         try:
             threshold = float(os.environ.get("UNSLOTH_GRPO_TRUNCATION_WARN", "0.10"))
         except ValueError:
@@ -2608,15 +2573,14 @@ def create_grpo_batch_plan(
     repeats = steps_per_generation * num_iterations
     score_temperature = sampling.temperature if score_temperature is None else score_temperature
     rollout_old = bool(rollout_logprobs_as_old)
-    sampler_logps = bool(sampler_logprobs) and not rollout_old  # the sampler's own log-probs apart from pi_old
+    sampler_logps = bool(sampler_logprobs) and not rollout_old
     # Only where the correction it serves is on; the retained count needs pi_old before the generation's first step.
     score_old_logps = (score_old_logps or retained_rs is not None) and sampler_logps
     # Score centering's metrics are taken over every micro-step, as CUDA Unsloth's.
     forward_zero_advantage = forward_zero_advantage or bool(sampler_head)
     # Bypass batches take pi_old from the rollout whatever the schedule, as CUDA Unsloth; score_old_logps scores it apart.
     with_old_logps = grad_accum % repeats != 0 or rollout_old or score_old_logps
-    # Accumulation windows restart with generations (at the start, a resume, each epoch), so a generation opens a
-    # multiple of gcd(repeats, grad_accum) micro-steps into its window, and that many of its micro-steps precede an update.
+    # Windows restart with generations, which open a multiple of gcd(repeats, grad_accum) micro-steps in.
     first_pass = math.gcd(repeats, grad_accum) if first_pass_old_logps and with_old_logps and not (rollout_old or score_old_logps) else 0
     order = _RepeatSamplerOrder(len(prompt_ids), _normalize_seed(seed), shuffle)
 
@@ -2675,7 +2639,6 @@ def create_grpo_eval_plan(
     chunk = batch_size // num_generations
     schedule = tuple(tuple(order[start:start + chunk]) for start in range(0, len(order), chunk))
     score_temperature = sampling.temperature if score_temperature is None else score_temperature
-    # Training's own decision on the same sampling: eval scores the loss training optimizes.
     rollout_old = bool(rollout_logprobs_as_old)
     return GRPOBatchPlan(
         dataset, tokenizer, prompt_ids, max_tokens, schedule,
@@ -2698,8 +2661,7 @@ _GENERATION_KWARGS = (
 
 
 def grpo_sampling(config, vllm=False):
-    """Rollout sampling a GRPO config asks for; generation_kwargs override the named fields, as TRL updates its GenerationConfig with them;
-    vllm is a run whose vLLM engine also reads vllm_sampling_params."""
+    """Rollout sampling a GRPO config asks for; generation_kwargs override the named fields, as TRL's GenerationConfig does."""
     kwargs = dict(config.generation_kwargs or {})
     unsupported = sorted(set(kwargs) - set(_GENERATION_KWARGS))
     if unsupported:
@@ -2789,8 +2751,7 @@ def grpo_retained_rs(config, objective):
 
 
 def grpo_importance_sampling(config):
-    """CUDA Unsloth's importance-sampling mode and clip bounds: TRL's cap bounds (0, cap) when clip_max is unset;
-    UNSLOTH_GRPO_VLLM_IS_MODE and UNSLOTH_GRPO_VLLM_IS_CLIP ("lower_upper", either side empty) override."""
+    """CUDA Unsloth's IS mode and clip bounds: TRL's (0, cap) when clip_max is unset; UNSLOTH_GRPO_VLLM_IS_CLIP is 'lower_upper', either side empty."""
     mode = (os.environ.get("UNSLOTH_GRPO_VLLM_IS_MODE", "") or getattr(config, "vllm_importance_sampling_mode", None)
             or "token_truncate")
     low = getattr(config, "vllm_importance_sampling_clip_min", None)
@@ -2831,9 +2792,7 @@ def _replay_blockers(config, sampling, vllm):
 
 def grpo_score_centering_k(config, *, vllm=False, kept_set=False, warn=True):
     """Head size k UNSLOTH_GRPO_SCORE_CENTERING asks for (0 / off, 1 / on = 32, an integer >= 2 = k), 0 where it cannot
-    center the loss's own score, as CUDA Unsloth: REINFORCE only, on rollouts of the sampler's own
-    distribution (the processed rows, or unfiltered sampling), and with an IS weight only under the bypass, where the
-    head and the sampled token share one weight."""
+    center the loss's own score: REINFORCE only, on the sampler's own distribution, IS-weighted only under the bypass."""
     value = os.environ.get("UNSLOTH_GRPO_SCORE_CENTERING", "0").strip().lower()
     if value in ("", "0", "false", "off", "no"):
         return 0
@@ -2869,8 +2828,7 @@ def _truncated_support_setting():
 
 
 def grpo_truncated_support(config, *, vllm=False):
-    """The rollouts' filters UNSLOTH_GRPO_TRUNCATED_SUPPORT=1 scores the policy and pi_old over, else None (unset is off,
-    as CUDA Unsloth's off NVIDIA); where the trainer cannot rebuild the sampler's kept set, None with a warning."""
+    """The rollouts' filters UNSLOTH_GRPO_TRUNCATED_SUPPORT=1 scores over, else None (with a warning where the kept set cannot be rebuilt)."""
     sampling = grpo_sampling(config, vllm)
     if _truncated_support_setting() != "on" or not _filtered(sampling) or grpo_untruncated_logprobs(config):
         return None
@@ -2892,8 +2850,7 @@ def grpo_truncated_support(config, *, vllm=False):
 
 
 def grpo_warn_full_vocabulary_scoring(config, plan):
-    """CUDA Unsloth's warning for unset UNSLOTH_GRPO_TRUNCATED_SUPPORT when the plan's kept-set rows reach the bypass's
-    ratio, the IS correction or the off-policy mask (CUDA's bypass always runs with IS)."""
+    """CUDA Unsloth's warning for unset UNSLOTH_GRPO_TRUNCATED_SUPPORT when kept-set rows reach the bypass ratio, IS correction or off-policy mask."""
     sampling, mask = plan.sampling, _optional_float(getattr(config, "off_policy_mask_threshold", None)) is not None
     reads = plan.rollout_old or plan.sampler_logps and (bool(config.vllm_importance_sampling_correction) or mask)
     if _truncated_support_setting() != "default" or not reads or not _filtered(sampling) or plan.untruncated_logps:
@@ -2909,8 +2866,7 @@ def grpo_warn_full_vocabulary_scoring(config, plan):
 
 
 def grpo_warn_unreplayed_penalties(config, vllm=False):
-    """CUDA Unsloth's warning for penalties the sampler applies before it records its log-probs; here for banned tokens
-    too, and for every option that compares those log-probs with the trainer's."""
+    """CUDA Unsloth's warning for penalties the sampler applies before it records its log-probs, here also for banned tokens."""
     penalty = grpo_sampling(config, vllm).repetition_penalty
     user = _vllm_overrides(config.vllm_sampling_params) if vllm else {}
     found = [f"repetition_penalty={penalty}"] * (penalty != 1.0) + [name for name in _VLLM_UNREPLAYED if user.get(name)]
@@ -2936,8 +2892,7 @@ _SAPO_VESPO_FIELDS = (
 
 
 def grpo_layout_options(objective, *, distributed=False):
-    """Layouts keeping the window gradient: bnpo and entropies normalize per micro-batch, so are not regrouped; a
-    zero-advantage row has no gradient only without a KL term, and a micro-step of such rows has loss 0 otherwise."""
+    """bnpo and entropies normalize per micro-batch, so are not regrouped; a zero-advantage row has no gradient only without a KL term."""
     regroup = objective.loss_type != "bnpo" and not objective.scores_entropy
     return {
         "group_by_length": regroup,
@@ -3256,7 +3211,6 @@ def resolve_grpo_config(config):
                 stacklevel=3,
             )
     elif config.loss_type == "cispo":
-        # CISPO caps the weight at epsilon_high itself, not 1 + epsilon_high.
         if config.epsilon_high is None:
             warnings.warn(
                 "Unsloth MLX GRPO: CISPO caps the importance sampling weight at epsilon_high; the ScaleRL paper "

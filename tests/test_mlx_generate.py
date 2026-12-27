@@ -417,17 +417,17 @@ def test_token_ids_only_rows_skip_text_and_host_reads_and_keep_logprobs_on_devic
     monkeypatch.setattr(engine, "_sampled_logprob", lambda _: pytest.fail("read on the host"))
     monkeypatch.setattr(_CharTokenizer, "detokenizer", property(lambda _: pytest.fail("detokenized")))
     ids_only = rows(token_ids_only=True, logprob_arrays=True)
-    for scale, (ids, text) in enumerate(zip(ids_only, plain), 1):  # each row its own log-probs, a stopping id's too
+    for scale, (ids, text) in enumerate(zip(ids_only, plain), 1):
         assert (ids.token_ids, ids.text, ids.logprobs, len(text.logprobs), ids.logprob_array.tolist(), ids.logprob_head) == (text.token_ids, "", [], 3 - (finish == "stop"), pytest.approx([-0.1 * scale, -0.2 * scale, -0.3 * scale]), None)  # noqa: E501
     with pytest.raises(ValueError, match="token_ids_only"): GenerationDefaults(token_ids_only=True, stop_strings=("x",))  # noqa: E701
     if importlib.import_module("mlx_simulation").mlx_is_simulated():  # the shim leaves argpartition out; a sort is one
         monkeypatch.setattr(mx, "argpartition", lambda a, kth, axis: mx.argsort(a, axis=axis), raising=False)
-    for k in (2, 6):  # each row's and step's own best k; past the vocabulary, -1 / -inf
+    for k in (2, 6):
         for scale, (head, row) in enumerate(zip(rows(token_ids_only=True, logprob_arrays=True, logprob_top_k=k), ids_only), 1):
             ids = [[-1, -1, 0, 1, 2, 3]] * 3 if k == 6 else [[0, 1] if scale == 1 else [1, 2], [1, 2], [1, 2]]
             values = [{-1: -float("inf"), 0: (-0.05 if step == scale == 1 else -9.0 - step) * scale, 1: -0.1 * scale, 2: -0.2 * scale, 3: -0.3 * scale} for step in (1, 2, 3)]
             pairs = [sorted(zip(*token)) for token in zip(head.logprob_head[0].tolist(), head.logprob_head[1].tolist())]
-            assert (head.token_ids, head.logprob_array.tolist(), pairs) == (row.token_ids, pytest.approx(row.logprob_array.tolist()), [[(i, pytest.approx(value[i])) for i in step] for step, value in zip(ids, values)])  # each log-prob's own step, a stopping id's too  # noqa: E501
+            assert (head.token_ids, head.logprob_array.tolist(), pairs) == (row.token_ids, pytest.approx(row.logprob_array.tolist()), [[(i, pytest.approx(value[i])) for i in step] for step, value in zip(ids, values)])  # noqa: E501
     with pytest.raises(ValueError, match="needs logprob_arrays"): GenerationDefaults(logprob_top_k=2)  # noqa: E701
     with pytest.raises(TypeError, match="logprob_top_k"): GenerationDefaults(logprob_top_k=None)  # noqa: E701
 
@@ -465,7 +465,7 @@ def test_draw_filter_draws_from_the_filtered_row_on_every_sampler_route(monkeypa
     Generator = type("Generator", (_OpenBatchGenerator,), {"insert": lambda self, prompts, max_tokens=None, samplers=None, logits_processors=None: drawn.extend(samplers) or _OpenBatchGenerator.insert(self, prompts, max_tokens),
                                                      "next_generated": lambda self: [setattr(event, "logprobs", mx.array(event.logprobs)) or event for event in _OpenBatchGenerator.next_generated(self)]})  # noqa: E501
     monkeypatch.setattr(engine, "_BatchedDraws", type("Shared", (), {"serves": staticmethod(lambda _: True), "__init__": lambda self, _: None, "register": lambda *_: None, "release": lambda *_: None, "__call__": lambda self, logprobs: argmax(logprobs)}))  # noqa: E501
-    for batched, params in ((True, SamplingParams(temperature=1.0, seed=1)), (False, SamplingParams(temperature=0.0, seed=1)), (False, SamplingParams())):  # shared, seeded, make_sampler  # noqa: E501
+    for batched, params in ((True, SamplingParams(temperature=1.0, seed=1)), (False, SamplingParams(temperature=0.0, seed=1)), (False, SamplingParams())):  # noqa: E501
         adapter = object.__new__(_TextBatchAdapter)
         adapter.model, adapter.tokenizer, adapter.batch_generator_type, adapter.make_sampler, adapter.sample_utils = object(), _CharTokenizer(), Generator, lambda **_: argmax, None  # noqa: E501
         adapter.defaults = GenerationDefaults(token_ids_only=True, logprob_arrays=True, batched_draws=batched, draw_filter=lambda logprobs: mx.where(mx.arange(4) == 0, -mx.inf, logprobs))  # noqa: E501
@@ -857,7 +857,7 @@ def test_vlm_adapter_isolates_detokenizers_and_reads_scalar_logprobs():
     inf = float("inf")
     stub = _vlm_stub(events=[[(0, 1, None), (1, 2, None)], [(0, 3, "length"), (1, 4, "stop")]])(None, None)
     assert [(r.token_ids, r.logprob_array.tolist(), *(part.tolist() for part in r.logprob_head)) for r in _results(adapter._drive(stub, [0, 1], [0, 1]))] == [  # noqa: E501
-        ([1, 3], [-0.5, -1.5], [[1, -1], [3, -1]], [[-0.5, -inf], [-1.5, -inf]]), ([2], [-1.0, -2.0], [[2, -1], [4, -1]], [[-1.0, -inf], [-2.0, -inf]])]  # padded to k  # noqa: E501
+        ([1, 3], [-0.5, -1.5], [[1, -1], [3, -1]], [[-0.5, -inf], [-1.5, -inf]]), ([2], [-1.0, -2.0], [[2, -1], [4, -1]], [[-1.0, -inf], [-2.0, -inf]])]  # noqa: E501
 
 
 def test_vlm_rows_given_one_prompt_embed_it_once_and_fan_it_out(monkeypatch):

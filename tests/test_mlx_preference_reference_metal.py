@@ -323,7 +323,7 @@ def test_grpo_clamps_pass_the_gradient_at_their_bounds_as_torch_does():
     from unsloth_zoo.mlx.grpo import clamp, policy_term
 
     assert mx.grad(lambda x: clamp(x, -1.0, 1.0).sum())(mx.array([-1.0, 1.0, 2.0])).tolist() == [1.0, 1.0, 0.0]
-    one = mx.array([[1.0]])  # the delta cap at ratio = delta, as torch.clamp(max=delta)
+    one = mx.array([[1.0]])
     capped = mx.grad(lambda c: policy_term(GRPOObjective("dapo", 0.0, delta=1.5), one, c, one, -one, one).sum())
     assert capped(mx.array([[1.5]])).item() == 1.0
     new, A, M, norm = mx.array([[-1.0, -2.0]]), mx.array([1.0]), mx.array([[1.0, 1.0]]), mx.array([1.0, 2.0])
@@ -336,4 +336,4 @@ def test_grpo_clamps_pass_the_gradient_at_their_bounds_as_torch_does():
     # A sampler log ratio of exactly -20 and +20 keeps k1's gradient, -coef per token.
     sampler = GRPOObjective("dapo", 0.0, sampler_kl_coef=0.1)
     assert grad(sampler, sampling=mx.array([[19.0, -22.0]])) == grad(sampler, sampling=mx.array([[18.0, -21.0]]))
-    assert grad(GRPOObjective("sapo", 0.0, rollout_logps_as_old=True), old=mx.array([[19.0, -2.0]]))[0][0] != 0.0  # bypass ratio -20
+    assert grad(GRPOObjective("sapo", 0.0, rollout_logps_as_old=True), old=mx.array([[19.0, -2.0]]))[0][0] != 0.0

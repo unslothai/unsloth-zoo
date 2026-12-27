@@ -127,12 +127,11 @@ def test_load_vllm_starts_an_in_process_metal_engine_on_the_loaded_checkpoint(mo
 def test_image_prompts_need_an_engine_that_runs_the_whole_vision_model(monkeypatch):
     text = types.SimpleNamespace(vocab_size=64, video_token_index=7)
     config = types.SimpleNamespace(image_token_id=9, audio_token_id=64, get_text_config=lambda: text)
-    for limit, expected in ((999, (7, 9)), (0, None)):  # none: an engine that refuses images
+    for limit, expected in ((999, (7, 9)), (0, None)):
         media = types.SimpleNamespace(get_limit_per_prompt=lambda kind: limit)
         served = types.SimpleNamespace(hf_config=config, multimodal_config=media)
         engine = types.SimpleNamespace(llm_engine=types.SimpleNamespace(vllm_config=types.SimpleNamespace(model_config=served)))
         assert vllm_utils._image_placeholders(engine) == expected
-    # The engine leaves a LoRA on the vision layers out.
     from unsloth_zoo.mlx import utils
     model = types.SimpleNamespace(vllm_engine=types.SimpleNamespace(_unsloth_placeholder_ids=(7, 9)))
     for names, expected in ((["language_model.q"], (7, 9)), (["language_model.q", "vision_tower.q"], None)):

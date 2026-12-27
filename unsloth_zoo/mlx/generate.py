@@ -155,10 +155,7 @@ class SamplingParams:
 
 @dataclass(frozen=True)
 class GenerationDefaults:
-    """stop_token_ids replaces the EOS set; token_ids_only skips detokenizing and per-token log-probs;
-    logits_warp applies to rows without logits processors; batched_draws needs one shared
-    temperature and no other filter; share_prompt_prefill prefills shared prompts once; draw_filter maps each step's
-    log-prob rows for the draw only (leaving its input unchanged), so logprob_arrays record the rows before it."""
+    """Generation options; draw_filter shapes only the draw, so logprob_arrays record the rows before it."""
 
     max_tokens: int = 256
     sampling: SamplingParams = field(default_factory=SamplingParams)
@@ -177,7 +174,6 @@ class GenerationDefaults:
     logits_warp: Callable[[Any], Any] | None = None
     batched_draws: bool = False
     share_prompt_prefill: bool = False
-    # With logprob_arrays, each recorded log-prob's row's k best entries (GenerationResult.logprob_head).
     logprob_top_k: int = 0
     draw_filter: Callable[[Any], Any] | None = None
 
@@ -4307,7 +4303,7 @@ class _VLMBatchAdapter:
                     )
                 if finish_reason == "length":
                     state.add_terminal(int(event.token), logprob(event), value(event))
-                elif capture:  # the stop token's log-prob, as text batches record it
+                elif capture:
                     state.logprob_values.append(value(event))
                 state.finish(tokenizer, finish_reason, int(event.token))
                 yield from _finished_events(row_of[event.uid], state, tokenizer)
@@ -4317,7 +4313,6 @@ class _VLMBatchAdapter:
 
 
 def _vlm_logprob_value(event, k):
-    """mlx-vlm's sampled log-prob, with its row's top entries when it reports them, as text batches' arrays."""
     import mlx.core as mx
 
     picked = mx.array(float(event.token_logprob), mx.float32)

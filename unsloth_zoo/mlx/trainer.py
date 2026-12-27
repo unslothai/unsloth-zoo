@@ -1941,7 +1941,7 @@ class MLXGRPOConfig(MLXTrainingConfig):
     vespo_lambda_pos: float = field(default=3.0, kw_only=True)
     vespo_k_neg: float = field(default=3.0, kw_only=True)
     vespo_lambda_neg: float = field(default=2.0, kw_only=True)
-    # CUDA Unsloth's StableReinforce KL to the sampler: coef * KL(sampler || policy), k1 or k3; 0 is off.
+    # StableReinforce sampler KL: coef * KL(sampler || policy).
     unsloth_sampler_kl_coef: float = field(default=0.0, kw_only=True)
     unsloth_sampler_kl_estimator: str = field(default="k1", kw_only=True)
     scale_rewards: str | bool | None = field(default="group", kw_only=True)
@@ -1956,7 +1956,6 @@ class MLXGRPOConfig(MLXTrainingConfig):
     log_completions: bool = field(default=False, kw_only=True)
     num_completions_to_print: int | None = field(default=None, kw_only=True)
     use_vllm: bool = field(default=False, kw_only=True)
-    # vllm.SamplingParams overriding rollout sampling, as on CUDA Unsloth.
     vllm_sampling_params: object = field(default=None, kw_only=True)
     use_liger_loss: bool = field(default=False, kw_only=True)
     # None reads UNSLOTH_GRPO_ZERO_VARIANCE_EXCLUDE / UNSLOTH_GRPO_LOSS_AGGREGATION.
@@ -1965,9 +1964,7 @@ class MLXGRPOConfig(MLXTrainingConfig):
     # None reads UNSLOTH_GRPO_PREFIX_GROUPER; when that is unset, on for the text models it fits.
     prefix_grouper: bool | None = field(default=None, kw_only=True)
     rollout_logprobs_as_old: bool | None = field(default=None, kw_only=True)
-    # Importance sampling correction against the rollout engine's own sampler: None is on for a run with a vLLM engine, as
-    # in TRL and CUDA Unsloth (its image prompts may still sample on MLX, and are corrected against that), unless
-    # vllm_sampling_params bans or biases tokens; it is off without one.
+    # None: on for a vLLM run, as in TRL and CUDA Unsloth, unless vllm_sampling_params bans or biases tokens; off without vLLM.
     # The mode and clips below weight it, and REINFORCE under rollout_logprobs_as_old; None mode is token_truncate.
     vllm_importance_sampling_correction: bool | None = field(default=None, kw_only=True)
     vllm_importance_sampling_mode: str | None = field(default=None, kw_only=True)

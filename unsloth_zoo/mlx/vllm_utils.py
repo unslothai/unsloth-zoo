@@ -210,8 +210,7 @@ def _in_process_engine_loads(model):
 
 
 def _image_placeholders(engine):
-    """The multimodal placeholder ids of an engine running the whole mlx-vlm model, None when it refuses images; as
-    unsloth_zoo.vllm_utils finds them, whose import patches vLLM."""
+    """The multimodal placeholder ids of an engine running the whole mlx-vlm model, None when it refuses images."""
     config = engine.llm_engine.vllm_config.model_config
     if config.multimodal_config is None or not config.multimodal_config.get_limit_per_prompt("image"):
         return None
@@ -244,7 +243,7 @@ def load_vllm(model, *, max_seq_length, gpu_memory_utilization=0.5, max_lora_ran
         max_model_len=int(max_seq_length),
         gpu_memory_utilization=float(gpu_memory_utilization),
         seed=seed,
-        # The sampler's own distribution, as CUDA Unsloth's training engine reports it; vLLM's default is raw_logprobs.
+        # The sampler's own distribution, as CUDA Unsloth reports it (vLLM's default is raw_logprobs).
         logprobs_mode="processed_logprobs",
         # Consent from_pretrained recorded; its loader scope has ended by now.
         trust_remote_code=bool(getattr(model, "_unsloth_trust_remote_code", False)),
@@ -273,8 +272,7 @@ def load_vllm(model, *, max_seq_length, gpu_memory_utilization=0.5, max_lora_ran
 
 @contextlib.contextmanager
 def untruncated_logprobs():
-    """While active, vllm-metal's Torch sampler reports log_softmax(logits / T) from before min-p / top-k / top-p, as
-    CUDA Unsloth's patched vLLM; its draws are unchanged."""
+    """While active, vllm-metal's sampler reports log_softmax(logits / T) from before the filters, as CUDA Unsloth's patched vLLM."""
     from vllm_metal.v1.model_runner import Sampler
 
     sample, apply_temperature = Sampler.sample, Sampler.apply_temperature
@@ -351,8 +349,7 @@ def plain_lora(model):
 
 
 def image_placeholders(model):
-    """The placeholder ids of a model whose engine sees images as it trains on them, else None: the engine applies LoRA to
-    the language model only, so one on the vision layers would leave it the base model's image features."""
+    """Placeholder ids when the engine sees images as training does, else None: the engine applies LoRA to the language model only."""
     from .utils import iter_mlx_lora_modules
 
     if any("language_model" not in name.split(".") for name, _ in iter_mlx_lora_modules(model)):
