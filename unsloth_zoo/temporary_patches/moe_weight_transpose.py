@@ -158,11 +158,21 @@ def transpose_expert_bank(w):
 
 
 _LORA_B_FAILED = set()
+_LORA_B_ROCM = ("gfx1201",)  # measured: Radeon AI PRO R9700, RX 9070 series
+
+
+def _rocm_not_measured(device):
+    if not is_rocm_torch(torch):
+        return False
+    if _env_choice():
+        return False
+    arch = str(getattr(torch.cuda.get_device_properties(device), "gcnArchName", "") or "")
+    return arch.split(":")[0].strip().lower() not in _LORA_B_ROCM
 
 
 def _lora_b_decline(w, rows, rank, cols):
     return (
-        triton is None or w.device.type != "cuda" or is_rocm_torch(torch)
+        triton is None or w.device.type != "cuda" or _rocm_not_measured(w.device)
         or type(w) not in (torch.Tensor, torch.nn.Parameter) or is_cpp_fake_tensor(w)
         or w.dtype not in _DTYPES or not w.is_contiguous() or w.is_neg() or w.is_conj()
         or min(rows, cols) < 32 or not 1 < rank <= _MAX_EXPERTS or w.numel() != rows * rank * cols
