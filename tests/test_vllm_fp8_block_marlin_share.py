@@ -65,7 +65,6 @@ def _vllm_034_cuda_list(sm, deep_gemm = False):
 
 
 def _vllm_036_cuda_list(sm, deep_gemm = False):
-    # The same list in vLLM 0.36, where every class has a new name.
     return [
         _kernel("FlashInferFp8DeepGemmDynamicBlockLinearKernel", deep_gemm and sm == 100),
         _kernel("DeepGemmFp8BlockLinearKernel", deep_gemm and sm >= 90),

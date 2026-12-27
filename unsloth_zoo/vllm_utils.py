@@ -5225,8 +5225,7 @@ def _get_vllm_online_fp8_quantization(fp8_mode, quantization_methods = None, dev
     return scheme
 
 
-# These kernels rewrite the weight or its scales in place, so training can no longer share them. Matched by how their class
-# names begin, in lower case: vLLM 0.36 renamed all of them (MarlinFP8ScaledMMLinearKernel is MarlinFp8LinearKernel now).
+# These rewrite the weight or scales training shares. Lower-case name prefixes: vLLM 0.36 renamed every class.
 _VLLM_REPACKING_FP8_BLOCK_KERNELS = ("marlinfp8", "hummingfp8", "deepgemmfp8", "flashinferfp8deepgemm")
 # Block-FP8 kernels that keep the checkpoint layout, fastest first, with their --linear-backend name.
 _VLLM_LAYOUT_KEEPING_FP8_BLOCK_BACKENDS = (("cutlassfp8block", "cutlass"), ("tritonfp8block", "triton"))
