@@ -1731,6 +1731,8 @@ def swapped_weights_resident(module):
     held = []
     try:
         for sw, b in _swapped_blocks_of(module.parameters()):
+            if getattr(sw, "_experts", None) is not None:
+                sw.unlift()   # a generate left scratch in the stacks: only its routed experts are current
             was = b.resident
             sw._fetch(b, steal = True)
             b.wait()
@@ -3864,6 +3866,8 @@ class BlockSwap:
                      if prefix + name in state_dict and (slots := _slots_of(b.index, p)) is not None]
             if not found:
                 return
+            if getattr(self, "_experts", None) is not None:
+                self.unlift()   # its cache holds the old experts
             host = b.host if (b.disk is None and not b.compressed() and len(b.host) == len(b.params)) else None
             stored = None
             for key, p, slots in found:

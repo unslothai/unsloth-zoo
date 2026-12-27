@@ -2,6 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """CPU tests of lift_experts; host tensors emulate the card."""
 
+import copy
 import sys
 import types
 from unittest.mock import patch
@@ -288,6 +289,88 @@ def test_a_decode_loop_that_runs_the_experts_module_keeps_the_cache(card):
         sw.enter(0, x)
         with pytest.raises(RuntimeError, match = "without asking"):
             sw.leave(0)
+
+
+def _after_a_generate(monkeypatch, layers, x):
+    """`layers` as a generate leaves them, their weights routed rows only; then they stream from their host copies."""
+    for name in ("record", "query"):   # no copy is ever timed
+        monkeypatch.setattr(_Event, name, lambda *a: False, raising = False)
+    sw = _swap(layers)
+    monkeypatch.setattr(mod, "_LIVE_SWAPS", {sw})
+    assert sw.lift_experts({_CARD: _room(sw, 3)}) == len(layers)
+    sw._refill_pool, sw._input_hooked = sw._new_pools, {}
+    for _ in range(3):
+        _run(sw, layers, x)
+    assert sw._experts.report()["hits"] > 0
+    return sw
+
+
+@pytest.mark.parametrize("experts", [Experts, ListedExperts, BlockExperts])
+def test_saving_after_a_generate_reads_whole_layers(card, monkeypatch, experts):
+    layers = [Layer(s, experts) for s in range(3)]
+    want = [{n: p.detach().clone() for n, p in layer.named_parameters()} for layer in layers]
+    with torch.no_grad():
+        _after_a_generate(monkeypatch, layers, torch.randn(2, _HIDDEN, generator = torch.Generator().manual_seed(1)))
+        for layer, weights in zip(layers, want):
+            with mod.swapped_weights_resident(layer):
+                assert not [n for n, p in layer.named_parameters() if not torch.equal(p, weights[n])]
+
+
+@pytest.mark.parametrize("experts", [Experts, ListedExperts, BlockExperts])
+def test_weights_loaded_after_a_generate_replace_cached_experts(card, monkeypatch, experts):
+    layers, other = [Layer(s, experts) for s in range(3)], Layer(9, experts)
+    x = torch.randn(2, _HIDDEN, generator = torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        other.gate.weight.copy_(layers[0].gate.weight)   # it routes to the experts the cache holds
+        want = other(x)
+        sw = _after_a_generate(monkeypatch, layers, x)
+        state = {k: v.clone() for k, v in other.state_dict().items()}
+        for name, m in layers[0].named_modules():
+            sw._load_state_dict(0)(m, state, name + "." if name else "", {}, True, [], [], [])
+        for _ in range(2):
+            sw._enter(0, (x,), {})
+            assert torch.equal(sw._leave(0, layers[0], layers[0](x)), want)
+
+
+@pytest.mark.parametrize("experts", [Experts, ListedExperts, BlockExperts])
+def test_a_layer_can_be_copied_after_a_generate(card, monkeypatch, experts):
+    layers = [Layer(0, experts)]
+    with torch.no_grad():
+        _after_a_generate(monkeypatch, layers, torch.randn(2, _HIDDEN))
+        assert copy.deepcopy(layers[0]).state_dict().keys() == layers[0].state_dict().keys()
+
+
+@pytest.mark.parametrize("offloaded", [False, True])
+def test_grouped_forward_keeps_no_stack_of_offloaded_experts(monkeypatch, offloaded):
+    """UNSLOTH_MOE_GROUPED_CACHE=1 keeps the dense stacks of the first forward."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from unsloth_zoo.temporary_patches import moe_grouped_modulelist as grouped, moe_utils
+    block, built, filled = torch.nn.Module(), [], []
+    block.experts = torch.nn.ModuleList(torch.nn.Module() for _ in range(4))
+    block.num_experts, block.top_k, block._moe_cache = 4, 2, True
+    block._unsloth_moe_spec = ("gate", "up", "down", lambda self, logits, k: logits.topk(k))
+    if offloaded:
+        block.__dict__[FILL_EXPERTS] = filled.append
+
+    def stack(width):
+        built.append(width)
+        return torch.empty(4, 8, width, dtype = torch.bfloat16, device = "cuda:0")
+
+    def product(x, stacks, offsets):
+        return torch.empty(len(x), stacks.shape[-1], dtype = x.dtype, device = x.device)
+    monkeypatch.setattr(grouped, "_build_gate_up_stack", lambda *a: stack(16))
+    monkeypatch.setattr(grouped, "_build_down_stack", lambda *a: stack(8))
+    monkeypatch.setattr(moe_utils, "_grouped_mm_supported_on", lambda device: True)
+    monkeypatch.setattr(moe_utils, "moe_routing_sort", lambda ids, n: (None, torch.arange(6, device = ids.device), None))
+    monkeypatch.setattr(grouped, "_grouped_state", lambda *a: dict.fromkeys(("gate", "up", "down")))
+    monkeypatch.setattr(grouped, "_block_projs", lambda *a: None)
+    monkeypatch.setattr(grouped, "_grouped_mm_fix", product)
+    monkeypatch.setattr(grouped, "_grouped_expert_gemm", lambda x, offs, build, recompute: product(x, build(), offs))
+    with FakeTensorMode(), torch.no_grad():
+        block.gate = lambda x: torch.empty(len(x), 4, dtype = x.dtype, device = x.device)
+        for _ in range(2):
+            grouped.grouped_moe_forward(block, torch.empty(1, 3, 8, dtype = torch.bfloat16, device = "cuda:0"))
+    assert (len(built), len(filled), hasattr(block, "_cached_gate_up")) == ((4, 2, False) if offloaded else (2, 0, True))
 
 
 def test_a_forward_with_gradients_takes_whole_layers_again(card):

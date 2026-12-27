@@ -300,7 +300,8 @@ class OffloadedExperts:
         for entry in self.layers:
             for e in entry:
                 if e.argument is None:
-                    e.module.__dict__[FILL_EXPERTS] = functools.partial(self.fill, e)
+                    # A function: deepcopy of the module must not copy this object's streams.
+                    e.module.__dict__[FILL_EXPERTS] = lambda ids, e = e: self.fill(e, ids)
                 else:
                     self.hooks.append(e.module.register_forward_pre_hook(self._hook(e), with_kwargs = True))
 
