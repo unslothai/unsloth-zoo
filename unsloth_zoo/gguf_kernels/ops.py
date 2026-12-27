@@ -663,10 +663,10 @@ _IQ_DECODERS = {
         T.IQ3_S: ((0, 1, 1, 0), (0, 0, 1, 0)),
     },
 }
-# Row map: same bits, 2 to 50% faster on RTX 3090, 4060 Ti, 5060 Ti.
+# Each row tile's expert and rows are looked up once, not by every program: same bits, 2 to 50% faster on RTX 3090, 4060 Ti, 5060 Ti.
 _ROW_MAP_MIN = 2 ** 19  # values of one expert: the smallest that was measured
 _ROW_MAP_TYPES = frozenset((T.Q3_K, T.Q4_K, T.Q5_K, T.Q6_K, T.IQ1_S, T.IQ2_XXS, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS, T.MXFP4))
-_ROW_MAP_LOSES = frozenset((
+_ROW_MAP_LOSES = frozenset((  # (type, x @ W^T, rows per tile) that got slower on one of them
     (T.IQ3_S, True, 16), (T.IQ3_XXS, True, 32), (T.MXFP4, True, 32),
     (T.Q6_K, False, 16), (T.IQ3_S, False, 32), (T.IQ3_S, False, 64), (T.Q3_K, False, 64), (T.MXFP4, False, 64),
 ))
