@@ -2339,9 +2339,10 @@ def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
 
 
 @_assume_constant_result
-def _rocm_rx9000(index):
-    """RX 9000 and Radeon AI PRO R9700 (gfx1200, gfx1201)."""
-    return _triton_grouped_mm_capability(index)[0] == 12
+def _rocm_joins_lora(index):
+    """Measured on a Radeon AI PRO R9700, the same chip as RX 9070 (gfx1201)."""
+    arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
+    return arch.split(":")[0].strip().lower() == "gfx1201"
 
 
 def _lora_joins_packed_base(inputs) -> bool:
@@ -2349,7 +2350,7 @@ def _lora_joins_packed_base(inputs) -> bool:
     UNSLOTH_LORA_FIRST_PEFT=0 adds it to the rounded product. Other Radeon cards are not measured and keep that order."""
     if inputs.dtype not in (torch.bfloat16, torch.float16) or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
         return False
-    if inputs.device.type == "cuda" and is_rocm_torch(torch) and not _rocm_rx9000(inputs.device.index or 0):
+    if inputs.device.type == "cuda" and is_rocm_torch(torch) and not _rocm_joins_lora(inputs.device.index or 0):
         return False
     utils = sys.modules.get("unsloth.kernels.utils")
     return utils is None or bool(getattr(utils, "LORA_FUSED_PASSES", True))

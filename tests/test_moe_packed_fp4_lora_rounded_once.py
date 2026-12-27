@@ -467,12 +467,13 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
     assert (gx.double().cpu() - want_gx).norm() < 4 * ulp * want_gx.norm()
 
 
-@pytest.mark.parametrize("capability,rocm,joins", [
-    ((12, 0), True, True), ((11, 5), True, False), ((11, 0), True, False), ((10, 3), True, False), ((8, 6), False, True),
+@pytest.mark.parametrize("arch,rocm,joins", [
+    ("gfx1201", True, True), ("gfx1201:sramecc-:xnack-", True, True), ("gfx1200", True, False), ("gfx1151", True, False),
+    ("gfx1030", True, False), ("", True, False), ("", False, True),
 ])
-def test_rx9000_joins_the_lora_inside_the_kernel_other_radeon_cards_do_not(monkeypatch, capability, rocm, joins):
+def test_r9700_joins_the_lora_inside_the_kernel_other_radeon_cards_do_not(monkeypatch, arch, rocm, joins):
     monkeypatch.setattr(MU, "is_rocm_torch", lambda *a: rocm)
-    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {0: capability})
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a: types.SimpleNamespace(gcnArchName = arch))
     rows = types.SimpleNamespace(dtype = BF16, device = torch.device("cuda", 0))
     monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", types.SimpleNamespace(LORA_FUSED_PASSES = True))
     assert MU._lora_joins_packed_base(rows) is joins

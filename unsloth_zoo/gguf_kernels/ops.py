@@ -1068,7 +1068,7 @@ def _few_rows(x, ggml_type, shape):
 
 
 _ANY_ROWS = 1 << 30
-# On Radeon RX 9000 the LoRA joins these products in the kernel: {type: most rows per expert for (x @ W^T, x @ W)}.
+# On a Radeon AI PRO R9700 the LoRA joins these products in the kernel: {type: most rows per expert for (x @ W^T, x @ W)}.
 # With the others and with more rows it took longer than adding it afterwards.
 _ROCM_ADDEND_ROWS = {
     T.Q4_K: (_ANY_ROWS, _ANY_ROWS), T.Q5_K: (64, 64), T.Q6_K: (32, _ANY_ROWS), T.Q3_K: (64, 0),
