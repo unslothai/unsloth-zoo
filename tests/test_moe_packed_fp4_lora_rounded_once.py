@@ -435,7 +435,9 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
         dense = mxfp4_dequantize_torch(codes, scales, dtype = torch.float32, transpose = False)
         product = lambda x, counts, addend: mxfp4_expert_grouped_mm(x, codes, scales, counts, trans_b, addend)
     else:
-        quantize = {"nvfp4": quantize_experts_nvfp4, "mxfp8": quantize_experts_mxfp8}.get(fmt)
+        quantize = {
+            "nvfp4": quantize_experts_nvfp4, "mxfp8": quantize_experts_mxfp8, "fp8_block": quantize_experts_fp8_block,
+        }.get(fmt)
         p = _quantize_q8_0(w) if quantize is None else quantize(w, dtype, transposed = False)
         dense = p.dequantize(dtype)  # the kernels round each weight to 16 bit too
         product = lambda x, counts, addend: packed_expert_grouped_linear(x, p, counts, trans_b, addend)
