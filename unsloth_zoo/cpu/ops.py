@@ -292,7 +292,7 @@ class _Float32SummedEmbedding(torch.autograd.Function):
 def _replace(name, patch):
     """Patches torch.<name>, not F.<name> that calls it: torchao looks F.<name> up and TorchScript compiles it."""
     patch._unsloth_float32_sum = True
-    if hasattr(torch.jit, "script"):  # gone in torch 2.16
+    if hasattr(torch.jit, "script"):  # newer torch has no TorchScript
         torch.jit._builtins._register_builtin(patch, f"aten::{name}")
     setattr(torch, name, patch)
 
