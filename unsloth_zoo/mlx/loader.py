@@ -29,6 +29,7 @@ import tokenize
 import types
 import warnings
 import weakref
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -1009,7 +1010,8 @@ def _mlx_lm_config_backfill(model_name, model_path, model_config):
         with open(os.path.join(model_path, "config.json"), encoding="utf-8") as file:
             config = {**json.load(file), **model_config}
         if grid := _missing_global_quantization(config):
-            config, model_config = {**config, **grid}, {**model_config, **grid}
+            config.update(grid)
+            model_config = {**model_config, **grid}
         if config.get("model_file") is not None:
             return model_config
         _, args_class = _get_classes(config=config)
@@ -1674,8 +1676,8 @@ def _normalize_tokenizer_config_extra_special_tokens(
 
 
 def _mlx_vlm_config_override_data(config_data):
-    grid = _missing_global_quantization(config_data)
-    config_data = {**config_data, **grid}
+    if grid := _missing_global_quantization(config_data):
+        config_data = {**config_data, **grid}
     quantization = _omlx_deepseek_v41_quantization(config_data)
     if quantization is not None:
         return {**config_data, "quantization": quantization}
@@ -6632,18 +6634,31 @@ def _global_quant_params(quantization):
 
 
 def _missing_global_quantization(config):
-    """``{"quantization": ...}`` with a top-level grid added, where quantize_model() recorded a selective quantization as
-    per-module entries only: mlx-lm and mlx-vlm cannot load it without one. {} when nothing is missing."""
-    defaults = {"group_size": 64, "bits": 4, "mode": "affine"}
     entries = config.get("quantization")
-    if not isinstance(entries, dict) or not all(
-        isinstance(entry, dict) and (not entry or defaults.keys() & entry.keys()) for entry in entries.values()
-    ):
+    keys = {"group_size", "bits", "mode"}
+    if not isinstance(entries, dict) or keys.intersection(entries):
         return {}
-    # An empty entry marks a module a predicate left dense; beside a grid it would read as that grid.
-    entries = {path: entry for path, entry in entries.items() if entry}
-    grids = [{key: entry.get(key, value) for key, value in defaults.items()} for entry in entries.values()]
-    return {"quantization": {**max(grids, key=grids.count), **entries}} if grids else {}
+    counts = Counter()
+    modules = {}
+    for path, entry in entries.items():
+        if not isinstance(entry, dict):
+            return {}
+        if not entry:  # The predicate left this module dense.
+            continue
+        mode = entry.get("mode", "affine")
+        if not keys.intersection(entry) or not isinstance(mode, str) or mode not in _MLX_QUANT_MODE_DEFAULTS:
+            return {}
+        group, bits = _MLX_QUANT_MODE_DEFAULTS[mode]
+        group, bits = entry.get("group_size") or group, entry.get("bits") or bits
+        if not isinstance(group, int) or not isinstance(bits, int):
+            return {}
+        counts[group, bits, mode] += 1
+        modules[path] = entry
+    if not counts:
+        return {}
+    group, bits, mode = max(counts, key=counts.get)
+    grid = {"group_size": group, "bits": bits, "mode": mode, **modules}
+    return {"quantization": grid, "quantization_config": grid}
 
 
 def _ensure_quantization_compatible(config_data, spec: _MLXQuantizationSpec, model_name):
