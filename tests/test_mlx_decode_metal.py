@@ -4035,7 +4035,7 @@ def test_exact_inkling2_message_controller_fuses_fast_verify_blocks(monkeypatch)
     ink, cfg, model = _inkling2_mc_model()
     verify_forward = getattr(pytest.importorskip("mlx_vlm.speculative.common"), "verify_forward", None)
     if verify_forward is None:
-        pytest.skip("mlx-vlm has no chunked verify_forward")
+        pytest.skip(reason = "Installed mlx-vlm lacks chunked verify_forward")
     lm = ink.LanguageModel(cfg)
     lm.model = model
     lm.eval()
@@ -4087,13 +4087,7 @@ def test_exact_inkling2_message_controller_fuses_fast_verify_blocks(monkeypatch)
                             assert seen == baseline
                     if verify:
                         _equal(engine_verify(wide, False, chunked), ref_wide)
-                        chunks = []
-                        for entry in seen:
-                            if entry[0] == "chunk":
-                                chunks.append((entry[1], []))
-                            else:
-                                chunks[-1][1].append(entry)
-                        assert chunks == [(8, fused[2]), (4, fused[1])]
+                        assert seen == [("chunk", 8), *fused[2], ("chunk", 4), *fused[1]]
                     seen.clear()
                     with decode.verify_block_attention() if verify else contextlib.nullcontext():
                         _equal(mc(x, m), ref_mc)
@@ -4115,7 +4109,7 @@ def test_exact_inkling2_message_controller_fuses_engine_fast_verify_blocks(monke
     mx.eval(lm.parameters())
     status = decode.fast_verify_available(lm)
     if not status.available:
-        pytest.skip(f"Fast Verify lanes are unavailable for this model here: {status.reason}")
+        pytest.skip(reason = f"Fast Verify lanes unavailable: {status.reason}")
     prompt, draft, seen = [1, 5, 7, 9, 3, 2, 8, 6], [4, 2, 6, 8, 10, 3, 9, 1, 7, 5, 11, 2], []
     def verify(width):
         cache = lm.make_cache()
