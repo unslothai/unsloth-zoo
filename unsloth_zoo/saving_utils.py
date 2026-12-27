@@ -4013,6 +4013,7 @@ def prepare_saving(
     use_temp_file = False,
     safe_serialization = True,
     merges_in_place = False,
+    keeps_one_shard = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     from huggingface_hub.serialization._base import parse_size_to_int
@@ -4056,6 +4057,11 @@ def prepare_saving(
         # The shards are already there: at most one is rewritten beside itself at a time.
         save_size = min(save_size, min_size_in_bytes)
 
+    def too_small(free):
+        if free >= save_size: return False
+        # An upload that removes each shard before it writes the next never holds more than one.
+        return keeps_one_shard is None or element_size > 2 or free < min_size_in_bytes or not keeps_one_shard()
+
     if not os.path.exists(save_directory):
         try:
             os.makedirs(save_directory, exist_ok = True)
@@ -4073,7 +4079,7 @@ def prepare_saving(
         )
     pass
 
-    if free < save_size:
+    if too_small(free):
         if use_temp_file:
             if merge_into_original:
                 if free > min_size_in_bytes:
@@ -4094,7 +4100,7 @@ def prepare_saving(
         total, used, free = shutil.disk_usage(try_save_directory)
         free = int(free*0.95)
         if not push_to_hub and free > save_size: raise_upload_works()
-        elif push_to_hub and free < save_size:
+        elif push_to_hub and too_small(free):
             raise RuntimeError("Unsloth: Failed uploading - no disk space left.")
         elif push_to_hub:
             print(
@@ -6512,6 +6518,32 @@ def merge_and_overwrite_lora(
             and os.path.isdir(save_directory) and os.path.samefile(model_name, save_directory)
         )
 
+        def _keeps_one_shard():
+            # False when the merge needs all shards at once: split on a T4, restacked, dequantized, or not on disk yet.
+            if (
+                save_method != "merged_16bit" or base_model_is_quantized or _find_quantization_config(_source_config)
+                or os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") == "0"
+                or os.environ.get("UNSLOTH_PUSH_ONE_SHARD", "1") == "0"
+                or any(_has_directory_component(f) for f in safetensors_list)
+                or any(getattr(m, "modules_to_save", None) is not None for m in model.modules())
+                or should_split_shards(
+                    DEVICE_TYPE == "cuda" and "Tesla T4" in torch.cuda.get_device_name(0),
+                    config, safetensors_list, max_size_in_bytes,
+                )
+            ): return False
+            if is_local_path:
+                paths = [os.path.join(model_name, f) for f in safetensors_list]
+                if not _local_snapshot_is_complete(model_name): return False
+            else:
+                cached = {}
+                with tempfile.TemporaryDirectory() as probe:
+                    if _hub_revision is None or not _try_copy_all_from_cache(
+                        model_name, safetensors_list, probe, _get_hf_cache_dir(), token,
+                        revision = _hub_revision, defer = lambda _: True, deferred = cached,
+                    ): return False
+                paths = list(cached.values())
+            return not has_single_experts(paths, find_lora_base_model(model))
+
         (
             username, repo_id, hf_api, token,
             output_dtype, element_size,
@@ -6531,6 +6563,7 @@ def merge_and_overwrite_lora(
             min_size_in_bytes = max_size_in_bytes,
             use_temp_file = use_temp_file,
             merges_in_place = _merges_in_place,
+            keeps_one_shard = _keeps_one_shard if push_to_hub and low_disk_space_usage else None,
         )
         use_temp_file = use_temp_file or new_use_temp_file
         _save_dir_path = Path(save_directory)
@@ -6875,6 +6908,13 @@ def merge_and_overwrite_lora(
         if not _single_pass_merge or _has_directory_component(filename): return False
         output_path = os.path.join(save_directory, filename)
         return not os.path.islink(output_path) and not os.path.isdir(output_path)
+    # A 16-bit base decoded for this upload alone is moved, not written a second time.
+    _moves_base = (
+        push_to_hub and low_disk_space_usage and is_local_path and _single_pass_merge
+        and getattr(get_model_name, "is_temporary_copy", False) and model_name == get_model_name()
+        and os.environ.get("UNSLOTH_GGUF_REUSE_MERGE_BASE", "1") != "0"
+        and os.stat(model_name).st_dev == os.stat(save_directory).st_dev
+    )
 
     _replaced_shards = []
     # Outside low disk mode a failed refresh restores the previous export when the disk can hold both.
@@ -6959,7 +6999,9 @@ def merge_and_overwrite_lora(
                 _materialize_shard_that_resolves_outside(file_path, save_directory)
                 # Must run before the copy: `makedirs` and `copy2` would follow a linked output component outside.
                 _assert_shard_is_inside(file_path, save_directory)
-            if _replace_from_local and _defers_copy(filename):
+            if _moves_base and _replace_from_local and _defers_copy(filename) and not os.path.islink(local_file_path):
+                os.replace(local_file_path, file_path)
+            elif _replace_from_local and _defers_copy(filename):
                 _deferred_sources[filename] = local_file_path
             elif _replace_from_local:
                 # A nested name has no parent here yet, so the copy would raise FileNotFoundError.

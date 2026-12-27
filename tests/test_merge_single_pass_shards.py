@@ -517,7 +517,7 @@ def test_shard_merge_skips_frozen_disk_reads(tmp_path, monkeypatch, mode):
         with torch.no_grad():
             for name, p in model.named_parameters():
                 if "lora_B" in name and name.endswith(".bias"): p.fill_(0.125)
-    H.run_merge(model, base, str(tmp_path / "expected"), save_dtype = None)
+    H.run_merge(model, base, str(tmp_path / "expected"), save_dtype = torch.bfloat16)
     layer = model.get_base_model().model.layers[0]
     params = [p for _, p in bs._swappable(layer)]
     saved = [p.detach().clone() for p in params]
@@ -605,3 +605,103 @@ def test_mxfp4_reads_packed_shard_from_source(tmp_path, monkeypatch, source):
     assert _digests(base) == original
     if source == "cache":
         assert _digests(tmp_path / "hub" / "models--fake--repo" / "snapshots" / ("0" * 40)) == original
+
+
+def _counted_push(monkeypatch, tmp_path, model, name, quota, temporary = False):
+    """Pushes on a disk that holds `quota` bytes beside the base; returns ({file: digest}, most bytes held at once)."""
+    from unsloth_zoo import saving_utils as S
+
+    base, sent, held = tmp_path / "base", {}, [0]
+    known = {p.stat().st_ino for p in tmp_path.rglob("*") if p.is_file()} if not temporary else set()
+
+    def used():
+        files = {p.stat().st_ino: p.stat().st_size for p in tmp_path.rglob("*") if p.is_file() and not p.is_symlink()}
+        held[0] = max(held[0], sum(size for ino, size in files.items() if ino not in known))
+        return held[0]
+
+    class Hub:
+        def upload_folder(self, folder_path, **kw):
+            used()
+            assert not [f for f in os.listdir(folder_path) if f.endswith(".safetensors")]
+        def upload_file(self, path_or_fileobj, path_in_repo, **kw):
+            used()
+            with open(path_or_fileobj, "rb") as f: data = f.read()
+            if path_in_repo.endswith(".safetensors"): sent[path_in_repo] = hashlib.sha256(data).hexdigest()
+        def list_repo_files(self, *a, **kw):
+            return list(sent)
+
+    monkeypatch.setattr(S, "create_huggingface_repo", lambda **kw: ("me", "me/out", Hub()))
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage._replace(free = quota))
+    monkeypatch.setattr(S.tempfile, "tempdir", str(tmp_path / "tmp"))
+    (tmp_path / "tmp").mkdir(exist_ok = True)
+
+    def resolver(*args, **kwargs):
+        return name
+    resolver.is_temporary_copy = temporary
+    S.merge_and_overwrite_lora(
+        resolver, model = model, save_directory = "me/out", push_to_hub = True, low_disk_space_usage = True, token = "offline",
+        output_dtype = torch.bfloat16,
+    )
+    return sent, held[0]
+
+
+@pytest.mark.parametrize("source", ["local", "cache", "temporary"])
+def test_a_push_needs_room_for_one_shard(tmp_path, monkeypatch, source):
+    monkeypatch.chdir(tmp_path)
+    base, model = _build(tmp_path, "20KB")
+    before = _digests(base)
+    H.run_merge(model, base, str(tmp_path / "expected"), save_dtype = torch.bfloat16)
+    expected = {f: d for f, d in _digests(tmp_path / "expected").items() if f.endswith(".safetensors")}
+    shutil.rmtree(tmp_path / "expected")
+    sizes = [os.path.getsize(os.path.join(base, f)) for f in expected]
+    name = _fake_cached_hub(monkeypatch, tmp_path, base) if source == "cache" else base
+    if source == "cache":
+        from pathlib import Path
+        import huggingface_hub
+        from unsloth_zoo import saving_utils as S
+        monkeypatch.setattr(S, "_resolve_hub_commit", lambda *a, **k: "0" * 40)
+        monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda repo_id, filename, **k: str(Path(base) / filename))
+        monkeypatch.setattr(S, "snapshot_download", lambda repo_id, local_dir, **k: shutil.copy(Path(base) / "model.safetensors.index.json", local_dir))
+    one_shard = max(sizes) * 5 // 4
+    assert one_shard < sum(sizes)
+
+    for name_of_switch in ("UNSLOTH_PUSH_ONE_SHARD", "UNSLOTH_MERGE_SINGLE_PASS"):
+        with monkeypatch.context() as m:
+            m.setenv(name_of_switch, "0")
+            with pytest.raises(RuntimeError, match = "disk space"):
+                _counted_push(m, tmp_path, model, name, one_shard)
+    with monkeypatch.context() as m, pytest.raises(RuntimeError, match = "disk space"):
+        _counted_push(m, tmp_path, model, name, max(sizes) - 1)
+    assert _digests(base) == before
+
+    sent, held = _counted_push(monkeypatch, tmp_path, model, name, one_shard, temporary = source == "temporary")
+    assert sent == expected
+    if source == "temporary":
+        # Moved, not written a second time.
+        assert held < sum(sizes) + min(sizes)
+    else:
+        assert held < one_shard + 50_000
+        assert _digests(base) == before
+
+
+@pytest.mark.parametrize("why", ["restacked", "trained_head", "partial_cache"])
+def test_a_push_that_needs_every_shard_still_asks_for_all(tmp_path, monkeypatch, why):
+    from unsloth_zoo import saving_utils as S
+
+    monkeypatch.chdir(tmp_path)
+    base, model = _build(tmp_path, "20KB")
+    before, name = _digests(base), base
+    if why == "restacked":
+        monkeypatch.setattr(S, "has_single_experts", lambda *a: True)
+    elif why == "trained_head":
+        from peft import LoraConfig, get_peft_model
+        model = get_peft_model(model.unload(), LoraConfig(r = 4, target_modules = TARGETS, modules_to_save = ["lm_head"]))
+        H.seed_lora(model)
+    else:
+        name = _fake_cached_hub(monkeypatch, tmp_path, base)
+        monkeypatch.setattr(S, "_resolve_hub_commit", lambda *a, **k: "0" * 40)
+        monkeypatch.setattr(S, "_try_copy_all_from_cache", lambda *a, **k: False)
+    with pytest.raises(RuntimeError, match = "disk space"):
+        _counted_push(monkeypatch, tmp_path, model, name, max(os.path.getsize(p) for p in (tmp_path / "base").glob("*.safetensors")) * 5 // 4)
+    assert _digests(base) == before
