@@ -1358,6 +1358,10 @@ def train_on_responses_only(
         _assistant = tokenizer("<|start|>assistant", add_special_tokens = False).input_ids
         if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
             harmony_call = (token_ids["<|call|>"], token_ids["<|start|>"], _assistant)
+    # gpt-oss: an answer kept as history ends in <|end|>, which stops nothing. The model has to write <|return|> there.
+    harmony_final = None
+    if all(token in token_ids for token in ("<|start|>", "<|channel|>", "<|end|>", "<|return|>", "<|call|>")):
+        harmony_final = tokenizer("<|start|>assistant<|channel|>final", add_special_tokens = False).input_ids
 
     # Gemma 4 and FunctionGemma put tool results inside the model's turn; a response span must not train on them.
     tool_result_ids = [
@@ -1863,6 +1867,12 @@ def train_on_responses_only(
                     labels[assistant_k : user_j] = source_ids[assistant_k : user_j]
                 else:
                     labels[assistant_k : user_j] = old_labels[assistant_k : user_j]
+                if harmony_final and labels[user_j - 1] == token_ids["<|end|>"] and \
+                    list(input_ids[user_j : user_j + 2]) != harmony_final[:2]:
+                    s = user_j - 1
+                    while s > 0 and input_ids[s] != harmony_final[0]: s -= 1
+                    if list(input_ids[s : s + len(harmony_final)]) == harmony_final:
+                        labels[user_j - 1] = token_ids["<|return|>"]
 
             # An opener directly after a result's closer is the tool's next result, so it is masked as well.
             for opener, closer, turn in tool_result_ids:
