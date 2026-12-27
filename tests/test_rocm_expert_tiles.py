@@ -57,7 +57,26 @@ def test_what_only_the_r9700_was_timed_with(card, arch, on):
     assert RT.rocm_tiles_on(0)
 
 
-@pytest.mark.parametrize("arch,rocm", [("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
+def test_radeon_8060s_has_the_gguf_tiles_only(card):
+    card("gfx1151")
+    here = {(t, rows, d): ops._grouped_tile(GPU, t, rows, d) for t in GGML_BLOCK for rows in ROWS for d in (FORWARD, BACKWARD)}
+    assert all(MX._rocm_config(GPU, fmt, rows * 8, 8, d) == (None, False) for fmt in ("mxfp4", "nvfp4", "mxfp8") for rows in ROWS for d in (FORWARD, BACKWARD))
+    assert here[T.Q8_0, 24, FORWARD] and not here[T.Q8_0, 48, FORWARD] and here[T.Q8_0, 48, BACKWARD]
+    assert not any(ops._rocm_adds_after(GPU, t, rows, d) for t, rows, d in here)
+    card("gfx1201")
+    assert ops._rocm_adds_after(GPU, T.Q2_K, 8, FORWARD)
+    for (t, rows, d), tile in here.items():
+        other = ops._grouped_tile(GPU, t, rows, d)
+        if tile is None and other is not None:
+            assert (t, d) == (T.Q3_K, BACKWARD) and rows <= 16 or (t, d) in {(T.Q8_0, FORWARD), (T.Q2_0, FORWARD), (T.IQ4_XS, FORWARD)} and rows > 32
+            continue
+        if t == T.MXFP4:  # unpacked in fp32: Triton's kernels read bf16 numbers below 2^-126 as zero there
+            assert tile[4] in (1, 3) and other[4] in (2, 4) and tile[4] == other[4] - 1
+            tile, other = tile[:4] + tile[5:], other[:4] + other[5:]
+        assert tile == other
+
+
+@pytest.mark.parametrize("arch,rocm", [("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
 def test_other_cards_keep_the_general_rule(card, arch, rocm):
     card(arch, rocm)
     for trans_b in (FORWARD, BACKWARD):
@@ -302,8 +321,10 @@ def test_product_and_gradient_take_the_same_side(monkeypatch, ggml_type, rows):
     packed = random_packed(ggml_type, E * N, K, seed = 0, special = False).reshape(E, N, -1).cuda()
     counts = torch.full((E,), rows, dtype = torch.int32, device = "cuda")
     seen = {}
+    if not (RT._card(0) and ops._grouped_tile(torch.device("cuda", 0), ggml_type, rows, FORWARD)):
+        pytest.skip("no measured tile here")
     for on in (True, False):
-        monkeypatch.setattr(RT, "_CARD", {0: on})
+        monkeypatch.setattr(RT, "_CARD", {} if on else {0: False})
         x = torch.randn(E * rows, K, generator = torch.Generator().manual_seed(0)).to("cuda", torch.bfloat16).requires_grad_()
         launches.clear()
         y = ops.gguf_grouped_mm(x, packed, ggml_type, (E, N, K), counts)
