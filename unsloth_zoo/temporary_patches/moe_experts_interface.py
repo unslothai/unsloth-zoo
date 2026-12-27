@@ -11,7 +11,7 @@ import weakref
 import torch
 import torch.nn as nn
 
-from unsloth_zoo.packed_experts import is_new_packed_expert_param
+from unsloth_zoo.packed_experts import is_new_packed_expert_param, is_packed_expert_param
 
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING
 from .utils import patch_function, logger
@@ -57,7 +57,9 @@ def expert_forward_is_handled(module: nn.Module) -> bool:
         return True
     if not hasattr(forward, "__wrapped__"):
         return False
-    if getattr(module, "has_gate", True) is False or _has_custom_gate(module):
+    if getattr(module, "has_gate", True) is False or (
+        _has_custom_gate(module) and not _packed_with_custom_gate(module)
+    ):
         return False
     config = getattr(module, "config", None)
     implementation = getattr(config, "_experts_implementation", None)
@@ -73,6 +75,16 @@ def runs_packed_ungated_experts(module) -> bool:
         and not getattr(module, "has_post_expert_norm", False)
         and getattr(getattr(module, "config", None), "_experts_implementation", None) == UNSLOTH_EXPERTS_IMPLEMENTATION
         and _moe_utils_module().is_ungated_experts(module)
+    )
+
+
+def _packed_with_custom_gate(module) -> bool:
+    """Our backends run the module's own _apply_gate, but no bias and no other layout."""
+    layout_is_standard = _experts_layout_is_standard_or_none()
+    return (
+        _has_custom_gate(module)
+        and any(is_packed_expert_param(module._parameters.get(name)) for name in ("gate_up_proj", "down_proj"))
+        and layout_is_standard is not None and layout_is_standard(module)
     )
 
 
@@ -244,7 +256,7 @@ def _fp8_experts_run_fused(module) -> bool:
     ready = False
     if (
         os.environ.get("UNSLOTH_MOE_FP8_COMPILE", "1").strip().lower() not in ("0", "false", "off", "no")
-        and getattr(module, "has_gate", True) is not False and not _has_custom_gate(module)
+        and getattr(module, "has_gate", True) is not False
         and _holds_fp8_block_stacks(module)
     ):
         layout_is_standard = _experts_layout_is_standard_or_none()
@@ -354,7 +366,9 @@ def _unsloth_experts_dispatch(
 ) -> torch.Tensor:
     if _dense_standard_with_expert_lora(self):
         return _forward_dense_with_expert_lora(self, hidden_states, top_k_index, top_k_weights)
-    if getattr(self, "has_gate", True) is False or _has_custom_gate(self):
+    if _packed_with_custom_gate(self):
+        self.__dict__["_unsloth_own_apply_gate"] = True
+    elif getattr(self, "has_gate", True) is False or _has_custom_gate(self):
         top_k_index, top_k_weights = _checkpoint_routing(self, top_k_index, top_k_weights)
         interface = _experts_interface()
         fallback = interface["grouped_mm"] if interface is not None and "grouped_mm" in interface else None
