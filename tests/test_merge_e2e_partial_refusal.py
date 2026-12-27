@@ -380,6 +380,7 @@ def test_accounting_reports_a_prefix_one_component_short(monkeypatch):
 
 
 def _tiny_vlm_in_hub_layout(family, base_dir):
+    """Saves a tiny VLM with Hub-style keys (`[model.]vision_tower.vision_model.`), which Transformers 5.6+ no longer writes."""
     import transformers as T
     from safetensors.torch import load_file, save_file
 
