@@ -6014,6 +6014,20 @@ def _verify_run_outputs(files, description, required, quantization_type,
         return False
 
 
+def _phi3_general_name(input_folder):
+    """llama.cpp drops the whitespace after Phi-3's special tokens, as the tokenizer does, only if the name has "phi-3" or "phi3"."""
+    try:
+        with open(os.path.join(input_folder, "tokenizer.json"), encoding = "utf-8") as f:
+            drops = {token["content"]: token.get("rstrip", False) for token in json.load(f)["added_tokens"]}
+    except (OSError, ValueError, KeyError, TypeError): return None
+    # llama.cpp refuses a "phi-3" that lacks one of these (Phi-4-mini), and there every other token drops its whitespace.
+    keeps = {"<unk>", "<s>", "<|endoftext|>"}
+    if not keeps | {"</s>", "<|user|>"} <= drops.keys(): return None
+    if not all(drop for token, drop in drops.items() if token not in keeps | {"<|placeholder6|>"}): return None
+    name = os.path.basename(os.path.abspath(input_folder))
+    return name if re.search("phi-?3", name, re.IGNORECASE) else f"Phi-3 {name}"
+
+
 def convert_to_gguf(
     model_name,
     input_folder,
@@ -6229,7 +6243,9 @@ def convert_to_gguf(
             return False
     _cwd_writable = _dir_is_writable(os.getcwd())
 
+    general_name = _phi3_general_name(input_folder)
     for args, output_file, description, required in runs_to_do:
+        if general_name: args = {**args, "--model-name": general_name}
         # Redirect only bare filenames; input_folder is probed too, since it may be read-only.
         if (not _cwd_writable
                 and not os.path.isabs(output_file)
