@@ -2287,7 +2287,6 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
             inference.proven_banded_attention(global_scaled), inference.proven_banded_attention(global_unscaled):
         check(sliding_loop, True, size = 8, batch = 1, padding = None)
         check(sliding_loop, True, size = 4, batch = 1, padding = None)
-        # Multi-row calls with keys inside the window stay on main's guarded path (single-row-tile scope, not soundness).
         check(sliding_loop, False, size = 8, tokens = 4, batch = 1, padding = None)
         check(sliding_plain, False, size = 8, tokens = 8, batch = 1, padding = None)
         check(sliding_plain, True, size = 8, batch = 2, padding = (1, 0))
@@ -2300,13 +2299,12 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
         check(sliding_f32, False, size = 8, dtype = mx.float32, batch = 1)
         sliding_f32.rel_proj[1, 0] = mx.array(-0.25, mx.float32)
         check(sliding_f32, True, size = 8, dtype = mx.float32, batch = 1)
-        # Writing -inf through MLX's writable buffer protocol keeps the address and must still re-enable the guard.
+        # In-place writes through the buffer protocol keep the address; the guard must still re-enable.
         f32_buf = np.frombuffer(memoryview(sliding_f32.rel_proj), np.float32)
         f32_buf[1 * 8] = -math.inf
         check(sliding_f32, False, size = 8, dtype = mx.float32, batch = 1)
         f32_buf[1 * 8] = -0.25
         check(sliding_f32, True, size = 8, dtype = mx.float32, batch = 1)
-        # Fresh astype (f32 over bf16 weight) and packed caches decline without reading host memory.
         host_checks.clear()
         check(sliding_plain, False, size = 8, dtype = mx.float32, batch = 1)
         assert not host_checks
@@ -2316,7 +2314,6 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
         actual_q = sliding_loop(x_q, cache = (QuantizedKVCache(group_size = 64, bits = 8), None))
         assert not case.delegates and not host_checks
         assert mx.array_equal(actual_q.view(mx.uint8), expected_q.view(mx.uint8)).item()
-        # Bypass still engages when r_proj emits non-finite values or finite values whose sum of squares overflows.
         with monkeypatch.context() as patch:
             for bad in (
                 mx.array([-math.inf, math.inf, math.nan, 1e38] * 8, mx.bfloat16).reshape(1, 1, 32),
@@ -2338,7 +2335,6 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
             with monkeypatch.context() as patch:
                 patch.setattr(sliding_plain.config, "rel_l2_clip_threshold", bad_thresh)
                 check(sliding_plain, False, size = 8, batch = 1)
-        # A projection wrapper swapping config or threshold during _prepare_heads must stay guarded and zero -inf rows.
         with monkeypatch.context() as patch:
             big_cfg = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 1e20})
             small_cfg = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 8.0})
@@ -2365,7 +2361,6 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
             assert (check(sliding_d32, False, setup = lambda: setattr(mut_cfg, "rel_l2_clip_threshold", 8.0),
                           size = 8, batch = 1) == 0).all().item()
 
-            # Pins a conservative refusal (not a soundness requirement): a distinct config with the same threshold is refused.
             patch.setattr(sliding_d32, "rel_proj", mx.full((16, 8), 0.25, mx.bfloat16))
             mx.eval(sliding_d32.rel_proj)
             same_a = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 8.0})
@@ -2378,7 +2373,6 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
             patch.setattr(sliding_d32, "config", same_a)
             patch.setattr(sliding_d32, "r_proj", swap_same_thresh)
             check(sliding_d32, False, setup = lambda: setattr(sliding_d32, "config", same_a), size = 8, batch = 1)
-        # Instance overrides that mutate r in place after the class hook must stay guarded and zero all--inf rows.
         def evil_prepare(x, k, v):
             q, k_, v_, r = language.Attention._prepare_heads(sliding_d32, x, k, v)
             r[...] = -mx.inf
@@ -3117,7 +3111,6 @@ def test_banded_mask_t1_fuses_sink_and_respects_fallbacks(banded_case, monkeypat
         with monkeypatch.context() as patch:
             patch.setattr(language, "_ATTENTION_TILE_BYTES", 2 * 2 * 15 * 2)
             run(layer, *case.inputs(size = 14, tokens = 2), expect_fused = 2, expect_delegated = 2, expect_guards = 0)
-        # Clipped sliding T=1 (guard bypassed) and unproven sliding T=1 (guard active) both fuse mask+sink.
         clipped = language.Attention(layer.config, 0)
         clipped.set_dtype(mx.bfloat16)
         clipped.rel_proj = mx.contiguous(layer.rel_proj[:, :clipped.rel_extent])
@@ -3132,13 +3125,11 @@ def test_banded_mask_t1_fuses_sink_and_respects_fallbacks(banded_case, monkeypat
             patch.setattr(layer, "sink_proj", lambda x: mx.full((*x.shape[:2], layer.n_heads), -mx.inf, x.dtype))
             out = run(layer, *case.inputs(size = 4, tokens = 1, padding = None), expect_fused = 1, expect_delegated = 0, expect_guards = 1)
             assert (out == 0).all().item()
-            # Unproven sliding T=1 hitting join's builder fallback must keep the SDPA guard active.
             patch.setattr(layer, "sink_proj", lambda x: mx.full((*x.shape[:2], layer.n_heads), -mx.inf, mx.bfloat16))
             out_fb = run(layer, *case.inputs(size = 4, tokens = 1, dtype = mx.float32, padding = None),
                          expect_fused = 0, expect_delegated = 0, expect_guards = 1)
             assert (out_fb == 0).all().item()
         layer.sliding = 0
-        # Fallbacks: T>=2, packed cache, int64 padding, float16, mismatched sink dtype, replaced concat, d_rel>32, train, env switch.
         run(layer, *case.inputs(size = 20, tokens = 2), expect_fused = 0, expect_delegated = 1, expect_guards = 0)
         x_pack, _ = case.inputs(size = 1, tokens = 1, batch = 1, padding = None)
         expected_pack = case.stock(layer, x_pack, (QuantizedKVCache(group_size = 32, bits = 8), None))
@@ -3163,7 +3154,6 @@ def test_banded_mask_t1_fuses_sink_and_respects_fallbacks(banded_case, monkeypat
             rel_layer.eval()
             with inference.proven_banded_attention(rel_layer):
                 run(rel_layer, *case.inputs(size = 20, tokens = 1), expect_fused = fused, expect_delegated = 1, expect_guards = 0)
-        # Sink-only and key-only (shape_ref) transforms decline BM and match stock (same error type or bitwise output).
         x1, c1 = case.inputs(size = 20, tokens = 1)
         s1 = layer.sink_proj(x1)
         k1 = mx.random.normal((2, 1, 20, 32), key = mx.random.key(81)).astype(mx.bfloat16)

@@ -655,7 +655,7 @@ def _nvfp4_eval_fused(fn, spec):
         _unless_failed_buffer(error)
         if isinstance(error, ValueError) and "graph transformation" in str(error):
             return False, None
-        _FIRST_USE_WORK[0] += 1  # the failed eval was this call's one-off cost
+        _FIRST_USE_WORK[0] += 1
         logger.warning("the fused NVFP4 decode check failed (%s); the native path stays in use", error)
         with _NVFP4_T1_LOCK:
             _NVFP4_T1_VERDICTS[spec] = False
@@ -698,8 +698,6 @@ def _nvfp4_t1_run(spec, inputs, stock_fn):
         return None
     _NVFP4_T1_TRACE.seen = False
     fused = _nvfp4_t1_launch(spec)(*inputs)
-    # _NVFP4_T1_TRACE.seen fires on compile first-trace, outer transforms, and mx.disable_compile().
-    # Two probe calls identify compile-disabled; _nvfp4_eval_fused separates tracers from eval failures.
     if _NVFP4_T1_TRACE.seen:
         if not _nvfp4_compile_disabled() or not _nvfp4_eval_fused(lambda: mx.async_eval(fused), spec)[0]:
             return None
@@ -910,8 +908,6 @@ def _moe_view_storages(arrays):
 
 
 class _NVFP4GateUp:
-    """Scope-counted marker for T=1 NVFP4 SwitchGLU layers (no weight copies, no cached scales)."""
-
     def __init__(self, module, scaled_type):
         key = id(module)
         self.owner = ref(module, lambda _: _MOE_GATE_UP_PACKS.pop(key, None))
@@ -1005,7 +1001,7 @@ class _PackedMoEGateUp:
     def project(self, x, indices, sorted_indices, token_rows = None):
         """`x` holds one row per token when `token_rows` maps each sorted row to its token."""
         group_size, bits, mode = self.metadata
-        arrays = dict(self.arrays)  # a closing scope may empty the table during this call
+        arrays = dict(self.arrays)  # a closing scope may empty self.arrays mid-call
         call = (self.gate, x, arrays["weight"], arrays["scales"], arrays.get("biases"), indices,
                 sorted_indices, group_size, bits, mode, None, token_rows)
         result = _nax_gather(*call)
@@ -1224,12 +1220,12 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
             if not packed.matches(self) or (x.ndim == 3 and 1 < x.shape[1] <= decode_block):
                 return original_class.__call__(self, x, indices, *args, **kwargs)
             if (packed.metadata == (16, 4, "nvfp4") and x.ndim == 3 and x.shape[:2] == (1, 1)
-                    # Stock gather_qmv_fast already handles unscaled K % 512 == 0; only scaled layers save the global-scale multiply.
+                    # Stock gather_qmv_fast already handles K % 512 == 0; fuse only the rest.
                     and self.gate_proj.input_dims % 512 and "bias" not in self.gate_proj):
                 out = _nvfp4_t1_forward(self, x, indices, projection_type)
                 if out is not None:
                     return out
-                if not packed.matches(self):  # retired while the attempt ran
+                if not packed.matches(self):
                     return original_class.__call__(self, x, indices, *args, **kwargs)
             single_token = (_INT8_PREFILL_CHECKS.set(False)
                             if (_INT8_PREFILL_CHECKS.get() not in (None, False)
@@ -7694,7 +7690,7 @@ _ROUTE_TOPK_SOURCE = """
 """
 
 
-# Ranks routes by expert, ties in route order: the stable argsort of mlx-vlm's `grouped_expert_projections`.
+# Ranks by expert, ties in route order: mlx-vlm's `grouped_expert_projections` stable argsort.
 _ROUTE_GROUP_SOURCE = """
     threadgroup uint grouped[N];
     if (lane < uint(K)) grouped[(thread_position_in_grid.x / 32) * K + lane] = mine;
@@ -7714,7 +7710,6 @@ _ROUTE_GROUP_SOURCE = """
 _ROUTE_GROUP_STOCK = "grouped"
 _ROUTE_GROUP_RUNS = "runs"
 
-# Packed longest-first runs: (expert & 0xFFFF) | ((start & 0xFF) << 16) | ((count & 0xFF) << 24); runs[N] = unique count.
 _ROUTE_GROUP_RUNS_SOURCE = """
     threadgroup uint e_arr[N], s_arr[N], c_arr[N], u_cnt[1];
     threadgroup_barrier(mem_flags::mem_device);
@@ -7837,7 +7832,7 @@ def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, ke
     _, _, _, _, *group = key
     routes, mode = group if group else (0, None)
     stock = route(x, weight, bias, top_k, route_scale)
-    if mode is not None:  # as `grouped_expert_projections` groups stock's routes
+    if mode is not None:
         flat = stock[0].reshape(-1)
         order = mx.argsort(flat)
         experts = flat[order]
@@ -7881,7 +7876,6 @@ def _route_topk_rejected(x, weight, bias, top_k, route_scale, mode):
 
 
 def _route_topk(route, x, weight, bias, top_k, route_scale, grouped = False):
-    """Check against stock on first use, including expert order and any packed runs."""
     if (_SCOPED_MOE_TRACE.get() or type(x) is not mx.array or type(weight) is not mx.array
             or type(bias) is not mx.array or type(top_k) is not int or type(route_scale) not in _ROUTE_TOPK_SCALES
             or (scale := _route_topk_scale(route_scale)) is None
@@ -10848,7 +10842,7 @@ _COMBINE_ROUTES_LAUNCHES = {}
 _COMBINE_ROUTES_VERDICTS = {}
 _COMBINE_ROUTES_LOCK = RLock()
 _COMBINE_TRACE = local()
-_MOE_ROUTER_OWNERS = {}  # id -> (weakref to module, patched class), for the modules an open `fused_moe_router` scope patched
+_MOE_ROUTER_OWNERS = {}
 
 
 @functools.cache
@@ -10890,7 +10884,6 @@ def _combine_routes_kernel():
 
 def _combine_routes_graph(out_dtype, top_k, width):
     def graph(y, w):
-        # Reruns Python only for a new signature or when MLX is tracing under a transform.
         _COMBINE_TRACE.seen = True
         tokens = w.size // top_k
         return _combine_routes_kernel()(
@@ -10939,7 +10932,6 @@ def _combine_routes_first_use(combine, out, weights, fused, key):
 
 
 def _combine_routes_key(dtype, weight_dtype, top_k, width, routes):
-    # MLX specializes each input under eight elements for the constant address space.
     return dtype, weight_dtype, top_k, width, routes * width < 8, routes < 8
 
 
@@ -10948,7 +10940,6 @@ def _combine_routes_fused(combine, out, weights):
             or out.ndim < 2 or weights.ndim != out.ndim - 1 or out.shape[:-1] != weights.shape
             or out.dtype not in _COMBINE_ROUTES_FLOATS or weights.dtype not in _COMBINE_ROUTES_FLOATS
             or not 1 <= out.shape[-2] <= _MAX_SLOTS
-            # MLX sums a width-1 column with a row reduction, which adds in a different order.
             or not (out.shape[-1] > 1 or (out.shape[-1] == 1 and out.shape[-2] == 1))
             or out.size == 0 or mx.default_device() != mx.gpu
             or os.environ.get("UNSLOTH_MLX_FUSED_COMBINE_ROUTES") == "0"
@@ -11300,7 +11291,6 @@ def _verify_experts_kernels(mode):
         return None
 
 
-# MLX binds arrays with < 8 elements into Metal's `constant` address space, specializing the compiled kernel.
 class _VerifyExpertsSpec(NamedTuple):
     small_routes: bool
     small_runs: bool
@@ -11323,7 +11313,6 @@ def _verify_experts_trace_probe(*arrs):
 
 
 def _verify_experts_traced(*arrs):
-    # First call compiles a new signature; a second call re-enters Python only while tracing.
     _VERIFY_EXPERTS_TRACE.seen = False
     _verify_experts_trace_probe(*arrs)
     if not _VERIFY_EXPERTS_TRACE.seen:
@@ -11574,7 +11563,6 @@ def _is_grouped_switch(module, mlp):
 
 
 def _stock_grouped_accepts(module, mlp, x, top_k):
-    """Whether stock `grouped_expert_projections` accepts `mlp` and `x`."""
     if (x.dtype != mx.bfloat16 or x.ndim != 3 or x.shape[0] != 1 or not 2 <= x.shape[1] <= 8 or top_k >= 64
             or not _is_grouped_switch(module, mlp) or mlp.training):
         return False
@@ -11585,7 +11573,6 @@ def _stock_grouped_accepts(module, mlp, x, top_k):
 
 
 def _stock_grouped_projections(module, mlp, x, indices, grouping):
-    """Stock `grouped_expert_projections` on a precomputed route grouping."""
     experts, source, identity, order = grouping[:4]
     x = x.reshape(x.shape[1:])
     up = module._project(x, mlp.up_proj, experts, source, identity)
@@ -11667,7 +11654,6 @@ def _verify_route_mode(module, mlp, x, weight, bias, top_k, route_scale, verify)
 
 
 def _grouped_projections(module, mlp, x, indices, grouping):
-    """Grouped verify expert projections on the routing launch's outputs, falling back to stock if declined."""
     fused = _verify_experts_fused(module, mlp, x, indices, grouping)
     if fused is not None:
         return fused
@@ -25825,8 +25811,7 @@ _INKLING2_NVFP4_PIN_SPEC = {
         "ScaledQuantizedSwitchLinear.__call__": "62650f5d3736cdbb",
     },
 }
-# Fixed kernel dimensions: upstream `prepare_attention_heads` requires head_dim=128 and d_rel=16,
-# and the fused short/dynamic convolution kernels implement 4-tap convolutions.
+# Fixed: upstream `prepare_attention_heads` needs head_dim 128 and d_rel 16; the fused convs are 4-tap.
 _INKLING2_HEAD_DIM = 128
 _INKLING2_D_REL = 16
 _INKLING2_CONV_KERNEL = 4
@@ -25930,7 +25915,6 @@ def _inkling2_lin_ok(p, lin_ok_cache):
 
 
 def _inkling2_enter_compile(model, cache, x):
-    # Env switches, known SDPA dispatches, pinned functions, and layer classes are snapshotted once at forward entry.
     if cache is None or type(x) is not mx.array or x.ndim != 3 or x.shape[1] != 1 or not _NATIVE_MX_OK:
         return None
     global _INKLING2_COMPILE_DISABLED_SEEN, _INKLING2_COMPILE_PINS, _INKLING2_NVFP4_PINS
@@ -26179,7 +26163,6 @@ def _inkling2_apply_proj(spec, arrs, x, indices = None, lhs_indices = None):
 
 def _inkling2_build_visit_compiled(cfg, prep_heads, ar_fn, swiglu_fn):
     c_kv, H = cfg.n_kv * _INKLING2_HEAD_DIM, cfg.hidden
-    # Kernel-table indices: stateful, unmasked, out_mode 1; the short convolution without and with a residual.
     sc_k_nores, sc_k_res, dc_idx = _SHORT_CONV_KERNELS[7], _SHORT_CONV_KERNELS[10], 4
     sc_tpl_dt = [("T", cfg.dtype), ("OT", cfg.dtype), ("V", 1), ("T_TILE", 8)]
     sc_tpl_f32 = [("T", cfg.dtype), ("OT", mx.float32), ("V", 1), ("T_TILE", 8)]
@@ -26480,7 +26463,7 @@ def _inkling2_collect_visit(layer, step, x, blocks, kv, conv, messages):
     if down_spec is None:
         down_p = _DICT_GET(sm, "down_proj")
         if scaled_sw is not None and type(down_p) is scaled_sw:
-            return None  # the plain gather would drop its scales
+            return None
         down_spec, down_a = _inkling2_extract_proj(down_p, True)
     has_tau = not is_sliding and cfg.log_scaling_n_floor is not None
     act = _DICT_GET(sm, "activation")
@@ -26511,7 +26494,6 @@ def _inkling2_verify_visit(layer, step, x, blocks, kv, conv, messages, kv_state)
     ref_conv = type(conv)(len(conv.cache))
     ref_conv.cache = list(conv.cache)
     ref_conv._left_padding, ref_conv._speculation = conv._left_padding, conv._speculation
-    # Stock DecoderLayer.__call__ runs with fused submodules; its residuals/controllers are already bit-exact verified.
     ref_out = step.decoder_call(layer, x, list(blocks), (ref_kv, ref_conv), messages, speculative_verify = False)
     _staged_ready()
     ref_arrs = (ref_out, ref_conv.cache[0], ref_conv.cache[1], ref_conv.cache[2], ref_conv.cache[3],
@@ -26594,7 +26576,6 @@ def _inkling2_try_compiled_visit(layer, step, x, blocks, kv, conv, messages):
         final_out, new_ca, new_cm = post_fn(
             attn_out, gate, x, blocks_tuple, slots[2], slots[3], messages, visit.gate_w, visit.e_bias, visit.post_w,
         )
-        # Treat any MLX retrace as a first use so a new worker, stream, or specialization verifies before commit.
         if unchecked := unchecked or _INKLING2_COMPILE_TRACE.post:
             got_arrs = (final_out, new_ck, new_cv, new_ca, new_cm,
                         kv.keys[..., kv._end - 1 : kv._end, :], kv.values[..., kv._end - 1 : kv._end, :])
@@ -26615,8 +26596,8 @@ def _inkling2_try_compiled_visit(layer, step, x, blocks, kv, conv, messages):
     except BaseException as error:
         kv.keys, kv.values, kv.offset, kv._end, kv._written = kv_state
         if isinstance(error, ValueError) and "transformation" in str(error):
-            return None  # eval and async_eval word the refusal inside an outer transform differently
-        if unchecked:  # MLX keeps the unchecked trace, so no thread or stream may use this graph again
+            return None
+        if unchecked:
             with _INKLING2_COMPILED_LOCK:
                 _INKLING2_COMPILED_VERIFIED[bundle_key] = False
         if eval_got and isinstance(error, RuntimeError) and str(error).startswith("[metal::Device]"):
@@ -26812,7 +26793,6 @@ _BANDED_LOCK = RLock()
 _BANDED_CALL = None
 _BANDED_CONCAT = mx.concatenate
 _BANDED_MASK_OPS = (mx.where, mx.arange, mx.array)
-# Handshake across Attention hooks: `active` in __call__, `clipped` from _prepare_heads, `bound` in _attention->produce.
 _BANDED_REL_STATE = local()
 _BANDED_HOOK_NAMES = ("__call__", "_prepare_heads", "_attention")
 _L2_CLIP_OPS = (mx.sqrt, mx.sum, mx.square, mx.minimum)
@@ -26890,7 +26870,6 @@ def _banded_call_sites(original, code):
 
 
 class _BandedProof(NamedTuple):
-    # Holds either the non-deferred proof inputs, or a deferred single-row mask recipe (proven or not) for join.
     offset: int
     rel: mx.array
     proj: mx.array
@@ -26939,7 +26918,6 @@ def _any_traced(*arrays):
 
 
 def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
-    """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
     arrays = (q, k, v)
     for operand in (kwargs["mask"], kwargs.get("sinks")):
         if isinstance(operand, mx.array):
@@ -27136,7 +27114,6 @@ def _banded_clipped_rel_hooks(cls, language, owns):
                 and not any(name in vars(self) for name in _BANDED_HOOK_NAMES) and _prepare_pins_ok()
                 and self.config is cfg and cfg_vars is not None
                 and cfg_vars.get("rel_l2_clip_threshold") == threshold
-                # Normal floats only: `mx.compile` keys an int and a float with the same bits alike in `l2_clip`.
                 and type(threshold) in (int, float) and math.isfinite(threshold) and 2**-126 <= threshold <= 1e30
                 and type(out) in (tuple, list) and len(out) == 4 and type(out[3]) is mx.array):
             fused = (cfg_vars.get("loop_config") is not None and self.sharding_group is None
@@ -27187,10 +27164,8 @@ def _banded_attention_route(cls, language, producer):
                 and original.__defaults__ is adapted.__defaults__ and original.__kwdefaults__ is adapted.__kwdefaults__)
 
     def produce(native, packed, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
-        # A query before the last key has that key in its future. A query at the last key has key zero beyond the band,
-        # or its self-key (dist=0) cannot be -inf when `rel` came from bounded clipping and `proj[:, 0]` is bounded.
-        # That last case is sound for any row count but limited to single-row tiles: proving a multi-row tile would
-        # move it onto the fused relative kernel, which is only verified bit-exact on the shapes it already serves.
+        # Proven: a query before the last key (that key is in its future) or a last-key query whose band excludes key 0;
+        # single-row tiles also prove under bounded clipping (self-key finite); multi-row would reach the unverified fused kernel.
         rel_bound = getattr(_BANDED_REL_STATE, "bound", None)
         matched = (_mask_pins_ok(native) and mx.default_device() == mx.gpu
                    and mx.metal.is_available() and all(type(a) is mx.array for a in (rel, proj, shape_ref))
@@ -27204,7 +27179,6 @@ def _banded_attention_route(cls, language, producer):
                   and (offset + rel.shape[1] < size or size - 1 >= (min(sliding, extent) if sliding else extent)
                        or (rel.shape[1] == 1 and rel_bound is not None
                            and _bounded_proj_col0(proj, rel.shape[3], extent, rel_bound))))
-        # Defer T=1 mask creation to join; packed caches skip join and pass mask straight to SDPA.
         if (matched and not packed and rel.shape[1] == 1 and 0 < rel.shape[0] and 0 < rel.shape[2]
                 and 0 < rel.shape[3] <= attention._BANDED_MASK_T1_MAX_D_REL
                 and size < 2**31 - 1 and (left_padding is None or left_padding.dtype == mx.int32)):
