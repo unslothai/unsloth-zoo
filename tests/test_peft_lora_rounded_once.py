@@ -241,6 +241,32 @@ def test_a_packed_base_is_not_unpacked_to_ask(first, hook):
     assert (got.float() - want.float()).norm() < 0.01 * want.float().norm()
 
 
+class _Gguf(_Packed):
+    _unsloth_gguf_packed_linear = True
+
+    def _unsloth_lora_add(self, x):
+        return lambda delta: torch.addmm(delta, x, self.packed.t())
+
+
+@pytest.mark.parametrize("rows", [1, 4, 16])
+def test_one_token_through_a_packed_gguf_layer_adds_the_lora_as_the_prompt_does(first, core, rows):
+    layer = _layer().eval()
+    base = object.__new__(_Gguf)
+    nn.Module.__init__(base)
+    base.in_features, base.out_features = K, N
+    base.register_buffer("packed", layer.base_layer.weight.detach())
+    base.register_parameter("bias", None)
+    layer.base_layer, _Gguf.reads = base, 0
+    x = _x(16).reshape(-1, 1, K)[:rows]
+    with torch.inference_mode():
+        want = layer.train()(x)
+        got = layer.eval()(x)
+        core._DECODE_LORA_FIRST = False
+        old = layer(x)
+    assert torch.equal(got, want) and not torch.equal(old, want)
+    assert _Gguf.reads == 0 and first == [True, True, False]
+
+
 def test_compiled_step_gives_the_same_gradients():
     if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
         pytest.skip("this torch keeps PEFT's order while compiling")
