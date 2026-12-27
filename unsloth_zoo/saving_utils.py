@@ -4026,6 +4026,25 @@ def _write_stand_in(directory, filename, size_and_header):
     return path
 
 
+def _upload_room(base_model, new_tokens, shard_size):
+    """Most bytes an upload shard by shard holds at once."""
+    heads = [m for m in base_model.modules() if getattr(m, "modules_to_save", None) is not None]
+    if heads:
+        tables = [base_model.get_input_embeddings()]
+        if not getattr(base_model.config, "tie_word_embeddings", False): tables.append(base_model.get_output_embeddings())
+        # What is left may be new to the base: it then waits in one shard until that shard's turn.
+        heads = [m for m in heads if not any(m is t for t in tables)]
+    room = shard_size
+    if new_tokens:
+        # A table of another length is written beside its old shard. In and out tables, 2 bytes a value.
+        widths = [m.embedding_dim for n, m in base_model.named_modules() if isinstance(m, torch.nn.Embedding) and "original_module" not in n]
+        room += shard_size + 4 * max(new_tokens, 0) * sum(widths)
+    if heads:
+        room += shard_size + 2 * sum(p.numel() for m in heads for p in m.modules_to_save.parameters())
+    return room if room == shard_size else room + 64 * 1024 * 1024 # The rewrites keep that much free.
+pass
+
+
 def prepare_saving(
     model,
     save_directory,
@@ -4089,8 +4108,10 @@ def prepare_saving(
     def too_small(free):
         # A base not on this disk yet is downloaded whole, and can exceed save_size.
         if free >= max(save_size, source_size): return False
-        # An upload that removes each shard before it writes the next never holds more than one.
-        if keeps_one_shard is not None and element_size <= 2 and free >= min_size_in_bytes and keeps_one_shard(): return False
+        # An upload that removes each shard before it writes the next needs room for one, or a few: see _upload_room.
+        if keeps_one_shard is not None and element_size <= 2 and free >= min_size_in_bytes:
+            room = keeps_one_shard()
+            if room and free >= room: return False
         return free < save_size
 
     # A push deletes its folder at the end, so it only takes one that it made itself.
@@ -6601,17 +6622,17 @@ def merge_and_overwrite_lora(
                 or os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") == "0"
                 or os.environ.get("UNSLOTH_PUSH_ONE_SHARD", "1") == "0"
                 or any(_has_directory_component(f) for f in safetensors_list)
-                or any(getattr(m, "modules_to_save", None) is not None for m in model.modules())
-                or text.get("vocab_size", vocab_size) != vocab_size
                 or (not _push_packed_mxfp4 and should_split_shards(
                     DEVICE_TYPE == "cuda" and "Tesla T4" in torch.cuda.get_device_name(0),
                     config, safetensors_list, max_size_in_bytes,
                 ))
             ): return False
             base = find_lora_base_model(model)
+            room = _upload_room(base, vocab_size - text.get("vocab_size", vocab_size), max_size_in_bytes)
+            if _push_packed_mxfp4 and room != max_size_in_bytes: return False
             if is_local_path:
                 return _local_snapshot_is_complete(model_name, allow_zero_based = _push_packed_mxfp4) and not has_single_experts(
-                    [os.path.join(model_name, f) for f in safetensors_list], base)
+                    [os.path.join(model_name, f) for f in safetensors_list], base) and room
             if _hub_revision is None: return False
             paths = {}
             _stand_in_folder = tempfile.TemporaryDirectory(prefix = "unsloth-headers-", ignore_cleanup_errors = True)
@@ -6630,7 +6651,7 @@ def merge_and_overwrite_lora(
             if has_single_experts(paths.values(), base):
                 _stand_ins.clear()
                 return False
-            return True
+            return room
 
         (
             username, repo_id, hf_api, token,
