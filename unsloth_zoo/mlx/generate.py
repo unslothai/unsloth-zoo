@@ -1365,6 +1365,7 @@ _EVALUATED_LOCK = threading.RLock()
 
 
 def _hold_evaluation(model, modules):
+    """Overlapping replies share the eval mode; the last to finish restores what the first found."""
     switch = _require_evaluable(model)
     with _EVALUATED_LOCK:
         states = _snapshot_training_flags([module for _, module in modules] or [model])
