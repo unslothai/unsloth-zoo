@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from .common import (
     TEMPORARY_PATCHES,
@@ -65,7 +52,7 @@ def _make_ernie4_5_moe_lora_extractor():
     return _ernie4_5_moe_lora_extractor
 
 
-# (modeling module, fused experts class name) pairs for each ERNIE 4.5 MoE variant; the VL experts class is named Ernie4_5_VLMoeMoeExperts (double Moe).
+# The VL experts class really is named with a double Moe.
 _ERNIE4_5_MOE_EXPERTS = (
     ("transformers.models.ernie4_5_moe.modeling_ernie4_5_moe", "Ernie4_5_MoeExperts"),
     ("transformers.models.ernie4_5_vl_moe.modeling_ernie4_5_vl_moe", "Ernie4_5_VLMoeMoeExperts"),
@@ -73,16 +60,10 @@ _ERNIE4_5_MOE_EXPERTS = (
 
 
 def patch_ernie4_5_moe():
-    """Patch ERNIE 4.5 MoE (ernie4_5_moe / ernie4_5_vl_moe) fused experts for Split LoRA via
-    grouped GEMM. The native experts.forward can't consume a packed 2D bnb Params4bit
-    gate_up_proj under 4bit QLoRA (IndexError on backward); routing it through Unsloth's MoE
-    backend (dequantize + grouped_mm) fixes it, as for qwen3_moe / glm4_moe / etc. The MoE
-    block (shared experts + router) keeps its native forward, calling self.experts(...) whose
-    signature matches the dispatcher, so only the experts forward is replaced.
-    """
+    """Native experts.forward cannot consume a packed 2D bnb Params4bit gate_up_proj under 4bit QLoRA."""
     import importlib
 
-    # Separated LoRA on the fused experts params. Idempotent (qwen3_moe installs it too).
+    # Idempotent: qwen3_moe installs it too.
     patch_param_wrapper_for_moe()
 
     _ernie_lora_extractor = _make_ernie4_5_moe_lora_extractor()

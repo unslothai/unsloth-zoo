@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Route Llama-4 MoE (Scout, Maverick) through Unsloth's grouped expert path instead of dense bmm over every expert."""
 import os
@@ -151,8 +138,7 @@ def patch_llama4_moe():
         # Separated LoRA reads dims from the module; the shared extractor misreads (E, in, out).
         Llama4TextExperts._unsloth_lora_extractor_fn = staticmethod(_llama4_moe_lora_extractor)
         Llama4TextExperts.is_transposed = True
-        # A PEFT that reads is_transposed factors the stacks over swapped dims: saves are rewritten to vanilla's
-        # (moe_lora_factor_swap); one that ignores it (0.18) already matches vanilla.
+        # A PEFT that reads is_transposed factors over swapped dims.
         Llama4TextExperts._unsloth_expert_lora_factors_swapped = "is_transposed"
         Llama4TextExperts.is_concatenated = True
         Llama4TextExperts.has_bias = False

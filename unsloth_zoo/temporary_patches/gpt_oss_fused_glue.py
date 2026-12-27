@@ -1,27 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Fused epilogues for the gpt-oss bf16 grouped QLoRA forward (gpt_oss_grouped_qlora.grouped_qlora_forward).
-
-gate_up_epilogue: gate_up + bias[e] (+ lora * scaling) then the clamped SwiGLU, one pass; saves only the summed
-gate_up. down_epilogue: fp32 down + bias[e] (+ lora * scaling). Each rounds where the eager chain does (bf16 adds and
-the LoRA scale round to bf16, the SwiGLU computes in fp32 and rounds once), so they are bit-exact against the eager
-(uncompiled) chain, which the per-device self-check verifies. They are not bit-exact against the shipped default:
-its SwiGLU is Inductor-compiled, whose fp32 sigmoid can differ by an fp32 ulp before the bf16 rounding.
-UNSLOTH_GPTOSS_FUSED_GLUE=0 keeps the eager chain. CUDA only (inline PTX rcp.rn); a failed launch or self-check
-falls back to the eager chain, as do inputs outside the kernels' contract and create_graph=True backward."""
+"""Fused gpt-oss epilogues that round where the uncompiled eager chain does, so they are bit-exact against it."""
 
 __all__ = ["fused_glue_enabled", "gate_up_epilogue", "down_epilogue", "FUSED_GLUE_CALLS"]
 
@@ -45,7 +24,6 @@ _CHECKED = {}
 
 
 def fused_glue_enabled(t) -> bool:
-    """Kill switch, device and state gate; read per call (the caller is an eager island)."""
     return (
         triton is not None
         and not _STATE["failed"]
@@ -140,8 +118,7 @@ if triton is not None:
             u_in = u_in & (u >= -LIMIT)
         else:
             u_in = u_in & (u > -LIMIT)
-        # Eager rounds to the accumulate dtype (the .to(float32) backward), sums two slice_backward buffers in it (-0
-        # comes out +0), then rounds to bf16 (the GEMM output's cast back).
+        # Eager rounds to the accumulate dtype, sums two slice buffers in it (-0 becomes +0), then rounds to bf16.
         d_g = tl.where(g_in, d_gc, 0.0)
         d_u = tl.where(u_in, d_u1, 0.0)
         if ACC_FP32:
@@ -229,8 +206,7 @@ def _swiglu_eager(x, alpha, limit):
 
 
 class _GateUpEpilogue(torch.autograd.Function):
-    """Returns (gated, gate_up sum). The sum is a differentiable output saved for backward, so a create_graph=True
-    backward replays the eager SwiGLU on it and its second derivative reaches gu / d through this node."""
+    """The sum is a differentiable output, so create_graph=True second derivatives reach gu / d through this node."""
 
     @staticmethod
     def forward(ctx, gu, d, bias, eid, scaling, alpha, limit, acc_dtype):
@@ -264,8 +240,7 @@ class _GateUpEpilogue(torch.autograd.Function):
             dx = dt2 if dx is None else dx + dt2
         if dx is None:
             return None, None, None, None, None, None, None, None
-        # gu.to(acc) and (d * scaling).to(acc) backward: round to bf16, then the bf16 grad times scaling. Separate casts,
-        # as eager has, so a double backward sums the two branches in the accumulate dtype.
+        # Separate casts, as eager has, so a double backward sums the two branches in the accumulate dtype.
         dd = dx.to(torch.bfloat16) * scaling if has_d else None
         return dx.to(torch.bfloat16), dd, None, None, None, None, None, None
 
@@ -297,7 +272,7 @@ class _DownEpilogue(torch.autograd.Function):
 
 
 def _eager_gate_up(gu, d, bias, eid, scaling, alpha, limit, acc_dtype):
-    """The chain grouped_qlora_forward shipped (with the SwiGLU uncompiled): the fused kernels' reference."""
+    """Reference for the fused kernels: the eager chain with the SwiGLU uncompiled."""
     x = gu.to(acc_dtype) + bias[eid].to(acc_dtype)
     if d is not None:
         x = x + (d * scaling).to(acc_dtype)
@@ -317,7 +292,7 @@ def _bits(a, b):
 
 
 def _self_check(device, acc_dtype, alpha, limit) -> bool:
-    """Cached bitwise probe of both epilogues, forward and backward, against the eager chain on this device."""
+    """Cached bitwise probe of both epilogues, forward and backward, against the eager chain."""
     key = (str(device), acc_dtype, float(alpha), float(limit))
     hit = _CHECKED.get(key)
     if hit is not None:
@@ -385,13 +360,12 @@ def _identity(t):
 
 
 def _detached(t):
-    # A probe failing before its backward leaves the graph unfreed: an op saving its own output would hold itself.
+    # If a probe fails before its backward, an op saving its own output would keep itself alive.
     return t.detach()
 
 
 def _passthrough(err):
-    """OOM, Dynamo and checkpoint control flow (_StopRecomputationError, CheckpointError) are not kernel faults:
-    re-raise them; swallowing one disables the kernels process-wide or trips checkpoint's early-stop assertion."""
+    """True for OOM, Dynamo and checkpoint control-flow errors: not kernel faults, so callers must re-raise them."""
     from .moe_triton_kernels import _autograd_control_flow_errors
     return (
         isinstance(err, (torch.cuda.OutOfMemoryError,) + _autograd_control_flow_errors())
@@ -419,7 +393,7 @@ def _row_major(t):
 
 
 def _contract(x, d, bias, eid, width):
-    """Normalized (x, d, bias, eid) when the kernels apply, else None (the eager chain handles the rest)."""
+    """Normalized (x, d, bias, eid) when the kernels apply, else None."""
     tensors = [x, bias, eid] + ([d] if d is not None else [])
     if any(type(t) is not torch.Tensor or t.device != x.device for t in tensors):
         return None
@@ -437,9 +411,9 @@ def _contract(x, d, bias, eid, width):
 
 
 def gate_up_epilogue(gu, d, bias, eid, scaling, alpha, limit, acc_dtype):
-    """bf16 gated [M, I] = clamped SwiGLU of gu.to(acc) + bias[eid] (+ (d * scaling).to(acc)); None: use eager."""
-    width = gu.shape[-1] if gu.dim() == 2 and gu.shape[-1] % 2 == 0 else -1  # odd widths: eager
-    # The kernel adds the bias unrounded: eager's bias.to(acc) only matches for a bf16 bias or fp32 accumulate.
+    """bf16 [M, I] = clamped SwiGLU of gu + bias[eid] (+ d * scaling), summed in acc_dtype; None: use eager."""
+    width = gu.shape[-1] if gu.dim() == 2 and gu.shape[-1] % 2 == 0 else -1
+    # The kernel adds the bias unrounded, which matches eager only for a bf16 bias or fp32 accumulate.
     ok_acc = acc_dtype is torch.float32 or (acc_dtype is torch.bfloat16 and bias.dtype is torch.bfloat16)
     args = _contract(gu, d, bias, eid, width) if ok_acc else None
     if args is None:

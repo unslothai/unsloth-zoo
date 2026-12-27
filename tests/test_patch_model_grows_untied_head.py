@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A tokenizer longer than the embedding grows an untied lm_head too, so the model trains and a full save reloads."""
-
 import pytest
 import torch
 from torch import nn
@@ -30,7 +28,6 @@ class _Tokenizer:
 
 
 class _PackedHead(nn.Linear):
-    """Stand-in for unsloth.models.gguf_packed_head.UnslothGGUFOutputHead: `weight` decodes a copy."""
 
     _unsloth_packed_lm_head = True
 
@@ -117,7 +114,7 @@ def test_untied_head_grows_with_the_embedding_and_reloads(build, tmp_path):
     for weight, base in zip(_tables(model), old):
         assert weight.shape[0] == GROWN
         assert torch.equal(weight[:ROWS], base)
-        # The mean, so a new token never outscores every real one and each load of the same base is identical.
+        # The mean, so a new token never outscores real ones and every load is identical.
         mean = base.mean(0, dtype = torch.float32).to(base.dtype)
         assert torch.equal(weight[ROWS:], mean.expand(GROWN - ROWS, -1))
     with torch.no_grad():
@@ -147,7 +144,6 @@ def test_packed_head_is_decoded_only_to_grow(tmp_path):
 
 
 class _QuantizedWeight(torch.Tensor):
-    """Like torchao's quantized tensors: reports a floating dtype and refuses the operators that growing needs."""
 
     @classmethod
     def __torch_function__(cls, func, types, args = (), kwargs = None):
@@ -168,7 +164,6 @@ def test_a_quantized_head_is_left_alone():
 
 
 class _CustomHead(nn.Module):
-    """A remote-code head: it has a `weight`, but is not the nn.Linear that transformers can resize."""
 
     def __init__(self, weight):
         super().__init__()
@@ -190,7 +185,6 @@ def test_a_custom_head_module_does_not_fail_the_load():
 @pytest.mark.parametrize("rows", [ROWS - 8, GROWN + 8], ids = ["shorter", "longer"])
 @pytest.mark.parametrize("packed", [False, True], ids = ["dense", "packed"])
 def test_a_head_with_its_own_row_count_is_left_alone(rows, packed):
-    # As in Mllama (8 rows fewer than its embedding) or GLM-Image (its head scores image tokens).
     model = _llama()
     dense = torch.randn(rows, SIZES["hidden_size"])
     model.lm_head = nn.Linear(dense.shape[1], rows, bias = False)
@@ -226,7 +220,7 @@ def test_a_tied_head_keeps_sharing_the_embedding(monkeypatch):
 
 @pytest.mark.parametrize("tied", [False, True])
 def test_a_ranks_chunk_of_a_sharded_load_is_not_grown(tied, monkeypatch):
-    # Native FSDP2 sharded loading: 64 of 128 rows, fewer than the tokenizer's, in a table that is long enough.
+    # Native FSDP2 sharded loading: this rank holds only a chunk of the rows.
     model = _llama(tied)
     embed, head = _tables(model)
     old = embed.detach().clone()
@@ -240,7 +234,6 @@ def test_a_ranks_chunk_of_a_sharded_load_is_not_grown(tied, monkeypatch):
 
 
 def test_two_loads_grow_the_same_fp16_rows():
-    # Uninitialized or sampled rows would differ from load to load.
     tables = []
     for _ in range(2):
         model = _llama(dtype = torch.float16)

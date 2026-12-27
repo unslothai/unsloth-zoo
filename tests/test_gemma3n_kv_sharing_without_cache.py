@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import inspect
 
@@ -24,7 +11,7 @@ from transformers import Gemma3nTextConfig
 
 from unsloth_zoo.temporary_patches import gemma3n as zoo_gemma3n
 
-# <= 5.5 shares KV only through the cache; 5.6+ passes shared_kv_states (keyed by layer index, by layer type from 5.23).
+# transformers <= 5.5 shares KV only via the cache; 5.6+ passes shared_kv_states, by layer type from 5.23.
 SHARES_THROUGH_CACHE_ONLY = "past_key_values.shared_layers[self.kv_shared_layer_index]" in inspect.getsource(modeling)
 SHARES_THROUGH_USERDICT = "shared_kv_states = UserDict()" in inspect.getsource(modeling)
 SHARES_BY_LAYER_TYPE = "shared_kv_states[self.layer_type]" in inspect.getsource(modeling)
@@ -63,7 +50,7 @@ def _losses(model):
 
 @pytest.fixture
 def pristine():
-    # Importing unsloth_zoo may already have applied the patch; start from transformers' forward.
+    # Importing unsloth_zoo may already have applied the patch.
     current = modeling.Gemma3nTextAttention.forward
     original = zoo_gemma3n._GEMMA3N_ATTENTION_FORWARD.get("original", current)
     modeling.Gemma3nTextAttention.forward = original
@@ -104,7 +91,7 @@ def _max_relative_error(reference, other):
 
 @pytest.mark.skipif(SHARES_THROUGH_CACHE_ONLY, reason = "only transformers >= 5.6 shares KV by itself")
 def test_without_the_patch_reentrant_checkpointing_drops_shared_kv_gradients(pristine):
-    # The first checkpointed forward stores keys and values with no graph; the shared layers are recomputed in backward before their source layer.
+    # Checkpointed shared layers are recomputed in backward before their source layer.
     assert _max_relative_error(_grads(None), _grads(True)) > 0.05
 
 
@@ -135,7 +122,6 @@ def test_two_forwards_before_one_backward_keep_their_own_shared_kv(pristine):
 
 @pytest.mark.skipif(not SHARES_THROUGH_USERDICT, reason = "needs the UserDict shared_kv_states carrier to swap for a plain dict")
 def test_plain_dict_shared_kv_states_keeps_gradients(pristine, monkeypatch):
-    # transformers 5.6 - 5.8 build shared_kv_states as a plain dict.
     monkeypatch.setattr(modeling, "UserDict", dict)
     zoo_gemma3n.patch_Gemma3nTextAttention_kv_sharing()
     assert _max_relative_error(_grads(None), _grads(True)) < 1e-5
@@ -144,8 +130,7 @@ def test_plain_dict_shared_kv_states_keeps_gradients(pristine, monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason = "needs two GPUs")
 @pytest.mark.skipif(not SHARES_BY_LAYER_TYPE, reason = "before 5.23 accelerate copies the shared mapping per device")
 def test_shared_kv_gradients_reach_a_source_layer_on_another_gpu(pristine):
-    # The source layers (0, 1) on one GPU, the layers reading their KV (2, 3) on the other. 5.23+ moves the shared
-    # mapping in place to each layer's device, so the KV gradients are made on the readers' GPU.
+    # transformers 5.23+ moves the shared mapping in place, so KV gradients are made on the readers' GPU.
     from accelerate import dispatch_model
     zoo_gemma3n.patch_Gemma3nTextAttention_kv_sharing()
     torch.manual_seed(3407)

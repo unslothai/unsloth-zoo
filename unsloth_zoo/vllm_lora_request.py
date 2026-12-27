@@ -6,7 +6,7 @@ import msgspec
 import torch
 
 try:
-    # vLLM removed this as part of https://github.com/vllm-project/vllm/pull/25045
+    # vLLM removed this in https://github.com/vllm-project/vllm/pull/25045
     from vllm.adapter_commons.request import AdapterRequest as adapter_request
 except ImportError:
     adapter_request = None
@@ -16,17 +16,7 @@ class LoRARequest(
         msgspec.Struct,
         omit_defaults=True,  # type: ignore[call-arg]
         array_like=True):  # type: ignore[call-arg]
-    """
-    Request for a LoRA adapter.
-
-    Note that this class should be used internally. For online
-    serving, it is recommended to not allow users to use this class but
-    instead provide another layer of abstraction to prevent users from
-    accessing unauthorized LoRA adapters.
-
-    lora_int_id must be globally unique for a given adapter.
-    This is currently not enforced in vLLM.
-    """
+    """lora_int_id must be globally unique per adapter; vLLM does not enforce this."""
     if adapter_request is not None:
         __metaclass__ = adapter_request
 
@@ -34,11 +24,15 @@ class LoRARequest(
     lora_int_id: int
     lora_path: str = ""
     lora_tensors: Optional[Dict[str, torch.Tensor]] = None
-    lora_config: Optional[Dict] = None,
+    lora_config: Optional[Dict] = None
     lora_local_path: Optional[str] = msgspec.field(default=None)
     long_lora_max_len: Optional[int] = None
     base_model_name: Optional[str] = msgspec.field(default=None)
     lora_embeddings: Optional[Dict[str, torch.Tensor]] = None
+    # Keep these last: the class is packed by position.
+    load_inplace: bool = False
+    is_3d_lora_weight: bool = False
+    lora_version: Optional[str] = None
 
     @property
     def adapter_id(self):
@@ -85,11 +79,7 @@ class LoRARequest(
         self.lora_path = value
 
     def __eq__(self, value: object) -> bool:
-        """
-        Compares lora_name and lora_int_id. A name loaded again gets a new
-        lora_int_id while requests for the older one may still be running,
-        so both must stay distinct in a batch's set of active adapters.
-        """
+        """A reloaded name gets a new lora_int_id while older requests may still run, so compare both."""
         return (
             isinstance(value, self.__class__)
             and self.lora_name == value.lora_name

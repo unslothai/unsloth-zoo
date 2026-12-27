@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""A MoE layer's frozen packed experts as one op: the gradients of the separate ops, and a checkpoint replay that takes the
-first pass's output from host RAM instead of running the experts. CPU: a toy packed stack, a device seam of CPU copies."""
+"""CPU only: a toy packed stack and a device seam of CPU copies."""
 
 import os
 import subprocess
@@ -246,6 +232,22 @@ def test_steps_that_vary_by_themselves_must_gain_more_than_that(host, monkeypatc
         KO.step_begin(1000, clock = lambda: now[0])
         taken = KO.KEPT_OUTPUT_STATS["taken_experts"]
         _run(layers, x)
+        now[0] += ms * (1 - gain * (KO.KEPT_OUTPUT_STATS["taken_experts"] > taken)) / 1000
+    assert KO._STATE.phase == phase
+
+
+@pytest.mark.parametrize("gain, phase", [(-0.05, "off"), (0.0, "off"), (0.08, "on")])
+def test_the_optimizer_in_the_last_micro_batch_does_not_hide_a_gain(host, monkeypatch, gain, phase):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    monkeypatch.setattr(KO, "MICRO_BATCHES", [4], raising = False)
+    layers, x = _model(2)
+    # Milliseconds of the 4 micro-batches of an update: Qwen4-35B-A3B GGUF on an RTX 3090, the last one runs the optimizer.
+    now = [0.0]
+    for step in range(64):
+        KO.step_begin(1000, clock = lambda: now[0])
+        taken = KO.KEPT_OUTPUT_STATS["taken_experts"]
+        _run(layers, x)
+        ms = (187, 223, 222, 275)[step % 4] * (1 + 0.004 * (step % 3)) + 400 * (step == 3)
         now[0] += ms * (1 - gain * (KO.KEPT_OUTPUT_STATS["taken_experts"] > taken)) / 1000
     assert KO._STATE.phase == phase
 

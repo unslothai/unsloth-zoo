@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from __future__ import annotations
 
@@ -208,6 +195,7 @@ def test_qwen3_5_mtp_keys_do_not_shift_converted_norms(monkeypatch, raw_conv):
     module.TextModel = type("TextModel", (_Qwen35TextModel031,), {})
     monkeypatch.setitem(sys.modules, "mlx_lm.models.qwen3_5", module)
     monkeypatch.setattr(loader, "_install_mlx_model_file_guard", lambda: None)
+    monkeypatch.setattr(loader, "_mlx_download", lambda path: path)
 
     norm = "model.layers.0.input_layernorm.weight"
     conv = "model.layers.0.linear_attn.conv1d.weight"
@@ -218,7 +206,7 @@ def test_qwen3_5_mtp_keys_do_not_shift_converted_norms(monkeypatch, raw_conv):
     }
     loaded = {}
 
-    def load(_path):
+    def load(_path, model_config):
         loaded.update(module.TextModel().sanitize(weights))
         teacher = types.SimpleNamespace(trainable_parameters=dict)
         teacher.eval = teacher.freeze = lambda: None

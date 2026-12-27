@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Emitted Qwen3-VL-MoE modules must import _bnb4bit_experts_forward_or_none; without it every expert call raised NameError, 16-bit experts included."""
 
 import ast
 import pathlib
@@ -32,7 +17,6 @@ QWEN3_VL_MOE_LOCATION = "transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe"
 
 
 def _patched_expert_forward_source(dispatcher):
-    """Source of the forward in patch_qwen3_vl_moe whose last statement returns dispatcher(...)."""
     tree = ast.parse(pathlib.Path(qwen3_vl_moe.__file__).read_text())
     for node in ast.walk(tree):
         if (
@@ -80,11 +64,11 @@ def test_generated_qwen3_vl_moe_expert_forward_resolves_helper(compile_location,
         PROBE_NAME + "_" + dispatcher, source, QWEN3_VL_MOE_LOCATION, [], overwrite = True,
     )
     assert getattr(module, HELPER) is qwen3_vl_moe._bnb4bit_experts_forward_or_none
-    # Stub the GEMM: only the generated module's name resolution is under test.
+    # Stub the GEMM: only name resolution is under test.
     setattr(module, dispatcher, lambda self, hidden_states, *args: hidden_states + 1)
     hidden_states = torch.zeros(2, 8)
     out = module.forward(
         torch.nn.Module(), hidden_states, torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1),
     )
-    # A module without packed bnb 4-bit experts gets None from the helper, so the dispatcher runs.
+    # The helper returns None without packed bnb 4-bit experts, so the dispatcher runs.
     torch.testing.assert_close(out, hidden_states + 1)

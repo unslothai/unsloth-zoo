@@ -1,38 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Stochastically rounded torch AdamW updates for CPU bfloat16 weights, with no RNG call.
-
-torch's fused bf16 AdamW rounds each update to nearest, so updates below half a weight's bfloat16 spacing are lost
-(Qwen3-0.6B at lr 2e-5: 22% of weights ever move, norm weights never do).
-
-Each weight is stepped in cache-sized chunks: the fused kernel writes the update into a zero bf16 chunk (moments as
-before), weight * (1 - lr * wd) + update is formed in float32, 16 noise bits are added to its bits and the low half
-dropped, which rounds up with probability equal to the fractional part. The noise is a fixed table holding every
-16-bit value equally often, read at an offset hashed from (seed, step, weight index, chunk index): deterministic per
-seed, alike on replicas and after a resume, and never torch's single-threaded CPU RNG.
-
-DTensor weights step their local shard; their noise index mixes in the shard's start, so replicas round alike and shards draw different noise.
-
-Moments are float32: bfloat16 ones round 0.999 * v back to v, so the variance never decays. A checkpoint's float32
-moments survive load_state_dict's bfloat16 cast; bfloat16 ones (older checkpoints) are upcast at the next step.
-UNSLOTH_CPU_SR_BF16_MOMENTS=1 keeps bfloat16.
-
-UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps round to nearest (the switch the GPU route reads).
-"""
+"""Stochastic rounding for CPU bfloat16 AdamW: nearest rounding loses updates below half a weight's spacing."""
 
 __all__ = ["enable_cpu_bf16_stochastic_rounding", "cpu_bf16_stochastic_rounding_enabled"]
 
@@ -45,9 +14,7 @@ import torch
 
 
 def _chunk_log2():
-    """Elements per chunk (log2). Measured per optimizer step on Qwen3-0.6B: x86 is fastest at 2**19 (the scratch
-    stays in L2), Arm (Cobalt 100) at 2**21 (its per-call overhead dominates smaller chunks). UNSLOTH_CPU_SR_CHUNK_LOG2
-    overrides."""
+    """Log2 of elements per chunk; on Arm, per-call overhead dominates smaller chunks."""
     try:
         return min(24, max(12, int(os.environ["UNSLOTH_CPU_SR_CHUNK_LOG2"])))
     except (KeyError, ValueError):
@@ -87,10 +54,7 @@ def _period():
 
 @functools.cache
 def _noise_table():
-    """int32 noise in [0, 65535], periodic with one extra chunk so any offset below _period() reads a whole chunk.
-    Each 65536-entry block is a bijective mix of the index, so every value occurs equally often and a uniform offset
-    gives each element uniform noise. Non-negative: negative noise on the bits of a zero would wrap into a NaN.
-    Integer ops only, so the table is the same on every platform."""
+    """Each 65536 block permutes the 16-bit values; negative noise on a zero's bits would wrap into a NaN."""
     i = torch.arange(_period() + _CHUNK, dtype = torch.int64)
     block = (i >> 16) & ((_period() >> 16) - 1)
     x = (i + block * 0x3C6F) & 0xFFFF
@@ -185,7 +149,7 @@ def _noise_index(optimizer, indices, p):
 
 
 def _written(p):
-    """Bump the DTensor's own version too, so a graph saved before the step refuses backward, as for a plain weight."""
+    """Also bumps the DTensor's own version, so backward refuses a graph saved before the step."""
     if _is_dtensor(p):
         increment = getattr(torch.autograd.graph, "increment_version", None)
         if increment is not None:
@@ -204,7 +168,7 @@ def _scratch(optimizer):
 def _init_state(optimizer, p, group):
     state = optimizer.state[p]
     if len(state) == 0:
-        # torch AdamW's state keys: checkpoints load both ways (torch casts moments to the weight's dtype).
+        # torch AdamW's state keys, so checkpoints load both ways.
         dtype = torch.float32 if _float32_moments() else p.dtype
         state["step"] = torch.zeros((), dtype = torch.float32)
         state["exp_avg"] = torch.zeros_like(p, dtype = dtype, memory_format = torch.preserve_format)
@@ -222,8 +186,7 @@ def _upcast_moments(state):
 
 
 def _keep_float32_moments(optimizer, state_dict):
-    """load_state_dict pre-hook: torch rounds a CPU bfloat16 weight's float32 moments to bfloat16 (too late to upcast
-    later); note them, mapped to weights as torch maps them, for the post-hook."""
+    """torch's load casts float32 moments of bfloat16 weights to bfloat16: note them for the post-hook."""
     optimizer.__dict__.pop("_unsloth_cpu_sr_loaded_moments", None)
     if not _float32_moments():
         return None
@@ -269,7 +232,6 @@ def _keep_float32_moments(optimizer, state_dict):
 
 
 def _restore_float32_moments(optimizer):
-    """load_state_dict post-hook: the noted float32 moments replace torch's bfloat16 casts."""
     kept = optimizer.__dict__.pop("_unsloth_cpu_sr_loaded_moments", None) or ()
     for p, moments in kept:
         state = optimizer.state.get(p)
@@ -281,8 +243,7 @@ def _restore_float32_moments(optimizer):
 
 
 def _leave_to_torch(optimizer, overflow):
-    """torch's AdamW steps a bfloat16 weight only with bfloat16 moments: hide the gradient on an overflowing step
-    (torch skips it anyway; returned to hand back), else cast the float32 moments to the weight's dtype."""
+    """torch steps a bfloat16 weight only with bfloat16 moments: hide the gradient on overflow, else cast them."""
     hidden = []
     for group in optimizer.param_groups:
         for p in group["params"]:
@@ -303,7 +264,6 @@ def _leave_to_torch(optimizer, overflow):
 
 
 def _slice_size():
-    """Elements per native worker slice (log2 env override UNSLOTH_CPU_SR_SLICE_LOG2), at most one chunk."""
     try:
         log2 = min(24, max(10, int(os.environ["UNSLOTH_CPU_SR_SLICE_LOG2"])))
     except (KeyError, ValueError):
@@ -313,8 +273,7 @@ def _slice_size():
 
 @torch.no_grad()
 def _step_group_native(optimizer, params, indices, group, seed):
-    """The same update as _step_bf16_weight for every weight in params, in one native call. False when the native
-    step is unavailable (nothing changed then)."""
+    """Returns False, with nothing changed, when the native step is unavailable."""
     from .stochastic_rounding_native import native_sr_available, native_sr_step
     if not native_sr_available():
         return False
@@ -383,8 +342,7 @@ def _step_bf16_weight(optimizer, p, index, group, seed):
 
 
 def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
-    """Round torch AdamW's updates of CPU bfloat16 weights stochastically. Other weights (float32, CUDA, sparse or
-    float32-moment ones) keep the optimizer's own step. Returns True when installed (idempotent)."""
+    """Stochastically rounds torch AdamW's CPU bfloat16 updates; returns False when it cannot be installed."""
     if getattr(optimizer, _MARK, False):
         return True
     if type(optimizer) is not torch.optim.AdamW or not hasattr(torch, "_fused_adamw_"):
@@ -402,8 +360,7 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
     indexed_groups = [len(optimizer.param_groups)]
     original = optimizer.step
     hooked = type(optimizer).step
-    # torch wraps the class's step in its pre / post hook runner: take the step body underneath, and wrap the whole
-    # stochastic step in that runner below, so hooks run once and before any weight changes.
+    # Unwrap torch's step hook runner here and wrap the whole step in it below, so hooks run once.
     plain = getattr(original, "__func__", None) is hooked and hasattr(hooked, "__wrapped__") \
         and hasattr(torch.optim.Optimizer, "profile_hook_step")
     body = types.MethodType(hooked.__wrapped__, optimizer) if plain else original
@@ -462,7 +419,6 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
     optimizer.step = types.MethodType(functools.wraps(original)(step), optimizer)
     if hasattr(optimizer, "register_load_state_dict_pre_hook") and \
             hasattr(optimizer, "register_load_state_dict_post_hook"):
-        # A resume (Trainer loads the optimizer after creating it) keeps the checkpoint's float32 moments.
         optimizer.register_load_state_dict_pre_hook(_keep_float32_moments)
         optimizer.register_load_state_dict_post_hook(_restore_float32_moments)
     setattr(optimizer, _MARK, True)
