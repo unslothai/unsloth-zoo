@@ -53,6 +53,8 @@ def validate_mlx_qat_targets(named_modules, qat_scheme, towers=()):
                 raise NotImplementedError(f"Unsloth: MLX QAT needs affine-quantized LoRA targets; {name} is {mode}.")
             if requested not in (None, bits):
                 raise ValueError(f"Unsloth: qat_scheme requests {requested}-bit but {name} is {bits}-bit. Use qat_scheme='auto'.")
+        elif hasattr(getattr(module, "linear", module), "scales"):
+            raise NotImplementedError(f"Unsloth: {name} is not a supported MLX QAT linear layer.")
 
     named_modules = list(named_modules)
     if not named_modules:
@@ -108,7 +110,7 @@ def _qat_call(self, x):
     grid = {"group_size": group_size, "bits": bits, "mode": mode}
     weight = mx.dequantize(base.weight, base.scales, base.biases, **grid)
     merged = weight + ((self.scale * self.lora_b.T) @ self.lora_a.T).astype(weight.dtype)
-    # a constant group's scale has a NaN gradient, even under the zero cotangent it gets
+    # A constant group's scale gradient is NaN even with zero cotangent.
     y = _ste_quantized_matmul(group_size, bits, mode)(x, merged, *mx.quantize(mx.stop_gradient(merged), **grid))
     return y + base.bias if "bias" in base else y
 

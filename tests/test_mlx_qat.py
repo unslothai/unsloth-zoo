@@ -254,3 +254,19 @@ def test_vision_targets_keep_their_own_grids_without_decoder_matches(language):
             assert mx.array_equal(layer(x), layer.fuse()(x)).item()
             _, grads = nn.value_and_grad(layer, lambda m: m(x).square().mean())(layer)
             assert 0 < mx.linalg.norm(grads["lora_b"]).item() < float("inf")
+
+
+def test_quantized_experts_never_silently_fall_back_to_plain_lora():
+    from mlx_lm.models.switch_layers import QuantizedSwitchLinear
+
+    model = _text_only_vlm()
+    model._unsloth_text_only_vlm = False
+    model.vision_tower = nn.Module()
+    model.vision_tower.fc1 = QuantizedSwitchLinear(128, 128, 2)
+    peft = partial(_peft, target_modules=["q_proj", "fc1"], finetune_vision_layers=True)
+    with pytest.raises(NotImplementedError, match="vision_tower.fc1"):
+        peft(model)
+    assert isinstance(model.vision_tower.fc1, QuantizedSwitchLinear)
+    model = peft(model, qat_scheme=None)
+    with pytest.raises(NotImplementedError, match="vision_tower.fc1"):
+        peft(model)
