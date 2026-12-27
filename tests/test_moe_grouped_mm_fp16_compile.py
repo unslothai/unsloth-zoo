@@ -67,7 +67,6 @@ def test_compiled_grouped_mm_matches_eager_fullgraph(dtype):
     assert compiled[3][1].abs().max() == 0
     joined = "\n".join(graphs)
     if dtype == torch.float16:
-        # Some cards take Triton for these sizes.
         assert "grouped_mm_fp16" in joined or "grouped_mm_triton" in joined, "compiled float16 call did not take a custom op"
     else:
         assert "grouped_mm_fp16" not in joined, "bf16 must keep aten._grouped_mm"

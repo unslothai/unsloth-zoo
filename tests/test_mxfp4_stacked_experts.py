@@ -37,7 +37,6 @@ def _assert_bf16_within_one_ulp(got, want, msg = None):
 
 
 def _assert_rounded_once(got, rows, weight, ends, addend = None):
-    """got = rows @ weight[e] (+ addend), summed in float32 and rounded to bf16 once, whatever the order of the sum."""
     start = 0
     for w, end in zip(weight, ends.tolist()):
         x, w = rows[start:end].detach().double(), w.detach().double()
@@ -127,7 +126,6 @@ def _routing(tokens = 48, top_k = 2, experts = None, seed = 1):
 
 
 def _grouped_reference(module, x, idx, weight, gate_up_w, down_w, lora = None, joined = None):
-    """joined: takes (the LoRA added to the rounded product, rows, offsets, the LoRA), returns what the rest runs on."""
     T, k = idx.shape
     order = torch.argsort(idx.reshape(-1), stable = True)
     rows = x[order // k]

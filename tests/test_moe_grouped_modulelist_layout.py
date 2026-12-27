@@ -92,8 +92,7 @@ def _assert_bitwise(new, ref):
 
 
 def _one_kernel_for_view_and_copy(monkeypatch):
-    """torch's bf16 product may pick another kernel for a view (RTX 3090). Then both must round the same sum once, and
-    the step goes on with the copy's product, so all that is not torch's kernel stays bit exact."""
+    """torch's bf16 product may pick another kernel for a view (RTX 3090)."""
     real = torch._grouped_mm
 
     def product(x, w, offs = None, **kwargs):

@@ -75,7 +75,7 @@ def test_fused_combine_matches_eager_and_trains_the_router(monkeypatch, weight_d
         taken = products["gate_up_proj"].detach()
         if torch.equal(taken, after):
             return after
-        # Some cards add the LoRA inside the kernel, before the product is rounded. Everything else stays bit exact.
+        # Some cards add the LoRA inside the kernel, before the product is rounded.
         _assert_rounded_once(taken, rows, _dense(module)[0], offsets, delta)
         return _Instead.apply(after, taken)
 
