@@ -26,6 +26,8 @@ exported_api =
     fla.ops.simple_gla.fused_recurrent.fused_recurrent_simple_gla
 
 modifications =
+    - Adapted fla PR #2056 in ops/common/chunk_o.py: scale shrinking FP16
+      scores before the cast, but keep amplifying scales after the dot.
     - Narrowed package __init__ exports for fla, fla.ops, fla.modules and
       fla.ops.gated_delta_rule so importing the package does not eagerly pull
       fla.layers / fla.models / "import every op" (see the "Modified by Unsloth"
@@ -379,4 +381,3 @@ closure_measured = 43 python modules for gated_delta_rule (includes naive.py);
     ShortConvolution (10 under modules/conv, modules/backends/__init__.py).
 
 vendored_by = Unsloth (unsloth_zoo/_vendored/fla)
-- Backported fla-org/flash-linear-attention#2056: scale `b_A` and `b_ds` in FP32 before FP16 downcast in `ops/common/chunk_o.py`.
