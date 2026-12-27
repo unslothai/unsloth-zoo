@@ -85,6 +85,7 @@ def test_image_sources_stay_images(tmp_path):
     sources = [
         "https://example.com/cat.png",
         "http://example.com/cat",
+        "https://example.com/my cat.PNG?width=100",
         str(tmp_path / "picture"),  # an existing file, whatever its name
         "missing_cat.PNG",  # a mistyped path keeps the image loader's error
         "data:image/png;base64," + encoded,
@@ -97,6 +98,16 @@ def test_image_sources_stay_images(tmp_path):
         assert processor([source], return_tensors = "pt") == _as_images([source])
     for batch in ([], ["https://example.com/cat.png", "a caption"], ["a caption", object()]):
         assert processor(batch, return_tensors = "pt") == _as_images(batch)
+
+
+@pytest.mark.parametrize("text", [
+    "https://example.com/article Summarize this page.",
+    "https://example.com/article\n\nWhat is this about?",
+])
+def test_prompt_that_opens_with_a_link_is_text(text):
+    processor = patch_processor_call(_ImagesFirst())
+    assert processor(text, return_tensors = "pt") == _as_text(text)
+    assert processor([text], return_tensors = "pt") == _as_text([text])
 
 
 def test_plain_text_moves_only_without_text():

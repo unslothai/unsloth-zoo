@@ -1022,8 +1022,11 @@ def _is_plain_text(value):
         value = value[0]
     elif not isinstance(value, str):
         return False
-    if value.startswith(("http://", "https://", "data:image/")):
+    if value.startswith("data:image/"):
         return False
+    if value.startswith(("http://", "https://")):
+        # A prompt can open with a link: "https://... Summarize this page". "https://.../my cat.png" is an image.
+        return len(value.split()) > 1 and not any(suffix in value.lower() for suffix in _IMAGE_FILE_SUFFIXES)
     # A mistyped image path keeps the loader's error.
     name = value.strip()
     if name.lower().endswith(_IMAGE_FILE_SUFFIXES) and not any(c.isspace() for c in name):
@@ -1083,7 +1086,6 @@ def patch_processor_call(processor):
             and kwargs.get("return_tensors") is not None
             and _is_plain_text(args[images_index])
         ):
-            # tokenizer([prompt], return_tensors = "pt"): text that cannot be an image, with no text given.
             text, args[images_index] = args[images_index], None
             if text_in_args:
                 args[text_index] = text
