@@ -627,16 +627,26 @@ from .preference import (
     warn_kto_weight_balance,
 )
 from .grpo import (
+    AdaptiveEntropy,
     GRPOBatchPlan,
     create_grpo_batch_plan,
     create_grpo_eval_plan,
     format_completions,
     grpo_layout_options,
     grpo_objective,
+    grpo_retained_rs,
     grpo_prefix_grouping,
     grpo_reward_funcs,
     grpo_sample_weighting,
     grpo_sampling,
+    grpo_score_centering_k,
+    grpo_scores_old_apart,
+    grpo_stochastic_forward,
+    grpo_truncated_support,
+    grpo_vllm_bans_tokens,
+    grpo_warn_unreplayed_penalties,
+    grpo_untruncated_logprobs,
+    grpo_warn_full_vocabulary_scoring,
     make_grpo_cce_loss_fn,
     make_grpo_eval_fn,
     make_grpo_loss_fn,
@@ -1758,6 +1768,27 @@ class MLXTrainingConfig:
             "loss_aggregation",
             "prefix_grouper",
             "rollout_logprobs_as_old",
+            "vllm_importance_sampling_correction",
+            "vllm_importance_sampling_mode",
+            "vllm_importance_sampling_cap",
+            "vllm_importance_sampling_clip_min",
+            "vllm_importance_sampling_clip_max",
+            "sapo_temperature_pos",
+            "sapo_temperature_neg",
+            "vespo_k_pos",
+            "vespo_lambda_pos",
+            "vespo_k_neg",
+            "vespo_lambda_neg",
+            "unsloth_sampler_kl_coef",
+            "unsloth_sampler_kl_estimator",
+            "entropy_coef",
+            "use_bias_correction_kl",
+            "off_policy_mask_threshold",
+            "use_adaptive_entropy",
+            "entropy_coef_min",
+            "entropy_coef_max",
+            "entropy_coef_delta",
+            "entropy_target",
             "cpo_alpha",
             "simpo_gamma",
             "alpha",
@@ -1904,6 +1935,14 @@ class MLXGRPOConfig(MLXTrainingConfig):
     epsilon_high: float | None = field(default=None, kw_only=True)
     delta: float | None = field(default=None, kw_only=True)
     importance_sampling_level: str = field(default="token", kw_only=True)
+    sapo_temperature_pos: float = field(default=1.0, kw_only=True)
+    sapo_temperature_neg: float = field(default=1.05, kw_only=True)
+    vespo_k_pos: float = field(default=2.0, kw_only=True)
+    vespo_lambda_pos: float = field(default=3.0, kw_only=True)
+    vespo_k_neg: float = field(default=3.0, kw_only=True)
+    vespo_lambda_neg: float = field(default=2.0, kw_only=True)
+    unsloth_sampler_kl_coef: float = field(default=0.0, kw_only=True)
+    unsloth_sampler_kl_estimator: str = field(default="k1", kw_only=True)
     scale_rewards: str | bool | None = field(default="group", kw_only=True)
     reward_weights: list[float] | None = field(default=None, kw_only=True)
     mask_truncated_completions: bool | None = field(default=None, kw_only=True)
@@ -1912,10 +1951,10 @@ class MLXGRPOConfig(MLXTrainingConfig):
     ref_model_sync_steps: int = field(default=512, kw_only=True)
     disable_dropout: bool = field(default=False, kw_only=True)
     top_entropy_quantile: float = field(default=1.0, kw_only=True)
+    entropy_coef: float = field(default=0.0, kw_only=True)
     log_completions: bool = field(default=False, kw_only=True)
     num_completions_to_print: int | None = field(default=None, kw_only=True)
     use_vllm: bool = field(default=False, kw_only=True)
-    # vllm.SamplingParams overriding rollout sampling, as on CUDA Unsloth.
     vllm_sampling_params: object = field(default=None, kw_only=True)
     use_liger_loss: bool = field(default=False, kw_only=True)
     # None reads UNSLOTH_GRPO_ZERO_VARIANCE_EXCLUDE / UNSLOTH_GRPO_LOSS_AGGREGATION.
@@ -1924,6 +1963,19 @@ class MLXGRPOConfig(MLXTrainingConfig):
     # None reads UNSLOTH_GRPO_PREFIX_GROUPER; when that is unset, on for the text models it fits.
     prefix_grouper: bool | None = field(default=None, kw_only=True)
     rollout_logprobs_as_old: bool | None = field(default=None, kw_only=True)
+    # None: on for a vLLM run unless vllm_sampling_params bans or biases tokens; off without vLLM.
+    vllm_importance_sampling_correction: bool | None = field(default=None, kw_only=True)
+    vllm_importance_sampling_mode: str | None = field(default=None, kw_only=True)
+    vllm_importance_sampling_cap: float | None = field(default=2.0, kw_only=True)
+    vllm_importance_sampling_clip_min: float | None = field(default=None, kw_only=True)
+    vllm_importance_sampling_clip_max: float | None = field(default=None, kw_only=True)
+    use_bias_correction_kl: bool = field(default=False, kw_only=True)
+    off_policy_mask_threshold: float | None = field(default=None, kw_only=True)
+    use_adaptive_entropy: bool = field(default=False, kw_only=True)
+    entropy_coef_min: float = field(default=0.0, kw_only=True)
+    entropy_coef_max: float = field(default=1.0, kw_only=True)
+    entropy_coef_delta: float = field(default=0.005, kw_only=True)
+    entropy_target: float = field(default=0.2, kw_only=True)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -2622,6 +2674,21 @@ def _preference_report(loss_fn, summed):
         loss_fn._unsloth_preference_metrics,
         loss_fn._unsloth_preference_denominators, summed,
     )
+
+
+def _empty_preference_stats(loss_fn, leading=()):
+    stats = [0.0] * getattr(loss_fn, "_unsloth_preference_stats_width", len(loss_fn._unsloth_preference_metrics))
+    stats[:len(leading)] = map(float, leading)
+    if extremes := getattr(loss_fn, "_unsloth_preference_stats_max", 0):
+        stats[-extremes:] = [-math.inf] * extremes
+    return mx.array(stats, dtype=mx.float32)
+
+
+def _pool_stats(loss_fn, left, right):
+    count = getattr(loss_fn, "_unsloth_preference_stats_max", 0)
+    if left is None or not count:
+        return right if left is None else left + right
+    return mx.concatenate([left[:-count] + right[:-count], mx.maximum(left[-count:], right[-count:])])
 
 
 @contextmanager
@@ -4463,9 +4530,7 @@ class MLXTrainer:
         # Opt-in by attribute: CCE, preference and user loss fns take no kwarg.
         score_kwargs = {}
         if metric_names:
-            stats = mx.zeros((getattr(
-                loss_fn, "_unsloth_preference_stats_width", len(metric_names),
-            ),))
+            stats = _empty_preference_stats(loss_fn)
         elif getattr(loss_fn, "_unsloth_token_accuracy", False):
             score_kwargs = {"return_correct": True}
             stats = mx.zeros((1,))
@@ -4509,7 +4574,7 @@ class MLXTrainer:
                     if stats is None:
                         mx.eval(all_losses, ntokens)
                     else:
-                        stats = stats + scored[2]
+                        stats = _pool_stats(loss_fn, stats, scored[2])
                         mx.eval(all_losses, ntokens, stats)
                     # Inside this try so a callback failing on one rank aborts all ranks through the status collective.
                     self._fire_prediction_step()
@@ -4659,10 +4724,7 @@ class MLXTrainer:
                             split_stats = self._distributed_all_sum(
                                 split_stats, stream=mx.cpu,
                             )
-                            all_stats = (
-                                split_stats if all_stats is None
-                                else all_stats + split_stats
-                            )
+                            all_stats = _pool_stats(loss_fn, all_stats, split_stats)
                             mx.eval(all_stats)
                         mx.eval(all_losses, ntokens)
                         _record(f"eval_{split_name}_", split_losses, split_tokens,
@@ -5905,6 +5967,7 @@ class MLXTrainer:
         _sync_every = int(args.ref_model_sync_steps) if _sync_reference else 0
         _sync_alpha = float(args.ref_model_mixup_alpha) if _sync_reference else 0.0
         ts = {}
+        adaptive = None
         _resume_from = getattr(self, "_resume_from_checkpoint", None)
         _resume_from = self._validate_distributed_resume_checkpoint(_resume_from)
         if _resume_from:
@@ -6068,13 +6131,20 @@ class MLXTrainer:
                     f"loss_type={objective.loss_types[0]})."
                 )
             elif preference_kind == "grpo":
-                objective = grpo_objective(args)
+                objective = grpo_objective(
+                    args, rollout_logps_as_old=batches.rollout_old,
+                    importance_sampling=bool(args.vllm_importance_sampling_correction) and batches.sampler_logps,
+                    score_centering=batches.sampler_head, truncated_support=batches.truncated_support,
+                )
                 if _reference is None:
                     _reference = self._build_reference(model, resume_provenance=None)
                 reference_policy, provenance = _reference
                 self._preference_reference_provenance = {**provenance, "objective": "grpo"}
                 _sampling_reference = reference_policy
                 _returns_step_logps = batches.needs_step_logps
+                if objective.use_adaptive_entropy:
+                    adaptive = AdaptiveEntropy(**ts.get("grpo_entropy", {"coefficient": objective.entropy_coef}))
+                    batches.entropy_bonus = adaptive.bonus(args)
                 loss_fn = (make_grpo_cce_loss_fn(model, objective, report_logps=_returns_step_logps)
                            if args.use_cce else make_grpo_loss_fn(objective, report_logps=_returns_step_logps))
                 use_cce = hasattr(loss_fn, "_unsloth_cce_backend")
@@ -6183,6 +6253,7 @@ class MLXTrainer:
                 scorer=loss_fn._unsloth_grpo_scorer,
                 step_compiled=lambda: _use_compile,
                 vllm_params=self._grpo_vllm_params(batches),
+                loss_metrics=loss_fn._unsloth_preference_metrics,
             )
 
         _compiled_loss_fn = getattr(loss_fn, "_unsloth_compiled_loss_fn", None)
@@ -6558,7 +6629,7 @@ class MLXTrainer:
                 grad, toks_f = tree_map(mx.zeros_like, model.trainable_parameters()), toks.astype(mx.float32)
             else:
                 grad, toks_f = prev_state[0], prev_state[1] + 1
-            loss, stats = mx.array(0.0, dtype=mx.float32), mx.array(stats)
+            loss, stats = mx.array(0.0, dtype=mx.float32), _empty_preference_stats(loss_fn, stats)
             if not do_update:
                 return loss, toks, stats, (grad, toks_f), None
             update = _apply_update_direct if _direct_single_step_update else _apply_update
@@ -6894,12 +6965,13 @@ class MLXTrainer:
                         plan = create_grpo_eval_plan(
                             eval_dataset, self.tokenizer,
                             num_generations=args.num_generations, batch_size=eval_batch_size,
-                            sampling=grpo_sampling(args), score_temperature=args.temperature,
                             max_seq_length=args.max_seq_length, scale_rewards=args.scale_rewards,
                             mask_truncated_completions=args.mask_truncated_completions,
                             with_reference=self._uses_reference(args),
                             max_prompt_length=args.max_prompt_length, seed=args.seed,
-                            sample_weighting=grpo_sample_weighting(args), **self._grpo_vision_options(),
+                            **self._grpo_vision_options(),
+                            **(getattr(self, "_grpo_rollout_settings", None)
+                               or self._grpo_rollout_options(args, objective.score_centering, objective.truncated_support)),
                         )
                         plan.bind(
                             model, self.reward_funcs, trainer_state=self.state,
@@ -6909,6 +6981,7 @@ class MLXTrainer:
                             keep_completions=bool(args.log_completions),
                             scorer=loss_fn._unsloth_grpo_scorer,
                             vllm_params=self._grpo_vllm_params(plan),
+                            loss_metrics=loss_fn._unsloth_preference_metrics,
                         )
                         return plan
                     prompt_sink = (
@@ -7291,6 +7364,9 @@ class MLXTrainer:
                 mx.eval(summed_stats)
                 logs.update(_preference_report(loss_fn, summed_stats.tolist()))
             if isinstance(batches, GRPOBatchPlan):
+                if adaptive is not None:
+                    logs["entropy_coef"] = adaptive.coefficient
+                batches.warn_rollout_mismatch(logs)
                 logs.update(batches.pop_metrics())
                 if args.log_completions and batches.completions is not None:
                     _main_print(format_completions(
@@ -7421,6 +7497,10 @@ class MLXTrainer:
             if not current_eval_batches:
                 self.control.should_evaluate = False
                 return False
+            if adaptive is not None:
+                plans = current_eval_batches.values() if isinstance(current_eval_batches, dict) else (current_eval_batches,)
+                for plan in plans:
+                    plan.entropy_bonus = batches.entropy_bonus
             # The prefetch producer shares the tokenizer/processor this eval pass re-enters.
             _pf = (
                 self._mlx_prefetch_control.get("prefetcher")
@@ -7654,6 +7734,7 @@ class MLXTrainer:
                                         self._export_callback_states(),
                                     "log_history": list(self.state.log_history),
                                     "mlx_rng_keys": rng_keys,
+                                    **({"grpo_entropy": vars(adaptive)} if adaptive is not None else {}),
                                     "preference_reference": getattr(
                                         self, "_preference_reference_provenance", None,
                                     ),
@@ -8224,9 +8305,7 @@ class MLXTrainer:
             pending_supervised_tokens += supervised_toks
             pending_steps += 1
             if stats is not None:
-                pending_stats = (
-                    stats if pending_stats is None else pending_stats + stats
-                )
+                pending_stats = _pool_stats(loss_fn, pending_stats, stats)
             if do_update:
                 if preference_kind:
                     losses += pending_losses / mx.maximum(
@@ -8244,10 +8323,11 @@ class MLXTrainer:
                 pending_steps = 0
                 _metric_eval = (losses, n_tokens, supervised_tokens)
                 if pending_stats is not None:
-                    metric_stats = (
-                        pending_stats if metric_stats is None
-                        else metric_stats + pending_stats
-                    )
+                    if adaptive is not None:
+                        start = len(loss_fn._unsloth_preference_metrics) + 1
+                        entropy_totals = pending_stats[start:start + 2]
+                        _metric_eval = (*_metric_eval, entropy_totals)
+                    metric_stats = _pool_stats(loss_fn, metric_stats, pending_stats)
                     pending_stats = None
                     _metric_eval = (*_metric_eval, metric_stats)
             else:
@@ -8272,6 +8352,9 @@ class MLXTrainer:
                     _layer_prefix,
                 )
             mx.eval(*eval_targets)
+            if do_update and adaptive is not None:
+                adaptive.update(args, entropy_totals)
+                batches.entropy_bonus = adaptive.bonus(args)
             if _keep_layers is not None and _grpo_skip is None:
                 _keep_layers.observe(_keep_shape, shared_prompt_ratio(batch_data))
             _needed, _tables = _PEAK.since_mark() if self._default_memory_limit is not None else 0, self._batch_rows
@@ -9438,6 +9521,9 @@ class MLXGRPOTrainer(MLXTrainer):
                 "differs from the one being trained and GRPO samples on MLX."
             )
         self._grpo_vllm = engine is not None and adapted and shared
+        if self._grpo_vllm and args.vllm_importance_sampling_correction is None:
+            args.vllm_importance_sampling_correction = not grpo_vllm_bans_tokens(args)
+        grpo_warn_unreplayed_penalties(args, self._grpo_vllm)
         max_tokens = grpo_sampling(args).max_tokens
         if max_tokens >= args.max_seq_length:
             raise ValueError(
@@ -9459,7 +9545,7 @@ class MLXGRPOTrainer(MLXTrainer):
     def _grpo_vllm_params(self, plan):
         if not getattr(self, "_grpo_vllm", False):
             return None
-        return vllm_rollout_params(grpo_sampling(self.args), plan.stop_ids_for(self.model), self.args.vllm_sampling_params)
+        return vllm_rollout_params(plan.sampling, plan.stop_ids_for(self.model), self.args.vllm_sampling_params, captures=plan.captures)
 
     def _syncs_reference(self, args):
         adapted = next(iter_mlx_lora_modules(self.model), None) is not None
@@ -9470,6 +9556,22 @@ class MLXGRPOTrainer(MLXTrainer):
         options.pop("image_size", None)  # TRL's GRPO hands the processor its images as given
         return options
 
+    def _grpo_reads_sampler(self, args, centering=0):
+        objective = grpo_objective(args)
+        reads = objective.sampler_kl_coef != 0.0 or bool(args.vllm_importance_sampling_correction)
+        return reads or (self._grpo_vllm or bool(centering)) and objective.off_policy_mask_threshold is not None
+
+    def _grpo_rollout_options(self, args, centering, support):
+        from .vllm_utils import image_placeholders
+
+        return dict(
+            sampling=grpo_sampling(args, self._grpo_vllm), score_temperature=args.temperature,
+            rollout_logprobs_as_old=args.rollout_logprobs_as_old,
+            sampler_logprobs=self._grpo_reads_sampler(args, centering), sampler_head=centering,
+            untruncated_logprobs=grpo_untruncated_logprobs(args), truncated_support=support,
+            vllm_placeholders=image_placeholders(self.model) if self._grpo_vllm else None,
+        )
+
     def _create_grpo_plan(self, dataset, num_batches, num_epochs):
         args = self.args
         if args.dataset_order != "default" or args.preserve_dataset_order:
@@ -9477,32 +9579,45 @@ class MLXGRPOTrainer(MLXTrainer):
                 "Unsloth MLX GRPO: prompts are ordered as TRL's RepeatSampler orders "
                 "them; set shuffle_dataset=False for dataset order."
             )
+        vision = self._grpo_vision_options()
+        support = grpo_truncated_support(args, vllm=self._grpo_vllm)
+        centering = grpo_score_centering_k(args, vllm=self._grpo_vllm, kept_set=support is not None)
+        self._grpo_rollout_settings = self._grpo_rollout_options(args, centering, support)
+        settings = self._grpo_rollout_settings
+        bypass = bool(settings["rollout_logprobs_as_old"])
+        objective = grpo_objective(
+            args, rollout_logps_as_old=bypass,
+            importance_sampling=bool(args.vllm_importance_sampling_correction) and settings["sampler_logprobs"] and not bypass,
+        )
         plan = create_grpo_batch_plan(
             dataset, self.tokenizer, num_generations=args.num_generations,
             batch_size=args.per_device_train_batch_size,
             steps_per_generation=args.steps_per_generation,
             num_iterations=args.num_iterations,
-            grad_accum=args.gradient_accumulation_steps, sampling=grpo_sampling(args),
-            score_temperature=args.temperature,
+            grad_accum=args.gradient_accumulation_steps,
             max_seq_length=args.max_seq_length, scale_rewards=args.scale_rewards,
             mask_truncated_completions=args.mask_truncated_completions,
             with_reference=self._uses_reference(args),
             max_prompt_length=args.max_prompt_length, shuffle=args.shuffle_dataset,
-            seed=args.seed, num_batches=num_batches, num_epochs=num_epochs,
-            # vLLM rollouts return no MLX log-prob arrays.
-            rollout_logprobs_as_old=args.rollout_logprobs_as_old and not self._grpo_vllm,
-            **self._grpo_vision_options(), **grpo_layout_options(
-                grpo_objective(args), distributed=getattr(self, "distributed_world_size", 1) > 1,
+            seed=args.seed, num_batches=num_batches, num_epochs=num_epochs, **settings,
+            retained_rs=grpo_retained_rs(args, objective),
+            # A noisy training forward would score pi_old with the step's own noise draw.
+            score_old_logps=bool(args.vllm_importance_sampling_correction) and (
+                grpo_stochastic_forward(self.model, args) or grpo_scores_old_apart()
+            ),
+            **vision, **grpo_layout_options(
+                objective, distributed=getattr(self, "distributed_world_size", 1) > 1,
             ),
             sample_weighting=grpo_sample_weighting(args),
             prefix_grouping=grpo_prefix_grouping(
                 args, distributed=getattr(self, "distributed_world_size", 1) > 1, model=self.model,
                 announced=vars(self).setdefault("_grpo_prefix_announced", set()),
-                hint=self.is_main_process,
+                hint=self.is_main_process, score_centering=centering, truncated_support=support,
             ),
             # =1 scores every old log-prob in a forward of its own, whose dropout or NEFTune noise moves a first ratio off 1.
-            first_pass_old_logps=os.environ.get("UNSLOTH_GRPO_SCORE_OLD_LOGPS", "0") != "1",
+            first_pass_old_logps=not grpo_scores_old_apart(),
         )
+        grpo_warn_full_vocabulary_scoring(args, plan)
         # A resumed run generates at once, so its widths are planned from there.
         resume = getattr(self, "_resume_from_checkpoint", None)
         if resume:
