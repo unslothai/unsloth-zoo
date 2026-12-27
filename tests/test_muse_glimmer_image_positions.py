@@ -61,7 +61,7 @@ def test_each_version_gets_its_own_positions(ij, monkeypatch):
     grid = GRID.clone()
     after = _positions(embedder, grid)
     assert torch.equal(grid, GRID)
-    if ij and hasattr(embedder, "interpolation_mode"):
+    if ij:
         torch.testing.assert_close(after, _sampled(embedder, swap = False), atol = 1e-5, rtol = 0)
     assert torch.equal(after, _positions(embedder, named = True))
     assert torch.equal(after, _positions(copy.deepcopy(embedder)))
