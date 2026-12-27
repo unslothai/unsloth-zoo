@@ -1513,7 +1513,10 @@ def test_an_inkling2_dspark_round_evaluates_only_the_drafts_it_reads(inkling2, t
     tiny.set_dtype(mx.bfloat16)
     drafter, dot = S._built(S.ContextDrafter, tiny, lm), tmp_path / "step.dot"
     assert drafter._stepwise and drafter.trained_depth == 7
-    lazy = lambda a: (mx.export_to_dot(str(dot), a), "ArgReduce" in dot.read_text())[1]
+    def lazy(a):
+        mx.export_to_dot(str(dot), a)
+        return "ArgReduce" in dot.read_text(encoding = "utf-8")
+
     native, drafted, seen = S.ContextDrafter.draft, [], dict(extended = 0, unread = 0)
 
     def draft(self, cache, rows, depth, target):
@@ -1527,7 +1530,10 @@ def test_an_inkling2_dspark_round_evaluates_only_the_drafts_it_reads(inkling2, t
             assert not any(map(lazy, steps[:depth])) and all(map(lazy, steps[max(read, depth):]))
         return out
     monkeypatch.setattr(S.ContextDrafter, "draft", draft)
-    script = lambda: _script(("draft", 2), ("draft", 5), ("draft", 3), ("draft", 3))
+
+    def script():
+        return _script(("draft", 2), ("draft", 5), ("draft", 3), ("draft", 3))
+
     reply = _run(model, ids[:1], 40, script(), SamplingParams(), drafter = drafter)[0]
     assert seen["extended"] and seen["unread"]
     stepwise, drafted[:] = list(drafted), []
@@ -1535,14 +1541,19 @@ def test_an_inkling2_dspark_round_evaluates_only_the_drafts_it_reads(inkling2, t
     whole_reply = _run(model, ids[:1], 40, script(), SamplingParams(), drafter = drafter)[0]
     assert drafted == stepwise and whole_reply == reply
 
-    # Another draft method's block is read whole: it may not be its sampler's tokens.
+    hidden = _prefill(lm, ids[0], SamplingParams(), drafter = drafter)[2]
     drafter._stepwise, own = True, drafter._draft
-    drafter._draft = lambda *args, **kwargs: own(*args, **kwargs) + 1
-    row, _ = drafter.start(ids[0], _prefill(lm, ids[0], SamplingParams(), drafter = drafter)[2], 7)
-    row.requested_depth = 2
-    drafter.prefetch([row])
-    whole = row.prefetched[:, :3].tolist()
-    assert native(drafter, [], [row], 3, None).tolist() == whole
+    drafter._draft = lambda *args, **kwargs: (own(*args, **kwargs) + 1) % lm.config.vocab_size
+    for before_init in (False, True):
+        wrapper = drafter
+        if before_init:
+            tiny.draft_block = drafter._draft
+            wrapper = S.ContextDrafter(tiny, lm)
+        row, _ = wrapper.start(ids[0], hidden, 7)
+        row.requested_depth = 2
+        wrapper.prefetch([row])
+        whole = row.prefetched[:, :3].tolist()
+        assert native(wrapper, [], [row], 3, None).tolist() == whole
 
 
 def test_tree_and_chain_rounds_commit_on_the_engines_stream(qwen_4bit, monkeypatch):

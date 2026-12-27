@@ -18865,7 +18865,8 @@ _DRAFT_STEPS_CONTRACT = {_INKLING2_DSPARK: {"Model.draft_block": "50ae59e6348da6
 def drafts_by_step(model) -> bool:
     """Whether `model.draft_block` returns its sampler's tokens as its block's columns, in call order."""
     module = _loaded_module(_INKLING2_DSPARK)
-    return module is not None and type(model) is module.Model and _resolved_bindings(_DRAFT_STEPS_CONTRACT) is not None
+    return (module is not None and type(model) is module.Model and "draft_block" not in vars(model)
+            and _resolved_bindings(_DRAFT_STEPS_CONTRACT) is not None)
 
 _DFLASH = "mlx_vlm.speculative.drafters.qwen3_dflash.dflash"
 _PREDRAFT_CONTRACT = {_DFLASH: {"DFlashAttention.__call__": "38d25e361a41e018"}, "mlx_vlm.models.cache": {

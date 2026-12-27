@@ -4495,7 +4495,7 @@ class ContextDrafter:
             return
         # A prefetched block drafted from a context these tokens extend; its own context stays cached.
         row.pending, row.prefetched, row.prefetched_confidence, row.flushed = int(tokens[-1]), None, None, False
-        row.prefetched_tree = row.lattice = None
+        row.prefetched_tree = row.lattice = row.prefetched_steps = None
         row.features.append(hidden)
         if sum(len(chunk) for chunk in row.features) >= self.max_lag:
             # The block moving the backlog into the context cache is the next one, so a long prompt drafts at once.
@@ -4521,12 +4521,17 @@ class ContextDrafter:
         if self._selector is not None:
             # A draft whose walk leaves none (a native select) must not read an earlier draft's.
             self._selector.__dict__.pop("_unsloth_confidence", None)
-        extras, steps = {} if scan is None else {"scan": scan}, []
-        block = self._draft(*args, lambda logits: steps.append(mx.argmax(logits, axis = -1)) or steps[-1], mx.int32,
-                            **extras, **self._retain_lattice(row))
-        stepwise = self._stepwise and self._draft == self.model.draft_block
-        return (block, None if self._selector is None else self._selector.__dict__.pop("_unsloth_confidence", None),
-                [step.reshape(-1, 1).astype(mx.int32) for step in steps] if stepwise else None)
+        extras = {} if scan is None else {"scan": scan}
+        steps = [] if self._stepwise and self._draft == self.model.draft_block else None
+
+        def sampler(logits):
+            token = mx.argmax(logits, axis = -1)
+            if steps is not None:
+                steps.append(token)
+            return token
+
+        block = self._draft(*args, sampler, mx.int32, **extras, **self._retain_lattice(row))
+        return block, None if self._selector is None else self._selector.__dict__.pop("_unsloth_confidence", None), steps
 
     def _context(self, row: ContextRow) -> mx.array:
         if row.features:
@@ -4565,7 +4570,7 @@ class ContextDrafter:
     def tree(self, row: ContextRow, rows: int):
         """Reuse a tree drafted ahead at the scheduled width."""
         tree, row.prefetched_tree = row.prefetched_tree, None
-        row.prefetched = row.prefetched_confidence = None
+        row.prefetched = row.prefetched_confidence = row.prefetched_steps = None
         if tree is not None and tree.tokens.size == rows:
             return tree
         if (not row.features and (lattice := getattr(row, "lattice", None)) is not None
@@ -4636,7 +4641,7 @@ class ContextDrafter:
         return True
 
     def discard(self, row: ContextRow) -> None:
-        row.predrafted = row.lattice = None
+        row.predrafted = row.lattice = row.prefetched_steps = None
 
     def draft(self, cache: list, rows: Sequence[ContextRow | None], depth: int, target: list, *, retry: bool = False) -> mx.array:
         """Each row's next ``depth`` drafts; ``confidence`` then holds each row's (1, depth) probabilities, or None."""
@@ -4652,9 +4657,11 @@ class ContextDrafter:
             if row is None or not (row.ready or stale_tree or retry):
                 blocks.append(mx.zeros((1, depth), mx.int32))
             elif row.prefetched is not None:
-                steps = row.prefetched_steps if depth < row.prefetched.shape[-1] else None
-                block = (mx.concatenate(steps[:depth], axis = 1) if steps is not None else row.prefetched
-                         if depth <= row.prefetched.shape[-1] else self._block(row, depth).reshape(1, depth))
+                block = row.prefetched
+                if depth > block.shape[-1]:
+                    block = self._block(row, depth).reshape(1, depth)
+                elif row.prefetched_steps is not None and 0 < depth < block.shape[-1]:
+                    block = mx.stack(row.prefetched_steps[:depth], axis = 1).astype(mx.int32)
                 # A slice of a finished block is a kernel the host would wait on, so a block of exactly this depth is used as is.
                 blocks.append(block if block.shape[-1] == depth else block[:, :depth])
                 if row.prefetched_confidence is not None:
@@ -4664,7 +4671,7 @@ class ContextDrafter:
                 row.flushed = False
             else:
                 block = self._block(row, depth)
-                confidence, row.prefetched_confidence = row.prefetched_confidence, None
+                confidence, row.prefetched_confidence, row.prefetched_steps = row.prefetched_confidence, None, None
                 blocks.append(block.reshape(1, depth))
             self.confidence.append(confidence)
         return blocks[0] if len(blocks) == 1 else mx.concatenate(blocks)
