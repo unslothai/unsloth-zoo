@@ -52,10 +52,59 @@ assert torch.allclose(a.grad, b.grad, atol = 1e-5)
 print("LOSS OK")
 """
 
+# Gemma 2: the import hook, which needs no Triton either, does not fuse a forward that softcaps its logits.
+_COMPILED = """
+import sys
+sys.modules["triton"] = None
+import torch
+from transformers import Gemma2Config
+from transformers.models.gemma2 import modeling_gemma2
+config = Gemma2Config(vocab_size = 128, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 1,
+                      num_attention_heads = 4, num_key_value_heads = 2, head_dim = 8, attn_implementation = "eager")
+torch.manual_seed(0)
+ids = torch.randint(3, 128, (2, 24))
+labels = ids.clone(); labels[0, :9] = -100
+heads = []
 
-def _run(code, *args):
+def custom(logits, labels, vocab_size = None, **_):
+    return logits.float().logsumexp(-1).mean()
+
+def steps(model):
+    model.lm_head.register_forward_hook(lambda *_: heads.append(1))
+    out, built = [], []
+    for kwargs, loss_function in (({}, None), ({"num_items_in_batch": torch.tensor(77)}, None), ({}, custom)):
+        heads.clear()
+        model.zero_grad()
+        if loss_function is not None: model.loss_function = loss_function
+        loss = model(input_ids = ids, labels = labels, **kwargs).loss
+        loss.backward()
+        out += [loss.detach()] + [p.grad.clone() for p in model.parameters()]
+        built.append(len(heads))
+    return out, built
+
+stock = modeling_gemma2.Gemma2ForCausalLM(config).float()
+want, built = steps(stock)
+assert built == [1, 1, 1]
+import unsloth_zoo.compiler as compiler
+from unsloth_zoo.fused_losses.forward_install import mark_model
+compiler.unsloth_compile_transformers("gemma2", fast_lora_forwards = False, import_from_cache = False)
+model = modeling_gemma2.Gemma2ForCausalLM(config).float()
+model.load_state_dict(stock.state_dict())
+mark_model(model)
+got, built = steps(model)
+assert built == [0, 0, 1], built
+for a, b in zip(got, want, strict = True):
+    torch.testing.assert_close(a, b, rtol = 1e-4, atol = 1e-6)
+print("COMPILED OK")
+"""
+
+
+def _run(code, *args, cwd = None):
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ, UNSLOTH_IS_PRESENT = "1", UNSLOTH_COMPILE_DISABLE = "1", TORCHDYNAMO_DISABLE = "1")
-    out = subprocess.run([sys.executable, "-c", code, *args], capture_output = True, text = True, env = env, timeout = 600)
+    env["PYTHONPATH"] = os.pathsep.join([root, os.environ.get("PYTHONPATH", "")])
+    out = subprocess.run([sys.executable, "-c", code, *args], capture_output = True, text = True, encoding = "utf-8",
+                         errors = "replace", env = env, cwd = cwd, timeout = 600)
     assert out.returncode == 0, out.stderr[-3000:]
     return out.stdout
 
@@ -67,3 +116,7 @@ def test_only_an_installed_old_triton_turns_the_fused_loss_off(version, old):
 
 def test_the_fused_loss_is_right_without_triton():
     assert "LOSS OK" in _run(_LOSS)
+
+
+def test_a_compiled_model_builds_no_logits_without_triton(tmp_path):
+    assert "COMPILED OK" in _run(_COMPILED, cwd = tmp_path)
