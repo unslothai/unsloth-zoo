@@ -299,7 +299,7 @@ class GenerationResult:
     draft_tokens: int = 0
     accepted_draft_tokens: int = 0
     logprob_array: Any = None
-    stop_token_id: int | None = None  # the stop id that ended a "stop" row; token_ids leave it out
+    stop_token_id: int | None = None
 
 
 def _validate_positive_int(value: Any, name: str):
@@ -1917,7 +1917,7 @@ class _PendingResult:
         # On "length" the caller already added the last token as text.
         if reason == "stop" and token is not None:
             self.sampled.append(token)
-            self.stop_token_id = int(token)
+            self.stop_token_id = token
         self.detokenizer.finalize()
         self.text += self.detokenizer.last_segment
         match = self.scanner.feed(self.text)

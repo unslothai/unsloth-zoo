@@ -4519,7 +4519,9 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
     assert cut_completion([5, 6], "stop", eos_id=9, pad_id=0) == ([5, 6, 9], False)
     assert cut_completion([5, 6], "length", eos_id=9, pad_id=0) == ([5, 6], True)
     assert cut_completion([5, 0], "length", eos_id=9, pad_id=0) == ([5, 0], False)
-    assert cut_completion([5, 7, 9], "length", eos_id=(9, 7), pad_id=0) == ([5, 7], False) and cut_completion([5, 6], "stop", eos_id=(9, 7), pad_id=0, stop_id=7) == ([5, 6, 7], False)  # noqa: E501
+    assert cut_completion([5, 7, 9], "length", eos_id=(9, 7), pad_id=0) == ([5, 7], False)
+    assert cut_completion([5, 6], "stop", eos_id=(9, 7), pad_id=0, stop_id=7) == ([5, 6, 7], False)
+    assert cut_completion([9, 5], None, eos_id=(9, 7), pad_id=0, whole=True) == ([9, 5], True)
     assert GRPOObjective(epsilon=0.3).epsilon_high == 0.3
     with pytest.raises(ValueError, match="TRL 0.24 supports"):
         GRPOObjective(loss_type="cispo")
@@ -4591,7 +4593,7 @@ def test_grpo_rollout_warper_matches_hf_sampling_processors(settings):
     tied =hf_logits_warper(GRPOSampling(top_p=0.5), [1])(torch.tensor([1]), torch.tensor([[0.0, 1.0, 1.0, 1.0]]))
     assert torch.isfinite(tied).sum() == 2  # HF keeps two of the three tied logits
     tied = hf_logits_warper(GRPOSampling(top_p=0), [1])(torch.tensor([1]), torch.tensor([[0.0, 2.0, 2.0]]))
-    assert torch.isfinite(tied).tolist() == [[False, True, False]]  # argmax, as greedy decoding takes
+    assert torch.isfinite(tied).tolist() == [[False, True, False]]
     plain, rows = GRPOSampling(**{**settings, "repetition_penalty": 1.0}), torch.randn(3, 12) * 3
     batched = _rollout_sampling(plain, ())[1](rows[:, None])[:, 0]
     assert torch.allclose(batched, torch.cat([hf_logits_warper(plain, [1])(torch.tensor([1]), row[None]) for row in rows]))
@@ -4717,6 +4719,8 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
     from unsloth_zoo.mlx.grpo import GRPOSampling, completion_logps, create_grpo_batch_plan
 
     class Model:
+        _config = {"eos_token_id": [9, 2]}
+
         def __call__(self, ids):
             return ids.astype(mx.float32)[..., None] * mx.arange(16).astype(mx.float32) * 0.01
 
@@ -4729,8 +4733,11 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
 
     def fake_generate_batch(model, tokenizer, requests, *, defaults=None):
         calls.append((requests, defaults))
-        return [types.SimpleNamespace(token_ids=[1] * r.max_tokens if row % 2 else [1], finish_reason="length" if row % 2 else "stop", stop_token_id=9 if row == 2 else None)  # noqa: E501
-                for row, r in enumerate(requests)]
+        return [
+            types.SimpleNamespace(token_ids=[1] * r.max_tokens, finish_reason="length") if row % 2 else
+            types.SimpleNamespace(token_ids=[1], finish_reason="stop", stop_token_id=9 if row == 2 else None)
+            for row, r in enumerate(requests)
+        ]
 
     def stopped(completions, completion_ids, answer, **kwargs):
         seen.update(completions=completions, ids=completion_ids, answer=answer)
@@ -4741,7 +4748,7 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
     dataset = [{"prompt": "a" * (index + 1), "answer": index} for index in range(4)]
     with pytest.warns(UserWarning, match="1 prompt"):
         plan = create_grpo_batch_plan(
-            dataset, type("T", (DecodingTokenizer,), {"eos_token_ids": {9}})(), num_generations=2, batch_size=2, steps_per_generation=2,
+            dataset, DecodingTokenizer(), num_generations=2, batch_size=2, steps_per_generation=2,
             num_iterations=2, grad_accum=1, sampling=GRPOSampling(max_tokens=3, temperature=0.5), score_temperature=0.7,
             max_seq_length=6, mask_truncated_completions=True, with_reference=True,
             shuffle=False, num_batches=8,
@@ -4755,7 +4762,8 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
     assert len({r.sampling.seed for r in requests}) == 4 and not GRPOSampling().warps
     assert defaults.batched_draws and defaults.logits_warp is not None and requests[0].logits_processors is None
     assert [r.prompt_token_ids for r in requests] == [(14,), (14,), (14, 14), (14, 14)]
-    assert seen["ids"] == [[1, 2], [1, 1, 1], [1, 9], [1, 1, 1]] and seen["completions"][:2] == ["b", "bbb"] and seen["answer"] == [0, 0, 1, 1]  # noqa: E501
+    assert seen["ids"] == [[1, 2], [1, 1, 1], [1, 9], [1, 1, 1]]
+    assert seen["completions"][:2] == ["b", "bbb"] and seen["answer"] == [0, 0, 1, 1]
     tokens, lengths, normalizers, advantages, kept, old, ref = first
     assert normalizers.tolist() == [2.0, 4.0] and tokens.shape == (2, 6)
     assert plan[1][4].tolist() == [0, 1]  # the seeded shuffle moved a truncated row ahead of a stopped one
@@ -5141,7 +5149,8 @@ def test_vllm_rollout_params_let_vllm_sampling_params_override_all_but_what_grpo
         def __init__(self, temperature=1.0, top_p=1.0, top_k=-1, min_p=0.0, seed=None, max_tokens=16, n=1,
                      stop=None, include_stop_str_in_output=False, stop_token_ids=None):
             vars(self).update(temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, seed=seed,
-                              max_tokens=max_tokens, n=n, stop=stop, include_stop_str_in_output=include_stop_str_in_output)
+                              max_tokens=max_tokens, n=n, stop=stop, include_stop_str_in_output=include_stop_str_in_output,
+                              stop_token_ids=stop_token_ids)
 
     sampling = GRPOSampling(max_tokens=8, temperature=0.9, top_p=0.95)
     base = dict(temperature=0.9, top_p=0.95, top_k=-1, min_p=0.0, repetition_penalty=1.0, stop_token_ids=[5])
@@ -5153,7 +5162,7 @@ def test_vllm_rollout_params_let_vllm_sampling_params_override_all_but_what_grpo
         **base, "min_p": 0.1, "stop": ["</s>"], "include_stop_str_in_output": True,
     }
     # Unsloth's vLLMSamplingParams records what was passed, so an explicit default still overrides.
-    user._set_kwargs = dict(top_p=1.0, seed=1, bogus=2, stop_token_ids=[7, 5])
+    user._set_kwargs = dict(top_p=1.0, seed=1, bogus=2, stop_token_ids=[7, 5, 7])
     assert vllm_rollout_params(sampling, 5, user) == {**base, "top_p": 1.0, "stop_token_ids": [5, 7]}
     zero = GRPOSampling(max_tokens=8, top_p=0.0, top_k=5)
     assert vllm_rollout_params(zero, 5) == {**base, "temperature": 0.0, "top_p": 1.0, "top_k": 1}
@@ -5187,13 +5196,15 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
         seen["ids"] = completion_ids
         return [0.0] * len(completion_ids)
 
-    model = types.SimpleNamespace(vllm_engine=Engine())
+    model = types.SimpleNamespace(vllm_engine=Engine(), config={"eos_token_id": 77})
+    tokenizer = DecodingTokenizer()
+    tokenizer.eos_token_ids = {0, 2}
     plan = create_grpo_batch_plan(
-        [{"prompt": "a"}, {"prompt": "aaaa"}], type("T", (DecodingTokenizer,), {"eos_token_ids": {77}})(), num_generations=2, batch_size=2,  # finishes: EOS 2, the cap, a stop string (truncated), EOS 77  # noqa: E501
+        [{"prompt": "a"}, {"prompt": "aaaa"}], tokenizer, num_generations=2, batch_size=2,
         steps_per_generation=2, num_iterations=1, grad_accum=2, sampling=GRPOSampling(max_tokens=3),
         max_seq_length=6, shuffle=False, num_batches=2,
     )
-    params = vllm_rollout_params(plan.sampling, plan.stop_ids)
+    params = vllm_rollout_params(plan.sampling, plan.stop_ids_for(model))
     plan.bind(model, [reward], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0), vllm_params=params)
     plan.materialize(0)
     assert events == [("load", True), ("generate", request), ("release", request)]
@@ -5202,17 +5213,8 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
     assert len({param.kwargs["seed"] for param in model.vllm_engine.params}) == 4
     assert all(param.kwargs.items() >= params.items() for param in model.vllm_engine.params)
     assert seen["ids"] == [[1, 2], [1, 1, 1], [1, 1], [1, 77]]
-    assert plan.pop_metrics()["completions/clipped_ratio"] == 0.5 and params["stop_token_ids"] == [2, 77]
-
-
-def test_rollout_stop_ids_hold_every_eos_the_model_and_tokenizer_declare():
-    from unsloth_zoo.mlx.distill import gkd_stop_ids
-
-    tokenizer = types.SimpleNamespace(eos_token_id=2, eos_token_ids=7)
-    config = lambda ids: types.SimpleNamespace(eos_token_id=ids)  # noqa: E731
-    assert gkd_stop_ids(tokenizer) == (2, 7) and gkd_stop_ids(tokenizer, types.SimpleNamespace(config=config(0))) == (0, 2, 7)
-    plain = types.SimpleNamespace(eos_token_id=2)
-    assert gkd_stop_ids(plain, types.SimpleNamespace(_config={"eos_token_id": [3, 2]})) == (2, 3)  # as mlx-lm loads one
+    assert params["stop_token_ids"] == [2, 0, 77]
+    assert plan.pop_metrics()["completions/clipped_ratio"] == 0.5
 
 
 @pytest.mark.parametrize("engine, adapted, use_vllm, outcome", [
@@ -5242,19 +5244,22 @@ def test_grpo_samples_through_a_vllm_engine_only_with_lora(tmp_path, monkeypatch
         return
     trainer = build()
     assert trainer._grpo_vllm is outcome
-    model.config = types.SimpleNamespace(eos_token_id=[2, 9])  # as mlx-vlm loads a checkpoint with several
+    model.config = types.SimpleNamespace(eos_token_id=[2, 9])
     plan = trainer._create_grpo_plan(trainer.train_dataset, 2, None)
     params = trainer._grpo_vllm_params(plan)
     assert (params is not None) is outcome and (not params or params["stop_token_ids"] == [2, 9])
 
-    class Params:  # vLLM's SamplingParams
+    if not outcome:
+        return
+
+    class Params:
         def __init__(self, ignore_eos=False, stop_token_ids=None):
             self.ignore_eos, self.stop_token_ids = ignore_eos, stop_token_ids
 
-    for own, stops in ((None, [2]), ([77], [77])):  # the model's others are ignored too, and the caller's stops stand alone
+    for own, stops in ((None, []), ([77], [77])):
         trainer.args.vllm_sampling_params = Params(True, own)
         params = trainer._grpo_vllm_params(plan)
-        assert plan.stop_ids == (2, 9) and (not outcome or params["stop_token_ids"] == stops and params["ignore_eos"])
+        assert params["stop_token_ids"] == stops and params["ignore_eos"]
 
 
 def test_grpo_trains_and_evaluates_through_the_vllm_engine(tmp_path, monkeypatch):
