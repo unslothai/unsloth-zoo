@@ -42,7 +42,6 @@ def test_clipped_ratio_has_finite_gradient(loss_type, level):
 @pytest.mark.parametrize("bias_kl", [False, True])
 def test_fused_overflow_matches_clipped_policy(monkeypatch, forward_grad, bias_kl):
     monkeypatch.setattr(fg, "GRPO_FWD_GRAD", forward_grad)
-    # ref equals the current logps, so the bias-corrected KL is exactly zero.
     h = torch.eye(16)[:2].reshape(1, 2, 16).requires_grad_()
     w = torch.zeros(16, 16, requires_grad = True)
     ids = torch.zeros(1, 2, dtype = torch.long)
@@ -79,7 +78,6 @@ def test_large_but_representable_ratio_is_not_clipped_for_negative_advantage(gap
 
 @pytest.mark.parametrize("forward_grad", [True, False])
 def test_fused_ratio_boundary_matches_autograd(monkeypatch, forward_grad):
-    # A negative advantage takes the *unclipped* branch.
     monkeypatch.setattr(fg, "GRPO_FWD_GRAD", forward_grad)
     h = torch.eye(16)[:2].reshape(1, 2, 16).requires_grad_()
     w = torch.zeros(16, 16, requires_grad = True)
