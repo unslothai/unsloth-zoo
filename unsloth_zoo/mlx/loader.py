@@ -737,6 +737,7 @@ def linear_to_lora_layers(model, num_layers, config, *, dry_run=False):
         validate_mlx_qat_targets(
             [pair for _, modules in [*selected, (root, root_modules)] for pair in modules],
             config["qat_scheme"],
+            config.get("qat_towers", ()),
         )
     if dry_run:
         return sum(len(modules) for _, modules in selected) + len(root_modules)
@@ -8777,7 +8778,7 @@ def _mlx_generate(self, *args, **kwargs):
             # As transformers: the whole prompt and reply, not mlx-lm's last 20 tokens.
             from .grpo import hf_logits_warper
             logits_processors.append(hf_logits_warper(
-                types.SimpleNamespace(repetition_penalty=float(repetition_penalty), temperature=1.0, top_k=0, top_p=1.0, min_p=0.0),
+                types.SimpleNamespace(repetition_penalty=float(repetition_penalty), temperature=1.0, top_k=0, top_p=1.0, min_p=0.0, suppressed=()),
                 prompt_ids,
             ))
         logits_processors += make_logits_processors(
@@ -9445,8 +9446,8 @@ def _warn_text_only_towers(model, vision_flag, train_vision, train_projector, *,
 def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
                     train_vision, train_projector, targets_defaulted,
                     finetune_attention_modules, finetune_mlp_modules,
-                    dry_run):
-    """Only the dry_run pass may refuse or warn: raising later would leave adapters for a retry to stack on."""
+                    dry_run, found=None):
+    """Refuse in the dry_run pass, before any adapter exists: a later raise would leave adapters for a retry to stack on."""
     if dry_run:
         _warn_text_only_towers(model, vision_flag, train_vision, train_projector, stacklevel=4)
     (vision_owner, vision_attr, vision_path,
@@ -9465,7 +9466,7 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
         if len(projector_entries) > 1:
             projector_path = projector_path.rpartition(".")[0]
 
-    # Skipping a nested connector avoids stacking on the projector pass's base, so only that pass earns it; with it off, the connector would go unadapted.
+    # Skip a nested connector only if the projector pass adapts it: otherwise it goes unadapted, and if both adapt it, LoRA stacks.
     nested_projectors = [
         attr for owner, attr, _, _ in projector_entries
         if owner is vision_module
@@ -9475,7 +9476,6 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
     if train_vision:
         tower_owner = model if vision_owner is None else vision_owner
         if targets_defaulted:
-            # The canonical names are this code's own vocabulary, not the caller's, and a tower rarely speaks it.
             role_paths = _vision_projection_paths(
                 vision_module, finetune_attention_modules,
                 finetune_mlp_modules, skip_subtrees=nested_projectors,
@@ -9483,29 +9483,26 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
             if role_paths:
                 vision_lora_count = _lora_walk_module(
                     tower_owner, vision_attr, lora_config, None,
-                    match_paths=set(role_paths), dry_run=dry_run,
+                    match_paths=set(role_paths), dry_run=dry_run, found=found,
                 )
         else:
-            # The caller named these, so they decide inside a nested connector too, unless the projector pass adapts it.
             vision_lora_count = _lora_walk_module(
                 tower_owner, vision_attr, lora_config, target_modules,
-                skip_subtrees=nested_projectors, dry_run=dry_run,
+                skip_subtrees=nested_projectors, dry_run=dry_run, found=found,
             )
     projector_lora_count = 0
     if train_projector:
         for p_owner, p_attr, _, _ in projector_entries:
             projector_lora_count += _lora_walk_module(
                 p_owner, p_attr, lora_config,
-                target_modules=(), match_all_linear=True, dry_run=dry_run,
+                target_modules=(), match_all_linear=True, dry_run=dry_run, found=found,
             )
 
-    # Not a no-op: the run looks healthy while the decoder trains alone.
     if train_vision and vision_lora_count == 0:
         if isinstance(target_modules, list) and len(target_modules) == 0:
             _raise_empty_target_modules()
         _raise_group_empty(
             vision_flag, "vision tower", vision_path, vision_module,
-            # Quoting a list they never passed sends them to fix the wrong thing.
             None if targets_defaulted else target_modules,
         )
     if train_projector and projector_lora_count == 0:
@@ -9526,10 +9523,9 @@ def _lora_walk_module(
     skip_subtrees=(),
     match_paths=None,
     dry_run=False,
+    found=None,
 ):
-    """LoRA for encoders and connectors, which lack the flat `.layers` structure mlx-lm's `linear_to_lora_layers` expects."""
     try:
-        # The specs selection reads, so the walk adapts all it is handed.
         specs = _mlx_lora_type_specs(include_convolutions=match_paths is not None)
     except ImportError:
         return 0
@@ -9560,8 +9556,9 @@ def _lora_walk_module(
         if spec is None:
             continue
         if dry_run:
-            # Building it would draw from the executing pass's RNG.
             replacements += 1
+            if found is not None:
+                found.append((f"{attr_name}.{name}" if name else attr_name, child))
             continue
         lora_layer = spec.wrapper_type.from_base(
             child,
@@ -12001,12 +11998,13 @@ class FastMLXModel:
                 )
             if qat_scheme not in (None, False):
                 from .qat import validate_mlx_qat_targets
-                # Every kept wrapper must be one QAT can simulate (a LoRALinear over a quantized linear).
                 from mlx_lm.tuner.lora import LoRALinear
-                validate_mlx_qat_targets(
-                    [(name, module.linear if isinstance(module, LoRALinear) else module) for name, module in kept],
-                    qat_scheme,
-                )
+                language_ids = {id(m) for _, m in model.language_model.named_modules()} if is_vlm else set()
+                language_targets, tower_targets = [], []
+                for name, module in kept:
+                    targets = language_targets if not is_vlm or id(module) in language_ids else tower_targets
+                    targets.append((name, module.linear if isinstance(module, LoRALinear) else module))
+                validate_mlx_qat_targets(language_targets, qat_scheme, tower_targets)
 
         # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
         repack = sys.modules.get(f"{__package__}.repack")
@@ -12064,13 +12062,13 @@ class FastMLXModel:
                     _restore_float16_full_module(target, float16_model, trainable=True)
                     target.unfreeze()
         elif is_vlm:
-            # Decide, and refuse, before anything is modified.
+            tower_targets = [] if qat_scheme not in (None, False) else None
             _vlm_group_lora(
                 model, lora_config, target_modules, vision_flag=vision_flag,
                 train_vision=train_vision, train_projector=train_projector,
                 targets_defaulted=targets_defaulted,
                 finetune_attention_modules=finetune_attention_modules,
-                finetune_mlp_modules=finetune_mlp_modules, dry_run=True,
+                finetune_mlp_modules=finetune_mlp_modules, dry_run=True, found=tower_targets,
             )
 
             # Keys are rooted at `model`, but the LoRA call targets `model.language_model`, so the `language_model.` prefix is dropped.
@@ -12103,11 +12101,11 @@ class FastMLXModel:
                     lm, num_layers,
                     {**lora_config, "keys": language_lora_keys,
                      "layer_keys": language_layer_keys,
-                     "qat_scheme": qat_scheme}, dry_run=True,
+                     "qat_scheme": qat_scheme, "qat_towers": tower_targets}, dry_run=True,
                 )
-            if qat_scheme not in (None, False) and not language_lora_keys:
+            elif tower_targets is not None:
                 from .qat import validate_mlx_qat_targets
-                validate_mlx_qat_targets((), qat_scheme)
+                validate_mlx_qat_targets((), qat_scheme, tower_targets)
 
             # Scopes embedding_learning_rate to exactly these tensors.
             model._unsloth_cpt_full_module_weight_keys = (
@@ -12247,14 +12245,8 @@ class FastMLXModel:
         _disable_fused_input_projections(model)
 
         if qat_scheme not in (None, False):
-            from .qat import _QAT_FLAG, apply_mlx_qat
-            # Kept adapters a previous call already put under QAT need nothing more.
-            qat_done = has_adapters and all(
-                getattr(module, _QAT_FLAG, False) for _name, module in kept if hasattr(module, "linear")
-            )
-            if not qat_done:
-                # Text-only VLMs: only the validated language tower is simulated.
-                apply_mlx_qat(model.language_model if is_vlm else model)
+            from .qat import apply_mlx_qat
+            apply_mlx_qat(model)
 
         # Gradient checkpointing: "mlx"/True -> apply; False/"none" -> skip.
         if isinstance(use_gradient_checkpointing, str):
