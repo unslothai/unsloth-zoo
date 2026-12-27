@@ -24,7 +24,7 @@ def fusion(monkeypatch):
     from mlx_simulation import mlx_is_simulated
 
     if mlx_is_simulated():
-        pytest.skip("Requires native MLX")
+        pytest.skip(reason = "Requires native MLX array and quantization operations")
     from unsloth_zoo.mlx import inference as fusion
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
     return fusion
