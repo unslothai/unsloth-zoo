@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+"""RX 9070 / R9700 (gfx1201): hipBLASLt's size tables, changed. Kernels that now and then return wrong numbers are not
+used, and products with 4,096 columns or rows get the fast kernels of their neighbours."""
 
 import contextlib
 import glob
@@ -16,7 +18,7 @@ __all__ = ["ARCHES", "ENV", "ENV_FAST", "LIBPATH", "STATE", "protect", "patched_
            "build_folder", "library_folder", "check_late", "settle", "for_children", "put_back", "without_our_tables"]
 
 ENV = "UNSLOTH_ROCM_SAFE_BLAS"
-ENV_FAST = "UNSLOTH_ROCM_FAST_BLAS"
+ENV_FAST = "UNSLOTH_ROCM_FAST_BLAS"  # 0: the table's own kernels for 4,096 columns or rows
 ARCHES, SAME_KERNELS = frozenset({"gfx1201"}), frozenset({"gfx1200"})
 LIBPATH, USE_HIPBLASLT = "HIPBLASLT_TENSILE_LIBPATH", "ROCBLAS_USE_HIPBLASLT"
 # Macro tile x unroll of the kernels with wrong results, and of those that were right in every test.
@@ -26,7 +28,8 @@ _TRUE, _OFF = ("1", "on", "true", "yes"), ("0", "off", "false", "no")
 _HIPBLASLT_WANTED = {"TORCH_BLAS_PREFER_HIPBLASLT": _TRUE, "TORCH_BLAS_PREFER_CUBLASLT": _TRUE,
                      "UNSLOTH_ROCM_PREFER_ROCBLAS": _OFF}
 RIGHT_SINCE = (7, 14)  # HIP of the first ROCm without a wrong product in our tests (ROCm 10.2 has HIP 7.17)
-# Tiny tiles at SLOW_LINE rows or columns are 3 to 16 times slower than their neighbours, but about as fast below SLOW_FROM in any size.
+# x @ W with exactly SLOW_LINE rows or columns gets kernels with tiny tiles, 3 to 16 times slower than those of the sizes
+# beside it. Inner sizes below SLOW_FROM stay: there the tiny tiles are about as fast.
 SLOW_LINE, SLOW_FROM, SLOW_TILE = 4096, 256, 32
 # Only in the tables whose replaced entries were all timed on an R9700: sha256 of the unpacked files, by version of HIP.
 FAST_TABLES = {
@@ -43,7 +46,7 @@ FAST_TABLES = {
         "2352e50b25537d80b84badd8d01c22ce9609bc96a26fdef505c64d555438a008",
     )),
 }
-VERSION = 2
+VERSION = 2  # of the rewriting below: part of the folder's name
 # Fastest good kernels on an R9700, ROCm 7.13: (transposes, tile_settings, [(columns, rows, inner size)])
 PREFERRED = (
     ("Ailk_Bljk", "MT128x128x16_LDSB0_ASEM16_CLR1_DTVA1_DTVB1_EPS0_GRVWA8_LBSPPA0_LBSPPB0_LPA0_LPB0_MIWT4_NLCA4_NLCB1_ONLL0_PGR1_PLR0_SIA3_SS0_SUM0_SVW8_TLDS1_ULSGRO0_VWA1_VWB4_WG32",
@@ -388,6 +391,7 @@ def _right(wrong):
 
 
 def build_folder(source, archs, root = None, wrong = True, fast = ()):
+    """None if nothing is to be changed; ValueError for tables we do not understand. fast: sha256 of the tables to speed up."""
     root, archs, fast = root or _cache_root(), sorted(archs), sorted(fast)
     files = _files(source)
     tag = hashlib.sha256(repr((VERSION, os.path.realpath(source), BAD, GOOD, PREFERRED, NEIGHBOURS, wrong, fast)).encode())

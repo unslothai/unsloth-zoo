@@ -125,7 +125,7 @@ def test_4096_columns_or_rows_get_the_kernels_beside_them():
         new = gt.faster_table(data, right)
         assert table_of(new) == want and unpack(new)[0]["solutions"] == unpack(data)[0]["solutions"]
         assert gt._proven(data, new, slow = True) and not gt._proven(data, new) and gt._proven(data, data, slow = True)
-    near =[*SLOW_TABLE, {"key": [2112, 4160, 1, 4096], "index": 107283}]
+    near = [*SLOW_TABLE, {"key": [2112, 4160, 1, 4096], "index": 107283}]
     assert table_of(gt.faster_table(library(KERNELS, near), gt.GOOD))[0]["index"] == 107286
 
 
