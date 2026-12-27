@@ -138,19 +138,21 @@ def test_muon_steps_every_moe_expert_as_its_own_matrix(compiled):
 
 
 @metal_only
-def test_muon_keeps_a_rarely_routed_float16_expert_finite():
-    experts = SwitchLinear(6, 32, 4)
-    experts.set_dtype(mx.float16)
-    start = experts.weight.astype(mx.float32)
+def test_muon_steps_a_float16_weight_with_a_small_gradient():
+    model = nn.Sequential(SwitchLinear(6, 32, 4, bias=False), nn.Linear(6, 32, bias=False))
+    model.set_dtype(mx.float16)
+    start = [layer.weight.astype(mx.float32) for layer in model.layers]
     trainer = MLXTrainer.__new__(MLXTrainer)
-    trainer.model = experts
+    trainer.model = model
     trainer.args = MLXTrainingConfig(optim="muon", learning_rate=0.1, weight_decay=0.0,
                                      lr_scheduler_type="constant", warmup_steps=0)
     small = mx.array([1e-4, 1, 1, 1])[:, None, None]  # its squares underflow in float16
-    grad = {"weight": (small * mx.random.normal(start.shape)).astype(mx.float16), "bias": mx.zeros((4, 32), mx.float16)}
-    trainer._build_optimizer(total_steps=1).update(experts, grad)
-    steps = mx.linalg.norm((experts.weight.astype(mx.float32) - start).reshape(4, -1), axis=-1)
-    assert experts.weight.dtype == mx.float16
+    grads = [small * mx.random.normal((4, 32, 6)), 1e-4 * mx.random.normal((32, 6))]
+    grads = {"layers": [{"weight": grad.astype(mx.float16)} for grad in grads]}
+    trainer._build_optimizer(total_steps=1).update(model, grads)
+    assert all(layer.weight.dtype == mx.float16 for layer in model.layers)
+    steps = [layer.weight.astype(mx.float32) - before for layer, before in zip(model.layers, start)]
+    steps = mx.linalg.norm(mx.concatenate([steps[0], steps[1][None]]).reshape(5, -1), axis=-1)
     assert mx.allclose(steps, steps[1], rtol=0.2), steps
 
 

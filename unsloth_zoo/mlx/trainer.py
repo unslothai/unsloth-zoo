@@ -1005,18 +1005,17 @@ class _PerExpertMuon(optim.Muon):
 
     def apply_single(self, gradient, parameter, state):
         step = super().apply_single
-        if gradient.ndim != 3 or id(parameter) not in self._expert_ids:
-            return step(gradient, parameter, state)
 
-        def one_expert(gradient, parameter, v):
+        def one_matrix(gradient, parameter, v):
             state = {"v": v}
             return step(gradient, parameter, state), state["v"]
 
-        # In float16 the norm of a rarely routed expert's gradient underflows to 0, and the step divides by it.
+        # In float16 the norm of a small gradient underflows to 0, and the step divides by it.
         arrays = (gradient, parameter, state["v"])
         if gradient.dtype == mx.float16:
             arrays = tuple(array.astype(mx.float32) for array in arrays)
-        updated, v = mx.vmap(one_expert)(*arrays)
+        experts = gradient.ndim == 3 and id(parameter) in self._expert_ids
+        updated, v = (mx.vmap(one_matrix) if experts else one_matrix)(*arrays)
         state["v"] = v.astype(state["v"].dtype)
         return updated.astype(parameter.dtype)
 
