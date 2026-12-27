@@ -80,7 +80,7 @@ def _strict_symbols(ctx):
 
 
 def _sequence_sizes(ctx):
-    """flex_attention takes (B, H, L, E); batch, heads and head dim stay as the enclosing graph has them."""
+    """flex_attention takes (B, H, L, E); batch, heads and head dim stay as in the enclosing graph."""
     sizes = []
     for name in ("query", "key", "value"):
         fake = ctx.get_local(name).as_fake()
@@ -205,7 +205,6 @@ def _without_dynamic_marks(tensor):
 
 
 def rocm_static_flex(auto, entry):
-    """`auto` is the compiled flex, `entry` calls the uncompiled one; off ROCm `auto` is returned unchanged."""
     if not rocm_flex_static_enabled() or getattr(auto, "_unsloth_rocm_static", False):
         return auto
     _check_comptime()

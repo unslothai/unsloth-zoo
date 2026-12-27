@@ -11,7 +11,7 @@ import types
 
 # fp32 test bounds assume IEEE matmuls.
 os.environ["MLX_ENABLE_TF32"] = "0"
-# Heap reuse grows a test worker until the runner runs out of memory.
+# Heap reuse grows test workers until out of memory.
 os.environ.setdefault("UNSLOTH_CPU_HEAP_REUSE", "0")
 
 
@@ -143,7 +143,7 @@ if not _has_real_accelerator():
     # Do not stub unsloth.device_type: import unsloth would wrap TRL.
     _patch_torch_cuda_for_import()
 elif sys.platform == "darwin" and os.environ.get("UNSLOTH_FORCE_GPU_PATH", "0") == "1":
-    # A Mac has an accelerator (MPS), but on the GPU path without MLX these tests run as "cuda" (UNSLOTH_ALLOW_CPU below).
+    # GPU path on a Mac without MLX runs as "cuda".
     _patch_torch_cuda_for_import()
 
 
@@ -158,7 +158,7 @@ def _apply_upstream_import_fixes_for_tests() -> None:
     try:
         import unsloth  # noqa: F401  # runs unsloth/import_fixes.py
     except Exception:
-        # unsloth missing or import failed; drift detectors surface what the patches mask.
+        # unsloth missing or import failed.
         pass
 
 
@@ -180,6 +180,30 @@ def _isolate_xet_health_state(tmp_path_factory, monkeypatch):
         hf_xet_health.clear_xet_health()
     except Exception:
         yield
+
+
+# pytest >= 9.2 undo deletes torch config keys, which then "does not exist"; record the value read.
+def _record_torch_config_values(patch):
+    import functools
+
+    @functools.wraps(patch)
+    def setattr_(self, target, *args, **kwargs):
+        config, name = target, args[0] if args else kwargs.get("name")
+        if isinstance(target, str):
+            module, _, name = target.rpartition(".")
+            config = sys.modules.get(module)
+        if type(config).__module__ != "torch.utils._config_module":
+            return patch(self, target, *args, **kwargs)
+        missing = object()
+        before = getattr(config, name, missing)
+        patch(self, target, *args, **kwargs)
+        if before is not missing:
+            self._setattr[-1] = (config, name, before)
+
+    return setattr_
+
+
+_pytest.MonkeyPatch.setattr = _record_torch_config_values(_pytest.MonkeyPatch.setattr)
 
 
 def _remote_code_modules():
@@ -369,7 +393,7 @@ def pytest_runtest_setup(item):
         for n in _GUARDED_MODULES + _GUARDED_BARE_MODULES
     })
     setattr(item, _CHECKPOINT_SNAPSHOT_KEY, _checkpoint_snapshot())
-    # get_peft_model numbers calls to seed default LoRA init; reset so weights ignore test order.
+    # Reset LoRA seed counter so weights ignore test order.
     seeds = _sys.modules.get("unsloth_zoo.lora_init_seed")
     if hasattr(seeds, "reset_default_lora_seed_counter"):
         seeds.reset_default_lora_seed_counter()
@@ -510,7 +534,7 @@ class _MlxModuleWorlds:
             del sys.modules[name]
         sys.modules.update(world["modules"])
         simulated = _is_shim(sys.modules.get("mlx.core"))
-        # Set parent attributes too, or imports see two copies.
+        # Set parents too, or imports see two copies.
         for name in sorted(set(current) | set(world["modules"]), key = lambda n: n.count(".")):
             parent_name, _, child = name.rpartition(".")
             parent = sys.modules.get(parent_name)
@@ -530,7 +554,7 @@ class _MlxModuleWorlds:
                 delattr(platform, attr)
 
     def _world_for(self, module, world):
-        """Modules without the shim see all real mlx: zoo caches sys.modules lookups."""
+        """zoo caches sys.modules lookups, so shimless modules see real mlx."""
         try:
             installs_shim = "simulate_mlx_on_torch(" in module.path.read_text(encoding = "utf-8")
         except (AttributeError, OSError):
@@ -566,7 +590,7 @@ class _MlxModuleWorlds:
     @_pytest.hookimpl(trylast = True)
     def pytest_runtest_teardown(self, item, nextitem):
         if nextitem is None or nextitem.getparent(_pytest.Module) is not item.getparent(_pytest.Module):
-            # A session fixture that installed the shim here will not run again.
+            # A session fixture's shim is not reinstalled.
             if self.active is not None:
                 self.worlds[self.active] = self._capture()
             self._install(self.base)

@@ -20,6 +20,7 @@ import math
 import os
 import traceback
 import re
+import reprlib
 import shutil
 import sys
 import tempfile
@@ -939,18 +940,39 @@ def _hf_config_default(model_type, key):
 
 # Transformers re-saves drop keys mlx-lm needs (unsloth issue 8126).
 _MLX_LM_CONFIG_BACKFILLS = {
-    "rope_theta": lambda config: (
-        config["rope_parameters"].get("rope_theta")
-        if isinstance(config.get("rope_parameters"), dict) else None
-    ),
     "block_ff_dim": lambda config: config.get("intermediate_size"),
     "tie_word_embeddings": lambda config: _hf_config_default(config.get("model_type"), "tie_word_embeddings"),
 }
 
 
+def _rope_backfills(config, parameters):
+    """The RoPE keys transformers 5 folds into rope_parameters. Most model classes default them, so a missing one raises nothing."""
+    rope = config.get("rope_parameters")
+    if not isinstance(rope, dict):
+        return {}
+    if "rope_parameters" in parameters:
+        # Such a class reads it, yet mlx-vlm's mistral3 leaves rope_theta unset.
+        if getattr(parameters.get("rope_theta"), "default", 0) not in (None, inspect.Parameter.empty):
+            return {}
+        parameters = {"rope_theta": parameters["rope_theta"]}
+    local = rope.get("sliding_attention") or {}
+    rope = rope.get("full_attention") or rope  # Gemma 3: one dict per layer type
+    values = {key: rope.get(key) for key in ("rope_theta", "partial_rotary_factor", "original_max_position_embeddings")}
+    values["rope_local_base_freq"] = local.get("rope_theta")
+    values["rope_global_base_freq"] = values["rotary_emb_base"] = rope.get("rope_theta")  # mlx-vlm's gemma3, GPT-NeoX
+    values["rotary_pct"] = rope.get("partial_rotary_factor")
+    rope_type = rope.get("rope_type", "default")
+    required = getattr(parameters.get("rope_scaling"), "default", None) is inspect.Parameter.empty
+    # Plain dynamic only scales past max_position_embeddings, and mlx-lm 0.31 refuses it; Hunyuan's alpha always applies.
+    if required or "mrope_section" in rope or rope_type != "default" and (rope_type != "dynamic" or rope.get("alpha")):
+        # mlx-lm's phi3 reads the older `type`.
+        values["rope_scaling"] = {**{k: v for k, v in rope.items() if k != "rope_theta"}, "type": rope_type}
+    return {k: v for k, v in values.items() if v is not None and k in parameters and config.get(k) is None}
+
+
 def _mlx_lm_backfills(config, args_class):
     parameters = inspect.signature(args_class).parameters
-    filled = {}
+    filled = _rope_backfills(config, parameters)
     for key, derive in _MLX_LM_CONFIG_BACKFILLS.items():
         parameter = parameters.get(key)
         if parameter is None or parameter.default is not inspect.Parameter.empty or key in config:
@@ -958,11 +980,47 @@ def _mlx_lm_backfills(config, args_class):
         value = derive(config)
         if value is not None:
             filled[key] = value
+    if isinstance(config.get("text_config"), dict):
+        module = sys.modules.get(args_class.__module__)
+        inner = getattr(module, "TextArgs", None) or getattr(module, "TextConfig", None)
+        if inner is None:  # another mlx-lm model: mistral3 picks it by model_type, qwen3_vl always builds qwen3
+            model = _get_mlx_lm_model_class(config["text_config"].get("model_type"))
+            inner = getattr(sys.modules.get(getattr(model, "__module__", None)), "ModelArgs", None)
+            inner = inner or next((m.ModelArgs for m in vars(module).values() if inspect.ismodule(m) and hasattr(m, "ModelArgs")), None)
+        filled.update(_text_config_backfill(config["text_config"], inner))
     return filled
 
 
+def _text_config_backfill(text_config, args_class):
+    filled = _rope_backfills(text_config, inspect.signature(args_class).parameters) if args_class else {}
+    return {"text_config": {**text_config, **filled}} if filled else {}
+
+
+def _mlx_vlm_rope_backfill(model_name, config):
+    """config plus the RoPE keys its mlx-vlm classes do not read from rope_parameters."""
+    model = _resolve_mlx_vlm_model_class(config.get("model_type"))
+    package = sys.modules.get(getattr(model, "__module__", "").rpartition(".")[0])
+    if isinstance(config.get("text_config"), dict):
+        filled = _text_config_backfill(config["text_config"], getattr(package, "TextConfig", None))
+    else:
+        args_class = getattr(package, "ModelConfig", None)
+        filled = _rope_backfills(config, inspect.signature(args_class).parameters) if args_class else {}
+    return _with_backfills(model_name, config, config, filled)
+
+
+def _with_backfills(model_name, config, target, filled):
+    if not filled:
+        return target
+    text = config.get("text_config") or {}
+    listed = {k: v for k, v in filled.get("text_config", {}).items() if v is not None and text.get(k) is None}
+    listed.update((k, v) for k, v in filled.items() if k != "text_config")
+    listed = ", ".join(f"{key}={reprlib.repr(value)}" for key, value in listed.items())
+    print(f"Unsloth: {model_name}'s config.json is missing {listed}; filled in as transformers reads it.")
+    return {**target, **filled}
+
+
 def _mlx_lm_config_backfill(model_name, model_path, model_config):
-    """model_config plus the required mlx-lm ModelArgs fields config.json lacks but implies."""
+    """model_config plus the mlx-lm ModelArgs fields config.json lacks but implies."""
     try:
         from mlx_lm.utils import _get_classes
         with open(os.path.join(model_path, "config.json"), encoding="utf-8") as file:
@@ -973,11 +1031,7 @@ def _mlx_lm_config_backfill(model_name, model_path, model_config):
         filled = _mlx_lm_backfills(config, args_class)
     except Exception:
         return model_config
-    if not filled:
-        return model_config
-    listed = ", ".join(f"{key}={value!r}" for key, value in filled.items())
-    print(f"Unsloth: {model_name}'s config.json is missing {listed}; filled in as transformers reads it.")
-    return {**model_config, **filled}
+    return _with_backfills(model_name, config, model_config, filled)
 
 
 def _raise_if_qk_norm_version_gap(model_type, message, error):
@@ -3771,6 +3825,46 @@ def _paligemma_causal_mask_wrapper(original):
     return get_input_embeddings
 
 
+class _ForwardStartCache:
+    """The cache a KV-shared layer reads, with the offset it had when the forward started."""
+
+    # mlx-vlm picks its TurboQuant attention with isinstance.
+    __class__ = property(lambda self: type(self._cache))
+
+    def __init__(self, cache, offset):
+        self._cache, self.offset = cache, offset
+
+    def __getattr__(self, name):
+        return getattr(self._cache, name)
+
+
+def _fix_gemma3n_generation(model):
+    """mlx-vlm's cached forwards leave out the sqrt(hidden_size) scale and rotate KV-shared layers one forward too far."""
+    from .utils import _SharedKVSlot, _apply_vlm_embed_scale, _vlm_embed_scale
+    model_cls = type(model)
+    if _vlm_embed_scale(model) is None or getattr(model_cls, "_unsloth_generation_patched", False):
+        return
+    attention_cls = type(model.language_model.model.layers[0].self_attn)
+    attend, embed = attention_cls.__call__, model_cls.get_input_embeddings
+
+    @wraps(attend)
+    def attend_from_forward_start(self, x, mask=None, cache=None):
+        # The training slot never advances.
+        if self.is_kv_shared_layer and cache is not None and not isinstance(cache, _SharedKVSlot):
+            cache = _ForwardStartCache(cache, cache.offset - x.shape[1])
+        return attend(self, x, mask, cache)
+
+    @wraps(embed)
+    def get_scaled_input_embeddings(self, input_ids=None, pixel_values=None, **kwargs):
+        features = embed(self, input_ids, pixel_values, **kwargs)
+        features.inputs_embeds = _apply_vlm_embed_scale(self, input_ids, features.inputs_embeds)
+        return features
+
+    attention_cls.__call__ = attend_from_forward_start
+    model_cls.get_input_embeddings = get_scaled_input_embeddings
+    model_cls._unsloth_generation_patched = True
+
+
 def _install_paligemma_causal_mask(model_cls):
     """Put both wrappers on a PaliGemma model class, or report why not."""
     original_embed = getattr(model_cls, "get_input_embeddings", None)
@@ -3803,6 +3897,53 @@ def _fix_paligemma_multimodal_causal_mask(model=None):
         return False
 
 
+def _fix_fastvlm_embedder(model):
+    """mlx-vlm skips a picture per text-only row, puts a row's second picture a token late and cuts rows at 8192 columns."""
+    model_cls = type(model)
+    if model_cls.__module__ != "mlx_vlm.models.fastvlm.fastvlm":
+        return
+    import mlx.core as mx
+    import numpy as np
+
+    def prepare_inputs_for_multimodal(self, image_features, input_ids, mask):
+        rows, marker = list(np.array(input_ids)), self.config.image_token_index
+        if mask is not None:
+            rows = [ids[keep] for ids, keep in zip(rows, np.array(mask).astype(bool))]
+        # LLaVA's batches hold a dummy picture per text-only row.
+        dummies = image_features.shape[0] != sum((ids == marker).sum() for ids in rows)
+        merged, picture = [], 0
+        for ids in rows:
+            text = self.language_model.model.embed_tokens(mx.array(np.where(ids == marker, 0, ids)))
+            parts, start = [], 0
+            for at in np.flatnonzero(ids == marker).tolist():
+                parts += [text[start:at], image_features[picture]]
+                picture, start = picture + 1, at + 1
+            if not parts and dummies:
+                picture += 1
+            merged.append(mx.concatenate(parts + [text[start:]]))
+        width = max(len(row) for row in merged)
+        left = self.config.tokenizer_padding_side == "left"
+        return mx.stack([
+            mx.pad(row, (((width - len(row), 0) if left else (0, width - len(row))), (0, 0))) for row in merged
+        ])
+
+    model_cls.prepare_inputs_for_multimodal = prepare_inputs_for_multimodal
+
+
+def _fix_frozen_batch_norms(model):
+    """A frozen BatchNorm keeps its running statistics: no adapter would save new ones."""
+    if os.environ.get("UNSLOTH_FREEZE_NORM_RUNNING_STATS", "1") == "0":
+        return
+    import mlx.nn as nn
+
+    class BatchNorm(nn.BatchNorm):
+        training = property(lambda self: self._training and ("weight" not in self or bool(self.trainable_parameters())))
+
+    for _, module in model.named_modules():
+        if type(module) is nn.BatchNorm:
+            module.__class__ = BatchNorm
+
+
 # Upstream corrections applied to every VLM as it loads, in order.
 _VLM_MODEL_FIXUPS = (
     _fix_gemma4_kv_sharing,
@@ -3814,7 +3955,10 @@ _VLM_MODEL_FIXUPS = (
     _fix_gemma3_vision_mlp_fp32_activation,
     _fix_gemma3_language_mlp_fp32_activation,
     _fix_gemma3_multimodal_image_feature_scale,
+    _fix_gemma3n_generation,
     _fix_paligemma_multimodal_causal_mask,
+    _fix_fastvlm_embedder,
+    _fix_frozen_batch_norms,
 )
 
 
@@ -9927,8 +10071,22 @@ def _leave_media_weights_unread(model, model_dir=None, text_only=True) -> None:
             object.__setattr__(model[name], "_unsloth_unread_files", model._unsloth_unread_files)
 
 
+def _leave_ngram_tables_unread(model, model_dir) -> None:
+    from .batch_rows import leave_ngram_tables
+
+    if model_dir:
+        model._unsloth_unread_tables = leave_ngram_tables(model, model_dir)
+
+
 def read_unread_weights(model) -> None:
-    """Read what `_leave_media_weights_unread` left, before a save that may write over the checkpoint."""
+    _read_unread_media(model)
+    if getattr(model, "_unsloth_unread_tables", ()):
+        from .batch_rows import read_ngram_tables
+
+        read_ngram_tables(model)
+
+
+def _read_unread_media(model) -> None:
     unread = getattr(model, "_unsloth_unread_modules", ())
     if not unread:
         return
@@ -9948,7 +10106,7 @@ def read_trained_weights(model, batch=None) -> None:
     unread = getattr(model, "_unsloth_unread_modules", ())
     media = isinstance(batch, dict) and any(batch.get(key) is not None for key in _VLM_RAGGED_MEDIA_PAYLOAD_KEYS)
     if media or any(tree_flatten(model[name].trainable_parameters()) for name in unread):
-        read_unread_weights(model)
+        _read_unread_media(model)
 
 
 def _resident_parameters(model):
@@ -9957,6 +10115,7 @@ def _resident_parameters(model):
 
     mapped = tuple(path + "." for path, module in model.named_modules() if type(module).__name__ == "OffloadedEngramEmbedding")
     mapped += tuple(name + "." for name in getattr(model, "_unsloth_unread_modules", ()))
+    mapped += tuple(path + "." for path in getattr(model, "_unsloth_unread_tables", ()))
     if not mapped:
         return model.parameters()
     return [value for name, value in tree_flatten(model.parameters()) if not name.startswith(mapped)]
@@ -10000,7 +10159,11 @@ def _evaluate_quantized_modules(model, sources):
     """Read each module's source weights first: a pending read keeps the GPU command buffer waiting on disk."""
     import mlx.core as mx
 
+    from .batch_rows import tables_over_the_buffer_limit
+
     quantized = dict(model.named_modules())
+    for path in tables_over_the_buffer_limit(model):  # stay in the checkpoint
+        sources.pop(path, None)
     for path in list(sources):
         _materialize_weights(sources.pop(path))
         target = quantized.get(path)
@@ -11042,6 +11205,10 @@ class FastMLXModel:
                     "Install via: pip install mlx-vlm\n"
                     "Or pass text_only=True to load as text-only via mlx-lm."
                 )
+            filled_config_data = _mlx_vlm_rope_backfill(model_name, config_data)
+            if filled_config_data is not config_data:
+                config_data = filled_config_data
+                vlm_config_override_data = dict(config_data)
             vlm_load = _bind_mlx_vlm_processor_loader(
                 vlm_load,
                 allow_remote_code=trust_remote_code,
@@ -11161,6 +11328,7 @@ class FastMLXModel:
                 model._config = _with_packed_quantization(model, vlm_cfg)
                 if leave_media:
                     _leave_media_weights_unread(model, local_path, force_vlm_text_path)
+                    _leave_ngram_tables_unread(model, local_path)
                 _run_with_vlm_config_view(
                     lambda: _eval_in_chunks(_resident_parameters(model)),
                 )
@@ -11210,6 +11378,8 @@ class FastMLXModel:
                 _apply_offload(
                     model, original_local_path or local_path, offload, target_dtype, max_seq_length,
                 )
+                if leave_media:  # after `offload`, which replaces the tables it takes
+                    _leave_ngram_tables_unread(model, local_path)
                 if (drop_vision or leave_media) and target_dtype is None:
                     _eval_in_chunks(_resident_parameters(model))
 

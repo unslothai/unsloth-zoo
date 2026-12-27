@@ -43,3 +43,13 @@ def test_other_models_and_already_scaled_sources_are_untouched():
     assert compiler.fixup_dropped_logit_scale(source, "LlavaForConditionalGeneration") == source
     scaled = source.replace("logits = self.lm_head(", "logit_scale = 1\n        logits = self.lm_head(")
     assert compiler.fixup_dropped_logit_scale(scaled, NAME) == scaled
+
+
+@pytest.mark.parametrize("logit_scale", [0.25, 0.0625])
+def test_rl_scorers_read_the_scale_the_compiled_forward_applies(logit_scale):
+    from transformers import AyaVisionConfig
+    from unsloth_zoo.device_map_planner import detect_logit_transforms
+
+    config = AyaVisionConfig()
+    config.text_config.logit_scale = logit_scale
+    assert detect_logit_transforms(config)["logit_scale_multiply"] == logit_scale

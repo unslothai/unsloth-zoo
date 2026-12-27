@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Quantized-state detection for the merged_4bit save path, enumerated across every MLX quantized type and grid, not just affine 4-bit."""
 
 import importlib
 import json
@@ -37,7 +22,7 @@ if not _real_mlx_runtime():
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.utils import tree_map as mlx_tree_map
+from mlx.utils import tree_flatten as mlx_tree_flatten, tree_map as mlx_tree_map
 
 from unsloth_zoo.mlx.utils import (
     _cast_merged_model_to_config_dtype,
@@ -73,7 +58,6 @@ def test_unquantized_model_is_detected_as_unquantized():
     ],
 )
 def test_every_quantized_grid_is_detected(mode, group_size, bits):
-    """Only the is-quantized answer may matter, not the grid; testing affine 4-bit alone would leave load_in_8bit / mxfp4 models re-quantized on save."""
     quantized = nn.QuantizedLinear.from_linear(
         _linear(), group_size=group_size, bits=bits, mode=mode)
     assert _model_has_quantized_module(_Stack(quantized, _linear()))
@@ -86,7 +70,7 @@ def test_quantized_embedding_is_detected():
 
 
 def test_partially_quantized_model_counts_as_quantized():
-    """A normally loaded 4-bit model is partial: the predicate skips embed_tokens / lm_head, so some unquantized modules must not mean needs quantizing."""
+    """The predicate skips embed_tokens / lm_head, so 4-bit loads are only partly quantized."""
     quantized = nn.QuantizedLinear.from_linear(
         _linear(), group_size=64, bits=4, mode="affine")
     model = _Stack(quantized, _linear(), nn.Embedding(512, DIMS))
@@ -101,8 +85,7 @@ def test_switch_linear_experts_are_detected():
 
 
 def test_qqlinear_is_detected():
-    """QQLinear subclasses no quantized type and is not Quantized*-named, so merged_4bit would
-    re-pack it; it holds uint32 weights only in eval mode, as save_merged_model sets it."""
+    """QQLinear holds uint32 weights only in eval mode, as save_merged_model sets it."""
     quantized = pytest.importorskip("mlx.nn.layers.quantized")
     qq_linear = getattr(quantized, "QQLinear", None)
     if qq_linear is None:
@@ -115,7 +98,6 @@ def test_qqlinear_is_detected():
 
 
 def test_unpacked_bits_attributes_do_not_count_as_quantized():
-    """bits/group_size alone must not mark a dense module quantized, or the merge is skipped and merged_4bit silently writes full precision again."""
     class _CarriesTheAttributes(nn.Module):
         def __init__(self):
             super().__init__()
@@ -127,7 +109,6 @@ def test_unpacked_bits_attributes_do_not_count_as_quantized():
 
 
 def _tiny_llama(dtype, hidden_size=128, intermediate_size=256, vocab_size=512):
-    """A real mlx-lm llama, small enough to build in-process."""
     llama = pytest.importorskip("mlx_lm.models.llama")
     args = llama.ModelArgs(
         model_type="llama",
@@ -162,8 +143,7 @@ def _tiny_llama_config(hidden_size=128, intermediate_size=256, vocab_size=512,
 
 
 def test_quantize_for_save_emits_a_loadable_top_level_grid():
-    """mlx-lm's loader indexes quantization["group_size"] unconditionally, so stale quantization
-    metadata must not replace the grid with per-layer entries (KeyError on reload)."""
+    """mlx-lm's loader indexes quantization["group_size"] unconditionally."""
     model = _tiny_llama(mx.float16)
     model._config = _tiny_llama_config(quantization={}, quantization_config={})
 
@@ -179,7 +159,6 @@ def test_quantize_for_save_emits_a_loadable_top_level_grid():
 
 
 def test_quantize_for_save_does_not_inherit_a_stale_grid():
-    """A populated stale grid is copied verbatim and mislabels the artifact."""
     model = _tiny_llama(mx.float16)
     model._config = _tiny_llama_config(
         quantization={"group_size": 32, "bits": 8, "mode": "affine"},
@@ -194,7 +173,6 @@ def test_quantize_for_save_does_not_inherit_a_stale_grid():
 
 
 def test_quantize_for_save_casts_to_the_config_dtype():
-    """full_finetuning trains in float32 and mlx-lm casts before quantizing, so float32- and float16-trained models must produce the same artifact."""
     model = _tiny_llama(mx.float32)
     model._config = _tiny_llama_config(torch_dtype="float16")
 
@@ -207,13 +185,11 @@ def test_quantize_for_save_casts_to_the_config_dtype():
     ]
     assert scales, "nothing was quantized"
     assert all(dtype == mx.float16 for _, dtype in scales), scales
-    # The modules the predicate deliberately skips must be cast too, or they dominate the artifact.
     assert model.model.embed_tokens.weight.dtype == mx.float16
     assert model.model.norm.weight.dtype == mx.float16
 
 
 def test_quantize_for_save_leaves_dtype_alone_when_config_says_nothing():
-    """No usable dtype is mlx-lm's do-not-cast signal, so the fix must not invent a dtype mlx-lm would not have picked."""
     model = _tiny_llama(mx.float32)
     model._config = _tiny_llama_config()
     model._config.pop("torch_dtype")
@@ -283,7 +259,7 @@ def test_casts_give_every_router_bias_float32(cast, dtype, stored, own_predicate
 
 
 def test_quantize_for_save_does_not_claim_a_grid_it_could_not_apply():
-    """quantize_model writes the grid from its arguments, not what it converted, so incompatible dimensions come back untouched but labelled 4-bit."""
+    """quantize_model writes the grid even when no module could be converted."""
     dims = dict(hidden_size=48, intermediate_size=96, vocab_size=100)
     model = _tiny_llama(mx.float16, **dims)
     model._config = _tiny_llama_config(**dims)
@@ -301,7 +277,6 @@ class _StubTokenizer:
 
 
 def test_merged_4bit_save_hands_the_live_model_back_unchanged(tmp_path):
-    """Without a restore the session keeps a 4-bit model: a later merged_16bit export writes dequantized weights and training stays on quantized layers."""
     from unsloth_zoo.mlx.utils import save_merged_model
 
     model = _tiny_llama(mx.float32)
@@ -322,7 +297,6 @@ def test_merged_4bit_save_hands_the_live_model_back_unchanged(tmp_path):
 
 
 def test_merged_4bit_save_still_writes_a_quantized_checkpoint(tmp_path):
-    """Restoring the live model must not walk back the artifact."""
     from unsloth_zoo.mlx.utils import save_merged_model
 
     model = _tiny_llama(mx.float32)
@@ -337,7 +311,7 @@ def test_merged_4bit_save_still_writes_a_quantized_checkpoint(tmp_path):
 
 
 def test_merged_4bit_save_removes_a_config_it_had_to_invent(tmp_path):
-    """The quantize step always assigns _config, so restoring only when one existed leaves a 4-bit grid over full-precision weights that the next save writes out."""
+    """The quantize step always assigns _config, so restore must remove an invented one."""
     from unsloth_zoo.mlx.utils import save_merged_model
 
     model = _tiny_llama(mx.float16)
@@ -350,7 +324,7 @@ def test_merged_4bit_save_removes_a_config_it_had_to_invent(tmp_path):
 
 
 def test_a_failed_merged_4bit_save_still_returns_the_model(tmp_path, monkeypatch):
-    """The restore must cover the quantize, not just the write: an OOM there fails after modules are replaced, so a success-only restore hands back a 4-bit model."""
+    """Restore must cover quantize: an OOM there fails after modules are replaced."""
     import mlx_lm.utils
 
     from unsloth_zoo.mlx.utils import save_merged_model
@@ -374,7 +348,6 @@ def test_a_failed_merged_4bit_save_still_returns_the_model(tmp_path, monkeypatch
 
 
 def test_unquantized_vlm_merge_does_not_claim_to_be_quantized(tmp_path):
-    """The VLM bail-out saves full precision, so it must not label it 4-bit."""
     pytest.importorskip("mlx_vlm")
 
     from unsloth_zoo.mlx.utils import save_merged_model
@@ -395,7 +368,7 @@ def test_unquantized_vlm_merge_does_not_claim_to_be_quantized(tmp_path):
 
 
 def test_vlm_merge_strips_a_grid_that_lives_on_model_config(tmp_path):
-    """_get_model_config falls back to model.config and model.args, so sanitizing only _config leaves raw mlx-vlm models writing a stale grid."""
+    """_get_model_config falls back to model.config and model.args, so sanitizing _config is not enough."""
     pytest.importorskip("mlx_vlm")
 
     from unsloth_zoo.mlx.utils import save_merged_model
@@ -418,7 +391,6 @@ def test_vlm_merge_strips_a_grid_that_lives_on_model_config(tmp_path):
 
 @pytest.mark.parametrize("how", [dict(dequantize=True), dict(dequantize=False)])
 def test_a_merged_save_gives_a_trained_model_back(tmp_path, how):
-    """Its 4-bit base and its adapters: training goes on, the next save merges the same weights, and no 16-bit copy stays in memory."""
     import mlx.nn as nn
     from mlx.utils import tree_flatten
     from mlx_lm.tuner.utils import linear_to_lora_layers
@@ -455,7 +427,6 @@ def test_a_merged_save_gives_a_trained_model_back(tmp_path, how):
 
 
 def test_a_merged_save_holds_a_few_tensors_at_a_time(tmp_path, monkeypatch):
-    """A 4-bit model's 16-bit copy is several times as large as the model, and one file of it holds up to 5 GB."""
     from mlx.utils import tree_flatten
 
     from unsloth_zoo.mlx import utils
@@ -470,7 +441,7 @@ def test_a_merged_save_holds_a_few_tensors_at_a_time(tmp_path, monkeypatch):
     utils._write_merged_model(model, _StubTokenizer(), tmp_path / "merged", False, False)
     monkeypatch.undo()
     assert len(evaluated) > 2 and max(evaluated) < 2 * largest
-    assert not any(value.size for _, value in tree_flatten(model.parameters()))  # nothing of it stays with the model
+    assert not any(value.size for _, value in tree_flatten(model.parameters()))
 
 
 def test_merged_files_are_what_mlx_writes(tmp_path):
@@ -482,6 +453,7 @@ def test_merged_files_are_what_mlx_writes(tmp_path):
     nn.quantize(model.model.layers[0], group_size=64, bits=4)
     model.set_dtype(mx.bfloat16, lambda dtype: dtype == mx.float16)
     model.scalar, model.none, model.turned = mx.array(3.0), mx.zeros((0, 4)), mx.arange(12).reshape(3, 4).T
+    model.angles = mx.array([1 + 2j, 3 - 4j])
     for folder in ("mlx", "ours"):
         (tmp_path / folder).mkdir()
     mlx_lm.utils.save_model(tmp_path / "mlx", model)
@@ -492,6 +464,79 @@ def test_merged_files_are_what_mlx_writes(tmp_path):
         assert value.dtype == got[0][name].dtype and value.shape == got[0][name].shape
         assert mx.array_equal(value, got[0][name]).item(), name
     assert (tmp_path / "mlx/model.safetensors.index.json").read_text() == (tmp_path / "ours/model.safetensors.index.json").read_text()
+
+
+def test_a_large_quantized_table_is_written_by_rows(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import utils
+
+    model = _tiny_llama(mx.bfloat16)
+    model._config = _tiny_llama_config()
+    nn.quantize(model, group_size=64, bits=4)
+    table = model.model.embed_tokens
+    want = mx.dequantize(table.weight, table.scales, table.biases, 64, 4)
+    monkeypatch.setattr(utils, "_SAVED_AT_ONCE", want.nbytes // 5)
+    largest, real = [], mx.eval
+
+    def evaluated(*args):
+        largest.extend(value.nbytes for _, value in mlx_tree_flatten(args))
+        return real(*args)
+
+    monkeypatch.setattr(mx, "eval", evaluated)
+    utils.save_merged_model(model, _StubTokenizer(), tmp_path / "merged", dequantize=True)
+    monkeypatch.undo()
+    assert max(largest) < want.nbytes
+    saved = mx.load(str(tmp_path / "merged" / "model.safetensors"))["model.embed_tokens.weight"]
+    assert saved.dtype == want.dtype and mx.array_equal(saved, want)
+
+
+def test_a_renamed_tensor_is_copied_and_not_loaded(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import utils
+
+    table, moved = mx.random.normal((64, 32)).astype(mx.bfloat16), mx.random.normal((2, 3, 4, 5, 6))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {"language_model.model.embed.weight": table, "vision_tower.patch.weight": moved})
+    (tmp_path / "config.json").write_text("{}")
+
+    def sanitize(weights):
+        return {name.replace("model.language_model.", "language_model.model.").replace("model.visual.", "vision_tower."):
+                value.transpose(0, 2, 3, 4, 1) if value.ndim == 5 else value for name, value in weights.items()}
+
+    monkeypatch.setattr(utils, "_build_mlx_vlm_sanitize_pipelines", lambda *args, **kwargs: [[("model", sanitize)]])
+    monkeypatch.setattr(utils, "_apply_mlx_vlm_sanitizers", lambda pipeline, weights: sanitize(weights))
+    copied, real = [], utils._copied_tensors
+    monkeypatch.setattr(utils, "_copied_tensors", lambda path, names: (copied.extend(names), real(path, names))[1])
+    utils._prepare_mlx_gguf_export_directory(tmp_path, norm_offsets={})
+    assert copied == ["language_model.model.embed.weight"]
+    saved = mx.load(str(tmp_path / "model.safetensors"))
+    assert saved.keys() == {"model.language_model.embed.weight", "model.visual.patch.weight"}
+    assert mx.array_equal(saved["model.language_model.embed.weight"], table)
+    assert mx.array_equal(saved["model.visual.patch.weight"], moved.transpose(0, 4, 1, 2, 3))
+
+
+def test_the_gguf_renames_hold_one_tensor_at_a_time_and_a_few_rows_of_a_large_table(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import utils
+
+    names = [f"language_model.model.layers.{i}.weight" for i in range(8)] + ["language_model.model.embed.weight"]
+    want = {name: mx.random.normal((8192 if "embed" in name else 512, 512), key=mx.random.key(i)).astype(mx.bfloat16)
+            for i, name in enumerate(names)}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), want)
+    (tmp_path / "config.json").write_text("{}")
+    layer, table = want[names[0]].nbytes, want[names[-1]].nbytes
+
+    def sanitize(weights):
+        return {name.replace("model.language_model.", "language_model.model."): value for name, value in weights.items()}
+
+    monkeypatch.setattr(utils, "_SAVED_AT_ONCE", table // 2)
+    monkeypatch.setattr(utils, "_build_mlx_vlm_sanitize_pipelines", lambda *args, **kwargs: [[("model", sanitize)]])
+    monkeypatch.setattr(utils, "_apply_mlx_vlm_sanitizers", lambda pipeline, weights: {
+        name: mx.array(value) for name, value in sanitize(weights).items()})
+    mx.clear_cache()
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    utils._prepare_mlx_gguf_export_directory(tmp_path, norm_offsets={})
+    assert mx.get_peak_memory() - before < 4 * layer
+    saved = mx.load(str(tmp_path / "model.safetensors"))
+    assert all(mx.array_equal(saved[name.replace("language_model.model.", "model.language_model.")], value) for name, value in want.items())
+    assert len(saved) == len(want)
 
 
 def test_a_merged_save_writes_a_tensor_over_2_gb(tmp_path):

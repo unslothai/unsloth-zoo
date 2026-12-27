@@ -1885,7 +1885,7 @@ def grpo_compute_loss(
     if kwargs.get("rollout_rs_retained", False) and rs_keep is not None:
         norm_mask = mask * rs_keep.to(mask.dtype)
 
-    # https://github.com/huggingface/trl/blob/e8b8499f1f8d/trl/trainer/grpo_trainer.py#L1624
+    # https://github.com/huggingface/trl/blob/e8b8499f1f8d76838155b515e414ee98f757d6d5/trl/trainer/grpo_trainer.py#L1624
     if sample_weight is not None:
         # Same process / accumulation rescale as the dapo branch, whose weights are 1 / num_items_in_batch.
         normalizer = 1.0 / num_processes
@@ -4780,7 +4780,9 @@ def grpo_accumulated_loss(
     os.environ["UNSLOTH_RETURN_HIDDEN_STATES"] = "1"
     try:
         output_embeddings = trainer.model.get_output_embeddings()
-        lm_head = output_embeddings.weight
+        # A packed GGUF head gives a PackedHeadWeight here, which is scored without decoding all of it.
+        _head_weight = getattr(output_embeddings, "unsloth_scoring_weight", lambda: output_embeddings.weight)
+        lm_head = _head_weight()
         lm_head_bias = getattr(output_embeddings, "bias", None)
         # ZeRO-3 released the head after the forward: score with one gathered copy per call.
         _zero3_head = None
@@ -4842,7 +4844,7 @@ def grpo_accumulated_loss(
                 return
             from unsloth_zoo.fused_losses.cross_entropy_loss import unsloth_fsdp_unshard
             unsloth_fsdp_unshard(output_embeddings)
-            lm_head = output_embeddings.weight
+            lm_head = _head_weight()
             lm_head_bias = getattr(output_embeddings, "bias", None)
 
         from unsloth_zoo.rl_replacements import grpo_sampling_mask_support, grpo_truncated_support_kwargs
