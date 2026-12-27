@@ -62,12 +62,14 @@ class _LoRAKTail(torch.autograd.Function):
     @staticmethod
     def forward(ctx, result, x, A, B, scaling, no_addmm):
         xA = x @ A.t()
-        if no_addmm:
+        if result is None:
+            out = torch.addmm(xA.new_zeros(1), xA, B.t(), alpha = scaling, beta = 0)
+        elif no_addmm:
             out = result + scaling * (xA @ B.t())
         else:
             out = torch.addmm(result, xA, B.t(), alpha = scaling, beta = 1)
         ctx.save_for_backward(x, A, B, xA)
-        ctx.scaling = scaling
+        ctx.scaling, ctx.one_row = scaling, result is not None and result.dim() == 1
         return out
 
     @staticmethod
@@ -75,7 +77,7 @@ class _LoRAKTail(torch.autograd.Function):
         x, A, B, xA = ctx.saved_tensors
         # Backward runs outside autocast: redo the forward's casts (xA has the compute dtype).
         dt = xA.dtype
-        d_result = grad
+        d_result = grad.sum(0) if ctx.one_row else grad
         grad, x, A, B = grad.to(dt), x.to(dt), A.to(dt), B.to(dt)
         s = ctx.scaling
         need_result, need_x, need_A, need_B = ctx.needs_input_grad[:4]
@@ -87,6 +89,9 @@ class _LoRAKTail(torch.autograd.Function):
 
 
 def lora_ktail_forward(result, xd, A, B, scaling, no_addmm = False):
+    """result None or a bias [out]: the LoRA output alone [tokens, out], for a base product that is added to it."""
+    if result is None or result.dim() == 1:
+        return _LoRAKTail.apply(result, xd.reshape(-1, xd.shape[-1]), A, B, scaling, no_addmm)
     shape = result.shape
     out = _LoRAKTail.apply(result.reshape(-1, shape[-1]), xd.reshape(-1, xd.shape[-1]), A, B, scaling, no_addmm)
     return out.view(shape)

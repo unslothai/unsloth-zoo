@@ -95,6 +95,53 @@ def test_a_small_lora_keeps_its_effect(first, bias, base_bias):
         assert (a.float() - b).norm() < 0.01 * b.norm()
 
 
+@pytest.fixture
+def padded(monkeypatch):
+    """The path of Radeon gfx12 cards; the token counts of the padded products."""
+    from unsloth_zoo import rocm_gemm_ktail as kt
+
+    monkeypatch.setattr(kt, "KTAIL_FORCE", True)
+    monkeypatch.setattr(kt, "KTAIL_OFF", False)
+    monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_ktail_force", True)
+    seen, real = [], kt.tokens_mm
+    monkeypatch.setattr(kt, "tokens_mm", lambda a, b, alpha=1.0: seen.append(a.shape[1]) or real(a, b, alpha))
+    return seen
+
+
+@pytest.mark.parametrize("on", [True, False])
+@pytest.mark.parametrize("base_bias", [False, True])
+@pytest.mark.parametrize("bias", [False, True])
+def test_a_small_lora_keeps_its_effect_with_padded_gradients(first, padded, monkeypatch, bias, base_bias, on):
+    layer, x = _layer(bias=bias, base_bias=base_bias), _x(1039)
+    monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_first", on)
+    got, want = _grads(layer, x), _exact(layer, x)
+    assert first[0] is on and padded[:2] == [2078, 2078]   # forward: the order; backward: both weight gradients
+    A, B = layer.lora_A["default"].weight, layer.lora_B["default"].weight
+    term = (x.float() @ A.float().t()) @ B.float().t()
+    with torch.no_grad():
+        B.zero_()
+        off = layer(x)
+    kept = ((got[0].float() - off.float()) * term).sum() / term.square().sum()
+    assert 0.9 < kept < 1.1 if on else kept < 0.5
+    for a, b in zip(got, want):
+        assert (a.float() - b).norm() < 0.01 * b.norm()
+
+
+@pytest.mark.parametrize("input_dtype", [torch.float32, BF16])
+def test_padded_gradients_are_those_of_the_other_order(first, padded, monkeypatch, input_dtype):
+    layer, x = _layer(size=0.1), _x(39).to(input_dtype)
+    layer.lora_A.float(), layer.lora_B.float()
+    with torch.autocast("cpu", dtype=BF16):
+        new = _grads(layer, x)
+        monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_first", False)
+        old = _grads(layer, x)
+    assert first == [True, False] and padded == [78] * 4
+    # The two input gradients are summed in float32, in the other order in bfloat16 when autocast reuses its cast of a leaf.
+    assert (new[1] - old[1]).norm() <= 0.004 * old[1].norm()
+    for a, b in zip(new[2:], old[2:]):
+        torch.testing.assert_close(a, b)
+
+
 def test_dropout_draws_the_same_mask(first, monkeypatch):
     layer, x = _layer(size=0.1, dropout=0.5), _x()
     torch.manual_seed(3)
