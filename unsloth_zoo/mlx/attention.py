@@ -2879,7 +2879,7 @@ _RELATIVE_PROLOGUE = r"""
   const int qL = geo[0], kL = geo[1], gqa_factor = geo[2], NK = geo[3], NQ_aligned = geo[4], NK_aligned = geo[5];
   const int qL_rem = geo[6], kL_rem = geo[7], H = geo[8], qoff = geo[9];
   const int pad_b = HAS_PAD ? pad[tid.z] : 0;
-  // When each row sees its own key, skip blocks no row sees: a row's first visible block zeroes their sums. Last: sink.
+  // Only a visible key clears earlier masked sums. Always keep the sink block.
   const int row_lo = int(tid.x) * BQ + qoff, row_hi = min(int(tid.x) * BQ + BQ, qL) - 1 + qoff;
   const bool banded = pad_b <= row_lo && row_hi < kL - 1;
   const int kb_lo = banded && SLIDING > 0 ? max(0, row_lo - SLIDING + 1) / BK : 0;
