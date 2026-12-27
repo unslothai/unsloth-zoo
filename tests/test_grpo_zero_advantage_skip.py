@@ -2,8 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""GRPO zero-advantage row skip and old_logps_from_new vs float64 oracles of TRL 1.18 _compute_loss."""
-
 import collections
 import math
 import types
@@ -19,10 +17,7 @@ IS_MODES = (None, "token_truncate", "token_mask", "sequence_truncate", "sequence
 
 
 def _assert_loss_close(head, base):
-    # The loss can be a float32 cancellation residue near 0 (the shuffled PrefixGrouper grpo case is ~4e-8),
-    # whose last bits follow the summation order that dropping rows changes, so atol 1e-9 flakes on it.
-    # atol 1e-6 stays far below what a wrongly dropped row shifts the loss by (1.8e-5 or more in this file);
-    # the gradient checks keep their tighter tolerance.
+    # atol 1e-6 because a near-zero float32 loss residue changes its last bits when rows are dropped.
     torch.testing.assert_close(head, base, rtol = 1e-6, atol = 1e-6)
 
 
@@ -38,7 +33,7 @@ _IS_LOG_RATIO_BOUND = 20.0
 
 def _trl_loss(new, old, sampling, adv, mask, loss_type, level, is_mode, ga = 1, max_len = 16, num_items = None,
               clip_min = None, clip_max = 3.0, beta = 0.0, ref = None, spg = 4):
-    """TRL 1.18 _compute_loss (+ the IS ratio _generate_and_score_completions builds), float64, written out."""
+    """TRL 1.18 _compute_loss plus the IS ratio from _generate_and_score_completions, in float64."""
     old = new.detach() if old is None else old
     a = adv.unsqueeze(1)
     log_ratio = new - old
@@ -53,8 +48,7 @@ def _trl_loss(new, old, sampling, adv, mask, loss_type, level, is_mode, ga = 1, 
         diff = torch.nan_to_num((old - sampling) * mask, nan = 0.0)
         if is_mode.startswith("sequence"):
             diff = diff.sum(-1, keepdim = True)
-        # grpo_compute_loss bounds the IS log ratio to +-20 like verl's SAFETY_BOUND (#2818); TRL does not. Only the lower
-        # bound changes a result here (d = +20 / +88): above +20 the clip_max = 3 truncation or mask already decides.
+        # grpo_compute_loss clamps the IS log ratio to +-20 like verl (#2818); TRL does not.
         ratio = torch.exp(torch.clamp(diff, min = -_IS_LOG_RATIO_BOUND, max = _IS_LOG_RATIO_BOUND))
         if is_mode.endswith("truncate"):
             ratio = torch.clamp(ratio, min = clip_min, max = clip_max)
@@ -95,9 +89,9 @@ def _zoo_kwargs(loss_type, level, is_mode, ga = 1, max_len = 16, num_items = Non
 def _batch(rows = 8, cols = 9, seed = 0, d = 0.3, zero_rows = (1, 2, 5), dtype = torch.float64):
     g = torch.Generator().manual_seed(seed)
     lengths = torch.randint(0, cols + 1, (rows,), generator = g)
-    lengths[0] = cols   # full row
-    lengths[3] = 0      # fully masked row
-    lengths[4] = 1      # one-token row
+    lengths[0] = cols
+    lengths[3] = 0
+    lengths[4] = 1
     mask = (torch.arange(cols)[None] < lengths[:, None]).to(dtype)
     new = -torch.rand(rows, cols, generator = g, dtype = dtype) * 3
     old = new + d * torch.randn(rows, cols, generator = g, dtype = dtype)
@@ -117,9 +111,8 @@ def _zoo_loss(new, old, sampling, adv, mask, ids, kw):
 @pytest.mark.parametrize("is_mode", IS_MODES)
 @pytest.mark.parametrize("d", [0.0, 1e-8, -1e-8, 1e-4, -1e-4, 1.0, -1.0, 20.0, -20.0, 88.0, -88.0])
 def test_scored_rows_match_the_whole_batch(loss_type, level, is_mode, d):
-    """Loss and gradient of the kept rows with the full-batch normaliser == TRL on every row (float64)."""
     new, old, sampling, adv, mask, ids = _batch(d = 0.0)
-    old = new.detach() - d if d != 0.0 else old.detach()   # log ratio new - old = d (plus noise at d = 0)
+    old = new.detach() - d if d != 0.0 else old.detach()   # log ratio new - old = d
     num_items = mask.sum()
     ga = 3
     leaf = new.clone().requires_grad_(True)
@@ -138,7 +131,6 @@ def test_scored_rows_match_the_whole_batch(loss_type, level, is_mode, d):
     (got_grad,) = torch.autograd.grad(got, leaf_k)
 
     if not torch.isfinite(want):
-        # exp(+88) overflows only in float32; float64 stays finite. Anything else must match.
         pytest.fail(f"oracle not finite: {want}")
     torch.testing.assert_close(got, want, rtol = 1e-12, atol = 1e-15)
     full_grad = torch.zeros_like(want_grad)
@@ -151,7 +143,6 @@ def test_scored_rows_match_the_whole_batch(loss_type, level, is_mode, d):
 
 @pytest.mark.parametrize("loss_type", LOSS_TYPES)
 def test_default_normaliser_is_unchanged_without_the_counts(loss_type):
-    """No full_batch_* kwargs (every existing caller): bitwise the same as before, i.e. TRL on the rows given."""
     new, old, sampling, adv, mask, ids = _batch()
     kw = _zoo_kwargs(loss_type, "token", None, num_items = mask.sum())
     got = _zoo_loss(new, old, sampling, adv, mask, ids, kw)
@@ -161,7 +152,6 @@ def test_default_normaliser_is_unchanged_without_the_counts(loss_type):
 
 @pytest.mark.parametrize("loss_type", LOSS_TYPES)
 def test_float32_error_does_not_grow(loss_type):
-    """Real dtype: the kept-rows loss sits as close to the float64 oracle as the whole-batch float32 loss."""
     new, old, sampling, adv, mask, ids = _batch(rows = 16, cols = 33, zero_rows = range(0, 16, 2))
     want = _trl_loss(new, old, sampling, adv, mask, loss_type, "token", "token_truncate", num_items = mask.sum())
     f = lambda x: x.to(torch.float32)
@@ -191,10 +181,8 @@ def test_gradcheck_float64_with_full_counts():
 def test_keep_rows_helper():
     adv = torch.tensor([0.0, 1.0, 0.0, -2.0, 0.0, 0.0])
     assert rr.grpo_zero_advantage_keep(adv, 6).tolist() == [1, 3]
-    # Whole groups only (PrefixGrouper layout): group [0, 1] has a nonzero row, [4, 5] is all zero.
     assert rr.grpo_zero_advantage_keep(adv, 6, group_size = 2).tolist() == [0, 1, 2, 3]
     assert rr.grpo_zero_advantage_keep(torch.zeros(4), 4).tolist() == [0, 1]
-    # Nothing to drop, NaN is not zero, a near zero is not zero, token-level advantages need all zeros.
     assert rr.grpo_zero_advantage_keep(torch.ones(3), 3) is None
     assert rr.grpo_zero_advantage_keep(torch.tensor([float("nan"), 0.0, 0.0]), 3).tolist() == [0, 1]
     assert rr.grpo_zero_advantage_keep(torch.tensor([1e-30, 0.0, 0.0]), 3).tolist() == [0, 1]
@@ -208,8 +196,7 @@ def test_keep_rows_helper():
 @pytest.mark.parametrize("is_mode", IS_MODES[1:])
 @pytest.mark.parametrize("level", ["token", "sequence"])
 def test_old_from_new_matches_trl_aligned_pi_old(is_mode, level):
-    """pi_old = pi_theta (aligned generation): the IS weight is exp(pi_theta - pi_vllm) of the detached
-    forward and the PPO ratio is 1, exactly TRL's loss and gradient with old_per_token_logps = pi_theta."""
+    """pi_old = pi_theta: IS weight is exp(pi_theta - pi_vllm), PPO ratio is 1."""
     new, _, sampling, adv, mask, ids = _batch()
     leaf = new.clone().requires_grad_(True)
     want = _trl_loss(leaf, new.detach(), sampling, adv, mask, "dapo", level, is_mode, num_items = mask.sum())
@@ -224,7 +211,6 @@ def test_old_from_new_matches_trl_aligned_pi_old(is_mode, level):
 
 
 def test_old_from_new_is_closer_to_the_oracle_than_a_second_forward():
-    """A bf16-noisy second pi_old forward drifts from the float64 oracle; the detached one does not."""
     new, _, sampling, adv, mask, ids = _batch(rows = 16, cols = 33, zero_rows = ())
     want = _trl_loss(new, new, sampling, adv, mask, "dapo", "token", "token_truncate", num_items = mask.sum())
     f = lambda x: x.to(torch.float32)
@@ -235,8 +221,6 @@ def test_old_from_new_is_closer_to_the_oracle_than_a_second_forward():
     assert abs(head.double() - want).item() <= abs(base.double() - want).item()
     assert abs(head.double() - want).item() < 1e-5 * max(1.0, abs(want.item()))
 
-
-# ---- grpo_accumulated_loss end to end on CPU (real UnslothEfficientGRPO) ----
 
 V, H = 16, 6
 _APPLY = rr.UnslothEfficientGRPO.apply
@@ -301,7 +285,6 @@ def _sampling():
 
 
 def _score_old(model):
-    """The trainer's own no-grad pi_old forward (what TRL runs when the old logps are not skipped)."""
     with torch.no_grad():
         trainer = _trainer(model, use_vllm = False, correction = False)
         seen = {}
@@ -366,7 +349,6 @@ def test_accumulated_loss_skips_rows_with_identical_loss_and_grads(monkeypatch, 
     for name in base_grads:
         torch.testing.assert_close(head_grads[name], base_grads[name], rtol = 1e-5, atol = 1e-9)
     assert any(g.abs().sum() > 0 for g in head_grads.values())
-    # Metrics keep every row: same completion length, mask, ratio and vLLM IS values (pi_old is given).
     torch.testing.assert_close(head[1], base[1])
     torch.testing.assert_close(head[6], base[6])
     torch.testing.assert_close(head[5], base[5], rtol = 1e-5, atol = 1e-6)
@@ -409,7 +391,6 @@ def test_no_skip_outside_the_exact_cases(monkeypatch, case):
 
 @pytest.mark.parametrize("is_mode", ["token_truncate", "token_mask", "sequence_truncate", "sequence_mask"])
 def test_accumulated_loss_old_from_new_equals_the_scored_pi_old(monkeypatch, is_mode):
-    """old_logps_from_new matches a separate pi_old forward of the same weights."""
     adv = torch.tensor([0.5, -0.5, 1.5, -1.5, 0.2, -0.2])
     old = _score_old(_Model())
     base, base_grads, _, _ = _run(monkeypatch, adv, old = old, is_mode = is_mode, skip = False)
@@ -437,7 +418,6 @@ def test_old_from_new_with_skipped_rows_marks_their_is_metrics_unscored(monkeypa
 
 
 def test_old_from_new_without_the_flag_keeps_the_none_path(monkeypatch):
-    """old_logps None without the flag (IS off, aligned): unchanged, ratio 1 from new - new.detach()."""
     adv = torch.tensor([0.5, -0.5, 1.5, -1.5, 0.2, -0.2])
     a, ga, _, _ = _run(monkeypatch, adv, old = None, use_vllm = False, correction = False, skip = False)
     b, gb, _, _ = _run(monkeypatch, adv, old = None, old_from_new = True, use_vllm = False, correction = False, skip = False)
@@ -445,8 +425,6 @@ def test_old_from_new_without_the_flag_keeps_the_none_path(monkeypatch):
     for name in ga:
         torch.testing.assert_close(ga[name], gb[name])
 
-
-# ---- what the two savings refuse: random forwards, mixture of experts, sharded forwards ----
 
 
 def test_stochastic_policy_detector():
@@ -470,7 +448,7 @@ def test_stochastic_policy_detector():
         (types.SimpleNamespace(router_jitter_noise = 0.1), True),
         (types.SimpleNamespace(router_jitter_noise = 0.0, hidden_dropout = 0), False),
         (types.SimpleNamespace(text_config = types.SimpleNamespace(attention_dropout = 0.2)), True),
-        (types.SimpleNamespace(use_dropout = True), False),   # a flag, not a rate
+        (types.SimpleNamespace(use_dropout = True), False),
         (types.SimpleNamespace(attn_config = {"attn_pdrop": 0.1}), True),
     ]:
         model = torch.nn.Sequential(torch.nn.Linear(2, 2))
@@ -557,7 +535,7 @@ def _trl_loss_new(new, old, sampling, adv, mask, loss_type, is_mode, ga = 1, num
         t = torch.where(a > 0, 1.0, 1.05)
         per_token = -torch.sigmoid(t * (coef_1 - 1)) * 4 / t * a
     else:
-        # TRL >= 1.18 vespo_mask = mask * (ratio > 0); a dropped token's IS factor is neutral for this gamma.
+        # TRL >= 1.18 masks ratio <= 0; a dropped token's IS factor is neutral for this gamma.
         vm = mask if ratio is None else mask * (ratio > 0)
         isr = None if ratio is None else torch.where(ratio > 0, ratio, 1.0)
         phi = _trl_gamma_weights(a, log_ratio, vm, isr)
@@ -635,7 +613,7 @@ def test_accumulated_loss_skips_new_loss_types_with_identical_loss_and_grads(mon
 
 
 E_EXPERTS = 4
-# Expert 3 is reached only by tokens 8, 11 and 12, which occur only in dropped rows 1, 4 and 5.
+# Expert 3 is reached only by tokens 8, 11, 12, which occur only in dropped rows 1, 4, 5.
 _EXPERT_OF = torch.tensor([3 if t in (8, 11, 12) else t % 3 for t in range(V)])
 
 
@@ -685,7 +663,6 @@ class _MoEModel(torch.nn.Module):
         h = self.emb(input_ids)
         flat = h.reshape(-1, H)
         expert = _EXPERT_OF[input_ids.reshape(-1)]
-        # Top-1 routing fixed per token id; the router weight keeps the gate in the graph.
         weight = torch.softmax(self.gate(flat), dim = -1).gather(1, expert[:, None])
         hidden = torch.tanh(h + (weight * self.experts(flat, expert)).view_as(h))
         if logits_to_keep:
@@ -739,7 +716,6 @@ def test_per_expert_modules_stay_refused(monkeypatch):
     assert base_calls == [6] and calls == [6]
     assert not hasattr(trainer, "_unsloth_zero_advantage_rows_skipped")
 
-    # Force past the gate: expert 3 (reached only by dropped rows) gets None instead of a zero grad.
     monkeypatch.setattr(rr, "grpo_policy_rows_change_experts", lambda model, trainer = None: False)
     _, forced_grads, forced_calls, forced_trainer = _run(monkeypatch, _ADV, "dapo", skip = True, old = old,
                                                          model_fn = _ListMoEModel)
@@ -748,7 +724,7 @@ def test_per_expert_modules_stay_refused(monkeypatch):
     assert forced_grads["experts.3.weight"] is None
     base_params, _ = _adamw_after(base_trainer.model)
     forced_params, _ = _adamw_after(forced_trainer.model)
-    # AdamW weight-decays a zero grad but skips a None one: the weights differ after one step.
+    # AdamW weight-decays a zero grad but skips a None one.
     assert not torch.equal(forced_params["experts.3.weight"], base_params["experts.3.weight"])
 
 
@@ -805,19 +781,18 @@ def test_stacked_experts_refused_with_the_router_aux_loss(monkeypatch, case):
     assert not hasattr(trainer, "_unsloth_zero_advantage_rows_skipped")
 
 
-# TRL shuffles the generation batch, so a prompt's rows are scattered and PrefixGrouper groups them by content.
+# TRL shuffles the generation batch, so PrefixGrouper groups scattered rows by content.
 _SHUFFLE = [0, 2, 4, 1, 3, 5]
 
 
 @pytest.mark.parametrize("loss_type", LOSS_TYPES)
 def test_prefix_grouper_skips_scattered_zero_advantage_rows(monkeypatch, loss_type):
-    """Zero-variance prompts whose rows TRL shuffled apart are still skipped, loss and grads unchanged."""
     global _IDS
     ids = _IDS
     monkeypatch.setattr(rr, "_grpo_prefix_grouper_gate", lambda: (1.3, 1024), raising = False)
     try:
         _IDS = ids[_SHUFFLE]
-        adv = _ADV[_SHUFFLE]   # [0, 1.5, 0, 0, -1.5, 0]: no aligned block of 3 is all zero
+        adv = _ADV[_SHUFFLE]   # No aligned block of 3 is all zero.
         attrs = dict(num_generations = 3)
         kw = dict(loss_type = loss_type, use_vllm = False, correction = False, prefix_grouper = "1", trainer_attrs = attrs)
         old = _score_old(_Model())
@@ -834,7 +809,6 @@ def test_prefix_grouper_skips_scattered_zero_advantage_rows(monkeypatch, loss_ty
 
 
 def _groups(spec):
-    """prompt_groups from [(P, R, rows), ...]."""
     gid, P, R = [], [], []
     for g, (p, r, n) in enumerate(spec):
         gid += [g] * n
@@ -846,19 +820,14 @@ def _groups(spec):
 def test_prefix_grouper_keep_never_grows_the_forward(monkeypatch):
     monkeypatch.setattr(rr, "_grpo_prefix_grouper_gate", lambda: (1.3, 1024), raising = False)
     keep = rr.grpo_zero_advantage_keep
-    # No reuse gate in play (short prompts): single rows go, even inside a mixed group.
     groups = _groups([(10, 10, 3), (10, 10, 3)])
     assert keep(torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]), 6, prompt_groups = groups).tolist() == [1, 5]
-    # Dropping 2 rows of the shared 500-token prompt would turn PrefixGrouper off (packed 1020 > shared 760
-    # tokens): drop only the all-zero prompt.
+    # Dropping 2 rows of the 500-token prompt would turn PrefixGrouper off (1020 > 760 tokens).
     groups = _groups([(500, 10, 4), (200, 10, 2)])
     assert keep(torch.tensor([1.0, -1.0, 0.0, 0.0, 0.0, 0.0]), 6, prompt_groups = groups).tolist() == [0, 1, 2, 3]
-    # Nothing to drop without growing the forward: score every row.
     groups = _groups([(1000, 10, 4)])
     assert keep(torch.tensor([1.0, -1.0, 0.0, 0.0]), 4, prompt_groups = groups) is None
-    # No zero row.
     assert keep(torch.ones(4), 4, prompt_groups = groups) is None
-    # Shared forward stays on with fewer rows: drop them.
     groups = _groups([(1000, 10, 4), (1000, 10, 2)])
     assert keep(torch.tensor([1.0, -1.0, 0.0, 0.0, 0.0, 0.0]), 6, prompt_groups = groups).tolist() == [0, 1]
 
@@ -874,14 +843,12 @@ def test_prompt_groups_match_by_content():
 
 
 def test_prefix_grouper_keep_costs_the_two_row_floor(monkeypatch):
-    """A nearly all-zero micro-batch keeps two rows; the forward is costed on those rows, not on zero or one."""
     monkeypatch.setattr(rr, "_grpo_prefix_grouper_gate", lambda: (1.3, 1024), raising = False)
     keep = rr.grpo_zero_advantage_keep
-    # One 600-token prompt, 4 rows: shared forward 600 + 40 tokens, two packed rows 1220 > 640.
+    # Shared forward is 600 + 40 tokens; two packed rows are 1220 > 640.
     groups = _groups([(600, 10, 4)])
     assert keep(torch.zeros(4), 4, prompt_groups = groups) is None
     assert keep(torch.tensor([0.0, 1.0, 0.0, 0.0]), 4, prompt_groups = groups) is None
-    # Refilled rows come from the kept row's prompt, which still shares its prefix with the kept row.
     groups = _groups([(10, 10, 2), (2000, 10, 3)])
     out = keep(torch.tensor([0.0, 0.0, 1.0, 0.0, 0.0]), 5, prompt_groups = groups)
     assert out is not None and out.tolist() == [2, 3]
@@ -925,7 +892,7 @@ def test_prefix_grouper_excluded_model_skips_without_groups(monkeypatch, exclude
 
 @pytest.mark.parametrize("case", ["plain", "output_router_logits", "moe_jitter_eps", "attn_pdrop"])
 def test_dbrx_nested_configs_refuse_the_skip(monkeypatch, case):
-    # DBRX keeps its expert count and router jitter in config.ffn_config, attention dropout in config.attn_config.
+    # DBRX keeps experts and router jitter in config.ffn_config, attention dropout in attn_config.
     from transformers import DbrxConfig
 
     class _DbrxModel(_MoEModel):

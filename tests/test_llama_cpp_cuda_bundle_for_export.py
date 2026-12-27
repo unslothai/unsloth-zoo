@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A CPU-oriented llama.cpp install (gpu_support=False, the GGUF export path) on a Linux CUDA
-host installs the fork's CUDA bundle when its CUDA backend sees a GPU, so llama-cli / llama-server
--ngl offload; otherwise the CPU bundle, as before. Every download and GPU probe is faked."""
 
 import importlib.util
 import io
@@ -53,7 +36,7 @@ ASSETS[SOURCE] = f"https://example.invalid/{SOURCE}"
 QUANTIZE = "#!/bin/sh\necho 'usage: llama-quantize [--help] model-f32.gguf'\nexit 0\n"
 NO_DEVICE = "#!/bin/sh\necho 'Available devices:'\necho '  (none)'\nexit 0\n"
 T4 = "#!/bin/sh\necho 'Available devices:'\necho '  CUDA0: Tesla T4 (15095 MiB, 14900 MiB free)'\nexit 0\n"
-# Sees the GPU only once libcudart.so.12 sits next to it, like libggml-cuda.so's RUNPATH $ORIGIN.
+# Sees the GPU only with libcudart.so.12 beside it, like libggml-cuda.so's RUNPATH $ORIGIN.
 T4_IF_RUNTIME = (
     "#!/bin/sh\necho 'Available devices:'\n"
     'if [ -e "$(dirname "$0")/libcudart.so.12" ]; then echo "  CUDA0: Tesla T4 (15095 MiB, 14900 MiB free)";'
@@ -94,7 +77,6 @@ def _add(tar, name, data, mode = 0o644):
 
 
 def _wire(mod, monkeypatch, tmp_path, cli_script):
-    """Serve fake fork assets: CUDA bundles whose llama-cli prints `cli_script`, the CPU bundle, the source."""
     fixtures = tmp_path / "fixtures"
     fixtures.mkdir()
     for asset in ASSETS:
@@ -149,7 +131,6 @@ def test_cuda_bundle_without_a_visible_device_falls_back_to_the_cpu_bundle(mod, 
     folder = str(tmp_path / "llama.cpp")
     assert mod._install_llama_cpp_prebuilt(folder, gpu_support = False) is not None
     assert _installed_asset(folder) == CPU
-    # Both CUDA candidates were tried first, the CPU bundle last; nothing CUDA was activated.
     assert [d for d in downloaded if d != SOURCE] == [CUDA_OLDER, CUDA_PORTABLE, CPU]
     assert not os.path.exists(os.path.join(folder, "libggml-cuda.so"))
     assert not [e for e in os.listdir(tmp_path) if e.startswith(".llama_cpp_prebuilt_")]
@@ -212,7 +193,6 @@ def test_windows_cuda_host_export_install_is_unchanged(mod, monkeypatch, tmp_pat
 
 
 def test_explicit_gpu_request_still_keeps_its_cuda_bundle_without_a_device(mod, monkeypatch, tmp_path):
-    # gpu_support=True is unchanged: no CPU substitute, the CUDA bundle stays (with a warning).
     monkeypatch.setattr(mod, "_detect_gpu_target", lambda: ("cuda", 75, "cuda12"))
     downloaded = _wire(mod, monkeypatch, tmp_path, NO_DEVICE)
     folder = str(tmp_path / "llama.cpp")

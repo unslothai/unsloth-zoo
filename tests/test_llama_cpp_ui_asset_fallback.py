@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""llama.cpp source builds configure llama-server without its web UI (-DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF)
-unless UNSLOTH_LLAMA_CPP_NO_UI=0 opts in. An opted-in build whose UI asset download fails (offline, firewall, HF outage)
-retries once without it instead of failing. Most tests below opt in to exercise that retry."""
 
 import importlib.util
 import sys
@@ -39,7 +22,6 @@ llama_cpp = _load("llama_cpp_under_test_ui_fallback", "unsloth_zoo/llama_cpp.py"
 
 NO_UI = ("-DLLAMA_USE_PREBUILT_UI=OFF", "-DLLAMA_BUILD_UI=OFF")
 
-# Captured from a staging "llama.cpp build + smoke" failure.
 UI_FAILURE_MAKE = (
     '-- UI: download dist.tar.gz.sha256 from b12372 failed: "HTTP response code said error"\n'
     "CMake Error at /tmp/llama.cpp/scripts/ui-assets.cmake:137 (message):\n"
@@ -93,7 +75,7 @@ def _prepare(monkeypatch, tmp_path, windows, gpu_support = False):
 
 
 def _run(monkeypatch, tmp_path, windows, failures, gpu_support = False, gpu_flags = None):
-    """failures: outputs for successive cmake --build calls (None = success); every call is recorded."""
+    """failures: outputs for successive cmake --build calls (None = success)."""
     folder = _prepare(monkeypatch, tmp_path, windows, gpu_support)
     if gpu_flags is not None:
         monkeypatch.setattr(llama_cpp, "_gpu_cmake_flags", lambda support: list(gpu_flags))
@@ -137,7 +119,7 @@ def test_ui_asset_failure_retries_once_without_ui(monkeypatch, tmp_path, capsys,
     error, configures, builds = _run(monkeypatch, tmp_path, windows, [failure])
     assert error is None, error
     assert len(configures) == 2 and len(builds) == 2
-    assert not any(flag in configures[0] for flag in NO_UI)  # default build keeps the embedded UI
+    assert not any(flag in configures[0] for flag in NO_UI)
     assert _has_no_ui(configures[1])
     assert "llama-server is built without its web UI" in capsys.readouterr().out
 
@@ -231,7 +213,6 @@ def test_ui_failure_detection(text, expected):
     ("0", [UI_FAILURE_MAKE], True, 2), ("0", [COMPILE_FAILURE], False, 1), (None, [], True, 1),
 ])
 def test_macos_mlx_build_retries_without_ui(monkeypatch, tmp_path, env, failures, ok, n_configures):
-    """The Apple Silicon (MLX) llama.cpp build in mlx/utils.py has no UI by default, and an opted-in one gets the same retry."""
     pytest.importorskip("torch")
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from mlx_simulation import simulate_mlx_on_torch
@@ -271,7 +252,7 @@ def test_macos_mlx_build_retries_without_ui(monkeypatch, tmp_path, env, failures
 
 
 def test_webui_era_tree_gets_webui_flags(monkeypatch, tmp_path):
-    """Trees between the HF bucket download (#22937) and the UI rename (#23064) name the options LLAMA_*_WEBUI."""
+    """Trees between llama.cpp #22937 and #23064 name the options LLAMA_*_WEBUI."""
     folder = _prepare(monkeypatch, tmp_path, False)
     (folder / "CMakeLists.txt").write_text(
         'option(LLAMA_BUILD_WEBUI "llama: build the embedded Web UI for server" ON)\n'

@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Per-call host trimming of the transformers<5 ModuleList grouped MoE forward; per-expert projection lists
-(_block_projs) are built once per readiness verdict and must follow projection swaps."""
 import pytest
 import torch
 
@@ -37,9 +22,8 @@ def test_projection_lists_cached_and_follow_a_swap():
     assert LY._engages(blk, x)
     first = blk.__dict__["_moe_projs"][3]
     assert LY._engages(blk, x)
-    assert blk.__dict__["_moe_projs"][3] is first   # reused, not rebuilt
+    assert blk.__dict__["_moe_projs"][3] is first
     assert first.gate[5] is blk.experts[5].gate_proj and first.gate_up[11] is blk.experts[5].up_proj
-    # Replace one middle expert's down projection: the readiness entry moves, so the lists follow.
     old = blk.experts[4].down_proj
     new = type(old).__new__(type(old))
     new.__dict__.update(old.__dict__)
@@ -49,7 +33,6 @@ def test_projection_lists_cached_and_follow_a_swap():
 
 
 def test_projection_lists_spot_check_without_readiness_change():
-    """A readiness cache that kept its entry across a swap of an end expert still rebuilds."""
     model, blk = L.build("qwen3")
     L.enable(model, blk)
     x = torch.randn(1, 64, L.H, device = "cuda", dtype = L.DT)
@@ -62,7 +45,6 @@ def test_projection_lists_spot_check_without_readiness_change():
 
 
 def test_disable_drops_the_projection_lists():
-    """disable_grouped_moe leaves no reference to the experts or their projections on the block."""
     model, blk = L.build("qwen3")
     L.enable(model, blk)
     x = torch.randn(1, 64, L.H, device = "cuda", dtype = L.DT)
@@ -73,7 +55,6 @@ def test_disable_drops_the_projection_lists():
 
 
 def test_compiled_forward_reads_the_live_projections():
-    """An eager forward fills _moe_projs; after an interior projection is replaced, a compiled trace must use the new module, not the cached lists."""
     import copy
     model, blk = L.build("qwen3", base = "bf16", prefer_hf = False)
     L.enable(model, blk)
@@ -90,5 +71,5 @@ def test_compiled_forward_reads_the_live_projections():
         torch._dynamo.reset()
         compiled = torch.compile(blk.forward, fullgraph = True)(x)[0]
     swap = (eager - stale).abs().max().item()
-    assert swap > 1, swap   # the replacement moves the output
+    assert swap > 1, swap
     assert (compiled - eager).abs().max().item() < 0.02 * swap   # bf16 compile noise, not the old module

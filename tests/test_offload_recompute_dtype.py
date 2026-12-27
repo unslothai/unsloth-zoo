@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Offloaded activations keep their dtype, not the bf16 buffers used under FORCE_FLOAT32."""
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -102,7 +88,7 @@ def test_the_byte_view_reinterprets_without_casting():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "initialisation allocates GPU buffers")
 @pytest.mark.parametrize("offload", [(torch.bfloat16, "bf16"), (torch.bfloat16, "exact")], indirect = True)
 def test_the_offload_cutoff_counts_stored_bytes(offload):
-    # bf16-stored fp32 offloads like old bf16 (host memory unchanged); exact fp32 is 4B/elem.
+    # bf16-stored fp32 counts 2 bytes per element toward the cutoff; exact fp32 counts 4.
     assert gc.MINIMUM_SIZE == 2 * 1024 * 1024
     for dtype in (torch.float16, torch.float32):
         gc.initialize_unsloth_gradient_checkpointing(dtype)
@@ -148,7 +134,7 @@ def test_a_float32_activation_is_stored_as_bf16_and_recomputed_in_float32(offloa
     for recomputed, original in ((handed_back[2], handed_back[1]), (handed_back[3], handed_back[0])):
         assert torch.equal(recomputed, original.to(torch.bfloat16).float()), "not the bf16 rounding of the input"
         assert torch.isfinite(recomputed).all()
-    # Same bytes as the old bf16 buffers: 2 per element, not 4.
+    # bf16 storage takes 2 bytes per element, not 4.
     assert all(x.untyped_storage().nbytes() >= hidden.numel() * 2 for x in stored)
     assert all(x.untyped_storage().nbytes() < hidden.numel() * 4 for x in stored)
     assert torch.equal(hidden.grad, torch.full_like(hidden.grad, 4.0))
@@ -166,6 +152,5 @@ def test_cuda_arg_fast_path_matches_torch_device_state_helpers():
         assert devices == torch_devices
         for device, state in zip(devices, torch_states):
             assert torch.equal(torch.cuda.get_rng_state(device), state)
-    # Anything else keeps torch's pytree walk.
     for args in ((a, None), ((a,),), (a.cpu(),), (a, 1), ()):
         assert gc._cuda_tensor_arg_devices(args) is None

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A merged_16bit export into a directory that already holds one must merge onto the base, not onto it."""
 
 from __future__ import annotations
 
@@ -64,7 +49,6 @@ def test_second_merge_into_same_directory_is_identical(tmp_path, shard_size, low
     assert sorted(got) == sorted(expected)
     differ = [k for k in expected if not torch.equal(got[k], expected[k])]
     assert differ == []
-    # The fresh export really carries the delta, so equality above is not base == base.
     base_tensors = H.read_safetensors_dir(base)
     assert any(not torch.equal(expected[k], base_tensors[k]) for k in expected if "q_proj" in k)
 
@@ -172,7 +156,6 @@ def test_failed_first_hub_fetch_keeps_previous_export(tmp_path, monkeypatch, low
     assert [k for k in expected if not torch.equal(got[k], expected[k])] == []
     assert _no_staging_left(out)
 
-    # A later successful export still merges onto the base, not onto the kept shards.
     _fake_hub(monkeypatch, base, fail = False)
     H.run_merge(peft_model, base, out, save_dtype = torch.float32, low_disk_space_usage = low_disk)
     again = H.read_safetensors_dir(out)
@@ -180,8 +163,7 @@ def test_failed_first_hub_fetch_keeps_previous_export(tmp_path, monkeypatch, low
 
 
 def _short_disk_for_backups(monkeypatch, base):
-    # Room for the per-shard refresh (the largest shard plus the margin) but not for keeping
-    # every previous shard beside the new ones.
+    # Disk holds the per-shard refresh plus margin, not all previous shards beside the new.
     from unsloth_zoo import saving_utils as S
 
     sizes = [os.path.getsize(os.path.join(base, f)) for f in _shards(base)]
@@ -194,8 +176,7 @@ def _short_disk_for_backups(monkeypatch, base):
 
 @pytest.mark.parametrize("mode", ["low_disk", "short_disk"])
 def test_failed_later_hub_fetch_keeps_unfetched_shards(tmp_path, monkeypatch, mode):
-    # In low disk mode, or when the disk cannot hold old and new shards together, shards are
-    # replaced one at a time; a failed fetch loses only refreshed shards and says so.
+    # In low disk mode or on a short disk, a failed fetch loses only the refreshed shards.
     low_disk = mode == "low_disk"
     base, peft_model = _build(tmp_path, "20KB")
     out = str(tmp_path / "out")
@@ -221,8 +202,7 @@ def test_failed_later_hub_fetch_keeps_unfetched_shards(tmp_path, monkeypatch, mo
 
 
 def test_failed_later_hub_fetch_restores_previous_export(tmp_path, monkeypatch):
-    # Outside low disk mode, with room for both, a failure part way puts every previous
-    # shard back instead of leaving some on the base weights and the rest still merged.
+    # Outside low disk mode, with room for both, a partial failure restores every previous shard.
     base, peft_model = _build(tmp_path, "20KB")
     out = str(tmp_path / "out")
     _fake_hub(monkeypatch, base, fail = False)
@@ -234,7 +214,6 @@ def test_failed_later_hub_fetch_restores_previous_export(tmp_path, monkeypatch):
     with pytest.raises(OSError, match = "simulated"):
         H.run_merge(peft_model, base, out, save_dtype = torch.float32)
     assert len(_fake_hub.fetched) == 1
-    # The refetched shard held merged weights, so keeping it is a real rollback.
     replaced = _fake_hub.fetched[0]
     assert open(os.path.join(base, replaced), "rb").read() != before[replaced]
     assert {f : open(os.path.join(out, f), "rb").read() for f in _shards(out)} == before
@@ -268,7 +247,6 @@ def test_reexport_keeps_no_second_copy_of_the_checkpoint(tmp_path, monkeypatch, 
     size_before = _dir_bytes(out)
     largest = max(os.path.getsize(os.path.join(base, f)) for f in _shards(base))
     if not low_disk:
-        # With room to spare the previous shards are kept for a rollback; without it, never.
         _short_disk_for_backups(monkeypatch, base)
 
     peak = [0]
@@ -295,8 +273,7 @@ def test_reexport_keeps_no_second_copy_of_the_checkpoint(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize("source", ["local", "hub_low_disk"])
 def test_reexport_refused_before_touching_when_disk_is_short(tmp_path, monkeypatch, source):
-    # Per-shard refresh needs at most one shard more than the export, which the prepare_saving free space check covers,
-    # so a short disk is refused before any shard changes.
+    # A per-shard refresh needs at most one extra shard, which prepare_saving's space check covers.
     from unsloth_zoo import saving_utils as S
 
     base, peft_model = _build(tmp_path, "20KB")
@@ -367,7 +344,7 @@ def test_failed_local_copy_keeps_uncopied_shards(tmp_path, monkeypatch, short_di
     assert len(copied) == 1 and _shards(out) == sorted(before)
     for f in before:
         now = open(os.path.join(out, f), "rb").read()
-        # Restored when the disk could hold the previous shards, else only the copied one is lost.
+        # Restored if the disk could hold the previous shards, else only the copied one is lost.
         assert now == (open(os.path.join(base, f), "rb").read() if short_disk and f in copied else before[f]), f
     assert _no_staging_left(out)
 
@@ -414,7 +391,6 @@ def test_partial_cache_copy_is_reported_when_a_later_fetch_fails(tmp_path, monke
     first = _shards(out)[0]
 
     def _partial_cache_copy(repo_id, filenames_to_check, target_dir_str, hf_cache_dir, token, **k):
-        # One shard copies from the cache, then the copy gives up.
         if first not in filenames_to_check:
             return False
         S._copy_file_from_source(os.path.join(base, first), target_dir_str, first)
@@ -453,8 +429,7 @@ def test_hub_listing_pins_the_same_commit_as_the_fetches(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("source", ["local", "hub_low_disk"])
 def test_refresh_refused_when_free_space_is_below_the_largest_shard(tmp_path, monkeypatch, source):
-    # A 4bit model with a narrow adapter can have an in-memory save size below the largest base shard, so prepare_saving
-    # passes; the refresh must refuse before touching anything, and a float32 upcast has its own peak check.
+    # A narrow 4bit adapter's save size can pass prepare_saving yet be below the largest base shard.
     import errno
     from unsloth_zoo import saving_utils as S
 
@@ -491,7 +466,7 @@ def test_refresh_refused_when_free_space_is_below_the_largest_shard(tmp_path, mo
             return real_hf(repo_id, filename, local_dir = local_dir, **k)
         monkeypatch.setattr(S, "hf_hub_download", _hf)
 
-    # The message says nothing was changed, so the metadata written before the shards stays too.
+    # The message says nothing was changed, so metadata written before the shards must stay.
     _metadata = [f for f in ("config.json", "generation_config.json", "model.safetensors.index.json")
                  if os.path.exists(os.path.join(out, f))]
     assert "config.json" in _metadata and "model.safetensors.index.json" in _metadata
@@ -509,8 +484,7 @@ def test_refresh_refused_when_free_space_is_below_the_largest_shard(tmp_path, mo
 
 @pytest.mark.parametrize("source", ["local", "hub", "hub_low_disk"])
 def test_dangling_shard_link_out_of_the_output_is_replaced(tmp_path, source):
-    # A dangling shard link outside the output (a deleted cache blob) is a stale entry: the refresh replaces it with
-    # os.replace, which never follows the link, so it is not a refusal.
+    # os.replace never follows a dangling link out of the output, so replace it rather than refuse.
     monkeypatch = pytest.MonkeyPatch()
     try:
         base, peft_model = _build(tmp_path)
@@ -535,7 +509,7 @@ def test_dangling_shard_link_out_of_the_output_is_replaced(tmp_path, source):
 
 
 def test_live_shard_link_out_survives_a_failed_hub_fetch(tmp_path, monkeypatch):
-    # The fetch replaces the entry, so the link is not copied first: a failed fetch leaves it as it was.
+    # The fetch replaces the entry, so a failed fetch leaves the uncopied link as it was.
     base, peft_model = _build(tmp_path)
     _fake_hub(monkeypatch, base, fail = True)
     out = tmp_path / "out"
@@ -640,8 +614,7 @@ def test_previous_export_backup_names_cannot_collide_with_shards(tmp_path):
 
 @pytest.mark.parametrize("refresh", ["keeps_link", "replaces_link", "removes_link"])
 def test_rollback_keeps_previous_export_metadata_links(tmp_path, refresh):
-    # A top level metadata link the previous export held (tokenizer.model shared with another
-    # folder) is not a file the failed refresh added: the rollback must leave it as it was.
+    # A metadata link the previous export held is not a new file; rollback must keep it.
     from unsloth_zoo import saving_utils as S
 
     shared = tmp_path / "shared"
@@ -658,7 +631,6 @@ def test_rollback_keeps_previous_export_metadata_links(tmp_path, refresh):
     kept = S._keep_previous_export_shards(
         ["model.safetensors"], str(out), {"model.safetensors" : 1}, metadata)
     assert kept
-    # The refresh rewrites the metadata, adds a file and starts on the shard.
     (out / "config.json").write_bytes(b"new config")
     (out / "added.json").write_bytes(b"new file")
     if refresh != "keeps_link":
@@ -679,8 +651,7 @@ def test_rollback_keeps_previous_export_metadata_links(tmp_path, refresh):
 
 
 def test_rollback_never_writes_through_a_link_named_like_a_restore_file(tmp_path):
-    # The previous export may hold any name as a link, including the one a rollback would stage
-    # a restored file under: the restore must replace entries, never follow a link.
+    # Rollback must replace entries, never follow a link, even one named like its restore file.
     from unsloth_zoo import saving_utils as S
 
     victim = tmp_path / "victim.txt"
@@ -708,8 +679,7 @@ def test_rollback_never_writes_through_a_link_named_like_a_restore_file(tmp_path
 
 
 def test_rollback_and_private_shard_copy_never_carry_setuid(tmp_path):
-    # Both recreate a file as the running account from a file found in the output folder, so a planted
-    # setuid/setgid bit would turn into a setuid executable owned by that account.
+    # A planted setuid/setgid bit must not end up on a file recreated as the running account.
     import stat
     from unsloth_zoo import saving_utils as S
 
@@ -741,8 +711,7 @@ def test_rollback_and_private_shard_copy_never_carry_setuid(tmp_path):
 
 @pytest.mark.parametrize("relative", [False, True])
 def test_rollback_removes_shards_the_refresh_added(tmp_path, monkeypatch, relative):
-    # Rollback removes shards the refresh added; a relative output path must not make old ones look
-    # new.
+    # A relative output path must not make old shards look new to rollback.
     from unsloth_zoo import saving_utils as S
 
     out = tmp_path / "out"

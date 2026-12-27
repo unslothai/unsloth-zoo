@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import importlib.util
 import os
@@ -54,9 +41,9 @@ def test_own_rounding_optimizers_keep_bfloat16_adapters(optim, tmp_path):
     if importlib.util.find_spec("unsloth") is None:
         pytest.skip(reason = "needs Unsloth for its Muon / AdamW4bit optimizers")
     tests = os.path.dirname(os.path.abspath(__file__))
-    # Load the local snapshot, not the repo id: the child inherits an empty per-test HF_HOME and maybe HF_HUB_OFFLINE=1.
+    # Local snapshot: the child gets an empty HF_HOME and maybe HF_HUB_OFFLINE=1.
     model_dir = tiny_snapshot()
-    # The test session's UNSLOTH_ALLOW_CPU makes Unsloth take its GPU path: run the plain CPU backend.
+    # UNSLOTH_ALLOW_CPU makes Unsloth take its GPU path.
     env = {k: v for k, v in os.environ.items() if k != "UNSLOTH_ALLOW_CPU" and not k.startswith("ACCELERATE_")}
     env["PYTHONPATH"] = os.pathsep.join([os.path.dirname(tests), os.environ.get("PYTHONPATH", "")])
     run = subprocess.run([sys.executable, "-c", _SCRIPT, optim, model_dir, str(tmp_path)], capture_output = True,

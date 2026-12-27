@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""train_on_responses_only must end response spans at message boundaries, not the next user marker,
-so tool results, role headers and the next packed sample stay masked; non-EOS turn terminators."""
 
 import pytest
 
@@ -23,7 +7,6 @@ from unsloth_zoo.dataset_utils import train_on_responses_only
 
 
 class _AddedToken:
-    """Stands in for ``tokenizers.AddedToken`` as ``added_tokens_decoder`` stores it."""
 
     def __init__(self, content, special):
         self.content = content
@@ -34,7 +17,6 @@ class _AddedToken:
 
 
 class StubTokenizer:
-    """Whitespace-free lookup tokenizer with an explicit special-token registry."""
 
     def __init__(self, vocab, added, all_special_ids, bos_token_id, eos_token_id):
         self._vocab = vocab
@@ -59,8 +41,7 @@ class StubTokenizer:
         return _Result()
 
 
-# ChatML: <|im_start|> is an added special but NOT an attribute special, the way Qwen, Llama 3, Gemma and Phi-4 store
-# their openers; <|im_end|> ends a turn, <|endoftext|> is EOS.
+# <|im_start|> is an added special but not an attribute special, as in Qwen and Llama 3.
 IM_START, IM_END, NL, EOS, BOS = 1, 7, 6, 9, 8
 USER, ASSISTANT, TOOL, SYSTEM = 2, 3, 4, 5
 CHATML_VOCAB = {
@@ -89,7 +70,6 @@ def turn(role, body):
 
 
 def supervised(input_ids, labels):
-    """The ids that carry a target, as a set of positions and as ids."""
     return [i for i, l in zip(input_ids, labels) if l != -100]
 
 
@@ -104,7 +84,6 @@ def mask(tokenizer, input_ids, last_response_only=False, labels=None):
 
 
 def test_a_tool_result_is_not_supervised():
-    """assistant -> tool -> assistant: the tool body and the headers stay masked."""
     tokenizer = chatml_tokenizer()
     row = (turn(USER, QUESTION) + turn(ASSISTANT, TOOLCALL) +
            turn(TOOL, TOOLRESULT) + turn(ASSISTANT, FINAL) + [EOS])
@@ -120,7 +99,6 @@ def test_a_tool_result_is_not_supervised():
 
 
 def test_last_response_only_takes_the_final_assistant_turn():
-    """The earlier assistant turn must not ride along inside the last span."""
     tokenizer = chatml_tokenizer()
     row = (turn(USER, QUESTION) + turn(ASSISTANT, TOOLCALL) +
            turn(TOOL, TOOLRESULT) + turn(ASSISTANT, FINAL) + [EOS])
@@ -145,7 +123,6 @@ def test_consecutive_assistant_messages_are_separate_spans():
 
 
 def test_a_concatenated_next_sample_is_not_supervised():
-    """Masking after packing must not run the last span into the next sample."""
     tokenizer = chatml_tokenizer()
     first = turn(USER, QUESTION) + turn(ASSISTANT, FINAL)
     second = [BOS] + turn(SYSTEM, SYSPROMPT) + turn(USER, QUESTION) + turn(ASSISTANT, TOOLCALL)
@@ -178,7 +155,7 @@ def test_existing_labels_are_preserved_inside_a_retained_span():
     assert labels == existing, "an existing label mask was overwritten"
 
 
-# NVIDIA Nemotron: markers are not atomic, and their shared prefix is a bare newline that the tokenizer does register as a special token.
+# Nemotron markers are not atomic, and their shared newline prefix is a registered special token.
 NEMO_NL, NEMO_USER, NEMO_ASSISTANT, NEMO_END, NEMO_EOS = 11, 12, 13, 14, 15
 NEMO_ANSWER_A, NEMO_ANSWER_B = 201, 202
 

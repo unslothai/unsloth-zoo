@@ -1,4 +1,4 @@
-"""Fused CE chunking stays on for big GPUs; capped target avoids one chunk holding full logits."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import importlib
 import types
 
@@ -7,37 +7,34 @@ import pytest
 
 @pytest.fixture(autouse = True)
 def _allow_cpu_import(monkeypatch):
-    """Sets UNSLOTH_ALLOW_CPU per test via monkeypatch so _load_module imports on CPU-only CI, rather than leaking into later tests on the same xdist worker."""
     monkeypatch.setenv("UNSLOTH_ALLOW_CPU", "1")
 
 
 def _modules():
-    """The CE module and the one that owns the memory budget it defers to."""
     try:
         ce = importlib.import_module("unsloth_zoo.fused_losses.cross_entropy_loss")
         tiled = importlib.import_module("unsloth_zoo.memory_budget")
     except ImportError as e:
-        # A zoo-only checkout (no `unsloth` installed) makes `unsloth_zoo/__init__` raise first.
         pytest.skip(f"unsloth_zoo import unavailable: {e}")
     return ce, tiled
 
 
 def _load_module(monkeypatch, free_bytes):
     ce, tiled = _modules()
-    # Backend mocked in memory_budget, which _free_target_gb calls; CE shares one budget.
+    # CE shares memory_budget's budget, so mock the backend there.
     monkeypatch.setattr(tiled, "DEVICE_TYPE", "cuda", raising=False)
     fake_cuda = types.SimpleNamespace(
         is_available=lambda: True,
         mem_get_info=lambda index=0: (free_bytes, free_bytes),
     )
     monkeypatch.setattr(tiled.torch, "cuda", fake_cuda, raising=False)
-    # _get_chunk_multiplier is functools.cache'd; clear so the mock is honored.
+    # _get_chunk_multiplier is cached; clear it so the mock applies.
     ce._get_chunk_multiplier.cache_clear()
     return ce
 
 
 def test_chunk_count_stays_above_one_on_huge_gpu(monkeypatch):
-    huge_free = 180 * 1024 ** 3  # 180 GiB, e.g. a B200
+    huge_free = 180 * 1024 ** 3
     ce = _load_module(monkeypatch, huge_free)
 
     vocab_size = 256_000
@@ -47,7 +44,7 @@ def test_chunk_count_stays_above_one_on_huge_gpu(monkeypatch):
 
 
 def test_cap_effective_in_4_to_8_gib_band(monkeypatch):
-    # Guards the 4-8 GiB float32 logits band, where round(0.5) * 4 == 0 rounded down to one uncapped chunk; 65536 x 32768 is exactly 8 GiB.
+    # round(0.5) * 4 == 0 once left 4-8 GiB logits uncapped.
     huge_free = 180 * 1024 ** 3
     ce = _load_module(monkeypatch, huge_free)
     vocab_size = 65_536
@@ -60,12 +57,11 @@ def test_cap_effective_in_4_to_8_gib_band(monkeypatch):
 
 def test_small_logits_stay_single_chunk(monkeypatch):
     ce = _load_module(monkeypatch, 180 * 1024 ** 3)
-    # 2 GiB footprint at 16 bytes/element (< 4 GiB cap).
     assert ce.get_chunk_size(1, 2_048, 65_536) == 1
 
 
 def test_bytes_per_logit_covers_the_whole_chain(monkeypatch):
-    # Below the eager cost of 14 bytes/element chunks overrun target_gb (#946).
+    # Below 14 bytes/element (eager cost), chunks overrun target_gb (#946).
     ce = _load_module(monkeypatch, 180 * 1024 ** 3)
     assert ce._CE_BYTES_PER_LOGIT >= 14.0
 
@@ -78,7 +74,6 @@ def test_unchunkable_memory_is_charged_to_the_target(monkeypatch):
 
 
 def test_fixed_larger_than_target_does_not_explode_chunks(monkeypatch):
-    # No chunk count can satisfy it, so sizing falls back to the plain budget.
     ce = _load_module(monkeypatch, 180 * 1024 ** 3)
     plain = ce.get_chunk_size(1, 16_384, 151_936, target_gb=1.0, fixed_gb=0.0)
     swamped = ce.get_chunk_size(1, 16_384, 151_936, target_gb=1.0, fixed_gb=8.0)
@@ -87,7 +82,6 @@ def test_fixed_larger_than_target_does_not_explode_chunks(monkeypatch):
 
 
 def test_overwrite_does_not_charge_the_aliased_grad_inputs(monkeypatch):
-    # Under overwrite grad_inputs IS hidden_states, so it costs no new memory.
     ce = _load_module(monkeypatch, 180 * 1024 ** 3)
     aliased = ce.get_chunk_size(1, 8_192, 151_936, target_gb=4.0, fixed_gb=0.0)
     charged = ce.get_chunk_size(1, 8_192, 151_936, target_gb=4.0, fixed_gb=2.0)
@@ -101,7 +95,6 @@ def test_chunks_never_exceed_token_count(monkeypatch):
 
 
 def test_cap_bounds_target_independent_of_free(monkeypatch):
-    # The auto (target_gb=None) multiplier must not shrink as the free pool grows past the cap.
     ce = _load_module(monkeypatch, 120 * 1024 ** 3)
     m_120 = ce._get_chunk_multiplier(256_000)
     ce = _load_module(monkeypatch, 320 * 1024 ** 3)
@@ -110,7 +103,7 @@ def test_cap_bounds_target_independent_of_free(monkeypatch):
 
 
 def _no_device_pool(monkeypatch, device_type, host_gb = 64.0):
-    """Only mem_get_info and is_available are faked; a stand-in torch.cuda breaks manual_seed."""
+    """A fake torch.cuda breaks manual_seed, so fake only two functions."""
     ce, tiled = _modules()
     monkeypatch.setattr(tiled, "DEVICE_TYPE", device_type, raising = False)
 
@@ -134,14 +127,12 @@ def _no_device_pool(monkeypatch, device_type, host_gb = 64.0):
 
 @pytest.mark.parametrize("device_type", ["cpu", "mlx", "cuda"])
 def test_a_machine_with_no_gpu_still_gets_a_chunk_size(monkeypatch, device_type):
-    """mem_get_info raises without CUDA; CPU, Apple Silicon and no-GPU cuda must not die in it."""
     ce = _no_device_pool(monkeypatch, device_type)
     assert ce._free_target_gb() == ce._CE_TARGET_GB_CAP
     assert ce.get_chunk_size(1, 8, 32_000) >= 1
 
 
 def test_the_no_gpu_budget_matches_what_a_large_gpu_lands_on(monkeypatch):
-    """Not a number invented for CPU: the same cap any device with 8 GiB free reaches."""
     ce = _load_module(monkeypatch, 180 * 1024 ** 3)
     with_gpu = ce._get_chunk_multiplier(256_000)
     ce = _no_device_pool(monkeypatch, "cpu", host_gb = 64.0)
@@ -153,9 +144,8 @@ def test_the_no_gpu_budget_matches_what_a_large_gpu_lands_on(monkeypatch):
 def test_a_small_host_budgets_smaller_chunks_rather_than_assuming_the_cap(
     monkeypatch, device_type
 ):
-    """Activations live in host RAM on CPU, so a small host must chunk finer; the unconditional 4 GiB GPU cap could OOM where smaller chunks fit."""
     ce = _no_device_pool(monkeypatch, device_type, host_gb = 2.0)
-    assert ce._free_target_gb() == pytest.approx(1.0)  # half of 2 GiB available
+    assert ce._free_target_gb() == pytest.approx(1.0)
     small_host = ce.get_chunk_size(1, 8_192, 256_000)
 
     ce = _no_device_pool(monkeypatch, device_type, host_gb = 64.0)
@@ -164,20 +154,17 @@ def test_a_small_host_budgets_smaller_chunks_rather_than_assuming_the_cap(
 
 
 def test_a_host_with_plenty_still_respects_the_cap(monkeypatch):
-    """Half of a large host RAM would overshoot the cap the GPU path is held to."""
     ce = _no_device_pool(monkeypatch, "cpu", host_gb = 512.0)
     assert ce._free_target_gb() == ce._CE_TARGET_GB_CAP
 
 
 def test_a_gpu_that_answers_is_still_measured_not_capped_blindly(monkeypatch):
-    """The fallback must not swallow the real query: a small pool still sizes smaller chunks."""
-    ce = _load_module(monkeypatch, 2 * 1024 ** 3)  # 2 GiB free -> 1 GiB target, under the cap
+    ce = _load_module(monkeypatch, 2 * 1024 ** 3)
     assert ce._free_target_gb() == pytest.approx(1.0)
     assert ce._free_target_gb() < ce._CE_TARGET_GB_CAP
 
 
 def test_the_fused_loss_runs_on_cpu_and_matches_plain_cross_entropy(monkeypatch):
-    """Runs the fused loss on CPU past the memory query and checks it against F.cross_entropy over the same shift, so a fallback giving a different loss fails here."""
     torch = pytest.importorskip("torch")
     ce = _no_device_pool(monkeypatch, "cpu")
 

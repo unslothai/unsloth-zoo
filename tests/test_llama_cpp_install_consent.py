@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""install_package must not read EOF on a terminal as consent: headless stdin EOF is an implicit ENTER, but Ctrl-D at a live prompt must keep cancelling"""
+"""Headless stdin EOF means ENTER, but Ctrl-D at a live prompt must keep cancelling."""
 
 from __future__ import annotations
 
@@ -112,7 +99,6 @@ def test_enter_accepts(installer):
 
 
 def test_a_stdin_whose_isatty_raises_is_not_treated_as_a_terminal(installer, monkeypatch):
-    # An isatty() that raises must not crash out of the EOF handler.
     monkeypatch.setattr(builtins, "input", lambda prompt = "": (_ for _ in ()).throw(EOFError()))
     monkeypatch.setattr(llama_cpp, "IS_WINDOWS", False)
     monkeypatch.setattr(llama_cpp, "IS_COLAB_ENVIRONMENT", False)
@@ -128,14 +114,13 @@ def test_a_stdin_whose_isatty_raises_is_not_treated_as_a_terminal(installer, mon
 
 
 def test_the_real_builtin_input_raises_RuntimeError_when_stdin_is_None(monkeypatch):
-    """Pin CPython: `sys.stdin = None` raises RuntimeError, not EOFError."""
     monkeypatch.setattr(llama_cpp.sys, "stdin", None)
     with pytest.raises(RuntimeError, match = "lost sys.stdin"):
         input("prompt")
 
 
 def test_stdin_None_accepts_via_the_real_input(monkeypatch):
-    # No `input()` stub: `sys.stdin = None` makes the real builtin raise RuntimeError.
+    # No input() stub: sys.stdin = None makes the real builtin raise RuntimeError.
     calls = []
     monkeypatch.setattr(llama_cpp, "IS_WINDOWS", False)
     monkeypatch.setattr(llama_cpp, "IS_COLAB_ENVIRONMENT", False)
@@ -163,7 +148,7 @@ def test_stdin_None_respects_the_opt_out(monkeypatch):
 
 
 def test_a_non_interactive_stdin_that_answers_still_respects_the_opt_out(installer):
-    """A headless stdin is not always a closed one (`docker run -i` feeds a newline)."""
+    """A headless stdin is not always closed: `docker run -i` feeds a newline."""
     with pytest.raises(RuntimeError, match = "UNSLOTH_AUTO_INSTALL=0"):
         installer("", isatty = False, auto_install = "0")
     assert installer.calls == [], "UNSLOTH_AUTO_INSTALL=0 still ran the installer"
@@ -186,7 +171,6 @@ def test_the_opt_out_applies_on_colab_and_kaggle(monkeypatch, hosted):
 
 @pytest.mark.parametrize("hosted", ["IS_COLAB_ENVIRONMENT", "IS_KAGGLE_ENVIRONMENT"])
 def test_colab_and_kaggle_still_install_without_the_opt_out(monkeypatch, hosted):
-    # Control: hoisting the check must not turn the hosted no-prompt path into refusal.
     calls = []
     monkeypatch.setattr(llama_cpp, "IS_WINDOWS", False)
     monkeypatch.setattr(llama_cpp, "IS_COLAB_ENVIRONMENT", hosted == "IS_COLAB_ENVIRONMENT")
@@ -199,7 +183,7 @@ def test_colab_and_kaggle_still_install_without_the_opt_out(monkeypatch, hosted)
 
 
 def test_the_opt_out_covers_the_windows_branch(monkeypatch):
-    # The Windows arm returns early, so an opt-out after the platform branch never reached winget.
+    # The Windows arm returns early, so the opt-out must precede the platform branch.
     calls = []
     monkeypatch.setattr(llama_cpp, "IS_WINDOWS", True)
     monkeypatch.setattr(llama_cpp, "IS_COLAB_ENVIRONMENT", False)
@@ -216,7 +200,6 @@ def test_the_opt_out_covers_the_windows_branch(monkeypatch):
 
 
 def test_windows_still_installs_without_the_opt_out(monkeypatch):
-    # Control: hoisting the check must not turn Windows into a refusal.
     calls = []
 
     class _Result:
@@ -243,7 +226,6 @@ def test_an_unrelated_RuntimeError_is_not_read_as_consent(installer, monkeypatch
 
 @pytest.mark.skipif(os.name != "posix", reason = "fd 0 is closed with a POSIX shell redirect")
 def test_a_closed_fd0_really_produces_a_None_stdin():
-    """Unstubbed precondition: fd 0 closed gives `sys.stdin is None` and a RuntimeError."""
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ)
     env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")

@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""One OOM near the memory ceiling must not turn a fast path off for the rest of the process: inject it once,
-then the next call takes the fast path again. CPU only."""
+"""One OOM must not turn a fast path off for the rest of the process."""
 import inspect
 import math
 import os
@@ -30,7 +16,7 @@ def _oom():
 
 
 def _compile_oom():
-    # What Dynamo raises when the OOM happens while Inductor compiles or autotunes the graph.
+    # Dynamo raises this when the OOM hits while Inductor compiles or autotunes.
     from torch._dynamo.exc import BackendCompilerFailed
 
     try:
@@ -40,7 +26,6 @@ def _compile_oom():
 
 
 class _FailOnce:
-    """Stands in for a compiled callable: raises `error` on the first call, then runs `fn`."""
 
     def __init__(self, fn, error):
         self.fn, self.error, self.calls, self.ok = fn, error, 0, 0
@@ -54,8 +39,6 @@ class _FailOnce:
         return out
 
 
-# Fused CE chunk 0 probe.
-
 
 @pytest.mark.usefixtures("compile_enabled")
 @pytest.mark.parametrize("make_error", [_oom, _compile_oom])
@@ -66,7 +49,7 @@ def test_fused_ce_probe_oom_keeps_compile_and_compiled_graphs(monkeypatch, make_
     wrappers = []
 
     def fake_compile(fn, *args, **kwargs):
-        # One compiled chunk shared across calls, like Dynamo's cache: only the first run fails.
+        # Shared across calls like Dynamo's cache: only the first run fails.
         if not wrappers:
             wrappers.append(_FailOnce(fn, make_error()))
         wrappers[0].fn = fn
@@ -91,7 +74,6 @@ def test_fused_ce_probe_oom_keeps_compile_and_compiled_graphs(monkeypatch, make_
         None, hidden.clone().requires_grad_(True), weight, None, labels, torch_compile = False, n_chunks = 3
     ).detach()
     first, first_grad = loss()
-    # The OOM call fell back to eager for itself only: same loss, no latch, no dynamo.reset().
     torch.testing.assert_close(first, reference)
     assert ce._FUSED_CE_COMPILE_SUPPORTED is None
     assert resets == []
@@ -119,8 +101,6 @@ def test_fused_ce_probe_real_failure_still_latches(monkeypatch):
     assert ce._FUSED_CE_COMPILE_SUPPORTED is False
     assert resets == [1]
 
-
-# GRPO recompute run().
 
 
 def _recompute_standalone(monkeypatch, make_error):
@@ -175,8 +155,6 @@ def test_recompute_real_failure_still_latches(monkeypatch):
     assert function._use_compiled is False
 
 
-# MXFP4 dense probe.
-
 
 def test_mxfp4_dense_probe_oom_is_not_cached(monkeypatch):
     import unsloth_zoo.mxfp4_gemm as mg
@@ -192,8 +170,6 @@ def test_mxfp4_dense_probe_oom_is_not_cached(monkeypatch):
     assert mg.mxfp4_grouped_gemv_available("cpu", torch.bfloat16) is True
     assert probe.ok == 1
 
-
-# triton_kernels matmul_ogs self check.
 
 
 def test_matmul_ogs_self_check_oom_is_not_cached(monkeypatch):
@@ -221,8 +197,7 @@ def _checkpoint_errors():
 
 @pytest.mark.parametrize("make_error", _checkpoint_errors())
 def test_recompute_checkpoint_control_flow_is_reraised_not_latched(monkeypatch, make_error):
-    # Checkpoint control flow raised through the compiled kernel must reach checkpoint, and must not turn the compiled
-    # recompute off for the rest of the process.
+    # Checkpoint control flow must reach checkpoint and not latch compiled recompute off.
     function, kernels = _recompute_standalone(monkeypatch, make_error)
     gen = torch.Generator().manual_seed(4)
     head = torch.randn(11, 4, generator = gen, dtype = torch.float64)

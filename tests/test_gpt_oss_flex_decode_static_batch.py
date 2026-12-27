@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# GPT-OSS decode must reach flex attention with a static batch: Inductor only picks flex_decoding then,
-# and generating at a second batch size would otherwise make the batch dim dynamic (3x slower on T4).
+# Inductor picks flex_decoding only with a static batch.
 from __future__ import annotations
 
 import importlib
@@ -30,7 +16,7 @@ pytest.importorskip("torch.nn.attention.flex_attention")
 
 @pytest.fixture
 def S(monkeypatch):
-    # attention_sink on any host: CPU-only hosts leave the CUDA-sized flex utils undefined, so stub the missing names.
+    # CPU-only hosts leave the CUDA-sized flex utils undefined, so stub missing names.
     import unsloth_zoo.flex_attention.utils as U
     stub = types.ModuleType(U.__name__)
     stub.__dict__.update(U.__dict__)
@@ -61,14 +47,13 @@ def _block_mask(q_len, kv_len):
 
 
 def _dynamic(size):
-    # mark_static inside the trace specializes the batch symbol, which then resolves to a number.
+    # mark_static specializes the batch symbol, which then resolves to a number.
     if not isinstance(size, torch.SymInt):
         return False
     return not size.node.shape_env.replace(size.node.expr).is_number
 
 
 def _run(monkeypatch, S, q_len, traced_caller):
-    # traced_caller False is the real layout: attention_sink runs eagerly and calls the compiled flex_attention.
     seen = []
     def fake_flex(query, key, value, block_mask = None, score_mod = None, enable_gqa = False, scale = None,
                   kernel_options = None, **kwargs):
@@ -97,20 +82,17 @@ def _run(monkeypatch, S, q_len, traced_caller):
 @pytest.mark.parametrize("traced_caller", [False, True])
 def test_decode_keeps_batch_static_across_batch_sizes(monkeypatch, S, traced_caller):
     seen = _run(monkeypatch, S, q_len = 1, traced_caller = traced_caller)
-    # One graph per batch size, every q / k / v batch dim a plain int.
     assert len(seen) == 3
     assert seen[0] and not any(any(graph) for graph in seen), seen
 
 
 @pytest.mark.parametrize("traced_caller", [False, True])
 def test_prefill_batch_may_go_dynamic(monkeypatch, S, traced_caller):
-    # Prefill keeps the main kernel either way, so it keeps Dynamo's automatic dynamic batch (no extra recompiles).
     seen = _run(monkeypatch, S, q_len = 7, traced_caller = traced_caller)
     assert len(seen) == 2 and any(seen[1]), seen
 
 
 def test_dynamic_cache_decode_static_batch_no_per_step_recompile(monkeypatch, S):
-    # DynamicCache: batch static; kv length dynamic once, then later steps reuse that graph.
     seen = []
     def fake_flex(query, key, value, block_mask = None, **kwargs):
         return query * 1, query.float().sum(-1) + key.float().mean()

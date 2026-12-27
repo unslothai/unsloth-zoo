@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Pins get_transformers_model_type: unresolved config must not return [] (consumers index or join
-it); single peft_config adapter unwraps whatever its key is; ambiguous multi-adapter dicts raise."""
-
 import json
 import os
 from pathlib import Path
@@ -18,7 +15,7 @@ _UNRESOLVED_MESSAGE = "Cannot determine model type for config file"
 
 @pytest.fixture(autouse = True)
 def _no_env_leak():
-    """get_transformers_model_type sets UNSLOTH_MODEL_NAME for PeftConfig; restore it to isolate tests."""
+    """Restore UNSLOTH_MODEL_NAME, which get_transformers_model_type sets."""
     sentinel = object()
     previous = os.environ.get("UNSLOTH_MODEL_NAME", sentinel)
     try:
@@ -32,7 +29,6 @@ def _no_env_leak():
 
 @pytest.fixture(scope = "module")
 def local_llama_base(tmp_path_factory):
-    """A real on-disk base checkpoint dir AutoConfig can resolve without network."""
     base = tmp_path_factory.mktemp("llama_base")
     (base / "config.json").write_text(json.dumps({
         "model_type"          : "llama",
@@ -60,7 +56,6 @@ def _lora_config(base_model_name_or_path):
 
 
 def test_single_adapter_dict_with_non_default_name_resolves(local_llama_base):
-    """A single adapter under a non-default name, as `get_peft_model` with `adapter_name` produces, is unambiguous and must resolve like the default key."""
     config = {"my_adapter": _lora_config(local_llama_base)}
     assert get_transformers_model_type(config) == ["llama"]
 
@@ -103,7 +98,6 @@ def test_config_object_whose_to_dict_lacks_model_type_raises():
 
 
 def test_config_object_without_to_dict_raises():
-    """The `lambda *args, **kwargs: {}` fallback yields an empty dict to walk."""
     class NoToDict:
         architectures = ["MyCustomModel"]
 
@@ -126,10 +120,7 @@ def test_peft_config_dict_keyed_default_unchanged(local_llama_base):
     assert get_transformers_model_type(config) == ["llama"]
 
 
-# --- the swallowing call site in hf_utils.py must behave identically ---------
-
 def test_bare_except_call_site_still_swallows(local_llama_base):
-    """Bare except in get_auto_processor swallows the new TypeError too, so AutoTokenizer is used."""
     config = {
         "adapter_a": _lora_config(local_llama_base),
         "adapter_b": _lora_config(local_llama_base),
@@ -144,13 +135,11 @@ def test_bare_except_call_site_still_swallows(local_llama_base):
 
 
 def test_peft_config_with_unresolvable_base_still_raises(tmp_path):
-    """If AutoConfig cannot resolve the base, `retry_config` stays False and `model_types` is genuinely None at the guard; that path is unchanged."""
     missing = str(tmp_path / "definitely-not-a-model")
     with pytest.raises(TypeError, match = _UNRESOLVED_MESSAGE):
         get_transformers_model_type(_lora_config(missing))
 
 
 def test_peft_config_without_base_model_name_raises():
-    """Distinct earlier guard; proves we did not shadow it."""
     with pytest.raises(TypeError, match = "base_model_name_or_path"):
         get_transformers_model_type(_lora_config(None))
