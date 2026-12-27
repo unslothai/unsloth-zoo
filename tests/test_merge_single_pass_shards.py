@@ -628,8 +628,9 @@ def _counted_push(monkeypatch, tmp_path, model, name, quota, temporary = False, 
 
     def used():
         files = {p.stat().st_ino: min(p.stat().st_size, getattr(p.stat(), "st_blocks", 1 << 40) * 512) for p in tmp_path.rglob("*") if p.is_file() and not p.is_symlink()}
-        held[0] = max(held[0], sum(size for ino, size in files.items() if ino not in known))
-        return held[0]
+        now = sum(size for ino, size in files.items() if ino not in known)
+        held[0] = max(held[0], now)
+        return now
 
     class Hub:
         def upload_folder(self, folder_path, **kw):
@@ -644,8 +645,8 @@ def _counted_push(monkeypatch, tmp_path, model, name, quota, temporary = False, 
             return list(sent)
 
     monkeypatch.setattr(S, "create_huggingface_repo", lambda **kw: ("me", "me/out", Hub()))
-    usage = shutil.disk_usage(tmp_path)
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage._replace(free = quota))
+    usage, start = shutil.disk_usage(tmp_path), used()
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage._replace(free = max(quota + start - used(), 0)))
     monkeypatch.setattr(S.tempfile, "tempdir", str(tmp_path / "tmp"))
     (tmp_path / "tmp").mkdir(exist_ok = True)
 
@@ -697,7 +698,7 @@ def test_a_push_needs_room_for_one_shard(tmp_path, monkeypatch, source):
         assert _digests(base) == before
 
 
-@pytest.mark.parametrize("why", ["restacked", "resized", "partial_cache"])
+@pytest.mark.parametrize("why", ["restacked", "partial_cache"])
 def test_a_push_that_needs_every_shard_still_asks_for_all(tmp_path, monkeypatch, why):
     from unsloth_zoo import saving_utils as S
 
@@ -706,8 +707,6 @@ def test_a_push_that_needs_every_shard_still_asks_for_all(tmp_path, monkeypatch,
     before, name = _digests(base), base
     if why == "restacked":
         monkeypatch.setattr(S, "has_single_experts", lambda *a: True)
-    elif why == "resized":
-        model.config.vocab_size += 8
     else:
         name = _fake_cached_hub(monkeypatch, tmp_path, base)
         monkeypatch.setattr(S, "_resolve_hub_commit", lambda *a, **k: "0" * 40)
@@ -1093,7 +1092,7 @@ def test_mxfp4_push_goes_file_by_file_only_without_expert_lora(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("cold", [False, True])
-@pytest.mark.parametrize("kind", ["tables", "new_tokens", "new_tokens_lora", "new_tokens_tables", "classifier"])
+@pytest.mark.parametrize("kind", ["tables", "new_tokens", "new_tokens_lora", "new_tokens_tables", "new_tokens_no_config", "classifier", "two_heads", "big_head_32bit"])
 def test_a_push_of_trained_tables_needs_room_for_a_few_shards(tmp_path, monkeypatch, kind, cold):
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification
@@ -1103,26 +1102,32 @@ def test_a_push_of_trained_tables_needs_room_for_a_few_shards(tmp_path, monkeypa
     H.set_offline_cpu_env()
     base, config = str(tmp_path / "base"), H.make_spec("llama").config
     for name, value in dict(
-        tie_word_embeddings = False, num_hidden_layers = 8, hidden_size = 1024, intermediate_size = 2048,
+        tie_word_embeddings = False, num_hidden_layers = 12 if kind == "two_heads" else 8, hidden_size = 1024, intermediate_size = 2048,
         num_attention_heads = 8, num_key_value_heads = 8, vocab_size = 4096,
     ).items(): setattr(config, name, value)
     torch.manual_seed(H.SEED)
-    AutoModelForCausalLM.from_config(config).to(torch.bfloat16).save_pretrained(base, max_shard_size = "21MB")
-    if kind == "classifier":
-        model = AutoModelForSequenceClassification.from_pretrained(base, num_labels = 3, dtype = torch.float32)
+    classify, wide = kind in ("classifier", "two_heads", "big_head_32bit"), kind == "big_head_32bit"
+    auto = AutoModelForSequenceClassification if classify and kind != "classifier" else AutoModelForCausalLM
+    auto.from_config(config).to(torch.float32 if wide else torch.bfloat16).save_pretrained(base, max_shard_size = "21MB")
+    if classify:
+        model = AutoModelForSequenceClassification.from_pretrained(
+            base, num_labels = 6000 if wide else 3, dtype = torch.float32, ignore_mismatched_sizes = True)
+        if kind == "two_heads": model.classifier = torch.nn.Linear(1024, 7)
     else:
         model = AutoModelForCausalLM.from_pretrained(base, dtype = torch.float32)
     if kind.startswith("new_tokens"): model.resize_token_embeddings(4096 + 64)
+    if kind == "new_tokens_no_config":  # like some Gemma 3 configs
+        path = tmp_path / "base" / "config.json"
+        path.write_text(json.dumps({k: v for k, v in json.loads(path.read_text()).items() if k != "vocab_size"}))
     model.config._name_or_path = base
     tables = ["embed_tokens", "lm_head"]
     model = get_peft_model(model, LoraConfig(
         r = 4, target_modules = TARGETS + (tables if kind == "new_tokens_lora" else []),
-        modules_to_save = ["score"] if kind == "classifier" else tables if kind.endswith("tables") else None,
+        modules_to_save = ["score", "classifier"][:1 + (kind == "two_heads")] if classify else tables if kind.endswith("tables") else None,
     ))
     H.seed_lora(model)
-    for module in model.base_model.model.modules():
-        if getattr(module, "modules_to_save", None) is not None:
-            module.modules_to_save["default"].weight.data.add_(0.125)
+    trained = [m.modules_to_save["default"] for m in model.base_model.model.modules() if getattr(m, "modules_to_save", None) is not None]
+    for module in trained: module.weight.data.add_(0.125)
 
     H.run_merge(model, base, str(tmp_path / "expected"), save_dtype = torch.bfloat16)
     expected = {f: d for f, d in _digests(tmp_path / "expected").items() if f.endswith(".safetensors")}
@@ -1131,12 +1136,28 @@ def test_a_push_of_trained_tables_needs_room_for_a_few_shards(tmp_path, monkeypa
     assert len(sizes) >= 6
     name = _cold_hub(monkeypatch, tmp_path, base)[0] if cold else base
 
-    one = max(sizes)
-    enough = one if kind == "tables" else 2 * one + 64 * 1024**2 + (4 * 64 if kind.startswith("new_tokens") else 2 * 3) * 1024
-    enough = -(-enough * 100 // 95) + 1
+    files = {"tables": 1, "two_heads": 3}.get(kind, 2)
+    room = files * max(sizes)
+    if files > 1:
+        room += 4 * (2 * 64 * 1024 if kind.startswith("new_tokens") else sum(p.numel() for m in trained for p in m.parameters()))
+    enough = -(-(room + 64 * 1024**2 * (files > 1)) * 100 // 95) + 1
     assert enough * 0.95 < sum(sizes)
     with monkeypatch.context() as m, pytest.raises(RuntimeError, match = "disk space"):
         _counted_push(m, tmp_path, model, name, enough - 4096)
     sent, held = _counted_push(monkeypatch, tmp_path, model, name, enough)
     assert sent == expected
-    assert held < (1 if kind == "tables" else 2) * one + 2 * 1024**2
+    assert held < room + 2 * 1024**2
+
+
+def test_mxfp4_push_with_a_trained_head_still_asks_for_all(tmp_path, monkeypatch):
+    from peft import LoraConfig, get_peft_model
+
+    monkeypatch.chdir(tmp_path)
+    base, model, path = _packed_gpt_oss(tmp_path, monkeypatch, attention_only = True)
+    _split_like_gpt_oss_20b(path)
+    model = get_peft_model(model.unload(), LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"], modules_to_save = ["lm_head"]))
+    H.seed_lora(model)
+    with pytest.raises(RuntimeError, match = "disk space"):
+        _counted_push(
+            monkeypatch, tmp_path, model, base, max(p.stat().st_size for p in path.parent.glob("*.safetensors")) + 24 * 1024,
+            save_method = "mxfp4")

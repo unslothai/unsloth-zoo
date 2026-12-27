@@ -4026,22 +4026,29 @@ def _write_stand_in(directory, filename, size_and_header):
     return path
 
 
-def _upload_room(base_model, new_tokens, shard_size):
-    """Most bytes an upload shard by shard holds at once."""
+def _upload_room(base_model, paths, shard_size):
+    """Most bytes an upload shard by shard holds at once, with 4 bytes a value: a 32-bit base keeps its dtype."""
+    def table(getter):
+        try: return getattr(base_model, getter)()
+        except Exception: return None
     heads = [m for m in base_model.modules() if getattr(m, "modules_to_save", None) is not None]
     if heads:
-        tables = [base_model.get_input_embeddings()]
-        if not getattr(base_model.config, "tie_word_embeddings", False): tables.append(base_model.get_output_embeddings())
-        # What is left may be new to the base: it then waits in one shard until that shard's turn.
+        tables = [table("get_input_embeddings")]
+        if not getattr(base_model.config, "tie_word_embeddings", False): tables.append(table("get_output_embeddings"))
         heads = [m for m in heads if not any(m is t for t in tables)]
-    room = shard_size
-    if new_tokens:
-        # A table of another length is written beside its old shard. In and out tables, 2 bytes a value.
-        widths = [m.embedding_dim for n, m in base_model.named_modules() if isinstance(m, torch.nn.Embedding) and "original_module" not in n]
-        room += shard_size + 4 * max(new_tokens, 0) * sum(widths)
-    if heads:
-        room += shard_size + 2 * sum(p.numel() for m in heads for p in m.modules_to_save.parameters())
-    return room if room == shard_size else room + 64 * 1024 * 1024 # The rewrites keep that much free.
+    values = sum(p.numel() for m in heads for p in m.modules_to_save.parameters())
+    # The files tell the old length: some configs (Gemma 3) leave `vocab_size` out.
+    shapes = {tuple(entry.get("shape", ())) for path in paths for entry in _read_shard_header(path)[1].values()}
+    resized = False
+    for getter in ("get_input_embeddings", "get_per_layer_input_embeddings"):
+        shape = tuple(getattr(getattr(table(getter), "weight", None), "shape", ()))
+        if len(shape) != 2 or shape in shapes: continue
+        resized, (rows, width) = True, shape
+        old_rows = max((s[0] for s in shapes if len(s) == 2 and s[1] == width and s[0] < rows), default = 0)
+        values += 2 * (rows - old_rows) * width # The output table grows as well.
+    # A head that is new to the base waits in one shard; a tensor of another length is written beside its old shard.
+    shards = 1 + bool(heads) + (resized or len(heads) > 1)
+    return shard_size if shards == 1 else shards * shard_size + 4 * values + 64 * 1024 * 1024 # The rewrites keep that much free.
 pass
 
 
@@ -6616,7 +6623,6 @@ def merge_and_overwrite_lora(
         def _keeps_one_shard():
             nonlocal _stand_in_folder
             if not _source_config: return False
-            text, vocab_size = _source_config.get("text_config") or _source_config, _config_vocab_size(config)
             if (
                 (not _push_packed_mxfp4 and (base_model_is_quantized or _find_quantization_config(_source_config)))
                 or os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") == "0"
@@ -6628,11 +6634,14 @@ def merge_and_overwrite_lora(
                 ))
             ): return False
             base = find_lora_base_model(model)
-            room = _upload_room(base, vocab_size - text.get("vocab_size", vocab_size), max_size_in_bytes)
-            if _push_packed_mxfp4 and room != max_size_in_bytes: return False
+            if _push_packed_mxfp4 and any(getattr(m, "modules_to_save", None) is not None for m in base.modules()): return False
+            def room_for(paths):
+                if has_single_experts(paths, base): return False
+                room = _upload_room(base, paths, max_size_in_bytes)
+                return room if room == max_size_in_bytes or not _push_packed_mxfp4 else False
             if is_local_path:
-                return _local_snapshot_is_complete(model_name, allow_zero_based = _push_packed_mxfp4) and not has_single_experts(
-                    [os.path.join(model_name, f) for f in safetensors_list], base) and room
+                return _local_snapshot_is_complete(model_name, allow_zero_based = _push_packed_mxfp4) and room_for(
+                    [os.path.join(model_name, f) for f in safetensors_list])
             if _hub_revision is None: return False
             paths = {}
             _stand_in_folder = tempfile.TemporaryDirectory(prefix = "unsloth-headers-", ignore_cleanup_errors = True)
@@ -6648,9 +6657,8 @@ def merge_and_overwrite_lora(
                     print(f"Unsloth: the files of `{model_name}` cannot be downloaded and uploaded one by one: {error}")
                     return False
                 _stand_ins.update(paths)
-            if has_single_experts(paths.values(), base):
-                _stand_ins.clear()
-                return False
+            room = room_for(paths.values())
+            if not room: _stand_ins.clear()
             return room
 
         (
