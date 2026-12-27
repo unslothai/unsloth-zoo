@@ -764,11 +764,12 @@ def mm_kernel(
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
     PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read scales and packed bytes once each
     IQ_GROUPS: tl.constexpr = 0,  # IQ types: 1 reads shared fields once, 2 also QUADS
+    N_FIRST: tl.constexpr = False,  # grid is (columns, rows): all columns of one row tile follow each other, so x and W[e] stay in the L2 cache
     ROW_MAP: tl.constexpr = False,  # SCHED holds (expert, first row, end row) per row tile, and the grid is (columns, rows)
 ):
     """W[e] is (R, C): x @ W[e]^T (K = C) if TRANS_B, else x @ W[e] (K = R)."""
-    pid_m = tl.program_id(1) if ROW_MAP else tl.program_id(0)
-    pid_n = tl.program_id(0) if ROW_MAP else tl.program_id(1)
+    pid_m = tl.program_id(1 if N_FIRST or ROW_MAP else 0)
+    pid_n = tl.program_id(0 if N_FIRST or ROW_MAP else 1)
     if ROW_MAP:
         e = tl.load(SCHED + 3 * pid_m)
         if e >= E:

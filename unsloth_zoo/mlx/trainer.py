@@ -1551,6 +1551,7 @@ _MLX_CONFIG_OPTIONAL_COPY_FIELDS = (
     "loss_type",
     "padding_free",
     "fp16_loss_scaling",
+    "gkd_candidate_k",
 )
 
 
@@ -1670,8 +1671,9 @@ class MLXTrainingConfig:
     loss_type: str = "nll"
     # None: on for text models it fits, where it saves enough, unless UNSLOTH_MLX_PADDING_FREE=0.
     padding_free: bool | None = None
-    # Appended LAST (positional binding).
     fp16_loss_scaling: bool | None = None
+    # Renormalize both distributions over each position's teacher top-K ids.
+    gkd_candidate_k: int | None = None
 
     def __init__(self, *args, **kwargs):
         config_fields = [field for field in fields(type(self)) if field.init]
@@ -4766,7 +4768,7 @@ class MLXTrainer:
         if getattr(args, "disable_memory_limits", False):
             return {}
 
-        info = mx.device_info()
+        info = mx.device_info(mx.gpu)
         recommended_gb = self._bytes_to_gb(
             info.get("max_recommended_working_set_size")
         )
@@ -5668,6 +5670,7 @@ class MLXTrainer:
             args, fused=use_cce and label_smoothing == 0.0
             and not getattr(args, "teacher_model_name_or_path", None),
         )
+        _teacher_policy = None
         _vlm_ignore_token_ids = None
 
         if preference_kind:
@@ -5680,20 +5683,28 @@ class MLXTrainer:
         elif getattr(args, "teacher_model_name_or_path", None):
             import psutil as _psutil
             from .distill import (
-                _model_logits, assert_tokenizers_compatible, build_gkd_loss_fn, load_teacher,
+                _model_logits, adapter_off_teacher, assert_tokenizers_compatible, build_gkd_loss_fn,
+                is_adapter_off_teacher, load_teacher,
             )
             if is_vlm:
                 raise ValueError(
                     "Unsloth: GKD distillation is text-only on MLX; the teacher "
                     "would need the student's image preprocessing."
                 )
-            _teacher, _teacher_tok = load_teacher(args.teacher_model_name_or_path)
             _probe = mx.zeros((1, 8), dtype=mx.int32)
-            _teacher_vocab = _model_logits(_teacher(_probe)).shape[-1]
-            assert_tokenizers_compatible(
-                self.tokenizer, _teacher_tok,
-                _model_logits(model(_probe)).shape[-1], _teacher_vocab,
-            )
+            if is_adapter_off_teacher(args.teacher_model_name_or_path):
+                _teacher_policy = adapter_off_teacher(
+                    model, neftune=[self._neftune_emb] if getattr(self, "_neftune_emb", None) is not None else [],
+                )
+                _teacher = None
+                _teacher_vocab = _model_logits(model(_probe)).shape[-1]
+            else:
+                _teacher, _teacher_tok = load_teacher(args.teacher_model_name_or_path)
+                _teacher_vocab = _model_logits(_teacher(_probe)).shape[-1]
+                assert_tokenizers_compatible(
+                    self.tokenizer, _teacher_tok,
+                    _model_logits(model(_probe)).shape[-1], _teacher_vocab,
+                )
             _gkd_batch_size = args.per_device_train_batch_size
             if self.eval_dataset is not None:
                 _gkd_batch_size = max(
@@ -5713,12 +5724,15 @@ class MLXTrainer:
                 resident_bytes = mx.get_active_memory() + _trainable_bytes,
                 system_bytes = _psutil.virtual_memory().total,
                 student_model = model,
+                teacher_policy = _teacher_policy,
             )
             use_cce = False
+            source = "the base model (adapters off)" if _teacher_policy is not None else args.teacher_model_name_or_path
+            top_k = getattr(args, "gkd_candidate_k", None)
+            selection = f", over the teacher's top {top_k} tokens" if top_k and int(top_k) < _teacher_vocab else ""
             _main_print(
-                f"Unsloth: GKD off-policy distillation from "
-                f"{args.teacher_model_name_or_path} "
-                f"(beta={args.gkd_beta}, temperature={args.gkd_temperature})."
+                f"Unsloth: GKD off-policy distillation from {source} "
+                f"(beta={args.gkd_beta}, temperature={args.gkd_temperature}{selection})."
             )
         elif is_vlm:
             processor = self._resolve_vlm_processor()
@@ -6220,7 +6234,7 @@ class MLXTrainer:
         _reference_compile_state = (
             [] if _sampling_reference is None or preference_kind == "grpo"
             else [_sampling_reference.state]
-        )
+        ) + ([] if _teacher_policy is None else [_teacher_policy.state])
         _computes_fp16 = _model_computes_in_float16(model)
         _fp16_loss_scaling = getattr(args, "fp16_loss_scaling", None)
         if _fp16_loss_scaling is None:

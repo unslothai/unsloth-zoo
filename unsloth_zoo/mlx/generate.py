@@ -23,7 +23,7 @@ import types
 import warnings
 import weakref
 from collections.abc import Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from numbers import Integral, Real
@@ -1378,6 +1378,60 @@ def _require_evaluable(model):
     return switch
 
 
+_EVALUATED: dict[int, list] = {}
+_EVALUATED_LOCK = threading.RLock()
+
+
+def _hold_evaluation(model, modules):
+    """Overlapping replies share the eval mode; the last to finish restores what the first found."""
+    switch = _require_evaluable(model)
+    with _EVALUATED_LOCK:
+        states = _snapshot_training_flags([module for _, module in modules] or [model])
+        if not _already_evaluating(model, modules, states):
+            try:
+                switch()
+            except BaseException:
+                _restore_training_flags(states)
+                raise
+        held = _EVALUATED.setdefault(id(model), [0, []])
+        held[0] += 1
+        # In front, so what the first reply found is restored last.
+        held[1][:0] = [state for state in states if state[1]] if held[1] else states
+
+
+def _release_evaluation(model):
+    with _EVALUATED_LOCK:
+        held = _EVALUATED[id(model)]
+        held[0] -= 1
+        if not held[0]:
+            del _EVALUATED[id(model)]
+            _restore_training_flags(held[1])
+
+
+@contextmanager
+def dropout_off(model):
+    """Eval mode for one reply where dropout would stay on, e.g. LoRA added to a loaded model. Yields the modules, or None for an inference-only model."""
+    from .inference import _RESIDENT_SCOPES, _fusion_modules
+    from .utils import _get_mlx_dropout_probability, gradient_checkpointing_bypassed
+
+    modules, hold = None, False
+    with _EVALUATED_LOCK:
+        training = getattr(model, "training", False) or id(model) in _EVALUATED
+        if training or getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES) is None:
+            modules = tuple(_fusion_modules(model, None))
+            hold = training or any(
+                getattr(module, "training", False) and type(module).__name__.endswith("Dropout")
+                and _get_mlx_dropout_probability(module) > 0 for _, module in modules)
+        if hold:
+            _hold_evaluation(model, modules)
+    try:
+        with gradient_checkpointing_bypassed() if hold else nullcontext():
+            yield modules
+    finally:
+        if hold:
+            _release_evaluation(model)
+
+
 @contextmanager
 def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None, fast_verify = None):
     """Checkpointing patches stay installed: they are class-level and may be in a live compiled training step."""
@@ -1385,8 +1439,7 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
     global _GENERATION_MODE_DEPTH, _GENERATION_LIMIT_SNAPSHOT
 
     _GENERATION_MODE_LOCK.acquire()
-    training_states: list[tuple[Any, bool]] = []
-    entered = False
+    evaluating = entered = False
     active_error = None
     try:
         if _GENERATION_MODE_DEPTH == 0:
@@ -1396,13 +1449,13 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
                     _GENERATION_LIMIT_SNAPSHOT["wired"] = _WIRED_BEFORE
         from .inference import _RESIDENT_SCOPES, _fusion_modules, inference_scopes
         from .utils import gradient_checkpointing_bypassed, lean_lora_calls
-        switch = _require_evaluable(model)
+        _require_evaluable(model)
         modules = None
-        if getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES) is None or getattr(model, "training", True):
-            modules = tuple(_fusion_modules(model, None))
-            training_states = _snapshot_training_flags([module for _, module in modules] or [model])
-            if not _already_evaluating(model, modules, training_states):
-                switch()
+        with _EVALUATED_LOCK:
+            if getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES) is None or getattr(model, "training", True) or id(model) in _EVALUATED:
+                modules = tuple(_fusion_modules(model, None))
+                _hold_evaluation(model, modules)
+                evaluating = True
         _GENERATION_MODE_DEPTH += 1
         entered = True
         if getattr(model, "_unsloth_unread_tables", ()):
@@ -1418,8 +1471,8 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
     finally:
         restoration_error = None
         try:
-            if training_states:
-                _restore_training_flags(training_states)
+            if evaluating:
+                _release_evaluation(model)
         except BaseException as exc:
             restoration_error = exc
         if entered:
@@ -4505,7 +4558,7 @@ def _should_clear_mlx_cache() -> bool:
     import mlx.core as mx
 
     try:
-        limit = mx.device_info().get("max_recommended_working_set_size", 0)
+        limit = mx.device_info(mx.gpu).get("max_recommended_working_set_size", 0)
         if not limit:
             return True
         cache_mem = mx.get_cache_memory()

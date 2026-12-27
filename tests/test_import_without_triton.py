@@ -32,7 +32,7 @@ _CHECK = textwrap.dedent('''
     import unsloth_zoo.patching_utils  # noqa: F401
     import unsloth_zoo.fused_losses.fused_linear as fl
     assert importlib.util.find_spec("triton") is None
-    assert compiler.triton is None and compiler.OLD_TRITON_VERSION
+    assert compiler.triton is None and not compiler.OLD_TRITON_VERSION
     assert loss_utils.triton_version is None and not loss_utils.HAS_CUT_CROSS_ENTROPY
     assert not fl._HAS_TRITON
     torch.manual_seed(0)
