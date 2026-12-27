@@ -157,6 +157,7 @@ _GUARDED = (
     "unsloth_zoo/merged_rollout_exact.py",
     "unsloth_zoo/mxfp4_dequant.py",
     "unsloth_zoo/mxfp4_gemm.py",
+    "unsloth_zoo/offloaded_experts.py",
     "unsloth_zoo/packed_experts.py",
     "unsloth_zoo/rl_replacements.py",
     "unsloth_zoo/rocm_blas.py",

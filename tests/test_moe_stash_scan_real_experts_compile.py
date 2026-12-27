@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""torch 2.14 raised AttributeError('__globals__') here."""
+"""torch 2.14: AttributeError('__globals__') here."""
 import pytest
 import torch
 
