@@ -1143,6 +1143,7 @@ def test_a_push_of_trained_tables_needs_room_for_a_few_shards(tmp_path, monkeypa
         tie_word_embeddings = False, num_hidden_layers = 12 if kind == "two_heads" else 8, hidden_size = 1024, intermediate_size = 2048,
         num_attention_heads = 8, num_key_value_heads = 8, vocab_size = 4096,
     ).items(): setattr(config, name, value)
+    if kind == "new_tokens": config.intermediate_size = 4096 + 64  # the new table gets the shape of an MLP weight
     torch.manual_seed(H.SEED)
     classify, wide = kind in ("classifier", "two_heads", "big_head_32bit"), kind == "big_head_32bit"
     auto = AutoModelForSequenceClassification if classify and kind != "classifier" else AutoModelForCausalLM

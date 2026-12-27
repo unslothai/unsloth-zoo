@@ -4038,10 +4038,13 @@ def _upload_room(base_model, paths, shard_size):
         heads = [m for m in heads if not any(m is t for t in tables)]
     values = sum(p.numel() for m in heads for p in m.modules_to_save.parameters())
     # The files tell the old length: some configs (Gemma 3) leave `vocab_size` out.
-    shapes = {tuple(entry.get("shape", ())) for path in paths for entry in _read_shard_header(path)[1].values()}
+    stored = [(key.split(".")[-2:-1], tuple(entry.get("shape", ()))) for path in paths for key, entry in _read_shard_header(path)[1].items()]
     resized = False
     for getter in ("get_input_embeddings", "get_per_layer_input_embeddings"):
-        shape = tuple(getattr(getattr(table(getter), "weight", None), "shape", ()))
+        module = table(getter)
+        shape = tuple(getattr(getattr(module, "weight", None), "shape", ()))
+        names = [n.split(".")[-1:] for n, m in base_model.named_modules() if m is module]
+        shapes = {s for name, s in stored if name in names} or {s for _, s in stored}
         if len(shape) != 2 or shape in shapes: continue
         resized, (rows, width) = True, shape
         old_rows = max((s[0] for s in shapes if len(s) == 2 and s[1] == width and s[0] < rows), default = 0)
