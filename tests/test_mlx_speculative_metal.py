@@ -4022,7 +4022,7 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
             patch.setenv("UNSLOTH_MLX_QSA_TREE_FUSED", "0")
             want = _qwen4_verified(lm, _clone(run), tokens, block)[0]
         bare = _clone(run)
-        for entry in bare:   # as `run`, with no block pooled yet
+        for entry in bare:
             if hasattr(entry, "index_block_keys"):
                 entry.index_block_keys = None
         starts = lambda: [(kw["inputs"][2][0, 0].item(), kw["inputs"][1].shape[1]) for kw in launches if dict(kw["template"])["H"]]

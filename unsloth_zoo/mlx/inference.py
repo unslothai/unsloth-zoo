@@ -16142,7 +16142,6 @@ def _build_exact_verify_class(base, name, *cache_key):
                 at = (mx.full((1, 1), cache.offset, mx.int32) + tree.depth if position_ids is None
                       else _tree_position_ids(tree.depth, cache.offset, position_ids))
                 projected = self._linears((attention.q_proj, attention.k_proj, attention.v_proj), x)
-                # The select waits for all four projections, so they launch side by side.
                 selection = _qsa_tree_select(indexer, mx.depends(self._linear(indexer.index_qk_proj, x), projected), cache, at, tree)
                 selection.projected = projected
                 geometry = _qsa_tree_geometry(attention, cache.keys.dtype)
@@ -20042,7 +20041,6 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
         query, path = prepared
     scores, own = query @ blocks32.transpose(0, 1, 3, 2), None
     if extra:
-        # `query.transpose(2, 1, 0, 3)` with its one-row axis strided by `width`: MLX's matmul copies the transpose itself first.
         own = mx.as_strided(query, (rows, heads, 1, width), (width, rows * width, width, 1)) @ path.transpose(0, 1, 3, 2)
     complete, topk = meta.complete, indexer.block_topk
     kernel = _qsa_tree_kernel_picks(indexer) if kernel is None else kernel
@@ -20138,7 +20136,7 @@ def _qsa_tree_checked(attention, dtype, rows, routes, *, check_nax = False):
         queries = mx.random.normal((1, heads, rows, dim), key = parts[2]).astype(dtype) * (1 if past == start + 2 else 8)
         held = mx.random.normal((2, 1, kv, past + rows + ratio, dim), key = parts[3]).astype(dtype)
         keys, values = held[0, :, :, : past + rows], held[1, :, :, : past + rows]   # strided, as a cache's buffer
-        projected = mx.random.normal((1, rows, 2 * heads * dim), key = parts[1]).astype(dtype)   # each head's query, then its gate
+        projected = mx.random.normal((1, rows, 2 * heads * dim), key = parts[1]).astype(dtype)
         # Every block a row's path completes, and prefix blocks to fill the budget.
         complete = (past + depths + 1) // ratio
         picks = np.stack([np.sort(np.concatenate([rng.choice(past // ratio, topk - (n - past // ratio), replace = False),
