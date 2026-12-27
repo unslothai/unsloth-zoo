@@ -2073,13 +2073,34 @@ class _PromptProgress:
         return self.callback is not None
 
 
-def _has_recurrent_state(model) -> bool:
-    """Whether mlx-lm keeps recurrent state for ``model``. In most such families the pads of a shorter row change it."""
+# Per recurrent mlx-lm family, the first release that keeps a shorter row's pads out of its state.
+_PADS_MASKED_SINCE = {
+    **dict.fromkeys(("lfm2", "lfm2_moe"), "0.31.3"),
+    **dict.fromkeys(("bailing_hybrid", "bailing_moe_v3", "falcon_h1", "gear", "kimi_k3", "kimi_linear",
+                     "qwen3_5", "qwen3_5_moe", "qwen3_next"), "0.32.0"),
+    **dict.fromkeys(("granitemoehybrid", "mamba2", "plamo2"), "0.32.2"),
+}
+
+
+def _masks_pads(model) -> bool:
+    from importlib.metadata import version
+    from packaging.version import Version
+
+    package, _, family = type(model).__module__.rpartition(".")
+    since = _PADS_MASKED_SINCE.get(family) if package == "mlx_lm.models" else None
+    try:
+        return since is not None and Version(version("mlx-lm")) >= Version(since)
+    except Exception:
+        return False
+
+
+def _pads_reach_state(model) -> bool:
+    """Whether the pads of a shorter row would enter recurrent state that mlx-lm keeps for ``model``."""
     entries = list(getattr(model, "make_cache", list)())
     while entries:
         entry = entries.pop()
         if type(entry).__name__ == "ArraysCache":
-            return True
+            return not _masks_pads(model)
         entries += getattr(entry, "caches", ())
     return False
 
@@ -2384,7 +2405,7 @@ class _TextBatchAdapter:
         self.make_sampler = sample_utils_module.make_sampler
         self.sample_utils = sample_utils_module
         self.model = model
-        self.prefill_alone = getattr(model, "prefill_alone", False) or _has_recurrent_state(model)
+        self.prefill_alone = getattr(model, "prefill_alone", False) or _pads_reach_state(model)
         self.tokenizer = tokenizer
         self.defaults = defaults
 

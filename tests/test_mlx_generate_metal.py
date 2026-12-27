@@ -503,6 +503,55 @@ def test_rows_of_different_length_leave_no_padding_in_a_recurrent_state(family, 
         assert mx.allclose(mx.array(result.logprobs), mx.array(alone.logprobs), rtol=0, atol=2e-5), length
 
 
+_SMALL = dict(vocab_size=64, hidden_size=32, num_hidden_layers=2, intermediate_size=64, num_attention_heads=4, num_key_value_heads=2,
+              head_dim=8, max_position_embeddings=512, rms_norm_eps=1e-5, norm_eps=1e-5, layer_norm_epsilon=1e-5, rope_theta=1e4)
+_SMALL_MOE = dict(moe_intermediate_size=32, num_experts=4, num_experts_per_tok=2, num_shared_experts=1, first_k_dense_replace=1, n_group=1, topk_group=1,
+                  shared_expert_intermediate_size=32, moe_shared_expert_intermediate_size=32, routed_scaling_factor=1.0, norm_topk_prob=True)
+_SMALL_MLA = dict(q_lora_rank=8, kv_lora_rank=8, qk_rope_head_dim=4, qk_nope_head_dim=4, v_head_dim=8)
+_SMALL_GDN = dict(linear_num_value_heads=2, linear_num_key_heads=2, linear_key_head_dim=8, linear_value_head_dim=16, linear_conv_kernel_dim=4, full_attention_interval=2)
+_SMALL_KDA = dict(linear_attn_config=dict(kda_layers=[1], full_attn_layers=[2], num_heads=2, head_dim=16, short_conv_kernel_size=4))
+_SMALL_LFM = dict(conv_bias=False, conv_L_cache=3, layer_types=["conv", "full_attention"])
+_SMALL_SSM = dict(mamba_n_heads=4, mamba_d_head=16, mamba_d_state=16, mamba_d_conv=4, mamba_n_groups=1, mamba_conv_bias=True, mamba_proj_bias=False)
+_PAD_MASKING_CONFIGS = {
+    "lfm2": dict(_SMALL_LFM, block_dim=32, block_multiple_of=8, block_ffn_dim_multiplier=1.0, block_auto_adjust_ff_dim=False, block_ff_dim=64),
+    "lfm2_moe": dict(_SMALL_LFM, **_SMALL_MOE, use_expert_bias=False, num_dense_layers=1),
+    "bailing_hybrid": dict(_SMALL_MOE, **_SMALL_MLA, layer_group_size=2, group_norm_size=1),
+    "bailing_moe_v3": dict(_SMALL_MOE, **_SMALL_MLA, layer_group_size=2),
+    "falcon_h1": dict(_SMALL_SSM, mamba_d_ssm=64, lm_head_multiplier=1.0),
+    "gear": dict(layer_types=["full_attention", "conv_mixer"], conv_L_cache=3),
+    "kimi_k3": dict(text_config=dict(_SMALL, **_SMALL_MLA, **_SMALL_KDA, first_k_dense_replace=2, attn_res_block_size=1,
+                                     activation_situ_beta=1.0, activation_situ_linear_beta=1.0)),
+    "kimi_linear": dict(_SMALL_MLA, **_SMALL_KDA, model_max_length=512, num_experts=0, moe_intermediate_size=32, first_k_dense_replace=2),
+    "qwen3_5": dict(text_config=dict(_SMALL, **_SMALL_GDN)),
+    "qwen3_5_moe": dict(text_config=dict(_SMALL, **_SMALL_GDN, **_SMALL_MOE)),
+    "qwen3_next": dict(_SMALL_GDN, **_SMALL_MOE, decoder_sparse_step=1, mlp_only_layers=[], partial_rotary_factor=0.5),
+    "granitemoehybrid": dict(_SMALL_SSM, attention_bias=False, embedding_multiplier=1.0, attention_multiplier=0.3, logits_scaling=1.0,
+                             residual_multiplier=1.0, layer_types=["mamba", "attention"], shared_intermediate_size=64),
+    "mamba2": dict(num_heads=4, head_dim=16, state_size=16, conv_kernel=4, n_groups=1, use_bias=False, use_conv_bias=True,
+                   tie_word_embeddings=True, time_step_limit=[0.001, 100.0], time_step_rank="auto"),
+    "plamo2": dict(hidden_size_per_head=8, attention_window_size=512, full_attention_idx=[1], mamba_d_state=16, mamba_num_heads=4),
+}
+
+
+@metal_only
+@pytest.mark.parametrize("window, step", ((None, 2048), (20, 16)))
+@pytest.mark.parametrize("family", tuple(_PAD_MASKING_CONFIGS))
+def test_families_that_mask_their_pads_answer_padded_rows_as_each_alone(family, window, step):
+    from unsloth_zoo.mlx import generate as engine
+    assert set(_PAD_MASKING_CONFIGS) == set(engine._PADS_MASKED_SINCE)
+    module = pytest.importorskip(f"mlx_lm.models.{family}")
+    mx.random.seed(0)
+    model = module.Model(module.ModelArgs.from_dict(dict(_SMALL, model_type=family) | _PAD_MASKING_CONFIGS[family]))
+    model.eval()
+    requests = [engine.GenerationRequest(prompt_token_ids=mx.random.randint(1, 64, (n,)).tolist(), max_tokens=4) for n in (50, 103, 26, 2)]
+    tokenizer = types.SimpleNamespace(eos_token_id=None, decode=lambda ids, **_: "")
+    defaults = engine.GenerationDefaults(stop_token_ids=(), max_kv_size=window, prefill_step_size=step)
+    for request, result in zip(requests, engine.generate_batch(model, tokenizer, requests, defaults=defaults)):
+        [alone] = engine.generate_batch(model, tokenizer, [request], defaults=defaults)
+        assert result.token_ids == alone.token_ids
+        assert mx.allclose(mx.array(result.logprobs), mx.array(alone.logprobs), rtol=0, atol=2e-5)
+
+
 @metal_only
 def test_recurrent_rows_prefill_together_and_leave_where_their_prompts_end(monkeypatch):
     from mlx_lm.models import mamba
