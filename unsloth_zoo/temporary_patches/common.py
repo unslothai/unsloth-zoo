@@ -184,6 +184,7 @@ def patch_backward_strides_stay_symbolic():
     def set_tracing_context_output_strides(*args, **kwargs):
         context = TracingContext.try_get()
         if context is None: return original(*args, **kwargs)
+        # The original keeps the symbols when this is set, as torch 2.15 always does.
         before, context.fakify_first_call = context.fakify_first_call, True
         try:
             return original(*args, **kwargs)
