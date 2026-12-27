@@ -446,7 +446,7 @@ def test_a_mistral5_oq_quant_loads_as_mlx_vlms_own_layout(tmp_path, monkeypatch,
     from mlx_vlm.speculative.drafters import mistral5_mtp
     from unsloth_zoo.mlx import speculative
     from unsloth_zoo.mlx.utils import save_merged_model
-    from unsloth_zoo.mlx.loader import _ensure_omlx_layout, _ensure_vlm_checkpoint_quantization, _keep_mistral5_router_biases, _mlx_lora_from_base, _mlx_lora_type_specs, _resolve_lora_keys, _mistral5_params_config, _mlx_vlm_config_override_data
+    from unsloth_zoo.mlx.loader import _ensure_omlx_layout, _ensure_vlm_checkpoint_quantization, _mlx_lora_from_base, _mlx_lora_type_specs, _resolve_lora_keys, _mistral5_params_config, _mlx_vlm_config_override_data
 
     monkeypatch.setattr(mistral5.Model, "sanitize", mistral5.Model.sanitize)
     for name in ("load_model_weights", "replace_scaled_quantized_linears"):
@@ -499,9 +499,6 @@ def test_a_mistral5_oq_quant_loads_as_mlx_vlms_own_layout(tmp_path, monkeypatch,
             assert mx.array_equal(value, found[key]), key
     assert mx.array_equal(model(ids).logits, parts["trunk"](ids).logits)
 
-    monkeypatch.setattr(mistral5.Model, "cast_predicate", None, raising = False)
-    monkeypatch.delattr(mistral5.Model, "cast_predicate")
-    _keep_mistral5_router_biases("mistral5")
     _convert_mlx_dtype(model, mx.bfloat16)
     assert {key.rpartition(".")[2] for key, value in tree_flatten(model.parameters()) if value.dtype == mx.float32} == {"router_biases"}
 
@@ -2934,7 +2931,13 @@ def test_context_bytes(tmp_path):
 def test_auto_offload(tmp_path, monkeypatch):
     # The rule keeps 4 GiB of margin and reserve, so a small runner's own budget fits nothing.
     device_info = mx.device_info
-    monkeypatch.setattr(mx, "device_info", lambda *args: {**device_info(*args), "max_recommended_working_set_size": 64 << 30})
+    def device_budget(device = mx.cpu):
+        info = device_info(device)
+        if device == mx.gpu:
+            info["max_recommended_working_set_size"] = 64 << 30
+        return info
+
+    monkeypatch.setattr(mx, "device_info", device_budget)
     model = _lazy_copy(lambda: _moe("lm"), str(tmp_path))
     (tmp_path / "config.json").write_text(json.dumps({"num_experts_per_tok": 4, "vocab_size": 16, "num_hidden_layers": 2, "num_key_value_heads": 2, "head_dim": 8}))
     with warnings.catch_warnings():
