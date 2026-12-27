@@ -2360,18 +2360,19 @@ def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
 
 
 @_assume_constant_result
-def _rocm_joins_lora(index):
-    """Measured on an RX 9060 XT (gfx1200) and a Radeon AI PRO R9700, the same chip as RX 9070 (gfx1201)."""
+def _rocm_joins_lora(index, gguf = False):
     arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
-    return arch.split(":")[0].strip().lower() in ("gfx1200", "gfx1201")
+    return arch.split(":")[0].strip().lower() in (("gfx1151", "gfx1200", "gfx1201") if gguf else ("gfx1200", "gfx1201"))
 
 
-def _lora_joins_packed_base(inputs) -> bool:
+def _lora_joins_packed_base(inputs, param = None) -> bool:
     """The kernels add the LoRA term to a packed product before it is rounded, so that a small LoRA is not rounded away.
     UNSLOTH_LORA_FIRST_PEFT=0 adds it to the rounded product. Other Radeon cards are not measured and keep that order."""
     if inputs.dtype not in (torch.bfloat16, torch.float16) or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
         return False
-    if inputs.device.type == "cuda" and is_rocm_torch(torch) and not _rocm_joins_lora(inputs.device.index or 0):
+    if inputs.device.type == "cuda" and is_rocm_torch(torch) and not _rocm_joins_lora(
+        inputs.device.index or 0, getattr(param, "packed_format", None) == "gguf",
+    ):
         return False
     utils = sys.modules.get("unsloth.kernels.utils")
     return utils is None or bool(getattr(utils, "LORA_FUSED_PASSES", True))
@@ -2411,7 +2412,7 @@ def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute, 
 def _gguf_width(layout, inputs):
     """Output width of GGUF experts whose kernel adds the LoRA output before it rounds, else None."""
     param, transpose_b = layout
-    if getattr(param, "packed_format", None) != "gguf" or not _lora_joins_packed_base(inputs):
+    if getattr(param, "packed_format", None) != "gguf" or not _lora_joins_packed_base(inputs, param):
         return None
     return int(param.packed_dims()[1 if transpose_b else 2])
 
@@ -6743,7 +6744,7 @@ def forward_native_grouped_mm(
             if width is not None:
                 lora_delta = _stashed_gate_up_lora.add_rows(None, permuted_input, routed_experts, width)
                 routed_experts = None
-            elif gate_up_lora is not None and _lora_joins_packed_base(permuted_input):
+            elif gate_up_lora is not None and _lora_joins_packed_base(permuted_input, _gate_up_layout[0]):
                 lora_delta = _separated_lora_delta(permuted_input, gate_up_lora, offsets)
                 gate_up_lora = None
             mm1_out = _mxfp4_base_grouped_mm(
@@ -6914,7 +6915,7 @@ def forward_native_grouped_mm(
                 routed_experts = flat_top_k[sorted_indices] if routed_experts is None else routed_experts
                 lora_delta = _stashed_down_lora.add_rows(None, inter, routed_experts, width)
                 down_by_rows = False
-            elif down_lora is not None and _lora_joins_packed_base(inter):
+            elif down_lora is not None and _lora_joins_packed_base(inter, _down_layout[0]):
                 lora_delta = _separated_lora_delta(inter, down_lora, offsets)
                 down_lora = None
             mm2_out = _mxfp4_base_grouped_mm(
