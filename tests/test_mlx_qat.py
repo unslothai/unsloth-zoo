@@ -82,7 +82,7 @@ def test_straight_through_gradients_match_the_dense_reference():
     from unsloth_zoo.mlx import qat
 
     layer = _lora(True, mx.float32)
-    layer.linear.scales[0, 0] = layer.linear.biases[0, 0] = layer.lora_a[:64] = 0  # a constant group
+    layer.linear.scales[0, 0] = layer.linear.biases[0, 0] = layer.lora_a[:64] = 0
     x = mx.random.normal((3, 5, 128))
 
     def dense_ste(a, b, xx):
@@ -225,7 +225,7 @@ def test_vlm_trains_every_quantized_tower_with_qat(language):
             peft(model, qat_scheme="int4")
         assert not any(isinstance(m, LoRALinear) for _, m in model.named_modules())
     model.vision_tower.fc1, model.vision_tower.fc2 = nn.QuantizedLinear(128, 128), nn.Linear(128, 128)
-    for _ in range(2):  # the second call keeps the adapters, one of them over a dense layer
+    for _ in range(2):
         model = peft(model)
         patched = [n for n, m in model.named_modules() if getattr(m, "_unsloth_mlx_qat_active", False)]
         assert sorted(n.rpartition(".")[2] for n in patched) == ["fc1", *["q_proj"] * (2 * language)]

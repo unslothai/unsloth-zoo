@@ -9447,7 +9447,7 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
                     train_vision, train_projector, targets_defaulted,
                     finetune_attention_modules, finetune_mlp_modules,
                     dry_run, found=None):
-    """Only the dry_run pass may refuse or warn: raising later would leave adapters for a retry to stack on."""
+    """Refuse in the dry_run pass, before any adapter exists: a later raise would leave adapters for a retry to stack on."""
     if dry_run:
         _warn_text_only_towers(model, vision_flag, train_vision, train_projector, stacklevel=4)
     (vision_owner, vision_attr, vision_path,
@@ -9466,7 +9466,7 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
         if len(projector_entries) > 1:
             projector_path = projector_path.rpartition(".")[0]
 
-    # Skipping a nested connector avoids stacking on the projector pass's base, so only that pass earns it; with it off, the connector would go unadapted.
+    # Skip a nested connector only if the projector pass adapts it: otherwise it goes unadapted, and if both adapt it, LoRA stacks.
     nested_projectors = [
         attr for owner, attr, _, _ in projector_entries
         if owner is vision_module
@@ -9476,7 +9476,6 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
     if train_vision:
         tower_owner = model if vision_owner is None else vision_owner
         if targets_defaulted:
-            # The canonical names are this code's own vocabulary, not the caller's, and a tower rarely speaks it.
             role_paths = _vision_projection_paths(
                 vision_module, finetune_attention_modules,
                 finetune_mlp_modules, skip_subtrees=nested_projectors,
@@ -9487,7 +9486,6 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
                     match_paths=set(role_paths), dry_run=dry_run, found=found,
                 )
         else:
-            # The caller named these, so they decide inside a nested connector too, unless the projector pass adapts it.
             vision_lora_count = _lora_walk_module(
                 tower_owner, vision_attr, lora_config, target_modules,
                 skip_subtrees=nested_projectors, dry_run=dry_run, found=found,
@@ -9500,13 +9498,11 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
                 target_modules=(), match_all_linear=True, dry_run=dry_run, found=found,
             )
 
-    # Not a no-op: the run looks healthy while the decoder trains alone.
     if train_vision and vision_lora_count == 0:
         if isinstance(target_modules, list) and len(target_modules) == 0:
             _raise_empty_target_modules()
         _raise_group_empty(
             vision_flag, "vision tower", vision_path, vision_module,
-            # Quoting a list they never passed sends them to fix the wrong thing.
             None if targets_defaulted else target_modules,
         )
     if train_projector and projector_lora_count == 0:
@@ -9529,9 +9525,7 @@ def _lora_walk_module(
     dry_run=False,
     found=None,
 ):
-    """LoRA for encoders and connectors, which lack the flat `.layers` structure mlx-lm's `linear_to_lora_layers` expects."""
     try:
-        # The specs selection reads, so the walk adapts all it is handed.
         specs = _mlx_lora_type_specs(include_convolutions=match_paths is not None)
     except ImportError:
         return 0
@@ -9562,7 +9556,6 @@ def _lora_walk_module(
         if spec is None:
             continue
         if dry_run:
-            # Building it would draw from the executing pass's RNG.
             replacements += 1
             if found is not None:
                 found.append((f"{attr_name}.{name}" if name else attr_name, child))
