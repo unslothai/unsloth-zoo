@@ -1093,7 +1093,7 @@ class _WarpedLogits(_Delegate):
         return self._warp(self._target(*args, **kwargs))
 
 
-# Model types verified per-row; True: prefill without pads, since one in Qwen3.5's linear-attention state stays.
+# Model types verified per-row; True: prefill without pads, since one stays in Qwen3.5's linear-attention state.
 _PREFILL_ALONE_BY_VERIFIED_TYPE = {"gemma4": False, "qwen3_5": True}
 
 
@@ -2105,8 +2105,7 @@ def _pads_reach_state(model) -> bool:
 
 
 def _without_pads(prompt_batch):
-    """mlx-lm's ``prompt_batch`` class, its rows run together unpadded: each leaves where its tokens end, then all rejoin."""
-
+    # Rows run together: each leaves where its tokens end, then all rejoin.
     class UnpaddedPrompts(prompt_batch):
         def prompt(self, tokens):
             import mlx.core as mx
@@ -2272,7 +2271,6 @@ class _TextBatchSession:
         return ids[-1:], ids[:-1], cache
 
     def prefix_counts(self, requests) -> dict:
-        """Rows per text prompt that several rows share, so worth prefilling once."""
         counts = {}
         for request in requests:
             if request.image is None:
