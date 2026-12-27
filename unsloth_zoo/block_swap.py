@@ -3928,9 +3928,7 @@ class BlockSwap:
 
     @_opaque
     def enter(self, idx, hidden_states = None):
-        """Make layer `idx` resident for code that bypasses the forward hooks (fast decode).
-
-        `hidden_states`: the caller runs the experts through their module, so routed ones are enough."""
+        """Make layer `idx` resident; with `hidden_states`, only the routed experts need to be."""
         if self._experts is not None and hidden_states is not None:
             if idx in self.pos:
                 self._experts.enter(self.pos[idx], hidden_states)

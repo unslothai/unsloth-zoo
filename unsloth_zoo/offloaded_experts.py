@@ -97,7 +97,6 @@ def _id_argument(module):
 
 
 def _spec(block, k):
-    """`k`: a weight's index in block.params, or a tuple of them, one per expert, that make up one stack."""
     if isinstance(k, tuple):
         shape, dtype, nbytes = _spec(block, k[0])
         return torch.Size((len(k), *shape)), dtype, len(k) * nbytes
@@ -125,12 +124,11 @@ def _rows_by_expert(p, spec, experts):
 
 
 def _expert_lists(m):
-    """Per projection, the weight of each expert, for a module that keeps every expert as layers of its own."""
     spec = m.__dict__.get("_unsloth_moe_spec")
-    if spec is not None:   # transformers 4 blocks with the grouped forward
+    if spec is not None:
         projs = [[getattr(x, name) for x in m.experts] for name in spec[:3]]
     elif isinstance(getattr(m, "gate_up_projs", None), torch.nn.ModuleList) and _id_argument(m) is not None:
-        projs = [m.gate_up_projs, m.down_projs]   # gpt-oss
+        projs = [m.gate_up_projs, m.down_projs]
     else:
         return []
     return [[getattr(p, "base_layer", p)._parameters.get("weight") for p in ps] for ps in projs]
@@ -149,7 +147,6 @@ def _listed_stacks(block):
 
 
 def expert_stacks(block):
-    """{experts module: [its stacks, each as _spec takes it]}"""
     out = {}
     for m, _, k in block.where:
         experts = getattr(m, "num_experts", None)
@@ -491,7 +488,7 @@ class OffloadedExperts:
         reads = []
         for source, card in zip(e.source, e.scratch):
             card = card.view(torch.uint8)
-            if isinstance(source, list):   # one weight per expert
+            if isinstance(source, list):
                 if isinstance(source[0], _DiskRows):
                     reads += [(source[x], card[x:x + 1], 0) for x in miss.tolist()]
                     continue

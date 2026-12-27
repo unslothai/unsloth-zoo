@@ -47,8 +47,6 @@ class Experts(torch.nn.Module):
 
 
 class _Loop(torch.nn.Module):
-    """A frozen linear under a LoRA-like wrapper."""
-
     def __init__(self, weight):
         super().__init__()
         self.base_layer = torch.nn.Linear(*weight.shape[::-1], bias = False).requires_grad_(False)
@@ -59,8 +57,6 @@ class _Loop(torch.nn.Module):
 
 
 class ListedExperts(torch.nn.Module):
-    """gpt-oss in 4 bits: every expert is a layer of its own, and only the routed ones are read."""
-
     def __init__(self, seed):
         super().__init__()
         whole = Experts(seed)
@@ -77,8 +73,6 @@ class ListedExperts(torch.nn.Module):
 
 
 class BlockExperts(ListedExperts):
-    """A transformers 4 block: it routes by itself, so it asks for the experts in the middle of its forward."""
-
     def __init__(self, seed):
         super().__init__(seed)
         self.experts = torch.nn.ModuleList(torch.nn.ModuleDict({"up": u, "down": d})
@@ -281,7 +275,7 @@ def test_a_decode_loop_that_runs_the_experts_module_keeps_the_cache(card):
         want = x
         for layer in layers:
             want = layer(want)
-        sw = _swap(layers[:3])   # the fourth layer stays on the card
+        sw = _swap(layers[:3])
         assert sw.lift_experts({_CARD: _room(sw, 3)}) == 3
         for _ in range(3):
             got = x
