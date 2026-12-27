@@ -170,7 +170,51 @@ def patch_combo_kernel_benchmark_for_deterministic():
 pass
 
 
+def patch_backward_strides_stay_symbolic():
+    """torch < 2.15 writes the first batch's strides of a saved tensor into a dynamic backward graph, so the
+    next length fails with "expected size 2==2, stride 1928==1936" (Gemma 3n AltUp, whose matmul is padded to 8)."""
+    if os.environ.get("UNSLOTH_SYMBOLIC_BACKWARD_STRIDES", "1") == "0": return False
+    import torch._inductor.output_code as output_code
+    import torch._inductor.utils as inductor_utils
+    from torch._guards import TracingContext
+    original = inductor_utils.set_tracing_context_output_strides
+    if getattr(original, "_unsloth_symbolic_strides", False): return True
+    if "fakify_first_call" not in original.__code__.co_names: return False
+
+    @functools.wraps(original)
+    def set_tracing_context_output_strides(*args, **kwargs):
+        context = TracingContext.try_get()
+        if context is None: return original(*args, **kwargs)
+        # This flag makes the original keep the symbols, as torch 2.15 always does.
+        before, context.fakify_first_call = context.fakify_first_call, True
+        try:
+            return original(*args, **kwargs)
+        finally:
+            context.fakify_first_call = before
+    set_tracing_context_output_strides._unsloth_symbolic_strides = True
+    inductor_utils.set_tracing_context_output_strides = set_tracing_context_output_strides
+    output_code.set_tracing_context_output_strides = set_tracing_context_output_strides
+    return True
+pass
+
+
+def _tag_inductor_cache(tag):
+    """The FX graph cache key does not see our patches, so tag it."""
+    try:
+        import torch.compiler.config as config
+    except Exception:
+        return
+    if not hasattr(config, "cache_key_tag"): return
+    tags = [t for t in config.cache_key_tag.split(",") if t]
+    if tag in tags: return
+    # Set on every thread: torch >= 2.12 config is per thread, so autograd's could load stale kernels.
+    from unsloth_zoo.torch_config import set_torch_config
+    set_torch_config(config, "cache_key_tag", ",".join(tags + [tag]))
+pass
+
+
 INDUCTOR_CORRECTNESS_CACHE_TAG = "unsloth/inductor-rand4x-off"
+INDUCTOR_STRIDES_CACHE_TAG = "unsloth/inductor-symbolic-strides"
 def apply_inductor_correctness_workarounds():
     active = []
     if _mix_order_reduction_is_buggy():
@@ -188,21 +232,18 @@ def apply_inductor_correctness_workarounds():
             from torch._inductor.codegen.triton import TritonOverrides
             if not getattr(TritonOverrides._can_use_4x_random, "_unsloth_rand4x_off", False):
                 TritonOverrides._can_use_4x_random = staticmethod(_never_use_4x_random)
-            # The FX graph cache key does not see this patch, so tag it.
-            try:
-                import torch.compiler.config as config
-            except Exception:
-                config = None
-            if config is not None and hasattr(config, "cache_key_tag"):
-                tags = [t for t in config.cache_key_tag.split(",") if t]
-                if INDUCTOR_CORRECTNESS_CACHE_TAG not in tags:
-                    # Set on every thread: torch >= 2.12 config is per thread, so autograd's could load cached rand4x kernels.
-                    from unsloth_zoo.torch_config import set_torch_config
-                    set_torch_config(config, "cache_key_tag", ",".join(tags + [INDUCTOR_CORRECTNESS_CACHE_TAG]))
+            _tag_inductor_cache(INDUCTOR_CORRECTNESS_CACHE_TAG)
             active.append("rand4x")
         except Exception as error:
             if UNSLOTH_ENABLE_LOGGING:
                 logger.warning(f"Unsloth: Could not disable Inductor rand4x dropout: {error}")
+    try:
+        if patch_backward_strides_stay_symbolic():
+            _tag_inductor_cache(INDUCTOR_STRIDES_CACHE_TAG)
+            active.append("symbolic_backward_strides")
+    except Exception as error:
+        if UNSLOTH_ENABLE_LOGGING:
+            logger.warning(f"Unsloth: Could not keep Inductor backward strides symbolic: {error}")
     if combo_kernels_supported():
         try:
             if patch_combo_kernel_benchmark_for_deterministic():
