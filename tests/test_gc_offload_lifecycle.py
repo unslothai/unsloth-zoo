@@ -870,3 +870,43 @@ def test_lazy_neg_and_conj_views_never_share(G, fake, view):
     first = offloader.pack(x)
     assert offloader.pack(other).host is not first.host
     assert torch.equal(offloader.unpack(offloader.pack(other)), other)
+
+
+@pytest.mark.parametrize("share", [True, False])
+def test_layer_major_keeps_only_its_saved_input(fake, monkeypatch, share):
+    import functools
+    from unsloth_zoo import block_swap_layer_major as lm
+
+    monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_SHARE", "1" if share else "0")
+    offloader = fake(stream_mode = False)
+
+    class Layer(_Block):
+        gradient_checkpointing = True
+        _gradient_checkpointing_func = functools.partial(ckpt.checkpoint, use_reentrant = False)
+
+        def forward(self, hidden_states):
+            # An independent tensor of the same shape still needs to be offloaded.
+            other = hidden_states.sin()
+            with offloader.hooks():
+                return self._gradient_checkpointing_func(
+                    lambda x, y: _Block.forward(self, x + y), hidden_states, other
+                )
+
+    layers = torch.nn.Sequential(Layer(8), Layer(8))
+    inputs = [_input("cpu", 1, n, 8) for n in (3, 5)]
+
+    def step(x):
+        loss = layers(x).square().mean()
+        loss.backward()
+        return loss.detach()
+
+    expected = [step(x) for x in inputs]
+    grads = _grads(layers, *inputs)
+    assert offloader.stats["offloaded"] == 8
+    offloader = fake(stream_mode = False)
+    got, reason = lm.run_layer_major(layers, [functools.partial(step, x) for x in inputs], model = layers)
+    assert reason is None
+    _assert_same(got, expected)
+    _assert_same(_grads(layers, *inputs), grads)
+    assert offloader.stats["offloaded"] == offloader.stats["restored"] == (4 if share else 8)
+    assert offloader.stats.get("kept_window", 0) == (4 if share else 0)

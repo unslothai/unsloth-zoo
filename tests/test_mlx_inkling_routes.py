@@ -1,0 +1,48 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+import pytest
+
+mx = pytest.importorskip("mlx.core")
+
+
+@pytest.mark.parametrize("k,width", [(4, 32), (2, 2)])
+def test_combine_checks_each_metal_address_space(monkeypatch, k, width):
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip(reason = "Requires native MLX array and quantization operations")
+    from unsloth_zoo.mlx import inference as fusion
+
+    def stock(y, w):
+        return (y * w[..., None]).sum(axis = -2)
+
+    def kernel(inputs, **kwargs):
+        y, w = inputs
+        return [stock(y, w) + (w.shape[1] == 1)]
+
+    monkeypatch.setattr(fusion, "_COMBINE_ROUTES_LAUNCHES", {})
+    monkeypatch.setattr(fusion, "_COMBINE_ROUTES_VERDICTS", {})
+    monkeypatch.setattr(fusion, "_combine_routes_kernel", lambda: kernel)
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    for rows in (2, 1, 2):
+        y = mx.ones((1, rows, k, width))
+        w = mx.ones((1, rows, k))
+        for _ in range(3):
+            result = fusion._combine_routes_fused(stock, y, w)
+            if result is not None:
+                assert mx.array_equal(result, stock(y, w)).item()
+        assert (result is None) == (rows == 1)

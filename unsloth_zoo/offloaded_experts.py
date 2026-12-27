@@ -138,7 +138,7 @@ def _expert_lists(m):
 
 def _listed_stacks(block):
     out = {}
-    for m in block.layer.modules():
+    for m in block.modules:
         stacks = [tuple(block.index.get(id(w), -1) for w in ws) for ws in _expert_lists(m)]
         if not stacks or any(-1 in ks or len(set(ks)) != m.num_experts or len({block.sig[k][:2] for k in ks}) != 1
                              or _spec(block, ks)[2] < _MIN_STACK_BYTES or any(k in block.wrapped for k in ks)
