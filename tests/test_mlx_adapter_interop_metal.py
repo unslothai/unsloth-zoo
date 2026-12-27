@@ -82,6 +82,53 @@ def test_transformers_checkpoint_keeps_its_rotations(tmp_path, monkeypatch, scal
         np.testing.assert_allclose(np.array(ours(mx.array(ids.numpy()))), expected, atol=1e-4)
 
 
+@pytest.mark.parametrize("family", ["gemma3", "mistral3"])
+def test_vision_checkpoint_keeps_its_rotations(tmp_path, monkeypatch, family):
+    """The same keys one level down, in text_config: through mlx-vlm, and through mlx-lm as a teacher."""
+    vlm_utils = pytest.importorskip("mlx_vlm.utils")
+    from unsloth_zoo.mlx import loader
+    from unsloth_zoo.mlx.distill import load_teacher
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda *args, **kwargs: None)
+    text = dict(vocab_size=VOCAB, hidden_size=HIDDEN, intermediate_size=128, num_hidden_layers=6, num_attention_heads=4,
+                num_key_value_heads=2, head_dim=16, max_position_embeddings=128)
+    vision = dict(hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2, patch_size=14)
+    default = {"rope_type": "default"}
+    if family == "gemma3":
+        text["rope_parameters"] = {
+            "full_attention": {**default, "rope_theta": 432100.0}, "sliding_attention": {**default, "rope_theta": 23000.0},
+        }
+        config = transformers.Gemma3Config(
+            text_config=text, vision_config={**vision, "image_size": 224}, image_token_index=255, vocab_size=VOCAB,
+        )
+    else:
+        text.update(model_type="mistral", rope_parameters={**default, "rope_theta": 432100.0})
+        config = transformers.Mistral3Config(
+            text_config=text, vision_config={**vision, "model_type": "pixtral", "image_size": 28}, image_token_index=255,
+            tie_word_embeddings=False,
+        )
+    torch.manual_seed(0)
+    model = transformers.AutoModelForImageTextToText.from_config(config, dtype=torch.float32).eval()
+    model.save_pretrained(tmp_path)
+    ids = torch.randint(0, 250, (1, 100))
+    with torch.no_grad():
+        expected = model(input_ids=ids, attention_mask=torch.ones_like(ids)).logits.numpy()
+
+    class Loaded(Exception):
+        pass
+
+    def load(path, *args, **kwargs):
+        raise Loaded(vlm_utils.load_model(Path(path), strict=False))
+
+    monkeypatch.setattr(loader, "_load_mlx_vlm_with_extra_weight_filter", load)
+    with pytest.raises(Loaded) as loaded:
+        loader.FastMLXModel.from_pretrained(str(tmp_path), load_in_4bit=False)
+    ids = mx.array(ids.numpy())
+    student = loaded.value.args[0](ids, pixel_values=None, mask=None).logits
+    teacher, _ = load_teacher(str(tmp_path))
+    for ours in (student, teacher(ids)):
+        np.testing.assert_allclose(np.array(ours), expected, atol=1e-4)
+
+
 def _make_peft_adapter(base_dir, out, dtype=torch.float32,
                        save_embedding_layers=False, mutate=None, **lora_kwargs):
     model = transformers.LlamaForCausalLM.from_pretrained(base_dir, dtype=dtype)

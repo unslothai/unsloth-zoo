@@ -194,6 +194,14 @@ def test_backfill_reads_the_rope_settings_model_args_default(monkeypatch, tmp_pa
     assert _backfill(tmp_path, {
         "model_type": "hunyuan_v1_dense", "rope_parameters": {"rope_theta": 10000.0, **dynamic, "alpha": 1000.0},
     }) == {"rope_theta": 10000.0, "rope_scaling": {**dynamic, "alpha": 1000.0, "type": "dynamic"}}
+    _stub_model_args(monkeypatch, "rotary_emb_base", "rotary_pct")
+    assert _backfill(tmp_path, {"model_type": "gpt_neox", "rope_parameters": {
+        "rope_theta": 10000.0, "rope_type": "default", "partial_rotary_factor": 0.25,
+    }}) == {"rotary_emb_base": 10000.0, "rotary_pct": 0.25}
+    _stub_model_args(monkeypatch, rope_theta=1e6, rope_scaling=None, rope_parameters=None)
+    assert _backfill(tmp_path, llama) == {}
+    _stub_model_args(monkeypatch, rope_theta=None, rope_scaling=None, rope_parameters=None)
+    assert _backfill(tmp_path, llama) == {"rope_theta": 500000.0}
     _stub_model_args(monkeypatch, "rope_scaling", partial_rotary_factor=0.5)
     assert _backfill(tmp_path, {"model_type": "exaone4", "rope_parameters": {
         "rope_theta": 1000000.0, "rope_type": "default", "partial_rotary_factor": 0.25,
