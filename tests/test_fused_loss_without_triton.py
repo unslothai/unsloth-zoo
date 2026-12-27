@@ -42,13 +42,13 @@ assert not fused_linear._HAS_TRITON
 torch.manual_seed(0)
 hidden, head = torch.randn(1, 40, 32), torch.randn(500, 32)
 labels = torch.randint(0, 500, (1, 40)); labels[0, :7] = -100
-a, b = hidden.clone().requires_grad_(True), hidden.clone().requires_grad_(True)
+a, b = hidden.clone().requires_grad_(True), hidden.double().requires_grad_(True)
 loss = unsloth_fused_ce_loss(None, a, head, None, labels, logit_softcapping = 30.0)
-z = 30.0 * torch.tanh((b @ head.T) / 30.0)
+z = 30.0 * torch.tanh((b @ head.double().T) / 30.0)
 want = F.cross_entropy(z[0, :-1], labels[0, 1:], ignore_index = -100)
 loss.backward(); want.backward()
-assert torch.allclose(loss, want, atol = 1e-5), (loss, want)
-assert torch.allclose(a.grad, b.grad, atol = 1e-5)
+torch.testing.assert_close(loss.double(), want, rtol = 1e-5, atol = 1e-5)
+torch.testing.assert_close(a.grad.double(), b.grad, rtol = 1e-5, atol = 1e-5)
 print("LOSS OK")
 """
 
