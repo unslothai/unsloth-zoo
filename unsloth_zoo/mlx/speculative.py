@@ -1653,7 +1653,6 @@ class SizedTreeBudget:
     # A round costs about two plain steps.
     MIN_ROUND_TOKENS = 2.0
     pinned = 0
-    # A one-pass block of more than `_NARROW_TREE_ROWS` rows over the fastest narrower round, as warm-up timed them.
     wide_price: float | None = None
 
     def __init__(self, tree_work: dict[int, float], *, frontier: bool = False, settle_each_reply: bool = False,
@@ -2866,7 +2865,6 @@ class SpeculativeEngine:
             raise
 
     def _one_pass(self, batch: int, width: int) -> bool:
-        """Whether a block of `width` rows a request runs in one pass, not in mlx-vlm's pieces of 8."""
         if width <= _NARROW_TREE_ROWS or batch * width > _BATCH_PASS_ROWS:
             return False
         from .inference import _fast_verify_decision, attention_tree_fits, split_tree_widths

@@ -3003,12 +3003,12 @@ def test_attention_tree_prices_a_wide_copy_without_wide_trees(monkeypatch, serve
     monkeypatch.setattr(I, "split_tree_widths", lambda lm, cache, widths: tuple(n for n in widths if n <= served))
     state.remaining, state.stats.copy, budget.wide_price = 64, _Ema(0.99), price
     for _ in range(budget.RATE_ROUNDS):
-        budget.observe(8, set(range(1, 8)), 0.070)   # 8 tokens a tree: two passes for a copy's 15 do not pay
+        budget.observe(8, set(range(1, 8)), 0.070)
         budget.observe_copyable(8, 7)
     budget._emitted.value = budget._copyable[0].value = 7.0
     state.copy_available = 15
     assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", copied),)
-    if copied > 7:   # what these widths took replaces the warm-up's price
+    if copied > 7:
         engine.controller.verify_cost[1] = {n: _Ema(0.210, 2) for n in range(9, 17)}
         assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", 7),)
 
@@ -3017,14 +3017,14 @@ def test_attention_tree_prices_a_wide_copy_over_the_fastest_narrow_round(monkeyp
     budget = SizedTreeBudget({3: 0.040, 5: 0.065, 8: 0.085}, frontier=True, compare_chain=True)
     engine = _attention_steps(SimpleNamespace(tree_budget=budget))
     monkeypatch.setattr(engine, "_one_pass", lambda *_: True)
-    state, budget.wide_price = engine._rows[0].state, 2.5   # 100 ms, not 2.5 of the 8-row round
+    state, budget.wide_price = engine._rows[0].state, 2.5
     state.remaining, state.stats.copy, state.copy_available = 64, _Ema(0.99), 15
     for _ in range(budget.RATE_ROUNDS):
         for rows, seconds in budget.prior_work.items():
             budget.observe(rows, {1}, seconds)
         budget.observe_copyable(8, 1)
     assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", 15),)
-    budget.wide_price = 5.0   # 200 ms, over twice the 8-row round's 85
+    budget.wide_price = 5.0
     assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", 7),)
 
 
@@ -3152,7 +3152,7 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
         assert tried[0] == pytest.approx({**narrow[0], 16: 1.12}) and tried[1] == tried[0] and tried[2:4] == (0.05, S.TreeCalibration(15).alpha.tolist())
     else:
         assert tried[:4] == narrow[:4] and narrow[3] == S.TreeCalibration(7).alpha.tolist()
-        timed = [cost for cost in trial[1:] if isinstance(cost, float)]   # refused as a tree, it still prices a copy
+        timed = [cost for cost in trial[1:] if isinstance(cost, float)]
         assert prices == [None, pytest.approx(min(timed)) if timed else None]
 
 

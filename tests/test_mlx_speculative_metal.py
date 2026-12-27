@@ -4214,7 +4214,6 @@ def test_glimmer_round_attends_each_requests_own_keys(dtype, lengths, pieces, ro
         seen.clear()
 
 
-# 260 keys are past the split kernel's cutoff for more than 8 rows, 23 below it.
 @pytest.mark.parametrize("dtype, prompt, width, passes, split", [
     (mx.bfloat16, 260, 16, [16], [16]), (mx.float16, 260, 11, [11], [11]), (mx.bfloat16, 23, 16, [16], []),
     (mx.bfloat16, 260, 18, [8, 8, 2], []), (mx.float32, 260, 11, [8, 3], []),
@@ -4227,10 +4226,9 @@ def test_glimmer_round_of_one_request_reads_a_wide_block_in_one_pass(dtype, prom
         pytest.skip(reason="Needs the split kernel at 16 rows")
     lm, seen = _glimmer_round_model(monkeypatch, dtype, heads = (32, 2, 128)), []
     engine = S.SpeculativeEngine(lm, _rounds_only())
-    engine.add(row := _glimmer_round_row(lm, 0, prompt))   # past the 16-row window
+    engine.add(row := _glimmer_round_row(lm, 0, prompt))
     history, call, launched, kernel = list(row.prompt), type(lm).__call__, [], inference.attention.split_verify_attention
     monkeypatch.setattr(inference.attention, "split_verify_attention", lambda q, *args, **kwargs: launched.append(q.shape[2]) or kernel(q, *args, **kwargs))
-    # What loading a model installs.
     monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", inference.attention.fused_sdpa_over(mx.fast.scaled_dot_product_attention))
     monkeypatch.setattr(type(lm), "__call__", lambda self, ids, *args, **kwargs: seen.append(ids.shape[1]) or call(self, ids, *args, **kwargs))
     for keep in (3, width):
