@@ -174,12 +174,15 @@ def patch_datasets_map_batched_tokenize():
         from datasets import Dataset
     except Exception:
         return
+    from unsloth_zoo.dataset_num_proc import workers_that_pay
     original = Dataset.map
     if getattr(original, "_unsloth_batched_tokenize", False):
         return
 
     @functools.wraps(original)
     def map(self, function = None, *args, **kwargs):
+        if kwargs.get("num_proc") is not None:
+            kwargs["num_proc"] = workers_that_pay(kwargs["num_proc"], self)
         together = None if args else _batched_form(function, kwargs)
         if together is None or self.format["type"] is not None or _has_media(self):
             return original(self, function, *args, **kwargs)

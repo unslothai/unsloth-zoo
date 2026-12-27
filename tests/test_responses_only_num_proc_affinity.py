@@ -55,8 +55,8 @@ def _requested_num_proc(monkeypatch, *, cpus, host_gb, cgroup_free_gb = None):
 
     monkeypatch.setattr(Dataset, "map", _spy)
     trainer = types.SimpleNamespace(
-        # Over the 5,000-row small-split guard, so the auto count is what reaches map().
-        train_dataset = Dataset.from_dict({"input_ids": [list(ROW)] * 5_001}),
+        # Enough rows for workers, so the auto count is what reaches map().
+        train_dataset = Dataset.from_dict({"input_ids": [list(ROW)] * 20_000}),
         eval_dataset = None,
         args = types.SimpleNamespace(packing = False),
     )

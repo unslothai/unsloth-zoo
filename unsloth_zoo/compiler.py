@@ -4876,6 +4876,19 @@ def lora_plain_module(module):
         or state["_backward_pre_hooks"]
     )
 
+def lora_first_decode(x, base):
+    # One token of generation, on the terms of Core's own decode (UNSLOTH_DECODE_LORA_FIRST).
+    utils = sys.modules.get("unsloth.kernels.utils")
+    if (
+        type(base) is torch_nn_Linear
+        and not hasattr(base, "_unsloth_lora_add")
+        and not torch.is_grad_enabled()
+        and getattr(utils, "_DECODE_LORA_FIRST", False)
+        and hasattr(utils, "_add_product")
+    ):
+        return utils
+    return None
+
 def lora_first_forward(self, x, args, kwargs):
     # base_layer(x) + LoRA with one rounding: the LoRA term is written first and the base GEMM adds itself onto it.
     # The other order rounds the base output to bfloat16 first, so a LoRA term under half a step of it is lost.
@@ -4888,7 +4901,6 @@ def lora_first_forward(self, x, args, kwargs):
     if (
         adapter in getattr(self, "lora_variant", {})
         or x.dim() < 2
-        or not (self.training or x.shape[-2] > 1)
         or torch_lora_ktail_devices
         or torch_lora_ktail_force
         or not lora_first_wanted()
@@ -4897,6 +4909,11 @@ def lora_first_forward(self, x, args, kwargs):
         or not lora_plain_module(base)
     ):
         return None
+    decode = None
+    if not (self.training or x.shape[-2] > 1):
+        decode = lora_first_decode(x, base)
+        if decode is None:
+            return None
     if torch.is_autocast_enabled(x.device.type):
         dtype = torch.get_autocast_dtype(x.device.type)
     else:
@@ -4924,14 +4941,24 @@ def lora_first_forward(self, x, args, kwargs):
             or type(W.data) is not torch.Tensor
         ):
             return None
-    xA = self.lora_dropout[adapter](x).to(dtype) @ lora_A.weight.to(dtype).t()
+    A, B = lora_A.weight, lora_B.weight
+    if decode is not None and not compiling:
+        A, B = decode._fast_lora_weights(A, B, dtype)  # cast once per update, not once per token
+    xA = self.lora_dropout[adapter](x).to(dtype) @ A.to(dtype).t()
     xA = xA.reshape(-1, xA.shape[-1])
-    Bt = lora_B.weight.to(dtype).t()
+    Bt = B.to(dtype).t()
     scaling = self.scaling[adapter]
     bias = base.bias
     if lora_B.bias is not None:
         lora_bias = scaling * lora_B.bias.to(dtype)
         bias = lora_bias if bias is None else bias.to(dtype) + lora_bias
+    if decode is not None and bias is None and not compiling:
+        # The scale goes into the last product, as in Core's decode: the LoRA needs no buffer filled with zeros.
+        delta = xA @ Bt
+        if x2.shape[0] < 8:
+            return decode._add_product(delta.addmm_, x2, W.t(), scaling).view(*x.shape[:-1], -1)
+        # Core's product costs 8% more time per token from 8 rows on (RTX 3090) and keeps no more of the LoRA there.
+        return delta.addmm_(x2, W.t(), beta = scaling).view(*x.shape[:-1], -1)
     if bias is None:
         delta = torch_addmm(xA.new_zeros(1), xA, Bt, alpha = scaling, beta = 0)
     else:

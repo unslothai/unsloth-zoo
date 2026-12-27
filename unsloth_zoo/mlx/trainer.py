@@ -993,6 +993,33 @@ class _BiasCorrectedAdamax(optim.Adamax):
         return parameter - clr * m / (v + self.eps)
 
 
+class _PerExpertMuon(optim.Muon):
+    """mx.optim.Muon flattens stacked MoE experts to one row each: step every expert as its own matrix, as CUDA does."""
+
+    def apply_gradients(self, gradients, parameters):
+        # update() passes the model. Its switch layers and their LoRA wrappers declare num_experts.
+        self._expert_ids = {
+            id(value) for module in parameters.modules() if hasattr(module, "num_experts") for value in module.values()
+        }
+        return super().apply_gradients(gradients, parameters)
+
+    def apply_single(self, gradient, parameter, state):
+        step = super().apply_single
+
+        def one_matrix(gradient, parameter, v):
+            state = {"v": v}
+            return step(gradient, parameter, state), state["v"]
+
+        # In float16 the norm of a small gradient underflows to 0, and the step divides by it.
+        arrays = (gradient, parameter, state["v"])
+        if gradient.dtype == mx.float16:
+            arrays = tuple(array.astype(mx.float32) for array in arrays)
+        experts = gradient.ndim == 3 and id(parameter) in self._expert_ids
+        updated, v = (mx.vmap(one_matrix) if experts else one_matrix)(*arrays)
+        state["v"] = v.astype(state["v"].dtype)
+        return updated.astype(parameter.dtype)
+
+
 _part_is_norm = _mlx_norm_path_part_is_norm
 _iter_norm_output_cast_classes = iter_mlx_norm_output_cast_classes
 _set_norm_output_cast_to_input_dtype = set_mlx_norm_output_cast_to_input_dtype
@@ -3062,6 +3089,16 @@ class MLXTrainer:
             return [int(item) for item in gathered.tolist()]
         return [float(item) for item in gathered.tolist()]
 
+    def _distributed_rng_keys(self):
+        words = _mlx_rng_key() or (-1, -1)
+        return list(zip(*(self._distributed_rank_vector(word, as_int=True) for word in words)))
+
+    def _restore_rng_key(self, keys):
+        """Without it a resumed run repeats step 1's dropout masks and NEFTune noise."""
+        key = keys[self.distributed_rank % len(keys)] if keys else None
+        if key and min(key) >= 0:
+            _restore_mlx_rng_key(key)
+
     def _distributed_rank_history(self, values, *, as_int=False):
         world = self._ensure_distributed()
         values = list(values or [])
@@ -4242,7 +4279,7 @@ class MLXTrainer:
             optimizer = optim.SGD(learning_rate=initial_lr, weight_decay=0.0)
         elif opt_name == "muon":
             self._manual_weight_decay = float(wd or 0.0)
-            optimizer = optim.Muon(learning_rate=initial_lr, weight_decay=0.0)
+            optimizer = _PerExpertMuon(learning_rate=initial_lr, weight_decay=0.0)
         elif opt_name == "lion":
             self._manual_weight_decay = float(wd or 0.0)
             # Unset betas keep MLX's Lion default (0.9, 0.99).
@@ -7560,6 +7597,7 @@ class MLXTrainer:
                 mx.eval(_ckpt_losses, _ckpt_tokens)
                 ckpt_loss_sum += float(_ckpt_losses.item())
                 ckpt_loss_total += int(_ckpt_tokens.item())
+            rng_keys = self._distributed_rng_keys()
             checkpoint_error = None
             checkpoint_written = False
             # The on_save guard below reads this on every rank, but only rank 0 assigns it.
@@ -7594,6 +7632,11 @@ class MLXTrainer:
                                         {"loss_scale": _loss_scaler.state_dict()}
                                         if _loss_scaler is not None else {}
                                     ),
+                                    **(
+                                        {"no_positive_resampling": npr}
+                                        if isinstance(batches, GRPOBatchPlan) and (npr := batches.npr_state()) is not None
+                                        else {}
+                                    ),
                                     # Keeps a token-budget stopping callback from restarting at 0 on resume.
                                     "num_input_tokens_seen": int(
                                         self.state.num_input_tokens_seen
@@ -7610,6 +7653,7 @@ class MLXTrainer:
                                     "stateful_callbacks":
                                         self._export_callback_states(),
                                     "log_history": list(self.state.log_history),
+                                    "mlx_rng_keys": rng_keys,
                                     "preference_reference": getattr(
                                         self, "_preference_reference_provenance", None,
                                     ),
@@ -7709,6 +7753,8 @@ class MLXTrainer:
                 )
             elif fast_forward_error is not None:
                 raise fast_forward_error
+
+        self._restore_rng_key(ts.get("mlx_rng_keys"))
 
         def _run_ddp_local_step(batch_data, prev_state, do_update):
             """Run local DDP work, then synchronize failures before collectives."""
@@ -9413,7 +9459,7 @@ class MLXGRPOTrainer(MLXTrainer):
     def _grpo_vllm_params(self, plan):
         if not getattr(self, "_grpo_vllm", False):
             return None
-        return vllm_rollout_params(grpo_sampling(self.args), plan.eos_id, self.args.vllm_sampling_params)
+        return vllm_rollout_params(grpo_sampling(self.args), plan.stop_ids_for(self.model), self.args.vllm_sampling_params)
 
     def _syncs_reference(self, args):
         adapted = next(iter_mlx_lora_modules(self.model), None) is not None
@@ -9461,8 +9507,10 @@ class MLXGRPOTrainer(MLXTrainer):
         resume = getattr(self, "_resume_from_checkpoint", None)
         if resume:
             _require_complete_resume_checkpoint(resume)
+            saved = load_trainer_state(resume)
+            plan.load_npr_state(saved.get("no_positive_resampling"))
             plan.start_at(_mlx_resume_microstep(
-                int(load_trainer_state(resume).get("global_step", 0)),
+                int(saved.get("global_step", 0)),
                 _mlx_epoch_microbatches(
                     args, plan, includes_epochs=self._prepared_batches_include_epochs,
                 ),
