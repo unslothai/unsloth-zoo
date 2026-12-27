@@ -197,9 +197,10 @@ if _HAS_TRITON:
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M rows / N cols / K reduction
         SPLIT: tl.constexpr, GROUPED: tl.constexpr, HAS_BIAS: tl.constexpr, ASM: tl.constexpr,  # even/odd nibble split / routed rows / bias / decode mode 0-2
         HAS_ADD: tl.constexpr,  # add_ptr (out's shape) joins the product before it is rounded
+        N_FIRST: tl.constexpr = False,  # grid is (columns, rows): x and W[e] stay in the L2 cache
     ):
-        pid_m = tl.program_id(0)
-        pid_n = tl.program_id(1)
+        pid_m = tl.program_id(1 if N_FIRST else 0)
+        pid_n = tl.program_id(0 if N_FIRST else 1)
         if GROUPED:
             e_offs = tl.arange(0, E_POW2)
             counts = tl.load(counts_ptr + e_offs, mask = e_offs < E, other = 0)
@@ -453,9 +454,10 @@ if _HAS_TRITON:
         FMT: tl.constexpr, MULTIPLY: tl.constexpr,  # 0 NVFP4, 1 MXFP8 / NVFP4 global multiplies (else divides)
         HALF_DECODE: tl.constexpr,  # NVFP4 codes through fp16 bits
         HAS_ADD: tl.constexpr,  # add_ptr (out's shape) joins the product before it is rounded
+        N_FIRST: tl.constexpr = False,  # grid is (columns, rows): x and W[e] stay in the L2 cache
     ):
-        pid_m = tl.program_id(0)
-        pid_n = tl.program_id(1)
+        pid_m = tl.program_id(1 if N_FIRST else 0)
+        pid_n = tl.program_id(0 if N_FIRST else 1)
         e_offs = tl.arange(0, E_POW2)
         counts = tl.load(counts_ptr + e_offs, mask = e_offs < E, other = 0)
         tiles = (counts + BLOCK_M - 1) // BLOCK_M
@@ -662,12 +664,18 @@ def _launch_gemv(x, blocks, scales, counts, out, launcher, addend = None):
 
 
 def _rocm_config(device, fmt, M, E, transpose_b):
-    """The measured tile of a Radeon RX 9000 as (BLOCK_M, BLOCK_N, BLOCK_K, warps, stages, split), else None."""
+    """The measured tile of a Radeon RX 9000 as ((BLOCK_M, BLOCK_N, BLOCK_K, warps, stages, split), columns first), else (None, False)."""
     tile = rocm_expert_tile(device.index or 0, fmt, M / max(E, 1), transpose_b)
     if tile is None:
-        return None
-    rows, packed_rows, values, warps, split = tile
-    return (rows, *((packed_rows, values) if transpose_b else (values, packed_rows)), warps, 3, bool(split))
+        return None, False
+    rows, packed_rows, values, warps, split, columns_first = tile
+    return (rows, *((packed_rows, values) if transpose_b else (values, packed_rows)), warps, 3, bool(split)), bool(columns_first)
+
+
+def _ordered(grid, columns_first):
+    """(grid, kernel options): with columns first, all columns of one row tile follow each other.
+    RDNA4 counts work groups of the second dimension in 16 bits."""
+    return (grid[::-1], {"N_FIRST": True}) if columns_first and grid[0] < 1 << 16 else (grid, {})
 
 
 def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias = None, addend = None):
@@ -677,8 +685,9 @@ def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias 
     grouped = counts is not None
     if config is None and grouped and bias is None and _gemv_rows(M, E, transpose_b):
         return _launch_gemv(x, blocks, scales, counts, out, launcher, addend)
+    columns_first = False
     if config is None and grouped:
-        config = _rocm_config(x.device, "mxfp4", M, E, transpose_b)
+        config, columns_first = _rocm_config(x.device, "mxfp4", M, E, transpose_b)
     if config is None:
         asm, big = _asm_ok(x.device), _big_tiles(x.device)
         config = (
@@ -691,7 +700,7 @@ def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias 
     if split and transpose_b:
         x = _split_permute(x, BK)
     # Plain ints: triton.cdiv / next_power_of_2 cost microseconds per call on the decode path.
-    grid = (-(-M // BM) + (torch.sym_min(E, M) if grouped else 0), -(-N // BN))
+    grid, order = _ordered((-(-M // BM) + (torch.sym_min(E, M) if grouped else 0), -(-N // BN)), columns_first)
     launcher(_mxfp4_grouped_mm_kernel)[grid](
         x, blocks, scales, out, x if counts is None else counts, x if bias is None else bias,
         x if addend is None else addend,
@@ -699,7 +708,7 @@ def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias 
         x.stride(0), out.stride(0), 0 if addend is None else addend.stride(0),
         TRANS_B = transpose_b, E_POW2 = 1 << (E - 1).bit_length(),
         BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, SPLIT = split,
-        GROUPED = grouped, HAS_BIAS = bias is not None, ASM = asm, HAS_ADD = addend is not None,
+        GROUPED = grouped, HAS_BIAS = bias is not None, ASM = asm, HAS_ADD = addend is not None, **order,
         num_warps = warps, num_stages = stages,
         enable_fp_fusion = True,
     )
@@ -1192,8 +1201,11 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
         parts = g.shape[1]
     else:
         g, parts = x, 1
-    BM, BN, BK, warps, stages = (config or _rocm_config(x.device, fmt, M, E, transpose_b) or _pick_packed_config(M, E, transpose_b))[:5]
-    grid = (-(-M // BM) + min(E, M), -(-N // BN))
+    columns_first = False
+    if config is None:
+        config, columns_first = _rocm_config(x.device, fmt, M, E, transpose_b)
+    BM, BN, BK, warps, stages = (config or _pick_packed_config(M, E, transpose_b))[:5]
+    grid, order = _ordered((-(-M // BM) + min(E, M), -(-N // BN)), columns_first)
     half = f == 0 and _half_decode_pays(x.device, transpose_b, BM, NR, KC)
     with torch.cuda.device(x.device):
         _packed_grouped_mm_kernel[grid](
@@ -1203,7 +1215,7 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
             x.stride(0), out.stride(0), 0 if addend is None else addend.stride(0),
             TRANS_B = bool(transpose_b), E_POW2 = 1 << (E - 1).bit_length(),
             BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, FMT = f, MULTIPLY = bool(multiply), HALF_DECODE = half,
-            HAS_ADD = addend is not None,
+            HAS_ADD = addend is not None, **order,
             num_warps = warps, num_stages = stages,
             enable_fp_fusion = True,
         )

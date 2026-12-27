@@ -40,7 +40,7 @@ def test_measured_cards_have_tiles(card, arch):
         for rows in ROWS:
             assert ops._grouped_tile(GPU, T.MXFP4, rows, trans_b) is not None
             assert ops._grouped_tile(GPU, T.Q4_K, rows, trans_b) is not None
-            assert MX._rocm_config(GPU, "mxfp4", rows * 8, 8, trans_b) is not None
+            assert MX._rocm_config(GPU, "mxfp4", rows * 8, 8, trans_b)[0] is not None
 
 
 @pytest.mark.parametrize("arch,rocm", [("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
@@ -49,7 +49,7 @@ def test_other_cards_keep_the_general_rule(card, arch, rocm):
     for trans_b in (FORWARD, BACKWARD):
         for rows in ROWS:
             assert all(ops._grouped_tile(GPU, t, rows, trans_b) is None for t in GGML_BLOCK)
-            assert all(MX._rocm_config(GPU, fmt, rows * 8, 8, trans_b) is None for fmt in ("mxfp4", "nvfp4", "mxfp8"))
+            assert all(MX._rocm_config(GPU, fmt, rows * 8, 8, trans_b) == (None, False) for fmt in ("mxfp4", "nvfp4", "mxfp8"))
 
 
 @pytest.mark.parametrize("name,gguf_only", [("UNSLOTH_ROCM_EXPERT_TILES", False), ("UNSLOTH_GGUF_GROUPED_TILES", True)])
@@ -57,15 +57,15 @@ def test_switch_brings_the_general_rule_back(card, monkeypatch, name, gguf_only)
     monkeypatch.setenv(name, "0")
     card("gfx1201")
     assert ops._grouped_tile(GPU, T.MXFP4, 48, FORWARD) is None
-    assert (MX._rocm_config(GPU, "mxfp4", 400, 8, FORWARD) is None) is not gguf_only
+    assert (MX._rocm_config(GPU, "mxfp4", 400, 8, FORWARD)[0] is None) is not gguf_only
 
 
 def test_table_is_well_formed():
     for (fmt, _), entries in RT._TILES.items():
         seen = {}
-        for over, most, (rows, packed_rows, values, warps, unpacker), *types in entries:
+        for over, most, (rows, packed_rows, values, warps, unpacker, columns_first), *types in entries:
             assert 0 <= over < most
-            assert rows in (16, 32, 64, 128, 256) and packed_rows in (16, 32, 64, 128) and warps in (4, 8) and unpacker in (0, 1, 2)
+            assert rows in (16, 32, 64, 128, 256) and packed_rows in (16, 32, 64, 128) and warps in (4, 8) and unpacker in (0, 1, 2) and columns_first in (0, 1)
             assert (fmt == "gguf") == bool(types)
             assert fmt == "gguf" or packed_rows % 32 == 0 and values % 32 == 0
             for t in types[0] if types else (fmt,):
@@ -80,7 +80,7 @@ class _Kernel:
 
     def __getitem__(self, grid):
         def launch(*args, **config):
-            self.calls.append(config)
+            self.calls.append({**config, "grid": grid})
             if config["BLOCK_M"] > self.fits:
                 raise type("OutOfResources", (RuntimeError,), {})("out of resource: shared memory")
         return launch
@@ -104,13 +104,16 @@ def _gguf_launch(monkeypatch, ggml_type, rows, trans_b, fits = 999):
 @pytest.mark.parametrize("ggml_type", [T.Q4_K, T.Q5_K, T.MXFP4, T.IQ2_XXS])
 def test_launch_takes_the_tile_and_its_unpacker(card, monkeypatch, ggml_type, trans_b):
     card("gfx1201")
-    rows, packed_rows, values, warps, unpacker = ops._grouped_tile(GPU, ggml_type, 48, trans_b)
+    rows, packed_rows, values, warps, unpacker, columns_first = ops._grouped_tile(GPU, ggml_type, 48, trans_b)
     call, = _gguf_launch(monkeypatch, ggml_type, 48, trans_b)
     sides = ("BLOCK_N", "BLOCK_K") if trans_b else ("BLOCK_K", "BLOCK_N")
     assert (call["BLOCK_M"], call[sides[0]], call[sides[1]], call["num_warps"]) == (rows, packed_rows, values, warps)
     pairs = ggml_type in (T.Q4_K, T.Q5_K)
     assert call["PAIR_Q4_K"] is (pairs and bool(unpacker))
     assert call["IQ_GROUPS"] == (0 if pairs else unpacker)
+    grid = (-(-4 * 48 // rows) + 4, -(-(64 if trans_b else 256) // call["BLOCK_N"]))
+    assert call["grid"] == (grid[::-1] if columns_first else grid)
+    assert call.get("N_FIRST", False) is bool(columns_first)
 
 
 def test_tile_that_does_not_fit_gives_the_general_rule(card, monkeypatch):
@@ -123,6 +126,12 @@ def test_tile_that_does_not_fit_gives_the_general_rule(card, monkeypatch):
 @pytest.mark.parametrize("trans_b", [FORWARD, BACKWARD])
 def test_mxfp4_config_puts_the_packed_side_right(card, trans_b):
     card("gfx1201")
-    rows, packed_rows, values, warps, split = RT.rocm_expert_tile(0, "mxfp4", 48, trans_b)
+    rows, packed_rows, values, warps, split, columns_first = RT.rocm_expert_tile(0, "mxfp4", 48, trans_b)
     config = MX._rocm_config(GPU, "mxfp4", 48 * 8, 8, trans_b)
-    assert config == (rows, *((packed_rows, values) if trans_b else (values, packed_rows)), warps, 3, bool(split))
+    assert config == ((rows, *((packed_rows, values) if trans_b else (values, packed_rows)), warps, 3, bool(split)), bool(columns_first))
+
+
+def test_columns_first_turns_the_grid_unless_it_is_too_long():
+    assert MX._ordered((100, 7), True) == ((7, 100), {"N_FIRST": True})
+    assert MX._ordered((100, 7), False) == ((100, 7), {})
+    assert MX._ordered((1 << 16, 7), True) == ((1 << 16, 7), {})

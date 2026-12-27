@@ -708,7 +708,7 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         packed_rows, values, warps, stages = 32, 256, 8, 2
     warps = num_warps or warps
     if tile is not None:
-        _, packed_rows, values, warps, unpacker = tile
+        _, packed_rows, values, warps, unpacker, *columns_first = tile
         stages = 3 if qk <= 64 else 2
         if ggml_type in _PAIR_ARCHS:
             pair_q4_k = pair_q4_k or bool(unpacker)
@@ -718,7 +718,9 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
                 iq_groups += 2  # the same decoder, but five aligned words instead of 17 bytes
     BLOCK_N, BLOCK_K = (packed_rows, values) if trans_b else (values, packed_rows)
     tiles_m = (-(-M // BLOCK_M) + min(E, M)) if grouped else -(-M // BLOCK_M)
-    grid = (tiles_m, -(-N // BLOCK_N))
+    grid, order = (tiles_m, -(-N // BLOCK_N)), {}
+    if tile is not None and any(columns_first) and tiles_m < 1 << 16:  # RDNA4 counts work groups of the second dimension in 16 bits
+        grid, order = grid[::-1], {"N_FIRST": True}
     host_sched = grouped and _OLD_TRITON
     sched = None
     if host_sched:
@@ -730,7 +732,7 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         TYPE = ggml_type, QK = qk, BS = bs, TRANS_B = trans_b, GROUPED = grouped,
         E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = has_bias, HOST_SCHED = host_sched,
         BLOCK_M = BLOCK_M, BLOCK_N = BLOCK_N, BLOCK_K = BLOCK_K, SPLIT = ggml_type in _SPLIT_MM,
-        PAIR_Q4_K = pair_q4_k, IQ_GROUPS = iq_groups,
+        PAIR_Q4_K = pair_q4_k, IQ_GROUPS = iq_groups, **order,
         num_warps = warps, num_stages = stages, enable_fp_fusion = True,
     )
     return out
