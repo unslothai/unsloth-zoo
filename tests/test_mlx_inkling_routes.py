@@ -96,6 +96,13 @@ def test_verify_run_layout(fusion, rows, k):
     assert not any(runs[len(unique):-1])
 
 
+def test_verify_plain_expert_callable_falls_back(fusion, monkeypatch):
+    switch = pytest.importorskip("mlx_vlm.models.switch_layers")
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    x = mx.ones((1, 4, 64), mx.bfloat16)
+    assert list(fusion._verify_route_modes(switch, lambda x, ids: x, x, 2, True)) == [None]
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_verify_rechecks_affine_dispatch(fusion, monkeypatch, packed):
     switch = pytest.importorskip("mlx_vlm.models.switch_layers")
