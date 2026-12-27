@@ -9447,7 +9447,6 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
                     train_vision, train_projector, targets_defaulted,
                     finetune_attention_modules, finetune_mlp_modules,
                     dry_run, found=None):
-    """Refuse in the dry_run pass, before any adapter exists: a later raise would leave adapters for a retry to stack on."""
     if dry_run:
         _warn_text_only_towers(model, vision_flag, train_vision, train_projector, stacklevel=4)
     (vision_owner, vision_attr, vision_path,
