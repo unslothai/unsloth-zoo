@@ -301,8 +301,7 @@ def test_a_decode_loop_that_runs_the_experts_module_keeps_the_cache(card):
 
 
 def _after_a_generate(monkeypatch, layers, x):
-    """`layers` as a generate leaves them, their weights routed rows only; then they stream from their host copies."""
-    for name in ("record", "query"):   # no copy is ever timed
+    for name in ("record", "query"):
         monkeypatch.setattr(_Event, name, lambda *a: False, raising = False)
     sw = _swap(layers)
     monkeypatch.setattr(mod, "_LIVE_SWAPS", {sw})
@@ -330,7 +329,7 @@ def test_weights_loaded_after_a_generate_replace_cached_experts(card, monkeypatc
     layers, other = [Layer(s, experts) for s in range(3)], Layer(9, experts)
     x = torch.randn(2, _HIDDEN, generator = torch.Generator().manual_seed(1))
     with torch.no_grad():
-        other.gate.weight.copy_(layers[0].gate.weight)   # it routes to the experts the cache holds
+        other.gate.weight.copy_(layers[0].gate.weight)
         want = other(x)
         sw = _after_a_generate(monkeypatch, layers, x)
         state = {k: v.clone() for k, v in other.state_dict().items()}
@@ -366,7 +365,6 @@ def test_a_compiled_grouped_forward_starts_to_ask_for_experts():
 
 @pytest.mark.parametrize("offloaded", [False, True])
 def test_grouped_forward_keeps_no_stack_of_offloaded_experts(monkeypatch, offloaded):
-    """UNSLOTH_MOE_GROUPED_CACHE=1 keeps the dense stacks of the first forward."""
     from torch._subclasses.fake_tensor import FakeTensorMode
     from unsloth_zoo.temporary_patches import moe_grouped_modulelist as grouped, moe_utils
     block, built, filled = torch.nn.Module(), [], []

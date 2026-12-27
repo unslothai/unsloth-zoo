@@ -89,5 +89,5 @@ def test_split_experts_decode_through_the_block(tmp_path):
 def test_offloaded_experts_decode_through_the_block(tmp_path):
     whole, offload = _run(tmp_path, "whole"), _run(tmp_path, "offload")
     assert offload["kernels"] == 0 and offload["block"] == 10, offload
-    assert offload["entered"] == 10, offload   # the one-token loop ran, not the slower general one
+    assert offload["entered"] == 10, offload
     assert whole["tokens"] == offload["tokens"]
