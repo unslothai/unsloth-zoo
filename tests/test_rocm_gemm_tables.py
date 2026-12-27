@@ -89,7 +89,6 @@ TABLE = [
 ] + [{"key": [n, 7, 1, 200], "index": 107285} for n in range(1, 20)]
 
 
-# x @ W with 4,096 columns or rows: kernels with tiny tiles between good neighbours.
 SLOW_TABLE = [
     {"key": [2112, 4096, 1, 4096], "index": 107285},
     {"key": [4096, 1088, 1, 2048], "index": 107285},
@@ -121,13 +120,12 @@ def test_only_the_bad_entries_change():
 def test_4096_columns_or_rows_get_the_kernels_beside_them():
     data = library(KERNELS, SLOW_TABLE)
     want = [dict(e) for e in SLOW_TABLE]
-    want[0]["index"], want[1]["index"] = 107286, 107283  # not narrow products, small inner sizes, other sizes or a kernel with large tiles
+    want[0]["index"], want[1]["index"] = 107286, 107283
     for right in (gt.GOOD, gt.GOOD + gt.BAD):
         new = gt.faster_table(data, right)
         assert table_of(new) == want and unpack(new)[0]["solutions"] == unpack(data)[0]["solutions"]
         assert gt._proven(data, new, slow = True) and not gt._proven(data, new) and gt._proven(data, data, slow = True)
-    # The inner size 4,096 serves all larger ones, so its neighbour is the entry for 8,192.
-    near = [*SLOW_TABLE, {"key": [2112, 4160, 1, 4096], "index": 107283}]
+    near =[*SLOW_TABLE, {"key": [2112, 4160, 1, 4096], "index": 107283}]
     assert table_of(gt.faster_table(library(KERNELS, near), gt.GOOD))[0]["index"] == 107286
 
 
@@ -146,7 +144,7 @@ def test_4096_leaves_other_products_alone():
     turned = {n: name.replace("Ailk_Bljk", "Alik_Bljk") for n, name in KERNELS.items()}
     for data in (library(turned, SLOW_TABLE), library(KERNELS, TABLE), library(KERNELS, SLOW_TABLE[:2])):
         assert gt.faster_table(data, gt.GOOD) == data
-    number = {**KERNELS, 70000: GOOD}  # needs a longer number than the entry has
+    number = {**KERNELS, 70000: GOOD}
     del number[107283], number[107286]
     small = {n % 65536: name for n, name in number.items() if n != 70000} | {70000: GOOD}
     table = [{**e, "index": 70000 if e["index"] in (107283, 107286) else e["index"] % 65536} for e in SLOW_TABLE]
@@ -351,7 +349,6 @@ def rocm(torch, hip, name):
 
 @pytest.mark.parametrize("env", [{}, {gt.ENV_FAST: "0"}, {gt.ENV: "0"}])
 def test_4096_with_a_rocm_whose_kernels_are_right(install, monkeypatch, env):
-    """Only these entries change, nothing is said, and the folder is used again."""
     torch, source, root = install
     torch, data = rocm(torch, "7.14.60850", "7.14.1"), library(KERNELS, TABLE + SLOW_TABLE)
     for p in source.iterdir():
@@ -375,7 +372,6 @@ def test_4096_with_a_rocm_whose_kernels_are_right(install, monkeypatch, env):
 @pytest.mark.parametrize("hip, name, how", [("7.13.99004", "7.13.0", "tables"), ("7.14.60850", "7.14.1", "not needed"),
                                             ("7.17.26434", "10.2", "not needed"), ("7.2.26015", "7.2", "tables")])
 def test_4096_only_in_the_measured_tables(install, monkeypatch, hip, name, how):
-    """Another version, or a file that differs in one byte, keeps ROCm's own entries."""
     torch, source, root = install
     data = library(KERNELS, TABLE + SLOW_TABLE)
     (source / NAME).write_bytes(data)
@@ -462,7 +458,6 @@ def fast_install(install, monkeypatch, hip = "7.14.60850"):
 @pytest.mark.parametrize("zipped", [False, True])
 @pytest.mark.parametrize("damage", ["deleted", "empty", "short", "link", "all", "sudo"])
 def test_a_damaged_folder_is_not_used(install, monkeypatch, hip, how, zipped, damage):
-    """The next import builds another one with the same tables, and the imports after it use that one."""
     torch, source, root, want = fast_install(install, monkeypatch, hip)
     name = NAME
     if zipped:
@@ -506,7 +501,6 @@ def test_folders_that_break_again_and_again(install, monkeypatch):
 
 
 def test_no_home(install, monkeypatch, tmp_path):
-    """A container's user without HOME and passwd entry: "~" is not replaced."""
     torch, _, _, want = fast_install(install, monkeypatch)
     monkeypatch.setattr(gt.os.path, "expanduser", lambda path: path)
     monkeypatch.chdir(tmp_path)
@@ -560,7 +554,6 @@ def test_other_cards_and_versions_read_no_file(install, monkeypatch):
 
 @pytest.mark.parametrize("used", [False, True])
 def test_4096_after_products_before_the_import(install, monkeypatch, used):
-    """ROCm has read its own tables then: that costs speed only, so nothing runs and nothing is said."""
     torch, source, root = install
     (source / NAME).write_bytes(library(KERNELS, SLOW_TABLE))
     know(monkeypatch, library(KERNELS, SLOW_TABLE))

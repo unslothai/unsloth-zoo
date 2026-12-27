@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""RX 9070 / R9700 (gfx1201): hipBLASLt's size tables, changed. Kernels that now and then return wrong numbers are not
-used, and products with 4,096 columns or rows get the fast kernels of their neighbours."""
 
 import contextlib
 import glob
@@ -18,7 +16,7 @@ __all__ = ["ARCHES", "ENV", "ENV_FAST", "LIBPATH", "STATE", "protect", "patched_
            "build_folder", "library_folder", "check_late", "settle", "for_children", "put_back", "without_our_tables"]
 
 ENV = "UNSLOTH_ROCM_SAFE_BLAS"
-ENV_FAST = "UNSLOTH_ROCM_FAST_BLAS"  # 0: the table's own kernels for 4,096 columns or rows
+ENV_FAST = "UNSLOTH_ROCM_FAST_BLAS"
 ARCHES, SAME_KERNELS = frozenset({"gfx1201"}), frozenset({"gfx1200"})
 LIBPATH, USE_HIPBLASLT = "HIPBLASLT_TENSILE_LIBPATH", "ROCBLAS_USE_HIPBLASLT"
 # Macro tile x unroll of the kernels with wrong results, and of those that were right in every test.
@@ -28,8 +26,7 @@ _TRUE, _OFF = ("1", "on", "true", "yes"), ("0", "off", "false", "no")
 _HIPBLASLT_WANTED = {"TORCH_BLAS_PREFER_HIPBLASLT": _TRUE, "TORCH_BLAS_PREFER_CUBLASLT": _TRUE,
                      "UNSLOTH_ROCM_PREFER_ROCBLAS": _OFF}
 RIGHT_SINCE = (7, 14)  # HIP of the first ROCm without a wrong product in our tests (ROCm 10.2 has HIP 7.17)
-# x @ W (every weight's backward pass) with exactly SLOW_LINE rows or columns gets kernels with tiny tiles there, 3 to 16
-# times slower than those of the sizes beside it. Inner sizes below 256 stay: there the tiny tiles are about as fast.
+# Tiny tiles at SLOW_LINE rows or columns are 3 to 16 times slower than their neighbours, but about as fast below SLOW_FROM in any size.
 SLOW_LINE, SLOW_FROM, SLOW_TILE = 4096, 256, 32
 # Only in the tables whose replaced entries were all timed on an R9700: sha256 of the unpacked files, by version of HIP.
 FAST_TABLES = {
@@ -46,7 +43,7 @@ FAST_TABLES = {
         "2352e50b25537d80b84badd8d01c22ce9609bc96a26fdef505c64d555438a008",
     )),
 }
-VERSION = 2  # of the rewriting below: part of the folder's name
+VERSION = 2
 # Fastest good kernels on an R9700, ROCm 7.13: (transposes, tile_settings, [(columns, rows, inner size)])
 PREFERRED = (
     ("Ailk_Bljk", "MT128x128x16_LDSB0_ASEM16_CLR1_DTVA1_DTVB1_EPS0_GRVWA8_LBSPPA0_LBSPPB0_LPA0_LPB0_MIWT4_NLCA4_NLCB1_ONLL0_PGR1_PLR0_SIA3_SS0_SUM0_SVW8_TLDS1_ULSGRO0_VWA1_VWB4_WG32",
@@ -256,7 +253,6 @@ def _tile(name):
 
 
 def _is_slow(sizes, name):
-    """An entry for x @ W with SLOW_LINE columns or rows whose kernel has a tiny tile."""
     return len(sizes) == 4 and SLOW_LINE in sizes[:2] and min(sizes[0], sizes[1], sizes[3]) >= SLOW_FROM and "_Ailk_Bljk_" in name \
         and 0 < min(_tile(name)) <= SLOW_TILE
 
@@ -267,7 +263,6 @@ def _is_faster(name, than, right):
 
 
 def faster_table(data, right):
-    """The entries of _is_slow get the kernel of the nearest entry beside the line; right: kernels with right results."""
     import numpy as np
 
     kernels, entries = _read_table(data)
@@ -393,8 +388,6 @@ def _right(wrong):
 
 
 def build_folder(source, archs, root = None, wrong = True, fast = ()):
-    """wrong: replace the kernels with wrong results; fast: sha256 of the tables whose slow entries are replaced.
-    None if nothing is to be changed; ValueError for tables we do not understand."""
     root, archs, fast = root or _cache_root(), sorted(archs), sorted(fast)
     files = _files(source)
     tag = hashlib.sha256(repr((VERSION, os.path.realpath(source), BAD, GOOD, PREFERRED, NEIGHBOURS, wrong, fast)).encode())
@@ -474,7 +467,7 @@ def _version(torch_module):
 def _ours(path, root = None):
     try:
         return os.path.dirname(os.path.realpath(path)) == os.path.realpath(root or _cache_root())
-    except OSError:  # the current folder was deleted
+    except OSError:
         return False
 
 
@@ -551,7 +544,7 @@ def check_late(torch_module, environ = None, say = _say):
     ours = _ours_in(environ)
     if ours is None or not _products_may_have_run(torch_module):
         return
-    if STATE["how"] == "faster":  # only the speed is lost
+    if STATE["how"] == "faster":
         STATE["how"] = "too late"
         del environ[ours[0]]
         return
@@ -595,7 +588,7 @@ def _protect(torch_module, archs, environ, root, say):
         try:
             source = library_folder(torch_module) if fast else None
             folder = source and build_folder(source, archs, root, wrong = False, fast = fast)
-        except Exception as error:  # the tables stay as they are
+        except Exception as error:
             STATE["error"], folder = f"{type(error).__name__}: {error}", None
         if folder:
             environ[LIBPATH] = folder
