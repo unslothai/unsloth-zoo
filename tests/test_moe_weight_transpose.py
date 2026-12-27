@@ -250,8 +250,8 @@ def test_every_layer_of_a_chain_launches_the_expert_lora_kernel(monkeypatch):
 
 
 @pytest.mark.parametrize("arch,env,declined", [
-    ("gfx1201", None, False), ("gfx1201:sramecc-:xnack-", None, False), ("gfx1201", "0", True), ("gfx1200", None, True),
-    ("gfx1151", None, True), ("gfx1151", "1", False), ("", None, True), (None, None, False),
+    ("gfx1201", None, False), ("gfx1201:sramecc-:xnack-", None, False), ("gfx1201", "0", True), ("gfx1200", None, False),
+    ("gfx1151", None, False), ("gfx1100", None, True), ("gfx1100", "1", False), ("", None, True), (None, None, False),
 ])
 def test_expert_lora_kernel_runs_on_measured_radeon_cards(monkeypatch, arch, env, declined):
     monkeypatch.delenv("UNSLOTH_MOE_TRITON_TRANSPOSE", raising = False)
@@ -283,3 +283,5 @@ def test_expert_lora_kernel_runs_on_measured_radeon_cards(monkeypatch, arch, env
     monkeypatch.setattr(mwt, "is_cpp_fake_tensor", lambda w: False)
     monkeypatch.setattr(mwt, "_traced", lambda: False)
     assert mwt._lora_b_decline(Weight(), 64, 4, 64) is declined
+    if arch and env is None:
+        assert mwt._lora_b_decline(Weight(), 128, 4, 32) is True  # too few experts
