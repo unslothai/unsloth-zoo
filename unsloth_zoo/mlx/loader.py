@@ -42,7 +42,7 @@ from .compile import (
 )
 from .attention import install_fused_attention, install_quantized_attention
 from unsloth_zoo.lora_init_seed import seed_default_lora_init
-from .inference import inference_scopes
+from .inference import _fusion_modules, inference_scopes
 
 _vlm_model_types_cache = None
 _VLM_MODALITY_CONFIG_FIELDS = ("vision_config", "audio_config", "dflash_config")
@@ -8551,10 +8551,15 @@ def _closed_reply(stream):
 
 
 def _reply_scopes(model, call, **scopes):
-    """The scopes of one reply. Training leaves the model in training mode: dropout is off for the reply, as on CUDA."""
+    """The scopes of one reply, dropout off as on CUDA: training leaves it on, and so does adding LoRA to a loaded model."""
     from .generate import generation_mode
-    enter = generation_mode if getattr(model, "training", False) else inference_scopes
-    return enter(model, call = call, **scopes)
+    from .utils import _get_mlx_dropout_probability
+    modules = tuple(_fusion_modules(model, None))
+    if getattr(model, "training", False) or any(
+            getattr(module, "training", False) and type(module).__name__.endswith("Dropout")
+            and _get_mlx_dropout_probability(module) > 0 for _, module in modules):
+        return generation_mode(model, call = call, **scopes)
+    return inference_scopes(model, call, _modules = modules, **scopes)
 
 
 def _mlx_generate_vlm(self, *args, **kwargs):

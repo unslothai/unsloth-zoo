@@ -3663,24 +3663,64 @@ def test_loader_generate_enters_the_quantized_linear_scopes(monkeypatch, vlm, sc
 
 @real_mlx_only
 @pytest.mark.parametrize("vlm", [False, True], ids = ["text", "vlm"])
-def test_loader_generate_turns_dropout_off_for_the_reply(monkeypatch, vlm):
+@pytest.mark.parametrize("state", ["trained", "lora_added", "loaded"])
+def test_loader_generate_turns_dropout_off_for_the_reply(monkeypatch, vlm, state):
     import mlx_lm
     import mlx_vlm
-    from unsloth_zoo.mlx import loader
+    from unsloth_zoo.mlx import generate, loader
 
-    root = nn.Sequential(nn.Linear(4, 4), nn.Dropout(0.5))   # as training leaves a model
+    root = nn.Sequential(nn.Linear(4, 4), nn.Dropout(0.5))
+    if state != "trained":
+        root.eval()
+    if state == "lora_added":
+        root.layers[1].train()
     root._tokenizer = types.SimpleNamespace(eos_token_ids = {2})
     root._is_vlm_model = vlm
     training = lambda: [module.training for _, module in root.named_modules()]
-    before, during = training(), []
+    before, during, locked = training(), [], []
 
     def stream(*args, **kwargs):
         during.extend(training())
+        locked.append(generate._GENERATION_MODE_DEPTH)
         yield types.SimpleNamespace(token = 7)
 
     monkeypatch.setattr(mlx_vlm if vlm else mlx_lm, "stream_generate", stream)
     loader._mlx_generate(root, input_ids = [[1, 2]], max_new_tokens = 1)
-    assert all(before) and during == [False] * len(before) and training() == before
+    assert any(before) == (state != "loaded") and during == [False] * len(before) and training() == before
+    assert locked == [int(state != "loaded")]   # replies of a model without dropout may still overlap
+
+
+@real_mlx_only
+@metal_only
+@pytest.mark.parametrize("trained", [False, True], ids = ["lora_added", "trained"])
+def test_greedy_replies_with_lora_dropout_repeat_and_match_the_eval_reply(monkeypatch, trained):
+    import mlx_lm
+    from mlx_lm.generate import generate_step
+    from mlx_lm.models.llama import Model, ModelArgs
+    from mlx_lm.tuner.utils import linear_to_lora_layers
+    from unsloth_zoo.mlx import loader
+
+    mx.random.seed(0)
+    model = Model(ModelArgs(model_type = "llama", hidden_size = 64, num_hidden_layers = 2, intermediate_size = 128,
+                            num_attention_heads = 4, rms_norm_eps = 1e-5, vocab_size = 512))
+    model.eval()
+    linear_to_lora_layers(model, 2, {"rank": 8, "scale": 4.0, "dropout": 0.5})
+    for name, module in model.named_modules():
+        if name.endswith(("q_proj", "v_proj")):
+            module.lora_b = mx.random.normal(module.lora_b.shape)
+    model._tokenizer = types.SimpleNamespace(eos_token_ids = set())
+    if trained:
+        model.train()
+
+    def stream(model, tokenizer, prompt, **kwargs):
+        for token, _ in generate_step(mx.array(prompt), model, **kwargs):
+            yield types.SimpleNamespace(token = token)
+
+    monkeypatch.setattr(mlx_lm, "stream_generate", stream)
+    reply = lambda: loader._mlx_generate(model, input_ids = [[1, 2, 3, 4]], max_new_tokens = 24).tolist()
+    replies = [reply() for _ in range(3)]
+    model.eval()
+    assert replies == [reply()] * 3
 
 
 @real_mlx_only
