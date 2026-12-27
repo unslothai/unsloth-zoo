@@ -23,7 +23,7 @@ def _reference_grouped_gemm(
     permute_y=False,
     **kwargs,
 ):
-    """permute_x gathers rows into expert order; permute_y scatters back to token order."""
+    """permute_x gathers into expert order; permute_y restores token order."""
     if permute_x:
         X = X[gather_indices // topk]
     outputs, start = [], 0
@@ -212,7 +212,7 @@ def test_down_lora_matches_reference_on_real_kernels():
     experts.down_proj = nn.Parameter(
         (torch.randn(num_experts, hidden, intermediate, device=device) * 0.2).to(dtype)
     )
-    # Reduction dims must be multiples of the kernel's 32-wide K block.
+    # Reduction dims must be multiples of the 32-wide K block.
     configs = lambda: (KernelConfigForward(), KernelConfigBackward_dX(), KernelConfigBackward_dW())
     experts._unsloth_moe_configs = (intermediate, configs(), configs())
 

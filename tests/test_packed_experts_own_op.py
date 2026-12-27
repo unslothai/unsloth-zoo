@@ -157,7 +157,7 @@ def _no_tolist(monkeypatch):
 @pytest.mark.parametrize("transpose_b", [True, False])
 def test_multi_chunk_in_a_graph_decode_step_reads_no_host_offsets(monkeypatch, transpose_b):
     # On CPU the zoo's grouped GEMM falls back to a per-expert loop with host bounds.
-    monkeypatch.setattr(mse, "_grouped_mm", lambda inputs, weight, offsets: torch._grouped_mm(inputs, weight, offs = offsets))
+    monkeypatch.setattr(mse, "_grouped_mm", lambda inputs, weight, offsets, addend = None: torch._grouped_mm(inputs, weight, offs = offsets))
     param = _toy()
     counts = torch.tensor([2, 3, 0, 4])
     x = torch.randn(9, 64 if transpose_b else 32)

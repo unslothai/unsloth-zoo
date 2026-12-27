@@ -231,6 +231,25 @@ def test_fallback_guess_applies_only_without_a_recorded_flag(wrapper, flex_insta
                           attention_mask = "RAW_2D_MASK") == "RAW_2D_MASK"
 
 
+@pytest.mark.parametrize("model_type", ["", "qwen3_vl_text"])
+def test_another_model_of_the_process_builds_its_own_mask(wrapper, flex_installed, model_type):
+    cfg = _config("flex_attention")
+    cfg.model_type = model_type
+    with torch.enable_grad():
+        got = wrapper.fn(config = cfg, input_embeds = _embeds(True), attention_mask = "RAW_2D_MASK")
+    assert got == "DENSE_MASK"
+    assert wrapper.calls[-1]["attn_implementation"] == "flex_attention", "its own attention backend is kept"
+
+
+@pytest.mark.parametrize("model_type, training", [("gpt_oss", None), ("gpt_oss", True), ("gpt_oss_variant", True)])
+def test_gpt_oss_and_models_built_on_it_still_skip(wrapper, flex_installed, model_type, training):
+    cfg = _config("flex_attention", training = training)
+    cfg.model_type = model_type
+    with torch.enable_grad():
+        got = wrapper.fn(config = cfg, input_embeds = _embeds(True), attention_mask = "RAW_2D_MASK")
+    assert got == "RAW_2D_MASK"
+
+
 def test_positional_embeds_are_recognised(wrapper, flex_installed):
     with torch.enable_grad():
         got = wrapper.fn(_config("eager", training = False), _embeds(True))
