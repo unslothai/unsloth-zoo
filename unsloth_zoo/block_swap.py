@@ -1035,22 +1035,38 @@ def _card(d):
 
 
 # Kernel caches viewing the expert stacks: a view pins a whole old slot on the card.
-_STACK_VIEWS = ("_unsloth_fp8_block_views", "_unsloth_fp4_mxfp4_views")
+_STACK_VIEWS = ("_unsloth_fp8_block_views", "_unsloth_fp4_mxfp4_views", "_unsloth_nf4_stack_tables", "_unsloth_routed_nf4")
+_NF4_ROUTED = "_unsloth_routed_moe"
 
 
 def _evict_for_decode_switch(blocks):
     dropped = False
     for b in blocks:
         b.evict()
-        for module, *_ in getattr(b, "where", ()):
+        for module in getattr(b, "modules", ()):
             for name in _STACK_VIEWS:
                 dropped |= bool(module.__dict__.pop(name, None))
+            if isinstance(module.__dict__.get(_NF4_ROUTED), dict):
+                module.__dict__[_NF4_ROUTED], dropped = None, True   # lift() builds it again
         for p in getattr(b, "params", ()):
             dropped |= p.__dict__.pop("_unsloth_fused_operands", None) is not None
+            key = p.__dict__.pop("_unsloth_ogs_key", None)
+            if key is not None:
+                sys.modules["unsloth_zoo.temporary_patches.gpt_oss"]._OGS_WEIGHTS.pop(key, None)
+                dropped = True
     graphs = sys.modules.get("unsloth.models._decode_graphs") if dropped else None
     if hasattr(graphs, "weights_changed"):
         # Kept graphs read scales a view converted, and stacks may return at the same addresses.
         graphs.weights_changed()
+
+
+def _rebuild_nf4_tables(blocks):
+    """Before the first token: a compiled layer without them takes the slower path."""
+    for b in blocks:
+        for module in getattr(b, "modules", ()):
+            if module.__dict__.get(_NF4_ROUTED, 0) is None:
+                from .temporary_patches.moe_routed import prepare_stacked_nf4
+                prepare_stacked_nf4(module)
 
 
 class _GraphUse:
@@ -1071,7 +1087,7 @@ class _Block:
                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
-                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy")
+                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy", "modules")
 
     def __init__(self, layer, streams, device, shared = ()):
         self.params, self.host, self.devices = [], [], []
@@ -1083,7 +1099,8 @@ class _Block:
             self.params.append(p)
             self.devices.append(device if p.data.device.type in ("cpu", "meta") else p.data.device)
         self.index = index
-        self.where = [(m, name, k) for m in layer.modules() for name, p in m._parameters.items()
+        self.modules = tuple(layer.modules())
+        self.where = [(m, name, k) for m in self.modules for name, p in m._parameters.items()
                       for k in _slots_of(index, p) or ()]
         self.wrapped = {k: j for m, name, _ in self.where if _wraps(_held(m._parameters[name]))
                         for j, k in enumerate(_slots_of(index, m._parameters[name]))}
@@ -2951,6 +2968,8 @@ class BlockSwap:
                 p.data = t
             b.resident = True
         self._lifted = True
+        with torch.no_grad():
+            _rebuild_nf4_tables(self.blocks)
         return len(self.blocks), nbytes
 
     @property

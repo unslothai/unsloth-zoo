@@ -429,7 +429,8 @@ def _streamed(layer):
     return sw
 
 
-@pytest.mark.parametrize("cache", ["_unsloth_fp8_block_views", "_unsloth_fp4_mxfp4_views"])
+@pytest.mark.parametrize("cache", [
+    "_unsloth_fp8_block_views", "_unsloth_fp4_mxfp4_views", "_unsloth_nf4_stack_tables", "_unsloth_routed_nf4"])
 @pytest.mark.parametrize("whole", [False, True])
 def test_decode_switch_releases_slots_aliased_by_stack_views(card, monkeypatch, whole, cache):
     layer = Layer(0)
@@ -483,3 +484,39 @@ def test_decode_switch_keeps_decode_graphs_without_stack_views(card, monkeypatch
     graphs, sw = _graphs(monkeypatch), _streamed(Layer(0))
     assert sw.lift({_CARD: 1 << 20})[0] == 1 and sw.unlift() == 1
     assert graphs.epoch == 0
+
+
+def test_decode_switch_builds_the_nf4_tables_again(card, monkeypatch):
+    """Compiled decode steps only read these tables: without them they take the slower path."""
+    from unsloth_zoo.temporary_patches import moe_routed
+
+    layer = Layer(0)
+    experts = layer.experts
+    graphs, sw = _graphs(monkeypatch), _streamed(layer)
+
+    def prepare(module, hidden_dim = None):
+        assert module is experts
+        module.__dict__["_unsloth_routed_moe"] = {"w": module.up.data.view(torch.uint8)}
+
+    monkeypatch.setattr(moe_routed, "prepare_stacked_nf4", prepare)
+    held = lambda: StorageWeakRef(experts._unsloth_routed_moe["w"].untyped_storage())  # noqa: E731
+    assert sw.lift({_CARD: 1 << 20})[0] == 1 and "_unsloth_routed_moe" not in experts.__dict__
+    prepare(experts)
+    decode = held()
+    assert sw.unlift() == 1
+    assert decode.expired() and experts._unsloth_routed_moe is None and graphs.epoch == 1
+    assert sw.lift({_CARD: 1 << 20})[0] == 1
+    assert experts._unsloth_routed_moe["w"].data_ptr() == experts.up.data_ptr()
+
+
+def test_decode_switch_releases_slots_aliased_by_mxfp4_triton_views(card, monkeypatch):
+    from unsloth_zoo.temporary_patches import gpt_oss
+
+    layer = Layer(0)
+    up = layer.experts.up
+    graphs, sw = _graphs(monkeypatch), _streamed(layer)
+    gpt_oss._ogs_track(up, up.data, up.data)
+    gpt_oss._OGS_WEIGHTS[up._unsloth_ogs_key] = (up.data.view(torch.uint8), None)
+    training = StorageWeakRef(up.data.untyped_storage())
+    assert sw.lift({_CARD: 1 << 20})[0] == 1
+    assert training.expired() and not gpt_oss._OGS_WEIGHTS and graphs.epoch == 1
