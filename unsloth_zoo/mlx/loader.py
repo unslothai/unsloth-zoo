@@ -42,7 +42,7 @@ from .compile import (
 from .attention import install_fused_attention, install_quantized_attention
 from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from .inference import inference_scopes
-from ..pillow_gray16 import patch_pillow_gray16
+from unsloth_zoo.pillow_gray16 import patch_pillow_gray16
 patch_pillow_gray16()
 
 _vlm_model_types_cache = None

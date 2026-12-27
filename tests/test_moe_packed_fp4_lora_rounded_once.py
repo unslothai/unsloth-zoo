@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A LoRA on packed experts is added before the base product is rounded to 16 bit, so a small one is not lost."""
+"""A LoRA on packed experts is added before the base product is rounded to 16 bit."""
 
 import copy
 import sys
@@ -15,18 +15,18 @@ from torch.utils.checkpoint import checkpoint
 
 peft = pytest.importorskip("peft")
 
-from unsloth_zoo.mxfp4_dequant import mxfp4_dequantize_torch  # noqa: E402
-from unsloth_zoo.mxfp4_stacked_experts import Mxfp4StackedExperts  # noqa: E402
-from unsloth_zoo.packed_experts import (  # noqa: E402
+from unsloth_zoo.mxfp4_dequant import mxfp4_dequantize_torch
+from unsloth_zoo.mxfp4_stacked_experts import Mxfp4StackedExperts
+from unsloth_zoo.packed_experts import (
     _PackedExpertParam,
     quantize_experts_fp8_block,
     quantize_experts_mxfp4,
     quantize_experts_mxfp8,
     quantize_experts_nvfp4,
 )
-from unsloth_zoo.temporary_patches import moe_experts_interface as MEI  # noqa: E402
-from unsloth_zoo.temporary_patches import moe_utils as MU  # noqa: E402
-from unsloth_zoo.temporary_patches.mxfp4 import patch_peft_param_wrapper_mxfp4  # noqa: E402
+from unsloth_zoo.temporary_patches import moe_experts_interface as MEI
+from unsloth_zoo.temporary_patches import moe_utils as MU
+from unsloth_zoo.temporary_patches.mxfp4 import patch_peft_param_wrapper_mxfp4
 
 BF16 = torch.bfloat16
 E, H, I, M, R = 4, 128, 96, 2048, 8
