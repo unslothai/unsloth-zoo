@@ -4673,8 +4673,6 @@ def test_centered_decoder_is_native_bitwise_and_writes_through_each_cache(dtype,
     for a, b in zip(actual, expected):
         _equal(a, b)
     assert writes == native_writes and len(writes) == 4 * 3
-    # Per forward: three layers' queries and keys, with and without RoPE, and three gates. Of the norms, only the first
-    # layer's input norm and the last layer's finish run alone.
     assert {name: count / 4 for name, count in launched.items()} == {
         "_prepared_heads": 3, "_attention_gate": 3, "_centered_tail": 1, "_centered_add": 1, "_centered_join": 5}
 
@@ -4997,7 +4995,7 @@ def test_centered_decoder_hands_a_norm_only_to_the_layer_it_was_made_for():
         _equal(taken, glimmer._centered_rms_norm(h, norm.weight, norm.eps))
         _equal(second(first(x)), expected)
         first(x)
-        _equal(second(other), expected_other)   # another array
+        _equal(second(other), expected_other)
         h, weight, eps = first(x), norm.weight, norm.eps
         norm.weight = weight * 2
         _equal(norm(h), glimmer._centered_rms_norm(h, weight * 2, eps))
@@ -5016,7 +5014,7 @@ def test_centered_decoder_hands_a_norm_only_to_the_layer_it_was_made_for():
     assert decode._CENTERED_NATIVE.normed is None
 
 
-@pytest.mark.parametrize("width", [65, 520, 1030, 4100])   # each threadgroup size of mx.mean, and a row that fills none evenly
+@pytest.mark.parametrize("width", [65, 520, 1030, 4100])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
 def test_joined_centered_norms_match_native(width, dtype):
     glimmer, _ = _glimmer()
@@ -5044,14 +5042,13 @@ def test_prepared_heads_match_native(heads, kv_heads, dim, dtype):
         keys = mx.random.split(mx.random.key(rows), 2)
         shape = (batch, rows, (heads + kv_heads) * dim)
         q, k = mx.split((mx.random.normal(shape, key = keys[0]) * mx.exp(2 * mx.random.normal(shape, key = keys[1]))).astype(dtype), [heads * dim], axis = -1)
-        # Views whose features lie 2 and 0 apart.
-        spaced = lambda a: mx.stack([a, -a], axis = -1).reshape(batch, rows, -1)[..., ::2]
+        spaced =lambda a: mx.stack([a, -a], axis = -1).reshape(batch, rows, -1)[..., ::2]
         flat = lambda a: mx.broadcast_to(a[..., :1], a.shape)
         for layer, (q, k) in itertools.product((turned, straight), ((q, k), (spaced(q), flat(k)), (flat(q), spaced(k)))):
             queries, native = ((layer.qk_norm(a.reshape(batch, rows, -1, dim))) for a in (q, k))
             queries, native = ((a.astype(mx.float32) * f).astype(dtype).transpose(0, 2, 1, 3) for a, f in ((queries, layer.qk_scale_factor), (native, 1)))
             offsets, rope = mx.array(offset, mx.float32), layer.rope if layer.use_rope else None
-            if rope is not None and placed:   # each row where its own position puts it
+            if rope is not None and placed:
                 queries, native = (mx.concatenate([rope(a[:, :, i:i + 1], offset = at) for i, at in enumerate(placed)], axis = 2) for a in (queries, native))
             elif rope is not None:
                 queries, native = rope(queries, offset = offsets), rope(native, offset = offsets)
@@ -5075,7 +5072,7 @@ def test_heads_wider_than_a_simdgroup_or_under_another_norm_are_prepared_apart(m
     glimmer, model = _glimmer()
     layer = model.model.layers[0].self_attn
     with decode.fused_centered_decoder(model):
-        layer(x)   # settles the first-use check
+        layer(x)
     norm = glimmer.RMSNormNoScale.__call__
     monkeypatch.setattr(glimmer.RMSNormNoScale, "__call__", lambda self, x: norm(self, x) * 2)
     expected = layer(x)
@@ -5085,8 +5082,8 @@ def test_heads_wider_than_a_simdgroup_or_under_another_norm_are_prepared_apart(m
         launched, prepared = [], decode._prepared_heads
         monkeypatch.setattr(decode, "_prepared_heads", lambda *args: launched.append(1) or prepared(*args))
         layer(x)
-        assert launched   # the norm it was before is taken again
-    for heads in (4, 2):   # a norm that widens the queries, or the keys
+        assert launched
+    for heads in (4, 2):
         layer.qk_norm = lambda a, norm = layer.qk_norm: norm(a).astype(mx.float32 if a.shape[2] == heads else a.dtype)
         native, cache = (model.make_cache()[0] for _ in range(2))
         expected = layer(x, cache = native)
@@ -5113,7 +5110,7 @@ def test_centered_decoder_takes_function_transformations_as_native(dtype, close,
     expected = {name: run() for name, run in transforms.items()}
     mx.eval(expected)
     with decode.fused_centered_decoder(model):
-        mx.eval(logits(x))   # the first-use checks cannot run inside a transformation
+        mx.eval(logits(x))   # first-use checks can't run inside a transformation
         launched = []
         for name in ("_prepared_heads", "_centered_join"):
             monkeypatch.setattr(decode, name, functools.partial(
@@ -5161,7 +5158,7 @@ def test_joined_norms_a_gpu_refuses_to_launch_are_probed_once(monkeypatch, caplo
         mx.eval(layer(x))
         monkeypatch.setattr(decode, "_centered_join", too_many_threads)
         decode._CENTERED_VERDICTS.pop(key)
-        with monkeypatch.context() as patch:   # inside a transformation nothing is settled
+        with monkeypatch.context() as patch:
             patch.setattr(decode, "_same_bits", refused)
             _equal(layer(x), expected)
         assert key not in decode._CENTERED_VERDICTS and not caplog.text
@@ -5184,7 +5181,7 @@ def test_projections_that_split_their_heads_take_the_separate_chain(monkeypatch)
                 layer[name] = lambda x, projection = projection: projection(x).reshape(shape)
                 _equal(layer(x), expected)
                 layer[name] = projection
-        for name, projection in projections.items():   # agreeing with each other, not with the input
+        for name, projection in projections.items():
             layer[name] = lambda x, projection = projection: projection(x).reshape(1, 10, -1)
         _equal(layer(x), expected)
 
