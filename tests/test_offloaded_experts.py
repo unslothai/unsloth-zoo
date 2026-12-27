@@ -407,3 +407,36 @@ def test_cache_copy_skips_intermediate_rows(monkeypatch):
         reader._copy([dst], to, [src], at)
     assert torch.equal(dst, expected)
     assert reader.stats.get("direct_copies", 0) == 1
+
+
+@pytest.mark.parametrize("whole", [False, True])
+def test_decode_switch_releases_slots_aliased_by_fp8_views(card, whole):
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    layer = Layer(0)
+    experts = layer.experts
+    experts.gate_up_proj = torch.nn.Parameter(experts.up.to(torch.float8_e4m3fn), requires_grad = False)
+    del experts.up
+    sw = _swap([layer])
+    block = sw.blocks[0]
+    sw._new_pools()
+    slot = sw.free[block.sig].pop()
+    with patch.object(_Event, "record", _Event.wait_stream, create = True):
+        block.prefetch(slot)
+    del slot
+
+    def remember():
+        # Same unregistered alias as moe_fp8_grouped._stack_view, without launching the CUDA kernel.
+        view = experts.gate_up_proj.detach().view(torch.uint8)
+        experts._unsloth_fp8_block_views = {("gate_up_proj", view.data_ptr()): view}
+        return StorageWeakRef(view.untyped_storage())
+
+    training = remember()
+    if whole:
+        assert sw.lift({_CARD: 1 << 20})[0] == 1
+    else:
+        assert sw.lift_experts({_CARD: _room(sw, 0)}) == 1
+    assert training.expired()
+    decode = remember()
+    assert sw.unlift() == 1
+    assert decode.expired()

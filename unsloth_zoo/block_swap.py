@@ -1034,6 +1034,14 @@ def _card(d):
     return torch.device(d.type, torch.cuda.current_device()) if d.type == "cuda" and d.index is None else d
 
 
+def _evict_for_decode_switch(blocks):
+    """The FP8 kernels keep a view of each expert stack on the module: one view holds a whole old slot on the card."""
+    for b in blocks:
+        b.evict()
+        for module, *_ in getattr(b, "where", ()):
+            module.__dict__.pop("_unsloth_fp8_block_views", None)
+
+
 class _GraphUse:
     # entered: a backward reached this call's output (else the input-grad hook is a partial backward).
     __slots__ = ("__weakref__", "entered")
@@ -2900,8 +2908,7 @@ class BlockSwap:
         for dev in self.streams:
             torch.cuda.synchronize(dev)
         self._harvest()
-        for b in self.blocks:
-            b.evict()
+        _evict_for_decode_switch(self.blocks)
         self.free, self._slab_views = {}, {}
         views, nbytes, done = [], 0, False
         try:
@@ -2946,8 +2953,7 @@ class BlockSwap:
             return 0
         for dev in self.streams:
             torch.cuda.synchronize(dev)
-        for b in self.blocks:
-            b.evict()
+        _evict_for_decode_switch(self.blocks)
         if experts is not None:
             experts.close()
             torch.cuda.empty_cache()   # its cache took all the free memory, in blocks no training step asks for
@@ -2971,8 +2977,7 @@ class BlockSwap:
         for dev in self.streams:
             torch.cuda.synchronize(dev)
         self._harvest()
-        for b in self.blocks:
-            b.evict()
+        _evict_for_decode_switch(self.blocks)
         self.free, self._slab_views = {}, {}
         experts = None
         try:
