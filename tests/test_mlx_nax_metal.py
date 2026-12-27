@@ -179,16 +179,16 @@ def test_gpu_generation_reads_the_architecture(monkeypatch):
 def test_gpu_property_helpers_describe_the_gpu_under_a_cpu_default():
     from unsloth_zoo.mlx import attention, inference, nax
 
-    helpers = (nax._gpu_architecture, nax._nax_gpu, inference._gpu_class, inference._gpu_generation, attention._select_threads)
-    device, seen = mx.default_device(), []
+    cached = (nax._nax_gpu, inference._gpu_class, inference._gpu_generation, attention._select_threads)
+
+    def properties(device):
+        with mx.stream(device):
+            for helper in cached:
+                helper.cache_clear()
+            return nax._gpu_architecture(), *(helper() for helper in cached)
+
     try:
-        for default in (mx.gpu, mx.cpu):  # first use under each default device
-            for h in helpers[1:]:
-                h.cache_clear()
-            mx.set_default_device(default)
-            seen.append([h() for h in helpers])
+        assert properties(mx.cpu) == properties(mx.gpu)
     finally:
-        mx.set_default_device(device)
-        for h in helpers[1:]:
-            h.cache_clear()
-    assert seen[1] == seen[0], seen
+        for helper in cached:
+            helper.cache_clear()

@@ -477,7 +477,9 @@ def test_vllm_cuda_dtype_never_asks_the_xpu_check(vu, monkeypatch):
     ],
 )
 def test_mlx_bf16_matches_unsloth_apple_answer(monkeypatch, info, expected):
-    def device_info(*_):
+    def device_info(device = None):
+        if device != core.gpu:
+            return {"device_name": "CPU"}
         if isinstance(info, Exception):
             raise info
         return info
