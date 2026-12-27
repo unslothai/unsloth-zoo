@@ -1,5 +1,5 @@
-"""Checks conftest's compile_enabled turns the kill switch off for one test and restores every frozen flag; a fresh
-interpreter makes zoo modules import inside the fixture"""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""A fresh interpreter makes zoo modules import inside the fixture."""
 
 import os
 import subprocess

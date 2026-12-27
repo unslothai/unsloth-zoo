@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""mtp_label_source="teacher": one teacher projection per batch (not one per depth), same loss and grads."""
 
 import pytest
 
@@ -48,7 +33,7 @@ def _target():
 
 
 def _per_depth_reference(head, parts, final_hidden, input_ids, attention_mask, data_labels, args):
-    """The previous mtp_step_losses: the teacher argmax projected once per depth on its shifted window."""
+    """Reference: projects the teacher argmax once per depth on its shifted window."""
     steps = head(final_hidden, input_ids, parts["embed_tokens"], attention_mask = attention_mask,
                  num_steps = args.mtp_num_steps)
     weights = fastmtp_step_weights(args.mtp_step_beta, len(steps))
@@ -81,7 +66,7 @@ def _per_depth_reference(head, parts, final_hidden, input_ids, attention_mask, d
 
 
 class _OwnDraftHead(torch.nn.Module):
-    """The real head drafting with its own lm_head copy, so the target's matrix is used by the teacher only."""
+    """The head drafts with its own lm_head copy, so only the teacher uses the target's matrix."""
 
     def __init__(self, head, weight):
         super().__init__()
@@ -135,7 +120,7 @@ def _loss_and_grads(fn, head, *rest):
 @pytest.mark.parametrize("budget_rows", [None, 5])
 def test_teacher_ids_once_match_per_depth_bitwise(tmp_path, monkeypatch, loss_type, budget_rows):
     head, parts, final, ids, mask, labels, args = _setup(tmp_path, loss_type)
-    if budget_rows is not None:  # projection split into several row chunks
+    if budget_rows is not None:
         element = parts["lm_head"].weight.element_size()
         monkeypatch.setattr(losses, "LOGITS_BUDGET_BYTES", budget_rows * VOCAB * element)
     rest = (parts, final, ids, mask, labels, args)
@@ -154,7 +139,7 @@ def test_one_teacher_projection_per_batch(tmp_path, steps):
     draft = _OwnDraftHead(head, target_w.detach().clone())
     with _CountTargetMatmuls(target_w) as counter:
         mtp_step_losses(draft, parts, final, ids, mask, labels, args)
-    assert counter.count == 1, counter.count  # was one per depth
+    assert counter.count == 1, counter.count
 
 
 class _TargetProjectionRows(TorchDispatchMode):
@@ -172,7 +157,6 @@ class _TargetProjectionRows(TorchDispatchMode):
 
 @pytest.mark.parametrize("prompt", [0, 9, 20])
 def test_trainer_skips_unsupervised_teacher_chunks(tmp_path, monkeypatch, prompt):
-    """Prompt-only projection chunks are skipped; loss and stats stay bitwise equal to projecting every row."""
     from datasets import Dataset
     from unsloth_zoo.speculative.trainer import MTPDataCollator, UnslothMTPTrainer
 
@@ -212,7 +196,7 @@ def test_trainer_skips_unsupervised_teacher_chunks(tmp_path, monkeypatch, prompt
     for a, b in zip(grads, ref_grads):
         if DEVICE == "cpu":
             assert torch.equal(a, b)
-        else:  # two identical CUDA backward calls differ by ~1e-8 without deterministic algorithms
+        else:  # Two identical CUDA backwards differ slightly without deterministic algorithms.
             torch.testing.assert_close(a, b, rtol = 1e-5, atol = 1e-7)
     # Teacher position j is needed only when label j + 1 is supervised.
     needed = _shift_window(batch["labels"] != -100, 1, batch["labels"].shape[1], False).flatten()

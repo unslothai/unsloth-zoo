@@ -1,22 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""transformers 5.26 Qwen4Exp: the QSA indexer returns top-k block indices (left stock), and the PLE layer is wrapped
-in kernels' `use_kernelized_func`, whose forward needs `_kernel_funcs` that the compiler's copy of the class never
-sets."""
 import os
 
 import pytest
@@ -50,14 +34,14 @@ def test_topk_indexer_trains_unpatched(monkeypatch):
         pytest.skip("this transformers' QSA indexer returns a selection mask (patched path)")
     monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", "gpu")
     zoo.patch_qwen4_exp()
-    # The fast indexer and sparse attention re-implement the mask API: never installed over the top-k one.
+    # Mask-API fast paths must not replace top-k QSA
     assert modeling.Qwen4ExpTextQSAIndexer.forward not in (
         zoo.qwen4_exp_qsa_indexer_forward, zoo.qwen4_exp_qsa_indexer_forward_guarded
     )
     assert modeling.Qwen4ExpTextAttention.forward is not zoo.qwen4_exp_attention_forward
     torch.manual_seed(0)
     model = modeling.Qwen4ExpForCausalLM(_config()).train()
-    # Longer than budget + compress ratio, so the indexer selects.
+    # Long enough that the indexer selects.
     input_ids = torch.randint(2, 128, (2, 40))
     out = model(input_ids = input_ids, labels = input_ids)
     out.loss.backward()
@@ -78,7 +62,7 @@ def test_ple_forward_without_kernel_funcs_matches(monkeypatch):
     input_ids = torch.randint(2, 128, (2, 12))
     with torch.no_grad():
         want = layer(hidden_states, input_ids, None)
-        # As Unsloth's compiled copy of the class builds it: no use_kernelized_func __init__, so no _kernel_funcs.
+        # Unsloth's compiled copy of the class never sets _kernel_funcs.
         del layer.__dict__["_kernel_funcs"]
         got = layer(hidden_states, input_ids, None)
     torch.testing.assert_close(got, want, rtol = 0, atol = 0)

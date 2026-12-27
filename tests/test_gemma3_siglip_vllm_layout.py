@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Gemma-3 vLLM -> HF rebuild for both SigLIP tower layouts (4.x nested, 5.x flat), on any transformers version."""
 
 import copy
 import os
@@ -30,7 +15,7 @@ from transformers import Gemma3Config, Gemma3ForConditionalGeneration  # noqa: E
 
 
 class _NestedSiglipTower(torch.nn.Module):
-    """transformers 4.x shape: SiglipVisionModel.vision_model.{embeddings,encoder,post_layernorm}."""
+    """transformers 4.x SigLIP layout: modules nested under tower.vision_model."""
 
     def __init__(self, flat_tower):
         super().__init__()
@@ -42,7 +27,7 @@ class _NestedSiglipTower(torch.nn.Module):
 
 
 class _FlatSiglipTower(torch.nn.Module):
-    """transformers 5 shape: embeddings / encoder / post_layernorm directly on the tower."""
+    """transformers 5 SigLIP layout: modules sit directly on the tower."""
 
     def __init__(self, nested_tower):
         super().__init__()
@@ -99,7 +84,6 @@ def layout_patch(monkeypatch, request):
 
 
 def _vllm_style_state_dict(model):
-    """HF weights renamed the way _get_vllm_state_dict names them (nested SigLIP tower)."""
     flat = _is_flat(model.model.vision_tower)
     out = {}
     for key, value in model.state_dict().items():
@@ -172,7 +156,7 @@ def test_vision_name_mapping_follows_built_module(layout_patch):
     name = "model.vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight"
     expected = name.replace(".vision_model.", ".") if layout_patch else name
     assert vllm_vision_name_to_hf(name, model) == expected
-    # A parent that does not own the next segment is never rewritten (Idefics3 / Mllama style).
+    # A parent that does not own the next segment is never rewritten.
     other = "model.vision_model.encoder.layers.0.layer_norm1.weight"
     assert vllm_vision_name_to_hf(other, model) == other
     qsd, names, flat = align_vision_tower_names(
@@ -182,6 +166,16 @@ def test_vision_name_mapping_follows_built_module(layout_patch):
     assert flat == (["model.vision_tower"] if layout_patch else [])
     assert names == [("model.vision_tower.encoder.layers.{kk}.mlp.fc1" if layout_patch
                       else "model.vision_tower.vision_model.encoder.layers.{kk}.mlp.fc1")]
+
+
+def test_vision_name_mapping_keeps_where_the_checkpoint_is():
+    from collections import OrderedDict
+    from unsloth_zoo.empty_model import align_vision_tower_names
+    model = Gemma3ForConditionalGeneration(_tiny_config())
+    tensors = OrderedDict({"model.vision_tower.vision_model.post_layernorm.weight": torch.zeros(1)})
+    tensors._unsloth_checkpoint_source = ("folder", "revision", "cache")
+    renamed, *_ = align_vision_tower_names(model, tensors, [])
+    assert renamed._unsloth_checkpoint_source == ("folder", "revision", "cache")
 
 
 def test_vision_census_reports_unassigned_and_wrong_shape():

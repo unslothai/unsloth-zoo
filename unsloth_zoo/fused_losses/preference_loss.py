@@ -1,26 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Chunked linear token logps for preference trainers (DPO, ORPO, CPO / SimPO).
-
-``fused_linear_token_logps`` scores completion tokens from the final hidden states through
-the output head one chunk of rows at a time and recomputes each chunk in backward, so the
-``batch x seq_len x vocab`` logits are never materialised. The preference loss itself stays
-with TRL's trainer.
-"""
+"""Chunked linear token logps for preference trainers (DPO, ORPO, CPO / SimPO)."""
 
 __all__ = [
     "fused_linear_token_logps",
@@ -185,57 +166,6 @@ def _sliced_backward(ctx, hidden, weight, bias, labels, lse, logps, grad_logps):
     return grad_hidden, grad_weight, grad_bias, None, None, None, None, None
 
 
-class _ChunkedLinearTokenLogps(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, hidden, weight, bias, labels, rows, transforms, want_mean, want_lssp):
-        n_rows = hidden.shape[0]
-        device = hidden.device
-        dtype = torch.promote_types(weight.dtype, torch.float32)
-        logps = torch.empty(n_rows, dtype = dtype, device = device)
-        mean_logits = torch.empty(n_rows if want_mean else 0, dtype = dtype, device = device)
-        log_sum_sq_probs = torch.empty(n_rows if want_lssp else 0, dtype = dtype, device = device)
-        # A trainable half precision head runs the vocab sliced backward, which needs each row's lse.
-        sliced = ctx.needs_input_grad[1] and weight.dtype in _HALF_DTYPES
-        if sliced and ctx.needs_input_grad[0]:
-            # Sliced backward only if it beats the per-chunk loop's float32 copies (10 V H).
-            vocab_size = weight.shape[0]
-            hidden_bytes = hidden.element_size()
-            cast_bytes = hidden_bytes if hidden.dtype != torch.float32 else 0
-            sliced = 2 * vocab_size + n_rows * (4 + cast_bytes) <= 10 * vocab_size + n_rows * hidden_bytes
-        saved_lse = torch.empty(n_rows if sliced else 0, dtype = dtype, device = device)
-        with torch.autocast(device_type = device.type, enabled = False):
-            for start in range(0, n_rows, rows):
-                end = min(start + rows, n_rows)
-                logits = _chunk_logits(hidden[start:end], weight, bias, transforms)
-                if want_mean:
-                    mean_logits[start:end] = logits.mean(-1).to(device)
-                if want_lssp:
-                    lse_sq = (2.0 * logits).logsumexp(-1)
-                # Overwrites logits: every other statistic of the chunk is taken above.
-                logp, lse = target_logprob_(logits, labels[start:end].to(logits.device))
-                del logits
-                logps[start:end] = logp.to(device)
-                if sliced:
-                    saved_lse[start:end] = lse.to(device)
-                if want_lssp:
-                    log_sum_sq_probs[start:end] = (lse_sq - 2.0 * lse).to(device)
-        # logps is an output: saved for the target gradient, never edited after return.
-        ctx.save_for_backward(hidden, weight, bias, labels, saved_lse, logps)
-        ctx.sliced = sliced
-        ctx.rows = rows
-        ctx.transforms = transforms
-        ctx.mark_non_differentiable(mean_logits, log_sum_sq_probs)
-        return logps, mean_logits, log_sum_sq_probs
-
-    @staticmethod
-    def backward(ctx, grad_logps, grad_mean, grad_lssp):
-        hidden, weight, bias, labels, saved_lse, logps = ctx.saved_tensors
-        need_hidden, need_weight, need_bias = ctx.needs_input_grad[:3]
-        if ctx.sliced and need_weight:
-            return _sliced_backward(ctx, hidden, weight, bias, labels, saved_lse, logps, grad_logps)
-        return _chunked_backward(ctx, hidden, weight, bias, labels, logps, grad_logps)
-
-
 def _chunked_backward(ctx, hidden, weight, bias, labels, logps, grad_logps):
     need_hidden, need_weight, need_bias = ctx.needs_input_grad[:3]
     scale_multiply, scale_divide, softcapping = ctx.transforms
@@ -309,8 +239,7 @@ class _BackwardContext:
 
 def _compact_forward(hidden, weight, bias, labels, mask, chunk_size, transforms,
                      want_mean, want_lssp, sliced_ok, need_hidden):
-    # Eager body of the custom op: boolean compaction has a data-dependent row count, so it and the Python chunk loop
-    # stay behind the op; outputs are sized by hidden's row count (dynamic shape).
+    # Runs inside the custom op because boolean compaction has a data-dependent row count.
     n_all = hidden.shape[0]
     dtype = torch.promote_types(weight.dtype, torch.float32)
     selected_hidden = hidden[mask]
@@ -319,9 +248,7 @@ def _compact_forward(hidden, weight, bias, labels, mask, chunk_size, transforms,
     rows = _rows_per_chunk(n_rows, weight.shape[0], None if chunk_size <= 0 else chunk_size)
     sliced = sliced_ok
     if sliced and need_hidden:
-        # Sliced backward holds a float32 rows x hidden gradient plus its cast (6 N H bytes for half hidden) and a
-        # head-dtype grad (2 V H); the per-chunk loop holds float32 head-sized copies (10 V H) and a hidden-dtype grad,
-        # favoured for long contexts.
+        # Compares gradient bytes: sliced backward (left) against the per-chunk loop's float32 head copies (right).
         vocab_size = weight.shape[0]
         hidden_bytes = hidden.element_size()
         cast_bytes = hidden_bytes if hidden.dtype != torch.float32 else 0
@@ -394,93 +321,97 @@ def _compact_backward(grad_logps, hidden, weight, bias, labels, mask, logps, sav
 
 # Bump this versioned op name on every schema or fake-stride change; a compile cache keys custom ops by name.
 _OP_NAMESPACE = "unsloth_zoo_fused_preference_v3"
-_HAS_CUSTOM_OP = hasattr(torch, "library") and hasattr(torch.library, "custom_op") \
-    and hasattr(torch.library, "register_fake")
 
-if _HAS_CUSTOM_OP:
-    @torch.library.custom_op(f"{_OP_NAMESPACE}::token_logps", mutates_args = ())
-    def _token_logps_op(
-        hidden: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor],
-        labels: torch.Tensor, mask: torch.Tensor, chunk_size: int,
-        scale_multiply: float, scale_divide: float, softcapping: float,
-        want_mean: bool, want_lssp: bool, sliced_ok: bool, need_hidden: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        return _compact_forward(
-            hidden, weight, bias, labels, mask, chunk_size,
-            (scale_multiply, scale_divide, softcapping), want_mean, want_lssp, sliced_ok, need_hidden,
-        )
 
-    @torch.library.register_fake(f"{_OP_NAMESPACE}::token_logps")
-    def _token_logps_fake(hidden, weight, bias, labels, mask, chunk_size, scale_multiply,
-                          scale_divide, softcapping, want_mean, want_lssp, sliced_ok, need_hidden):
-        n_all = hidden.shape[0]
-        dtype = torch.promote_types(weight.dtype, torch.float32)
-        # Whether the sliced backward runs is decided from the selected count, so its lse is sized for every row whenever it might be needed.
-        return (
-            hidden.new_empty(n_all, dtype = dtype),
-            hidden.new_empty(n_all if want_mean else 0, dtype = dtype),
-            hidden.new_empty(n_all if want_lssp else 0, dtype = dtype),
-            hidden.new_empty(n_all if sliced_ok else 0, dtype = dtype),
-            torch.empty(2, dtype = torch.int64, device = "cpu"),
-        )
-
-    @torch.library.custom_op(f"{_OP_NAMESPACE}::token_logps_backward", mutates_args = ())
-    def _token_logps_backward_op(
-        grad_logps: torch.Tensor, hidden: torch.Tensor, weight: torch.Tensor,
-        bias: Optional[torch.Tensor], labels: torch.Tensor, mask: torch.Tensor,
-        logps: torch.Tensor, saved_lse: torch.Tensor, meta: torch.Tensor,
-        scale_multiply: float, scale_divide: float, softcapping: float,
-        need_hidden: bool, need_weight: bool, need_bias: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        grad_hidden, grad_weight, grad_bias = _compact_backward(
-            grad_logps, hidden, weight, bias, labels, mask, logps, saved_lse, meta,
-            (scale_multiply, scale_divide, softcapping), need_hidden, need_weight, need_bias,
-        )
-        # A custom op returns tensors, never None: unrequested gradients come back empty.
-        return (
-            hidden.new_empty(0) if grad_hidden is None else grad_hidden,
-            weight.new_empty(0) if grad_weight is None else grad_weight,
-            weight.new_empty(0) if grad_bias is None else grad_bias,
-        )
-
-    @torch.library.register_fake(f"{_OP_NAMESPACE}::token_logps_backward")
-    def _token_logps_backward_fake(grad_logps, hidden, weight, bias, labels, mask, logps, saved_lse, meta,
-                                   scale_multiply, scale_divide, softcapping,
-                                   need_hidden, need_weight, need_bias):
-        return (
-            torch.empty_like(hidden) if need_hidden else hidden.new_empty(0),
-            # Both real backwards return contiguous head / bias gradients, whatever the input strides.
-            weight.new_empty(weight.shape) if need_weight else weight.new_empty(0),
-            bias.new_empty(bias.shape) if (need_bias and bias is not None) else weight.new_empty(0),
-        )
-
-    def _token_logps_setup_context(ctx, inputs, output):
-        hidden, weight, bias, labels, mask, _, scale_multiply, scale_divide, softcapping = inputs[:9]
-        # output[0] (the logps) is saved for the target gradient, never edited after return.
-        ctx.save_for_backward(hidden, weight, bias, labels, mask, output[0], output[3], output[4])
-        ctx.transforms = (scale_multiply, scale_divide, softcapping)
-        ctx.mark_non_differentiable(output[1], output[2], output[3], output[4])
-
-    def _token_logps_autograd(ctx, grad_logps, grad_mean, grad_lssp, grad_lse, grad_meta):
-        hidden, weight, bias, labels, mask, logps, saved_lse, meta = ctx.saved_tensors
-        need_hidden, need_weight, need_bias = ctx.needs_input_grad[:3]
-        need_bias = need_bias and bias is not None
-        if grad_logps is None:
-            grad_logps = torch.zeros(hidden.shape[0], dtype = saved_lse.dtype, device = hidden.device)
-        grad_hidden, grad_weight, grad_bias = _token_logps_backward_op(
-            grad_logps, hidden, weight, bias, labels, mask, logps.detach(), saved_lse, meta,
-            *ctx.transforms, need_hidden, need_weight, need_bias,
-        )
-        return (
-            grad_hidden if need_hidden else None,
-            grad_weight if need_weight else None,
-            grad_bias if need_bias else None,
-        ) + (None,) * 10
-
-    torch.library.register_autograd(
-        f"{_OP_NAMESPACE}::token_logps", _token_logps_autograd,
-        setup_context = _token_logps_setup_context,
+@torch.library.custom_op(f"{_OP_NAMESPACE}::token_logps", mutates_args = ())
+def _token_logps_op(
+    hidden: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor],
+    labels: torch.Tensor, mask: torch.Tensor, chunk_size: int,
+    scale_multiply: float, scale_divide: float, softcapping: float,
+    want_mean: bool, want_lssp: bool, sliced_ok: bool, need_hidden: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _compact_forward(
+        hidden, weight, bias, labels, mask, chunk_size,
+        (scale_multiply, scale_divide, softcapping), want_mean, want_lssp, sliced_ok, need_hidden,
     )
+
+
+@torch.library.register_fake(f"{_OP_NAMESPACE}::token_logps")
+def _token_logps_fake(hidden, weight, bias, labels, mask, chunk_size, scale_multiply,
+                      scale_divide, softcapping, want_mean, want_lssp, sliced_ok, need_hidden):
+    n_all = hidden.shape[0]
+    dtype = torch.promote_types(weight.dtype, torch.float32)
+    # Whether the sliced backward runs is decided from the selected count, so its lse is sized for every row whenever it might be needed.
+    return (
+        hidden.new_empty(n_all, dtype = dtype),
+        hidden.new_empty(n_all if want_mean else 0, dtype = dtype),
+        hidden.new_empty(n_all if want_lssp else 0, dtype = dtype),
+        hidden.new_empty(n_all if sliced_ok else 0, dtype = dtype),
+        torch.empty(2, dtype = torch.int64, device = "cpu"),
+    )
+
+
+@torch.library.custom_op(f"{_OP_NAMESPACE}::token_logps_backward", mutates_args = ())
+def _token_logps_backward_op(
+    grad_logps: torch.Tensor, hidden: torch.Tensor, weight: torch.Tensor,
+    bias: Optional[torch.Tensor], labels: torch.Tensor, mask: torch.Tensor,
+    logps: torch.Tensor, saved_lse: torch.Tensor, meta: torch.Tensor,
+    scale_multiply: float, scale_divide: float, softcapping: float,
+    need_hidden: bool, need_weight: bool, need_bias: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    grad_hidden, grad_weight, grad_bias = _compact_backward(
+        grad_logps, hidden, weight, bias, labels, mask, logps, saved_lse, meta,
+        (scale_multiply, scale_divide, softcapping), need_hidden, need_weight, need_bias,
+    )
+    # A custom op returns tensors, never None: unrequested gradients come back empty.
+    return (
+        hidden.new_empty(0) if grad_hidden is None else grad_hidden,
+        weight.new_empty(0) if grad_weight is None else grad_weight,
+        weight.new_empty(0) if grad_bias is None else grad_bias,
+    )
+
+
+@torch.library.register_fake(f"{_OP_NAMESPACE}::token_logps_backward")
+def _token_logps_backward_fake(grad_logps, hidden, weight, bias, labels, mask, logps, saved_lse, meta,
+                               scale_multiply, scale_divide, softcapping,
+                               need_hidden, need_weight, need_bias):
+    return (
+        torch.empty_like(hidden) if need_hidden else hidden.new_empty(0),
+        # Both real backwards return contiguous head / bias gradients, whatever the input strides.
+        weight.new_empty(weight.shape) if need_weight else weight.new_empty(0),
+        bias.new_empty(bias.shape) if (need_bias and bias is not None) else weight.new_empty(0),
+    )
+
+
+def _token_logps_setup_context(ctx, inputs, output):
+    hidden, weight, bias, labels, mask, _, scale_multiply, scale_divide, softcapping = inputs[:9]
+    # output[0] (the logps) is saved for the target gradient, never edited after return.
+    ctx.save_for_backward(hidden, weight, bias, labels, mask, output[0], output[3], output[4])
+    ctx.transforms = (scale_multiply, scale_divide, softcapping)
+    ctx.mark_non_differentiable(output[1], output[2], output[3], output[4])
+
+
+def _token_logps_autograd(ctx, grad_logps, grad_mean, grad_lssp, grad_lse, grad_meta):
+    hidden, weight, bias, labels, mask, logps, saved_lse, meta = ctx.saved_tensors
+    need_hidden, need_weight, need_bias = ctx.needs_input_grad[:3]
+    need_bias = need_bias and bias is not None
+    if grad_logps is None:
+        grad_logps = torch.zeros(hidden.shape[0], dtype = saved_lse.dtype, device = hidden.device)
+    grad_hidden, grad_weight, grad_bias = _token_logps_backward_op(
+        grad_logps, hidden, weight, bias, labels, mask, logps.detach(), saved_lse, meta,
+        *ctx.transforms, need_hidden, need_weight, need_bias,
+    )
+    return (
+        grad_hidden if need_hidden else None,
+        grad_weight if need_weight else None,
+        grad_bias if need_bias else None,
+    ) + (None,) * 10
+
+
+torch.library.register_autograd(
+    f"{_OP_NAMESPACE}::token_logps", _token_logps_autograd,
+    setup_context = _token_logps_setup_context,
+)
 
 
 def fused_linear_token_logps(
@@ -496,23 +427,9 @@ def fused_linear_token_logps(
     return_mean_logits: bool = False,
     return_log_sum_sq_probs: bool = False,
 ) -> dict:
-    """Per-token ``log p(labels | hidden_states)`` through the output head, without full logits.
-
-    Position ``t`` of ``hidden_states`` ``[..., hidden]`` predicts ``labels[t]``. Only ``mask``
-    positions are projected; the rest are 0 in every output (float32, float64 for a float64 head).
-    Optional no-grad outputs: ``mean_logits`` (vocab mean of the transformed logits) and
-    ``log_sum_sq_probs`` (``log sum_v p_v^2``).
-
-    The selection and chunk loop run inside one custom op, so ``torch.compile`` (``fullgraph``,
-    ``dynamic``) sees a single node whose outputs are sized by ``mask``'s shape, not its count.
-    """
+    """Per-token log p(labels[t] | hidden_states[t]), labels already shifted; positions outside mask are 0."""
     if _use_fused_linear(lm_head_weight):
         return _fused_linear_engine_logps(
-            hidden_states, lm_head_weight, lm_head_bias, labels, mask, logit_scale_multiply,
-            logit_scale_divide, logit_softcapping, chunk_size, return_mean_logits, return_log_sum_sq_probs,
-        )
-    if not _HAS_CUSTOM_OP:
-        return _fused_linear_token_logps_function(
             hidden_states, lm_head_weight, lm_head_bias, labels, mask, logit_scale_multiply,
             logit_scale_divide, logit_softcapping, chunk_size, return_mean_logits, return_log_sum_sq_probs,
         )
@@ -562,32 +479,6 @@ def _fused_linear_engine_logps(
     return output
 
 
-def _fused_linear_token_logps_function(
-    hidden_states, lm_head_weight, lm_head_bias, labels, mask, logit_scale_multiply,
-    logit_scale_divide, logit_softcapping, chunk_size, return_mean_logits, return_log_sum_sq_probs,
-):
-    # torch without torch.library.custom_op: the autograd.Function path (eager only).
-    mask = mask.to(device = hidden_states.device, dtype = torch.bool)
-    labels = labels.to(hidden_states.device)
-    selected_hidden = hidden_states[mask]
-    selected_labels = labels[mask]
-    rows = _rows_per_chunk(selected_hidden.shape[0], lm_head_weight.shape[0], chunk_size)
-    transforms = (float(logit_scale_multiply), float(logit_scale_divide), float(logit_softcapping))
-    logps, mean_logits, log_sum_sq_probs = _ChunkedLinearTokenLogps.apply(
-        selected_hidden, lm_head_weight, lm_head_bias, selected_labels,
-        rows, transforms, bool(return_mean_logits), bool(return_log_sum_sq_probs),
-    )
-    # masked_scatter keeps the output attached to the graph even when nothing is selected.
-    zeros = torch.zeros(mask.shape, dtype = logps.dtype, device = hidden_states.device)
-    output = {"per_token_logps": zeros.masked_scatter(mask, logps)}
-    if return_mean_logits:
-        output["mean_logits"] = zeros.masked_scatter(mask, mean_logits)
-    if return_log_sum_sq_probs:
-        output["log_sum_sq_probs"] = zeros.masked_scatter(mask, log_sum_sq_probs)
-    return output
-
-
-
 @torch.no_grad()
 def linear_mean_logits(
     hidden_states: torch.Tensor,
@@ -598,11 +489,7 @@ def linear_mean_logits(
     logit_softcapping: float = 0.0,
     chunk_size: Optional[int] = None,
 ) -> torch.Tensor:
-    """Vocab mean of the transformed logits at every position.
-
-    Without soft capping the head is affine, so the mean is ``h . mean(W) + mean(b)``; soft
-    capping is not, and is projected in chunks.
-    """
+    """Vocab mean of the logits; without soft capping the head is affine, so it is h . mean(W) + mean(b)."""
     shape = hidden_states.shape[:-1]
     flat = hidden_states.reshape(-1, hidden_states.shape[-1])
     if logit_softcapping == 0.0:

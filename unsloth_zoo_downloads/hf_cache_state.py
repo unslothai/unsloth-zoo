@@ -118,7 +118,6 @@ def blob_bytes_present(path: Path) -> int:
 
 
 def _windows_allocated_size(path: Path) -> Optional[int]:
-    """Best-effort allocated-byte count for sparse files on Windows."""
     if sys.platform != "win32":
         return None
     try:

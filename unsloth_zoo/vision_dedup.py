@@ -1,24 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Encode each distinct image of a vision forward once (GRPO repeats each prompt's images G times).
-
-Copies are row gathers with a deterministic summed backward. Stands down while vision dropout is
-active. ``UNSLOTH_GRPO_IMAGE_DEDUP=0`` disables it (read per call).
-"""
+"""Encodes each distinct image once; stands down while vision dropout is active."""
 
 __all__ = [
     "install_image_dedup",
@@ -189,6 +172,8 @@ def _map_rows(obj, inverse, n_unique, tokens = None):
             # Pixtral runs every image as one sequence: [1, all patches, dim].
             k = obj.shape[1] // sum(tokens)
             return _expand(obj[0], [k * n for n in tokens], inverse)[None]
+        if tokens and obj.ndim == 2 and obj.shape[0] == sum(tokens):
+            return _expand(obj, tokens, inverse)
         raise _Unmappable(f"tensor {tuple(obj.shape)} with {n_unique} unique images")
     if isinstance(obj, (tuple, list)):
         if tokens and _image_tokens(obj, n_unique) == tokens:
@@ -250,8 +235,7 @@ def _flat_tensors(obj, out):
 
 
 def _outputs_mismatch(a, b, inverse):
-    """None if ``a`` has the layout of full encode ``b``, else the reason; the check is structural,
-    not tight (compiled towers vary ~12% with batch size, distinct images ~50%)."""
+    """The check is structural, not tight: outputs of compiled towers vary with batch size."""
     ta, tb = _flat_tensors(a, []), _flat_tensors(b, [])
     if len(ta) != len(tb):
         return f"{len(ta)} tensors vs {len(tb)}"
@@ -296,8 +280,7 @@ except Exception:
 
 
 def _sharded_parameters(module):
-    # FSDP2 (DTensor) or ZeRO-3 (ds_id) params all-gather each forward; sharding can start after
-    # install and cover only a child, so only a sharded answer, which never reverts, is cached.
+    # Sharding can start after install, so cache only a sharded answer.
     if module.__dict__.get("_unsloth_image_dedup_sharded", False):
         return True
     value = any(

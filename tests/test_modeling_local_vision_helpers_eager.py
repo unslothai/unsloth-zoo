@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Grid helpers need the eager fallback of vision_utils; only matching modules are imported."""
 
 import inspect
 import os
@@ -28,13 +13,11 @@ from unsloth_zoo.compiler import DISABLE_COMPILE_FUNCTIONS
 
 transformers = pytest.importorskip("transformers")
 
-# Match module-level helpers; methods are not emitted standalone.
 _DEFINITION = re.compile(r"^def (get_vision_\w+)\s*\(", re.MULTILINE)
 
-# Dimensions must be divisible by the merge and kernel sizes below.
+# Dimensions must be divisible by the merge and kernel sizes.
 GRID_THW = torch.tensor([[1, 24, 32]], dtype = torch.long)
 
-# Bind fixtures by parameter name; skip helpers with unknown required parameters.
 _ARGS = {
     "grid_thw": GRID_THW,
     "merge_size": 2,
@@ -50,7 +33,6 @@ def _models_root():
 
 
 def _locally_defined_grid_helpers():
-    """Find locally defined and called helpers without importing every modeling module."""
     root = _models_root()
     found = {}
     if root is None:
@@ -72,7 +54,6 @@ _HELPERS = _locally_defined_grid_helpers()
 
 
 def _load(name):
-    """Import the modeling module and return its helper, or skip."""
     model_type, _ = _HELPERS[name]
     module = pytest.importorskip(
         f"transformers.models.{model_type}.modeling_{model_type}",
@@ -95,7 +76,7 @@ def _call_args(function):
     return {p: _ARGS[p] for p in parameters if p in _ARGS}
 
 
-# Check file existence independently so broken discovery cannot silently skip coverage.
+# Files are checked too, so broken discovery cannot skip coverage.
 _EXPECTED = {
     "muse_glimmer": ["get_vision_pixel_shuffle_index"],
     "kimi_k25": ["get_vision_frame_index", "get_vision_temporal_merge_index"],
@@ -103,7 +84,6 @@ _EXPECTED = {
 
 
 def test_the_sweep_finds_the_known_helpers():
-    """Require discovery to find known helpers whenever their modeling files exist."""
     root = _models_root()
     if root is None:
         pytest.skip(f"transformers {transformers.__version__} ships no models package")
@@ -135,8 +115,6 @@ def test_the_sweep_finds_the_known_helpers():
 
 @pytest.mark.parametrize("name", sorted(_HELPERS))
 def test_uncompilable_local_grid_helpers_are_listed(name):
-    """Helpers that fail fullgraph tracing must be listed for eager; the eager backend isolates Dynamo failures from
-    Inductor and Triton setup; newer torch may keep them listed."""
     model_type, _ = _HELPERS[name]
     function = _load(name)
     kwargs = _call_args(function)
@@ -177,7 +155,7 @@ def test_uncompilable_local_grid_helpers_are_listed(name):
     ],
 )
 def test_the_known_offenders_stay_listed(name):
-    """Keep coverage when models are absent or helpers trace on newer torch; temporal_merge_index fails on torch 2.9.1 but traces on 2.10.0 and 2.13.0."""
+    """temporal_merge_index fails to trace on torch 2.9.1 but traces on 2.10.0."""
     assert name in DISABLE_COMPILE_FUNCTIONS, (
         f"{name} guards on a value read out of grid_thw.tolist(); dropping it from "
         "DISABLE_COMPILE_FUNCTIONS puts back 'Could not guard on data-dependent "
