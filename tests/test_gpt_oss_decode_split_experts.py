@@ -26,7 +26,7 @@ _LOOP = textwrap.dedent('''
             setattr(FA, name, None)
     from unsloth_zoo.temporary_patches import gpt_oss as G
     G.patch_GptOssModel()
-    split, calls = sys.argv[1] == "split", {"kernels": 0, "block": 0}
+    split, calls = sys.argv[1] == "split", {"kernels": 0, "block": 0, "entered": 0}
     def count(name):
         real = getattr(G, name)
         def kernel(mlp, *a, **k):
@@ -53,6 +53,7 @@ _LOOP = textwrap.dedent('''
             _experts = object()
             def enter(self, i, hidden_states = None):
                 assert hidden_states is not None, "whole layers were asked for"
+                calls["entered"] += 1
             def leave(self, i):
                 pass
         model.model.layers._unsloth_block_swap = Swap()
@@ -88,4 +89,5 @@ def test_split_experts_decode_through_the_block(tmp_path):
 def test_offloaded_experts_decode_through_the_block(tmp_path):
     whole, offload = _run(tmp_path, "whole"), _run(tmp_path, "offload")
     assert offload["kernels"] == 0 and offload["block"] == 10, offload
+    assert offload["entered"] == 10, offload   # the one-token loop ran, not the slower general one
     assert whole["tokens"] == offload["tokens"]

@@ -3859,7 +3859,7 @@ def patch_GptOssModel():
         _routed_offload = getattr(block_swap, "_experts", None) is not None
         if (
             not self.training and qlen == 1 and isinstance(attention_mask, dict)
-            and not _cross_card and not _needs_grad and not _routed_offload
+            and not _cross_card and not _needs_grad
         ):
             # Residuals seem to need cloning outside the torch.compile region; marking a new step frees past residuals.
             if not torch.compiler.is_compiling():
