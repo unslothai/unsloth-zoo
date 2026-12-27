@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Softplus target log-probs avoid float32 collapse past ~16.6 nats (arXiv 2610.31642)."""
 
@@ -28,9 +15,7 @@ __all__ = [
 
 
 def _softplus(x):
-    # Not F.softplus (x past 20), clamp_min(x, 0)+... (derivative 1 at 0), or logaddexp (underflows for x << 0); clamps
-    # keep untaken branches finite; x = 0 takes second branch, whose grad must not come from x.clamp_max(0) (derivative
-    # 1 before torch 2.14, 0 after); x > 0 and NaN keep old detached values.
+    # Not F.softplus or logaddexp, which lose precision in the tails; clamps keep untaken branches finite.
     positive = x > 0
     return torch.where(
         positive,
@@ -40,8 +25,7 @@ def _softplus(x):
 
 
 def _centred(z, target):
-    """Returns (log p_t, logsumexp(z) - m, m, z - m), m the detached row max; centred against
-    rounding, logaddexp not z_t - logp, masked-sum not gather, finfo.min not -inf for NaN-free."""
+    """Returns (log p_t, logsumexp(z) - m, m, z - m), m the detached row max; finfo.min, not -inf, avoids NaN."""
     m = z.detach().amax(-1, keepdim = True)
     m = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
     z = z - m
@@ -53,13 +37,12 @@ def _centred(z, target):
 
 
 def target_logprob(z, target):
-    """(log softmax(z)[..., target], logsumexp(z)), traceable. ``target`` must be a valid column of every row."""
+    """(log p_target, logsumexp(z)); target must be a valid column of every row."""
     logp, lse_c, m, _ = _centred(z, target)
     return logp, lse_c + m
 
 
 def _others_lse(s_others, m):
-    # An empty support (only the target kept) gives -inf.
     nonzero = s_others > 0
     safe = torch.where(nonzero, s_others, torch.ones_like(s_others))
     return torch.where(nonzero, m + torch.log(safe), torch.full_like(m, -float("inf")))
@@ -67,7 +50,7 @@ def _others_lse(s_others, m):
 
 @torch.no_grad()
 def target_logprob_(z, target):
-    """``target_logprob`` that overwrites ``z`` (a local float chunk): take every other statistic of ``z`` first."""
+    """Overwrites z, a local float chunk: take every other statistic of z first."""
     m = z.amax(-1, keepdim = True)
     m = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
     index = target.unsqueeze(-1)
@@ -75,7 +58,7 @@ def target_logprob_(z, target):
     z.sub_(m).exp_()
     z.scatter_(-1, index, 0.0)
     s_others = z.sum(-1, keepdim = True)
-    # Centred throughout: adding m back before subtracting z_t rounds the normaliser away at large offsets.
+    # Adding m back before subtracting z_t rounds the normaliser away at large offsets.
     z_t = z_t - m
     lse_others = _others_lse(s_others, torch.zeros_like(m))
     logp = -_softplus(lse_others - z_t)
@@ -88,7 +71,6 @@ def target_grad(logp):
 
 
 def smoothed_nll(z, target, label_smoothing = 0.0):
-    """Per row F.cross_entropy(z, target, label_smoothing = label_smoothing)."""
     logp, lse_c, _, z_c = _centred(z, target)
     nll = -logp
     if label_smoothing:
@@ -132,7 +114,7 @@ def _rows_forward_eager(chunk, target):
 
 
 def _rows_backward_eager(chunk, target, logp, lse_c, m, grad_nll):
-    # One private tile, in place after: a same dtype chunk is the saved logits, so its subtract stays out of place.
+    # A chunk of the same dtype is the saved logits, so its subtract stays out of place.
     if chunk.dtype == logp.dtype:
         p = chunk - m.unsqueeze(-1)
     else:
@@ -146,7 +128,6 @@ _COMPILED_ROWS = {}
 
 
 def _rows_impl(logits):
-    """Fused Inductor kernels on cuda / xpu; the eager pair otherwise or if compiling fails."""
     if logits.device.type not in ("cuda", "xpu") or _COMPILED_ROWS.get("failed") or _compile_disabled():
         return _rows_forward_eager, _rows_backward_eager
     if not _COMPILED_ROWS:
@@ -171,12 +152,11 @@ def _run_rows(step, eager_step, *args):
     except Exception:
         if step is eager_step:
             raise
-        _COMPILED_ROWS["failed"] = True  # no Triton / compiler on this host: stay eager from now on
+        _COMPILED_ROWS["failed"] = True
         return eager_step(*args)
 
 
 class _CrossEntropyRows(torch.autograd.Function):
-    """Saves the logits and two row vectors; stock F.cross_entropy saves a same sized log_softmax."""
 
     @staticmethod
     def forward(ctx, logits, target):
@@ -218,7 +198,7 @@ _ASSERT_ASYNC_MSG = "msg" in torch.ops.aten._assert_async.overloads()
 
 
 def _check_targets(target, keep, vocab_size, ignore_index):
-    # The masked-sum target pick would silently score bad labels; device-side assert on GPU / traced (no sync).
+    # The masked-sum target pick would silently score bad labels.
     bad = keep & ((target < 0) | (target >= vocab_size))
     if target.is_cuda or torch.compiler.is_compiling():
         ok = torch.logical_not(bad.any())
@@ -236,7 +216,7 @@ def _check_targets(target, keep, vocab_size, ignore_index):
 
 
 def cross_entropy_rows(logits, target, ignore_index = -100):
-    """Per row nll of logits [N, V] (float32, float64 for float64 logits), 0 on ignored rows."""
+    """Per row nll of logits [N, V], 0 on ignored rows."""
     keep = target != ignore_index
     _check_targets(target, keep, logits.shape[-1], ignore_index)
     safe = torch.where(keep, target, torch.zeros_like(target))

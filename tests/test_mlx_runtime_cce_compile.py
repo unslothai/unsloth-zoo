@@ -1,11 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
-# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
 # SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
 from __future__ import annotations
 
@@ -79,8 +73,7 @@ def test_single_simd_forward_preserves_each_row(dtype, finalize):
 def test_automatic_chunks_reduce_backward_peak(frozen, dim):
     _skip_torch_shim()
     if not mx.metal.is_available():
-        # Both halves need Metal: peaks need Metal memory accounting, and off Metal bf16 LSE accumulates at logits dtype
-        # (float32 cast gated on label smoothing), so loss tracks chunk size.
+        # Peaks need Metal memory accounting; off Metal, bf16 loss tracks chunk size.
         pytest.skip("requires Metal memory accounting")
     import gc
     from unsloth_zoo.mlx.cce import _get_runtime_cce
@@ -106,8 +99,7 @@ def test_automatic_chunks_reduce_backward_peak(frozen, dim):
     for left, right in pairs:
         assert mx.allclose(left, right, atol=2e-5, rtol=0.02).item()
     del expected, actual, left, right, pairs
-    # Only a frozen head is admitted at these shapes, so the other cells run identical plans; comparing their peaks
-    # measures allocator noise (it failed on macos-15); assert numerics only.
+    # Identical plans would only compare allocator noise in peaks, so assert numerics only.
     assert plans[0] == 2048
     if plans[1] == plans[0]:
         assert not frozen
@@ -123,20 +115,16 @@ def test_automatic_chunks_reduce_backward_peak(frozen, dim):
         mx.eval(result)
         peaks.append(mx.get_peak_memory() - resident)
         del result
-    # Reached only when promotion changed the plan (frozen head); there the wider chunk must pay for itself, so require a strict peak drop, not a tie.
     assert plans[1] == 4096 and frozen
     from unsloth_zoo.mlx import nax
     if nax._nax_gpu():
-        # M5's GEMMs make the 4096 chunk 4-23% faster but ~12 MiB higher peak (UNSLOTH_MLX_NAX=0 alike), so require
-        # only the promotion's own budget: two token-side buffers of at most 8 MiB.
+        # M5 NAX GEMMs raise peak at 4096, so allow only two 8 MiB token-side buffers.
         assert peaks[1] <= peaks[0] + 16 * 1024 * 1024
     else:
         assert peaks[1] < peaks[0]
 
 
 def test_a_trainable_bfloat16_head_is_not_promoted_to_the_wide_chunk():
-    """Pins the promotion rule as a pure integer predicate, since peak asserts only discriminate on Metal: a frozen head
-    takes the wide chunk, a trainable bfloat16 head must not."""
     _skip_torch_shim()
     import unsloth_zoo.mlx.cce.runtime_cce as runtime_cce_module
     from unsloth_zoo.mlx.cce import _get_runtime_cce, clear_cce_cache
@@ -145,7 +133,7 @@ def test_a_trainable_bfloat16_head_is_not_promoted_to_the_wide_chunk():
     weight = mx.zeros((16384, 512), dtype=mx.bfloat16)
     saved_budget = runtime_cce_module._CHUNK_BUDGET
     try:
-        # Sweeps every budget _get_memory_budget can return, from its 4 MB floor to its 128 MB cap; the answer must not depend on which one.
+        # Covers every budget _get_memory_budget can return, 4 MB floor to 128 MB cap.
         for budget_mib in (4, 6, 12, 27, 103, 128):
             runtime_cce_module._CHUNK_BUDGET = budget_mib * 1024 * 1024
             clear_cce_cache()
@@ -160,8 +148,7 @@ def test_a_trainable_bfloat16_head_is_not_promoted_to_the_wide_chunk():
                 plans[frozen] = runtime._unsloth_get_chunk_plan(hidden, weight)[0]
             assert plans == {True: 4096, False: 2048}, (budget_mib, plans)
 
-            # Label smoothing never promotes, at any shape the unsmoothed path would; it routes to _fallback_dlogits,
-            # whose float32 intermediates the bound underestimates 3-4x.
+            # Label smoothing never promotes: the bound underestimates _fallback_dlogits' float32 use.
             for frozen in (True, False):
                 for n_tokens in (256, 512, 1024):
                     smoothed = _get_runtime_cce(
@@ -181,7 +168,6 @@ def test_a_trainable_bfloat16_head_is_not_promoted_to_the_wide_chunk():
 
 
 def test_runtime_cce_zero_tokens_with_non_empty_targets_raises():
-    # hidden=0 with non-empty targets must raise, not silently drop labels.
     _skip_torch_shim()
     from unsloth_zoo.mlx.cce import make_chunked_cross_entropy_loss
 
@@ -198,7 +184,7 @@ def test_runtime_cce_zero_tokens_with_non_empty_targets_raises():
 
 
 def test_runtime_cce_int64_wrap_to_ignore_index_poisons_gradients():
-    # Wide labels (e.g. 2**32-100) narrow to -100 in int32; backward must propagate NaN from the poisoned lse rather than zero the gradient.
+    # 2**32-100 narrows to -100 in int32; NaN must still reach the gradient.
     _skip_torch_shim()
     from unsloth_zoo.mlx.cce import make_chunked_cross_entropy_loss
 
@@ -246,7 +232,6 @@ def test_runtime_cce_int64_invalid_labels_do_not_wrap_to_valid(bad_target):
 
 
 def test_runtime_cce_rejects_non_flat_targets():
-    # Rank-2 / scalar targets must raise ValueError, not crash kernels.
     _skip_torch_shim()
     from unsloth_zoo.mlx.cce import make_chunked_cross_entropy_loss
 
@@ -398,7 +383,7 @@ def test_runtime_cce_invalid_labels_poison_loss_and_gradients(bad_target):
 
     assert math.isnan(loss.item())
     assert math.isnan(grad_norm.item())
-    # Per-row check: only the invalid row's grad_hidden goes NaN, since grad_weight's NaN in grad_norm would otherwise mask a leak into valid rows.
+    # Check per row: grad_weight's NaN in grad_norm would mask a leak into valid rows.
     grad_hidden_rows = mx.sum(mx.abs(grad_hidden).astype(mx.float32), axis=1)
     mx.eval(grad_hidden_rows)
     assert math.isfinite(grad_hidden_rows[0].item()), "valid row must have finite grad_hidden"
@@ -408,7 +393,6 @@ def test_runtime_cce_invalid_labels_poison_loss_and_gradients(bad_target):
 
 @pytest.mark.parametrize("bad_target", [-1, 32])
 def test_compiled_runtime_cce_invalid_labels_poison_loss(bad_target):
-    # Both negative and >= vocab_size labels under mx.compile.
     _skip_torch_shim()
     from unsloth_zoo.mlx.cce import make_chunked_cross_entropy_loss
 
@@ -432,7 +416,6 @@ def test_compiled_runtime_cce_invalid_labels_poison_loss(bad_target):
 
 @pytest.mark.parametrize("bad_target", [-1, 32])
 def test_compiled_runtime_cce_invalid_labels_poison_gradients(bad_target):
-    # NaN must survive aux-lse storage into the VJP under compile.
     _skip_torch_shim()
     from unsloth_zoo.mlx.cce import make_chunked_cross_entropy_loss
 
@@ -670,7 +653,7 @@ def test_label_smoothing_matches_closed_form():
     assert max(float(mx.abs(a - b).max().item()) for a, b in zip(gc, gm)) < 2e-5
 
 
-# mlx 0.32.4 keeps split-K quantized matmul partials in float32: about 13 MiB here, 9 MiB on 0.32.3.
+# mlx 0.32.4 keeps split-K quantized matmul partials in float32, raising the peak.
 @pytest.mark.parametrize("quantized, budget_mib", [(True, 16), (False, 88)])
 def test_runtime_cce_backward_peak_memory(quantized, budget_mib):
     _skip_torch_shim()
@@ -711,7 +694,6 @@ def test_runtime_cce_backward_peak_memory(quantized, budget_mib):
 
 
 def test_trainable_head_does_not_hold_d_logits_until_the_weight_gradient():
-    """A tied head, whose weight gradient is consumed last, must not hold every chunk's d_logits."""
     _skip_torch_shim()
     if not mx.metal.is_available():
         pytest.skip("requires Metal memory accounting")
@@ -733,7 +715,7 @@ def test_trainable_head_does_not_hold_d_logits_until_the_weight_gradient():
             h = w[ids]
             return cce(h * mx.sigmoid(h), mx.stop_gradient(w) if frozen else w, targets).mean()
 
-        # Compiled, as the trainer steps: eager peaks this small track in-flight command buffers.
+        # Compiled, as eager peaks this small track in-flight command buffers.
         run = mx.compile(mx.value_and_grad(loss))
         for _ in range(2):
             mx.synchronize()
@@ -751,7 +733,6 @@ def test_trainable_head_does_not_hold_d_logits_until_the_weight_gradient():
 
 
 def test_trainable_head_orders_weight_gradient_only_when_d_logits_are_larger():
-    """Short sequences keep d_logits: ordering would hold a weight gradient larger than them."""
     _skip_torch_shim()
     import io
     from unsloth_zoo.mlx.cce import _get_runtime_cce
@@ -774,15 +755,13 @@ def test_trainable_head_orders_weight_gradient_only_when_d_logits_are_larger():
 def test_frozen_head_gradient_is_built_in_the_forward(monkeypatch, quantized, softcap):
     _skip_torch_shim()
     if not mx.metal.is_available():
-        # precompute_hidden_gradient is admitted only with Metal kernels; off Metal the loss-only path is returned, so
-        # calls == [1] would fail; the silent fallback is documented, not a defect.
+        # Off Metal the loss-only path is returned by design, so calls == [1] would fail.
         pytest.skip("requires Metal kernels")
     from unsloth_zoo.mlx.cce import runtime_cce
 
     mx.random.seed(5)
     hidden = mx.random.normal((67, 64)) * 0.5
     weight = mx.random.normal((4099, 64)) * 0.3
-    # Targets in every chunk, ignored rows, and one out-of-range label.
     targets = mx.where(mx.arange(67) % 11 == 7, -100, (mx.arange(67) * 613) % 4099)
     targets = mx.where(mx.arange(67) == 30, 4099, targets)
     cotangent = mx.linspace(-0.7, 0.9, 67)
@@ -818,8 +797,7 @@ def test_frozen_head_gradient_is_built_in_the_forward(monkeypatch, quantized, so
 
 @pytest.mark.parametrize("frozen", [False, True])
 def test_vlm_cce_passes_a_frozen_dense_head_to_the_runtime_cce(monkeypatch, frozen):
-    """Dense VLM loss must pass head trainability to the runtime; shim freeze/unfreeze are no-ops, so only real MLX can
-    check the freeze chain down to weight_is_frozen."""
+    """Real MLX needed: shim freeze/unfreeze are no-ops."""
     _skip_torch_shim()
     from unsloth_zoo.mlx import utils as U
 
@@ -852,16 +830,14 @@ def test_vlm_cce_passes_a_frozen_dense_head_to_the_runtime_cce(monkeypatch, froz
         model.language_model.model.proj = adapter
         model.freeze()
         adapter.unfreeze(keys=["lora_a", "lora_b"])
-    # Derivation is left real rather than pinned: pinning would re-assert the literal frozen and stop nested
-    # language_model.lm_head prefix resolution being covered.
+    # Not pinned, so nested language_model.lm_head prefix resolution stays covered.
     assert U._is_lm_head_trainable(model) is (not frozen)
 
     factories = []
     monkeypatch.setattr(U, "_get_runtime_cce", lambda **kwargs: factories.append(kwargs))
     U.make_vlm_cce_loss_fn(model)
     assert {kwargs.get("weight_is_frozen") for kwargs in factories} == {frozen}
-    # A frozen head also builds the training-mode runtime that precomputes the hidden gradient; assert an ordered list,
-    # since a bare set would pass with that arm deleted.
+    # Ordered list: a bare set would pass with the precompute_hidden_gradient arm deleted.
     assert [kwargs.get("precompute_hidden_gradient") for kwargs in factories] == (
         [None, True] if frozen else [None]
     )
@@ -872,7 +848,7 @@ def test_saturated_softcap_stays_finite_on_the_training_path(quantized):
     _skip_torch_shim()
     from unsloth_zoo.mlx.cce import make_chunked_cross_entropy_loss
 
-    # Ratios far past the saturation branch, where fast::tanh may not saturate.
+    # Ratios far past saturation, where fast::tanh may not saturate.
     hidden = mx.full((64, 128), 300, dtype=mx.float16)
     weight = mx.full((8192, 128), 300, dtype=mx.float16)
     targets = (mx.arange(64) * 61).astype(mx.int32)
@@ -891,7 +867,6 @@ def test_saturated_softcap_stays_finite_on_the_training_path(quantized):
     mx.eval(losses, grad)
     assert mx.all(mx.isfinite(losses)).item()
     assert mx.all(mx.isfinite(grad)).item()
-    # Every logit saturates to the same cap, so the loss is a uniform log V.
     assert losses.item() == pytest.approx(64 * math.log(8192), rel=1e-3)
 
 
@@ -903,7 +878,7 @@ def test_finite_logits_past_the_cap_match_the_saturated_loss(dtype, ratio):
         pytest.skip("requires Metal kernels")
     from unsloth_zoo.mlx.cce import make_chunked_cross_entropy_loss
 
-    # Finite logits: even classes at ratio * cap, odd at 0; near 44 fast::tanh returns 0 (a finite, wrong loss) and past about 44.4 it returns NaN.
+    # Near ratio 44, fast::tanh returns 0 (finite but wrong); past about 44.4, NaN.
     cap, rows, dim, vocab = 9.0, 64, 128, 8192
     hidden = mx.ones((rows, dim), dtype=dtype)
     even = (mx.arange(vocab) % 2 == 0)[:, None]
@@ -915,7 +890,6 @@ def test_finite_logits_past_the_cap_match_the_saturated_loss(dtype, ratio):
     losses, grad = mx.value_and_grad(lambda h: runtime(h, weight, targets).sum())(hidden)
     mx.eval(losses, grad)
     assert mx.all(mx.isfinite(grad)).item()
-    # Even classes saturate to the cap, odd ones stay at 0.
     expected = math.log(vocab / 2 * (1.0 + math.exp(-cap)))
     assert losses.item() == pytest.approx(rows * expected, rel=1e-4)
 
@@ -965,7 +939,7 @@ def test_compiled_label_smoothing_across_chunks(quantized, eps, softcap):
 def test_compiled_label_smoothing_softcap_adds_no_memory():
     _skip_torch_shim()
     if not mx.metal.is_available():
-        # The fused softcap lives in the Metal kernels; off Metal the ops path materialises capped logits per chunk.
+        # The fused softcap is in the Metal kernels; off Metal capped logits are materialised.
         pytest.skip("requires Metal kernels and memory accounting")
     from unsloth_zoo.mlx.cce import make_chunked_cross_entropy_loss
 
@@ -996,7 +970,7 @@ def test_smoothed_finite_logits_past_the_cap_match_the_saturated_loss(ratio):
         pytest.skip("requires Metal kernels")
     from unsloth_zoo.mlx.cce import make_chunked_cross_entropy_loss
 
-    # Smoothing kernels cap their own logits and need the same saturation as the eps=0 kernels; raw fast::tanh gives 576.70 at 44.2 and NaN at 60.
+    # Smoothing kernels cap their own logits and need the same saturation as eps=0.
     cap, eps, rows, dim, vocab = 9.0, 0.1, 64, 128, 8192
     hidden = mx.ones((rows, dim), dtype=mx.float32)
     even = (mx.arange(vocab) % 2 == 0)[:, None]
@@ -1008,7 +982,6 @@ def test_smoothed_finite_logits_past_the_cap_match_the_saturated_loss(ratio):
     losses, grad = mx.value_and_grad(lambda h: runtime(h, weight, targets).sum())(hidden)
     mx.eval(losses, grad)
     assert mx.all(mx.isfinite(grad)).item()
-    # Even classes saturate to the cap, odd ones stay at 0; the target is a capped class.
     lse = math.log(vocab / 2 * (1.0 + math.exp(-cap))) + cap
     expected = rows * (lse - (1 - eps) * cap - eps * (cap / 2))
     assert losses.item() == pytest.approx(expected, rel=1e-4)
@@ -1028,7 +1001,7 @@ def test_confident_rows_keep_their_loss_and_gradient(monkeypatch, kind, dtype, r
         pytest.skip("requires Metal kernels")
     from unsloth_zoo.mlx.cce import runtime_cce
 
-    # Logits near 20, so fp32 spacing rounds lse - z_t to 0 past ~14 nats of margin.
+    # Logits near 20: fp32 spacing rounds lse - z_t to 0 past ~14 nats of margin.
     vocab, margins = 1024, (-20.0, -5.0, 0.0, 5.0, 10.0, 14.0, 17.0, 25.0, 40.0, 60.0)
     rng = np.random.default_rng(0)
     logits = rng.standard_normal((rows, vocab)) * 2.0 + 20.0
@@ -1075,7 +1048,6 @@ def test_confident_rows_keep_their_loss_and_gradient(monkeypatch, kind, dtype, r
     assert losses[-1] == 0 and not grad[-1].any()
     assert np.max(np.abs(losses[:-1] - expected) / expected) < 1e-4
     error = np.linalg.norm(grad[:-1] - expected_grad, axis=1) / np.linalg.norm(expected_grad, axis=1)
-    # A bfloat16 hidden gradient carries bfloat16 rounding.
     assert error.max() < (1e-2 if dtype == mx.bfloat16 else 1e-4)
 
 

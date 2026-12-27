@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""UNSLOTH_VLLM_FP32_LM_HEAD=1 must reach recompute, else logps differ by 16-bit head rounding."""
 
 import inspect
 import math
@@ -112,8 +97,7 @@ def test_recompute_default_is_bit_identical_to_the_def_time_flag():
     assert torch.equal(a, b)
 
 
-# Unset: fp32 for CUDA heads (fp32_lm_head_cuda) on CUDA (not ROCm) torch with aten::mm.dtype, matching vLLM's
-# default fp32 rollout head.
+# Unset: fp32 for CUDA heads only, on non-ROCm CUDA torch with aten::mm.dtype, matching vLLM.
 _AUTO = str(torch.version.hip is None and torch.cuda.is_available() and hasattr(torch.ops.aten.mm, "dtype"))
 
 

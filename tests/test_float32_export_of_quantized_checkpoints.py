@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""save_pretrained_merged(dtype = torch.float32) of a LoRA on a quantized checkpoint writes the decoded weights plus the
-LoRA in float32, for every format the 16-bit export decodes. INT4 / INT8 packs: test_compressed_int_pack_merge.py."""
 
 import json
 import os
@@ -99,7 +83,7 @@ _FORMATS = {
 
 
 def _write(folder, config, tensors, quant):
-    """Two shards; the scale of a weight is in the other one, except gpt-oss's, which is always beside its blocks."""
+    """The scale is in the other shard, except gpt-oss's, which is beside its blocks."""
     os.makedirs(folder)
     with open(f"{folder}/config.json", "w") as f:
         json.dump({**config, "quantization_config": quant}, f)
@@ -118,7 +102,6 @@ def _check(family, plain, out, decoded, adapted):
     with open(f"{out}/config.json") as f:
         config = json.load(f)
     assert "quantization_config" not in config and config.get("dtype", config.get("torch_dtype")) == "float32"
-    # bf16 would have lost this: the export really holds more than 16 bits.
     assert any(not torch.equal(v, v.to(torch.bfloat16).float()) for v in written.values())
 
 
@@ -146,7 +129,7 @@ def test_a_quantized_checkpoint_merges_to_float32(tmp_path, monkeypatch, kind, f
 
 
 def test_a_gpt_oss_mxfp4_checkpoint_merges_to_float32(tmp_path):
-    """gpt-oss's own layout: one packed (experts, rows, groups, 16) tensor per stack, transposed in the model."""
+    """gpt-oss packs one (experts, rows, groups, 16) tensor per stack, transposed in the model."""
     H.set_offline_cpu_env()
     spec, plain, folder, out = H.make_spec("gpt_oss"), str(tmp_path / "plain"), str(tmp_path / "quantized"), str(tmp_path / "out")
     spec.config.intermediate_size = 64  # groups of 32
@@ -172,7 +155,7 @@ def test_a_gpt_oss_mxfp4_checkpoint_merges_to_float32(tmp_path):
 
 
 def test_per_expert_loras_on_gpt_oss_mxfp4_merge_in_float32(tmp_path, monkeypatch):
-    """A 4-bit gpt-oss holds one Linear per expert, and Unsloth's own MXFP4 decoder returns bf16."""
+    """A 4-bit gpt-oss has one Linear per expert, and Unsloth's MXFP4 decoder returns bf16."""
     from collections import defaultdict
 
     import transformers.integrations.mxfp4 as hf_mxfp4

@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
-"""Offline tests for unsloth_zoo.pad_token.fix_pad_token (no network, no torch)."""
 
 import importlib.util
 import os
 
 import pytest
 
-# Load pad_token.py by path to stay offline; importing unsloth_zoo can fail without unsloth.
+# Loaded by path to stay offline; importing unsloth_zoo can fail without unsloth.
 _PAD_TOKEN_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "unsloth_zoo", "pad_token.py",
@@ -20,7 +19,6 @@ _is_pad_named = _pad_token._is_pad_named
 
 
 class _AddedToken:
-    """Stand-in for transformers' AddedToken (content + special flag)."""
 
     def __init__(self, content, special):
         self.content = content
@@ -31,13 +29,12 @@ class _AddedToken:
 
 
 class FakeTokenizer:
-    """Minimal stand-in: vocab is a {token: id} dict; reserved tokens are 'added'."""
 
     def __init__(self, vocab, pad_token, eos_token, added=None, non_special=()):
         self._vocab = dict(vocab)
         self.pad_token = pad_token
         self.eos_token = eos_token
-        # added_tokens_decoder maps id to AddedToken; tokens in non_special are ordinary add_tokens() entries (special=False), the rest are special.
+        # Tokens in non_special are add_tokens() entries with special=False.
         added = added if added is not None else list(vocab)
         non_special = set(non_special)
         self.added_tokens_decoder = {
@@ -77,7 +74,7 @@ class FakeTokenizer:
 
 
 def _qwen3_text():
-    # Qwen3 text tokenizer shipping a vision pad_token (the #3155 bug).
+    # Issue #3155: a Qwen3 text tokenizer shipping a vision pad_token.
     vocab = {
         "<|endoftext|>": 151643, "<|im_start|>": 151644, "<|im_end|>": 151645,
         "<|vision_pad|>": 151654, "<|image_pad|>": 151655, "<|video_pad|>": 151656,
@@ -102,7 +99,6 @@ def test_qwen3_vision_pad_is_kept():
 
 
 def test_valid_distinct_pad_is_noop():
-    # Mistral-style: pad <pad>, eos </s>, distinct -> untouched.
     tok = FakeTokenizer({"<s>": 1, "</s>": 2, "<pad>": 0, "[control_8]": 10},
                         pad_token="<pad>", eos_token="</s>")
     res = fix_pad_token(tok)
@@ -124,7 +120,6 @@ def test_pad_equals_eos_picks_distinct_reserved():
 
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_whisper_uses_existing_config_pad_token(wrapped):
-    # Whisper large-v3 aliases pad to eos; reuse config pad 50256 with no new token or resize.
     tok = FakeTokenizer(
         {"": 50256, "<|endoftext|>": 50257},
         pad_token="<|endoftext|>",
@@ -202,8 +197,7 @@ def test_whisper_does_not_use_config_pad_when_it_is_in_eos_list():
 
 @pytest.mark.parametrize("is_encoder_decoder", [True, False])
 def test_encoder_decoder_declaring_pad_equal_eos_is_kept(is_encoder_decoder):
-    # Whisper tiny..large-v2 and large-v3-turbo declare pad_token_id == eos_token_id in their config with nothing else
-    # to reuse; they must load unchanged (issue 2726).
+    # These Whisper configs declare pad == eos and must load unchanged (issue 2726).
     tok = FakeTokenizer({"<|endoftext|>": 50257}, pad_token="<|endoftext|>", eos_token="<|endoftext|>")
     tok.unk_token = "<|endoftext|>"
     cfg = type(
@@ -229,7 +223,6 @@ def test_encoder_decoder_declaring_pad_equal_eos_is_kept(is_encoder_decoder):
 
 @pytest.mark.parametrize("pad_token", [None, "<|big|>", "<|endoftext|>"])
 def test_encoder_decoder_pad_eos_exemption_needs_the_declared_alias(pad_token):
-    # A missing or out-of-range pad is still repaired (and raises here), not exempted.
     tok = FakeTokenizer({"<|endoftext|>": 50257, "<|big|>": 60000}, pad_token=pad_token, eos_token="<|endoftext|>", added=["<|endoftext|>"])
     tok.unk_token = "<|endoftext|>"
     cfg = type(
@@ -245,7 +238,6 @@ def test_encoder_decoder_pad_eos_exemption_needs_the_declared_alias(pad_token):
 
 @pytest.mark.parametrize("pad_id, eos_id", [(-1, -1), (50257, 50256), (50257, None)])
 def test_encoder_decoder_exemption_needs_a_valid_config_declared_alias(pad_id, eos_id):
-    # Only the config's own EOS counts, and the shared id must be a real token id.
     tok = FakeTokenizer({"<|endoftext|>": pad_id}, pad_token="<|endoftext|>", eos_token="<|endoftext|>")
     tok.unk_token = "<|endoftext|>"
     cfg = type(
@@ -258,8 +250,6 @@ def test_encoder_decoder_exemption_needs_a_valid_config_declared_alias(pad_id, e
 
 
 def test_config_declared_pad_used_regardless_of_model_type():
-    # The config-declared pad rescue is model-type agnostic: a valid distinct config pad id is reused, so a non-string
-    # or non-whisper model_type must not fall back to adding a token.
     tok = FakeTokenizer(
         {"": 50256, "<|endoftext|>": 50257},
         pad_token="<|endoftext|>",
@@ -270,7 +260,7 @@ def test_config_declared_pad_used_regardless_of_model_type():
         "Cfg",
         (),
         {
-            "model_type": ["whisper"],  # not a str: the old whisper-only gate is gone
+            "model_type": ["whisper"],
             "vocab_size": 51866,
             "pad_token_id": 50256,
             "eos_token_id": 50257,
@@ -284,7 +274,6 @@ def test_config_declared_pad_used_regardless_of_model_type():
 
 
 def test_non_whisper_model_reuses_config_declared_pad():
-    # Non-whisper: pad aliases eos; reuse the config's valid distinct pad id, not a new token.
     tok = FakeTokenizer(
         {"<|end|>": 7, "<extra_0>": 3},
         pad_token="<|end|>",
@@ -309,7 +298,7 @@ def test_non_whisper_model_reuses_config_declared_pad():
 
 
 def test_valid_pad_in_generation_stop_list_is_left_alone():
-    # Qwen2/2.5 regression: a valid distinct pad <|endoftext|> that is also a secondary generation stop id (not the training eos <|im_end|>) must not be healed.
+    # A distinct pad that is a secondary generation stop id must not be healed.
     tok = FakeTokenizer(
         {"<|endoftext|>": 151643, "<|im_end|>": 151645, "<|vision_pad|>": 151654},
         pad_token="<|endoftext|>",
@@ -335,7 +324,6 @@ def test_valid_pad_in_generation_stop_list_is_left_alone():
 
 
 class _NoEosIdTokenizer(FakeTokenizer):
-    """A tokenizer that exposes eos_token but not eos_token_id (some remote-code ones)."""
 
     @property
     def eos_token_id(self):
@@ -344,7 +332,6 @@ class _NoEosIdTokenizer(FakeTokenizer):
 
 @pytest.mark.parametrize("cls", [FakeTokenizer, _NoEosIdTokenizer])
 def test_config_declared_pad_never_re_aliases_eos(cls):
-    # Config pad == eos is never honored; match by id, or by name if eos_token_id is hidden.
     tok = cls({"</s>": 2, "<s>": 1}, pad_token="</s>", eos_token="</s>")
     cfg = type("Cfg", (), {"vocab_size": 100, "pad_token_id": 2})()
 
@@ -354,7 +341,6 @@ def test_config_declared_pad_never_re_aliases_eos(cls):
 
 
 def test_bool_config_pad_id_is_rejected():
-    # bool subclasses int; True/False must never be accepted as a pad id.
     tok = FakeTokenizer({"</s>": 2}, pad_token="</s>", eos_token="</s>")
     cfg = type("Cfg", (), {"vocab_size": 100, "pad_token_id": True, "eos_token_id": 2})()
     res = fix_pad_token(tok, model_config=cfg, allow_add=False)
@@ -362,7 +348,6 @@ def test_bool_config_pad_id_is_rejected():
 
 
 def test_string_vocab_size_does_not_crash():
-    # A malformed (string) vocab_size must be treated as unknown, not raise TypeError.
     tok = FakeTokenizer(
         {"": 50256, "<|endoftext|>": 50257},
         pad_token="<|endoftext|>",
@@ -386,7 +371,6 @@ def test_missing_pad_picks_reserved():
 
 
 def test_allow_add_false_defers_when_nothing_found():
-    # pad==eos and no reserved candidate; tokenizer-only path must not add/raise.
     tok = FakeTokenizer({"</s>": 2}, pad_token="</s>", eos_token="</s>")
     res = fix_pad_token(tok, allow_add=False)
     assert res["changed"] is False and tok.pad_token == "</s>"
@@ -398,8 +382,6 @@ def test_manual_fallback_raises():
         fix_pad_token(tok, allow_add=True)
 
 
-# --- bug regressions vs the original reference logic ---
-
 def test_closed_bracket_uses_full_token_not_prefix():
     # Pixtral <SPECIAL_NNN>: prefix "<SPECIAL_" is open, full token is closed.
     tok = FakeTokenizer({"</s>": 2, "<SPECIAL_20>": 20, "<SPECIAL_21>": 21},
@@ -409,17 +391,16 @@ def test_closed_bracket_uses_full_token_not_prefix():
 
 
 def test_zero_token_candidate_does_not_crash():
-    # A reserved entry present but encoding to !=1 id must be skipped, not crash.
     class Weird(FakeTokenizer):
         def __call__(self, text, add_special_tokens=False):
             return type("Enc", (), {"input_ids": []})()
     tok = Weird({"</s>": 2, "<pad>": 0}, pad_token="</s>", eos_token="</s>")
-    res = fix_pad_token(tok, allow_add=False)   # <pad> rejected (0 ids) -> defer, no IndexError
+    res = fix_pad_token(tok, allow_add=False)
     assert res["changed"] is False
 
 
 def test_text_model_pad_equals_eos_uses_modality_pad_when_only_option():
-    # Qwen3-Base: pad == eos == <|endoftext|> with only a modality pad available; use it instead of adding or raising (issue 4104: Qwen3-GRPO load crash).
+    # Issue 4104: pad == eos with only a modality pad available must use it, not raise.
     tok = FakeTokenizer({"<|endoftext|>": 0, "<|vision_pad|>": 5},
                         pad_token="<|endoftext|>", eos_token="<|endoftext|>")
     res = fix_pad_token(tok)
@@ -428,8 +409,6 @@ def test_text_model_pad_equals_eos_uses_modality_pad_when_only_option():
 
 
 def test_out_of_range_pad_is_repicked_when_model_known():
-    # pad is not eos or vision but its id is past the model vocab (e.g. an earlier model-less swap picked a high-id
-    # added token); the model-aware call must re-pick an in-range reserved token.
     vocab = {
         "<|eot_id|>": 0,                       # eos
         "<|reserved_special_token_0|>": 100,   # in-range reserved
@@ -458,7 +437,6 @@ def test_vision_pad_kept_regardless_of_model_type():
 
 
 def test_unk_token_fallback_when_no_reserved():
-    # Llama-2 style: no pad and no reserved-token family, but <unk> exists, so reuse it rather than hard-failing (matches the original patch_tokenizer).
     tok = FakeTokenizer({"<s>": 1, "</s>": 2, "<unk>": 0},
                         pad_token = None, eos_token = "</s>")
     tok.unk_token = "<unk>"
@@ -487,7 +465,6 @@ def test_pad_name_fallback_ignores_bare_word_token():
 
 
 def test_bare_word_pad_name_not_promoted_when_only_option():
-    # pad == eos and the only *pad* token is a bare word, so do not promote it; with allow_add=False the repair defers and leaves pad unchanged.
     tok = FakeTokenizer({"<|endoftext|>": 0, "keypad": 5},
                         pad_token = "<|endoftext|>", eos_token = "<|endoftext|>")
     res = fix_pad_token(tok, allow_add = False)
@@ -496,7 +473,7 @@ def test_bare_word_pad_name_not_promoted_when_only_option():
 
 
 def test_non_special_fim_pad_is_eligible():
-    # A pipe-wrapped FIM pad is a valid replacement even when the tokenizer marks it special=False (Qwen), since eligibility is by sentinel form, not the flag.
+    # FIM pad eligibility goes by sentinel form, not the special flag.
     tok = FakeTokenizer({"<|endoftext|>": 0, "<|fim_pad|>": 6},
                         pad_token = "<|endoftext|>", eos_token = "<|endoftext|>",
                         non_special = ["<|fim_pad|>"])
@@ -505,7 +482,7 @@ def test_non_special_fim_pad_is_eligible():
 
 
 def test_composite_model_text_vocab_size_is_used_for_pad_range():
-    """Sesame CSM: config.vocab_size is the audio codebook (2051) while the text tokenizer holds 128256 ids and declares pad_token_id = 128004."""
+    """Sesame CSM: config.vocab_size is the audio codebook, not the text vocab size."""
     tok = FakeTokenizer(
         {"<|end_of_text|>": 128001, "<|finetune_right_pad_id|>": 128004},
         pad_token="<|end_of_text|>",
@@ -513,8 +490,8 @@ def test_composite_model_text_vocab_size_is_used_for_pad_range():
     )
     cfg = type("Cfg", (), {
         "model_type": "csm",
-        "vocab_size": 2051,            # audio codebook
-        "text_vocab_size": 128256,     # the tokenizer's actual range
+        "vocab_size": 2051,
+        "text_vocab_size": 128256,
         "pad_token_id": 128004,
         "eos_token_id": 128001,
     })()
@@ -540,7 +517,6 @@ def test_nested_text_config_vocab_size_is_preferred():
 
 
 def test_single_vocab_models_keep_the_old_bound():
-    """No text vocab declared -> the old bound, so an out-of-range pad is rejected."""
     tok = FakeTokenizer(
         {"<|eot|>": 10}, pad_token="<|eot|>", eos_token="<|eot|>",
     )
@@ -553,7 +529,6 @@ def test_single_vocab_models_keep_the_old_bound():
 
 
 class _FakeEmbeddingModel:
-    """Model stand-in exposing only an input-embedding row count and a resize hook."""
 
     def __init__(self, rows):
         self.rows = rows
@@ -569,7 +544,6 @@ class _FakeEmbeddingModel:
 
 
 def _phi4_mm_like_tokenizer():
-    # Phi-4-mini / Phi-4-multimodal: pad == eos == unk, no reserved or pad-named token.
     return FakeTokenizer(
         {"<|endoftext|>": 199999, "<|end|>": 200020, "<|tag|>": 200028},
         pad_token="<|endoftext|>",
@@ -584,7 +558,6 @@ def test_added_pad_inside_padded_embedding_rows_does_not_raise():
     res = fix_pad_token(tok, model=model, model_config=cfg)
     assert res["added"] is True and res["new_pad"] == tok.pad_token
     assert tok.pad_token_id == 200029 and model.resized_to is None
-    # Idempotent: the healed pad is now valid.
     assert fix_pad_token(tok, model=model, model_config=cfg)["changed"] is False
 
 

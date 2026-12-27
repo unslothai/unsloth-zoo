@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""FSDP2 all-gathered 4-bit experts (_unsloth_fsdp2_gathered) reallocate storage each pass, so NF4 pointer tables go
-stale; moe_ready_epoch.scan treats them as accelerate-hooked; gpt-oss re-reads its table in backward, since the
-forward one pointed at freed storage (wrong dX on 2 GPUs)."""
 
 import torch
 import torch.nn as nn
@@ -49,7 +32,6 @@ def test_stack_provider_rereads_its_table_when_refreshing(monkeypatch):
     provider = gq._StackProvider(stale, torch.bfloat16, lambda: None, lambda: fresh)
     assert provider().shape == (1, 3, 2)
     assert seen == ["backward"]
-    # Without a refresh (one GPU, no FSDP2) the table captured in forward is used, as before.
     seen.clear()
     gq._StackProvider(stale, torch.bfloat16, lambda: None)()
     assert seen == ["forward"]

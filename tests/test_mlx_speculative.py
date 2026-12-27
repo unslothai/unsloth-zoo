@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 
 import itertools
@@ -1187,8 +1188,6 @@ def test_only_the_verify_forward_is_built_as_a_verify_block():
 
 
 def _cache_writing_world(monkeypatch):
-    """A 3-layer text model whose layers write distinct keys and values to their caches, a verify of it through the
-    engine and mlx-vlm's verify_forward, and each submit as (thread name, layers the thread had built, arrays)."""
     from mlx_simulation import mlx_is_simulated
 
     if mlx_is_simulated():
@@ -2308,8 +2307,7 @@ def test_sized_tree_sampling_compares_timed_trees_against_plain():
 
 
 def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
-    # One import for every name: if unsloth_zoo.mlx.speculative is re-imported after collection, a name bound at
-    # collection belongs to an older module than the engine code compares classes against.
+    # Import all names at once: after a re-import, collection-time names belong to an older module.
     from unsloth_zoo.mlx.speculative import (
         ContextDrafter, DraftController, RoundPlan, RowPlan, RowState, SizedTreeBudget, SpeculativeEngine, _Ema,
         _initial_tree_rows,
@@ -2589,8 +2587,7 @@ def test_one_row_steps_position_as_mlx_vlms_decode_step():
 
 
 def test_a_lone_text_row_gets_its_own_prefill_positions_back():
-    """An image row's prefill leaves 3D position ids on the model; once it leaves, the text row's step must not
-    keep them (qwen3_5 would position the text row in three planes, unlike mlx-vlm's decode step)."""
+    """qwen3_5 would place a text row in three planes if image position ids stayed on the model."""
     import mlx.core as mx
     from unsloth_zoo.mlx.speculative import DraftController, EngineRow, SpeculativeDraft, SpeculativeEngine, _Row
 
@@ -3365,3 +3362,10 @@ def test_a_copyable_tree_rate_skips_rounds_before_the_first_price():
         budget.observe_copyable(8, 6)
     assert budget._copyable[0].count == 4
     assert budget._rate(copyable=True) == pytest.approx(6 / 0.070)
+
+
+def test_native_head_lookup_ignores_shards_outside_the_folder(tmp_path, monkeypatch):
+    names = {"a": "../outside.safetensors", "b": str(tmp_path / "outside.safetensors"), "c": "part/x.safetensors"}
+    split = SimpleNamespace(_weight_map = lambda path: names, _safetensor_files = lambda path: [])
+    monkeypatch.setitem(sys.modules, "mlx_vlm.speculative.drafters.mtp_split", split)
+    assert S._checkpoint_keys(tmp_path) == {"c": tmp_path / "part/x.safetensors"}

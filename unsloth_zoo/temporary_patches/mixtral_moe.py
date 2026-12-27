@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from .common import (
     TEMPORARY_PATCHES,
@@ -31,7 +18,7 @@ from .moe_utils import (
 
 
 def _make_mixtral_moe_lora_extractor():
-    """LoRA extractor for fused MixtralExperts; 3D layout gate_up_proj (E, 2*I, H), down_proj (E, H, I); io-dims read off hidden_dim / intermediate_dim."""
+    """Fused 3D layout: gate_up_proj (E, 2*I, H), down_proj (E, H, I)."""
     def _get_mixtral_moe_lora_dims(wrapper):
         if wrapper is None or not hasattr(wrapper, "get_base_layer"):
             return None, None
@@ -66,20 +53,10 @@ def _make_mixtral_moe_lora_extractor():
 
 
 def patch_mixtral_moe():
-    """Patch Mixtral MoE (mixtral) fused experts for Split LoRA via grouped GEMM. On
-    transformers 5.x MixtralExperts stores its experts as fused 3D nn.Parameters
-    (gate_up_proj (E, 2*I, H), down_proj (E, H, I)). Under 4bit QLoRA those become packed
-    bnb Params4bit blobs, and the native experts.forward's nn.functional.linear over the
-    packed weight raises `mat1 and mat2 shapes cannot be multiplied`. Routing it through
-    Unsloth's MoE backend (dequantize + grouped_mm) fixes it, as for qwen3_moe / lfm2_moe /
-    glm4_moe / etc. The MixtralSparseMoeBlock keeps its native routing, calling
-    self.experts(...) whose signature matches the dispatcher, so only the experts forward
-    is replaced.
-    """
-    # Separated LoRA on the fused experts params. Idempotent (qwen3_moe installs it too).
+    """Native MixtralExperts.forward runs F.linear on packed 4-bit weights, which raises a shape error."""
     patch_param_wrapper_for_moe()
 
-    # Transformers < 5 has no MixtralExperts -> strict no-op there.
+    # Transformers < 5 has no MixtralExperts.
     try:
         from transformers.models.mixtral.modeling_mixtral import MixtralExperts
     except Exception:
@@ -91,8 +68,7 @@ def patch_mixtral_moe():
     _mixtral_lora_extractor = _make_mixtral_moe_lora_extractor()
     MixtralExperts._unsloth_lora_extractor_fn = staticmethod(_mixtral_lora_extractor)
 
-    # Pass the function object directly (no closure): patch_function serializes the source into
-    # the compiled cache, so a closure var would be a NameError there. Mirrors lfm2_moe.py.
+    # No closure: patch_function serializes the source, so a closure variable would be a NameError. Mirrors lfm2_moe.py.
     patch_function(MixtralExperts, "forward", get_forward_moe_backend())
     MixtralExperts._unsloth_already_patched = True
 
