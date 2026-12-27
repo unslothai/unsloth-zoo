@@ -11,6 +11,8 @@ mx = pytest.importorskip("mlx.core")
 if "mlx_simulation" in str(getattr(mx, "__file__", "")) or platform.machine() != "arm64":
     pytest.skip("requires Apple Silicon Metal", allow_module_level=True)
 
+from unsloth_zoo.mlx.utils import _vlm_encodes_both_media  # noqa: E402
+
 IMAGE, VIDEO, START, END = 60, 61, 62, 63
 IMAGE_GRID, VIDEO_GRID = [1, 4, 4], [2, 4, 4]   # 4 and 8 merged tokens
 
@@ -20,7 +22,7 @@ def _qwen35():
     from unsloth_zoo.mlx import compile as mc
 
     mc.install_mlx_compile_patches()
-    assert "qwen3_5" in mc._MIXED_MEDIA_ARCHES
+    assert _vlm_encodes_both_media("qwen3_5")
     return qwen3_5.Model(config.ModelConfig(
         model_type="qwen3_5", vocab_size=64, image_token_id=IMAGE, video_token_id=VIDEO,
         vision_start_token_id=START, vision_end_token_id=END,
@@ -37,7 +39,7 @@ def _qwen25():
     from unsloth_zoo.mlx import compile as mc
 
     mc.install_mlx_compile_patches()
-    assert "qwen2_5_vl" in mc._MIXED_MEDIA_ARCHES
+    assert _vlm_encodes_both_media("qwen2_5_vl")
     return qwen2_5_vl.Model(config.ModelConfig(
         model_type="qwen2_5_vl", vocab_size=64, image_token_id=IMAGE, video_token_id=VIDEO,
         vision_start_token_id=START, vision_end_token_id=END,
@@ -130,7 +132,7 @@ def test_qwen3_vl_mixed_batch_rows_score_as_they_do_alone():
     from unsloth_zoo.mlx import compile as mc
 
     mc.install_mlx_compile_patches()
-    assert "qwen3_vl" in mc._MIXED_MEDIA_ARCHES
+    assert _vlm_encodes_both_media("qwen3_vl")
     mx.random.seed(0)
     model = qwen3_vl.Model(config.ModelConfig(
         model_type="qwen3_vl", vocab_size=64, image_token_id=IMAGE, video_token_id=VIDEO, image_token_index=IMAGE,
@@ -161,6 +163,36 @@ def test_qwen3_vl_mixed_batch_rows_score_as_they_do_alone():
             rows = [image_row if kind == "image" else video_row for kind in order]
             mixed = logits(rows, image, **image_kw, **video_kw)
             assert mx.allclose(mixed, mx.concatenate([alone[k] for k in order]), atol=1e-4).item(), (training, order)
+
+
+def test_qwen3_omni_mixed_eval_reads_both_deepstack_streams():
+    omni = pytest.importorskip("mlx_vlm.models.qwen3_omni_moe")
+    from mlx_vlm.models.qwen3_omni_moe import config
+    from unsloth_zoo.mlx import compile as mc
+    from unsloth_zoo.mlx.utils import _vlm_hidden_states
+
+    mc.install_mlx_compile_patches()
+    mx.random.seed(0)
+    thinker = config.ThinkerConfig(
+        image_token_id=IMAGE, video_token_id=VIDEO, vision_start_token_id=START, vision_end_token_id=END,
+        text_config=config.TextConfig(
+            num_hidden_layers=2, hidden_size=32, intermediate_size=64, num_attention_heads=2, num_experts=2,
+            num_experts_per_tok=1, decoder_sparse_step=1, mlp_only_layers=[], moe_intermediate_size=32,
+            rms_norm_eps=1e-6, vocab_size=64, num_key_value_heads=1, head_dim=16, rope_theta=10000.,
+            max_position_embeddings=128, rope_scaling={"type": "mrope", "mrope_section": [4, 2, 2]}),
+        vision_config=config.VisionConfig(depth=2, hidden_size=32, intermediate_size=64, out_hidden_size=32,
+                                          num_heads=2, num_position_embeddings=64, deepstack_visual_indexes=[0]),
+        audio_config=config.AudioConfig(d_model=32, encoder_layers=1, encoder_attention_heads=2, encoder_ffn_dim=64,
+                                        num_hidden_layers=1, output_dim=32, downsample_hidden_size=8))
+    model = omni.Model(config.ModelConfig(thinker, None, None, enable_audio_output=False))
+    rows = [_row((IMAGE, 4)), _row((VIDEO, 8))]
+    batch = dict(input_ids=mx.array(rows), position_ids=_positions(rows), _unsloth_collated_position_ids=True,
+                 pixel_values=_pixels(IMAGE_GRID, 16), image_grid_thw=mx.array([IMAGE_GRID]),
+                 pixel_values_videos=_pixels(VIDEO_GRID, 16), video_grid_thw=mx.array([VIDEO_GRID]))
+    model.train()
+    trained = _vlm_hidden_states(model, batch)
+    model.eval()
+    assert mx.allclose(_vlm_hidden_states(model, batch), trained, atol=1e-5).item()
 
 
 @pytest.fixture(scope="module", autouse=True)
