@@ -1192,7 +1192,12 @@ def patch_transformers_masks():
                 @functools.wraps(compiled_create_block_mask)
                 def create_block_mask_one_block(*args, **kwargs):
                     call = {**dict(zip(argument_names, args)), **kwargs} if args else kwargs
-                    if flex_utils._compile_block_mask(
+                    # Single-token decode has a fixed query block. Keep the dynamic KV side multi-block.
+                    decode = (
+                        call["Q_LEN"] == 1 and not torch.is_grad_enabled() and "BLOCK_SIZE" not in call
+                        and call["KV_LEN"] > flex_utils.FLEX_ATTENTION_BLOCK_SIZE
+                    )
+                    if decode or flex_utils._compile_block_mask(
                         call["B"], call["H"], call["Q_LEN"], call["KV_LEN"], call.get("BLOCK_SIZE"),
                     ):
                         return compiled_create_block_mask(*args, **kwargs)

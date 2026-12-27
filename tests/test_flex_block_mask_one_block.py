@@ -166,7 +166,7 @@ def test_transformers_one_block_masks_skip_the_compiled_builder(transformers_mas
     compiled_lengths = []
 
     def compiled_create_block_mask(mask_mod, B, H, Q_LEN, KV_LEN, device = None, **kwargs):
-        compiled_lengths.append(Q_LEN)
+        compiled_lengths.append((Q_LEN, KV_LEN))
         return eager_create_block_mask(mask_mod, B, H, Q_LEN, KV_LEN, device = device)
 
     masking_utils.create_block_mask = compiled_create_block_mask
@@ -175,7 +175,13 @@ def test_transformers_one_block_masks_skip_the_compiled_builder(transformers_mas
         got = _transformers_mask(masking_utils, L, "cpu")
         ref = eager_create_block_mask(masking_utils.causal_mask_function, 2, None, L, L, device = "cpu")
         _assert_same_block_counts(got, ref, L)
-    assert compiled_lengths == [L for L in LONG_THEN_SHORT if L > utils.FLEX_ATTENTION_BLOCK_SIZE]
+    assert compiled_lengths == [(L, L) for L in LONG_THEN_SHORT if L > utils.FLEX_ATTENTION_BLOCK_SIZE]
+
+    compiled_lengths.clear()
+    with torch.inference_mode():
+        for length in (128, 129):
+            masking_utils.create_block_mask(masking_utils.causal_mask_function, 2, None, 1, length, "cpu", _compile = True)
+    assert compiled_lengths == [(1, 129)]
 
 
 @pytest.mark.parametrize("positional", [False, True])
@@ -220,6 +226,11 @@ def test_transformers_block_mask_matches_eager_after_a_long_batch(transformers_m
             got = _transformers_mask(masking_utils, L, "cuda")
             ref = eager_create_block_mask(masking_utils.causal_mask_function, 2, None, L, L, device = "cuda")
             _assert_same_block_counts(got, ref, L)
+        with torch.inference_mode():
+            for L in LONG_THEN_SHORT:
+                got = masking_utils.create_block_mask(masking_utils.causal_mask_function, 2, None, 1, L, "cuda", _compile = True)
+                ref = eager_create_block_mask(masking_utils.causal_mask_function, 2, None, 1, L, device = "cuda")
+                _assert_same_block_counts(got, ref, L)
     finally:
         torch._dynamo.reset()
 
