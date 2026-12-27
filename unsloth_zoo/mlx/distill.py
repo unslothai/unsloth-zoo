@@ -307,17 +307,20 @@ def generalized_jsd_loss(
     else:
         mask = (labels != -100)
     weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
-    loss_sum = _chunked_jsd_sum(float(beta), float(temperature), int(chunk_size or 0), _candidate_k(candidate_k))
+    if student_logits.shape[-1] != teacher_logits.shape[-1]:
+        raise ValueError("Unsloth: student and teacher logit widths differ.")
+    candidate_k = _candidate_k(candidate_k, teacher_logits.shape[-1])
+    loss_sum = _chunked_jsd_sum(float(beta), float(temperature), int(chunk_size or 0), candidate_k)
     return loss_sum(student_logits, teacher_logits, weights)[0]
 
 
-def _candidate_k(candidate_k, vocab_size = None):
+def _candidate_k(candidate_k, vocab_size):
     if candidate_k is None:
         return None
     if isinstance(candidate_k, bool) or not float(candidate_k).is_integer() or int(candidate_k) < 1:
         raise ValueError(f"Unsloth: gkd_candidate_k must be a positive integer or None, got {candidate_k!r}.")
     count = int(candidate_k)
-    return count if vocab_size is None else min(count, vocab_size)
+    return count if count < vocab_size else None
 
 
 def _is_chunked(chunk_size, sequence_length):

@@ -37,9 +37,11 @@ def _loss_fn(monkeypatch, route, student, teacher, beta, chunk, temperature, seq
         gkd_beta = beta, gkd_temperature = temperature, gkd_chunk_size = chunk,
         max_seq_length = seq, gkd_skip_memory_preflight = True, **options,
     )
+    teacher_kwargs = {"teacher_policy": policy} if policy is not None else {}
+    vocab = (teacher if teacher is not None else student).args.vocab_size
     fn = distill.build_gkd_loss_fn(
-        teacher, args, vocab_size = 256, batch_size = 1, resident_bytes = 0, system_bytes = 1 << 50,
-        student_model = student, teacher_policy = policy,
+        teacher, args, vocab_size = vocab, batch_size = 1, resident_bytes = 0, system_bytes = 1 << 50,
+        student_model = student, **teacher_kwargs,
     )
     assert fn._unsloth_gkd_hidden_route is route
     return fn
@@ -108,6 +110,8 @@ def _labels(lengths, width):
 @pytest.mark.parametrize("route", [True, False])
 def test_base_teacher_is_the_adapter_off_student(monkeypatch, route):
     student = _model(64, True, 0)
+    with pytest.raises(ValueError, match="no adapters"):
+        distill.adapter_off_teacher(student)
     student.freeze()
     linear_to_lora_layers(student, 2, {"rank": 4, "scale": 2.0, "dropout": 0.0, "keys": ["self_attn.q_proj"]})
     policy = distill.adapter_off_teacher(student)
@@ -115,8 +119,7 @@ def test_base_teacher_is_the_adapter_off_student(monkeypatch, route):
     loss, _, grads, _ = _step(_loss_fn(monkeypatch, route, student, None, 0.0, 4, 1.0, 12, policy), student, batch, lengths)
     assert loss == 0.0 and all(mx.all(g == 0).item() for g in grads.values())
     student.update(tree_unflatten([(k, 0.05 * mx.random.normal(g.shape)) for k, g in grads.items() if k.endswith("lora_b")]))
-    with policy.activate(student) as teacher:
-        base = teacher(batch[:, :-1])
+    base = _model(64, True, 0)(batch[:, :-1])
     expected = distill.generalized_jsd_loss(student(batch[:, :-1]), base, _labels(lengths, 12), chunk_size = 0).item()
     loss = _step(_loss_fn(monkeypatch, route, student, None, 0.5, 4, 1.0, 12, policy), student, batch, lengths)[0]
     assert loss > 1e-4 and loss == pytest.approx(expected, abs = 1e-5)

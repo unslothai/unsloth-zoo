@@ -5666,13 +5666,12 @@ class MLXTrainer:
                 teacher_policy = _teacher_policy,
             )
             use_cce = False
+            source = "the base model (adapters off)" if _teacher_policy is not None else args.teacher_model_name_or_path
+            top_k = getattr(args, "gkd_candidate_k", None)
+            selection = f", over the teacher's top {top_k} tokens" if top_k and int(top_k) < _teacher_vocab else ""
             _main_print(
-                f"Unsloth: GKD off-policy distillation from "
-                + ("the base model (adapters off)" if _teacher_policy is not None
-                   else str(args.teacher_model_name_or_path))
-                + f" (beta={args.gkd_beta}, temperature={args.gkd_temperature}"
-                + (f", over the teacher's top {args.gkd_candidate_k} tokens" if args.gkd_candidate_k else "")
-                + ")."
+                f"Unsloth: GKD off-policy distillation from {source} "
+                f"(beta={args.gkd_beta}, temperature={args.gkd_temperature}{selection})."
             )
         elif is_vlm:
             processor = self._resolve_vlm_processor()
