@@ -7130,7 +7130,8 @@ def _resize_vlm_images(images, image_size):
                 image = resolve_file_uri_to_path(image)
             if isinstance(image, bytes):
                 image = BytesIO(image)
-            image = Image.open(image)
+            from unsloth_zoo.image_orientation import turn_upright
+            image = turn_upright(Image.open(image))
         if isinstance(image, Image.Image):
             image = image.convert("RGB")
             if _is_vlm_no_resize_image_size(image_size):
