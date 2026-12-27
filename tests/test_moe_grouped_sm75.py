@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fp16 grouped GEMMs on T4 / RTX 20 GPUs run as one tensor-core launch (moe_grouped_sm75), with the loop's results."""
 
 import pytest
 import torch
@@ -35,8 +20,6 @@ def _env(monkeypatch):
     monkeypatch.setattr(SG, "_OFF_REASON", None)
     torch._dynamo.reset()   # compiled code bakes the switches in
 
-
-# ---- CPU: routing, fallbacks, tile arithmetic, source ----
 
 def _card(monkeypatch, name = "Tesla T4", cap = (7, 5)):
     monkeypatch.setattr(torch.version, "cuda", "13.0")
@@ -117,8 +100,6 @@ def test_traced_expert_weights_keep_mains_op(monkeypatch):
 @pytest.mark.parametrize("mode", ["default", "force"])
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_compiled_routing_with_a_stand_in_launch(monkeypatch, mode, dynamic):
-    """Policy, custom op, autograd and torch.compile for real, the kernel replaced by the loop: rows on both sides of the
-    size limit and an expert-sized weight in one compiled function."""
     launches = []
     monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", mode)
     monkeypatch.setattr(SG, "_MAX_VALUES_PER_EXPERT", 100 * (256 + 16))
@@ -209,7 +190,6 @@ def test_compile_needs_no_cuda_toolkit(monkeypatch):
 
 @pytest.mark.parametrize("seed", range(6))
 def test_row_ends_place_every_tile_once(seed):
-    """The kernel's block -> (expert, rows) map, over every block of the grid: each row once, no expert mixed."""
     g = torch.Generator().manual_seed(seed)
     BM, E = (32, 64, 128)[seed % 3], 12
     counts = [int(c) for c in torch.randint(0, 5, (E,), generator = g) ** 4]
@@ -244,8 +224,6 @@ def test_sources_compile_for_sm75():
     finally:
         cpp_extension.CUDA_HOME = home
 
-
-# ---- GPU ----
 
 @pytest.fixture
 def _force(monkeypatch):
@@ -306,7 +284,7 @@ def test_forward_backward_parity_with_fp64(routing, K, N, transposed, rest):
 @gpu
 @force
 def test_fp16_overflow_matches_the_loop():
-    # Partial sums pass 65504 and come back: fp32 accumulation keeps them finite; a total above it is inf as in the loop.
+    # Partial sums pass 65504 and come back finite under fp32 accumulation; totals above it are inf.
     x = torch.full((40, 64), 200.0, device = "cuda", dtype = torch.float16)
     w = torch.full((2, 64, 32), 100.0, device = "cuda", dtype = torch.float16)
     w[0, 32:] = -100.0
@@ -357,8 +335,7 @@ def test_torch_compile_forward_and_backward():
 
 @gpu
 def test_torch_compile_with_the_default_policy():
-    """One compiled function, rows on both sides of the size limit and an expert-sized weight: eager and compiled each stay
-    within fp16 error of fp64. They are not compared value by value: sums that cancel to near 0 differ with the fp16 rounding order."""
+    """Eager and compiled are not compared: near-zero sums differ with fp16 rounding order."""
     def f(x, a, w, ends):
         return MU._grouped_mm_with_backward_fix(x, a, ends).sum(1) + MU._grouped_mm_with_backward_fix(x, w, ends).sum(1)
     compiled = torch.compile(f, fullgraph = True, dynamic = True)

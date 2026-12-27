@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Compiler AST fallback for forwards the regex patterns miss; fixtures are verbatim upstream loss regions."""
 
 import os
 import textwrap
@@ -51,7 +36,7 @@ COHERE_COMPASS = """
         return loss, logits
 """
 
-# transformers 5.15.0+ PPFormulaNetForConditionalGeneration: aligned targets via shift_labels.
+# transformers 5.15.0+ PPFormulaNet: aligned targets via shift_labels.
 PP_FORMULANET = """
     def forward(self, hidden_states=None, labels=None, logits_to_keep=0, **kwargs):
         shift_labels = kwargs.pop("shift_labels", None)
@@ -223,7 +208,7 @@ def test_spliced_rewrite_keeps_signature_and_parses(name):
 
 @pytest.mark.parametrize("name", EXTENDED_ONLY)
 def test_import_hook_shapes_unchanged(name):
-    # The hook keeps its narrower match set, so no class changes route at import time.
+    # The import hook keeps its narrower match set.
     assert rewrite_forward_source(textwrap.dedent(FIXTURES[name])) == (None, None)
 
 
@@ -236,7 +221,7 @@ def test_fused_matches_original(name, logit_scale, monkeypatch):
     fused = _compile(rewrite_forward_source_spliced(src)[0])
     model = _model(logit_scale)
     if name in ("mamba", "clvp"):
-        del model.loss_function  # Legacy CE does not consult this attribute.
+        del model.loss_function
     torch.manual_seed(1)
     hidden = torch.randn(2, 9, H)
     labels = torch.randint(0, V, (2, 9))
@@ -307,7 +292,6 @@ def test_compiler_fallback_only_for_unfused_lm_head_sources():
 
 
 def test_legacy_ce_requires_exact_shape():
-    # Any change to the reduction / ignore_index / extra statement keeps the original forward.
     for old, new in (
         ("CrossEntropyLoss()", "CrossEntropyLoss(reduction=\"sum\")"),
         ("CrossEntropyLoss()", "CrossEntropyLoss(ignore_index=0)"),
@@ -322,3 +306,54 @@ def test_guarded_scale_must_precede_softcap():
         "        logits = torch.tanh(logits / 3.0) * 3.0\n        if self.logit_scale is not None:",
     )
     assert rewrite_forward_source_spliced(src) == (None, None)
+
+
+def _class(encoder_decoder = False, head = "lm_head"):
+    class _Model:
+        config_class = SimpleNamespace(is_encoder_decoder = encoder_decoder)
+
+    _Model.__init__ = _head_init if head == "lm_head" else _embed_out_init
+    return _Model
+
+
+def _head_init(self, config):
+    self.lm_head = torch.nn.Linear(H, V, bias = False)
+
+
+def _embed_out_init(self, config):
+    self.embed_out = torch.nn.Linear(H, V, bias = False)
+
+
+@pytest.mark.parametrize("src,keep", [(MAMBA, 4), (OPT_455, 0)], ids = ["mamba", "opt"])
+def test_the_last_hidden_state_is_returned_alone_when_asked(src, keep, monkeypatch):
+    new, route, returns_hidden = compiler.fused_lm_head_forward("XForCausalLM", _class(), __name__, src)
+    assert route == "ast" and returns_hidden is True
+    fused, model = _compile(new), _model(None)
+    heads = []
+    model.lm_head.register_forward_hook(lambda m, args, out: heads.append(tuple(out.shape)))
+    hidden, labels = torch.randn(2, 9, H), torch.randint(0, V, (2, 9))
+    kwargs = dict(logits_to_keep = keep) if keep else {}
+    monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "1")
+    for given in (None, labels):
+        loss, got = fused(model, hidden_states = hidden, labels = given, **kwargs)
+        assert loss is None and heads == []
+        assert torch.equal(got, hidden[:, -keep:])
+    monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "0")
+    _, logits = fused(model, hidden_states = hidden, labels = None, **kwargs)
+    assert tuple(logits.shape) == (2, keep or 9, V) and heads == [tuple(logits.shape)]
+
+
+_SOFTCAP = OPT_455.replace(".contiguous()", "\n        logits = torch.tanh(logits / self.cap) * self.cap")
+
+
+@pytest.mark.parametrize("src,cls", [
+    (COHERE_COMPASS, _class()),
+    (PP_FORMULANET, _class()),
+    (FLORENCE2, _class()),
+    (_SOFTCAP, _class()),
+    (OPT_455, _class(encoder_decoder = True)),
+    (OPT_455.replace("self.lm_head(", "self.embed_out("), _class(head = "embed_out")),
+], ids = ["scale", "aligned", "shift_labels", "softcap", "encoder_decoder", "other_head"])
+def test_logits_that_need_more_than_the_head_keep_the_old_way(src, cls):
+    new, _, returns_hidden = compiler.fused_lm_head_forward("XForCausalLM", cls, __name__, src)
+    assert returns_hidden is False and "UNSLOTH_RETURN_HIDDEN_STATES" not in new

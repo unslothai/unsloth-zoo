@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Routing replay for rows vLLM generated only part of (TRL trims a post-tool completion to
-max_completion_length) or more than (a rollout that ends on a tool observation): the shared prefix replays."""
 
 import os
 
@@ -71,7 +55,7 @@ def test_a_row_that_diverges_from_every_capture_stays_natural(replay):
     _two_turns()
     ids = torch.tensor([FULL[:4] + [40, 41]])
     out = rr._build_replay(ids, None, torch.ones_like(ids))
-    # Only a capture the row starts with (or that starts with the row) is a causal history of it.
+    # Only a capture the row starts with, or that starts with it, is its causal history
     assert out is None or bool((out < 0).all())
 
 
@@ -104,7 +88,7 @@ def test_r2_records_a_prefix_matched_row_and_then_replays_it(replay):
     r2_new = []
     out = rr._build_replay(ids, None, torch.ones_like(ids), use_r2 = True, r2_new = r2_new)
     assert out is not None and r2_new == [(0, 0, len(row))]
-    # pi_old's forward recorded the whole row (prefix + its own tail): R2 now wins over the prefix match.
+    # R2 recorded the whole row, so it now wins over the prefix match.
     old = torch.full((len(row), LAYERS, TOP_K), 5, dtype = torch.int16).numpy()
     rr._STATE.r2_on = True
     rr._STATE.r2_exact[tuple(row)] = old

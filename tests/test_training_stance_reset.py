@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Training forwards must not inherit the eager_on_recompile stance that inference sets."""
 
 import gc
 import logging
@@ -88,8 +73,7 @@ def _generated_forward_source():
 
 
 def _generated_module(compiled, name = "unsloth_compiled_module_test"):
-    """Module with the stance globals of a generated module, plus the forward apply_fused_lm_head produces; each call
-    gives a new module; compiled is the decoder body; forward(module, x, labels) follows module's train/eval mode."""
+    """compiled is the decoder body; forward follows module's train/eval mode."""
     header = compiler._license_header
     start = header.index("global INFERENCE_RUNS")
     end = header.index("from unsloth_zoo import DEVICE_TYPE_TORCH")
@@ -138,7 +122,6 @@ def x_shape_guard(generated_forward):
 
 
 def _snippet_module(compiled):
-    """Only the stance hooks around a compiled call, small enough to trace with fullgraph."""
     header = compiler._license_header
     start = header.index("global INFERENCE_RUNS")
     end = header.index("from unsloth_zoo import DEVICE_TYPE_TORCH")
@@ -200,7 +183,6 @@ def test_reset_runs_before_the_decoder_body():
 
 
 def test_reset_falls_back_to_the_logits_site():
-    # A forward the parser cannot place it in still gets the reset where the marker was.
     source = "def forward(self, x): (\n    " + compiler._TRAINING_STANCE_MARKER + "\n"
     placed = compiler._place_training_stance(source)
     assert "unsloth_training_stance()" in placed and compiler._TRAINING_STANCE_MARKER not in placed
@@ -237,7 +219,6 @@ def test_training_after_inference_compiles_again():
     assert _stance() == "default"
     assert len(frames) == 2, "the training step ran the eager body"
 
-    # Inference afterwards still warms up once, then freezes recompiles again.
     module.eval()
     with torch.no_grad():
         for _ in range(3):
@@ -319,7 +300,7 @@ def test_user_stance_set_after_unsloth_claimed_it_is_kept():
     module = torch.nn.Linear(1, 1)
     _infer(ns, module)
     assert _stance() == "eager_on_recompile"
-    torch.compiler.set_stance("eager_on_recompile")  # the user's own choice now
+    torch.compiler.set_stance("eager_on_recompile")
     _train(ns, module)
     assert _stance() == "eager_on_recompile"
 
@@ -375,7 +356,7 @@ def test_inference_in_two_modules_then_training_compiles():
 
 
 def test_training_inside_a_scoped_user_stance_keeps_ownership():
-    # The scope's exit restores Unsloth's object, so a later training forward still resets it.
+    # The scope's exit restores Unsloth's object, so later training still resets it.
     frames, compiled = _counting_compile()
     ns = _generated_module(compiled)
     module = torch.nn.Linear(1, 1)
@@ -388,7 +369,6 @@ def test_training_inside_a_scoped_user_stance_keeps_ownership():
 
 
 def test_scoped_inference_in_a_second_module_keeps_the_first_claim():
-    # B's scope exit restores A's object; training must still reset it.
     frames_a, compiled_a = _counting_compile()
     frames_b, compiled_b = _counting_compile()
     ns_a = _generated_module(compiled_a, "unsloth_compiled_module_gemma3")
@@ -404,7 +384,6 @@ def test_scoped_inference_in_a_second_module_keeps_the_first_claim():
 
 
 def test_training_inside_a_scope_keeps_the_outer_owned_stance():
-    # Scope exit restores the outer owned stance after the inner one was reset.
     frames, compiled = _counting_compile()
     ns = _generated_module(compiled)
     module = torch.nn.Linear(1, 1)
@@ -420,7 +399,6 @@ def test_training_inside_a_scope_keeps_the_outer_owned_stance():
 
 
 def test_deeply_nested_scopes_keep_the_outer_owned_stance():
-    # Nine nested scopes: no fixed-size cap on owned stances.
     import contextlib
     frames, compiled = _counting_compile()
     ns = _generated_module(compiled)
@@ -437,7 +415,6 @@ def test_deeply_nested_scopes_keep_the_outer_owned_stance():
 
 
 def test_user_force_eager_before_inference_is_restored_by_training():
-    # Unsloth's inference replaces the caller's force_eager; training must put it back, not default.
     frames, compiled = _counting_compile()
     ns = _generated_module(compiled)
     module = torch.nn.Linear(1, 1)
@@ -462,7 +439,7 @@ def test_owned_entry_is_dropped_when_the_caller_replaces_the_stance():
 
 
 def test_a_stance_freed_at_interpreter_shutdown_does_not_raise(monkeypatch):
-    # Module teardown sets globals to None before the weakref callback of a still-claimed stance runs.
+    # Module teardown nulls globals before a claimed stance's weakref callback runs.
     from unsloth_zoo.temporary_patches import utils as stance_utils
 
     class Stance:
@@ -470,7 +447,7 @@ def test_a_stance_freed_at_interpreter_shutdown_does_not_raise(monkeypatch):
 
     raised = []
     monkeypatch.setattr(sys, "unraisablehook", raised.append)
-    # Our own reference keeps the claimed weakref alive past the teardown, so its callback runs.
+    # Our reference keeps the weakref alive, so its callback runs.
     owned = []
     monkeypatch.setattr(stance_utils, "UNSLOTH_EAGER_STANCE_OWNED", owned)
     stance = Stance()

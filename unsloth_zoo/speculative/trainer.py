@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 __all__ = [
     "MTPTrainingArguments",
@@ -87,9 +74,7 @@ def _teacher_chunk_rows(w, args):
 
 def mtp_step_losses(head, parts, final_hidden, input_ids, attention_mask, data_labels, args, normalizer = None,
                     head_hidden = None, teacher_chunks = None):
-    """Weighted MTP loss and per-step (loss, n_tokens, n_correct); normalizer = supervised tokens in the accumulated
-    batch, so microbatches are weighted by tokens, not means; chain p starts from (final_hidden[p-1], x[p]); step k
-    predicts x[p+k+1] with teacher final_hidden[:, p+k]."""
+    """normalizer counts supervised tokens in the whole accumulated batch, not the microbatch."""
     steps = head(
         final_hidden if head_hidden is None else head_hidden,
         input_ids,

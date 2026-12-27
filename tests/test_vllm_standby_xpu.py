@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Standby sleep-mode allocator routing per device: XPU patches vLLM's XpuMemAllocator (the one its worker uses) and
-copies via _xpu_memcpy_sync; CUDA keeps CuMemAllocator and cudaMemcpy; other devices keep the old CUDA route."""
 
 import dataclasses
 import sys
@@ -28,7 +12,7 @@ import pytest
 def vllm_utils():
     try:
         import unsloth_zoo.vllm_utils as m
-    except Exception as e:  # no accelerator on this host
+    except Exception as e:
         pytest.skip(f"unsloth_zoo.vllm_utils unavailable: {e}")
     return m
 
@@ -149,7 +133,7 @@ def test_cuda_keeps_cumem_allocator_and_cudamemcpy(vllm_utils, monkeypatch, devi
 
 
 def test_other_devices_keep_the_cumem_route(vllm_utils, monkeypatch):
-    # Before XPU support every device patched CuMemAllocator; Ascend NPU (vllm-ascend) with UNSLOTH_VLLM_STANDBY must still load, not raise.
+    # Ascend NPU (vllm-ascend) with UNSLOTH_VLLM_STANDBY must still load via CuMemAllocator.
     calls, cumem_cls, xpu_cls = _install_fake_vllm(vllm_utils, monkeypatch, "npu")
     vllm_utils.patch_vllm_enable_sleep_mode()
     assert "sleep" in vars(cumem_cls) and "sleep" not in vars(xpu_cls)

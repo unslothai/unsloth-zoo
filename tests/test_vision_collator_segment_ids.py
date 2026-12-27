@@ -1,26 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""UnslothVisionDataCollator takes token ids from a segment renderer (Qwen4's Qwen4VLProcessor), not its text path.
-
-Qwen4 renders chats from segments and tokenizes message content without special tokens, so a literal
-"<|im_start|>assistant" quoted inside a user turn stays plain bytes. Its processor's ``text`` path re-tokenizes the
-flat string and promotes that quote to control ids: the model saw a fake assistant turn, and response-only masking
-supervised the quoted user text.
-"""
+"""Qwen4 ids must come from segments: the text path turns quoted markers into control ids."""
 
 from __future__ import annotations
 
@@ -52,7 +33,7 @@ class _SegmentTokenizer:
 
 
 class _SegmentProcessor:
-    """Qwen4VLProcessor's contract: tokenize = True renders segments, __call__ prefers input_ids over text."""
+    """Like Qwen4VLProcessor: tokenize=True renders segments; __call__ prefers input_ids over text."""
 
     def __init__(self):
         self.tokenizer = _SegmentTokenizer()
@@ -88,7 +69,6 @@ class _SegmentProcessor:
 
 
 class _TextOnlyProcessor(_SegmentProcessor):
-    """No segment tokenizer: the rendered string stays the only input."""
 
     def __init__(self):
         super().__init__()

@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Offloaded checkpointing against real pinned buffers; CPU coverage keeps MINIMUM_SIZE above every tensor, so the D2H/H2D branch never runs there."""
 import pytest
 import torch
 
@@ -23,7 +9,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 DTYPE = torch.bfloat16
-SHAPE = (4, 512, 1024)   # over MINIMUM_SIZE (2MB of elements) in bf16, so offload engages
+SHAPE = (4, 512, 1024)   # Over MINIMUM_SIZE in bf16, so offload engages.
 
 
 @pytest.fixture
@@ -74,7 +60,6 @@ def _run(checkpoint_fn, kwargs, device):
 
 @pytest.mark.parametrize("preserve_rng_state", [None, True, False])
 def test_offloaded_matches_torch_with_real_offload(offload_module, preserve_rng_state):
-    """Pre-fix the flag slot ate ``hidden``, so both grads matter."""
     device = torch.device("cuda")
     kwargs = {} if preserve_rng_state is None else {"preserve_rng_state" : preserve_rng_state}
 
@@ -90,7 +75,6 @@ def test_offloaded_matches_torch_with_real_offload(offload_module, preserve_rng_
 
 
 def test_offloaded_preserve_rng_state_false_reaches_the_function(offload_module):
-    """True forks and restores the RNG; False lets the recompute advance it."""
     device = torch.device("cuda")
 
     _run(offload_module.unsloth_offloaded_gradient_checkpoint, {"preserve_rng_state" : True}, device)
@@ -105,7 +89,7 @@ def test_offloaded_preserve_rng_state_false_reaches_the_function(offload_module)
 
 
 def test_offloaded_binds_tensor_keywords_after_the_rng_flag(offload_module):
-    """Reference is eager, not torch: torch's reentrant checkpoint rejects keyword args outright, which _bind_checkpoint_kwargs deliberately replaces."""
+    """torch's reentrant checkpoint rejects keyword args, so the reference is eager."""
     device = torch.device("cuda")
 
     def run(checkpoint_fn):
@@ -130,7 +114,7 @@ def test_offloaded_binds_tensor_keywords_after_the_rng_flag(offload_module):
 
 
 def test_offloaded_stays_correct_across_repeated_steps(offload_module):
-    """Backward clears FIRST_PASS and sets BACKWARD_PASS, changing which layers offload on the next forward; one step never reaches that regime."""
+    """Backward changes which layers offload next forward, so one step is not enough."""
     device = torch.device("cuda")
     checkpoint = offload_module.unsloth_offloaded_gradient_checkpoint
 
@@ -143,7 +127,7 @@ def test_offloaded_stays_correct_across_repeated_steps(offload_module):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_offloaded_replay_keeps_the_forward_dtype(offload_module, dtype):
-    """bf16 staging buffers returned fp16/fp32 activations converted, so the replay matmul failed with 'mat1 and mat2 must have the same dtype' (gpt-oss fp16)."""
+    """bf16 staging buffers must not convert replayed fp16/fp32 activations."""
     device = torch.device("cuda")
     seen = []
     weight = torch.randn(SHAPE[-1], SHAPE[-1], dtype = dtype, device = device) / 32

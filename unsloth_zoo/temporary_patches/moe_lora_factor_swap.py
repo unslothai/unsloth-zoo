@@ -1,43 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Save expert-LoRA adapters of re-laid-out expert classes in the factorization vanilla PEFT builds.
-
-PEFT's ParamWrapper reads a 3D expert stack [E, d1, d2] as (in, out) = (d2, d1) unless the experts module says
-`is_transposed`. Unsloth changes that answer for two classes: it flags Llama4TextExperts `is_transposed = True`
-(its stacks really are [E, in, out]) and stores Qwen3VLMoeTextExperts transposed ([E, H, 2I] instead of
-[E, 2I, H]). PEFT then puts lora_A on the other dimension of the stack, so an adapter trained under Unsloth has
-lora_A [E*R, d1] / lora_B [d2, R*E] where vanilla transformers + PEFT expect lora_A [E*R, d2] / lora_B [d1, R*E]
-and refuse to load it (size mismatch).
-
-Both are rank-R factorizations of the same per-expert delta: Unsloth's is delta_e = A_e^T B_e^T and vanilla's is
-B'_e A'_e, so B'_e = A_e^T and A'_e = B_e^T, keeping PEFT's packing (A read as (E, R, in), B as (out, R, E)). The
-map is an entry permutation, its own inverse, and changes no value. get_peft_model_state_dict (every save,
-including trainer checkpoints) writes the vanilla factors; set_peft_model_state_dict (every load) maps a vanilla
-pair back when its shapes only fit swapped. A square stack (d1 == d2) cannot be told apart by shape, so it is left
-as is on both sides: no real Llama-4 or Qwen3-VL-MoE checkpoint has one.
-
-fast_inference re-points stacks at vLLM's w13 [E, 2I, H] / w2 [E, H, I] whatever the class flag says, so a class
-recording NATIVE_INPUT_LAST_FLAG is decided per stack from its live shape.
-
-The legacy lora_B packing (UNSLOTH_MOE_LORA_B_LAYOUT=grouped_by_expert) has PEFT's [out, R*E] shape, so every PEFT
-reads it with experts mixed. It is saved as [out, E, R] so vanilla PEFT refuses it by size; Unsloth flattens it back
-on load and the adapter_config.json lora_B_layout marker records its packing. Repacking to PEFT's layout on save is
-WRONG: set_peft_model_state_dict gets bare tensors, so a legacy process could not tell it from an old Unsloth file.
-"""
+"""Saves expert-LoRA adapters of re-laid-out expert classes in the factorization vanilla PEFT builds."""
 
 from __future__ import annotations
 
@@ -55,8 +19,7 @@ __all__ = [
     "patch_expert_lora_factor_swap",
 ]
 
-# True when stacks are stored transposed (any PEFT); is_transposed when only the class is_transposed
-# flag differs (a PEFT ignoring it, such as 0.18, factors it as vanilla does)
+# True: stacks are stored transposed; "is_transposed": only the class flag differs, which PEFT 0.18 ignores.
 SWAPPED_FACTORS_FLAG = "_unsloth_expert_lora_factors_swapped"
 # True / False when transformers' own class stores [E, out, in] / [E, in, out]; absent or None = unknown
 NATIVE_INPUT_LAST_FLAG = "_unsloth_native_stack_input_last"
@@ -83,7 +46,7 @@ def _factors_swapped(experts_class):
 
 
 def _stack_input_last(experts, parameter_name):
-    """True when this module holds the stack [E, out, in], False for [E, in, out], None when its shape cannot say."""
+    """True for a stack held as [E, out, in], False for [E, in, out], None when the shape cannot say."""
     param = getattr(experts, parameter_name or "", None)
     in_dim = getattr(experts, _STACK_INPUT_DIM.get(parameter_name, ""), None)
     if not isinstance(param, torch.Tensor) or param.dim() != 3 or not isinstance(in_dim, int):
@@ -99,7 +62,7 @@ def _stack_input_last(experts, parameter_name):
 
 
 def _stack_factors_swapped(experts, parameter_name):
-    """Whether PEFT factors this module's `parameter_name` stack over other dims than vanilla transformers does."""
+    """Whether PEFT factors this stack over other dims than vanilla transformers; prefers the live shape."""
     native = getattr(type(experts), NATIVE_INPUT_LAST_FLAG, None)
     if isinstance(native, bool):
         live = _stack_input_last(experts, parameter_name)
@@ -109,7 +72,7 @@ def _stack_factors_swapped(experts, parameter_name):
 
 
 def _may_swap(experts_class):
-    """A class whose saves may need the rewrite on some stack (the load side then decides by shape)."""
+    """True when some stack of this class may need the swap; the load side then decides by shape."""
     return isinstance(getattr(experts_class, NATIVE_INPUT_LAST_FLAG, None), bool) or _factors_swapped(experts_class)
 
 
@@ -154,7 +117,6 @@ def _num_experts(experts):
 
 
 def _swapped_wrappers(model, candidates = False):
-    """{module name: num_experts} per ParamWrapper whose stack is swapped (candidates: whose class may be)."""
     out = {}
     for name, module in model.named_modules():
         if type(module).__name__ != "ParamWrapper":
@@ -192,9 +154,7 @@ def _bare(name):
 
 
 def _pair_keys(state_dict, module_name):
-    """lora_A / lora_B key pairs of `module_name` in a PEFT state dict (adapter name present or stripped). Keys and
-    module names are matched without PEFT's `base_model.model.` prefix, which either side may carry (a PeftModel
-    checkpoint loaded into a model from inject_adapter_in_model, or the reverse)."""
+    """Matches names without PEFT's `base_model.model.` prefix, which either side may carry."""
     target = _bare(module_name)
     pairs = []
     for key in state_dict:
@@ -266,7 +226,7 @@ def _from_vanilla(model, state_dict, adapter_name):
         for key_a, key_b in _pair_keys(state_dict, module_name):
             a, b = state_dict[key_a], state_dict[key_b]
             if a.shape[1] == want_in:
-                continue   # trained under Unsloth before this change, or square
+                continue   # already in Unsloth's factorization, or square
             new_a, new_b = swap_expert_lora_factors(a, b, num_experts)
             if new_a.shape[1] == want_in:
                 state_dict[key_a], state_dict[key_b] = new_a, new_b
@@ -314,9 +274,7 @@ def _wrap_hotswap(original):
 
 
 def _converted_load_kwargs(model, kwargs, adapter_name, scratch_dir = None):
-    """The load kwargs with converted factors, or the original kwargs when nothing needs converting (the
-    file-backed path stays). Under disk offload, which indexes checkpoint files, the converted factors are written
-    to a safetensors file in `scratch_dir` and passed as the checkpoint instead."""
+    """Disk offload indexes checkpoint files, so converted factors go through a safetensors file there."""
     state_dict = kwargs.get("state_dict")
     files = list(kwargs.get("checkpoint_files") or [])
     from_files = state_dict is None and files and all(os.path.isfile(str(f)) for f in files)
@@ -344,7 +302,7 @@ def _converted_load_kwargs(model, kwargs, adapter_name, scratch_dir = None):
 
 
 def _repack_legacy_lora_B(model, model_id, adapter_name, hub_kwargs):
-    """Legacy lora_B repack for non-PeftModel load paths; never raises (the load already succeeded)."""
+    """Never raises: the load already succeeded."""
     try:
         from .moe_utils import repack_legacy_lora_b_after_load
         repack_legacy_lora_b_after_load(model, model_id, adapter_name, hub_kwargs)
@@ -354,7 +312,7 @@ def _repack_legacy_lora_B(model, model_id, adapter_name, hub_kwargs):
 
 
 def _load_adapter_source(original, args, kwargs):
-    """(model_id, hub_kwargs) of a transformers 4.x/5.x load_adapter call; model_id None for an adapter_state_dict."""
+    """model_id is None for an adapter_state_dict."""
     import inspect
     try:
         signature = inspect.signature(original)
@@ -383,8 +341,7 @@ def _load_adapter_source(original, args, kwargs):
 
 
 def _wrap_load_adapter(original):
-    """transformers 5.x PeftAdapterMixin.load_adapter injects the adapter, then loads its tensors with
-    _load_pretrained_model (not PEFT's set_peft_model_state_dict): convert the factors on that path too, then repack legacy lora_B."""
+    """transformers 5.x load_adapter bypasses PEFT's set_peft_model_state_dict, so convert the factors here too."""
     def load_adapter(self, peft_model_id = None, adapter_name = None, *args, **kwargs):
         name = adapter_name or "default"
         cls_load = type(self)._load_pretrained_model
@@ -460,7 +417,7 @@ def patch_expert_lora_factor_swap():
         if original is None or getattr(original, "_unsloth_factor_swap", False):
             continue
         patched = wrap(original)
-        # peft re-exports these (peft, peft.utils, peft.peft_model, peft.mixed_model, ...): rebind every alias.
+        # peft re-exports these from several modules: rebind every alias.
         for module in list(sys.modules.values()):
             if module is None or not getattr(module, "__name__", "").startswith("peft"):
                 continue

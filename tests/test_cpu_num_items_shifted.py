@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU backend: num_items_in_batch counts the targets a causal LM's shifted loss sees (labels[..., 1:]), as on
-the GPU route, also where transformers 4.x counts the unshifted labels (one per supervised row start more).
-Fresh interpreter: install_cpu_training_defaults patches transformers' Trainer process-wide."""
+"""Fresh interpreter: install_cpu_training_defaults patches Trainer process-wide."""
 
 import json
 import os
@@ -84,7 +69,7 @@ print("RESULT " + json.dumps({
 
 
 def _run(extra = None):
-    # The CPU route itself: UNSLOTH_ALLOW_CPU (the test suite's GPU-stack-on-CPU mode) installs zoo's GPU forwards.
+    # UNSLOTH_ALLOW_CPU would install zoo's GPU forwards.
     env = {k: v for k, v in os.environ.items() if k not in ("UNSLOTH_ALLOW_CPU", "UNSLOTH_DISABLE_CPU_FALLBACK")}
     env.update(CUDA_VISIBLE_DEVICES = "", UNSLOTH_FORCE_CPU = "1", OMP_NUM_THREADS = "2", TOKENIZERS_PARALLELISM = "false")
     env.update(extra or {})
@@ -103,11 +88,11 @@ def test_cpu_route_counts_shifted_causal_targets():
     assert res["patched"], res
     assert res["shifted"] == res["unshifted"] - 4, res  # 4 rows, each supervised from position 0
     assert res["count"] == res["shifted"], res
-    assert res["cls_count"] == 4, res  # 2 batches x 2 labels, as stock transformers counts them
-    assert res["mlm_count"] == 20, res  # 2 batches of (2, 5) supervised tokens, unshifted as the loss sees them
+    assert res["cls_count"] == 4, res
+    assert res["mlm_count"] == 20, res
 
 
 def test_kill_switch_keeps_transformers_count():
     res = _run({"UNSLOTH_CPU_NUM_ITEMS": "0"})
     assert not res["patched"], res
-    assert res["count"] in (res["shifted"], res["unshifted"]), res  # transformers' own convention (4.x: unshifted)
+    assert res["count"] in (res["shifted"], res["unshifted"]), res  # transformers 4.x counts unshifted labels.

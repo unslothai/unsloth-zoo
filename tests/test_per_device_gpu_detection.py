@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Device gates must read every visible GPU or the current one, never device 0 alone; CPU-only with torch.cuda spoofed,
-covering GC bf16 buffers, pre-Turing compile, tiled-MLP memory, AMD caches, rocminfo masks and llama.cpp assets."""
 import ast
 import importlib.machinery
 import inspect
@@ -39,7 +24,6 @@ MIXED = [[(8, 0), (7, 5)], [(7, 5), (8, 0)]]
 
 @pytest.fixture
 def cuda_caps(monkeypatch):
-    """Spoof N visible CUDA devices with the given capabilities; current device settable."""
     state = {"current": 0}
 
     def apply(caps, current = 0):
@@ -56,8 +40,6 @@ def cuda_caps(monkeypatch):
     return apply
 
 
-# C1: bf16 offload buffers -------------------------------------------------------------
-
 @pytest.fixture
 def gc_dtype(monkeypatch, cuda_caps):
     tree = ast.parse(inspect.getsource(gc.initialize_unsloth_gradient_checkpointing).lstrip())
@@ -72,7 +54,7 @@ def gc_dtype(monkeypatch, cuda_caps):
 
     def run(caps, current = 0):
         cuda_caps(caps, current)
-        # The visible-device list comes from the spoof; the GC loop itself sees no device.
+        # The visible-device list is spoofed; the GC loop itself sees no device.
         listed = [tuple(c) for c in caps]
         monkeypatch.setattr(device_type, "_visible_cuda_capabilities", lambda: listed, raising = False)
         monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
@@ -110,7 +92,6 @@ def test_visible_cuda_capabilities_lists_every_device(cuda_caps):
 
 @pytest.mark.parametrize("current", [0, 2])
 def test_visible_cuda_capabilities_partial_scan_keeps_readable_cards(monkeypatch, cuda_caps, current):
-    # Matches core: the readable cards (current device included) are judged, so a known old card counts.
     expected = [(8, 0), (7, 5)]
     caps = [(8, 0), (8, 0), (7, 5)]
     cuda_caps(caps, current = current)
@@ -124,10 +105,7 @@ def test_visible_cuda_capabilities_partial_scan_keeps_readable_cards(monkeypatch
     assert device_type._visible_cuda_capabilities() == expected
 
 
-# C2: pre-Turing LM-head fusion switch --------------------------------------------------------
-
 def _old_cuda_arch_version(caps, current, cuda_caps):
-    """Run compiler.py's module-level capability block against spoofed devices."""
     import unsloth_zoo.compiler as compiler
     tree = ast.parse(inspect.getsource(compiler))
     block = next(
@@ -171,7 +149,6 @@ def test_compile_switch_homogeneous_unchanged(cuda_caps):
 
 
 def test_lm_head_fusion_records_every_old_card(cuda_caps):
-    # sm89 current beside an sm61 card: the rewrite installs and the sm61 index is recorded, so a forward whose LM head lands there skips Inductor and CCE.
     assert _old_cuda_arch_version([(8, 9), (6, 1)], 0, cuda_caps) is False
     assert _old_cuda_arch_indices([(8, 9), (6, 1)], 0, cuda_caps) == frozenset({1})
     assert _old_cuda_arch_indices([(8, 9)], 0, cuda_caps) == frozenset()
@@ -207,7 +184,6 @@ def test_lm_head_on_old_cuda_arch_reads_the_weight_device(monkeypatch):
     assert compiler.lm_head_on_old_cuda_arch(on(torch.device("cuda", 0))) is False
     assert compiler.lm_head_on_old_cuda_arch(on(torch.device("cpu"))) is False
     assert compiler.lm_head_on_old_cuda_arch(None) is False
-    # No old card visible (one-GPU and homogeneous hosts): never true.
     monkeypatch.setattr(compiler, "OLD_CUDA_ARCH_INDICES", frozenset())
     assert compiler.lm_head_on_old_cuda_arch(on(torch.device("cuda", 1))) is False
 
@@ -229,8 +205,7 @@ def test_the_fused_lm_head_templates_consult_the_head_device():
         assert calls == template.count(
             "torch_compile        = not UNSLOTH_COMPILE_DISABLE and not lm_head_on_old_cuda_arch(lm_head_weight),"
         )
-        # The gate reads the head's weight metadata: the plain weight, or lm_head_weight_meta for a head whose
-        # weight stays packed (#3222). Any other argument would not be the head's device.
+        # lm_head_weight_meta is for a head whose weight stays packed (#3222).
         gated = re.findall(
             r"\(UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY\) and not lm_head_on_old_cuda_arch\("
             r"(self\.lm_head\.weight|lm_head_weight_meta\(self\.lm_head\))\)",
@@ -239,7 +214,6 @@ def test_the_fused_lm_head_templates_consult_the_head_device():
         assert template.count("(UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY)") == len(gated), template
         assert calls >= 1
     assert "from unsloth_zoo.compiler import lm_head_on_old_cuda_arch" in compiler._disabled_sdpa_code
-    # Every helper the gates call must be imported by the generated module's header.
     header = _imported_names(compiler._disabled_sdpa_code)
     for template in templates:
         for name in ("lm_head_on_old_cuda_arch", "lm_head_weight_meta"):
@@ -249,8 +223,6 @@ def test_the_fused_lm_head_templates_consult_the_head_device():
 
 
 def _adapter_dispatch(monkeypatch, device, unshard_to = None, **kwargs):
-    """The torch_compile value the shared adapter hands the CE kernel for an LM head on device; unshard_to is the device
-    FSDP2 unshards the weight onto, since CPUOffloadPolicy keeps the shard on CPU."""
     from unsloth_zoo.fused_losses import forward_adapter as adapter
     from unsloth_zoo.fused_losses import cross_entropy_loss as ce
     seen = []
@@ -273,23 +245,19 @@ def _adapter_dispatch(monkeypatch, device, unshard_to = None, **kwargs):
 
 
 def test_the_shared_adapter_skips_inductor_for_a_head_on_an_old_card(monkeypatch):
-    # AST-rewritten forwards (GPT-Neo, CLVP) and the import hook call the adapter, not the regex templates, so it must
-    # ask the per-head question; a device_map head on a Pascal card would still ask Inductor for chunked CE.
+    # AST-rewritten forwards and the import hook call the adapter, so it must check the head's card.
     import unsloth_zoo.compiler as compiler
     monkeypatch.setattr(compiler, "OLD_CUDA_ARCH_INDICES", frozenset({1}))
     assert _adapter_dispatch(monkeypatch, torch.device("cuda", 1)) is False
     assert _adapter_dispatch(monkeypatch, torch.device("cuda", 1), torch_compile = True) is False
     assert _adapter_dispatch(monkeypatch, torch.device("cuda", 0)) is True
-    # An explicit disable is never turned back on.
     assert _adapter_dispatch(monkeypatch, torch.device("cuda", 0), torch_compile = False) is False
-    # One-GPU and homogeneous hosts: no old card, the default is untouched.
     monkeypatch.setattr(compiler, "OLD_CUDA_ARCH_INDICES", frozenset())
     assert _adapter_dispatch(monkeypatch, torch.device("cuda", 1)) is True
 
 
 def test_the_shared_adapter_checks_the_head_after_fsdp_unshards_it(monkeypatch):
-    # With FSDP2 CPUOffloadPolicy the sharded head weight sits on CPU until unshard gathers it onto the compute card, so
-    # the device must be asked of the unsharded weight.
+    # FSDP2 CPUOffloadPolicy keeps the shard on CPU, so check the device of the unsharded weight.
     import unsloth_zoo.compiler as compiler
     monkeypatch.setattr(compiler, "OLD_CUDA_ARCH_INDICES", frozenset({1}))
     cpu = torch.device("cpu")
@@ -298,8 +266,6 @@ def test_the_shared_adapter_checks_the_head_after_fsdp_unshards_it(monkeypatch):
 
 
 def test_ast_rewritten_lm_head_forwards_go_through_the_guarded_adapter():
-    # Real HF forwards whose fused call the AST rewriter splices must call the adapter, which holds the per-head gate,
-    # not pass their own torch_compile that bypasses it.
     import importlib
     import textwrap
     import unsloth_zoo.compiler as compiler
@@ -321,8 +287,6 @@ def test_ast_rewritten_lm_head_forwards_go_through_the_guarded_adapter():
     if not rewritten:
         pytest.skip("no checked HF forward takes the AST route on this transformers")
 
-
-# Z1: tiled-MLP free memory ------------------------------------------------------------
 
 def _fake_cuda():
     fake = mock.MagicMock()
@@ -360,11 +324,8 @@ def test_fused_ce_budget_reads_the_head_device_per_device():
             small = ce.get_chunk_size(1, 16_384, 151_936, device = torch.device("cuda", 1))
     finally:
         ce._get_chunk_multiplier.cache_clear()
-    # The 2 GiB head GPU needs more chunks than the 40 GiB one, not its cached answer.
     assert small > big, (small, big)
 
-
-# Z3: per-device AMD arch / aiter caches -----------------------------------------------
 
 _AMD_CACHED = ("_detect_gfx_arch", "get_amd_attention_implementation", "get_amd_flash_attn_func")
 
@@ -375,7 +336,7 @@ def _clear_amd_caches():
 
 
 def _multi_device_caches(monkeypatch):
-    # Import on a host without two HIP devices keeps the plain cache; rebuild the per-device one.
+    # Import without two HIP devices keeps the plain cache, so rebuild the per-device one.
     for name in _AMD_CACHED:
         fn = inspect.unwrap(getattr(device_type, name))
         monkeypatch.setattr(device_type, name, device_type._per_device_cache(fn, multi_device = True))
@@ -383,7 +344,6 @@ def _multi_device_caches(monkeypatch):
 
 @pytest.fixture
 def amd_host(monkeypatch):
-    """Two HIP devices: gfx942 at 0, gfx1100 at 1, ROCm 7, aiter importable."""
     state = {"current": 0}
     archs = ["gfx942:sramecc+:xnack-", "gfx1100"]
     monkeypatch.setattr(device_type, "is_hip", lambda: True)
@@ -421,7 +381,7 @@ def test_aiter_choice_follows_set_device(amd_host):
 
 
 def test_single_hip_device_runs_aiter_discovery_once(monkeypatch):
-    # One HIP device keeps the plain cache: the no-argument setup gate and the flash-attn lookup must share one get_amd_attention_implementation entry.
+    # With one HIP device, the setup gate and flash-attn lookup must share one cache entry.
     monkeypatch.setattr(device_type, "is_hip", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
@@ -488,7 +448,7 @@ def test_amd_caches_take_an_explicit_device(amd_host):
 
 
 def test_amd_caches_fall_back_when_current_device_raises(amd_host, monkeypatch):
-    # A runtime that cannot answer (e.g. a forked worker) must reach the probes' own fallbacks.
+    # A runtime that cannot answer (forked worker) must reach the probes' own fallbacks.
     def boom():
         raise RuntimeError("Cannot re-initialize CUDA in forked subprocess")
     monkeypatch.setattr(torch.cuda, "current_device", boom)
@@ -509,7 +469,7 @@ def test_registered_aiter_attention_asks_for_the_query_device(monkeypatch, per_d
     monkeypatch.setattr(sdpa, "sdpa_attention_forward", lambda *a, **k: "sdpa")
     query = types.SimpleNamespace(is_cuda = True, device = torch.device("cuda", 1))
     assert amd_aiter.aiter_attention_forward(None, query, None, None, None) == "sdpa"
-    # One HIP device: the no-argument call, the cache entry the setup gate already filled.
+    # One HIP device: the no-argument call reuses the setup gate's cache entry.
     assert seen == ([(torch.device("cuda", 1),)] if per_device else [()])
 
 
@@ -527,8 +487,6 @@ def test_compiled_aiter_rewrite_asks_for_the_query_device(monkeypatch):
     assert re.search(r"AMD_PER_DEVICE_CACHES else \w+\.get_amd_flash_attn_func\(\)", rewritten), rewritten
     compile(rewritten, "<rewritten>", "exec")
 
-
-# Z2: rocminfo fallback honours HIP masks ----------------------------------------------
 
 ROCMINFO = """
 *******
@@ -575,8 +533,6 @@ def test_rocminfo_fallback_honours_mask(monkeypatch, env, expected):
     finally:
         device_type._detect_gfx_arch.cache_clear()
 
-
-# Z4: llama.cpp asset target -----------------------------------------------------------
 
 def _fake_torch(caps = None, archs = None, current = 0):
     cuda = types.SimpleNamespace(
@@ -696,7 +652,6 @@ def test_asset_ranking_covers_every_visible_sm(monkeypatch):
     names = [n for n, _ in llama_cpp._select_gpu_assets(
         "b1", assets, manifest, target = ("cuda", 75, "cuda12", (75, 80)))]
     assert names == ["turing-ampere.tar.gz", "portable.tar.gz"]
-    # Single device: narrowest covering bundle first, unchanged.
     names = [n for n, _ in llama_cpp._select_gpu_assets("b1", assets, manifest, target = ("cuda", 75, "cuda12"))]
     assert names == ["sm75-only.tar.gz", "portable.tar.gz"]
 

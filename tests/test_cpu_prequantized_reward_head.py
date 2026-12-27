@@ -1,23 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU from_pretrained(<saved NF4 causal checkpoint>, num_labels = 1): the checkpoint's own bitsandbytes config wins
-over the loader's, and its stored llm_int8_skip_modules never names the new `score` head. Before, transformers built
-that head as a packed uint8 Linear4bit and failed to initialise it ("normal_kernel_cpu" not implemented for 'Byte').
-The GPU route merges its skip list into a pre-quantized checkpoint's config for the same reason."""
 
 import copy
 import os
@@ -44,8 +26,7 @@ def nf4_checkpoint(tmp_path_factory, monkeypatch):
     path = str(tmp_path_factory.mktemp("ckpt") / "tiny-qwen3-bnb-4bit")
     model.save_pretrained(path)
     tokenizer.save_pretrained(path)
-    # Most pre-quantized checkpoints (older Unsloth uploads, other quantizers) store a skip list that predates task
-    # heads: keep only lm_head, as theirs do.
+    # Many pre-quantized checkpoints store a skip list without task heads: keep only lm_head.
     import json
     with open(os.path.join(path, "config.json"), encoding = "utf-8") as f:
         config = json.load(f)
@@ -86,7 +67,7 @@ def test_reward_head_on_a_saved_nf4_causal_checkpoint(nf4_checkpoint, rename, tm
     from unsloth_zoo.cpu.loader import FastCPUModel
 
     path = nf4_checkpoint
-    if rename:  # no -bnb-4bit suffix: the checkpoint's quant_method says it is pre-quantized
+    if rename:  # Without the -bnb-4bit suffix, only quant_method marks it pre-quantized.
         path = str(tmp_path / "reward-base")
         os.rename(nf4_checkpoint, path)
     causal, _ = FastCPUModel.from_pretrained(path, load_in_4bit = True)
@@ -115,8 +96,7 @@ def test_reward_head_with_the_callers_config_left_unchanged(nf4_checkpoint):
 
 
 def test_reward_head_keeps_config_kwargs(nf4_checkpoint):
-    """Config fields passed as kwargs still reach the config the loader builds (beside config= transformers would hand
-    them to the model constructor: unexpected keyword argument 'use_cache'), and id2label survives num_labels."""
+    """Config kwargs must reach the built config, not the model constructor."""
     from unsloth_zoo.cpu.loader import FastCPUModel
 
     expected = _nf4_count(FastCPUModel.from_pretrained(nf4_checkpoint, load_in_4bit = True)[0])
@@ -133,7 +113,6 @@ def test_reward_head_keeps_config_kwargs(nf4_checkpoint):
                     reason = "transformers 5 rejects a bare rope_scaling kwarg on every load (dense too), base and head alike")
 @pytest.mark.parametrize("resolver", [None, lambda config, rope_scaling, max_seq_length: {}], ids = ["none", "empty"])
 def test_reward_head_keeps_rope_scaling_kwarg(nf4_checkpoint, resolver):
-    """rope_scaling left in kwargs reaches the built config, not the model constructor."""
     from unsloth_zoo.cpu.loader import FastCPUModel
 
     scaling = {"rope_type": "linear", "factor": 2.0}

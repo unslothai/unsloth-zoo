@@ -1,24 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fla PR 1873: single-stage GDN / KDA state backward configs for fp32 K > 128 on A100-class shared memory.
-
-The B200 / H100 tier offers single- and multi-stage configs together: every multi-stage config
-overflows there for fp32 GDN K = 256 and KDA K = 192 / 256.
-"""
+"""fla PR 1873: one-stage GDN / KDA state backward for fp32 K > 128 on A100-class GPUs."""
 
 import ast
 import os
@@ -115,8 +98,7 @@ def _ampere_tier_cuda():
 
 
 @pytest.mark.skipif(not _ampere_tier_cuda(), reason="needs an A100 / H100 / B200-class GPU (the tiers this changes)")
-# K = 128 is the control: its configs are unchanged.
-# ieee = the dots Unsloth's patched fp32 gated delta takes.
+# K = 128 is the control; ieee is Unsloth's patched fp32 gated delta.
 @pytest.mark.parametrize("f32", ["tf32", "ieee"])
 @pytest.mark.parametrize("K", [128, 192, 256])
 def test_fp32_wide_key_backward_runs(K, f32, monkeypatch):
@@ -157,7 +139,7 @@ def test_fp32_wide_key_backward_runs(K, f32, monkeypatch):
 
     monkeypatch.setenv("TRITON_F32_DEFAULT", f32)
     torch.manual_seed(0)
-    # fp32 V > 128 overflows the separate dq / dk / dw kernel on B200 / H100.
+    # fp32 V > 128 overflows the split dq / dk / dw kernel on B200 / H100.
     B, T, H, V = 1, 192, 2, 128
     q, k = (F.normalize(torch.randn(B, T, H, K, device="cuda"), dim=-1) for _ in range(2))
     v = torch.randn(B, T, H, V, device="cuda")
@@ -177,5 +159,4 @@ def test_fp32_wide_key_backward_runs(K, f32, monkeypatch):
         assert torch.isfinite(a).all(), name
         err = (a.double() - b).abs().max().item() / max(b.abs().max().item(), 1e-6)
         print(f"K={K} {f32} {name} rel_max_err={err:.3e}")
-        # Bound sized for TF32 dots (eps 2**-10).
         assert err < 1e-2, (name, err)

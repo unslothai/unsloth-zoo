@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Expert LoRA must reach stacked-expert MoE forwards; stash readers keep the separated path, while forwards that never
-read the stash are handed back to PEFT, else the adapter has no effect."""
 
 from __future__ import annotations
 
@@ -35,11 +19,9 @@ from _cpu_compiler_skip import skip_without_cpu_inductor
 from unsloth_zoo.temporary_patches import moe_utils as MU
 
 
-# ----------------------------------------------------------------------------- fixtures
-
 
 def _moe_utils_copies():
-    """Every loaded moe_utils copy is checked; unsloth_cached_moe_utils wins over the import."""
+    """unsloth_cached_moe_utils wins over the import, so check every loaded copy."""
     copies = [MU]
     for name in ("unsloth_cached_moe_utils", "moe_utils"):
         module = sys.modules.get(name)
@@ -50,7 +32,6 @@ def _moe_utils_copies():
 
 @pytest.fixture
 def restore_param_wrapper():
-    """Restores PEFT's ParamWrapper.forward; unpatched, before/after checks pass vacuously."""
     peft_layer = pytest.importorskip("peft.tuners.lora.layer")
     ParamWrapper = getattr(peft_layer, "ParamWrapper", None)
     if ParamWrapper is None:
@@ -73,12 +54,10 @@ def restore_param_wrapper():
 
 
 def _assert_wrapper_is_unpatched(ParamWrapper):
-    """Guard against measuring the "before" half through the patch."""
     assert ParamWrapper.forward.__qualname__ != "_patched_param_wrapper_forward"
 
 
 class _StashIgnoringExperts(nn.Module):
-    """Stacked experts whose forward never reads the _unsloth_lora_* stash, like transformers' own experts forward for MoE families Unsloth does not patch (Olmoe)."""
 
     def __init__(self, num_experts=4, hidden=8, intermediate=6):
         super().__init__()
@@ -94,7 +73,6 @@ class _StashIgnoringExperts(nn.Module):
 
 
 class _StashReadingExperts(_StashIgnoringExperts):
-    """Same arithmetic, but it reads the stash the way Unsloth's own forwards do."""
 
     def forward(self, hidden_states):
         MU.take_moe_lora_stash(self, "gate_up_proj")
@@ -118,7 +96,7 @@ def _attach_expert_lora(model, rank=2, seed=0):
         target_parameters=["experts.gate_up_proj", "experts.down_proj"],
     )
     model = peft.get_peft_model(model, config)
-    # lora_B is zero-initialised, which would hide any difference between the paths.
+    # lora_B starts at zero, which would hide path differences.
     generator = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         for name, param in model.named_parameters():
@@ -136,8 +114,6 @@ def _inputs(tokens=3, num_experts=4, hidden=8, seed=1):
     return torch.randn(tokens, num_experts, hidden,
                        generator=torch.Generator().manual_seed(seed))
 
-
-# ------------------------------------------------------------------- stash bookkeeping
 
 
 def test_take_moe_lora_stash_records_the_read_and_returns_the_value():
@@ -169,13 +145,12 @@ def test_verdict_is_cached_per_parameter_and_invalidated_by_a_new_forward():
     assert MU.moe_lora_forward_applies_stash(experts, "gate_up_proj") is False
     assert MU.moe_lora_forward_applies_stash(experts, "down_proj") is True
 
-    # Re-patching the forward must retire the recorded verdict, not answer for a function that is no longer the one that will run.
     experts.forward = lambda hidden_states: hidden_states
     assert MU.moe_lora_forward_applies_stash(experts, "gate_up_proj") is None
 
 
 def test_finding_a_wrapper_counts_as_reading_the_stash():
-    """The MXFP4 GPT-OSS forward pulls LoRA straight off the wrapper, never off the stash."""
+    """The MXFP4 GPT-OSS forward reads LoRA off the wrapper, never off the stash."""
     experts = _StashIgnoringExperts()
     assert MU._get_lora_wrapper_for_param(experts, "gate_up_proj") is None
     assert not MU._moe_lora_stash_was_read(experts, "gate_up_proj")
@@ -187,11 +162,8 @@ def test_finding_a_wrapper_counts_as_reading_the_stash():
     assert MU._moe_lora_stash_was_read(experts, "gate_up_proj")
 
 
-# ------------------------------------------------------------------------- the defect
-
 
 def test_expert_lora_reaches_a_forward_that_ignores_the_stash(restore_param_wrapper):
-    """The regression. On main this output has no expert LoRA in it at all."""
     _assert_wrapper_is_unpatched(restore_param_wrapper)
     reference = _build(_StashIgnoringExperts)
     x = _inputs()
@@ -207,7 +179,6 @@ def test_expert_lora_reaches_a_forward_that_ignores_the_stash(restore_param_wrap
 
 
 def test_expert_lora_changes_the_output_of_a_stash_ignoring_forward(restore_param_wrapper):
-    """Blunter form of the same thing: zeroing lora_B has to change the output."""
     assert MU.patch_param_wrapper_for_moe()
     model = _build(_StashIgnoringExperts)
     x = _inputs()
@@ -221,7 +192,6 @@ def test_expert_lora_changes_the_output_of_a_stash_ignoring_forward(restore_para
 
 
 def test_expert_lora_gradients_flow_for_a_stash_ignoring_forward(restore_param_wrapper):
-    """Inert LoRA still reports requires_grad; the giveaway is that no gradient arrives."""
     assert MU.patch_param_wrapper_for_moe()
     model = _build(_StashIgnoringExperts)
     model(_inputs()).square().sum().backward()
@@ -231,7 +201,6 @@ def test_expert_lora_gradients_flow_for_a_stash_ignoring_forward(restore_param_w
 
 
 def test_a_stash_reading_forward_keeps_the_separated_path(restore_param_wrapper):
-    """No regression for the families Unsloth does patch: PEFT's forward is never called."""
     assert MU.patch_param_wrapper_for_moe()
     calls = []
     original = MU._original_param_wrapper_forward
@@ -252,7 +221,6 @@ def test_a_stash_reading_forward_keeps_the_separated_path(restore_param_wrapper)
 
 
 def test_a_stash_ignoring_forward_is_recorded_and_not_reprobed(restore_param_wrapper):
-    """The probe costs one extra call, once, and the verdict pins it afterwards."""
     assert MU.patch_param_wrapper_for_moe()
     model = _build(_StashIgnoringExperts)
     experts = model.base_model.model.experts.get_base_layer()
@@ -279,8 +247,6 @@ def test_a_stash_ignoring_forward_is_recorded_and_not_reprobed(restore_param_wra
     assert first > second, "the first call should have probed"
 
 
-# --------------------------------------------------------------------- real model path
-
 
 def _tiny_olmoe(dtype=torch.float32):
     olmoe = pytest.importorskip("transformers.models.olmoe.modeling_olmoe")
@@ -299,7 +265,6 @@ def _tiny_olmoe(dtype=torch.float32):
 
 
 def test_olmoe_expert_lora_matches_unpatched_peft(restore_param_wrapper):
-    """Olmoe is the family in the wild that has stacked experts and no Unsloth forward."""
     peft = pytest.importorskip("peft")
     config = peft.LoraConfig(
         r=3, lora_alpha=6, target_modules=[],
@@ -322,8 +287,6 @@ def test_olmoe_expert_lora_matches_unpatched_peft(restore_param_wrapper):
     torch.testing.assert_close(logits(), expected, rtol=0, atol=1e-6)
 
 
-# ----------------------------------------------------------------------- drift guards
-
 
 _STASH_READ = re.compile(r"""getattr\(\s*self\s*,\s*["']_unsloth_lora_(gate_up_proj|down_proj)["']""")
 _STASH_ATTR = re.compile(r"""self\._unsloth_lora_(gate_up_proj|down_proj)\b""")
@@ -331,10 +294,10 @@ _STASH_ATTR = re.compile(r"""self\._unsloth_lora_(gate_up_proj|down_proj)\b""")
 
 @pytest.mark.parametrize("filename", ["moe_utils.py", "moe_utils_fp8.py", "moe_utils_bnb4bit.py"])
 def test_every_stash_read_goes_through_the_helper(filename):
-    """A raw read would not be recorded, so the wrapper would think the LoRA was applied."""
+    """A raw read goes unrecorded, so the wrapper would think the LoRA was applied."""
     path = Path(MU.__file__).with_name(filename)
     source = path.read_text(encoding="utf-8")
-    # The writer lives in _patched_param_wrapper_forward and uses the experts module, not self, so only self-qualified reads count as forward-side reads.
+    # The writer uses the experts module, so only self-qualified reads are forward-side.
     offenders = _STASH_READ.findall(source) + _STASH_ATTR.findall(source)
     assert offenders == [], (
         f"{filename} reads the expert LoRA stash directly for {sorted(set(offenders))}; "
@@ -343,7 +306,6 @@ def test_every_stash_read_goes_through_the_helper(filename):
 
 
 def test_fp8_last_resort_loop_still_refuses_an_unappliable_lora():
-    """Recording the read there must not turn the refusal into a silent PEFT fallback."""
     fp8 = pytest.importorskip("unsloth_zoo.temporary_patches.moe_utils_fp8")
     experts = _StashIgnoringExperts()
     setattr(experts, MU.moe_lora_stash_name("down_proj"), ("a", "b", 1.0, 4))
@@ -352,11 +314,9 @@ def test_fp8_last_resort_loop_still_refuses_an_unappliable_lora():
     assert MU._moe_lora_stash_was_read(experts, "down_proj")
 
 
-# ----------------------------------------------------------- the stubbed bitsandbytes
-
 
 def test_has_bnb_is_false_when_params4bit_is_not_a_class():
-    """HAS_BNB must mean Params4bit is a real class: without bitsandbytes, the stub makes isinstance(param, Params4bit) raise TypeError on every Mac expert forward."""
+    """Without bitsandbytes, a stub Params4bit makes isinstance raise TypeError."""
     if MU.HAS_BNB:
         assert isinstance(MU.Params4bit, type)
     else:
@@ -367,7 +327,6 @@ def test_has_bnb_is_false_when_params4bit_is_not_a_class():
     "moe_utils", "moe_utils_bnb4bit", "moe_grouped_modulelist",
 ])
 def test_every_module_level_has_bnb_implies_a_real_class(module_name):
-    """Every sibling module with its own HAS_BNB and Params4bit pair needs the same real-class guard; one left unguarded is a half fix."""
     import importlib
     module = importlib.import_module(f"unsloth_zoo.temporary_patches.{module_name}")
     if getattr(module, "HAS_BNB", False):
@@ -380,7 +339,6 @@ def test_every_module_level_has_bnb_implies_a_real_class(module_name):
 
 
 def test_is_moe_experts_module_survives_a_stubbed_params4bit(monkeypatch):
-    """The call site itself, driven with the stub shape, whatever this runner has installed."""
     class _Noop:
         def __getattr__(self, name):
             return self
@@ -391,22 +349,18 @@ def test_is_moe_experts_module_survives_a_stubbed_params4bit(monkeypatch):
     assert MU._is_moe_experts_module(experts) is True
 
 
-# ------------------------------------------- what the measuring call is allowed to cost
-
 
 def test_non_reentrant_gradient_checkpointing_survives_the_measurement(restore_param_wrapper):
-    """The measuring call must not save tensors later calls do not: non-reentrant checkpoint (transformers 5 default) raises CheckpointError on a count mismatch."""
+    """Non-reentrant checkpoint raises CheckpointError if measuring saves extra tensors."""
     from torch.utils.checkpoint import checkpoint
 
     assert MU.patch_param_wrapper_for_moe()
     for experts_cls in (_StashIgnoringExperts, _StashReadingExperts):
         model = _build(experts_cls)
         x = _inputs().requires_grad_(True)
-        # The assertion is that this does not raise CheckpointError.
         out = checkpoint(lambda t: model(t), x, use_reentrant=False)
         out.sum().backward()
         if experts_cls is _StashIgnoringExperts:
-            # This half is rerouted to PEFT, so the adapter is in the graph and trains.
             grads = [p.grad for name, p in model.named_parameters() if "lora_B" in name]
             assert grads and all(g is not None and g.abs().sum() > 0 for g in grads), (
                 f"{experts_cls.__name__}: expert LoRA received no gradient"
@@ -414,8 +368,6 @@ def test_non_reentrant_gradient_checkpointing_survives_the_measurement(restore_p
 
 
 def test_the_measurement_happens_once_and_costs_one_forward_afterwards(restore_param_wrapper):
-    """The stash measurement is one-off; after it each call runs one experts forward, else stash-ignoring families pay a
-    double call every step and stash readers stop matching main byte for byte."""
     assert MU.patch_param_wrapper_for_moe()
     x = _inputs()
     for experts_cls in (_StashIgnoringExperts, _StashReadingExperts):
@@ -448,8 +400,7 @@ def test_the_measurement_happens_once_and_costs_one_forward_afterwards(restore_p
 
 
 def test_a_quantized_expert_weight_is_never_handed_to_the_peft_fold(monkeypatch):
-    """PEFT fold needs a real float: Params4bit, MXFP4 and FP8 expert weights decline the reroute."""
-    # Set through monkeypatch: a saved forward left behind would be called by every later test, and a None stand-in would look like a model producing no output.
+    # A leftover saved forward would be called by later tests.
     monkeypatch.setattr(
         MU,
         "_original_param_wrapper_forward",
@@ -471,7 +422,7 @@ def test_a_quantized_expert_weight_is_never_handed_to_the_peft_fold(monkeypatch)
         )
         assert MU._can_fold_moe_lora_through_peft(experts, "gate_up_proj") is False
 
-    # bitsandbytes marks a packed 4-bit weight with quant_state, not with a dtype.
+    # bitsandbytes marks packed 4-bit weights with quant_state, not a dtype.
     packed = nn.Parameter(torch.zeros(4, 8, 12), requires_grad=False)
     packed.quant_state = object()
     experts.gate_up_proj = packed
@@ -479,7 +430,6 @@ def test_a_quantized_expert_weight_is_never_handed_to_the_peft_fold(monkeypatch)
 
 
 def test_the_probe_retains_no_autograd_graph_for_the_second_forward():
-    """Probe runs under torch.no_grad() unbound, else its graph doubles peak memory."""
     import ast
     import inspect
 
@@ -520,7 +470,6 @@ def test_the_probe_retains_no_autograd_graph_for_the_second_forward():
 
 
 def test_the_probe_result_never_reaches_the_peft_fallback():
-    """When PEFT's forward runs, no local of the patched forward may hold a tensor that carries a grad_fn."""
     import inspect
 
     assert MU.patch_param_wrapper_for_moe()
@@ -556,11 +505,8 @@ def test_the_probe_result_never_reaches_the_peft_fallback():
         )
 
 
-# --------------------------------------------------------- the probe is RNG-invisible
-
 
 class _RNGConsumingExperts(nn.Module):
-    """An experts forward with dropout in it, which is all the probe needs to disturb."""
 
     def __init__(self):
         super().__init__()
@@ -578,7 +524,6 @@ class _ProbeWrapper(nn.Module):
 
 
 def _run_probe(monkeypatch, experts):
-    """Runs _measure_moe_lora_stash_read with LoRA extraction, stash reset, read detection and verdict recording stubbed, so only the probe forward is observed."""
     monkeypatch.setattr(MU, "_extract_lora_from_wrapper", lambda wrapper: None)
     monkeypatch.setattr(MU, "_reset_moe_lora_stash_read", lambda module, name: None)
     monkeypatch.setattr(MU, "_moe_lora_stash_was_read", lambda module, name: True)
@@ -589,7 +534,7 @@ def _run_probe(monkeypatch, experts):
 
 
 def test_the_probe_forward_leaves_the_rng_where_it_found_it(monkeypatch):
-    """no_grad turns off the graph, not RNG: the probe forks RNG, else its draws shift the counted forward and checkpoint recompute gets different dropout masks."""
+    """The probe must fork RNG, or checkpoint recompute gets different dropout masks."""
     experts = _RNGConsumingExperts()
 
     torch.manual_seed(1234)
@@ -606,7 +551,6 @@ def test_the_probe_forward_leaves_the_rng_where_it_found_it(monkeypatch):
 
 
 def test_the_probe_still_reports_a_raising_forward_as_no_evidence(monkeypatch):
-    """NEGATIVE CONTROL: a probe whose forward raises still returns None, which caches no verdict and leaves the call on the stash path."""
 
     class _Raises(nn.Module):
         def forward(self, x, *args, **kwargs):
@@ -616,7 +560,7 @@ def test_the_probe_still_reports_a_raising_forward_as_no_evidence(monkeypatch):
 
 
 def test_the_probe_names_the_backend_rather_than_letting_fork_rng_guess(monkeypatch):
-    """Pass device_type to fork_rng: unnamed, XPU forks ask the wrong module for RNG state."""
+    """Unnamed device_type makes XPU fork_rng ask the wrong module for RNG state."""
     seen = {}
 
     def _record(devices = None, enabled = True, device_type = None, **kwargs):
@@ -642,9 +586,7 @@ def test_the_probe_names_the_backend_rather_than_letting_fork_rng_guess(monkeypa
 
 
 def test_a_fork_that_cannot_be_set_up_leaves_the_forward_running(monkeypatch):
-    """The caller turns any exception into None, which caches no verdict and keeps the
-    stash path, so a raising fork_rng would silently leave the LoRA unapplied on a family
-    that ignores the stash. Failing to preserve is better than failing to probe."""
+    """A raising fork_rng must not skip the probe, or the LoRA may silently go unapplied."""
 
     def _explode(*args, **kwargs):
         raise RuntimeError("no generator for this device")
@@ -657,7 +599,6 @@ def test_a_fork_that_cannot_be_set_up_leaves_the_forward_running(monkeypatch):
 
 
 def test_the_probe_does_not_run_at_all_while_dynamo_is_tracing(monkeypatch):
-    """Under Dynamo the probe would run three experts forwards per call, so it returns None."""
     experts = _RNGConsumingExperts()
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     assert _run_probe(monkeypatch, experts) is None
@@ -669,7 +610,6 @@ def test_the_probe_does_not_run_at_all_while_dynamo_is_tracing(monkeypatch):
 
 
 def test_the_rng_guard_is_inert_while_tracing(monkeypatch):
-    """The RNG guard keeps its own check: a generator-based context manager is a graph break inside a captured graph, and a hard error under fullgraph."""
     called = {"n": 0}
 
     def _count(*args, **kwargs):
@@ -692,10 +632,10 @@ def test_the_rng_guard_is_inert_while_tracing(monkeypatch):
 def test_a_compiled_first_call_applies_the_lora_instead_of_the_unread_stash(
     restore_param_wrapper, monkeypatch
 ):
-    """A compiled first call cannot probe, so it folds the LoRA without PEFT's parametrization, since the stash path would let Dynamo reuse a graph with no LoRA."""
+    """A compiled first call cannot probe, so it folds the LoRA."""
     assert MU.patch_param_wrapper_for_moe()
     x = _inputs()
-    # The reference runs on its own copy, so the subject's first call is the compiled one with no verdict measured yet.
+    # A separate copy keeps the subject's first call compiled, with no verdict.
     with torch.no_grad():
         folded = _build(_StashIgnoringExperts)(x)
 
@@ -710,7 +650,6 @@ def test_a_compiled_first_call_applies_the_lora_instead_of_the_unread_stash(
         "expert LoRA is absent from the output"
     )
     assert MU._forward_statically_reads_stash(experts) is False
-    # Nothing is recorded yet, so the first eager call still measures and later compiles use the real verdict rather than the tracing assumption.
     assert MU.moe_lora_forward_applies_stash(experts, "gate_up_proj") is None
 
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
@@ -722,7 +661,6 @@ def test_a_compiled_first_call_applies_the_lora_instead_of_the_unread_stash(
 def test_a_compiled_first_call_keeps_the_stash_path_for_a_stash_reading_family(
     restore_param_wrapper, monkeypatch
 ):
-    """NEGATIVE CONTROL: once an eager verdict exists, a compiled call follows it, not the tracing assumption, so stash-reading families keep their fast path."""
     assert MU.patch_param_wrapper_for_moe()
     calls = []
 
@@ -747,12 +685,10 @@ def test_a_compiled_first_call_keeps_the_stash_path_for_a_stash_reading_family(
 
 
 def test_the_static_answer_recognises_a_stash_reading_forward():
-    """Scan for take_moe_lora_stash; a wrong guess breaks fullgraph or drops LoRA."""
     assert MU._forward_statically_reads_stash(_StashReadingExperts(4, 8, 4)) is True
     assert MU._forward_statically_reads_stash(_StashIgnoringExperts(4, 8, 4)) is False
 
     class _ReadsInAHelper(_StashIgnoringExperts):
-        """Nested code objects count too, since a comprehension or inner function is often where a real forward makes the stash call."""
 
         def forward(self, hidden_states):
             def _inner():
@@ -763,13 +699,12 @@ def test_the_static_answer_recognises_a_stash_reading_forward():
 
     assert MU._forward_statically_reads_stash(_ReadsInAHelper(4, 8, 4)) is True
 
-    # NEGATIVE CONTROL: nothing to read is "unknown", not "reads it".
     assert MU._forward_statically_reads_stash(object()) is None
 
 
 def test_a_stash_ignoring_family_compiles_under_fullgraph(restore_param_wrapper):
-    """Fold must match PEFT and compile fullgraph; Dynamo refuses PEFT's set_ on the parameter."""
-    skip_without_cpu_inductor()  # CPU tensors compile through C++ Inductor
+    """Dynamo refuses PEFT's set_ on the parameter."""
+    skip_without_cpu_inductor()
     assert MU.patch_param_wrapper_for_moe()
     model = _build(_StashIgnoringExperts)
     x = _inputs()
@@ -801,7 +736,7 @@ def test_a_stash_ignoring_family_compiles_under_fullgraph(restore_param_wrapper)
 
 
 def test_the_fold_swaps_inside_parameters_and_never_shadows_through_dunder_dict(restore_param_wrapper):
-    """Swap in _parameters, not __dict__ (Dynamo cannot trace removing shadow on torch 2.10)."""
+    """Swap in _parameters: Dynamo on torch 2.10 cannot trace removing a __dict__ shadow."""
     assert MU.patch_param_wrapper_for_moe()
     model = _build(_StashIgnoringExperts)
     wrapper = next(
@@ -831,7 +766,7 @@ def test_the_fold_swaps_inside_parameters_and_never_shadows_through_dunder_dict(
 
 
 def test_the_fold_refuses_a_parameter_something_else_already_shadows(restore_param_wrapper):
-    """NEGATIVE CONTROL: swapping _parameters under an instance-dict shadow folds into a value nothing reads, the silent no-op this file exists to rule out."""
+    """Swapping _parameters under a __dict__ shadow would fold into a value nothing reads."""
     assert MU.patch_param_wrapper_for_moe()
     model = _build(_StashIgnoringExperts)
     wrapper = next(
@@ -849,7 +784,7 @@ def test_the_fold_refuses_a_parameter_something_else_already_shadows(restore_par
 
 
 def _install_peft_main_delta_factors(model):
-    """Installs PEFT main's get_delta_factors verbatim, since the installed peft predates the factored API and cannot exercise the memory-relevant route."""
+    """Copy of PEFT main's get_delta_factors: the installed peft predates the factored API."""
     import types
 
     def get_delta_factors(self, adapter_name):
@@ -872,8 +807,7 @@ def _install_peft_main_delta_factors(model):
 
 
 def test_one_adapter_over_many_experts_folds_through_the_factors(restore_param_wrapper):
-    """Fold via low-rank factors in one baddbmm, avoiding dense per-projection expert stacks."""
-    skip_without_cpu_inductor()  # CPU tensors compile through C++ Inductor
+    skip_without_cpu_inductor()
     assert MU.patch_param_wrapper_for_moe()
     model = _build(_StashIgnoringExperts)
     wrappers = _install_peft_main_delta_factors(model)
@@ -891,7 +825,6 @@ def test_one_adapter_over_many_experts_folds_through_the_factors(restore_param_w
 
 
 def test_a_peft_without_the_factored_api_still_folds(restore_param_wrapper, monkeypatch):
-    """Without get_delta_factors (PEFT 0.21.0 has it) fold uses the dense delta, not nothing."""
     assert MU.patch_param_wrapper_for_moe()
     model = _build(_StashIgnoringExperts)
     wrapper = next(m for m in model.modules() if type(m).__name__ == "ParamWrapper")
@@ -906,7 +839,6 @@ def test_a_peft_without_the_factored_api_still_folds(restore_param_wrapper, monk
 
 
 def test_the_eager_path_still_goes_through_peft(restore_param_wrapper, monkeypatch):
-    """NEGATIVE CONTROL: the parametrization-free fold is for the compiled path only; eagerly PEFT stays in charge, so its _activate_lora work is not bypassed."""
     assert MU.patch_param_wrapper_for_moe()
     calls = []
 
@@ -925,8 +857,6 @@ def test_the_eager_path_still_goes_through_peft(restore_param_wrapper, monkeypat
 
 
 def test_the_static_answer_follows_a_delegating_forward():
-    """The installed Qwen MoE forward dispatches: forward_moe_backend names only forward_native_grouped_mm,
-    forward_triton_grouped_gemm and forward_native_moe_loop; those read the stash, so the scan must follow calls."""
     from unsloth_zoo.temporary_patches.qwen3_moe import _make_qwen_moe_experts_forward
 
     class _Dispatching:
@@ -936,7 +866,6 @@ def test_the_static_answer_follows_a_delegating_forward():
 
 
 def test_the_static_answer_does_not_follow_a_call_into_an_unrelated_helper():
-    """NEGATIVE CONTROL: following calls must not make every forward a stash reader; a forward delegating to a helper that never reaches the stash is still False."""
 
     def _unrelated_helper(hidden_states):
         return hidden_states * 2
@@ -951,7 +880,6 @@ def test_the_static_answer_does_not_follow_a_call_into_an_unrelated_helper():
 
 
 def test_the_scan_terminates_on_a_recursive_call_graph():
-    """A helper that calls itself, and a pair that call each other, must not loop."""
 
     def _self_recursive(hidden_states):
         return _self_recursive(hidden_states)
@@ -971,7 +899,7 @@ def test_the_scan_terminates_on_a_recursive_call_graph():
 
 
 def test_every_float8_storage_dtype_is_refused_not_just_the_cuda_pair():
-    """Every float8 dtype, including fnuz (ROCm), must be refused; track PEFT's UPCAST_DTYPES."""
+    """fnuz (ROCm) float8 dtypes must be refused too; track PEFT's UPCAST_DTYPES."""
     import torch
     from unsloth_zoo.temporary_patches.moe_utils import _FLOAT8_STORAGE_DTYPES
 
@@ -996,9 +924,8 @@ def test_every_float8_storage_dtype_is_refused_not_just_the_cuda_pair():
 
 
 def test_the_static_scan_does_not_wedge_dynamo(restore_param_wrapper):
-    """The scan runs under Dynamo, so it must not install a guard that cannot match; id(forward) on a bound method,
-    reallocated per access, failed its guard and blocked every unmeasured family from compiling."""
-    skip_without_cpu_inductor()  # CPU tensors compile through C++ Inductor
+    """id() of a bound method, new on each access, makes a Dynamo guard that cannot match."""
+    skip_without_cpu_inductor()
     import torch
 
     class _Experts(torch.nn.Module):
@@ -1014,14 +941,13 @@ def test_the_static_scan_does_not_wedge_dynamo(restore_param_wrapper):
     for fullgraph in (True, False):
         torch._dynamo.reset()
         compiled = torch.compile(scan, fullgraph=fullgraph)
-        # Two calls: the first creates the guards, the second has to match them.
         first = compiled(torch.zeros(4))
         second = compiled(torch.zeros(4))
         assert torch.equal(first, second)
 
 
 def test_the_static_scan_takes_no_id_at_all():
-    """Scan takes no id(): id(forward) wedges Dynamo, and id(code) is rejected by some torch."""
+    """id(forward) wedges Dynamo, and some torch versions reject id(code)."""
     import ast
     import inspect
     import textwrap
@@ -1039,8 +965,7 @@ def test_the_static_scan_takes_no_id_at_all():
 
 
 def test_a_deep_visit_does_not_suppress_a_shallower_one():
-    """The scan must not depend on PYTHONHASHSEED; a plain visited set can discard a later shallower revisit after a
-    deep pop at the depth limit (5 of 14 seeds gave a wrong False)."""
+    """A plain visited set can make results depend on PYTHONHASHSEED."""
     import torch.nn as nn
 
     source = (
@@ -1050,8 +975,8 @@ def test_a_deep_visit_does_not_suppress_a_shallower_one():
         "def h2(m): return h3(m)\n"
         "def h1(m): return h2(m)\n"
         "def fwd(self, x):\n"
-        "    h1(self)\n"       # deep route: helper lands at the depth limit
-        "    helper(self)\n"   # shallow route: helper at depth 1, reaches the stash
+        "    h1(self)\n"
+        "    helper(self)\n"
         "    return x\n"
     )
     namespace = {"take_moe_lora_stash": MU.take_moe_lora_stash}
@@ -1062,7 +987,6 @@ def test_a_deep_visit_does_not_suppress_a_shallower_one():
 
 
 def test_the_scan_terminates_on_mutual_recursion():
-    """Revisiting a node at a shallower depth must not make the walk unbounded: the depth limit caps how many times one code object is re-entered."""
     import torch.nn as nn
 
     source = (
@@ -1079,7 +1003,6 @@ def test_the_scan_terminates_on_mutual_recursion():
 
 
 def test_equal_but_distinct_code_objects_are_both_scanned():
-    """Keyed by identity: equal code objects with other __globals__ must both be scanned."""
     import torch.nn as nn
 
     source = "def helper(m): return target(m)\n"
@@ -1112,12 +1035,9 @@ def test_equal_but_distinct_code_objects_are_both_scanned():
 def test_a_real_cold_compile_reaches_the_static_probe_without_a_guard_on_a_bound_method(
     restore_param_wrapper, experts_cls, fullgraph
 ):
-    """REGRESSION: a real cold compile must not guard on the bound method module.forward; id() of it raised
-    AssertionError (guard failed on the same frame) under both fullgraph settings, for supported families too."""
     assert MU.patch_param_wrapper_for_moe()
     x = _inputs()
 
-    # The reference gets its own model, so the subject's first call is the compiled one and no eagerly measured verdict can stand in for the probe.
     with torch.no_grad():
         expected = _build(experts_cls)(x)
 
@@ -1153,8 +1073,6 @@ def test_a_real_cold_compile_reaches_the_static_probe_without_a_guard_on_a_bound
 def test_a_compiled_only_run_records_the_layout_its_forward_used(
     restore_param_wrapper, monkeypatch, tmp_path, experts_cls, expected, fullgraph
 ):
-    """A compiled-only run never reaches the eager probe; a stash-ignoring family folds rank-major, so the marker must
-    say rank_major despite the legacy UNSLOTH_MOE_LORA_B_LAYOUT declaration."""
     monkeypatch.setenv("UNSLOTH_MOE_LORA_B_LAYOUT", MU.LORA_B_LAYOUT_GROUPED_BY_EXPERT)
     assert MU.patch_param_wrapper_for_moe()
     model = _build(experts_cls)
