@@ -1,26 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""MoE checkpoints whose experts are stored in bitsandbytes 4-bit (the -bnb-4bit repos), on the CPU.
-
-The experts stay in 4-bit in RAM and are decoded one at a time, in the forward and again in the backward: decoded at load
-they would take four times the file. Two layouts, both the same as on GPU so that adapters are interchangeable:
-- transformers 5 fuses the experts of most models in stacks, which its bitsandbytes loader cannot build: they are
-  rebuilt here as one Params4bit per stack, from one tensor per expert or from a stored stack;
-- gpt-oss is stored as one Linear per expert (gate_up_projs.0, down_projs.0), which no transformers version has.
-"""
+"""Experts stay in bitsandbytes 4-bit on the CPU, decoded one at a time in forward and backward."""
 
 import contextlib
 import copy
@@ -40,7 +20,7 @@ _NESTED_BLOCK = 256
 
 
 def is_4bit_stack(param):
-    """A stack of experts in bitsandbytes 4-bit, with its logical (experts, rows, columns) kept beside the bytes."""
+    """_original_shape holds the logical (experts, rows, columns); the data is packed bytes."""
     return (type(param).__name__ == "Params4bit" and getattr(param, "quant_state", None) is not None
             and len(getattr(param, "_original_shape", None) or ()) == 3)
 
@@ -60,7 +40,7 @@ def _scales(state, start, stop):
 
 
 def decode_expert(weight, expert, dtype = None):
-    """One expert of a 4-bit stack as a dense (rows, columns) tensor, bit-identical to decoding the whole stack."""
+    """One expert as a dense (rows, columns) tensor, bit-identical to decoding the whole stack."""
     from bitsandbytes.functional import QuantState, dequantize_4bit
     state = weight.quant_state
     shape = tuple(weight._original_shape)
@@ -120,7 +100,7 @@ class _FrozenExperts(torch.autograd.Function):
 
 
 class _TrainedExperts(torch.autograd.Function):
-    """rows @ factor[expert] for rows sorted by expert, factor (experts, columns, rank) or (experts, rank, out)."""
+    """rows @ factor[expert] for rows sorted by expert; factor is (experts, in, out)."""
 
     @staticmethod
     def forward(ctx, rows, factor, counts):
@@ -145,9 +125,7 @@ class _TrainedExperts(torch.autograd.Function):
 
 
 def expert_linear(rows, weight, counts, lora = ()):
-    """rows @ (weight[expert] + scaling * left[expert] @ right[expert]).T, rows sorted by expert.
-
-    lora: (left (experts, out, rank), right (experts, rank, columns), scaling) per active adapter."""
+    """rows @ (weight[expert] + scaling * left[expert] @ right[expert]).T, rows sorted by expert."""
     out = _FrozenExperts.apply(rows, weight, counts)
     for left, right, scaling in lora:
         x = _TrainedExperts.apply(rows.to(right.dtype), right.transpose(1, 2), counts)
@@ -157,7 +135,6 @@ def expert_linear(rows, weight, counts, lora = ()):
 
 
 def _stacked_forward(self, hidden_states, top_k_index, top_k_weights, *args, **kwargs):
-    """transformers' grouped forward of a standard experts class, on 4-bit stacks."""
     tokens, top_k = hidden_states.shape[0], top_k_index.shape[-1]
     experts, order = torch.sort(top_k_index.reshape(-1), stable = True)
     counts = torch.bincount(experts, minlength = self.gate_up_proj._original_shape[0]).tolist()
@@ -188,7 +165,7 @@ def _standard_layout(module):
 
 
 def _packed_class(cls):
-    """The experts class with the 4-bit forward, under its own name (modules are matched by class name)."""
+    """Keeps the original class name: modules are matched by class name."""
     if "_unsloth_4bit_experts" not in cls.__dict__:
         cls._unsloth_4bit_experts = type(cls.__name__, (cls,), {
             "__module__": cls.__module__, "__qualname__": cls.__qualname__, "forward": _stacked_forward,
@@ -196,14 +173,12 @@ def _packed_class(cls):
     return cls._unsloth_4bit_experts
 
 
-# ---- gpt-oss: one Linear per expert ----
-
 _ROUTER_RENAME = {r"\.mlp\.router\.linear\.": ".mlp.router."}
 
 
 def _gpt_oss_experts_class(original):
     class GptOssExperts(torch.nn.Module):
-        """gate_up_projs / down_projs hold one Linear (in 4-bit, a Linear4bit) per expert, as on GPU."""
+        """One Linear per expert, as on GPU, so adapters are interchangeable."""
 
         _unsloth_per_expert = True
 
@@ -249,7 +224,7 @@ def _gpt_oss_experts_class(original):
 
 
 class FusedExpertsSource:
-    """transformers' (experts, inputs, outputs) stack written from one merged Linear weight or bias per expert."""
+    """The stack is (experts, inputs, outputs), so each Linear weight is transposed."""
 
     def __init__(self, parts):
         self.parts = parts
@@ -268,8 +243,7 @@ _PER_EXPERT_KEY = re.compile(r"(.+\.experts\.(?:gate_up_proj|down_proj))s\.(\d+)
 
 
 def fuse_per_expert_entries(entries):
-    """Merged-save entries (name, make, dtype, elements, shape) with gpt-oss's per expert Linears as the stacks that
-    transformers, vLLM and llama.cpp read."""
+    """Fuses gpt-oss's per expert Linears into the stacks that transformers, vLLM and llama.cpp read."""
     groups, out = {}, []
     for entry in entries:
         match = _PER_EXPERT_KEY.fullmatch(entry[0])
@@ -296,7 +270,7 @@ def fuse_per_expert_entries(entries):
 
 
 def per_expert_targets(model, requested):
-    """LoRA target_modules of gpt-oss's per expert Linears for the MLP names requested, the same names as on GPU."""
+    """LoRA target_modules of gpt-oss's per expert Linears, the same names as on GPU."""
     requested = {requested} if isinstance(requested, str) else set(requested or ())
     leaves = (["gate_up_projs"] if requested & {"gate_proj", "up_proj", "gate_up_proj"} else []) + \
         (["down_projs"] if "down_proj" in requested else [])
@@ -307,7 +281,6 @@ def per_expert_targets(model, requested):
 
 @contextlib.contextmanager
 def _gpt_oss_per_expert_modules(keys):
-    """The per expert experts class while a checkpoint that stores them (experts.down_projs.0.weight) loads."""
     if not any(".experts.down_projs." in key for key in keys):
         yield {}
         return
@@ -320,8 +293,6 @@ def _gpt_oss_per_expert_modules(keys):
     finally:
         modeling.GptOssExperts = original
 
-
-# ---- transformers 5: stacks ----
 
 def _new_stack(data, state, shape, parts = None):
     from bitsandbytes.nn import Params4bit
@@ -339,9 +310,7 @@ def _new_stack(data, state, shape, parts = None):
 
 
 def _stack_converters(model_conversions, hf_quantizer, stacks):
-    """The model's own expert conversions, each preceded by one that also takes the quantization state beside every
-    tensor. transformers alone fuses the packed bytes as if they were weights and drops the scales. ``stacks`` collects
-    the names of the parameters built."""
+    """transformers alone fuses the packed bytes as if they were weights and drops the scales."""
     from bitsandbytes.functional import QuantState
     from transformers.core_model_loading import ConversionOps, WeightConverter
     from transformers.quantizers.quantizers_utils import get_module_from_name
@@ -355,7 +324,7 @@ def _stack_converters(model_conversions, hf_quantizer, stacks):
             self.hf_quantizer = hf_quantizer  # transformers >= 5.21 then keeps the stored dtypes
 
         def _dense(self, tensors, model, name, target_patterns, **kwargs):
-            """Experts that this layer stores in 16-bit: the model's own conversion."""
+            """Experts that this layer stores in 16-bit."""
             out = {s: tensors[f] for s, f in zip(self.sources, self.found) if f in tensors}
             for op in self.original.operations if self.original is not None else ():
                 out = op.convert(out, source_patterns = self.sources, target_patterns = target_patterns,
@@ -395,7 +364,7 @@ def _stack_converters(model_conversions, hf_quantizer, stacks):
                     f"of shape {sizes}, the model expects {shape}. Load with load_in_4bit = False.")
             data = torch.cat([tensors[f][i].reshape(-1) for i in range(count) for f in columns]).unsqueeze(-1)
             one = states[0][0]
-            # No scales here: every expert keeps its own (float32 scales of the stack would add an eighth to its size).
+            # No scales here: every expert keeps its own in _unsloth_expert_states.
             state = QuantState(absmax = torch.empty(0), shape = torch.Size(shape), code = one.code,
                                blocksize = one.blocksize, quant_type = one.quant_type, dtype = one.dtype)
             return {target_patterns[0]: _new_stack(data, state, shape, states)}
@@ -420,8 +389,7 @@ def _stack_converters(model_conversions, hf_quantizer, stacks):
 
 
 def _dense_outside_linears(op):
-    """bitsandbytes' load operation makes a 4-bit weight for any module. Only a Linear4bit can run one, and a router is
-    no Linear in transformers 5 (mlp.gate.weight of unsloth/Qwen3-30B-A3B-bnb-4bit): it is decoded."""
+    """Only a Linear4bit can run a 4-bit weight; a router is no Linear in transformers 5, so it is decoded."""
     convert = op.convert
 
     def dense_convert(input_dict, model = None, full_layer_name = None, **kwargs):
@@ -441,7 +409,6 @@ def _dense_outside_linears(op):
 
 @contextlib.contextmanager
 def _stacked_4bit_conversions(replaced):
-    """Adds the 4-bit twins of the model's expert conversions while a pre-quantized checkpoint loads (transformers 5)."""
     try:
         import transformers.conversion_mapping as conversion_mapping
         import transformers.modeling_utils as modeling_utils
@@ -480,8 +447,7 @@ def _stacked_4bit_conversions(replaced):
 
 
 class load_4bit_experts:
-    """Context of a from_pretrained call on a bitsandbytes 4-bit checkpoint with these keys. ``key_mapping`` goes to
-    from_pretrained, ``finish(model)`` follows the load."""
+    """Pass key_mapping to from_pretrained and call finish(model) after the load."""
 
     def __init__(self, keys):
         self._keys, self._replaced, self._stack = list(keys), [], contextlib.ExitStack()
@@ -503,8 +469,7 @@ class load_4bit_experts:
 
 
 def finish_4bit_experts(model, replaced = (), dtype = None):
-    """After the load: the 4-bit forward on every experts module with 4-bit stacks, and the model's own conversions back
-    for the save. Returns the number of experts modules that stay in 4-bit."""
+    """Call after the load; returns the number of experts modules that stay in 4-bit."""
     count = 0
     dtype = dtype or next((p.dtype for p in model.parameters() if p.is_floating_point() and p.dim() == 2
                            and type(p).__name__ != "Params4bit"), None)
@@ -530,15 +495,13 @@ def finish_4bit_experts(model, replaced = (), dtype = None):
         model._weight_conversions = [c for i, c in enumerate(kept)
                                      if c is not None and not any(c is other for other in kept[:i])]
     if conversions:
-        # A save reverses the conversions of the load: not the renamed router, nor (no reverse exists, so a merged save
-        # was refused) bitsandbytes' own.
+        # A save reverses these conversions: drop the router rename and bitsandbytes' own, which has no reverse.
         ours = set(_ROUTER_RENAME)
         model._weight_conversions = [
             c for c in model._weight_conversions if not ours & set(getattr(c, "source_patterns", None) or ())
             and not any(type(op).__name__.startswith("Bnb") for op in getattr(c, "operations", None) or ())]
     if dtype == torch.bfloat16:
-        # A checkpoint names the dtype it decodes to: float16 in gpt-oss's repos. Decoding a 5760 x 2880 expert straight to
-        # bfloat16 takes 0.7 ms, to float16 or float32 and then a cast 12 to 24 ms (8 threads, Xeon 8559C).
+        # Decoding straight to bfloat16 is much faster than decoding to float16 or float32 and casting.
         for p in model.parameters():
             if type(p).__name__ == "Params4bit":
                 for state in (getattr(p, "quant_state", None), *(s for row in getattr(p, "_unsloth_expert_states", ()) for s in row)):
@@ -552,8 +515,6 @@ def finish_4bit_experts(model, replaced = (), dtype = None):
         _patch_param_wrapper()
     return count
 
-
-# ---- PEFT ----
 
 class _LogicalStack:
     """A 4-bit stack as PEFT reads it: the logical shape, everything else from the packed tensor."""
@@ -582,7 +543,7 @@ def _lora_factors(wrapper, adapter):
 
 
 def _patch_param_wrapper():
-    """LoRA on a 4-bit stack: PEFT adds its delta to the whole parameter, which packed bytes cannot take."""
+    """PEFT adds its delta to the whole parameter, which packed bytes cannot take."""
     from peft.tuners.lora.layer import ParamWrapper
     if getattr(ParamWrapper, "_unsloth_cpu_4bit_stacks", False):
         return

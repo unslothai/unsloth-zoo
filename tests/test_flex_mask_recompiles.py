@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Padded and unpadded flex masks keep one mask_mod structure; Gemma-3 recompiled per length."""
 
@@ -65,7 +52,7 @@ def test_mask_values_unchanged(built, lengths):
     ours = _dense(_mask_mod(built, rows), 6)
     stock = _dense(_mask_mod(built, rows, getattr(masking_utils.flex_attention_mask, "__wrapped__", None)), 6)
     assert torch.equal(ours, stock)
-    with torch.no_grad():  # inference keeps transformers' own mask_mod
+    with torch.no_grad():
         _mask_mod(built, rows)
 
 

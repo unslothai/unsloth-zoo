@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Module-level third-party imports must be declared; unsloth_zoo imports them eagerly."""
 
 from __future__ import annotations
 
@@ -34,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 DISTRIBUTION = {"PIL": "pillow"}
 
-# Imported at module level but deliberately undeclared: each is a hard requirement of the declared dependency that guarantees it, not a resolver accident.
+# Undeclared on purpose: the declared dependency hard-requires it.
 GUARANTEED_BY = {"safetensors": "transformers"}
 
 # Imported only when vLLM is installed, and every vLLM requires it.
@@ -51,7 +36,6 @@ def _declared() -> set[str]:
 
 
 def _module_level_imports() -> dict[str, list[str]]:
-    # sys.stdlib_module_names is 3.10+; on the 3.9 floor this check is left to the newer lanes.
     stdlib = getattr(sys, "stdlib_module_names", None)
     if stdlib is None:
         pytest.skip("needs sys.stdlib_module_names (Python 3.10+)")

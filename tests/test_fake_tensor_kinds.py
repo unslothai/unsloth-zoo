@@ -1,15 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""unsloth_zoo/fake_tensor_kinds.py: the FakeTensor cache checks its entries with one tensor per kind, the graphs stay."""
-
 import torch
 
 from unsloth_zoo.fake_tensor_kinds import patch_fake_tensor_kinds
 
 
 def _decorated(monkeypatch, wrap):
-    """torch's own check back in place, `wrap` around the function that builds a tensor."""
+    """Undoes any earlier wrapping of torch's check, then wraps the tensor builder."""
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     info = FakeTensorMode._get_output_info_for_cache_entry
@@ -51,7 +49,6 @@ def test_the_reused_tensors_have_the_dispatch_keys_of_the_real_ones(monkeypatch)
     mode.cache_clear() if hasattr(mode, "cache_clear") else None
     built.clear()
     assert patch_fake_tensor_kinds()
-    # Every reused answer against the tensor torch would have built.
     patched = FakeTensorMode._get_output_info_for_cache_entry
     cells = dict(zip(patched.__code__.co_freevars, patched.__closure__))
     reuse, wrong, asked = cells["reuse"].cell_contents, [], []

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Media guard connects to the address it checked, so a DNS rebind cannot reach internal hosts."""
 
 from __future__ import annotations
 
@@ -33,7 +18,6 @@ import requests  # noqa: E402
 from unsloth_zoo import vision_utils  # noqa: E402
 
 
-# example.com's historical address, the same stand-in the guard's other tests use
 PUBLIC_IP = "93.184.216.34"
 
 
@@ -78,7 +62,6 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture
 def server():
-    """A loopback HTTP server standing in for whatever listens on 127.0.0.1."""
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     httpd.seen = []
     httpd.redirect_to = ""
@@ -94,7 +77,6 @@ def server():
 
 @pytest.fixture
 def resolver(monkeypatch):
-    """Resolver answers per lookup: public address for the guard, loopback for the connection."""
     real = socket.getaddrinfo
     scripted = {}
     failing_first = set()
@@ -125,7 +107,6 @@ def resolver(monkeypatch):
 
         @staticmethod
         def fails_then_answers(host, *addresses):
-            """Fail the first lookup, answer every later one."""
             scripted[host] = addresses
             failing_first.add(host)
 
@@ -138,7 +119,6 @@ def resolver(monkeypatch):
 
 @pytest.fixture
 def connects(monkeypatch):
-    """Records every TCP connect and refuses non-loopback addresses, keeping the suite offline and failing fast instead of hanging on a real network round trip."""
     targets = []
     real_connect = socket.socket.connect
 
@@ -154,7 +134,6 @@ def connects(monkeypatch):
 
 @pytest.fixture
 def loopback_counts_as_public(monkeypatch):
-    """Lets 127.0.0.1 pass the classifier so a real server can stand in for a public host; address classification is tested in test_vision_url_ssrf_guard.py."""
     import ipaddress
 
     real = vision_utils._is_blocked_ip
@@ -168,7 +147,6 @@ def loopback_counts_as_public(monkeypatch):
 
 
 def test_rebinding_to_loopback_after_the_check_is_refused(server, resolver, connects):
-    """The fix under test: the guard checks the public answer and the fetch connects to that same address, not one re-resolved to 127.0.0.1."""
     resolver.answers("rebind.invalid", PUBLIC_IP, "127.0.0.1")
     url = f"http://rebind.invalid:{server.server_address[1]}/x.png"
 
@@ -182,12 +160,11 @@ def test_rebinding_to_loopback_after_the_check_is_refused(server, resolver, conn
 
 
 def test_without_pinning_the_same_setup_does_reach_loopback(server, resolver, connects, monkeypatch):
-    """Without pinning, the connection re-resolves and reaches loopback: the pre-fix behaviour."""
     real_check = vision_utils._check_fetchable_url
 
     def validate_only(url):
         real_check(url)
-        # _UNPINNED pins nothing, the same as handing the client the hostname to resolve itself, the behaviour the pin exists to avoid.
+        # _UNPINNED pins nothing, so the client resolves the hostname itself.
         return vision_utils._UNPINNED
 
     monkeypatch.setattr(vision_utils, "_check_fetchable_url", validate_only)
@@ -203,7 +180,6 @@ def test_without_pinning_the_same_setup_does_reach_loopback(server, resolver, co
 def test_a_public_hostname_still_fetches_and_keeps_its_host_header(
     server, resolver, connects, loopback_counts_as_public
 ):
-    """Ordinary fetches still work, and the request that arrives still carries the hostname, not the pinned address."""
     resolver.answers("images.invalid", "127.0.0.1")
     port = server.server_address[1]
 
@@ -215,7 +191,6 @@ def test_a_public_hostname_still_fetches_and_keeps_its_host_header(
 
 
 def test_a_mixed_case_hostname_is_pinned_too(server, resolver, connects):
-    """Hostnames are case insensitive, so the pin must match case-insensitively; otherwise a capital letter in a dataset row opts the fetch out of pinning."""
     resolver.answers("rebind.invalid", PUBLIC_IP, "127.0.0.1")
     url = f"http://ReBiNd.InVaLiD:{server.server_address[1]}/x.png"
 
@@ -228,7 +203,6 @@ def test_a_mixed_case_hostname_is_pinned_too(server, resolver, connects):
 
 
 def test_every_checked_address_is_tried_in_order(server, resolver, connects, loopback_counts_as_public):
-    """A multi-address answer must keep failover: when the first address refuses the connection, the fetch still completes on the second."""
     resolver.answers("multi.invalid", (PUBLIC_IP, "127.0.0.1"))
     port = server.server_address[1]
 
@@ -241,7 +215,6 @@ def test_every_checked_address_is_tried_in_order(server, resolver, connects, loo
 def test_a_redirect_hop_is_pinned_to_its_own_checked_address(
     server, resolver, connects, loopback_counts_as_public
 ):
-    """Per-hop re-validation still holds, and each redirect hop connects to the address its own check resolved, so later hops cannot be rebound either."""
     port = server.server_address[1]
     resolver.answers("images.invalid", "127.0.0.1")
     resolver.answers("rebind.invalid", PUBLIC_IP, "127.0.0.1")
@@ -258,7 +231,6 @@ def test_a_redirect_hop_is_pinned_to_its_own_checked_address(
 def test_a_redirect_to_an_internal_address_is_still_blocked_before_connecting(
     server, resolver, connects, loopback_counts_as_public
 ):
-    """The existing per-hop check is untouched: a redirect hop resolving to an internal address is refused before any connection is attempted."""
     port = server.server_address[1]
     resolver.answers("images.invalid", "127.0.0.1")
     resolver.answers("internal.invalid", "10.1.2.3")
@@ -278,7 +250,6 @@ def test_a_directly_private_hostname_is_rejected_before_any_connect(resolver, co
 
 
 def test_the_opt_out_still_fetches_a_loopback_url(server, connects):
-    """UNSLOTH_ALLOW_PRIVATE_URL_FETCH=1 is the documented way to serve media from a private host, and it must keep working with the DNS pin."""
     import os
     port = server.server_address[1]
     os.environ["UNSLOTH_ALLOW_PRIVATE_URL_FETCH"] = "1"
@@ -293,7 +264,7 @@ def test_the_opt_out_still_fetches_a_loopback_url(server, connects):
 def test_tls_is_verified_against_the_hostname_not_the_pinned_address(
     server_tls, resolver, connects, loopback_counts_as_public
 ):
-    """Pinning must not turn into certificate checks against an IP: SNI and hostname matching still use the hostname; a cert for another name is rejected."""
+    """SNI and certificate checks must use the hostname, not the pinned IP."""
     httpd, certificate = server_tls
     port = httpd.server_address[1]
     resolver.answers("secure.invalid", "127.0.0.1")
@@ -324,7 +295,6 @@ def test_tls_is_verified_against_the_hostname_not_the_pinned_address(
 
 @pytest.fixture
 def server_tls(tmp_path):
-    """A loopback HTTPS server holding a certificate for `secure.invalid`."""
     cryptography = pytest.importorskip("cryptography")
     import datetime
     import ssl
@@ -358,7 +328,7 @@ def server_tls(tmp_path):
     ))
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    # Explicit TLSv1_2 floor: the context still permits 1.0/1.1 (CodeQL py/insecure-protocol).
+    # The TLSv1_2 floor satisfies CodeQL py/insecure-protocol.
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(str(certificate_path), str(key_path))
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -376,7 +346,7 @@ def server_tls(tmp_path):
 
 
 def test_the_pinned_connection_restores_the_hostname_before_tls_runs():
-    """urllib3 reads `host` for SNI, hostname matching and the Host header after `_new_conn` returns, so the pinned address may only apply during connect."""
+    """urllib3 reads `host` for SNI and Host after _new_conn, so pin only during connect."""
     observed = []
 
     class Base:
@@ -419,11 +389,9 @@ def _pinned_probe_class(observed):
 
 
 def test_a_missing_or_foreign_pin_is_refused_rather_than_resolved_again():
-    """Falling back to the client's own DNS answer is the bug: any state but a matching pin must refuse, except `_UNPINNED` for the opt-out and proxy paths."""
     observed = []
     pinned_class = _pinned_probe_class(observed)
 
-    # No pin in this context at all, e.g. the state was lost crossing a thread
     with pytest.raises(ValueError, match="nothing pins"):
         pinned_class("images.invalid")._new_conn()
 
@@ -434,7 +402,6 @@ def test_a_missing_or_foreign_pin_is_refused_rather_than_resolved_again():
     finally:
         vision_utils._PINNED_ADDRESSES.reset(token)
 
-    # Checked, but the name did not resolve then, so nothing may be dialled now
     token = vision_utils._PINNED_ADDRESSES.set((("flaky.invalid",), ()))
     try:
         with pytest.raises(ValueError, match="did not resolve"):
@@ -453,14 +420,13 @@ def test_a_missing_or_foreign_pin_is_refused_rather_than_resolved_again():
 
 
 def test_a_public_ipv6_literal_url_still_connects_to_that_address(connects):
-    """An IP literal has no name to rebind, so the pin must recognise the address as its own host rather than refusing a perfectly ordinary URL."""
     with pytest.raises(requests.exceptions.ConnectionError):
         vision_utils.fetch_image({"image": "http://[2606:4700:4700::1111]/x.png"})
     assert connects == [("2606:4700:4700::1111", 80)], connects
 
 
 def test_a_bracketed_ipv6_host_matches_the_pin(connects):
-    """urllib3 1.x keeps the brackets around an IPv6 literal host where 2.x strips them; both spellings must match the pin or the fetch is refused outright."""
+    """urllib3 1.x keeps brackets around IPv6 literal hosts; 2.x strips them."""
     observed = []
     pinned_class = _pinned_probe_class(observed)
     token = vision_utils._PINNED_ADDRESSES.set(
@@ -474,8 +440,7 @@ def test_a_bracketed_ipv6_host_matches_the_pin(connects):
 
 
 def test_a_punycoded_hostname_is_still_pinned(server, resolver, connects):
-    """requests punycodes non-ASCII hosts before connecting, so a pin held under the unicode spelling never matches; the
-    guard must resolve the punycode form it dials, which is loopback here, and refuses."""
+    """requests punycodes non-ASCII hosts before connecting, so the guard must check that form."""
     port = server.server_address[1]
     resolver.answers("rébind.invalid", PUBLIC_IP)
     resolver.answers("xn--rbind-bsa.invalid", "127.0.0.1")
@@ -491,7 +456,6 @@ def test_a_punycoded_hostname_is_still_pinned(server, resolver, connects):
 
 
 def test_a_name_that_fails_the_check_lookup_cannot_resolve_at_connect_time(server, resolver, connects):
-    """Answering the guard's lookup with a failure and the client's with loopback is the two-answer trick, so an unresolvable name must pin to nothing."""
     port = server.server_address[1]
     resolver.fails_then_answers("flaky.invalid", "127.0.0.1")
 
@@ -503,7 +467,6 @@ def test_a_name_that_fails_the_check_lookup_cannot_resolve_at_connect_time(serve
 
 
 def test_the_checked_addresses_are_not_dialled_once_per_socket_type(monkeypatch):
-    """getaddrinfo answers once per socket type unless told otherwise, and dialling each address three times would treble the wait on a dead host."""
     import socket as socket_module
 
     seen = {}

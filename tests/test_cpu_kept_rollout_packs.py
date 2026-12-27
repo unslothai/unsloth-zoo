@@ -2,6 +2,7 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
 import copy
+import weakref
 
 import pytest
 
@@ -19,7 +20,8 @@ def _env(monkeypatch):
     for name in ("UNSLOTH_CPU_DENSE_DECODE", "UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS"):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
-
+    monkeypatch.setattr(runtime, "kept_beside_steps", runtime._KeptBesideSteps())
+    monkeypatch.setattr(dd, "_KEPT", weakref.WeakKeyDictionary())
 
 @pytest.fixture
 def float32_cpu(monkeypatch):
@@ -103,16 +105,16 @@ def test_no_packs(monkeypatch, float32_cpu, why):
     if why == "switch":
         monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS", "0")
     if why == "RAM":
-        size = 2 * sum(m.in_features * m.out_features for m in _layers(model))
-        monkeypatch.setattr(runtime, "available_ram", lambda: (2 << 30) + 4 * size - 1)
-        monkeypatch.setattr(dd, "_KEPT_RAM_SHARE", 0.25 * size / (size + (1 << 29)))
+        monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 64 << 30)
     with dd.dense_decode(model, 8, 65 if why == "rows" else 2) as ctx:
         assert ctx.active == 14
     assert not any(m in dd._KEPT for m in model.modules())
 
 
-def test_changed_weights_are_packed_again_and_for_inference_frees_them(monkeypatch, float32_cpu):
+def test_changed_weights_are_packed_again_and_the_packs_serve_answers(monkeypatch, float32_cpu):
+    from unsloth_zoo.cpu import loader
     from unsloth_zoo.cpu.loader import FastCPUModel
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: False)
     model = _model("gguf").train()
     _generate(model)
     layer = model.model.layers[1].self_attn.q_proj
@@ -124,8 +126,15 @@ def test_changed_weights_are_packed_again_and_for_inference_frees_them(monkeypat
     want = _tokens(model, False, monkeypatch)
     assert torch.equal(kept[0], want[0]) and torch.allclose(kept[1], want[1], atol = 2e-3)
     assert not any(m in dd._KEPT for m in copy.deepcopy(model).modules())
+    layers = _layers(model)
+    for m in layers:
+        m.decodes = 0
     FastCPUModel.for_inference(model)
-    assert not any(m in dd._KEPT for m in model.modules())
+    answer = _tokens(model, True, monkeypatch)
+    assert {m.decodes for m in layers} == {0} and not dd._ANSWERS
+    assert torch.equal(answer[0], want[0]) and torch.allclose(answer[1], want[1], atol = 2e-3)
+    dd.release_kept_packs(model)
+    assert not any(m in dd._KEPT for m in layers)
 
 
 def test_a_new_weight_at_a_freed_address_is_packed_again(monkeypatch, float32_cpu):
@@ -192,3 +201,69 @@ def test_weights_are_checked_and_packed_once(monkeypatch, float32_cpu):
     for _ in range(3):
         _generate(model)
     assert len(checks) == len(_layers(model)) and dd._KEPT[layer][2] is None
+
+
+@pytest.mark.parametrize("share", [0.3, 0.9])
+def test_as_many_packs_as_fit_and_the_rest_unpacked_in_what_is_left(monkeypatch, float32_cpu, share):
+    model = _model("gguf").train()
+    want = _tokens(model, False, monkeypatch)
+    layers = _layers(model)
+    size = 2 * sum(m.in_features * m.out_features for m in layers)
+    held = lambda: sum(2 * m.in_features * m.out_features for m in layers if m in dd._KEPT)
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
+    free = int(share * size / dd._KEPT_RAM_SHARE)
+    monkeypatch.setattr(runtime, "available_ram", lambda: free - held())
+    rooms, original = [], runtime.room_for_copies
+    monkeypatch.setattr(runtime, "room_for_copies", lambda *a, **k: rooms.append(original(*a, **k)) or rooms[-1])
+    for _ in range(3):
+        got = _tokens(model, True, monkeypatch)
+        assert 0 < held() <= share * size
+        assert rooms[-1] <= dd._RAM_SHARE * (free - held())
+        assert torch.equal(got[0], want[0]) and torch.allclose(got[1], want[1], atol = 2e-3)
+
+
+def test_the_output_layer_is_packed_last(monkeypatch):
+    model = _model("gguf").train()
+    built = []
+    monkeypatch.setattr(dd, "_build_onednn", lambda fitting, rows: built.extend(fitting))
+    found = [(m, "gguf") for m in _layers(model)] + [(model.lm_head, "head")]
+    size = 2 * sum(m.in_features * m.out_features for m, _ in found)
+    monkeypatch.setattr(dd, "_kept_room", lambda temporary = False: size - 1)
+    assert dd._kept_packs(found, "onednn", 2) == {}
+    assert built == found[:-1]
+
+
+def test_which_weights_fp16_holds():
+    w = torch.randn(200, 64) * 0.02
+    assert dd._fits_fp16(w) and dd._fits_fp16(torch.zeros(3, 8)) and dd._fits_fp16(torch.full((3, 8), 65504.0))
+    for row, value in ((0, 1e6), (130, float("inf")), (199, float("nan"))):
+        bad = w.clone()
+        bad[row, 3] = value
+        assert not dd._fits_fp16(bad)
+    small = w.clone()
+    small[150] *= 1e-6
+    assert not dd._fits_fp16(small)
+
+
+def test_packs_of_changed_weights_take_the_room_of_the_old_ones(float32_cpu):
+    model, kept = _model("gguf").train(), runtime.kept_beside_steps
+    found = [(m, "gguf") for m in _layers(model)]
+    kept.reset(training = True)
+    kept.note(runtime._step_leaves() + 2 * dd._numel(found))
+    for _ in range(3):
+        assert len(dd._kept_packs(found, "fbgemm", 2)) == len(found)
+        assert kept.low == runtime._step_leaves() and not kept.as_before
+        for module, entry in dd._KEPT.items():
+            dd._KEPT[module] = (None, *entry[1:])
+
+
+def test_layers_fp16_cannot_hold_take_no_room(float32_cpu, monkeypatch):
+    model, kept = _model("gguf").train(), runtime.kept_beside_steps
+    found = [(m, "gguf") for m in _layers(model)]
+    answers = iter([False, True] * len(found))
+    monkeypatch.setattr(dd, "_fits_fp16", lambda weight: next(answers))
+    kept.reset(training = True)
+    kept.note(runtime._step_leaves() + 2 * dd._numel(found))
+    dd._kept_packs(found, "fbgemm", 2)
+    without = [entry for entry in found if dd._KEPT[entry[0]][2] is None]
+    assert 0 < len(without) < len(found) and kept.low == runtime._step_leaves() + 2 * dd._numel(without)

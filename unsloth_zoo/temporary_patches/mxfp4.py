@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import re
 from typing import Union, List, Optional, Tuple
@@ -36,7 +23,7 @@ _LOAD_OFFLOADS = [False]
 
 
 def _native_mxfp4_kernels_unsupported() -> bool:
-    """True on NVIDIA GPUs below sm_80, where the hub matmul_ogs kernels fail to compile (T4 PTXASError); A100 runs them."""
+    """True on NVIDIA GPUs below sm_80, where the hub matmul_ogs kernels fail to compile."""
     try:
         if torch.version.hip is not None or not torch.cuda.is_available():
             return False
@@ -46,7 +33,7 @@ def _native_mxfp4_kernels_unsupported() -> bool:
 
 
 def _native_mxfp4_experts_lack_backward() -> bool:
-    """transformers' Mxfp4GptOssExperts has no backward; Unsloth's replacement (installed when triton_kernels is importable) has one."""
+    """transformers' Mxfp4GptOssExperts has no backward; Unsloth's replacement (needs triton_kernels) has one."""
     try:
         import transformers.integrations.mxfp4 as mxfp4_integration
         experts = getattr(mxfp4_integration, "Mxfp4GptOssExperts", None)
@@ -64,7 +51,7 @@ def _training_without_packed_experts() -> bool:
 
 
 def _dequantize_unusable_native_mxfp4(quantizer):
-    # transformers' 16 bit fallback does not cover native kernels on sm_75 to sm_79, nor training without a backward.
+    # transformers' fallback misses native kernels on sm_75 to sm_79 and training without a backward.
     config = getattr(quantizer, "quantization_config", None)
     if config is None or getattr(config, "dequantize", True) or not getattr(quantizer, "pre_quantized", False):
         return
@@ -278,8 +265,7 @@ class _PackedExpertQuantizer:
 
 
 def patch_mxfp4_packed_expert_shape_check():
-    """transformers 5.23 shape-checks unless param_needs_quantization (False under dequantize=True), so packed
-    (E, N, G, 16) experts hit mismatched_keys; let through only stacks whose logical shape matches the module."""
+    """transformers 5.23 shape-checks packed experts under dequantize=True; let matching logical shapes through."""
     try:
         import transformers.core_model_loading as core
     except Exception:
@@ -391,7 +377,7 @@ def _is_mxfp4_compressed_config(quant) -> bool:
 
 
 def _config_for_dense_save(config, names):
-    """Drop MXFP4 compressed-tensors configs (sub-configs too), make bnb skip the dense modules; returns an undo."""
+    """Drop MXFP4 compressed-tensors configs, make bnb skip the dense modules; returns an undo."""
     restores = []
     seen, stack = set(), [config]
     while stack:
@@ -471,8 +457,7 @@ def patch_save_pretrained_mxfp4():
             for name, param in list(module._parameters.items())
             if is_packed_expert_param(param)
         ]
-        # Reversing Mxfp4Dequantize raises (5.4), drops layers (5.17) or renames dense experts (5.22+). Strip them
-        # even with no packed param left: merge_and_unload() keeps the load's converters on the model.
+        # Strip Mxfp4Dequantize even with nothing packed: reversing it raises, drops layers or renames experts.
         conversions = self.__dict__.get("_weight_conversions", None)
         if isinstance(conversions, (list, tuple)):
             self._weight_conversions = [
@@ -514,7 +499,6 @@ TEMPORARY_PATCHES.append(patch_save_pretrained_mxfp4)
 
 
 def patch_convert_moe_packed_tensors():
-    """Pin the GPU convert_moe_packed_tensors with a smaller default chunk."""
     try:
         import transformers.integrations.mxfp4
         from transformers.integrations.mxfp4 import FP4_VALUES
@@ -528,8 +512,6 @@ def patch_convert_moe_packed_tensors():
         dtype: torch.dtype = torch.bfloat16,
         rows_per_chunk: int = 32768 * 1024,
     ) -> torch.Tensor:
-        """Dequantize mxfp4 weights into GPT_OSS-compatible form (GPU path)."""
-        # Move CPU tensors to GPU if available.
         if not blocks.is_cuda and torch.cuda.is_available():
             blocks = blocks.cuda()
             scales = scales.cuda()
@@ -563,7 +545,6 @@ def patch_convert_moe_packed_tensors():
                 blk = blocks[r0:r1]
                 exp = scales[r0:r1]
 
-                # nibble indices -> int64
                 idx_lo = (blk & 0x0F).to(torch.long)
                 idx_hi = (blk >> 4).to(torch.long)
 
@@ -583,43 +564,17 @@ def patch_convert_moe_packed_tensors():
     Transformers 4.55.4 did dequantized.transpose(1, 2).contiguous().to(target_device)
     but new versions > 4.56.0 removed the transpose(1, 2) and moved it into patch_convert_moe_packed_tensors
     """
-    # convert_moe_packed_tensors above returns the UN-transposed [E, D, G*B*2] layout
-    # on purpose (saving_utils._mxfp4_base_returns_transposed keys the export path off
-    # that convention), so the live loader hook must restore GPT-OSS's [E, G*B*2, D].
-    # Which hook is live:
-    #   4.x             -> module level mxfp4.dequantize, called by quantizer_mxfp4
-    #   5.0.0 and newer -> Mxfp4Dequantize (a ConversionOps) -> dequantize_convertops
-    # mxfp4.dequantize survives unreferenced from 5.0.0 until 5.16.0 (upstream PR
-    # #47579, the DTensor TP rewrite) deletes it, so patching only dequantize dropped
-    # the transpose from 5.0.0 on and loaded GPT-OSS with dims 1 and 2 silently
-    # swapped.
-    #
-    # 5.0.0 alone declares dequantize_convertops(blocks, scales, target_device); every
-    # release from 5.1.0 on declares (blocks, scales). A 2-arg replacement against the
-    # 3-arg original is refused by can_safely_patch ("Parameter count mismatch: 3 vs
-    # 2"), which left 5.0.0 with the un-transposed convert_moe_packed_tensors above and
-    # nothing restoring the transpose. So pick the arm that matches what is actually
-    # installed.
-    #
-    # Dispatch on the observed parameter names rather than on transformers_version:
-    # arity is the exact property can_safely_patch enforces, so reading it directly
-    # cannot disagree with it, whereas a version gate is a proxy that a backport or a
-    # fork can falsify. An unrecognised signature falls through to the 2-arg arm and is
-    # rejected loudly by can_safely_patch, which is the correct failure mode.
+    # convert_moe_packed_tensors returns un-transposed [E, D, G*B*2]; the load hook must restore [E, G*B*2, D].
     _convertops = getattr(transformers.integrations.mxfp4, "dequantize_convertops", None)
     if _convertops is not None:
-        # 5.x path, called only by Mxfp4Dequantize.convert. Both arms close over the
-        # local un-transposed convert_moe_packed_tensors rather than re-reading the
-        # module attribute, so the transpose stays correct even if patch_function above
-        # did not take and upstream's self-transposing version is still installed.
+        # All arms call the local un-transposed converter, so layout is right even if patch_function was refused.
         try:
             _convertops_params = tuple(inspect.signature(_convertops).parameters)
         except (TypeError, ValueError):
             _convertops_params = ()
 
         if _convertops_params == ("blocks", "scales", "target_device"):
-            # 5.0.0. Mirrors upstream's own body (empty_cache before the move, and the
-            # result placed on target_device) with the transpose added back.
+            # transformers 5.0.0 signature; can_safely_patch refuses a different parameter count.
             def dequantize_convertops(blocks, scales, target_device):
                 if blocks.dtype == torch.uint8 and blocks.dim() == 4 and keep_mxfp4_experts_packed():
                     return Mxfp4ExpertParam(blocks.to(target_device), mxfp4_scales = scales.to(target_device))
@@ -636,7 +591,7 @@ def patch_convert_moe_packed_tensors():
                 dequantized = _dequantize_to_gpt_oss_layout(convert, blocks, scales)
                 return torch.nn.Parameter(dequantized if dtype is None else dequantized.to(dtype))
         else:
-            # 5.1.0 to 5.22. Upstream leaves placement to its caller here.
+            # 5.1.0 to 5.22: upstream leaves placement to its caller.
             def dequantize_convertops(blocks, scales):
                 if blocks.dtype == torch.uint8 and blocks.dim() == 4 and keep_mxfp4_experts_packed():
                     return Mxfp4ExpertParam(blocks, mxfp4_scales = scales)
@@ -644,8 +599,7 @@ def patch_convert_moe_packed_tensors():
         patch_function(transformers.integrations.mxfp4, "dequantize_convertops", dequantize_convertops)
 
     if transformers_version < Version("5.0.0"):
-        # 4.x path. shard_and_distribute_module is imported inside the gate because on
-        # 5.16.0+ it still imports fine but is a tombstone that raises when called.
+        # On 5.16.0+ shard_and_distribute_module imports fine but raises when called, so import it only on 4.x.
         try:
             import transformers.integrations.mxfp4
             from transformers.integrations.tensor_parallel import shard_and_distribute_module
@@ -663,8 +617,7 @@ def patch_convert_moe_packed_tensors():
             for proj in ["gate_up_proj", "down_proj"]:
                 if proj in param_name:
                     if device_mesh is not None:
-                        # 8 positionals, no set_param: that kwarg was removed in 4.57.0
-                        # (and is absent from 5.x), so passing it TypeErrors there.
+                        # No set_param: that kwarg was removed in 4.57.0, so passing it raises a TypeError.
                         param_value = shard_and_distribute_module(
                             model,
                             param_value,
@@ -682,7 +635,6 @@ def patch_convert_moe_packed_tensors():
                         dequantized = convert_moe_packed_tensors(getattr(module, blocks_attr), getattr(module, scales_attr))
                         # [HERE] we must do transpose(1, 2)
                         dequantized = dequantized.transpose(1, 2).contiguous().to(target_device)
-                        # TODO: this is perhaps necessary since if target_device is cpu, and the param was on gpu
                         if target_device == "cpu" and torch.cuda.is_available():
                             torch.cuda.empty_cache()
                         setattr(module, proj, torch.nn.Parameter(dequantized))
@@ -706,13 +658,6 @@ def patch_convert_moe_packed_tensors():
         dtype: torch.dtype = torch.bfloat16,
         rows_per_chunk: int = 1024 * 1024,  # CPU-optimized default (~2.6GB temp memory)
     ) -> torch.Tensor:
-        """Dequantize mxfp4 weights into GPT_OSS-compatible form (CPU path,
-        smaller default chunk).
-
-        rows_per_chunk default 1M rows; per-chunk memory at B=128: 8192 ~22 MB,
-        1M ~2.6 GB, 32M ~90 GB.
-        """
-        # Force tensors onto CPU.
         if blocks.is_cuda:
             blocks = blocks.cpu()
         if scales.is_cuda:
@@ -738,7 +683,6 @@ def patch_convert_moe_packed_tensors():
             blk = blocks[r0:r1]
             exp = scales[r0:r1]
 
-            # nibble indices -> int64
             idx_lo = (blk & 0x0F).to(torch.long)
             idx_hi = (blk >> 4).to(torch.long)
 

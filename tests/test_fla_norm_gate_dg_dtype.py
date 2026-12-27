@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fla PR 1930 backport: layer_norm_gated_bwd allocates dg with g's dtype, so an fp32 gate grad is not rounded to x's dtype."""
+"""fla PR 1930 backport: dg takes g's dtype, so an fp32 gate grad is not rounded."""
 
 import ast
 import os
@@ -55,7 +42,6 @@ def _load_vendored_fla():
 
 
 def test_norm_gate_bwd_allocates_dg_with_g_dtype_source():
-    """CPU guard for fla PR 1930: dg must not be allocated with x_dtype."""
     src = (_VENDORED / "modules" / "fused_norm_gate.py").read_text()
     tree = ast.parse(src)
     fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "layer_norm_gated_bwd")
@@ -68,7 +54,6 @@ def test_norm_gate_bwd_allocates_dg_with_g_dtype_source():
 @pytest.mark.parametrize("D", [128, 1024])
 @pytest.mark.parametrize("is_rms_norm", [False, True])
 def test_norm_gated_mixed_dtype_dg(D, is_rms_norm):
-    """fla PR 1930: bf16 x with an fp32 gate returns an fp32 dg matching the fp32 reference."""
     import torch
     import torch.nn.functional as F
 

@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Mega-cache key stability and concurrent-save safety, tested CPU-only with fake torch artifacts (no torch import, no compile)."""
-
 from __future__ import annotations
 
 import hashlib
@@ -33,7 +31,6 @@ def _load_module():
 
 @pytest.fixture
 def cache(monkeypatch, tmp_path):
-    """A module instance with a fake torch whose load records every bundle read."""
     module = _load_module()
     loaded = []
     fake_torch = types.SimpleNamespace(
@@ -77,7 +74,6 @@ def test_key_still_separates_compile_configurations(cache):
     cache._STATE["model_keys"] = []
     cache.megacache_load("llama", {"fullgraph": False}, {})
     assert cache._STATE["loaded_key"] != fullgraph
-    # Same model type, two configurations in one process: both are kept.
     cache.megacache_load("llama", {"fullgraph": True}, {})
     assert len(cache._STATE["model_keys"]) == 2
 
@@ -105,7 +101,7 @@ def _seed(module, artifacts):
 
 
 def test_reloading_the_same_model_repopulates_torch_caches(cache):
-    # No already-loaded shortcut: a cleared FX cache or a changed TORCHINDUCTOR_CACHE_DIR must be refilled, not reported as a hit.
+    # No already-loaded shortcut: a cleared FX cache or changed TORCHINDUCTOR_CACHE_DIR must be refilled.
     cache._STATE["model_keys"] = []
     cache._register_model_key(cache._model_key("llama", {}, {}))
     _, data = _seed(cache, [("inductor", "a")])
@@ -116,7 +112,6 @@ def test_reloading_the_same_model_repopulates_torch_caches(cache):
 
 
 class AutotuneCacheArtifact(tuple):
-    """Stand-in for torch's frozen (key, content) autotune CacheArtifact."""
 
     def __new__(cls, key, content):
         return super().__new__(cls, (key, content))
@@ -129,9 +124,7 @@ _Artifact = AutotuneCacheArtifact
 
 
 class _FakeRecorder:
-    """Models the torch.compiler._cache.CacheArtifactManager semantics that matter: record_artifact dedupes by value
-    into _new_cache_artifacts/_seen_artifacts; serialize moves _new into an appending serializer and returns all of
-    it."""
+    """Models torch's CacheArtifactManager: record dedupes by value; serialize returns all serialized so far."""
 
     def __init__(self):
         from collections import defaultdict
@@ -203,7 +196,6 @@ def _published(directory):
 
 def test_warm_run_that_adds_nothing_still_serializes_but_does_not_rewrite(cache, recorder):
     directory = _seed_bundle(cache, _FakeRecorder.encode([_Artifact("a", "1"), _Artifact("b", "old")]))
-    # This run re-hit both, b re-timed under the same key, in another order.
     recorder.record("b", "new")
     recorder.record("a", "1")
     before = sorted(os.listdir(directory))
@@ -212,7 +204,7 @@ def test_warm_run_that_adds_nothing_still_serializes_but_does_not_rewrite(cache,
     assert recorder.calls == 1  # deferred precompile entries still get recorded
     assert sorted(set(os.listdir(directory)) - {".lock"}) == before
 
-    recorder.record("c", "2")  # a genuinely new artifact is saved with the union
+    recorder.record("c", "2")
     assert cache.megacache_save() is True
     assert recorder.calls == 2
     assert _published(directory) == [("a", "1"), ("b", "new"), ("c", "2")]
@@ -253,7 +245,7 @@ def test_unsupported_locking_keeps_the_unlocked_save(cache, recorder, monkeypatc
 
 
 class _RetriesUntilTimeout:
-    """filelock 3.x on a filesystem that refuses flock: every non-ENOSYS error is retried until the timeout."""
+    """filelock 3.x retries every non-ENOSYS flock error until the timeout."""
 
     def __init__(self, timeout):
         self.timeout = timeout
@@ -282,7 +274,7 @@ def test_a_filesystem_refusing_flock_never_waits_for_the_timeout(cache, recorder
     monkeypatch.setattr(cache, "_platform_lock", lambda path: _RetriesUntilTimeout(cache._LOCK_TIMEOUT))
     recorder.record("a", "1")
     started = time.monotonic()
-    # Unsupported locking saves unlocked as before the lock existed; any other error skips; neither waits.
+    # Unsupported locking saves unlocked; any other lock error skips; neither waits.
     assert cache.megacache_save() is saved
     assert time.monotonic() - started < 2
 
@@ -334,9 +326,7 @@ def _wait_for(path, timeout = 60):
 
 @pytest.mark.parametrize("pause", ("after_read", "before_manifest"))
 def test_concurrent_saves_publish_a_loadable_union(tmp_path, pause):
-    """Writer 1 pauses mid-save (after reading the old bundle, or after writing its bundle but before the manifest)
-    while writer 2 saves; without a per-key lock, writer 2's artifacts drop from the union or writer 2 collects
-    writer 1's bundle and its manifest dangles."""
+    """Without a per-key lock, writer 2's artifacts get dropped or writer 1's manifest dangles."""
     root = tmp_path / "mega"
     root.mkdir()
     sync1, sync2 = tmp_path / "sync1", tmp_path / "sync2"
@@ -350,7 +340,6 @@ def test_concurrent_saves_publish_a_loadable_union(tmp_path, pause):
     while not any(name.startswith("entered.") for name in os.listdir(sync2)):
         assert time.time() < deadline
         time.sleep(0.02)
-    # Give writer 2 time to finish if nothing holds it back.
     try:
         second.wait(timeout = 2)
     except subprocess.TimeoutExpired:
@@ -371,7 +360,6 @@ def test_concurrent_saves_publish_a_loadable_union(tmp_path, pause):
 
 
 def _fake_artifact_manager(monkeypatch, disk, seen, kind = "autotune"):
-    """torch.compiler._cache stand-in: frozen (key, content) artifacts like torch's."""
     import collections
 
     manager = types.SimpleNamespace(
@@ -407,7 +395,6 @@ def test_retimed_autotune_entries_are_not_new_identities(monkeypatch, autotune_a
     )
     disk_ids = module._merge_recorded_artifacts(b"bundle")
     assert disk_ids == {("AutotuneCacheArtifact", "k1"), ("AutotuneCacheArtifact", "k2")}
-    # The disk-only key is folded in; the re-timed one keeps this run's copy.
     assert [a.key for a in manager._new_cache_artifacts["autotune"]] == ["k2"]
     assert module._recorded_identities() <= disk_ids
 
@@ -447,7 +434,6 @@ def test_guarded_inductor_variants_under_one_key_are_all_kept(monkeypatch):
     )
     disk_ids = module._merge_recorded_artifacts(b"bundle")
     assert [a.content for a in manager._new_cache_artifacts["inductor"]] == [b"guard_a"]
-    # The new variant is not on disk yet, so the save must not be skipped.
     assert not module._recorded_identities() <= disk_ids
 
 
@@ -468,5 +454,5 @@ def test_updated_pgo_profile_replaces_the_disk_copy_and_is_saved(monkeypatch):
         kind = "pgo",
     )
     disk_ids = module._merge_recorded_artifacts(b"bundle")
-    assert manager._new_cache_artifacts["pgo"] == []  # stale disk copy not re-added
+    assert manager._new_cache_artifacts["pgo"] == []
     assert not module._recorded_identities() <= disk_ids

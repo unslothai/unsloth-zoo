@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """LoRA layers in generation use fewer launches and give mlx-lm's own bits."""
 
@@ -212,6 +199,25 @@ def test_every_projection_of_a_model_takes_the_launch_on_every_step(dtype, quant
         assert len(seen) == 3 * projections
         mx.eval(model(mx.array([[5], [12]]), cache = cache))
         assert len(seen) == 4 * projections
+
+
+@metal
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_the_launch_does_not_wait_for_the_layer(dtype, monkeypatch):
+    model, projections = _lora_model(dtype, True)
+    kernel, layers, launched = utils._lora_kernel(), [], []
+    linear = nn.QuantizedLinear.__call__
+    monkeypatch.setattr(nn.QuantizedLinear, "__call__", lambda self, x: layers.append(linear(self, x)) or layers[-1])
+
+    def record(**kwargs):
+        launched.append(not any(value is layers[-1] for value in kwargs["inputs"]))
+        return kernel(**kwargs)
+
+    assert utils._lora_launch_works(dtype, 4)
+    monkeypatch.setattr(utils, "_lora_kernel", lambda: record)
+    with utils.lean_lora_calls():
+        mx.eval(model(mx.array([[1], [2]])))
+    assert launched == [True] * projections
 
 
 @pytest.mark.parametrize("drafts_close_first", [True, False])

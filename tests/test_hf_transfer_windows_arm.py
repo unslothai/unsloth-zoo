@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Tests the import default of HF_HUB_ENABLE_HF_TRANSFER; Windows ARM fails every download."""
-
 from __future__ import annotations
 
 import ast
@@ -20,7 +18,6 @@ _TREE = ast.parse(_SOURCE)
 
 
 def _statements():
-    """The detector, the ``_windows_on_arm`` assignment and the enablement ``if``."""
     detect = assign = enable = None
     for node in _TREE.body:
         if isinstance(node, ast.FunctionDef) and node.name == "_detect_windows_on_arm":
@@ -42,7 +39,6 @@ def _statements():
 
 
 def _fake_ctypes(*, native_machine = None, call_fails = False, api_absent = False):
-    """Stand in for ctypes so the IsWow64Process2 path can be driven on Linux."""
     mod = types.ModuleType("ctypes")
 
     class _UShort:
@@ -69,7 +65,6 @@ def _resolve(
     *, platform_name, machine, environ, offline = False, ctypes_module = None, hf_transfer_installed = True,
     hub_version = "0.34.0", modules = None,
 ):
-    """Execute the enablement logic against a fake platform and return the env."""
     detect, assign, enable = _statements()
     env = dict(environ)
     namespace = {
@@ -85,7 +80,7 @@ def _resolve(
     )
     body = [detect, assign, supports_transfer, enable]
     code = compile(ast.Module(body = body, type_ignores = []), _INIT, "exec")
-    # The detector does import ctypes at call time, so swapping sys.modules is what lets a Linux box drive the Windows branch.
+    # ctypes is imported at call time, so swapping sys.modules fakes Windows.
     patched = {"ctypes": ctypes_module} if ctypes_module is not None else {}
     with mock.patch.dict(sys.modules, patched), mock.patch("importlib.metadata.version", return_value = hub_version):
         if ctypes_module is None:
@@ -105,8 +100,7 @@ class TestWindowsOnArm:
 
 
 class TestEmulatedX64:
-    """The default python.org amd64 build on Windows ARM reports AMD64 on Python < 3.12 and the env names no host
-    (ARCHITEW6432 is set only for 32-bit), so machine() alone leaves it broken."""
+    """On Windows ARM, amd64 Python < 3.12 reports AMD64, so machine() alone misses it."""
 
     _ARM64 = 0xAA64  # IMAGE_FILE_MACHINE_ARM64
     _AMD64 = 0x8664  # IMAGE_FILE_MACHINE_AMD64
@@ -139,7 +133,7 @@ class TestEmulatedX64:
         assert env.get("HF_HUB_ENABLE_HF_TRANSFER") == "1"
 
     def test_windows_without_the_api_does_not_raise(self):
-        # IsWow64Process2 needs Windows 10 1709+; older hosts must not raise at import and keep today's behaviour.
+        # IsWow64Process2 needs Windows 10 1709+.
         env = _resolve(
             platform_name = "win32",
             machine = "AMD64",
@@ -153,7 +147,6 @@ class TestEmulatedX64:
         assert env.get("HF_HUB_ENABLE_HF_TRANSFER") == "1"
 
     def test_a_native_arm64_host_never_reaches_the_api(self):
-        # machine() already answers, so the ctypes path is not consulted; a fake reporting AMD64 must not flip the verdict.
         env = _resolve(
             platform_name = "win32",
             machine = "ARM64",
@@ -188,7 +181,7 @@ class TestEveryOtherPlatformIsUnchanged:
         assert env.get("HF_HUB_ENABLE_HF_TRANSFER") == "1"
 
     def test_x64_windows_stays_enabled_whatever_the_env_says(self):
-        # machine() is the only signal; a leftover PROCESSOR_ARCHITEW6432 must not drag an x64 box into the guard.
+        # A leftover PROCESSOR_ARCHITEW6432 must not drag an x64 box into the guard.
         env = _resolve(
             platform_name = "win32",
             machine = "AMD64",
@@ -199,7 +192,6 @@ class TestEveryOtherPlatformIsUnchanged:
 
 class TestPrecedence:
     def test_an_explicit_choice_is_never_overridden(self):
-        # An explicit HF_HUB_ENABLE_HF_TRANSFER set on Windows on ARM is kept; the guard only chooses the default.
         env = _resolve(
             platform_name = "win32",
             machine = "ARM64",
@@ -229,13 +221,11 @@ class TestPrecedence:
 
 class TestWiring:
     def test_the_guard_is_actually_read_by_the_enablement_block(self):
-        # Isolated execution proves the logic; this pins that the file's enablement block reads the guard, so the two cannot drift apart.
         _, _, enable = _statements()
         assert "_windows_on_arm" in ast.dump(enable.test)
         assert "_offline_env" in ast.dump(enable.test)
 
     def test_no_later_statement_re_enables_the_variable(self):
-        # Without this, appending os.environ[...] = "1" anywhere below would leave every test green while Windows on ARM is broken again.
         detect, assign, enable = _statements()
         for node in _TREE.body:
             if node in (detect, assign, enable):
@@ -245,14 +235,12 @@ class TestWiring:
             )
 
     def test_the_guard_is_defined_above_the_block_that_reads_it(self):
-        # _statements() collects by node type, not source order, so it would happily execute an assignment that really sits below its use.
         detect, assign, enable = _statements()
         assert detect.lineno < assign.lineno < enable.lineno
 
 
 class TestHfTransferNotInstalled:
-    """huggingface_hub < 1.0 refuses every download when HF_HUB_ENABLE_HF_TRANSFER is on without
-    hf_transfer (broke a test on transformers 4.57.6); leave the flag off."""
+    """huggingface_hub < 1.0 refuses downloads if hf_transfer is enabled but not installed."""
 
     def test_missing_hf_transfer_leaves_the_flag_off(self):
         env = _resolve(platform_name = "linux", machine = "x86_64", environ = {}, hf_transfer_installed = False)
@@ -283,7 +271,6 @@ class TestHfTransferNotInstalled:
 
 
 def _probe():
-    """``_hf_transfer_importable`` from __init__.py, run against the real importlib."""
     import importlib.util
 
     node = next(
@@ -295,7 +282,7 @@ def _probe():
 
 
 def test_a_spec_less_hf_transfer_stub_reads_as_not_installed(monkeypatch):
-    # find_spec raises ValueError for a sys.modules entry whose __spec__ is None; importing unsloth_zoo must not fail on such a stub.
+    # find_spec raises ValueError for a sys.modules entry whose __spec__ is None.
     stub = types.ModuleType("hf_transfer")
     stub.__spec__ = None
     monkeypatch.setitem(sys.modules, "hf_transfer", stub)
@@ -304,7 +291,7 @@ def test_a_spec_less_hf_transfer_stub_reads_as_not_installed(monkeypatch):
 
 @pytest.mark.parametrize("group", ["dependencies", "core"])
 def test_windows_x64_lists_hf_xet_and_hf_transfer_is_gone(group):
-    # huggingface_hub 0.x leaves hf-xet out on Windows x64, so without this pin nothing there downloads in parallel.
+    # huggingface_hub 0.x leaves hf-xet out on Windows x64, hence this pin.
     tomllib = pytest.importorskip("tomllib")
     from packaging.requirements import Requirement
     from packaging.utils import canonicalize_name
