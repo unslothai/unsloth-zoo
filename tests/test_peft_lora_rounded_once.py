@@ -142,6 +142,39 @@ def test_padded_gradients_are_those_of_the_other_order(first, padded, monkeypatc
         torch.testing.assert_close(a, b)
 
 
+def test_every_layer_of_a_chain_takes_the_padded_path(first, padded):
+    layers = nn.Sequential(*[_layer(size=0.1, bias=bias) for bias in (False, True, False)])
+    back = [nn.Linear(N, K, bias=False, dtype=BF16) for _ in range(2)]
+    _grads(nn.Sequential(layers[0], back[0], layers[1], back[1], layers[2]), _x(39))
+    assert first == [True] * 3 and padded == [78] * 6
+
+
+@pytest.mark.parametrize("bias", [False, True])
+def test_an_input_without_a_token_axis_keeps_its_shape(padded, bias):
+    layer, x = _layer(size=0.1, bias=bias), _x(1)[0, 0]
+    got, want = _grads(layer, x), _exact(layer, x)
+    assert got[0].shape == (N,) and padded[:2] == [1, 1]
+    for a, b in zip(got, want):
+        assert (a.float() - b).norm() < 0.01 * b.norm()
+
+
+@pytest.mark.parametrize("bias", [False, True])
+def test_a_compiled_step_gives_the_padded_gradients(monkeypatch, bias):
+    if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
+        pytest.skip("this torch keeps PEFT's order while compiling")
+    from unsloth_zoo import rocm_gemm_ktail as kt
+
+    layer, x = _layer(bias=bias), _x(39)
+    plain = _grads(layer, x)
+    monkeypatch.setattr(kt, "KTAIL_FORCE", True)
+    monkeypatch.setattr(kt, "KTAIL_OFF", False)
+    monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_ktail_force", True)
+    compiled = torch.compile(layer, backend="aot_eager", fullgraph=True)
+    compiled.parameters = layer.parameters
+    for a, b in zip(_grads(compiled, x), plain):
+        assert (a.float() - b.float()).norm() <= 0.01 * b.float().norm()
+
+
 def test_dropout_draws_the_same_mask(first, monkeypatch):
     layer, x = _layer(size=0.1, dropout=0.5), _x()
     torch.manual_seed(3)
