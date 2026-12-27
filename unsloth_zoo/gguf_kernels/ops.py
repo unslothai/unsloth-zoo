@@ -256,7 +256,7 @@ def _dense_q4_k(ggml_type, dtype, values, index):
 
 # Measured on a Radeon 8060S (gfx1151) and an R9700 (gfx1201): least values of a weight for (256-value blocks, smaller blocks),
 # widest tile, row lengths that gained (multiples of), least values of experts (0: no gain).
-_ROCM_DEQUANT_TILES = {"gfx1151": (2**20, 2**23, 2048, 1, 2**25), "gfx1201": (2**24, 2**24, 1024, 512, 0)}
+_ROCM_DEQUANT_TILES = {"gfx1151": (2**20, 2**23, 2048, 1, 2**25), "gfx1200": (2**23, 2**23, 1024, 512, 2**26), "gfx1201": (2**24, 2**24, 1024, 512, 0)}
 _ROCM_DEQUANT_CARDS = {}
 
 
@@ -1165,7 +1165,7 @@ _ROCM_ADDEND_ROWS = {
     T.IQ3_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ2_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ1_S: (_ANY_ROWS, _ANY_ROWS),
     T.IQ1_M: (_ANY_ROWS, _ANY_ROWS), T.Q2_K: (_ANY_ROWS, _ANY_ROWS), T.TQ1_0: (_ANY_ROWS, _ANY_ROWS), T.TQ2_0: (_ANY_ROWS, _ANY_ROWS),
 }
-_R9700_ADDEND = {T.IQ1_M: "IQ1_M", T.Q2_K: "Q2_K", T.Q3_K: "Q3_K", T.TQ1_0: "TQ1_0", T.TQ2_0: "TQ2_0"}  # not timed on other cards
+_RX9000_ADDEND = (T.IQ1_M, T.Q2_K, T.Q3_K, T.TQ1_0, T.TQ2_0)  # not timed on other cards
 
 
 def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
@@ -1175,7 +1175,7 @@ def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
         return False  # with a measured tile the LoRA costs nothing in the kernel
     if _rocm_card(device.index or 0) == "gfx1151":
         return False  # some products take longer that way, whole steps are still faster than before
-    if ggml_type in _R9700_ADDEND and not rocm_tiles_on(device.index or 0, _R9700_ADDEND[ggml_type]):
+    if ggml_type in _RX9000_ADDEND and not rocm_tiles_on(device.index or 0):
         return True
     if ggml_type == T.Q2_K and trans_b and 1 < rows_per_expert <= 16:
         return True  # 6 to 25% slower with the LoRA inside

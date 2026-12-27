@@ -737,14 +737,14 @@ def _triton_grouped_mm_policy(index, kind, mode, disabled, override, standin = F
 
 @_assume_constant_result
 def _triton_grouped_mm_lora_max_rank(index):
-    """128 on gfx1201 (R9700 / RX 9070, where the per-expert loop is 2 to 40 times slower at every rank), else 32."""
+    """128 on Radeon RX 9000 (gfx1200, gfx1201: the per-expert loop is 1.1 to 40 times slower at every rank), else 32."""
     if index is None or os.environ.get("UNSLOTH_ROCM_WIDE_LORA", "1") == "0" or not is_rocm_torch(torch):
         return 32
     try:
         arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
     except Exception:
         return 32
-    return 128 if arch.split(":")[0].strip().lower() == "gfx1201" else 32
+    return 128 if arch.split(":")[0].strip().lower() in ("gfx1200", "gfx1201") else 32
 
 
 def _triton_grouped_mm_kind(K, N, E, index = None):

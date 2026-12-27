@@ -426,7 +426,7 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
         pytest.skip("no bfloat16")
     from unsloth_zoo.rocm_build import is_rocm_torch
     from unsloth_zoo.rocm_expert_tiles import rocm_tiles_on
-    if is_rocm_torch(torch) and fmt in ("nvfp4", "mxfp4", "mxfp8") and not rocm_tiles_on(0, fmt):
+    if is_rocm_torch(torch) and fmt in ("nvfp4", "mxfp4", "mxfp8") and not rocm_tiles_on(0):
         pytest.skip("this Radeon unpacks these experts first")
     from unsloth_zoo.packed_experts import packed_expert_grouped_linear
     n_exp, N, K = 8, 160, 128
@@ -502,8 +502,8 @@ def test_radeon_adds_the_lora_afterwards_where_the_kernel_was_slower(monkeypatch
     assert not ops._rocm_adds_after(gpu, T.Q4_K, 500, True) and not ops._rocm_adds_after(gpu, T.Q4_K, 500, False)
     assert not ops._rocm_adds_after(gpu, T.MXFP4, 40, True) and ops._rocm_adds_after(gpu, T.MXFP4, 40, False)
     assert not ops._rocm_adds_after(gpu, T.Q6_K, 32, True) and ops._rocm_adds_after(gpu, T.Q6_K, 33, True)
-    for on in (True, False):  # timed on the R9700 only
-        monkeypatch.setattr(ops, "rocm_tiles_on", lambda index, name, on = on: on)
+    for on in (True, False):  # timed on Radeon RX 9000 only
+        monkeypatch.setattr(ops, "rocm_tiles_on", lambda index, on = on: on)
         for ggml_type in (T.Q2_K, T.IQ1_M, T.TQ1_0, T.TQ2_0):
             assert ops._rocm_adds_after(gpu, ggml_type, 17, True) is not on
             assert ops._rocm_adds_after(gpu, ggml_type, 8, False) is not on

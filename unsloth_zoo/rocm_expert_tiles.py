@@ -26,7 +26,6 @@ from unsloth_zoo.rocm_build import is_rocm_torch
 
 _ARCHS = ("gfx1200", "gfx1201")  # RX 9060 XT; Radeon AI PRO R9700 and the RX 9070 series. Other cards are not measured
 _GGUF_ARCHS = ("gfx1151",)
-_R9700_ONLY = ("mxfp8", "IQ1_M", "IQ2_S", "IQ3_S", "Q2_K", "Q3_K", "Q4_1", "TQ1_0", "TQ2_0")  # not timed on the RX 9060 XT
 # Slower than the general rule on a Radeon 8060S: (GGUF type, x @ W^T, rows per expert over).
 _SLOWER_8060S = {("Q3_K", False, 8), ("Q8_0", True, 32), ("Q8_0", True, 64), ("Q8_0", True, 192), ("Q2_0", True, 64), ("Q2_0", True, 192), ("IQ4_XS", True, 32)}
 _ANY = 1 << 30
@@ -172,10 +171,9 @@ _CARD = {}
 
 
 @torch.compiler.assume_constant_result
-def rocm_tiles_on(index, name = None):
-    """name: a format or GGUF type that this card must have been timed with. UNSLOTH_ROCM_EXPERT_TILES=0 brings the general rule back."""
-    on = _card(index)
-    return on not in (False, "gfx1151") and not (on == "gfx1200" and name in _R9700_ONLY)
+def rocm_tiles_on(index):
+    """UNSLOTH_ROCM_EXPERT_TILES=0 brings the general rule back."""
+    return _card(index) not in (False, "gfx1151")
 
 
 @torch.compiler.assume_constant_result
@@ -194,7 +192,7 @@ def _card(index):
 def rocm_expert_tile(index, fmt, rows_per_expert, trans_b, ggml_name = None):
     """(BLOCK_M, packed rows, values, warps, unpacker, columns first) or None: the general rule."""
     gfx1151 = fmt == "gguf" and _card(index) == "gfx1151"
-    if not gfx1151 and not rocm_tiles_on(index, ggml_name or fmt):
+    if not gfx1151 and not rocm_tiles_on(index):
         return None
     for over, most, tile, *types in _TILES[fmt, bool(trans_b)]:
         if over < rows_per_expert <= most and (not types or ggml_name in types[0]):

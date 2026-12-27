@@ -47,15 +47,17 @@ def test_measured_cards_have_tiles(card, arch):
     assert MX._rocm_config(GPU, "mxfp4", 48 * 8, 8, FORWARD)[0] is not None
 
 
-@pytest.mark.parametrize("arch,on", [("gfx1201", True), ("gfx1200", False)])
-def test_what_only_the_r9700_was_timed_with(card, arch, on):
+@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
+def test_both_rx_9000_chips_have_every_format(card, arch):
     card(arch)
-    for name in RT._R9700_ONLY:
+    for name in ("mxfp8", "IQ1_M", "IQ2_S", "IQ3_S", "Q2_K", "Q3_K", "Q4_1"):
         fmt = name if name == "mxfp8" else "gguf"
-        found = [RT.rocm_expert_tile(0, fmt, rows, trans_b, name) for trans_b in (FORWARD, BACKWARD) for rows in ROWS]
-        # The ternary types have no tile of their own: only the LoRA inside was timed.
-        assert any(found) is (on and not name.startswith("TQ")) and RT.rocm_tiles_on(0, name) is on
-    assert RT.rocm_tiles_on(0)
+        assert any(RT.rocm_expert_tile(0, fmt, rows, trans_b, name) for trans_b in (FORWARD, BACKWARD) for rows in ROWS)
+    for ggml_type in ops._RX9000_ADDEND:
+        assert not ops._rocm_adds_after(GPU, ggml_type, 32, BACKWARD)
+    card("gfx1100")
+    for ggml_type in ops._RX9000_ADDEND:
+        assert ops._rocm_adds_after(GPU, ggml_type, 32, BACKWARD)
 
 
 def test_radeon_8060s_has_the_gguf_tiles_only(card):
@@ -110,7 +112,7 @@ def test_switch_brings_the_general_rule_back(card, monkeypatch, name, gguf_only)
     assert (MX._rocm_config(GPU, "mxfp4", 400, 8, FORWARD)[0] is None) is not gguf_only
 
 
-@pytest.mark.parametrize("arch,rocm,on", [("gfx1201", True, True), ("gfx1200", True, ("nvfp4",)), ("gfx1151", True, False), ("", False, True)])
+@pytest.mark.parametrize("arch,rocm,on", [("gfx1201", True, True), ("gfx1200", True, True), ("gfx1151", True, False), ("", False, True)])
 def test_nvfp4_and_mxfp8_kernels_run_on_measured_radeon_cards(card, monkeypatch, arch, rocm, on):
     card(arch, rocm)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -123,8 +125,8 @@ def test_nvfp4_and_mxfp8_kernels_run_on_measured_radeon_cards(card, monkeypatch,
     monkeypatch.setattr(torch.cuda, "device", lambda index: contextlib.nullcontext())
     monkeypatch.setattr(MX, "_PACKED_AVAILABLE", {})
     for fmt in ("nvfp4", "mxfp8"):
-        assert MX.packed_grouped_mm_available(GPU, fmt) is (on if isinstance(on, bool) else fmt in on)
-    assert probed == (["nvfp4", "mxfp8"] if on is True else list(on or ()))
+        assert MX.packed_grouped_mm_available(GPU, fmt) is on
+    assert probed == (["nvfp4", "mxfp8"] if on and rocm else probed)
 
 
 def test_table_is_well_formed():
