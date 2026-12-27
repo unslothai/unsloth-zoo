@@ -3667,7 +3667,7 @@ def test_loader_generate_enters_the_quantized_linear_scopes(monkeypatch, vlm, sc
 def test_loader_generate_turns_dropout_off_for_the_reply(monkeypatch, vlm, state):
     import mlx_lm
     import mlx_vlm
-    from unsloth_zoo.mlx import generate, loader
+    from unsloth_zoo.mlx import loader
 
     root = nn.Sequential(nn.Linear(4, 4), nn.Dropout(0.5))
     if state != "trained":
@@ -3677,17 +3677,53 @@ def test_loader_generate_turns_dropout_off_for_the_reply(monkeypatch, vlm, state
     root._tokenizer = types.SimpleNamespace(eos_token_ids = {2})
     root._is_vlm_model = vlm
     training = lambda: [module.training for _, module in root.named_modules()]
-    before, during, locked = training(), [], []
+    before, during = training(), []
 
     def stream(*args, **kwargs):
         during.extend(training())
-        locked.append(generate._GENERATION_MODE_DEPTH)
         yield types.SimpleNamespace(token = 7)
 
     monkeypatch.setattr(mlx_vlm if vlm else mlx_lm, "stream_generate", stream)
     loader._mlx_generate(root, input_ids = [[1, 2]], max_new_tokens = 1)
     assert any(before) == (state != "loaded") and during == [False] * len(before) and training() == before
-    assert locked == [int(state != "loaded")]   # with dropout inactive, replies may overlap
+
+
+@real_mlx_only
+@pytest.mark.parametrize("other", ["reply", "batch"])
+def test_overlapping_replies_keep_dropout_off_until_the_last_one_ends(monkeypatch, other):
+    import threading
+    import mlx_lm
+    from unsloth_zoo.mlx import loader
+    from unsloth_zoo.mlx.generate import generation_mode
+
+    root = nn.Sequential(nn.Linear(4, 4), nn.Dropout(0.5))
+    root._tokenizer = types.SimpleNamespace(eos_token_ids = {2})
+    entered, leave, during = threading.Event(), threading.Event(), []
+
+    def stream(model, tokenizer, prompt, **kwargs):
+        if prompt == [1]:
+            entered.set()
+            assert leave.wait(30)
+        else:
+            during.append(root.layers[1].training)
+            leave.set()
+            first.join(30)
+            during.append(root.layers[1].training)
+        yield types.SimpleNamespace(token = 7)
+
+    def batch():
+        with generation_mode(root):
+            entered.set()
+            assert leave.wait(30)
+
+    monkeypatch.setattr(mlx_lm, "stream_generate", stream)
+    reply = lambda prompt: loader._mlx_generate(root, input_ids = [prompt], max_new_tokens = 1)
+    first = threading.Thread(target = batch if other == "batch" else lambda: reply([1]))
+    first.start()
+    assert entered.wait(30)
+    reply([3])
+    assert not first.is_alive() and during == [False, False]
+    assert all(module.training for _, module in root.named_modules())
 
 
 @real_mlx_only

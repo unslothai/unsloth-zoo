@@ -8550,16 +8550,12 @@ def _closed_reply(stream):
                 stream.close()
 
 
+@contextmanager
 def _reply_scopes(model, call, **scopes):
-    """The scopes of one reply, dropout off as on CUDA: training leaves it on, and so does adding LoRA to a loaded model."""
-    from .generate import generation_mode
-    from .utils import _get_mlx_dropout_probability
+    from .generate import dropout_off
     modules = tuple(_fusion_modules(model, None))
-    if getattr(model, "training", False) or any(
-            getattr(module, "training", False) and type(module).__name__.endswith("Dropout")
-            and _get_mlx_dropout_probability(module) > 0 for _, module in modules):
-        return generation_mode(model, call = call, **scopes)
-    return inference_scopes(model, call, _modules = modules, **scopes)
+    with dropout_off(model, modules), inference_scopes(model, call, _modules = modules, **scopes):
+        yield
 
 
 def _mlx_generate_vlm(self, *args, **kwargs):
