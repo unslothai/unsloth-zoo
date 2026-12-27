@@ -1177,7 +1177,6 @@ def test_the_hatch_wins_on_a_small_split_too(monkeypatch, dnp):
     assert dnp.resolve_responses_only_num_proc(small, None) == 16
 
 
-
 def test_only_an_automatic_count_gives_way(dnp):
     import copy
     import json

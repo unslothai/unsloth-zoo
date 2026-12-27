@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Nobody set dataset_num_proc: maps start workers only where these save time."""
-
 import types
 
 import pytest
@@ -31,7 +29,7 @@ def workers(monkeypatch):
     monkeypatch.setattr(dataset_num_proc, "_workers_unusable_reason", lambda: None)
     monkeypatch.setattr(dataset_num_proc, "_auto_num_proc", lambda: 2)
     monkeypatch.setattr(dataset_num_proc, "_clamp_by_memory", lambda n: n)
-    # On a Mac unsloth_zoo leaves datasets alone, as there are no automatic workers.
+    # So monkeypatch restores the real Dataset.map after the patch below.
     monkeypatch.setattr(Dataset, "map", Dataset.map)
     patch_datasets_map_batched_tokenize()
     # datasets 5 calls mp.Pool, older ones import Pool by name.

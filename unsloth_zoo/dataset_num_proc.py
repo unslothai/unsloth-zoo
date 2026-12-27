@@ -42,8 +42,6 @@ _WARNED: set = set()
 
 
 class AutoWorkers(int):
-    """A worker count that nobody asked for: a map() may do without it."""
-
     automatic = True
 
     def __reduce__(self):

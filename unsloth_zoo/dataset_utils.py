@@ -1936,7 +1936,7 @@ def train_on_responses_only(
         if num_proc is None or num_proc == 1: return None
         if not _num_proc_was_auto: return num_proc
         try:
-            # Below 20,000 rows one process is done before workers start; UNSLOTH_DATASET_NUM_PROC keeps its own minimum.
+            # Automatic counts need 4x the rows (20,000); other counts keep 5,000.
             if len(dataset) < _MIN_ROWS_FOR_MULTIPROC * (4 if getattr(num_proc, "automatic", False) else 1): return None
         except TypeError:
             return None
@@ -3707,7 +3707,6 @@ def _tokenizer_threads(num_proc):
 
 
 def _tokenizer_has_threads():
-    """False when the user turned them off, or in a forked process."""
     import os
 
     with _tokenizer_threads(None):
