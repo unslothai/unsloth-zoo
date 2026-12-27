@@ -230,3 +230,22 @@ def test_long_batches_are_unpacked_first(card, monkeypatch, arch, rocm):
     assert fused(511) and fused(512) is not rocm
     monkeypatch.setenv("UNSLOTH_MXFP4_FUSED_GEMM", "1")
     assert fused(4096)
+
+
+@pytest.mark.parametrize("arch,capability,swapped_by", [("gfx1201", (12, 0), "N_FIRST"), ("", (8, 6), "ROW_MAP"), ("", (8, 9), "ROW_MAP"), ("", (12, 0), "ROW_MAP")])
+def test_columns_first_and_the_row_map_never_swap_the_grid_twice(card, monkeypatch, arch, capability, swapped_by):
+    card(arch, rocm = bool(arch))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: capability)
+    monkeypatch.setattr(ops, "_ROW_MAP", True)  # also on Radeon, where it is off, so that only the launch keeps them apart
+    monkeypatch.setattr(ops, "_ROW_MAP_MIN", 0)
+    monkeypatch.setattr(ops, "_table", lambda device: None)
+    mm, rows = _Kernel(999), _Kernel(999)
+    monkeypatch.setattr(ops, "_tk", SimpleNamespace(mm_kernel = mm, grouped_rows_kernel = rows))
+    E, N, K, per = 32, 64, 256, 48
+    packed = random_packed(T.Q4_K, E * N, K, seed = 0, special = False)
+    x, out = torch.zeros(E * per, N, dtype = torch.float16), torch.empty(E * per, K, dtype = torch.float16)
+    ops._mm_launch(x, packed, T.Q4_K, out, None, torch.full((E,), per, dtype = torch.int32), E * per, K, N, E, N, BACKWARD, True)
+    call, = mm.calls
+    assert {name for name in ("N_FIRST", "ROW_MAP") if call.get(name)} == {swapped_by}
+    assert call["grid"] == (-(-K // call["BLOCK_N"]), -(-E * per // call["BLOCK_M"]) + E)
+    assert len(rows.calls) == (swapped_by == "ROW_MAP")

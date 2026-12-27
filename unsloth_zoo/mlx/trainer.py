@@ -993,6 +993,33 @@ class _BiasCorrectedAdamax(optim.Adamax):
         return parameter - clr * m / (v + self.eps)
 
 
+class _PerExpertMuon(optim.Muon):
+    """mx.optim.Muon flattens stacked MoE experts to one row each: step every expert as its own matrix, as CUDA does."""
+
+    def apply_gradients(self, gradients, parameters):
+        # update() passes the model. Its switch layers and their LoRA wrappers declare num_experts.
+        self._expert_ids = {
+            id(value) for module in parameters.modules() if hasattr(module, "num_experts") for value in module.values()
+        }
+        return super().apply_gradients(gradients, parameters)
+
+    def apply_single(self, gradient, parameter, state):
+        step = super().apply_single
+
+        def one_matrix(gradient, parameter, v):
+            state = {"v": v}
+            return step(gradient, parameter, state), state["v"]
+
+        # In float16 the norm of a small gradient underflows to 0, and the step divides by it.
+        arrays = (gradient, parameter, state["v"])
+        if gradient.dtype == mx.float16:
+            arrays = tuple(array.astype(mx.float32) for array in arrays)
+        experts = gradient.ndim == 3 and id(parameter) in self._expert_ids
+        updated, v = (mx.vmap(one_matrix) if experts else one_matrix)(*arrays)
+        state["v"] = v.astype(state["v"].dtype)
+        return updated.astype(parameter.dtype)
+
+
 _part_is_norm = _mlx_norm_path_part_is_norm
 _iter_norm_output_cast_classes = iter_mlx_norm_output_cast_classes
 _set_norm_output_cast_to_input_dtype = set_mlx_norm_output_cast_to_input_dtype
@@ -3062,6 +3089,16 @@ class MLXTrainer:
             return [int(item) for item in gathered.tolist()]
         return [float(item) for item in gathered.tolist()]
 
+    def _distributed_rng_keys(self):
+        words = _mlx_rng_key() or (-1, -1)
+        return list(zip(*(self._distributed_rank_vector(word, as_int=True) for word in words)))
+
+    def _restore_rng_key(self, keys):
+        """Without it a resumed run repeats step 1's dropout masks and NEFTune noise."""
+        key = keys[self.distributed_rank % len(keys)] if keys else None
+        if key and min(key) >= 0:
+            _restore_mlx_rng_key(key)
+
     def _distributed_rank_history(self, values, *, as_int=False):
         world = self._ensure_distributed()
         values = list(values or [])
@@ -4242,7 +4279,7 @@ class MLXTrainer:
             optimizer = optim.SGD(learning_rate=initial_lr, weight_decay=0.0)
         elif opt_name == "muon":
             self._manual_weight_decay = float(wd or 0.0)
-            optimizer = optim.Muon(learning_rate=initial_lr, weight_decay=0.0)
+            optimizer = _PerExpertMuon(learning_rate=initial_lr, weight_decay=0.0)
         elif opt_name == "lion":
             self._manual_weight_decay = float(wd or 0.0)
             # Unset betas keep MLX's Lion default (0.9, 0.99).
@@ -7560,6 +7597,7 @@ class MLXTrainer:
                 mx.eval(_ckpt_losses, _ckpt_tokens)
                 ckpt_loss_sum += float(_ckpt_losses.item())
                 ckpt_loss_total += int(_ckpt_tokens.item())
+            rng_keys = self._distributed_rng_keys()
             checkpoint_error = None
             checkpoint_written = False
             # The on_save guard below reads this on every rank, but only rank 0 assigns it.
@@ -7610,6 +7648,7 @@ class MLXTrainer:
                                     "stateful_callbacks":
                                         self._export_callback_states(),
                                     "log_history": list(self.state.log_history),
+                                    "mlx_rng_keys": rng_keys,
                                     "preference_reference": getattr(
                                         self, "_preference_reference_provenance", None,
                                     ),
@@ -7709,6 +7748,8 @@ class MLXTrainer:
                 )
             elif fast_forward_error is not None:
                 raise fast_forward_error
+
+        self._restore_rng_key(ts.get("mlx_rng_keys"))
 
         def _run_ddp_local_step(batch_data, prev_state, do_update):
             """Run local DDP work, then synchronize failures before collectives."""
@@ -10389,16 +10430,22 @@ class MLXDecisionTrainer:
     def _epoch_batches(self, epoch):
         args, lengths = self.args, [len(item["input_ids"]) for item in self.train_dataset]
         rng = random.Random(args.seed + epoch)
-        if max(1, args.gradient_accumulation_steps) > 1:
-            return self._batches(None, args.per_device_train_batch_size, _length_grouped_batches(lengths, args.per_device_train_batch_size, rng))
+        size, accumulation = args.per_device_train_batch_size, max(1, args.gradient_accumulation_steps)
+        if accumulation > 1 and not hasattr(self.model, "decision_step"):
+            return self._batches(None, size, _length_grouped_batches(lengths, size, rng))
         # With one micro-batch per step, length grouping would make each step one question type.
         order = list(range(len(lengths)))
         rng.shuffle(order)
-        return self._batches(order, args.per_device_train_batch_size)
+        if accumulation > 1:
+            order.insert(0, order.pop(order.index(max(order, key = lengths.__getitem__))))
+        batches = self._batches(order, size)
+        # Clef and d1 run one record at a time: micro-batches would save no memory and skew a question's weight.
+        return [sum(batches[i : i + accumulation], []) for i in range(0, len(batches), accumulation)]
 
     def _train(self, resume = None):
         args, model, items = self.args, self.model, self.train_dataset
-        batch_size, accumulation = args.per_device_train_batch_size, max(1, args.gradient_accumulation_steps)
+        batch_size = args.per_device_train_batch_size
+        accumulation = 1 if hasattr(model, "decision_step") else max(1, args.gradient_accumulation_steps)
         steps_per_epoch = math.ceil(len(self._epoch_batches(0)) / accumulation)
         max_steps = args.max_steps if args.max_steps > 0 else math.ceil(args.num_train_epochs * steps_per_epoch)
         multiplier = self._schedule_multiplier(max_steps)
@@ -10452,7 +10499,7 @@ class MLXDecisionTrainer:
             batches = self._epoch_batches(epoch)
             self.control.should_epoch_stop = False
             self._event("on_epoch_begin")
-            accumulated, losses = None, []
+            accumulated, losses, window = None, [], 0
             for index, batch in enumerate(batches):
                 if index < skipped * accumulation:
                     continue
@@ -10461,6 +10508,10 @@ class MLXDecisionTrainer:
                     # Seeded by epoch and record so a resumed run permutes each record identically.
                     rows = [self._permute(row, random.Random(f"{args.seed}-{epoch}-{i}")) for row, i in zip(rows, batch)]
                 loss, grads = step(step.collate(rows))
+                share = len(batch) / batch_size if accumulation > 1 else 1
+                if share != 1:
+                    loss, grads = loss * share, tree_map(lambda g: g * share, grads)
+                window += share
                 if accumulated is not None:
                     grads = tree_map(mx.add, accumulated, grads)
                 mx.eval(loss, grads)
@@ -10473,7 +10524,7 @@ class MLXDecisionTrainer:
                     continue
 
                 # The epoch's last step may hold fewer micro-batches and averages over those it has.
-                step_loss, window = sum(losses) / len(losses), len(losses)
+                step_loss = sum(losses) / window
                 grads = tree_map(lambda g: g / window, accumulated)
                 grad_norm = None
                 if max_grad_value > 0:
@@ -10489,7 +10540,7 @@ class MLXDecisionTrainer:
                     optimizer.learning_rate = learning_rate if encoder else self.head_learning_rate * scale
                     optimizer.update(model, tree_unflatten([(name, g) for name, g in flat if name in names]))
                 mx.eval(model.parameters(), [optimizer.state for _, optimizer in optimizers.values()])
-                accumulated, losses = None, []
+                accumulated, losses, window = None, [], 0
 
                 state.global_step += 1
                 state.epoch = epoch + (index + 1) / len(batches)

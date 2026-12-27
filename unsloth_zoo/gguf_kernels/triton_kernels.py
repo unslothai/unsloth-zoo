@@ -701,6 +701,25 @@ def gemv_rows_kernel(
              mask = mmask[:, None] & nmask[None, :])
 
 
+@triton.jit
+def grouped_rows_kernel(
+    COUNTS, SCHED, E,
+    E_POW2: tl.constexpr,  # E rounded up to a power of two
+    BLOCK_M: tl.constexpr,  # rows of x per tile of mm_kernel
+):
+    pid = tl.program_id(0)
+    lanes = tl.arange(0, E_POW2)
+    counts = tl.load(COUNTS + lanes, mask = lanes < E, other = 0)
+    tiles = (counts + BLOCK_M - 1) // BLOCK_M
+    tile_end = tl.cumsum(tiles, 0)
+    row_end = tl.cumsum(counts, 0)
+    expert = tl.sum((tile_end <= pid).to(tl.int32), 0)
+    first = row_end - counts + (pid - (tile_end - tiles)) * BLOCK_M
+    tl.store(SCHED + 3 * pid, expert)
+    tl.store(SCHED + 3 * pid + 1, tl.sum(tl.where(lanes == expert, first, 0), 0))
+    tl.store(SCHED + 3 * pid + 2, tl.sum(tl.where(lanes == expert, row_end, 0), 0))
+
+
 @triton.jit(do_not_specialize = ["M"])
 def mm_kernel(
     X, P, OUT, BIAS, COUNTS, SCHED, tab,
@@ -720,11 +739,19 @@ def mm_kernel(
     PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read scales and packed bytes once each
     IQ_GROUPS: tl.constexpr = 0,  # IQ types: 1 reads shared fields once, 2 also QUADS
     N_FIRST: tl.constexpr = False,  # grid is (columns, rows): all columns of one row tile follow each other, so x and W[e] stay in the L2 cache
+    ROW_MAP: tl.constexpr = False,  # SCHED holds (expert, first row, end row) per row tile, and the grid is (columns, rows)
 ):
     """W[e] is (R, C): x @ W[e]^T (K = C) if TRANS_B, else x @ W[e] (K = R)."""
-    pid_m = tl.program_id(1 if N_FIRST else 0)
-    pid_n = tl.program_id(0 if N_FIRST else 1)
-    if GROUPED:
+    pid_m = tl.program_id(1 if N_FIRST or ROW_MAP else 0)
+    pid_n = tl.program_id(0 if N_FIRST or ROW_MAP else 1)
+    if ROW_MAP:
+        e = tl.load(SCHED + 3 * pid_m)
+        if e >= E:
+            return
+        m0 = tl.load(SCHED + 3 * pid_m + 1)
+        row_end = tl.load(SCHED + 3 * pid_m + 2)
+        row0 = e.to(tl.int64) * R
+    elif GROUPED:
         e_offs = tl.arange(0, E_POW2)
         counts = tl.load(COUNTS + e_offs, mask = e_offs < E, other = 0)
         tiles = (counts + BLOCK_M - 1) // BLOCK_M

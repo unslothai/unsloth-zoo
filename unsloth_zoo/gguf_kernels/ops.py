@@ -632,6 +632,7 @@ def _env_triton_38(name):
 
 _PAIR_Q4_K = _env_triton_38("UNSLOTH_GGUF_Q4_K_PAIRS")
 _PAIR_Q5_K = _env_triton_38("UNSLOTH_GGUF_Q5_K_PAIRS")
+_ROW_MAP = _env_triton_38("UNSLOTH_GGUF_ROW_MAP")
 _MXFP4_WORDS = _env_triton_38("UNSLOTH_GGUF_MXFP4_WORDS")
 _TILES_ON = _env_triton_38("UNSLOTH_GGUF_GROUPED_TILES")
 _IQ_GROUPS = _env_triton_38("UNSLOTH_GGUF_IQ_GROUPS")
@@ -667,6 +668,13 @@ _IQ_DECODERS = {
         T.IQ3_S: ((0, 1, 1, 0), (0, 0, 1, 0)),
     },
 }
+# Each row tile's expert and rows are looked up once, not by every program: same bits, 2 to 50% faster on RTX 3090, 4060 Ti, 5060 Ti.
+_ROW_MAP_MIN = 2 ** 19  # values of one expert: the smallest that was measured
+_ROW_MAP_TYPES = frozenset((T.Q3_K, T.Q4_K, T.Q5_K, T.Q6_K, T.IQ1_S, T.IQ2_XXS, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS, T.MXFP4))
+_ROW_MAP_LOSES = frozenset((  # (type, x @ W^T, rows per tile) that got slower on one of them
+    (T.IQ3_S, True, 16), (T.IQ3_XXS, True, 32), (T.MXFP4, True, 32),
+    (T.Q6_K, False, 16), (T.IQ3_S, False, 32), (T.IQ3_S, False, 64), (T.Q3_K, False, 64), (T.MXFP4, False, 64),
+))
 _IQ_TYPES = frozenset(t for types in _IQ_DECODERS.values() for t in types)
 
 
@@ -729,14 +737,25 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         grid, order = grid[::-1], {"N_FIRST": True}
     host_sched = grouped and _OLD_TRITON
     sched = None
-    if host_sched:
+    mapped = (
+        not order and grouped and _ROW_MAP and not has_bias and ggml_type in _ROW_MAP_TYPES and (ggml_type, trans_b, BLOCK_M) not in _ROW_MAP_LOSES
+        and BLOCK_M <= 64 and 32 <= E <= 512 and 7 * E < M <= 64 * E and K <= 2048 and N <= 2048 and N * K >= _ROW_MAP_MIN
+        and tuple(torch.cuda.get_device_capability(x2.device.index or 0)) in ((8, 6), (8, 9), (12, 0))
+    )
+    if mapped:
+        grid = (grid[1], tiles_m)
+        sched = torch.empty((tiles_m, 3), dtype = torch.int32, device = x2.device)
+        _tk.grouped_rows_kernel[(tiles_m,)](
+            counts, sched, E, E_POW2 = 1 << (E - 1).bit_length(), BLOCK_M = BLOCK_M, num_warps = 1, enable_fp_fusion = True,
+        )
+    elif host_sched:
         sched = torch.stack((torch.cumsum((counts + BLOCK_M - 1) // BLOCK_M, 0), torch.cumsum(counts, 0))).to(torch.int32)
     _tk.mm_kernel[grid](
         x2, packed, out, x2 if bias is None else bias, x2 if counts is None else counts,
         x2 if sched is None else sched, _table(x2.device),
         M, N, K, E, R, row_bytes, x2.stride(0), out.stride(0),
         TYPE = ggml_type, QK = qk, BS = bs, TRANS_B = trans_b, GROUPED = grouped,
-        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = has_bias, HOST_SCHED = host_sched,
+        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = has_bias, HOST_SCHED = host_sched, ROW_MAP = mapped,
         BLOCK_M = BLOCK_M, BLOCK_N = BLOCK_N, BLOCK_K = BLOCK_K, SPLIT = ggml_type in _SPLIT_MM,
         PAIR_Q4_K = pair_q4_k, IQ_GROUPS = iq_groups, **order,
         num_warps = warps, num_stages = stages, enable_fp_fusion = True,
