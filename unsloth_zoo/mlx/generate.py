@@ -2073,7 +2073,6 @@ class _PromptProgress:
         return self.callback is not None
 
 
-# Per recurrent mlx-lm family, the first release that keeps a shorter row's pads out of its state.
 _PADS_MASKED_SINCE = {
     **dict.fromkeys(("lfm2", "lfm2_moe"), "0.31.3"),
     **dict.fromkeys(("bailing_hybrid", "bailing_moe_v3", "falcon_h1", "gear", "kimi_k3", "kimi_linear",
@@ -2095,7 +2094,6 @@ def _masks_pads(model) -> bool:
 
 
 def _pads_reach_state(model) -> bool:
-    """Whether the pads of a shorter row would enter recurrent state that mlx-lm keeps for ``model``."""
     entries = list(getattr(model, "make_cache", list)())
     while entries:
         entry = entries.pop()
@@ -2149,7 +2147,7 @@ class _TextBatchSession:
         elif request.image is None:
             prompt, prefilled, cache = _encode_prompt(adapter.tokenizer, request), [], None
             if adapter.prefill_alone and len(prompt) >= 2:
-                # mlx-lm then prefills one row at a time, between decode steps, so none is padded.
+                # mlx-lm prefills one row at a time, so none is padded.
                 self.generator.prefill_batch_size = 1
         else:
             prompt, prefilled, cache = self._prefill_image_row(request, progress)
@@ -2253,14 +2251,13 @@ class _TextBatchSession:
         return self.prefill_prompts([(ids, progress)])[0]
 
     def prefill_prompts(self, rows) -> list:
-        """``(last token, prompt before it, its cache)`` per ``(ids, progress)``: a row leaves where its prompt ends, unpadded."""
         import mlx.core as mx
         from mlx_lm.models.cache import make_prompt_cache
 
         step = getattr(self.generator, "prefill_step_size", None) or 2048
         done, left, start = {}, sorted(range(len(rows)), key=lambda row: len(rows[row][0])), 0
         with mx.stream(importlib.import_module("mlx_lm.generate").generation_stream):
-            # mlx-lm 0.31 windows a hybrid model's KV caches itself, so rows only merge with the caches it makes.
+            # mlx-lm 0.31 windows hybrid KV caches itself, so rows must merge into the caches it makes.
             make_cache = getattr(self.generator, "_make_new_cache", None)
             fresh = make_cache() if make_cache else make_prompt_cache(self.adapter.model, self.adapter.defaults.max_kv_size)
             cache = [entry.merge([entry] * len(rows)) for entry in fresh]
@@ -2274,7 +2271,7 @@ class _TextBatchSession:
                         progress(end, len(ids), 0)
                     if end == len(ids) - 1:
                         own = [entry.extract(at) for entry in cache]
-                        mx.eval([entry.state for entry in own])  # a lazy copy would hold the whole batch's buffers
+                        mx.eval([entry.state for entry in own])
                         done[row] = list(ids[-1:]), list(ids[:-1]), own
                 stay = [at for at, row in enumerate(left) if row not in done]
                 if 0 < len(stay) < len(left):
@@ -2430,7 +2427,6 @@ class _TextBatchAdapter:
                         session.add(request)
                         continue
                     if alone and key not in prefixes:
-                        # The rows about to join prefill beside this one.
                         joining[key] = _PromptProgress.of(request)
                         room = min(window - session.rows_in_flight, self.defaults.prefill_batch_size)
                         for other, upcoming in itertools.islice(pending, room - 1):

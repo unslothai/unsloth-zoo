@@ -574,7 +574,7 @@ def test_recurrent_rows_prefill_together_and_leave_where_their_prompts_end(monke
     with BatchStream(model, tokenizer, defaults=defaults) as stream:
         for request in requests:
             stream.add(request)
-        assert not shapes  # a joining row must not hold up the ones decoding
+        assert not shapes
         while stream.rows_in_flight:
             stream.step()
     assert [shape for shape in shapes if shape[1] > 1] == [(1, 49), (1, 102), (1, 25), (1, 49)]
