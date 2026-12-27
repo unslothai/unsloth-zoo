@@ -35,7 +35,7 @@ def turn_upright(image):
     from PIL import Image
 
     # Decode only when needed: a row of pictures would otherwise sit in RAM at full size.
-    if image.format == "PNG" and "exif" not in image.info and _png_has_exif_after_pixels(image.fp):
+    if image.format == "PNG" and _png_has_exif_after_pixels(image.fp):
         image.load()
     # Not image.getexif(): the one for PNG decodes the pixels.
     getexif = Image.Image.getexif

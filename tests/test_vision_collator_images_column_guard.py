@@ -138,10 +138,11 @@ def _exif_after_pixels(png, kind):
         "text": (b"tEXt", b"Raw profile type exif\0\nexif\n%8d\n%s\n" % (len(exif), exif.hex().encode())),
         "XMP": (b"iTXt", b'XML:com.adobe.xmp\0\0\0\0\0<x tiff:Orientation="%d"/>' % Image.open(io.BytesIO(png)).getexif()[0x0112]),
     }[kind]
-    chunks = b""
-    for kind, data in ((kind, data), (b"prVt", b"\0" * 2 ** 21)):
-        chunks += len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
-    return png[:start] + png[end:-12] + chunks + png[-12:]
+    chunk = lambda kind, data: len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+    camera = Image.Exif()
+    camera[0x010F] = "Phone"
+    header = chunk(b"eXIf", camera.tobytes()[6:]) if kind == b"iTXt" else b""
+    return png[:start] + header + png[end:-12] + chunk(kind, data) + chunk(b"prVt", b"\0" * 2 ** 21) + png[-12:]
 
 
 @pytest.mark.parametrize("load", [_chat_image, _column_image])
