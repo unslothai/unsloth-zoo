@@ -40,28 +40,24 @@ def validate_mlx_qat_request(model, qat_scheme, *, lora_dropout=0, use_dora=Fals
         raise NotImplementedError(f"Unsloth: qat_scheme is not supported on MLX with {refusal}.")
 
 
-def validate_mlx_qat_towers(named_modules, qat_scheme):
+def validate_mlx_qat_targets(named_modules, qat_scheme, towers=()):
     import mlx.nn as nn
 
     requested = _requested_bits(qat_scheme)
-    for name, module in named_modules:
+    quantized_tower = False
+    for name, module in towers:
         if isinstance(module, nn.QuantizedLinear):
+            quantized_tower = True
             _, bits, mode = _quantization_grid(module)
             if mode != "affine":
                 raise NotImplementedError(f"Unsloth: MLX QAT needs affine-quantized LoRA targets; {name} is {mode}.")
             if requested not in (None, bits):
                 raise ValueError(f"Unsloth: qat_scheme requests {requested}-bit but {name} is {bits}-bit. Use qat_scheme='auto'.")
 
-
-def validate_mlx_qat_targets(named_modules, qat_scheme, towers=()):
-    """Every language target must be quantized; without any, the vision ``towers``' quantized ones stand in, since
-    their dense layers train as plain LoRA."""
-    import mlx.nn as nn
-
-    towers = list(towers)
-    validate_mlx_qat_towers(towers, qat_scheme)
-    named_modules = list(named_modules) or [pair for pair in towers if isinstance(pair[1], nn.QuantizedLinear)]
+    named_modules = list(named_modules)
     if not named_modules:
+        if quantized_tower:
+            return
         raise ValueError("Unsloth: qat_scheme needs quantized LoRA targets; none were selected.")
     bad = [n for n, m in named_modules if not isinstance(m, nn.QuantizedLinear)]
     if bad:
@@ -73,7 +69,6 @@ def validate_mlx_qat_targets(named_modules, qat_scheme, towers=()):
     if len(grids) != 1 or next(iter(grids))[2] != "affine":
         raise NotImplementedError(f"Unsloth: MLX QAT needs one affine grid across LoRA targets, found {sorted(grids)}.")
     bits = next(iter(grids))[1]
-    requested = _requested_bits(qat_scheme)
     if requested is not None and requested != bits:
         raise ValueError(
             f"Unsloth: qat_scheme requests {requested}-bit but the LoRA targets are {bits}-bit; "
@@ -122,10 +117,12 @@ def apply_mlx_qat(model):
     import mlx.nn as nn
     from mlx_lm.tuner.lora import LoRALinear
 
-    patched = 0
+    patched = active = 0
     for _, module in model.named_modules():
-        if (not isinstance(module, LoRALinear) or getattr(module, _QAT_FLAG, False)
-                or not isinstance(module.linear, nn.QuantizedLinear)):
+        if not isinstance(module, LoRALinear) or not isinstance(module.linear, nn.QuantizedLinear):
+            continue
+        if getattr(module, _QAT_FLAG, False):
+            active += 1
             continue
         original = type(module)
         if original not in _QAT_CLASSES:
@@ -136,7 +133,8 @@ def apply_mlx_qat(model):
             })
         module.__class__ = _QAT_CLASSES[original]
         patched += 1
-    if not patched:
+    if not patched and not active:
         raise ValueError("Unsloth: qat_scheme found no LoRA layer over a quantized base to train.")
-    print(f"Unsloth: QAT on {patched} LoRA layers; the training loss is what merged_4bit will ship.")
+    if patched:
+        print(f"Unsloth: QAT on {patched + active} LoRA layers; the training loss is what merged_4bit will ship.")
     return patched

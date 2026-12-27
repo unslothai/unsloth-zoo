@@ -208,6 +208,12 @@ def test_text_only_vlm_is_validated_before_mutation(kwargs, make):
     assert tree_flatten(model.trainable_parameters())
 
 
+def test_text_only_vlm_trains_the_language_tower_with_qat():
+    model = _peft(_text_only_vlm())
+    patched = [n for n, m in model.named_modules() if getattr(m, "_unsloth_mlx_qat_active", False)]
+    assert len(patched) == 14 and all(n.startswith("language_model.") for n in patched)
+
+
 @pytest.mark.parametrize("language", [True, False])
 def test_vlm_trains_every_quantized_tower_with_qat(language):
     model = _text_only_vlm()
@@ -226,3 +232,25 @@ def test_vlm_trains_every_quantized_tower_with_qat(language):
     for model.vision_tower.fc1.linear in refused:
         with pytest.raises((NotImplementedError, ValueError), match="fc1 is"):
             peft(model, qat_scheme="int4")
+
+
+@pytest.mark.parametrize("language", [False, True])
+def test_vision_targets_keep_their_own_grids_without_decoder_matches(language):
+    model = _text_only_vlm()
+    model._unsloth_text_only_vlm = False
+    model.vision_tower = nn.Module()
+    model.vision_tower.fc1 = nn.QuantizedLinear(128, 128, bits=4)
+    model.multi_modal_projector = nn.QuantizedLinear(128, 128, bits=8)
+    peft = partial(_peft, target_modules=["fc1"], train_projector=True,
+                   finetune_vision_layers=True, finetune_language_layers=language)
+    with pytest.raises(ValueError, match="multi_modal_projector is 8-bit"):
+        peft(model, qat_scheme="int4")
+    assert not any(isinstance(m, LoRALinear) for _, m in model.named_modules())
+    for _ in range(2):
+        model = peft(model)
+        x = mx.random.normal((4, 128))
+        for layer in (model.vision_tower.fc1, model.multi_modal_projector):
+            assert layer._unsloth_mlx_qat_active
+            assert mx.array_equal(layer(x), layer.fuse()(x)).item()
+            _, grads = nn.value_and_grad(layer, lambda m: m(x).square().mean())(layer)
+            assert 0 < mx.linalg.norm(grads["lora_b"]).item() < float("inf")

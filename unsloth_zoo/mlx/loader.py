@@ -737,6 +737,7 @@ def linear_to_lora_layers(model, num_layers, config, *, dry_run=False):
         validate_mlx_qat_targets(
             [pair for _, modules in [*selected, (root, root_modules)] for pair in modules],
             config["qat_scheme"],
+            config.get("qat_towers", ()),
         )
     if dry_run:
         return sum(len(modules) for _, modules in selected) + len(root_modules)
@@ -9564,7 +9565,7 @@ def _lora_walk_module(
             # Building it would draw from the executing pass's RNG.
             replacements += 1
             if found is not None:
-                found.append((name, child))
+                found.append((f"{attr_name}.{name}" if name else attr_name, child))
             continue
         lora_layer = spec.wrapper_type.from_base(
             child,
@@ -12004,12 +12005,13 @@ class FastMLXModel:
                 )
             if qat_scheme not in (None, False):
                 from .qat import validate_mlx_qat_targets
-                # Every kept language wrapper must be one QAT can simulate (a LoRALinear over a quantized linear).
                 from mlx_lm.tuner.lora import LoRALinear
-                language = {id(m) for _n, m in (model.language_model if is_vlm else model).named_modules()}
-                bases = [(name, module.linear if isinstance(module, LoRALinear) else module) for name, module in kept]
-                validate_mlx_qat_targets(
-                    [pair for pair, (_n, module) in zip(bases, kept) if id(module) in language], qat_scheme, bases)
+                language_ids = {id(m) for _, m in model.language_model.named_modules()} if is_vlm else set()
+                language_targets, tower_targets = [], []
+                for name, module in kept:
+                    targets = language_targets if not is_vlm or id(module) in language_ids else tower_targets
+                    targets.append((name, module.linear if isinstance(module, LoRALinear) else module))
+                validate_mlx_qat_targets(language_targets, qat_scheme, tower_targets)
 
         # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
         repack = sys.modules.get(f"{__package__}.repack")
@@ -12068,7 +12070,7 @@ class FastMLXModel:
                     target.unfreeze()
         elif is_vlm:
             # Decide, and refuse, before anything is modified.
-            tower_targets = []
+            tower_targets = [] if qat_scheme not in (None, False) else None
             _vlm_group_lora(
                 model, lora_config, target_modules, vision_flag=vision_flag,
                 train_vision=train_vision, train_projector=train_projector,
@@ -12107,13 +12109,11 @@ class FastMLXModel:
                     lm, num_layers,
                     {**lora_config, "keys": language_lora_keys,
                      "layer_keys": language_layer_keys,
-                     "qat_scheme": qat_scheme}, dry_run=True,
+                     "qat_scheme": qat_scheme, "qat_towers": tower_targets}, dry_run=True,
                 )
-            if qat_scheme not in (None, False):
-                from .qat import validate_mlx_qat_targets, validate_mlx_qat_towers
-                validate_mlx_qat_towers(tower_targets, qat_scheme)
-                if not language_lora_keys:
-                    validate_mlx_qat_targets((), qat_scheme, tower_targets)
+            elif tower_targets is not None:
+                from .qat import validate_mlx_qat_targets
+                validate_mlx_qat_targets((), qat_scheme, tower_targets)
 
             # Scopes embedding_learning_rate to exactly these tensors.
             model._unsloth_cpt_full_module_weight_keys = (
@@ -12253,14 +12253,8 @@ class FastMLXModel:
         _disable_fused_input_projections(model)
 
         if qat_scheme not in (None, False):
-            from .qat import _QAT_FLAG, apply_mlx_qat
-            # Kept adapters a previous call already put under QAT need nothing more.
-            qat_done = has_adapters and all(
-                getattr(module, _QAT_FLAG, False) for _name, module in kept
-                if hasattr(getattr(module, "linear", None), "scales")
-            )
-            if not qat_done:
-                apply_mlx_qat(model)
+            from .qat import apply_mlx_qat
+            apply_mlx_qat(model)
 
         # Gradient checkpointing: "mlx"/True -> apply; False/"none" -> skip.
         if isinstance(use_gradient_checkpointing, str):
