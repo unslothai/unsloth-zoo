@@ -17,7 +17,7 @@ import _merge_e2e_helpers as H
 TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
 
-def _build(tmp_path, shard_size = "5GB", tied = False):
+def _build(tmp_path, shard_size = "5GB", tied = False, with_bias = False):
     from transformers import AutoModelForCausalLM
     from peft import LoraConfig, get_peft_model
 
@@ -27,13 +27,14 @@ def _build(tmp_path, shard_size = "5GB", tied = False):
     base = str(tmp_path / "base")
     config = H.make_spec("llama").config
     config.tie_word_embeddings = tied
+    if with_bias: config.attention_bias = True
     torch.manual_seed(H.SEED)
     AutoModelForCausalLM.from_config(config).to(torch.bfloat16).save_pretrained(
         base, safe_serialization = True, max_shard_size = shard_size)
     model = AutoModelForCausalLM.from_pretrained(base, dtype = torch.float32)
     model.config._name_or_path = base
     peft_model = get_peft_model(model, LoraConfig(
-        r = 4, lora_alpha = 8, lora_dropout = 0.0, bias = "none", target_modules = TARGETS))
+        r = 4, lora_alpha = 8, lora_dropout = 0.0, bias = "all" if with_bias else "none", target_modules = TARGETS))
     H.seed_lora(peft_model)
     return base, peft_model
 
@@ -499,3 +500,52 @@ def test_a_shard_that_gains_a_trained_head_keeps_the_base_shard_mode(tmp_path, m
     finally: os.umask(old_umask)
     assert "score.weight" in H.read_safetensors_dir(out)
     assert os.stat(os.path.join(out, "model.safetensors")).st_mode & 0o777 == mode
+
+
+@pytest.mark.parametrize("mode", ["plain", "disabled", "bias"])
+def test_shard_merge_skips_frozen_disk_reads(tmp_path, monkeypatch, mode):
+    from types import SimpleNamespace
+    from unsloth_zoo import block_swap as bs
+
+    base, model = _build(tmp_path, "20KB", with_bias = mode == "bias")
+    monkeypatch.setenv("UNSLOTH_DEFER_SWAPPED_MERGE", "0" if mode == "disabled" else "1")
+    if mode == "bias":
+        with torch.no_grad():
+            model.get_base_model().model.layers[0].self_attn.q_proj.base_layer.bias.fill_(0.25)
+    H.run_merge(model, base, str(tmp_path / "expected"), save_dtype = None)
+    layer = model.get_base_model().model.layers[0]
+    params = [p for _, p in bs._swappable(layer)]
+    saved = [p.detach().clone() for p in params]
+    assert params
+    reads = []
+
+    def host_views():
+        reads.append(1)
+        return [x.clone() for x in saved]
+
+    swap = bs.BlockSwap.__new__(bs.BlockSwap)
+    swap.blocks = [SimpleNamespace(
+        params = params, index = {id(p): i for i, p in enumerate(params)},
+        sig = [(tuple(p.shape), p.dtype, p.device, 0) for p in params],
+        compressed = lambda: False, disk = object(), host_views = host_views,
+    )]
+    hook = layer._register_state_dict_hook(swap._state_dict(0))
+    bs._LIVE_SWAPS.add(swap)
+    try:
+        for p in params:
+            p.data = p.new_empty(0)
+        H.run_merge(model, base, str(tmp_path / "merged"), save_dtype = None)
+        assert _digests(tmp_path / "merged") == _digests(tmp_path / "expected")
+        if mode == "bias":
+            bias = H.read_safetensors_dir(str(tmp_path / "merged"))["model.layers.0.self_attn.q_proj.bias"]
+            assert torch.all(bias == 0.25)
+        assert bool(reads) == (mode != "plain")
+        assert getattr(bs._ADAPTER_SAVE, "deferred", None) is None
+        reads.clear()
+        state = layer.state_dict()
+        assert reads and all(not x.is_meta and x.numel() for x in state.values())
+    finally:
+        hook.remove()
+        bs._LIVE_SWAPS.discard(swap)
+        for p, x in zip(params, saved):
+            p.data = x

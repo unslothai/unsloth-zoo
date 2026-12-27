@@ -160,7 +160,8 @@ _forward_adapter.lm_head_on_old_cuda_arch = lm_head_on_old_cuda_arch
 del _forward_adapter
 from unsloth_zoo.fused_losses.forward_adapter import lm_head_input  # the generated logits lines call it
 
-OLD_TRITON_VERSION = triton is None or Version(triton.__version__) < Version("3.0.0")
+# Without Triton the fused loss runs on PyTorch: building all logits instead took 6 GiB more (Gemma 4 12B, 2048 tokens).
+OLD_TRITON_VERSION = triton is not None and Version(triton.__version__) < Version("3.0.0")
 
 import importlib.util
 
@@ -4879,9 +4880,9 @@ def lora_plain_module(module):
 def lora_first_decode(x, base):
     # One token of generation, on the terms of Core's own decode (UNSLOTH_DECODE_LORA_FIRST).
     utils = sys.modules.get("unsloth.kernels.utils")
+    packed = getattr(type(base), "_unsloth_gguf_packed_linear", False)
     if (
-        type(base) is torch_nn_Linear
-        and not hasattr(base, "_unsloth_lora_add")
+        (packed or (type(base) is torch_nn_Linear and not hasattr(base, "_unsloth_lora_add")))
         and not torch.is_grad_enabled()
         and getattr(utils, "_DECODE_LORA_FIRST", False)
         and hasattr(utils, "_add_product")
@@ -4952,7 +4953,7 @@ def lora_first_forward(self, x, args, kwargs):
     if lora_B.bias is not None:
         lora_bias = scaling * lora_B.bias.to(dtype)
         bias = lora_bias if bias is None else bias.to(dtype) + lora_bias
-    if decode is not None and bias is None and not compiling:
+    if decode is not None and add is None and bias is None and not compiling:
         # The scale goes into the last product, as in Core's decode: the LoRA needs no buffer filled with zeros.
         delta = xA @ Bt
         if x2.shape[0] < 8:
@@ -7174,7 +7175,7 @@ def unsloth_compile_transformers(
         modules = dir(modeling_file)
 
         for module in modules:
-            # Disable if torch < 2.5 or V100s 7.0 (Tesla T4 7.5 works) or old Triton < 3
+            # Disable if torch < 2.5 or V100s 7.0 (Tesla T4 7.5 works) or an installed Triton < 3
             if OLD_CUDA_ARCH_VERSION or OLD_TORCH_VERSION or OLD_TRITON_VERSION:
                 continue
 
