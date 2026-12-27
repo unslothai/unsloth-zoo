@@ -19,13 +19,15 @@
 _ORIENTATION = 0x0112
 
 
-def _png_has_late_exif(fp):
-    position = fp.tell()
+def _png_has_exif_after_pixels(fp):
+    position, pixels, found = fp.tell(), False, False
     fp.seek(8)
-    while len(header := fp.read(8)) == 8 and header[4:] != b"eXIf":
-        fp.seek(int.from_bytes(header[:4], "big") + 4, 1)
+    while not found and len(chunk := fp.read(32)) >= 8:
+        pixels |= chunk[4:8] == b"IDAT"
+        found = pixels and (chunk[4:8] == b"eXIf" or chunk[8:].startswith((b"Raw profile type exif", b"XML:com.adobe.xmp")))
+        fp.seek(int.from_bytes(chunk[:4], "big") + 12 - len(chunk), 1)
     fp.seek(position)
-    return header[4:] == b"eXIf"
+    return found
 
 
 def turn_upright(image):
@@ -33,7 +35,7 @@ def turn_upright(image):
     from PIL import Image
 
     # Decode only when needed: a row of pictures would otherwise sit in RAM at full size.
-    if image.format == "PNG" and "exif" not in image.info and _png_has_late_exif(image.fp):
+    if image.format == "PNG" and "exif" not in image.info and _png_has_exif_after_pixels(image.fp):
         image.load()
     # Not image.getexif(): the one for PNG decodes the pixels.
     getexif = Image.Image.getexif

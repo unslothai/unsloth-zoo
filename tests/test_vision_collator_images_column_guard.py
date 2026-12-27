@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import io
+import zlib
 
 import pytest
 from PIL import Image, ImageOps
@@ -128,19 +129,28 @@ def _column_image(image):
     return images[0]
 
 
-def _exif_after_pixels(png):
+def _exif_after_pixels(png, kind):
     start = png.index(b"eXIf") - 4
     end = start + 12 + int.from_bytes(png[start:start + 4], "big")
-    return png[:start] + png[end:-12] + png[start:end] + b"\0\x20\0\0prVt" + b"\0" * (2 ** 21 + 4) + png[-12:]
+    exif = png[start + 8:end - 4]
+    kind, data = {
+        "eXIf": (b"eXIf", exif),
+        "text": (b"tEXt", b"Raw profile type exif\0\nexif\n%8d\n%s\n" % (len(exif), exif.hex().encode())),
+        "XMP": (b"iTXt", b'XML:com.adobe.xmp\0\0\0\0\0<x tiff:Orientation="%d"/>' % Image.open(io.BytesIO(png)).getexif()[0x0112]),
+    }[kind]
+    chunks = b""
+    for kind, data in ((kind, data), (b"prVt", b"\0" * 2 ** 21)):
+        chunks += len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+    return png[:start] + png[end:-12] + chunks + png[-12:]
 
 
 @pytest.mark.parametrize("load", [_chat_image, _column_image])
-@pytest.mark.parametrize("format", ["JPEG", "PNG", "TIFF", "late PNG"])
+@pytest.mark.parametrize("format", ["JPEG", "PNG", "TIFF", "PNG late eXIf", "PNG late text", "PNG late XMP"])
 def test_exif_orientation_matches_datasets_decode(load, format):
     datasets = pytest.importorskip("datasets")
     for orientation in range(1, 9):
-        data = _phone_photo(orientation, format.split()[-1])
-        if format == "late PNG": data = _exif_after_pixels(data)
+        data = _phone_photo(orientation, format.split()[0])
+        if "late" in format: data = _exif_after_pixels(data, format.split()[-1])
         expected = datasets.Image().decode_example({"bytes": data, "path": None})
         image = load({"bytes": data, "path": None})
         assert image.size == expected.size == ((10, 20) if orientation > 4 else (20, 10))
