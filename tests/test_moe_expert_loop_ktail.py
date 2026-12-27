@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""ROCm gfx12: the expert loop's weight gradients must not read rows past the end of their tensors (unsloth#22051)."""
-
 import os
 import subprocess
 import sys
@@ -18,7 +16,6 @@ ENDS = [40, 110, 110, 149]
 
 
 class _RowSums(TorchDispatchMode):
-    """For each [IN, rows] @ [rows, OUT] product: rows of memory behind the end of each operand."""
 
     def __init__(self, wide_in, wide_out):
         super().__init__()
@@ -42,7 +39,6 @@ def padded(request, monkeypatch):
     return request.param
 
 
-# A width that is a multiple of 64 is never copied.
 WIDTHS = [(24, 20), (128, 20), (24, 128), (128, 64)]
 
 
@@ -70,7 +66,7 @@ def test_expert_loop(padded, graph, widths):
     x, w, grad, offsets, want = _case(*widths)
     x, w = x.requires_grad_(), w.requires_grad_()
     out = mu._manual_grouped_mm_eager(x, w, offsets)
-    with _RowSums(*widths) as seen:  # create_graph takes the branch without out =
+    with _RowSums(*widths) as seen:
         dx, dw = torch.autograd.grad(out, (x, w), grad, create_graph = graph)
     _check(seen.behind, padded, widths, 3, dw, want)
     assert dx.shape == x.shape
@@ -87,7 +83,6 @@ def test_weight_gradient_loop(padded, widths, monkeypatch):
 
 @pytest.mark.parametrize("widths", WIDTHS)
 def test_torch_grouped_mm_gets_spare_rows(padded, widths, monkeypatch):
-    # On ROCm torch._grouped_mm is a loop over the same BLAS product.
     given = []
     monkeypatch.setattr(mu, "_grouped_mm_supported_on", lambda device: True)
     monkeypatch.setattr(mu, "_count_grouped_mm_sync", lambda *args: None)

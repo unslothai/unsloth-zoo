@@ -65,7 +65,6 @@ def spare_rows(x):
 
 
 def token_parts(a, b):
-    """((a, b),), or on ROCm gfx12 the tokens up to a multiple of 64 and a padded rest: the sum of a @ b stays the same."""
     # Device first: elsewhere a traced backward must not guard (recompile) on the token count.
     if not ktail_pad(a):
         return ((a, b),)

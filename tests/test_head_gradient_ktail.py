@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""ROCm gfx12: the gradient of a trained output head must not read rows past the end of its tensors (unsloth#22051)."""
-
 import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -12,11 +10,10 @@ from unsloth_zoo import rocm_gemm_ktail as kt
 from unsloth_zoo.fused_losses import chunked_logprob as cl
 
 ROWS = 150
-CHUNK = 100  # 100 = 64 + a padded rest, 50 = a padded rest
+CHUNK = 100
 
 
 class _Tokens(TorchDispatchMode):
-    """Summed tokens of each [any, tokens] @ [tokens, H] product of the head gradient."""
 
     def __init__(self, vocab, hidden):
         super().__init__()
