@@ -1835,7 +1835,7 @@ class MLXDPOConfig(MLXTrainingConfig):
 
 @dataclass(init=False)
 class MLXKTOConfig(MLXTrainingConfig):
-    """Rows are mixed once with seed, as in TRL 1.20; "sequential" keeps their order, torch_randperm also mixes batches."""
+    """Rows are mixed once with seed, as in TRL 1.20; "sequential" keeps dataset order, torch_randperm also reorders batches."""
 
     beta: float = field(default=0.1, kw_only=True)
     loss_type: str = "kto"

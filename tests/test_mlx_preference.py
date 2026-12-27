@@ -2911,7 +2911,6 @@ def kto_plan(dataset, **kwargs):
 
 
 def test_kto_pairs_are_mixed_once_as_trl_does():
-    """Pairs unpair into good answers, then bad ones; a run in that order learns every answer, then unlearns every answer."""
     datasets = pytest.importorskip("datasets")
     pairs = [{"prompt": f"p{i}", "chosen": f"c{i}", "rejected": f"r{i}"} for i in range(40)]
     in_order = kto_plan(pairs).rows
@@ -2919,7 +2918,6 @@ def test_kto_pairs_are_mixed_once_as_trl_does():
     shuffled = datasets.Dataset.from_dict({"row": range(80)}).shuffle(seed=3)["row"]
     plan = kto_plan(pairs, dataset_order="default", seed=3, num_epochs=2)
     assert [row.sequence for row in plan.rows] == [in_order[index].sequence for index in shuffled]
-    # KL partners come from the mixed batch, and every epoch reads the same batches.
     answers = [row.completion_ids for row in plan.rows]
     assert [row.kl_completion_ids for row in plan.rows[:3]] == [answers[2], answers[0], answers[1]]
     assert plan.schedule[:27] == plan.schedule[27:] == tuple(tuple(range(80))[i:i + 3] for i in range(0, 80, 3))

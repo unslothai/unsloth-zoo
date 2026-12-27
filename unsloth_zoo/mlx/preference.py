@@ -1900,7 +1900,6 @@ def create_kto_batch_plan(
     image_size=None,
     images_from=None,
 ):
-    """Rows are mixed once with `seed`; torch_randperm also reorders whole batches, keeping KL pairs together."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
         image_reader = _dataset_image_reader(
@@ -1984,7 +1983,7 @@ def create_kto_batch_plan(
         raise ValueError(f"Unsloth MLX KTO: unsupported dataset_order {order_mode!r}.")
     order = list(range(len(tokenized)))
     if order_mode != "sequential":
-        # Pairs arrive as good answers, then their bad ones: mix them before cutting KL pairs, as TRL's shuffle(seed) does.
+        # Pairs arrive good-then-bad; mix before cutting KL pairs, as TRL's shuffle(seed) does.
         order = np.random.default_rng(_normalize_seed(seed)).permutation(len(order)).tolist()
     # TRL's vision collator rolls completions within the batch it collates.
     kl_size = batch_size if vision else kl_batch_size
