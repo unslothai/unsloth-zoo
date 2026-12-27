@@ -357,8 +357,6 @@ def test_accounting_ignores_modules_to_save_without_an_adapter(monkeypatch):
 
 
 def test_accounting_reports_a_prefix_one_component_short(monkeypatch):
-    """A nested rename the mapping lacks (`vision_tower.` stored as `vision_tower.vision_model.`) refuses even with the
-    language tower placed; it used to write the base vision tower silently."""
     monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping", lambda name: {
         r"^language_model": "model.language_model",
         r"^vision_tower": "model.vision_tower",
@@ -382,9 +380,7 @@ def test_accounting_reports_a_prefix_one_component_short(monkeypatch):
 
 
 def _tiny_vlm_in_hub_layout(family, base_dir):
-    """Tiny Gemma 3 / LLaVA / LFM2-VL saved like their Hub checkpoints (unsloth/gemma-3-4b-it, llava-hf/llava-1.5-7b-hf,
-    LiquidAI/LFM2.5-VL-1.6B): the vision tower under `[model.]vision_tower.vision_model.`, which Transformers 5.6+ loads
-    as `model.vision_tower.`. Only 5.6+ `save_pretrained` writes the flat layout; older releases already write this one."""
+    """Saves a tiny VLM with Hub-style keys (`[model.]vision_tower.vision_model.`), which Transformers 5.6+ no longer writes."""
     import transformers as T
     from safetensors.torch import load_file, save_file
 
@@ -398,7 +394,7 @@ def _tiny_vlm_in_hub_layout(family, base_dir):
     elif family == "llava":
         config = T.LlavaConfig(text_config = T.LlamaConfig(**text), vision_config = T.CLIPVisionConfig(**vision))
     else:
-        # The composite keeps its own `model.` prefix on disk, with no top-level rename to hang a nested one on.
+        # LFM2-VL has no top-level rename to hang the nested one on, so its flat prefix keeps `model.`.
         flat = "model.vision_tower."
         config = T.AutoConfig.for_model("lfm2_vl")
         for key, value in dict(hidden_size = 32, intermediate_size = 64, block_ff_dim = 64, num_hidden_layers = 2,
@@ -420,7 +416,6 @@ def _tiny_vlm_in_hub_layout(family, base_dir):
             (hub + key[len(flat):] if key.startswith(flat) and not key.startswith(hub) else key)
             : tensor for key, tensor in load_file(path).items()
         }, path, metadata = {"format": "pt"})
-    # Transformers loads it back to the same weights, so this is a layout it accepts.
     reloaded = T.AutoModelForImageTextToText.from_pretrained(base_dir).state_dict()
     assert all(torch.equal(reloaded[key], value) for key, value in model.state_dict().items())
     model.config._name_or_path = base_dir
@@ -429,12 +424,9 @@ def _tiny_vlm_in_hub_layout(family, base_dir):
 
 @pytest.mark.parametrize("family", ["gemma3", "llava", "lfm2_vl"])
 def test_vision_tower_lora_merges_from_a_hub_layout_checkpoint(tmp_path, family):
-    """`vision_model.` is renamed on the Siglip / CLIP sub-model, not the composite class: the export kept the base
-    vision tower and printed that the merge was complete."""
     import transformers as T
     from peft import LoraConfig, get_peft_model
 
-    # Transformers 4 saves model_type `lfm2-vl`, which its own AutoConfig cannot load back.
     if family == "lfm2_vl" and int(T.__version__.split(".")[0]) < 5:
         pytest.skip(reason = "Transformers 4 lacks LFM2-VL or cannot reload its saved model type")
     H.set_offline_cpu_env()

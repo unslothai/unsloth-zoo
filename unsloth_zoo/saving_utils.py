@@ -7915,7 +7915,7 @@ def _add_submodel_renames(mapping, model):
     try:
         from transformers import PreTrainedModel
         from transformers.conversion_mapping import get_checkpoint_conversion_mapping
-    except ImportError:     # Transformers 4 keeps `vision_model` in the module path.
+    except ImportError:
         return
     for name, module in model.named_modules():
         if not name or not isinstance(module, PreTrainedModel): continue
@@ -8580,9 +8580,7 @@ pass
 
 
 def _prefix_insertion_candidates(disk_module_shapes, unbacked):
-    """`{key : [(candidate, lora_prefix, disk_prefix)]}`, each candidate an export module that is `key` plus one
-    prefix component: a nested sub-model rename (`vision_tower.` stored as `vision_tower.vision_model.`). Never the
-    first component, which anchors the namespace, nor the last two, which identify the layer."""
+    """Disk modules that are an unbacked key plus one nested prefix component, never at the first or last two components."""
     candidates = defaultdict(list)
     for module in disk_module_shapes:
         parts = module.split(".")
