@@ -70,11 +70,22 @@ def _default_auto_rows(device) -> int:
     return _default_auto_rows_for(index)
 
 
+@torch.compiler.assume_constant_result
+def _sm75_default(index):
+    from .moe_grouped_sm75 import sm75_on
+    try:
+        return sm75_on(index)
+    except Exception:
+        return False
+
+
 def nf4_fused_mode(device = None) -> str:
-    """'0' off, '1' sm80+ CUDA, 'auto' sm80+ CUDA up to a rows-per-expert cap, 'force' any CUDA device."""
+    """'0' off, 'sm75' implicit Turing, '1' sm80+ CUDA, 'auto' sm80+ CUDA up to a rows-per-expert cap, 'force' any CUDA device."""
     raw = os.environ.get("UNSLOTH_MOE_NF4_FUSED")
     if raw is None:
         # An explicitly enabled dequant-path policy owns that path (expert cache stacks are admitted from it).
+        if getattr(device, "type", None) == "cuda" and _sm75_default(device.index):
+            return "0" if _dequant_policy_explicit() else "sm75"
         return "auto" if _default_auto_rows(device) and not _dequant_policy_explicit() else "0"
     mode = raw.strip().lower()
     if mode in ("1", "true", "on", "yes"):
@@ -307,6 +318,21 @@ def _launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer,
     if M == 0:
         return out if addend is None else addend.to(a.dtype).clone()
     E = ends.shape[0]
+    if addend is None and os.environ.get("UNSLOTH_MOE_NF4_FUSED") is None and _sm75_default(a.device.index):
+        from .moe_grouped_sm75 import sm75_nf4_mm
+        try:
+            if (blocksize == 64 and nested and blocksize2 == 256
+                and sm75_nf4_mm(a, packed, out, ends, s_i == 1, w_dtype == torch.bfloat16,
+                                absmax, code2, absmax2, offset, code)):
+                NF4_FUSED_STATS["launches"] += 1
+                return out
+        except _passthrough_errors():
+            raise
+        except Exception as exc:
+            FAILED_SHAPES[(inner, outer, s_i, s_j)] = str(exc)[:800]
+            logger.warning(f"Unsloth: sm75 NF4 failed, using decoded weights: {exc}")
+        return _dequant_grouped_mm(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer,
+                                   s_i, s_j, blocksize, blocksize2, nested, w_dtype)
     if s_j == 1 and outer % 2 == 0:
         pair = 1
     elif s_i == 1 and inner % 2 == 0:
@@ -685,6 +711,8 @@ def _unwrap(param):
 def _device_ok(device, mode) -> bool:
     if device.type != "cuda" or is_rocm_torch(torch):
         return False
+    if mode == "sm75":
+        return _sm75_default(device.index)
     if mode == "force":
         return True
     return torch.cuda.get_device_capability(device)[0] >= 8
@@ -790,6 +818,17 @@ def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = None, kee
         or inputs.device != spec["packed"].device
     ):
         return None
+    if mode == "sm75":
+        # Only take frozen, nested NF4 stacks. Larger batches reuse the dense decode.
+        from .moe_grouped_sm75 import NF4_ROWS_PER_EXPERT
+        K, N, E = spec["K"], spec["N"], spec["num_experts"]
+        if (
+            addend is not None or inputs.dtype != torch.float16 or offsets.ndim != 1
+            or not 64 <= E <= 1024 or not E < inputs.shape[0] <= NF4_ROWS_PER_EXPERT * E
+            or K % 64 or N % 64 or min(K, N) < 64 or max(K, N) > 8192
+            or not spec["nested"] or spec["blocksize"] != 64 or spec["blocksize2"] != 256
+        ):
+            return None
     if FAILED_SHAPES:
         K, N = spec["K"], spec["N"]
         s_k, s_n = _strides(spec["kn_layout"], K, N)
