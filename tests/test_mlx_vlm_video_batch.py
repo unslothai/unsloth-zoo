@@ -485,10 +485,11 @@ def test_video_accepted_for_qwen_vl_stamp():
 
 @pytest.mark.parametrize("model_type", [None, "lfm3_vl", "qwen2_5_vl"])
 def test_mixed_image_and_video_batch_is_refused_for_single_stream_embedders(model_type, monkeypatch):
-    import unsloth_zoo.mlx.compile as mc
+    import sys
+    from types import SimpleNamespace
 
-    # An uninstalled Qwen replacement (patch_mode="unpatched") leaves upstream's one-stream embedder.
-    monkeypatch.setattr(mc, "_MIXED_MEDIA_EMBEDDERS", set())
+    model = SimpleNamespace(get_input_embeddings=lambda: None)
+    monkeypatch.setitem(sys.modules, f"mlx_vlm.models.{model_type}", SimpleNamespace(Model=model))
     processor = _FakeVideoProcessor()
     processor._unsloth_model_type = model_type
     with pytest.raises(ValueError, match = "cannot mix images and videos"):
@@ -498,7 +499,9 @@ def test_mixed_image_and_video_batch_is_refused_for_single_stream_embedders(mode
         )
 
 
-@pytest.mark.parametrize("model_type", ["qwen2_5_vl", "qwen3_5", "qwen4", "prism_hadamard_qwen35", "qwen3_omni_moe", "gemma4"])
+@pytest.mark.parametrize("model_type", [
+    "qwen2_5_vl", "qwen3_5", "qwen3_vl_moe", "qwen4", "prism_hadamard_qwen35", "qwen3_omni_moe", "gemma4",
+])
 def test_mixed_image_and_video_batch_reaches_two_stream_embedders(model_type):
     import unsloth_zoo.mlx.compile as mc
 
