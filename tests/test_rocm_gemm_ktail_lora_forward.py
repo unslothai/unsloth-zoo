@@ -120,7 +120,7 @@ def test_padded_matches_fp64_oracle(force):
         assert _rel(got, w) < 1e-5
 
 
-@pytest.mark.parametrize("K", [1, 63, 64, 65, 78, 200])
+@pytest.mark.parametrize("K", [1, 63, 64, 65, 128, 200])
 def test_tokens_mm(K):
     g = torch.Generator().manual_seed(K)
     a = torch.randn(K, 16, generator = g).t()
@@ -267,16 +267,16 @@ def test_result_gradient_kept_exact_under_autocast():
 
 
 def _ends_before(boundary, rows, cols, transposed = False):
-    block = torch.zeros(rows * cols + 1024, dtype = torch.bfloat16)
-    first = (-(block.data_ptr() + 2 * rows * cols) - boundary) % 512 // 2
+    block = torch.zeros(rows * cols + 4096, dtype = torch.bfloat16)
+    first = (-(block.data_ptr() + 2 * rows * cols) - boundary) % 4096 // 2
     x = block[first : first + rows * cols]
     x = x.view(cols, rows).t() if transposed else x.view(rows, cols)
-    assert -(x.data_ptr() + 2 * rows * cols) % 512 == boundary % 512
+    assert -(x.data_ptr() + 2 * rows * cols) % 4096 == boundary % 4096
     return x
 
 
 @pytest.mark.parametrize("transposed", [False, True])
-@pytest.mark.parametrize("behind, copied", [(0, True), (2, True), (126, True), (128, False), (256, False), (510, False)])
+@pytest.mark.parametrize("behind, copied", [(0, True), (2, True), (1022, True), (1024, False), (2048, False), (4094, False)])
 def test_only_an_input_at_the_end_of_its_memory_is_copied(monkeypatch, behind, copied, transposed):
     monkeypatch.setattr(kt, "KTAIL_FORCE", False)
     x = _ends_before(behind, 8, 13, transposed)
@@ -284,7 +284,7 @@ def test_only_an_input_at_the_end_of_its_memory_is_copied(monkeypatch, behind, c
     assert (y is not x) is copied and torch.equal(x, y)
     if copied:
         assert y.untyped_storage().nbytes() - y.nbytes == kt._SPARE
-    wide = _ends_before(behind, 3, 64)
+    wide = _ends_before(behind, 3, 512)
     assert kt._with_spare(wide) is wide
 
 
@@ -293,7 +293,7 @@ def test_only_an_input_at_the_end_of_its_memory_is_copied(monkeypatch, behind, c
 @pytest.mark.parametrize("transposed", [False, True])
 def test_a_layout_that_pytorch_clones_is_copied(monkeypatch, name, copied, transposed):
     monkeypatch.setattr(kt, "KTAIL_FORCE", False)
-    block = _ends_before(256, 1, 77 * 40)[0]
+    block = _ends_before(2048, 1, 77 * 40)[0]
     x = {
         "expand_rows": lambda: block[-12:].view(1, 12).expand(77, 12),
         "expand_cols": lambda: block[-77:].view(77, 1).expand(77, 12),
@@ -314,13 +314,13 @@ def test_a_layout_that_pytorch_clones_is_copied(monkeypatch, name, copied, trans
 def test_a_chain_of_layers_copies_only_at_the_end_of_memory(monkeypatch, compiled, checkpointed):
     from torch.utils.checkpoint import checkpoint
     monkeypatch.setattr(kt, "KTAIL_FORCE", False)
-    layers, tokens, wide, rank = 8, 77, 128, 12
+    layers, tokens, wide, rank = 8, 77, 512, 12
     seen, real = [], kt._with_spare
 
     def spy(x):
         y = real(x)
         if type(x) is torch.Tensor:
-            seen.append((min(x.shape[0] * x.shape[1] // tokens, wide), -(x.data_ptr() + x.nbytes) % 512, y is x))
+            seen.append((min(x.shape[0] * x.shape[1] // tokens, wide), -(x.data_ptr() + x.nbytes) % 4096, y is x))
         return y
 
     monkeypatch.setattr(kt, "_with_spare", spy)
@@ -353,7 +353,7 @@ def test_a_chain_of_layers_copies_only_at_the_end_of_memory(monkeypatch, compile
         torch.testing.assert_close(ours, plain, rtol = 1e-4, atol = 1e-5)
 
 
-@pytest.mark.parametrize("tokens, looks", [(64, 0), (128, 0), (63, 2), (77, 2)])
+@pytest.mark.parametrize("tokens, looks", [(64, 2), (128, 0), (63, 2), (77, 2), (256, 0)])
 def test_one_product_for_any_token_count(monkeypatch, tokens, looks):
     seen, real = [], kt._with_spare
     monkeypatch.setattr(kt, "_with_spare", lambda x: seen.append(1) or real(x))
@@ -369,21 +369,26 @@ import torch
 from unsloth_zoo import rocm_gemm_ktail as kt
 
 def at_end(rows, cols):
-    block = torch.empty(10 << 20, dtype = torch.bfloat16, device = "cuda")
-    KEEP.append(block)
+    # A block of its own, and the block behind it given back below: nothing is mapped there.
+    block = torch.empty(max(10, -(-rows * cols >> 20)) << 20, dtype = torch.bfloat16, device = "cuda")
+    KEEP.extend([block, torch.empty(11 << 20, dtype = torch.bfloat16, device = "cuda")])
     return block[block.numel() - rows * cols:].view(rows, cols).normal_()
 
 KEEP = []
-for wide in (4096, 5760):
-    for rank in (8, 12, 16, 96):
-        for tokens in (377, 1001):
-            KEEP.clear()
-            g, x = at_end(tokens, rank), at_end(tokens, wide)
-            want = g.double().t() @ x.double()
-            for fn in (kt.tokens_mm, torch.compile(kt.tokens_mm)):
-                got = fn(g.t(), x)
-                torch.cuda.synchronize()
-                assert (got.double() - want).norm() < 0.01 * want.norm()
+SHAPES = [(wide, rank, tokens) for wide in (4096, 5760) for rank in (8, 12, 16, 96) for tokens in (377, 1001)]
+# Wider tiles, widths and token counts that are odd multiples of 64 (these hang instead of a fault).
+SHAPES += [(2816, 2596, 1285), (3982, 96, 43), (7744, 1984, 6), (7232, 3392, 817), (81, 29, 2240), (90, 38, 1472), (5760, 53, 5809), (6016, 40, 5501)]
+for wide, rank, tokens in SHAPES:
+    for fn in (kt.tokens_mm, torch.compile(kt.tokens_mm), lambda a, b: sum(p @ q for p, q in kt.token_parts(a, b))):
+        KEEP.clear()
+        torch.cuda.empty_cache()
+        g, x = at_end(tokens, rank), at_end(tokens, wide)
+        want = g.float().t() @ x.float()
+        del KEEP[1::2]
+        torch.cuda.empty_cache()
+        got = fn(g.t(), x)
+        torch.cuda.synchronize()
+        assert (got.float() - want).norm() < 0.01 * want.norm()
 print("no fault")
 """
 

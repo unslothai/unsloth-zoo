@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""ROCm before 10.1 on gfx12: a 16-bit product summed over the tokens reads up to 126 bytes past an input (unsloth#22051)."""
+"""ROCm before 10.1 on gfx12: a 16-bit product summed over the tokens reads past the end of an input (unsloth#22051)."""
 
 __all__ = ["KTAIL_DEVICES", "ktail_pad", "lora_ktail_forward", "spare_rows", "token_parts", "tokens_addmm_", "tokens_mm"]
 
@@ -11,7 +11,9 @@ import torch
 
 from unsloth_zoo.rocm_build import is_rocm_torch, rocm_version
 
-_KTAIL = 64
+# Stays inside: a multiple of 128 tokens, or an input whose width is a multiple of 512.
+_KTAIL = 128
+_WIDTH = 512
 _MODE = os.environ.get("UNSLOTH_ROCM_GEMM_KTAIL_PAD", "auto").strip().lower()
 KTAIL_FORCE = _MODE in ("1", "true", "yes", "on")
 KTAIL_OFF = _MODE in ("0", "false", "no", "off")
@@ -56,9 +58,9 @@ def ktail_pad(x):
     return bool(KTAIL_DEVICES) and x.is_cuda and x.device.index in KTAIL_DEVICES
 
 
-# The kernel reads up to 126 bytes past an input; PyTorch rounds allocations to 512, so memory up to there is ours.
-_SPARE = 128
-_ROUND = 512
+# A kernel reads on to the end of its tile, at most 512 values in AMD's library. The rest of a 4 KB page is always mapped.
+_SPARE = 1024
+_PAGE = 4096
 
 
 def _with_spare(x):
@@ -66,12 +68,12 @@ def _with_spare(x):
     down, along = x.stride()
     fast = cols if along == 1 else rows
     if not KTAIL_FORCE:
-        if x.numel() == 0 or fast % _KTAIL == 0:
+        if x.numel() == 0 or fast % _WIDTH == 0:
             return x
         # PyTorch clones other layouts (expanded, strided), and such a clone has no spare memory.
         as_is = down >= cols if along == 1 else down == 1 and along >= rows
         last = x.data_ptr() + ((rows - 1) * down + (cols - 1) * along + 1) * x.element_size()
-        if as_is and -last % _ROUND >= _SPARE:
+        if as_is and -last % _PAGE >= _SPARE:
             return x
     room = x.new_empty(rows * cols + _SPARE // x.element_size())[: rows * cols]
     return (room.view(rows, cols) if along == 1 else room.view(cols, rows).t()).copy_(x)
@@ -134,21 +136,22 @@ def tokens_mm(a, b, alpha = 1.0):
 
 
 def spare_rows(x):
-    if not ktail_pad(x) or x.shape[-1] % _KTAIL == 0:
+    if not ktail_pad(x) or x.shape[-1] % _WIDTH == 0:
         return x
     if torch.compiler.is_compiling() or type(x) not in (torch.Tensor, torch.nn.Parameter):
-        return torch.cat((x, x.new_zeros((_KTAIL, x.shape[-1]))))[: x.shape[0]]
+        rows = max(_KTAIL, -(-_SPARE // (x.shape[-1] * x.element_size())))
+        return torch.cat((x, x.new_zeros((rows, x.shape[-1]))))[: x.shape[0]]
     return _with_spare(x)
 
 
 def token_parts(a, b):
-    """Pairs whose products sum to a @ b: one, or on ROCm gfx12 the full 64s of tokens and a zero-padded rest."""
+    """Pairs whose products sum to a @ b: one, or on ROCm gfx12 the full 128s of tokens and a zero-padded rest."""
     # Device first: elsewhere a traced backward must not guard (recompile) on the token count.
     if not ktail_pad(a):
         return ((a, b),)
     K = a.shape[1]
     rest = K % _KTAIL
-    if not rest or not (a.shape[0] % _KTAIL or b.shape[1] % _KTAIL):
+    if not rest or not (a.shape[0] % _WIDTH or b.shape[1] % _WIDTH):
         return ((a, b),)
     tail_a, tail_b = a.new_zeros((a.shape[0], _KTAIL)), b.new_zeros((_KTAIL, b.shape[1]))
     tail_a[:, :rest], tail_b[:rest] = a[:, K - rest:], b[K - rest:]

@@ -36,7 +36,7 @@ def padded(request, monkeypatch):
     return request.param
 
 
-WIDTHS = [(24, 20), (128, 20), (24, 128), (128, 64)]
+WIDTHS = [(24, 20), (512, 20), (24, 512), (512, 256), (512, 1024)]
 
 
 def _case(wide_in, wide_out, dtype = torch.float32):
@@ -53,7 +53,7 @@ def _check(behind, padded, widths, products, dw, want):
     assert len(behind) == products
     for side, wide in enumerate(widths):
         least = min(rows[side] for rows in behind)
-        assert least >= kt._SPARE if padded and wide % 64 else least == 0, (side, wide)
+        assert least >= kt._SPARE if padded and wide % 512 else least == 0, (side, wide)
     torch.testing.assert_close(dw.double(), want, rtol = 1e-5, atol = 1e-5)
 
 
@@ -88,7 +88,7 @@ def test_torch_grouped_mm_gets_spare_rows(padded, widths, monkeypatch):
     mu._grouped_mm_fp16_wgrad_eager(x, grad, offsets)
     for t, wide in zip(given[0], widths):
         behind = t.untyped_storage().nbytes() - t.nbytes
-        assert behind == (kt._SPARE if padded and wide % 64 else 0)
+        assert behind == (kt._SPARE if padded and wide % 512 else 0)
 
 
 class _GroupedOperands(TorchDispatchMode):
