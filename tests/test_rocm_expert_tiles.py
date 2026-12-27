@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+
+"""Radeon RX 9000 cards take a measured tile per packed expert format; every other card keeps its rule."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from unsloth_zoo import mxfp4_gemm as MX
+from unsloth_zoo import rocm_expert_tiles as RT
+from unsloth_zoo.gguf_kernels import ops
+from unsloth_zoo.gguf_kernels.formats import GGML_BLOCK, GGML_TYPE_NAMES, GGMLType as T
+from unsloth_zoo.gguf_kernels.testing import random_packed
+
+GPU = torch.device("cuda", 0)
+FORWARD, BACKWARD = True, False
+BLOCK = {name: GGML_BLOCK[t][0] for t, name in GGML_TYPE_NAMES.items() if t in GGML_BLOCK}
+ROWS = (4, 16, 24, 48, 96, 500)
+
+
+@pytest.fixture
+def card(monkeypatch):
+    def use(arch, rocm = True):
+        for module in (RT, ops, MX):
+            monkeypatch.setattr(module, "is_rocm_torch", lambda *a: rocm)
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(gcnArchName = arch))
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (12, 0))
+        monkeypatch.setattr(RT, "_CARD", {})
+        monkeypatch.setattr(ops, "_GROUPED_TILE_FAILED", set())
+        monkeypatch.setattr(ops, "_TILES_ON", False)
+    return use
+
+
+@pytest.mark.parametrize("arch", ["gfx1201", "gfx1200", "gfx1201:xnack-"])
+def test_measured_cards_have_tiles(card, arch):
+    card(arch)
+    for trans_b in (FORWARD, BACKWARD):
+        for rows in ROWS:
+            assert ops._grouped_tile(GPU, T.MXFP4, rows, trans_b) is not None
+            assert ops._grouped_tile(GPU, T.Q4_K, rows, trans_b) is not None
+            assert MX._rocm_config(GPU, "mxfp4", rows * 8, 8, trans_b) is not None
+
+
+@pytest.mark.parametrize("arch,rocm", [("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
+def test_other_cards_keep_the_general_rule(card, arch, rocm):
+    card(arch, rocm)
+    for trans_b in (FORWARD, BACKWARD):
+        for rows in ROWS:
+            assert all(ops._grouped_tile(GPU, t, rows, trans_b) is None for t in GGML_BLOCK)
+            assert all(MX._rocm_config(GPU, fmt, rows * 8, 8, trans_b) is None for fmt in ("mxfp4", "nvfp4", "mxfp8"))
+
+
+@pytest.mark.parametrize("name,gguf_only", [("UNSLOTH_ROCM_EXPERT_TILES", False), ("UNSLOTH_GGUF_GROUPED_TILES", True)])
+def test_switch_brings_the_general_rule_back(card, monkeypatch, name, gguf_only):
+    monkeypatch.setenv(name, "0")
+    card("gfx1201")
+    assert ops._grouped_tile(GPU, T.MXFP4, 48, FORWARD) is None
+    assert (MX._rocm_config(GPU, "mxfp4", 400, 8, FORWARD) is None) is not gguf_only
+
+
+def test_table_is_well_formed():
+    for (fmt, _), entries in RT._TILES.items():
+        seen = {}
+        for over, most, (rows, packed_rows, values, warps, unpacker), *types in entries:
+            assert 0 <= over < most
+            assert rows in (16, 32, 64, 128, 256) and packed_rows in (16, 32, 64, 128) and warps in (4, 8) and unpacker in (0, 1, 2)
+            assert (fmt == "gguf") == bool(types)
+            assert fmt == "gguf" or packed_rows % 32 == 0 and values % 32 == 0
+            for t in types[0] if types else (fmt,):
+                assert fmt != "gguf" or values % BLOCK[t] == 0
+                assert all(most <= a or over >= b for a, b in seen.setdefault(t, [])), (fmt, t, "two tiles for the same rows")
+                seen[t].append((over, most))
+
+
+class _Kernel:
+    def __init__(self, fits):
+        self.fits, self.calls = fits, []
+
+    def __getitem__(self, grid):
+        def launch(*args, **config):
+            self.calls.append(config)
+            if config["BLOCK_M"] > self.fits:
+                raise type("OutOfResources", (RuntimeError,), {})("out of resource: shared memory")
+        return launch
+
+
+def _gguf_launch(monkeypatch, ggml_type, rows, trans_b, fits = 999):
+    kernel = _Kernel(fits)
+    monkeypatch.setattr(ops, "_tk", SimpleNamespace(mm_kernel = kernel))
+    monkeypatch.setattr(ops, "_table", lambda device: None)
+    monkeypatch.setattr(ops, "_MM_BLOCK_M_CAP", {})
+    E, N, K = 4, 64, 256
+    packed = random_packed(ggml_type, E * N, K, seed = 0, special = False)
+    x = torch.zeros(E * rows, K if trans_b else N, dtype = torch.float16)
+    out = torch.empty(E * rows, N if trans_b else K, dtype = torch.float16)
+    ops._mm_launch(x, packed, ggml_type, out, None, torch.full((E,), rows, dtype = torch.int32),
+                   E * rows, out.shape[1], x.shape[1], E, N, trans_b, True)
+    return kernel.calls
+
+
+@pytest.mark.parametrize("trans_b", [FORWARD, BACKWARD])
+@pytest.mark.parametrize("ggml_type", [T.Q4_K, T.Q5_K, T.MXFP4, T.IQ2_XXS])
+def test_launch_takes_the_tile_and_its_unpacker(card, monkeypatch, ggml_type, trans_b):
+    card("gfx1201")
+    rows, packed_rows, values, warps, unpacker = ops._grouped_tile(GPU, ggml_type, 48, trans_b)
+    call, = _gguf_launch(monkeypatch, ggml_type, 48, trans_b)
+    sides = ("BLOCK_N", "BLOCK_K") if trans_b else ("BLOCK_K", "BLOCK_N")
+    assert (call["BLOCK_M"], call[sides[0]], call[sides[1]], call["num_warps"]) == (rows, packed_rows, values, warps)
+    pairs = ggml_type in (T.Q4_K, T.Q5_K)
+    assert call["PAIR_Q4_K"] is (pairs and bool(unpacker))
+    assert call["IQ_GROUPS"] == (0 if pairs else unpacker)
+
+
+def test_tile_that_does_not_fit_gives_the_general_rule(card, monkeypatch):
+    card("gfx1201")
+    rows = ops._grouped_tile(GPU, T.MXFP4, 24, FORWARD)[0]
+    calls = _gguf_launch(monkeypatch, T.MXFP4, 24, FORWARD, fits = rows - 1)
+    assert len(calls) > 1 and calls[-1]["BLOCK_M"] < rows and calls[-1]["IQ_GROUPS"] == 0
+
+
+@pytest.mark.parametrize("trans_b", [FORWARD, BACKWARD])
+def test_mxfp4_config_puts_the_packed_side_right(card, trans_b):
+    card("gfx1201")
+    rows, packed_rows, values, warps, split = RT.rocm_expert_tile(0, "mxfp4", 48, trans_b)
+    config = MX._rocm_config(GPU, "mxfp4", 48 * 8, 8, trans_b)
+    assert config == (rows, *((packed_rows, values) if trans_b else (values, packed_rows)), warps, 3, bool(split))

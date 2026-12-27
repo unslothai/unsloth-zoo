@@ -11,8 +11,9 @@ from typing import List, Optional
 import torch
 
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.rocm_expert_tiles import rocm_expert_tile
 
-from .formats import GGML_BLOCK, GGMLType as T, TABLE_OFFSETS, ggml_packed_bytes, ggml_row_bytes, ggml_type_id, table_values
+from .formats import GGML_BLOCK, GGML_TYPE_NAMES, GGMLType as T, TABLE_OFFSETS, ggml_packed_bytes, ggml_row_bytes, ggml_type_id, table_values
 from .reference import dequantize_reference
 from unsloth_zoo.triton_fast_launch import launch as _fast_launch
 
@@ -581,7 +582,11 @@ _GROUPED_TILE_FAILED = set()  # (device, type, direction) whose tile does not fi
 def _grouped_tile(device, ggml_type, rows_per_expert, trans_b):
     """The fastest tile measured on this card for these rows per expert, or None: the general rule."""
     index = device.index or 0
-    if not _TILES_ON or is_rocm_torch() or (index, ggml_type, trans_b) in _GROUPED_TILE_FAILED:
+    if (index, ggml_type, trans_b) in _GROUPED_TILE_FAILED:
+        return None
+    if is_rocm_torch():
+        return rocm_expert_tile(index, "gguf", rows_per_expert, trans_b, GGML_TYPE_NAMES[ggml_type]) if _env_on("UNSLOTH_GGUF_GROUPED_TILES") else None
+    if not _TILES_ON:
         return None
     for over, most, tile, types in _GROUPED_TILES.get((*torch.cuda.get_device_capability(index), trans_b), ()):
         if over < rows_per_expert <= most and ggml_type in types:
@@ -705,7 +710,9 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
     if tile is not None:
         _, packed_rows, values, warps, unpacker = tile
         stages = 3 if qk <= 64 else 2
-        if unpacker is not None and (_IQ_GROUPS or ggml_type == T.MXFP4):
+        if ggml_type in _PAIR_ARCHS:
+            pair_q4_k = pair_q4_k or bool(unpacker)
+        elif unpacker is not None and (_IQ_GROUPS or ggml_type == T.MXFP4 or is_rocm_torch()):
             iq_groups = unpacker
             if ggml_type == T.MXFP4 and _MXFP4_WORDS and _reads_words(packed, BLOCK_M):
                 iq_groups += 2  # the same decoder, but five aligned words instead of 17 bytes

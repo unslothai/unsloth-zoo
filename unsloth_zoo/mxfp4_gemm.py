@@ -8,6 +8,7 @@ import os
 import torch
 from unsloth_zoo.fake_tensors import dispatch_modes_active
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.rocm_expert_tiles import rocm_expert_tile
 from .triton_specialize import jit_any_alignment as _jit_any_alignment
 
 __all__ = [
@@ -660,6 +661,15 @@ def _launch_gemv(x, blocks, scales, counts, out, launcher, addend = None):
     return out
 
 
+def _rocm_config(device, fmt, M, E, transpose_b):
+    """The measured tile of a Radeon RX 9000 as (BLOCK_M, BLOCK_N, BLOCK_K, warps, stages, split), else None."""
+    tile = rocm_expert_tile(device.index or 0, fmt, M / max(E, 1), transpose_b)
+    if tile is None:
+        return None
+    rows, packed_rows, values, warps, split = tile
+    return (rows, *((packed_rows, values) if transpose_b else (values, packed_rows)), warps, 3, bool(split))
+
+
 def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias = None, addend = None):
     E, R, G, _ = blocks.shape
     M, K = x.shape
@@ -667,6 +677,8 @@ def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias 
     grouped = counts is not None
     if config is None and grouped and bias is None and _gemv_rows(M, E, transpose_b):
         return _launch_gemv(x, blocks, scales, counts, out, launcher, addend)
+    if config is None and grouped:
+        config = _rocm_config(x.device, "mxfp4", M, E, transpose_b)
     if config is None:
         asm, big = _asm_ok(x.device), _big_tiles(x.device)
         config = (
@@ -1180,7 +1192,7 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
         parts = g.shape[1]
     else:
         g, parts = x, 1
-    BM, BN, BK, warps, stages = config or _pick_packed_config(M, E, transpose_b)
+    BM, BN, BK, warps, stages = (config or _rocm_config(x.device, fmt, M, E, transpose_b) or _pick_packed_config(M, E, transpose_b))[:5]
     grid = (-(-M // BM) + min(E, M), -(-N // BN))
     half = f == 0 and _half_decode_pays(x.device, transpose_b, BM, NR, KC)
     with torch.cuda.device(x.device):
