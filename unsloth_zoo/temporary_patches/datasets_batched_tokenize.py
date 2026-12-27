@@ -174,7 +174,7 @@ def patch_datasets_map_batched_tokenize():
         from datasets import Dataset
     except Exception:
         return
-    from ..dataset_num_proc import workers_that_pay
+    from unsloth_zoo.dataset_num_proc import workers_that_pay
     original = Dataset.map
     if getattr(original, "_unsloth_batched_tokenize", False):
         return
