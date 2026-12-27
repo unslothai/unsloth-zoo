@@ -155,6 +155,8 @@ def test_gate_off_on_cuda_and_cpu(monkeypatch):
     monkeypatch.setattr(kt, "KTAIL_FORCE", False)
     monkeypatch.setattr(kt, "KTAIL_OFF", False)
     monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.version, "__version__", "2.11.0+cu130")
+    monkeypatch.setattr(torch, "__version__", "2.11.0+cu130")
     assert kt._gfx12_device_indices() == frozenset()
     assert not kt.ktail_pad(torch.zeros(1))
 
