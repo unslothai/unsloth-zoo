@@ -61,6 +61,23 @@ def test_a_ref_that_already_holds_the_commit_is_enough(share, tmp_path):
     assert not left_over.exists(), "the hub would list it as a branch of its own"
 
 
+def test_a_left_over_that_is_in_use_does_not_end_the_retries(share, tmp_path, monkeypatch):
+    left_over = tmp_path / "refs" / "main.12345678.tmp"
+    calls = []
+
+    def write(folder, revision, commit):
+        calls.append(revision)
+        if len(calls) < 3:
+            raise _refused(left_over)
+
+    def unlink(self, missing_ok = False):
+        raise _refused(self)
+
+    monkeypatch.setattr(xf.Path, "unlink", unlink)
+    share(write)(str(tmp_path), "main", COMMIT)
+    assert calls == ["main"] * 3
+
+
 @pytest.mark.parametrize("other", [None, "b" * 40], ids = ["no ref", "an older commit"])
 def test_a_folder_that_cannot_be_written_ends_with_its_error(share, tmp_path, other):
     if other:

@@ -143,6 +143,38 @@ def test_windows_growth_of_a_sibling_hides_nothing_while_ours_is_named(monkeypat
     assert ask() == {"mine.incomplete"}
 
 
+def test_windows_lock_waiter_survives_a_sibling_that_grows_and_then_buffers(monkeypatch, tmp_path):
+    blobs, _ = _partials(monkeypatch, tmp_path, {"sibling": {99}})
+    monkeypatch.setattr(xf, "_started_by", lambda pid, ancestor: False)
+    monkeypatch.setattr(xf, "_child_rss", lambda pid: 100 * 1024 * 1024)
+    stalls = []
+    stop = xf.start_watchdog(
+        repo_ids = ["ztest/win"], cache_dir = str(tmp_path), on_stall = stalls.append, interval = 0.05,
+        stall_timeout = 5.0, connect_timeout = 0.4, watch_new_partials_only = True, child_pid = os.getpid(),
+    )
+    try:
+        for _ in range(5):
+            with open(blobs / "sibling.incomplete", "ab") as out:
+                out.write(b"\1" * 4096)
+            time.sleep(0.08)
+        time.sleep(1.5)
+        assert stalls == []
+    finally:
+        stop.set()
+
+
+@pytest.mark.parametrize("users, kept", [({99}, True), (set(), False)], ids = ["reopened by a sibling", "free"])
+def test_windows_purge_asks_again_before_it_removes_a_reopened_partial(monkeypatch, tmp_path, users, kept):
+    blobs, _ = _partials(monkeypatch, tmp_path, {"a": users})
+    monkeypatch.setattr(xf, "_cache_is_private_to_this_user", lambda *a, **k: True)
+    monkeypatch.setattr(xf, "_process_walk_sees_every_writer", lambda *a: True)
+    xf._clear_partials(
+        "model", "ztest/win", cache_dir = str(tmp_path), owned_incomplete_blobs = {"a.incomplete"},
+        owned_names_may_be_reopened = True,
+    )
+    assert (blobs / "a.incomplete").exists() is kept
+
+
 def test_windows_accepts_a_process_that_our_child_started(monkeypatch, tmp_path):
     _, ask = _partials(monkeypatch, tmp_path, {"mine": {77}, "sibling": {99}})
     monkeypatch.setattr(xf, "_started_by", lambda pid, ancestor: (pid, ancestor) == (77, 4242))

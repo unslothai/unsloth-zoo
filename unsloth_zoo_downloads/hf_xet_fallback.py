@@ -585,6 +585,11 @@ def _clear_partials(
                                         rescanned_writers is not None
                                         and _normalized_partial_key(blob) in rescanned_writers
                                     )
+                                    or (
+                                        sys.platform == "win32"
+                                        and rescanned_writers is None
+                                        and (_windows_pids_using(str(blob)) or set()) - {os.getpid()}
+                                    )
                                 )
                             ):
                                 # Our child is dead, so a current writer is a sibling that recreated the deterministic
@@ -1363,6 +1368,8 @@ def _child_open_repo_partials(
     held: set = set()
     others: dict = {}
     grew = False
+    if memory is not None:
+        memory["not_ours"] = False
     last_sizes = None if memory is None else memory.setdefault("sizes", {})
     started = {} if memory is None else memory.setdefault("started", {})
     try:
@@ -1397,7 +1404,11 @@ def _child_open_repo_partials(
                         held.add(name)
     except Exception:
         return None
-    return None if grew and not held else held
+    if grew and not held:
+        if memory is not None:
+            memory["not_ours"] = True
+        return None
+    return held
 
 
 def get_hf_download_state(
@@ -1476,7 +1487,6 @@ def start_watchdog(
     connect_clock = (child_pid is not None) if watch_connect is None else bool(watch_connect)
     single_repo_id = repo_ids[0] if repo_ids else ""
     seen_when_measured: dict = {}
-    seen_when_peers_checked: dict = {}
 
     def _partial_bytes(ids) -> int:
         """Bytes sitting in ACTIVE ``*.incomplete`` partials, nothing else."""
@@ -1525,7 +1535,8 @@ def start_watchdog(
         # which would give a slow connect the data deadline; a partial vanishing after bytes flowed means finished
         seen_bytes = bool(state[2]) if state is not None else False
         # Sticky for did-not-resume wording; must not reset when partials momentarily empty.
-        seen_bytes_ever = seen_bytes
+        # Growth that Windows ascribes to others must not turn a lock waiter into a download that has to resume.
+        seen_bytes_ever = seen_bytes and not seen_when_measured.get("not_ours")
         peer_wait_start: Optional[float] = None
         # Hold clock after bytes, as peer_wait_start is cleared; stale partials need a ceiling.
         peer_hold_start: Optional[float] = None
@@ -1573,9 +1584,7 @@ def start_watchdog(
             Xet failure, so bound by PEER_SUPPRESSION_CEILING (mtime expires on slow peers)."""
             if watch_new_partials_only or not child_pid:
                 return False
-            owned = _child_open_repo_partials(
-                child_pid, repo_type, repo_ids, cache_dir, seen_when_peers_checked
-            )
+            owned = _child_open_incomplete_blobs(child_pid)
             if owned is None or owned:
                 # Uninspectable -> keep the disk-only verdict. Non-empty -> the partial is ours.
                 return False
@@ -1654,7 +1663,7 @@ def start_watchdog(
             # .incomplete the data deadline; last_size and last_change stay repo-wide
             seen_bytes = bool(partial_bytes)
             if seen_bytes:
-                seen_bytes_ever = True
+                seen_bytes_ever = seen_bytes_ever or not seen_when_measured.get("not_ours")
                 peer_wait_start = None      # a byte landed: we are not a lock waiter
 
             elapsed = now - last_change
@@ -2114,21 +2123,28 @@ def _share_the_ref_on_windows() -> None:
 
     def _cache_commit_hash_for_specific_revision(storage_folder, revision, commit_hash):
         ref = Path(storage_folder) / "refs" / revision
-        for pause in (*_REF_PAUSES, None):
-            try:
-                return write(storage_folder, revision, commit_hash)
-            except PermissionError as refused:
-                left_over = Path(refused.filename or "")
-                if left_over.parent == ref.parent and left_over.name.endswith(".tmp"):
-                    left_over.unlink(missing_ok = True)
+        refused_paths = set()
+        try:
+            for pause in (*_REF_PAUSES, None):
                 try:
-                    if ref.read_text() == commit_hash:
-                        return None
-                except OSError:
-                    pass
-                if pause is None:
-                    raise
-            time.sleep(pause * random.uniform(0.5, 1.5))
+                    return write(storage_folder, revision, commit_hash)
+                except PermissionError as refused:
+                    refused_paths.add(Path(refused.filename or ""))
+                    try:
+                        if ref.read_text() == commit_hash:
+                            return None
+                    except OSError:
+                        pass
+                    if pause is None:
+                        raise
+                time.sleep(pause * random.uniform(0.5, 1.5))
+        finally:
+            for path in refused_paths:
+                if path.parent == ref.parent and path.name.startswith(ref.name + ".") and path.name.endswith(".tmp"):
+                    try:
+                        path.unlink(missing_ok = True)
+                    except OSError:
+                        pass  # a virus scanner can hold it, which is also why the write was refused
 
     file_download._cache_commit_hash_for_specific_revision = _cache_commit_hash_for_specific_revision
 
