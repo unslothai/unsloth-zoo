@@ -85,7 +85,6 @@ def test_window_is_token_weighted_and_reset_at_the_boundary():
 def test_excluded_rows_do_not_switch_off_the_next_entropy_bonus():
     trainer = _trainer(target = 1.0)
     mask = torch.tensor([[1, 1], [1, 0]])
-    # An entirely excluded micro-batch must contribute neither entropy nor tokens.
     rr.grpo_adaptive_entropy_update(trainer, torch.full((2, 2), 4.0), mask, sample_weight = torch.zeros(2))
     trainer.accelerator.sync_gradients = True
     rr.grpo_adaptive_entropy_update(
