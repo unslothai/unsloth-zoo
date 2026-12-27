@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Inkling 2 CPU fake: StaticCache past sliding window after real startup in a fresh process."""
 
 import os
 import subprocess
@@ -79,11 +64,11 @@ _CHILD = textwrap.dedent("""
 """ % (SKIP, SKIP))
 
 
-# unsloth_cuda: UNSLOTH_ALLOW_CPU spoof on driverless hosts; temporary_patches run without unsloth.
+# unsloth_cuda spoofs a GPU with UNSLOTH_ALLOW_CPU on driverless hosts.
 @pytest.mark.parametrize("startup", ["unsloth_cpu", "unsloth_cuda", "temporary_patches"])
 def test_static_cache_past_window_matches_dynamic_after_startup(startup):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    # Only this checkout on PYTHONPATH: an inherited entry holding an unsloth source tree would shadow the package.
+    # An inherited PYTHONPATH entry with an unsloth source tree would shadow the package.
     env = dict(os.environ, PYTHONPATH = root)
     env.pop("UNSLOTH_ALLOW_CPU", None)
     env.pop("UNSLOTH_FORCE_CPU", None)
@@ -108,7 +93,7 @@ def _patch():
 def test_wrapped_public_builders_map_to_the_original_sliding_builder(monkeypatch):
     mapping = masking_utils.LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING
     original_causal, original_sliding = mapping["full_attention"], mapping["sliding_attention"]
-    # What Unsloth's mask patches leave behind: public names wrapped, the table holding the originals.
+    # Mimics Unsloth's mask patches: public names wrapped, the table holding the originals.
     monkeypatch.setattr(masking_utils, "create_causal_mask", lambda *args, **kwargs: original_causal(*args, **kwargs))
     monkeypatch.setattr(
         masking_utils, "create_sliding_window_causal_mask", lambda *args, **kwargs: original_sliding(*args, **kwargs),

@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Unified NVIDIA: props' carve-out total yields to a larger driver total; discrete unchanged."""
-
 from __future__ import annotations
 
 import pytest
@@ -14,7 +12,7 @@ GIB = 1024 ** 3
 
 
 class _Props:
-    """Stub with only the fields the probe reads; is_integrated is omitted when None, so a wheel that does not publish the field is still covered."""
+    """is_integrated is omitted when None, to cover wheels that do not publish it."""
 
     def __init__(self, total_memory, is_integrated = None):
         self.name = "stub"
@@ -24,7 +22,7 @@ class _Props:
 
 
 def _install(monkeypatch, props, driver_total = None, hip = None):
-    """driver_total None makes mem_get_info an assertion failure, which proves a path never pays for the primary context that call pins."""
+    """driver_total None makes mem_get_info fail, proving the path never pins the primary context."""
     torch = pytest.importorskip("torch")
     calls = []
 
@@ -52,7 +50,6 @@ class TestIntegratedDetection:
         assert integrated_device.cuda_props_are_integrated(_Props(80 * GIB, 0)) is False
 
     def test_missing_field_reads_as_not_integrated(self, monkeypatch):
-        # Absent is not True: an unknown part must keep the properties figure.
         monkeypatch.setattr(pytest.importorskip("torch").version, "hip", None, raising = False)
         assert integrated_device.cuda_props_are_integrated(_Props(80 * GIB)) is False
 
@@ -63,14 +60,13 @@ class TestIntegratedDetection:
         assert integrated_device.cuda_props_are_integrated(props) is True
 
     def test_hip_is_excluded_by_name(self, monkeypatch):
-        # Never probe AMD, flag set or not: clr left integrated field unset before ROCm 6.2.
+        # Never probe AMD: clr left the integrated field unset before ROCm 6.2.
         monkeypatch.setattr(pytest.importorskip("torch").version, "hip", "6.4.0", raising = False)
         assert integrated_device.cuda_props_are_integrated(_Props(8 * GIB, 1)) is False
 
 
 class TestTotalMemoryRule:
     def test_driver_total_larger_is_adopted(self, monkeypatch):
-        # The real N1X shape: a carve-out sized properties total, a shared-pool driver total.
         _install(monkeypatch, _Props(8128 * 1024 ** 2, 1), driver_total = 46477 * 1024 ** 2)
         assert integrated_device.cuda_total_memory(0) == 46477 * 1024 ** 2
 
@@ -79,7 +75,6 @@ class TestTotalMemoryRule:
         assert integrated_device.cuda_total_memory(0) == 45 * GIB
 
     def test_driver_total_smaller_never_shrinks(self, monkeypatch):
-        # Only ever adopt a LARGER total. A driver total below properties is discarded.
         _install(monkeypatch, _Props(45 * GIB, 1), driver_total = 8 * GIB)
         assert integrated_device.cuda_total_memory(0) == 45 * GIB
 
@@ -95,7 +90,6 @@ class TestTotalMemoryRule:
         assert integrated_device.cuda_total_memory(0) == 45 * GIB
 
     def test_mem_get_info_returning_junk_degrades_to_properties(self, monkeypatch):
-        # mem_get_info semantics have shifted across torch versions; a non-number answer must be dropped, not raised as a TypeError from the capacity probe.
         torch = pytest.importorskip("torch")
         monkeypatch.setattr(torch.version, "hip", None, raising = False)
         monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a, **k: _Props(45 * GIB, 1))
@@ -108,7 +102,6 @@ class TestTotalMemoryRule:
         assert calls == [3]
 
     def test_caller_supplied_props_are_used(self, monkeypatch):
-        # gpt_oss and flex_attention already hold props; re-reading them is wasted work.
         torch = pytest.importorskip("torch")
         monkeypatch.setattr(torch.version, "hip", None, raising = False)
 
@@ -121,15 +114,12 @@ class TestTotalMemoryRule:
 
 
 class TestDiscreteIsUntouched:
-    """Equal figures, and no driver call at all."""
 
     def test_equal_totals_are_returned_unchanged(self, monkeypatch):
-        # A discrete card: properties and driver agree, and the value must be untouched.
         _install(monkeypatch, _Props(80 * GIB, 0), driver_total = 80 * GIB)
         assert integrated_device.cuda_total_memory(0) == 80 * GIB
 
     def test_discrete_never_calls_mem_get_info(self, monkeypatch):
-        # A discrete card must not call mem_get_info, which pins the primary context for the life of the process; driver_total None makes that call fail.
         calls = _install(monkeypatch, _Props(80 * GIB, 0), driver_total = None)
         assert integrated_device.cuda_total_memory(0) == 80 * GIB
         assert calls == []
@@ -167,7 +157,7 @@ class TestUnreadableDevice:
 
 
 class TestFlexAttentionCallSite:
-    """Must raise for an undescribed device: a 0 total would leave flex attention enabled."""
+    """A 0 total would leave flex attention enabled, so an undescribed device must raise."""
 
     @staticmethod
     def _vram_expression():
@@ -206,7 +196,7 @@ class TestFlexAttentionCallSite:
             eval(self._vram_expression(), self._namespace(1, _boom))
 
     def test_no_devices_still_raises(self):
-        # What sends a GPU-less host into the except that sets HAS_FLEX_ATTENTION = False.
+        # A GPU-less host must reach the except that sets HAS_FLEX_ATTENTION = False.
         with pytest.raises(ValueError):
             eval(self._vram_expression(), self._namespace(0, lambda index: None))
 

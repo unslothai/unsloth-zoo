@@ -1,25 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Grouped fp16 GEMM for sm_75 (T4, RTX 20xx): all experts in one launch, on the tensor cores.
-
-torch._grouped_mm runs one cuBLAS GEMM per expert there (128 to 256 launches per call) and Triton has no tensor-core
-dot below sm_80. This CUDA kernel is compiled once per tile shape by NVRTC (part of torch). Each block owns one tile of
-up to BM rows of one expert, which it finds from the cumulative row ends on the device (no host copy), and runs
-mma.sync m16n8k8 with a float32 accumulator. UNSLOTH_MOE_SM75_GROUPED=0 restores the previous path."""
+"""Grouped fp16 GEMM for sm_75 (T4, RTX 20xx): Triton has no tensor-core dot below sm_80."""
 
 import os
 import re
@@ -32,8 +14,7 @@ __all__ = ["sm75_on", "sm75_worth", "sm75_limits", "sm75_ready", "sm75_mm_or_non
 # Launches of each kernel; "fallback" counts calls that kept the previous path (a failure, or an unprepared capture).
 SM75_CALLS = {"gemm": 0, "wgrad": 0, "fallback": 0}
 
-# A tile: BM rows x BN outputs, BK inner values per step, WARPS_M x WARPS_N warps. Inner and outer sizes that are not
-# multiples of 8, or rows that do not start on 16 bytes, take the ALIGNED = 0 build (2-byte loads and stores).
+# Tile: BM rows x BN outputs, BK inner values per step; ALIGNED = 0 uses 2-byte loads and stores.
 _COMMON_SOURCE = r"""
 #define DEV __device__ __forceinline__
 typedef unsigned short u16; typedef unsigned int u32;
@@ -403,8 +384,7 @@ _COMPILE_LOCK = threading.Lock()
 
 
 def _compile(source, name):
-    # _compile_kernel asks for the CUDA toolkit's include folder and raises without CUDA_HOME, which a pip install does
-    # not have. The source includes nothing, so any folder will do: torch's own, for this call only.
+    # _compile_kernel raises without CUDA_HOME; the source includes nothing, so any folder will do.
     from torch.utils import cpp_extension
 
     with _COMPILE_LOCK:
@@ -434,8 +414,7 @@ def _int32_ends(offsets):
 
 
 def sm75_grouped_mm(inputs, weight, offsets, config = None):
-    """torch._grouped_mm(inputs [M, K], weight [E, K, N] view, offs = cumulative row ends) in one launch; rows past the
-    last end are zero. None: the kernel is not loaded and cannot be loaded now (a CUDA graph capture)."""
+    """offsets are cumulative row ends; rows past the last are zero. None: kernel not loadable during graph capture."""
     M, K = inputs.shape
     E, _, N = weight.shape
     out = inputs.new_empty((M, N))
@@ -500,8 +479,6 @@ def _turn_off(reason):
 
 
 def sm75_on(index):
-    """Whether cuda:index takes the kernels: sm_75 with tensor cores, a torch that compiles CUDA source, not switched off
-    by UNSLOTH_MOE_SM75_GROUPED=0 or by an earlier failure."""
     if index is None:
         return False
     ok = _DEVICE_OK.get(index)
@@ -522,8 +499,7 @@ def sm75_on(index):
     return True
 
 
-# Where the one launch beats cuBLAS's launch per expert on both a T4 and a TITAN RTX. cuBLAS multiplies large blocks
-# faster, so it wins with few experts, with many values per expert, and for expert weights themselves (rank > 128).
+# cuBLAS multiplies large blocks faster: it wins with few experts, many values per expert or rank > 128.
 _LORA_MAX_RANK = 128
 _MIN_EXPERTS = 16
 _MAX_VALUES_PER_EXPERT = 1 << 20
@@ -546,8 +522,6 @@ def sm75_worth(rows, E, K, N):
 
 
 def _self_check(device):
-    """Forward, dX and dW against fp64 on a small ragged problem (an empty expert, tails, rows past
-    the last end), once per GPU."""
     g = torch.Generator("cpu").manual_seed(0)
     counts = [5, 0, 70, 3]
     E, M = len(counts), sum(counts) + 2

@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Regression tests for MoE expert weight layout inference (#849)."""
+"""MoE expert weight layout inference (#849)."""
 
 import torch
 import pytest
@@ -27,7 +14,6 @@ from unsloth_zoo.temporary_patches.moe_utils import (
 
 
 class _FakeExperts:
-    """Minimal fused experts module."""
 
     def __init__(self, gate_up_proj=None, down_proj=None, num_experts=4):
         if gate_up_proj is not None:
@@ -38,7 +24,6 @@ class _FakeExperts:
 
 
 def _make_flinear_experts(num_experts, hidden, inter, seed=0):
-    """Return F.linear weights and grouped_mm transposes."""
     g = torch.Generator().manual_seed(seed)
     gate_up_flinear = torch.randn(num_experts, 2 * inter, hidden, generator=g)
     down_flinear = torch.randn(num_experts, hidden, inter, generator=g)
@@ -134,7 +119,6 @@ def test_logical_expert_shape_prefers_original_shape_after_linear_unwrap():
 
 def test_square_grouped_weight_preserved_via_paramwrapper_sibling():
     class _ParamWrapper:
-        """PEFT-like target-parameter wrapper."""
 
         def __init__(self, base_layer, param):
             self.base_layer = base_layer

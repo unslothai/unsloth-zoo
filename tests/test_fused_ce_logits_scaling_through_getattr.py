@@ -1,19 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""LlavaNext divides by Granite-Vision's logits_scaling through getattr (transformers 5.26); fused lm_head must match."""
 import types
 
 import pytest
@@ -60,7 +46,7 @@ def _module(**text_config):
 @pytest.mark.parametrize("text_config, expected", [
     ({}, ()),                         # LlavaNext: no field, no scaling
     ({"logits_scaling": None}, ()),
-    ({"logits_scaling": 1.0}, 1.0),   # divides exactly
+    ({"logits_scaling": 1.0}, 1.0),
     ({"logits_scaling": 8.0}, 8.0),   # Granite-Vision
 ])
 def test_the_scaling_expression_matches_transformers(text_config, expected):
@@ -68,7 +54,7 @@ def test_the_scaling_expression_matches_transformers(text_config, expected):
 
 
 def test_no_scaling_leaves_logits_untouched_in_every_branch():
-    # () is the sentinel the fused source compares against: no division, fused CE kwarg 0.
+    # () is the no-scaling sentinel the fused source compares against.
     value = eval(SCALING, {}, {"self": _module()})
     assert value == ()
     assert (value if value != () else 0) == 0

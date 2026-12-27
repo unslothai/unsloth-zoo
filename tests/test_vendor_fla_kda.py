@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Vendored fla serves fla.ops.kda for glm5_next (GLM-5.3-Flash) and kimi_linear via kernel-hub wrappers, so both train on Triton kernels without fla installed."""
-
 import importlib
 import importlib.util
 import os
@@ -31,8 +29,7 @@ _GPU = pytest.mark.skipif(
     reason="vendored fla kernels need CUDA + torch>=2.7 + triton>=3.3 (never on RDNA1)",
 )
 
-# fla_vendor._withhold_kda_on_rocm keeps fla.ops.kda unimportable on ROCm (Triton's AMD pipeline cannot compile the
-# KDA kernels), so the vendored KDA kernels are NVIDIA only; test_rocm_withholds_kda_and_keeps_gated_delta covers ROCm.
+# fla_vendor withholds fla.ops.kda on ROCm: Triton's AMD pipeline cannot compile the KDA kernels.
 _NVIDIA_KDA = pytest.mark.skipif(
     getattr(torch.version, "hip", None) is not None,
     reason="vendored fla KDA kernels are withheld on ROCm by design (NVIDIA only)",
@@ -74,8 +71,7 @@ def test_kernel_hub_table_covers_kda():
 
 
 def test_rdna1_forces_kda_wrappers_to_torch(monkeypatch):
-    # transformers 4.57 ships hub_kernels without the fallback decorator, so it never wraps the KDA kernels;
-    # _force_kernel_hub_fallback correctly forces nothing there.
+    # transformers 4.57 ships hub_kernels without the fallback decorator, so there is nothing to force.
     if importlib.util.find_spec("transformers.integrations.hub_kernels") is None:
         pytest.skip("transformers without kernel-hub wrappers")
     hub_kernels = importlib.import_module("transformers.integrations.hub_kernels")

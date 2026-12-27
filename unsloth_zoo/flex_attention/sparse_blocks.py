@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Indexer-selected sparse attention as a flex BlockMask, not a dense [B, H, S, T] mask; block indices must reach
-BlockMask.from_kv_blocks ascending (flex backward silently miscomputes on unsorted lists)."""
+"""Block indices must reach BlockMask.from_kv_blocks ascending, or flex backward silently miscomputes."""
 
 __all__ = [
     "sparse_flex_device_ok",
@@ -64,8 +50,7 @@ def _wants_attentions(module, kwargs):
 
 
 def in_unsloth_block():
-    """True only in the per-decoder-layer compile region (fullgraph=False); _IN_BLOCK also covers
-    user fullgraph=True, so only _IN_COMPILED_REGION counts; missing flag keeps model path."""
+    """True only in Unsloth's per-layer compile region; _IN_BLOCK also covers user fullgraph=True."""
     block = sys.modules.get("unsloth.models._block_compile")
     flag = getattr(block, "_IN_COMPILED_REGION", None)
     return bool(flag) and bool(flag[0])
@@ -286,9 +271,7 @@ def minimax_m3_select_blocks(indexer, hidden_states, position_embeddings, past_k
 
 @torch.no_grad()
 def minimax_m3_select_blocks_compressed(indexer, hidden_states, position_embeddings, attention_mask, cache, apply_rotary_pos_emb, select_topk_indices):
-    """MiniMaxM3VLIndexer.forward on the transformers 5.26+ layout (right-aligned cumulative count mask, keys stored
-    through update_compressed_states) with query-chunked scoring: the same cache write and per-query selection, so
-    (block ids [B, H_idx, S_q, topk] -1 padded, physical token ids for eager / SDPA else None)."""
+    """Returns (block ids [B, H_idx, S_q, topk] -1 padded, token ids for eager/SDPA else None)."""
     batch, q_len, _ = hidden_states.shape
     head_dim = indexer.head_dim
     idx_q = indexer.q_norm(indexer.q_proj(hidden_states).view(batch, q_len, -1, head_dim)).transpose(1, 2)
@@ -534,8 +517,7 @@ def dsa_select_topk_compressed(indexer, hidden_states, q_resid, position_embeddi
 
 
 def dsa_flex_attention(query, key, value, topk_indices, attention_mask, scaling, model_type = "dsa"):
-    """Flex attention over top-k AND base mask ([B, S, H, D_v]); BlockMask cached on topk_indices
-    for GLM's shared layers; float mask: <= half dtype min or -inf masked, else added."""
+    """Float mask: values <= half the dtype min or -inf are masked, others are added."""
     _eager_only("dsa_flex_attention")
     cached = getattr(topk_indices, "_unsloth_dsa_flex", None)
     if cached is not None and cached[0] is attention_mask and cached[1] == key.shape[2]:
@@ -578,8 +560,6 @@ def dsa_flex_attention(query, key, value, topk_indices, attention_mask, scaling,
 
 
 def dsa_flex_eligible(module, query, key, value, attention_mask, kwargs, min_keys):
-    """Flex is used above the budget (or from min_keys, UNSLOTH_SPARSE_ATTN_DSA_MIN_KEYS); its memory stays flat where
-    the dense mask grows with S^2, even if cuDNN SDPA is a little faster (H100, torch 2.14)."""
     if module.config._attn_implementation not in ("eager", "sdpa"):
         return False
     budget = int(module.config.index_topk)

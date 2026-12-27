@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A merged config.json saved by transformers 5 spells RoPE only as `rope_parameters`, which transformers 4 ignores:
-it then runs the model with rope_theta = 10000 and no scaling. The merge writes the released keys as well."""
+"""transformers 4 ignores rope_parameters from transformers 5, so the merge adds the released keys."""
 
 from __future__ import annotations
 
@@ -40,7 +26,6 @@ def _add(tmp_path, config):
     path.write_text(json.dumps(config), encoding = "utf-8")
     changed = add_transformers_4_config_keys(path)
     got = json.loads(path.read_text(encoding = "utf-8"))
-    # Only adds: what transformers 5 reads stays.
     def subset(old, new):
         for key, value in old.items():
             if isinstance(value, dict) and "model_type" in value: subset(value, new[key])
@@ -62,7 +47,6 @@ def test_rope_keys(tmp_path, rope, want):
     changed, got = _add(tmp_path, {"model_type": "llama", "rope_parameters": rope})
     assert changed
     assert {k: v for k, v in got.items() if k not in ("model_type", "rope_parameters")} == want
-    # Nested, as in a vision model.
     _, got = _add(tmp_path, {"model_type": "qwen3_vl", "text_config": {"model_type": "qwen3_vl_text", "rope_parameters": rope}})
     assert {k: got["text_config"][k] for k in want} == want
     assert "rope_theta" not in got

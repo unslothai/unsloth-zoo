@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Route and graph count of compiled packed GGUF linears: real Dynamo, faked device probes, no GPU."""
 
@@ -109,3 +96,12 @@ def test_one_limit_for_eager_and_compiled(monkeypatch):
     monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: True)
     assert rows(x) == 4
     assert gguf_ops._linear_fused_rows(x, T.Q4_K, (N + 1, K), compiled = True) == 0
+
+
+def test_a_product_one_launch_can_take_stays_an_op(route, monkeypatch):
+    monkeypatch.setattr(gguf_ops, "_COMPILED_DENSE_ELEMS", N * K)
+    assert route(4, 1) == [False]
+    monkeypatch.setattr(gguf_ops, "ONE_LAUNCH", [(lambda index, t, n, k: 8 if (t, n, k) == (T.Q4_K, N, K) else 0, None)])
+    torch._dynamo.reset()
+    assert route(4, 1) == [True]
+    assert route(3, 3)[-1:] == [False]

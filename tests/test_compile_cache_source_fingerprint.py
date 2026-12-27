@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Mega-cache keys on the Unsloth core source, not just versions: a bundle written by older core code (same version
-string, as with git installs) must miss, while the same source must still hit. CPU only, real CacheArtifactManager."""
+"""A bundle from older core code under the same version string must miss."""
 
 import base64
 import hashlib
@@ -31,7 +30,6 @@ def _fresh_module():
 
 
 def _install_core(site, source, version = "2099.1.1", editable = False):
-    """A fake installed `unsloth`: package plus a dist-info whose RECORD carries real file hashes."""
     package = site / "unsloth"
     package.mkdir(parents = True, exist_ok = True)
     files = {"__init__.py": "", "models/_block_compile.py": source}
@@ -72,7 +70,6 @@ def env(monkeypatch, tmp_path):
 
 
 def _run(use_site, site, save):
-    """One "process": load for a model, optionally record + save. Returns (hit, key, unsloth fingerprint)."""
     use_site(site)
     module = _fresh_module()
     with Manager.with_fresh_cache():
@@ -93,14 +90,12 @@ def test_different_core_source_same_version_never_shares_a_bundle(env):
     hit, base_key, base_fp = _run(use_site, base, save = True)
     assert not hit and base_fp["version"] == "2099.1.1"
 
-    # Upgrade to new core code under the same version string: must miss and compile locally.
     hit, head_key, head_fp = _run(use_site, head, save = False)
     assert head_fp["version"] == base_fp["version"]
     assert head_fp["source"] != base_fp["source"]
     assert head_key != base_key
     assert not hit
 
-    # Same core again: the bundle it wrote is reused.
     hit, again_key, _ = _run(use_site, base, save = False)
     assert again_key == base_key
     assert hit
@@ -137,7 +132,6 @@ def test_editable_checkout_keys_on_its_files(env):
 
 
 def test_record_of_a_shadowed_copy_is_not_trusted(env):
-    """A source checkout earlier on sys.path shadows an installed copy: the installed RECORD must not key it."""
     tmp_path, use_site = env
     installed = tmp_path / "installed"
     _install_core(installed, "OLD = 1\n")
@@ -162,7 +156,7 @@ def test_missing_core_is_none_and_never_raises(env, monkeypatch):
 
 
 def test_installed_file_edited_in_place_is_not_keyed_by_its_stale_record(env):
-    """Copying a new module over an installed one leaves RECORD stale; its size check routes to the file walk."""
+    """Copying over an installed module leaves RECORD stale; its size check routes to the file walk."""
     tmp_path, use_site = env
     site = tmp_path / "site"
     package = _install_core(site, "SLIDING = 'window first'\n")
@@ -175,7 +169,7 @@ def test_installed_file_edited_in_place_is_not_keyed_by_its_stale_record(env):
 
 
 def test_installed_file_same_size_edit_in_place_moves_the_key(env):
-    """A same-size edit passes the RECORD size check; the file's new mtime must still move the key."""
+    """A same-size edit passes the RECORD size check; the new mtime must still move the key."""
     tmp_path, use_site = env
     site = tmp_path / "site"
     package = _install_core(site, "LIMIT = 1\n")

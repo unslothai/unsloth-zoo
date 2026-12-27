@@ -1,22 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""torch < 2.12 decodes MXFP4 via fp32 (ldexp forms 2^e in the output dtype); that detour must not narrow float64
-output, and the generic converter loop (non 16-byte blocks, CPU, other dtypes) must take it too."""
 
 import pytest
 import torch
@@ -46,7 +29,7 @@ def test_float64_output_is_exact_on_every_torch(monkeypatch, old_torch_path, dev
     if old_torch_path:
         monkeypatch.setattr(mxd, "_LDEXP_EXACT", False)
     blocks, scales, want = _every_byte_and_scale()
-    # Old CUDA float64 ldexp rounds (0x11 at scale 14 gave 4.8148e-35, not 2^-114).
+    # Old CUDA float64 ldexp rounds.
     got = mxfp4_dequantize_torch(blocks.to(device), scales.to(device), dtype = torch.float64).cpu()
     assert int((got != want).sum()) == 0
     # 6 * 2^128: finite in float64, inf if it passes through fp32.
@@ -68,7 +51,6 @@ def test_temporaries_stay_within_the_chunk_budget(monkeypatch, old_torch_path, d
     base = torch.cuda.memory_allocated()
     out = mxfp4_dequantize_torch(blocks, scales, dtype = dtype)
     temp = torch.cuda.max_memory_allocated() - base - out.numel() * out.element_size()
-    # Merge base peaks: float64 516 MiB (old ldexp + where path 773), float32 on old torch 324 MiB.
     limit = (2 if dtype == torch.float64 else 1.25) * mxd._TORCH_CHUNK_BYTES + (8 << 20)
     assert temp <= limit, temp / 2**20
 

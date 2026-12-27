@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests for vendored fla gated-delta kernels: CPU-safe tree checks plus fresh-interpreter import-hygiene checks;
-skipped when Triton kernels cannot run (no CUDA, torch<2.7, triton<3.3)."""
 
 import ast
 import os
@@ -26,16 +10,14 @@ import textwrap
 
 import pytest
 
-# torch is not imported at module level so AST/source tests still collect without torch; tensor tests import it locally, and unsloth_zoo's init pulls it in.
+# No module-level torch import, so AST tests still collect without torch.
 
-# Importing unsloth_zoo on a GPU host runs init, which asserts Unsloth is present; default UNSLOTH_IS_PRESENT so the test stays self-contained.
+# unsloth_zoo's init asserts Unsloth is present on GPU hosts.
 os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
 
-# Import-time patch_vendor_fla() would inject fla into this pytest process on CUDA;
-# UNSLOTH_VENDORED_FLA_NO_AUTORUN suppresses only that autorun; subprocess tests call it explicitly.
+# Stops import-time patch_vendor_fla() injecting fla into pytest on CUDA.
 os.environ.setdefault("UNSLOTH_VENDORED_FLA_NO_AUTORUN", "1")
 
-# Zoo-only envs: the flag can't pass unsloth_zoo's find_spec('unsloth'); skip, CI installs it.
 try:
     import unsloth_zoo  # noqa: F401
 except ImportError as _e:
@@ -46,8 +28,7 @@ VENDORED = ZOO_ROOT / "unsloth_zoo" / "_vendored" / "fla"
 
 
 def _injection_supported() -> bool:
-    # Mirror the production gate exactly (Python>=3.10, torch/triton minimums, CUDA); a looser check would run
-    # subprocess tests where injection is skipped and fail instead of skip.
+    # Must mirror the production gate, or subprocess tests fail instead of skipping.
     try:
         from unsloth_zoo.temporary_patches.fla_vendor import (
             _vendored_injection_supported,
@@ -58,7 +39,6 @@ def _injection_supported() -> bool:
 
 
 def _transformers_has_models(*names) -> bool:
-    # Model-binding tests skip if Transformers lacks a module, instead of ModuleNotFoundError.
     import importlib.util
 
     for name in names:
@@ -91,7 +71,7 @@ _NO_AUTORUN_SUBPROCESS = textwrap.dedent(
 
 
 def test_no_autorun_suppresses_import_time_injection():
-    # No-autorun check runs in a subprocess; conftest's import unsloth injects fla in-process.
+    # Runs in a subprocess because conftest's import unsloth injects fla in-process.
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ZOO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
     proc = subprocess.run(
@@ -120,7 +100,7 @@ def test_vendored_tree_layout():
     gdr_init = (VENDORED / "ops" / "gated_delta_rule" / "__init__.py").read_text()
     assert "chunk_gated_delta_rule" in gdr_init
     assert "fused_recurrent_gated_delta_rule" in gdr_init
-    # The naive reference impl (the only einops dep) is dropped: no import of it in code; a Modified by Unsloth comment may still name it.
+    # Strip comment lines, which may still name naive.
     gdr_code = "\n".join(
         ln for ln in gdr_init.splitlines() if not ln.lstrip().startswith("#")
     )
@@ -131,11 +111,10 @@ def test_pruned_and_kept_files():
     assert not (VENDORED / "ops" / "gated_delta_rule" / "naive.py").exists()
 
     tilelang = VENDORED / "ops" / "common" / "backends" / "tilelang"
-    assert (tilelang / "__init__.py").is_file()  # guarded wrapper kept
+    assert (tilelang / "__init__.py").is_file()
     for dropped in ("chunk_bwd.py", "parallel_attn_fwd.py", "parallel_attn_bwd.py"):
         assert not (tilelang / dropped).exists(), dropped
 
-    # cp kept as-is (imports safely, never executes single-GPU)
     assert (VENDORED / "ops" / "cp" / "chunk_delta_h.py").is_file()
 
 
@@ -148,8 +127,7 @@ def test_all_vendored_python_compiles():
 
 
 def test_backported_blackwell_hopper_fixes_present():
-    """Guard the post-v0.5.1 backports (PR 953 Blackwell fwd-h race, PR 1000 Blackwell bwd hang, 983 Hopper
-    Triton>=3.7.1 guard) against silent drop on re-vendor; source-level, no GPU."""
+    """Post-v0.5.1 backports (PRs 953, 1000, 983) must survive re-vendoring."""
     cdh = (VENDORED / "ops" / "common" / "chunk_delta_h.py").read_text()
     assert "GATED_DELTA_RULE_FWD_H_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]" in cdh
     assert "for num_warps in GATED_DELTA_RULE_FWD_H_NUM_WARPS" in cdh
@@ -158,29 +136,23 @@ def test_backported_blackwell_hopper_fixes_present():
 
     wy = (VENDORED / "ops" / "gated_delta_rule" / "wy_fast.py").read_text()
     assert "PREPARE_WY_REPR_BWD_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]" in wy
-    # num_stages is policy-driven (see test_prepare_wy_repr_bwd_num_stages_policy); the warp pin is the part PR 1000 established, so pin that literally.
     assert "PREPARE_WY_REPR_BWD_NUM_STAGES = _prepare_wy_repr_bwd_num_stages(" in wy
     assert "for num_warps in PREPARE_WY_REPR_BWD_NUM_WARPS" in wy
-    # The fwd recompute kernel keeps its wider space.
     assert "for num_warps in [2, 4, 8]" in wy
 
     co = (VENDORED / "ops" / "common" / "chunk_o.py").read_text()
-    # Upstream's guard window, kept intact: [3.4.0, 3.7.1) only.
     assert "and TRITON_ABOVE_3_4_0\n        and not TRITON_ABOVE_3_7_1" in co
-    # Hopper is decided per tensor: the import-time global is frozen from device 0 and wrong on mixed hosts; it survives
-    # only as the fallback when the probe fails, so a probe failure never fails open.
+    # Hopper is checked per tensor; the import-time global is only the probe-failure fallback.
     assert "_on_hopper = _is_hopper_tensor(k)" in co
     assert "if _on_hopper is None:\n        _on_hopper = IS_NVIDIA_HOPPER" in co
     assert "def _device_is_nvidia_hopper(index):" in co
-    # Hopper detected by capability: check_shared_mem('hopper') is a >=232448-byte tier test that Blackwell B200 also passes, so it cannot detect Hopper.
+    # check_shared_mem('hopper') also passes on Blackwell B200, so it cannot detect Hopper.
     assert "torch.cuda.get_device_capability(index)[0] == 9" in co
-    # fla 640's root cause is BK == 64 on Hopper, so the tile steps down to 32 rather than refusing to run; pin both halves against re-vendor drops.
+    # fla 640 comes from BK == 64 on Hopper, so the tile steps down to 32.
     assert "if HOPPER_DQKWG_BROKEN and BK == 64:\n        BK = 32" in co
     assert co.index("BK = 32") < co.index("NK = triton.cdiv(K, BK)"), (
         "the BK override must run before NK / the dg scratch / the grid are derived"
     )
-    # Do not reintroduce the TileLang remediation: its kernels are pruned and _inject_vendored_fla force-sets
-    # FLA_TILELANG=0, so installing tilelang cannot help.
     assert "install tilelang: `pip install tilelang`" not in co
     assert 'pip install -U "triton>=3.7.1"' in co
 
@@ -191,13 +163,10 @@ def test_backported_blackwell_hopper_fixes_present():
 
 
 def test_prepare_wy_repr_bwd_num_stages_policy():
-    """fla PR 1000 pinned Blackwell num_warps=2 and num_stages=4; only num_warps was implicated (report 999, triton
-    3.3.1), so num_stages may autotune from triton 3.6 on; warp pin never relaxed; policy is pure in (is_blackwell,
-    triton_above_3_6_0)."""
+    """Only num_warps was implicated (report 999), so num_stages may autotune on triton >= 3.6."""
     import importlib.util
 
     src = VENDORED / "ops" / "gated_delta_rule" / "wy_fast.py"
-    # Load just the helper, without importing fla (which needs torch + triton + CUDA).
     tree = ast.parse(src.read_text())
     fn = next(
         n for n in tree.body
@@ -207,16 +176,12 @@ def test_prepare_wy_repr_bwd_num_stages_policy():
     exec(compile(ast.Module(body=[fn], type_ignores=[]), str(src), "exec"), ns)
     policy = ns["_prepare_wy_repr_bwd_num_stages"]
 
-    # Blackwell + triton < 3.6 -> the exact upstream pin.
     assert policy(True, False) == [4]
-    # Blackwell + triton >= 3.6 -> more than one num_stages offered.
     assert len(policy(True, True)) > 1
     assert 4 in policy(True, True), "the validated config must stay in the space"
-    # Non-Blackwell is untouched by #1000 on either triton.
     assert policy(False, False) == [2, 3, 4]
     assert policy(False, True) == [2, 3, 4]
 
-    # The warp pin is separate and unconditional.
     wy = src.read_text()
     assert "PREPARE_WY_REPR_BWD_NUM_WARPS = [2] if IS_NVIDIA_BLACKWELL else [2, 4]" in wy
     assert "PREPARE_WY_REPR_BWD_NUM_STAGES = _prepare_wy_repr_bwd_num_stages(\n" \
@@ -267,7 +232,7 @@ _HYGIENE_SUBPROCESS = textwrap.dedent(
 
 
 def _rdna1_gpu_visible():
-    """On RDNA1 unsloth routes gated-delta to pure torch, so expecting injected fla is wrong."""
+    """On RDNA1 unsloth routes gated-delta to pure torch, so injected fla is not expected."""
     try:
         from unsloth_zoo.temporary_patches.fla_vendor import _gpu_lacks_dot_instructions
         return _gpu_lacks_dot_instructions()
@@ -298,10 +263,7 @@ def test_import_hygiene_subprocess():
     assert proc.returncode == 0, f"stderr=\n{proc.stderr}"
 
 
-# The decode-kernel name Transformers resolves but fla does not export.
-
 class _FakeGatedDeltaModule:
-    """Stand-in for fla.ops.gated_delta_rule so the additivity rules can be checked without injecting anything into this interpreter."""
 
     def __init__(self, **names):
         self.__all__ = list(names)
@@ -327,13 +289,12 @@ def test_decode_alias_added_when_missing(monkeypatch):
     added = _alias_into(fake, monkeypatch)
 
     assert added == ("recurrent_gated_delta_rule",), added
-    # Exact transformers lookup; a miss returns None and the decorator silently keeps PyTorch.
+    # transformers looks up this exact name; a miss silently keeps PyTorch.
     assert fake.recurrent_gated_delta_rule is fused_recurrent_gated_delta_rule
     assert "recurrent_gated_delta_rule" in fake.__all__
 
 
 def test_decode_alias_never_overwrites_a_real_export(monkeypatch):
-    """A future fla that exports the name itself must keep its own implementation."""
     def upstream():
         return "upstream"
 
@@ -346,7 +307,6 @@ def test_decode_alias_never_overwrites_a_real_export(monkeypatch):
     assert added == (), added
     assert fake.recurrent_gated_delta_rule is upstream
     assert fake.__all__.count("recurrent_gated_delta_rule") == 1
-    # Nor does the CPU wrapper installed afterwards (it rebinds by identity only).
     from unsloth_zoo.temporary_patches import fla_vendor
     for name in ("fla.ops", "fla.ops.gated_delta_rule.chunk", "fla.ops.gated_delta_rule.fused_recurrent"):
         monkeypatch.delitem(sys.modules, name, raising=False)
@@ -356,7 +316,6 @@ def test_decode_alias_never_overwrites_a_real_export(monkeypatch):
 
 
 def test_decode_alias_noop_on_partial_fla(monkeypatch):
-    """With nothing to alias from, bind no name: an AttributeError at decoration time would be worse than the slow path it replaces."""
     fake = _FakeGatedDeltaModule(chunk_gated_delta_rule=lambda: "chunk")
     added = _alias_into(fake, monkeypatch)
 
@@ -374,8 +333,6 @@ def test_decode_alias_is_idempotent(monkeypatch):
 
 
 def test_decode_alias_follows_the_cpu_torch_wrapper(monkeypatch):
-    """The CPU pure-torch wrapper installed after the alias must also be what the alias names: transformers resolves
-    recurrent_gated_delta_rule, so a stale alias sends CPU decode tensors to the Triton kernel."""
     from unsloth_zoo.temporary_patches import fla_vendor
 
     def chunk_gated_delta_rule(q, k, v, g, beta):
@@ -401,7 +358,6 @@ def test_decode_alias_follows_the_cpu_torch_wrapper(monkeypatch):
 
 
 def test_decode_alias_survives_absent_fla(monkeypatch):
-    """No fla at all (pure-torch host) must not raise."""
     from unsloth_zoo.temporary_patches import fla_vendor
 
     monkeypatch.delitem(sys.modules, "fla.ops.gated_delta_rule", raising=False)
@@ -461,8 +417,6 @@ def test_decode_alias_resolves_through_transformers_subprocess():
     assert proc.returncode == 0, f"stderr=\n{proc.stderr}"
 
 
-# Caller-aware availability probe: uncovered models keep the pure-torch path.
-
 def test_probe_covers_only_vendor_complete_models():
     from unsloth_zoo.temporary_patches.fla_vendor import _vendored_availability_probe
 
@@ -475,7 +429,7 @@ def test_probe_covers_only_vendor_complete_models():
     assert call_as("transformers.models.qwen3_5.modeling_qwen3_5") is True
     assert call_as("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe") is True
     assert call_as("transformers.models.qwen3_next.modeling_qwen3_next") is True
-    # olmo_hybrid is not validated on the vendored tree: it must answer False so its modeling module keeps the pure torch fallback.
+    # olmo_hybrid is not validated on the vendored tree, so it keeps the pure torch fallback.
     assert call_as("transformers.models.olmo_hybrid.modeling_olmo_hybrid") is False
     assert call_as("unsloth.models.loader") is True
     assert call_as("__main__") is True
@@ -544,13 +498,11 @@ def test_version_strictly_after():
     assert _version_strictly_after("0.5.0", "0.5.1") is False
     assert _version_strictly_after("0.5.1.dev3", "0.5.1") is False
     assert _version_strictly_after("0.6.0.dev1", "0.5.1") is True
-    # Unparseable input is conservatively not-newer.
     assert _version_strictly_after("not-a-version", "0.5.1") is False
 
 
 def test_defer_to_installed_fla_only_when_strictly_newer(monkeypatch):
-    # Auto-detect: use an installed fla only when strictly newer than the vendored snapshot; an equal or older install
-    # is shadowed by vendored kernels with post-0.5.1 backports; no env flag.
+    # An equal or older installed fla is shadowed: vendored kernels have post-0.5.1 backports.
     import types
     from unsloth_zoo.temporary_patches import fla_vendor as fv
 
@@ -558,19 +510,17 @@ def test_defer_to_installed_fla_only_when_strictly_newer(monkeypatch):
         m = types.ModuleType("fla")
         if ver is not None:
             m.__version__ = ver
-        # No vendored marker: looks like a genuine user install.
         monkeypatch.setitem(sys.modules, "fla", m)
 
     set_installed("0.6.0")
-    assert fv._should_defer_to_installed_fla() is True          # newer -> use theirs
+    assert fv._should_defer_to_installed_fla() is True
     set_installed(fv._VENDORED_FLA_VERSION)
-    assert fv._should_defer_to_installed_fla() is False         # equal -> use vendored
+    assert fv._should_defer_to_installed_fla() is False
     set_installed("0.4.0")
-    assert fv._should_defer_to_installed_fla() is False         # older -> use vendored
+    assert fv._should_defer_to_installed_fla() is False
     set_installed(None)
-    assert fv._should_defer_to_installed_fla() is True          # unversioned deliberate install
+    assert fv._should_defer_to_installed_fla() is True
 
-    # Our own vendored module must never be treated as a user install.
     m = types.ModuleType("fla")
     m.__version__ = fv._VENDORED_FLA_VERSION
     setattr(m, fv._VENDORED_MARK, True)
@@ -579,7 +529,7 @@ def test_defer_to_installed_fla_only_when_strictly_newer(monkeypatch):
 
 
 def test_python_39_skips_injection(monkeypatch):
-    # The snapshot uses runtime PEP 604 annotations that raise on Python 3.9, so the support gate must answer False there instead of import-fail plus rollback.
+    # The snapshot's runtime PEP 604 annotations raise on Python 3.9.
     from unsloth_zoo.temporary_patches import fla_vendor
 
     monkeypatch.setattr(fla_vendor.sys, "version_info", (3, 9, 19, "final", 0))
@@ -587,9 +537,7 @@ def test_python_39_skips_injection(monkeypatch):
 
 
 def test_hopper_bad_triton_range_is_suspect_but_still_supported():
-    # Hopper + triton [3.4.0, 3.7.1) is the upstream fla miscompile tracked as 640; vendored chunk_bwd_dqkwg steps
-    # around the bad BK=64 tile, so such hosts are suspect (prefer our copy over an installed fla) yet still supported
-    # with the Triton fast path.
+    # Suspect hosts prefer vendored fla yet keep the Triton fast path.
     import types
 
     from unsloth_zoo.temporary_patches.fla_vendor import _hopper_dqkwg_suspect
@@ -628,8 +576,7 @@ def test_hopper_bad_triton_range_is_suspect_but_still_supported():
 
 
 def test_rocm_major9_device_not_treated_as_hopper():
-    # ROCm/AMD cards can report capability major 9 without being Hopper; on HIP builds (torch.version.hip set) bare
-    # major==9 must not trip the Hopper guard on triton [3.4.0, 3.7.1), or AMD users lose the vendored path.
+    # ROCm cards can report major 9, which must not trip the Hopper guard.
     import types
 
     from unsloth_zoo.temporary_patches.fla_vendor import _hopper_dqkwg_suspect
@@ -642,8 +589,7 @@ def test_rocm_major9_device_not_treated_as_hopper():
         )
         return types.SimpleNamespace(cuda=cuda, version=types.SimpleNamespace(hip=hip))
 
-    bad = types.SimpleNamespace(__version__="3.6.0")  # in [3.4.0, 3.7.1)
-    # AMD Instinct on a ROCm build: major 9 but not Hopper -> keep the fast path.
+    bad = types.SimpleNamespace(__version__="3.6.0")
     amd = fake_torch("AMD Instinct MI300X", 9, "6.0.32830")
     assert _hopper_dqkwg_suspect(amd, bad) is False
     nvidia_named = fake_torch("NVIDIA H100 80GB HBM3", 9, None)
@@ -653,7 +599,6 @@ def test_rocm_major9_device_not_treated_as_hopper():
 
 
 def test_hopper_at_nonzero_device_index_trips_guard():
-    # Mixed hosts can put Hopper at a nonzero index, so the guard scans every visible device.
     import types
 
     from unsloth_zoo.temporary_patches.fla_vendor import _hopper_dqkwg_suspect
@@ -666,7 +611,6 @@ def test_hopper_at_nonzero_device_index_trips_guard():
         )
         return types.SimpleNamespace(cuda=cuda)
 
-    # cuda:0 Ada (sm89), cuda:1 Hopper (sm90). A device-0 probe would say "safe".
     ada_then_hopper = mixed_torch(
         {0: (8, 9), 1: (9, 0)},
         {0: "NVIDIA RTX 6000 Ada Generation", 1: "NVIDIA H100 80GB HBM3"},
@@ -676,8 +620,8 @@ def test_hopper_at_nonzero_device_index_trips_guard():
         {0: "NVIDIA RTX 6000 Ada Generation", 1: "NVIDIA RTX 6000 Ada Generation"},
     )
 
-    bad = types.SimpleNamespace(__version__="3.6.0")   # in [3.4.0, 3.7.1)
-    ok = types.SimpleNamespace(__version__="3.7.1")    # patched Triton
+    bad = types.SimpleNamespace(__version__="3.6.0")
+    ok = types.SimpleNamespace(__version__="3.7.1")
 
     assert _hopper_dqkwg_suspect(ada_then_hopper, bad) is True
     assert _hopper_dqkwg_suspect(ada_then_hopper, ok) is False
@@ -685,7 +629,7 @@ def test_hopper_at_nonzero_device_index_trips_guard():
 
 
 def test_blackwell_import_device_scans_visible_devices():
-    # fla.utils freezes IS_NVIDIA_BLACKWELL from the current device at import, so on a mixed host the vendored import must run with a Blackwell device current.
+    # fla.utils freezes IS_NVIDIA_BLACKWELL from the current device at import.
     import types
 
     from unsloth_zoo.temporary_patches.fla_vendor import _blackwell_import_device
@@ -700,13 +644,11 @@ def test_blackwell_import_device_scans_visible_devices():
         return types.SimpleNamespace(cuda=cuda)
 
     assert _blackwell_import_device(fake_torch({0: (8, 9), 1: (10, 0)}, 0)) == 1
-    # sm120 consumer Blackwell is also covered.
     assert _blackwell_import_device(fake_torch({0: (8, 9), 1: (12, 0)}, 0)) == 1
     assert _blackwell_import_device(fake_torch({0: (10, 0), 1: (8, 9)}, 0)) is None
     assert _blackwell_import_device(fake_torch({0: (8, 9), 1: (9, 0)}, 0)) is None
 
 
-# Pruned TileLang backend cannot import a broken external tilelang.
 _TILELANG_NEUTRALIZED_SUBPROCESS = textwrap.dedent(
     """
     import os, sys, pathlib, tempfile
@@ -773,7 +715,6 @@ def test_broken_tilelang_does_not_abort_dispatch_subprocess():
     assert proc.returncode == 0, f"stderr=\n{proc.stderr}"
 
 
-# Pruned IntraCard CP backend cannot be re-enabled into the missing module.
 _INTRACARD_NEUTRALIZED_SUBPROCESS = textwrap.dedent(
     """
     import os, sys
@@ -831,7 +772,7 @@ def test_reenabled_intracard_stays_unavailable_subprocess():
 
 
 def test_failed_injection_restores_backend_env(monkeypatch, tmp_path):
-    # Failed import: restore FLA_TILELANG/FLA_INTRACARD_CP or a shadowed real fla loses them.
+    # A failed import must restore these env flags, or a shadowed real fla loses them.
     from unsloth_zoo.temporary_patches import fla_vendor
 
     bad = tmp_path / "fla"
@@ -839,7 +780,6 @@ def test_failed_injection_restores_backend_env(monkeypatch, tmp_path):
     (bad / "__init__.py").write_text("raise RuntimeError('boom')\n")
     monkeypatch.setattr(fla_vendor, "_vendored_fla_dir", lambda: str(bad))
 
-    # One flag pre-set by the user, one unset: both must be returned as found.
     monkeypatch.setenv("FLA_TILELANG", "1")
     monkeypatch.delenv("FLA_INTRACARD_CP", raising=False)
 
@@ -850,7 +790,6 @@ def test_failed_injection_restores_backend_env(monkeypatch, tmp_path):
     assert "FLA_INTRACARD_CP" not in os.environ
 
 
-# Force-rebind: replacing an already-loaded real fla under the escape hatch.
 _FORCE_REBIND_SUBPROCESS = textwrap.dedent(
     """
     import os, sys, types
@@ -913,10 +852,7 @@ def test_force_rebinds_already_loaded_real_fla_subprocess():
     assert proc.returncode == 0, f"stderr=\n{proc.stderr}"
 
 
-# Kernel-hub closures frozen by an import that happened before fla was live.
-
 def _has_kernel_hub_fallback() -> bool:
-    # Hub fallback arrived in transformers (tracked as 47630); older versions patch nothing.
     try:
         from transformers.integrations.hub_kernels import (  # noqa: F401
             use_kernel_func_from_hub_with_fallback,
@@ -933,11 +869,10 @@ requires_kernel_hub = pytest.mark.skipif(
 
 
 def _fake_wrapper(implementation, original, params=("q", "k")):
-    """Stand-in for the closure use_kernel_func_from_hub_with_fallback builds: closes over (applicable_params, implementation) with __wrapped__ set to the original."""
+    """Mimics the kernel-hub closure over (applicable_params, implementation)."""
     def wrapped(*args, **kwargs):
         return implementation(*args, **kwargs)
     wrapped.__wrapped__ = original
-    # Force a closure with the same shape the real decorator produces.
     def outer(applicable_params, impl):
         def inner(*args, **kwargs):
             return impl(*args, **kwargs)
@@ -968,7 +903,6 @@ def test_resolved_implementation_reads_the_closure():
 
 @requires_kernel_hub
 def test_late_import_repair_rebinds_the_frozen_fallback(monkeypatch):
-    """The whole point: a wrapper still closed over its own torch fallback is rebuilt."""
     from unsloth_zoo.temporary_patches import fla_vendor
 
     def original(): return "torch"
@@ -991,7 +925,6 @@ def test_late_import_repair_rebinds_the_frozen_fallback(monkeypatch):
 
 @requires_kernel_hub
 def test_late_import_repair_leaves_the_live_kernel_alone(monkeypatch):
-    """A module imported in the right order already dispatches to the live fla."""
     from unsloth_zoo.temporary_patches import fla_vendor
 
     def original(): return "torch"
@@ -1012,8 +945,6 @@ def test_late_import_repair_leaves_the_live_kernel_alone(monkeypatch):
 
 @requires_kernel_hub
 def test_late_import_repair_replaces_a_purged_install_kernel(monkeypatch):
-    """A wrapper over a purged install kernel (UNSLOTH_FORCE_VENDORED_FLA or the Hopper fla 640 switch) is the
-    miscompiled backward to avoid; rebind it onto live fla."""
     from unsloth_zoo.temporary_patches import fla_vendor
 
     def original(): return "torch"
@@ -1038,7 +969,6 @@ def test_late_import_repair_replaces_a_purged_install_kernel(monkeypatch):
 
 @requires_kernel_hub
 def test_late_import_repair_prefers_torch_over_a_purged_kernel(monkeypatch):
-    """With a stale kernel and nothing live to swap in, pure torch beats calling into an install no longer on sys.modules."""
     from unsloth_zoo.temporary_patches import fla_vendor
 
     def original(): return "torch"
@@ -1061,7 +991,6 @@ def test_late_import_repair_prefers_torch_over_a_purged_kernel(monkeypatch):
 
 @requires_kernel_hub
 def test_late_import_repair_keeps_the_wrapper_when_nothing_to_bind(monkeypatch):
-    """If the rebuild still resolves to the fallback, fla has no kernel, so keep the existing wrapper rather than swap in an identical object."""
     from unsloth_zoo.temporary_patches import fla_vendor
 
     def original(): return "torch"
@@ -1102,7 +1031,6 @@ def test_force_fallback_rebinds_the_compiled_copy(monkeypatch):
 
 
 def test_late_import_repair_skips_undecorated_attributes(monkeypatch):
-    """On a transformers that predates #47630 there is no __wrapped__ to rebuild from."""
     from unsloth_zoo.temporary_patches import fla_vendor
 
     def plain(): return "plain"
@@ -1112,7 +1040,7 @@ def test_late_import_repair_skips_undecorated_attributes(monkeypatch):
 
 
 def test_late_import_repair_is_scoped_to_vendor_covered_models():
-    """olmo_hybrid imports the unvendored ShortConvolution, so its probe must stay False; rebinding vendored kernels into it would contradict that."""
+    """olmo_hybrid imports the unvendored ShortConvolution, so it must stay out of the repair."""
     from unsloth_zoo.temporary_patches import fla_vendor
     import inspect
 
@@ -1139,7 +1067,6 @@ def test_late_import_repair_survives_missing_hub_kernels(monkeypatch):
 
 
 def test_patch_vendor_fla_survives_a_broken_repair(monkeypatch):
-    """The repair runs in the exit path; it must never take patch_vendor_fla down."""
     from unsloth_zoo.temporary_patches import fla_vendor
 
     monkeypatch.setattr(
@@ -1150,14 +1077,9 @@ def test_patch_vendor_fla_survives_a_broken_repair(monkeypatch):
     assert fla_vendor.patch_vendor_fla() == "sentinel"
 
 
-# ---------------------------------------------------------------------------
-# RDNA1 (gfx1010 / gfx1013) lacks dot instructions but Triton emits v_dot2 for 16-bit tl.dot, aborting in LLVM
-# (AMDGPUISD::FDOT2) on fla chunk kernels; found on RX 5700 XT, pure-torch path trained 3/3 steps with losses matching
-# RX 6500 XT.
-# ---------------------------------------------------------------------------
+# RDNA1 gfx1010/gfx1013 lack dot instructions; Triton's v_dot2 for 16-bit tl.dot aborts in LLVM (FDOT2).
 
 def _fake_torch(hip, archs, available=True):
-    """A torch stand-in with only what _gpu_lacks_dot_instructions reads."""
     from types import SimpleNamespace
 
     def props(i):
@@ -1178,14 +1100,13 @@ def test_rdna1_without_dot_instructions_is_detected():
 
     assert _gpu_lacks_dot_instructions(_fake_torch(True, ["gfx1010:xnack-"])) is True
     assert _gpu_lacks_dot_instructions(_fake_torch(True, ["gfx1013"])) is True
-    # Nonzero device index counts too: a model can be placed there.
     assert _gpu_lacks_dot_instructions(_fake_torch(True, ["gfx1034", "gfx1010:xnack-"])) is True
 
 
 def test_gpus_with_dot_instructions_keep_fla():
     from unsloth_zoo.temporary_patches.fla_vendor import _gpu_lacks_dot_instructions
 
-    # gfx1011 / gfx1012 are RDNA1 too but do have dot instructions (LLVM dot1/dot2-insts).
+    # gfx1011 / gfx1012 are RDNA1 too but do have dot instructions.
     for arch in ("gfx1011", "gfx1012", "gfx1030", "gfx1034", "gfx1100", "gfx1201", "gfx90a", "gfx942"):
         assert _gpu_lacks_dot_instructions(_fake_torch(True, [arch])) is False, arch
 
@@ -1193,20 +1114,16 @@ def test_gpus_with_dot_instructions_keep_fla():
 def test_dot_instruction_gate_is_rocm_only_and_fails_open():
     from unsloth_zoo.temporary_patches.fla_vendor import _gpu_lacks_dot_instructions
 
-    # A CUDA build never reports a gfx arch worth acting on.
     assert _gpu_lacks_dot_instructions(_fake_torch(False, ["gfx1010"])) is False
-    # No usable accelerator, or an unreadable arch: nothing is narrowed.
     assert _gpu_lacks_dot_instructions(_fake_torch(True, ["gfx1010"], available=False)) is False
     assert _gpu_lacks_dot_instructions(_fake_torch(True, [""])) is False
     assert _gpu_lacks_dot_instructions(_fake_torch(True, [])) is False
-    # A torch that raises anywhere answers False rather than propagating.
     class Broken:
         version = None
     assert _gpu_lacks_dot_instructions(Broken()) is False
 
 
 def test_rdna1_takes_the_pure_torch_gated_delta_path(monkeypatch):
-    """RDNA1 probe is False, gated-delta unbound, and injection (it would abort) is skipped."""
     from unsloth_zoo.temporary_patches import fla_vendor
 
     calls = []
@@ -1240,7 +1157,6 @@ def test_gpus_with_dot_instructions_do_not_trip_the_rdna1_path(monkeypatch):
     monkeypatch.setattr(fla_vendor, "_FLA_DISABLED_REASON", None)
     marked = []
     monkeypatch.setattr(fla_vendor, "_mark_fla_disabled_no_dot_instructions", lambda: marked.append(1))
-    # Stop before the real injection machinery: the Hopper opt-out is off, so the next thing _patch_vendor_fla does is consult the source-preference flags.
     monkeypatch.setattr(fla_vendor, "_flag", lambda name: False)
     monkeypatch.setattr(fla_vendor, "_torch_triton_cuda_supported", lambda: False)
 
@@ -1251,7 +1167,6 @@ def test_gpus_with_dot_instructions_do_not_trip_the_rdna1_path(monkeypatch):
 
 
 def _transformers_style_l2norm(x, dim = -1, eps = 1e-6):
-    """Verbatim shape of transformers' pure-torch l2norm: reduction in the input dtype."""
     import torch
     inv_norm = torch.rsqrt((x * x).sum(dim = dim, keepdim = True) + eps)
     return x * inv_norm
@@ -1270,17 +1185,16 @@ def test_fp32_l2norm_matches_fp32_reference_and_keeps_dtype():
 
 
 def test_fp32_l2norm_survives_the_float16_overflow_that_gives_nan_grads():
-    """128*300^2 overflows float16 (max 65504), so transformers' l2norm gives inv_norm=rsqrt(inf)=0; the loss-scaled
-    fp16 backward overflows sum(x*grad) and inf*0 in RsqrtBackward gives the RX 5700 XT NaN; fp32 avoids it."""
+    """128*300^2 overflows float16, so inv_norm=0 and the loss-scaled backward gives inf*0 = NaN."""
     import torch
     from unsloth_zoo.temporary_patches.fla_vendor import _fp32_l2norm
 
     loss_scale = 1024.0
     x = torch.full((2, 128), 300.0, dtype = torch.float16, requires_grad = True)
     bad = _transformers_style_l2norm(x)
-    assert torch.isfinite(bad).all()          # the forward looks fine ...
+    assert torch.isfinite(bad).all()
     (bad.float().sum() * loss_scale).backward()
-    assert not torch.isfinite(x.grad).all()  # ... the backward is not
+    assert not torch.isfinite(x.grad).all()
 
     x2 = torch.full((2, 128), 300.0, dtype = torch.float16, requires_grad = True)
     good = _fp32_l2norm(x2)
@@ -1321,7 +1235,7 @@ def test_l2norm_patch_rebinds_only_imported_gated_delta_modules(monkeypatch):
 
 
 def test_rdna1_later_kernel_hub_decorations_never_resolve_fla(monkeypatch):
-    # unsloth's compiler re-applies the decorator after the last patch phase; an installed fla bound there aborts the first forward on RDNA1 (FDOT2).
+    # unsloth's compiler re-applies the decorator after the last patch phase; fla bound there aborts on RDNA1.
     hub_kernels = pytest.importorskip("transformers.integrations.hub_kernels")
     import types
     import transformers.integrations as integrations
@@ -1362,8 +1276,6 @@ def test_fp32_l2norm_keeps_float64_precision():
 
 
 def test_every_host_gets_the_float32_l2norm_not_only_rdna1(monkeypatch):
-    """CPU-only and no-Triton hosts also take pure-torch gated delta; on transformers 5.5 its float16 l2norm gave
-    non-finite Qwen3.5/3.6 grads on the T4 path, so every host needs fp32 l2norm."""
     import types
 
     from unsloth_zoo.temporary_patches import fla_vendor

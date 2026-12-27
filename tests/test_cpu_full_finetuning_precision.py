@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU full finetuning precision: float32 master weights by default when they fit in RAM on a native-bf16 CPU, and
-always with float32_mixed_precision = True; bfloat16 weights with float32_mixed_precision = False or an explicit
-dtype. Every checkpoint is built locally: no hub access."""
 
 import os
 import types
@@ -57,7 +40,6 @@ def tiny(tmp_path_factory):
 
 @pytest.fixture(autouse = True)
 def _single_process_plenty_of_ram(monkeypatch):
-    """One process with ample RAM, whatever the runner's launcher and free RAM: each test sets its own budget."""
     from unsloth_zoo.cpu import loader
     for name in _RANK_VARS:
         monkeypatch.delenv(name, raising = False)
@@ -66,7 +48,6 @@ def _single_process_plenty_of_ram(monkeypatch):
 
 @pytest.fixture
 def bf16_cpu(monkeypatch):
-    """The dtype policy under test is the native-bf16 one, whatever this runner's CPU."""
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: True)
 
@@ -97,7 +78,6 @@ class _Captured(Exception):
 
 
 def _load_dtype(monkeypatch, path, **kwargs):
-    """The dtype the loader hands transformers, and what it printed, without building the model."""
     import transformers
     from unsloth_zoo.cpu import loader
 
@@ -186,7 +166,6 @@ def test_no_native_bfloat16_keeps_float32(tiny, monkeypatch, capsys):
 
 
 def test_decision_lives_only_in_the_cpu_loader():
-    """The GPU loaders never see it: nothing outside unsloth_zoo/cpu names the CPU precision helpers."""
     import pathlib
     import unsloth_zoo
     root = pathlib.Path(unsloth_zoo.__file__).parent
@@ -194,8 +173,6 @@ def test_decision_lives_only_in_the_cpu_loader():
                    if any(name in path.read_text(errors = "ignore") for name in ("_fp32_master_fit", "_print_full_finetuning_precision")))
     assert users == ["cpu/loader.py"]
 
-
-# The forced path loads float32 straight from the checkpoint.
 
 @pytest.mark.usefixtures("bf16_cpu")
 def test_forced_auto_keeps_float16_checkpoint_values_exact(tmp_path):
@@ -227,12 +204,12 @@ def test_fit_check_counts_a_resized_vocabulary(tiny, monkeypatch):
 
 @pytest.mark.usefixtures("bf16_cpu")
 @pytest.mark.parametrize("vocab_size, resize, expected", [
-    (256, None, torch.float32), (256, 128, torch.float32),       # the override sizes the load
-    (4096, None, torch.bfloat16), (4096, 256, torch.bfloat16),   # a larger override than the resize counts
-    (128, 4096, torch.bfloat16),                                 # a larger resize than the override counts
+    (256, None, torch.float32), (256, 128, torch.float32),
+    (4096, None, torch.bfloat16), (4096, 256, torch.bfloat16),
+    (128, 4096, torch.bfloat16),
 ])
 def test_fit_check_takes_a_vocab_size_override(tiny, monkeypatch, vocab_size, resize, expected):
-    # vocab_size is a config override of the load, never a duplicate of the pending resize argument.
+    # vocab_size is a config override; it must not duplicate the pending resize argument.
     _ram(monkeypatch, 2 * _bytes_needed(tiny, vocab_size = 256))
     extra = {} if resize is None else dict(resize_model_vocab = resize)
     loaded, _ = _load_dtype(monkeypatch, tiny, full_finetuning = True, vocab_size = vocab_size,
@@ -250,14 +227,14 @@ def test_fit_check_applies_config_overrides(tiny, monkeypatch):
 
 @pytest.mark.usefixtures("bf16_cpu")
 def test_fit_check_sizes_the_checkpoint_behind_a_path_valued_config(tiny, monkeypatch):
-    # AutoModelForCausalLM reads the checkpoint's own config for a config= that is not a config object.
+    # AutoModelForCausalLM reads the checkpoint's config when config= is not a config object.
     assert _load_dtype(monkeypatch, tiny, full_finetuning = True, config = os.path.join(tiny, "config.json"))[0] \
         == torch.float32
 
 
 @pytest.mark.usefixtures("bf16_cpu")
 def test_fit_check_sizes_the_base_of_a_prequantized_name(tiny, monkeypatch):
-    # Only the base checkpoint is present: the -unsloth-bnb-4bit name redirects to it before sizing.
+    # Only the base checkpoint exists; the -unsloth-bnb-4bit name redirects to it before sizing.
     assert _load_dtype(monkeypatch, tiny + "-unsloth-bnb-4bit", full_finetuning = True)[0] == torch.float32
 
 
@@ -280,7 +257,7 @@ def test_fit_check_forwards_code_revision(tiny, monkeypatch):
 @pytest.mark.parametrize("env", [dict(LOCAL_WORLD_SIZE = "2"), dict(OMPI_COMM_WORLD_LOCAL_SIZE = "2"),
                                  dict(MPI_LOCALNRANKS = "2"), dict(WORLD_SIZE = "2"), dict(PMI_SIZE = "2")])
 def test_several_processes_keep_bfloat16_unless_forced(tiny, env, monkeypatch, capsys):
-    # Each rank reads its own free RAM: an automatic choice could differ across ranks and break DDP's sync.
+    # Ranks read their own free RAM; differing automatic dtypes could break DDP's sync.
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     model, _ = _load(tiny, full_finetuning = True)
@@ -291,8 +268,8 @@ def test_several_processes_keep_bfloat16_unless_forced(tiny, env, monkeypatch, c
 
 
 @pytest.mark.parametrize("fields", [
-    dict(intermediate_size = [64, 128]),  # per-layer widths
-    dict(vocab_size_per_layer_input = 262144, hidden_size_per_layer_input = 256),  # per-layer embeddings
+    dict(intermediate_size = [64, 128]),
+    dict(vocab_size_per_layer_input = 262144, hidden_size_per_layer_input = 256),
     dict(head_dim = [16, 32]),
 ])
 def test_unsupported_layouts_are_not_sized(fields):
@@ -327,7 +304,6 @@ def test_float32_master_weights_save_and_reload_as_float32(tiny, tmp_path):
 
 
 def _changed_fraction(model, lr):
-    """One bf16-autocast step at lr: returns the moved-weight fraction and AdamW state dtypes."""
     torch.manual_seed(0)
     ids = torch.randint(3, 100, (2, 16))
     before = [p.detach().clone() for p in model.parameters()]
@@ -349,7 +325,7 @@ def test_default_master_weights_take_updates_bfloat16_weights_drop(tiny):
     bf16, _ = _load(tiny, full_finetuning = True, float32_mixed_precision = False)
     assert _dtypes(default) == {torch.float32} and _dtypes(bf16) == {torch.bfloat16}
     default.load_state_dict({k: v.float() for k, v in bf16.state_dict().items()})
-    # Adam's first step moves every weight by about lr; below a bf16 weight's spacing that rounds away.
+    # Adam's first step moves weights by about lr; below bf16 spacing that rounds away.
     fraction, states = _changed_fraction(default, 1e-5)
     assert fraction > 0.99 and states == {torch.float32}
     fraction, states = _changed_fraction(bf16, 1e-5)

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""merged_16bit on DeepSeek-V4.1 released-layout checkpoints must place every native adapter."""
 
 from __future__ import annotations
 
@@ -28,7 +13,7 @@ from safetensors.torch import load_file, save_file
 import unsloth_zoo.saving_utils as zs
 from unsloth_zoo.saving_utils import LoraStats, _merge_and_overwrite_lora, _reset_moe_merge_state
 
-# The one-to-one renames of unsloth/models/deepseek_v41/convert.py (released name -> module name).
+# One-to-one renames of unsloth/models/deepseek_v41/convert.py (released name -> module name).
 RENAMES = {
     r"^head\.weight": "lm_head.weight",
     r"\.attn\.": ".self_attn.",
@@ -147,7 +132,7 @@ def test_released_layout_merge_places_every_native_adapter(tmp_path, released_cl
 
 
 def test_native_layout_shard_still_merges_by_module_name(tmp_path, released_class):
-    """The same class over a checkpoint already in the native layout (transformers 4.x converts the release first)."""
+    """A native-layout checkpoint, as when transformers 4.x converts the release first."""
     path = str(tmp_path / "model.safetensors")
     g = torch.Generator().manual_seed(2)
     base = {

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""UNSLOTH_GC_SAVE_ATTENTION=1 reuses the first pass's attention outputs in checkpoint replay; CPU
-only, where SDPA's CPU flash kernel returns the logsumexp the backward needs."""
+"""CPU only: SDPA's CPU flash kernel returns the logsumexp that backward needs."""
 import sys
 import types
 
@@ -19,12 +18,10 @@ _TORCH_RELEASE = str(torch.__version__).split("+", 1)[0]
 
 
 def _set_build(monkeypatch, hip):
-    """Fake a ROCm (hip set) or a CUDA / CPU (hip None) torch build. is_rocm_torch also reads a +rocm tag in
-    torch.__version__, so on a real ROCm wheel clearing torch.version.hip alone still reads as ROCm."""
+    """is_rocm_torch also reads a +rocm tag in torch.__version__, so clearing version.hip alone is not enough."""
     version = f"{_TORCH_RELEASE}+rocm{hip}" if hip else f"{_TORCH_RELEASE}+cu130"
     monkeypatch.setattr(torch.version, "hip", hip, raising = False)
-    # torch.__version__ stays a TorchVersion (version comparisons keep working); is_rocm_torch then reads the
-    # plain-str torch.version.__version__.
+    # torch.__version__ must stay a TorchVersion so that version comparisons keep working.
     monkeypatch.setattr(torch, "__version__", TorchVersion(version))
     monkeypatch.setattr(torch.version, "__version__", version, raising = False)
 
@@ -33,7 +30,6 @@ DM = H * D
 
 
 class _KernelCounter(TorchDispatchMode):
-    """Counts attention forward kernels that really run (a reused output never reaches this mode)."""
 
     def __init__(self):
         super().__init__()
@@ -106,13 +102,12 @@ def _clean(monkeypatch):
     monkeypatch.setenv("UNSLOTH_DISABLE_DOUBLE_BUFFER", "1")
     G._double_buffer_disabled.cache_clear()
     G.initialize_unsloth_gradient_checkpointing(torch.float32)
-    # Hidden states stay on the device: this file tests the attention replay, not the host offload.
+    # Keep hidden states on device: this file tests attention replay, not host offload.
     monkeypatch.setattr(G, "MINIMUM_SIZE", 1 << 62)
     SA.SAVED_ATTENTION_STATS.clear()
     monkeypatch.setattr(SA, "_WARNED_HIP", set() if isinstance(SA._WARNED_HIP, set) else [False])
     monkeypatch.setattr(SA, "_ROCM_SDPA_SELECT", getattr(SA, "_default_rocm_sdpa_selector", None), raising = False)
-    # Automatic mode off unless a test turns it on: a GPU with a measured length (gfx1151, sm75, sm80,
-    # sm89) leaves it active once anything asked for the threshold.
+    # Automatic mode off: measured GPUs leave it active once anything asked for the threshold.
     monkeypatch.setattr(SA, "_AUTO_ACTIVE", [False])
     yield
     if hasattr(SA, "release_saved_attention_host_pool"):
@@ -136,7 +131,6 @@ def test_replay_skips_the_attention_forward_and_matches(monkeypatch):
     saved = _run(params, x, ckpt = True)
     _close(full, plain)
     _close(saved, full)
-    # Today's checkpointing runs every attention forward twice; saving runs it once.
     assert plain[2] == 3 and full[2] == 6 and saved[2] == 3
     assert SA.SAVED_ATTENTION_STATS["stored"] == 3
     assert SA.SAVED_ATTENTION_STATS["reused"] == 3
@@ -162,7 +156,6 @@ def test_several_steps_reuse_each_layer_once(monkeypatch):
 
 
 def test_a_replay_that_differs_recomputes(monkeypatch):
-    """The replay runs other shapes than the first pass: nothing stale is handed back."""
     params, x = _make(n_layers = 1)
     state = {"pass": 0}
 
@@ -182,7 +175,6 @@ def test_a_replay_that_differs_recomputes(monkeypatch):
 
 
 def test_math_backend_is_recomputed(monkeypatch):
-    """A call with no recognised kernel (SDPA math with an explicit float mask) stores nothing."""
     params, x = _make(n_layers = 2)
     mask = torch.zeros(S, S).masked_fill(torch.ones(S, S, dtype = torch.bool).triu(1), float("-inf"))
 
@@ -199,7 +191,6 @@ def test_math_backend_is_recomputed(monkeypatch):
 
 
 def test_function_level_keeps_only_the_output(monkeypatch):
-    """saved_function_call (FlexAttention's route): the kept graph addresses Q / K / V through placeholders."""
     params, x = _make()
     call = lambda fn, q, k, v: SA.saved_function_call(fn, 3, q, k, v)  # noqa: E731
     full = _run(params, x, ckpt = True)
@@ -212,7 +203,6 @@ def test_function_level_keeps_only_the_output(monkeypatch):
 
 
 def test_function_level_refuses_a_graph_that_keeps_expanded_inputs(monkeypatch):
-    """A function that copies its inputs before the kernel would keep those copies: recompute it."""
     params, x = _make(n_layers = 1)
 
     def attention(q, k, v):
@@ -240,7 +230,6 @@ def test_outside_a_checkpoint_is_a_plain_call(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA (flash / memory-efficient SDPA, pinned host memory)")
 @pytest.mark.parametrize("setting", ["1", "offload"])
 def test_cuda_kernels_match(monkeypatch, setting):
-    """CUDA flash attention (bf16) and memory-efficient attention (fp32): GPU-kept and host-offloaded outputs."""
     monkeypatch.setattr(G, "MINIMUM_SIZE", 1 << 62)
     monkeypatch.setattr(SA, "_OFFLOAD_MIN_BYTES", 0)
     for dtype in (torch.bfloat16, torch.float32):
@@ -263,7 +252,6 @@ def test_cuda_kernels_match(monkeypatch, setting):
 
 
 def test_function_level_with_q_k_v_split_from_one_buffer(monkeypatch):
-    """Q / K / V as views of one fused projection: each saved view maps back to its own input."""
     params, x = _make(n_layers = 2)
 
     def fused(weights, attention, call):
@@ -287,8 +275,6 @@ def test_function_level_with_q_k_v_split_from_one_buffer(monkeypatch):
 
 
 def _simulated_rocm(monkeypatch, verdicts = None, current = 0):
-    """A ROCm build with GPUs 0 and 1: SDPA backend selection runs for real on CPU tensors, ``verdicts``
-    (device index -> SDPBackend int, default: the CPU selector's own answer) stands in per GPU."""
     from contextlib import nullcontext
 
     seen = []
@@ -310,13 +296,12 @@ def _simulated_rocm(monkeypatch, verdicts = None, current = 0):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     monkeypatch.setattr(SA, "_rocm_probe_dtype", lambda device: torch.bfloat16, raising = False)
-    # The PR's first probe allocated with torch.zeros, this one with torch.empty.
     monkeypatch.setattr(torch, "empty", redirect(torch.empty))
     monkeypatch.setattr(torch, "zeros", redirect(torch.zeros))
     register = getattr(SA, "register_rocm_saved_attention_selector", None)
     if register is not None:
         register(select)
-    if hasattr(SA, "_ROCM_SDPA_KEPT"):  # the PR's first probe: a per-ordinal cache stands in for a GPU's verdict
+    if hasattr(SA, "_ROCM_SDPA_KEPT"):
         monkeypatch.setattr(SA, "_ROCM_SDPA_KEPT", {i: v != _MATH for i, v in (verdicts or {}).items()})
     return seen
 
@@ -338,19 +323,16 @@ def test_rocm_keeps_the_mode_off_where_sdpa_is_not_intercepted(monkeypatch):
 
 
 def test_rocm_eligibility_reads_the_operand_device(monkeypatch):
-    # cuda:1 is asked about cuda:1, not the current GPU (0), which keeps nothing.
     monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION", "1")
     seen = _simulated_rocm(monkeypatch, verdicts = {0: _MATH, 1: _FLASH}, current = 0)
     assert SA.save_attention_enabled(torch.device("cuda", 1)) is True
     assert ("alloc", torch.device("cuda", 1)) in seen
     assert SA.save_attention_enabled(torch.device("cuda", 0)) is False
-    assert SA.save_attention_enabled() is False  # no operand: the current GPU
-    # A device without an index resolves to the current GPU.
+    assert SA.save_attention_enabled() is False
     assert SA.save_attention_enabled(torch.device("cuda")) is False
 
 
 def test_rocm_cpu_checkpoint_keeps_attention_when_the_gpu_does_not(monkeypatch):
-    # A rejected visible GPU must not turn the mode off for CPU tensors (the CPU kernel is intercepted).
     _simulated_rocm(monkeypatch, verdicts = {0: _MATH})
     monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION", "1")
     assert SA.save_attention_enabled() is False
@@ -373,8 +355,7 @@ def test_rocm_frame_asks_the_checkpoint_operand_device(monkeypatch):
 
 
 def test_rocm_probe_never_launches_sdpa_and_uses_the_registered_selector(monkeypatch):
-    # The probe selects a backend and runs no kernel (kernels are validated by Unsloth's isolated
-    # rocm_sdpa_check); Unsloth registers a selector applying that check's filter.
+    # The probe selects a backend and must run no kernel.
     monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION", "1")
     _simulated_rocm(monkeypatch)
     ops = []
@@ -429,9 +410,9 @@ def test_rocm_failed_probe_is_inconclusive_and_not_remembered(monkeypatch, capsy
         short_once.failed = False
         monkeypatch.setattr(torch, name, short_once)
     with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-        assert SA.save_attention_enabled() is False  # this frame keeps nothing
-        assert "keeps nothing" not in capsys.readouterr().out  # not reported as unsupported hardware
-        assert SA.save_attention_enabled() is True  # asked again: no permanent verdict
+        assert SA.save_attention_enabled() is False
+        assert "keeps nothing" not in capsys.readouterr().out
+        assert SA.save_attention_enabled() is True
 
 
 def test_rocm_traced_lookup_is_deferred_without_a_warning(monkeypatch, capsys):
@@ -465,7 +446,6 @@ def test_rocm_probe_dtype(monkeypatch, arch, bf16, dtype):
 
 @pytest.fixture(params = ["7.13.0", None], ids = ["rocm", "not_rocm"])
 def hip_build(request, monkeypatch):
-    """The transformers wrappers route the same on every build: run their tests as ROCm and as CUDA / CPU."""
     _set_build(monkeypatch, request.param)
     return request.param
 
@@ -502,9 +482,7 @@ def _frame_wrapper(monkeypatch, kind):
 
 @pytest.mark.parametrize("kind", ["interface", "flex"])
 def test_transformers_wrappers_stay_in_a_fullgraph_compile_inside_a_frame(monkeypatch, hip_build, kind):
-    """A live checkpoint frame on an eligible device (CPU tensors are kept) must not send a user's
-    fullgraph=True training compile into the compiler-disabled helpers: forward + backward compile, and
-    both checkpoint passes take the in-graph route, so the frame keeps nothing."""
+    """An eligible live frame must not send a fullgraph=True compile into compiler-disabled helpers."""
     call = _frame_wrapper(monkeypatch, kind)
     q = torch.randn(1, 2, 8, 16, requires_grad = True)
     frame = SA.new_saved_attention_frame([q])
@@ -529,8 +507,6 @@ def test_transformers_wrappers_stay_in_a_fullgraph_compile_inside_a_frame(monkey
 
 
 def test_frame_still_keeps_inside_an_unsloth_compiled_block(monkeypatch, hip_build):
-    """Unsloth's own block compile (fullgraph=False) may break the graph: there the frame keeps and the
-    replay reuses as in eager code."""
     import types
 
     call = _frame_wrapper(monkeypatch, "interface")
@@ -564,8 +540,6 @@ def _frame_qkv_wrapper(monkeypatch, kind):
 
 
 def _two_attention_frame(call, first_call, inputs):
-    """One checkpoint frame holding two attention calls with equal shapes; the first goes through
-    `first_call(replaying)`. Returns the loss and the Q / K / V gradients."""
     q, k, v = (x.clone().requires_grad_() for x in inputs)
     frame = SA.new_saved_attention_frame([q, k, v])
     assert frame is not None
@@ -592,9 +566,7 @@ def _two_attention_reference(inputs):
 
 @pytest.mark.parametrize("kind", ["interface", "flex"])
 def test_frame_replays_the_right_call_when_a_compile_falls_back_to_eager(monkeypatch, hip_build, kind):
-    """A user's fullgraph=False compile at its recompile limit runs the replay eagerly while the first
-    pass was compiled. Both passes must take the same route, or the replay of one call takes the entry
-    another call kept (entries are matched by call order) and its gradients are wrong."""
+    """Both passes must take one route: entries match by call order, so a mismatch gives wrong gradients."""
     call = _frame_qkv_wrapper(monkeypatch, kind)
     torch.manual_seed(0)
     inputs = tuple(torch.randn(1, 2, 32, 16) for _ in range(3))
@@ -602,7 +574,7 @@ def test_frame_replays_the_right_call_when_a_compile_falls_back_to_eager(monkeyp
     torch._dynamo.reset()
     try:
         compiled = torch.compile(call, backend = "eager", fullgraph = False)
-        # The first pass (no_grad) compiles; the replay needs a grad-mode graph and runs eagerly.
+        # The no_grad first pass compiles; the replay needs a grad-mode graph and runs eagerly.
         with torch._dynamo.config.patch(recompile_limit = 1):
             loss, grads = _two_attention_frame(call, lambda replaying: compiled, inputs)
     finally:
@@ -614,8 +586,6 @@ def test_frame_replays_the_right_call_when_a_compile_falls_back_to_eager(monkeyp
 
 @pytest.mark.parametrize("kind", ["interface", "flex"])
 def test_frame_keeps_inside_a_fullgraph_false_user_compile(monkeypatch, hip_build, kind):
-    """A user's fullgraph=False compile may break the graph: inside a frame it keeps and the replay
-    reuses, as in eager code and in Unsloth's own blocks."""
     call = _frame_qkv_wrapper(monkeypatch, kind)
     torch.manual_seed(0)
     inputs = tuple(torch.randn(1, 2, 32, 16) for _ in range(3))
@@ -634,7 +604,6 @@ def test_frame_keeps_inside_a_fullgraph_false_user_compile(monkeypatch, hip_buil
 
 
 def test_frame_stays_in_the_graph_under_error_on_graph_break(monkeypatch, hip_build):
-    """torch._dynamo.error_on_graph_break(True) inside a fullgraph=False compile is as strict as fullgraph."""
     if not hasattr(torch._dynamo, "error_on_graph_break"):
         pytest.skip("torch._dynamo.error_on_graph_break is torch 2.9+")
     call = _frame_wrapper(monkeypatch, "interface")
@@ -661,9 +630,7 @@ def test_frame_stays_in_the_graph_under_error_on_graph_break(monkeypatch, hip_bu
 @pytest.mark.parametrize("kind", ["interface", "flex"])
 @pytest.mark.parametrize("backend", ["eager", "aot_eager", "inductor"])
 def test_strict_frame_replays_the_right_call_when_a_compile_falls_back_to_eager(monkeypatch, hip_build, kind, backend):
-    """error_on_graph_break(True) in a fullgraph=False compile: the first pass (no_grad) compiles and
-    keeps nothing for that call, the replay hits the recompile limit and runs eagerly. The eager replay
-    of the strict call must not take the entry the next (eager) call kept."""
+    """The eager replay of the strict call must not take the entry the next call kept."""
     if not hasattr(torch._dynamo, "error_on_graph_break"):
         pytest.skip("torch._dynamo.error_on_graph_break is torch 2.9+")
     call = _frame_qkv_wrapper(monkeypatch, kind)
@@ -690,8 +657,7 @@ def test_strict_frame_replays_the_right_call_when_a_compile_falls_back_to_eager(
 
 @pytest.mark.parametrize("kind", ["interface", "flex"])
 def test_strict_replay_after_an_eager_first_pass_keeps_call_order(monkeypatch, hip_build, kind):
-    """The reverse: the first pass runs the strict call eagerly (it keeps an entry), the replay runs it
-    compiled in the graph. The compiled replay must consume that entry so the next call takes its own."""
+    """The compiled replay must consume the eager first pass's entry so the next call takes its own."""
     if not hasattr(torch._dynamo, "error_on_graph_break"):
         pytest.skip("torch._dynamo.error_on_graph_break is torch 2.9+")
     call = _frame_qkv_wrapper(monkeypatch, kind)
@@ -716,7 +682,6 @@ def test_strict_replay_after_an_eager_first_pass_keeps_call_order(monkeypatch, h
 
 @pytest.mark.parametrize("kind", ["interface", "flex"])
 def test_wrappers_in_eager_code_are_bitwise_the_plain_call(monkeypatch, hip_build, kind):
-    """Eager calls, with or without a frame, return exactly what the unwrapped attention returns."""
     call = _frame_wrapper(monkeypatch, kind)
     q = torch.randn(1, 2, 8, 16, requires_grad = True)
     ref_q = q.detach().requires_grad_()
@@ -788,7 +753,7 @@ def _math_attention(q, k, v, keep):
     return (p * keep) @ v
 
 
-# Dispatcher-visible dropout attention; the "flash_attn" namespace marks it as an attention kernel.
+# The "flash_attn" namespace marks this custom op as an attention kernel.
 @torch.library.custom_op("flash_attn_unsloth_test::dropout_attention_fwd", mutates_args = ())
 def _dropout_attention_fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, dropout_p: float) -> tuple[torch.Tensor, torch.Tensor]:
     shape = q.shape[:-1] + (k.shape[-2],)
@@ -818,7 +783,6 @@ _dropout_attention_fwd.register_autograd(_dropout_attention_backward, setup_cont
 
 
 def _random_layer(attention_dropout):
-    """Attention with dropout, then LoRA-style dropout on its output in the same checkpointed layer."""
     def make(weights, attention, call):
         wq, wk, wv, wo = weights
 
@@ -840,7 +804,7 @@ def _seeded_run(params, x, **kwargs):
 
 @pytest.mark.parametrize("level", ["kernel", "function"])
 def test_random_attention_is_recomputed_so_later_dropout_matches(monkeypatch, level):
-    """A kept output would skip the kernel's random draws in the replay, shifting the LoRA dropout mask."""
+    """A kept output would skip the kernel's random draws in replay, shifting the LoRA dropout mask."""
     params, x = _make(n_layers = 2)
     if level == "kernel":
         attention = lambda q, k, v: _dropout_attention_fwd(q, k, v, 0.2)[0]  # noqa: E731
@@ -860,7 +824,6 @@ def test_random_attention_is_recomputed_so_later_dropout_matches(monkeypatch, le
 
 
 def _entry_storages(entry):
-    """Storage bytes reachable from a function entry: its fields and its kept autograd graph."""
     from torch.utils._pytree import tree_flatten as flatten
     found = {}
 
@@ -885,7 +848,7 @@ def _entry_storages(entry):
                 try:
                     add(getattr(node, name))
                 except Exception:
-                    pass  # a placeholder for Q / K / V: unpacks only during backward
+                    pass  # Q / K / V placeholders unpack only during backward.
         stack.extend(fn for fn, _ in node.next_functions)
     return found
 
@@ -926,7 +889,6 @@ def test_function_entry_holds_only_output_and_logsumexp(monkeypatch):
     for entry, original in zip(entries, originals):
         held = _entry_storages(entry)
         assert sum(held.values()) <= output_bytes + logsumexp_bytes + 1024, held
-        # The first pass's Q storage (the q projection) is free once the layer's forward returns.
         assert original.expired()
     h.float().pow(2).mean().backward()
     grads = [p.grad.clone() for w in params for p in w]
@@ -936,7 +898,6 @@ def test_function_entry_holds_only_output_and_logsumexp(monkeypatch):
 
 
 def test_offload_mode_keeps_no_function_entries(monkeypatch):
-    """Function entries are not offloaded: offload mode recomputes them instead of keeping them on the device."""
     params, x = _make()
     call = lambda fn, q, k, v: SA.saved_function_call(fn, 3, q, k, v)  # noqa: E731
     full = _run(params, x, ckpt = True)
@@ -966,11 +927,8 @@ def test_cuda_dropout_attention_is_recomputed(monkeypatch, dtype):
     assert SA.SAVED_ATTENTION_STATS["reused"] == 0
 
 
-# Automatic mode: unset / =auto, engaged by a caller (Unsloth's attention dispatch) that routes calls.
-
 
 def _fake_memory(monkeypatch, base_peak, capacity):
-    """CPU stand-in for the allocator: a fixed run peak plus whatever is kept on top of it."""
     state = {"peak": base_peak}
 
     def peak(device):
@@ -1011,7 +969,6 @@ def test_auto_keeps_nothing_until_a_step_was_measured_then_reuses(monkeypatch, a
     saved = _run(params, x, ckpt = True, steps = 2)
     _close(saved, full)
     stats = SA.SAVED_ATTENTION_STATS
-    # First step: no step of this size measured yet; second step: every layer kept and reused.
     assert stats["declined_unmeasured"] == 3, dict(stats)
     assert stats["stored"] == 3 and stats["reused"] == 3, dict(stats)
     assert saved[2] == 6 + 3
@@ -1044,7 +1001,7 @@ def test_auto_declines_everything_without_headroom(monkeypatch, auto):
 
 
 def test_auto_peak_reading_charges_kept_bytes_exactly(monkeypatch, auto):
-    """Kept-output peaks must not be learnt as the run's peak: the budget shrinks each step."""
+    """Kept-output peaks must not be learnt as the run's peak."""
     params, x = _make()
     _fake_memory(monkeypatch, base_peak = 1 << 20, capacity = 1 << 30)
     _run(params, x, ckpt = True, steps = 4)
@@ -1067,7 +1024,6 @@ def test_auto_a_longer_call_than_measured_keeps_nothing(monkeypatch, auto):
 
 
 def test_auto_frames_need_a_routing_caller_and_respect_the_kill_switch(monkeypatch):
-    # Automatic routing, which runs on measured non-ROCm GPUs only.
     _set_build(monkeypatch, None)
     t = [torch.zeros(1, requires_grad = True)]
     monkeypatch.setattr(SA, "_AUTO_ACTIVE", [False])
@@ -1137,7 +1093,6 @@ def test_auto_min_seq_is_off(monkeypatch, capability, hip, cuda, setting):
         monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION", setting)
     assert SA.save_attention_auto_min_seq() is None
     assert SA._AUTO_ACTIVE[0] is False
-    # An explicit setting keeps its own (unbudgeted) mode; ROCm eligibility is stubbed (tested above).
     monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None: True)
     assert SA.save_attention_enabled() is (setting in ("1", "offload"))
 
@@ -1149,7 +1104,6 @@ def test_auto_min_seq_on_measured_rocm_arch(monkeypatch, arch):
     assert SA._AUTO_ACTIVE[0] is True
     monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None: True)
     assert SA._auto_frame_min_seq(torch.device("cuda", 0)) == 8192
-    # SDPA not kept (or no answer): no frame.
     for kept in (False, None):
         monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None, kept = kept: kept)
         assert SA._auto_frame_min_seq(torch.device("cuda", 0)) is None
@@ -1168,7 +1122,6 @@ def test_auto_min_seq_off_on_unmeasured_rocm_arch(monkeypatch, arch):
     [((9, 0), None, ""), ((10, 0), None, ""), ((8, 6), None, ""), ((11, 0), "7.13.0", "gfx942:sramecc+")],
 )
 def test_explicit_min_seq_opts_in_unmeasured_gpus(monkeypatch, capability, hip, arch):
-    # H100 / B200 / sm86 / unmeasured ROCm: off by default, the budgeted automatic mode once the length is set.
     _fake_gpu(monkeypatch, capability, hip, arch = arch)
     assert SA.save_attention_auto_min_seq() is None
     assert SA._AUTO_ACTIVE[0] is False
@@ -1182,17 +1135,14 @@ def test_explicit_min_seq_opts_in_unmeasured_gpus(monkeypatch, capability, hip, 
     monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None: True)
     assert SA._auto_frame_min_seq(torch.device("cuda", 0)) == 4096
     if hip is not None:
-        # ROCm still keeps nothing where its SDPA call selects no kept kernel.
         monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None: False)
         assert SA._auto_frame_min_seq(torch.device("cuda", 0)) is None
-    # Explicit =1 / offload / =0 keep their own modes.
     for setting in ("0", "1", "offload"):
         monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION", setting)
         assert SA.save_attention_auto_min_seq() is None
 
 
 def test_auto_min_seq_is_decided_per_device(monkeypatch):
-    # Mixed host: A100 (8K), L4 (16K), unmeasured; each checkpoint uses its own device's length.
     caps = {0: (8, 0), 1: (8, 9), 2: (9, 0)}
     _fake_gpu(monkeypatch, None)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 3)
@@ -1206,7 +1156,6 @@ def test_auto_min_seq_is_decided_per_device(monkeypatch):
     assert SA.save_attention_auto_min_seq("cuda") == 16384
     monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ", "256")
     assert SA._auto_frame_min_seq(torch.device("cuda", 1)) == 256
-    # The unmeasured card opts in through the same length.
     assert SA._auto_frame_min_seq(torch.device("cuda", 2)) == 256
 
 
@@ -1226,7 +1175,7 @@ def test_auto_declines_calls_shorter_than_the_frame_device_length(monkeypatch, a
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA (the real allocator's peak and free memory)")
 def test_cuda_auto_mode_with_the_real_allocator(monkeypatch, auto):
-    # The budget against the real allocator, not the per-device length: every call long enough on any GPU.
+    # Test the budget with the real allocator, so every call counts as long enough.
     monkeypatch.setattr(SA, "save_attention_auto_min_seq", lambda device = None: 1)
     params, x = _make()
     params = [[p.detach().to("cuda", torch.bfloat16).requires_grad_() for p in w] for w in params]
@@ -1247,7 +1196,6 @@ def test_cuda_auto_mode_with_the_real_allocator(monkeypatch, auto):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA (the real device read and allocator)")
 def test_cuda_unmeasured_gpu_opts_in_with_min_seq(monkeypatch, auto):
-    # This card as unmeasured: off without the length, the budgeted mode with it.
     monkeypatch.setattr(SA, "_AUTO_MIN_SEQ", {})
     monkeypatch.setattr(SA, "_AUTO_MIN_SEQ_ROCM", {})
     monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None: True)
@@ -1268,21 +1216,19 @@ def test_cuda_unmeasured_gpu_opts_in_with_min_seq(monkeypatch, auto):
 
 
 def test_auto_measures_each_device_separately(monkeypatch, auto):
-    # A replay with a long call on one device and a short one on another measures each device at its own size.
     _fake_memory(monkeypatch, base_peak = 0, capacity = 1 << 40)
     long_cpu = torch.empty(1, 2, 64, 4, device = "cpu")
     short_meta, long_meta = torch.empty(1, 2, 8, 4, device = "meta"), torch.empty(1, 2, 64, 4, device = "meta")
     frame = SA.SavedAttentionFrame(auto = True)
-    assert not SA._auto_admit(frame, [long_cpu]) and not SA._auto_admit(frame, [short_meta])  # nothing measured yet
+    assert not SA._auto_admit(frame, [long_cpu]) and not SA._auto_admit(frame, [short_meta])
     SA._auto_release(frame, True)
     assert SA._auto_admit(SA.SavedAttentionFrame(auto = True), [long_cpu])
     assert SA._auto_admit(SA.SavedAttentionFrame(auto = True), [short_meta])
-    assert not SA._auto_admit(SA.SavedAttentionFrame(auto = True), [long_meta])  # never measured at this size there
+    assert not SA._auto_admit(SA.SavedAttentionFrame(auto = True), [long_meta])
 
 
 def test_rejected_function_graph_is_freed_before_backward(monkeypatch):
-    """A refused first-pass graph (too big here, random likewise) is never backpropagated: its saved tensors
-    must not hold it. sigmoid saves its own output, which an identity pack hook makes hold its own node."""
+    """sigmoid saves its output, which an identity pack hook makes hold its own node."""
     import gc
 
     from torch.multiprocessing.reductions import StorageWeakRef
@@ -1313,12 +1259,8 @@ def test_rejected_function_graph_is_freed_before_backward(monkeypatch):
         torch.testing.assert_close(a, b, rtol = 1e-4, atol = 1e-6)
 
 
-# Automatic mode, host fallback: a call the device budget declines is kept in pinned host memory
-# (the GC's pooled blocks, under its host RAM cap) instead of being recomputed.
-
 
 def _fake_host(monkeypatch, refuse = False):
-    """CPU stand-in for the pinned host copy: every tensor counts as offloadable; a refused copy is None."""
     moved = []
 
     def plan(t, require_pinned):
@@ -1347,12 +1289,10 @@ def test_auto_offloads_what_the_device_budget_declines(monkeypatch, auto):
     saved = _run(params, x, ckpt = True, steps = 3)
     _close(saved, full)
     stats = SA.SAVED_ATTENTION_STATS
-    # First step unmeasured (recomputed as before); then every layer goes to the host and is reused.
     assert stats["declined_unmeasured"] == 3, dict(stats)
     assert stats["stored_host"] == 6 and stats["reused"] == 6 and stats["declined_budget"] == 0, dict(stats)
     assert saved[2] == 6 + 3 + 3
     assert len(moved) >= 6
-    # Nothing was charged to the device budget for outputs that live on the host.
     assert all(b.live == 0 and b.reserve > 0 for b in SA._BUDGETS.values())
 
 
@@ -1365,7 +1305,7 @@ def test_auto_host_fallback_declines_when_host_ram_does_not_fit(monkeypatch, aut
     saved = _run(params, x, ckpt = True, steps = 2)
     _close(saved, full)
     stats = SA.SAVED_ATTENTION_STATS
-    # The first refusal turns the device back to GPU-only keeping (no reserve, no more host attempts).
+    # The first host refusal reverts the device to GPU-only keeping, with no reserve.
     assert stats["declined_host"] == 1 and stats["declined_budget"] == 2, dict(stats)
     assert stats["stored"] == 0 and stats["reused"] == 0, dict(stats)
     assert all(b.host_refused and b.reserve == 0 for b in SA._BUDGETS.values())
@@ -1389,8 +1329,7 @@ def test_auto_offloading_device_leaves_a_layer_for_the_prefetch(monkeypatch, aut
     full = _main(monkeypatch, params, x, 3)
     _fake_host(monkeypatch)
     base_peak = 1 << 20
-    # Room for two layers: step 2 keeps two on the device and offloads one; from then on one more layer
-    # stays free for the reload prefetched ahead, so step 3 keeps one and offloads two.
+    # From step 2 one more layer stays free for the prefetched reload: step 3 keeps one, offloads two.
     _fake_memory(monkeypatch, base_peak, capacity = base_peak + 4 * _LAYER_BYTES + _LAYER_BYTES // 2)
     monkeypatch.setattr(SA, "_AUTO_MARGIN_BYTES", 2 * _LAYER_BYTES)
     saved = _run(params, x, ckpt = True, steps = 3)
@@ -1403,7 +1342,7 @@ def test_auto_offloading_device_leaves_a_layer_for_the_prefetch(monkeypatch, aut
 def test_auto_host_fallback_needs_room_for_the_prefetched_reload(monkeypatch, auto):
     params, x = _make()
     _fake_host(monkeypatch)
-    # Margin smaller than one layer and no room at all: the reload prefetched a layer ahead would not fit.
+    # Margin and room are too small for the reload prefetched a layer ahead.
     _fake_memory(monkeypatch, base_peak = 1 << 20, capacity = 1 << 20)
     monkeypatch.setattr(SA, "_AUTO_MARGIN_BYTES", _LAYER_BYTES)
     saved = _run(params, x, ckpt = True, steps = 2)
@@ -1419,7 +1358,6 @@ def test_auto_host_fallback_default_table(monkeypatch, auto):
     _set_build(monkeypatch, None)
     monkeypatch.delenv("UNSLOTH_GC_SAVE_ATTENTION_AUTO_OFFLOAD", raising = False)
     long, short = torch.empty(1, 1, 65536, 1), torch.empty(1, 1, 32768, 1)
-    # Measured: sm80 (A100) from 64K. Not measured faster: L4 (sm89), T4 (sm75), sm120; shorter calls.
     assert SA._AUTO_HOST_MIN_SEQ == {(8, 0): 65536}
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (8, 0))
     assert SA._auto_host_allowed(long) and not SA._auto_host_allowed(short)
@@ -1475,17 +1413,15 @@ def test_host_pool_reuses_blocks_and_returns_their_charge(monkeypatch):
     block, event, epoch = SA._take_block(0, size)
     assert block.numel() == SA._bucket_bytes(size) >= size and event is None
     SA._give_block(0, block, "e", epoch)
-    # A slightly longer call of the same bucket reuses the block, with the event of its last copy.
     again, event, _ = SA._take_block(0, size + 4096)
     assert again is block and event == "e"
     SA._give_block(0, again, None, epoch)
     assert SA.host_pool_bytes() == block.numel()
-    # Another device never shares a block (its copies run on another stream).
+    # Devices never share a block: their copies run on different streams.
     other, _, _ = SA._take_block(1, size)
     assert other is not block
     SA.release_saved_attention_host_pool()
     assert SA.host_pool_bytes() == 0 and released == [block.numel()]
-    # A block taken before the reset is freed when returned, not pooled.
     SA._give_block(1, other, None, epoch)
     assert SA.host_pool_bytes() == 0 and released == [block.numel(), other.numel()]
 
@@ -1499,7 +1435,7 @@ def test_host_pool_stays_bounded_across_lengths(monkeypatch):
     held = [SA._take_block(0, big) for _ in range(3)]
     for block, _, epoch in held:
         SA._give_block(0, block, None, epoch)
-    # A small request never takes a block over twice its size (the logsumexp of a layer, a short batch).
+    # A small request never takes a block over twice its size.
     block, _, epoch = SA._take_block(0, small)
     assert block.numel() < 2 * small
     SA._give_block(0, block, None, epoch)
@@ -1523,8 +1459,7 @@ def test_host_pool_frees_blocks_outgrown_by_a_longer_call(monkeypatch):
     for block, _, epoch in taken:
         SA._give_block(0, block, None, epoch)
     assert SA.host_pool_bytes() == 3 * short
-    # A longer step: the short blocks can serve none of its calls, so the first miss frees them, and
-    # holds no reference to them while the replacement is allocated.
+    # The first miss must free unusable short blocks, unreferenced, before allocating the replacement.
     import gc
     from torch.multiprocessing.reductions import StorageWeakRef
     refs = [StorageWeakRef(b.untyped_storage()) for b, _, _ in taken]
@@ -1547,7 +1482,7 @@ def test_host_pool_refusal_is_latched(monkeypatch):
     monkeypatch.setattr(SA, "_block_pinned", lambda block: False)
     assert SA._take_block(0, 8 << 20, require_pinned = True)[0] is None
     assert SA._take_block(0, 8 << 20, require_pinned = True)[0] is None
-    # The pinned cap is asked once per size (it may flush the host cache, a device sync), not per layer.
+    # The pinned cap is asked once per size, as asking may flush the host cache and sync the device.
     assert len(made) == 1
     SA.release_saved_attention_host_pool()
     assert SA._take_block(0, 8 << 20, require_pinned = True)[0] is None and len(made) == 2
@@ -1569,7 +1504,7 @@ def test_finalizer_never_takes_the_pool_lock(monkeypatch):
     block, _, epoch = SA._take_block(0, 8 << 20)
     item = SA._OnHost(block, torch.device("cpu"), block, None, epoch, True)
     item.device = types.SimpleNamespace(index = 0)
-    # The garbage collector can finalize an entry while this thread holds the lock: it only queues.
+    # GC can finalize an entry while this thread holds the lock, so it only queues.
     with SA._HOST_POOL_LOCK:
         item.__del__()
     assert len(SA._HOST_RETURNS) == 1
@@ -1581,7 +1516,7 @@ def test_pageable_blocks_are_never_pooled(monkeypatch):
     monkeypatch.setattr(SA, "_HOST_POOL", {})
     monkeypatch.setattr(SA, "_HOST_USE", {})
     monkeypatch.setattr(SA, "_block_pinned", lambda block: False)
-    block, _, epoch = SA._take_block(0, 8 << 20)  # explicit offload with the pinned cap full: pageable
+    block, _, epoch = SA._take_block(0, 8 << 20)
     SA._give_block(0, block, None, epoch)
     assert SA.host_pool_bytes() == 0 and SA._HOST_USE[0][0] == 0
 
@@ -1594,7 +1529,7 @@ def test_refused_output_copies_nothing(monkeypatch):
     given = []
     monkeypatch.setattr(SA, "_give_block", lambda *a: given.append(a))
     entry = [("f", "sig", (torch.ones(4), torch.ones(2)))]
-    # Every block is taken before any copy: the second output's refusal leaves no copy behind.
+    # All blocks are taken before any copy, so a refusal leaves no copy behind.
     assert SA._offload_entry(entry, require_pinned = True) == 0
     assert copies == [] and len(given) == 1 and isinstance(entry[0][2][0], torch.Tensor)
 
@@ -1607,7 +1542,7 @@ def _host_budget(monkeypatch, layer, margin):
     query = torch.empty(layer // 4 // 2, 1, 1, 2)  # fp32: estimate = bytes + one fp32 per row
     estimate = SA._bytes(query) + query.numel() // 2 * 4
     SA._auto_admit(frame, [query])
-    SA._auto_release(frame, True)  # one measured step
+    SA._auto_release(frame, True)
     SA.SAVED_ATTENTION_STATS.clear()
     return query, estimate
 
@@ -1615,7 +1550,7 @@ def _host_budget(monkeypatch, layer, margin):
 def test_prefetch_check_counts_the_whole_frame(monkeypatch, auto):
     query, estimate = _host_budget(monkeypatch, 1 << 16, margin = 4 * (1 << 16))
     frame = SA.SavedAttentionFrame(auto = True)
-    room_for = (4 * (1 << 16)) // 2 // estimate  # calls of this frame whose reload fits in half the margin
+    room_for = (4 * (1 << 16)) // 2 // estimate
     results = []
     for _ in range(room_for + 1):
         results.append(SA._auto_admit(frame, [query]))
@@ -1633,7 +1568,6 @@ def test_reserve_only_applies_while_the_host_fallback_can_run(monkeypatch, auto)
     monkeypatch.setattr(SA, "_device_capacity", lambda device: (1 << 20) + (1 << 20) + 2 * estimate)
     budget.capacity = None
     budget.reserve = 2 * estimate
-    # The reserve would leave no room for a GPU keep, but with the fallback off it is not applied.
     monkeypatch.setattr(SA, "_auto_host_allowed", lambda query: False)
     assert SA._auto_admit(SA.SavedAttentionFrame(auto = True), [query]) is True
     budget.live = 0
@@ -1695,12 +1629,10 @@ def test_cuda_offload_reuses_pooled_pinned_blocks(monkeypatch):
         torch.testing.assert_close(a, b)
     stats = SA.SAVED_ATTENTION_STATS
     assert stats["reused"] == 9 and stats["mismatch"] == 0 and stats["prefetched"] >= 2, dict(stats)
-    # Steady state allocates no host memory: later steps reuse the first step's blocks.
     assert first > 0 and len(made) == first, (first, made)
     pool = SA.host_pool_bytes()
     assert pool == sum(made)
     assert all(SA._block_pinned(b) for free in SA._HOST_POOL.values() for b, _ in free)
-    # The blocks are charged against the GC's pinned cap.
     assert G.GC_PINNED_BYTES >= pinned_before + pool
     SA.release_saved_attention_host_pool()
     assert SA.host_pool_bytes() == 0
@@ -1722,7 +1654,7 @@ def test_cuda_auto_host_fallback_matches(monkeypatch, auto, dtype):
     params = [[p.detach().to("cuda", dtype).requires_grad_() for p in w] for w in params]
     x = x.to("cuda", dtype)
     full = _main(monkeypatch, params, x, 3)
-    # No device room beyond the margin, which still holds the prefetched reload: admitted calls go to the host.
+    # No device room beyond the margin, which holds the prefetched reload, so calls go to host.
     monkeypatch.setattr(SA, "_device_capacity", lambda device: 1 << 30)
     monkeypatch.setattr(SA, "_AUTO_MARGIN_BYTES", 1 << 30)
     monkeypatch.setattr(SA, "_AUTO_MARGIN_FRACTION", 0.0)
