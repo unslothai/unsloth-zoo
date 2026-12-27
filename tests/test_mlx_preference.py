@@ -2928,6 +2928,12 @@ def test_kto_pairs_are_mixed_once_as_trl_does():
     assert plan.schedule[:27] == plan.schedule[27:] == tuple(tuple(range(80))[i:i + 3] for i in range(0, 80, 3))
 
 
+def test_kto_defaults_to_the_cuda_learning_rate():
+    from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXKTOConfig
+    assert MLXKTOConfig().learning_rate == 5e-5 and MLXKTOConfig(learning_rate=1e-6).learning_rate == 1e-6
+    assert MLXDPOConfig().learning_rate == 2e-4
+
+
 def test_kto_unpairs_in_trl_blocks_and_pairs_kl_within_each_chunk(monkeypatch):
     from unsloth_zoo.mlx import preference
 
