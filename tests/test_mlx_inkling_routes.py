@@ -116,3 +116,42 @@ def test_packed_gate_up_reuses_token_indices(fusion, monkeypatch, mode, group):
     first, second = (call.kwargs.get("lhs_indices") for call in mx.gather_qmm.call_args_list)
     assert first is not None and first is second
     assert first.tolist() == [[[0], [1]]]
+
+
+def test_compile_probe_without_metal_kernels(fusion, monkeypatch):
+    monkeypatch.setattr(fusion, "_nvfp4_t1_kernels", lambda: None)
+    disabled = fusion._nvfp4_compile_disabled()
+    try:
+        mx.disable_compile()
+        assert fusion._nvfp4_compile_disabled()
+        mx.enable_compile()
+        assert not fusion._nvfp4_compile_disabled()
+    finally:
+        if disabled:
+            mx.disable_compile()
+        else:
+            mx.enable_compile()
+
+
+@pytest.mark.parametrize("mode,group", [("nvfp4", 16), ("affine", 64)])
+def test_compiled_switch_uses_current_weights(fusion, mode, group):
+    from mlx import nn
+
+    p = nn.Module()
+    p.mode, p.group_size, p.bits = mode, group, 4
+    x = mx.random.normal((1, 1, 1, 1, 64), key = mx.random.key(10))
+    indices = mx.array([[[3, 1]]], dtype = mx.uint32)
+    lhs = mx.zeros((1, 1, 1), dtype = mx.uint32)
+    @mx.compile
+    def compiled(arrays, x, indices, lhs):
+        return fusion._inkling2_apply_proj(spec, arrays, x, indices, lhs)
+
+    for seed in (11, 12):
+        w = mx.random.normal((4, 32, 64), key = mx.random.key(seed))
+        quant = mx.quantize(w, group_size = group, bits = 4, mode = mode)
+        for name, array in zip(("weight", "scales", "biases"), quant):
+            setattr(p, name, array)
+        spec, arrays = fusion._inkling2_extract_proj(p, True)
+        actual = compiled(arrays, x, indices, lhs)
+        expected = mx.gather_qmm(x, *quant, rhs_indices = indices, group_size = group, bits = 4, mode = mode)
+        assert mx.array_equal(actual, expected).item()

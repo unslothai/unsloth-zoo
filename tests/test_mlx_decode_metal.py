@@ -4985,7 +4985,7 @@ def _inkling2_compile_lm(quant = False, seed = 101):
     cfg_mod = pytest.importorskip("mlx_vlm.models.inkling2.config")
     lang_mod = pytest.importorskip("mlx_vlm.models.inkling2.language")
     if not hasattr(lang_mod.Attention, "_attention"):
-        pytest.skip("compiled visits need mlx-vlm 0.8.5's tiled attention")
+        pytest.skip(reason = "compiled visits need mlx-vlm 0.8.5's tiled attention")
     cfg = cfg_mod.TextConfig(
         model_type = "inkling2_loop_text", hidden_size = 256, num_hidden_layers = 7, vocab_size = 64,
         unpadded_vocab_size = 64, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 128,
