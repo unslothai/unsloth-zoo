@@ -4206,8 +4206,17 @@ def grpo_no_signal(trainer, advantages):
 pass
 
 
-def grpo_zero_gradient_loss(model, lm_head, lm_head_bias, input_ids):
+def grpo_trains_only_lora(model):
+    """Then a step with pictures reaches every trained weight. An audio tower gets none."""
+    names = [n for n, p in model.named_parameters() if p.requires_grad]
+    return bool(names) and all("lora_" in n and "audio" not in n for n in names)
+pass
+
+
+def grpo_zero_gradient_loss(model, lm_head, lm_head_bias, input_ids, pictures = False):
     """0 whose backward gives zeros, not None, to each weight a policy forward trains: AdamW still decays them."""
+    if pictures:   # grpo_trains_only_lora
+        return sum((torch.nan_to_num(p) * 0.0).sum().float().to(input_ids.device) for p in model.parameters() if p.requires_grad)
     ids = input_ids[:1, :3].repeat(2, 1)   # two rows, as in every other policy forward: one row compiles new graphs
     if getattr(model, "_unsloth_seq_packing_grad_ok", None) is True:
         out = model(
@@ -5129,11 +5138,8 @@ def grpo_accumulated_loss(
         # cispo / sapo / vespo: per-token loss is A times a finite weight, so loss and grad are 0 at A = 0.
         _row_keep = None
         _full_rows = total_rows
-        if (
-            pixel_values is None
-            and token_type_ids is None
-            and mm_token_type_ids is None
-            and os.environ.get("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", "1") != "0"
+        _zero_advantage_ok = (
+            os.environ.get("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", "1") != "0"
             and float(getattr(trainer, "beta", 0.0) or 0.0) == 0.0
             # The sampler KL, like the reference KL, gives zero-advantage rows a gradient.
             and _sampler_kl_coef == 0.0
@@ -5146,6 +5152,13 @@ def grpo_accumulated_loss(
             and not _collective_forwards
             and not getattr(trainer, "is_deepspeed_enabled", False)
             and not getattr(trainer, "is_fsdp_enabled", False)
+        )
+        _row_policy_ok = False
+        if _zero_advantage_ok and (
+            (pixel_values is None and token_type_ids is None and mm_token_type_ids is None)
+            # Pictures: without other log-probs to compare with, no metric needs the scores.
+            or (pixel_values is not None and old_logps is None and ref_logps is None and sampling_per_token_logps is None
+                and not _store_old and _sc_ids is None)
         ):
             _row_policy_ok = getattr(trainer, "_unsloth_zero_advantage_policy_ok", None)
             if _row_policy_ok is None:
@@ -5154,7 +5167,9 @@ def grpo_accumulated_loss(
                     grpo_policy_is_stochastic(trainer.model) or grpo_policy_rows_change_experts(trainer.model, trainer)
                 )
                 trainer._unsloth_zero_advantage_policy_ok = _row_policy_ok
-        else:
+        if _row_policy_ok and pixel_values is not None:
+            from unsloth_zoo.rl_replacements import grpo_no_signal as _grpo_no_signal, grpo_trains_only_lora as _only_lora
+            _no_signal = _grpo_no_signal(trainer, advantages) and _only_lora(trainer.model)
             _row_policy_ok = False
         if _row_policy_ok:
             from unsloth_zoo.rl_replacements import grpo_zero_advantage_keep as _grpo_zero_advantage_keep
@@ -6253,6 +6268,8 @@ def grpo_accumulated_loss(
                         new_hidden_states_chunk = new_hidden_states_chunk[:, -(logits_to_keep + max_left_pad + 1): , :]
                         new_hidden_states_chunk = new_hidden_states_chunk[:, :-1, :]
                         logprobs_chunk = compute_logprobs_chunk(new_hidden_states_chunk, completion_ids, input_ids_chunk)
+                    elif _no_signal:
+                        logprobs_chunk = torch.zeros(completion_ids.shape, device = completion_ids.device)
                     else:
                         new_hidden_states_chunk = unwrapped_model(
                             input_ids = input_ids_chunk,
@@ -6545,7 +6562,9 @@ def grpo_accumulated_loss(
             torch.set_grad_enabled(True)
             _refresh_lm_head()
             with autocaster:
-                loss = loss + _grpo_zero_gradient_loss(unwrapped_model, lm_head, lm_head_bias, input_ids).to(loss.device)
+                loss = loss + _grpo_zero_gradient_loss(
+                    unwrapped_model, lm_head, lm_head_bias, input_ids, pictures = pixel_values is not None,
+                ).to(loss.device)
     finally:
         if _no_signal:
             torch.set_grad_enabled(True)
