@@ -55,3 +55,43 @@ def test_lora_bias_without_base_bias_refused(tmp_path):
     peft_model = _peft(str(tmp_path / "base"), ["gate_proj"])
     with pytest.raises(RuntimeError, match = "lora_bias=True"):
         create_lora_statistics(peft_model)
+
+
+@pytest.mark.parametrize("other_merged", [False, True])
+def test_lora_bias_on_a_card_with_the_base_bias_on_the_cpu(tmp_path, other_merged):
+    # Block swapping hands out CPU copies of the base bias; the LoRA biases stay on the card.
+    from peft import LoraConfig
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+    from unsloth_zoo.saving_utils import create_lora_statistics
+    model = _peft(str(tmp_path / "base"), ["q_proj"])
+    if other_merged:
+        model.add_adapter("other", LoraConfig(r = 4, target_modules = ["q_proj"], lora_bias = True))
+        model.base_model.merge_adapter(adapter_names = ["other"])
+    mode = FakeTensorMode(allow_non_fake_inputs = True)
+    for module in model.modules():
+        for lora_B in getattr(module, "lora_B", {}).values():
+            del lora_B._parameters["bias"]
+            lora_B.bias = FakeTensor(mode, torch.empty(lora_B.weight.shape[0], device = "meta"), torch.device("cuda:0"))
+    with mode:
+        _, state_dict = create_lora_statistics(model)
+    bias = state_dict["model.layers.0.self_attn.q_proj.bias"]
+    assert bias.device.type == "cpu" and bias.shape == (32,)
+
+
+@pytest.mark.parametrize("second_saves_head", [True, False])
+def test_saved_head_bias_comes_from_the_active_adapter(tmp_path, second_saves_head):
+    from peft import LoraConfig, get_peft_model
+    from unsloth_zoo.saving_utils import create_lora_statistics
+    model = _peft(str(tmp_path / "base"), ["q_proj"]).unload()
+    model.lm_head = torch.nn.Linear(32, 64)
+    torch.nn.init.zeros_(model.lm_head.bias)
+    config = lambda saved: LoraConfig(r = 4, target_modules = ["q_proj"], modules_to_save = ["lm_head"] if saved else None)
+    model = get_peft_model(model, config(True), adapter_name = "a")
+    model.add_adapter("b", config(second_saves_head))
+    want = {"a": 1.0, "b": 2.0 if second_saves_head else 0.0}
+    with torch.no_grad():
+        for adapter, head in model.get_base_model().lm_head.modules_to_save.items(): head.bias.fill_(want[adapter])
+    for adapter in ("a", "b"):
+        model.set_adapter(adapter)
+        _, state_dict = create_lora_statistics(model)
+        assert torch.all(state_dict["lm_head.bias"] == want[adapter]), adapter
