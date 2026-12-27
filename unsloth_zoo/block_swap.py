@@ -1068,7 +1068,7 @@ def _rebuild_nf4_tables(blocks):
         b.unbuilt = False
         for module in b.modules:
             if module.__dict__.get(_NF4_ROUTED, 0) is None:
-                from .temporary_patches.moe_routed import prepare_stacked_nf4
+                from unsloth_zoo.temporary_patches.moe_routed import prepare_stacked_nf4
                 with torch.no_grad():
                     prepare_stacked_nf4(module)
 
