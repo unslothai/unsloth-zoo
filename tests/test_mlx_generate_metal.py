@@ -543,6 +543,8 @@ def test_families_that_mask_their_pads_answer_padded_rows_as_each_alone(family, 
     mx.random.seed(0)
     model = module.Model(module.ModelArgs.from_dict(dict(_SMALL, model_type=family) | _PAD_MASKING_CONFIGS[family]))
     model.eval()
+    if engine._pads_reach_state(model):
+        pytest.skip("this mlx-lm lets its pads through, so its rows run unpadded")
     requests = [engine.GenerationRequest(prompt_token_ids=mx.random.randint(1, 64, (n,)).tolist(), max_tokens=4) for n in (50, 103, 26, 2)]
     tokenizer = types.SimpleNamespace(eos_token_id=None, decode=lambda ids, **_: "")
     defaults = engine.GenerationDefaults(stop_token_ids=(), max_kv_size=window, prefill_step_size=step)
