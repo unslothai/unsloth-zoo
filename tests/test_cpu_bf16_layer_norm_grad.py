@@ -55,7 +55,7 @@ def test_weight_and_bias_keep_their_whole_gradient(stock, weight_dtype, cls, bia
     ops.sum_layer_norm_gradients_in_float32()
     assert torch.layer_norm is once
     out, input_grad, got = _run(BF16, weight_dtype, cls, bias)
-    assert _off(got, want) < 5e-3
+    assert _off(got, want) < (5e-3 if weight_dtype == BF16 else 1e-5)
     assert torch.equal(out, plain_out) and torch.equal(input_grad, plain_input)
 
 
