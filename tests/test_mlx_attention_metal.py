@@ -2295,7 +2295,6 @@ def test_relative_probe_refuses_exactly_the_builds_that_differ_from_stock(monkey
         if accepted != all(exact) or not (accepted or (route.family == "nax" and not own)):
             misjudged.append((route, accepted, exact))
     assert not misjudged
-    # Whatever this GPU's compiler does, a build differing in one output value is refused.
     monkeypatch.setattr(attention, "relative_attention", lambda *args: launch(*args).at[-1, 2, -2, 0].add(1))
     for D, d_rel, (tokens, history, sliding, extent, options), _ in inkling:
         q, k, v, rel, proj, sinks, _, _, padding = _relative_operands(tokens, history, sliding, extent, **options)
@@ -2344,7 +2343,6 @@ def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sli
     options = dict(options)
     before = options.pop("before", 0)   # a query tile ending this many rows before the last query
     route = None
-    # A build its probe accepts must match on calls that keep the build: more queries, more history, an earlier tile.
     for more, extra, earlier in ((0, 0, 0), (64, 32, 0), (0, 0, 7)):
         if earlier > history - before:
             continue
@@ -2358,7 +2356,7 @@ def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sli
                 f"the installed mlx {route.family} attention headers no longer match their pin in _RELATIVE_FAMILIES")
             if not attention.relative_attention_probe(route, q.shape[0], proj, q.shape[-1] ** -0.5,
                                                       _relative_reference(sliding, extent)):
-                assert route.family == "nax"   # some NAX builds compute wrong values; a refused build keeps the stock call
+                assert route.family == "nax"
                 return
         assert call == route
         actual = attention.relative_attention(route, q, k, v, rel, proj, sinks, padding, q.shape[-1] ** -0.5, offset)
@@ -2423,7 +2421,6 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
             run(1, 0, tokens = 40, size = 70)
             assert list(inference._RELATIVE_VERDICTS.values()) == [False]
             inference._RELATIVE_VERDICTS.clear()
-            # The probe fits exactly in its output, a copy of each operand, a one-byte-per-element tile and the class probe.
             q, k, v, rel, proj, sinks, _, _, padding = seen[-1]
             probe = attention.relative_attention_probe_bytes(route(*seen[-1]), q.shape[0])
             fits = q.nbytes + sum(a.nbytes for a in (q, k, v, rel, proj, sinks, padding)) + inference._RELATIVE_PROBE_TILE + probe
