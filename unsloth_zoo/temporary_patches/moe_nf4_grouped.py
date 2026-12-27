@@ -658,8 +658,7 @@ class _KeptProduct(torch.autograd.Function):
 
 def nf4_grouped_mm(x, offsets, spec, addend = None, keep_slot = None, proj = None):
     """x [M, K] sorted by expert, offsets int32 [E] inclusive row ends (offsets[-1] == M) -> [M, N].
-    `addend` [M, N] (the LoRA term) joins the fp32 sum before it is rounded.
-    `keep_slot`: the gradient checkpoint keeps the product for its replay."""
+    `addend` [M, N] (the LoRA term) joins the fp32 sum before it is rounded."""
     op, args = (_OP, (x,)) if addend is None else (_ADD_OP, (x, addend))
     tensors = (spec["packed"], spec["absmax"], spec["code"], spec["absmax2"], spec["code2"], spec["offset"], offsets)
     meta = (spec["K"], spec["N"], spec["kn_layout"], spec["blocksize"], spec["blocksize2"], spec["nested"], spec["w_dtype"])
