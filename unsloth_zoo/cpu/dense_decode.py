@@ -393,8 +393,7 @@ def _autocast_dtype():
 
 
 def _dense_forward(module, kind, forward, room, kept):
-    """``room``: bytes that may still be unpacked, bytes that are.
-    Inside a compiled router (Transformers 4) the layer runs ``forward``: a kept weight's key is unknown while tracing."""
+    """room: [bytes that may still be unpacked, bytes already unpacked]."""
     numel = module.in_features * module.out_features
 
     def wrapped(x, *args, **kwargs):

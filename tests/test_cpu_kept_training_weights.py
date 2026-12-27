@@ -485,7 +485,7 @@ def test_what_a_training_step_left_free_limits_new_copies(monkeypatch):
     rollout()
     monkeypatch.setattr(runtime, "available_ram", lambda: 64 * gb)
     kept.start_step()
-    assert kept.watcher is None and kept.room(5 * gb) == 5 * gb  # RAM is free again
+    assert kept.watcher is None and kept.room(5 * gb) == 5 * gb
     kept.end_step()
     assert kept.room(5 * gb) == 5 * gb
 
@@ -531,7 +531,7 @@ def test_the_rollout_inside_a_training_step_is_not_measured(monkeypatch):
     kept.changed(-gb // 2)
     assert kept.temporary_room(5 * gb) == 3 * gb // 4
     kept.start_rollout()
-    kept.end_rollout()  # outside of a step, such as an evaluation
+    kept.end_rollout()  # outside a step, e.g. evaluation
     assert kept.watcher is None and kept.temporary_room(5 * gb) == 5 * gb
 
 
@@ -576,7 +576,7 @@ def test_when_hardly_any_copy_fits_it_is_as_before(monkeypatch):
     assert len(trims) == count and kept.low is None
     kept.reset()
     assert not kept.as_before
-    free[0] = int(1.25 * gb)  # a container with 3.5 GB: the output layer does not fit either way, a part of the others does
+    free[0] = int(1.25 * gb)  # 3.5 GB container: the output layer never fits, some of the others do
     monkeypatch.setattr(runtime, "_usable_ram", lambda: 7 << 29)
     assert kept.fitting(head, 0, room(0.25)) == set() and not kept.as_before
     assert 40 < len(kept.fitting(layers, 0, room(0.35))) < 60 and not kept.as_before

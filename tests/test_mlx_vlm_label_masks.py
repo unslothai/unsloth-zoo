@@ -804,6 +804,36 @@ def test_vlm_gemma4_images_reach_the_processor_unshrunk():
     assert _resolve_vlm_image_size(None, {"vision_config": {}}, sized) == 448
 
 
+@pytest.mark.parametrize("model_type, name, options, seen", [
+    ("idefics3", "Idefics3ImageProcessor", dict(size={"longest_edge": 2048}, max_image_size={"longest_edge": 512}), (2048, 1536)),
+    ("smolvlm", "SmolVLMImageProcessor", dict(size={"longest_edge": 1536}, max_image_size={"longest_edge": 384}), (1536, 1152)),
+    ("mllama", "MllamaImageProcessor", dict(size={"height": 560, "width": 560}, max_image_tiles=4), (1120, 840)),
+    ("gemma3", "Gemma3ImageProcessor", dict(size={"height": 896, "width": 896}), (896, 896)),
+])
+def test_vlm_images_with_a_fixed_token_count_shrink_to_the_processor_size(model_type, name, options, seen, monkeypatch):
+    import importlib
+    import sys
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from unsloth_zoo.mlx.utils import _resize_vlm_images, _resolve_vlm_image_size
+
+    module = importlib.import_module(f"transformers.models.{model_type}")
+    image_processor = getattr(module, name + "Pil", None) or getattr(module, name)
+    processor = SimpleNamespace(image_processor=image_processor(**options))
+    config = {"model_type": model_type, "vision_config": {"image_size": 512}}
+    # vision_utils imports torch, which a default Mac install does not have.
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.vision_utils", None)
+    images = [Image.new("RGB", size) for size in ((4000, 3000), (640, 480))]
+    shrink = _resolve_vlm_image_size(None, config, processor)
+    assert [image.size for image in _resize_vlm_images(images, shrink)] == [seen, (640, 480)]
+    assert _resolve_vlm_image_size(256, config, processor) == 256
+    assert _resolve_vlm_image_size(None, dict(config, model_type="internvl"), processor) == 512
+    processor.image_processor.do_resize = False
+    assert _resolve_vlm_image_size(None, config, processor) == 512
+
+
 def test_vlm_image_size_skips_encoder_tile_size():
     from types import SimpleNamespace
 
@@ -3385,7 +3415,7 @@ def test_audio_merge_compacts_valid_features_per_row():
 
 
 def test_qualified_families_carry_their_probed_requirements():
-    """gemma4 floor 0.6.2: older mlx-vlm cannot load E2B's KV-shared layers (Blaizzy/mlx-vlm 1301)."""
+    """gemma4 floor 0.6.2: older mlx-vlm cannot load E2B's KV-shared layers (Blaizzy/mlx-vlm#1301)."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
     versions = mlx_utils._AudioVersions
@@ -6070,6 +6100,23 @@ def test_vlm_rendering_keeps_image_order_without_stringifying_parts(tmp_path, mo
         {"type": "text", "text": "before"}, {"type": image_type},
         {"type": "text", "text": "after"}]}]
     assert _render_vlm_messages(processor, messages) == "before<|picture|>after"
+
+
+def test_vlm_rendering_keeps_the_picture_part_when_only_answers_must_be_strings():
+    """Unsloth rewrites such an answer in a chat of only text, so a text-only probe would say that lists work."""
+    from types import SimpleNamespace
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    from unsloth_zoo.mlx.utils import _render_vlm_messages
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel({"x": 0})))
+    tokenizer.chat_template = (
+        "{% for m in messages %}{% if m['role'] == 'assistant' %}{{ '|' + m['content'] }}{% else %}"
+        "{% for p in m['content'] %}{{ '<start><|picture|><end>' if p['type'] == 'image' else p['text'] }}"
+        "{% endfor %}{% endif %}{% endfor %}")
+    processor = SimpleNamespace(tokenizer=tokenizer, image_token="<|picture|>")
+    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Q"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "A"}]}]
+    assert _render_vlm_messages(processor, messages) == "<start><|picture|><end>Q|A"
 
 
 @pytest.mark.parametrize("layout", ["nested", "decoder", "view"])

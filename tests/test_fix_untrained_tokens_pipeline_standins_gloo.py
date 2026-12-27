@@ -182,7 +182,7 @@ def test_unmarked_runs_never_enter_a_collective(ranks):
 
 
 def test_pipeline_rank_with_the_lm_head_copies_only_candidate_rows(ranks):
-    # A float32 copy of the whole lm_head is VOCAB * HIDDEN * 4 bytes.
+    # A float32 lm_head copy is VOCAB * HIDDEN * 4 bytes.
     for rank, layout in ((1, "split"), (0, "colocated")):
         peak = ranks[rank][layout]["host_peak"]
         assert peak < VOCAB * HIDDEN * 4 // 4, (rank, layout, peak)
