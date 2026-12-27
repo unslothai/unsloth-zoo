@@ -45,7 +45,7 @@ def test_llama_cpp_text_mode_subprocess_calls_pin_utf8():
 
 
 def test_try_execute_reads_non_locale_utf8_output():
-    # cp1252 cannot decode the 0x9D byte of U+201D, so a locale decode raises.
+    # cp1252 can't decode the 0x9D byte of U+201D, so a locale decode raises.
     import sys
     import unsloth_zoo.llama_cpp as llama_cpp
 

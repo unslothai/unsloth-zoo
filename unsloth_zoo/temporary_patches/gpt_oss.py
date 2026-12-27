@@ -2367,6 +2367,7 @@ from .moe_utils import (
     _TORCH_GROUPED_MM_AVAILABLE,
     native_moe_grouped_mm,
     _get_moe_lora_weights,
+    _moe_uses_new_packed_expert_weights,
     _apply_lora_grouped_mm,
     _get_lora_wrapper_for_param,
     select_moe_backend_for_interleaved_gate_up,
@@ -2413,6 +2414,9 @@ def patch_gpt_oss_moe_for_lora():
     def forward(self, hidden_states, router_indices = None, routing_weights = None):
         # The routing hook goes here, not inside the backends: forward_moe_backend already applies it itself.
         router_indices, routing_weights = _checkpoint_routing(self, router_indices, routing_weights)
+        # The loop indexes dense weights. Packed experts decode in the grouped path even without torch._grouped_mm.
+        if backend != "grouped_mm" and _moe_uses_new_packed_expert_weights(self):
+            return forward_native_grouped_mm(self, hidden_states, router_indices, routing_weights)
         return backend_forward(self, hidden_states, router_indices, routing_weights)
 
     forward.__wrapped__ = backend_forward
@@ -3145,9 +3149,9 @@ def patch_GptOssAttention():
 
         assert flex_attention_with_sink is not None
         try:
-            from unsloth_zoo.flex_attention.flash_sink import flash_attention_with_sink_or_none
+            from unsloth_zoo.flex_attention.flash_sink import flash_attention_with_sink_or_none, packed_documents
         except Exception:
-            flash_attention_with_sink_or_none = None
+            flash_attention_with_sink_or_none = packed_documents = None
         try:
             from torch.nn.attention.flex_attention import BlockMask as _BlockMask
         except Exception:
@@ -3341,8 +3345,13 @@ def patch_GptOssAttention():
             value_states = value_states.to(query_states.dtype)
 
         if self.training:
+            lengths = kwargs.get("packed_seq_lengths")
+            documents = None
+            if lengths is not None and packed_documents is not None:
+                documents = packed_documents(lengths, query_states.shape[0], query_states.shape[-2], query_states.device)
             attn_output = flash_attention_with_sink_or_none(
                 self, query_states, key_states, value_states, attention_mask, getattr(self, "attention_dropout", 0.0),
+                documents,
             ) if flash_attention_with_sink_or_none is not None else None
             if attn_output is None:
                 attn_output = flex_attention_with_sink(
@@ -3351,6 +3360,7 @@ def patch_GptOssAttention():
                     key_states,
                     value_states,
                     attention_mask = attention_mask,
+                    documents = documents,
                 )
             attn_weights = None
         elif _BlockMask is not None and isinstance(attention_mask, _BlockMask):
@@ -3518,8 +3528,11 @@ def patch_GptOssModel():
 
             # requires_grad is not a training signal: enable_input_require_grads() fires on every LoRA-capable load.
             _config = _find_config(args, kwargs)
-            _is_flex = getattr(_config, "_attn_implementation", None) == "flex_attention"
             _training = getattr(_config, _TRAINING_FLAG_ATTR, None)
+            # Process-wide: a model imported after gpt-oss gets this wrapper, but its layers read a real mask.
+            if _training is None and getattr(_config, "model_type", None) not in (None, "gpt_oss"):
+                return f(*args, **kwargs)
+            _is_flex = getattr(_config, "_attn_implementation", None) == "flex_attention"
             if _training is None:
                 # No model forward recorded the state: at least exclude no_grad inference.
                 _training = bool(
@@ -3639,6 +3652,7 @@ def patch_GptOssModel():
         flex_attention_with_sink_decoding,
     )
     from unsloth_zoo.flex_attention.flash_sink import has_padding_before_tokens
+    from unsloth_zoo.temporary_patches.sdpa_gqa import has_packed_documents
 
     _modeling = transformers.models.gpt_oss.modeling_gpt_oss
     _layer_cache_kwarg = cache_kwarg_name(_modeling.GptOssDecoderLayer.forward)
@@ -3741,6 +3755,12 @@ def patch_GptOssModel():
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
+        # Evaluation of a packed row: transformers' mask keeps documents apart by position_ids, without a cache only.
+        _packed_eval = not self.training and past_key_values is None and has_packed_documents(
+            kwargs.get("packed_seq_lengths"), (input_ids if inputs_embeds is None else inputs_embeds).shape[0]
+        )
+        if _packed_eval:
+            use_cache = False
         # Match stock: an omitted use_cache follows the config, else a manual prefill loses its cache.
         if use_cache is None and not self.training:
             use_cache = getattr(self.config, "use_cache", False)
@@ -3812,6 +3832,8 @@ def patch_GptOssModel():
                     cache_position=cache_position,
                     past_key_values=past_key_values,
                 )
+                if _packed_eval and position_ids is not None:
+                    mask_kwargs["position_ids"] = position_ids
                 attention_mask = {
                     "full_attention": create_causal_mask(**{
                         k: v for k, v in mask_kwargs.items() if k in _ccm_params

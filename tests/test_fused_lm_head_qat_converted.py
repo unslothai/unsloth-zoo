@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+import inspect
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -95,6 +97,11 @@ def test_per_tensor_activation_scale_keeps_ignored_rows(peft_lora):
     head = model.lm_head
     if peft_lora:
         peft = pytest.importorskip("peft")
+        from peft.tuners.lora.torchao import TorchaoLoraLinear
+
+        hook = inspect.signature(TorchaoLoraLinear.__init__).parameters.get("get_apply_tensor_subclass")
+        if hook is not None and hook.default is hook.empty:
+            pytest.skip("this PEFT adds LoRA to a TorchAO layer only for a model Transformers quantized (0.19)")
         model = peft.get_peft_model(model, peft.LoraConfig(r = 4, target_modules = ["lm_head"], init_lora_weights = False))
         head = model.base_model.model.lm_head
     hidden = torch.randn(2, 17, H)
