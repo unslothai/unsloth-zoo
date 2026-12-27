@@ -4104,7 +4104,6 @@ def test_grpo_scalerl_weights_follow_unsloth_cuda(monkeypatch):
     assert np.allclose(rescore(excluded)[1], 2 * score(rest)[1], rtol=1e-6) and plan.pop_metrics()["frac_reward_zero_std_excluded"] == 0.5  # noqa: E501
     (plain, score, _), (varied, rescore, _) = run([0.0, 1.0, 3.0, 1.0], None), run([0.0, 1.0, 3.0, 1.0], (True, False))
     assert all(np.allclose(got, want, rtol=1e-6) for got, want in zip(rescore(varied)[:2], score(plain)[:2]))  # no degenerate group: dapo  # noqa: E501
-    # An unscored completion gives its group no variance: the first group agrees and is dropped.
     for alike in (1.0, 12345.678):
         unscored = _grpo_window(monkeypatch, GRPOObjective("dapo", 0.0, max_completion_length=60), [alike] * 3 + [None, 0.0, 1.0, 3.0, 1.0], num_generations=4, batch_size=4, sample_weighting=(True, False))[2]  # noqa: E501
         assert unscored.pop_metrics()["frac_reward_zero_std_excluded"] == 0.5
@@ -4527,7 +4526,6 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
 
 @pytest.mark.parametrize("scale_rewards", ["group", "batch", "none"])
 def test_grpo_leaves_an_unscored_completion_out(scale_rewards):
-    # Summed to 0 it would beat every wrong answer of a -1 / +1 reward and pull the policy to what the grader cannot read.
     import numpy as np
     from unsloth_zoo.mlx.grpo import group_advantages
 
@@ -4539,16 +4537,15 @@ def test_grpo_leaves_an_unscored_completion_out(scale_rewards):
     nan = np.nan
     for alike in ((-1, -1, -1, nan), (1, 1, 1, nan), (1, nan, nan, nan), (nan, nan, nan, nan)):
         assert not advantages(*alike)[0].any()
-    uneven, stats = advantages(12345.678, 12345.678, 12345.678, nan)  # a third of their float32 sum is not that reward
+    uneven, stats = advantages(12345.678, 12345.678, 12345.678, nan)
     assert not uneven.any() and stats["reward_std"] == 0.0 and stats["frac_reward_zero_std"] == 1.0
     mixed, stats = advantages(1, -1, 1, nan)
     assert np.allclose(mixed, np.array([2, -4, 2, 0]) / 3 / (1 if scale_rewards == "none" else np.sqrt(4 / 3) + 1e-4), rtol=1e-6)  # noqa: E501
     assert stats == pytest.approx({"reward": 1 / 3, "reward_std": np.sqrt(4 / 3), "frac_reward_zero_std": 0.0})
-    assert np.allclose(advantages(11, 9, 11, nan)[0], mixed, rtol=1e-6)  # adding a constant to a reward changes nothing
+    assert np.allclose(advantages(11, 9, 11, nan)[0], mixed, rtol=1e-6)
 
 
 def test_grpo_logs_the_reward_of_the_generations_that_were_scored(monkeypatch):
-    # One generation the grader could not read must not turn the window's reward, or an eval_reward, into NaN.
     from unsloth_zoo.mlx.grpo import GRPOObjective
 
     rewards = [None] * 4

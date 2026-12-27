@@ -213,7 +213,6 @@ def calculate_rewards(
 
 
 def weighted_rewards(rewards_per_func, reward_weights):
-    """Each completion's weighted reward sum, NaN where no reward function scored it: a sum of nothing is not a reward of 0."""
     rewards = np.nansum(
         rewards_per_func * np.asarray(reward_weights, dtype=np.float32)[None, :], axis=1,
     ).astype(np.float32)
@@ -222,16 +221,15 @@ def weighted_rewards(rewards_per_func, reward_weights):
 
 
 def scored_mean(values):
-    """The mean without the NaNs, NaN when nothing else is left."""
     values = np.asarray(values)
     scored = values[~np.isnan(values)]
     return float(np.mean(scored)) if scored.size else math.nan
 
 
 def group_statistics(groups):
-    """Each row's mean and sample std over its scored rewards. Equal rewards get no rounding residue: over 1e-4 it is a real advantage."""
+    """Constant rows take their exact value, not a mean with rounding residue: residue over 1e-4 would become a real advantage."""
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)  # a row with no scored completion, or with one
+        warnings.simplefilter("ignore", RuntimeWarning)
         mean, std = np.nanmean(groups, axis=1), np.nanstd(groups, axis=1, ddof=1)
         low = np.nanmin(groups, axis=1)
         constant = low == np.nanmax(groups, axis=1)
@@ -239,7 +237,7 @@ def group_statistics(groups):
 
 
 def group_advantages(rewards_per_func, reward_weights, num_generations, scale_rewards):
-    """Advantages and TRL's reward statistics. As in TRL 1.6+, an unscored completion stays out and gets no advantage."""
+    """As in TRL 1.6+, an unscored completion stays out and gets no advantage."""
     rewards = weighted_rewards(rewards_per_func, reward_weights)
     mean, std = (np.repeat(value, num_generations) for value in group_statistics(rewards.reshape(-1, num_generations)))
     if scale_rewards == "batch":
@@ -262,7 +260,6 @@ def group_advantages(rewards_per_func, reward_weights, num_generations, scale_re
 def scalerl_sample_weights(rewards, num_generations, lengths, exclude, prompt_level):
     """ScaleRL weights: exclude drops zero-variance groups from both the loss and the token count."""
     groups = rewards.reshape(-1, num_generations)
-    # Fewer than two scored completions have no std, which is not a zero one.
     keep = ~np.isclose(group_statistics(groups)[1], 0.0) if exclude else np.ones(len(groups), dtype=bool)
     rows = np.repeat(keep, num_generations).astype(np.float64)
     tokens = (lengths * rows).reshape(-1, num_generations).sum(axis=1)
@@ -1109,7 +1106,6 @@ class GRPOBatchPlan:
         return drift
 
     def pop_metrics(self):
-        """Generation-side metrics recorded since the last call, each averaged over the generations that have it."""
         values = {name: scored_mean(recorded) for name, recorded in self._metrics.items()}
         self._metrics = {}
         return values
