@@ -102,6 +102,8 @@ print("COMPILED OK")
 def _run(code, *args, cwd = None):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ, UNSLOTH_IS_PRESENT = "1", UNSLOTH_COMPILE_DISABLE = "1", TORCHDYNAMO_DISABLE = "1")
+    # With several CPU threads the first torch.tanh of a process is sometimes off by 4e-5, in plain PyTorch too.
+    env.update(OMP_NUM_THREADS = "1", MKL_NUM_THREADS = "1")
     env["PYTHONPATH"] = os.pathsep.join([root, os.environ.get("PYTHONPATH", "")])
     out = subprocess.run([sys.executable, "-c", code, *args], capture_output = True, text = True, encoding = "utf-8",
                          errors = "replace", env = env, cwd = cwd, timeout = 600)
