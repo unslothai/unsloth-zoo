@@ -732,8 +732,21 @@ def _triton_grouped_mm_policy(index, kind, mode, disabled, override, standin = F
     return limit
 
 
-def _triton_grouped_mm_kind(K, N, E):
-    if min(K, N) <= 32:
+@_assume_constant_result
+def _triton_grouped_mm_lora_max_rank(index):
+    """128 on gfx1201 (R9700 / RX 9070, where the per-expert loop is 2 to 40 times slower at every rank), else 32."""
+    if index is None or os.environ.get("UNSLOTH_ROCM_WIDE_LORA", "1") == "0" or not is_rocm_torch(torch):
+        return 32
+    try:
+        arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
+    except Exception:
+        return 32
+    return 128 if arch.split(":")[0].strip().lower() == "gfx1201" else 32
+
+
+def _triton_grouped_mm_kind(K, N, E, index = None):
+    rank = min(K, N)
+    if rank <= 32 or (rank <= 128 and rank <= _triton_grouped_mm_lora_max_rank(index)):
         return "lora"
     if E >= 64:
         return "many"
@@ -862,7 +875,7 @@ def _triton_grouped_mm_needs_k_major(index):
 
 def _triton_grouped_mm_layout_declines(device, weight):
     E, K, N = weight.shape
-    if _triton_grouped_mm_kind(K, N, E) == "lora" or not _triton_grouped_mm_needs_k_major(device.index):
+    if _triton_grouped_mm_kind(K, N, E, device.index) == "lora" or not _triton_grouped_mm_needs_k_major(device.index):
         return False
     # is_contiguous, not a stride compare: traced dynamic-shape backward graphs then see a plain bool.
     return not weight.transpose(-2, -1).is_contiguous()
@@ -871,7 +884,7 @@ def _triton_grouped_mm_layout_declines(device, weight):
 def _triton_grouped_mm_rows_ok(device, M, E, K, N):
     if torch.compiler.is_compiling() or not isinstance(M, int):   # a SymInt: AOT / make_fx tracing too
         return _triton_grouped_mm_class_on(device.index, K, N, E)
-    kind = _triton_grouped_mm_kind(K, N, E)
+    kind = _triton_grouped_mm_kind(K, N, E, device.index)
     limit = _triton_grouped_mm_max_rows(device.index, kind)
     if kind == "lora" and limit > 0 and _triton_grouped_mm_lora_rank_scaled():
         # Triton's LoRA cost grows with the rank, the per-expert loop's does not; ceil so no row is over budget.
@@ -880,19 +893,20 @@ def _triton_grouped_mm_rows_ok(device, M, E, K, N):
 
 
 def _triton_grouped_mm_class_on(index, K, N, E):
-    if min(K, N) <= 32:
+    if _triton_grouped_mm_kind(K, N, E, index) == "lora":
         return _triton_grouped_mm_max_rows(index, "lora") != 0
     if E >= 64:
         return _triton_grouped_mm_max_rows(index, "many") != 0
     mid = _triton_grouped_mm_max_rows(index, "mid") != 0
     if mid == (_triton_grouped_mm_max_rows(index, "few") != 0):
         return mid
-    return _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(K, N, E)) != 0
+    return _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(K, N, E, index)) != 0
 
 
 def _triton_grouped_mm_rows_ok_at_run(inputs, E, K, N, rows = None):
     """The row cutoff in a traced op's body (concrete shapes); the traced gate has already checked the class."""
-    if _triton_grouped_mm_max_rows(inputs.device.index, _triton_grouped_mm_kind(K, N, E)) == 0:
+    index = inputs.device.index
+    if _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(K, N, E, index)) == 0:
         return True
     return _triton_grouped_mm_rows_ok(inputs.device, inputs.shape[0] if rows is None else rows, E, K, N)
 
@@ -955,7 +969,8 @@ def _grouped_mm_triton_wgrad_impl(inputs, grad, offsets):
         return _grouped_mm_fp16_wgrad_eager(inputs, grad, offsets).contiguous()
     E, K, N = offsets.shape[0], inputs.shape[1], grad.shape[1]
     dw_kind = "dw" if E >= 64 else "dw_few"
-    if min(K, N) > 32 and not _rows_within(_triton_grouped_mm_max_rows(inputs.device.index, dw_kind), inputs.shape[0], E) \
+    if _triton_grouped_mm_kind(K, N, E, inputs.device.index) != "lora" \
+            and not _rows_within(_triton_grouped_mm_max_rows(inputs.device.index, dw_kind), inputs.shape[0], E) \
             and not _cuda_capturing(inputs.device):   # a capture keeps the kernel: the eager dW can read offsets
         # A trainable base stack's dW (full finetuning): cuBLAS beats the Triton reduction at these sizes.
         return _grouped_mm_fp16_wgrad_eager(inputs, grad, offsets).contiguous()
@@ -4361,7 +4376,7 @@ def native_moe_grouped_mm(
 
 def _lora_rank_pad_needed(inputs, first_weight, second_weight = None) -> bool:
     """False when both LoRA GEMMs take Triton, which masks any K or N and has no 16-byte stride rule."""
-    if inputs is None or first_weight.shape[-1] > 32:
+    if inputs is None or first_weight.shape[-1] > _triton_grouped_mm_lora_max_rank(inputs.device.index):
         return True
     if os.environ.get("UNSLOTH_MOE_LORA_PAD_ALWAYS", "0") == "1":
         return True
@@ -4375,10 +4390,10 @@ def _lora_rank_pad_needed(inputs, first_weight, second_weight = None) -> bool:
     # A failed self-check falls back to torch._grouped_mm, which needs the pad.
     if torch.compiler.is_compiling():
         index = inputs.device.index
-        if _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(*first_weight.shape[1:], first_weight.shape[0])) > 0:
+        if _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(*first_weight.shape[1:], first_weight.shape[0], index)) > 0:
             return True
         if second_weight is not None and second_weight.dim() == 3 and \
-                _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(*second_weight.shape[1:], second_weight.shape[0])) > 0:
+                _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(*second_weight.shape[1:], second_weight.shape[0], index)) > 0:
             return True
         return not _triton_grouped_self_check_passed(inputs.device.type, index)
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg

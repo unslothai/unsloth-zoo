@@ -44,6 +44,7 @@ from .compile import (
 from .attention import install_fused_attention, install_quantized_attention
 from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from .inference import inference_scopes
+from .repack import holds_layouts, restore_model
 
 _vlm_model_types_cache = None
 _VLM_MODALITY_CONFIG_FIELDS = ("vision_config", "audio_config", "dflash_config")
@@ -11663,6 +11664,7 @@ class FastMLXModel:
 
     @staticmethod
     @seed_default_lora_init(backend="mlx")
+    @holds_layouts
     def get_peft_model(
         model,
         r=16,
@@ -12052,9 +12054,7 @@ class FastMLXModel:
                 validate_mlx_qat_targets(language_targets, qat_scheme, tower_targets)
 
         # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
-        repack = sys.modules.get(f"{__package__}.repack")
-        if repack is not None:
-            repack.restore_model(model)
+        restore_model(model)
         if has_adapters:
             print("Unsloth: Already have LoRA adapters! We shall skip this step.")
             # Refreeze the base: a stock mlx-lm adapter load leaves it trainable.

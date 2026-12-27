@@ -892,9 +892,7 @@ def _install_fake_lm_save(monkeypatch):
     fake_mlx_lm_utils.create_model_card = lambda path, hf_repo: None
     monkeypatch.setitem(sys.modules, "mlx_lm.utils", fake_mlx_lm_utils)
 
-    fake_mlx_utils = types.ModuleType("mlx.utils")
-    fake_mlx_utils.tree_unflatten = dict
-    monkeypatch.setitem(sys.modules, "mlx.utils", fake_mlx_utils)
+    monkeypatch.setattr("mlx.utils.tree_unflatten", dict)
     return calls
 
 
