@@ -25,7 +25,7 @@ __all__ = [
 ]
 
 # Re-exported here for backwards compatibility.
-from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS
+from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 
 import torch
 import numpy as np
@@ -818,16 +818,27 @@ def _read_video_torchvision(
     total_frames, video_fps = (info["total_frames"] if sampled else video.size(0)), video_fps
     if UNSLOTH_ENABLE_LOGGING:
         logger.info(f"Unsloth: torchvision:  {video_path=}, {total_frames=}, {video_fps=}, time={time.time() - st:.3f}s")
-    nframes = smart_nframes(ele, total_frames=total_frames, video_fps=video_fps)
-    sample_fps = nframes / max(total_frames, 1e-6) * video_fps
+    indices = _sample_frame_indices(ele, total_frames, video_fps)
     if not sampled:
-        video = video[_sample_frame_indices(ele, total_frames, video_fps)]
-    return video, sample_fps
+        video = video[indices]
+    return video, _sampled_fps(indices.tolist(), total_frames, video_fps)
 
 
 def _sample_frame_indices(ele: dict, total_frames: int, video_fps: float) -> torch.Tensor:
     nframes = smart_nframes(ele, total_frames=total_frames, video_fps=video_fps)
     return torch.linspace(0, total_frames - 1, nframes).round().long()
+
+
+class _SampledFps(float):
+    source = None  # (frames taken, clip length in frames, file fps)
+
+
+def _sampled_fps(indices: list, total_frames: int, video_fps: float) -> _SampledFps:
+    rate = _SampledFps(len(indices) / max(total_frames, 1e-6) * video_fps)
+    if video_fps > 0 and indices[-1] > indices[0]:
+        # Counted from the first frame: a part cut out with `video_start` starts at 0.
+        rate.source = [i - indices[0] for i in indices], total_frames, video_fps
+    return rate
 
 
 def is_decord_available() -> bool:
@@ -896,8 +907,7 @@ def _read_video_decord(
     video = torch.from_numpy(video).permute(0, 3, 1, 2)  # asnumpy() returns a fresh array
     if UNSLOTH_ENABLE_LOGGING:
         logger.info(f"Unsloth: decord:  {video_path=}, {total_frames=}, {video_fps=}, time={time.time() - st:.3f}s")
-    sample_fps = nframes / max(total_frames, 1e-6) * video_fps
-    return video, sample_fps
+    return video, _sampled_fps(idx, total_frames, video_fps)
 
 
 def is_torchcodec_available() -> bool:
@@ -930,7 +940,6 @@ def _read_video_torchcodec(
     )
     nframes = smart_nframes(ele, total_frames=total_frames, video_fps=video_fps)
     idx = torch.linspace(start_frame, end_frame, nframes).round().long().tolist()
-    sample_fps = nframes / max(total_frames, 1e-6) * video_fps
     video = decoder.get_frames_at(indices=idx).data
     # Ensure channel-first layout (T, C, H, W). torchcodec returns NHWC.
     if hasattr(video, "ndim") and video.ndim == 4:
@@ -938,7 +947,7 @@ def _read_video_torchcodec(
             video = video.permute(0, 3, 1, 2).contiguous()
     if UNSLOTH_ENABLE_LOGGING:
         logger.info(f"Unsloth: torchcodec:  {video_path=}, {total_frames=}, {video_fps=}, time={time.time() - st:.3f}s")
-    return video, sample_fps
+    return video, _sampled_fps(idx, total_frames, video_fps)
 
 
 def _resize_video(video: torch.Tensor, height: int, width: int) -> torch.Tensor:
@@ -1023,21 +1032,21 @@ def _read_video_cv2(
                 seen += 1
                 while cap.grab():
                     seen += 1
-                return [], len(idx), seen, span, nframes, video_fps
-            return frames, len(idx), seen, span, nframes, video_fps
+                return [], idx, seen, span, video_fps
+            return frames, idx, seen, span, video_fps
         finally:
             cap.release()
 
-    frames, want, seen, span, nframes, video_fps = _decode(None)
-    if len(frames) < want and seen > 0:
+    frames, idx, seen, span, video_fps = _decode(None)
+    if len(frames) < len(idx) and seen > 0:
         # CAP_PROP_FRAME_COUNT is a container estimate; resample on the frames that decoded.
-        frames, want, seen, span, nframes, video_fps = _decode(seen)
-    if len(frames) < want:
-        raise ValueError(f"Unsloth: OpenCV decoded {len(frames)} of {want} frames from `{video_path}`.")
+        frames, idx, seen, span, video_fps = _decode(seen)
+    if len(frames) < len(idx):
+        raise ValueError(f"Unsloth: OpenCV decoded {len(frames)} of {len(idx)} frames from `{video_path}`.")
     video = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2).contiguous()
     if UNSLOTH_ENABLE_LOGGING:
         logger.info(f"Unsloth: cv2:  {video_path=}, {span=}, {video_fps=}, time={time.time() - st:.3f}s")
-    return video, nframes / max(span, 1e-6) * video_fps
+    return video, _sampled_fps(idx, span, video_fps)
 
 
 VIDEO_READER_BACKENDS = {
@@ -1301,6 +1310,25 @@ def _second_sampling_loses_frames(video_processor, rates):
     return not _VIDEO_RATE_FROM_METADATA and isinstance(collapse_fps(rates), list)
 
 
+def _processor_picks(video_processor, videos, rates, asked_rate):
+    import inspect
+    try:
+        from transformers.video_utils import VideoMetadata
+        sampler = video_processor.sample_frames
+        names = inspect.signature(sampler).parameters
+        args = {k: getattr(video_processor, k) for k in names if k != "metadata" and hasattr(video_processor, k)}
+        if asked_rate is not None and "fps" in names:
+            args["fps"] = asked_rate
+        picks = []
+        for video, rate in zip(videos, rates):
+            n, rate = len(video), float(rate)
+            metadata = VideoMetadata(total_num_frames = n, fps = rate, duration = n / rate, frames_indices = list(range(n)))
+            picks.append([int(i) for i in sampler(metadata = metadata, **args)])
+        return picks
+    except Exception:
+        return None
+
+
 def video_processor_kwargs(processor, videos, fps):
     """transformers 5 ignores `fps=` here and reads the rate from `video_metadata`, else it assumes 24 fps."""
     flat = [v for per_example in videos for v in per_example]
@@ -1311,6 +1339,15 @@ def video_processor_kwargs(processor, videos, fps):
     cap = _fixed_frame_count(video_processor)
     # Processors without num_frames_per_video stack the clips, so every clip needs exactly `cap` frames.
     stacks = "num_frames_per_video" not in (getattr(video_processor, "model_input_names", None) or ())
+    kwargs = {}
+    if not _VIDEO_RATE_FROM_METADATA:
+        kwargs["fps"] = collapse_fps(fps)
+    as_is = bool(cap) or _second_sampling_loses_frames(video_processor, fps)
+    exact, picks = as_is or not getattr(video_processor, "do_sample_frames", False), None
+    if not exact and any(getattr(rate, "source", None) for rate in fps):
+        # It picks by the average rate but writes times from the same numbers: pick here, then hand over the true times.
+        picks = _processor_picks(video_processor, flat, fps, kwargs.get("fps"))
+        exact = as_is = picks is not None
     metadata, new_videos, i = [], [], 0
     for per_example in videos:
         kept = []
@@ -1319,22 +1356,26 @@ def video_processor_kwargs(processor, videos, fps):
             indices = list(range(n))
             if cap and (n > cap or (n < cap and stacks)):
                 indices = torch.linspace(0, n - 1, cap).round().long().tolist()
+            elif picks is not None:
+                indices = picks[i]
+            if indices != list(range(n)):
                 video = video[indices] if hasattr(video, "shape") else [video[j] for j in indices]
-            rate = float(fps[i])
+            rate, source = float(fps[i]), getattr(fps[i], "source", None)
             i += 1
-            metadata.append({
+            entry = {
                 "total_num_frames": n,
                 "fps": rate,
                 "duration": n / rate if rate > 0 else None,
                 "frames_indices": indices,
-            })
+            }
+            if exact and source is not None and len(source[0]) == n:
+                picked, total_frames, file_fps = source
+                entry.update(total_num_frames = total_frames, fps = file_fps, frames_indices = [picked[j] for j in indices])
+            metadata.append(entry)
             kept.append(video)
         new_videos.append(kept)
-    kwargs = {"video_metadata": metadata}
-    if not _VIDEO_RATE_FROM_METADATA:
-        # transformers 4.x Qwen2.5-VL takes the rate from fps= and ignores the metadata
-        kwargs["fps"] = collapse_fps(fps)
-    if cap or _second_sampling_loses_frames(video_processor, fps):
+    kwargs["video_metadata"] = metadata
+    if as_is:
         kwargs["do_sample_frames"] = False
     return new_videos, kwargs
 
@@ -1967,30 +2008,6 @@ class _ImageSide:
         if self.dimension == "min":
             return min(image.size[0], image.size[1])
         return image.size[self.dimension]
-pass
-
-
-# Token count is fixed for these models, so a 512 pixel limit would only blur.
-_FIXED_BUDGET_MODEL_TYPES = ("gemma3", "gemma3n", "gemma4", "gemma4_unified", "paligemma")
-
-
-def _processor_image_size(image_processor, width, height):
-    if not getattr(image_processor, "do_resize", False): return None
-    module = sys.modules.get(type(image_processor).__module__)
-    preserving = getattr(module, "get_aspect_ratio_preserving_size", None)
-    tokens = getattr(image_processor, "max_soft_tokens", None)
-    if preserving is not None and tokens:
-        pooling = image_processor.pooling_kernel_size
-        try:
-            height, width = preserving(height, width, image_processor.patch_size, tokens * pooling ** 2, pooling)
-        except ValueError:
-            return None
-        return width, height
-    size = getattr(image_processor, "size", None)  # a dict, or transformers 5's SizeDict
-    height, width = (size.get(k) if isinstance(size, Mapping) else getattr(size, k, None) for k in ("height", "width"))
-    if height and width and not getattr(image_processor, "do_pan_and_scan", False):
-        return int(width), int(height)
-    return None
 pass
 
 
@@ -2723,17 +2740,7 @@ class UnslothVisionDataCollator:
             if isinstance(img, (np.ndarray, torch.Tensor)):
                 img = images[i] = _array_to_pil(img)
             if not hasattr(img, "resize"): continue
-            w, h = img.size
-            target = _processor_image_size(image_processor, w, h)
-            if target is None or target[0] * target[1] >= w * h: continue
-            if _processor_image_size(image_processor, *target) != target:
-                # Gemma 4 would stretch 1008x576 again to 1056x576; keep the aspect ratio at 2x the target.
-                scale = 2 * max(target[0] / w, target[1] / h)
-                smaller = (round(w * scale), round(h * scale))
-                if scale >= 1 or _processor_image_size(image_processor, *smaller) != target: continue
-                target = smaller
-            if img.mode in ("1", "P"): img = img.convert("RGB")  # PIL resizes these with NEAREST
-            images[i] = img.resize(target, getattr(image_processor, "resample", None))
+            images[i] = _shrink_to_processor_size(image_processor, img)
         return images
 
     def _cast_pixel_values_dtype_inplace(self, batch, key='pixel_values'):

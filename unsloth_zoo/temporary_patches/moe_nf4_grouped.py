@@ -197,12 +197,13 @@ if triton is not None:
     # M / M_HINT are never read in the body (M_HINT is only the autotune key), so not specialized.
     @triton.jit(do_not_specialize = ["M", "M_HINT"])
     def _nf4_grouped_kernel(
-        A, Q, ABSMAX, CODE2, ABSMAX2, OFFSET, CODE, ENDS, C,
+        A, Q, ABSMAX, CODE2, ABSMAX2, OFFSET, CODE, ENDS, C, ADDEND,
         M, M_HINT,
         NUM_E: tl.constexpr, E_POW2: tl.constexpr,  # num experts / num experts pow2
         I: tl.constexpr, J: tl.constexpr, S_I: tl.constexpr, S_J: tl.constexpr,  # weight in / out dims and their strides
         PAIR: tl.constexpr,                 # 1: bytes pair along J, 2: along I, 0: per element
         BS: tl.constexpr, BS2: tl.constexpr, NESTED: tl.constexpr, W_DT: tl.constexpr,  # nf4 block / nested block / double quant / weight dtype
+        HAS_ADD: tl.constexpr,              # 1: add ADDEND to the fp32 sum before it is rounded
         BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, LUT: tl.constexpr,  # tile M / N / K, nf4 code select
         MSUB: tl.constexpr,                 # M sub-tiles sharing one decoded weight tile
     ):
@@ -278,8 +279,12 @@ if triton is not None:
             if MSUB == 2:
                 a1 = tl.load(A + offs_m1[:, None] * I + offs_k[None, :], mask = mask_m1[:, None] & mask_k[None, :], other = 0.0)
                 acc1 = tl.dot(a1, b, acc1)
+        if HAS_ADD:
+            acc += tl.load(ADDEND + offs_m[:, None] * J + offs_n[None, :], mask = mask_m[:, None] & mask_n[None, :], other = 0.0).to(tl.float32)
         tl.store(C + offs_m[:, None] * J + offs_n[None, :], acc.to(out_dt), mask = mask_m[:, None] & mask_n[None, :])
         if MSUB == 2:
+            if HAS_ADD:
+                acc1 += tl.load(ADDEND + offs_m1[:, None] * J + offs_n[None, :], mask = mask_m1[:, None] & mask_n[None, :], other = 0.0).to(tl.float32)
             tl.store(C + offs_m1[:, None] * J + offs_n[None, :], acc1.to(out_dt), mask = mask_m1[:, None] & mask_n[None, :])
 
     _TL_DTYPES = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}
@@ -295,11 +300,12 @@ def _passthrough_errors():
     return flow + (torch.cuda.OutOfMemoryError,)
 
 
-def _launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j, blocksize, blocksize2, nested, w_dtype):
+def _launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j, blocksize, blocksize2, nested, w_dtype,
+            addend = None):
     M = a.shape[0]
     out = a.new_empty((M, outer))
     if M == 0:
-        return out
+        return out if addend is None else addend.to(a.dtype).clone()
     E = ends.shape[0]
     if s_j == 1 and outer % 2 == 0:
         pair = 1
@@ -312,11 +318,11 @@ def _launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer,
     key = (inner, outer, s_i, s_j)
     if _DISABLED_REASON is not None or key in FAILED_SHAPES:
         return _launch_eager(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j,
-                             blocksize, blocksize2, nested, w_dtype)
+                             blocksize, blocksize2, nested, w_dtype, addend = addend)
     NF4_FUSED_STATS["launches"] += 1
     try:
         _run_kernel(a, out, grid, packed, absmax, code2, absmax2, offset, code, ends, M, m_hint, E,
-                    inner, outer, s_i, s_j, pair, blocksize, blocksize2, nested, w_dtype)
+                    inner, outer, s_i, s_j, pair, blocksize, blocksize2, nested, w_dtype, addend = addend)
     except Exception as exc:
         NF4_FUSED_STATS["launches"] -= 1
         if isinstance(exc, _passthrough_errors()):
@@ -328,7 +334,7 @@ def _launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer,
         FAILED_SHAPES[key] = f"{type(exc).__name__}: {exc}"[:800]
         logger.warning(f"Unsloth: the NF4 fused grouped GEMM failed for {key}, using the dequant path: {FAILED_SHAPES[key]}")
         return _launch_eager(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j,
-                             blocksize, blocksize2, nested, w_dtype)
+                             blocksize, blocksize2, nested, w_dtype, addend = addend)
     return out
 
 
@@ -349,13 +355,15 @@ CONFIGS_USED = {}
 
 
 def _run_kernel(a, out, grid, packed, absmax, code2, absmax2, offset, code, ends, M, m_hint, E,
-                inner, outer, s_i, s_j, pair, blocksize, blocksize2, nested, w_dtype):
-    args = (a, packed, absmax, code2, absmax2, offset, code, ends, out, M, m_hint)
+                inner, outer, s_i, s_j, pair, blocksize, blocksize2, nested, w_dtype, addend = None):
+    has_add = addend is not None
+    addend = addend.contiguous() if has_add else out
+    args = (a, packed, absmax, code2, absmax2, offset, code, ends, out, addend, M, m_hint)
     kwargs = dict(
         NUM_E = E, E_POW2 = max(16, triton.next_power_of_2(E)),
         I = inner, J = outer, S_I = s_i, S_J = s_j, PAIR = pair,
         BS = blocksize, BS2 = blocksize2, NESTED = nested, W_DT = _TL_DTYPES[w_dtype],
-        enable_fp_fusion = False,
+        HAS_ADD = has_add, enable_fp_fusion = False,
     )
     with torch.cuda.device(a.device):
         if os.environ.get("UNSLOTH_MOE_NF4_AUTOTUNE", "0") == "1":
@@ -382,16 +390,19 @@ def _decode_torch(packed, absmax, code2, absmax2, offset, code, numel, blocksize
 
 
 def _launch_eager(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j,
-                  blocksize, blocksize2, nested, w_dtype):
+                  blocksize, blocksize2, nested, w_dtype, addend = None):
     E = ends.shape[0]
     flat = _decode_torch(packed, absmax, code2, absmax2, offset, code, E * inner * outer,
                          blocksize, blocksize2, nested, w_dtype)
     w = flat.as_strided((E, inner, outer), (inner * outer, s_i, s_j)).to(a.dtype)
-    out = a.new_zeros((a.shape[0], outer))
+    out = a.new_zeros((a.shape[0], outer)) if addend is None else addend.to(a.dtype).clone()
     lo = 0
     for e, hi in enumerate(ends.tolist()):
         if hi > lo:
-            out[lo:hi] = (a[lo:hi].float() @ w[e].float()).to(a.dtype)
+            acc = a[lo:hi].float() @ w[e].float()
+            if addend is not None:
+                acc = acc + addend[lo:hi].float()
+            out[lo:hi] = acc.to(a.dtype)
         lo = hi
     return out
 
@@ -453,6 +464,37 @@ def _register_ops():
         return (dx,) + (None,) * 14
 
     nf4_grouped_mm_op.register_autograd(_backward, setup_context = _setup_context)
+
+    @torch.library.custom_op(f"{_OP_NS}::nf4_grouped_add_mm", mutates_args = ())
+    def nf4_grouped_add_mm_op(
+        x: torch.Tensor, addend: torch.Tensor, packed: torch.Tensor, absmax: torch.Tensor, code: torch.Tensor,
+        absmax2: torch.Tensor, code2: torch.Tensor, offset: torch.Tensor, offsets: torch.Tensor,
+        K: int, N: int, kn_layout: bool, blocksize: int, blocksize2: int, nested: bool, w_dtype: int,
+    ) -> torch.Tensor:
+        s_i, s_j = _strides(kn_layout, K, N)
+        return _launch(x.contiguous(), packed, absmax, code2, absmax2, offset, code, offsets,
+                       K, N, s_i, s_j, blocksize, blocksize2, nested, _W_DTYPE_CODE[w_dtype], addend = addend)
+
+    @nf4_grouped_add_mm_op.register_fake
+    def _(x, addend, packed, absmax, code, absmax2, code2, offset, offsets, K, N, kn_layout, blocksize, blocksize2,
+          nested, w_dtype):
+        return x.new_empty((x.shape[0], N))
+
+    def _setup_add_context(ctx, inputs, output):
+        x, addend, packed, absmax, code, absmax2, code2, offset, offsets = inputs[:9]
+        ctx.save_for_backward(packed, absmax, code, absmax2, code2, offset, offsets)
+        ctx.meta = tuple(inputs[9:])
+        ctx.addend_dtype = addend.dtype
+
+    def _backward_add(ctx, grad):
+        dx = dadd = None
+        if ctx.needs_input_grad[0]:
+            dx = torch.ops.unsloth_zoo.nf4_grouped_mm_dx(grad, *ctx.saved_tensors, *ctx.meta)
+        if ctx.needs_input_grad[1]:
+            dadd = grad if grad.dtype == ctx.addend_dtype else grad.to(ctx.addend_dtype)
+        return (dx, dadd) + (None,) * 14
+
+    nf4_grouped_add_mm_op.register_autograd(_backward_add, setup_context = _setup_add_context)
     return torch.ops.unsloth_zoo.nf4_grouped_mm.default
 
 
@@ -574,6 +616,7 @@ def _register_auto_ops():
 
 
 _OP = _register_ops() if triton is not None else None
+_ADD_OP = torch.ops.unsloth_zoo.nf4_grouped_add_mm.default if _OP is not None else None
 _AUTO_OP = _register_auto_ops() if triton is not None else None
 
 
@@ -598,10 +641,12 @@ def nf4_auto_in_op() -> bool:
     return not _dequant_policy_explicit()
 
 
-def nf4_grouped_mm(x, offsets, spec):
-    """x [M, K] sorted by expert, offsets int32 [E] inclusive row ends (offsets[-1] == M) -> [M, N]."""
-    return _OP(
-        x, spec["packed"], spec["absmax"], spec["code"], spec["absmax2"], spec["code2"], spec["offset"],
+def nf4_grouped_mm(x, offsets, spec, addend = None):
+    """x [M, K] sorted by expert, offsets int32 [E] inclusive row ends (offsets[-1] == M) -> [M, N].
+    `addend` [M, N] (the LoRA term) joins the fp32 sum before it is rounded."""
+    op, args = (_OP, (x,)) if addend is None else (_ADD_OP, (x, addend))
+    return op(
+        *args, spec["packed"], spec["absmax"], spec["code"], spec["absmax2"], spec["code2"], spec["offset"],
         offsets, spec["K"], spec["N"], spec["kn_layout"], spec["blocksize"], spec["blocksize2"],
         spec["nested"], spec["w_dtype"],
     )
@@ -701,7 +746,7 @@ def nf4_grouped_spec(param, preprocess, compute_dtype, mode = None):
     }
 
 
-def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess):
+def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = None):
     mode = nf4_fused_mode(inputs.device)
     # Unset auto never takes the in-op branch (no LoRA fold / kept base there).
     in_op = (mode == "auto" and os.environ.get("UNSLOTH_MOE_NF4_FUSED") is not None and nf4_auto_in_op()
@@ -727,14 +772,17 @@ def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess):
         if (K, N, s_k, s_n) in FAILED_SHAPES or (N, K, s_n, s_k) in FAILED_SHAPES:
             return None
     offsets = offsets if offsets.dtype == torch.int32 else offsets.to(torch.int32)
+    addend = None if addend is None else addend()
     if in_op:
         out = _AUTO_OP(
             inputs, spec["packed"], spec["absmax"], spec["code"], spec["absmax2"], spec["code2"], spec["offset"],
             offsets, spec["K"], spec["N"], spec["kn_layout"], spec["blocksize"], spec["blocksize2"],
             spec["nested"], spec["w_dtype"], nf4_auto_max_rows(inputs.device),
         )
+        if addend is not None:
+            out = out + addend
     else:
-        out = nf4_grouped_mm(inputs, offsets, spec)
+        out = nf4_grouped_mm(inputs, offsets, spec, addend)
     if not torch.compiler.is_compiling():
         NF4_FUSED_STATS["calls"] += 1
     return out

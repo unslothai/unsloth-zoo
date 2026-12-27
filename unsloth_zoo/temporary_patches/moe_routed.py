@@ -500,10 +500,41 @@ def _bias_args(tb):
     return bias, tb["bias_kind"]
 
 
+_NATIVE = None  # unsloth's kernels for a few routed slots: they read an expert once for all slots that share it
+
+
+def _native(tb, slots, x):
+    global _NATIVE
+    if _NATIVE is None:
+        try:
+            from unsloth.kernels import nf4_experts_cuda as _NATIVE
+        except Exception:  # an older unsloth beside this zoo
+            _NATIVE = False
+    return _NATIVE if _NATIVE and _NATIVE.takes(tb, slots, x) else None
+
+
+NATIVE_MAX_SLOTS = 320  # 32 rows of 10 experts, the most that was timed
+
+
+def _native_takes_more(state, slots, x):
+    """unsloth's kernels read a shared expert once, so they also win with up to two slots per expert."""
+    return (
+        isinstance(state, dict) and NF4_MAX_SLOTS is None and slots <= min(2 * state["E"], NATIVE_MAX_SLOTS)
+        and not torch.compiler.is_compiling() and not state.get("own_gate") and x.dtype in (torch.bfloat16, torch.float16)
+        and _native(state["gate_up"], slots, x) is not None and _native(state["down"], slots, None) is not None
+    )
+
+
 def _gate_up(x, idx, tb, top_k, lora, alpha, limit, out, act = ACT_GPTOSS, interleaved = True):
     block_k = _block_k(tb["K"], tb["blocksize"])
     B, H, scaling, r, bs, kind = _lora_args(lora, tb["lut"])
     bias, bias_kind = _bias_args(tb)
+    native = _native(tb, idx.numel(), x)
+    if native is not None and native.gate_up(
+        x, idx, tb, top_k, None if lora is None else (B, H, scaling, r, bs, kind), bias, bias_kind,
+        float(alpha), float(limit), out, act, interleaved,
+    ):
+        return out
     # Launches on the tensors' device, not the current one (multi-GPU device_map).
     _fast_launch(
         _routed_gate_up_kernel, (idx.numel(), triton.cdiv(tb["N"], 4)),
@@ -523,6 +554,11 @@ def _down(x, idx, rw, dense_rw, tb, top_k, lora, out):
     block_k = _block_k(tb["K"], tb["blocksize"])
     B, H, scaling, r, bs, kind = _lora_args(lora, tb["lut"])
     bias, bias_kind = _bias_args(tb)
+    native = _native(tb, idx.numel(), x)
+    if native is not None and native.down(
+        x, idx, rw, dense_rw, tb, top_k, None if lora is None else (B, H, scaling, r, bs, kind), bias, bias_kind, out,
+    ):
+        return out
     _fast_launch(
         _routed_down_kernel, (out.shape[0], triton.cdiv(tb["N"], 4)),
         (x, idx, rw, tb["w"], tb["a"], tb["a2"], tb["c2"], tb["off"], tb["lut"],
@@ -1711,7 +1747,8 @@ def routed_moe_forward(experts, hidden_states, top_k_index, top_k_weights):
             return None
         graph_step = _graph_decode_step()
         sub = graph_step and not routed_16bit_supported(hidden_states.device)
-        if not nf4_routes(state["E"], top_k_index.numel(), sub, graph_step):
+        many = not nf4_routes(state["E"], top_k_index.numel(), sub, graph_step)
+        if many and not (mode != "grouped" and _native_takes_more(state, top_k_index.numel(), hidden_states)):
             return None
         if state.get("own_gate"):
             if top_k_index.numel() > OWN_GATE_MAX_SLOTS:

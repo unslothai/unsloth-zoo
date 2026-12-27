@@ -415,8 +415,190 @@ def _dx_four_warps(device, ggml_type, rows_per_expert):
     return tuple(torch.cuda.get_device_capability(device.index or 0)) in _DX_FOUR_WARPS_ARCHS
 
 
+# Fastest tiles by card and direction (True: x @ W^T) on RTX 3090, 4060 Ti and 5060 Ti, kept where a second run at other sizes and rows, also on RTX 4090, was nowhere slower.
+# (rows per expert over, up to, (BLOCK_M, packed rows, values, warps, unpacker), types); anything absent keeps the general rule.
+_GROUPED_TILES = {
+    (8, 6, True): (
+        (7, 16, (16, 128, 64, 4, None), (T.Q5_1,)),
+        (7, 16, (16, 64, 256, 4, None), (T.Q4_K,)),
+        (7, 16, (16, 64, 64, 4, None), (T.IQ4_NL, T.Q4_0, T.Q5_0, T.Q8_0)),
+        (7, 16, (16, 64, 64, 4, 2), (T.MXFP4,)),
+        (7, 16, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_XXS)),
+        (7, 16, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 128, 64, 4, 1), (T.MXFP4,)),
+        (16, 32, (32, 32, 256, 8, None), (T.IQ4_XS,)),
+        (16, 32, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_S, T.IQ2_XXS)),
+        (16, 32, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 64, 256, 4, None), (T.Q4_K,)),
+        (16, 32, (32, 64, 64, 4, None), (T.IQ4_NL, T.Q4_0, T.Q5_0, T.Q5_1, T.Q8_0)),
+        (16, 32, (64, 64, 64, 4, None), (T.Q2_0,)),
+        (32, 48, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_S)),
+        (32, 48, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (32, 48, (64, 64, 256, 8, 0), (T.IQ2_XS,)),
+        (32, 64, (32, 64, 256, 4, None), (T.Q4_K,)),
+        (32, 64, (64, 64, 256, 8, None), (T.Q5_K,)),
+        (32, 64, (64, 64, 64, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1, T.Q8_0)),
+        (32, 64, (64, 64, 64, 4, 2), (T.MXFP4,)),
+        (64, 96, (32, 64, 256, 4, None), (T.Q4_K,)),
+        (64, 96, (64, 64, 64, 4, None), (T.Q8_0,)),
+        (64, 128, (64, 64, 64, 4, 2), (T.MXFP4,)),
+    ),
+    (8, 6, False): (
+        (7, 16, (16, 16, 256, 4, None), (T.Q3_K,)),
+        (7, 16, (16, 16, 256, 4, 0), (T.IQ2_XS,)),
+        (7, 16, (16, 16, 256, 4, 1), (T.IQ2_XXS,)),
+        (7, 16, (16, 16, 256, 4, 2), (T.IQ3_XXS,)),
+        (7, 16, (16, 64, 128, 4, None), (T.IQ4_NL, T.Q4_0, T.Q5_0)),
+        (7, 16, (16, 64, 128, 4, 2), (T.MXFP4,)),
+        (7, 16, (32, 32, 256, 4, None), (T.Q6_K,)),
+        (7, 16, (32, 32, 256, 8, 0), (T.IQ1_S,)),
+        (7, 16, (32, 32, 256, 8, 1), (T.IQ2_S, T.IQ3_S)),
+        (16, 32, (32, 32, 256, 8, 1), (T.IQ2_S, T.IQ2_XXS, T.IQ3_S)),
+        (16, 32, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 64, 128, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0)),
+        (16, 32, (32, 64, 128, 4, 2), (T.MXFP4,)),
+        (32, 48, (32, 32, 256, 4, None), (T.Q4_K,)),
+        (32, 48, (32, 32, 256, 8, 0), (T.IQ1_S, T.IQ2_XS)),
+        (32, 48, (64, 16, 256, 4, None), (T.Q3_K,)),
+        (32, 48, (64, 16, 256, 4, 1), (T.IQ3_S,)),
+        (32, 48, (64, 16, 256, 4, 2), (T.IQ3_XXS,)),
+        (32, 48, (64, 64, 64, 4, None), (T.Q5_1,)),
+        (32, 64, (64, 16, 256, 4, 1), (T.IQ2_XXS,)),
+        (32, 64, (64, 64, 128, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q8_0)),
+        (32, 64, (64, 64, 128, 4, 2), (T.MXFP4,)),
+        (32, 64, (64, 64, 64, 4, None), (T.Q5_0,)),
+        (64, 96, (64, 64, 128, 4, None), (T.Q4_0,)),
+        (64, 128, (64, 16, 256, 4, None), (T.Q3_K,)),
+        (64, 128, (64, 16, 256, 4, 1), (T.IQ2_XXS, T.IQ3_S)),
+        (64, 128, (64, 64, 128, 4, None), (T.Q8_0,)),
+        (64, 192, (64, 64, 128, 4, 2), (T.MXFP4,)),
+    ),
+    (8, 9, True): (
+        (7, 16, (16, 128, 64, 4, None), (T.Q5_1,)),
+        (7, 16, (16, 64, 128, 4, 1), (T.MXFP4,)),
+        (7, 16, (16, 64, 64, 4, None), (T.Q5_0,)),
+        (7, 16, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_S, T.IQ2_XXS)),
+        (16, 32, (32, 128, 64, 4, 1), (T.MXFP4,)),
+        (16, 32, (32, 32, 256, 8, None), (T.IQ4_XS,)),
+        (16, 32, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_S, T.IQ2_XXS)),
+        (16, 32, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 64, 64, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1)),
+        (32, 64, (32, 128, 64, 4, 1), (T.MXFP4,)),
+        (32, 64, (32, 32, 256, 8, 1), (T.IQ2_S, T.IQ2_XXS)),
+        (32, 64, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (32, 64, (64, 64, 256, 8, None), (T.Q4_K, T.Q5_K)),
+        (32, 64, (64, 64, 256, 8, 0), (T.IQ2_XS,)),
+        (32, 64, (64, 64, 64, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1)),
+        (64, 96, (64, 64, 256, 8, None), (T.Q5_K,)),
+        (64, 96, (64, 64, 256, 8, 0), (T.IQ2_XS,)),
+        (64, 96, (64, 64, 256, 8, 1), (T.IQ1_S,)),
+        (64, 96, (64, 64, 64, 4, None), (T.Q8_0,)),
+        (64, 128, (64, 128, 64, 4, None), (T.IQ4_NL,)),
+        (64, 128, (64, 64, 256, 8, None), (T.Q4_K,)),
+        (64, 128, (64, 64, 64, 4, None), (T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1)),
+        (64, 192, (32, 128, 64, 4, 1), (T.MXFP4,)),
+    ),
+    (8, 9, False): (
+        (7, 16, (16, 16, 256, 4, None), (T.Q3_K,)),
+        (7, 16, (16, 16, 256, 4, 1), (T.IQ2_XXS,)),
+        (7, 16, (16, 64, 128, 4, None), (T.IQ4_NL, T.Q4_0)),
+        (7, 16, (16, 64, 128, 4, 1), (T.MXFP4,)),
+        (7, 16, (32, 32, 256, 8, 1), (T.IQ2_S, T.IQ3_S)),
+        (7, 16, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 32, 256, 8, None), (T.IQ4_XS,)),
+        (16, 32, (32, 32, 256, 8, 0), (T.IQ1_S,)),
+        (16, 32, (32, 32, 256, 8, 1), (T.IQ2_S, T.IQ2_XXS, T.IQ3_S)),
+        (16, 32, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 64, 128, 4, 1), (T.MXFP4,)),
+        (32, 64, (32, 32, 256, 8, 1), (T.IQ2_XXS,)),
+        (32, 64, (64, 32, 256, 4, None), (T.IQ4_XS, T.Q3_K, T.Q4_K, T.Q5_K, T.Q6_K)),
+        (32, 64, (64, 32, 256, 4, 0), (T.IQ1_S, T.IQ2_S, T.IQ2_XS)),
+        (32, 64, (64, 32, 256, 4, 1), (T.IQ3_S, T.IQ3_XXS)),
+        (32, 64, (64, 32, 256, 8, None), (T.Q5_1,)),
+        (32, 64, (64, 64, 128, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q8_0)),
+        (32, 64, (64, 64, 128, 4, 1), (T.MXFP4,)),
+        (64, 96, (64, 16, 256, 4, None), (T.Q2_K,)),
+        (64, 96, (64, 32, 256, 4, None), (T.IQ4_XS, T.Q3_K, T.Q6_K)),
+        (64, 96, (64, 32, 256, 4, 1), (T.IQ2_XXS, T.IQ3_XXS)),
+        (64, 128, (64, 32, 256, 8, None), (T.Q5_1,)),
+        (64, 128, (64, 64, 128, 4, None), (T.Q5_0,)),
+        (64, 192, (128, 32, 256, 8, 1), (T.IQ3_S,)),
+        (64, 192, (64, 32, 256, 4, None), (T.Q4_K, T.Q5_K)),
+        (64, 192, (64, 32, 256, 4, 0), (T.IQ1_S, T.IQ2_S, T.IQ2_XS)),
+        (64, 192, (64, 64, 128, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q8_0)),
+        (64, 192, (64, 64, 128, 4, 1), (T.MXFP4,)),
+    ),
+    (12, 0, True): (
+        (7, 16, (16, 64, 128, 4, 1), (T.MXFP4,)),
+        (7, 16, (16, 64, 256, 4, None), (T.Q4_K,)),
+        (7, 16, (16, 64, 64, 4, None), (T.Q4_0, T.Q5_0, T.Q5_1, T.Q8_0)),
+        (7, 16, (32, 32, 256, 8, 1), (T.IQ2_XXS,)),
+        (7, 16, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_XXS)),
+        (16, 32, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 64, 128, 4, 1), (T.MXFP4,)),
+        (16, 32, (32, 64, 256, 4, None), (T.Q4_K,)),
+        (16, 32, (32, 64, 64, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1, T.Q8_0)),
+        (32, 64, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_XXS)),
+        (32, 64, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (32, 64, (32, 64, 256, 4, None), (T.IQ4_XS, T.Q4_K)),
+        (32, 64, (64, 128, 64, 4, 1), (T.MXFP4,)),
+        (32, 64, (64, 64, 256, 8, None), (T.Q5_K,)),
+        (32, 64, (64, 64, 256, 8, 0), (T.IQ2_XS,)),
+        (32, 64, (64, 64, 256, 8, 1), (T.IQ2_S, T.IQ3_S)),
+        (32, 64, (64, 64, 64, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1, T.Q8_0)),
+        (64, 96, (64, 64, 256, 8, None), (T.Q5_K,)),
+        (64, 96, (64, 64, 256, 8, 0), (T.IQ2_XS,)),
+        (64, 128, (64, 64, 64, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1, T.Q8_0)),
+        (64, 192, (32, 64, 256, 4, None), (T.Q4_K,)),
+        (64, 192, (64, 128, 64, 4, 1), (T.MXFP4,)),
+    ),
+    (12, 0, False): (
+        (7, 16, (16, 16, 256, 4, None), (T.Q3_K,)),
+        (7, 16, (16, 16, 256, 4, 1), (T.IQ2_XS, T.IQ2_XXS, T.IQ3_S)),
+        (7, 16, (16, 16, 256, 4, 2), (T.IQ3_XXS,)),
+        (7, 16, (16, 64, 128, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0)),
+        (7, 16, (16, 64, 128, 4, 2), (T.MXFP4,)),
+        (7, 16, (16, 64, 64, 4, None), (T.Q5_0, T.Q5_1)),
+        (16, 32, (32, 32, 256, 8, None), (T.IQ4_XS,)),
+        (16, 32, (32, 32, 256, 8, 0), (T.IQ1_S,)),
+        (16, 32, (32, 32, 256, 8, 1), (T.IQ2_S, T.IQ2_XS, T.IQ2_XXS, T.IQ3_S)),
+        (16, 32, (32, 64, 128, 4, 2), (T.MXFP4,)),
+        (32, 48, (32, 32, 256, 4, None), (T.Q2_K, T.Q4_K)),
+        (32, 48, (32, 32, 256, 8, 1), (T.IQ2_XS, T.IQ3_S)),
+        (32, 64, (64, 64, 128, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q8_0)),
+        (32, 64, (64, 64, 128, 4, 2), (T.MXFP4,)),
+        (32, 64, (64, 64, 64, 4, None), (T.Q5_1,)),
+        (64, 128, (64, 64, 128, 4, None), (T.IQ4_NL, T.Q5_0)),
+        (64, 128, (64, 64, 64, 4, None), (T.Q5_1,)),
+        (64, 192, (64, 64, 128, 4, None), (T.Q2_0, T.Q4_0, T.Q8_0)),
+        (64, 192, (64, 64, 128, 4, 2), (T.MXFP4,)),
+    ),
+}
+_GROUPED_TILE_FAILED = set()  # (device, type, direction) whose tile does not fit the card
+
+
+def _grouped_tile(device, ggml_type, rows_per_expert, trans_b):
+    """The fastest tile measured on this card for these rows per expert, or None: the general rule."""
+    index = device.index or 0
+    if not _TILES_ON or is_rocm_torch() or (index, ggml_type, trans_b) in _GROUPED_TILE_FAILED:
+        return None
+    for over, most, tile, types in _GROUPED_TILES.get((*torch.cuda.get_device_capability(index), trans_b), ()):
+        if over < rows_per_expert <= most and ggml_type in types:
+            return tile
+    return None
+
+
 def _mm_launch(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped):
     rows_per_tile = M / E if grouped else M
+    tile = _grouped_tile(x2.device, ggml_type, rows_per_tile, trans_b) if grouped else None
+    if tile is not None:
+        try:
+            return _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, True, tile[0], tile = tile)
+        except Exception as err:
+            if not _out_of_resources(err):
+                raise
+            _GROUPED_TILE_FAILED.add((x2.device.index or 0, ggml_type, trans_b))
     BLOCK_M = 16 if rows_per_tile <= 16 else (32 if rows_per_tile <= 32 else (64 if rows_per_tile <= 64 else 128))
     warps = None
     if grouped and not trans_b and _dx_four_warps(x2.device, ggml_type, rows_per_tile):
@@ -444,8 +626,11 @@ def _env_triton_38(name):
 
 
 _PAIR_Q4_K = _env_triton_38("UNSLOTH_GGUF_Q4_K_PAIRS")
+_PAIR_Q5_K = _env_triton_38("UNSLOTH_GGUF_Q5_K_PAIRS")
+_MXFP4_WORDS = _env_triton_38("UNSLOTH_GGUF_MXFP4_WORDS")
+_TILES_ON = _env_triton_38("UNSLOTH_GGUF_GROUPED_TILES")
 _IQ_GROUPS = _env_triton_38("UNSLOTH_GGUF_IQ_GROUPS")
-_PAIR_Q4_K_ARCHS = frozenset(((8, 6), (12, 0)))
+_PAIR_ARCHS = {T.Q4_K: frozenset(((8, 6), (12, 0))), T.Q5_K: frozenset(((8, 6), (8, 9), (12, 0)))}
 # {card: {type: (x @ W^T, x @ W)}} per 16/32/64/128-row tile: 0 general, 1 reads what a group shares once, 2 (IQ3_XXS) also grid rows as words.
 # Fastest on RTX 3090, 4060 Ti, 4090, 5060 Ti; sm89 keeps only what won on both RTX 40 cards and in training.
 _IQ_DECODERS = {
@@ -481,18 +666,26 @@ _IQ_TYPES = frozenset(t for types in _IQ_DECODERS.values() for t in types)
 
 
 def _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, device):
-    """(PAIR_Q4_K, IQ_GROUPS) of a grouped tile: same values, fewer reads per block. Only where it measured faster."""
-    pair, groups = _PAIR_Q4_K and ggml_type == T.Q4_K, _IQ_GROUPS and ggml_type in _IQ_TYPES
+    """(PAIR_Q4_K (also for Q5_K), IQ_GROUPS) of a grouped tile: same values, fewer reads per block. Only where it measured faster."""
+    pair = (_PAIR_Q4_K and ggml_type == T.Q4_K) or (_PAIR_Q5_K and ggml_type == T.Q5_K)
+    groups = _IQ_GROUPS and ggml_type in _IQ_TYPES
     if not grouped or not (pair or groups):
         return False, 0
     arch = tuple(torch.cuda.get_device_capability(device.index or 0))
     if pair:
-        return arch in _PAIR_Q4_K_ARCHS and BLOCK_M <= 32, 0
+        return arch in _PAIR_ARCHS[ggml_type] and BLOCK_M <= 32, 0
     decoders = _IQ_DECODERS.get(arch, {}).get(ggml_type)
     return False, 0 if decoders is None else decoders[0 if trans_b else 1][BLOCK_M.bit_length() - 5]
 
 
-def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M, num_warps = None):
+def _reads_words(packed, BLOCK_M):
+    """Whether MXFP4 blocks are read as words: 5 to 21% faster on RTX 5060 Ti with 64 rows per tile, up to 4% slower with fewer. No gain on RTX 4060 Ti."""
+    if BLOCK_M < 64 or packed.numel() % 4 or packed.data_ptr() % 4:
+        return False
+    return tuple(torch.cuda.get_device_capability(packed.device.index or 0)) == (12, 0)
+
+
+def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M, num_warps = None, tile = None):
     qk, bs = GGML_BLOCK[ggml_type]
     row_bytes = ggml_row_bytes(ggml_type, K if trans_b else N)
     has_bias = _bias_kind(bias)
@@ -509,6 +702,13 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
     else:
         packed_rows, values, warps, stages = 32, 256, 8, 2
     warps = num_warps or warps
+    if tile is not None:
+        _, packed_rows, values, warps, unpacker = tile
+        stages = 3 if qk <= 64 else 2
+        if unpacker is not None and (_IQ_GROUPS or ggml_type == T.MXFP4):
+            iq_groups = unpacker
+            if ggml_type == T.MXFP4 and _MXFP4_WORDS and _reads_words(packed, BLOCK_M):
+                iq_groups += 2  # the same decoder, but five aligned words instead of 17 bytes
     BLOCK_N, BLOCK_K = (packed_rows, values) if trans_b else (values, packed_rows)
     tiles_m = (-(-M // BLOCK_M) + min(E, M)) if grouped else -(-M // BLOCK_M)
     grid = (tiles_m, -(-N // BLOCK_N))
@@ -854,16 +1054,54 @@ def _add_after(out, addend):
     return out.add_(addend)
 
 
+_FEW_ROWS = None  # unsloth's kernel for a few rows: each routed expert is read once, in one launch
+
+
+def _few_rows(x, ggml_type, shape):
+    global _FEW_ROWS
+    if _FEW_ROWS is None:
+        try:
+            from unsloth.kernels import packed_experts_cuda as _FEW_ROWS
+        except Exception:  # an older unsloth beside this zoo
+            _FEW_ROWS = False
+    return _FEW_ROWS if _FEW_ROWS and x.is_cuda and _FEW_ROWS.takes(x, int(ggml_type), shape) else None
+
+
+_ANY_ROWS = 1 << 30
+# On a Radeon AI PRO R9700 the LoRA joins these products in the kernel: {type: most rows per expert for (x @ W^T, x @ W)}.
+# With the others and with more rows it took longer than adding it afterwards.
+_ROCM_ADDEND_ROWS = {
+    T.Q4_K: (_ANY_ROWS, _ANY_ROWS), T.Q5_K: (64, 64), T.Q6_K: (32, _ANY_ROWS), T.Q3_K: (64, 0),
+    T.Q8_0: (32, _ANY_ROWS), T.Q5_1: (_ANY_ROWS, 32), T.Q5_0: (128, 0), T.Q4_0: (0, _ANY_ROWS),
+    T.MXFP4: (_ANY_ROWS, 0), T.Q2_0: (_ANY_ROWS, _ANY_ROWS), T.IQ4_NL: (0, _ANY_ROWS), T.IQ4_XS: (128, 64),
+    T.IQ3_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ2_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ1_S: (_ANY_ROWS, _ANY_ROWS),
+}
+
+
+def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
+    if device.type != "cuda" or not is_rocm_torch():
+        return False
+    return rows_per_expert > _ROCM_ADDEND_ROWS.get(ggml_type, (0, 0))[0 if trans_b else 1]
+
+
 def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     """addend: a tensor of the product's shape and dtype, added to it before the result is rounded."""
     E, N, K = shape
     inner, outer = (K, N) if trans_b else (N, K)
     M = x.shape[0]
+    if addend is not None and _rocm_adds_after(x.device, ggml_type, M / max(E, 1), trans_b):
+        return _add_after(_grouped_impl(x, packed, ggml_type, shape, counts, trans_b), addend)
     out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
     if M == 0:
         return out
     if addend is not None:
         addend = addend.contiguous()
+    few = _few_rows(x, ggml_type, shape) if trans_b else None
+    if few is not None and few.grouped_rows(
+        x.contiguous(), packed, int(ggml_type), shape, counts.to(torch.int32).contiguous(), addend, out
+    ):
+        GROUPED_ADDEND_STATS["kernel"] += addend is not None
+        return out
     if _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
         try:
             with torch.cuda.device(x.device):
@@ -884,7 +1122,7 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
         device_cap = _device_chunk_row_cap(x.device, ggml_type, trans_b)
         if device_cap is not None and min(cap, device_cap) * E < M <= max(cap, device_cap) * E and _device_chunks_ok(x):
             cap = device_cap
-        fused = M <= cap * E
+        fused = M <= cap * E or not _GROUPED_MAX_ROWS_ENV and _grouped_tile(x.device, ggml_type, M / E, trans_b) is not None
     if fused:
         try:
             with torch.cuda.device(x.device):

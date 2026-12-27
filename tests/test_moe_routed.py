@@ -831,7 +831,8 @@ def test_activation_verdict_is_per_module_not_per_class():
 
 
 def test_nf4_slot_limit_scales_with_the_expert_count(monkeypatch):
-    # Route while slots <= experts.
+    # Route while slots <= experts, twice as many where unsloth's kernels take the call.
+    monkeypatch.setattr(MR, "_NATIVE", False)
     monkeypatch.setattr(MR, "NF4_SLOTS_PER_EXPERT", 1.0)
     for e in (8, 16):
         ex = _make("silu", e = e)

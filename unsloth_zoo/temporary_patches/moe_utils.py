@@ -1697,13 +1697,13 @@ def _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan = None):
     return _grouped_mm_with_backward_fix(inputs, weight_provider(), offsets)
 
 
-def _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source):
+def _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source, plan = None):
     """Base grouped GEMM with the separated LoRA folded in (moe_lora_fold), or None to keep the separated path."""
     try:
         from unsloth_zoo.temporary_patches.moe_lora_fold import lora_fold_base_mm
     except ImportError:
         return None
-    return lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source)
+    return lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source, plan)
 
 
 def _gc_moe_checkpoint_call():
@@ -1739,14 +1739,14 @@ def _moe_base_and_lora(inputs, offsets, weight_provider, recompute, plan, lora, 
         )
         if found is not None:
             return found
-    if lora is not None and plan is None:
-        out = _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source)
+    if lora is not None:
+        out = _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source, plan)
         if out is not None:
             return out, None
     return _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan), lora
 
 
-def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_type, experts_module):
+def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_type, experts_module, lora = None):
     """UNSLOTH_MOE_NF4_FUSED grouped GEMM on a frozen NF4 stack; None keeps the dequant path."""
     if os.environ.get("UNSLOTH_MOE_NF4_FUSED", None) in ("", "0"):
         return None   # explicit off: never import the kernel module
@@ -1775,7 +1775,8 @@ def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_typ
         # Eager has no recompile to avoid: above the cap the dequant path allows the LoRA fold and kept base.
         return None
     preprocess = lambda w: preprocess_weight(w, proj_type, hidden_dim, model_type, experts_module = experts_module)
-    return maybe_nf4_grouped_mm(inputs, offsets, source, preprocess)
+    addend = None if lora is None else lambda: _separated_lora_delta(inputs, lora, offsets)
+    return maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = addend)
 
 
 # UNSLOTH_MOE_SELECTIVE_DEQUANT: auto = num_rows experts if rows <= 7/8 E; 1 = routed set; 0 = full stack.
@@ -2337,12 +2338,19 @@ def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
     return mxfp4_grouped_mm_available(param.device)
 
 
+@_assume_constant_result
+def _rocm_joins_lora(index):
+    """Measured on a Radeon AI PRO R9700, the same chip as RX 9070 (gfx1201)."""
+    arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
+    return arch.split(":")[0].strip().lower() == "gfx1201"
+
+
 def _lora_joins_packed_base(inputs) -> bool:
     """The kernels add the LoRA term to a packed product before it is rounded, so that a small LoRA is not rounded away.
-    UNSLOTH_LORA_FIRST_PEFT=0 adds it to the rounded product."""
+    UNSLOTH_LORA_FIRST_PEFT=0 adds it to the rounded product. Other Radeon cards are not measured and keep that order."""
     if inputs.dtype not in (torch.bfloat16, torch.float16) or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
         return False
-    if inputs.device.type == "cuda" and is_rocm_torch(torch):
+    if inputs.device.type == "cuda" and is_rocm_torch(torch) and not _rocm_joins_lora(inputs.device.index or 0):
         return False
     utils = sys.modules.get("unsloth.kernels.utils")
     return utils is None or bool(getattr(utils, "LORA_FUSED_PASSES", True))
@@ -5450,8 +5458,12 @@ def _generation_lora_pays(experts_module, name, x, args, kwargs):
     if not isinstance(index, torch.Tensor) or not isinstance(param, torch.Tensor):
         return False
     rows, num_experts = index.numel(), getattr(experts_module, "num_experts", 0)
-    if not isinstance(rows, int) or not 1 < rows <= num_experts:
+    if not isinstance(rows, int) or rows <= 1:
         return False
+    if rows > num_experts:
+        from unsloth_zoo.temporary_patches.moe_routed import _native_takes_more
+        return getattr(param, "quant_state", None) is not None \
+            and _native_takes_more(getattr(experts_module, "_unsloth_routed_moe", None), rows, x)
     if rows < num_experts and _in_graph_decode_step():
         return True
     if is_packed_expert_param(param):
@@ -6704,8 +6716,13 @@ def forward_native_grouped_mm(
             )
             del lora_delta
         else:
-            mm1_out = _nf4_fused_base_mm(permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self)
+            joined = gate_up_lora if gate_up_lora is not None and _lora_joins_packed_base(permuted_input) else None
+            mm1_out = _nf4_fused_base_mm(
+                permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self, joined,
+            )
             mm1_out_fused = mm1_out is not None
+            if mm1_out_fused and joined is not None:
+                gate_up_lora = None
         if _gate_up_layout is None and mm1_out is None:
             _recompute = _moe_recompute_enabled(_gate_up_src, dtype=hidden_states.dtype)
             if _recompute:
@@ -6865,7 +6882,10 @@ def forward_native_grouped_mm(
             )
             del lora_delta
         else:
-            mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self)
+            joined = down_lora if down_lora is not None and _lora_joins_packed_base(inter) else None
+            mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self, joined)
+            if mm2_out is not None and joined is not None:
+                down_lora = None
         if _down_layout is None and mm2_out is None:
             _recompute = _moe_recompute_enabled(_down_src, dtype=hidden_states.dtype)
             if _recompute and selective_plan is None and mm1_out_fused:
