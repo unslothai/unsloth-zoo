@@ -24507,14 +24507,15 @@ def _relative_attend(dispatch, builder, layer, proof, q, k, v, kwargs):
     # Adapted or training layers keep the native path; the fused kernel serves frozen inference only.
     if any(module.training or "lora_a" in module for module in layer.modules()) or _transformed(q, k, v, kwargs):
         return None
-    operands = (q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding)
-    probe = attention.relative_attention_probe_bytes(route, q.shape[0]) if verdict is None else 0
-    if probe > _RELATIVE_PROBE_BYTES:
-        _RELATIVE_VERDICTS[route, dispatch] = False
-        return None
-    if verdict is None and (q.nbytes // q.shape[3] * v.shape[3] + _RELATIVE_PROBE_TILE
-                            + sum(a.nbytes for a in operands if a is not None) + probe > _RELATIVE_PROBE_BYTES):
-        return None
+    if verdict is None:
+        probe = attention.relative_attention_probe_bytes(route, q.shape[0])
+        if probe > _RELATIVE_PROBE_BYTES:
+            _RELATIVE_VERDICTS[route, dispatch] = False
+            return None
+        operands = (q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding)
+        if (q.nbytes + _RELATIVE_PROBE_TILE + probe
+                + sum(a.nbytes for a in operands if a is not None) > _RELATIVE_PROBE_BYTES):
+            return None
     out = attention.relative_attention(route, q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding,
                                        kwargs["scale"], proof.offset)
     if out is None or verdict:
@@ -24523,8 +24524,7 @@ def _relative_attend(dispatch, builder, layer, proof, q, k, v, kwargs):
     _staged_ready()
     mx.eval(reference)
     try:
-        # Some NAX builds compute wrong values (mlx 0.32.5 and 0.33.0, M5), so before its first use a class must also match
-        # stock on a synthetic call that reaches the code paths this call may not.
+        # On M5 (MLX 0.32.5 and 0.33.0), some NAX builds fail only on later blocks.
         proven = attention.relative_attention_probe(route, q.shape[0], proof.proj, kwargs["scale"],
                                                     _relative_reference(dispatch, builder, proof, kwargs))
         if proven:

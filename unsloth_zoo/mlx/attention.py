@@ -3339,23 +3339,7 @@ def relative_attention_route(queries, keys, values, rel, proj, sinks, sliding, e
                          L % block_q == 0, S % block_k == 0, left_padding is not None, constant)
 
 
-def relative_attention(route, queries, keys, values, rel, proj, sinks, left_padding, scale, offset):
-    """Call only with a route from `relative_attention_route`; `sinks` is the mask's last column."""
-    return _relative_launch(route, queries, keys, values, rel, proj, sinks, left_padding, scale, offset)
-
-
-class _RelativeProbeGeometry(NamedTuple):
-    batch: int
-    heads: int
-    kv_heads: int
-    rows: int
-    keys: int  # the sink column included
-    offset: int
-    padding: tuple
-
-
 def _relative_probe_geometry(route, batch):
-    """The synthetic call `relative_attention_probe` makes for `route`, called with `batch` requests."""
     bq, bk = route.block_q, route.block_k
     # Whole key blocks follow the first query block; an unaligned query tail spans both register-row halves.
     rows = max(2 * bq, bq + 2 * bk) + (0 if route.align_q else bq // 2 + 9)
@@ -3366,7 +3350,7 @@ def _relative_probe_geometry(route, batch):
     # `pad` keeps its memory space; one padding edge falls mid way through the first key block, the next inside the band.
     n = _MLX_CONSTANT_ELEMENTS if route.padded and batch >= _MLX_CONSTANT_ELEMENTS else 2
     padding = tuple(bk // 2 if b % 2 == 0 else offset + rows // 2 + 3 for b in range(n)) if route.padded else ()
-    return _RelativeProbeGeometry(n, 4, 2, rows, keys, offset, padding)
+    return n, 4, 2, rows, keys, offset, padding
 
 
 def relative_attention_probe_bytes(route, batch):
@@ -3379,10 +3363,7 @@ def relative_attention_probe_bytes(route, batch):
 
 
 def relative_attention_probe(route, batch, proj, scale, reference):
-    """Whether `route`'s build matches `reference(q, k, v, rel, proj, sinks, offset, left_padding)`, the stock mask
-    and attention, bitwise on the `_relative_probe_geometry` call; None when it has no kernel. That call covers key
-    blocks before, across and after the band, every row of a fragment, the query and key tails of an unaligned
-    build, padded columns inside the band, two requests, and two query heads per KV head."""
+    """Check this build bitwise against stock on blocks and tails a short first call can miss."""
     if _relative_kernel(route.family) is None:
         return None
     B, H, KV, L, S, offset, padding = _relative_probe_geometry(route, batch)
@@ -3396,13 +3377,13 @@ def relative_attention_probe(route, batch, proj, scale, reference):
     pad = mx.array(padding, mx.int32) if route.padded else None
     if relative_attention_route(q, k, v, rel, proj, sinks, route.sliding, route.extent, pad) != route:
         return False
-    # Through `_relative_launch`, so a wrapper of `relative_attention` sees only real calls.
-    out = _relative_launch(route, q, k, v, rel, proj, sinks, pad, scale, offset)
+    out = relative_attention(route, q, k, v, rel, proj, sinks, pad, scale, offset)
     expected = reference(q, k, v, rel, proj, sinks, offset, pad)
     return mx.array_equal(out.view(mx.uint16), expected.view(mx.uint16)).item()
 
 
-def _relative_launch(route, queries, keys, values, rel, proj, sinks, left_padding, scale, offset):
+def relative_attention(route, queries, keys, values, rel, proj, sinks, left_padding, scale, offset):
+    """Call only with a route from `relative_attention_route`; `sinks` is the mask's last column."""
     kernel = _relative_kernel(route.family)
     if kernel is None:
         return None

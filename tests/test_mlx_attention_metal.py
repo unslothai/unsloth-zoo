@@ -2264,7 +2264,7 @@ def test_relative_probe_refuses_exactly_the_builds_that_differ_from_stock(monkey
     inkling = [(128, 16, geometry, True)
                for geometry in ((130, 70, 512, 512, {}), (150, 90, 0, 1024, {}), (150, 90, 0, 1024, {"padding": (3, 0)}))]
     builds = [(D, d_rel, _SWEEP_GEOMETRIES[g], False) for (D, d_rel), gs in _NAX_WRONG_BUILDS.items() for g in gs]
-    misjudged, launch = [], attention._relative_launch
+    misjudged, launch = [], attention.relative_attention
 
     def probe(route, batch, proj, sliding, extent):
         seen, reference = [], _relative_reference(sliding, extent)
@@ -2296,8 +2296,7 @@ def test_relative_probe_refuses_exactly_the_builds_that_differ_from_stock(monkey
             misjudged.append((route, accepted, exact))
     assert not misjudged
     # Whatever this GPU's compiler does, a build differing in one output value is refused.
-    monkeypatch.setattr(attention, "_relative_launch",
-                        lambda *args: (lambda out: out.at[-1, 2, -2, 0].add(1))(launch(*args)))
+    monkeypatch.setattr(attention, "relative_attention", lambda *args: launch(*args).at[-1, 2, -2, 0].add(1))
     for D, d_rel, (tokens, history, sliding, extent, options), _ in inkling:
         q, k, v, rel, proj, sinks, _, _, padding = _relative_operands(tokens, history, sliding, extent, **options)
         route = attention.relative_attention_route(q, k, v, rel, proj, sinks, sliding, extent, padding)
@@ -2433,11 +2432,11 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
                 run(1, 0, tokens = 40, size = 70)
                 assert not inference._RELATIVE_VERDICTS
             patch.setattr(inference, "_RELATIVE_PROBE_BYTES", fits)
-            run(2, 1, tokens = 40, size = 70)
+            run(2, 2, tokens = 40, size = 70)
             patch.setattr(case.language, "_ATTENTION_TILE_BYTES", 20 * 2 * 2 * 71 * 2)  # two tiles at their own offsets
             run(0, 2, tokens = 40, size = 70)
         run(0, 1, tokens = 40, size = 70)
-        run(2, 1, tokens = 40, size = 70, padding = None)
+        run(2, 2, tokens = 40, size = 70, padding = None)
         base = nn.Linear(case.inputs()[0].shape[-1], 2)
         base.set_dtype(mx.bfloat16)
         layer.sink_proj = base.train()  # an unadapted submodule that is training
@@ -2448,7 +2447,7 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
         run(1, 0, tokens = 40, size = 70)
         layer.sink_proj = sink
         layer.sliding = 0
-        run(2, 1, tokens = 33, size = 60)
+        run(2, 2, tokens = 33, size = 60)
         run(0, 1, tokens = 33, size = 60)
         with monkeypatch.context() as patch:
             patch.setattr(layer, "modules", None)  # a refused call does not walk the layer
@@ -2457,7 +2456,7 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
             patch.setenv("UNSLOTH_MLX_INKLING2_ATTN", "0")
             run(1, 0, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)  # stock's libraries; device padding
         with mx.config.scoped_update(MLX_METAL_RUNTIME_COMPILE = 0):  # needs the fused library for it still unbuilt
-            run(2, 1, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)
+            run(2, 2, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)
             run(1, 0, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)
         with monkeypatch.context() as patch:
             trace = inference._SCOPED_MOE_TRACE.set(True)
@@ -2500,7 +2499,7 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
             assert not fused and verdicts == known
         # A warm call allocates less than one copy of the sink-extended mask it no longer builds.
         tokens, size = 2048, 2100
-        run(2, 1, tokens = tokens, size = size)
+        run(2, 2, tokens = tokens, size = size)
         x, cache = case.inputs(tokens = tokens, size = size)
         mx.eval(x)
         mx.synchronize()
@@ -2523,7 +2522,11 @@ def test_relative_inference_keeps_stock_after_a_mismatch(banded_case, monkeypatc
     case.install()
     launch, wrong, settled = attention.relative_attention, [not concurrent], inference._settled
     # Only the last request's last row differs, and every row is compared as its own tile.
-    monkeypatch.setattr(attention, "relative_attention", lambda *args: launch(*args).at[-1, :, -1].add(wrong[0]))
+    def mismatch(route, q, *args):
+        out = launch(route, q, *args)
+        return out.at[-1, :, -1].add(1) if wrong[0] and q.shape[2] == 40 else out
+
+    monkeypatch.setattr(attention, "relative_attention", mismatch)
     monkeypatch.setattr(inference, "_RELATIVE_PROBE_TILE", 2 * 128)
 
     def interleaved(verdict):
@@ -2551,16 +2554,22 @@ def test_relative_inference_keeps_stock_when_its_class_probe_differs(banded_case
     layer, inference, attention = case.layer, case.inference, case.attention
     monkeypatch.delenv("UNSLOTH_MLX_INKLING2_ATTN")
     case.install()
-    probes = []
-    monkeypatch.setattr(attention, "relative_attention_probe", lambda *args: probes.append(1) or False)
+    launch, lengths = attention.relative_attention, []
+
+    def wrong_on_long_inputs(route, q, k, *args):
+        lengths.append(k.shape[2])
+        out = launch(route, q, k, *args)
+        return out if k.shape[2] == 71 else out.at[-1, 0, -1, 0].add(1)
+
+    monkeypatch.setattr(attention, "relative_attention", wrong_on_long_inputs)
     with inference.proven_banded_attention(layer):
-        for _ in range(2):
-            x, cache = case.inputs(tokens = 40, size = 70)
+        for size in (70, 134):
+            x, cache = case.inputs(tokens = 40, size = size)
             case.delegates.clear()
             actual = layer(x, cache = cache)
-            assert len(case.delegates) == 1
             assert mx.array_equal(actual.view(mx.uint8), case.stock(layer, x, cache).view(mx.uint8)).item()
-    assert list(inference._RELATIVE_VERDICTS.values()) == [False] and len(probes) == 1
+    assert list(inference._RELATIVE_VERDICTS.values()) == [False]
+    assert len(lengths) == 2 and lengths[0] == 71 and lengths[1] > 71
 
 
 @pytest.mark.parametrize("banded_case", [128], indirect = True)
