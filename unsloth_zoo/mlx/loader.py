@@ -5008,6 +5008,61 @@ def _ensure_mistral5_gradients(model_type) -> None:
     attention.round_fp8, gdp._unit_lower_inverse, language.reduce_experts = round_fp8, inverse, reduce_experts
 
 
+def _ensure_deepseek_v4_causal_pools(model_type) -> None:
+    """mlx-vlm masks V4's pooled memory only through a cache: in training a token read the pools of the answer it predicts."""
+    if model_type != "deepseek_v4":
+        return
+    try:
+        from mlx_vlm.models.deepseek_v4 import language
+    except ImportError:
+        return
+    if getattr(language, "_unsloth_causal_pools", False):
+        return
+    import mlx.core as mx
+
+    class RowPools:
+        """PoolingCache's interface over one whole row."""
+
+        def __init__(self, ratio):
+            self.ratio = ratio
+
+        def accumulate_windows(self, kv, gate, offset):
+            usable = kv.shape[1] // self.ratio * self.ratio
+            return kv[:, :usable], gate[:, :usable], offset
+
+        def update_and_fetch(self, pooled):
+            return pooled
+
+        def make_mask(self, length, offset = 0):
+            return mx.arange(length // self.ratio) < mx.arange(1, length + 1)[:, None] // self.ratio
+
+    def causal(attention, cache):
+        if cache is None:
+            pools = RowPools(attention.compress_ratio)
+            cache = (None, pools, pools)
+        return cache
+
+    def patch(attention):
+        if hasattr(attention, "_attend"):
+            stock = attention._attend
+
+            def _attend(self, x, q, kv, q_residual, mask, cache, offset):
+                return stock(self, x, q, kv, q_residual, mask, causal(self, cache), offset)
+
+            attention._attend = _attend
+        else:  # mlx-vlm up to 0.7.0
+            stock_call = attention.__call__
+
+            def __call__(self, x, mask = None, cache = None, position_offset = None):
+                return stock_call(self, x, mask, causal(self, cache), position_offset)
+
+            attention.__call__ = __call__
+
+    patch(language.CompressedAttention)
+    patch(language.SparseCompressedAttention)
+    language._unsloth_causal_pools = True
+
+
 def _ensure_xing4_0_sliced_hyper_connection_base(model_type) -> None:
     """Slice Xing4.0's hyper-connection base where the installed forward splits it."""
 
@@ -11268,6 +11323,7 @@ class FastMLXModel:
             _ensure_verify_qk_norm_matches_decode()
             _ensure_xing4_0_sliced_hyper_connection_base(model_type)
             _ensure_mistral5_gradients(model_type)
+            _ensure_deepseek_v4_causal_pools(model_type)
             _ensure_minicpmo_mlx_sanitize(model_type)
             _ensure_minicpmv4_7_text_positions(model_type)
             _ensure_audio_conv_sanitize(model_type)
