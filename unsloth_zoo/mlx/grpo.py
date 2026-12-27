@@ -837,8 +837,14 @@ def _npr_content(value):
     if isinstance(value, Mapping):
         return {name: _npr_content(value[name]) for name in sorted(value, key=str)}
     if hasattr(value, "detach"):
-        value = value.detach().cpu()
-        value = (value.double() if value.is_floating_point() else value).numpy()  # numpy has no bfloat16
+        import torch
+        data = value.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
+        return (value.dtype, tuple(value.shape), hashlib.sha1(data).hexdigest())
+    if isinstance(value, mx.array):
+        data = np.asarray(value.reshape(-1).view(mx.uint8))
+        return (value.dtype, value.shape, hashlib.sha1(data.tobytes()).hexdigest())
+    if getattr(value, "mode", None) in ("P", "PA") and hasattr(value, "convert"):
+        value = value.convert("RGBA")
     if getattr(getattr(value, "dtype", None), "hasobject", False):
         return _npr_content(value.tolist())  # its bytes are addresses; numpy-formatted lists of strings are such arrays
     if hasattr(value, "tobytes") and (hasattr(value, "size") or hasattr(value, "shape")):
@@ -853,7 +859,7 @@ class _RepeatSamplerOrder:
 
     def __init__(self, size, seed, shuffle):
         self._size = size
-        self._orders = []
+        self._epoch = -1
         self._permute = None
         self._stream = (lambda: None), (lambda state: None)  # read and set the generator, as JSON values
         if not shuffle:
@@ -882,16 +888,22 @@ class _RepeatSamplerOrder:
 
     def restore(self, epoch, state):
         """Continue after ``epoch``, the last one drawn before state was read."""
-        self._orders = [None] * (epoch + 1)
+        self._epoch = epoch
         self._stream[1](state)
 
     def permutation(self, n):
         return list(range(n)) if self._permute is None else self._permute(n)
 
     def __call__(self, epoch):
-        while len(self._orders) <= epoch:
-            self._orders.append(self.permutation(self._size))
-        return self._orders[epoch]
+        while self._epoch < epoch:
+            self._indexes = self.permutation(self._size)
+            self._epoch += 1
+        return self._indexes
+
+
+def _grpo_batches(indexes, chunk, repeats):
+    return tuple(tuple(indexes[at:at + chunk]) for at in range(0, len(indexes) - chunk + 1, chunk)
+                 for _ in range(repeats))
 
 
 def grpo_row_layout(order, block, key, classes=None):
@@ -973,8 +985,8 @@ class GRPOBatchPlan:
         self._dataset = dataset
         # (pass reward, pass rate, sampler order, prompts per generation)
         self._npr = no_positive_resampling
-        self._npr_stats, self._npr_solved, self._npr_keys, self._npr_epochs = {}, set(), {}, {0}
         if no_positive_resampling is not None:
+            self._npr_stats, self._npr_solved, self._npr_keys, self._npr_epoch = {}, set(), {}, 0
             schedule, self._npr_indexes = list(schedule), no_positive_resampling[2](0)
             # Any prompt may come later: the shortest, and the longest with its completion, bound every width.
             rows = range(len(prompt_ids))
@@ -1176,21 +1188,18 @@ class GRPOBatchPlan:
     def _record(self, name, value):
         self._metrics.setdefault(name, []).append(float(value))
 
-    def _npr_key(self, prompt):
+    def _npr_key(self, prompt, row=None):
         if prompt not in self._npr_keys:
-            self._npr_keys[prompt] = _npr_row_key(self._dataset[prompt])
+            self._npr_keys[prompt] = _npr_row_key(self._dataset[prompt] if row is None else row)
         return self._npr_keys[prompt]
 
     def _npr_record(self, prompts, rewards):
-        if self._npr is None:
-            return
         pass_reward, pass_rate, *_ = self._npr
-        scored = ~np.isnan(rewards).all(axis=1)
-        total = np.nansum(rewards * np.asarray(self._reward_weights, dtype=np.float32)[None, :], axis=1)
-        passes = ((total >= pass_reward) & scored).reshape(-1, self.num_generations).sum(axis=1)
-        attempts = scored.reshape(-1, self.num_generations).sum(axis=1)
+        groups = weighted_rewards(rewards, self._reward_weights).reshape(-1, self.num_generations)
+        passes = (groups >= pass_reward).sum(axis=1)
+        attempts = (~np.isnan(groups)).sum(axis=1)
         for group, (passed, tried) in enumerate(zip(passes.tolist(), attempts.tolist())):
-            key = self._npr_key(prompts[group * self.num_generations])
+            key = self._npr_keys[prompts[group * self.num_generations]]
             total_passed, total_tried = self._npr_stats.get(key, (0, 0))
             self._npr_stats[key] = (total_passed + passed, total_tried + tried)
             if total_tried + tried and (total_passed + passed) / (total_tried + tried) >= pass_rate:
@@ -1202,9 +1211,8 @@ class GRPOBatchPlan:
         """Each later epoch is drawn when reached, as CUDA's sampler: TRL's permutation without solved prompts,
         refilled to its length by further draws over the sorted unsolved ones."""
         epoch = (visit % len(self._schedule)) // self._cycle_length
-        if self._npr is None or epoch in self._npr_epochs:
+        if epoch <= self._npr_epoch:
             return
-        self._npr_epochs.add(epoch)
         order = self._npr[2]
         indexes = order(epoch)
         if self._npr_solved:
@@ -1212,7 +1220,7 @@ class GRPOBatchPlan:
             if not kept:
                 warnings.warn("Unsloth: No-Positive-Resampling marked every prompt solved; sampling all of them again.",
                               stacklevel=3)
-            else:
+            elif len(kept) < len(indexes):
                 pool = sorted(kept)
                 while len(kept) < len(indexes):
                     kept.extend(pool[j] for j in order.permutation(len(pool)))
@@ -1220,17 +1228,16 @@ class GRPOBatchPlan:
         self._npr_schedule(epoch, indexes)
 
     def _npr_schedule(self, epoch, indexes):
-        self._npr_indexes, chunk = indexes, self._npr[3]
+        self._npr_epoch, self._npr_indexes = epoch, indexes
         start = epoch * self._cycle_length
-        batches = [tuple(indexes[at:at + chunk]) for at in range(0, len(indexes) - chunk + 1, chunk)
-                   for _ in range(self._repeats)]
-        self._schedule[start:start + self._cycle_length] = batches[:max(len(self._schedule) - start, 0)]
+        batches = _grpo_batches(indexes, self._npr[3], self._repeats)
+        self._schedule[start:start + self._cycle_length] = batches[:max(0, len(self._schedule) - start)]
 
     def npr_state(self):
         """What a run resumed between generations needs to sample as this one goes on: the pass history, the epoch
         drawn last and the sampler stream after it. None when No-Positive-Resampling is off."""
         return None if self._npr is None else {
-            "stats": self._npr_stats, "solved": sorted(self._npr_solved), "epoch": max(self._npr_epochs),
+            "stats": self._npr_stats.copy(), "solved": sorted(self._npr_solved), "epoch": self._npr_epoch,
             "indexes": self._npr_indexes, "stream": self._npr[2].state()}
 
     def load_npr_state(self, state):
@@ -1238,10 +1245,10 @@ class GRPOBatchPlan:
             return
         self._npr_stats = {key: tuple(counts) for key, counts in state["stats"].items()}
         self._npr_solved = set(state["solved"])
-        self._npr_epochs.update(range(state["epoch"] + 1))
+        if len(state["indexes"]) != len(self._dataset):
+            raise ValueError("Unsloth MLX GRPO: dataset size changed since the resampling checkpoint.")
         self._npr[2].restore(state["epoch"], state["stream"])
-        if len(state["indexes"]) == len(self._dataset):
-            self._npr_schedule(state["epoch"], state["indexes"])
+        self._npr_schedule(state["epoch"], state["indexes"])
 
     def _pack(self, sequences, prompt_lengths, width):
         batch = np.full((len(sequences), width), self.pad_id, dtype=np.int32)
@@ -1418,9 +1425,13 @@ class GRPOBatchPlan:
     def _generate(self, visit):
         if self._model is None:
             raise RuntimeError("Unsloth MLX GRPO: bind the plan before fetching batches.")
-        self._npr_draw_epoch(visit)
+        if self._npr is not None:
+            self._npr_draw_epoch(visit)
         prompts = self._generation_prompts(visit)
         read = {prompt: self._dataset[prompt] for prompt in dict.fromkeys(prompts)}
+        if self._npr is not None:
+            for prompt, row in read.items():
+                self._npr_key(prompt, row)
         # Read again each generation and held only for it: the plan keeps no pixels.
         encoded = {prompt: self._reencode(prompt, row) for prompt, row in read.items()} if self.vision else {}
         images = any(inputs is not None for *_, inputs in encoded.values())
@@ -1516,7 +1527,8 @@ class GRPOBatchPlan:
             rewards, self._reward_weights, self.num_generations, self.scale_rewards,
         )
         self._record_generation(lengths, truncated, rewards, reward_stats)
-        self._npr_record(prompts, rewards)
+        if self._npr is not None:
+            self._npr_record(prompts, rewards)
         kept = ~truncated if self.mask_truncated_completions else np.ones_like(truncated)
         weights = None
         if self.sample_weighting is not None:
@@ -1842,11 +1854,7 @@ def create_grpo_batch_plan(
 
     def batches_for_epoch(epoch):
         prompts = order(0 if npr else epoch)  # No-Positive-Resampling draws each later epoch as it starts
-        return tuple(
-            tuple(prompts[start:start + chunk])
-            for start in range(0, len(prompts) - chunk + 1, chunk)
-            for _ in range(repeats)
-        )
+        return _grpo_batches(prompts, chunk, repeats)
 
     schedule, cycle_length = _finite_batch_schedule(
         batches_for_epoch, num_batches=num_batches, num_epochs=num_epochs,
