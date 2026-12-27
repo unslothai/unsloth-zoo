@@ -5450,8 +5450,12 @@ def _generation_lora_pays(experts_module, name, x, args, kwargs):
     if not isinstance(index, torch.Tensor) or not isinstance(param, torch.Tensor):
         return False
     rows, num_experts = index.numel(), getattr(experts_module, "num_experts", 0)
-    if not isinstance(rows, int) or not 1 < rows <= num_experts:
+    if not isinstance(rows, int) or rows <= 1:
         return False
+    if rows > num_experts:
+        from unsloth_zoo.temporary_patches.moe_routed import _native_takes_more
+        return getattr(param, "quant_state", None) is not None \
+            and _native_takes_more(getattr(experts_module, "_unsloth_routed_moe", None), rows, x)
     if rows < num_experts and _in_graph_decode_step():
         return True
     if is_packed_expert_param(param):

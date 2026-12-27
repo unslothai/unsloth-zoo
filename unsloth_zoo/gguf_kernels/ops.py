@@ -1044,6 +1044,19 @@ def _add_after(out, addend):
     return out.add_(addend)
 
 
+_FEW_ROWS = None  # unsloth's kernel for a few rows: each routed expert is read once, in one launch
+
+
+def _few_rows(x, ggml_type, shape):
+    global _FEW_ROWS
+    if _FEW_ROWS is None:
+        try:
+            from unsloth.kernels import packed_experts_cuda as _FEW_ROWS
+        except Exception:  # an older unsloth beside this zoo
+            _FEW_ROWS = False
+    return _FEW_ROWS if _FEW_ROWS and x.is_cuda and _FEW_ROWS.takes(x, int(ggml_type), shape) else None
+
+
 def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     """addend: a tensor of the product's shape and dtype, added to it before the result is rounded."""
     E, N, K = shape
@@ -1054,6 +1067,12 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
         return out
     if addend is not None:
         addend = addend.contiguous()
+    few = _few_rows(x, ggml_type, shape) if trans_b else None
+    if few is not None and few.grouped_rows(
+        x.contiguous(), packed, int(ggml_type), shape, counts.to(torch.int32).contiguous(), addend, out
+    ):
+        GROUPED_ADDEND_STATS["kernel"] += addend is not None
+        return out
     if _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
         try:
             with torch.cuda.device(x.device):
