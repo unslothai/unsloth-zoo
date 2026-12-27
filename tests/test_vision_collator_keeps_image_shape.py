@@ -107,11 +107,26 @@ def test_the_tile_count_of_the_processor_counts():
     assert _seen(collator, image).size == _processor_image_size(collator.processor.image_processor, *image.size) == (746, 560)
 
 
-def test_a_llava_that_pads_or_sizes_like_pixtral_keeps_its_limit():
-    padded, pixtral = _collator("llava"), dict(do_resize = True, size = {"longest_edge": 1024})
-    padded.processor.image_processor.do_pad = True
-    assert _processor_image_size(padded.processor.image_processor, 1600, 900) is None
-    assert _processor_image_size(SimpleNamespace(**pixtral), 1600, 900) is None
+@pytest.mark.parametrize("module, name, options", [
+    ("llava", "LlavaImageProcessor", dict(do_pad = True, size = {"shortest_edge": 336})),
+    ("llava", "LlavaImageProcessor", dict(do_pad = True, size = {"height": 336, "width": 336})),
+    ("pixtral", "PixtralImageProcessor", dict(size = {"longest_edge": 336})),
+    ("pixtral", "PixtralImageProcessor", dict(size = {"height": 336, "width": 336})),
+    ("clip", "CLIPImageProcessor", dict(do_center_crop = False, size = {"shortest_edge": 336})),
+])
+def test_a_llava_whose_processor_keeps_the_aspect_ratio_keeps_its_limit(module, name, options, monkeypatch):
+    monkeypatch.setitem(IMAGE_PROCESSORS, "llava", (module, name, options))
+    assert _seen(_collator("llava"), _image(1600, 900)).size == (336, 189)
+
+
+@pytest.mark.parametrize("name, options", [
+    ("clip.CLIPImageProcessor", dict(size = {"shortest_edge": 384}, crop_size = {"height": 336, "width": 336})),
+    ("clip.CLIPImageProcessor", dict(size = {"shortest_edge": 224}, crop_size = {"height": 336, "width": 336})),
+    ("siglip.SiglipImageProcessor", dict(size = {"height": 384, "width": 384})),
+])
+def test_a_llava_with_another_vision_tower_uses_the_size_of_its_processor(name, options, monkeypatch):
+    monkeypatch.setitem(IMAGE_PROCESSORS, "llava", (*name.split("."), options))
+    test_fixed_budget_models_train_on_the_pixels_inference_sees("llava", (1600, 900))
 
 
 @pytest.mark.parametrize("family", ["qwen2_5_vl", "qwen3_vl"])
@@ -121,6 +136,9 @@ def test_the_512_limit_still_saves_tokens_where_tokens_follow_the_size(family):
 
 
 def test_an_explicit_size_wins():
+    assert _seen(_collator("llava", resize = 512), _image(1600, 900)).size == (512, 288)
+    assert _seen(_collator("llava", resize = (224, 224)), _image(1600, 900)).size == (224, 224)
+    assert _seen(_collator("llava", resize = "max"), _image(1600, 900)).size == (1600, 900)
     assert _seen(_collator("gemma4", resize = 512), _image(1600, 900)).size == (512, 288)
     assert _seen(_collator("gemma4", resize = (224, 224)), _image(1600, 900)).size == (224, 224)
     assert _seen(_collator("gemma4"), _image(640, 480), resized_height = 100, resized_width = 200).size == (200, 100)
