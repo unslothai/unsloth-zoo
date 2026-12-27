@@ -279,6 +279,10 @@ jobs:
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_decision_metal.py -v -rs
 
+      - name: tests/test_mlx_deepseek_v4_overlap.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_deepseek_v4_overlap.py -v -rs
+
       - name: tests/test_mlx_qat.py
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_qat.py -v -rs

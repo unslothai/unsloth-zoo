@@ -5230,6 +5230,128 @@ def _minicpmo_mlx_sanitize_adapter(original):
     return patched
 
 
+def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
+    """V4 blends each pool of 4 tokens with the 4 before; mlx-vlm's cache forgets those between calls, so for every pool of a reply."""
+    if model_type != "deepseek_v4":
+        return
+    try:
+        from mlx_vlm.models.cache import BatchPoolingCache, PoolingCache
+        from mlx_vlm.models.deepseek_v4 import language
+    except ImportError:
+        return
+    if getattr(language, "_unsloth_pool_overlap", False):
+        return
+    import mlx.core as mx
+
+    def windows(cache, rows):
+        """Per row: its last full window, keyed by the row's pool count, and all since a draft began, as that may be rejected."""
+        held = getattr(cache, "_unsloth_windows", None)
+        if held is None:
+            held = cache._unsloth_windows = [{} for _ in range(rows)]
+        return held
+
+    class Overlap:
+        """A pooling cache that puts the window before in front of the new ones, and drops the pool that starts with it."""
+
+        def __init__(self, cache):
+            self.cache, self.ahead = cache, 0
+
+        def accumulate_windows(self, kv, gate, offset):
+            cache, ratio, rows = self.cache, self.cache.ratio, kv.shape[0]
+            ready_kv, ready_gate, base = cache.accumulate_windows(kv, gate, offset)
+            count = ready_kv.shape[1] // ratio
+            if not count:
+                return ready_kv, ready_gate, base
+            if isinstance(cache, BatchPoolingCache):
+                pools = list(cache._pool_lengths)
+                new = [(done - left) // ratio - pool for done, left, pool in zip(cache._processed, cache.remainder, pools)]
+            else:
+                pools, new = [cache.offset] * rows, [count] * rows
+            held = windows(cache, rows)
+            before = [row.get(pool) for row, pool in zip(held, pools)]
+            draft = getattr(cache, "_speculation", None)
+            for i, row in enumerate(held):
+                first = last = pools[i] + new[i]
+                if draft is not None:
+                    first = draft["pool_lengths"][i] if "pool_lengths" in draft else draft["pooled_length"]
+                for end in range(max(first, pools[i] + 1), last + 1):
+                    part = slice((end - pools[i] - 1) * ratio, (end - pools[i]) * ratio)
+                    row[end] = mx.contiguous(ready_kv[i, part]), mx.contiguous(ready_gate[i, part])
+                held[i] = {end: window for end, window in row.items() if end >= first}
+            if not any(before):
+                return ready_kv, ready_gate, base
+            self.ahead = 1
+            # A row without one: weight 0 in the next pool, and finite, as -inf gives the dropped pool NaN gradients.
+            empty = mx.zeros_like(ready_kv[0, :ratio]), mx.full(ready_gate[0, :ratio].shape, -1e4, dtype = ready_gate.dtype)
+            before_kv, before_gate = (mx.stack(part) for part in zip(*(window or empty for window in before)))
+            return mx.concatenate([before_kv, ready_kv], axis = 1), mx.concatenate([before_gate, ready_gate], axis = 1), base - ratio
+
+        def update_and_fetch(self, pooled):
+            return self.cache.update_and_fetch(pooled[:, self.ahead:])
+
+    stock_call = language.Compressor.__call__
+
+    def __call__(self, x, pool_cache, offset):
+        if self.overlap and isinstance(pool_cache, (PoolingCache, BatchPoolingCache)):
+            pool_cache = Overlap(pool_cache)
+        return stock_call(self, x, pool_cache, offset)
+
+    language.Compressor.__call__ = __call__
+
+    # The windows follow their rows through batches.
+    stock_filter, stock_extend, stock_extract = BatchPoolingCache.filter, BatchPoolingCache.extend, BatchPoolingCache.extract
+    stock_merge = BatchPoolingCache.merge.__func__
+
+    def filter(self, batch_indices):
+        held = windows(self, len(self.remainder))
+        self._unsloth_windows = [held[i] for i in (batch_indices.tolist() if isinstance(batch_indices, mx.array) else batch_indices)]
+        stock_filter(self, batch_indices)
+
+    def extend(self, other):
+        self._unsloth_windows = windows(self, len(self.remainder)) + windows(other, len(other.remainder))
+        stock_extend(self, other)
+
+    def extract(self, idx):
+        cache = stock_extract(self, idx)
+        cache._unsloth_windows = [dict(windows(self, len(self.remainder))[idx])]
+        return cache
+
+    def merge(cls, caches, *args, **kwargs):
+        cache = stock_merge(cls, caches, *args, **kwargs)
+        cache._unsloth_windows = [dict(windows(row, 1)[0]) for row in caches]
+        return cache
+
+    BatchPoolingCache.filter, BatchPoolingCache.extend, BatchPoolingCache.extract = filter, extend, extract
+    BatchPoolingCache.merge = classmethod(merge)
+
+    # In the state too: callers evaluate it, and an unevaluated window would hold its whole prompt chunk.
+    def packed(cache):
+        return [[(end, *window) for end, window in row.items()] for row in getattr(cache, "_unsloth_windows", None) or ()]
+
+    def unpacked(rows):
+        return [{end: tuple(window) for end, *window in row} for row in rows] or None
+
+    def with_windows(stock):
+        def write(self, value):
+            stock.fset(self, value[:3])
+            self._unsloth_windows = unpacked(value[3] if len(value) > 3 else ())
+
+        return property(lambda self: (*stock.fget(self), rows) if any(rows := packed(self)) else stock.fget(self), write)
+
+    PoolingCache.state, BatchPoolingCache.state = with_windows(PoolingCache.state), with_windows(BatchPoolingCache.state)
+
+    if "prefix_cache_snapshot" in vars(PoolingCache):
+        stock_snapshot, stock_restore = PoolingCache.prefix_cache_snapshot, PoolingCache.prefix_cache_restore
+
+        def prefix_cache_restore(self, snapshot):
+            stock_restore(self, snapshot)
+            self._unsloth_windows = unpacked(snapshot.get("windows", ()))
+
+        PoolingCache.prefix_cache_snapshot = lambda self: {**stock_snapshot(self), "windows": packed(self)}
+        PoolingCache.prefix_cache_restore = prefix_cache_restore
+    language._unsloth_pool_overlap = True
+
+
 def _ensure_minicpmo_mlx_sanitize(model_type: str) -> None:
     """Preserve converted MiniCPM weights in unconditional sanitize loaders."""
 
@@ -11272,6 +11394,7 @@ class FastMLXModel:
             _ensure_minicpmv4_7_text_positions(model_type)
             _ensure_audio_conv_sanitize(model_type)
             _ensure_qwen3_omni_audio_per_clip(model_type)
+            _ensure_deepseek_v4_pool_overlap(model_type)
             _ensure_omlx_layout(model_type)
             _ensure_native_vlm_weight_names(model_type)
             _ensure_vlm_checkpoint_quantization()
