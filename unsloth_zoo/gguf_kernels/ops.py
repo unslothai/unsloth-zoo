@@ -1076,12 +1076,18 @@ _ROCM_ADDEND_ROWS = {
 }
 
 
+def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
+    if device.type != "cuda" or not is_rocm_torch():
+        return False
+    return rows_per_expert > _ROCM_ADDEND_ROWS.get(ggml_type, (0, 0))[0 if trans_b else 1]
+
+
 def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     """addend: a tensor of the product's shape and dtype, added to it before the result is rounded."""
     E, N, K = shape
     inner, outer = (K, N) if trans_b else (N, K)
     M = x.shape[0]
-    if addend is not None and x.is_cuda and is_rocm_torch() and M > _ROCM_ADDEND_ROWS.get(ggml_type, (0, 0))[0 if trans_b else 1] * E:
+    if addend is not None and _rocm_adds_after(x.device, ggml_type, M / max(E, 1), trans_b):
         return _add_after(_grouped_impl(x, packed, ggml_type, shape, counts, trans_b), addend)
     out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
     if M == 0:

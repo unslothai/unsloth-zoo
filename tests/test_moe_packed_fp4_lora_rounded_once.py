@@ -461,3 +461,30 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
     assert torch.equal(ga, dy)
     want_gx = _exact(dy, dense, counts, torch.zeros_like(x), not trans_b)
     assert (gx.double().cpu() - want_gx).norm() < 4 * ulp * want_gx.norm()
+
+
+@pytest.mark.parametrize("capability,rocm,joins", [
+    ((12, 0), True, True), ((11, 5), True, False), ((11, 0), True, False), ((10, 3), True, False), ((8, 6), False, True),
+])
+def test_rx9000_joins_the_lora_inside_the_kernel_other_radeon_cards_do_not(monkeypatch, capability, rocm, joins):
+    monkeypatch.setattr(MU, "is_rocm_torch", lambda *a: rocm)
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {0: capability})
+    rows = types.SimpleNamespace(dtype = BF16, device = torch.device("cuda", 0))
+    monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", types.SimpleNamespace(LORA_FUSED_PASSES = True))
+    assert MU._lora_joins_packed_base(rows) is joins
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")
+    assert MU._lora_joins_packed_base(rows) is False
+
+
+def test_radeon_adds_the_lora_afterwards_where_the_kernel_was_slower(monkeypatch):
+    from unsloth_zoo.gguf_kernels import ops
+    from unsloth_zoo.gguf_kernels.formats import GGMLType as T
+
+    gpu, cpu = torch.device("cuda", 0), torch.device("cpu")
+    monkeypatch.setattr(ops, "is_rocm_torch", lambda *a: True)
+    assert not ops._rocm_adds_after(gpu, T.Q4_K, 500, True) and not ops._rocm_adds_after(gpu, T.Q4_K, 500, False)
+    assert not ops._rocm_adds_after(gpu, T.MXFP4, 40, True) and ops._rocm_adds_after(gpu, T.MXFP4, 40, False)
+    assert not ops._rocm_adds_after(gpu, T.Q6_K, 64, True) and ops._rocm_adds_after(gpu, T.Q6_K, 65, True)
+    assert not ops._rocm_adds_after(cpu, T.MXFP4, 40, False)
+    monkeypatch.setattr(ops, "is_rocm_torch", lambda *a: False)
+    assert not ops._rocm_adds_after(gpu, T.MXFP4, 40, False)
