@@ -243,7 +243,6 @@ def test_another_model_of_the_process_builds_its_own_mask(wrapper, flex_installe
 
 @pytest.mark.parametrize("model_type, training", [("gpt_oss", None), ("gpt_oss", True), ("gpt_oss_variant", True)])
 def test_gpt_oss_and_models_built_on_it_still_skip(wrapper, flex_installed, model_type, training):
-    """GptOssModel.forward records the flag, also for a subclass with its own model_type."""
     cfg = _config("flex_attention", training = training)
     cfg.model_type = model_type
     with torch.enable_grad():
