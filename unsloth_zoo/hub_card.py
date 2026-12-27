@@ -14,49 +14,62 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Keeps the model card a user already has on the Hub when a model is pushed there again."""
-
-
-def keep_hub_model_card(api, repo_id, revision = None):
-    """True when the repo has a card, or when the Hub cannot say: a card that may exist is never replaced."""
+def hub_card_exists(api, repo_id, revision = None):
+    """Only an explicit False permits uploading a local card."""
     try:
-        keep = api.file_exists(repo_id, "README.md", revision = revision)
-    except Exception as exc:
-        print(f"Unsloth: Could not check {repo_id} for a model card ({exc}), so none is uploaded.")
-        return True
-    if keep:
-        print(f"Unsloth: {repo_id} already has a model card, so it is kept.")
-    return keep
+        return api.file_exists(repo_id, "README.md", revision = revision)
+    except Exception:
+        print(f"Unsloth: Could not check the model card of {repo_id}; leaving it alone.")
+        return None
+
+
+def _tags(tags):
+    return [tags] if isinstance(tags, str) else list(tags or [])
+
+
+def prepare_mlx_card(api, repo_id, revision, folder, tags):
+    exists = hub_card_exists(api, repo_id, revision)
+    if exists is False and tags:
+        try:
+            from huggingface_hub import ModelCard
+
+            path = folder / "README.md"
+            card = ModelCard.load(path) if path.exists() else ModelCard("---\nlibrary_name: mlx\ntags: [mlx, unsloth]\n---\n")
+            card.data.tags = list(dict.fromkeys([*_tags(card.data.tags), *_tags(tags), "mlx", "unsloth"]))
+            card.save(path)
+        except Exception:
+            print(f"Unsloth: Could not set model card tags for {repo_id}; continuing.")
+    return exists
 
 
 def add_tags_to_hub_model_card(api, repo_id, tags, revision = None, create_pr = False, commit = None):
-    """Adds `tags` to the card on the Hub and leaves its text and other metadata alone."""
-    tags = [tags] if isinstance(tags, str) else list(tags or [])
-    if create_pr:
-        # On the pull request `commit` opened, never on the branch it targets.
-        revision = getattr(commit, "pr_revision", None)
-        if revision is None:
-            return
     if not tags:
         return
+    if create_pr:
+        revision = getattr(commit, "pr_revision", None)
+        if not revision:
+            return
     try:
         from huggingface_hub import ModelCard
-        # force_download: never fall back to an older cached card.
-        card = ModelCard.load(
-            api.hf_hub_download(repo_id, "README.md", revision = revision, force_download = True)
-        )
-        old = card.data.get("tags") or []
-        old = [old] if isinstance(old, str) else old
-        if all(tag in old for tag in tags):
+
+        # Pin both ends so an edit during the download wins over our tag update.
+        parent = api.repo_info(repo_id, revision = revision, expand = ["sha"]).sha
+        if not parent:
             return
-        card.data["tags"] = list(dict.fromkeys([*old, *tags]))
+        card = ModelCard.load(api.hf_hub_download(repo_id, "README.md", revision = parent))
+        old = _tags(card.data.tags)
+        merged = list(dict.fromkeys([*old, *_tags(tags)]))
+        if merged == old:
+            return
+        card.data.tags = merged
         api.upload_file(
             path_or_fileobj = str(card).encode("utf-8"),
             path_in_repo = "README.md",
             repo_id = repo_id,
             repo_type = "model",
             revision = revision,
+            parent_commit = parent,
             commit_message = "Add model card tags (Trained with Unsloth)",
         )
-    except Exception as exc:
-        print(f"Unsloth: Could not add tags to the model card of {repo_id} ({exc}); continuing.")
+    except Exception:
+        print(f"Unsloth: Could not add tags to the model card of {repo_id}; continuing.")

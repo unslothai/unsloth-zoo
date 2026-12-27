@@ -14,18 +14,15 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Pushing a model again keeps the model card the user has on the Hub (mocked Hub)."""
-
-import ast
-import fnmatch
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import huggingface_hub
 import pytest
+from huggingface_hub.utils import filter_repo_objects
+from unsloth_zoo import saving_utils
 
-MLX_UTILS = Path(__file__).resolve().parents[1] / "unsloth_zoo" / "mlx" / "utils.py"
+SHA = "a" * 40
 USER_CARD = """---
 license: mit
 tags:
@@ -54,33 +51,33 @@ class _Api:
             raise self.hub_card
         return self.hub_card is not None
 
-    def hf_hub_download(self, repo_id, filename, revision = None, force_download = False):
-        if isinstance(self.hub_card, Exception):
-            raise self.hub_card
-        path = os.path.join(self.tmp, "hub_README.md")
-        with open(path, "w", encoding = "utf-8") as file:
-            file.write(self.hub_card)
+    def repo_info(self, repo_id, revision = None, **kwargs):
+        self.read_from = revision
+        return SimpleNamespace(sha = SHA)
+
+    def hf_hub_download(self, repo_id, filename, revision = None, **kwargs):
+        self.downloaded = revision
+        path = self.tmp / filename
+        path.write_text(self.hub_card, encoding = "utf-8")
         return path
 
     def upload_folder(self, folder_path, allow_patterns = None, ignore_patterns = None, create_pr = False, **kwargs):
-        _Api.folder_files = [
-            name for name in os.listdir(folder_path)
-            if (allow_patterns is None or any(fnmatch.fnmatch(name, p) for p in allow_patterns))
-            and not any(fnmatch.fnmatch(name, p) for p in ignore_patterns or [])
-        ]
+        _Api.folder_files = list(filter_repo_objects(
+            os.listdir(folder_path), allow_patterns = allow_patterns, ignore_patterns = ignore_patterns,
+        ))
         return SimpleNamespace(pr_revision = "refs/pr/7" if create_pr else None)
 
     upload_large_folder = upload_folder
 
-    def upload_file(self, path_or_fileobj, path_in_repo, revision = None, **kwargs):
+    def upload_file(self, path_or_fileobj, path_in_repo, revision = None, parent_commit = None, **kwargs):
         assert path_in_repo == "README.md"
-        _Api.cards.append((revision, huggingface_hub.ModelCard(path_or_fileobj.decode("utf-8"))))
+        _Api.cards.append((self.read_from, self.downloaded, revision, parent_commit, huggingface_hub.ModelCard(path_or_fileobj.decode("utf-8"))))
 
 
 @pytest.fixture
 def hub(monkeypatch, tmp_path):
     (tmp_path / "hub").mkdir()
-    monkeypatch.setattr(_Api, "tmp", str(tmp_path / "hub"), raising = False)
+    monkeypatch.setattr(_Api, "tmp", tmp_path / "hub", raising = False)
     monkeypatch.setattr(_Api, "cards", [])
     monkeypatch.setattr(_Api, "folder_files", [])
     monkeypatch.setattr(huggingface_hub, "HfApi", _Api)
@@ -89,7 +86,6 @@ def hub(monkeypatch, tmp_path):
 
 @CARDS
 def test_merged_push_only_writes_the_first_card(hub, hub_card):
-    saving_utils = pytest.importorskip("unsloth_zoo.saving_utils")
     pushed = []
     hub.setattr(_Api, "hub_card", hub_card)
     hub.setattr(huggingface_hub.ModelCard, "push_to_hub", lambda self, repo_id, **kwargs: pushed.append(repo_id))
@@ -98,24 +94,20 @@ def test_merged_push_only_writes_the_first_card(hub, hub_card):
     assert pushed == (["user/repo"] if hub_card is None else [])
 
 
-def _mlx_push(name, folder, **kwargs):
-    """Read with ast, not imported: importing mlx/utils.py pulls in mlx."""
-    nodes = [
-        node for node in ast.parse(MLX_UTILS.read_text(encoding = "utf-8")).body
-        if getattr(node, "name", None) == name
-        or (isinstance(node, ast.Assign) and "_DEFAULT_COMMIT_" in getattr(node.targets[0], "id", ""))
-    ]
-    namespace = {
-        "os": os,
-        "Path": Path,
-        "_ensure_hub_repo_visibility": lambda *args: None,
-        "_MODEL_SIDECAR_SUFFIXES": (".json",),
-    }
-    exec(compile(ast.Module(body = nodes, type_ignores = []), str(MLX_UTILS), "exec"), namespace)
-    for file in ("README.md", "config.json", "model.safetensors.index.json"):
-        (folder / file).write_text("---\ntags:\n- mlx\n---\n" if file == "README.md" else "{}")
+def _mlx_push(name, folder, local_card = True, **kwargs):
+    try:
+        import mlx.core  # noqa: F401
+    except ImportError:
+        from mlx_simulation import simulate_mlx_on_torch
+        simulate_mlx_on_torch()
+    from unsloth_zoo.mlx import utils
+
+    if local_card:
+        (folder / "README.md").write_text("---\ntags:\n- mlx\n---\n", encoding = "utf-8")
+    for file in ("config.json", "model.safetensors.index.json"):
+        (folder / file).write_text("{}", encoding = "utf-8")
     args = (None, None, folder) if name == "push_to_hub_merged" else (folder,)
-    namespace[name](*args, repo_id = "user/repo", **kwargs)
+    getattr(utils, name)(*args, repo_id = "user/repo", **kwargs)
     assert "config.json" in _Api.folder_files
     return "README.md" in _Api.folder_files
 
@@ -140,10 +132,17 @@ def test_mlx_pushes_only_write_the_first_card(hub, tmp_path, name, hub_card, mes
 def test_mlx_tags_are_added_to_the_card_on_the_hub(hub, tmp_path, name, kwargs, revision):
     hub.setattr(_Api, "hub_card", USER_CARD)
     assert not _mlx_push(name, tmp_path, tags = ["mine", "new"], **kwargs)
-    ((written_to, card),) = _Api.cards
-    assert written_to == revision
+    ((read_from, downloaded, written_to, parent, card),) = _Api.cards
+    assert read_from == written_to == revision
+    assert downloaded == parent == SHA
     assert card.data.tags == ["mine", "new"] and card.data.license == "mit"
     assert card.text.strip() == "# My own text"
+
+
+@MLX
+def test_mlx_first_card_keeps_a_string_tag_whole(hub, tmp_path, name):
+    assert _mlx_push(name, tmp_path, local_card = False, tags = "custom")
+    assert huggingface_hub.ModelCard.load(tmp_path / "README.md").data.tags == ["mlx", "unsloth", "custom"]
 
 
 @MLX

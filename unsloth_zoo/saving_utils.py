@@ -296,6 +296,10 @@ def create_huggingface_repo(
             )
     username = repo_id.split("/")[0]
 
+    from .hub_card import hub_card_exists
+    if hub_card_exists(api, repo_id) is not False:
+        return username, repo_id, api
+
     # A local path in the card fails Hugging Face validation.
     base_model = model.config._name_or_path
     if os.path.exists(base_model) and os.path.isdir(base_model):
@@ -312,13 +316,9 @@ def create_huggingface_repo(
         method     = "",
         extra      = "unsloth",
     )
-    from .hub_card import keep_hub_model_card
-    if not keep_hub_model_card(api, repo_id):
-        card = ModelCard(content)
-        card.push_to_hub(repo_id, token = token, commit_message = "Unsloth Model Card")
-
-    hf_api = HfApi(token = token)
-    return username, repo_id, hf_api
+    card = ModelCard(content)
+    card.push_to_hub(repo_id, token = token, commit_message = "Unsloth Model Card")
+    return username, repo_id, api
 pass
 
 
@@ -6547,7 +6547,7 @@ def merge_and_overwrite_lora(
     def upload_items(filename = None):
         extras = {"repo_id" : repo_id, "repo_type" : "model", "commit_message" : "(Trained with Unsloth)", }
         if filename is None:
-            hf_api.upload_folder(folder_path = save_directory, **extras,)
+            hf_api.upload_folder(folder_path = save_directory, ignore_patterns = ["README.md"], **extras)
         else:
             hf_api.upload_file(
                 path_or_fileobj = os.path.join(save_directory, filename),
