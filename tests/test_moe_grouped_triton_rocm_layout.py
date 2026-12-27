@@ -303,6 +303,36 @@ def test_wide_lora_counts_as_lora_only_on_measured_radeon_cards(monkeypatch, roc
                 assert MU._triton_grouped_mm_layout_declines(DEV, _n_major(E, K, N)) is (rocm and not on)
 
 
+def _radeon_cards(monkeypatch, *archs):
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    _rocm(monkeypatch, True)
+    monkeypatch.setattr(mg, "triton", object())
+    monkeypatch.setattr(MU, "_GROUPED_MM_TRITON_OP", object())
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_POLICY", {})
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY",
+                        {i: (int(arch[3:5]), int(arch[5])) for i, arch in enumerate(archs)})
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: types.SimpleNamespace(gcnArchName = archs[index]))
+
+
+@pytest.mark.parametrize("platform, lora", [("win32", 0), ("linux", -1)])
+def test_wide_lora_leaves_windows_on_its_paths(monkeypatch, platform, lora):
+    _radeon_cards(monkeypatch, "gfx1201")
+    monkeypatch.setattr(MU.sys, "platform", platform)
+    limits = {kind: MU._triton_grouped_mm_max_rows(0, kind) for kind in ("lora", "many", "mid", "few", "dw", "dw_few")}
+    assert limits == {"lora": lora, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0}
+    for rank in (16, 64, 128):
+        assert MU._triton_grouped_mm_rows_ok(DEV, 512, 32, 2048, rank) is (lora != 0)
+
+
+def test_wide_lora_limit_belongs_to_the_card_of_the_tensor(monkeypatch):
+    _radeon_cards(monkeypatch, "gfx1200", "gfx1201")
+    assert [MU._triton_grouped_mm_lora_max_rank(index) for index in (0, 1, None)] == [32, 128, 32]
+    for index, wide in ((0, False), (1, True)):
+        device = types.SimpleNamespace(type = "cuda", index = index)
+        assert MU._triton_grouped_mm_rows_ok(device, 512, 32, 2048, 32)
+        assert MU._triton_grouped_mm_rows_ok(device, 512, 32, 2048, 64) is wide
+
+
 @pytest.mark.parametrize("wide", [True, False])
 def test_wide_lora_gradient_takes_the_same_kernel(monkeypatch, wide):
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
