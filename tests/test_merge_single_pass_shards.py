@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import hashlib
 import json
@@ -861,3 +862,127 @@ def test_a_base_that_cannot_be_moved_is_read_where_it_is(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "replace", locked)
     sent, _ = _counted_push(monkeypatch, tmp_path, model, base, max(os.path.getsize(os.path.join(base, f)) for f in expected) * 5 // 4, temporary = True)
     assert sent == expected and _digests(base) == before
+
+
+def _broken_push(monkeypatch, tmp_path, broken, **kwargs):
+    from types import SimpleNamespace
+    from unsloth_zoo import saving_utils as S
+
+    base, model = _build(tmp_path, "20KB")
+    folders = []
+    def upload_folder(folder_path, **kw):
+        folders.append(os.path.abspath(folder_path))
+    def upload_file(path_or_fileobj, path_in_repo, **kw):
+        if path_in_repo.endswith(".safetensors"): broken()
+    hub = SimpleNamespace(upload_folder = upload_folder, upload_file = upload_file, list_repo_files = lambda *a, **k: [])
+    monkeypatch.setattr(S, "create_huggingface_repo", lambda **kw: ("me", "me/out", hub))
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(S.tempfile, "tempdir", str(tmp_path / "tmp"))
+    arguments = dict(save_directory = "me/out", push_to_hub = True, low_disk_space_usage = True, token = "offline", output_dtype = torch.bfloat16)
+    S.merge_and_overwrite_lora(lambda *a, **k: base, model = model, **{**arguments, **kwargs})
+    return folders
+
+
+@pytest.mark.parametrize("fails", [True, False])
+@pytest.mark.parametrize("there", ["folder", "file", "link", "dangling", "made_meanwhile"])
+def test_a_push_never_deletes_what_it_did_not_make(tmp_path, monkeypatch, there, fails):
+    from unsloth_zoo import saving_utils as S
+
+    monkeypatch.chdir(tmp_path)
+    target, mine = tmp_path / "me" / "out", tmp_path / "mine"
+    target.parent.mkdir()
+    def make():
+        (target if there != "link" else mine).mkdir()
+        (target if there != "link" else mine).joinpath("notes.txt").write_text("mine")
+    if there == "file": target.write_text("mine")
+    elif there == "made_meanwhile":
+        real = S.create_lora_statistics
+        monkeypatch.setattr(S, "create_lora_statistics", lambda *a, **k: (make(), real(*a, **k))[1])
+    elif there == "folder": make()
+    else:
+        try: target.symlink_to(mine, target_is_directory = True)
+        except OSError: pytest.skip("no symlinks here")
+        if there == "link": make()
+    def broken():
+        if fails: raise OSError("the network is gone")
+    with pytest.raises(OSError, match = "network") if fails else contextlib.nullcontext():
+        folders = _broken_push(monkeypatch, tmp_path, broken)
+        assert all(f.startswith(str(tmp_path / "tmp")) for f in folders)
+    if there == "file": assert target.read_text() == "mine"
+    elif there == "dangling": assert target.is_symlink() and not mine.exists()
+    else: assert sorted(os.listdir(target)) == ["notes.txt"] and (target / "notes.txt").read_text() == "mine"
+    assert target.is_symlink() == (there in ("link", "dangling"))
+
+
+def test_ctrl_c_removes_the_folder_that_was_made_not_one_of_that_name_elsewhere(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    other = tmp_path / "elsewhere"
+    (other / "me" / "out").mkdir(parents = True)
+    def broken():
+        os.chdir(other)
+        raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        _broken_push(monkeypatch, tmp_path, broken)
+    assert (other / "me" / "out").is_dir() and not (tmp_path / "me" / "out").exists()
+
+
+def test_a_failed_cleanup_keeps_the_first_error(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    def broken():
+        def locked(path, *a, **k): raise PermissionError("in use")
+        for name in ("rmdir", "unlink"): monkeypatch.setattr(os, name, locked)
+        raise OSError("the network is gone")
+    with pytest.raises(OSError, match = "network"):
+        _broken_push(monkeypatch, tmp_path, broken)
+    monkeypatch.undo()
+    assert (tmp_path / "me" / "out").is_dir()
+
+
+@pytest.mark.parametrize("kwargs", [dict(push_to_hub = False), dict(low_disk_space_usage = False)])
+def test_other_saves_keep_their_files_after_an_error(tmp_path, monkeypatch, kwargs):
+    from unsloth_zoo import saving_utils as S
+
+    monkeypatch.chdir(tmp_path)
+    def broken(*a, **k): raise OSError("broken")
+    monkeypatch.setattr(S, "_remove_previous_export_weights", broken)
+    monkeypatch.setattr(S, "_remove_previous_remote_weights", broken)
+    with pytest.raises(OSError, match = "broken"):
+        _broken_push(monkeypatch, tmp_path, lambda: None, **kwargs)
+    assert list((tmp_path / "me" / "out").glob("*.safetensors"))
+
+
+def test_a_refused_push_leaves_no_empty_folder(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage._replace(free = 1))
+    with pytest.raises(RuntimeError, match = "disk space"):
+        _broken_push(monkeypatch, tmp_path, lambda: None)
+    assert not (tmp_path / "me" / "out").exists()
+
+
+def test_two_uploads_at_once_each_remove_their_own_folder(tmp_path):
+    import threading
+    from unsloth_zoo import saving_utils as S
+
+    started, failed = threading.Event(), threading.Event()
+    def upload(name, body):
+        (tmp_path / name).mkdir()
+        S._UPLOAD_FOLDERS.get().append(str(tmp_path / name))
+        body()
+    push = S._removes_a_broken_upload(upload)
+    def wait():
+        started.set()
+        assert failed.wait(30)
+    def fail(): raise OSError("the network is gone")
+    def outer():
+        with pytest.raises(OSError): push("inner", fail)
+        assert (tmp_path / "outer").is_dir() and not (tmp_path / "inner").exists()
+
+    other = threading.Thread(target = push, args = ("second", wait))
+    other.start()
+    assert started.wait(30)
+    with pytest.raises(OSError): push("first", fail)
+    failed.set()
+    other.join()
+    push("outer", outer)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["outer", "second"]

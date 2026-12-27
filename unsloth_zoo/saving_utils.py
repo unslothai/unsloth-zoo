@@ -94,6 +94,7 @@ import types
 from pathlib import Path
 from typing import Union, List, Optional
 import tempfile
+import contextvars
 import threading
 from peft import PeftModelForCausalLM, PeftModel
 
@@ -4042,6 +4043,7 @@ def prepare_saving(
     merges_in_place = False,
     keeps_one_shard = None,
     source_size = 0,
+    created_folders = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     from huggingface_hub.serialization._base import parse_size_to_int
@@ -4092,11 +4094,18 @@ def prepare_saving(
         if keeps_one_shard is not None and element_size <= 2 and free >= min_size_in_bytes and keeps_one_shard(): return False
         return free < save_size
 
-    if not os.path.exists(save_directory):
+    # A push deletes its folder at the end, so it only takes one that it made itself.
+    makes_folder = push_to_hub and temp_file is None
+    if makes_folder or not os.path.exists(save_directory):
         try:
-            os.makedirs(save_directory, exist_ok = True)
+            os.makedirs(save_directory, exist_ok = not makes_folder)
+            if makes_folder and created_folders is not None: created_folders.append(os.path.abspath(save_directory))
         except Exception as error:
-            raise RuntimeError(f"Unsloth: Error creating directory {save_directory} with error = {str(error)}")
+            if not (makes_folder and isinstance(error, FileExistsError)):
+                raise RuntimeError(f"Unsloth: Error creating directory {save_directory} with error = {str(error)}")
+            temp_file = tempfile.TemporaryDirectory(ignore_cleanup_errors = True)
+            save_directory = temp_file.name
+            use_temp_file = True
     pass
 
     total, used, free = shutil.disk_usage(save_directory)
@@ -6289,20 +6298,21 @@ def _refuse_packed_quant_base(quant, model_name, save_method):
 pass
 
 
-_UPLOAD_FOLDERS = []
+_UPLOAD_FOLDERS = contextvars.ContextVar("unsloth_upload_folders")
 
 def _removes_a_broken_upload(function):
     """The next try takes a folder that exists for the user's: the shard left in it would keep its room for good."""
     @functools.wraps(function)
     def wrapper(*args, **kwargs):
-        before = len(_UPLOAD_FOLDERS)
+        folders = []
+        previous = _UPLOAD_FOLDERS.set(folders)
         try:
             return function(*args, **kwargs)
         except BaseException:
-            for folder in _UPLOAD_FOLDERS[before:]: shutil.rmtree(folder, ignore_errors = True)
+            for folder in folders: shutil.rmtree(folder, ignore_errors = True)
             raise
         finally:
-            del _UPLOAD_FOLDERS[before:]
+            _UPLOAD_FOLDERS.reset(previous)
     return wrapper
 
 
@@ -6629,10 +6639,10 @@ def merge_and_overwrite_lora(
             merges_in_place = _merges_in_place,
             keeps_one_shard = _keeps_one_shard if push_to_hub and low_disk_space_usage and save_method == "merged_16bit" else None,
             source_size = total_size_in_bytes if push_to_hub and low_disk_space_usage and not is_local_path else 0,
+            created_folders = _UPLOAD_FOLDERS.get() if push_to_hub and low_disk_space_usage else None,
         )
         use_temp_file = use_temp_file or new_use_temp_file
-        # A push never uses a folder that was there before.
-        if push_to_hub and low_disk_space_usage: _UPLOAD_FOLDERS.append(save_directory)
+        if push_to_hub and low_disk_space_usage and temp_file is not None: _UPLOAD_FOLDERS.get().append(save_directory)
         _save_dir_path = Path(save_directory)
 
         # Extra path for gpt-oss-20b-BF16 -> if only attention layers are provided
