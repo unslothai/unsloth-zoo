@@ -932,8 +932,7 @@ def _repeated_per_branch(value, branches):
 # Span keys hold positions into the prompt as the processor laid it out; BOS insertion, truncation and padding all move them.
 _VLM_TOKEN_SPAN_KEYS = ("image_bound", "audio_bounds")
 
-# Media data, never per token: an axis of patches or frames can happen to be as long as the prompt.
-_VLM_PATCH_KEYS = (*_VLM_RAGGED_MEDIA_PAYLOAD_KEYS, "pixel_attention_mask")
+_VLM_PATCH_KEYS = frozenset((*_VLM_RAGGED_MEDIA_PAYLOAD_KEYS, "images", "pixel_attention_mask"))
 
 # Their pixels are a [crops, whole images] pair, each batched along its own axis.
 _PIXEL_COMPONENT_MODEL_TYPES = ("deepseekocr", "deepseekocr_2")
@@ -943,11 +942,11 @@ _IMAGE_COPIES = "_unsloth_image_copies"
 
 
 def _follows_prompt_layout(key, value, text_shape):
-    """Whether a processor output is indexed by the prompt's token positions, so re-laying the prompt would misplace it."""
+    if key in _VLM_PATCH_KEYS:
+        return False
     shape = getattr(value, "shape", None)
     return key in _VLM_TOKEN_SPAN_KEYS or (
-        key not in _VLM_PATCH_KEYS and shape is not None and len(shape) >= 2
-        and tuple(shape[:2]) == tuple(text_shape)
+        shape is not None and len(shape) >= 2 and tuple(shape[:2]) == text_shape
     )
 
 
