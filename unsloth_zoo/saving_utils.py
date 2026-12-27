@@ -1118,6 +1118,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
         for name, param in old_state_dict.items():
             # PEFT holds GPTQ / AWQ base layers twice; skip the quant_linear_module copy.
             if ".quant_linear_module." in name: continue
+            source_name = name
 
             if name.endswith(".base_layer.weight"):
                 name = name[:-len(".base_layer.weight")]
@@ -1140,10 +1141,16 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 stats = lora_weights[name]
                 state_dict[name + ".weight"]   = stats
                 bias = getattr(stats.module, "bias", None)
+                if bias is not None:
+                    # Block swapping empties module.bias; the state dict has the values on CPU.
+                    bias_key = source_name.rpartition(".")[0]
+                    if bias_key.startswith(name + ".modules_to_save."):
+                        bias_key = f"{name}.modules_to_save.{_get_active_adapter(stats.module)}"
+                    bias = old_state_dict.get(bias_key + ".bias", bias)
                 if bias is not None and stats.merged_other_lora_biases:
                     bias_f32 = bias.float()
                     for other_alpha, other_bias in stats.merged_other_lora_biases:
-                        bias_f32 = bias_f32 - other_alpha * other_bias.float()
+                        bias_f32 = bias_f32 - other_alpha * other_bias.to(bias.device).float()
                     bias = bias_f32.to(bias.dtype)
                 if stats.lora_B_bias is not None and stats.lora_A is not None:
                     if bias is None:
@@ -1152,7 +1159,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                             "base layer has no bias. PEFT's own merge refuses this too."
                         )
                     if not stats.bias_already_merged:
-                        bias = (bias.float() + stats.alpha * stats.lora_B_bias.float()).to(bias.dtype)
+                        bias = (bias.float() + stats.alpha * stats.lora_B_bias.to(bias.device).float()).to(bias.dtype)
                 if bias is not None:
                     state_dict[name + ".bias"] = bias
                 continue
