@@ -173,3 +173,24 @@ def test_single_mxfp4_tile_fits_the_shared_memory_of_a_radeon(card):
     assert MX._pick_dense_config(37, 160, 96, False, False)[:3] == (64, 32, 128)
     card("", rocm = False)
     assert MX._pick_dense_config(37, 160, 96, False, False)[:3] == (64, 32, 256)
+
+
+@pytest.mark.parametrize("arch,rows,trans_b,after", [
+    ("gfx1201", 128, BACKWARD, True), ("gfx1201", 192, BACKWARD, True), ("gfx1201", 64, BACKWARD, False), ("gfx1201", 256, BACKWARD, False),
+    ("gfx1201", 128, FORWARD, False), ("gfx1151", 128, BACKWARD, False), ("", 128, BACKWARD, False),
+])
+def test_mxfp4_adds_the_lora_after_the_product_where_the_kernel_was_slower(card, monkeypatch, arch, rows, trans_b, after):
+    card(arch, rocm = bool(arch))
+    monkeypatch.setattr(torch.cuda, "device", lambda index: contextlib.nullcontext())
+    given = []
+
+    def launch(x, blocks, scales, counts, out, transpose_b, config, launcher, addend = None):
+        given.append(addend)
+        return out.fill_(1.0) if addend is None else out.copy_(addend).add_(1.0)
+
+    monkeypatch.setattr(MX, "_launch", launch)
+    monkeypatch.setattr(MX, "_rocm_adds_after", lambda device, *a, real = MX._rocm_adds_after: real(GPU, *a))
+    blocks, scales = torch.zeros(1, 64, 2, 16, dtype = torch.uint8), torch.zeros(1, 64, 2, dtype = torch.uint8)
+    x, addend = torch.zeros(rows, 64), torch.full((rows, 64), 2.0)
+    y = MX.mxfp4_grouped_mm(x, blocks, scales, torch.tensor([rows]), trans_b, addend = addend)
+    assert torch.equal(y, torch.full((rows, 64), 3.0)) and (given == [None]) is after

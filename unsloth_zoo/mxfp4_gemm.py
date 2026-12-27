@@ -675,6 +675,11 @@ def _rocm_config(device, fmt, M, E, transpose_b):
     return (rows, *((packed_rows, values) if transpose_b else (values, packed_rows)), warps, 3, bool(split)), bool(columns_first)
 
 
+def _rocm_adds_after(device, rows_per_expert, transpose_b):
+    """x @ W with the 128-row tile: up to 14% slower with the LoRA in the kernel, so it is added to the product (R9700)."""
+    return not transpose_b and 64 < rows_per_expert <= 192 and is_rocm_torch(torch) and rocm_tiles_on(device.index or 0)
+
+
 def _ordered(grid, columns_first):
     """(grid, kernel options): with columns first, all columns of one row tile follow each other.
     RDNA4 counts work groups of the second dimension in 16 bits."""
@@ -751,6 +756,8 @@ def mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = True, out = None, 
         out = torch.empty(shape, dtype = x.dtype, device = x.device)
     if x.shape[0] == 0:
         return out
+    if addend is not None and config is None and _rocm_adds_after(x.device, x.shape[0] / max(blocks.shape[0], 1), transpose_b):
+        return mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b, out).add_(addend)
     if addend is not None:
         addend = _addend_for(addend, shape)
     with torch.cuda.device(x.device):
