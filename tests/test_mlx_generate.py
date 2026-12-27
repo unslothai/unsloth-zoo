@@ -1637,7 +1637,7 @@ def test_prefill_consumers_forward_the_loaded_model(monkeypatch, consumer):
     monkeypatch.setattr(generate, "_prefill_step_option", check)
     if consumer is None:
         adapter = _vlm_adapter(); adapter._prompt_inputs = lambda rows: {"input_ids": __import__("numpy").array([[1, 2]])}
-        session = object.__new__(generate._SpeculativeBatchSession); session.__dict__.update(adapter=adapter, speculative=types.SimpleNamespace(admit=lambda *a, **k: None), tokenizer=adapter.processor.tokenizer, stop_tokens=frozenset(), _next_row=0, _resume=lambda *a: 0, _embedded=lambda n: contextlib.nullcontext())
+        session = object.__new__(generate._SpeculativeBatchSession); session.__dict__.update(adapter=adapter, speculative=types.SimpleNamespace(admit=lambda *a, **k: None), tokenizer=adapter.processor.tokenizer, stop_tokens=frozenset(), _next_row=0, _resume=lambda *a: 0, _embedded=lambda *a: contextlib.nullcontext())
     with pytest.raises(Reached): globals()[consumer]() if consumer else session.add(GenerationRequest(prompt="p"))
 
 
@@ -1646,7 +1646,7 @@ def test_speculative_batch_primes_a_lone_row_before_its_first_token(monkeypatch,
     from unsloth_zoo.mlx import generate, speculative
     joined, retired, engine = [], [], types.SimpleNamespace(rows=[], retiring={}, round_refusal=None, lm=None, controller=None, drafter=None, _materialize_deferred=lambda: None, step=lambda waiting: iter(()), add=lambda row, initial_tree_rows=0: (engine.rows.append(row.uid), joined.append(initial_tree_rows)))
     adapter = _vlm_adapter(); adapter._prompt_inputs = lambda rows: {"input_ids": __import__("numpy").array([[1, 2]])}; monkeypatch.setattr(speculative, "_initial_tree_rows", lambda *_: 8)
-    session = object.__new__(generate._SpeculativeBatchSession); session.__dict__.update(adapter=adapter, engine=engine, speculative=types.SimpleNamespace(admit=lambda m, row, *a, **k: (__import__("dataclasses").replace(row, pending=3, cache=[row.uid]), 0.0)), tokenizer=adapter.processor.tokenizer, stop_tokens=frozenset(), _next_row=0, _held=None, _layout=None, _pending={}, _drawn={}, usable=True, _resume=lambda *a: 0, _embedded=lambda n: contextlib.nullcontext([n]))
+    session = object.__new__(generate._SpeculativeBatchSession); session.__dict__.update(adapter=adapter, engine=engine, speculative=types.SimpleNamespace(admit=lambda m, row, *a, **k: (__import__("dataclasses").replace(row, pending=3, cache=[row.uid]), 0.0)), tokenizer=adapter.processor.tokenizer, stop_tokens=frozenset(), _next_row=0, _held=None, _layout=None, _pending={}, _drawn={}, usable=True, _resume=lambda *a: 0, _embedded=lambda n, prefix: contextlib.nullcontext([n]))
     if requests == "cancelled": assert session.cancel(session.add(GenerationRequest(prompt="p", prompt_cache_state=types.SimpleNamespace(open=print, checkpoint=print, retire=lambda entries: retired.append(entries()))))) and retired == [[0]] and not engine.rows
     [session.add(GenerationRequest(prompt="p")) for _ in range(2 if requests == 2 else 1)]
     events, before = session.step(), list(joined)
@@ -3259,6 +3259,33 @@ def test_shared_prefixes_live_only_while_their_rows_can_decode(monkeypatch, layo
     order = [ids for ids in prompts for _ in range(2)] if layout == "adjacent" else prompts * 2
     list(adapter.stream([GenerationRequest(prompt_token_ids=ids) for ids in order]))
     assert added == [(ids, ids) for ids in order] and peak[0] <= 2 * 4
+
+
+def _recurrent_model(module, *entries):
+    return type("Model", (), {"__module__": module, "make_cache": lambda self: list(entries)})()
+
+
+def test_recurrent_state_is_found_inside_a_cache_list():
+    from unsloth_zoo.mlx import generate as engine
+
+    recurrent, attention = type("ArraysCache", (), {})(), type("KVCache", (), {})()
+    nested = types.SimpleNamespace(caches=(recurrent, attention))
+    for entries, found in (([attention, nested], True), ([recurrent], True), ([attention], False), ([], False)):
+        assert engine._pads_reach_state(_recurrent_model("mlx_lm.models.mamba", *entries)) is found
+    assert not engine._pads_reach_state(object())
+
+
+@pytest.mark.parametrize("module, installed, alone", [
+    ("mlx_lm.models.lfm2", "0.31.3", False), ("mlx_lm.models.qwen3_5", "0.31.3", True), ("mlx_lm.models.qwen3_5", "0.32.0", False),
+    ("mlx_lm.models.mamba2", "0.32.1", True), ("mlx_lm.models.mamba2", "0.32.2", False), ("mlx_lm.models.mamba", "0.32.2", True),
+    ("custom_model.lfm2", "0.32.2", True), ("mlx_lm.models.lfm2", None, True),
+])
+def test_only_models_that_mask_their_pads_prefill_padded(monkeypatch, module, installed, alone):
+    import importlib.metadata
+    from unsloth_zoo.mlx import generate as engine
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: installed)
+    assert engine._pads_reach_state(_recurrent_model(module, type("ArraysCache", (), {})())) is alone
 
 
 @pytest.mark.parametrize("installed, served", [("0.31.3", False), ("0.32.0", True), ("0.32.2", True)])

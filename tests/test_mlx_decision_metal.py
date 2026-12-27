@@ -736,6 +736,38 @@ def test_clef_trains_decoder_adapters_and_head_at_their_own_rates(clef, encoder_
     assert [len(row) for row in clef_logits(network, items)[0]] == [3, 2]
 
 
+def test_clef_step_does_not_depend_on_how_it_is_split_into_micro_batches(clef):
+    pipeline, _, item = clef
+    items = [item("hello " * 20), item("bye", count = 1), item("hi there"), item("yes", count = 1)]
+    start, runs = tree_map(mx.array, pipeline.head.parameters()), []
+    for batch_size, accumulation in ((4, 1), (2, 2), (1, 4)):
+        network = ClefNetwork(pipeline)
+        network.encoder.freeze()
+        network.head.update(start)
+        args = _config(per_device_train_batch_size = batch_size, gradient_accumulation_steps = accumulation, max_steps = 1, logging_steps = 1)
+        trainer = MLXDecisionTrainer(network, args, items)
+        trainer.train()
+        runs.append([trainer.state.log_history[0][name] for name in ("loss", "grad_norm")])
+        assert accumulation == 1 or trainer._epoch_batches(0)[0][0] == 0
+    for run in runs[1:]:
+        assert run == pytest.approx(runs[0], rel = 1e-3)
+    trainer = MLXDecisionTrainer(network, _config(), items + items[:3])
+    assert [len(batch) for batch in trainer._epoch_batches(0)] == [4, 3]
+    trainer.args.dataloader_drop_last = True
+    assert [len(batch) for batch in trainer._epoch_batches(0)] == [4, 2]
+
+
+def test_short_last_micro_batch_weighs_by_its_rows(checkpoint):
+    runs = []
+    for batch_size, accumulation in ((3, 1), (2, 2)):
+        model = _without_dropout(load_trainable_decision_model(checkpoint[1], full_finetuning = True))
+        args = _config(per_device_train_batch_size = batch_size, gradient_accumulation_steps = accumulation, max_steps = 1, logging_steps = 1)
+        trainer = MLXDecisionTrainer(model, args, _items()[:3])
+        trainer.train()
+        runs.append([trainer.state.log_history[0][name] for name in ("loss", "grad_norm")])
+    assert runs[1] == pytest.approx(runs[0], rel = 2e-3)
+
+
 def _reference_loss(rows, ordinal, smoothing, brier, weight):
     losses, apart = [], []
     for z, t in ((torch.as_tensor(np.array(z), dtype = torch.float32), torch.as_tensor(np.array(t), dtype = torch.float32)) for z, t in rows):
