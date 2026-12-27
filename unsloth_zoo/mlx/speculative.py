@@ -2240,6 +2240,24 @@ def _verify_buffer_budget():
     return _buffer_budget(MLX_MAX_MB_PER_BUFFER = _VERIFY_BUFFER_MB)
 
 
+def _decode_buffer_floor(model):
+    # MLX counts bound inputs in units of 2**20 elements, not bytes.
+    state = getattr(model, "__dict__", None)
+    if state is None:
+        return 0
+    floor = state.get("_unsloth_decode_buffer_floor")
+    if floor is None:
+        banks = {}
+        for path, module in model.named_modules():
+            experts = getattr(module, "num_experts", None)
+            if isinstance(experts, int):
+                block = path.rpartition(".")[0]
+                banks[block] = banks.get(block, 0) + sum(value.size for _, value in tree_flatten(module.parameters())
+                                                         if value.ndim > 1 and value.shape[0] == experts)
+        floor = state["_unsloth_decode_buffer_floor"] = math.ceil(max(banks.values(), default = 0) / (1 << 20))
+    return floor
+
+
 def _round_buffer_budget(fast_verify, rows):
     if not (fast_verify and rows <= _NARROW_ROUND_ROWS):
         return nullcontext()
