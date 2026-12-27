@@ -2379,7 +2379,6 @@ def test_relative_attention_skips_masked_blocks_on_both_sides():
     def attend(values):
         return attention.relative_attention(route, q, k, values, rel, proj, sinks, pad, q.shape[-1] ** -0.5, 128)
 
-    # Zero attention weights still propagate NaNs from any block the kernel reads.
     expected = attend(v)
     col = mx.arange(v.shape[2])[:, None]
     poisoned = mx.where((col < 32) | (col == 224), mx.array(math.nan, v.dtype), v)

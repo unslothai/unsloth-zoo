@@ -3356,11 +3356,12 @@ def relative_attention_route(queries, keys, values, rel, proj, sinks, sliding, e
 
 def _relative_probe_geometry(route, batch):
     bq, bk = route.block_q, route.block_k
-    rows =max(2 * bq, bq + 2 * bk) + (0 if route.align_q else bq // 2 + 9)
+    # Whole key blocks follow the first query block; an unaligned query tail spans both register-row halves.
+    rows = max(2 * bq, bq + 2 * bk) + (0 if route.align_q else bq // 2 + 9)
     keys = (-(-(max(route.extent, route.sliding) + bk + rows + 1) // bk) * bk
             + (0 if route.align_k else bk // 2 + 3))
     offset = keys - 1 - rows
-    # `pad` keeps its memory space.
+    # `pad` keeps its memory space; one padding edge falls mid way through the first key block, the next inside the query rows.
     n = _MLX_CONSTANT_ELEMENTS if route.padded and batch >= _MLX_CONSTANT_ELEMENTS else 2
     padding = tuple(bk // 2 if b % 2 == 0 else offset + rows // 2 + 3 for b in range(n)) if route.padded else ()
     return n, 4, 2, rows, keys, offset, padding
