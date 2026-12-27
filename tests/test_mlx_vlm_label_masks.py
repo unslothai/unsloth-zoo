@@ -794,7 +794,7 @@ def test_vlm_phone_photo_files_are_turned_upright(tmp_path):
 
     photo = Image.new("RGB", (20, 10))
     exif = photo.getexif()
-    exif[0x0112] = 6  # rotate by 90 degrees to display, as phones store portrait photos
+    exif[0x0112] = 6
     path = tmp_path / "photo.jpg"
     photo.save(path, exif = exif)
     for image in (str(path), {"bytes": path.read_bytes(), "path": None}):

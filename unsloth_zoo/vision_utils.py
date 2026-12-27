@@ -563,6 +563,27 @@ def _refuse_network_share_image(path):
     return path
 
 
+def _turn_upright(image):
+    """Apply the EXIF orientation of an opened file in place, as datasets and load_image do."""
+    # Only the header is read: decoding here would hold every picture of a row in RAM at full size.
+    if image.format == "PNG" and "exif" not in image.info:
+        position = image.fp.tell()
+        image.fp.seek(max(position, image.fp.seek(0, 2) - 2 ** 20))
+        exif_after_pixels = b"eXIf" in image.fp.read()
+        image.fp.seek(position)
+        if exif_after_pixels: image.load()
+    try:
+        # Not image.getexif(): the one for PNG decodes the pixels.
+        if Image.Image.getexif(image).get(0x0112, 1) not in range(2, 9): return
+    except Exception:
+        return  # a damaged block: keep the pixels as stored
+    image.load()
+    try:
+        ImageOps.exif_transpose(image, in_place = True)
+    except Exception:  # turned, but the other tags cannot be written back
+        image.info.pop("exif", None)
+
+
 def _decode_image(image) -> Image.Image:
     # datasets Image(decode=False) rows are {"bytes": None, "path": <str>}; the path may be a URL.
     if isinstance(image, dict) and not image.get("bytes") and isinstance(image.get("path"), str):
@@ -602,8 +623,8 @@ def _decode_image(image) -> Image.Image:
 
     if image_obj is None:
         raise ValueError(f"Unrecognized image input. We support local path, http url, base64 and PIL.Image, bytes and dict formats. Instead we got `{type(image).__name__}`")
-    if image_obj is not image:  # a phone stores portrait photos sideways: turn a file upright, as datasets and load_image do
-        ImageOps.exif_transpose(image_obj, in_place = True)
+    if image_obj is not image:
+        _turn_upright(image_obj)
     if image_obj.mode != "RGB":
         return image_obj.convert("RGB")
     return image_obj
