@@ -260,7 +260,8 @@ def group_advantages(rewards_per_func, reward_weights, num_generations, scale_re
 def scalerl_sample_weights(rewards, num_generations, lengths, exclude, prompt_level):
     """ScaleRL weights: exclude drops zero-variance groups from both the loss and the token count."""
     groups = rewards.reshape(-1, num_generations)
-    keep = ~np.isclose(group_statistics(groups)[1], 0.0) if exclude else np.ones(len(groups), dtype=bool)
+    # Also drops a NaN std: with fewer than two scored completions the group has no advantage to train on.
+    keep = group_statistics(groups)[1] > 1e-8 if exclude else np.ones(len(groups), dtype=bool)
     rows = np.repeat(keep, num_generations).astype(np.float64)
     tokens = (lengths * rows).reshape(-1, num_generations).sum(axis=1)
     if prompt_level:

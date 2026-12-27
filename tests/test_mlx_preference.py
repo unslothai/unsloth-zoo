@@ -4104,8 +4104,8 @@ def test_grpo_scalerl_weights_follow_unsloth_cuda(monkeypatch):
     assert np.allclose(rescore(excluded)[1], 2 * score(rest)[1], rtol=1e-6) and plan.pop_metrics()["frac_reward_zero_std_excluded"] == 0.5  # noqa: E501
     (plain, score, _), (varied, rescore, _) = run([0.0, 1.0, 3.0, 1.0], None), run([0.0, 1.0, 3.0, 1.0], (True, False))
     assert all(np.allclose(got, want, rtol=1e-6) for got, want in zip(rescore(varied)[:2], score(plain)[:2]))  # no degenerate group: dapo  # noqa: E501
-    for alike in (1.0, 12345.678):
-        unscored = _grpo_window(monkeypatch, GRPOObjective("dapo", 0.0, max_completion_length=60), [alike] * 3 + [None, 0.0, 1.0, 3.0, 1.0], num_generations=4, batch_size=4, sample_weighting=(True, False))[2]  # noqa: E501
+    for dropped in ([1.0] * 3 + [None], [12345.678] * 3 + [None], [1.0] + [None] * 3, [None] * 4):
+        unscored = _grpo_window(monkeypatch, GRPOObjective("dapo", 0.0, max_completion_length=60), dropped + [0.0, 1.0, 3.0, 1.0], num_generations=4, batch_size=4, sample_weighting=(True, False))[2]  # noqa: E501
         assert unscored.pop_metrics()["frac_reward_zero_std_excluded"] == 0.5
     batches = run([0.0, 1.0, 3.0, 1.0], (False, True), sizes=(4, 17, 30, 43))[0]  # Group tokens are 21 and 73.
     assert all(np.allclose(np.array(batch[8]), [1 / (2 * (21 if prompt == 130 else 73)) for prompt, _ in batch[1].tolist()]) for batch in batches)  # noqa: E501
