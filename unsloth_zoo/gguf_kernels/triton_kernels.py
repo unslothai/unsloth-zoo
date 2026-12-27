@@ -702,7 +702,11 @@ def gemv_rows_kernel(
 
 
 @triton.jit
-def grouped_rows_kernel(COUNTS, SCHED, E, E_POW2: tl.constexpr, BLOCK_M: tl.constexpr):
+def grouped_rows_kernel(
+    COUNTS, SCHED, E,
+    E_POW2: tl.constexpr,  # E rounded up to a power of two
+    BLOCK_M: tl.constexpr,  # rows of x per tile of mm_kernel
+):
     pid = tl.program_id(0)
     lanes = tl.arange(0, E_POW2)
     counts = tl.load(COUNTS + lanes, mask = lanes < E, other = 0)
@@ -734,7 +738,7 @@ def mm_kernel(
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
     PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read scales and packed bytes once each
     IQ_GROUPS: tl.constexpr = 0,  # IQ types: 1 reads shared fields once, 2 also QUADS
-    ROW_MAP: tl.constexpr = False,
+    ROW_MAP: tl.constexpr = False,  # SCHED holds (expert, first row, end row) per row tile, and the grid is (columns, rows)
 ):
     """W[e] is (R, C): x @ W[e]^T (K = C) if TRANS_B, else x @ W[e] (K = R)."""
     pid_m = tl.program_id(1) if ROW_MAP else tl.program_id(0)
