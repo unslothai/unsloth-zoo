@@ -11,8 +11,9 @@ from typing import List, Optional
 import torch
 
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.rocm_expert_tiles import rocm_expert_tile
 
-from .formats import GGML_BLOCK, GGMLType as T, TABLE_OFFSETS, ggml_packed_bytes, ggml_row_bytes, ggml_type_id, table_values
+from .formats import GGML_BLOCK, GGML_TYPE_NAMES, GGMLType as T, TABLE_OFFSETS, ggml_packed_bytes, ggml_row_bytes, ggml_type_id, table_values
 from .reference import dequantize_reference
 from unsloth_zoo.triton_fast_launch import launch as _fast_launch
 
@@ -581,7 +582,11 @@ _GROUPED_TILE_FAILED = set()  # (device, type, direction) whose tile does not fi
 def _grouped_tile(device, ggml_type, rows_per_expert, trans_b):
     """The fastest tile measured on this card for these rows per expert, or None: the general rule."""
     index = device.index or 0
-    if not _TILES_ON or is_rocm_torch() or (index, ggml_type, trans_b) in _GROUPED_TILE_FAILED:
+    if (index, ggml_type, trans_b) in _GROUPED_TILE_FAILED:
+        return None
+    if is_rocm_torch():
+        return rocm_expert_tile(index, "gguf", rows_per_expert, trans_b, GGML_TYPE_NAMES[ggml_type]) if _env_on("UNSLOTH_GGUF_GROUPED_TILES") else None
+    if not _TILES_ON:
         return None
     for over, most, tile, types in _GROUPED_TILES.get((*torch.cuda.get_device_capability(index), trans_b), ()):
         if over < rows_per_expert <= most and ggml_type in types:
@@ -686,9 +691,13 @@ def _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, device):
     return False, 0 if decoders is None else decoders[0 if trans_b else 1][BLOCK_M.bit_length() - 5]
 
 
+def _words_aligned(packed):
+    return not (packed.numel() % 4 or packed.data_ptr() % 4)
+
+
 def _reads_words(packed, BLOCK_M):
     """Whether MXFP4 blocks are read as words: 5 to 21% faster on RTX 5060 Ti with 64 rows per tile, up to 4% slower with fewer. No gain on RTX 4060 Ti."""
-    if BLOCK_M < 64 or packed.numel() % 4 or packed.data_ptr() % 4:
+    if BLOCK_M < 64 or not _words_aligned(packed):
         return False
     return tuple(torch.cuda.get_device_capability(packed.device.index or 0)) == (12, 0)
 
@@ -711,19 +720,25 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         packed_rows, values, warps, stages = 32, 256, 8, 2
     warps = num_warps or warps
     if tile is not None:
-        _, packed_rows, values, warps, unpacker = tile
+        _, packed_rows, values, warps, unpacker, *columns_first = tile
         stages = 3 if qk <= 64 else 2
-        if unpacker is not None and (_IQ_GROUPS or ggml_type == T.MXFP4):
+        if ggml_type in _PAIR_ARCHS:
+            pair_q4_k = pair_q4_k or bool(unpacker)
+        elif unpacker is not None and (_IQ_GROUPS or ggml_type == T.MXFP4 or is_rocm_torch()):
             iq_groups = unpacker
-            if ggml_type == T.MXFP4 and _MXFP4_WORDS and _reads_words(packed, BLOCK_M):
+            if ggml_type == T.MXFP4 and unpacker > 2 and not (_words_aligned(packed) and _env_on("UNSLOTH_GGUF_MXFP4_WORDS")):
+                iq_groups -= 2
+            elif ggml_type == T.MXFP4 and _MXFP4_WORDS and _reads_words(packed, BLOCK_M):
                 iq_groups += 2  # the same decoder, but five aligned words instead of 17 bytes
     BLOCK_N, BLOCK_K = (packed_rows, values) if trans_b else (values, packed_rows)
     tiles_m = (-(-M // BLOCK_M) + min(E, M)) if grouped else -(-M // BLOCK_M)
-    grid = (tiles_m, -(-N // BLOCK_N))
+    grid, order = (tiles_m, -(-N // BLOCK_N)), {}
+    if tile is not None and any(columns_first) and tiles_m < 1 << 16:  # RDNA4 counts work groups of the second dimension in 16 bits
+        grid, order = grid[::-1], {"N_FIRST": True}
     host_sched = grouped and _OLD_TRITON
     sched = None
     mapped = (
-        grouped and _ROW_MAP and not has_bias and ggml_type in _ROW_MAP_TYPES and (ggml_type, trans_b, BLOCK_M) not in _ROW_MAP_LOSES
+        not order and grouped and _ROW_MAP and not has_bias and ggml_type in _ROW_MAP_TYPES and (ggml_type, trans_b, BLOCK_M) not in _ROW_MAP_LOSES
         and BLOCK_M <= 64 and 32 <= E <= 512 and 7 * E < M <= 64 * E and K <= 2048 and N <= 2048 and N * K >= _ROW_MAP_MIN
         and tuple(torch.cuda.get_device_capability(x2.device.index or 0)) in ((8, 6), (8, 9), (12, 0))
     )
@@ -742,7 +757,7 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         TYPE = ggml_type, QK = qk, BS = bs, TRANS_B = trans_b, GROUPED = grouped,
         E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = has_bias, HOST_SCHED = host_sched, ROW_MAP = mapped,
         BLOCK_M = BLOCK_M, BLOCK_N = BLOCK_N, BLOCK_K = BLOCK_K, SPLIT = ggml_type in _SPLIT_MM,
-        PAIR_Q4_K = pair_q4_k, IQ_GROUPS = iq_groups,
+        PAIR_Q4_K = pair_q4_k, IQ_GROUPS = iq_groups, **order,
         num_warps = warps, num_stages = stages, enable_fp_fusion = True,
     )
     return out
@@ -1100,6 +1115,8 @@ _ROCM_ADDEND_ROWS = {
 def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
     if device.type != "cuda" or not is_rocm_torch():
         return False
+    if _grouped_tile(device, ggml_type, rows_per_expert, trans_b) is not None:
+        return False  # with a measured tile the LoRA costs nothing in the kernel
     return rows_per_expert > _ROCM_ADDEND_ROWS.get(ggml_type, (0, 0))[0 if trans_b else 1]
 
 
