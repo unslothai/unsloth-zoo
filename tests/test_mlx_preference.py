@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import sys
@@ -4519,6 +4520,9 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
     assert cut_completion([5, 6], "stop", eos_id=9, pad_id=0) == ([5, 6, 9], False)
     assert cut_completion([5, 6], "length", eos_id=9, pad_id=0) == ([5, 6], True)
     assert cut_completion([5, 0], "length", eos_id=9, pad_id=0) == ([5, 0], False)
+    assert cut_completion([5, 7, 9], "length", eos_id=(9, 7), pad_id=0) == ([5, 7], False)
+    assert cut_completion([5, 6], "stop", eos_id=(9, 7), pad_id=0, stop_id=7) == ([5, 6, 7], False)
+    assert cut_completion([9, 5], None, eos_id=(9, 7), pad_id=0, whole=True) == ([9, 5], True)
     assert GRPOObjective(epsilon=0.3).epsilon_high == 0.3
     with pytest.raises(ValueError, match="TRL 0.24 supports"):
         GRPOObjective(loss_type="cispo")
@@ -4589,6 +4593,8 @@ def test_grpo_rollout_warper_matches_hf_sampling_processors(settings):
         assert torch.equal(hf_logits_warper(penalized, [placeholder, 1, placeholder])(torch.tensor([placeholder, 2]), scores.clone()), plain)
     tied =hf_logits_warper(GRPOSampling(top_p=0.5), [1])(torch.tensor([1]), torch.tensor([[0.0, 1.0, 1.0, 1.0]]))
     assert torch.isfinite(tied).sum() == 2  # HF keeps two of the three tied logits
+    tied = hf_logits_warper(GRPOSampling(top_p=0), [1])(torch.tensor([1]), torch.tensor([[0.0, 2.0, 2.0]]))
+    assert torch.isfinite(tied).tolist() == [[False, True, False]]
     plain, rows = GRPOSampling(**{**settings, "repetition_penalty": 1.0}), torch.randn(3, 12) * 3
     batched = _rollout_sampling(plain, ())[1](rows[:, None])[:, 0]
     assert torch.allclose(batched, torch.cat([hf_logits_warper(plain, [1])(torch.tensor([1]), row[None]) for row in rows]))
@@ -4649,6 +4655,75 @@ def test_grpo_plan_order_follows_trl_repeat_sampler(bsz, spg, iterations, shuffl
     visits = [prompt for entry in plan.schedule for prompt in entry]
     assert visits == expected and plan.cycle_length * 2 == len(plan.schedule)
     assert plan.with_old_logps == (2 % (spg * iterations) != 0)
+
+
+def test_grpo_no_positive_resampling_follows_unsloth_cuda(monkeypatch):
+    import numpy as np
+    import torch
+    import mlx.core as mx
+    from unsloth_zoo.mlx import generate as generate_module
+    from unsloth_zoo.mlx.grpo import GRPOSampling, _npr_row_key, create_grpo_batch_plan
+
+    monkeypatch.setenv("UNSLOTH_GRPO_NO_POSITIVE_RESAMPLING", "1")
+    monkeypatch.setenv("UNSLOTH_GRPO_NPR_PASS_RATE", "0.5")
+    monkeypatch.setattr(generate_module, "generate_batch", lambda model, tokenizer, requests, defaults=None: [
+        types.SimpleNamespace(token_ids=[3], finish_reason="length") for _ in requests])
+    dataset = [{"prompt": "q" * (1 + 20 * (index % 5)), "answer": index, "passes": passes}
+               for index, passes in enumerate((0, 2, 0, 2, 1, 2))]
+    reward = lambda completion_ids, passes, **_: [float(row % 2 < count) for row, count in enumerate(passes)]  # noqa: E731
+
+    def build(state=None, **length):
+        plan = create_grpo_batch_plan(
+            dataset, DecodingTokenizer(), num_generations=2, batch_size=2, steps_per_generation=1, num_iterations=1,
+            grad_accum=1, sampling=GRPOSampling(max_tokens=2), max_seq_length=128, shuffle=True, seed=1, **length)
+        plan.load_npr_state(json.loads(json.dumps(state)))
+        plan.bind(lambda ids: mx.zeros((*ids.shape, 8)), [reward], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
+        return plan
+
+    plan = build(num_epochs=3)
+    first = [prompt for entry in plan.schedule[:6] for prompt in entry]
+    for index in range(6):
+        plan[index]
+    assert plan.pop_metrics()["npr/batch_pass_rate"] == pytest.approx(3.5 / 6) and plan.schedule[6:12] == plan.schedule[:6]
+    plan[6]
+    generator = torch.Generator()
+    generator.manual_seed(1)
+    assert first == torch.randperm(6, generator=generator).tolist()
+    kept = [index for index in torch.randperm(6, generator=generator).tolist() if index not in (1, 3, 4, 5)]
+    pool = sorted(kept)
+    while len(kept) < 6:
+        kept.extend(pool[j] for j in torch.randperm(len(pool), generator=generator).tolist())
+    assert [entry[0] for entry in plan.schedule[6:12]] == kept[:6] and plan.schedule[12:] == plan.schedule[:6]
+    assert {plan.width_rungs(index) for index in range(len(plan.schedule))} == {(33, 65, 97)}
+    short = build(num_batches=8)
+    for index in range(7):
+        short[index]
+    resumed = build(short.npr_state(), num_epochs=3)
+    assert resumed.schedule[6:12] == plan.schedule[6:12] and resumed._npr_stats == plan._npr_stats
+    for index in range(7, 12):
+        plan[index], resumed[index]
+    at_end = build(plan.npr_state(), num_epochs=3)
+    for run in (plan, resumed, at_end):
+        run[12]
+    assert plan.schedule[12:] == resumed.schedule[12:] == at_end.schedule[12:] != plan.schedule[6:12]
+    assert plan.npr_state() == resumed.npr_state() == at_end.npr_state()
+    keys = [_npr_row_key({"prompt": "q", "rubric": value}) for value in (
+        {"a": 1, "b": ["x"]}, {"b": ["x"], "a": 1}, {"a": 1, "b": ["y"]}, '{"a":1,"b":["x"]}')]
+    assert keys[0] == keys[1] and len(set(keys)) == 3
+    tensors = [torch.zeros(2), torch.ones(2), torch.tensor(1), torch.tensor(2, dtype=torch.bfloat16)]
+    for row in (lambda value: {"prompt": "q", "image": value}, lambda value: {"prompt": [{"content": [value]}]}):
+        assert len({_npr_row_key(row(value)) for value in tensors}) == 4
+        assert _npr_row_key(row(tensors[0])) == _npr_row_key(row(tensors[0].clone().requires_grad_()))
+    one, two = tensors[2:]
+    assert len({_npr_row_key({"prompt": "q", "answer": a, "low": b, "high": c}) for a, b, c in (
+        (one, one, two), (two, one, two), (one, two, one))}) == 3
+    assert _npr_row_key({"prompt": "q", "images": [one, two]}) != _npr_row_key({"prompt": "q", "images": [two, one]})
+    rubric = lambda answer, held: _npr_row_key({"prompt": "q", "rubric": {"value": held, "answer": answer}})  # noqa: E731
+    assert rubric("yes", one) != rubric("no", one) and rubric("1", one) != rubric(1, one)
+    assert rubric("yes", [object(), lambda: 0]) == rubric("yes", [object(), lambda: 0])
+    words = lambda *parts: rubric("yes", np.array(["".join(part) for part in parts], dtype=object))  # noqa: E731
+    assert words("ab", "c") == words("ab", "c") != words("ab", "d")
+    assert rubric("yes", np.array([-1], np.int8)) != rubric("yes", np.array([255], np.uint8))
 
 
 def test_grpo_prompts_render_as_trl_and_unsloth_pass_them(monkeypatch):
@@ -4714,6 +4789,8 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
     from unsloth_zoo.mlx.grpo import GRPOSampling, completion_logps, create_grpo_batch_plan
 
     class Model:
+        _config = {"eos_token_id": [9, 2]}
+
         def __call__(self, ids):
             return ids.astype(mx.float32)[..., None] * mx.arange(16).astype(mx.float32) * 0.01
 
@@ -4726,12 +4803,15 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
 
     def fake_generate_batch(model, tokenizer, requests, *, defaults=None):
         calls.append((requests, defaults))
-        return [types.SimpleNamespace(token_ids=[1] * r.max_tokens if row % 2 else [1], finish_reason="length" if row % 2 else "stop")  # noqa: E501
-                for row, r in enumerate(requests)]
+        return [
+            types.SimpleNamespace(token_ids=[1] * r.max_tokens, finish_reason="length") if row % 2 else
+            types.SimpleNamespace(token_ids=[1], finish_reason="stop", stop_token_id=9 if row == 2 else None)
+            for row, r in enumerate(requests)
+        ]
 
     def stopped(completions, completion_ids, answer, **kwargs):
         seen.update(completions=completions, ids=completion_ids, answer=answer)
-        return [float(ids[-1] == 2) for ids in completion_ids]
+        return [float(ids[-1] in (2, 9)) for ids in completion_ids]
 
     monkeypatch.setattr(generate_module, "generate_batch", fake_generate_batch)
     monkeypatch.setattr("unsloth_zoo.mlx.grpo._rollout_rows", lambda model, rows, tokens: 7)
@@ -4748,17 +4828,18 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
     replayed = [plan[index][0].tolist() for index in (1, 2, 3)]
     assert replayed[1:] == [first[0].tolist(), replayed[0]] != [replayed[0]] * 2 and len(calls) == 1
     requests, defaults = calls[0]
-    assert defaults.stop_token_ids == (2,) and defaults.token_ids_only and defaults.share_prompt_prefill and defaults.prefill_batch_size == 7 and [r.max_tokens for r in requests] == [3] * 4
+    assert defaults.stop_token_ids == (2, 9) and defaults.token_ids_only and defaults.share_prompt_prefill and defaults.prefill_batch_size == 7 and [r.max_tokens for r in requests] == [3] * 4
     assert len({r.sampling.seed for r in requests}) == 4 and not GRPOSampling().warps
     assert defaults.batched_draws and defaults.logits_warp is not None and requests[0].logits_processors is None
     assert [r.prompt_token_ids for r in requests] == [(14,), (14,), (14, 14), (14, 14)]
-    assert seen["ids"] == [[1, 2], [1, 1, 1]] * 2 and seen["completions"][:2] == ["b", "bbb"] and seen["answer"] == [0, 0, 1, 1]  # noqa: E501
+    assert seen["ids"] == [[1, 2], [1, 1, 1], [1, 9], [1, 1, 1]]
+    assert seen["completions"][:2] == ["b", "bbb"] and seen["answer"] == [0, 0, 1, 1]
     tokens, lengths, normalizers, advantages, kept, old, ref = first
     assert normalizers.tolist() == [2.0, 4.0] and tokens.shape == (2, 6)
     assert plan[1][4].tolist() == [0, 1]  # the seeded shuffle moved a truncated row ahead of a stopped one
     for micro in (first, plan[1]):
         ends = [end for _, end in micro[1].tolist()]
-        assert [bool(flag) for flag in micro[4].tolist()] == [row[end - 1] == 2 for row, end in zip(micro[0].tolist(), ends)]  # noqa: E501
+        assert [bool(flag) for flag in micro[4].tolist()] == [row[end - 1] in (2, 9) for row, end in zip(micro[0].tolist(), ends)]  # noqa: E501
         assert np.allclose(np.array(micro[3]), [(0.5 if flag else -0.5) / (np.sqrt(0.5) + 1e-4) for flag in micro[4].tolist()])  # noqa: E501
     ends = [end for _, end in lengths.tolist()]
     logps = np.array(completion_logps(Model(), tokens, 0.7))
@@ -5136,9 +5217,10 @@ def test_vllm_rollout_params_let_vllm_sampling_params_override_all_but_what_grpo
 
     class SamplingParams:
         def __init__(self, temperature=1.0, top_p=1.0, top_k=-1, min_p=0.0, seed=None, max_tokens=16, n=1,
-                     stop=None, include_stop_str_in_output=False):
+                     stop=None, include_stop_str_in_output=False, stop_token_ids=None):
             vars(self).update(temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, seed=seed,
-                              max_tokens=max_tokens, n=n, stop=stop, include_stop_str_in_output=include_stop_str_in_output)
+                              max_tokens=max_tokens, n=n, stop=stop, include_stop_str_in_output=include_stop_str_in_output,
+                              stop_token_ids=stop_token_ids)
 
     sampling = GRPOSampling(max_tokens=8, temperature=0.9, top_p=0.95)
     base = dict(temperature=0.9, top_p=0.95, top_k=-1, min_p=0.0, repetition_penalty=1.0, stop_token_ids=[5])
@@ -5150,11 +5232,10 @@ def test_vllm_rollout_params_let_vllm_sampling_params_override_all_but_what_grpo
         **base, "min_p": 0.1, "stop": ["</s>"], "include_stop_str_in_output": True,
     }
     # Unsloth's vLLMSamplingParams records what was passed, so an explicit default still overrides.
-    user._set_kwargs = dict(top_p=1.0, seed=1, bogus=2)
-    assert vllm_rollout_params(sampling, 5, user) == {**base, "top_p": 1.0}
-    # top_p=0 keeps the most likely token; vLLM rejects it and spells that top_k=1.
+    user._set_kwargs = dict(top_p=1.0, seed=1, bogus=2, stop_token_ids=[7, 5, 7])
+    assert vllm_rollout_params(sampling, 5, user) == {**base, "top_p": 1.0, "stop_token_ids": [5, 7]}
     zero = GRPOSampling(max_tokens=8, top_p=0.0, top_k=5)
-    assert vllm_rollout_params(zero, 5) == {**base, "temperature": 1.0, "top_p": 1.0, "top_k": 1}
+    assert vllm_rollout_params(zero, 5) == {**base, "temperature": 0.0, "top_p": 1.0, "top_k": 1}
     assert vllm_rollout_params(zero, 5, user)["top_k"] == 5
 
 
@@ -5172,7 +5253,6 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
     monkeypatch.setattr(generate_module, "generate_batch", lambda *args, **kwargs: pytest.fail("sampled on MLX"))
     monkeypatch.setattr(vllm_utils, "load_lora", lambda model, load_tensors: events.append(("load", load_tensors)) or request)
     monkeypatch.setattr(vllm_utils, "release_lora", lambda model, used: events.append(("release", used)))
-    # (finish_reason, stop_reason, token_ids); TRL counts a custom stop token as truncated, not EOS.
     finishes = [("stop", None, [1, 2]), ("length", None, [1, 1, 1]), ("stop", "\n\n", [1, 1]), ("stop", 77, [1, 77])]
 
     class Engine:
@@ -5186,13 +5266,15 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
         seen["ids"] = completion_ids
         return [0.0] * len(completion_ids)
 
-    model = types.SimpleNamespace(vllm_engine=Engine())
+    model = types.SimpleNamespace(vllm_engine=Engine(), config={"eos_token_id": 77})
+    tokenizer = DecodingTokenizer()
+    tokenizer.eos_token_ids = {0, 2}
     plan = create_grpo_batch_plan(
-        [{"prompt": "a"}, {"prompt": "aaaa"}], DecodingTokenizer(), num_generations=2, batch_size=2,
+        [{"prompt": "a"}, {"prompt": "aaaa"}], tokenizer, num_generations=2, batch_size=2,
         steps_per_generation=2, num_iterations=1, grad_accum=2, sampling=GRPOSampling(max_tokens=3),
         max_seq_length=6, shuffle=False, num_batches=2,
     )
-    params = vllm_rollout_params(plan.sampling, plan.eos_id)
+    params = vllm_rollout_params(plan.sampling, plan.stop_ids_for(model))
     plan.bind(model, [reward], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0), vllm_params=params)
     plan.materialize(0)
     assert events == [("load", True), ("generate", request), ("release", request)]
@@ -5201,7 +5283,8 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
     assert len({param.kwargs["seed"] for param in model.vllm_engine.params}) == 4
     assert all(param.kwargs.items() >= params.items() for param in model.vllm_engine.params)
     assert seen["ids"] == [[1, 2], [1, 1, 1], [1, 1], [1, 77]]
-    assert plan.pop_metrics()["completions/clipped_ratio"] == 0.75
+    assert params["stop_token_ids"] == [2, 0, 77]
+    assert plan.pop_metrics()["completions/clipped_ratio"] == 0.5
 
 
 @pytest.mark.parametrize("engine, adapted, use_vllm, outcome", [
@@ -5231,8 +5314,22 @@ def test_grpo_samples_through_a_vllm_engine_only_with_lora(tmp_path, monkeypatch
         return
     trainer = build()
     assert trainer._grpo_vllm is outcome
-    params = trainer._grpo_vllm_params(types.SimpleNamespace(eos_id=2))
-    assert (params is not None) is outcome and (not params or params["stop_token_ids"] == [2])
+    model.config = types.SimpleNamespace(eos_token_id=[2, 9])
+    plan = trainer._create_grpo_plan(trainer.train_dataset, 2, None)
+    params = trainer._grpo_vllm_params(plan)
+    assert (params is not None) is outcome and (not params or params["stop_token_ids"] == [2, 9])
+
+    if not outcome:
+        return
+
+    class Params:
+        def __init__(self, ignore_eos=False, stop_token_ids=None):
+            self.ignore_eos, self.stop_token_ids = ignore_eos, stop_token_ids
+
+    for own, stops in ((None, []), ([77], [77])):
+        trainer.args.vllm_sampling_params = Params(True, own)
+        params = trainer._grpo_vllm_params(plan)
+        assert params["stop_token_ids"] == stops and params["ignore_eos"]
 
 
 def test_grpo_trains_and_evaluates_through_the_vllm_engine(tmp_path, monkeypatch):
@@ -5360,6 +5457,10 @@ def test_a_grpo_run_resumes_by_generating_afresh_and_refuses_another_objective(t
     import json
     from unsloth_zoo.mlx.trainer import MLXGRPOTrainer
 
+    monkeypatch.setenv("UNSLOTH_GRPO_NO_POSITIVE_RESAMPLING", "1")
+    attempts = lambda step: sum(tried for _, tried in json.loads(  # noqa: E731
+        (tmp_path / f"checkpoint-{step}/trainer_state.json").read_text())["no_positive_resampling"]["stats"].values())
+
     def build(beta=0.0):
         args = _grpo_config(tmp_path, max_steps=3, save_steps=1, num_iterations=2, beta=beta)
         return MLXGRPOTrainer(_tiny_model(), DecodingTokenizer(), _grpo_rows(), args=args,
@@ -5375,6 +5476,7 @@ def test_a_grpo_run_resumes_by_generating_afresh_and_refuses_another_objective(t
     trainer = resume(build(), resumed)
     assert len(fresh) == 2 and len(resumed) == 1 and trainer.state.num_input_tokens_seen == 32
     assert resumed[0]["requests"][0].sampling.seed != fresh[0]["requests"][0].sampling.seed
+    assert attempts(3) == 2 * attempts(1) > 0
     state_file = checkpoint / "trainer_state.json"
     state = json.loads(state_file.read_text())
     for provenance, match in (({"kind": "parameter_snapshot", "objective": "grpo"}, "reference mode"),
