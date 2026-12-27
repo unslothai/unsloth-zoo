@@ -2730,20 +2730,21 @@ class SpeculativeEngine:
             # Copies that win stop refreshing the rate beside them; the overall one keeps moving.
             tree_rate = max(tree_rate, beside)
         from mlx_vlm.speculative.common import DECODE_BLOCK_SIZE
-
         from .attention import _SPLIT_VERIFY_MAX_ROWS
 
         measured = self.controller.verify_cost.get(1, {})
         longest = self.controller._cap(state, state.copy_available)
         widest = min(longest + 1, _SPLIT_VERIFY_MAX_ROWS)
-        wide = widest if budget.wide_price and self._one_pass(1, widest) else 0
+        wide_cost = None
+        if budget.wide_price and self._one_pass(1, widest):
+            wide_cost = min(map(budget._cost, budget.prior_work)) * budget.wide_price
         best, best_rate = None, tree_rate * self.controller.hysteresis if plain is None else 1 / plain
         for count in range(1, longest + 1):
             copy = RowPlan("copy", count)
             if budget.one_pass(count + 1):
                 prior = budget._cost(budget.widest)
-            elif _NARROW_TREE_ROWS < count + 1 <= wide:
-                prior = min(map(budget._cost, budget.prior_work)) * budget.wide_price
+            elif wide_cost is not None and _NARROW_TREE_ROWS < count + 1 <= widest:
+                prior = wide_cost
             else:
                 prior = budget._cost(min(rows, DECODE_BLOCK_SIZE)) * math.ceil((count + 1) / DECODE_BLOCK_SIZE)
             estimate = measured.get(count + 1)

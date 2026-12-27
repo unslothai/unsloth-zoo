@@ -4224,7 +4224,7 @@ def test_glimmer_round_of_one_request_reads_a_wide_block_in_one_pass(dtype, prom
     from unsloth_zoo.mlx import inference, speculative as S
 
     if not inference.attention.split_tree_attention_ready(16):
-        pytest.skip("Needs the split kernel at 16 rows")
+        pytest.skip(reason="Needs the split kernel at 16 rows")
     lm, seen = _glimmer_round_model(monkeypatch, dtype, heads = (32, 2, 128)), []
     engine = S.SpeculativeEngine(lm, _rounds_only())
     engine.add(row := _glimmer_round_row(lm, 0, prompt))   # past the 16-row window
