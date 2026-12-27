@@ -3262,7 +3262,6 @@ def test_inkling_verify_takes_the_expert_order_from_the_routing_launch(scale_nam
     monkeypatch.setattr(fusion, "_grouped_projections", track)
     base = mx.random.normal((1, 5, 256), key = mx.random.key(6))
     xs = [base[:, mx.arange(rows) // 2].astype(mx.bfloat16) for rows in range(2, 10)]
-    # Never grouped: a batch of two (first, so its routing cannot reuse a 4-row verdict), 9 rows, FP32.
     xs = [mx.concatenate([xs[2], xs[2][:, ::-1]])] + xs + [base]
     expected, stock_sorts = [], []
     for x in xs:
@@ -3343,7 +3342,7 @@ def test_inkling_verify_grouping_requires_the_pinned_grouped_experts_body(monkey
     moe = _inkling_nvfp4_moe(monkeypatch)
     x = mx.random.normal((1, 4, 256), key = mx.random.key(8)).astype(mx.bfloat16)
     expected = moe(x, speculative_verify = True)
-    # A changed upstream body compiles to code objects from its own file, so only the fingerprint can refuse it.
+    # A changed body compiles from its own file, so only the fingerprint can refuse it.
     monkeypatch.setitem(fusion._GROUPED_EXPERTS_CONTRACT, "mlx_vlm.models.inkling2.grouped_experts",
                         {"grouped_expert_projections": "0" * 16})
     grouped, project = [], fusion._grouped_projections
@@ -3738,7 +3737,7 @@ def test_nvfp4_t1_bitwise_depth_scales_and_strides(scale_name, dims, variant, dt
                 buf[:, :arr.shape[1] * 2:2, ::2] = arr
                 setattr(proj, f, buf[:, :arr.shape[1] * 2:2, ::2])
     k = dims[0]
-    # Opposite-sign +-48 ends with tiny interior expose block order, and row 0 at K=2048 witnesses FMA contraction.
+    # Opposite-sign +-48 ends with tiny interior values expose block order; row 0 at K=2048 shows FMA contraction.
     mag = mx.where(mx.arange(k) < 256, 48.0, mx.where(mx.arange(k) >= k - 256, -48.0, 0.015625))
     x1 = (mx.random.normal((1, 1, k), key = mx.random.key(1)) * mag).astype(dtype)
     if variant == "fma":
@@ -3763,7 +3762,6 @@ def test_nvfp4_t1_bitwise_depth_scales_and_strides(scale_name, dims, variant, dt
             assert model.sorted_experts(x32, i32) is None
             _identical(model(x32, i32), vlm.SwitchGLU.__call__(model, x32, i32))
         if variant == "strided":
-            # Verify zero-stride broadcast, negative-stride reversed rows, and live in-place weight/scale updates.
             for f in ("weight", "scales"):
                 g = getattr(model.gate_proj, f)
                 setattr(model.gate_proj, f, mx.broadcast_to(g[:, :1, :], g.shape))
@@ -3772,7 +3770,7 @@ def test_nvfp4_t1_bitwise_depth_scales_and_strides(scale_name, dims, variant, dt
             model.gate_proj.weight_scale_2[3] = model.gate_proj.weight_scale_2[3] * 1.5
             assert _count_qmm(monkeypatch, lambda: model(x1, i1), vlm.SwitchGLU.__call__(model, x1, i1)) == 0
         if variant in ("mixed", "strided"):
-            # 4-expert scales bind as constant (<8): mixed splits dual u_const + down, strided splits g_const + down.
+            # Scales bind as constants below 8 experts, which changes the mixed and strided splits.
             m4 = _nvfp4_switch(scale_name, dims = dims, dtype = dtype, specs = specs, experts = 4)
             with fused_moe_gate_up(m4):
                 assert _count_qmm(monkeypatch, lambda: m4(x1, i1), vlm.SwitchGLU.__call__(m4, x1, i1), warm = 3) == 0
@@ -3824,7 +3822,7 @@ def test_nvfp4_t1_guards_and_compile_disabled(monkeypatch):
                 assert _count_qmm(ctx, lambda: model(x1, idx), vlm.SwitchGLU.__call__(model, x1, idx), warm = 3) == 3
             model.freeze().eval()
         assert _count_qmm(monkeypatch, lambda: mx.compile(lambda a, idx: model(a, idx))(x1, i1), want) >= 2
-        # 5D axis-(-2) contract: mean(axis=-2) cancels u only for the 5D shape, not if flattened to 2D.
+        # Keep the 5D shape: mean(axis=-2) cancels u only there, not when flattened to 2D.
         with monkeypatch.context() as ctx:
             ctx.setattr(model, "activation", lambda u, g: (u - u.mean(axis = -2, keepdims = True)) * g)
             _identical(model(x1, i1), vlm.SwitchGLU.__call__(model, x1, i1))
@@ -3837,7 +3835,7 @@ def test_nvfp4_t1_guards_and_compile_disabled(monkeypatch):
     _reset_nvfp4(monkeypatch)
     mx.disable_compile()
     try:
-        with fused_moe_gate_up(model):  # a reopened scope fuses again
+        with fused_moe_gate_up(model):
             assert _count_qmm(monkeypatch, lambda: model(x1, i1), want, warm = 3) == 0
             g_want = mx.grad(lambda a: vlm.SwitchGLU.__call__(model, a, i1).sum())(x1)
             assert _count_qmm(monkeypatch, lambda: mx.grad(lambda a: model(a, i1).sum())(x1), g_want) == 3
@@ -3873,7 +3871,7 @@ def test_nvfp4_t1_first_use_comparator_and_compile_error(monkeypatch):
             assert list(fusion._NVFP4_T1_VERDICTS.values()) == [False, True]
             before = fusion.first_use_work()
             _identical(model(x1, i1), sd)
-            assert fusion.first_use_work() == before  # a rejected kernel is not tried again
+            assert fusion.first_use_work() == before
         _reset_nvfp4(monkeypatch)
         before = fusion.first_use_work()
         ctx.setattr(fusion, "_nvfp4_t1_launch", fake_launch((sg, su)))
@@ -3887,7 +3885,6 @@ def test_nvfp4_t1_first_use_comparator_and_compile_error(monkeypatch):
         with pytest.raises(RuntimeError):
             model(x1, i1)
     _identical(got, sd)
-    # Unbuilt N=144 library under MLX_METAL_RUNTIME_COMPILE=0 must fall back to stock and record False.
     m144 = _nvfp4_switch("weight_scale_2", dims = (384, 144))
     with mx.config.scoped_update(MLX_METAL_RUNTIME_COMPILE = 0), fused_moe_gate_up(m144):
         assert _count_qmm(monkeypatch, lambda: m144(x1, i1), vlm.SwitchGLU.__call__(m144, x1, i1), warm = 3) == 3
@@ -3927,7 +3924,6 @@ def test_inkling_scaled_nvfp4_verify_keeps_grouped_routing(monkeypatch):
     orig_gep = grouped_experts.grouped_expert_projections
     monkeypatch.setattr(fusion, "_grouped_projections", Mock(wraps = fusion._grouped_projections))
     monkeypatch.setattr(mx, "argsort", Mock(wraps = mx.argsort))
-    # The fused verify kernel checks itself against stock's grouped path whether or not the switch is the fused gate+up's.
     keys, stock = [], Mock(wraps = fusion._stock_grouped_projections)
     monkeypatch.setattr(fusion, "_stock_grouped_projections", stock)
     for scope in (contextlib.nullcontext, lambda: fused_moe_gate_up(moe)):
