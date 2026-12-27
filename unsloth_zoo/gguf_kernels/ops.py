@@ -231,6 +231,11 @@ def _warn_fallback(what, err):
         warnings.warn(f"Unsloth: GGUF Triton {what} failed ({type(err).__name__}: {err}); using the torch path.")
 
 
+def _dense_q4_k(ggml_type, dtype, values):
+    # 12 to 24% less time from 2**25 values up (T4, RTX 3090, 4060 Ti, 5060 Ti); 2**23.6 took 27% more on the 4060 Ti.
+    return _DENSE_Q4_K and ggml_type == T.Q4_K and dtype in (torch.float16, torch.bfloat16) and values >= 2**25
+
+
 def _dequant_triton(packed, ggml_type, shape, dtype):
     qk, bs = GGML_BLOCK[ggml_type]
     K = shape[-1]
@@ -244,7 +249,8 @@ def _dequant_triton(packed, ggml_type, shape, dtype):
     BLOCK_R = 16
     grid = (-(-rows // BLOCK_R), -(-(K // qk) // NB))
     args = (packed, out, _table(packed.device), rows, K, ggml_row_bytes(ggml_type, K))
-    constexprs = dict(TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True)
+    constexprs = dict(TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True,
+                      PAIR_Q4_K = _dense_q4_k(ggml_type, out.dtype, rows * K))
     if _GGUF_FAST_LAUNCH:
         # Skips JITFunction's per-call binding.
         index = packed.device.index if packed.device.index is not None else torch.cuda.current_device()
@@ -344,7 +350,7 @@ def _dequant_traced(packed, ggml_type, shape, dtype):
     _tk.dequantize_kernel[grid](
         packed, out, _cuda_table(packed.device.index or 0), rows, K, row_bytes,
         TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True,
-        num_warps = 4, enable_fp_fusion = False,
+        PAIR_Q4_K = _dense_q4_k(ggml_type, dtype, rows * K), num_warps = 4, enable_fp_fusion = False,
     )
     return out
 
@@ -625,6 +631,7 @@ def _env_triton_38(name):
         return False
 
 
+_DENSE_Q4_K = _env_triton_38("UNSLOTH_GGUF_TRITON")
 _PAIR_Q4_K = _env_triton_38("UNSLOTH_GGUF_Q4_K_PAIRS")
 _PAIR_Q5_K = _env_triton_38("UNSLOTH_GGUF_Q5_K_PAIRS")
 _ROW_MAP = _env_triton_38("UNSLOTH_GGUF_ROW_MAP")
