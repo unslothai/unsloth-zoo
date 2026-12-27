@@ -10796,6 +10796,12 @@ def _verify_experts_key(module, mlp, hidden, intermediate, routes, rows):
     return ("affine", up.bits, down.bits, 64, hidden, intermediate, spec)
 
 
+@functools.lru_cache(maxsize = 1)
+def _verify_affine_bindings(base):
+    spec = _moe_switch_specs().get(base)
+    return spec[-1] if spec else None
+
+
 def _verify_experts_accepts(module, mlp, x, top_k):
     if (_SCOPED_MOE_TRACE.get() or os.environ.get("UNSLOTH_MLX_FUSED_VERIFY_EXPERTS") == "0"
             or not mx.metal.is_available() or mx.default_device() != mx.gpu
@@ -10817,6 +10823,10 @@ def _verify_experts_accepts(module, mlp, x, top_k):
               and _verify_experts_nvfp4_proj(module, gate, num_experts, hidden, intermediate)
               and _verify_experts_nvfp4_proj(module, down, num_experts, intermediate, hidden))
     elif mode == "affine":
+        bindings = _verify_affine_bindings(module.SwitchGLU)
+        if (not bindings or not _bindings_intact(bindings)
+                or (type(mlp) is not module.SwitchGLU and _moe_generated_bindings(type(mlp)) is None)):
+            return False
         ok = (getattr(up, "bits", None) == getattr(gate, "bits", None)
               and _verify_experts_affine_proj(module, up, num_experts, hidden, intermediate)
               and _verify_experts_affine_proj(module, gate, num_experts, hidden, intermediate)
