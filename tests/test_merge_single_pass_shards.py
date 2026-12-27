@@ -610,7 +610,6 @@ def test_mxfp4_reads_packed_shard_from_source(tmp_path, monkeypatch, source):
 
 
 def _counted_push(monkeypatch, tmp_path, model, name, quota, temporary = False, failing = None, save_method = "merged_16bit"):
-    """Pushes on a disk that holds `quota` bytes beside the base; returns ({file: digest}, most bytes held at once)."""
     from unsloth_zoo import saving_utils as S
 
     base, sent, held = tmp_path / "base", {}, [0]
@@ -681,7 +680,6 @@ def test_a_push_needs_room_for_one_shard(tmp_path, monkeypatch, source):
     sent, held = _counted_push(monkeypatch, tmp_path, model, name, one_shard, temporary = source == "temporary")
     assert sent == expected
     if source == "temporary":
-        # Moved, not written a second time.
         assert held < sum(sizes) + min(sizes)
     else:
         assert held < one_shard + 50_000
@@ -713,7 +711,6 @@ def test_a_push_that_needs_every_shard_still_asks_for_all(tmp_path, monkeypatch,
 
 
 def _cold_hub(monkeypatch, tmp_path, base):
-    """A Hub of which nothing is cached; returns the names of the shards in the order of their download."""
     import huggingface_hub
     from pathlib import Path
     from types import SimpleNamespace
@@ -761,7 +758,6 @@ def test_the_first_push_downloads_one_shard_at_a_time(tmp_path, monkeypatch, tra
     monkeypatch.chdir(tmp_path)
     base, model = _build(tmp_path, "20KB")
     if trained_head:
-        # A trained tensor that the base does not have is written into a shard before the merge.
         monkeypatch.setattr(S, "_unbacked_trained_tensors", lambda *a, **k: {"extra.weight": torch.arange(4.0)})
     H.run_merge(model, base, str(tmp_path / "expected"), save_dtype = torch.bfloat16)
     expected = {f: d for f, d in _digests(tmp_path / "expected").items() if f.endswith(".safetensors")}
@@ -784,7 +780,7 @@ def test_the_first_push_downloads_one_shard_at_a_time(tmp_path, monkeypatch, tra
     assert sent == expected and sorted(downloads) == sorted(expected) and len(made) == len(expected)
     sizes = [os.path.getsize(os.path.join(base, f)) for f in expected]
     assert trained_head or held < max(sizes) + min(sizes) + 40_000
-    gc.collect()  # the error of the first push still holds its headers in the temporary folder
+    gc.collect()  # the first push's error holds its stand-in folder until collected
     assert not [p for p in tmp_path.rglob("*.safetensors") if p.parent.name != "base"]
 
 
@@ -839,7 +835,6 @@ def test_a_shard_without_its_weights_is_never_uploaded(tmp_path, monkeypatch, fa
     monkeypatch.setattr(S.os, "remove", lambda path, *a, **k: (uploads.append(os.path.basename(path)), real_remove(path, *a, **k))[1])
     with pytest.raises(RuntimeError, match = error):
         _counted_push(monkeypatch, tmp_path, model, name, max(sizes.values()) * 5 // 4)
-    # A shard is removed right after its upload.
     assert [f for f in uploads if f in sizes] == (downloads if fault == "download_fails" else [])
     left = [p.name for p in (tmp_path / "me").rglob("*.safetensors")]
     assert left == {"never_fetched": [sorted(sizes)[0]], "in_the_folder": left, "download_fails": []}[fault]

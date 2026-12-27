@@ -4000,7 +4000,6 @@ def _prepare_shard_merge(*, model, **kwargs):
 
 
 def _hub_shard_headers(repo_id, filenames, sizes, revision, token):
-    """{file: (its size, its safetensors header)}, read from the Hub without the weights."""
     from huggingface_hub import HfApi
     api, headers = HfApi(token = token), {}
     for filename in filenames:
@@ -4013,7 +4012,6 @@ def _hub_shard_headers(repo_id, filenames, sizes, revision, token):
 
 
 def _write_stand_in(directory, filename, size_and_header):
-    """A shard with its real header and no data: a sparse file, which takes no room on the disk."""
     size, header = size_and_header
     length = size - 8 - max(entry["data_offsets"][1] for entry in header.values())
     encoded = json.dumps(header, separators = (",", ":")).encode().ljust(length)
@@ -4088,7 +4086,7 @@ def prepare_saving(
         save_size = min(save_size, min_size_in_bytes)
 
     def too_small(free):
-        # `source_size`: a base that is not on this disk yet is downloaded whole, and can be larger than the model in memory.
+        # A base not on this disk yet is downloaded whole, and can exceed save_size.
         if free >= max(save_size, source_size): return False
         # An upload that removes each shard before it writes the next never holds more than one.
         if keeps_one_shard is not None and element_size <= 2 and free >= min_size_in_bytes and keeps_one_shard(): return False
@@ -6550,10 +6548,8 @@ def merge_and_overwrite_lora(
             and os.path.isdir(save_directory) and os.path.samefile(model_name, save_directory)
         )
 
-        # {shard not downloaded yet: a file with its header and no data}, never in the folder that is uploaded.
         _stand_ins, _stand_in_folder = {}, None
         def _keeps_one_shard():
-            # False when the merge needs more: shards that are split on a T4, restacked, dequantized or resized.
             nonlocal _stand_in_folder
             if not _source_config: return False
             text, vocab_size = _source_config.get("text_config") or _source_config, _config_vocab_size(config)
@@ -6580,7 +6576,7 @@ def merge_and_overwrite_lora(
                 model_name, safetensors_list, _stand_in_folder.name, _get_hf_cache_dir(), token,
                 revision = _hub_revision, defer = lambda _: True, deferred = paths,
             ):
-                # Not downloaded yet. The checks before the merge read headers only, so stand-ins do until then.
+                # Not downloaded yet: the checks before the merge read only headers, so stand-ins suffice.
                 try:
                     headers = _hub_shard_headers(model_name, safetensors_list, _hub_shard_sizes, _hub_revision, token)
                     paths = {f: _write_stand_in(_stand_in_folder.name, f, headers[f]) for f in safetensors_list}
@@ -6961,7 +6957,6 @@ def merge_and_overwrite_lora(
         if not _single_pass_merge or _has_directory_component(filename): return False
         output_path = os.path.join(save_directory, filename)
         return not os.path.islink(output_path) and not os.path.isdir(output_path)
-    # A 16-bit base decoded for this upload alone is moved, not written a second time.
     _moves_base = (
         push_to_hub and low_disk_space_usage and is_local_path and _single_pass_merge
         and getattr(get_model_name, "is_temporary_copy", False) and model_name == get_model_name()
