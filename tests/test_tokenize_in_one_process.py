@@ -113,3 +113,22 @@ def test_other_trainers_maps_and_filters_follow_the_same_rule():
     for run in (lambda d, n: d.map(lambda row: row, num_proc = n), lambda d, n: d.filter(lambda row: True, num_proc = n)):
         assert not _started(lambda: run(few, AUTO))
         assert _started(lambda: run(many, AUTO)) and _started(lambda: run(few, 2))
+
+
+def test_text_keeps_workers_when_the_tokenizer_threads_are_off(monkeypatch):
+    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "false")
+    assert _started(lambda: _prepare("text", 10_500))
+    assert not _started(lambda: _prepare("text", 9_000))
+
+
+@pytest.mark.parametrize("n, env, started", [
+    (4_000, "2", False), (6_000, "2", True), (6_000, None, False), (20_000, None, True),
+])
+def test_responses_only_keeps_the_count_from_the_environment(monkeypatch, n, env, started):
+    if env:
+        monkeypatch.setenv(dataset_num_proc.NUM_PROC_ENV_VAR, env)
+    trainer = types.SimpleNamespace(
+        train_dataset = Dataset.from_dict({"input_ids": [[2, 3, 0]] * n}), eval_dataset = None,
+        args = types.SimpleNamespace(packing = False),
+    )
+    assert _started(lambda: dataset_utils.train_on_responses_only(trainer, "a", "b", tokenizer = _tokenizer())) is started

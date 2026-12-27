@@ -1936,8 +1936,8 @@ def train_on_responses_only(
         if num_proc is None or num_proc == 1: return None
         if not _num_proc_was_auto: return num_proc
         try:
-            # Below 20,000 rows one process has masked them all before workers have started.
-            if len(dataset) < 4 * _MIN_ROWS_FOR_MULTIPROC: return None
+            # Below 20,000 rows one process is done before workers start; UNSLOTH_DATASET_NUM_PROC keeps its own minimum.
+            if len(dataset) < _MIN_ROWS_FOR_MULTIPROC * (4 if getattr(num_proc, "automatic", False) else 1): return None
         except TypeError:
             return None
         return num_proc
@@ -3706,6 +3706,15 @@ def _tokenizer_threads(num_proc):
         os.environ["TOKENIZERS_PARALLELISM"] = "False"
 
 
+def _tokenizer_has_threads():
+    """False when the user turned them off, or in a forked process."""
+    import os
+
+    with _tokenizer_threads(None):
+        value = os.environ.get("TOKENIZERS_PARALLELISM")
+    return value is None or value.lower() not in ("", "off", "false", "f", "no", "n", "0")
+
+
 def _map_to_disk_kwargs(dataset):
     """map() kwargs to memory-map an in-memory dataset's result from a temp file; by default only for large data."""
     global _MAP_TO_DISK_DIR
@@ -4131,14 +4140,14 @@ def sft_prepare_dataset(
             )
         else:
             map_kwargs["batch_size"] = _iterable_batch_size(dataset)
-        from unsloth_zoo.dataset_utils import _map_to_disk_kwargs, _tokenizer_threads
+        from unsloth_zoo.dataset_utils import _map_to_disk_kwargs, _tokenizer_has_threads, _tokenizer_threads
         _tokenize_map_kwargs = {**map_kwargs, **_map_to_disk_kwargs(dataset)}
         if getattr(tokenizer, "is_fast", False) and not isinstance(dataset, IterableDataset):
             from unsloth_zoo.dataset_num_proc import workers_that_pay
-            # Its own threads fill every core. Workers help only with much Python: chat templates and formatting_func.
-            _python_rows = do_messages or do_prompt_completion or do_formatting_func
+            # Its own threads fill every core, so workers help only without them or with much Python per row.
+            _workers_help = do_messages or do_prompt_completion or do_formatting_func or not _tokenizer_has_threads()
             _tokenize_map_kwargs["num_proc"] = workers_that_pay(
-                map_kwargs["num_proc"], dataset, 10_001 if _python_rows else float("inf"),
+                map_kwargs["num_proc"], dataset, 10_001 if _workers_help else float("inf"),
             )
 
         if do_messages or do_prompt_completion:
