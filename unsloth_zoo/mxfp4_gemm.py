@@ -561,7 +561,10 @@ def _pick_dense_config(M, N, K, transpose_b, big_tiles = True):
         return (16, 32, 256, 4, 3, False) if N <= 4096 else (16, 64, 256, 4, 3, False)
     if M <= 32:
         return (32, 32, 128, 4, 4, False) if N <= 4096 else (32, 64, 256, 4, 3, False)
-    return (64, 32, 256, 4, 3, False) if N <= 4096 else (64, 64, 128, 4, 4, False)
+    if N <= 4096:
+        # Radeon cards have 64 KB of shared memory per work group, the wide tile needs 80.
+        return (64, 32, 128 if is_rocm_torch(torch) else 256, 4, 3, False)
+    return (64, 64, 128, 4, 4, False)
 
 
 _BIG_TILES = {}
@@ -1101,6 +1104,8 @@ def _available(device, dtype, tiles):
     if name in (None, "cuda") and torch.cuda.is_available():
         device = torch.device("cuda", torch.cuda.current_device())
         name = str(device)
+    if name is not None and is_rocm_torch(torch) and not rocm_tiles_on(torch.device(name).index or 0):
+        return False  # other Radeon cards are not measured
     key = (name, dtype)
     if tiles and mode != "1":
         # Below sm_80 (T4) the tile kernel loses to dequantize + cuBLAS; the grouped GEMV does not.

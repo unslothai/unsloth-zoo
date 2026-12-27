@@ -154,3 +154,22 @@ def test_columns_first_turns_the_grid_unless_it_is_too_long():
     assert MX._ordered((100, 7), True) == ((7, 100), {"N_FIRST": True})
     assert MX._ordered((100, 7), False) == ((100, 7), {})
     assert MX._ordered((1 << 16, 7), True) == ((1 << 16, 7), {})
+
+
+@pytest.mark.parametrize("arch,rocm,on", [("gfx1201", True, True), ("gfx1151", True, False), ("", False, True)])
+def test_mxfp4_kernels_only_on_measured_radeon_cards(card, monkeypatch, arch, rocm, on):
+    card(arch, rocm)
+    monkeypatch.setattr(MX, "_AVAILABLE_DTYPE", {})
+    monkeypatch.setattr(MX, "_TRACE_AVAILABLE", {})
+    monkeypatch.setattr(MX, "_probe_context_ok", lambda device: True)
+    monkeypatch.setattr(MX, "mxfp4_grouped_mm_available", lambda device = None: True)
+    monkeypatch.setattr(MX, "_probe_dense", lambda device, dtype: True)
+    assert MX.mxfp4_gemm_available(GPU) is on
+    assert MX.mxfp4_grouped_gemv_available(GPU) is on
+
+
+def test_single_mxfp4_tile_fits_the_shared_memory_of_a_radeon(card):
+    card("gfx1201")
+    assert MX._pick_dense_config(37, 160, 96, False, False)[:3] == (64, 32, 128)
+    card("", rocm = False)
+    assert MX._pick_dense_config(37, 160, 96, False, False)[:3] == (64, 32, 256)
