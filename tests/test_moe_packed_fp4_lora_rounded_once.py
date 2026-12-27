@@ -484,7 +484,8 @@ def test_radeon_adds_the_lora_afterwards_where_the_kernel_was_slower(monkeypatch
     monkeypatch.setattr(ops, "is_rocm_torch", lambda *a: True)
     assert not ops._rocm_adds_after(gpu, T.Q4_K, 500, True) and not ops._rocm_adds_after(gpu, T.Q4_K, 500, False)
     assert not ops._rocm_adds_after(gpu, T.MXFP4, 40, True) and ops._rocm_adds_after(gpu, T.MXFP4, 40, False)
-    assert not ops._rocm_adds_after(gpu, T.Q6_K, 64, True) and ops._rocm_adds_after(gpu, T.Q6_K, 65, True)
+    assert not ops._rocm_adds_after(gpu, T.Q6_K, 32, True) and ops._rocm_adds_after(gpu, T.Q6_K, 33, True)
+    assert ops._rocm_adds_after(gpu, T.Q2_K, 8, True)  # not in the list
     assert not ops._rocm_adds_after(cpu, T.MXFP4, 40, False)
     monkeypatch.setattr(ops, "is_rocm_torch", lambda *a: False)
     assert not ops._rocm_adds_after(gpu, T.MXFP4, 40, False)
