@@ -3130,6 +3130,24 @@ def _trim_sequence_aligned_vlm_kwargs(extra_kwargs, seq_len):
     return extra_kwargs
 
 
+def _one_column_per_id(model, batch_dict, states):
+    """FastVLM's embedder turns an image's one id into all its patches: keep each id's last column, which predicts the next."""
+    ids, pixels = batch_dict["input_ids"], batch_dict.get("pixel_values")
+    config = getattr(model, "config", None)
+    if pixels is None or _mlx_vlm_canonical_model_type(_config_get(config, "model_type")) != "fastvlm":
+        return states
+    patch = _config_get(_config_get(config, "vision_config"), "patch_size")
+    patches = -(-pixels.shape[-2] // patch) * -(-pixels.shape[-1] // patch)
+    widths = mx.where(ids == _config_get(config, "image_token_index"), patches, 1)
+    if batch_dict.get("attention_mask") is not None:
+        widths = widths * batch_dict["attention_mask"].astype(widths.dtype)
+    columns = mx.cumsum(widths, axis=1) - 1
+    if _config_get(config, "tokenizer_padding_side") == "left":
+        columns = columns + states.shape[1] - widths.sum(axis=1, keepdims=True)
+    columns = mx.clip(columns, 0, states.shape[1] - 1)
+    return mx.take_along_axis(states, columns[..., None], axis=1)
+
+
 def _vlm_forward_logits(model, batch_dict):
     input_ids = batch_dict["input_ids"]
     pixel_values = batch_dict.get("pixel_values")
@@ -3181,7 +3199,7 @@ def _vlm_forward_logits(model, batch_dict):
         )
     else:
         output = model(inputs, pixel_values=pixel_values, **fwd_kwargs)
-    return _model_logits(output)
+    return _one_column_per_id(model, batch_dict, _model_logits(output))
 
 
 def make_vlm_baseline_loss_fn(model=None, assistant_token_id=0,
@@ -3471,12 +3489,12 @@ def _vlm_hidden_states(model, batch_dict, cache=None):
     if mirrors_model_call and "has_image_tokens" in backbone_params:
         backbone_kwargs["has_image_tokens"] = pixel_values is not None
 
-    return _forward_text_hidden_states(
+    return _one_column_per_id(model, batch_dict, _forward_text_hidden_states(
         model,
         inputs,
         inputs_embeds=merged_embeds,
         **backbone_kwargs,
-    )
+    ))
 
 
 def _qwen35_image_features(model, pixels, inputs):
@@ -7112,7 +7130,8 @@ def _resize_vlm_images(images, image_size):
                 image = resolve_file_uri_to_path(image)
             if isinstance(image, bytes):
                 image = BytesIO(image)
-            image = Image.open(image)
+            from unsloth_zoo.image_orientation import turn_upright
+            image = turn_upright(Image.open(image))
         if isinstance(image, Image.Image):
             image = image.convert("RGB")
             if _is_vlm_no_resize_image_size(image_size):
