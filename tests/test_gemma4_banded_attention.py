@@ -1,5 +1,4 @@
-"""Checks _banded_sdpa_core matches full SDPA on CPU, incl. GQA; the gemma4_flash_sliding router
-falls back to it without flash-attn; UNSLOTH_BANDED_SDPA=1 forces it even with flash-attn."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 import pytest
 import torch
@@ -32,9 +31,9 @@ def _reference(q, k, v, w, scale):
 
 
 @pytest.mark.parametrize("S,w,H,Hkv,d", [
-    (256, 64, 4, 4, 32),     # no GQA, S divisible by w
+    (256, 64, 4, 4, 32),
     (300, 64, 8, 2, 32),     # GQA 4, ragged tail block
-    (513, 128, 4, 1, 16),    # MQA, S = 4w + 1
+    (513, 128, 4, 1, 16),
 ])
 def test_matches_full_sdpa_fp32(S, w, H, Hkv, d):
     torch.manual_seed(0)
@@ -48,7 +47,6 @@ def test_matches_full_sdpa_fp32(S, w, H, Hkv, d):
 
 
 def test_batch_general_matches_full_sdpa_fp32():
-    # The banded core is batch-general (the router drops the batch == 1 gate).
     torch.manual_seed(2)
     B, S, w, H, Hkv, d = 3, 300, 64, 8, 2, 32
     q = torch.randn(B, H, S, d)
@@ -80,16 +78,15 @@ def test_gradients_match_fp32():
 
 
 def test_mask_is_plain_band_defers_while_compiling(monkeypatch):
-    # Under torch.compile the .item() verdict is untraceable, so the probe defers.
+    # torch.compile cannot trace .item(), so the probe defers.
     S, w = 128, 32
     band = _band_mask_full(S, w)[None, None].clone()
-    assert _mask_is_plain_band(band.clone(), S, w)          # eager: a real band is accepted
+    assert _mask_is_plain_band(band.clone(), S, w)
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    assert _mask_is_plain_band(band.clone(), S, w) is False  # compiling: always defers
+    assert _mask_is_plain_band(band.clone(), S, w) is False
 
 
 def test_block_mask_cache_is_bounded(monkeypatch):
-    # Many distinct (w, nb) keys: the FIFO bound caps _MASK_CACHE at 8.
     monkeypatch.setattr(gba, "_MASK_CACHE", {})
     w = 8
     for nb in range(1, 40):
@@ -102,7 +99,6 @@ def test_block_mask_block0_masks_phantom_prev():
     w, nb = 8, 3
     m = _block_mask(w, nb, torch.device("cpu"))
     assert m.shape == (nb, 1, w, 2 * w)
-    # Block 0 must not attend the (padded) previous block.
     assert not m[0, 0, :, :w].any()
     assert torch.equal(m[1], m[2])
 
@@ -118,36 +114,35 @@ def test_mask_is_plain_band_detection():
 
 
 def test_mask_is_plain_band_rejects_non_probe_violation():
-    # A band broken at an interior row (a packed-sequence boundary) must be rejected; the verifier checks every row, not a sampled subset.
+    # The verifier must check every row, not a sampled subset.
     S, w = 128, 32
     packed = _band_mask_full(S, w)[None, None].clone()
-    packed[..., 50, 40] = False    # drop an in-band key at a non-probe row
+    packed[..., 50, 40] = False
     assert not _mask_is_plain_band(packed, S, w)
 
 
 def test_mask_is_plain_band_rejects_per_head_mask():
-    # A head dim > 1 cannot be honoured by one block mask shared across heads.
+    # One block mask is shared across heads.
     S, w = 128, 32
     band = _band_mask_full(S, w)
-    per_head = band[None, None].expand(1, 4, S, S).clone()   # (1, 4, S, S)
+    per_head = band[None, None].expand(1, 4, S, S).clone()
     assert not _mask_is_plain_band(per_head, S, w)
-    assert _mask_is_plain_band(band[None, None], S, w)       # (1, 1, S, S) still ok
+    assert _mask_is_plain_band(band[None, None], S, w)
 
 
 def test_mask_is_plain_band_rejects_per_batch_padding():
-    # Every batch element is validated, so the fast path never runs on a padded one.
     S, w = 128, 32
-    band = _band_mask_full(S, w)                              # (S, S)
+    band = _band_mask_full(S, w)
     batched = band[None, None].expand(1, 1, S, S).clone()
-    batched = batched.expand(3, 1, S, S).clone()             # (3, 1, S, S), all bands
-    assert _mask_is_plain_band(batched.clone(), S, w)        # every element a band -> ok
+    batched = batched.expand(3, 1, S, S).clone()
+    assert _mask_is_plain_band(batched.clone(), S, w)
     padded = batched.clone()
-    padded[2, 0, :, 0] = False                               # break the band only in element 2
+    padded[2, 0, :, 0] = False
     assert not _mask_is_plain_band(padded, S, w)
 
 
 def test_mask_is_plain_band_rejects_inband_bias():
-    # A finite in-band bias must be rejected: the boolean block mask would drop it.
+    # The boolean block mask would drop a finite in-band bias.
     S, w = 128, 32
     band = _band_mask_full(S, w)
     biased = torch.where(band, -5.0, float("-inf")).to(torch.float32)[None, None]
@@ -172,22 +167,21 @@ def test_mask_is_plain_band_chunked_equals_single_block():
 
 
 def test_mask_is_plain_band_survives_id_reuse():
-    # A recycled object id must not produce a stale cached verdict for packed masks.
+    # A recycled object id must not give a packed mask a stale cached verdict.
     S, w = 128, 32
     template = _band_mask_full(S, w)[None, None].clone()
-    template[..., 50, 40] = False    # packed-style violation on a non-probe row
+    template[..., 50, 40] = False
     valid = _band_mask_full(S, w)[None, None]
-    assert _mask_is_plain_band(valid, S, w)    # caches a True verdict on this object
+    assert _mask_is_plain_band(valid, S, w)
     del valid                                  # frees its id for reuse
     for _ in range(5000):
-        packed = template.clone()              # a distinct object, may land on the freed id
+        packed = template.clone()
         assert not _mask_is_plain_band(packed, S, w)
         del packed
 
 
 @pytest.mark.parametrize("dtype", [torch.bool, torch.float32])
 def test_mask_is_plain_band_rechecks_after_inplace_edit(dtype):
-    # A cached True verdict must not survive an in-place edit (directly or via a view).
     S, w = 128, 32
     band = _band_mask_full(S, w)
     mask = (band if dtype == torch.bool else torch.where(band, 0.0, float("-inf")))[None, None].clone()
@@ -198,7 +192,7 @@ def test_mask_is_plain_band_rechecks_after_inplace_edit(dtype):
     mask.copy_(band[None, None].to(dtype) if dtype == torch.bool
                else torch.where(band, 0.0, float("-inf"))[None, None])
     assert _mask_is_plain_band(mask, S, w)
-    mask[0, 0][100, 90] = blocked                            # edit through a view
+    mask[0, 0][100, 90] = blocked
     assert not _mask_is_plain_band(mask, S, w)
 
 
@@ -222,7 +216,7 @@ def test_mask_is_plain_band_inference_tensor_cached_per_window(monkeypatch):
 
 
 class Gemma4SlidingFake:
-    """Stand-in with the attributes the router gates on (is_sliding, class name starting with Gemma4, head_dim <= 256); no real model needed."""
+    """The router gates on is_sliding, a class name starting with Gemma4, and head_dim <= 256."""
     is_sliding = True
     is_causal = True
     training = False
@@ -234,7 +228,6 @@ class Gemma4SlidingFake:
 
 @pytest.mark.parametrize("with_mask", [False, True])
 def test_router_falls_back_to_banded_without_flash(monkeypatch, with_mask):
-    # Without flash-attn, a sliding Gemma-4 plain band must route through _banded_sdpa_core, never the wrapped SDPA; runs on CPU regardless of flash-attn.
     from unsloth_zoo.temporary_patches import gemma4_flash_sliding as gf
 
     monkeypatch.setattr(gf, "_HAS_FA2", False)
@@ -242,7 +235,7 @@ def test_router_falls_back_to_banded_without_flash(monkeypatch, with_mask):
     monkeypatch.setenv("UNSLOTH_GEMMA4_FLASH_SLIDING", "1")
     gf._enabled.cache_clear()  # _enabled is lru_cache(1); re-read the toggled env
     monkeypatch.delenv("UNSLOTH_BANDED_SDPA", raising=False)
-    gf._force_banded.cache_clear()  # _force_banded is lru_cache(1); re-read the toggled env
+    gf._force_banded.cache_clear()
 
     S, w, H, Hkv, d = 300, 64, 8, 2, 32
     torch.manual_seed(0)
@@ -278,7 +271,6 @@ def test_router_falls_back_to_banded_without_flash(monkeypatch, with_mask):
 
 
 def test_router_force_banded_env_skips_flash(monkeypatch):
-    # UNSLOTH_BANDED_SDPA=1 forces the banded kernel even when flash-attn imports.
     from unsloth_zoo.temporary_patches import gemma4_flash_sliding as gf
 
     def _flash_should_not_run(*a, **kw):
@@ -287,9 +279,9 @@ def test_router_force_banded_env_skips_flash(monkeypatch):
     monkeypatch.setattr(gf, "_HAS_FA2", True)
     monkeypatch.setattr(gf, "_flash_attn_func", _flash_should_not_run)
     monkeypatch.setenv("UNSLOTH_GEMMA4_FLASH_SLIDING", "1")
-    gf._enabled.cache_clear()  # _enabled is lru_cache(1); re-read the toggled env
+    gf._enabled.cache_clear()
     monkeypatch.setenv("UNSLOTH_BANDED_SDPA", "1")
-    gf._force_banded.cache_clear()  # _force_banded is lru_cache(1); re-read the toggled env
+    gf._force_banded.cache_clear()
 
     S, w, H, Hkv, d = 256, 64, 4, 4, 32
     torch.manual_seed(3)
@@ -317,13 +309,12 @@ def test_router_force_banded_env_skips_flash(monkeypatch):
 
 
 def test_router_kill_switch_defers_to_sdpa(monkeypatch):
-    # UNSLOTH_GEMMA4_FLASH_SLIDING=0 disables both kernels: no FA2, no banded.
     from unsloth_zoo.temporary_patches import gemma4_flash_sliding as gf
 
     monkeypatch.setattr(gf, "_HAS_FA2", False)
     monkeypatch.setattr(gf, "_flash_attn_func", None)
     monkeypatch.setenv("UNSLOTH_GEMMA4_FLASH_SLIDING", "0")
-    gf._enabled.cache_clear()  # _enabled is lru_cache(1); re-read the toggled env
+    gf._enabled.cache_clear()
 
     S, w, H, d = 256, 64, 4, 32
     torch.manual_seed(4)

@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Mega-cache saves twice in one process against torch's real CacheArtifactManager (CPU only, no compile)."""
-
 import importlib.util
 import json
 from pathlib import Path
@@ -9,7 +7,7 @@ from pathlib import Path
 import pytest
 
 _cache = pytest.importorskip("torch.compiler._cache")
-# Registers the "autotune" artifact type; a fresh process on torch 2.15 has not imported it yet.
+# Registers the "autotune" artifact type, not yet imported in a fresh process on torch 2.15.
 pytest.importorskip("torch._inductor.runtime.autotune_cache")
 Manager = _cache.CacheArtifactManager
 
@@ -85,7 +83,6 @@ def test_an_artifact_recorded_by_a_compiling_thread_mid_save_is_not_lost(cache, 
 
     monkeypatch.setattr(module, "_requeue_every_recorded_artifact", requeue_while_another_thread_compiles)
     assert module.megacache_save()
-    # The save released the lock; let the compiling thread record "b" before the next save takes it again.
     for worker in workers:
         worker.join(timeout = 30)
         assert not worker.is_alive()

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The up-front CPU Inductor probe skips only on a missing C++ compiler."""
 
 import json
 import os
@@ -40,7 +25,7 @@ def test_a_missing_compiler_skips(chain, monkeypatch):
 
 
 @pytest.mark.parametrize("result", [
-    (0, ""),  # compiles
+    (0, ""),
     (3, _report(("ImportError", "cannot import name 'InvalidCxxCompiler'"))),  # names it, is not it
     (3, _report(("AssertionError", "InvalidCxxCompiler was expected"))),
     (3, _report(("RuntimeError", "Compiler: cl is not found. Retrying"))),
@@ -49,11 +34,11 @@ def test_a_missing_compiler_skips(chain, monkeypatch):
     (3, "PROBE not json"),
     (3, "PROBE null"),
     (3, "PROBE 7"),
-    (3, "PROBE " + json.dumps([["InvalidCxxCompiler", ""]])),  # not the report shape
+    (3, "PROBE " + json.dumps([["InvalidCxxCompiler", ""]])),
     (3, "PROBE " + json.dumps({"stage": "compiler", "chain": None})),
     (3, "PROBE " + json.dumps({"stage": "compiler", "chain": [None, 3, ["InvalidCxxCompiler"], [1, 2]]})),
     (3, "PROBE " + json.dumps({"stage": "compiler", "chain": [["InvalidCxxCompiler", None]]})),
-    (None, ""),  # timed out
+    (None, ""),
 ])
 def test_any_other_probe_result_runs_the_check(result, monkeypatch):
     monkeypatch.setattr(skip, "_probe", lambda env: result)
@@ -115,7 +100,7 @@ def test_a_real_probe_with_a_bogus_compiler_skips():
 
 
 def test_inherited_compile_disable_settings_cannot_hide_a_missing_compiler():
-    missing, stdout = _classified(_bogus_compiler_env())  # precondition: the bogus compiler is seen as missing
+    missing, stdout = _classified(_bogus_compiler_env())
     assert missing, stdout[-2000:]
     env = _bogus_compiler_env(TORCHDYNAMO_SUPPRESS_ERRORS = "1", TORCH_COMPILE_DISABLE = "1", TORCHDYNAMO_DISABLE = "1")
     returncode, stdout = skip._probe(env)

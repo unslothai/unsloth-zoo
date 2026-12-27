@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Dropping mask_out_tokens on any route fails silently (unslothai/unsloth issue 6695)."""
 
@@ -40,12 +27,10 @@ ROW_RESPONSE = slice(4, 9)
 
 
 class StubEncoding(dict):
-    """Tokenizer output: a mapping with attribute access."""
     __getattr__ = dict.__getitem__
 
 
 class StubTokenizer:
-    """Markers are single ids wherever they appear; other text is per-character ordinals."""
 
     def __call__(self, text, add_special_tokens = False, **kwargs):
         if isinstance(text, (list, tuple)):
@@ -77,7 +62,6 @@ def _masker(**kwargs):
 
 
 def _expected(row, masked_positions = ()):
-    """Response-only labels for ``row`` with ``masked_positions`` at -100."""
     labels = [-100] * len(row)
     labels[ROW_RESPONSE] = row[ROW_RESPONSE]
     for position in masked_positions:
@@ -94,7 +78,6 @@ def test_the_closer_inside_a_kept_response_is_masked():
 
 
 def test_without_the_argument_the_closer_is_trained():
-    """Control: the same row with the argument left out trains the closer."""
     labels = _masker()({"input_ids": [list(ROW)]})["labels"][0]
 
     assert labels[ROW_THINK_POS] == THINK_ID
@@ -109,7 +92,6 @@ def test_a_bare_string_means_a_list_of_one():
 
 
 def test_every_occurrence_is_masked_across_turns():
-    """A closer in each assistant turn, and one in the user turn (already -100)."""
     row = [USER_ID, 10, THINK_ID, ASSISTANT_ID, THINK_ID, 20, THINK_ID,
            USER_ID, 11, ASSISTANT_ID, 21, THINK_ID]
 
@@ -120,7 +102,6 @@ def test_every_occurrence_is_masked_across_turns():
 
 
 def test_a_multi_token_sequence_matches_whole_sequences_only():
-    """``"ab"`` tokenizes to ``[97, 98]``; a partial match is left alone."""
     a, b, c = ord("a"), ord("b"), ord("c")
     row = [USER_ID, 10, ASSISTANT_ID, a, b, a, b, a, c, 20]
 
@@ -130,7 +111,6 @@ def test_a_multi_token_sequence_matches_whole_sequences_only():
 
 
 def test_datasets_map_batched_is_the_text_sft_route():
-    """Plain lists in, plain lists out."""
     dataset = Dataset.from_dict({"input_ids": [list(ROW), list(ROW)]})
 
     mapped = dataset.map(_masker(mask_out_tokens = [THINK_CLOSE]), batched = True)
@@ -143,7 +123,6 @@ def test_datasets_map_batched_is_the_text_sft_route():
 
 
 def test_tensor_batches_keep_their_type_and_their_existing_masks():
-    """A collator batch of padded tensors with pads already -100: the closer is matched on input_ids and masked in labels; kept positions come from labels."""
     row_a = ROW + [PAD_ID, PAD_ID]
     row_b = [USER_ID, 12, ASSISTANT_ID, 30, THINK_ID, 31, 32, PAD_ID, PAD_ID, PAD_ID, PAD_ID]
     sentinel_a = [900 + i if t != PAD_ID else -100 for i, t in enumerate(row_a)]
@@ -163,7 +142,6 @@ def test_tensor_batches_keep_their_type_and_their_existing_masks():
 
 
 def test_tensor_batches_without_the_argument_are_unchanged():
-    """Control for the tensor path."""
     batch = {"input_ids": torch.tensor([ROW]), "labels": torch.tensor([ROW])}
 
     out = _masker()(batch)["labels"]
@@ -175,7 +153,6 @@ def test_tensor_batches_without_the_argument_are_unchanged():
 
 
 class StubProcessor:
-    """An image half plus the text tokenizer under ``.tokenizer``."""
     def __init__(self):
         self.image_processor = object()
         self.tokenizer = StubTokenizer()
@@ -199,7 +176,6 @@ class StubTrainer:
 
 
 def _collated_batch():
-    """Right-padded batch as the vision collator builds it before masking."""
     row_a = [USER_ID, IMAGE_ID, IMAGE_ID, 10, ASSISTANT_ID, 20, THINK_ID, 21, PAD_ID]
     row_b = [USER_ID, IMAGE_ID, 11, ASSISTANT_ID, THINK_ID, 30, 31, 32, 33]
     labels_a = [t if t not in (PAD_ID, IMAGE_ID) else -100 for t in row_a]
@@ -221,7 +197,6 @@ def test_the_vision_collator_gets_a_masker_that_masks_the_closer():
     assert out is trainer
     assert callable(collator.train_on_responses_only), "the collator was not configured"
 
-    # the call __call__ makes on every batch
     labels = collator.train_on_responses_only(_collated_batch())["labels"]
 
     assert type(labels) is torch.Tensor
@@ -230,7 +205,6 @@ def test_the_vision_collator_gets_a_masker_that_masks_the_closer():
 
 
 def test_the_vision_collator_without_the_argument_trains_the_closer():
-    """Control for the vision-collator path."""
     collator = UnslothVisionDataCollator(StubProcessor())
 
     train_on_responses_only(StubTrainer(collator), INSTRUCTION_PART, RESPONSE_PART)
@@ -243,7 +217,7 @@ def test_the_vision_collator_without_the_argument_trains_the_closer():
 
 
 def test_the_mlx_delegation_forwards_the_argument(monkeypatch):
-    """The MLXTrainer branch forwards keyword by keyword and a missing keyword is accepted silently; unsloth_zoo.mlx.trainer is faked so MLX is not needed."""
+    """A missing forwarded keyword is accepted silently."""
     calls = []
 
     class MLXTrainer:
@@ -273,7 +247,6 @@ def test_the_mlx_delegation_forwards_the_argument(monkeypatch):
 
 
 def test_the_precompute_against_a_real_fast_tokenizer():
-    """A real PreTrainedTokenizerFast built in memory: word-level vocab with the markers and </think> as added special tokens; no weights, no network."""
     from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
 
@@ -317,7 +290,7 @@ def test_the_precompute_against_a_real_fast_tokenizer():
 
 
 def test_a_separate_space_token_before_the_closer_stays_trained():
-    """Qwen3 and SmolLM3 encode ' </think>' as [space, </think>]; only the closer is masked, the space before it stays trained."""
+    """Qwen3 and SmolLM3 encode ' </think>' as [space, </think>]; the space stays trained."""
     space = ord(" ")
     row = [USER_ID, 10, ASSISTANT_ID, 20, space, THINK_ID, 21]
 
@@ -390,7 +363,6 @@ def test_overlapping_occurrences_are_all_masked():
 
 
 def test_a_collator_that_already_masks_refuses_mask_out_tokens():
-    """Its masker was built without the argument; ignoring it silently would train the closer."""
     collator = UnslothVisionDataCollator(StubProcessor())
     collator.train_on_responses_only = lambda batch: batch
     trainer = StubTrainer(collator)
@@ -405,7 +377,6 @@ def test_a_collator_that_already_masks_refuses_mask_out_tokens():
     ["a", "ab", "aba", "bc", "c", "d", THINK_CLOSE],  # 5 first ids: one set-membership pass
 ])
 def test_matches_a_brute_force_scan_on_random_rows(strings):
-    """Shared first ids, overlaps and truncated tails, against a naive per-position scan."""
     import random
     rng = random.Random(3407)
     a, b, c, d = ord("a"), ord("b"), ord("c"), ord("d")

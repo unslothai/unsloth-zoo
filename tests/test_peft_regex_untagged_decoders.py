@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Decoders with no language / text tag (CSM's backbone_model / depth_decoder) still get LoRA targets PEFT accepts."""
 import re
 
 import torch.nn as nn
@@ -50,7 +36,6 @@ class _Stack(nn.Module):
 
 
 class _CsmLike(nn.Module):
-    """CsmForConditionalGeneration's layout: backbone_model.layers.N and depth_decoder.model.layers.N."""
     def __init__(self, dim = 8):
         super().__init__()
         self.backbone_model = _Stack(dim)

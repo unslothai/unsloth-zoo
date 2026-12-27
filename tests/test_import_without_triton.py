@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""AMD Windows wheels ship no Triton, so the modules Unsloth imports must load without it and the fused losses must fall back to their torch path."""
+"""AMD Windows wheels ship no Triton."""
 
 import os
 import subprocess
@@ -23,7 +10,6 @@ import textwrap
 
 import pytest
 
-# Triton made unfindable for the child, as on a host where the package is not installed.
 _NO_TRITON = textwrap.dedent('''
     import importlib.machinery, sys
     _find = importlib.machinery.PathFinder.find_spec.__func__
@@ -68,7 +54,7 @@ def test_zoo_imports_and_fused_losses_run_without_triton():
     if getattr(unsloth_zoo, "DEVICE_TYPE", None) == "mlx":
         pytest.skip("Apple Silicon / MLX stubs Triton for every importer by design")
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", UNSLOTH_IS_PRESENT = "1")
-    # That variable also installs the global stub (download-only child), which this test must not see.
+    # UNSLOTH_ZOO_DISABLE_GPU_INIT also installs the global Triton stub.
     env.pop("UNSLOTH_ZOO_DISABLE_GPU_INIT", None)
     out = subprocess.run([sys.executable, "-c", _NO_TRITON + _CHECK], env = env, capture_output = True,
                          text = True, timeout = 600)

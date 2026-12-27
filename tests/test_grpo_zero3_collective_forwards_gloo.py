@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""grpo_forwards_are_collective must detect ZeRO-3, else uneven-length ranks hang all-gathers."""
 
 from __future__ import annotations
 
@@ -51,16 +36,16 @@ def _worker(rank, port, out, ready):
     import torch.distributed as dist
 
     try:
-        # Imports before rendezvous: a slow import on one rank must not eat the first collective's timeout.
+        # Import before rendezvous, or a slow import eats the collective's timeout.
         import transformers.integrations.deepspeed as hf_deepspeed
         from unsloth_zoo.rl_replacements import grpo_agree_mini_batch, grpo_forwards_are_collective
 
         ready.wait()
-        # USE_LIBUV=0: some Windows torch builds default the TCPStore to libuv without shipping it.
+        # USE_LIBUV=0: some Windows torch builds default to libuv without shipping it.
         os.environ.update(MASTER_ADDR = "127.0.0.1", MASTER_PORT = str(port), USE_LIBUV = "0")
         dist.init_process_group("gloo", rank = rank, world_size = 2, timeout = datetime.timedelta(seconds = 60))
 
-        model = torch.nn.Sequential(torch.nn.Linear(2, 2))  # no FSDP2 markers: ZeRO-3 partitions in place
+        model = torch.nn.Sequential(torch.nn.Linear(2, 2))
         # Asked once before DeepSpeed is live: the answer must not stick.
         before = grpo_forwards_are_collective(model)
         zero2 = _ZeroConfig(stage = 2)
@@ -69,7 +54,6 @@ def _worker(rank, port, out, ready):
         config = _ZeroConfig()
         hf_deepspeed._hf_deepspeed_config_weak_ref = weakref.ref(config)
 
-        # Split sized from each rank's sequence length, agreed only if forwards are collective.
         B = 1 if rank == 0 else 2
         collective = grpo_forwards_are_collective(model)
         if collective:
@@ -79,7 +63,6 @@ def _worker(rank, port, out, ready):
         hf_deepspeed._hf_deepspeed_config_weak_ref = None
         after = grpo_forwards_are_collective(model)
 
-        # A partitioned model stays collective with the global config gone (or naming another stage).
         sys.modules.setdefault(_PARTITION_MODULE, ModuleType(_PARTITION_MODULE))
         next(model.parameters()).ds_id = 0
         hf_deepspeed._hf_deepspeed_config_weak_ref = weakref.ref(zero2)
@@ -144,7 +127,7 @@ def test_partitioned_model_is_collective_without_live_zero3_config(monkeypatch):
     monkeypatch.setitem(sys.modules, _PARTITION_MODULE, ModuleType(_PARTITION_MODULE))
     model = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2))
     assert not grpo_forwards_are_collective(model)
-    for index, parameter in enumerate(model.parameters()):  # partitioned after the first (negative) call
+    for index, parameter in enumerate(model.parameters()):
         parameter.ds_id = index
     assert grpo_forwards_are_collective(model)
     zero2 = _ZeroConfig(stage = 2)

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 import sys, os, warnings, inspect
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -38,7 +39,6 @@ def _fake_get_state_dict(prefix, kk, state_dict, module, slice_weights=True):
 
 
 def test_extract_gdn_layers_handles_plain_column_parallel_linear():
-    # Pre-fix: vllm ColumnParallelLinear has no `output_sizes` -> AttributeError.
     from unsloth_zoo.empty_model import extract_gdn_layers
     gdn = _FakeGDN()
     state_dict, quant_state_dict = {}, {}
@@ -58,7 +58,6 @@ def test_extract_gdn_layers_handles_plain_column_parallel_linear():
 
 
 def test_extract_gdn_layers_splits_in_proj_ba_without_indexerror():
-    # Pre-fix: get_state_dict(kk=1, in_proj_ba) -> IndexError (no output_sizes).
     from unsloth_zoo.empty_model import extract_gdn_layers
     gdn = _FakeGDN()
     state_dict, quant_state_dict = {}, {}
@@ -88,12 +87,10 @@ def test_extract_gdn_layers_raises_when_offsets_underivable():
 
 
 def test_extract_gdn_layers_has_bnb_quant_state_preservation():
-    # Merged in_proj_qkvz stored raw weight slices, so BnB prequantized checkpoints lost quant_state and were rebuilt as
-    # plain nn.Linear; source-level check as a behavioral test needs real BnB.
+    # Source-level check, because a behavioral test needs real BnB.
     from unsloth_zoo import empty_model
     src = inspect.getsource(empty_model.extract_gdn_layers)
     assert "bnb_quant_state" in src
-    # Quant-state keys are emitted via a helper; check prefixes + suffix.
     assert "in_proj_qkv" in src
     assert "in_proj_z" in src
     assert "in_proj_b" in src
@@ -139,7 +136,6 @@ def _config(model_type="qwen3_5", has_vision=False):
 
 
 def test_finalize_fixes_layer_idx_on_standard_causal_lm():
-    # Pre-fix: only model.language_model.layers was traversed; standard LMs kept the stub layer_idx.
     from unsloth_zoo.empty_model import finalize_huggingface_model
     model = _StandardLM(n_layers=4)
     finalize_huggingface_model(
@@ -182,7 +178,6 @@ def test_finalize_fixes_layer_idx_on_vlm_language_model_path():
 
 
 def test_finalize_does_not_assert_on_text_only_with_rotary_pos_emb():
-    # Pre-fix: hard `assert vision_config is not None` crashed text-only models.
     from unsloth_zoo.empty_model import finalize_huggingface_model
 
     class _Rotary(torch.nn.Module):
@@ -206,7 +201,6 @@ def test_finalize_does_not_assert_on_text_only_with_rotary_pos_emb():
 
 
 def test_set_dtype_in_config_no_torch_dtype_deprecation():
-    # Pre-fix: wrote both dtype and torch_dtype -> transformers deprecation warning.
     from transformers import PretrainedConfig
     from unsloth_zoo.hf_utils import set_dtype_in_config
     cfg = PretrainedConfig()
@@ -250,8 +244,7 @@ def test_set_dtype_in_config_stores_json_safe_string():
 
 
 def test_gemma4_lora_patch_preserves_signature_for_inspect():
-    # patched_create_lora_manager(model, *args, **kwargs) hid vllm_config and broke _call_create_lora_manager's
-    # signature forwarding; the wrapper must keep the signature for inspect.
+    # The LoRA wrapper must keep the original signature visible to inspect.
     from unsloth_zoo import empty_model
     src = inspect.getsource(empty_model.patch_gemma4_vllm_lora_support)
     assert "@wraps(original_create_lora_manager)" in src
@@ -260,14 +253,11 @@ def test_gemma4_lora_patch_preserves_signature_for_inspect():
 
 
 def test_gemma4_k_eq_v_patch_handles_split_kv_layout():
-    # Only the packed self_attn.qkv_proj.weight was searched, so the split q/k/v_proj Gemma4 layout never got synthetic V quant-state.
     from unsloth_zoo import empty_model
     src = inspect.getsource(empty_model.patch_gemma4_vllm_k_eq_v_support)
     assert "k_proj.weight" in src and "v_proj.weight" in src
     assert '"split"' in src or "'split'" in src
 
-
-# ----- Regression tests for review-iter-1 follow-up fixes -----
 
 class _FakeQuantState:
     def __init__(self, tag):
@@ -278,7 +268,6 @@ class _FakeQuantState:
 
 
 class _FakeBnBParam(torch.nn.Parameter):
-    # Parameter is a Tensor subclass; bnb_quant_state keeps the wrapper-vs-raw distinction.
     def __new__(cls, data, bnb_quant_state=None):
         inst = torch.nn.Parameter.__new__(cls, data, requires_grad=False)
         inst.bnb_quant_state = bnb_quant_state
@@ -329,7 +318,7 @@ class _FakeBnBGDN(torch.nn.Module):
 
 
 def test_extract_gdn_layers_emits_bnb_quant_state_for_all_shards():
-    # extract_gdn_layers() must read bnb_quant_state from Params4bit before unwrapping it (after, it was always None); in_proj_ba's split emitted none.
+    # bnb_quant_state must be read from Params4bit before unwrapping, or it is always None.
     from unsloth_zoo.empty_model import extract_gdn_layers
     gdn = _FakeBnBGDN()
     state_dict, quant_state_dict = {}, {}
@@ -337,15 +326,12 @@ def test_extract_gdn_layers_emits_bnb_quant_state_for_all_shards():
     for shard in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"):
         key = f"prefix.{shard}.weight.quant_state"
         assert key in quant_state_dict, f"missing quant_state for {shard}"
-    # QuantState.as_dict companion keys should be expanded into state_dict.
     assert "prefix.in_proj_qkv.weight.absmax" in state_dict
     assert "prefix.in_proj_b.weight.absmax" in state_dict
 
 
 def test_assert_same_state_dict_tied_embed_fallback_has_tolerances():
-    # Pre-fix: tied-embeddings fallback used strict tolerances vs the outer atol=1e-4, rtol=1e-3.
     from unsloth_zoo import vllm_utils
-    # the names moved to TIED_EMBED_KEYS; the fallback must still compare loosely
     assert "model.embed_tokens.weight" in vllm_utils.TIED_EMBED_KEYS
     src = inspect.getsource(vllm_utils.assert_same_state_dict)
     tied_idx = src.index("TIED_EMBED_KEYS")
@@ -355,7 +341,7 @@ def test_assert_same_state_dict_tied_embed_fallback_has_tolerances():
 
 
 def test_gemma4_lora_soft_imports_vllm_v1_worker():
-    # Pre-fix: hard-imported `vllm.v1.worker` -> ModuleNotFoundError on older vLLM builds.
+    # Older vLLM builds lack vllm.v1.worker.
     from unsloth_zoo import empty_model
     src = inspect.getsource(empty_model.patch_gemma4_vllm_lora_support)
     assert "try:" in src
@@ -365,18 +351,16 @@ def test_gemma4_lora_soft_imports_vllm_v1_worker():
 
 
 def test_conv1d_rebuild_uses_real_channels_and_groups():
-    # conv1d must not be treated as a layernorm: a weight-swap-only rebuild left a placeholder Conv1d(groups=1, kernel_size=1) that crashes on first forward.
+    # conv1d is not a layernorm: a weight swap leaves a placeholder Conv1d that crashes on forward.
     from unsloth_zoo import vllm_utils
     src = inspect.getsource(vllm_utils.convert_vllm_to_huggingface)
     assert '".conv1d"' in src
     assert "Conv1d(" in src
     assert "groups = channels" in src
-    # conv1d is no longer classified as a layernorm
     assert '"conv1d",' not in src
 
 
 def test_lm_head_extraction_collapsed_to_single_path():
-    # Pre-fix: the two lm_head elif fallbacks were dead code; named_modules() traverses all.
     from unsloth_zoo import vllm_utils
     src = inspect.getsource(vllm_utils._get_vllm_state_dict)
     lm_start = src.index("# LM Head")
@@ -386,7 +370,7 @@ def test_lm_head_extraction_collapsed_to_single_path():
 
 
 def test_gemma4_kv_shared_set_uses_shared_config_helper():
-    # The shared helper also matches text-only configs (model_type == "gemma4_text").
+    # The shared helper also matches text-only configs (model_type "gemma4_text").
     from unsloth_zoo import vllm_utils
     src = inspect.getsource(vllm_utils._get_vllm_state_dict)
     assert "if _is_gemma4_config(config):" in src
@@ -394,14 +378,13 @@ def test_gemma4_kv_shared_set_uses_shared_config_helper():
 
 
 def test_gemma4_layer_types_none_is_guarded():
-    # Gemma4 layer_types=None: enumerate(None) crashed BnB k_eq_v quant-state patching.
     from unsloth_zoo import empty_model
     empty_src = inspect.getsource(empty_model.patch_gemma4_vllm_k_eq_v_support)
     assert 'getattr(text_config, "layer_types", None) or ()' in empty_src
 
 
 def test_gemma4_k_eq_v_does_not_skip_v_proj_extraction():
-    # Dense Gemma4 split layouts can expose real v_proj weights even when attention_k_eq_v is true; do not leave converted HF placeholders behind.
+    # Dense Gemma4 split layouts can have real v_proj weights even with attention_k_eq_v true.
     from unsloth_zoo import vllm_utils
     src = inspect.getsource(vllm_utils._get_vllm_state_dict)
     v_proj_idx = src.index('get_state_dict(f"{prefix}.v_proj", 2, state_dict, qkv_proj)')
@@ -411,7 +394,6 @@ def test_gemma4_k_eq_v_does_not_skip_v_proj_extraction():
 
 
 def test_merger_linear_fc_moved_to_non_layered():
-    # Pre-fix: model.visual.merger.linear_fc1/2 (no {kk}) sat in additional_layers and were reassigned per layer.
     from unsloth_zoo.empty_model import get_model_layer_config
     cfg = get_model_layer_config()
     additional = set(cfg["additional_layers"])
@@ -423,7 +405,6 @@ def test_merger_linear_fc_moved_to_non_layered():
 
 
 def test_finalize_does_not_overwrite_unrelated_submodule_config_dtype():
-    # A submodule config with an identity distinct from top/text/vision/audio must not be overwritten.
     from unsloth_zoo.empty_model import finalize_huggingface_model
 
     class _SubConfig:
@@ -455,7 +436,6 @@ def test_finalize_does_not_overwrite_unrelated_submodule_config_dtype():
 
 
 def test_finalize_keeps_gemma4_rotary_buffers_float32_after_dtype_cast():
-    # On Gemma4, rotary_emb buffers stay float32 even after the bf16/fp16 cast.
     from unsloth_zoo.empty_model import finalize_huggingface_model
 
     class _RotaryCfg:
@@ -500,7 +480,6 @@ def test_finalize_keeps_gemma4_rotary_buffers_float32_after_dtype_cast():
 
 
 def test_finalize_non_gemma4_rotary_buffers_follow_model_dtype():
-    # Non-Gemma4 rotary buffers take the buffer_dtype = dtype branch.
     from unsloth_zoo.empty_model import finalize_huggingface_model
 
     class _RotaryCfg:
@@ -538,12 +517,11 @@ def test_finalize_non_gemma4_rotary_buffers_follow_model_dtype():
         quantization_config={"x": 1}, bnb_config=None,
     )
     rotary = model.model.layers[0].self_attn.rotary_emb
-    # Rotary inv_freq is kept at float32 for all archs to preserve RoPE precision.
+    # inv_freq stays float32 on all archs to preserve RoPE precision.
     assert rotary.inv_freq.dtype == torch.float32
 
 
 def test_set_dtype_in_config_else_branch_picks_correct_field():
-    # Pre-fix: the else-branch selection was inverted; exercise the neither-attribute path.
     from unsloth_zoo.hf_utils import set_dtype_in_config, HAS_TORCH_DTYPE
 
     class _Bare:
@@ -558,24 +536,20 @@ def test_set_dtype_in_config_else_branch_picks_correct_field():
 
 
 def test_assert_same_state_dict_ignores_quantstate_entries():
-    # _normalize_state_dict_tensor returns None for non-tensor values (BnB QuantState dicts) so the loop skips them instead of raising AttributeError.
     from unsloth_zoo.vllm_utils import assert_same_state_dict
 
     w = torch.randn(4, 4)
     old = {"x.weight": w, "x.weight.quant_state": {"some": "metadata"}}
     new = {"x.weight": w, "x.weight.quant_state": {"some": "metadata"}}
-    # Must not raise: QuantState dict skipped, tensor matches.
     assert_same_state_dict(old, new)
 
 
 def test_normalize_state_dict_tensor_handles_parameter():
-    # A Parameter is detached and normalized to a tensor.
     from unsloth_zoo import vllm_utils
     src = inspect.getsource(vllm_utils.assert_same_state_dict)
     p_old = torch.nn.Parameter(torch.ones(2, 2), requires_grad=False)
     p_new = torch.nn.Parameter(torch.ones(2, 2), requires_grad=False)
     vllm_utils.assert_same_state_dict({"w": p_old}, {"w": p_new})
-    # Returning None for a non-tensor is only reachable via the guarded path.
     assert "return None" in src
 
 
@@ -586,7 +560,6 @@ class _FakeLinearModule(torch.nn.Module):
 
 
 class _FakeGemma4Layer(torch.nn.Module):
-    # Stand-in so hasattr(layer, "per_layer_input_gate") hits the new extraction branch.
     def __init__(self, hidden=4):
         super().__init__()
         self.per_layer_input_gate = _FakeLinearModule(hidden, hidden)
@@ -594,7 +567,6 @@ class _FakeGemma4Layer(torch.nn.Module):
 
 
 def test_gemma4_per_layer_extraction_emits_state_dict_entries():
-    # per_layer_input_gate and per_layer_projection must reach state_dict for the reconstruction templates.
     state_dict = {}
 
     def fake_get_state_dict(prefix, kk, sd, module, slice_weights=True):
@@ -603,7 +575,7 @@ def test_gemma4_per_layer_extraction_emits_state_dict_entries():
     layer = _FakeGemma4Layer()
     kk = 0
     prefix = "model.language_model"
-    # Mirror the calls the fix adds in _get_vllm_state_dict to pin the emitted key shape.
+    # These calls mirror _get_vllm_state_dict to pin the emitted key shape.
     if hasattr(layer, "per_layer_input_gate"):
         fake_get_state_dict(
             f"{prefix}.layers.{kk}.per_layer_input_gate",
@@ -619,7 +591,6 @@ def test_gemma4_per_layer_extraction_emits_state_dict_entries():
 
 
 def test_set_additional_modules_loads_visual_merger_linear_fc():
-    # Regression: the "linear" filter dropped model.visual.merger.linear_fc1/2 once they moved into non_layered_components.
     from unsloth_zoo.empty_model import set_additional_modules
 
     class _LM(torch.nn.Module):
@@ -668,7 +639,6 @@ def test_set_additional_modules_loads_visual_merger_linear_fc():
 
 
 def test_get_vllm_state_dict_extracts_layernorm_when_layer_lacks_mlp():
-    # Regression: the early `continue` for layers without `mlp` ran before the layernorm loop, dropping input_layernorm.weight on linear-attn / MoE layers.
     from unsloth_zoo import vllm_utils
     src = inspect.getsource(vllm_utils._get_vllm_state_dict)
     layernorm_idx = src.index('layer_config[\'layernorms\']')
@@ -680,7 +650,6 @@ def test_get_vllm_state_dict_extracts_layernorm_when_layer_lacks_mlp():
 
 
 def test_finalize_huggingface_model_dtype_propagates_to_replaced_live_config():
-    # Regression: copy_attributes can replace new_model.config with an object whose id() differs from the input config, so the id-keyed dtype reapply missed it.
     from unsloth_zoo.empty_model import finalize_huggingface_model
 
     class _LiveCfg:
@@ -708,7 +677,6 @@ def test_finalize_huggingface_model_dtype_propagates_to_replaced_live_config():
 
 
 def test_finalize_huggingface_model_vision_rotary_uses_identity_check():
-    # Regression: comparing the rotary config's __class__ against vision_config's class misfires when text and vision configs share a class.
     from unsloth_zoo.empty_model import finalize_huggingface_model
 
     class _SharedCfg:
@@ -760,8 +728,6 @@ def test_finalize_huggingface_model_vision_rotary_uses_identity_check():
 
 
 def test_layer_scalar_keeps_buffer_registration_after_conversion():
-    # Regression: the `if layer_name in quant_state_dict` branch always wrapped the value in nn.Parameter, moving Gemma4
-    # layer_scalar from _buffers to _parameters.
     from unsloth_zoo import vllm_utils
     src = inspect.getsource(vllm_utils.convert_vllm_to_huggingface)
     assert "_buffers" in src
@@ -769,7 +735,6 @@ def test_layer_scalar_keeps_buffer_registration_after_conversion():
 
 
 def test_assert_same_state_dict_uses_tight_tolerance_for_same_dtype():
-    # Regression: assert_same_state_dict applied atol=1e-4/rtol=1e-3 unconditionally, masking extraction errors on same-dtype non-FP8 weights.
     from unsloth_zoo.vllm_utils import assert_same_state_dict
     a = torch.randn(8, 8, dtype=torch.float32)
     b = a.clone()
@@ -783,14 +748,13 @@ def test_assert_same_state_dict_uses_tight_tolerance_for_same_dtype():
 
 
 def test_conv1d_branch_requires_linear_attn_in_layer_name():
-    # Regression: bare endswith(".conv1d") would rebuild any .conv1d as depthwise; the branch must require a GDN linear_attn or Mamba-2 mixer (issue 1733).
+    # A bare .conv1d suffix is too broad: only GDN linear_attn or Mamba-2 mixer is depthwise (issue 1733).
     from unsloth_zoo import vllm_utils
     src = inspect.getsource(vllm_utils.convert_vllm_to_huggingface)
     assert 'endswith(".conv1d") and ("linear_attn" in layer_name or ".mixer." in layer_name)' in src
 
 
 def test_gemma4_lora_patch_covers_both_classes():
-    # Regression: only Gemma4ForConditionalGeneration was patched, so text-only Gemma4ForCausalLM still hit the unsupported-LoRA path.
     from unsloth_zoo import empty_model
     src = inspect.getsource(empty_model.patch_gemma4_vllm_lora_support)
     assert "Gemma4ForCausalLM" in src
@@ -798,8 +762,6 @@ def test_gemma4_lora_patch_covers_both_classes():
 
 
 def test_get_model_layer_config_includes_gemma4_top_level_ple_modules():
-    # Regression: Gemma4 top-level PLE modules (embed_tokens_per_layer, per_layer_model_projection,
-    # per_layer_projection_norm) were absent from extraction tables; they stayed randomly initialized.
     from unsloth_zoo.empty_model import get_model_layer_config
     cfg = get_model_layer_config()
     non_layered = set(cfg["non_layered_components"])
@@ -809,8 +771,7 @@ def test_get_model_layer_config_includes_gemma4_top_level_ple_modules():
 
 
 def test_finalize_non_gemma4_rotary_stays_fp32_through_to_dtype():
-    # Regression: the non-Gemma4 branch skipped float32 rotary restoration after new_model.to(dtype), downcasting
-    # inv_freq and original_inv_freq to bf16/fp16; quantization_config == {} and bnb_config is None so .to(dtype) runs.
+    # quantization_config == {} with bnb_config None makes .to(dtype) run.
     from unsloth_zoo.empty_model import finalize_huggingface_model
 
     class _Cfg:
@@ -853,9 +814,6 @@ def test_finalize_non_gemma4_rotary_stays_fp32_through_to_dtype():
 
 
 def test_finalize_tolerates_rotary_rebuild_failure_without_crashing():
-    # Regression: rotary_emb.__class__(config=..., device=...) can raise for Gemma4 multimodal rotary when
-    # copy_attributes drifts config identity; finalize must catch it, keep the existing rotary, and float32-lift its
-    # buffers.
     from unsloth_zoo.empty_model import finalize_huggingface_model
 
     class _BadCfg:
@@ -892,7 +850,6 @@ def test_finalize_tolerates_rotary_rebuild_failure_without_crashing():
     cfg = types.SimpleNamespace(model_type="gemma4")
     cfg.text_config = cfg
     model = _Model()
-    # Must not raise even though the rotary re-init raises KeyError on second call.
     finalize_huggingface_model(
         model, None, cfg, torch.float16,
         quantization_config={"x": 1}, bnb_config=None,
@@ -902,7 +859,6 @@ def test_finalize_tolerates_rotary_rebuild_failure_without_crashing():
 
 
 def test_finalize_routes_vision_tower_rotary_to_vision_config_by_module_path():
-    # Regression: id()-based routing drifted after copy_attributes, misrouting vision rotary through text_config; a module-path fallback covers vision_tower.
     from unsloth_zoo.empty_model import finalize_huggingface_model
 
     class _TextCfg:
@@ -956,8 +912,6 @@ def test_finalize_routes_vision_tower_rotary_to_vision_config_by_module_path():
 
 
 def test_extract_gdn_layers_dequantize_uses_unpacked_midpoint(monkeypatch):
-    # Regression: mid = ba_weight.shape[0] // 2 was computed on the packed uint8 buffer then reused to slice the
-    # dequantized tensor, giving in_proj_b/a wrong rows.
     from unsloth_zoo.empty_model import extract_gdn_layers
 
     class _PlainProj(torch.nn.Module):
@@ -999,7 +953,7 @@ def test_extract_gdn_layers_dequantize_uses_unpacked_midpoint(monkeypatch):
             self.in_proj_qkvz = _PlainProj(
                 2 * self.key_dim + 2 * self.value_dim, self.hidden_size,
             )
-            # Packed length 12 gives packed mid 6; the dequantized shape (24 x 1) makes the correct mid 12.
+            # Packed length 12 gives mid 6, but the dequantized shape (24 x 1) needs mid 12.
             self.in_proj_ba = _BAProj(12)
             self.conv1d = _PlainProj(self.key_dim * 2 + self.value_dim, 4)
             self.dt_bias = torch.nn.Parameter(torch.randn(self.num_v_heads), requires_grad=False)
@@ -1010,10 +964,7 @@ def test_extract_gdn_layers_dequantize_uses_unpacked_midpoint(monkeypatch):
             )
             self.out_proj = _PlainProj(self.hidden_size, self.value_dim)
 
-    # monkeypatch.setitem restores sys.modules: the stub lacks QuantState, which
-    # temporary_patches/moe_utils_bnb4bit.py:735 imports at import time; six tests in
-    # test_moe_bnb4bit_per_expert_conversions.py failed under pytest-xdist; setdefault leaked a bare module that shadows
-    # the real package.
+    # Use setitem, not setdefault: a leaked stub without QuantState shadows real bitsandbytes in later tests.
     if "bitsandbytes" not in sys.modules:
         monkeypatch.setitem(sys.modules, "bitsandbytes", types.ModuleType("bitsandbytes"))
     bnb = sys.modules["bitsandbytes"]
@@ -1038,7 +989,6 @@ def test_extract_gdn_layers_dequantize_uses_unpacked_midpoint(monkeypatch):
 
 
 def test_lm_head_lookup_uses_exact_name_not_substring():
-    # Regression: "lm_head" in name matched lm_head_norm before the real lm_head; the fix requires an exact match or a .lm_head suffix.
     from unsloth_zoo import vllm_utils
     src = inspect.getsource(vllm_utils._get_vllm_state_dict)
     assert 'name == "lm_head"' in src
@@ -1046,11 +996,8 @@ def test_lm_head_lookup_uses_exact_name_not_substring():
     assert '"lm_head" in name' not in src
 
 
-# ----- Regression tests for review-iter-1 hardening -----
-
 
 def test_convert_regex_handles_trailing_digit_parameter_paths():
-    # The re.sub bracketing regex required a trailing dot, so a key ending in .0 (embed_tokens_per_layer.0) stayed unbracketed and exec hit SyntaxError.
     import re
     pattern = r"\.([\d]+)(?=\.|$)"
     sub = lambda x: f"[{x.group(1)}]"
@@ -1063,7 +1010,7 @@ def test_convert_regex_handles_trailing_digit_parameter_paths():
 
 
 def test_convert_vllm_to_huggingface_uses_robust_bracket_regex():
-    # The Parameter-assignment path must use the anchor-or-end regex so keys ending in `.DIGIT` get bracketed; anchor on the bracketing code, not a comment.
+    # Anchor on the bracketing code, not a comment.
     from unsloth_zoo import vllm_utils
     src = inspect.getsource(vllm_utils.convert_vllm_to_huggingface)
     assert r'r"\.([\d]+)(?=\.|$)"' in src
@@ -1074,7 +1021,6 @@ def test_convert_vllm_to_huggingface_uses_robust_bracket_regex():
 
 
 def test_finalize_rotary_reinit_failure_skips_float32_lift():
-    # Regression: a bare try/except with pass on rotary reinit float32-lifted buffers of the stale rotary; the fix lifts only when reinit succeeds.
     from unsloth_zoo.empty_model import finalize_huggingface_model
 
     class _BadCfg:
@@ -1116,7 +1062,7 @@ def test_finalize_rotary_reinit_failure_skips_float32_lift():
         quantization_config={"x": 1}, bnb_config=None,
     )
     rotary = model.model.layers[0].self_attn.rotary_emb
-    # reinit raised -> buffer dtype unchanged from pre-call (fp16)
+    # The reinit raised, so the buffer keeps its fp16 dtype.
     assert rotary.inv_freq.dtype == torch.float16
 
 
@@ -1149,7 +1095,6 @@ def test_load_vllm_routes_gemma4_gate_through_helper():
 
 
 def test_load_vllm_gemma4_patch_runs_after_bnb_autodetect():
-    # Regression: the Gemma4 k_eq_v patch was gated on caller-provided use_bitsandbytes before model-name/quant_method autodetect; -bnb-4bit models skipped it.
     from unsloth_zoo import vllm_utils
     src = inspect.getsource(vllm_utils.load_vllm)
     autodetect_anchor = "use_bitsandbytes = use_bitsandbytes or"
@@ -1183,7 +1128,6 @@ def test_gemma4_bnb_skip_module_aliases_cover_vllm_text_prefixes():
 
 
 def test_patch_gemma4_vllm_lora_support_preserves_embedding_modules():
-    # Regression: cls.embedding_modules = {} clobbered the vLLM class's existing embedding registry, which routes adapters to embedding layers.
     from unsloth_zoo import empty_model
     src = inspect.getsource(empty_model.patch_gemma4_vllm_lora_support)
     assert 'if not hasattr(cls, "embedding_modules"):' in src
@@ -1195,7 +1139,6 @@ def test_patch_gemma4_vllm_lora_support_preserves_embedding_modules():
 
 
 def test_patch_gemma4_vllm_lora_support_guards_gemma4_mm_import():
-    # Regression: a hard vllm...gemma4_mm import crashed with ModuleNotFoundError on text-only Gemma4 vLLM builds.
     from unsloth_zoo import empty_model
     src = inspect.getsource(empty_model.patch_gemma4_vllm_lora_support)
     mm_line = "from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration"
@@ -1208,7 +1151,6 @@ def test_patch_gemma4_vllm_lora_support_guards_gemma4_mm_import():
 
 
 def test_patch_gemma4_vllm_k_eq_v_support_guards_private_loader_attr():
-    # Regression: hasattr(BitsAndBytesModelLoader._stack_quantization_states, ...) raised AttributeError when the private method was renamed or absent.
     from unsloth_zoo import empty_model
     src = inspect.getsource(empty_model.patch_gemma4_vllm_k_eq_v_support)
     assert 'getattr(\n        BitsAndBytesModelLoader, "_stack_quantization_states", None' in src \
@@ -1217,7 +1159,6 @@ def test_patch_gemma4_vllm_k_eq_v_support_guards_private_loader_attr():
 
 
 def test_patch_gemma4_vllm_k_eq_v_support_searches_hf_style_prefix():
-    # Regression: _get_gemma4_k_eq_v_pairs searched only language_model.model and model, missing HF-style model.language_model for multimodal Gemma4.
     from unsloth_zoo import empty_model
     src = inspect.getsource(empty_model.patch_gemma4_vllm_k_eq_v_support)
     assert '"model.language_model"' in src
@@ -1267,14 +1208,11 @@ def test_patch_gemma4_vllm_lora_support_early_returns_when_no_classes():
     ):
         saved[missing] = _sys.modules.get(missing)
         _sys.modules[missing] = None
-    # Evict any cached unsloth_zoo.vllm_lora_worker_manager so the no-classes path runs on a fresh import regardless of
-    # test order; it needs vllm.config (not stubbed here), which only resolves on a real vllm install, so the early
-    # return must not pull it in.
+    # Evict the cached worker manager: it needs real vllm.config, so the early return must not import it.
     saved_worker_manager = _sys.modules.pop(
         "unsloth_zoo.vllm_lora_worker_manager", None
     )
     try:
-        # Must not raise when no gemma4 class is importable.
         empty_model.patch_gemma4_vllm_lora_support()
         assert stub_packages["vllm.lora.model_manager"].create_lora_manager is fake_create
     finally:
@@ -1323,7 +1261,6 @@ def test_patch_gemma4_vllm_k_eq_v_support_noop_when_private_attr_missing():
 
 
 def _rotary_pos_emb_block():
-    """The shipped dispatch, as text, so the tests below exercise the real code."""
     import textwrap
     from unsloth_zoo import empty_model
     src = inspect.getsource(empty_model.finalize_huggingface_model)
@@ -1333,7 +1270,7 @@ def _rotary_pos_emb_block():
 
 
 def _run_rotary_dispatch(rotary_class):
-    """Returns (rebuilt module, warnings) after running the block against rotary_class."""
+    """Returns (rebuilt module, warnings)."""
     import torch.nn as nn
 
     class _Cfg:
@@ -1367,9 +1304,7 @@ def _rotary_stub(init):
 
 
 def test_rotary_pos_emb_reinit_dispatches_on_signature():
-    """transformers 4 and early 5 take a positional dim, later 5 takes the vision config; passing a dim to the config
-    form raised 'int' object has no attribute 'rope_parameters', killing every Qwen2.5-VL/Qwen3-VL/Qwen3.5
-    fast_inference on those versions; dispatch must follow the signature."""
+    """transformers 4 and early 5 take a dim, later 5 takes the vision config; dispatch on signature."""
     import torch.nn as nn
     seen = []
 
@@ -1394,8 +1329,7 @@ def test_rotary_pos_emb_reinit_dispatches_on_signature():
 
 
 def test_rotary_pos_emb_reinit_survives_the_5_18_device_kwarg_removal():
-    """vision rotary 'device' is deprecate_kwarg(version='5.18'); passing it becomes a TypeError that lands in the
-    warning branch and silently skips the reinit, so call the ctor without it and move afterwards."""
+    """transformers 5.18 removes the rotary `device` kwarg, so construct without it and move afterwards."""
     import torch.nn as nn
     assert "device = target_device" not in _rotary_pos_emb_block(), \
         "device= is removed in transformers 5.18 and must not be passed to the rotary ctor"
@@ -1410,7 +1344,6 @@ def test_rotary_pos_emb_reinit_survives_the_5_18_device_kwarg_removal():
 
 
 def test_rotary_pos_emb_reinit_warns_instead_of_aborting_on_an_unknown_signature():
-    """An unrecognised signature must not take the whole load down with it."""
     import torch.nn as nn
 
     def unknown_init(self, alpha, beta, gamma):

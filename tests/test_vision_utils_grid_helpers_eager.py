@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Never compile grid helpers fullgraph: grid_thw.tolist() yields unbacked SymInt, raising UserError."""
+"""Never compile grid helpers fullgraph: .tolist() yields unbacked SymInts."""
 
 import inspect
 
@@ -32,7 +19,7 @@ vision_utils = pytest.importorskip(
 
 GRID_THW = torch.tensor([[1, 24, 32]], dtype=torch.long)
 
-# Keyed by name so an upstream signature reorder cannot pass the wrong value; without a default `config`, the probe skips get_vision_attention_seqlens.
+# Without a default `config`, the probe skips get_vision_attention_seqlens.
 _ARGS = {
     "grid_thw": GRID_THW,
     "spatial_merge_size": 2,
@@ -44,7 +31,6 @@ _ARGS = {
 
 
 def _grid_helpers():
-    """Public vision_utils grid helpers are not filtered on `.tolist()`: get_vision_cu_seqlens reaches the same unbacked shapes via repeat_interleave."""
     found = {}
     for name in dir(vision_utils):
         if not name.startswith("get_vision_"):
@@ -76,7 +62,6 @@ def test_grid_helpers_are_discoverable():
 
 @pytest.mark.parametrize("name", sorted(_grid_helpers()))
 def test_uncompilable_grid_helpers_are_listed(name):
-    """Helpers Dynamo cannot capture fullgraph must be listed in DISABLE_COMPILE_FUNCTIONS."""
     fn, kwargs = _grid_helpers()[name]
 
     eager = fn(**kwargs)
@@ -97,7 +82,6 @@ def test_uncompilable_grid_helpers_are_listed(name):
     finally:
         torch._dynamo.reset()
 
-    # `None` is documented for get_vision_attention_seqlens without flash attention.
     outputs = eager if isinstance(eager, tuple) else (eager,)
     assert any(o is not None for o in outputs)
     assert all(
@@ -133,8 +117,6 @@ def test_get_vision_position_ids_eager_result_is_the_block_major_layout():
 
 
 def test_disable_compile_functions_selects_the_disable_decorator():
-    """DISABLE_COMPILE_FUNCTIONS membership is checked ahead of the `torch_compile_with_fallback` branch; inverting that
-    compiles these names again while runtime tests pass."""
     source = inspect.getsource(
         __import__("unsloth_zoo.compiler", fromlist=["compiler"])
     )

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests co-versioned llama.cpp converter source staging offline: downloads are monkeypatched to serve a real tarball built on disk; no GPU or toolchain needed."""
 
 from __future__ import annotations
 
@@ -49,7 +34,6 @@ def mod():
 
 @pytest.fixture(autouse = True)
 def _hermetic(mod, tmp_path, monkeypatch):
-    """Every test starts with no converter env vars and no llama.cpp install."""
     for name in (
         "UNSLOTH_LLAMA_CPP_SCRIPTS_DIR",
         "UNSLOTH_LLAMA_CPP_CONVERTER_TAG",
@@ -139,7 +123,6 @@ _LORA_ENTRYPOINT = b"#!/usr/bin/env python3\n# convert_lora_to_gguf.py\n"
 
 def _write_source_tree(root, *, entrypoint = _SHIM_ENTRYPOINT, conversion = True,
                        gguf_py = True, lora = True):
-    """Write what a llama.cpp source tarball unpacks to, or an install directory."""
     root = Path(root)
     root.mkdir(parents = True, exist_ok = True)
     (root / "convert_hf_to_gguf.py").write_bytes(entrypoint)
@@ -161,7 +144,7 @@ def _write_source_tree(root, *, entrypoint = _SHIM_ENTRYPOINT, conversion = True
 
 def _build_source_tarball(path, *, entrypoint = _SHIM_ENTRYPOINT, conversion = True,
                           gguf_py = True, tag = "b9000", lora = True):
-    """Tarball nested under llama.cpp-{tag}/, the way the fork's source asset is."""
+    """Nested under llama.cpp-{tag}/, the way the fork's source asset is."""
     root = Path(path).parent / f"_src_{tag}"
     inner = _write_source_tree(
         root / f"llama.cpp-{tag}", entrypoint = entrypoint,
@@ -177,8 +160,6 @@ _FORK = "unslothai/llama.cpp"
 
 @pytest.fixture
 def staging_env(mod, tmp_path, monkeypatch):
-    """Cache under tmp_path; release metadata and downloads come from a real tarball whose sha256
-    llama-prebuilt-sha256.json publishes; state counts downloads and records urls."""
     cache = tmp_path / "converter-cache"
     monkeypatch.setattr(mod, "LLAMA_CPP_CONVERTER_CACHE_DIR", str(cache))
     state = {"downloads": 0, "entrypoint": _SHIM_ENTRYPOINT, "conversion": True,
@@ -204,7 +185,7 @@ def staging_env(mod, tmp_path, monkeypatch):
         blob = _blob_for(tag)
         url = f"https://github.com/{_FORK}/releases/download/{tag}/{name}"
         digest = hashlib.sha256(blob.read_bytes()).hexdigest()
-        # The URL carries the blob path, so a download made under one configuration serves exactly the bytes whose sha256 digest was published for it.
+        # The URL fragment carries the blob path, so each URL serves exactly the bytes its sha256 was published for.
         return {name: url + "#" + str(blob)}, {name: {"sha256": digest}}
 
     def fake_download(url, dest_path):
@@ -222,7 +203,7 @@ def staging_env(mod, tmp_path, monkeypatch):
                 lora = state["lora"],
             )
     monkeypatch.setattr(mod, "_fork_release_source_assets", fake_release_assets)
-    # Every tag in this fake world is a fork release; mapping has its own tests.
+    # Every tag in this fake world is a fork release.
     monkeypatch.setattr(mod, "_fork_release_tag_for", lambda tag: tag)
     monkeypatch.setattr(mod, "_download_archive", fake_download)
     monkeypatch.setattr(
@@ -232,8 +213,6 @@ def staging_env(mod, tmp_path, monkeypatch):
     state["cache"] = cache
     return state
 
-
-# --- the happy path -----------------------------------------------------------
 
 def test_staging_produces_all_three_trees_from_one_tarball(mod, staging_env):
     stage = mod._stage_converter_sources("b9000")
@@ -272,15 +251,12 @@ def test_a_different_tag_is_a_different_entry(mod, staging_env):
 
 
 def test_a_revision_predating_the_split_needs_no_conversion_package(mod, staging_env):
-    """The conversion/ requirement is read off the entrypoint."""
     staging_env["entrypoint"] = _MONOLITH_ENTRYPOINT
     staging_env["conversion"] = False
     stage = mod._stage_converter_sources("b7000")
     assert stage is not None
     assert not os.path.exists(os.path.join(stage, "conversion"))
 
-
-# --- transactional behaviour --------------------------------------------------
 
 def test_a_failed_download_publishes_nothing(mod, staging_env):
     staging_env["fail"] = RuntimeError("connection reset")
@@ -301,7 +277,6 @@ def test_a_shim_tarball_without_its_conversion_package_is_refused(mod, staging_e
 
 
 def test_an_unwritable_cache_root_is_a_miss_not_a_raise(mod, staging_env, monkeypatch):
-    """A cache root that cannot be created must return None, not raise."""
     def refuse(*args, **kwargs):
         raise PermissionError(13, "Permission denied")
     monkeypatch.setattr(mod.os, "makedirs", refuse)
@@ -312,7 +287,6 @@ def test_an_unwritable_cache_root_is_a_miss_not_a_raise(mod, staging_env, monkey
 def test_a_cache_root_that_cannot_hold_a_temp_dir_is_a_miss_not_a_raise(
     mod, staging_env, monkeypatch,
 ):
-    """A failed mkdtemp must return None, not raise."""
     def refuse(*args, **kwargs):
         raise OSError(28, "No space left on device")
     monkeypatch.setattr(mod.tempfile, "mkdtemp", refuse)
@@ -334,14 +308,12 @@ def test_a_failed_stage_leaves_a_working_entry_intact(mod, staging_env):
     good = mod._stage_converter_sources("b9000")
     marker = Path(good, "conversion", "__init__.py").read_text()
     staging_env["fail"] = RuntimeError("network died mid-refresh")
-    # Force a miss by damaging only the manifest, as an interrupted publish would.
     Path(good, mod.UNSLOTH_CONVERTER_STAGE_FILENAME).unlink()
     assert mod._stage_converter_sources("b9000") is None
     assert Path(good, "conversion", "__init__.py").read_text() == marker
 
 
 def test_a_damaged_entry_repairs_itself_instead_of_wedging(mod, staging_env):
-    """A directory that exists but fails the probe must be replaced, not blocked."""
     stage = mod._stage_converter_sources("b9000")
     os.unlink(os.path.join(stage, "gguf-py", "gguf", "__init__.py"))
     assert mod._converter_stage_is_usable(stage) is False
@@ -370,7 +342,6 @@ def test_the_superseded_wreck_is_not_left_behind(mod, staging_env):
 
 
 def test_an_entry_without_its_manifest_is_not_a_hit(mod, staging_env):
-    """The manifest is written last, so its absence means a part-way attempt."""
     stage = mod._stage_converter_sources("b9000")
     Path(stage, mod.UNSLOTH_CONVERTER_STAGE_FILENAME).unlink()
     assert mod._converter_stage_is_usable(stage) is False
@@ -395,7 +366,6 @@ def test_an_older_schema_is_not_a_hit(mod, staging_env):
 
 
 def test_a_complete_manifest_over_a_gutted_tree_is_not_a_hit(mod, staging_env):
-    """The probe checks the trees, not just the manifest."""
     stage = mod._stage_converter_sources("b9000")
     os.unlink(os.path.join(stage, "gguf-py", "gguf", "__init__.py"))
     assert mod._converter_stage_is_usable(stage) is False
@@ -433,8 +403,6 @@ def test_two_sequential_stagers_converge_on_one_entry(mod, staging_env):
     assert staging_env["downloads"] == 1
 
 
-# --- offline ------------------------------------------------------------------
-
 @pytest.mark.parametrize("var", ["UNSLOTH_LLAMA_CPP_OFFLINE", "UNSLOTH_OFFLINE"])
 def test_each_offline_switch_blocks_staging(mod, staging_env, monkeypatch, var):
     monkeypatch.setenv(var, "1")
@@ -443,8 +411,7 @@ def test_each_offline_switch_blocks_staging(mod, staging_env, monkeypatch, var):
 
 
 def test_hf_hub_offline_does_not_block_a_github_download(mod, staging_env, monkeypatch):
-    """HF_HUB_OFFLINE is scoped to the Hub, so it must not block the GitHub converter download; honouring it stopped
-    exports, and tests/_merge_e2e_helpers.py sets it process-wide, silently disabling staging."""
+    """HF_HUB_OFFLINE is Hub-only; honoring it for GitHub downloads stopped exports and disabled staging in tests."""
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     assert mod._converter_network_allowed() is True
     assert mod._stage_converter_sources("b9000") is not None
@@ -460,7 +427,6 @@ def test_offline_still_serves_a_complete_cache_entry(mod, staging_env, monkeypat
 
 
 def test_offline_reuses_a_revision_this_process_already_resolved(mod, monkeypatch, tmp_path):
-    """Offline resolution consults the in-process memo of an already resolved tag."""
     mod._latest_converter_release_tag.cache_clear()
     monkeypatch.delenv("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", raising = False)
     monkeypatch.delenv("UNSLOTH_LLAMA_TAG", raising = False)
@@ -476,7 +442,6 @@ def test_offline_reuses_a_revision_this_process_already_resolved(mod, monkeypatc
 
 
 def test_offline_with_nothing_resolved_yet_still_declines(mod, monkeypatch, tmp_path):
-    """The memo is consulted, not invented."""
     mod._latest_converter_release_tag.cache_clear()
     monkeypatch.delenv("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", raising = False)
     monkeypatch.delenv("UNSLOTH_LLAMA_TAG", raising = False)
@@ -485,7 +450,6 @@ def test_offline_with_nothing_resolved_yet_still_declines(mod, monkeypatch, tmp_
 
 
 def test_offline_does_not_reuse_a_revision_resolved_under_another_pin(mod, monkeypatch, tmp_path):
-    """UNSLOTH_LLAMA_TAG is part of the memo key."""
     mod._latest_converter_release_tag.cache_clear()
     monkeypatch.delenv("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", raising = False)
     monkeypatch.delenv("UNSLOTH_LLAMA_TAG", raising = False)
@@ -504,8 +468,6 @@ def test_offline_is_read_at_the_call_not_at_import(mod, monkeypatch):
     monkeypatch.setenv("UNSLOTH_OFFLINE", "0")
     assert mod._converter_network_allowed() is True
 
-
-# --- revision resolution ------------------------------------------------------
 
 def test_an_explicit_tag_pin_wins(mod, monkeypatch, tmp_path):
     monkeypatch.setenv("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "b1234-mix-abc1234")
@@ -563,7 +525,6 @@ def test_a_failed_release_lookup_resolves_to_nothing(mod, monkeypatch, tmp_path)
 
 
 def test_release_discovery_runs_once_not_once_per_export(mod, monkeypatch, tmp_path):
-    """Release discovery is memoized, so a warm cache pays no API round-trip."""
     monkeypatch.delenv("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", raising = False)
     monkeypatch.delenv("UNSLOTH_LLAMA_TAG", raising = False)
     calls = []
@@ -578,7 +539,6 @@ def test_release_discovery_runs_once_not_once_per_export(mod, monkeypatch, tmp_p
 
 
 def test_changing_the_llama_tag_pin_re_resolves(mod, monkeypatch, tmp_path):
-    """The pin is the memo key, so a change mid-process is honoured."""
     monkeypatch.delenv("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", raising = False)
     seen = []
     def fake_release(*a, **k):
@@ -593,10 +553,7 @@ def test_changing_the_llama_tag_pin_re_resolves(mod, monkeypatch, tmp_path):
     assert seen == ["b100", "b200"]
 
 
-# --- cache keys ---------------------------------------------------------------
-
 def test_the_stage_key_cannot_escape_the_cache_root(mod):
-    """Neither half of the key is trusted to stay inside the cache."""
     root = os.path.abspath(mod.LLAMA_CPP_CONVERTER_CACHE_DIR)
     for repo, tag in (
         (_FORK, "../../etc"),
@@ -622,15 +579,12 @@ def test_an_empty_tag_stages_nothing(mod, staging_env):
     assert staging_env["downloads"] == 0
 
 
-# --- fork "mix" tag URL selection is shared with the prebuilt install ----------
-
 def test_the_fork_source_asset_is_preferred(mod):
     assets = {"llama.cpp-source-b9739-mix-2d6bd50.tar.gz": "https://fork.invalid/src.tar.gz"}
     assert mod._converter_source_url("b9739-mix-2d6bd50", assets) == "https://fork.invalid/src.tar.gz"
 
 
 def test_a_mix_tag_without_a_fork_asset_uses_the_fork_release_download(mod):
-    """No suffix stripping and no upstream archive: the fork release asset, by tag."""
     url = mod._converter_source_url("b9739-mix-2d6bd50", None)
     assert url == (
         "https://github.com/unslothai/llama.cpp/releases/download/b9739-mix-2d6bd50/"
@@ -644,8 +598,6 @@ def test_no_source_url_points_at_upstream(mod):
         assert "ggml-org" not in url and "codeload" not in url
         assert url.startswith("https://github.com/unslothai/llama.cpp/releases/download/")
 
-
-# --- atomic writes ------------------------------------------------------------
 
 def test_atomic_write_replaces_the_whole_file(mod, tmp_path):
     target = tmp_path / "converter.py"
@@ -670,8 +622,6 @@ def test_a_failed_atomic_write_leaves_the_original_and_no_temp_file(mod, tmp_pat
     assert list(tmp_path.glob(".unsloth_tmp_*")) == []
 
 
-# --- the resolver the patcher actually calls ----------------------------------
-
 def test_the_staged_resolver_returns_the_entrypoint_stat_tuple(mod, staging_env, monkeypatch):
     monkeypatch.setattr(mod, "_resolve_converter_revision", lambda d: (_FORK, "b9000"))
     result = mod._resolve_staged_convert_script()
@@ -694,7 +644,6 @@ def test_the_staged_resolver_returns_none_when_staging_fails(mod, monkeypatch):
 
 
 def test_an_explicit_scripts_dir_is_never_supplemented_by_staging(mod, tmp_path, monkeypatch):
-    """UNSLOTH_LLAMA_CPP_SCRIPTS_DIR stays authoritative; staging is never consulted."""
     pinned = tmp_path / "pinned"
     pinned.mkdir()
     (pinned / "convert_hf_to_gguf.py").write_bytes(_MONOLITH_ENTRYPOINT)
@@ -708,10 +657,7 @@ def test_an_explicit_scripts_dir_is_never_supplemented_by_staging(mod, tmp_path,
     assert local[0] == str(pinned / "convert_hf_to_gguf.py")
 
 
-# --- the misdetection, end to end --------------------------------------------
-
 def test_a_shim_without_its_package_names_the_problem(mod, tmp_path, monkeypatch):
-    """A shim with no conversion/ raises an actionable error instead of being patched."""
     pinned = tmp_path / "shim_only"
     pinned.mkdir()
     (pinned / "convert_hf_to_gguf.py").write_bytes(_SHIM_ENTRYPOINT)
@@ -726,7 +672,7 @@ def test_a_shim_without_its_package_names_the_problem(mod, tmp_path, monkeypatch
     message = str(excinfo.value)
     assert "conversion/" in message
     assert "same llama.cpp revision" in message
-    # The UNSLOTH_LLAMA_CPP_SCRIPTS_DIR pin selected this directory and outranks the tag, so the error must not offer the tag as the remedy.
+    # The scripts dir pin outranks the tag, so the error must not offer the tag as the remedy.
     assert "UNSLOTH_LLAMA_CPP_SCRIPTS_DIR" in message
     assert str(pinned) in message
     assert "UNSLOTH_LLAMA_CPP_CONVERTER_TAG" not in message.split("outranks")[0], (
@@ -735,7 +681,6 @@ def test_a_shim_without_its_package_names_the_problem(mod, tmp_path, monkeypatch
 
 
 def test_the_incomplete_error_is_not_wrapped_in_the_generic_one(mod, tmp_path, monkeypatch):
-    """Its own type, so the broad `except Exception` re-raises it unchanged."""
     pinned = tmp_path / "shim_only2"
     pinned.mkdir()
     (pinned / "convert_hf_to_gguf.py").write_bytes(_SHIM_ENTRYPOINT)
@@ -751,7 +696,6 @@ def test_the_incomplete_error_is_not_wrapped_in_the_generic_one(mod, tmp_path, m
 
 
 def test_a_staged_revision_patches_as_a_package(mod, staging_env, tmp_path, monkeypatch):
-    """A staged tree behaves as a prebuilt bundle for every downstream step."""
     monkeypatch.setattr(mod, "_resolve_converter_revision", lambda d: (_FORK, "b9000"))
     mod._download_convert_hf_to_gguf_cached.cache_clear()
     try:
@@ -769,7 +713,6 @@ def test_a_staged_revision_patches_as_a_package(mod, staging_env, tmp_path, monk
 
 
 def test_the_staged_gguf_py_is_the_one_offered_the_qwen35_mapping(mod, staging_env, monkeypatch):
-    """The qwen35 mapping patch is anchored on the staged converter's own directory."""
     monkeypatch.setattr(mod, "_resolve_converter_revision", lambda d: (_FORK, "b9000"))
     seen = []
     monkeypatch.setattr(mod, "_patch_tensor_mapping_for_qwen35", lambda d: seen.append(d))
@@ -782,7 +725,6 @@ def test_the_staged_gguf_py_is_the_one_offered_the_qwen35_mapping(mod, staging_e
 
 
 def test_two_staged_revisions_do_not_share_one_patcher_cache_entry(mod, staging_env, monkeypatch):
-    """The patcher cache is keyed on (path, mtime, size), so tags cannot collide."""
     monkeypatch.setenv("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "b9000")
     mod._download_convert_hf_to_gguf_cached.cache_clear()
     try:
@@ -795,11 +737,9 @@ def test_two_staged_revisions_do_not_share_one_patcher_cache_entry(mod, staging_
     assert "b9000" in first and "b9001" in second
 
 
-# Resolver order: UNSLOTH_LLAMA_CPP_SCRIPTS_DIR, then bundle with conversion/, then installed self-contained monolith,
-# then staged co-versioned sources, then the lone master entrypoint; the first three are offline.
+# Resolver order: SCRIPTS_DIR pin, conversion/ bundle, installed monolith, staged sources, master entrypoint.
 
 def _no_network(mod, monkeypatch, why):
-    """Turn every route to the network into a test failure."""
     def _trap(*args, **kwargs):
         raise AssertionError(why)
     monkeypatch.setattr(mod, "_download_archive", _trap)
@@ -818,7 +758,6 @@ def test_a_bundle_with_its_conversion_package_never_reaches_staging(mod, tmp_pat
 
 
 def _write_sibling_gguf_py(bundle):
-    """The gguf-py tree every real llama.cpp install ships beside its converter."""
     pkg = Path(bundle) / "gguf-py" / "gguf"
     pkg.mkdir(parents = True, exist_ok = True)
     (pkg / "__init__.py").write_text("# gguf\n")
@@ -838,7 +777,6 @@ def test_an_installed_self_contained_converter_is_used_instead_of_a_download(mod
 
 
 def test_a_shim_with_no_package_beside_it_is_not_offered_as_self_contained(mod, tmp_path, monkeypatch):
-    """An entrypoint importing conversion/ is half a revision, not a complete converter."""
     bundle = tmp_path / "half_install"
     bundle.mkdir()
     (bundle / "convert_hf_to_gguf.py").write_bytes(_SHIM_ENTRYPOINT)
@@ -859,7 +797,6 @@ def test_an_empty_install_offers_no_self_contained_converter(mod, tmp_path, monk
 
 
 def test_an_old_install_patches_its_own_converter_and_touches_no_network(mod, tmp_path, monkeypatch):
-    """Drives the real entry point on a pre-split install."""
     bundle = tmp_path / "old_install"
     bundle.mkdir()
     (bundle / "convert_hf_to_gguf.py").write_bytes(_MONOLITH_ENTRYPOINT)
@@ -894,8 +831,6 @@ def test_a_machine_with_no_llama_cpp_stages_a_complete_tree(mod, staging_env, mo
     assert mod._detect_converter_layout(Path(info[0]).read_bytes(), staged_dir) == "package"
 
 
-# --- the staging kill switch --------------------------------------------------
-
 def test_staging_can_be_switched_off(mod, staging_env, monkeypatch):
     monkeypatch.setenv("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "b9000")
     monkeypatch.setenv("UNSLOTH_CONVERTER_STAGE", "0")
@@ -924,7 +859,6 @@ def test_the_staging_switch_is_read_at_the_call_not_at_import(mod, monkeypatch):
 
 
 def test_switching_staging_off_does_not_disable_the_prebuilt_hydration(mod, staging_env, tmp_path, monkeypatch):
-    """The switch covers the export-time cache only, not install hydration."""
     monkeypatch.setenv("UNSLOTH_CONVERTER_STAGE", "0")
     install = tmp_path / "install"
     install.mkdir()
@@ -933,8 +867,6 @@ def test_switching_staging_off_does_not_disable_the_prebuilt_hydration(mod, stag
     assert (install / "conversion" / "base.py").is_file()
     assert (install / "gguf-py" / "gguf" / "__init__.py").is_file()
 
-
-# --- staging robustness that the unit probes do not reach ---------------------
 
 def test_a_failed_stage_for_one_tag_leaves_another_tags_entry_intact(mod, staging_env):
     good = mod._stage_converter_sources("b9000")
@@ -945,7 +877,6 @@ def test_a_failed_stage_for_one_tag_leaves_another_tags_entry_intact(mod, stagin
 
 
 def test_concurrent_stagers_converge_on_one_entry(mod, staging_env):
-    """Concurrency is handled by the immutable key, not by a lock."""
     results = []
     errors = []
 
@@ -966,7 +897,6 @@ def test_concurrent_stagers_converge_on_one_entry(mod, staging_env):
 
 
 def test_staging_uses_the_fork_source_asset_when_the_release_carries_one(mod, tmp_path, monkeypatch):
-    """Staging resolves the same URL the prebuilt install would, and with no asset map it reads the fork release by tag, not an upstream archive."""
     monkeypatch.setattr(mod, "LLAMA_CPP_CONVERTER_CACHE_DIR", str(tmp_path / "cache"))
     tag = "b9739-mix-2d6bd50"
     name = f"llama.cpp-source-{tag}.tar.gz"
@@ -1002,7 +932,6 @@ def test_staging_uses_the_fork_source_asset_when_the_release_carries_one(mod, tm
     assert seen[-1] == "https://fork.invalid/src.tar.gz"
     assert api == [], "an asset map naming the source archive and its sha256 list needs no lookup"
 
-    # Without the sha256 list in the map, the release is read by tag so it can be verified.
     mod._stage_converter_sources(
         tag, repo = "unslothai/llama.cpp",
         source_assets = {name: "https://fork.invalid/src.tar.gz"},
@@ -1016,7 +945,6 @@ def test_staging_uses_the_fork_source_asset_when_the_release_carries_one(mod, tm
 
 
 def test_a_read_only_pinned_checkout_still_resolves(mod, tmp_path, monkeypatch):
-    """Resolution only stats, so a read-only checkout works."""
     checkout = _write_source_tree(tmp_path / "read_only")
     paths = sorted(checkout.rglob("*"), reverse = True)
     for path in paths:
@@ -1033,10 +961,7 @@ def test_a_read_only_pinned_checkout_still_resolves(mod, tmp_path, monkeypatch):
             os.chmod(path, 0o755 if path.is_dir() else 0o644)
 
 
-# Pinning to the installed tag: an arch only on master will not convert until a release cuts, so the error must name the refusing revision and its knob.
-
 def _staged_tree_at(mod, tag, root):
-    """A published stage for `tag` under `root`, without any download."""
     stage = Path(mod._converter_stage_dir(_FORK, tag))
     _write_source_tree(stage)
     (stage / mod.UNSLOTH_CONVERTER_STAGE_FILENAME).write_text(json.dumps({
@@ -1073,8 +998,6 @@ def test_an_unsupported_arch_names_the_staged_tag_and_the_escape_hatch(mod, tmp_
 
 
 def test_an_unsupported_arch_on_an_unstaged_converter_still_names_the_escape_hatch(mod, tmp_path):
-    """The unsupported-arch escape hatch must still be named for an unstaged installed converter, which the ladder now
-    prefers over master and which may lack a manifest."""
     checkout = _write_source_tree(tmp_path / "checkout")
     converter = str(checkout / "convert_hf_to_gguf.py")
     message = mod._unsupported_arch_message("BrandNewForCausalLM", converter)
@@ -1087,7 +1010,6 @@ def test_an_unsupported_arch_on_an_unstaged_converter_still_names_the_escape_hat
 
 
 def test_convert_to_gguf_hands_the_user_the_staged_tag_and_the_escape_hatch(mod, tmp_path, monkeypatch):
-    """The pin cost surfaces through the public entry point, not only in a helper."""
     monkeypatch.setattr(mod, "LLAMA_CPP_CONVERTER_CACHE_DIR", str(tmp_path / "cache"))
     stage = _staged_tree_at(mod, "b9000", tmp_path)
     model_dir = tmp_path / "model"
@@ -1108,8 +1030,6 @@ def test_convert_to_gguf_hands_the_user_the_staged_tag_and_the_escape_hatch(mod,
     assert "b9000" in message
     assert "UNSLOTH_LLAMA_CPP_CONVERTER_TAG" in message
 
-
-# --- Which spellings of the conversion import count. ---
 
 _CONVERSION_IMPORT_SPELLINGS = (
     (b"from conversion import ModelBase\n",            True),
@@ -1133,14 +1053,12 @@ def test_every_spelling_of_the_conversion_import_is_recognised(source, imports_i
 
 @pytest.mark.parametrize("source, imports_it", _CONVERSION_IMPORT_SPELLINGS)
 def test_layout_detection_follows_the_same_rule(tmp_path, source, imports_it):
-    """Needs-the-package-but-cannot-see-it is 'incomplete' for every spelling."""
     llama_cpp = _load_llama_cpp_module()
     expected = "incomplete" if imports_it else "monolith"
     assert llama_cpp._detect_converter_layout(source, str(tmp_path)) == expected
 
 
 def test_an_entrypoint_that_will_not_parse_is_not_called_self_contained(tmp_path):
-    """Unparseable source falls back to the substring, not to 'no import'."""
     llama_cpp = _load_llama_cpp_module()
     broken = b"from conversion import ModelBase\nthis is not python(\n"
     assert llama_cpp._source_imports_conversion_package(broken) is True
@@ -1152,8 +1070,6 @@ def test_a_shim_using_a_submodule_import_is_not_offered_as_self_contained(tmp_pa
     converter.write_bytes(b"from conversion.base import ModelBase\n")
     assert llama_cpp._entrypoint_needs_conversion_package(str(converter)) is True
 
-
-# --- Cache identity, publication, and where a staged monolith's patched file lands. ---
 
 _ARGPARSE_BLOCK = b"""
 
@@ -1167,7 +1083,6 @@ def parse_args():
 
 def _complete_stage(root, *, package, repo, tag, schema = None, manifest_repo = None,
                     manifest_tag = None):
-    """A stage directory that passes every structural check."""
     import json as _json
     llama_cpp = _load_llama_cpp_module()
     os.makedirs(os.path.join(root, "gguf-py", "gguf"), exist_ok = True)
@@ -1214,7 +1129,6 @@ def test_a_stage_from_another_repo_is_not_a_cache_hit(tmp_path):
 
 
 def test_two_tags_that_sanitise_alike_do_not_serve_each_others_sources(tmp_path, monkeypatch):
-    """Second line of defence: the manifest comparison, not just the digest."""
     llama_cpp = _load_llama_cpp_module()
     monkeypatch.setattr(llama_cpp, "LLAMA_CPP_CONVERTER_CACHE_DIR", str(tmp_path / "cache"))
     a = llama_cpp._converter_stage_dir(_FORK, "v/a")
@@ -1225,7 +1139,6 @@ def test_two_tags_that_sanitise_alike_do_not_serve_each_others_sources(tmp_path,
 
 
 def test_publishing_onto_a_directory_that_appeared_does_not_nest_the_tree(mod, staging_env, monkeypatch):
-    """Losing the publish race must not bury the loser's tree at <stage>/sources/."""
     stage_dir = mod._converter_stage_dir(_FORK, "b9000")
     winner_listing = {}
 
@@ -1321,7 +1234,6 @@ def test_replacing_a_file_keeps_the_mode_it_had(tmp_path):
 
 @pytest.mark.skipif(os.name == "nt", reason = "umask is POSIX only")
 def test_a_brand_new_file_is_not_created_owner_only(tmp_path):
-    """No destination mode to copy: fall back to the umask, not mkstemp's 0600."""
     mod = _load_llama_cpp_module()
     target = tmp_path / "fresh.py"
     mod._atomic_write_bytes(str(target), b"x\n")
@@ -1338,8 +1250,6 @@ def test_an_atomically_replaced_file_stays_readable_on_every_platform(tmp_path):
     assert os.access(str(target), os.R_OK)
     assert os.access(str(target), os.W_OK)
 
-
-# --- Two items Codex raised on ad88db33. ---
 
 def test_offline_does_not_fall_through_to_the_legacy_master_download(mod, tmp_path, monkeypatch):
     install = tmp_path / "llama.cpp"
@@ -1367,7 +1277,6 @@ def test_offline_does_not_fall_through_to_the_legacy_master_download(mod, tmp_pa
 
 
 def test_a_damaged_converter_is_not_mistaken_for_a_self_contained_monolith(mod, tmp_path, monkeypatch):
-    """A real monolith registers model classes; a truncated file does not."""
     install = tmp_path / "llama.cpp"
     (install / "gguf-py" / "gguf").mkdir(parents = True)
     (install / "gguf-py" / "gguf" / "__init__.py").write_text("")
@@ -1392,7 +1301,6 @@ def test_an_empty_converter_file_is_not_offered_either(mod, tmp_path, monkeypatc
 
 
 def test_two_tags_that_sanitise_alike_get_different_directories(mod, tmp_path, monkeypatch):
-    """Sanitising is not injective, so identity must not be the sanitised name."""
     monkeypatch.setattr(mod, "LLAMA_CPP_CONVERTER_CACHE_DIR", str(tmp_path / "cache"))
     a = mod._converter_stage_dir(_FORK, "feature/foo")
     b = mod._converter_stage_dir(_FORK, "feature_foo")
@@ -1467,7 +1375,6 @@ def test_an_explicit_scripts_dir_still_outranks_the_revision_pin(mod, staging_en
 
 
 def test_a_package_entrypoint_truncated_after_its_import_is_not_a_cache_hit(mod, staging_env):
-    """Truncated after the import, so the text still reads as package-based."""
     stage = mod._stage_converter_sources("b9500")
     assert mod._converter_stage_is_usable(stage, repo = _FORK, tag = "b9500")
 
@@ -1479,7 +1386,6 @@ def test_a_package_entrypoint_truncated_after_its_import_is_not_a_cache_hit(mod,
 
 
 def test_a_failed_release_lookup_is_not_remembered(mod, monkeypatch):
-    """Successes are memoized, failures are retried."""
     mod._latest_converter_release_tag.cache_clear()
     calls = {"n": 0}
     outcomes = [None, None, ("b11037", {})]
@@ -1500,7 +1406,6 @@ def test_a_failed_release_lookup_is_not_remembered(mod, monkeypatch):
 
 
 def test_a_stage_repaired_by_another_process_is_adopted_not_destroyed(mod, staging_env, monkeypatch):
-    """Asserted on the operation: stage_dir must not be moved at all."""
     stage_dir = mod._converter_stage_dir(_FORK, "b9000")
     _write_source_tree(stage_dir)
     Path(stage_dir, "convert_hf_to_gguf.py").write_bytes(b"")   # damaged: enters repair
@@ -1536,7 +1441,6 @@ def test_a_stage_repaired_by_another_process_is_adopted_not_destroyed(mod, stagi
 
 
 def test_a_replacement_published_during_the_move_is_restored_not_deleted(mod, staging_env, monkeypatch):
-    """A valid tree moved aside between guard and move must be restored."""
     stage_dir = mod._converter_stage_dir(_FORK, "b9000")
     _write_source_tree(stage_dir)
     Path(stage_dir, "convert_hf_to_gguf.py").write_bytes(b"")   # damaged: enters repair
@@ -1608,8 +1512,6 @@ def test_a_monolith_without_gguf_py_is_still_used_when_staging_cannot_answer(mod
     assert "LlamaForCausalLM" in text_archs
     assert Path(patched_path).parent == bundle
 
-
-# --- a read-only or shared cache ---
 
 def _read_only(path):
     os.chmod(path, 0o555)
@@ -1692,7 +1594,6 @@ def test_a_read_only_default_cache_is_reported_rather_than_copied_onto_itself(
 def test_the_resolver_hands_back_a_writable_directory_from_a_read_only_cache(
     mod, tmp_path, monkeypatch, staging_env,
 ):
-    """Pins the production entry point, not the helper."""
     stage = mod._stage_converter_sources("b9000")
     assert stage is not None
     monkeypatch.setattr(mod, "UNSLOTH_HOME", str(tmp_path / "home"))
@@ -1716,8 +1617,6 @@ def test_the_resolver_hands_back_a_writable_directory_from_a_read_only_cache(
     finally:
         os.chmod(stage, 0o755)
 
-
-# --- an explicit pin that cannot be staged ---
 
 def test_a_pinned_revision_that_cannot_stage_fails_instead_of_downloading_master(
     mod, tmp_path, monkeypatch, staging_env,
@@ -1756,7 +1655,6 @@ def test_an_unpinned_export_still_falls_back_when_staging_fails(mod, tmp_path, m
 
 
 def test_a_package_entrypoint_cut_to_one_statement_is_not_a_cache_hit(mod, tmp_path):
-    """Parsing is not evidence: the entrypoint must show a real CLI parser."""
     stage = _complete_stage(str(tmp_path / "s"), package = True,
                             repo = _FORK, tag = "b9000")
     assert mod._converter_stage_is_usable(
@@ -1767,7 +1665,6 @@ def test_a_package_entrypoint_cut_to_one_statement_is_not_a_cache_hit(mod, tmp_p
 
 
 def test_a_damaged_package_entrypoint_is_restaged_rather_than_served_forever(mod, staging_env):
-    """Driven through the cache, not the predicate."""
     stage = mod._stage_converter_sources("b9000")
     Path(stage, "convert_hf_to_gguf.py").write_bytes(b"from conversion import ModelBase\n")
     before = staging_env["downloads"]
@@ -1841,7 +1738,7 @@ def test_a_mirror_tightened_recursively_is_restored_throughout(mod, tmp_path, mo
     try:
         mirror = mod._writable_stage(stage, repo = _FORK, tag = "b9000")
         assert mirror is not None
-        # Chmod the subtrees, not the mirror root: a read-only root makes os.access short-circuit the `or`, so _tree_is_writable is never consulted.
+        # Chmod subtrees only: a read-only root would short-circuit os.access and skip _tree_is_writable.
         for relative in ("conversion", os.path.join("gguf-py", "gguf")):
             os.chmod(os.path.join(mirror, relative), 0o555)
         again = mod._writable_stage(stage, repo = _FORK, tag = "b9000")
@@ -1876,7 +1773,6 @@ def test_a_second_filename_that_is_also_unusable_is_still_refused(mod, tmp_path,
 
 
 def test_a_monolith_truncated_after_its_registrations_is_not_a_cache_hit(mod, tmp_path):
-    """Registrations without a parser are not enough."""
     stage = _complete_stage(str(tmp_path / "s"), package = False,
                             repo = _FORK, tag = "b9000")
     assert mod._converter_stage_is_usable(
@@ -1937,7 +1833,6 @@ def test_a_driveable_second_spelling_wins_over_an_undriveable_first(mod, tmp_pat
 
 
 def test_a_user_checkout_under_the_cache_root_is_not_treated_as_a_stage(mod, tmp_path, monkeypatch):
-    """Ancestry under the cache root is not ownership."""
     cache = tmp_path / "shared-cache"
     checkout = cache / "my-llama.cpp"
     _write_source_tree(checkout, entrypoint = _MONOLITH_ENTRYPOINT, conversion = False)
@@ -1958,7 +1853,6 @@ def test_a_stage_whose_manifest_was_deleted_is_no_longer_claimed(mod, staging_en
 
 
 def test_a_user_checkout_under_the_cache_root_is_not_written_into(mod, tmp_path, monkeypatch):
-    """The patched converter must land in LLAMA_CPP_DEFAULT_DIR."""
     cache = tmp_path / "shared-cache"
     checkout = cache / "my-llama.cpp"
     _write_source_tree(checkout, entrypoint = _MONOLITH_ENTRYPOINT, conversion = False)
@@ -1986,8 +1880,7 @@ def test_a_user_checkout_under_the_cache_root_is_not_written_into(mod, tmp_path,
 )
 
 def test_atomic_writes_follow_the_current_umask_without_reading_it(mod, tmp_path, monkeypatch):
-    """Atomic writes must follow the current umask without calling os.umask: reading it sets 0 and restores, which two
-    threads can interleave into leaving 0; caching goes stale."""
+    """Reading the umask sets it to 0 and restores it, which races across threads; caching it goes stale."""
     import stat
 
     def _forbidden(*args, **kwargs):
@@ -2021,7 +1914,6 @@ def test_atomic_writes_follow_the_current_umask_without_reading_it(mod, tmp_path
 )
 
 def test_an_atomic_write_keeps_an_existing_files_mode(mod, tmp_path):
-    """Replacing a shared 0644 converter must not silently make it owner-only."""
     import stat
 
     target = tmp_path / "converter.py"
@@ -2033,7 +1925,6 @@ def test_an_atomic_write_keeps_an_existing_files_mode(mod, tmp_path):
 
 
 def test_the_temp_sibling_retries_a_name_collision(mod, tmp_path, monkeypatch):
-    """A colliding random name must be retried, not raised at the caller."""
     names = iter([b"\x01" * 8, b"\x01" * 8, b"\x02" * 8])
     monkeypatch.setattr(os, "urandom", lambda n: next(names))
     first_fd, first_path = mod._open_new_sibling(str(tmp_path), 0o666)
@@ -2044,7 +1935,6 @@ def test_the_temp_sibling_retries_a_name_collision(mod, tmp_path, monkeypatch):
 
 
 def test_an_incomplete_install_is_not_synthesized_as_an_authoritative_pin(mod, tmp_path):
-    """The MLX path must let a shim-without-conversion install reach the staged resolver."""
     incomplete = _write_source_tree(tmp_path / "incomplete", conversion = False)
     assert mod._converter_dir_is_incomplete(str(incomplete)), (
         "a shim entrypoint with no conversion/ beside it is the case staging exists for"
@@ -2068,7 +1958,6 @@ def test_an_incomplete_install_is_not_synthesized_as_an_authoritative_pin(mod, t
 
 
 def test_an_unusable_prebuilt_marker_is_announced_not_silently_ignored(mod, tmp_path, caplog):
-    """A broken marker must not silently downgrade to 'stage whatever is latest'."""
     for name, payload in (
         ("not_json", "{not json at all"),
         ("not_an_object", '["b7062"]'),
@@ -2096,7 +1985,6 @@ def test_an_unusable_prebuilt_marker_is_announced_not_silently_ignored(mod, tmp_
 
 
 def test_the_converter_cache_env_var_is_read_at_the_call_not_at_import(mod, tmp_path, monkeypatch):
-    """Setting the cache root after `import unsloth` must work, as the siblings promise."""
     monkeypatch.delenv("UNSLOTH_LLAMA_CPP_CONVERTER_CACHE", raising = False)
     assert mod._converter_cache_root() == mod.LLAMA_CPP_CONVERTER_CACHE_DIR
 
@@ -2118,8 +2006,6 @@ def test_the_converter_cache_env_var_is_read_at_the_call_not_at_import(mod, tmp_
 def test_a_stale_mirror_is_replaced_rather_than_blocking_every_retry(
     mod, tmp_path, monkeypatch, staging_env,
 ):
-    """A stale mirror from an older UNSLOTH_CONVERTER_STAGE_SCHEMA must be replaced rather than skipped, since skipping
-    left the good copy deleted and every later call returning None."""
     stage = mod._stage_converter_sources("b9000")
     home = tmp_path / "home"
     monkeypatch.setattr(mod, "UNSLOTH_HOME", str(home))
@@ -2153,7 +2039,6 @@ def test_a_stale_mirror_is_replaced_rather_than_blocking_every_retry(
 
 
 def test_the_incomplete_remedy_names_the_knob_actually_in_force(mod, tmp_path, monkeypatch):
-    """Advice the user can follow, not advice a higher-priority knob will override."""
     pinned = tmp_path / "pinned_incomplete"
     pinned.mkdir()
 
@@ -2163,7 +2048,7 @@ def test_the_incomplete_remedy_names_the_knob_actually_in_force(mod, tmp_path, m
     assert "outranks" in pinned_remedy
     assert str(pinned) in pinned_remedy
 
-    # A UNSLOTH_LLAMA_CPP_SCRIPTS_DIR pin pointing elsewhere did not select this directory, so UNSLOTH_LLAMA_CPP_CONVERTER_TAG is still the remedy.
+    # A scripts dir pin pointing elsewhere did not select this directory, so the tag is still the remedy.
     monkeypatch.setenv("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR", str(tmp_path / "elsewhere"))
     assert "UNSLOTH_LLAMA_CPP_CONVERTER_TAG" in mod._incomplete_sources_remedy(str(pinned))
 
@@ -2182,8 +2067,6 @@ def test_the_incomplete_remedy_names_the_knob_actually_in_force(mod, tmp_path, m
 def test_a_mirror_published_during_our_repair_is_adopted_not_deleted(
     mod, tmp_path, monkeypatch, staging_env,
 ):
-    """A racing repair must adopt a mirror another process published in between, not delete it: the usability check and
-    rename are not one step, and deleting unpatches a live tree."""
     stage = mod._stage_converter_sources("b9000")
     home = tmp_path / "home"
     monkeypatch.setattr(mod, "UNSLOTH_HOME", str(home))
@@ -2198,11 +2081,10 @@ def test_a_mirror_published_during_our_repair_is_adopted_not_deleted(
         calls = {"n": 0}
 
         def _stale_once(path, *args, **kwargs):
-            # The stub reports the mirror stale only for the pre-rename check, so the code takes a mirror that is in fact good, simulating the race.
+            # Simulates the race: the mirror is good but reads stale before the rename.
             if os.path.abspath(path) == os.path.abspath(mirror):
                 calls["n"] += 1
-                # _writable_stage asks twice before the repair branch, once for the early reuse return and once for the
-                # `elif`; both must read stale or it is never entered.
+                # _writable_stage checks twice before the repair branch; both must read stale to enter it.
                 if calls["n"] <= 2:
                     return False
             return real_usable(path, *args, **kwargs)

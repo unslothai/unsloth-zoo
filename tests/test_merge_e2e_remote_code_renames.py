@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A trust_remote_code model whose checkpoint is renamed on load (LFM3-Audio-2B) must still merge."""
+"""A trust_remote_code model renamed on load (LFM3-Audio-2B) must still merge."""
 
 from __future__ import annotations
 
@@ -50,7 +37,7 @@ def _require_registry():
 
 @pytest.fixture
 def remote_class():
-    """A class in a `transformers_modules` module, its renaming registered under its own model_type."""
+    """The class must live in `transformers_modules`, with renames under its own model_type."""
     _require_registry()
     import transformers as T
     from transformers.conversion_mapping import register_checkpoint_conversion_mapping
@@ -74,7 +61,6 @@ def remote_class():
 
 
 def _stage(work_dir, model_class, config_class):
-    """Tiny base saved under the legacy prefix, plus a seeded LoRA on the live module paths."""
     from peft import LoraConfig, get_peft_model
     from safetensors.torch import load_file, save_file
 
@@ -135,7 +121,7 @@ def test_remote_code_merge_applies_the_registered_rename(tmp_path, remote_class)
 
 
 def test_a_merge_that_places_no_lora_module_refuses(tmp_path, remote_class, monkeypatch):
-    """No bridge at all (a rename the merge cannot see) must refuse, not write the base back."""
+    """A rename the merge cannot see must refuse, not write the base back."""
     base_dir, out_dir, base_tensors, peft_model, _ = _stage(str(tmp_path), *remote_class)
     monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping", lambda name: {})
     monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
@@ -161,7 +147,7 @@ def _lora(out_features, in_features):
 
 
 def test_adapters_only_on_an_omitted_tower_still_save(monkeypatch):
-    """Every target in a component the export leaves out: no tensor anywhere to rename to."""
+    """Every target is in a component the export omits."""
     monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
     lora = _lora_weights({f"model.vision_tower.layers.{i}.attn.q_proj": _lora(48, 48) for i in range(2)})
     shapes = {f"model.layers.{i}.self_attn.q_proj": (32, 32) for i in range(2)}
@@ -180,7 +166,7 @@ def test_adapters_whose_weights_sit_under_another_prefix_refuse(monkeypatch):
 
 
 def test_the_merged_class_wins_over_a_same_named_remote_class(remote_class, monkeypatch):
-    """Another trust_remote_code model loaded earlier may define a class of the same name."""
+    """Another trust_remote_code model loaded earlier may define a same-named class."""
     model_class, _ = remote_class
     other_config = type("OtherConfig", (model_class.config_class,), {"model_type": "zoo_test_other"})
     other = type(_CLASS_NAME, (model_class,), {"config_class": other_config,

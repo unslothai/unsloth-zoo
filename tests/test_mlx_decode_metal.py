@@ -262,8 +262,6 @@ def test_overlapping_scopes_keep_the_module_fused_until_the_last_exit():
     finally:
         inner.__exit__(None, None, None)
     assert type(model) is native.Qwen3_5GatedDeltaNet
-    # Count and both class references live in __dict__ since nn.Module.__setattr__ diverts only
-    # mx.array/dict/list/tuple; also assert the mapping so a value landing there cannot leak past exit
     leftover = [key for key in (*model.__dict__, *dict.keys(model))
                 if key.startswith("_unsloth_decode")]
     assert leftover == []
@@ -494,8 +492,7 @@ try:
 except ImportError:  # mlx-vlm < 0.6 layers call mlx-lm's module
     vlm_gated_delta = lm_gated_delta
 
-# The scope leaves a module that packs on its own (mlx-vlm 0.7.8, mlx-lm 0.32) alone, so the route is exercised on one
-# that does not, when one is installed.
+# Exercise the route on a module that does not pack on its own.
 _PACKED_SOURCES = [case for case in [(native, vlm_gated_delta, native.Qwen3_5GatedDeltaNet, native.ArraysCache),
                                      (lm_qwen3_5, lm_gated_delta, lm_qwen3_5.GatedDeltaNet, lm_cache.ArraysCache)]
                    if not hasattr(case[1], "_gated_delta_kernel_packed")]
@@ -2223,8 +2220,7 @@ def _rounds_once(actual, exact, scale):
 
 @_needs_qwen4
 @_needs_stream
-# (8, 64) with lowrank 256 is a whole qmv_fast block for the up projection.
-# norm32 keeps hc_norm.weight in fp32 beside half-precision projections.
+# (8, 64) with lowrank 256 is a whole qmv_fast block.
 @pytest.mark.parametrize("dtype, fold, rows, lowrank, quant, norm32", [
     (mx.bfloat16, False, 3, 160, (4, 32), False), (mx.bfloat16, True, 9, 160, (4, 32), False),
     (mx.float16, False, 9, 160, (4, 32), False), (mx.float16, True, 3, 160, (4, 32), False),
@@ -2401,8 +2397,7 @@ def _logged_decode_kernels(monkeypatch, log, shift = 0):
 def test_qwen4_decode_read_matches_mlx_vlm_bitwise(dtype, bits, group_size, lowrank, combine, monkeypatch):
     mx.random.seed(0)
     module, forward = _qwen4_read(combine, lowrank, bits, group_size, dtype), qwen4._QWEN4_BATCH_INVARIANT_FORWARD
-    # Many one-row reads, then 2-5 row blocks: a spread row rounds differently across qmv and
-    # qmv_fast.
+    # A spread row rounds differently across qmv and qmv_fast.
     widths = [1] * 128 + [n for n in (2, 3, 4, 5) for _ in range(4)] + [32]
     inputs = [_qwen4_rows(rows, dtype) for rows in widths]
     spread = _qwen4_spread_row(*{mx.bfloat16: (1235, dtype, 3), mx.float16: (576, dtype, 1.5)}[dtype])
@@ -3246,8 +3241,7 @@ def test_padded_row_decode_leaves_short_plans_to_the_ragged_kernel(heads, kv_hea
     _equal(out, stock)
 
 
-# Rows sharing a pad attend in one call on MLX's split kernel (GQA past 32) or unfused (other head dims),
-# where a lone row would come out with different bits.
+# A lone row would get different bits on these attention paths.
 @pytest.mark.parametrize("heads, kv_heads, dim", [(80, 2, 128), (66, 2, 128), (16, 2, 192), (16, 2, 160)])
 def test_padded_row_decode_leaves_batch_dependent_attention_native(heads, kv_heads, dim, monkeypatch):
     queries, keys, values, cache = _padded_qkv(heads, kv_heads, dim, [9000, 9000, 700, 9000])

@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Source-level tests for the LoRA input cast rewrite in compiler.py (4127): dropping PEFT's cast under
-UNSLOTH_FORCE_FLOAT32 is safe only for vanilla LoRA, which is rewritten into the self-casting `lora_forward`; DoRA,
-QALoRA and aLoRA get an uncast x, and DoRA failed with 'c10::Half != float'."""
+"""DoRA, QALoRA and aLoRA get an uncast x, so dropping PEFT's cast is safe only for vanilla LoRA."""
 
 from __future__ import annotations
 
@@ -36,7 +21,7 @@ from unsloth_zoo.compiler import (
 )
 
 
-# peft/tuners/lora/layer.py, class Linear: the cast sits directly in the adapter loop.
+# peft/tuners/lora/layer.py, class Linear.
 LAYER_LINEAR = """\
     def forward(self, x, *args, **kwargs):
         self._check_forward_args(x, *args, **kwargs)
@@ -74,7 +59,7 @@ LAYER_LINEAR = """\
         return result
 """
 
-# peft/tuners/lora/bnb.py, class Linear4bit: the cast is the last statement of an `if requires_conversion:` block, so removing it would empty the block.
+# peft/tuners/lora/bnb.py Linear4bit: removing the cast would empty its `if` block.
 BNB_LINEAR4BIT = """\
     def forward(self, x, *args, **kwargs):
         self._check_forward_args(x, *args, **kwargs)
@@ -148,7 +133,7 @@ def _assigns_x(node: ast.Assign) -> bool:
 
 
 def _cast_assignments_in_adapter_loop(source: str) -> list[str]:
-    """Matches casts of `x` to the LoRA dtype inside a `for active_adapter` loop; outside one, the guard compiles and then raises NameError at the first forward."""
+    """Outside the `for active_adapter` loop, the guard compiles but raises NameError at the first forward."""
     tree = ast.parse(source)
     found: list[str] = []
 
@@ -280,7 +265,6 @@ def test_variant_branch_receives_a_cast_activation(shape, monkeypatch):
 
 @pytest.mark.parametrize("shape", sorted(SHAPES))
 def test_vanilla_branch_is_not_cast_under_forced_float32(shape, monkeypatch):
-    """The vanilla path keeps the pre-fix behaviour: lora_forward does its own cast."""
     monkeypatch.setenv("UNSLOTH_FORCE_FLOAT32", "1")
     rewritten = _patch_lora_input_cast(_dedent_like_compiler(SHAPES[shape]))
     rewritten = rewritten.replace("def forward", "def unsloth_forward", 1)

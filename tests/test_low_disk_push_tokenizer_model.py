@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A low disk push must upload the base repo's tokenizer.model, which lands after Step 2's only folder upload."""
 
 import os
 import shutil
@@ -26,7 +11,7 @@ from unsloth_zoo import saving_utils
 from unsloth_zoo.saving_utils import merge_and_overwrite_lora
 
 SPM_REPO = "hf-internal-testing/tiny-random-LlamaForCausalLM"     # ships tokenizer.model
-BPE_REPO = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"       # no tokenizer.model at all
+BPE_REPO = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"       # no tokenizer.model
 TARGET = "fakeuser/merged"
 _UPLOADED_BYTES = {}    # path_in_repo -> bytes of the last upload_file call
 
@@ -107,7 +92,7 @@ def _writes_tokenizer_model(tokenizer, tmp_path):
 
 
 def _tokenizer_without_spm_file(tmp_path):
-    """A tokenizer saved with tokenizer.json only, as transformers 5.x saves a LoRA directory."""
+    """As transformers 5.x saves a LoRA directory: tokenizer.json only."""
     from transformers import AutoTokenizer
     tok_dir = os.path.join(str(tmp_path), "lora_tokenizer")
     AutoTokenizer.from_pretrained(SPM_REPO).save_pretrained(tok_dir)
@@ -119,7 +104,6 @@ def _tokenizer_without_spm_file(tmp_path):
 
 
 def _tokenizer_writing(tmp_path, payload):
-    """A Hub tokenizer whose save_pretrained writes tokenizer.model with `payload` bytes."""
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(SPM_REPO)
     original = tokenizer.save_pretrained
@@ -170,7 +154,7 @@ def test_low_disk_push_does_not_reupload_tokenizer_model_already_sent(_cpu_and_m
 def test_low_disk_push_resends_tokenizer_model_replaced_after_step_2(_cpu_and_mocked_hub_writes, tmp_path, monkeypatch):
     from huggingface_hub import hf_hub_download
     events = _cpu_and_mocked_hub_writes
-    # Step 4's cache copy replaces tokenizer.model; conftest points HF_HOME elsewhere after Hub froze its cache path.
+    # conftest moves HF_HOME after Hub froze its cache path, so set HF_HUB_CACHE.
     cached = hf_hub_download(SPM_REPO, "tokenizer.model")
     monkeypatch.setenv("HF_HUB_CACHE", os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(cached)))))
     with open(cached, "rb") as f: base = f.read()

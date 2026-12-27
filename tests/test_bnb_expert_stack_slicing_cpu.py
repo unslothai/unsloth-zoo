@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Expert-stack slicing without CUDA or bitsandbytes, against 4-bit stand-in (whole blocks, one
-absmax per block, two weights per byte); sliced output matches one unsliced call byte for byte."""
 from __future__ import annotations
 
 import importlib.util
@@ -25,14 +10,10 @@ import types
 import pytest
 import torch
 
-# Lowered cap: the real 2**31 needs a 12 GiB bfloat16 stack, and the integer arithmetic under test is identical either way.
+# The real 2**31 cap needs a 12 GiB stack; the integer arithmetic is identical.
 SMALL_CAP = 4096
 BLOCKSIZE = 64
 
-
-# ---------------------------------------------------------------------------
-# A bitsandbytes stand-in that keeps the parts of the contract the fix relies on
-# ---------------------------------------------------------------------------
 
 class _QuantState:
     def __init__(self, absmax, shape, code, blocksize, quant_type, dtype, **kwargs):
@@ -42,12 +23,11 @@ class _QuantState:
         self.blocksize = blocksize
         self.quant_type = quant_type
         self.dtype = dtype
-        # Double quantization nests absmax; the sliced path turns it off because nested states from separate calls do not concatenate.
+        # Nested absmax states from separate calls do not concatenate.
         self.nested = bool(kwargs.get("nested", False))
 
 
 class _Params4bit(torch.Tensor):
-    """Minimal Params4bit stand-in for torch.Tensor._make_subclass; module defaults to None as the real one does, so asserting it was set cannot pass by accident."""
 
     module = None
     quant_state = None
@@ -61,7 +41,7 @@ class _Params4bit(torch.Tensor):
 
 
 class _Recorder:
-    """Records every element count handed to the kernels; bitsandbytes aborts rather than raising, so never being asked is the only assertion possible without a GPU."""
+    """bitsandbytes aborts rather than raises, so tests assert the kernels were never asked."""
 
     def __init__(self):
         self.quantize = []
@@ -73,7 +53,6 @@ class _Recorder:
 
 
 RECORDER = _Recorder()
-# Stands in for bitsandbytes' NF4 lookup table; only its identity matters, since the sliced path must carry one code object into the spliced QuantState.
 _CODE = torch.arange(16, dtype = torch.float32)
 
 
@@ -140,7 +119,7 @@ def _install_fake_bitsandbytes(monkeypatch):
 
 @pytest.fixture
 def M(monkeypatch):
-    """Package-prefixed private moe_utils_bnb4bit copy so reloads don't leak; .common resolves."""
+    """A private, package-prefixed copy so reloads don't leak and .common resolves."""
     _install_fake_bitsandbytes(monkeypatch)
     real = pytest.importorskip("unsloth_zoo.temporary_patches.moe_utils_bnb4bit")
 
@@ -162,13 +141,8 @@ def _stack(experts = 8, out = 16, inp = 64, dtype = torch.bfloat16):
     return torch.empty(experts, out, inp, dtype = dtype).normal_()
 
 
-# ---------------------------------------------------------------------------
-# The property the fix exists for
-# ---------------------------------------------------------------------------
-
 def test_no_single_quantize_call_exceeds_the_cap(M):
-    """bitsandbytes aborts rather than raising, so "never asked" is the test."""
-    value = _stack(experts = 8)           # 8192 elements, twice SMALL_CAP
+    value = _stack(experts = 8)
     assert value.numel() > SMALL_CAP
 
     param = M._quantize_expert_stack_in_slices(
@@ -183,7 +157,6 @@ def test_no_single_quantize_call_exceeds_the_cap(M):
 
 
 def test_the_slice_is_the_largest_that_fits(M):
-    """One expert per call is also correct, and hundreds of launches at load."""
     value = _stack(experts = 8)
     per_expert = value[0].numel()
     expected_per_slice = (SMALL_CAP - 1) // per_expert
@@ -195,7 +168,6 @@ def test_the_slice_is_the_largest_that_fits(M):
 
 
 def test_sliced_quantization_is_byte_identical_to_one_call(M):
-    """The splice is exact or it is wrong; there is no tolerance to hide in."""
     value = _stack(experts = 8)
     sliced = M._quantize_expert_stack_in_slices(
         value, blocksize = BLOCKSIZE, quant_type = "nf4",
@@ -211,7 +183,6 @@ def test_sliced_quantization_is_byte_identical_to_one_call(M):
 
 
 def test_sliced_quantization_does_not_nest_absmax(M):
-    """Nested absmax states from separate calls do not concatenate, so the sliced path keeps them flat regardless of the caller's request."""
     param = M._quantize_expert_stack_in_slices(
         _stack(experts = 8), blocksize = BLOCKSIZE, quant_type = "nf4",
     )
@@ -220,17 +191,12 @@ def test_sliced_quantization_does_not_nest_absmax(M):
 
 
 def test_module_is_set_on_the_sliced_param(M):
-    """Params4bit.__torch_function__ reads .module on torch.chunk/split."""
     owner = object()
     param = M._quantize_expert_stack_in_slices(
         _stack(experts = 8), blocksize = BLOCKSIZE, quant_type = "nf4", module = owner,
     )
     assert param.module is owner
 
-
-# ---------------------------------------------------------------------------
-# Declines: one test per condition that must fall back rather than split
-# ---------------------------------------------------------------------------
 
 def test_declines_a_one_dimensional_tensor(M):
     assert M._quantize_expert_stack_in_slices(
@@ -240,7 +206,7 @@ def test_declines_a_one_dimensional_tensor(M):
 
 
 def test_declines_an_expert_that_is_not_whole_blocks(M):
-    """Straddling blocks get wrong absmax; 2 per expert is even, so only block check declines."""
+    """2 per expert is even, so only the block check can decline."""
     value = torch.zeros(8, 1, 2, dtype = torch.bfloat16)
     per_expert = value[0].numel()
     assert per_expert % BLOCKSIZE != 0 and per_expert % 2 == 0
@@ -251,8 +217,7 @@ def test_declines_an_expert_that_is_not_whole_blocks(M):
 
 
 def test_declines_an_expert_with_an_odd_element_count(M):
-    """An odd element count per expert means a byte straddles two experts, so packed pieces cannot be concatenated whatever the block size."""
-    value = torch.zeros(8, 3, 7, dtype = torch.bfloat16)      # 21 per expert
+    value = torch.zeros(8, 3, 7, dtype = torch.bfloat16)
     assert value[0].numel() % 2 == 1
     assert M._quantize_expert_stack_in_slices(
         value, blocksize = 1, quant_type = "nf4",
@@ -261,7 +226,6 @@ def test_declines_an_expert_with_an_odd_element_count(M):
 
 
 def test_declines_when_one_expert_alone_is_over_the_cap(M, monkeypatch):
-    """Slicing by expert cannot help, so the caller keeps the single call."""
     monkeypatch.setattr(M, "_BNB_MAX_QUANTIZE_NUMEL", BLOCKSIZE)
     assert M._quantize_expert_stack_in_slices(
         _stack(experts = 4), blocksize = BLOCKSIZE, quant_type = "nf4",
@@ -269,8 +233,7 @@ def test_declines_when_one_expert_alone_is_over_the_cap(M, monkeypatch):
 
 
 def test_declines_a_storage_dtype_the_slice_does_not_divide(M):
-    """float32 storage holds 8 weights per element, so a slice that is not a whole number of elements cannot be concatenated."""
-    # 4 per expert is a whole number of bytes (2 weights each) but not of float32 elements (8 weights each), so the slice must decline.
+    # 4 per expert is whole bytes but not whole float32 elements (8 weights each).
     value = torch.zeros(8, 2, 2, dtype = torch.bfloat16)
     assert M._quantize_expert_stack_in_slices(
         value, blocksize = 4, quant_type = "nf4", quant_storage = torch.float32,
@@ -278,7 +241,6 @@ def test_declines_a_storage_dtype_the_slice_does_not_divide(M):
 
 
 def test_a_dividing_storage_dtype_is_honoured(M):
-    """FSDP asks for a float storage dtype; uint8 breaks the wrap it asked for."""
     value = _stack(experts = 8)
     param = M._quantize_expert_stack_in_slices(
         value, blocksize = BLOCKSIZE, quant_type = "nf4", quant_storage = torch.float32,
@@ -287,10 +249,6 @@ def test_a_dividing_storage_dtype_is_honoured(M):
     assert param.data.dtype == torch.float32
     assert param.quant_storage == torch.float32
 
-
-# ---------------------------------------------------------------------------
-# The read side, which runs on every forward rather than once at load
-# ---------------------------------------------------------------------------
 
 def _quantized(M, value, quant_storage = torch.uint8):
     param = M._quantize_expert_stack_in_slices(
@@ -320,7 +278,7 @@ def test_no_single_dequantize_call_exceeds_the_cap(M):
 
 
 def test_dequant_slices_in_storage_elements_not_bytes(M):
-    """A byte-computed offset starts four times too far in under float32 storage; uint8 hides this because bytes and elements coincide."""
+    """A byte offset starts four times too far under float32 storage; uint8 hides this."""
     value = _stack(experts = 8)
     param = _quantized(M, value, quant_storage = torch.float32)
     assert param.data.element_size() == 4
@@ -331,7 +289,6 @@ def test_dequant_slices_in_storage_elements_not_bytes(M):
 
 
 def test_dequant_declines_below_the_cap(M):
-    """Under the cap the single call must stay untouched."""
     value = _stack(experts = 1)
     assert value.numel() < SMALL_CAP
     param = _quantized(M, value)
@@ -339,7 +296,6 @@ def test_dequant_declines_below_the_cap(M):
 
 
 def test_dequant_declines_on_a_partial_block(M):
-    """1026 per expert is even, so bytes divide, and over the cap in total, but not a whole number of 64-blocks; only the block check can decline it."""
     param = _quantized(M, _stack(experts = 8))
     param._original_shape = torch.Size((8, 1, 1026))
     per_expert = 1026
@@ -359,19 +315,13 @@ def test_dequant_preserves_the_logical_shape_and_dtype(M):
 
 
 def test_round_trip_through_both_sliced_paths(M):
-    """NF4 on unit-normal data lands well under 0.1 mean absolute error, so the bound catches a mangled layout rather than quantization drift."""
     value = _stack(experts = 8)
     param = _quantized(M, value)
     back = M._dequantize_4bit_in_slices(param).float()
     assert (back - value.float()).abs().mean() < 0.1
 
 
-# ---------------------------------------------------------------------------
-# The boundary itself, which the shipped shapes sit exactly on
-# ---------------------------------------------------------------------------
-
 class _PretendCuda(torch.Tensor):
-    """CPU tensor whose is_cuda is True, so the _make_expert_params4bit gate runs GPU-free."""
 
     @property
     def is_cuda(self):
@@ -379,13 +329,12 @@ class _PretendCuda(torch.Tensor):
 
 
 def test_the_cap_is_the_measured_bitsandbytes_limit():
-    """0.50.2 aborts at 2**31 (csrc/ops.cu); higher caps re-abort, lower caps slice needlessly."""
+    """bitsandbytes 0.50.2 aborts at 2**31 elements (csrc/ops.cu)."""
     real = pytest.importorskip("unsloth_zoo.temporary_patches.moe_utils_bnb4bit")
     assert real._BNB_MAX_QUANTIZE_NUMEL == 2 ** 31
 
 
 def test_every_threshold_comparison_is_inclusive_at_the_cap():
-    """Cap is inclusive: Inkling-Small's w2_weight is exactly 2**31 elements, so > would abort."""
     import ast
 
     real = pytest.importorskip("unsloth_zoo.temporary_patches.moe_utils_bnb4bit")
@@ -413,7 +362,6 @@ def test_every_threshold_comparison_is_inclusive_at_the_cap():
 
 
 def test_a_stack_of_exactly_the_cap_is_sliced(M):
-    """The load-path gate, driven end to end rather than read out of the source."""
     value = _stack(experts = 4, out = 16, inp = 64).as_subclass(_PretendCuda)
     assert value.numel() == SMALL_CAP, "this test is only about the boundary"
 
@@ -429,7 +377,6 @@ def test_a_stack_of_exactly_the_cap_is_sliced(M):
 
 
 def test_a_stack_one_element_under_the_cap_is_left_alone(M):
-    """The other side of the boundary: the gate must not slice stacks bitsandbytes can still count."""
     value = _stack(experts = 4, out = 16, inp = 64).as_subclass(_PretendCuda)
     M._BNB_MAX_QUANTIZE_NUMEL = value.numel() + 1
     M._make_expert_params4bit(
@@ -439,7 +386,6 @@ def test_a_stack_one_element_under_the_cap_is_left_alone(M):
 
 
 def test_dequant_slices_a_stack_of_exactly_the_cap(M):
-    """The read side has the same boundary, and runs on every forward."""
     value = _stack(experts = 4, out = 16, inp = 64)
     assert value.numel() == SMALL_CAP
     param = _quantized(M, value)
@@ -456,7 +402,6 @@ def test_dequant_slices_a_stack_of_exactly_the_cap(M):
 
 
 def test_a_plain_tuple_original_shape_counts_the_same(M):
-    """Plain tuple _original_shape must count like torch.Size; others miss a broken fallback."""
     value = _stack(experts = 8)
     assert value.numel() > SMALL_CAP
 
@@ -464,7 +409,7 @@ def test_a_plain_tuple_original_shape_counts_the_same(M):
     param._original_shape = torch.Size(tuple(value.shape))
     as_size = M._dequantize_4bit_in_slices(param)
 
-    param._original_shape = tuple(value.shape)      # a plain tuple, not a Size
+    param._original_shape = tuple(value.shape)
     assert not isinstance(param._original_shape, torch.Size)
     as_tuple = M._dequantize_4bit_in_slices(param)
 

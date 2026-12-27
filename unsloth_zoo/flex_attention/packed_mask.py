@@ -1,19 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Causal BlockMask for unpadded, cacheless packed position_ids, equal to transformers' result without create_block_mask's per-element mask_mod eval (quadratic, Dynamo compiles)."""
 
 import functools
 
@@ -42,7 +28,7 @@ def packed_causal_block_mask(position_ids, block_size = _BLOCK):
     documents = new_document.cumsum(-1)
     starts = torch.where(new_document, torch.arange(s, device = device), 0).cummax(dim = 1)[0]
 
-    # Documents never decrease: a tile's first/last token bound its documents; the padded tail tile is never whole.
+    # Documents never decrease, so a tile's first/last tokens bound them; a padded tail is never whole.
     tail = n * block_size - s
     if tail:
         documents = torch.cat((documents, documents[:, -1:].expand(b, tail)), dim = -1)
