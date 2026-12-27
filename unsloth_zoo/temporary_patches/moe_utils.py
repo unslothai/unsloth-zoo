@@ -2388,6 +2388,14 @@ def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute, 
     return out if addend is None else out + addend
 
 
+def _gguf_width(layout, inputs):
+    """Output width of GGUF experts whose kernel adds the LoRA output before it rounds, else None."""
+    param, transpose_b = layout
+    if getattr(param, "packed_format", None) != "gguf" or not _lora_joins_packed_base(inputs):
+        return None
+    return int(param.packed_dims()[1 if transpose_b else 2])
+
+
 def _is_fp8_block_layout(layout) -> bool:
     return layout is not None and getattr(layout[0], "packed_format", None) == "fp8_block"
 
@@ -3999,11 +4007,12 @@ class _GenerationLora:
         first, second = (rows, columns) if order else (columns, rows)
         return first.transpose(1, 2), second, self.wrapper.scaling[name], E
 
-    def add_rows(self, base, inputs, experts):
-        """base [M, out] plus the LoRA output for inputs [M, in], row m on expert experts[m], in the inputs' dtype."""
+    def add_rows(self, base, inputs, experts, width = None):
+        """base [M, out] plus the LoRA output for inputs [M, in], row m on expert experts[m], in the inputs' dtype.
+        base None: the LoRA output alone, of the width given."""
         name, wrapper = self.adapter_name, self.wrapper
         A, B = wrapper.lora_A[name].weight, wrapper.lora_B[name].weight
-        order = _lora_a_takes_the_input(wrapper, A.shape[1], B.shape[0], inputs.shape[1], base.shape[1])
+        order = _lora_a_takes_the_input(wrapper, A.shape[1], B.shape[0], inputs.shape[1], width or base.shape[1])
         if _ROUTED_LORA_ADD is not None and order is not None:
             out = _ROUTED_LORA_ADD(
                 base, inputs, experts, A, B, wrapper.num_experts, wrapper.scaling[name],
@@ -4014,6 +4023,8 @@ class _GenerationLora:
         first, second, scaling = self.factors(experts)
         inner = torch.bmm(inputs.unsqueeze(1), first.to(inputs.dtype))
         delta = torch.bmm(inner, second.to(inputs.dtype)).squeeze(1)
+        if base is None:
+            return delta * scaling
         return (base.to(torch.promote_types(base.dtype, delta.dtype)) + delta * scaling).to(inputs.dtype)
 
 
@@ -6708,7 +6719,11 @@ def forward_native_grouped_mm(
             )
         elif _gate_up_layout is not None:
             lora_delta = None
-            if gate_up_lora is not None and _lora_joins_packed_base(permuted_input):
+            width = _gguf_width(_gate_up_layout, permuted_input) if routed_experts is not None else None
+            if width is not None:
+                lora_delta = _stashed_gate_up_lora.add_rows(None, permuted_input, routed_experts, width)
+                routed_experts = None
+            elif gate_up_lora is not None and _lora_joins_packed_base(permuted_input):
                 lora_delta = _separated_lora_delta(permuted_input, gate_up_lora, offsets)
                 gate_up_lora = None
             mm1_out = _mxfp4_base_grouped_mm(
@@ -6874,7 +6889,12 @@ def forward_native_grouped_mm(
             )
         elif _down_layout is not None:
             lora_delta = None
-            if down_lora is not None and _lora_joins_packed_base(inter):
+            width = _gguf_width(_down_layout, inter) if down_by_rows else None
+            if width is not None:
+                routed_experts = flat_top_k[sorted_indices] if routed_experts is None else routed_experts
+                lora_delta = _stashed_down_lora.add_rows(None, inter, routed_experts, width)
+                down_by_rows = False
+            elif down_lora is not None and _lora_joins_packed_base(inter):
                 lora_delta = _separated_lora_delta(inter, down_lora, offsets)
                 down_lora = None
             mm2_out = _mxfp4_base_grouped_mm(
