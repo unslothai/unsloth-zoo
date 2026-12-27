@@ -5700,8 +5700,7 @@ def test_a_dflash2_companion_keeps_physical_taps_unless_a_pinned_loop_visits_the
 
 
 def _reference_walk(selector, hidden, candidates, unary, anchors, fp32 = True, softcap = None):
-    """Drafts and their probabilities, of scores capped by `softcap` if given, each edge summed in FP32 and rounded once as
-    the kernel does, or as stock if not `fp32`."""
+    """Drafts and probabilities over `softcap`-capped scores, edges summed in FP32 and rounded once as the kernel does (stock if not `fp32`)."""
     projected, choice, path, confidence = selector.hidden_projection(hidden), anchors, [], []
     for position in range(candidates.shape[1]):
         product = (selector.predecessor_codebook(choice) * projected[:, position])[:, None] * selector.successor_codebook(candidates[:, position])
@@ -5715,8 +5714,7 @@ def _reference_walk(selector, hidden, candidates, unary, anchors, fp32 = True, s
 
 
 def _softcapped_companion(inkling2, tmp_path, monkeypatch, mode, real, cap):
-    """A tiny DFlash2 companion of `inkling2` capping at `cap`, whose head's padded rows lead so drafts select them unless
-    they are cut, plus hidden states to select over and the head's raw logits."""
+    """Tiny DFlash2 companion capping at `cap`, whose padded head rows (past `real`) are scaled up so drafts would pick them unless cut."""
     import mlx.nn as nn
     from unsloth_zoo.mlx.speculative import companion_drafter
     lm = inkling2[0].language_model
@@ -5726,7 +5724,7 @@ def _softcapped_companion(inkling2, tmp_path, monkeypatch, mode, real, cap):
     path = _loop_companion(tmp_path / "companion", visits, [1, 3, visits], final_logit_softcapping = cap,
                            **({} if mode is None else {"selector_softcap_mode": mode}))
     model = companion_drafter(path, lm).model
-    model.candidate_selector.set_dtype(mx.bfloat16)   # as a real drafter's, so the kernel walks
+    model.candidate_selector.set_dtype(mx.bfloat16)
     weight = mx.random.normal((512, 256), key = mx.random.key(31)) * 0.2
     model.lm_head = nn.Linear(256, 512, bias = False)
     model.lm_head.weight = mx.concatenate([weight[:real], weight[real:] * 3]).astype(mx.bfloat16)
@@ -5767,7 +5765,7 @@ def test_a_dflash2_companion_selects_as_its_softcap_mode_says_over_the_targets_r
     expected = native(raw[..., :real])
     drafted, probability = reference(raw[..., :real], cap)
     assert mx.array_equal(drafts, drafted) and mx.max(drafts).item() < real and walks[-1] is not None
-    for other in (native(capped[..., :real]), native(raw)):   # each change alone moves the second row past position 0
+    for other in (native(capped[..., :real]), native(raw)):
         assert not mx.array_equal(other[1, 1:], expected[1, 1:])
     confidence = selector.__dict__["_unsloth_confidence"]
     candidates = inference._top_candidates(raw[..., :real], selector.top_k)
@@ -5779,8 +5777,8 @@ def test_a_dflash2_companion_selects_as_its_softcap_mode_says_over_the_targets_r
     assert mx.array_equal(walked, expected) and close(confidence, probability).item() and close(walked_confidence, stock).item()
     uncapped = inference._candidate_walk(*tables)[1]
     assert not loose(stock[1], uncapped[1]).item()
-    monkeypatch.setattr(inference, "_draft_selector", lambda *args: None)   # a walk the kernel refuses
-    selector.__dict__.pop("_unsloth_confidence")   # as each draft does, so the walk must leave its own
+    monkeypatch.setattr(inference, "_draft_selector", lambda *args: None)
+    selector.__dict__.pop("_unsloth_confidence")
     assert mx.array_equal(selector.select(hidden, model._logits(hidden), anchors, greedy), expected)
     assert close(selector.__dict__["_unsloth_confidence"], stock).item()
     projected = []
@@ -5836,16 +5834,16 @@ def test_a_corrected_dflash2_companion_corrects_only_while_its_drafter_would_han
             assert inference.correct_drafter_selection(model, lm, "after_correction")
             drafts_as(corrected, original)
             patch.setattr(subclass if link.startswith("subclass") else DFlash2DraftModel, "_logits", passthrough(DFlash2DraftModel._logits))
-        elif link == "selector":   # a fused copy, carrying what was set on the original
+        elif link == "selector":
             patch.setattr(model, "candidate_selector", copy.copy(original))
         elif link == "drafter class":
             patch.setattr(model, "__class__", type("Drafter", (DFlash2DraftModel,), {}))
         elif link == "dead drafter":
             patch.setitem(vars(original), "_unsloth_selection_correction", (lambda: None, *vars(original)["_unsloth_selection_correction"][1:]))
-        elif link == "no softcap":   # stock's logits are then the head's raw ones
+        elif link == "no softcap":
             patch.setattr(model.config, "final_logit_softcapping", None)
             logits = raw
-        elif link == "shared head":   # the correction projects as zoo's shared-vocabulary `_logits` does, fallback included
+        elif link == "shared head":
             probe = {"binding": walk}
             bindings = [*inference._sparse_dflash2_bindings(report = False), (probe, "binding", walk)]
             patch.setattr(model, "__class__", type("Drafter", (inference._shared_vocabulary_class(DFlash2DraftModel, bindings),), {
@@ -5856,7 +5854,7 @@ def test_a_corrected_dflash2_companion_corrects_only_while_its_drafter_would_han
             drafts_as(walk(-raw[..., :real], cap), original)
             patch.setitem(probe, "binding", None)
             assert mx.array_equal(model._logits(hidden), capped)
-        elif link == "quantized layers":   # wrapped by anyone: the correction calls the head as it is
+        elif link == "quantized layers":
             for cls, name in ((nn.QuantizedLinear, "__call__"), (nn.QuantizedEmbedding, "as_linear")):
                 patch.setattr(cls, name, passthrough(getattr(cls, name)))
             patch.setitem(vars(original), "_unsloth_selection_correction", vars(original)["_unsloth_selection_correction"])
@@ -5867,14 +5865,13 @@ def test_a_corrected_dflash2_companion_corrects_only_while_its_drafter_would_han
             scope.enter_context(mx.stream(mx.cpu))
         else:
             patch.setattr(GroupedDynamicCausalConv, "prepare", passthrough(GroupedDynamicCausalConv.prepare))
-        # The fused walk on stock's logits, or mlx-vlm's select, which leaves no confidence.
         declined = link in ("class select", "instance select", "sampler", "cpu", "convolution")
         stock = (native(original, hidden, logits, anchors, greedy), None) if declined else walk(logits)
         if corrects := link in ("shared head", "quantized layers"):
             stock = corrected
         assert corrects or not mx.array_equal(stock[0], corrected[0])
         drafts_as(stock, model.candidate_selector, sampler)
-        if link == "selector":   # the original, called apart from its drafter, no longer corrects either
+        if link == "selector":
             drafts_as(stock, original)
     drafts_as(corrected, original)
 
@@ -6205,7 +6202,7 @@ def test_sparse_draft_selection_preserves_canonical_ties_and_call_ownership():
     mx.random.seed(11)
     selector = CandidateSelector(SimpleNamespace(vocab_size = 1024, hidden_size = 16, selector_rank = 8, selector_top_k = 8))
     selector.set_dtype(mx.bfloat16)
-    # Left in training mode, so the compiled walk serves; key 163 near-ties edges, so a sum other than stock's drafts apart.
+    # Training mode, so the compiled walk serves; key 163 makes near-tied edges that FP32 sums draft apart from stock.
     hidden = mx.random.normal((2, 3, 16), key = mx.random.key(163)).astype(mx.bfloat16)
     ids = (mx.arange(512)[None] + mx.arange(6)[:, None] * 71) % 1024
     values = (mx.arange(512)[None] % 7 + mx.arange(6)[:, None] % 3).astype(mx.bfloat16)
@@ -6999,7 +6996,6 @@ def test_draft_selector_walks_each_batch_and_position(monkeypatch, dtype):
         actual = inference._draft_selector(selector, previous, changed, candidates, unary)
         assert actual is not None and mx.array_equal(actual, expected)
         assert mx.allclose(selector.__dict__["_unsloth_confidence"], confidence, atol = 2e-6, rtol = 0)
-    # Zero unary, so edges alone decide, over stock's candidate order; keys picked per dtype for a near tie the sums break apart.
     tie, zero = mx.random.normal((2, 7, 64), key = mx.random.key(545 if dtype == mx.bfloat16 else 653)).astype(dtype), mx.zeros_like(unary)
     logits = mx.put_along_axis(mx.full((2, 7, 97), -float("inf"), dtype), candidates.astype(mx.int32), zero, axis = -1)
     ordered = mx.argpartition(logits, -16, axis = -1)[..., -16:]

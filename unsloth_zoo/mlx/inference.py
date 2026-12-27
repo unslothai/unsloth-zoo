@@ -18136,7 +18136,7 @@ def _corrected_selection(selector, hidden):
 
 
 def correct_drafter_selection(model, target, mode) -> bool:
-    """Recover the raw logits for after_correction without changing the drafter's public logits."""
+    """Record raw-logit recovery for `select`; the drafter's public logits stay unchanged."""
     if mode != "after_correction":
         return False
     module = _loaded_module(_DFLASH2)
