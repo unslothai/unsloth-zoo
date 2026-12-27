@@ -3377,6 +3377,7 @@ def relative_attention_probe_bytes(route, batch):
 
 
 def relative_attention_probe(route, batch, proj, scale, reference):
+    """Check this build bitwise against stock on blocks and tails a short first call can miss."""
     if _relative_kernel(route.family) is None:
         return None
     B, H, KV, L, S, offset, padding = _relative_probe_geometry(route, batch)
