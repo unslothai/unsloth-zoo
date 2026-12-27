@@ -3,6 +3,8 @@
 
 """A small LoRA keeps its effect on a bfloat16 base: the base product adds onto the LoRA term."""
 import copy
+import sys
+import types
 
 import pytest
 import torch
@@ -134,7 +136,7 @@ def test_what_keeps_pefts_order(first, change):
 
 
 def test_one_token_without_core_and_float32_keep_pefts_order(first, monkeypatch):
-    monkeypatch.delitem(__import__("sys").modules, "unsloth.kernels.utils", raising=False)
+    monkeypatch.delitem(sys.modules, "unsloth.kernels.utils", raising=False)
     layer = _layer().eval()
     with torch.no_grad():
         layer(_x(1))
@@ -142,12 +144,10 @@ def test_one_token_without_core_and_float32_keep_pefts_order(first, monkeypatch)
         layer.float()(_x(4).float())
     assert first == [False, True, False]
 
+
 @pytest.fixture
 def core(monkeypatch):
     """What the decode of unsloth.kernels.utils offers."""
-    import sys
-    import types
-
     casts = []
 
     def fast_lora_weights(A, B, dtype):
@@ -182,11 +182,7 @@ def test_one_token_of_a_reply_adds_the_lora_as_the_prompt_does(first, core, comp
     assert not torch.equal(old, prompt)
 
 
-
 def test_grpo_with_vllm_rounds_like_vllm(first, monkeypatch):
-    import sys
-    import types
-
     utils = types.SimpleNamespace(LORA_FUSED_PASSES=False)
     monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", utils)
     layer = _layer()
