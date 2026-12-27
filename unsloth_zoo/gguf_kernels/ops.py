@@ -254,8 +254,9 @@ def _dense_q4_k(ggml_type, dtype, values, index):
     return _dense_q4_k_card(index)
 
 
-# Timed Radeon chips: least values of a weight for (blocks of 256 values, smaller blocks), most values of one row per program.
-_ROCM_DEQUANT_TILES = {"gfx1151": (2**20, 2**23, 2048), "gfx1201": (2**24, 2**24, 1024)}
+# Timed Radeon chips: least values of a weight for (blocks of 256 values, smaller blocks), most values of one row per program, the row
+# lengths that gained (multiples of), whether experts gained.
+_ROCM_DEQUANT_TILES = {"gfx1151": (2**20, 2**23, 2048, 1, True), "gfx1201": (2**24, 2**24, 1024, 512, False)}
 _ROCM_DEQUANT_CARDS = {}
 
 
@@ -270,10 +271,10 @@ def _rocm_dequant_card(index):
     return _ROCM_DEQUANT_CARDS[index]
 
 
-def _dequant_tile(qk, K, values, index):
+def _dequant_tile(qk, K, values, index, experts = False):
     """(packed rows, ggml blocks per row) that one program unpacks: 16 rows of 256 values, on the Radeon chips above few rows of 2,048."""
     card = _rocm_dequant_card(index)
-    if card is None or values < card[0 if qk == 256 else 1]:
+    if card is None or values < card[0 if qk == 256 else 1] or K % card[3] or (experts and not card[4]):
         return 16, max(1, 256 // qk)
     wide = min(card[2], max(256, 1 << (K - 1).bit_length()))
     return 2048 // wide, wide // qk
@@ -1452,7 +1453,7 @@ def _dequant_window(packed, ggml_type, shape, dtype, counts, e0, out = None):
     if out.numel() == 0:
         return out
     rows = n_exp * N
-    BLOCK_R, NB = _dequant_tile(qk, K, rows * K, packed.device.index or 0)
+    BLOCK_R, NB = _dequant_tile(qk, K, rows * K, packed.device.index or 0, experts = True)
     grid = (-(-rows // BLOCK_R), -(-(K // qk) // NB))
     with torch.cuda.device(packed.device):
         _tk.dequantize_experts_kernel[grid](

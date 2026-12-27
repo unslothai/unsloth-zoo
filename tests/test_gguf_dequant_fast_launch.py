@@ -126,18 +126,25 @@ def test_only_timed_radeon_chips_take_the_long_tile(radeon, monkeypatch, arch, r
     assert ops._dequant_tile(256, 4096, 2**27, 0) == (16, 1)
 
 
-@pytest.mark.parametrize("arch,widest", [("gfx1151", 2048), ("gfx1201", 1024)])
-def test_tile_of_every_width(radeon, arch, widest):
+@pytest.mark.parametrize("arch", ["gfx1151", "gfx1201"])
+@pytest.mark.parametrize("experts", [False, True])
+def test_tile_of_every_width(radeon, arch, experts):
     radeon(arch)
-    small, blocks32, _ = ops._ROCM_DEQUANT_TILES[arch]
+    small, blocks32, widest, multiple, with_experts = ops._ROCM_DEQUANT_TILES[arch]
+    taken = 0
     for qk, least in ((256, small), (32, blocks32), (64, blocks32)):
         for K in (256, 512, 640, 768, 1024, 1536, 2560, 4096, 14336):
             if K % qk:
                 continue
-            assert ops._dequant_tile(qk, K, least - 1, 0) == (16, 256 // qk)
-            rows, blocks = ops._dequant_tile(qk, K, least, 0)
+            assert ops._dequant_tile(qk, K, least - 1, 0, experts) == (16, 256 // qk)
+            rows, blocks = ops._dequant_tile(qk, K, least, 0, experts)
+            if K % multiple or experts and not with_experts:
+                assert (rows, blocks) == (16, 256 // qk)
+                continue
+            taken += 1
             assert rows * blocks * qk == 2048 and blocks * qk <= widest
             assert blocks & (blocks - 1) == 0 and (blocks * qk >= K or blocks * qk == widest)
+    assert bool(taken) is (with_experts or not experts)
 
 
 def test_every_unpacker_takes_the_tile(radeon, monkeypatch):
