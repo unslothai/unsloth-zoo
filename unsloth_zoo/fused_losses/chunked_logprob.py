@@ -18,6 +18,7 @@ from unsloth_zoo.fused_losses.stable_softmax import target_logprob, target_grad
 from typing import Optional
 
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.rocm_gemm_ktail import token_parts
 from unsloth_zoo.utils import _is_out_of_memory
 from unsloth_zoo.temporary_patches.common import CHUNK_ALIGN_ROWS, torch_compile_options
 
@@ -310,7 +311,9 @@ class UnslothChunkedLogProbs(torch.autograd.Function):
                 if need_h:
                     grad_hidden[a:b] = _mm_fp32(dz, w).to(grad_hidden.dtype)
                 if need_w:
-                    grad_weight.add_(dz.t() @ h)
+                    for dz_t, h_part in token_parts(dz.t(), h):
+                        grad_weight.add_(dz_t @ h_part)
+                        del dz_t, h_part
                 if need_b:
                     grad_bias.add_(dz.float().sum(0))
                 del dz
@@ -434,7 +437,9 @@ class UnslothChunkedCE(torch.autograd.Function):
                     if need_h:
                         grad_hidden[a:b] = _mm_fp32(dz, w).to(grad_hidden.dtype)
                     if need_w:
-                        grad_weight.add_(dz.t() @ h)
+                        for dz_t, h_part in token_parts(dz.t(), h):
+                            grad_weight.add_(dz_t @ h_part)
+                            del dz_t, h_part
                     if need_b:
                         grad_bias.add_(dz.float().sum(0))
                     del dz
