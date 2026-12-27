@@ -558,16 +558,24 @@ def _transformed_logits(hidden, weight, bias, inv_t, softcap, logit_scale):
     return logits * inv_t, slope
 
 
-def _transformed_logits_into(hidden, weight, bias, inv_t, softcap, logit_scale, out, low = None,
-                             need_slope = True, slope_out = None):
-    """In-place _transformed_logits into `out`, bitwise equal to it."""
-    m = hidden.shape[0]
-    z = out[:m]
-    if low is not None:
-        torch.mm(hidden, weight.t(), out = low[:m])
-        z.copy_(low[:m])
-    else:
-        torch.mm(hidden, weight.t(), out = z)
+def _score_tiles(n, rows, tile):
+    """(first, last, start, end) per tile. A list: torch 2.6 compiles a generator by running it before the loop body."""
+    if torch.compiler.is_compiling():
+        tile = rows
+    return [(first, min(first + rows, n), start, min(start + tile, first + rows, n))
+            for first in range(0, n, rows) for start in range(first, min(first + rows, n), tile)]
+
+
+def _tile_logits(hidden, weight, first, last, start, end, z_buffer, low):
+    """Projects the chunk first:last at its first tile; only start:end is converted to FP32."""
+    projection = (z_buffer if low is None else low)[:last - first]
+    if start == first:
+        torch.mm(hidden[first:last], weight.t(), out = projection)
+    return projection if low is None else z_buffer[:end - start].copy_(projection[start - first:end - first])
+
+
+def _transform_projected_logits(z, bias, inv_t, softcap, logit_scale, need_slope, slope_out = None):
+    m = z.shape[0]
     if bias is not None:
         z.add_(bias)
     if logit_scale != 1.0:
@@ -589,6 +597,10 @@ def _chunk_buffers(hidden, weight, rows):
     vocab = weight.shape[0]
     device = hidden.device
     low = torch.empty(rows, vocab, dtype = hidden.dtype, device = device) if hidden.dtype != torch.float32 else None
+    # FP32 scratch near 16 MiB. FP16 needs FP32 gradients and FP32 projects into the scratch: both keep whole chunks.
+    if (hidden.device.type == "cpu" and hidden.dtype == torch.bfloat16 and not torch.compiler.is_compiling()
+            and os.environ.get("UNSLOTH_CPU_TILE_HEAD_STATS", "1") != "0"):
+        rows = min(rows, max(1, (4 * 1024 * 1024) // max(1, vocab)))
     return torch.empty(rows, vocab, dtype = torch.float32, device = device), low
 
 
@@ -631,11 +643,10 @@ class _ChunkedLogProbs(torch.autograd.Function):
         # Under compile keep one bf16 GEMM: Dynamo cannot trace the capability probe's /proc/cpuinfo read.
         native = (low is None or low.dtype != torch.bfloat16 or exact or not need_grad or hidden.device.type != "cpu"
                   or torch.compiler.is_compiling() or _native_bf16_gemm())
-        for start in range(0, n, rows):
-            end = min(start + rows, n)
+        for first, last, start, end in _score_tiles(n, rows, z_buffer.shape[0]):
+            z = _tile_logits(hidden, weight, first, last, start, end, z_buffer, low)
             y = targets[start:end].unsqueeze(-1)
-            z, slope = _transformed_logits_into(hidden[start:end], weight, bias32, inv_t, softcap, logit_scale,
-                                                z_buffer, low, need_slope = need_grad, slope_out = slope_buffer)
+            z, slope = _transform_projected_logits(z, bias32, inv_t, softcap, logit_scale, need_grad, slope_buffer)
             if mean is not None:
                 mean[start:end] = z.mean(-1)
             if top1 is not None:
@@ -666,11 +677,14 @@ class _ChunkedLogProbs(torch.autograd.Function):
                 elif grad_lp.device != p.device:
                     grad_lp[start:end] = p.to(weight.dtype) @ weight
                 elif low is not None:
-                    low[:end - start].copy_(p)
+                    # Only rows already scored are overwritten; the GEMM waits for the whole chunk.
+                    low[start - first:end - first].copy_(p)
+                    if end != last:
+                        continue
                     if native:
-                        torch.mm(low[:end - start], weight, out = grad_lp[start:end])
+                        torch.mm(low[:last - first], weight, out = grad_lp[first:last])
                     else:
-                        _low_head_mm(low[:end - start], weight, grad_lp[start:end])
+                        _low_head_mm(low[:last - first], weight, grad_lp[first:last])
                 else:
                     torch.mm(p, weight, out = grad_lp[start:end])
         ctx.save_for_backward(hidden, weight, bias, targets, grad_lp)
@@ -762,10 +776,9 @@ def _scored_log_probs(hidden, weight, bias, targets, inv_t, softcap, logit_scale
     mean = torch.empty(n, dtype = torch.float32) if "mean_logits" in outputs else None
     top1 = torch.empty(n, dtype = torch.bool) if "is_top1" in outputs else None
     bias = bias.float() if bias is not None else None
-    for start in range(0, n, rows):
-        end = min(start + rows, n)
-        z, _ = _transformed_logits_into(hidden[start:end], weight, bias, inv_t, softcap, logit_scale, z_buffer, low,
-                                        need_slope = False)
+    for first, last, start, end in _score_tiles(n, rows, z_buffer.shape[0]):
+        z = _tile_logits(hidden, weight, first, last, start, end, z_buffer, low)
+        z, _ = _transform_projected_logits(z, bias, inv_t, softcap, logit_scale, need_slope = False)
         if mean is not None:
             mean[start:end] = z.mean(-1)
         if top1 is not None:

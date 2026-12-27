@@ -21,6 +21,7 @@ from torch.autograd import Function
 from unsloth_zoo.mlx import is_mlx_available
 from unsloth_zoo.fake_tensors import dispatch_modes_active, is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.rocm_gemm_ktail import spare_rows
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
 from unsloth_zoo.packed_experts import is_new_packed_expert_param, is_packed_expert_param, packed_param_transposed
 from unsloth_zoo.packed_experts import CPU_BF16_NATIVE as _CPU_BF16_NATIVE
@@ -501,7 +502,7 @@ def _record_grouped_mm_sync(kind):
 
 
 def _contiguous_grad(grad):
-    return grad.contiguous()
+    return spare_rows(grad.contiguous())
 
 
 class _ContiguousGrad(torch.autograd.Function):
@@ -512,11 +513,13 @@ class _ContiguousGrad(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        return grad.contiguous()
+        return _contiguous_grad(grad)
 
 
 def _torch_grouped_mm(inputs, weight, offsets):
     """torch._grouped_mm's own backward raises "Invalid strides/sizes" for an expanded gradient."""
+    if weight.requires_grad and torch.is_grad_enabled():
+        inputs = spare_rows(inputs)  # torch saves this tensor for its own weight gradient
     out = torch._grouped_mm(inputs, weight, offs=offsets)
     if out.requires_grad:
         if torch.compiler.is_compiling():
@@ -566,8 +569,8 @@ def _native_backward_pad(inputs, weight):
 def _grouped_mm_fp16_wgrad_eager(inputs, grad_output, offsets):
     """dW[g] = inputs[g]^T @ grad_output[g] per group, as [G, K, N]; empty groups are zero."""
     # torch._grouped_mm rejects stride-0 (grad of y.sum()) or unaligned operands.
-    inputs = inputs.contiguous()
-    grad_output = grad_output.contiguous()
+    inputs = spare_rows(inputs.contiguous())
+    grad_output = spare_rows(grad_output.contiguous())
     try:
         if _grouped_mm_supported_on(inputs.device):
             _count_grouped_mm_sync("torch_fallback", inputs, grad_output, offsets.shape[0])
@@ -1173,6 +1176,8 @@ class _ManualGroupedMM(torch.autograd.Function):
             and (grad_inputs is None or grad_inputs.is_contiguous())
             and (grad_weight is None or grad_weight.is_contiguous())
         )
+        if need_w and direct:
+            inputs, grad_output = spare_rows(inputs), spare_rows(grad_output)
         start = 0
         for expert_idx, end in enumerate(bounds):
             if start < end:
@@ -1191,9 +1196,9 @@ class _ManualGroupedMM(torch.autograd.Function):
                         torch.matmul(inputs[start:end].transpose(-2, -1), g,
                                      out = grad_weight[expert_idx])
                     else:
-                        x = inputs[start:end].to(compute_dtype)
+                        x = spare_rows(inputs[start:end].to(compute_dtype))
                         grad_weight[expert_idx] = (
-                            x.transpose(-2, -1) @ g).to(weight.dtype)
+                            x.transpose(-2, -1) @ spare_rows(g)).to(weight.dtype)
             start = end
         return grad_inputs, grad_weight, None
 
@@ -1382,7 +1387,7 @@ class _TracedGroupedMM(torch.autograd.Function):
                     d = torch.where(mask, ge @ w[e].transpose(0, 1), zero_x)
                     dx = d if dx is None else dx + d
                 if dw is not None:
-                    dw.append(torch.where(mask, x, zero_x).transpose(0, 1) @ ge)
+                    dw.append(spare_rows(torch.where(mask, x, zero_x)).transpose(0, 1) @ spare_rows(ge))
             if dx is not None:
                 dx = dx.to(ctx.input_dtype)
             if dw is not None:
@@ -1402,7 +1407,7 @@ def _grouped_wgrad_traced(inputs, grad_output, offsets):
     masks = [(expert == e).unsqueeze(-1) for e in range(offsets.shape[0])]
     # Cast after the stack: CPU autocast's stack promotion rejects a list in the other 16-bit dtype.
     return torch.stack([
-        torch.where(m, inputs, zero_x).transpose(0, 1) @ torch.where(m, grad_output, zero_g)
+        spare_rows(torch.where(m, inputs, zero_x)).transpose(0, 1) @ spare_rows(torch.where(m, grad_output, zero_g))
         for m in masks
     ]).to(inputs.dtype) if masks else inputs.new_zeros((0, inputs.shape[1], grad_output.shape[1]))
 
@@ -2356,9 +2361,9 @@ def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
 
 @_assume_constant_result
 def _rocm_joins_lora(index):
-    """Measured on a Radeon AI PRO R9700, the same chip as RX 9070 (gfx1201)."""
+    """Measured on an RX 9060 XT (gfx1200) and a Radeon AI PRO R9700, the same chip as RX 9070 (gfx1201)."""
     arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
-    return arch.split(":")[0].strip().lower() == "gfx1201"
+    return arch.split(":")[0].strip().lower() in ("gfx1200", "gfx1201")
 
 
 def _lora_joins_packed_base(inputs) -> bool:

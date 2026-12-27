@@ -3,7 +3,7 @@
 
 """Pad the token-count K tail of LoRA weight-grad GEMMs on ROCm gfx12 (bf16 GEMM reads past K tail, unsloth#22051)."""
 
-__all__ = ["KTAIL_DEVICES", "ktail_pad", "lora_ktail_forward", "tokens_mm"]
+__all__ = ["KTAIL_DEVICES", "ktail_pad", "lora_ktail_forward", "spare_rows", "token_parts", "tokens_mm"]
 
 import os
 
@@ -55,6 +55,28 @@ def tokens_mm(a, b, alpha = 1.0):
     tail_b[: K - K0] = b[K0:]
     out = torch.mm(tail_a, tail_b) + torch.mm(a[:, :K0], b[:K0])
     return out if alpha == 1.0 else out * alpha
+
+
+def spare_rows(x):
+    """x with 64 zero rows behind it in memory: x.T @ g then reads them, not what follows. Only widths off 64 fault."""
+    if not ktail_pad(x) or x.shape[-1] % _KTAIL == 0:
+        return x
+    return torch.cat((x, x.new_zeros((_KTAIL, x.shape[-1]))))[: x.shape[0]]
+
+
+def token_parts(a, b):
+    """Pairs whose products sum to a @ b: one, or on ROCm gfx12 the full 64s of tokens and a zero-padded rest."""
+    # Device first: elsewhere a traced backward must not guard (recompile) on the token count.
+    if not ktail_pad(a):
+        return ((a, b),)
+    K = a.shape[1]
+    rest = K % _KTAIL
+    if not rest or not (a.shape[0] % _KTAIL or b.shape[1] % _KTAIL):
+        return ((a, b),)
+    tail_a, tail_b = a.new_zeros((a.shape[0], _KTAIL)), b.new_zeros((_KTAIL, b.shape[1]))
+    tail_a[:, :rest], tail_b[:rest] = a[:, K - rest:], b[K - rest:]
+    tail = (tail_a, tail_b)
+    return ((a[:, :K - rest], b[:K - rest]), tail) if K > rest else (tail,)
 
 
 class _LoRAKTail(torch.autograd.Function):
