@@ -2,6 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
 """Routes transformers experts through Unsloth's MoE forward and tells the 4-bit quantizer what it may pack."""
+import os
 import contextlib
 import sys
 import functools
@@ -227,13 +228,54 @@ def _dense_standard_with_expert_lora(module) -> bool:
     return _dense_standard_experts(module)
 
 
+_FP8_STACK_NAMES = ("gate_up_proj", "down_proj")
+
+
+def _holds_fp8_block_stacks(module) -> bool:
+    params = module._parameters
+    return all(
+        type(params.get(name)).__name__ == "Fp8BlockExpertParam" and params[name].device.type == "cuda"
+        for name in _FP8_STACK_NAMES
+    )
+
+
+def _fp8_experts_run_fused(module) -> bool:
+    """Records whether block-FP8 experts run fused for the forward; call before the layer compiles, as it may probe the kernel."""
+    ready = False
+    if (
+        os.environ.get("UNSLOTH_MOE_FP8_COMPILE", "1").strip().lower() not in ("0", "false", "off", "no")
+        and getattr(module, "has_gate", True) is not False and not _has_custom_gate(module)
+        and _holds_fp8_block_stacks(module)
+    ):
+        layout_is_standard = _experts_layout_is_standard_or_none()
+        try:
+            from .moe_fp8_grouped import fp8_fused_enabled, fp8_fold_traces
+            ready = (
+                layout_is_standard is not None and bool(layout_is_standard(module)) and fp8_fold_traces()
+                and fp8_fused_enabled(module._parameters["gate_up_proj"].device)
+            )
+        except Exception:
+            ready = False
+    if module.__dict__.get("_unsloth_fp8_experts_fused", False) != ready:
+        module.__dict__["_unsloth_fp8_experts_fused"] = ready
+    if ready:
+        # Only here: Qwen4's experts were compiled earlier with the LoRA beside the kernel and stay that way.
+        for name in _FP8_STACK_NAMES:
+            module._parameters[name]._unsloth_fold_in_trace = True
+    return ready
+
+
 def interface_route_reads_stash(module) -> bool:
     if not hasattr(getattr(type(module), "forward", None), "__wrapped__"):
         return False
     config = getattr(module, "config", None)
     if getattr(config, "_experts_implementation", None) != UNSLOTH_EXPERTS_IMPLEMENTATION:
         return False
-    return _dense_standard_experts(module) or _packed_ungated_experts(module)
+    if _dense_standard_experts(module) or _packed_ungated_experts(module):
+        return True
+    if torch.compiler.is_compiling():
+        return module.__dict__.get("_unsloth_fp8_experts_fused", False)
+    return _fp8_experts_run_fused(module)
 
 
 def _checkpoint_routing(module, top_k_index, top_k_weights):
@@ -253,13 +295,14 @@ def _forward_dense_with_expert_lora(self, hidden_states, top_k_index, top_k_weig
     # The resolved backend, not get_forward_moe_backend(): its cache-file lookup (os.path) breaks the graph.
     backend = getattr(moe_utils, "_CACHED_FORWARD_MOE_BACKEND", None) or moe_utils.get_forward_moe_backend()
     stack = self._parameters.get("gate_up_proj")
+    dtype = None if stack is None else stack.dtype if stack.is_floating_point() else torch.bfloat16
     device_type = hidden_states.device.type
     if (
-        stack is not None and hidden_states.dtype != stack.dtype
+        stack is not None and hidden_states.dtype != dtype
         and device_type != "meta" and torch.is_autocast_enabled(device_type)
     ):
         # torch._grouped_mm rejects float32 activations that eager experts accept under autocast.
-        out = backend(self, hidden_states.to(stack.dtype), top_k_index, top_k_weights)
+        out = backend(self, hidden_states.to(dtype), top_k_index, top_k_weights)
         return out.to(hidden_states.dtype)
     return backend(self, hidden_states, top_k_index, top_k_weights)
 
@@ -287,6 +330,8 @@ def unsloth_experts_forward(
         return out.to(hidden_states.dtype)
     if _dense_standard_with_expert_lora(self):
         # transformers' grouped_mm ignores the expert LoRA stash; the moe_utils backends apply it.
+        return _forward_dense_with_expert_lora(self, hidden_states, top_k_index, top_k_weights)
+    if self.__dict__.get("_unsloth_fp8_experts_fused", False) and _holds_fp8_block_stacks(self):
         return _forward_dense_with_expert_lora(self, hidden_states, top_k_index, top_k_weights)
     return _unsloth_experts_dispatch(self, hidden_states, top_k_index, top_k_weights)
 

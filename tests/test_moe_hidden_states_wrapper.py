@@ -43,7 +43,6 @@ def test_compiler_reads_the_real_forward(fresh_forward):
     patched = modeling.Qwen3MoeForCausalLM.forward
     assert patched is not fresh_forward
     real = _unwrap_undecorated_method(patched, "Qwen3MoeForCausalLM")
-    assert "UNSLOTH_RETURN_HIDDEN_STATES" not in inspect.getsource(real)
     assert inspect.getsource(real) == inspect.getsource(fresh_forward)
 
 

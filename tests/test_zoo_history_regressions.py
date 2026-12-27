@@ -202,7 +202,6 @@ def test_gpt_oss_patched_model_forward_has_flex_attention_guard():
 
 
 def test_gpt_oss_eager_attention_aligns_kv_to_mask():
-    """Each forward is checked separately so that a shared closure still passes."""
     import ast
     import inspect
     from unsloth_zoo.temporary_patches import gpt_oss as _M
@@ -523,7 +522,6 @@ def test_gemma4_force_nonreentrant_checkpointing(monkeypatch):
     other = _Layer(OtherAttention, True)
 
     class _Model:
-        # modules() must expose the attentions so KV sharing can be detected.
         def modules(self):
             return [self, on, on.self_attn, off, off.self_attn, other, other.self_attn]
     m = _Model()
@@ -582,7 +580,6 @@ def test_gemma4_pristine_checkpoint_recovered_via_set_once_capture(monkeypatch):
     assert g4._resolve_pristine_checkpoint(_ckpt) is real, (
         "set-once capture must recover the pristine checkpoint despite stacked shims"
     )
-    # cleanup the attr we created (monkeypatch.delattr above only records absence)
     if hasattr(_ckpt, "_unsloth_pristine_checkpoint"):
         del _ckpt._unsloth_pristine_checkpoint
 

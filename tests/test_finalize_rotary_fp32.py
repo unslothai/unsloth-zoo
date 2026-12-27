@@ -85,7 +85,7 @@ def test_finalize_rebuilds_config_only_rotary_emb_local():
 
 
 def test_finalize_keeps_qwen2_5_vl_inv_freq_fp32():
-    # The vision rotary is rotary_pos_emb before transformers 5.26, rotary_emb from 5.26.
+    # Vision rotary is rotary_pos_emb before transformers 5.26, rotary_emb from 5.26.
     transformers = pytest.importorskip("transformers")
     try:
         from transformers import Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration

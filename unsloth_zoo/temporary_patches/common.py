@@ -196,7 +196,7 @@ def apply_inductor_correctness_workarounds():
             if config is not None and hasattr(config, "cache_key_tag"):
                 tags = [t for t in config.cache_key_tag.split(",") if t]
                 if INDUCTOR_CORRECTNESS_CACHE_TAG not in tags:
-                    # Set on every thread: torch >= 2.12 keeps config per thread, so autograd's could load cached rand4x kernels.
+                    # Set on every thread: torch >= 2.12 config is per thread, so autograd's could load cached rand4x kernels.
                     from unsloth_zoo.torch_config import set_torch_config
                     set_torch_config(config, "cache_key_tag", ",".join(tags + [INDUCTOR_CORRECTNESS_CACHE_TAG]))
             active.append("rand4x")
@@ -262,7 +262,6 @@ def determine_compile_threads():
     if os.environ.get("UNSLOTH_FORCE_SINGLE_COMPILE_WORKER", "0") == "1": return 1
     requested = requested_compile_threads()
     if requested is not None: return requested
-    # Affinity, as Inductor counts: a taskset / cpuset limited process must not get the host total.
     try:    cpu_count = len(os.sched_getaffinity(0))
     except (AttributeError, OSError): cpu_count = os.cpu_count() or 1
     return min(32, max(4, cpu_count))
@@ -288,7 +287,7 @@ def is_transformers_v5_moe_quantization_available():
     )
 
 def allow_inductor_pool_aliasing():
-    """Skip torch >= 2.11's alias check for Inductor's own pool op: under inference_mode it raises when CI is set."""
+    """torch >= 2.11's alias check on Inductor's pool op raises under inference_mode when CI is set."""
     try:
         # Import torch._dynamo first; runtime_wrappers' circular import breaks torch.compile.
         import torch._dynamo
@@ -330,7 +329,7 @@ def get_torch_compile_options(
     if memory_planning: allow_inductor_pool_aliasing()
 
     try:
-        # Not `import torch._inductor...`: that makes `torch` a local name, unset below when the import fails.
+        # `import torch._inductor` would make `torch` local, unset below if the import fails.
         from torch._inductor import async_compile
         from torch.hub import tqdm
         def replaced_tqdm(*args, **kwargs):
@@ -551,12 +550,12 @@ def gemma_rms_normalize(norm, x):
 pass
 
 def publish_to_modeling_module(modeling_module, **names):
-    """Helpers used by a patched forward must be published here, or the generated module raises NameError."""
+    """Without this, a patched forward's helpers raise NameError in the generated module."""
     for name, value in names.items():
         try:
             setattr(modeling_module, name, value)
         except Exception as e:
-            # Not `warning_once`: transformers monkeypatches it on later, so it may not exist yet.
+            # Not `warning_once`: transformers adds it later, so it may not exist yet.
             logger.warning(
                 f"Unsloth: could not publish `{name}` to "
                 f"{getattr(modeling_module, '__name__', modeling_module)}: {e}"
@@ -568,7 +567,7 @@ TEMPORARY_PATCHES = []
 
 
 def _maybe_compile(**kwargs):
-    """Keep it in this file: generated trainer modules import it from here, and a local name would NameError."""
+    """Generated trainer modules import it from here, so keep it in this file."""
     if UNSLOTH_COMPILE_DISABLE or UNSLOTH_COMPILE_DISABLE_PARTIAL:
         return lambda fn: fn
     if not kwargs.get("fullgraph"):

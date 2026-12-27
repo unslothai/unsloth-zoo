@@ -26,6 +26,7 @@ from .preference import (
 )
 from .batch_rows import reads_batch_rows
 from .utils import (
+    compile_step,
     live_state,
     _RAW_INPUT_IDS_FOR_LABELS,
     _VIDEO_PART_TYPES,
@@ -336,8 +337,8 @@ def _scored_as_step(logps, step_compiled):
                 if key not in compiled:
                     run = lambda batch, lengths, indices, prefix: mx.value_and_grad(
                         lambda anchor: (anchor, logps(model, batch, lengths, indices, prefix)))(mx.array(0.0))[0][1]
-                    compiled[key] = reads_batch_rows(model, mx.compile(
-                        run, inputs=[live_state(model), mx.random.state], outputs=[mx.random.state]))
+                    compiled[key] = reads_batch_rows(model, compile_step(
+                        run, model, inputs=[live_state(model), mx.random.state], outputs=[mx.random.state]))
                 return compiled[key](batch, lengths, indices, prefix)
             except Exception as error:
                 # Scoring runs while a batch is fetched, outside the step's compile fallback: score eagerly instead.

@@ -19,6 +19,7 @@ except Exception:
     _HAS_FA2 = False
 
 _ORIG_SDPA = [None]
+_PACK_MASKED_DECODE = False
 _ENGAGED = [0]
 _BANDED_ENGAGED = [0]
 _DEFERRED = [0]
@@ -48,6 +49,23 @@ def _is_muse_glimmer_sliding_module(module):
 
 def _sdpa_maybe_muse_glimmer_banded(module, query, key, value, attention_mask,
                                     dropout=0.0, scaling=None, is_causal=None, **kwargs):
+    # Transformers before pack_gqa repeats K and V over all query heads. For one token the heads of a group can attend to their KV head together.
+    if (_PACK_MASKED_DECODE and query.ndim == 4 and query.shape[2] == 1
+            and type(module).__name__ == "MuseGlimmerTextAttention"
+            and not module.training and not torch.is_grad_enabled() and not dropout
+            and attention_mask is not None and attention_mask.ndim == 4
+            and attention_mask.shape[1:3] == (1, 1) and attention_mask.dtype == torch.bool
+            and kwargs.get("position_bias") is None and not kwargs.get("output_attentions", False)
+            and key.ndim == value.ndim == 4 and key.shape == value.shape
+            and query.shape[0] == key.shape[0] and query.shape[1] > key.shape[1]
+            and query.shape[1] == key.shape[1] * module.num_key_value_groups):
+        b, heads, _, dim = query.shape
+        grouped = query.reshape(b, key.shape[1], module.num_key_value_groups, dim)
+        out = torch.nn.functional.scaled_dot_product_attention(
+            grouped, key, value, attn_mask=attention_mask, scale=scaling, is_causal=False,
+        )
+        return out.reshape(b, 1, heads, dim).contiguous(), None
+
     if (_enabled()
             and _is_muse_glimmer_sliding_module(module)
             and query.dim() == 4):
@@ -122,6 +140,10 @@ def patch_muse_glimmer_banded_sliding_attention():
         return
     if getattr(current, "_unsloth_muse_glimmer_banded", False):
         return
+    global _PACK_MASKED_DECODE
+    from transformers.integrations import sdpa_attention
+    _PACK_MASKED_DECODE = (not hasattr(sdpa_attention, "pack_gqa")
+                           and os.environ.get("UNSLOTH_MUSE_GLIMMER_PACK_GQA", "1") != "0")
     _ORIG_SDPA[0] = current
     # Forward the wrapped router's sentinels, or it would wrap again when TEMPORARY_PATCHES reruns.
     try:

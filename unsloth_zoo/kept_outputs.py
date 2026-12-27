@@ -2,7 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """Keeps frozen ops' outputs in host RAM for the checkpoint replay; training_step must call step_begin."""
 
-__all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "keep", "layers_offloaded", "linear_kind", "replaying", "reset_kept_outputs", "step_begin", "take"]
+__all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "MICRO_BATCHES", "keep", "layers_offloaded", "linear_kind", "replaying", "reset_kept_outputs", "step_begin", "take"]
 
 import collections
 import functools
@@ -23,6 +23,8 @@ _RAM_MARGIN = 2 << 30                    # left free beside block_swap's system 
 _VRAM_MARGIN = 256 << 20
 _TIMED_STEPS, _NOISY_STEPS = 3, 8        # noisy: the first differ by more than _QUIET
 _QUIET = 0.05
+# Set by the trainer. The last micro-batch before an update also pays for the optimizer, so the trial times all of them together.
+MICRO_BATCHES = [1]
 
 
 @functools.lru_cache(maxsize = None)
@@ -237,6 +239,7 @@ class _State:
         self.tokens, self.sized_for = 0, 0   # this step's, and the most a step ran without kept outputs
         self.fresh, self.load_oom = True, False
         self.swap_low = None
+        self.part = [0.0, 0, 0]          # seconds, tokens and micro-batches of the sample being timed
         self.newest, self.pending = None, collections.deque()
 
     def forward_begins(self, device):
@@ -281,22 +284,34 @@ class _State:
             _free_pool()
         return limits
 
-    def step_begins(self, seconds):
+    def _sample(self, last):
+        """Seconds per token over as many micro-batches as one update has, None until they have run."""
+        if last is None:
+            return None
+        part = self.part = [a + b for a, b in zip(self.part, (*last, 1))]
+        if part[2] < MICRO_BATCHES[0]:
+            return None
+        self.part = [0.0, 0, 0]
+        return part[0] / part[1]
+
+    def step_begins(self, last):
+        """`last`: (seconds, tokens) of the step that has just run."""
         self.steps += 1
+        before, seconds = self.phase, self._sample(last)
         if self.swap_low is None:
             self.swap_low = _swap_used()
         forced = _setting() == "on"
         if self.phase == "off" and self.steps == 1:
             self.phase = "warmup"
         elif self.phase == "warmup":
-            if forced or self.steps >= 3:
+            if forced or self.steps >= (3 if MICRO_BATCHES[0] == 1 else 2 * MICRO_BATCHES[0] + 1):
                 self.phase = "fill" if forced else "plain"
         elif self.phase == "plain":
             if seconds is not None:
                 self.plain_s.append(seconds)
             if _enough(self.plain_s):
                 self.phase = "fill"
-            elif self.steps > 12:
+            elif self.steps > 12 * MICRO_BATCHES[0]:
                 self.phase = "off"   # no token counts to time steps by
         elif self.phase == "fill" and self.limit:
             self.phase = "on" if forced else "kept"   # the step before page-locked its blocks: not timed
@@ -308,6 +323,8 @@ class _State:
         if self.kinds == () and self.phase != "off":
             self.phase = "off"
             _free_pool()
+        if self.phase != before:
+            self.part = [0.0, 0, 0]
 
     def _timed(self):
         better = self.best is None
@@ -354,10 +371,10 @@ def step_begin(tokens = None, clock = time.perf_counter):
     """Before each training step, with the tokens it will run."""
     if _setting() == "off":
         return
-    now, state, seconds = clock(), _STATE, None
+    now, state, last = clock(), _STATE, None
     if state.last is not None and state.last[1]:
-        seconds = (now - state.last[0]) / state.last[1]
-    state.step_begins(seconds)
+        last = (now - state.last[0], state.last[1])
+    state.step_begins(last)
     state.last, state.tokens = (now, tokens), tokens or 0
     state.fresh = True   # the next op opens a new forward
 
