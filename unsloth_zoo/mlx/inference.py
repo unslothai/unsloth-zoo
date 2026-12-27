@@ -24436,7 +24436,6 @@ class _BandedProof(NamedTuple):
 
 
 _RELATIVE_VERDICTS = {}
-# A first use adds its output, a copy of each operand, one comparison tile and the class probe to the native peak.
 _RELATIVE_PROBE_BYTES = 300 << 20
 _RELATIVE_PROBE_TILE = 1 << 24  # elements per comparison tile, whose boolean temporary takes one byte each
 _RELATIVE_BITS = {2: mx.uint16, 4: mx.uint32}
