@@ -84,11 +84,19 @@ def _rel(a, b):
 
 
 @pytest.mark.parametrize("bias", [False, True])
-def test_no_token_count_gemm_when_padded(force, bias):
+def test_token_products_get_spare_memory_when_padded(force, bias, monkeypatch):
     _, _, plain = _run(force(False), torch.float32, bias, record = True)
-    assert TOKENS in plain, plain
-    _, _, padded = _run(force(True), torch.float32, bias, record = True)
-    assert TOKENS not in padded, padded
+    assert plain.count(TOKENS) == 2, plain
+    behind, real = [], torch.Tensor.addmm_
+
+    def addmm_(out, a, b, **kwargs):
+        if a.shape[1] == TOKENS:
+            behind.extend(t.untyped_storage().nbytes() - t.nbytes for t in (a, b))
+        return real(out, a, b, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "addmm_", addmm_)
+    _run(force(True), torch.float32, bias)
+    assert behind == [kt._SPARE] * 4
 
 
 @pytest.mark.parametrize("bias", [False, True])
