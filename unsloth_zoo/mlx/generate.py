@@ -1398,10 +1398,10 @@ def dropout_off(model):
 
     modules, hold = None, False
     with _EVALUATED_LOCK:
-        training = getattr(model, "training", False)
+        training = getattr(model, "training", False) or id(model) in _EVALUATED
         if training or getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES) is None:
             modules = tuple(_fusion_modules(model, None))
-            hold = training or id(model) in _EVALUATED or any(
+            hold = training or any(
                 getattr(module, "training", False) and type(module).__name__.endswith("Dropout")
                 and _get_mlx_dropout_probability(module) > 0 for _, module in modules)
         if hold:
@@ -1433,7 +1433,7 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
         from .utils import gradient_checkpointing_bypassed, lean_lora_calls
         _require_evaluable(model)
         modules = None
-        if getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES) is None or getattr(model, "training", True):
+        if getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES) is None or getattr(model, "training", True) or id(model) in _EVALUATED:
             modules = tuple(_fusion_modules(model, None))
             _hold_evaluation(model, modules)
             evaluating = True
