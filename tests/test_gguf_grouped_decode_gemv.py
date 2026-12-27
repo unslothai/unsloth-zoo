@@ -19,7 +19,8 @@ TYPES = [T.Q4_K, T.Q5_K, T.Q6_K, T.Q8_0, T.Q4_0, T.Q2_K, T.Q3_K, T.IQ4_XS, T.IQ2
 
 @pytest.fixture(autouse = True)
 def _no_newer_kernel_first(monkeypatch):
-    monkeypatch.setattr(gguf_ops, "_FEW_ROWS", False)
+    monkeypatch.setattr(gguf_ops, "_FEW_ROWS", False)  # unsloth's one-read kernels take these rows before this one
+
 
 def _half():
     return torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
@@ -146,6 +147,7 @@ def test_decode_gemv_cuda_graph_replays_new_routing(ggml_type, monkeypatch):
         out = gguf_grouped_mm(x, packed, ggml_type, (E, N, K), counts)
     assert calls["gemv"] == 1 and calls["dequant"] == 0
     monkeypatch.undo()
+    # undo() also dropped these: the eager reference must take the GEMV too
     monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_GEMV", "1")
     monkeypatch.setattr(gguf_ops, "_FEW_ROWS", False)
     for seed in range(1, 4):

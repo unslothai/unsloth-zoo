@@ -464,7 +464,7 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype, monkeypatch):
             grouped_rows = few.grouped_rows
             monkeypatch.setattr(few, "grouped_rows", lambda *a: float_weights.append(grouped_rows(*a)) or float_weights[-1])
     y = product(x, counts.to("cuda", torch.int32), addend)
-    if any(float_weights):
+    if any(float_weights):  # this kernel does not round the weights
         dense = p.dequantize(torch.float32)
     want = _exact(x.detach(), dense, counts, addend.detach(), trans_b)
     ulp = torch.finfo(dtype).eps

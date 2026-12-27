@@ -37,6 +37,7 @@ def _assert_bf16_within_one_ulp(got, want, msg = None):
 
 
 def _assert_rounded_once(got, rows, weight, ends, addend = None):
+    """got = rows @ weight[e] (+ addend), summed in float32 in any order, then rounded to bf16 once."""
     start = 0
     for w, end in zip(weight, ends.tolist()):
         x, w = rows[start:end].detach().double(), w.detach().double()
