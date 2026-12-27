@@ -7081,8 +7081,7 @@ _ROUTE_TOPK_SOURCE = """
 """
 
 
-# A one-threadgroup launch also ranks its N = rows * K routes by expert, ties in route order: the stable argsort of
-# mlx-vlm's `grouped_expert_projections`, with the sorted experts, their token rows and the identity it derives.
+# Ranks routes by expert, ties in route order: the stable argsort of mlx-vlm's `grouped_expert_projections`.
 _ROUTE_GROUP_SOURCE = """
     threadgroup uint grouped[N];
     if (lane < uint(K)) grouped[(thread_position_in_grid.x / 32) * K + lane] = mine;
@@ -7158,7 +7157,7 @@ def _route_topk_launch(key):
 
 def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, key):
     stock = route(x, weight, bias, top_k, route_scale)
-    if len(key) > 4:  # as `grouped_expert_projections` groups stock's routes
+    if len(key) > 4:
         flat = stock[0].reshape(-1)
         order = mx.argsort(flat)
         stock = (*stock, flat[order], order // top_k, mx.arange(flat.size, dtype = order.dtype), order)
@@ -7185,7 +7184,6 @@ def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, ke
 
 
 def _route_topk(route, x, weight, bias, top_k, route_scale, grouped = False):
-    """Return stock on first use; grouped verification also needs the expert order."""
     if (_SCOPED_MOE_TRACE.get() or type(x) is not mx.array or type(weight) is not mx.array
             or type(bias) is not mx.array or type(top_k) is not int or type(route_scale) not in _ROUTE_TOPK_SCALES
             or (scale := _route_topk_scale(route_scale)) is None
@@ -10268,15 +10266,14 @@ def _combine_routes_fused(combine, out, weights):
 
 
 def _grouped_experts_module():
-    try:  # the Inkling 2 MoE imports it only at its first verify call
+    try:
         return importlib.import_module("mlx_vlm.models.inkling2.grouped_experts")
     except ImportError:
         return None
 
 
 def _grouped_accepts(module, mlp, x, top_k):
-    """Whether stock `grouped_expert_projections(mlp, x, indices)` projects rather than returns None; the fused route
-    runs on the GPU, which settles stock's device checks."""
+    """Whether stock `grouped_expert_projections` projects for `x` and `mlp`; the GPU-only route settles its device checks."""
     if (x.dtype != mx.bfloat16 or x.ndim != 3 or x.shape[0] != 1 or not 2 <= x.shape[1] <= 8 or top_k >= 64
             or type(mlp) is not module.SwitchGLU or mlp.training):
         return False
@@ -10287,8 +10284,6 @@ def _grouped_accepts(module, mlp, x, top_k):
 
 
 def _grouped_projections(module, mlp, x, indices, grouping):
-    """Stock `grouped_expert_projections(mlp, x, indices)` on the (experts, source, identity, order) of the routing
-    launch, for an `x` and `mlp` that `_grouped_accepts`."""
     experts, source, identity, order = grouping
     x = x.reshape(x.shape[1:])
     up = module._project(x, mlp.up_proj, experts, source, identity)
@@ -10298,7 +10293,6 @@ def _grouped_projections(module, mlp, x, indices, grouping):
 
 
 def _inkling_route_call(native, base):
-    """Fuse routing, optional expert grouping and combination; unpatched calls run stock."""
     namespace = native.__globals__
     route = namespace.get("_route")
     codes = _moe_module_codes(native.__module__)
@@ -10329,7 +10323,7 @@ def _inkling_route_call(native, base):
     grouped_ok = (len(grouped_sites) == 1 and "speculative_verify" in native.__code__.co_varnames[:native.__code__.co_argcount]
                   and bool(_resolved_bindings(_GROUPED_EXPERTS_CONTRACT, report = False))
                   and grouped_code in _moe_module_codes(experts_module.__name__).get("grouped_expert_projections", ()))
-    if grouped_ok:  # the route also learns which experts the grouped call will receive, and whether it is reached
+    if grouped_ok:
         grouped_sites[0].args.insert(0, ast.Name("grouped_expert_projections", ast.Load()))
         grouped_sites[0].func.id = "_unsloth_grouped"
         sites[0].args += ast.parse("_(self.switch_mlp, speculative_verify)").body[0].value.args

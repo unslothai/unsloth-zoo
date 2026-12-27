@@ -3248,7 +3248,7 @@ def test_inkling_combine_routes_shapeless_compile_on_moe_declines(monkeypatch):
 def test_inkling_verify_takes_the_expert_order_from_the_routing_launch(scale_name, monkeypatch):
     from mlx_vlm.quantization.nvfp4 import ScaledQuantizedSwitchLinear
     moe, _ = _inkling_moe(monkeypatch)
-    for name in ("gate_proj", "up_proj", "down_proj"):  # NVFP4 experts, which stock groups in 2-8-row verifies
+    for name in ("gate_proj", "up_proj", "down_proj"):
         proj = getattr(moe.switch_mlp, name).to_quantized(16, 4, "nvfp4")
         scale = mx.random.uniform(0.5, 2.0, (128,), key = mx.random.key(5))
         setattr(moe.switch_mlp, name, ScaledQuantizedSwitchLinear(proj, scale, scale_name) if scale_name else proj)
@@ -3280,14 +3280,13 @@ def test_inkling_verify_takes_the_expert_order_from_the_routing_launch(scale_nam
             assert grouped == ([True] if x.dtype == mx.bfloat16 and x.shape[0] == 1 and x.shape[1] <= 8 else [])
             assert len(sorts) == stock - (grouped == [True])  # only the grouping's argsort is gone
         assert all(fusion._ROUTE_TOPK_VERDICTS.values()) and len(fusion._ROUTE_TOPK_VERDICTS) == 8
-        # Routing the grouped call never reads keeps the plain launch: no verify, or experts stock does not group.
         monkeypatch.setattr(fusion, "_ROUTE_TOPK_VERDICTS", {})
         plain, _ = _inkling_moe(monkeypatch)
         with fusion.fused_moe_router(plain):
             for _ in range(_ROUTE_TOPK_WARM_CALLS + 1):
                 mx.eval(moe(xs[4]), plain(xs[4], speculative_verify = True))
         assert list(fusion._ROUTE_TOPK_VERDICTS) == [(128, 8, fusion._route_topk_scale(8.0), mx.float32)]
-        graph = fusion._route_topk_graph  # a grouping that differs from stock's fails its first use
+        graph = fusion._route_topk_graph
 
         def shifted_rows(*key):
             launch = graph(*key)
@@ -3299,7 +3298,7 @@ def test_inkling_verify_takes_the_expert_order_from_the_routing_launch(scale_nam
         for _ in range(_ROUTE_TOPK_WARM_CALLS + 1):
             _identical(moe(xs[2], speculative_verify = True), expected[2])
         assert list(fusion._ROUTE_TOPK_VERDICTS.values()) == [False]
-        monkeypatch.setattr(fusion, "_ROUTE_TOPK_VERDICTS", {})  # as does one returning only a matching prefix
+        monkeypatch.setattr(fusion, "_ROUTE_TOPK_VERDICTS", {})
         monkeypatch.setattr(fusion, "_ROUTE_TOPK_LAUNCHES", {})
         monkeypatch.setattr(fusion, "_route_topk_graph", lambda *key: (lambda launch: lambda *a: launch(*a)[:5])(graph(*key)))
         for _ in range(_ROUTE_TOPK_WARM_CALLS + 1):
@@ -3326,7 +3325,7 @@ def test_inkling_grouped_routing_reproduces_stock_grouping(top_k, dtype):
         cases = [x, x[:, mx.arange(rows) // 2],  # ties across tokens; then every route distinct: row r takes r*K..r*K+K-1
                  (hot * 4)[None].astype(mx.bfloat16)]
         distinct_w = ((mx.arange(128) // top_k)[:, None] == mx.arange(2304)).astype(dtype)
-        for i, case in enumerate(cases):  # the verdict is checked on the first case only
+        for i, case in enumerate(cases):
             weight = distinct_w if i == 2 else w
             for _ in range(_ROUTE_TOPK_WARM_CALLS if i == 0 else 0):
                 fusion._route_topk(vlm_inkling._route, case, weight, b, top_k, 8.0, True)
