@@ -6186,19 +6186,23 @@ def _upcast_shard_to_float32(save_directory, filename):
 pass
 
 
-def _shard_tensor_bytes(file_path):
+def _shard_totals(file_path, skip = ()):
+    """(bytes, elements) of a shard's tensors, read from its header."""
     with open(file_path, "rb") as f:
         length_of_header = int.from_bytes(f.read(8), "little")
         header_metadata = json.loads(f.read(length_of_header))
-    return sum(
-        v["data_offsets"][1] - v["data_offsets"][0]
-        for k, v in header_metadata.items()
-        if k != "__metadata__" and isinstance(v, dict) and "data_offsets" in v
+    tensors = [
+        v for k, v in header_metadata.items()
+        if k != "__metadata__" and k not in skip and isinstance(v, dict) and "data_offsets" in v
+    ]
+    return (
+        sum(v["data_offsets"][1] - v["data_offsets"][0] for v in tensors),
+        sum(torch.Size(v["shape"]).numel() for v in tensors),
     )
 pass
 
 
-def _set_index_total_size(save_directory, total_size):
+def _set_index_total_size(save_directory, total_size, added_parameters = 0):
     index_path = os.path.join(save_directory, "model.safetensors.index.json")
     if not os.path.isfile(index_path): return False
     try:
@@ -6209,19 +6213,27 @@ def _set_index_total_size(save_directory, total_size):
     except Exception:
         return False
     metadata = data.get("metadata") if isinstance(data, dict) else None
-    if not isinstance(metadata, dict) or metadata.get("total_size") == total_size:
-        return False
-    # Rewrite only the number so every other byte stays as copied.
-    pattern = re.compile(rb'("total_size"\s*:\s*)-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?')
-    if len(pattern.findall(raw)) == 1:
-        updated = pattern.sub(lambda m: m.group(1) + str(int(total_size)).encode("ascii"), raw)
-    else:
+    if not isinstance(metadata, dict): return False
+    changes = {} if metadata.get("total_size") == total_size else {"total_size" : int(total_size)}
+    # Transformers counts parameters, not saved buffers, so add to its number instead of counting again.
+    if added_parameters and type(metadata.get("total_parameters")) in (int, float):
+        changes["total_parameters"] = int(metadata["total_parameters"]) + added_parameters
+    if not changes: return False
+    # Rewrite only the numbers so every other byte stays as copied.
+    updated = raw
+    for name, value in changes.items():
+        updated, found = re.subn(
+            rb'("%s"\s*:\s*)-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?' % name.encode("ascii"),
+            lambda m: m.group(1) + str(value).encode("ascii"), updated,
+        )
+        if found == 1: continue
         try:
             raw.decode("utf-8")
         except UnicodeDecodeError:
             return False
-        metadata["total_size"] = total_size
+        metadata.update(changes)
         updated = json.dumps(data, indent = 4).encode("utf-8")
+        break
     _export_index_atomically(index_path, index_path, updated)
     return True
 pass
@@ -6447,7 +6459,7 @@ def merge_and_overwrite_lora(
 
         # Per repo: an mxfp4 save can move on to a second one.
         _hub_files = _hub_index_path = None
-        _indexed = set()
+        _absent = []
 
         # config._name_or_path can be a local path: https://github.com/unslothai/unsloth/issues/2140
         is_local_path = False
@@ -6479,6 +6491,7 @@ def merge_and_overwrite_lora(
                                 _name for _name in index_data["weight_map"].values()
                                 if _shard_name_stays_inside(_name)
                             }
+                            _absent = _absent_shards(indexed_files, lambda name: os.path.isfile(os.path.join(model_name, name)))
                             if not safetensors_list:
                                 safetensors_list = list(indexed_files)
                                 for file in safetensors_list:
@@ -6573,6 +6586,8 @@ def merge_and_overwrite_lora(
                     if _hub_files is not None: _hub_index_path = _idx_path
                     with open(_idx_path, "r", encoding = "utf-8") as f:
                         _weight_map = json.load(f).get("weight_map", {})
+                    _root_files = {os.path.split(x["name"])[-1] for x in file_list}
+                    _absent = _absent_shards({v for v in _weight_map.values() if "/" not in v}, _root_files.__contains__)
                 _indexed = {os.path.split(v)[-1] for v in _weight_map.values()}
                 if _indexed and not set(safetensors_list).issubset(_indexed):
                     _kept = [s for s in safetensors_list if s in _indexed]
@@ -6598,11 +6613,10 @@ def merge_and_overwrite_lora(
         if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
             _source_config = _source_config_dict(model_name, token, _config_commit)
             _refuse_packed_quant_base(_find_quantization_config(_source_config), model_name, save_method)
-        _absent = sorted(_indexed - {os.path.split(f)[-1] for f in safetensors_list})
-        if _absent and push_to_hub and save_method == "mxfp4" and base_model_is_quantized:
+        if _absent and save_method not in _MERGES_FROM_LOADED_WEIGHTS:
             raise RuntimeError(
                 f"Unsloth: `{model_name}` is incomplete: its index names {', '.join(_absent)}, which it does not have. "
-                "Nothing was uploaded. Download the base model again."
+                "Nothing was written or uploaded. Download the base model again."
             )
         # Only a base Unsloth wrote for this merge: running out of disk in a user's own folder would damage it.
         _merges_in_place = (
@@ -7418,10 +7432,13 @@ def merge_and_overwrite_lora(
             # The merge keeps the names of a 16-bit base, so stop before the first shard upload.
             _refuse_unreadable_names(_names_in(_merge_inputs), _merge_base_model, save_directory)
     _uploaded_names = set()
-    _widened_total_size = 0
+    _written_total_size = _added_parameters = 0
     _fp8_header_cache = {}
     for filename in ProgressBar(final_safetensors_list, desc=f'Unsloth: Merging weights into {"mxfp4" if save_method=="mxfp4" else "16bit"}'):
         _fetch_shard(filename)
+        file_path = os.path.join(save_directory, filename)
+        if not regenerate_index:
+            _added_parameters -= _shard_totals(_deferred_sources.get(filename) or file_path, _seeded_head_keys)[1]
         if _mxfp4_rewrite is not None:
             _rewrite_compressed_mxfp4_shard(save_directory, filename, _mxfp4_rewrite, output_dtype)
         if _int_rewrite is not None:
@@ -7466,9 +7483,10 @@ def merge_and_overwrite_lora(
         safetensor_keys_seen.update(shard_keys)
         device_empty_cache()
 
-        file_path = os.path.join(save_directory, filename)
-        if upcast_to_float32 and not regenerate_index:
-            _widened_total_size += _shard_tensor_bytes(file_path)
+        if not regenerate_index:
+            _shard_size, _shard_elements = _shard_totals(file_path)
+            _written_total_size += _shard_size
+            _added_parameters += _shard_elements
 
         if regenerate_index and not _fp8_post_cleanup:
             with safe_open(file_path, framework = "pt", device = "cpu") as f:
@@ -7504,6 +7522,11 @@ def merge_and_overwrite_lora(
                 with safe_open(file_path, framework = "pt", device = "cpu") as f:
                     for key in f.keys():
                         weight_map[key] = filename
+    # A copied index still carries the base's total_size: float32, a new vocabulary size or an added head change it.
+    if not regenerate_index:
+        if _set_index_total_size(save_directory, _written_total_size, _added_parameters) and _uploads_as_it_goes and not _defer_low_disk:
+            # Low disk mode uploaded the index before the merge; Step 7 does not run.
+            upload_items("model.safetensors.index.json")
     if _defer_low_disk:
         for filename in final_safetensors_list:
             upload_items(filename)
@@ -7518,12 +7541,6 @@ def merge_and_overwrite_lora(
     if save_method == "merged_16bit":
         # ModelOpt's marker makes 16-bit weights load as FP8 / NVFP4. Drop it last: a refused in-place merge needs it.
         (Path(save_directory) / "hf_quant_config.json").unlink(missing_ok = True)
-
-    # A copied index still carries the 16-bit base's total_size.
-    if upcast_to_float32 and not regenerate_index:
-        if _set_index_total_size(save_directory, _widened_total_size) and push_to_hub and low_disk_space_usage:
-            # Low disk mode uploaded the index before the merge; Step 7 does not run.
-            upload_items("model.safetensors.index.json")
 
     if regenerate_index:
         print("Unsloth: Regenerating safetensors index...")
@@ -9842,6 +9859,12 @@ _MERGES_FROM_LOADED_WEIGHTS = ("merged_4bit", "forced_merged_4bit")
 _SHARD_NAME = re.compile(r"^(.+)-(\d+)-of-(\d+)\.safetensors$")
 
 _CONSOLIDATED = "consolidated.safetensors"
+
+def _absent_shards(names, is_there):
+    """Files the index names but the checkpoint lacks; with none of them there, the index is from another save."""
+    absent = sorted(name for name in names if not is_there(name))
+    return absent if len(absent) < len(names) else []
+
 
 def _local_snapshot_is_complete(local_path, *, allow_zero_based = False):
     """An interrupted download can miss shards, and merging it would export a model with missing layers."""
