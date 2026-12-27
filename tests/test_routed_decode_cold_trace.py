@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Decode arch gates, no GPU: gpt-oss 16-bit routing must trace under fullgraph in a cold process;
-device_count() is untraceable; GDN ReplaySSM shrinks nk for small K, not rejecting BKT < 16."""
 
 import os
 import types
@@ -63,10 +47,9 @@ def test_gpt_oss_fp16_eligibility_cold_fullgraph(cap, T, want, dynamic, fake_cap
         fn = torch.compile(lambda h: h + float(GR.routed_bf16_eligible(experts, h)),
                            backend = "eager", fullgraph = True, dynamic = dynamic)
         y = fn(x)
-    assert MR._SUB_SM80_DEVICES is None  # traced without listing the devices
+    assert MR._SUB_SM80_DEVICES is None
     assert y.shape == x.shape
     torch._dynamo.reset()
-    # The eager verdict is the T4 one-token rule.
     with FakeTensorMode(), torch.no_grad():
         dev = torch.device("cuda", 0)
         experts = types.SimpleNamespace(
@@ -107,7 +90,6 @@ def test_gdn_replayssm_small_key_dim_launches(cap, K, fake_cap, monkeypatch):
     table_nk = GDN._gdn_decode_config(cap)[3]
     nk = min(table_nk, K // 16)
     assert rec.launches == [(nk, K // nk)]
-    # K = 128 (Qwen3-Next and the usual GDN configs) keeps the table launch unchanged.
     if K == 128:
         assert nk == table_nk
 

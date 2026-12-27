@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU auto checkpointing: when not every layer's activations fit, recompute only as many layers as needed."""
 
 import pytest
 import torch
@@ -47,7 +32,7 @@ def _layer_bytes(model, args):
 
 
 def _states(model):
-    # What the budget reserves first for gradients and AdamW states of the trainable weights.
+    # The budget first reserves gradients and AdamW states of trainable weights.
     return sum(p.numel() * (2 * p.element_size() + 8) for p in model.parameters() if p.requires_grad)
 
 
@@ -68,7 +53,7 @@ def test_partial_checkpointing_leaves_layers_out_by_budget(clean_env, fit_layers
     model = _model()
     args = _GcArgs()
     needed, loss, layers, kept, per_layer = _layer_bytes(model, args)
-    # RAM for the loss, every layer's input, one recompute and fit_layers whole layers (budget = half of free RAM).
+    # Budget (half of free RAM): loss, layer inputs, one recompute, fit_layers whole layers.
     budget = loss + layers * kept + per_layer + fit_layers * (per_layer - kept) + 1024
     clean_env.setattr(trainer, "available_ram", lambda: int(2 * budget) + _states(model))
     assert trainer._auto_cpu_gradient_checkpointing(model, args) is False
@@ -101,14 +86,13 @@ def test_partial_checkpointing_opt_outs(clean_env, why):
     clean_env.setattr(trainer, "available_ram", lambda: int(needed) + _states(model))
     assert not trainer._auto_cpu_gradient_checkpointing(model, args)
     assert _flags(model) == [True] * layers and args.gradient_checkpointing is True
-    if why == "kill_switch":  # the same budget leaves layers out by default
+    if why == "kill_switch":
         clean_env.delenv("UNSLOTH_CPU_PARTIAL_GC")
         trainer._auto_cpu_gradient_checkpointing(model, args)
         assert False in _flags(model) and args.gradient_checkpointing is False
 
 
 def test_partial_checkpointing_keeps_loss_and_grads_and_skips_recompute(clean_env):
-    """Same loss and gradients bit for bit as checkpointing every layer; the layers left out run forward once."""
     from unsloth_zoo.cpu import trainer
     full, partial = _model(), _model()
     partial.load_state_dict(full.state_dict())
@@ -177,7 +161,7 @@ def test_for_training_true_checkpoints_every_layer_after_partial(clean_env):
 
 
 def test_selective_checkpointing_keeps_trainer_checkpointing_on(clean_env):
-    # TRL's selective activation checkpointing raises when gradient_checkpointing was switched off.
+    # TRL's selective checkpointing raises if gradient_checkpointing was switched off.
     from unsloth_zoo.cpu import trainer
     model = _model(layers = 6)
     args = _GcArgs()

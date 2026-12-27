@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Skipping mean_resizing in add_new_tokens is bit-identical when new rows are overwritten."""
-
 import pytest
 import torch
 
@@ -28,7 +26,7 @@ def _load():
 def _run(method, pad, force_default, head_bias = False):
     model, tokenizer = _load()
     if head_bias:
-        # An untied, biased output head (Phi): mean_resizing initialises the new bias entries, which nothing overwrites.
+        # mean_resizing initialises new head bias entries, which nothing overwrites.
         old_head = model.get_output_embeddings()
         head = torch.nn.Linear(old_head.in_features, old_head.out_features, bias = True)
         with torch.no_grad():
@@ -46,7 +44,7 @@ def _run(method, pad, force_default, head_bias = False):
         return original(*args, **kwargs)
 
     model.resize_token_embeddings = spy
-    # Past the physical rows, so the matrices really grow.
+    # Exceeds physical rows, so matrices grow.
     n_new = max(model.get_input_embeddings().weight.shape[0] - len(tokenizer), 0) + 5
     torch.manual_seed(1)
     tu.add_new_tokens(model, tokenizer, new_tokens = [f"<mr_tok_{i}>" for i in range(n_new)], method = method,
@@ -68,7 +66,6 @@ def test_mean_resizing_skipped_and_weights_identical(method, pad):
 def test_biased_lm_head_keeps_mean_resizing():
     seen, _, _, bias = _run("mean", None, force_default = False, head_bias = True)
     assert seen == ["default"]
-    # New bias entries follow the existing distribution (all 2.0), not a fresh zero init.
     assert torch.allclose(bias, torch.full_like(bias, 2.0))
 
 

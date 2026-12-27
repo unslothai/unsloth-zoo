@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Vectorised Qwen4Exp QSA indexer mask (no sparse kernel: T4 / CPU) vs transformers' per-query loop."""
 import os
 
 import pytest
@@ -14,8 +13,7 @@ def _qsa_selects_topk():
     return hasattr(modeling, "select_compression_indices")
 
 
-# These paths re-implement the selection-mask QSA of transformers 5.22 - 5.25; on the top-k one (5.26+) Unsloth leaves
-# the indexer and attention stock (test_qwen4_exp_transformers_5_26.py).
+# These paths re-implement transformers 5.22-5.25 selection-mask QSA; 5.26+ top-k is left stock.
 pytestmark = pytest.mark.skipif(_qsa_selects_topk(), reason = "transformers' QSA selects top-k blocks; left stock")
 import torch
 
@@ -53,7 +51,7 @@ def _masks(kind, b, s):
     elif kind == "right_pad":
         m = causal.expand(b, s, s).clone()
         m[1, :, s - 9 :] = False
-    elif kind == "packed":  # documents of 23 / 7 / rest tokens, as padding-free packing builds them
+    elif kind == "packed":
         doc = torch.tensor([0] * 23 + [1] * 7 + [2] * (s - 30))
         m = (causal & (doc[:, None] == doc[None, :])).expand(b, s, s).clone()
     elif kind == "sliding":
@@ -76,7 +74,7 @@ def _indexer(config, ties = False, seed = 0):
     indexer = modeling.Qwen4ExpTextQSAIndexer(config, layer_idx = 3).double()
     for p in indexer.parameters():
         torch.nn.init.normal_(p, 0, 0.5)
-    if ties:  # every pooled block key 0 -> every block score 0: each top-k boundary is a tie
+    if ties:  # Zero keys give zero block scores, so every top-k boundary is a tie.
         with torch.no_grad():
             indexer.index_qk_proj.weight[indexer.index_n_heads * indexer.index_head_dim:] = 0
     return indexer
@@ -109,7 +107,6 @@ def test_indexer_mask_equals_the_reference_loop(monkeypatch, kind, ties, floaty)
     assert zoo_qwen4_exp.QWEN4_EXP_INDEXER_STATS["vectorised"] == before + 1
     assert got.dtype == want.dtype and got.shape == want.shape
     assert torch.equal(got, want)
-    # Beyond the budget, so blocks really are dropped.
     visible = mask if mask.dtype == torch.bool else mask == 0
     assert not torch.equal(got if got.dtype == torch.bool else got == 0, visible)
 
@@ -136,7 +133,7 @@ def test_kill_switch_and_non_interval_masks_keep_the_loop(monkeypatch):
 
 
 def _plain_gdn(monkeypatch):
-    # CPU run: torch linear-attention paths (a GPU host's Triton kernels reject CPU tensors).
+    # CPU run: a GPU host's Triton kernels reject CPU tensors.
     for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule", "causal_conv1d_fn",
                  "causal_conv1d_update"):
         original = getattr(getattr(modeling, name, None), "__wrapped__", None)
@@ -153,7 +150,7 @@ def _loss_and_grads(model, ids, mask):
 
 
 def test_text_model_losses_and_grads_match_the_loop(monkeypatch):
-    # Discrete selection: loss and gradients must be equal to the loop's, not only close.
+    # Selection is discrete, so loss and grads must be exactly equal.
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "")
     monkeypatch.setenv("UNSLOTH_QWEN4_EXP_SPARSE_ATTN", "0")
     monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", "gpu")

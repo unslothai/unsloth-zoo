@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Splits DiffusionGemma thinking (<|channel>thought or <think> dialects) into reasoning_content; 256-token commit
-blocks can split a marker, so streaming holdback keeps fragments out of both channels."""
 
 import pytest
 
@@ -28,8 +12,6 @@ from unsloth_zoo.diffusion_studio.shim import (  # noqa: E402
     _split_thought_channels,
 )
 
-
-# ── _split_thought_channels ──────────────────────────────────────────
 
 
 def test_no_markers_is_all_content():
@@ -58,7 +40,6 @@ def test_think_dialect_splits():
 
 
 def test_unterminated_thought_is_all_reasoning():
-    # Length-truncated generation: the end marker never arrives.
     reasoning, content = _split_thought_channels("<think>still thinking...")
     assert reasoning == "still thinking..."
     assert content == ""
@@ -84,12 +65,10 @@ def test_marker_text_never_reaches_either_channel():
             assert fragment not in content
 
 
-# ── _marker_holdback ─────────────────────────────────────────────────
-
 
 def test_holdback_zero_when_no_partial_marker():
     assert _marker_holdback("plain text") == 0
-    assert _marker_holdback("ends with full <think>") == 0  # complete marker, nothing partial
+    assert _marker_holdback("ends with full <think>") == 0
 
 
 def test_holdback_covers_partial_markers():
@@ -98,11 +77,8 @@ def test_holdback_covers_partial_markers():
     assert _marker_holdback("text</thin") == len("</thin")
 
 
-# Streaming reconstruction mirrors the shim's gen() loop.
-
 
 def _stream(full):
-    """Replays the full text one character per commit through the shim's split, holdback and per-channel prefix-diff logic; returns both channel outputs."""
     sent_reasoning = ""
     sent_content = ""
     out_reasoning = []
@@ -140,7 +116,6 @@ def _stream(full):
     ],
 )
 def test_streaming_every_chunk_boundary(full, expected_reasoning, expected_content):
-    # One char per commit exercises every possible marker-straddling boundary.
     reasoning, content = _stream(full)
     assert reasoning == expected_reasoning
     assert content == expected_content

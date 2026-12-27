@@ -1,4 +1,4 @@
-"""Full-FT norm fp32 upcast; pre-set norms untouched; UNSLOTH_DISABLE_FLOAT32_UPCAST=1 reverts."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import os
 from types import SimpleNamespace
 
@@ -29,7 +29,6 @@ class _Layer(nn.Module):
 
 
 class _VitBlock(nn.Module):
-    """ViT-style block with `norm1` / `norm2` naming (Qwen3-VL visual, DINO)."""
 
     def __init__(self):
         super().__init__()
@@ -38,7 +37,6 @@ class _VitBlock(nn.Module):
 
 
 class _Visual(nn.Module):
-    """ViT-style visual encoder root: `model.visual.blocks[0].norm1/2`."""
 
     def __init__(self):
         super().__init__()
@@ -55,7 +53,7 @@ class _Inner(nn.Module):
 
 
 class _Tiny(nn.Module):
-    """Llama-shaped so .model.layers[0] paths resolve for prepare_model_for_training's exec-based caster."""
+    """Llama-shaped so .model.layers.0 paths resolve."""
 
     def __init__(self, dtype=torch.bfloat16, with_bias=False):
         super().__init__()
@@ -83,7 +81,6 @@ def _clean_env():
 
 def _run(full_finetuning, with_bias=False, env=None,
          tag_pre_set_compute_dtype=()):
-    """Runs prepare_model_for_training on _Tiny; tag_pre_set_compute_dtype paths are pre-claimed as fp32 before the loop, as UNSLOTH_HIGH_PRECISION_LAYERNORM would."""
     from unsloth_zoo.training_utils import prepare_model_for_training
     for k, v in (env or {}).items():
         os.environ[k] = v
@@ -155,7 +152,7 @@ def test_full_ft_norm_weights_become_fp32():
 
 
 def test_full_ft_norm_biases_follow_module_cast():
-    # module.to(dtype) also casts a LayerNorm bias though the matcher only checks .weight names; this matches upstream main and keeps both halves in lockstep.
+    # module.to(dtype) also casts LayerNorm biases, which keeps weight and bias in lockstep.
     m, p = _run(full_finetuning=True)
     for n in (
         "model.layers.0.input_layernorm.bias",
@@ -169,7 +166,6 @@ def test_full_ft_norm_biases_follow_module_cast():
 
 
 def test_full_ft_defers_to_pre_set_compute_dtype_on_norm():
-    # A norm owned by an external policy keeps its loaded dtype and must not be overwritten; other norms still upcast.
     m, p = _run(full_finetuning=True,
                 tag_pre_set_compute_dtype=("model.layers.0.input_layernorm",))
     assert p["model.layers.0.input_layernorm.weight"].dtype == torch.bfloat16
@@ -208,8 +204,6 @@ def test_disable_float32_upcast_reproduces_pre_fix_bf16():
         assert p[n].dtype == torch.bfloat16
 
 
-# ---------------- matcher guard (no broadening from pristine main) ----------
-
 def test_matcher_catches_q_norm_and_k_norm():
     m, p = _run(full_finetuning=True)
     assert p["model.layers.0.self_attn.q_norm.weight"].dtype == torch.float32
@@ -222,7 +216,6 @@ def test_matcher_catches_final_model_norm():
 
 
 def test_matcher_catches_vit_style_norm1_norm2():
-    # ViT/DINO/Qwen3-VL visual encoders name norms norm1/norm2 with no dot separator; the matcher must catch both .weight and .bias of these.
     m, p = _run(full_finetuning=True)
     assert p["model.visual.blocks.0.norm1.weight"].dtype == torch.float32
     assert p["model.visual.blocks.0.norm1.bias"].dtype == torch.float32
@@ -231,7 +224,6 @@ def test_matcher_catches_vit_style_norm1_norm2():
 
 
 class _TinyForSig(nn.Module):
-    """Forward with input_ids/labels so Trainer._set_signature_columns_if_needed sees a real signature."""
 
     def __init__(self):
         super().__init__()
@@ -246,7 +238,6 @@ class _TinyForSig(nn.Module):
 
 
 def test_wrapper_preserves_forward_signature():
-    """Trainer reads inspect.signature(model.forward) for columns; a (*args, **kwargs) wrapper drops them."""
     import inspect
     from unsloth_zoo.training_utils import _wrap_forward_in_bf16_autocast
 
@@ -260,7 +251,7 @@ def test_wrapper_preserves_forward_signature():
 
 
 def test_wrapper_meta_device_does_not_crash():
-    """torch.is_autocast_enabled('meta') raises on unsupported devices; probe is_autocast_available first."""
+    """torch.is_autocast_enabled('meta') raises, so probe is_autocast_available first."""
     from unsloth_zoo.training_utils import _wrap_forward_in_bf16_autocast
 
     class _MetaModel(nn.Module):
@@ -273,13 +264,12 @@ def test_wrapper_meta_device_does_not_crash():
 
     m = _MetaModel()
     _wrap_forward_in_bf16_autocast(m, torch.bfloat16)
-    # Meta device must be treated as autocast unavailable and fall through, guarding against a crash in torch.is_autocast_enabled('meta') inside the wrapper.
     out = m(torch.zeros(2, device="meta"))
     assert out.device.type == "meta"
 
 
 def test_wrapper_survives_deepcopy_and_uses_copy_weights():
-    """EMA deepcopies the model; a closure-pinned _orig_forward ran copies on the original weights, so a subclass with self-bound forward must rebind cleanly."""
+    """A closure-pinned _orig_forward made deepcopies run on the original weights."""
     import copy
     from unsloth_zoo.training_utils import _wrap_forward_in_bf16_autocast
 
@@ -305,16 +295,13 @@ def test_wrapper_survives_deepcopy_and_uses_copy_weights():
 
     x = torch.zeros(1, 4, dtype=torch.bfloat16)
     x[0, 0] = 1.0
-    # Original sees fills of 1.0 (row sum = 1).
     y1 = m(x)
-    # The copy must see its own overwritten weights (row sum 2), not the original's 1.0; guards against the forward closure leaking to the original.
     y2 = m2(x)
     assert torch.allclose(y1.float(), torch.full_like(y1, 1.0, dtype=torch.float32))
     assert torch.allclose(y2.float(), torch.full_like(y2, 2.0, dtype=torch.float32))
 
 
 def test_wrapper_idempotent():
-    """Wrapping twice is a no-op: no double-wrap, same model object and class."""
     from unsloth_zoo.training_utils import _wrap_forward_in_bf16_autocast
 
     m = _TinyForSig()
@@ -325,7 +312,7 @@ def test_wrapper_idempotent():
 
 
 def test_wrapper_is_picklable():
-    """Generated subclass must be module-level so torch.save(model) can pickle it (else PicklingError)."""
+    """The generated subclass must be module-level or torch.save(model) raises PicklingError."""
     import io
     from unsloth_zoo.training_utils import _wrap_forward_in_bf16_autocast
 
@@ -333,7 +320,7 @@ def test_wrapper_is_picklable():
     _wrap_forward_in_bf16_autocast(m, torch.bfloat16)
 
     buf = io.BytesIO()
-    torch.save(m, buf)  # would raise PicklingError pre-fix
+    torch.save(m, buf)
     buf.seek(0)
     m2 = torch.load(buf, weights_only=False)
     assert type(m2).__name__ == type(m).__name__
@@ -342,7 +329,7 @@ def test_wrapper_is_picklable():
 
 
 def test_wrapper_unpickles_in_fresh_interpreter(tmp_path):
-    """Pickles load in fresh processes via __reduce__ on the importable base, not the runtime symbol."""
+    """Fresh processes must unpickle via __reduce__ on the importable base, not the runtime class."""
     import os, subprocess, sys
     from unsloth_zoo.training_utils import _wrap_forward_in_bf16_autocast
     from _pickle_base import PickleBaseNet
@@ -353,7 +340,7 @@ def test_wrapper_unpickles_in_fresh_interpreter(tmp_path):
     torch.save(m, str(blob))
 
     tests_dir = os.path.dirname(os.path.abspath(__file__))
-    # Import unsloth_zoo, not unsloth: the __reduce__ target lives in unsloth_zoo.training_utils, and unsloth is GPU-only so the CPU CI runner cannot import it.
+    # Import unsloth_zoo, not unsloth: unsloth is GPU-only and the CPU CI runner cannot import it.
     script = (
         "import sys; sys.path.insert(0, %r);"
         "import unsloth_zoo, torch;"
@@ -368,7 +355,6 @@ def test_wrapper_unpickles_in_fresh_interpreter(tmp_path):
 
 
 def test_wrapper_subclass_is_cached_across_instances():
-    """Instances of one base class share one generated subclass, giving a single stable pickle identity."""
     from unsloth_zoo.training_utils import _wrap_forward_in_bf16_autocast
 
     a = _TinyForSig()
@@ -379,7 +365,6 @@ def test_wrapper_subclass_is_cached_across_instances():
 
 
 def test_matcher_catches_top_level_norm1_norm2():
-    """Top-level norm1/norm2 with no leading dot must still match; the pattern uses a trailing dot only."""
     from unsloth_zoo.training_utils import prepare_model_for_training
 
     class _TopLevelNorm(nn.Module):
@@ -409,7 +394,7 @@ def test_matcher_catches_top_level_norm1_norm2():
 
 
 class _AudioRMSNorm(nn.Module):
-    """RMSNorm whose names (norm_out, norm_pre_attn) match no name pattern, like Gemma-4/3n audio."""
+    """These RMSNorm names match no name pattern, like Gemma audio norms."""
 
     def __init__(self, dim=8):
         super().__init__()
@@ -420,7 +405,6 @@ class _AudioRMSNorm(nn.Module):
 
 
 def test_matcher_catches_norm_by_module_class_when_name_unmatched():
-    """Unmatched norm names must fall back to the owning module's class name (Gemma audio RMSNorm)."""
     from unsloth_zoo.training_utils import prepare_model_for_training
 
     class _AudioBlock(nn.Module):
@@ -457,11 +441,8 @@ def test_matcher_catches_norm_by_module_class_when_name_unmatched():
     assert m.audio_tower.proj.weight.dtype == torch.bfloat16
 
 
-# ---------------- reviewer-driven regression tests ----------------
-
 
 def test_wrapper_intercepts_instance_level_forward():
-    """Instance-level forward (e.g. runtime patching) must be wrapped, else fp32 norms crash bf16 linears."""
     from unsloth_zoo.training_utils import _wrap_forward_in_bf16_autocast
 
     class _M(nn.Module):
@@ -480,13 +461,11 @@ def test_wrapper_intercepts_instance_level_forward():
     m = _M()
     m.forward = m._impl
     _wrap_forward_in_bf16_autocast(m, torch.bfloat16)
-    # Must not raise a dtype mismatch: autocast downcasts fp32 norm out to bf16.
     out = m(torch.randn(2, 8))
     assert out.dtype == torch.bfloat16
 
 
 def test_wrapper_not_installed_when_no_fp32_norm():
-    """Do not class-mutate or wrap a bf16 full-FT model without fp32 norms (e.g. train_layernorms=False)."""
     from unsloth_zoo.training_utils import prepare_model_for_training
 
     m = _Tiny(dtype=torch.bfloat16)
@@ -500,7 +479,7 @@ def test_wrapper_not_installed_when_no_fp32_norm():
 
 
 def test_wrapper_installed_for_external_fp32_norm_even_when_upcast_disabled():
-    """External fp32 norms need the wrapper with UNSLOTH_DISABLE_FLOAT32_UPCAST=1, or bf16 linears crash."""
+    """External fp32 norms need the wrapper even with UNSLOTH_DISABLE_FLOAT32_UPCAST=1."""
     from unsloth_zoo.training_utils import prepare_model_for_training
 
     class _RMSNorm(nn.Module):
@@ -535,13 +514,12 @@ def test_wrapper_installed_for_external_fp32_norm_even_when_upcast_disabled():
         full_finetuning=True, train_layernorms=True,
         float32_mixed_precision=False,
     )
-    assert m.norm.weight.dtype == torch.float32  # external policy preserved
+    assert m.norm.weight.dtype == torch.float32
     assert getattr(m, "_unsloth_bf16_autocast_wrapped", False)
     assert m(torch.ones(2, 8, dtype=torch.bfloat16)).dtype == torch.bfloat16
 
 
 def test_wrapper_preserves_save_pretrained_architecture(tmp_path):
-    """save_pretrained must record the base architecture, not the generated wrapper class name."""
     import json
     from transformers import LlamaConfig, LlamaForCausalLM
     from unsloth_zoo.training_utils import prepare_model_for_training
@@ -562,7 +540,7 @@ def test_wrapper_preserves_save_pretrained_architecture(tmp_path):
 
 
 def test_wrapper_can_be_removed_on_reprepare(tmp_path):
-    """Preparing the same object bf16 then fp32 must drop the bf16 wrapper so fp32 compute is not silently downcast to bf16."""
+    """Re-preparing as fp32 must drop the bf16 wrapper, or compute is silently downcast."""
     from unsloth_zoo.training_utils import (
         _wrap_forward_in_bf16_autocast, _unwrap_forward_in_bf16_autocast)
 
@@ -584,7 +562,6 @@ def test_wrapper_can_be_removed_on_reprepare(tmp_path):
 
 
 def test_wrapper_device_detection_in_nested_container():
-    """A CPU dict/list batch must not be mis-detected as cuda; finding the tensor device avoids crashing on cuda autocast with CPU inputs."""
     from unsloth_zoo.training_utils import _find_tensor_device_type
 
     x = torch.zeros(2, 8)
@@ -594,7 +571,6 @@ def test_wrapper_device_detection_in_nested_container():
 
 
 def test_legacy_upcast_layernorm_defers_to_external_policy():
-    """The legacy UNSLOTH_UPCAST_LAYERNORM path must honour an external _pre_set_compute_dtype deferral and the broadened norm matcher."""
     from unsloth_zoo.training_utils import prepare_model_for_training
 
     class _RMSNorm(nn.Module):
@@ -608,9 +584,9 @@ def test_legacy_upcast_layernorm_defers_to_external_policy():
     class _M(nn.Module):
         def __init__(self):
             super().__init__()
-            self.input_layernorm = nn.LayerNorm(8)   # name-matched
-            self.norm1 = nn.LayerNorm(8)             # union-matched (norm1.)
-            self.managed_norm = _RMSNorm()           # externally managed
+            self.input_layernorm = nn.LayerNorm(8)
+            self.norm1 = nn.LayerNorm(8)
+            self.managed_norm = _RMSNorm()
             self.proj = nn.Linear(8, 8)
             self.embed_tokens = nn.Embedding(16, 8)
             self.to(torch.bfloat16)
@@ -632,15 +608,12 @@ def test_legacy_upcast_layernorm_defers_to_external_policy():
         full_finetuning=True, train_layernorms=True,
         float32_mixed_precision=False,
     )
-    # legacy path upcasts both name- and union-matched norms
     assert m.input_layernorm.weight.dtype == torch.float32
     assert m.norm1.weight.dtype == torch.float32
-    # externally managed norm preserved (fp32, untouched)
     assert m.managed_norm.weight.dtype == torch.float32
 
 
 def test_full_ft_handles_bias_substring_module_names():
-    """Module names containing .bias or .weight must not crash prepare_model_for_training; the caster sets param.data directly, so no name-to-module lookup."""
     from unsloth_zoo.training_utils import prepare_model_for_training
 
     class _M(nn.Module):
@@ -660,7 +633,7 @@ def test_full_ft_handles_bias_substring_module_names():
             return self.weight_scale(self.bias_proj(self.input_layernorm(x)))
 
     m = _M()
-    prepare_model_for_training(  # must not raise
+    prepare_model_for_training(
         m, use_gradient_checkpointing=False, use_reentrant=False,
         full_finetuning=True, train_layernorms=True,
         float32_mixed_precision=False,
@@ -671,7 +644,6 @@ def test_full_ft_handles_bias_substring_module_names():
 
 
 def test_instance_forward_wrapper_rebinds_on_deepcopy():
-    """With an instance-level forward wrapper, deepcopy must rebind the wrapper to the copy's parameters, not leak back to the original."""
     import copy
     from unsloth_zoo.training_utils import _wrap_forward_in_bf16_autocast
 
@@ -700,26 +672,26 @@ def test_instance_forward_wrapper_rebinds_on_deepcopy():
 
     x = torch.zeros(1, 4, dtype=torch.bfloat16)
     x[0, 0] = 1.0
-    y1 = m(x)   # original weights = 1.0
-    y2 = m2(x)  # copy weights = 2.0 -- must NOT see the original's 1.0
+    y1 = m(x)
+    y2 = m2(x)
     assert torch.allclose(y1.float(), torch.full_like(y1, 1.0, dtype=torch.float32))
     assert torch.allclose(y2.float(), torch.full_like(y2, 2.0, dtype=torch.float32))
 
 
 def test_instance_forward_wrapper_is_picklable():
-    """Picklable: torch.load can't resolve an instance-bound forward; __reduce__ rebuilds it."""
+    """torch.load can't resolve an instance-bound forward, so __reduce__ rebuilds it."""
     import io
     from unsloth_zoo.training_utils import _wrap_forward_in_bf16_autocast
     from _pickle_base import PickleBaseNet
 
     m = PickleBaseNet()
-    m.forward = m._impl  # instance-level forward (bound method, importable base)
+    m.forward = m._impl
     _wrap_forward_in_bf16_autocast(m, torch.bfloat16)
     assert getattr(m, "_unsloth_bf16_autocast_wrapped", False)
-    assert "forward" not in m.__dict__  # routed through the subclass, not __dict__
+    assert "forward" not in m.__dict__
 
     buf = io.BytesIO()
-    torch.save(m, buf)  # would raise (local function) without the subclass route
+    torch.save(m, buf)
     buf.seek(0)
     m2 = torch.load(buf, weights_only=False)
     out = m2(torch.zeros(2, 8, dtype=torch.bfloat16))
@@ -727,7 +699,6 @@ def test_instance_forward_wrapper_is_picklable():
 
 
 def test_instance_forward_wrapper_unpickles_in_fresh_interpreter(tmp_path):
-    """An instance-forward-wrapped model must load in a fresh interpreter that never ran _wrap_forward_in_bf16_autocast."""
     import os, subprocess, sys
     from unsloth_zoo.training_utils import _wrap_forward_in_bf16_autocast
     from _pickle_base import PickleBaseNet
@@ -739,7 +710,7 @@ def test_instance_forward_wrapper_unpickles_in_fresh_interpreter(tmp_path):
     torch.save(m, str(blob))
 
     tests_dir = os.path.dirname(os.path.abspath(__file__))
-    # Import unsloth_zoo, not unsloth: the __reduce__ target lives in unsloth_zoo.training_utils, and unsloth is GPU-only so the CPU CI runner cannot import it.
+    # Import unsloth_zoo, not unsloth: unsloth is GPU-only and the CPU CI runner cannot import it.
     script = (
         "import sys; sys.path.insert(0, %r);"
         "import unsloth_zoo, torch;"

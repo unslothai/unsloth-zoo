@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Inductor on Windows on Arm needs the ARM64 MSVC (bin\\HostARM64\\ARM64, or the x64-hosted bin\\HostX64\\arm64
-cross compiler): the x64 compiler that vcvars64.bat puts on PATH builds objects an ARM64 Python cannot link
-(LNK4272 / LNK2019 / LNK1120), so CPU torch.compile was unavailable there."""
+"""Inductor on Windows on Arm needs ARM64 MSVC: x64 compiler objects fail to link."""
 
 import os
 import platform
@@ -29,7 +14,6 @@ import pytest
 
 
 class _Run:
-    """Records vswhere / vcvars calls; each vcvars call answers with the bin dir that target would put on PATH."""
 
     def __init__(self, install, msvc_bin, fail = ()):
         self.install, self.msvc_bin, self.fail = install, msvc_bin, fail
@@ -163,7 +147,7 @@ def test_vcvars_runs_without_vs_telemetry(tmp_path, monkeypatch, machine):
     loader, run = _setup(tmp_path, monkeypatch, machine)
     assert loader._load_msvc_environment() is True
     assert run.calls and all(env is not None and env.get("VSCMD_SKIP_SENDTELEMETRY") == "1" for env in run.envs)
-    # The rest of the environment kept (Windows os.environ keys are upper case).
+    # Windows os.environ keys are upper case.
     assert {k.upper(): v for k, v in run.envs[0].items()}["PROGRAMFILES(X86)"] == os.environ["ProgramFiles(x86)"]
     assert "VSCMD_SKIP_SENDTELEMETRY" not in os.environ
 

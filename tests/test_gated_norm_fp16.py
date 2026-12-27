@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from types import MethodType
 
@@ -51,7 +38,7 @@ def _layer(dtype, quiet_head = None, seed = 0):
             if p.dim() > 1:
                 p.normal_(0, 0.08)
         if quiet_head is not None:
-            # Value channels of one head nearly zero: its core_attn_out rows have near-zero variance.
+            # Near-zero value channels give that head's core_attn_out rows near-zero variance.
             start = 2 * layer.key_dim + quiet_head * layer.head_v_dim
             layer.in_proj_qkv.weight[start : start + layer.head_v_dim] *= 1e-4
     layer = layer.to(device = DEVICE, dtype = dtype)
@@ -101,7 +88,7 @@ def test_float16_same_when_nothing_overflows(monkeypatch):
     assert g_h.keys() == g_b.keys()
     for name in g_h:
         a, b = g_h[name].float(), g_b[name].float()
-        # 5e-3: on CUDA the closed-form backward is compiled (T4 measured 2.03e-3 on in_proj_a).
+        # 5e-3 leaves room for the compiled closed-form backward on CUDA.
         assert float((a - b).norm() / b.norm()) < 5e-3, name
 
 
@@ -263,8 +250,6 @@ def test_fla_norm_backward_keeps_float32_intermediates():
 
 
 def test_compiled_layers_under_checkpoint_take_the_original_path():
-    """Compiled gated delta net layers under a non-reentrant checkpoint train as with the patch off: on main the
-    traced engagement count recompiled per call and the recompute picked another graph (CheckpointError)."""
     def run(enabled):
         torch._dynamo.reset()
         layers = [_layer(torch.float16, seed = seed) for seed in range(3)]
@@ -273,7 +258,7 @@ def test_compiled_layers_under_checkpoint_take_the_original_path():
         grads = []
         with pytest.MonkeyPatch.context() as mp:
             mp.setenv("UNSLOTH_GATED_NORM_FP16", "1" if enabled else "0")
-            # Two steps catch per-call recompiles; more lengths recompile the chunk loop and blow CI's 300 s timeout.
+            # Two steps catch per-call recompiles; more lengths would blow CI's 300 s timeout.
             for step in range(2):
                 torch.manual_seed(step)
                 h = torch.randn(1, T, 64, device = DEVICE, dtype = torch.float16).requires_grad_(True)

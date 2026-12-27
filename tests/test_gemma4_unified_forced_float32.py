@@ -287,8 +287,7 @@ def test_unified_vision_block_survives_loader_fp16_cast(monkeypatch):
 
 
 def test_every_forced_gemma4_family_arch_is_covered(monkeypatch):
-    # The loader forces float32 by substring (`"gemma4" in "gemma4_unified,"`), so any
-    # new gemma4* model type gets the fp16 load without these patches unless listed.
+    # The loader matches gemma4* types by substring.
     import importlib
     import importlib.util
     import pkgutil

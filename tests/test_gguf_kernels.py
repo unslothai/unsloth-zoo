@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""GGUF kernels: torch reference bitwise vs gguf-py, Triton dequant bitwise vs the reference, fused GEMV / GEMM /
-grouped GEMM vs an fp64 oracle, compile with no graph breaks, operand checks, kill switches."""
 
 import math
 import os
@@ -42,7 +26,7 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
 
 
 def _half():
-    # what Unsloth computes in: bf16 on sm80+, fp16 on T4 (is_bf16_supported() is True there through emulation)
+    # fp16 on T4, where is_bf16_supported() is True only through emulation.
     return torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
 
 
@@ -55,13 +39,11 @@ def _row_length(t, blocks = 3):
 
 
 def _bits_equal(a, b):
-    # Signed zeros count as equal: gfx1151's fp16 store writes -0.0 as +0.0. Any other bit difference still counts.
+    # gfx1151's fp16 store writes -0.0 as +0.0, so signed zeros count as equal.
     a, b = a.float().cpu(), b.float().cpu()
     same = (a.view(torch.int32) == b.view(torch.int32)) | (torch.isnan(a) & torch.isnan(b)) | ((a == 0) & (b == 0))
     return int((~same).sum())
 
-
-# ------------------------------------------------------------------------------------------------- CPU oracle
 
 @pytest.mark.parametrize("ggml_type", ALL_TYPES, ids = _id)
 def test_reference_matches_gguf_py(ggml_type):
@@ -105,10 +87,7 @@ def test_shape_and_type_checks():
         gguf_linear(torch.randn(2, 32), packed, T.Q8_0, (4, 64))
 
 
-# ------------------------------------------------------------------------------------------------- CUDA
-
 def _fp64_bound_ok(got, x, w32, stock):
-    """fused output vs fp64: mean error <= 1.5x the dequant + cuBLAS path's, max <= its max + 1 output ulp."""
     ref = (x.double() @ w32.double().t())
     e_got = (got.double() - ref).abs()
     e_stock = (stock.double() - ref).abs()
@@ -144,10 +123,9 @@ def test_fused_linear_vs_fp64(ggml_type, M):
     stock = torch.nn.functional.linear(x, w32.to(dtype))
     ok, _ = _fp64_bound_ok(got, x, w32, stock)
     assert ok
-    # negative control: a 2^-7 relative error must fail the same bound
     bad_ok, _ = _fp64_bound_ok(got * (1 + 2 ** -7), x, w32, stock)
     assert not bad_ok
-    # bias: fp64 bound too (two cuBLAS calls differ by more than an absolute tolerance on A100: bf16 split-K partials)
+    # An absolute tolerance fails: two cuBLAS calls differ by more on A100 (bf16 split-K).
     got_b = gguf_linear(x, packed, ggml_type, (N, K), bias)
     ref_b = x.double() @ w32.double().t() + bias.double()
     e_got = (got_b.double() - ref_b).abs()
@@ -160,14 +138,12 @@ def test_fused_linear_vs_fp64(ggml_type, M):
     assert ok_b
 
 
-# The multi-row GEMV is CUDA only: never routed on ROCm (wrong float32 / Q4_1 rows on gfx1151), and without Triton
-# (AMD's Windows torch wheels) every linear takes the torch path.
+# The multi-row GEMV is CUDA only (wrong rows on gfx1151 ROCm) and needs Triton.
 triton_kernels = pytest.mark.skipif(not gguf_ops._HAS_TRITON or bool(torch.version.hip), reason = "CUDA Triton only")
 
 
 @pytest.fixture
 def gemv_rows(monkeypatch):
-    """Route 2..16 rows of every forward linear to the multi-row GEMV on any card; counts its launches."""
     calls = []
     real = gguf_ops._gemv_rows_launch
 
@@ -187,8 +163,7 @@ def gemv_rows(monkeypatch):
 @pytest.mark.parametrize("ggml_type", QUANT_TYPES, ids = _id)
 @pytest.mark.parametrize("M", [2, 3, 4, 5, 8, 11, 16])
 def test_gemv_rows_vs_fp64(ggml_type, M, gemv_rows):
-    # Each row of x against the same decoded tile: fp64 bound per seed (reordered sums are never bitwise cuBLAS),
-    # odd N (masked output columns), K of several value steps, bias.
+    # Reordered sums are never bitwise cuBLAS; odd N exercises masked output columns.
     dtype = _half()
     N, K = 77, _row_length(ggml_type, 6 if GGML_BLOCK[ggml_type][0] < 256 else 3)
     for seed in range(3):
@@ -208,7 +183,6 @@ def test_gemv_rows_vs_fp64(ggml_type, M, gemv_rows):
         e_stock = (torch.nn.functional.linear(x, w32.to(dtype), bias).double() - ref_b).abs()
         assert e_got.mean() <= 1.5 * e_stock.mean() + 1e-12
         assert e_got.max() <= e_stock.max() + torch.finfo(dtype).eps * ref_b.abs().max().item()
-        # rows in another order give the same rows bitwise: no cross-row leakage, row masks right
         assert torch.equal(gguf_linear(x.flip(0), packed, ggml_type, (N, K)).flip(0), got), seed
     assert gemv_rows == [M] * 9
 
@@ -233,8 +207,6 @@ def test_gemv_rows_fp32_3d_and_strided_input(M, gemv_rows):
 @cuda
 @triton_kernels
 def test_gemv_rows_compiled_keeps_the_kernel(gemv_rows):
-    # torch.compile with x requiring grad keeps the custom op (so the multi-row GEMV forward): 0 graph breaks, bitwise
-    # eager forward and dX. Without grad a compiled graph traces dequantize + matmul (test above), as before.
     dtype = _half()
     packed = random_packed(T.Q4_K, 64, 512, special = False).cuda()
     targets = []
@@ -293,8 +265,6 @@ print("VARIANTS " + json.dumps({"variants": n, "calls": calls, "err": err}))
 @cuda
 @triton_kernels
 def test_gemv_rows_two_variants_across_row_counts():
-    # 2..16 rows and two weight shapes of one alignment class: one compiled variant per row bucket (4, 8), never one
-    # per M or per shape.
     import json, pathlib, subprocess, sys
     root = pathlib.Path(__file__).resolve().parents[1]
     env = dict(os.environ, PYTHONPATH = str(root) + os.pathsep + os.environ.get("PYTHONPATH", ""))
@@ -312,7 +282,7 @@ def test_gemv_rows_two_variants_across_row_counts():
 @pytest.mark.parametrize("ggml_type", QUANT_TYPES, ids = _id)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids = str)
 def test_gemv_vs_fp64_every_dtype(ggml_type, dtype):
-    """Regression: gfx1151 split GEMV was wrong for Q4_0/Q8_0 at N=16 in every dtype (N=72 matched)."""
+    """Regression: gfx1151 split GEMV was wrong for Q4_0/Q8_0 at N=16 in every dtype."""
     if not gguf_ops._fused_ok(torch.empty(1, device = "cuda", dtype = dtype), ggml_type):
         pytest.skip("fused GGUF kernels are off for this dtype on this device")
     small = GGML_BLOCK[ggml_type][0] < 256
@@ -326,8 +296,7 @@ def test_gemv_vs_fp64_every_dtype(ggml_type, dtype):
         ref = x.double() @ w32.double().t()
         e_got = (got.double() - ref).abs().max().item()
         e_stock = (torch.nn.functional.linear(x, w32.to(dtype)).double() - ref).abs().max().item()
-        # Output rounding plus fp32 accumulation in another summation order (sqrt(K) eps32 sum|x||w|): rounding alone
-        # fails fp32 TQ2_0 on L4. A miscompiled layout is off by O(|ref|).
+        # The tolerance allows another fp32 summation order; rounding alone fails fp32 TQ2_0 on L4.
         abs_dot = (x.double().abs() @ w32.double().abs().t()).max().item()
         tol = (2 * torch.finfo(dtype).eps * ref.abs().max().item()
                + math.sqrt(K) * torch.finfo(torch.float32).eps * abs_dot)
@@ -387,7 +356,7 @@ def test_compile_fullgraph_no_breaks():
 
     torch._dynamo.reset()
     compiled = torch.compile(fn, fullgraph = True)
-    # small inputs: float16 outputs of random K-quant weights (|w| up to ~60) must not overflow
+    # Small inputs keep float16 outputs of K-quant weights from overflowing.
     x = (torch.randn(4, 512, device = "cuda") * 1e-2).to(dtype).requires_grad_()
     xs = (torch.randn(6, 256, device = "cuda") * 1e-2).to(dtype).requires_grad_()
     got = compiled(x, xs)
@@ -403,10 +372,8 @@ def test_compile_fullgraph_no_breaks():
 @cuda
 @pytest.mark.skipif(not gguf_ops._TRACED, reason = "traced dequantize is off (torch < 2.14 or UNSLOTH_GGUF_TRACED=0)")
 @pytest.mark.parametrize("ggml_type", [T.Q4_K, T.Q6_K, T.Q8_0, T.IQ4_XS], ids = _id)
-def test_compiled_graph_launches_the_dequant_kernel(ggml_type):
-    # Under torch.compile (symbolic row count) dequantize / linear / dX launch the Triton dequantize kernel from the
-    # graph (no custom-op call per use): bitwise dequantize + aten matmul at every row count, the dense product.
-    # A single row keeps the fused GEMV custom op, bitwise its eager run.
+def test_compiled_graph_launches_the_dequant_kernel(ggml_type, monkeypatch):
+    monkeypatch.setattr(gguf_ops, "_COMPILED_DENSE_ELEMS", 0)
     dtype = _half()
     N, K = 48, _row_length(ggml_type, 4)
     packed = random_packed(ggml_type, N, K, special = False).cuda()
@@ -426,15 +393,22 @@ def test_compiled_graph_launches_the_dequant_kernel(ggml_type):
     torch._dynamo.reset()
     compiled = torch.compile(fn, backend = backend, fullgraph = True, dynamic = True)
     w = dequantize_gguf(packed, ggml_type, (N, K), dtype)
-    for M in (5, 37, 130):
+    limit = gguf_ops._linear_fused_rows(torch.empty(1, K, device = "cuda", dtype = dtype), ggml_type, (N, K), compiled = True)
+    for M in (limit + 3, limit + 40, 5, 2):
         x = (torch.randn(M, K, device = "cuda") * 1e-2).to(dtype)
         g = (torch.randn(M, N, device = "cuda") * 1e-2).to(dtype)
-        got, want = compiled(x, g), (torch.nn.functional.linear(x, w), g @ w, w)
+        fused = M <= limit
+        targets.clear()
+        got = compiled(x, g)
+        want = (gguf_linear(x, packed, ggml_type, (N, K)) if fused else torch.nn.functional.linear(x, w), g @ w, w)
+        dense = torch.nn.functional.linear(x.float(), dequantize_gguf(packed, ggml_type, (N, K), torch.float32))
+        assert (got[0].float() - dense).norm() <= 2e-2 * dense.norm(), M
+        # targets is empty when an earlier graph serves this row count
+        assert not targets or any("unsloth_zoo.gguf_linear" in t for t in targets) == fused, (M, targets)
+        assert not targets or any("triton_kernel_wrapper" in t for t in targets), targets
         for name, a, b in zip(("linear", "dX", "dequant"), got, want):
             assert torch.isfinite(b).all(), name
-            assert torch.equal(a, b), f"compiled {name} differs from dequantize + matmul at M = {M}"
-    assert not [t for t in targets if "unsloth_zoo" in t], targets
-    assert any("triton_kernel_wrapper" in t for t in targets), targets
+            assert torch.equal(a, b), f"compiled {name} differs from its eager product at M = {M}"
     targets.clear()
     torch._dynamo.reset()
     x1 = (torch.randn(1, K, device = "cuda") * 1e-2).to(dtype)
@@ -447,8 +421,7 @@ def test_compiled_graph_launches_the_dequant_kernel(ggml_type):
 @cuda
 @pytest.mark.skipif(not gguf_ops._TRACED, reason = "traced dequantize is off (torch < 2.14 or UNSLOTH_GGUF_TRACED=0)")
 def test_compiled_differentiable_linear_keeps_the_packed_only_backward():
-    # x requiring grad: the custom op (its autograd saves only the packed bytes), never an aten matmul that would keep
-    # the 16-bit weight alive until backward.
+    # The custom op saves only packed bytes; an aten matmul would keep the 16-bit weight until backward.
     dtype = _half()
     packed = random_packed(T.Q4_K, 64, 512, special = False).cuda()
     targets = []
@@ -472,7 +445,7 @@ def test_compiled_differentiable_linear_keeps_the_packed_only_backward():
 
 
 def test_traced_dequantize_setting(monkeypatch):
-    # Inductor re-emits a user Triton kernel with fp fusion on before torch 2.14: the traced launch is off there.
+    # Before torch 2.14, Inductor re-emits user Triton kernels with fp fusion on, so tracing is off.
     has_triton = gguf_ops._HAS_TRITON
     monkeypatch.delenv("UNSLOTH_GGUF_TRACED", raising = False)
     monkeypatch.setattr(torch, "__version__", "2.13.1+cu130")
@@ -529,8 +502,7 @@ def test_device_mismatch_raises():
 
 @cuda
 def test_kill_switches(monkeypatch):
-    # pre-sm80 routes small row counts to dequantize + matmul; force the tile kernel on every card (and keep 2 rows
-    # off the multi-row GEMV, which T4 / L4 take by default)
+    # Force the tile kernel on every card and keep 2 rows off the multi-row GEMV.
     monkeypatch.setenv("UNSLOTH_GGUF_PRE_SM80_FUSED", "1")
     monkeypatch.setattr(gguf_ops, "_GEMV_ROWS_ENV", "0")
     packed = random_packed(T.Q4_0, 16, 64, special = False).cuda()
@@ -561,8 +533,8 @@ def test_kill_switches(monkeypatch):
 @cuda
 @pytest.mark.skipif(os.environ.get("UNSLOTH_GGUF_BIG_TEST") != "1", reason = "needs ~8 GB; set UNSLOTH_GGUF_BIG_TEST=1")
 def test_int64_offsets():
-    # packed bytes past 2^31 and dequantized elements past 2^31
-    rows, K = (1 << 31) // 2048 + 1024, 2048  # 2.28 GB of Q8_0 blocks, 2^31 + 2M values
+    # Both packed bytes and dequantized elements go past 2^31.
+    rows, K = (1 << 31) // 2048 + 1024, 2048
     packed = torch.randint(0, 127, (rows, 2176), dtype = torch.uint8, device = "cuda")
     packed.view(-1, 34)[:, 1] = 0x3C  # Q8_0 scales near 1.0
     last = packed[-3:].cpu()
@@ -583,7 +555,7 @@ def test_int64_offsets():
 @cuda
 @pytest.mark.parametrize("M", [1, 5])
 def test_fp32_activations_keep_fp32_accuracy(M):
-    # tl.dot would round float32 inputs to tf32 (~1e-3 relative); float32 activations must keep float32 accuracy
+    # tl.dot would round float32 inputs to tf32.
     packed = random_packed(T.Q6_K, 40, 512, special = False).cuda()
     w = dequantize_reference(packed, T.Q6_K, (40, 512)).cuda()
     x = torch.randn(M, 512, device = "cuda")
@@ -596,7 +568,6 @@ def test_fp32_activations_keep_fp32_accuracy(M):
 @pytest.mark.parametrize("ggml_type", QUANT_TYPES, ids = _id)
 @pytest.mark.parametrize("split", [True, False], ids = ["split8", "flat"])
 def test_group_split_both_layouts(ggml_type, split, monkeypatch):
-    # the per-format layout choice is a speed knob: both layouts must decode the same weights
     monkeypatch.setattr(gguf_ops, "_SPLIT_MM", frozenset(QUANT_TYPES) if split else frozenset())
     monkeypatch.setattr(gguf_ops, "_NO_SPLIT_GEMV", frozenset() if split else frozenset(QUANT_TYPES))
     dtype = _half()
@@ -616,7 +587,6 @@ def test_group_split_both_layouts(ggml_type, split, monkeypatch):
 @pytest.mark.parametrize("host_sched", [True, False], ids = ["host_sched", "kernel_sched"])
 @pytest.mark.parametrize("ggml_type", [T.IQ4_XS, T.Q4_0, T.NVFP4], ids = _id)
 def test_grouped_schedules(ggml_type, host_sched, monkeypatch):
-    # the expert schedule (tile / row prefix sums) is computed in the kernel, or on device by torch on Triton < 3.3
     if not host_sched and gguf_ops._old_triton():
         pytest.skip("Triton < 3.3 scans a replicated layout wrongly: the in-kernel schedule is never used there")
     monkeypatch.setattr(gguf_ops, "_OLD_TRITON", host_sched)
@@ -635,7 +605,7 @@ def test_grouped_schedules(ggml_type, host_sched, monkeypatch):
         stock = torch.bmm(x.unsqueeze(1), w32.to(dtype)[rows].transpose(1, 2)).squeeze(1)
         assert torch.isfinite(y).all() and (guard == 7.0).all()
         if gguf_ops._fma_dot(x.device) and not gguf_ops._grouped_gemv_ok(x, ggml_type, x.shape[0], E, True):
-            # pre-sm80 = dequantize + one torch matmul per expert: exact; the bmm margin flaked on fp16 NVFP4
+            # pre-sm80 is exactly dequantize + matmul per expert; the bmm margin is flaky on fp16 NVFP4.
             ends = torch.cumsum(counts.long(), 0).tolist()
             want = torch.cat([x[e1 - c:e1] @ w32.to(dtype)[e].t() for e, (c, e1) in enumerate(zip(counts_l, ends)) if c])
             assert torch.equal(y, want)
@@ -647,7 +617,7 @@ def test_grouped_schedules(ggml_type, host_sched, monkeypatch):
 @pytest.mark.parametrize("ggml_type", [T.Q4_0, T.Q8_0, T.Q4_K, T.Q6_K, T.IQ2_XXS, T.IQ3_S, T.NVFP4, T.Q1_0], ids = _id)
 @pytest.mark.parametrize("M", [40, 130])
 def test_fused_large_tiles(ggml_type, M, monkeypatch):
-    # the per-GPU row cap may route these through dequantize + cuBLAS; force the 64 / 128-row tile configs
+    # The per-GPU row cap may route these to cuBLAS, so force the large tile configs.
     monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", 1 << 30)
     dtype = _half()
     N, K = 96, _row_length(ggml_type, 2 if GGML_BLOCK[ggml_type][0] >= 128 else 8)
@@ -706,7 +676,6 @@ print("VARIANTS " + json.dumps({"variants": n, "calls": calls, "err": err}))
 
 @cuda
 def test_mm_kernel_one_variant_per_tile_across_token_counts():
-    # Token counts change every step with packing / padding-free batches; each must not be a fresh compile.
     import json, pathlib, subprocess, sys
     root = pathlib.Path(__file__).resolve().parents[1]
     env = dict(os.environ, PYTHONPATH = str(root) + os.pathsep + os.environ.get("PYTHONPATH", ""))
@@ -716,8 +685,7 @@ def test_mm_kernel_one_variant_per_tile_across_token_counts():
     assert line is not None, f"stdout=\n{proc.stdout}\nstderr=\n{proc.stderr[-4000:]}"
     got = json.loads(line[len("VARIANTS "):])
     print(got)
-    # Every launch is the same 16-row tile config per direction (M = 1 forward is the GEMV): M == 1, M % 16 == 0
-    # and the other M must share one variant per direction.
+    # The M = 1 forward is the GEMV; all other M must share one variant per direction.
     directions = {trans_b for _, trans_b in got["calls"]}
     assert len(got["calls"]) == 9, got
     assert got["variants"] <= len(directions) <= 2, got

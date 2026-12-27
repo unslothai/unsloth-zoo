@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Cross entropy over a packed LM head (GGUF output.weight), decoded in row chunks via its unsloth_* methods."""
 
@@ -21,19 +8,21 @@ __all__ = [
     "packed_lm_head",
     "lm_head_weight_meta",
     "packed_head_ce_loss",
+    "PackedHeadWeight",
+    "packed_head_logprobs",
     "trainable_tokens_weight_meta",
 ]
 
 import os
 
 import torch
+from torch.utils._pytree import tree_map
 
 from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
 
 PACKED_LM_HEAD_CE = 1
 _VOCAB_CHUNK = int(os.environ.get("UNSLOTH_PACKED_HEAD_VOCAB_CHUNK", "0") or 0)
-# Allowance for the fp32 [rows, hidden] gradient accumulator; past it rows run in tiles of a quarter of it, each
-# decoding the head once. 0 = an eighth of the chunked logprob budget (256 MiB at its 2 GB default).
+# Allowance for the fp32 gradient accumulator before rows tile; 0 = 1/8 of the chunked logprob budget.
 _ROW_TILE_BYTES = int(float(os.environ.get("UNSLOTH_PACKED_HEAD_ROW_TILE_MB", "0") or 0) * 1024 * 1024)
 _PACKED_HEAD_CE_CALLS = 0
 # Prescale so p ~ 1e-9 gradient terms do not underflow in fp16; a power of two divides back exactly.
@@ -111,8 +100,7 @@ def _row_tile(n_rows, hidden_size, dtype, device):
     need = n_rows * hidden_size * 4
     if need <= budget:
         return n_rows
-    # The saved 16-bit gradient alone is half the old accumulator, so tiles hold a quarter of the allowance:
-    # two tiles would save nothing, eight or more save most of it.
+    # Tiles hold a quarter of the allowance: the saved 16-bit gradient already takes half the accumulator.
     tiles = -(-need // max(budget // 4, 1))
     return max(1, -(-n_rows // tiles))
 
@@ -129,9 +117,7 @@ def _chunk_softmax(z, local, m, s, t, multiply: float, divide: float, softcap: f
     t = torch.where(inside, z.gather(1, local.clamp(0, width - 1).unsqueeze(1)).squeeze(1), t)
     new_m = torch.maximum(m, z.amax(1))
     alpha = torch.exp(m - new_m)
-    # Eager only (compiled code reuses buffers itself): the caller drops z after this call, so the exponential
-    # overwrites it instead of holding z, z - max and exp(z - max) at once. A softcap needs z for its derivative.
-    # Half z (CPU, ROCm, no fp32-out GEMM) must promote to fp32 before the exponential, so it is never reused.
+    # Eager only: overwrite z to save memory; softcap needs z later, and half z must promote to fp32 first.
     reuse = (z.dtype == torch.float32 and not softcap and not torch.is_grad_enabled()
              and not torch.compiler.is_compiling())
     if reuse:
@@ -199,7 +185,7 @@ def _packed_head_pass_impl(head, hidden, targets, dtype, chunk, multiply, divide
 
 
 def _scale_grad(grad, factor, dtype):
-    # Multiply in float32: float16 overflows past 65504 (GradScaler's 65536); a bfloat16 factor biases every element.
+    # Multiply in float32: float16 overflows past 65504, and a bfloat16 factor biases every element.
     factor = factor.to(grad.device)
     if torch.float16 in (grad.dtype, dtype) or grad.dtype == torch.bfloat16:
         if grad.dtype == torch.float32 or grad.dim() == 0:
@@ -210,7 +196,7 @@ def _scale_grad(grad, factor, dtype):
 
 
 class _PackedHeadCE(torch.autograd.Function):
-    """Hidden gradient built in forward at GradScaler's `scale` (no half precision underflow); backward divides it out."""
+    """Hidden gradient is built in forward at GradScaler's `scale` to avoid underflow; backward divides it out."""
 
     @staticmethod
     def forward(ctx, hidden, head, targets, divisor, scale, dtype, chunk, multiply, divide, softcap):
@@ -281,7 +267,7 @@ def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None
     softcap = float(kwargs.get("logit_softcapping", 0.0) or 0.0)
     chunk = _vocab_chunk(rows.shape[0], V, rows.shape[1], dtype, rows.device)
     if rows.shape[0] == 0:
-        # No labelled rows: zero loss still reaches hidden_states; one element so an fp16 sum cannot overflow (inf * 0 = NaN).
+        # Zero loss still reaches hidden_states; one element so an fp16 sum cannot overflow (inf * 0 = NaN).
         return hidden_states.reshape(-1)[:1].float().sum() * 0.0
     if not torch.is_grad_enabled() or not rows.requires_grad:
         with torch.no_grad():
@@ -294,3 +280,182 @@ def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None
     scale = torch.as_tensor(1.0 if scale is None else scale, dtype = torch.float32, device = rows.device)
     scale = torch.where(scale == 0, torch.ones_like(scale), scale).reshape(())
     return _PackedHeadCE.apply(rows, head, targets, divisor, scale, dtype, chunk, multiply, divide, softcap)
+
+
+_LOGPROBS = os.environ.get("UNSLOTH_PACKED_HEAD_LOGPROBS", "1").strip().lower() not in ("0", "false", "off", "no")
+PACKED_HEAD_LOGPROB_STATS = {"packed": 0, "dense": 0}
+
+
+class PackedHeadWeight(torch.Tensor):
+    """A packed head's weight, decoded once when an operator first needs its values, and freed with this tensor."""
+
+    @staticmethod
+    def __new__(cls, head):
+        meta = head.unsloth_weight_meta()
+        return torch.Tensor._make_wrapper_subclass(
+            cls, (int(head.out_features), int(head.in_features)), dtype = meta.dtype, device = meta.device,
+            requires_grad = False,
+        )
+
+    def __init__(self, head):
+        self.head, self._dense = head, None
+
+    def dense(self):
+        if self._dense is None:
+            PACKED_HEAD_LOGPROB_STATS["dense"] += 1
+            with torch.no_grad():
+                self._dense = self.head.unsloth_decode_rows(0, int(self.head.out_features), self.dtype)
+        return self._dense
+
+    def __repr__(self, *args, **kwargs):
+        return f"PackedHeadWeight({tuple(self.shape)}, {self.dtype}, {self.device})"
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args = (), kwargs = None):
+        if func in (torch.ops.aten.detach.default, torch.ops.aten.alias.default):
+            return args[0]
+        plain = lambda x: x.dense() if isinstance(x, PackedHeadWeight) else x  # noqa: E731
+        return func(*tree_map(plain, args), **tree_map(plain, kwargs or {}))
+
+
+def _chunk_logprob(z, local, m, s, q, t, d, multiply: float, divide: float, softcap: float, temperature: float,
+                   need_grad: bool, need_entropy: bool, out_dtype):
+    if multiply:
+        z = z * multiply
+    if divide:
+        z = z / divide
+    slope = None
+    if softcap:
+        z = torch.tanh(z / softcap)
+        slope = 1.0 - z * z
+        z = z * softcap
+    if temperature != 1.0:
+        z = z / temperature
+    width = z.shape[1]
+    inside = (local >= 0) & (local < width)
+    at = local.clamp(0, width - 1).unsqueeze(1)
+    picked = z.gather(1, at).squeeze(1)
+    t = torch.where(inside, picked, t)
+    if slope is not None:
+        d = torch.where(inside, slope.gather(1, at).squeeze(1), d)
+    # Target stays out of the sums: near probability 1 the other tokens' mass would be lost to rounding.
+    z = z.scatter(1, at, torch.where(inside, torch.finfo(z.dtype).min, picked).unsqueeze(1))
+    new_m = torch.maximum(m, z.amax(1))
+    alpha = torch.exp(m - new_m)
+    z = z - new_m.unsqueeze(1)
+    e = torch.exp(z)
+    if need_entropy:
+        q = alpha * (q + s * (m - new_m)) + (e * z.clamp(min = -200.0)).sum(1)
+    s = s * alpha + e.sum(1)
+    if not need_grad:
+        return None, new_m, s, q, t, d, alpha
+    if slope is not None:
+        e = e * slope
+    if out_dtype == torch.float16:
+        e = e * _FP16_PRESCALE
+    return e.to(out_dtype), new_m, s, q, t, d, alpha
+
+
+def _logprob_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap, temperature, need_grad, need_entropy):
+    from unsloth_zoo.fused_losses.fused_linear import _addmm_fp32, _mm_fp32
+
+    n, H = hidden.shape
+    V = int(head.out_features)
+    f32 = dict(dtype = torch.float32, device = hidden.device)
+    m = torch.full((n,), torch.finfo(torch.float32).min, **f32)
+    s, q, t, d = torch.zeros(n, **f32), torch.zeros(n, **f32), torch.zeros(n, **f32), torch.ones(n, **f32)
+    acc = torch.zeros((n, H), **f32) if need_grad else None
+    for start in range(0, V, chunk):
+        stop = min(V, start + chunk)
+        weight = head.unsloth_decode_rows(start, stop, dtype)
+        z = _mm_fp32(hidden, weight.t())
+        e, m, s, q, t, d, alpha = _chunked_logprob._run(
+            "packed_head_logprob", _chunk_logprob, z, targets - start, m, s, q, t, d,
+            multiply, divide, softcap, temperature, need_grad, need_entropy, dtype,
+        )
+        del z
+        if need_grad:
+            acc.mul_(alpha.unsqueeze(1))
+            _addmm_fp32(acc, e, weight)
+        del e, weight
+    gap = m + torch.log(s) - t
+    # A target outside the vocabulary (an image placeholder in a prompt) scores 0 without gradient, as in the fused op.
+    known = ((targets >= 0) & (targets < V)).float()
+    logps = -torch.nn.functional.softplus(gap) * known
+    others = torch.sigmoid(gap) * known
+    entropy = None
+    if need_entropy:
+        entropy = others * (torch.log(s) - q / s + torch.nn.functional.softplus(-gap)) - torch.exp(logps) * logps
+    if not need_grad:
+        return logps, entropy, None
+    scale = (multiply or 1.0) / (divide or 1.0) / temperature
+    acc.mul_((-others * scale / (s * (_FP16_PRESCALE if dtype == torch.float16 else 1.0))).unsqueeze(1))
+    factor = others * d * scale
+    size = torch.empty((), dtype = dtype).element_size()
+    budget = chunk * ((4 + size) * n + (size + 4) * H)
+    group = max(1, min(n, budget // ((size + 8) * H)))
+    for begin in range(0, n, group):
+        end = min(n, begin + group)
+        rows = head.unsloth_gather_rows(targets[begin:end].clamp(0, V - 1), dtype).float()
+        acc[begin:end].add_(rows.mul_(factor[begin:end].unsqueeze(1)))
+        del rows
+    return logps, entropy, acc
+
+
+class _PackedHeadLogprobs(torch.autograd.Function):
+    """The gradient of each row needs only that row, so the pass that scores a row also builds it."""
+
+    @staticmethod
+    def forward(ctx, hidden, head, targets, dtype, args, need_entropy):
+        n, H = hidden.shape
+        V = int(head.out_features)
+        # float16 runs as one tile: a half-precision gradient buffer would flush small values to zero.
+        tile = n if dtype == torch.float16 else _row_tile(n, H, dtype, hidden.device)
+        grad = None if tile >= n else torch.empty((n, H), dtype = dtype, device = hidden.device)
+        logps, entropy = [], []
+        for begin in range(0, n, tile):
+            end = min(n, begin + tile)
+            chunk = _vocab_chunk(end - begin, V, H, dtype, hidden.device)
+            lp, ent, part = _logprob_pass(head, hidden[begin:end].to(dtype), targets[begin:end], dtype, chunk, *args, True,
+                                          need_entropy)
+            if grad is None:
+                grad = part
+            else:
+                grad[begin:end].copy_(part)
+            del part
+            logps.append(lp)
+            entropy.append(ent)
+        logps = torch.cat(logps)
+        entropy = torch.cat(entropy) if need_entropy else logps.new_empty(0)
+        ctx.save_for_backward(grad)
+        ctx.dtype = hidden.dtype
+        ctx.mark_non_differentiable(entropy)
+        return logps, entropy
+
+    @staticmethod
+    def backward(ctx, grad_logps, _):
+        (grad,) = ctx.saved_tensors
+        out = torch.mul(grad, grad_logps.float().unsqueeze(1), out = torch.empty_like(grad, dtype = ctx.dtype))
+        return out, None, None, None, None, None
+
+
+@torch.compiler.disable
+def packed_head_logprobs(weight, hidden, targets, dtype, temperature = 1.0, logit_scale_multiply = 0.0,
+                         logit_scale_divide = 0.0, logit_softcapping = 0.0, return_entropy = False):
+    """Per-row float32 log probabilities of `targets` and their entropies (no gradient) over a PackedHeadWeight."""
+    PACKED_HEAD_LOGPROB_STATS["packed"] += 1
+    head = weight.head
+    args = (float(logit_scale_multiply or 0.0), float(logit_scale_divide or 0.0), float(logit_softcapping or 0.0),
+            float(temperature))
+    # Autocast would recast the fp32-accumulating GEMM fallbacks to fp16.
+    with torch.autocast(device_type = hidden.device.type, enabled = False):
+        if hidden.shape[0] == 0:
+            logps = hidden.float().sum(1)
+            entropy = logps.detach()
+        elif torch.is_grad_enabled() and hidden.requires_grad:
+            logps, entropy = _PackedHeadLogprobs.apply(hidden, head, targets, dtype, args, return_entropy)
+        else:
+            with torch.no_grad():
+                chunk = _vocab_chunk(hidden.shape[0], int(head.out_features), hidden.shape[1], dtype, hidden.device)
+                logps, entropy, _ = _logprob_pass(head, hidden.to(dtype), targets, dtype, chunk, *args, False, return_entropy)
+    return (logps, entropy) if return_entropy else logps

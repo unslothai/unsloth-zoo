@@ -1,20 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Funnel _compile_or_fall_back unwraps already-compiled input; torch_compile_with_fallback, _maybe_compile and
-patch_function bypass it; torch 2.11+ asserts on it (functools.wraps copies get_compiler_config); most tests check
-which callable reaches torch.compile; that holds on torch 2.6+."""
+"""torch 2.11+ asserts on functools.wraps copies of compiled fns, which copy get_compiler_config."""
 
 import os
 import subprocess
@@ -31,7 +17,7 @@ TORCH_VERSION = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")
 
 
 def _run(*bodies, **extra_env):
-    """Runs bodies in a fresh interpreter with UNSLOTH_COMPILE_DISABLE cleared, since the compile wrappers read it at import; each body is dedented separately."""
+    """Fresh interpreter: the compile wrappers read UNSLOTH_COMPILE_DISABLE at import."""
     source = "".join(textwrap.dedent(body) for body in bodies)
     env = dict(os.environ)
     env.pop("UNSLOTH_COMPILE_DISABLE", None)
@@ -45,7 +31,6 @@ def _run(*bodies, **extra_env):
     return done.stdout
 
 
-# The carrier every test starts from: a `functools.wraps` copy of a compiled function.
 _CARRIER = """
     from unsloth_zoo.temporary_patches import common as C
     from unsloth_zoo.temporary_patches.utils import torch_compile_with_fallback
@@ -61,10 +46,7 @@ _CARRIER = """
 """
 
 
-# ---- what reaches torch.compile -------------------------------------------
-
 def test_torch_compile_with_fallback_hands_torch_the_eager_function():
-    """The decorator generated cache modules carry: unfixed, it passes the wrapper straight through, which torch 2.11+ refuses."""
     _run(_CARRIER, """
         import torch
         seen = []
@@ -94,7 +76,6 @@ def test_torch_compile_with_fallback_hands_torch_the_eager_function():
 
 
 def test_maybe_compile_hands_torch_the_eager_function():
-    """_maybe_compile is emitted into trainer modules; its non-fullgraph branch called torch.compile bare, so both branches are checked to keep the unwrap."""
     _run(_CARRIER, """
         import torch
         seen = []
@@ -121,7 +102,7 @@ def test_maybe_compile_hands_torch_the_eager_function():
 
 
 def test_patch_function_unwraps_all_the_way_down():
-    """patch_function must unwrap the whole __wrapped__ chain: one hop off a doubly wrapped callable lands on another carrier, which torch 2.11+ still refuses."""
+    """One hop off a doubly wrapped callable lands on another carrier, which torch 2.11+ refuses."""
     _run(_CARRIER, """
         import functools
         import torch
@@ -159,9 +140,7 @@ def test_patch_function_unwraps_all_the_way_down():
 
 
 def test_patch_function_keeps_a_bound_method_bound():
-    """Unwrap must stop at a bound method, whose __wrapped__ is the unbound original; torch 2.11+ refuses to compile it,
-    so the eager guard keeps the load alive; can_safely_patch declines it, since installing it routes every instance
-    through the original receiver"""
+    """can_safely_patch declines bound methods: installing one routes every instance to the original receiver."""
     _run("""
         import torch
         from unsloth_zoo.temporary_patches.utils import patch_function
@@ -213,7 +192,6 @@ def test_patch_function_keeps_a_bound_method_bound():
 
 
 def test_patch_function_survives_a_compiler_that_refuses():
-    """Carrier without __wrapped__ goes to torch as-is, not AttributeError; the load survives."""
     _run("""
         import torch
         from unsloth_zoo.temporary_patches.utils import patch_function
@@ -244,15 +222,12 @@ def test_patch_function_survives_a_compiler_that_refuses():
     """)
 
 
-# ---- the raise itself, on the torch that has it ---------------------------
-
 @pytest.mark.skipif(
     TORCH_VERSION < (2, 11),
     reason = "torch < 2.11 unwraps a functools.wraps copy itself, so the "
              "assert this reproduces is unreachable",
 )
 def test_the_bare_decorators_do_not_assert():
-    """Bare decorators on torch 2.11+ must not assert; nothing executes, so CPU-only is enough."""
     _run(_CARRIER, """
         import torch
         for fullgraph in (True, False):
@@ -267,10 +242,7 @@ def test_the_bare_decorators_do_not_assert():
     """)
 
 
-# ---- the cases that must NOT change ---------------------------------------
-
 def test_a_plain_function_is_still_compiled():
-    """A plain function with nothing to unwrap must stay compiled: the unwrap is a no-op, and silently running eager where compile works is a performance regression"""
     _run("""
         import torch
         from unsloth_zoo.temporary_patches import common as C
@@ -296,7 +268,7 @@ def test_a_plain_function_is_still_compiled():
 
 
 def test_an_nn_module_survives_the_unwrap():
-    """OptimizedModule carries get_compiler_config and has no __wrapped__, so unwrap_already_compiled must return it untouched instead of raising AttributeError"""
+    """OptimizedModule has get_compiler_config but no __wrapped__; it must pass through untouched."""
     _run("""
         import torch
         import torch.nn as nn
@@ -322,7 +294,7 @@ def test_an_nn_module_survives_the_unwrap():
 
 
 def test_compile_disable_keeps_everything_eager():
-    """UNSLOTH_COMPILE_DISABLE = 1 must keep nothing reaching torch.compile; the unwrap runs before the disable check in one branch and after it in another"""
+    """The unwrap runs before the disable check in one branch and after it in another."""
     _run("""
         import torch
         from unsloth_zoo.temporary_patches import common as C

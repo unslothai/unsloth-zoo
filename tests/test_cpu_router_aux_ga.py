@@ -1,24 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU backend, MoE router aux loss under gradient accumulation: a model FastCPUModel loads weights the
-router_aux_loss_coef x aux_loss term its stock forward adds by the micro-batch's token share,
-local / num_items_in_batch, as zoo's GPU forwards do, so G accumulated micro-batches carry it once, not G
-times. Without a count (evaluation, generation) the forward is unchanged. Fresh interpreter: the CPU route
-keeps the stock transformers forward, which a process that installed zoo's GPU forwards would not."""
 
 import json
 import os
@@ -109,7 +90,7 @@ print("RESULT " + json.dumps({
 
 
 def _run(extra = None, arch = "Qwen3Moe"):
-    # The CPU route itself: UNSLOTH_ALLOW_CPU (the test suite's GPU-stack-on-CPU mode) installs zoo's GPU forwards.
+    # UNSLOTH_ALLOW_CPU would install zoo's GPU forwards, bypassing the CPU route under test.
     env = {k: v for k, v in os.environ.items() if k not in ("UNSLOTH_ALLOW_CPU", "UNSLOTH_DISABLE_CPU_FALLBACK")}
     env.update(CUDA_VISIBLE_DEVICES = "", UNSLOTH_FORCE_CPU = "1", OMP_NUM_THREADS = "2", TOKENIZERS_PARALLELISM = "false")
     env.update(extra or {})
@@ -132,9 +113,8 @@ def test_router_aux_carries_the_micro_batch_token_share(arch):
     if "skip" in res:
         pytest.skip(reason = res["skip"])
     assert res["aux"] > 0, res
-    # loss - cross entropy = coef x aux x local / num_items_in_batch (a quarter here), not coef x aux.
+    # The aux term is scaled by local / num_items_in_batch, a quarter here.
     assert res["share"] == pytest.approx(0.5 * res["aux"] / 4, rel = 1e-4), res
-    # No count (evaluation, generation): the stock term.
     assert res["plain"] == pytest.approx(0.5 * res["aux_plain"], rel = 1e-4), res
     assert res["copy_differs"], res  # a deepcopy (TRL reference model) runs its own weights
 
