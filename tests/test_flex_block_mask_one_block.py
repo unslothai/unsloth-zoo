@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import sys
 from types import SimpleNamespace
 
@@ -119,15 +120,17 @@ def transformers_masks(monkeypatch):
     and restores the patched transformers modules afterwards."""
     masking_utils = pytest.importorskip("transformers.masking_utils")
     if not hasattr(masking_utils, "flex_attention_mask"):
-        pytest.skip("transformers without flex attention masks")
+        pytest.skip(reason = "transformers without flex attention masks")
     import transformers.generation.utils as generation_utils
     from unsloth_zoo import flex_attention
     from unsloth_zoo.temporary_patches.misc import patch_transformers_masks
+    from torch.nn.attention.flex_attention import BlockMask
 
     utils = _utils()
     monkeypatch.setattr(utils, "_ONE_BLOCK_MISCOMPILE", True)
     monkeypatch.setitem(sys.modules, utils.__name__, utils)
     monkeypatch.setattr(flex_attention, "utils", utils)
+    monkeypatch.setattr(BlockMask, "to", BlockMask.to)
     saved = {module: dict(vars(module)) for module in (masking_utils, generation_utils)}
 
     def patch():
@@ -143,6 +146,13 @@ def transformers_masks(monkeypatch):
             for name, value in before.items():
                 if vars(module).get(name, object()) is not value:
                     setattr(module, name, value)
+
+
+def _transformers_mask(masking_utils, length, device):
+    build = masking_utils.flex_attention_mask
+    if "cache_position" in inspect.signature(build).parameters:
+        return build(batch_size = 2, cache_position = torch.arange(length, device = device), kv_length = length)
+    return build(batch_size = 2, q_length = length, kv_length = length, device = device)
 
 
 def _assert_same_block_counts(got, ref, length):
@@ -166,13 +176,10 @@ def test_transformers_one_block_masks_skip_the_compiled_builder(transformers_mas
     masking_utils.create_block_mask = compiled_create_block_mask
     patch()
     for L in LONG_THEN_SHORT:
-        got = masking_utils.flex_attention_mask(batch_size = 2, q_length = L, kv_length = L, device = "cpu")
+        got = _transformers_mask(masking_utils, L, "cpu")
         ref = eager_create_block_mask(masking_utils.causal_mask_function, 2, None, L, L, device = "cpu")
         _assert_same_block_counts(got, ref, L)
     assert compiled_lengths == [L for L in LONG_THEN_SHORT if L > utils.FLEX_ATTENTION_BLOCK_SIZE]
-
-
-TORCH_ARGUMENTS = ("mask_mod", "B", "H", "Q_LEN", "KV_LEN", "device", "BLOCK_SIZE", "_compile")
 
 
 @pytest.mark.parametrize("positional", [False, True])
@@ -189,7 +196,7 @@ def test_transformers_create_block_mask_keeps_torch_arguments(transformers_masks
 
     def compiled_create_block_mask(*args, **kwargs):
         calls.append((args, kwargs))
-        call = {**dict(zip(TORCH_ARGUMENTS, args)), **kwargs}
+        call = inspect.signature(eager_create_block_mask).bind(*args, **kwargs).arguments
         call.pop("_compile", None)
         return eager_create_block_mask(**call)
 
@@ -217,7 +224,7 @@ def test_transformers_block_mask_matches_eager_after_a_long_batch(transformers_m
     torch._dynamo.reset()
     try:
         for L in LONG_THEN_SHORT:
-            got = masking_utils.flex_attention_mask(batch_size = 2, q_length = L, kv_length = L, device = "cuda")
+            got = _transformers_mask(masking_utils, L, "cuda")
             ref = eager_create_block_mask(masking_utils.causal_mask_function, 2, None, L, L, device = "cuda")
             _assert_same_block_counts(got, ref, L)
     finally:

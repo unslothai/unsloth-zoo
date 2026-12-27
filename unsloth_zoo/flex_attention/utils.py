@@ -120,8 +120,8 @@ try:
 
     # Keeps the eager build out of an enclosing torch.compile graph, which would miscompile.
     @torch.compiler.disable
-    def _eager_create_block_mask(mask_mod, bsz, head, M, N, device, **kwargs):
-        return _create_block_mask(mask_mod, bsz, head, M, N, device = device, _compile = False, **kwargs)
+    def _eager_create_block_mask(*args, **kwargs):
+        return _create_block_mask(*args, _compile = False, **kwargs)
 
     def _build_block_mask(mask_mod, bsz, head, M, N, device):
         if _compile_block_mask(bsz, head, M, N):
