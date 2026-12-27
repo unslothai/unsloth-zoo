@@ -833,7 +833,7 @@ def test_a_shard_without_its_weights_is_never_uploaded(tmp_path, monkeypatch, fa
     else:
         source = inspect.getsource(S.merge_and_overwrite_lora)
         line = {
-            "never_fetched": "        _fetch_shard(filename)\n        if _mxfp4_rewrite is not None:",
+            "never_fetched": "        _fetch_shard(filename)\n        file_path = os.path.join(save_directory, filename)",
             "in_the_folder": "    fix_tokenizer_config_json(tokenizer, save_directory)\n    if push_to_hub:\n        upload_items()",
         }[fault]
         assert source.count(line) == 1
