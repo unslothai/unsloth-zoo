@@ -2645,6 +2645,30 @@ def test_split_verify_expands_shared_masks_before_launch(monkeypatch, nax_kernel
         assert got.shape == (2, 8, 2049) and mx.all(got[:, None] == source).item()
 
 
+@pytest.mark.parametrize("kernel", ["_centered_join", "_prepared_heads"])
+def test_glimmer_remembers_rejected_kernels_but_not_failed_buffers(monkeypatch, kernel):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from unsloth_zoo.mlx import inference
+
+    x = mx.zeros((1, 1, 128))
+    w = mx.zeros((128,))
+    if kernel == "_prepared_heads":
+        norm = pytest.importorskip("mlx_vlm.models.muse_glimmer.language").RMSNormNoScale(1e-5)
+        layer = SimpleNamespace(qk_norm=norm, n_heads=1, n_kv_heads=1, head_dim=128, qk_scale_factor=1.0)
+        probe = functools.partial(inference._heads_prepare, layer, 1, 1, x, x, None, None, None)
+    else:
+        probe = functools.partial(inference._centered_joins, x, x, w, w)
+    monkeypatch.setattr(inference, "_CENTERED_VERDICTS", {})
+    launch = Mock(side_effect=RuntimeError("[METAL] Command buffer execution failed"))
+    monkeypatch.setattr(inference, kernel, launch)
+    with pytest.raises(RuntimeError, match="Command buffer"):
+        probe()
+    launch.side_effect = RuntimeError("[metal::Device] Unable to build metal library")
+    assert not probe() and not probe()
+    assert launch.call_count == 2
+
+
 def test_split_verify_attention_supported_guards(split_verify_env, monkeypatch):
     env, z = split_verify_env, lambda *s, dt=mx.bfloat16: mx.zeros(s, dt)
     q, k, v = z(1, 32, 4, 128), z(1, 2, 2051, 128), z(1, 2, 2051, 128)

@@ -6556,6 +6556,23 @@ def _centered_join(residual, x, post_weight, next_weight, post_eps, next_eps):
     return _centered_join_plan(x.shape, x.dtype, post_eps, next_eps)(residual, x, post_weight, next_weight)
 
 
+def _check_centered_kernel(key, compare):
+    with _CENTERED_LOCK:
+        if key in _CENTERED_VERDICTS:
+            return _CENTERED_VERDICTS[key]
+        _staged_ready()
+        try:
+            verdict = _settled(_same_bits(compare()))
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
+            message = str(error)
+            if not (message.startswith(_FAILED_BUILD) or "maximum allowed threads per threadgroup (" in message):
+                return False   # A transformation can defer evaluation; retry outside it.
+            verdict = _settled(False)
+        _CENTERED_VERDICTS[key] = verdict
+        return verdict
+
+
 def _centered_joins(residual, x, *weights):
     width = x.shape[-1]
     if (width <= 64 or not x.size or residual.shape != x.shape   # row_reduce sums narrower rows in another order
@@ -6564,24 +6581,18 @@ def _centered_joins(residual, x, *weights):
     key = ("join", x.dtype, width)
     verdict = _CENTERED_VERDICTS.get(key)
     if verdict is None:
-        with _CENTERED_LOCK:
-            _staged_ready()
+        def compare():
             keys = mx.random.split(mx.random.key(width), 4)
             w1, w2 = ((mx.random.normal((width,), key = k) * 0.5).astype(x.dtype) for k in keys[2:])
             pairs = []
             for shape in ((1, 1, width), (2, 17, width)):   # MLX sums 32 rows or more in another kernel
                 r, m = ((mx.random.normal(shape, key = k) * 4).astype(x.dtype) for k in keys[:2])
                 pairs += zip(_centered_join(r, m, w1, w2, 1e-8, 1e-5), _centered_mlp_input(r, m, w1, w2, 1e-8, 1e-5))
-            try:
-                verdict = _settled(_same_bits(pairs))
-            except (RuntimeError, ValueError) as error:
-                _unless_failed_buffer(error)
-                if "maximum allowed threads per threadgroup (" not in str(error):
-                    return False   # inside a function transformation, which cannot evaluate; checked later
-                verdict = _settled(False)
-            _CENTERED_VERDICTS[key] = verdict
-        if not verdict:
-            logger.warning("the joined centered RMS norms differ from the separate ones, or need more threads than this GPU "
+            return pairs
+
+        verdict = _check_centered_kernel(key, compare)
+        if not verdict and key in _CENTERED_VERDICTS:
+            logger.warning("the joined centered RMS norms differ from the separate ones, failed to build or need more threads than this GPU "
                            "allows, for %s rows of %d; the separate ones stay in use", x.dtype, width)
     return verdict
 
@@ -6889,8 +6900,7 @@ def _heads_prepare(layer, batch, rows, queries, keys, rope, offset, positions):
            None if rope is None else (type(rope), rope.base, rope.scale))
     verdict = _CENTERED_VERDICTS.get(key)
     if verdict is None:
-        with _CENTERED_LOCK:
-            _staged_ready()
+        def compare():
             pairs = []
             widths = [layer.n_heads * dim, layer.n_kv_heads * dim]
             for batch, length, offset, placed in ((1, 1, 70000, None), (2, 9, [2047, 70000], None), (3, 4, 5, None), (1, 5, 0, [7, 8, 8, 9, 70000])):
@@ -6899,14 +6909,11 @@ def _heads_prepare(layer, batch, rows, queries, keys, rope, offset, positions):
                 args = rope, mx.array(offset, mx.float32), None if placed is None else mx.array(placed)
                 normed = (layer.qk_norm(a.reshape(batch, length, -1, dim)) for a in (q, k))
                 pairs += zip(_prepared_heads(layer, q, k, *args), _gated_prologue(layer, *normed, *args))
-            try:
-                verdict = _settled(_same_bits(pairs))
-            except (RuntimeError, ValueError) as error:
-                _unless_failed_buffer(error)
-                return False   # inside a function transformation, which cannot evaluate; checked later
-            _CENTERED_VERDICTS[key] = verdict
-        if not verdict:
-            logger.warning("the attention heads prepared in one launch differ from the separate ones for %s; the separate "
+            return pairs
+
+        verdict = _check_centered_kernel(key, compare)
+        if not verdict and key in _CENTERED_VERDICTS:
+            logger.warning("the attention heads prepared in one launch differ or the kernel is unavailable for %s; the separate "
                            "launches stay in use", key)
     return verdict
 
