@@ -564,8 +564,7 @@ def _refuse_network_share_image(path):
 
 
 def _turn_upright(image):
-    """Apply the EXIF orientation of an opened file in place, as datasets and load_image do."""
-    # Only the header is read: decoding here would hold every picture of a row in RAM at full size.
+    # Decode only when needed: a row of pictures would otherwise sit in RAM at full size.
     if image.format == "PNG" and "exif" not in image.info:
         position = image.fp.tell()
         image.fp.seek(max(position, image.fp.seek(0, 2) - 2 ** 20))
@@ -576,7 +575,7 @@ def _turn_upright(image):
         # Not image.getexif(): the one for PNG decodes the pixels.
         if Image.Image.getexif(image).get(0x0112, 1) not in range(2, 9): return
     except Exception:
-        return  # a damaged block: keep the pixels as stored
+        return
     image.load()
     try:
         ImageOps.exif_transpose(image, in_place = True)

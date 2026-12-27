@@ -129,7 +129,6 @@ def _column_image(image):
 
 
 def _exif_after_pixels(png):
-    """The same PNG with its eXIf chunk behind the pixels, where the format allows it too."""
     start = png.index(b"eXIf") - 4
     end = start + 12 + int.from_bytes(png[start:start + 4], "big")
     return png[:start] + png[end:-12] + png[start:end] + png[-12:]
@@ -156,7 +155,6 @@ def test_a_phone_photo_given_as_a_path_is_upright(tmp_path):
 
 @pytest.mark.parametrize("format", ["JPEG", "PNG"])
 def test_a_picture_that_is_upright_is_not_decoded_early(format):
-    # A row of pictures is shrunk one by one; decoded here, all would be in RAM at full size.
     image = vu._decode_image(_phone_photo(1, format))
     assert image.tile
     image.load()
