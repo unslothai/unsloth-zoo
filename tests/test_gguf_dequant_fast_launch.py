@@ -130,21 +130,22 @@ def test_only_timed_radeon_chips_take_the_long_tile(radeon, monkeypatch, arch, r
 @pytest.mark.parametrize("experts", [False, True])
 def test_tile_of_every_width(radeon, arch, experts):
     radeon(arch)
-    small, blocks32, widest, multiple, with_experts = ops._ROCM_DEQUANT_TILES[arch]
+    small, blocks32, widest, multiple, least_experts = ops._ROCM_DEQUANT_TILES[arch]
     taken = 0
     for qk, least in ((256, small), (32, blocks32), (64, blocks32)):
+        least = least_experts or 2**30 if experts else least
         for K in (256, 512, 640, 768, 1024, 1536, 2560, 4096, 14336):
             if K % qk:
                 continue
             assert ops._dequant_tile(qk, K, least - 1, 0, experts) == (16, 256 // qk)
             rows, blocks = ops._dequant_tile(qk, K, least, 0, experts)
-            if K % multiple or experts and not with_experts:
+            if (K % 512 or not least_experts) if experts else (K % multiple or qk < 256 and K < 512):
                 assert (rows, blocks) == (16, 256 // qk)
                 continue
             taken += 1
             assert rows * blocks * qk == 2048 and blocks * qk <= widest
             assert blocks & (blocks - 1) == 0 and (blocks * qk >= K or blocks * qk == widest)
-    assert bool(taken) is (with_experts or not experts)
+    assert bool(taken) is (bool(least_experts) or not experts)
 
 
 def test_every_unpacker_takes_the_tile(radeon, monkeypatch):
@@ -159,6 +160,7 @@ def test_every_unpacker_takes_the_tile(radeon, monkeypatch):
             return lambda *a, **k: windows.append((grid, k))
 
     monkeypatch.setattr(ops._tk, "dequantize_experts_kernel", Experts())
+    monkeypatch.setitem(ops._ROCM_DEQUANT_TILES, "gfx1151", (2**20, 2**23, 2048, 1, 2**20))
     for rows, tile in ((512, (16, 1)), (1024, (2, 4))):
         calls.clear(), windows.clear()
         packed = torch.zeros(ggml_packed_bytes(T.Q4_K, (rows, 1024)), dtype = torch.uint8)

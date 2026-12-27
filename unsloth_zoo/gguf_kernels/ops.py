@@ -255,8 +255,8 @@ def _dense_q4_k(ggml_type, dtype, values, index):
 
 
 # Timed Radeon chips: least values of a weight for (blocks of 256 values, smaller blocks), most values of one row per program, the row
-# lengths that gained (multiples of), whether experts gained.
-_ROCM_DEQUANT_TILES = {"gfx1151": (2**20, 2**23, 2048, 1, True), "gfx1201": (2**24, 2**24, 1024, 512, False)}
+# lengths that gained (multiples of), least values of experts (rows of a multiple of 512), 0 = experts did not gain.
+_ROCM_DEQUANT_TILES = {"gfx1151": (2**20, 2**23, 2048, 1, 2**25), "gfx1201": (2**24, 2**24, 1024, 512, 0)}
 _ROCM_DEQUANT_CARDS = {}
 
 
@@ -274,7 +274,13 @@ def _rocm_dequant_card(index):
 def _dequant_tile(qk, K, values, index, experts = False):
     """(packed rows, ggml blocks per row) that one program unpacks: 16 rows of 256 values, on the Radeon chips above few rows of 2,048."""
     card = _rocm_dequant_card(index)
-    if card is None or values < card[0 if qk == 256 else 1] or K % card[3] or (experts and not card[4]):
+    if card is None:
+        gains = False
+    elif experts:
+        gains = 0 < card[4] <= values and K % 512 == 0
+    else:
+        gains = values >= card[0 if qk == 256 else 1] and K % card[3] == 0 and (qk == 256 or K >= 512)
+    if not gains:
         return 16, max(1, 256 // qk)
     wide = min(card[2], max(256, 1 << (K - 1).bit_length()))
     return 2048 // wide, wide // qk
