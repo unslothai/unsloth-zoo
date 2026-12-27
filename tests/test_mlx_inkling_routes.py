@@ -119,7 +119,10 @@ def test_packed_gate_up_reuses_token_indices(fusion, monkeypatch, mode, group):
 
 
 def test_compile_probe_without_metal_kernels(fusion, monkeypatch):
-    monkeypatch.setattr(fusion, "_nvfp4_t1_kernels", lambda: None)
+    def unexpected_kernels():
+        pytest.fail("The compile probe must not initialize NVFP4 Metal kernels")
+
+    monkeypatch.setattr(fusion, "_nvfp4_t1_kernels", unexpected_kernels)
     disabled = fusion._nvfp4_compile_disabled()
     try:
         mx.disable_compile()
