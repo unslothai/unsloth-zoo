@@ -813,6 +813,41 @@ def test_packed_custom_gate_experts_of_another_layout_do_not_reach_our_backend(m
         _unsloth_experts_dispatch(m, torch.zeros(2, 32), torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1))
 
 
+def test_packed_custom_gate_experts_with_an_unsloth_forward_keep_it(monkeypatch):
+    from unsloth_zoo.packed_experts import quantize_experts_nvfp4
+    from unsloth_zoo.temporary_patches import moe_experts_interface as mei
+
+    calls = []
+
+    def own(self, h, i, w):
+        calls.append("own")
+        return h
+
+    def experts(module):
+        own.__module__ = module
+        m = _experts(own, module, wrapped = True, implementation = "unsloth")
+        type(m)._apply_gate = lambda self, x: x.clamp(max = 7.0)
+        m.gate_up_proj, m.down_proj = (
+            quantize_experts_nvfp4(torch.randn(shape), torch.bfloat16, transposed = False) for shape in ((2, 64, 32), (2, 32, 32))
+        )
+        return m
+
+    assert expert_forward_is_handled(experts("transformers.models.x.modeling_x"))
+    m = experts("unsloth.models.deepseek_v41.modeling")
+    assert not expert_forward_is_handled(m)
+    h = torch.zeros(2, 32)
+    assert _unsloth_experts_dispatch(m, h, torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1)) is h
+    assert calls == ["own"]
+
+    from unsloth_zoo.temporary_patches import moe_fp8_grouped as fp8
+    monkeypatch.delenv("UNSLOTH_MOE_FP8_COMPILE", raising = False)
+    monkeypatch.setattr(fp8, "fp8_fused_enabled", lambda device: True)
+    monkeypatch.setattr(fp8, "fp8_fold_traces", lambda: True)
+    monkeypatch.setattr(mei, "_holds_fp8_block_stacks", lambda module: True)
+    assert not mei._fp8_experts_run_fused(m)
+    assert mei._fp8_experts_run_fused(experts("transformers.models.x.modeling_x"))
+
+
 def test_fused_fp8_custom_gate_experts_are_traced_and_keep_own_gate(monkeypatch):
     from unsloth_zoo.packed_experts import Fp8BlockExpertParam
     from unsloth_zoo.temporary_patches import moe_fp8_grouped as fp8

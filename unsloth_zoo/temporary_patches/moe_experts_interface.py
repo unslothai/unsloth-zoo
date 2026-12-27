@@ -78,11 +78,18 @@ def runs_packed_ungated_experts(module) -> bool:
     )
 
 
+def _own_forward_reads_packed(module) -> bool:
+    """unsloth's own model classes (DeepSeek-V4.1) multiply packed stacks and add the expert LoRA themselves."""
+    forward = getattr(getattr(type(module), "forward", None), "__wrapped__", None)
+    return (getattr(forward, "__module__", None) or "").startswith("unsloth.models.")
+
+
 def _packed_with_custom_gate(module) -> bool:
     """Our backends run the module's own _apply_gate, but no bias and no other layout."""
     layout_is_standard = _experts_layout_is_standard_or_none()
     return (
         _has_custom_gate(module)
+        and not _own_forward_reads_packed(module)
         and any(is_packed_expert_param(module._parameters.get(name)) for name in ("gate_up_proj", "down_proj"))
         and layout_is_standard is not None and layout_is_standard(module)
     )
@@ -257,6 +264,7 @@ def _fp8_experts_run_fused(module) -> bool:
     if (
         os.environ.get("UNSLOTH_MOE_FP8_COMPILE", "1").strip().lower() not in ("0", "false", "off", "no")
         and getattr(module, "has_gate", True) is not False
+        and not (_has_custom_gate(module) and _own_forward_reads_packed(module))
         and _holds_fp8_block_stacks(module)
     ):
         layout_is_standard = _experts_layout_is_standard_or_none()
