@@ -24474,6 +24474,7 @@ def _traced_arrays(*arrays):
 
 
 def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
+    """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
     arrays = (q, k, v)
     for operand in (kwargs["mask"], kwargs.get("sinks")):
         if isinstance(operand, mx.array):
@@ -24601,6 +24602,7 @@ def _bounded_proj_col0(proj, d_rel, extent, threshold):
         return False
     if d_rel == 0:
         return True
+    # MLX can reuse the clip graph for an integer with the same bits as the float threshold.
     max_p = 1.5e38 / (d_rel * max(2**64, threshold))
     limit = struct.unpack("<I", struct.pack("<f", max_p))[0]
     try:
