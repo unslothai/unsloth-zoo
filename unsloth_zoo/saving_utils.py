@@ -1118,6 +1118,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
         for name, param in old_state_dict.items():
             # PEFT holds GPTQ / AWQ base layers twice; skip the quant_linear_module copy.
             if ".quant_linear_module." in name: continue
+            source_name = name
 
             if name.endswith(".base_layer.weight"):
                 name = name[:-len(".base_layer.weight")]
@@ -1140,10 +1141,16 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 stats = lora_weights[name]
                 state_dict[name + ".weight"]   = stats
                 bias = getattr(stats.module, "bias", None)
+                if bias is not None:
+                    # Block swapping empties module.bias; the state dict has the values on CPU.
+                    bias_key = source_name.rpartition(".")[0]
+                    if bias_key.startswith(name + ".modules_to_save."):
+                        bias_key = f"{name}.modules_to_save.{_get_active_adapter(stats.module)}"
+                    bias = old_state_dict.get(bias_key + ".bias", bias)
                 if bias is not None and stats.merged_other_lora_biases:
                     bias_f32 = bias.float()
                     for other_alpha, other_bias in stats.merged_other_lora_biases:
-                        bias_f32 = bias_f32 - other_alpha * other_bias.float()
+                        bias_f32 = bias_f32 - other_alpha * other_bias.to(bias.device).float()
                     bias = bias_f32.to(bias.dtype)
                 if stats.lora_B_bias is not None and stats.lora_A is not None:
                     if bias is None:
@@ -1152,7 +1159,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                             "base layer has no bias. PEFT's own merge refuses this too."
                         )
                     if not stats.bias_already_merged:
-                        bias = (bias.float() + stats.alpha * stats.lora_B_bias.float()).to(bias.dtype)
+                        bias = (bias.float() + stats.alpha * stats.lora_B_bias.to(bias.device).float()).to(bias.dtype)
                 if bias is not None:
                     state_dict[name + ".bias"] = bias
                 continue
@@ -1378,7 +1385,7 @@ def _merge_and_overwrite_lora(
         return _merge_and_overwrite_lora_mxfp4(
             save_directory, filename, lora_weights, output_dtype,
             model_class_name, base_model_is_quantized, quant_type,
-            biases = biases, vocab_modules = vocab_modules,
+            biases = biases, vocab_modules = vocab_modules, source_path = source_path,
         )
     pass
 
@@ -3002,10 +3009,11 @@ pass
 
 @torch.inference_mode
 @_removes_unfinished_shards
-def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, output_dtype, model_class_name, base_model_is_quantized=False, quant_type=None, biases=None, vocab_modules=None):
+def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, output_dtype, model_class_name, base_model_is_quantized=False, quant_type=None, biases=None, vocab_modules=None, source_path=None):
     # All Unsloth Zoo code licensed under LGPLv3
     filename_original = os.path.join(save_directory, filename)
     _assert_shard_is_inside(filename_original, save_directory)
+    source = source_path if source_path is not None else filename_original
     count = 0
     safetensor_keys_seen = set()
 
@@ -3015,7 +3023,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
         model_class_name = model_class_name,
     )
 
-    with safe_open(filename_original, framework = "pt", device = "cpu") as file:
+    with safe_open(source, framework = "pt", device = "cpu") as file:
         safetensor_keys = list(file.keys())
         safetensor_keys_seen.update(safetensor_keys)
         bias_overrides = _get_bias_overrides(biases, safetensor_keys, model_class_name)
@@ -3037,7 +3045,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
                 lora_stats = converted_lora_weights.get(lora_key[: -len(".linear")], None)
             return lora_key, lora_stats
 
-        header_metadata = _read_shard_header(filename_original)[1]
+        header_metadata = _read_shard_header(source)[1]
         expected = {}
         for key in safetensor_keys:
             if key.endswith("_scales"): continue
@@ -3970,6 +3978,25 @@ def get_torch_storage_id_new(x):
     else:
         return get_torch_storage_id(x)
 pass
+
+
+def _prepare_shard_merge(*, model, **kwargs):
+    # The base shards supply frozen weights: only trained biases are read from this state dict.
+    scope = nullcontext()
+    configs = getattr(model, "peft_config", None)
+    if isinstance(configs, dict) and configs and os.environ.get("UNSLOTH_DEFER_SWAPPED_MERGE", "1") != "0":
+        from .block_swap import _adapter_save_keeps_no_frozen_weight, deferred_swapped_state_dict, offload_active
+        if offload_active() and all(
+            _adapter_save_keeps_no_frozen_weight(model, None, name)
+            and not getattr(config, "lora_bias", False)
+            for name, config in configs.items()
+        ) and not any(
+            # A meta stand-in misprices a wrapper's inner storage or a local shard.
+            is_traceable_wrapper_subclass(p) or hasattr(p, "_local_tensor") for p in model.parameters()
+        ):
+            scope = deferred_swapped_state_dict()
+    with scope:
+        return prepare_saving(model = model, **kwargs)
 
 
 def prepare_saving(
@@ -4908,6 +4935,36 @@ pass
 
 
 _REFRESH_DISK_MARGIN = 64 * 1024 * 1024
+
+def _check_disk_for_new_merge(save_directory, filenames, source_bytes, downloads = False):
+    """A fresh dense merge writes the selected checkpoint, even when training used fewer bytes."""
+    if os.environ.get("UNSLOTH_DISK_PREFLIGHT", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    # An in-place merge already owns the space. Refreshes have a separate growth check.
+    if any(os.path.lexists(os.path.join(save_directory, name)) for name in filenames):
+        return
+    # prepare_saving reserves 5%. Only reject a definite shortfall against the actual free bytes.
+    try:
+        usage = shutil.disk_usage(save_directory)
+        free = usage.free
+        # Root may also write to the blocks a filesystem reserves for it.
+        if getattr(os, "geteuid", lambda: 1)() == 0: free = max(free, usage.total - usage.used)
+        # An interrupted Hub download may resume. Counting an unrelated partial file only skips a refusal.
+        partial = sum(
+            p.stat().st_size for p in Path(save_directory, ".cache", "huggingface").rglob("*.incomplete")
+        ) if downloads else 0
+    except OSError:
+        return
+    # A drive without usable numbers reports 0.
+    if 0 < free < source_bytes - partial:
+        raise RuntimeError(
+            f"Unsloth: Not enough disk space for the 16-bit merge in {save_directory}. "
+            f"The 16-bit model needs {source_bytes / 2**30:.1f} GiB, and {free / 2**30:.1f} GiB are free. "
+            "Nothing was written. Save the LoRA adapter instead, or save to a larger disk. "
+            "UNSLOTH_DISK_PREFLIGHT=0 skips this check."
+        )
+pass
+
 
 def _check_disk_for_previous_export_refresh(save_directory, new_sizes):
     """Refuse a re-export the disk cannot finish: it needs the set's growth plus the largest shard."""
@@ -6461,7 +6518,7 @@ def merge_and_overwrite_lora(
             lora_weights, state_dict, save_size, free,
             temp_file, save_directory, new_use_temp_file,
             low_disk_space_usage, max_shard_size_in_bytes,
-        ) = prepare_saving(
+        ) = _prepare_shard_merge(
             model = model,
             save_directory = save_directory,
             push_to_hub = push_to_hub,
@@ -6579,6 +6636,15 @@ def merge_and_overwrite_lora(
             if not low_disk_space_usage:
                 # Before the tokenizer, config and index writes below, which a rollback undoes too.
                 _previous_metadata = _snapshot_previous_export_metadata(save_directory)
+        elif (
+            save_method == "merged_16bit" and not push_to_hub and not upcast_to_float32
+            and not base_model_is_quantized and _ct_packed_format is None and _gptq_awq is None
+            and total_size_in_bytes > free
+        ):
+            # An FP8 or 4-bit adapter may have resolved to a much larger 16-bit sibling.
+            _check_disk_for_new_merge(
+                save_directory, safetensors_list, total_size_in_bytes, downloads = not is_local_path,
+            )
         pass
 
     if _local_tokenizer_model is not None:
@@ -6795,10 +6861,11 @@ def merge_and_overwrite_lora(
 
     # Write each shard once from its source; nested names, output links or UNSLOTH_MERGE_SINGLE_PASS=0 keep a copy.
     _fp8_only = base_model_is_quantized and quant_type == "fp8" and not _ct_int_schemes and not _ct_mxfp4_dequant
+    _native_mxfp4 = base_model_is_quantized and quant_type == "mxfp4" and not _ct_dequant and _ct_packed_format is None
     _single_pass_merge = (
         save_method == "merged_16bit"
-        # FP8 and NVFP4 are always rewritten whole, from the base file where it is.
-        and (_fp8_only or not (base_model_is_quantized or _is_quant_dequant or _ct_dequant or _ct_packed_format is not None))
+        # FP8, NVFP4 and native MXFP4 rebuild each output shard from its source.
+        and (_fp8_only or _native_mxfp4 or not (base_model_is_quantized or _is_quant_dequant or _ct_dequant or _ct_packed_format is not None))
         and not needs_splitting
         and not upcast_to_float32
         and os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") != "0"
@@ -6986,8 +7053,7 @@ def merge_and_overwrite_lora(
     counted_lora_modules_global = set()
 
     _merge_base_model = find_lora_base_model(model)
-    _merge_model_class_name = _merge_base_model.__class__.__name__
-    _MERGE_MODEL_CLASSES[_merge_model_class_name] = type(_merge_base_model)
+    _merge_model_class_name = _MergeModelName(_merge_base_model)
     _merge_tie_word_embeddings = bool(
         getattr(_merge_base_model.config, "tie_word_embeddings", False)
     )
@@ -7309,12 +7375,11 @@ def merge_and_overwrite_lora(
 
 
     # Count only LoRA modules backed by a saved tensor: len(lora_weights) over-counts unbacked targets.
-    _base = find_lora_base_model(model)
     effective_loras = _count_backed_lora_modules(
         lora_weights,
         safetensor_keys_seen,
-        _base.__class__.__name__,
-        bool(getattr(_base.config, "tie_word_embeddings", False)),
+        _merge_model_class_name,
+        _merge_tie_word_embeddings,
         count_packed_mxfp4 = _count_packed_mxfp4,
     )
 
@@ -7902,9 +7967,37 @@ pass
 _MERGE_MODEL_CLASSES = {}
 
 
+class _MergeModelName(str):
+    """Keep the checkpoint mapping local to this export, including across shards."""
+    def __new__(cls, model):
+        name = super().__new__(cls, type(model).__name__)
+        name.model_class = type(model)
+        name.mapping = _get_checkpoint_conversion_mapping(name)
+        _add_submodel_renames(name.mapping, model)
+        return name
+
+
+def _add_submodel_renames(mapping, model):
+    """CLIP and SigLIP drop vision_model on load, independently of the composite's renames."""
+    try:
+        from transformers import PreTrainedModel
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+    except ImportError:
+        return
+    for name, module in model.named_modules():
+        if not name or not isinstance(module, PreTrainedModel): continue
+        transforms = get_checkpoint_conversion_mapping(type(module).__name__) or \
+            get_checkpoint_conversion_mapping(getattr(module.config, "model_type", None))
+        for transform in transforms or ():
+            prefix = getattr(transform, "prefix_to_remove", None)
+            if isinstance(prefix, str) and prefix and not getattr(transform, "model_prefix", ""):
+                mapping.setdefault("^" + re.escape(f"{name}.{prefix}"), name)
+pass
+
+
 def _model_classes_named(model_class_name):
     import sys
-    exact = _MERGE_MODEL_CLASSES.get(model_class_name)
+    exact = getattr(model_class_name, "model_class", None) or _MERGE_MODEL_CLASSES.get(model_class_name)
     if isinstance(exact, type):
         return [exact]
     classes = []
@@ -8277,7 +8370,8 @@ def _convert_lora_keys_to_safetensor_format(
 ):
     import re
 
-    forward_mapping = _get_checkpoint_conversion_mapping(model_class_name)
+    forward_mapping = (model_class_name.mapping if isinstance(model_class_name, _MergeModelName)
+                       else _get_checkpoint_conversion_mapping(model_class_name))
 
     if not forward_mapping:
         remapped = _infer_prefix_and_remap(lora_weights, safetensor_keys)
@@ -8552,6 +8646,21 @@ def _prefix_deletion_candidates(key):
 pass
 
 
+def _prefix_insertion_candidates(disk_module_shapes, unbacked):
+    """Disk modules that are an unbacked key plus one nested prefix component, never at the first or last two components."""
+    candidates = defaultdict(list)
+    for module in disk_module_shapes:
+        parts = module.split(".")
+        for i in range(1, len(parts) - 2):
+            key = ".".join(parts[: i] + parts[i + 1 :])
+            if key not in unbacked: continue
+            candidates[key].append(
+                (module, ".".join(parts[: i]) + ".", ".".join(parts[: i + 1]) + "."),
+            )
+    return candidates
+pass
+
+
 def _disk_module_shapes(save_directory, safetensors_list, sources = None):
     """Returns raw keys too (module paths drop biases and mxfp4 pairs); must read every shard."""
     keys, shapes = set(), {}
@@ -8596,13 +8705,14 @@ pass
 
 def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_class_name,
                              tie_word_embeddings = False, count_packed_mxfp4 = True):
-    """LoRA targets whose weight is on disk under another prefix; the count check misses them (#5290)."""
+    """LoRA targets whose weight is on disk under another prefix (one deleted or inserted component); the count check misses them (#5290)."""
     converted = _convert_lora_keys_to_safetensor_format(
         lora_weights, disk_keys, model_class_name = model_class_name,
     )
     backed = _backed_lora_keys(converted, disk_keys, tie_word_embeddings,
                                count_packed_mxfp4 = count_packed_mxfp4)
     groups = defaultdict(dict)
+    insertions = None
     for key, lora_stats in converted.items():
         if not isinstance(key, str) or key in backed: continue
         # A `modules_to_save` weight with no adapter is the seeding pass's job.
@@ -8610,14 +8720,16 @@ def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_
         if getattr(lora_stats, "lora_B", None) is None: continue
         shape = _lora_target_logical_shape(lora_stats)
         if shape is None: continue
-        for candidate, lora_prefix, disk_prefix in _prefix_deletion_candidates(key):
+        if insertions is None:
+            insertions = _prefix_insertion_candidates(disk_module_shapes, converted.keys() - backed)
+        for candidate, lora_prefix, disk_prefix in (*_prefix_deletion_candidates(key), *insertions.get(key, ())):
             disk_shape = disk_module_shapes.get(candidate)
             if disk_shape is None or tuple(disk_shape) != shape: continue
             # Already a resolved module's target: a dimension coincidence, not a missed bridge.
             if candidate in backed: continue
             if _lora_adds_nothing(lora_stats): break
             groups[(lora_prefix, disk_prefix)][key] = candidate
-            break       # one vote per module, at its smallest deletion
+            break
     # A rewrite aliasing two modules onto one tensor is a coincidence, not a missed bridge.
     return {
         prefixes : claimed for prefixes, claimed in groups.items()

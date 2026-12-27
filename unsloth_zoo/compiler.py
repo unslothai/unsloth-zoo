@@ -160,7 +160,8 @@ _forward_adapter.lm_head_on_old_cuda_arch = lm_head_on_old_cuda_arch
 del _forward_adapter
 from unsloth_zoo.fused_losses.forward_adapter import lm_head_input  # the generated logits lines call it
 
-OLD_TRITON_VERSION = triton is None or Version(triton.__version__) < Version("3.0.0")
+# Without Triton the fused loss runs on PyTorch: building all logits instead took 6 GiB more (Gemma 4 12B, 2048 tokens).
+OLD_TRITON_VERSION = triton is not None and Version(triton.__version__) < Version("3.0.0")
 
 import importlib.util
 
@@ -4876,6 +4877,19 @@ def lora_plain_module(module):
         or state["_backward_pre_hooks"]
     )
 
+def lora_first_decode(x, base):
+    # One token of generation, on the terms of Core's own decode (UNSLOTH_DECODE_LORA_FIRST).
+    utils = sys.modules.get("unsloth.kernels.utils")
+    packed = getattr(type(base), "_unsloth_gguf_packed_linear", False)
+    if (
+        (packed or (type(base) is torch_nn_Linear and not hasattr(base, "_unsloth_lora_add")))
+        and not torch.is_grad_enabled()
+        and getattr(utils, "_DECODE_LORA_FIRST", False)
+        and hasattr(utils, "_add_product")
+    ):
+        return utils
+    return None
+
 def lora_first_forward(self, x, args, kwargs):
     # base_layer(x) + LoRA with one rounding: the LoRA term is written first and the base GEMM adds itself onto it.
     # The other order rounds the base output to bfloat16 first, so a LoRA term under half a step of it is lost.
@@ -4888,15 +4902,17 @@ def lora_first_forward(self, x, args, kwargs):
     if (
         adapter in getattr(self, "lora_variant", {})
         or x.dim() < 2
-        or not (self.training or x.shape[-2] > 1)
-        or torch_lora_ktail_devices
-        or torch_lora_ktail_force
         or not lora_first_wanted()
         or type(lora_A) is not torch_nn_Linear
         or type(lora_B) is not torch_nn_Linear
         or not lora_plain_module(base)
     ):
         return None
+    decode = None
+    if not (self.training or x.shape[-2] > 1):
+        decode = lora_first_decode(x, base)
+        if decode is None:
+            return None
     if torch.is_autocast_enabled(x.device.type):
         dtype = torch.get_autocast_dtype(x.device.type)
     else:
@@ -4924,14 +4940,34 @@ def lora_first_forward(self, x, args, kwargs):
             or type(W.data) is not torch.Tensor
         ):
             return None
-    xA = self.lora_dropout[adapter](x).to(dtype) @ lora_A.weight.to(dtype).t()
-    xA = xA.reshape(-1, xA.shape[-1])
-    Bt = lora_B.weight.to(dtype).t()
+    A, B = lora_A.weight, lora_B.weight
+    if decode is not None and not compiling:
+        A, B = decode._fast_lora_weights(A, B, dtype)  # cast once per update, not once per token
     scaling = self.scaling[adapter]
     bias = base.bias
     if lora_B.bias is not None:
         lora_bias = scaling * lora_B.bias.to(dtype)
         bias = lora_bias if bias is None else bias.to(dtype) + lora_bias
+    if decode is None and (torch_lora_ktail_devices or torch_lora_ktail_force) and torch_lora_ktail_pad(x):
+        # Radeon gfx12: the same order, with the padded weight gradients of lora_forward.
+        delta = torch_lora_ktail_forward(
+            None if bias is None else bias.to(dtype), self.lora_dropout[adapter](x).to(dtype), A.to(dtype), B.to(dtype), scaling,
+        )
+        if add is not None:
+            output = add(delta)
+        else:
+            output = torch_addmm(delta, x2, W.t()) if compiling else delta.addmm_(x2, W.t())
+        return output.view(*x.shape[:-1], output.shape[-1])
+    xA = self.lora_dropout[adapter](x).to(dtype) @ A.to(dtype).t()
+    xA = xA.reshape(-1, xA.shape[-1])
+    Bt = B.to(dtype).t()
+    if decode is not None and add is None and bias is None and not compiling:
+        # The scale goes into the last product, as in Core's decode: the LoRA needs no buffer filled with zeros.
+        delta = xA @ Bt
+        if x2.shape[0] < 8:
+            return decode._add_product(delta.addmm_, x2, W.t(), scaling).view(*x.shape[:-1], -1)
+        # Core's product costs 8% more time per token from 8 rows on (RTX 3090) and keeps no more of the LoRA there.
+        return delta.addmm_(x2, W.t(), beta = scaling).view(*x.shape[:-1], -1)
     if bias is None:
         delta = torch_addmm(xA.new_zeros(1), xA, Bt, alpha = scaling, beta = 0)
     else:
@@ -7147,7 +7183,7 @@ def unsloth_compile_transformers(
         modules = dir(modeling_file)
 
         for module in modules:
-            # Disable if torch < 2.5 or V100s 7.0 (Tesla T4 7.5 works) or old Triton < 3
+            # Disable if torch < 2.5 or V100s 7.0 (Tesla T4 7.5 works) or an installed Triton < 3
             if OLD_CUDA_ARCH_VERSION or OLD_TORCH_VERSION or OLD_TRITON_VERSION:
                 continue
 
