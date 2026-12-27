@@ -6158,19 +6158,23 @@ def _upcast_shard_to_float32(save_directory, filename):
 pass
 
 
-def _shard_tensor_bytes(file_path):
+def _shard_totals(file_path, skip = ()):
+    """(bytes, elements) of a shard's tensors, read from its header."""
     with open(file_path, "rb") as f:
         length_of_header = int.from_bytes(f.read(8), "little")
         header_metadata = json.loads(f.read(length_of_header))
-    return sum(
-        v["data_offsets"][1] - v["data_offsets"][0]
-        for k, v in header_metadata.items()
-        if k != "__metadata__" and isinstance(v, dict) and "data_offsets" in v
+    tensors = [
+        v for k, v in header_metadata.items()
+        if k != "__metadata__" and k not in skip and isinstance(v, dict) and "data_offsets" in v
+    ]
+    return (
+        sum(v["data_offsets"][1] - v["data_offsets"][0] for v in tensors),
+        sum(torch.Size(v["shape"]).numel() for v in tensors),
     )
 pass
 
 
-def _set_index_total_size(save_directory, total_size):
+def _set_index_total_size(save_directory, total_size, added_parameters = 0):
     index_path = os.path.join(save_directory, "model.safetensors.index.json")
     if not os.path.isfile(index_path): return False
     try:
@@ -6181,19 +6185,27 @@ def _set_index_total_size(save_directory, total_size):
     except Exception:
         return False
     metadata = data.get("metadata") if isinstance(data, dict) else None
-    if not isinstance(metadata, dict) or metadata.get("total_size") == total_size:
-        return False
-    # Rewrite only the number so every other byte stays as copied.
-    pattern = re.compile(rb'("total_size"\s*:\s*)-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?')
-    if len(pattern.findall(raw)) == 1:
-        updated = pattern.sub(lambda m: m.group(1) + str(int(total_size)).encode("ascii"), raw)
-    else:
+    if not isinstance(metadata, dict): return False
+    changes = {} if metadata.get("total_size") == total_size else {"total_size" : int(total_size)}
+    # Transformers counts parameters, not saved buffers, so add to its number instead of counting again.
+    if added_parameters and type(metadata.get("total_parameters")) in (int, float):
+        changes["total_parameters"] = int(metadata["total_parameters"]) + added_parameters
+    if not changes: return False
+    # Rewrite only the numbers so every other byte stays as copied.
+    updated = raw
+    for name, value in changes.items():
+        updated, found = re.subn(
+            rb'("%s"\s*:\s*)-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?' % name.encode("ascii"),
+            lambda m: m.group(1) + str(value).encode("ascii"), updated,
+        )
+        if found == 1: continue
         try:
             raw.decode("utf-8")
         except UnicodeDecodeError:
             return False
-        metadata["total_size"] = total_size
+        metadata.update(changes)
         updated = json.dumps(data, indent = 4).encode("utf-8")
+        break
     _export_index_atomically(index_path, index_path, updated)
     return True
 pass
@@ -7389,10 +7401,13 @@ def merge_and_overwrite_lora(
             # The merge keeps the names of a 16-bit base, so stop before the first shard upload.
             _refuse_unreadable_names(_names_in(_merge_inputs), _merge_base_model, save_directory)
     _uploaded_names = set()
-    _written_total_size = 0
+    _written_total_size = _added_parameters = 0
     _fp8_header_cache = {}
     for filename in ProgressBar(final_safetensors_list, desc=f'Unsloth: Merging weights into {"mxfp4" if save_method=="mxfp4" else "16bit"}'):
         _fetch_shard(filename)
+        file_path = os.path.join(save_directory, filename)
+        if not regenerate_index:
+            _added_parameters -= _shard_totals(_deferred_sources.get(filename) or file_path, _seeded_head_keys)[1]
         if _mxfp4_rewrite is not None:
             _rewrite_compressed_mxfp4_shard(save_directory, filename, _mxfp4_rewrite, output_dtype)
         if _int_rewrite is not None:
@@ -7437,9 +7452,10 @@ def merge_and_overwrite_lora(
         safetensor_keys_seen.update(shard_keys)
         device_empty_cache()
 
-        file_path = os.path.join(save_directory, filename)
-        if save_method == "merged_16bit" and not regenerate_index:
-            _written_total_size += _shard_tensor_bytes(file_path)
+        if not regenerate_index:
+            _shard_size, _shard_elements = _shard_totals(file_path)
+            _written_total_size += _shard_size
+            _added_parameters += _shard_elements
 
         if regenerate_index and not _fp8_post_cleanup:
             with safe_open(file_path, framework = "pt", device = "cpu") as f:
@@ -7475,6 +7491,11 @@ def merge_and_overwrite_lora(
                 with safe_open(file_path, framework = "pt", device = "cpu") as f:
                     for key in f.keys():
                         weight_map[key] = filename
+    # A copied index still carries the base's total_size: float32, a new vocabulary size or an added head change it.
+    if not regenerate_index:
+        if _set_index_total_size(save_directory, _written_total_size, _added_parameters) and _uploads_as_it_goes and not _defer_low_disk:
+            # Low disk mode uploaded the index before the merge; Step 7 does not run.
+            upload_items("model.safetensors.index.json")
     if _defer_low_disk:
         for filename in final_safetensors_list:
             upload_items(filename)
@@ -7489,12 +7510,6 @@ def merge_and_overwrite_lora(
     if save_method == "merged_16bit":
         # ModelOpt's marker makes 16-bit weights load as FP8 / NVFP4. Drop it last: a refused in-place merge needs it.
         (Path(save_directory) / "hf_quant_config.json").unlink(missing_ok = True)
-
-    # A copied index still carries the base's total_size: float32, a new vocabulary size or an added head change it.
-    if save_method == "merged_16bit" and not regenerate_index:
-        if _set_index_total_size(save_directory, _written_total_size) and push_to_hub and low_disk_space_usage:
-            # Low disk mode uploaded the index before the merge; Step 7 does not run.
-            upload_items("model.safetensors.index.json")
 
     if regenerate_index:
         print("Unsloth: Regenerating safetensors index...")
