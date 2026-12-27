@@ -112,7 +112,6 @@ def _processor_image_size(image_processor, width, height):
     if getattr(image_processor, "do_pad", False) or getattr(image_processor, "patch_size", None): return None
     shortest = size_of("shortest_edge")
     if shortest and getattr(image_processor, "do_center_crop", False):
-        # CLIP (LLaVA 1.5) scales the short side to `size`, then crops the middle.
         long_side = int(shortest * max(width, height) / min(width, height))
         return (long_side, shortest) if width >= height else (shortest, long_side)
     height, width = size_of("height"), size_of("width")
