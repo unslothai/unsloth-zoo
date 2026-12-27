@@ -2073,6 +2073,7 @@ class _PromptProgress:
         return self.callback is not None
 
 
+# First mlx-lm release in which each recurrent family keeps a shorter row's pads out of its state.
 _PADS_MASKED_SINCE = {
     **dict.fromkeys(("lfm2", "lfm2_moe"), "0.31.3"),
     **dict.fromkeys(("bailing_hybrid", "bailing_moe_v3", "falcon_h1", "gear", "kimi_k3", "kimi_linear",
