@@ -1513,7 +1513,7 @@ def test_an_inkling2_dspark_round_evaluates_only_the_drafts_it_reads(inkling2, t
     tiny.set_dtype(mx.bfloat16)
     drafter, dot = S._built(S.ContextDrafter, tiny, lm), tmp_path / "step.dot"
     assert drafter._stepwise and drafter.trained_depth == 7
-    lazy = lambda a: (mx.export_to_dot(str(dot), a), "ArgReduce" in dot.read_text())[1]   # its step's argmax has not run
+    lazy = lambda a: (mx.export_to_dot(str(dot), a), "ArgReduce" in dot.read_text())[1]
     native, drafted, seen = S.ContextDrafter.draft, [], dict(extended = 0, unread = 0)
 
     def draft(self, cache, rows, depth, target):
@@ -1535,7 +1535,7 @@ def test_an_inkling2_dspark_round_evaluates_only_the_drafts_it_reads(inkling2, t
     whole_reply = _run(model, ids[:1], 40, script(), SamplingParams(), drafter = drafter)[0]
     assert drafted == stepwise and whole_reply == reply
 
-    # Any other draft method's block is read whole, as it may not be its sampler's tokens.
+    # Another draft method's block is read whole: it may not be its sampler's tokens.
     drafter._stepwise, own = True, drafter._draft
     drafter._draft = lambda *args, **kwargs: own(*args, **kwargs) + 1
     row, _ = drafter.start(ids[0], _prefill(lm, ids[0], SamplingParams(), drafter = drafter)[2], 7)

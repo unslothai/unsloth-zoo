@@ -4379,7 +4379,6 @@ class ContextRow:
         self.features: list[mx.array] = []
         self.prefetched: mx.array | None = None
         self.prefetched_confidence: mx.array | None = None
-        # `prefetched`'s columns, each its own lazy step, where the drafter drafts its block a token at a time.
         self.prefetched_steps: list[mx.array] | None = None
         # The block a tree round reads, drafted ahead like `prefetched`, for a next round of `tree_rows` rows.
         self.prefetched_tree = self.lattice = None
@@ -4559,7 +4558,7 @@ class ContextDrafter:
 
     @staticmethod
     def _submit(row: ContextRow) -> None:
-        # Of a block drafted a step at a time, only the steps the last round read: `draft` extends the chain if asked for more.
+        # Evaluate only the steps the last round read; `draft` extends the chain if asked for more.
         steps, read = row.prefetched_steps, row.requested_depth
         mx.async_eval(row.prefetched if steps is None or not read else steps[:read])
 
