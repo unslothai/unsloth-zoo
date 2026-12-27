@@ -65,7 +65,7 @@ def test_weight_and_bias_keep_their_whole_gradient(stock, weight_dtype, cls, bia
 
 @pytest.mark.parametrize("shape, norm", [
     ((WIDTH,), WIDTH), ((0, WIDTH), WIDTH), ((5, 0), 0), ((3, 50, 4, 8), (4, 8)),
-    ((2, 3000, 1024), 1024),  # more rows than are converted at once
+    ((2, 3000, 1024), 1024),  # more rows than one block
 ])
 def test_other_shapes(stock, shape, norm):
     want = _run(F64, shape = shape, norm = norm)

@@ -326,18 +326,23 @@ class _Float32SummedLayerNorm(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         input, weight, bias, mean, rstd = ctx.saved_tensors
-        need_input, _, *need = ctx.needs_input_grad[:4]
-        backward = torch.ops.aten.native_layer_norm_backward
-        input_grad = backward(grad, input, ctx.shape, mean, rstd, weight, bias, [need_input, False, False])[0]
-        # Weight and bias in float32, a few MB of rows at a time.
-        rows, params = max(1, 2**21 // math.prod(ctx.shape)), [None if p is None else p.float() for p in (weight, bias)]
-        sums = [0, 0]
-        for g, x in zip(*(t.reshape(-1, *ctx.shape).split(rows) for t in (grad, input))):
-            x = x.float()
-            _, mean, rstd = torch.native_layer_norm(x, ctx.shape, None, None, ctx.eps)  # the saved ones are rounded
-            parts = backward(g.float(), x, ctx.shape, mean, rstd, *params, [False, *need])[1:]
-            sums = [total + part if needed else None for total, part, needed in zip(sums, parts, need)]
-        return input_grad, None, *(None if s is None else s.to(p.dtype) for s, p in zip(sums, (weight, bias))), None
+        need_input, _, need_weight, need_bias = ctx.needs_input_grad[:4]
+        input_grad = torch.ops.aten.native_layer_norm_backward(
+            grad, input, ctx.shape, mean, rstd, weight, bias, [need_input, False, False])[0]
+        weight_grad = bias_grad = None
+        width = math.prod(ctx.shape)
+        grad, input = grad.reshape(-1, width), input.reshape(-1, width)
+        # Tensor.sum adds up in float32 and rounds once.
+        if need_bias:
+            bias_grad = grad.sum(0).view(ctx.shape).to(bias.dtype)
+        if need_weight:
+            weight_grad, rows = 0, max(1, 2**22 // width)
+            for g, x in zip(grad.split(rows), input.split(rows)):
+                # Normalized again: the saved mean and rstd are rounded.
+                normalized = torch.native_layer_norm(x, (width,), None, None, ctx.eps)[0]
+                weight_grad = weight_grad + normalized.mul_(g).sum(0).float()
+            weight_grad = weight_grad.view(ctx.shape).to(weight.dtype)
+        return input_grad, None, weight_grad, bias_grad, None
 
 
 def sum_layer_norm_gradients_in_float32():
