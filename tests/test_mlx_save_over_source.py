@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Re-saving over a lazy source needs a temp file; mlx 0.32.1 raises on CPU, defers on Metal."""
 
 import os
 import stat
@@ -23,7 +8,7 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
-# On Linux, import mlx.core is the torch-backed simulation in tests/mlx_simulation/, which saves eagerly; asserting against it would only pin the simulation.
+# On Linux, mlx.core may be the torch-backed simulation, which saves eagerly.
 if mx.__name__ != "mlx.core":
     pytest.skip(
         "needs real mlx, not the torch-backed simulation", allow_module_level=True
@@ -37,15 +22,14 @@ def _adapter_tensors():
     }
 
 
-# No bare save-over-source test on purpose: on Metal it poisons the graph instead of raising, and the error lands on the next file-backed evaluation.
+# No bare save-over-source test: on Metal it poisons the graph and fails a later evaluation.
 
 
 def test_saving_adapters_back_over_their_source_survives(tmp_path, monkeypatch):
-    """_save_adapter_artifacts must tolerate tensors backed by its own target."""
     from unsloth_zoo.mlx import utils as mlx_utils
     from unsloth_zoo.mlx.utils import _save_adapter_artifacts
 
-    # Config enrichment needs mlx_lm and a live model; this test is about the write.
+    # Config enrichment needs mlx_lm and a live model.
     monkeypatch.setattr(
         mlx_utils, "_enrich_mlx_adapter_config", lambda model, config: config
     )
@@ -55,7 +39,7 @@ def test_saving_adapters_back_over_their_source_survives(tmp_path, monkeypatch):
     target = tmp_path / "adapters.safetensors"
     assert target.exists()
 
-    # Lazy, still backed by target: exactly what a reload-then-resave produces.
+    # mx.load is lazy, so these tensors are still backed by target.
     reloaded = mx.load(str(target))
     _save_adapter_artifacts(model, tmp_path, reloaded)
 
@@ -66,7 +50,6 @@ def test_saving_adapters_back_over_their_source_survives(tmp_path, monkeypatch):
 
 
 def test_saving_optimizer_state_back_over_its_source_survives(tmp_path):
-    """save_optimizer_state after load_optimizer_state, into the same directory."""
     from unsloth_zoo.mlx.utils import load_optimizer_state, save_optimizer_state
 
     class _Optimizer:
@@ -77,7 +60,6 @@ def test_saving_optimizer_state_back_over_its_source_survives(tmp_path):
     optimizer = _Optimizer(original)
     save_optimizer_state(optimizer, str(tmp_path))
 
-    # Resume: state is now mx.load()'s file-backed arrays.
     load_optimizer_state(optimizer, str(tmp_path))
     save_optimizer_state(optimizer, str(tmp_path))
 
@@ -118,7 +100,6 @@ def test_vlm_processor_failure_preserves_finished_adapter(tmp_path, failure):
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
 def test_resaving_adapters_keeps_the_targets_permissions(tmp_path, monkeypatch):
-    """os.replace() installs a new inode, so the temp file must inherit the target mode; otherwise re-saving widens a private 0600 adapter to the umask default."""
     from unsloth_zoo.mlx import utils as mlx_utils
     from unsloth_zoo.mlx.utils import _save_adapter_artifacts
 
@@ -133,7 +114,6 @@ def test_resaving_adapters_keeps_the_targets_permissions(tmp_path, monkeypatch):
     _save_adapter_artifacts(None, tmp_path, _adapter_tensors())
     assert _mode(target) == 0o600, "re-saving widened a private adapter"
 
-    # Group-readable is the other mode people set deliberately, on shared checkouts.
     os.chmod(target, 0o640)
     _save_adapter_artifacts(None, tmp_path, _adapter_tensors())
     assert _mode(target) == 0o640
@@ -158,7 +138,6 @@ def test_resaving_optimizer_state_keeps_the_targets_permissions(tmp_path):
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
 def test_resaving_keeps_the_targets_group(tmp_path, monkeypatch):
-    """os.replace() gives the temp inode the writer's primary group outside setgid dirs, so the target's group must be restored, which needs no privileges."""
     others = [g for g in os.getgroups() if g != os.getgid()]
     if not others:
         pytest.skip("needs a second group to move the file between")
@@ -181,7 +160,6 @@ def test_resaving_keeps_the_targets_group(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
 def test_first_save_respects_the_umask(tmp_path, monkeypatch):
-    """No target to inherit from, so the umask default must stand, not 0600."""
     from unsloth_zoo.mlx import utils as mlx_utils
     from unsloth_zoo.mlx.utils import _save_adapter_artifacts
 
@@ -196,3 +174,90 @@ def test_first_save_respects_the_umask(tmp_path, monkeypatch):
         os.umask(previous)
 
     assert _mode(tmp_path / "adapters.safetensors") == 0o644
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o644, 0o400], ids=oct)
+@pytest.mark.parametrize("before,after", [(1, 2), (2, 1), (2, 3)])
+def test_resaving_merged_weights_in_another_number_of_shards_keeps_their_permissions(
+    tmp_path, monkeypatch, before, after, mode
+):
+    import mlx.nn as nn
+    import mlx_lm.utils
+
+    from unsloth_zoo.mlx import utils as mlx_utils
+
+    def save(count):
+        model = nn.Module()
+        for index in range(count):
+            setattr(model, f"w{index}", mx.ones((4, 4)))
+        monkeypatch.setattr(mlx_lm.utils, "make_shards", lambda weights: [{name: value} for name, value in weights.items()])
+        mlx_utils._save_model_files(tmp_path, model)
+        return {tmp_path / (f"model-{i + 1:05d}-of-{count:05d}.safetensors" if count > 1 else "model.safetensors")
+                for i in range(count)}
+
+    first = save(before)
+    default = {_mode(path) for path in first}
+    (tmp_path / "unrelated").touch()
+    assert default == {_mode(tmp_path / "unrelated")}, "a first save follows the umask"
+    for path in first:
+        os.chmod(path, mode)
+
+    opened, write = [], mlx_utils._write_safetensors
+    monkeypatch.setattr(mlx_utils, "_write_safetensors", lambda path, *args: (
+        opened.append(_mode(path) if path.exists() else None), write(path, *args)))
+    for path in save(after):
+        assert _mode(path) == mode | stat.S_IWUSR
+        assert set(mx.load(str(path))) == {f"w{int(path.name[6:11]) - 1 if after > 1 else 0}"}
+    assert opened == [mode | stat.S_IWUSR] * after, "a shard was readable while it was written"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_replacing_merged_weights_keeps_them_private_while_written(tmp_path, monkeypatch):
+    import mlx.nn as nn
+
+    from unsloth_zoo.mlx import utils as mlx_utils
+
+    def model():
+        model = nn.Module()
+        model.w = mx.ones((4, 4))
+        model._unsloth_unread_tables = frozenset({"table"})
+        return model
+
+    mlx_utils._save_model_files(tmp_path, model())
+    os.chmod(tmp_path / "model.safetensors", 0o600)
+    written, write = [], mlx_utils._write_safetensors
+    monkeypatch.setattr(mlx_utils, "_write_safetensors", lambda path, *args: (write(path, *args), written.append((path.name, _mode(path)))))
+    mlx_utils._save_model_files(tmp_path, model())
+    assert written == [("model.tmp.safetensors", 0o600)]
+    assert _mode(tmp_path / "model.safetensors") == 0o600
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_new_shards_take_the_permissions_of_the_current_export_not_of_a_stale_one(tmp_path, monkeypatch):
+    import mlx.nn as nn
+    import mlx_lm.utils
+
+    from unsloth_zoo.mlx import utils as mlx_utils
+
+    monkeypatch.setattr(mlx_lm.utils, "make_shards", lambda weights: [{name: value} for name, value in weights.items()])
+
+    def save(count):
+        model = nn.Module()
+        for index in range(count):
+            setattr(model, f"w{index}", mx.ones((4, 4)))
+        mlx_utils._save_model_files(tmp_path, model)
+
+    save(2)
+    save(1)
+    for path in tmp_path.glob("model-*.safetensors"):
+        os.chmod(path, 0o644)
+    os.chmod(tmp_path / "model.safetensors", 0o600)
+    save(3)
+    assert {_mode(path) for path in tmp_path.glob("model-*-of-00003.safetensors")} == {0o600}
+
+    for path in tmp_path.glob("model*.safetensors"):
+        os.chmod(path, 0o600)
+    (tmp_path / "model.safetensors.index.json").write_text("[]")
+    save(4)
+    assert {_mode(path) for path in tmp_path.glob("model-*-of-00004.safetensors")} == {0o600}

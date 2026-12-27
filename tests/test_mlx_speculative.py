@@ -1,7 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 
 import itertools
 import random
+import sys
 from collections import Counter, deque
 from contextlib import nullcontext
 from math import prod
@@ -19,6 +21,19 @@ from unsloth_zoo.mlx.speculative import (
     TreeCalibration,
     DraftController, NgramProposer, RoundPlan, RowPlan, RowState, SpeculativeEngine, _Calibration, _CycleCosts, _Ema, _bucket, _upper,
 )
+
+
+@pytest.fixture(autouse = True)
+def _simulated_attention_tree_imports(request, monkeypatch):
+    from mlx_simulation import mlx_is_simulated
+
+    # The simulation hides this package so that nothing reports the engine as available; these tests build one anyway.
+    if mlx_is_simulated() and request.node.name.startswith("test_attention_"):
+        common = SimpleNamespace(DECODE_BLOCK_SIZE = 8, generation_stream = None, verify_forward = None)
+        monkeypatch.setitem(sys.modules, "mlx_vlm.speculative", SimpleNamespace(common = common))
+        monkeypatch.setitem(sys.modules, "mlx_vlm.speculative.common", common)
+        monkeypatch.setattr(S.mx, "stream", nullcontext)
+        monkeypatch.setattr(SpeculativeEngine, "_tree_round", lambda *_: pytest.skip("a tree round needs real mlx arrays and Metal"))
 
 
 @pytest.mark.parametrize("entrypoint", ["engine", "batch"])
@@ -1173,8 +1188,6 @@ def test_only_the_verify_forward_is_built_as_a_verify_block():
 
 
 def _cache_writing_world(monkeypatch):
-    """A 3-layer text model whose layers write distinct keys and values to their caches, a verify of it through the
-    engine and mlx-vlm's verify_forward, and each submit as (thread name, layers the thread had built, arrays)."""
     from mlx_simulation import mlx_is_simulated
 
     if mlx_is_simulated():
@@ -2294,8 +2307,7 @@ def test_sized_tree_sampling_compares_timed_trees_against_plain():
 
 
 def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
-    # One import for every name: if unsloth_zoo.mlx.speculative is re-imported after collection, a name bound at
-    # collection belongs to an older module than the engine code compares classes against.
+    # Import all names at once: after a re-import, collection-time names belong to an older module.
     from unsloth_zoo.mlx.speculative import (
         ContextDrafter, DraftController, RoundPlan, RowPlan, RowState, SizedTreeBudget, SpeculativeEngine, _Ema,
         _initial_tree_rows,
@@ -2575,8 +2587,7 @@ def test_one_row_steps_position_as_mlx_vlms_decode_step():
 
 
 def test_a_lone_text_row_gets_its_own_prefill_positions_back():
-    """An image row's prefill leaves 3D position ids on the model; once it leaves, the text row's step must not
-    keep them (qwen3_5 would position the text row in three planes, unlike mlx-vlm's decode step)."""
+    """qwen3_5 would place a text row in three planes if image position ids stayed on the model."""
     import mlx.core as mx
     from unsloth_zoo.mlx.speculative import DraftController, EngineRow, SpeculativeDraft, SpeculativeEngine, _Row
 
@@ -3031,11 +3042,41 @@ def test_attention_wide_blocks_run_in_one_pass_where_the_split_kernel_serves_the
     assert engine._one_pass(batch, width) is runs
 
 
+@pytest.mark.parametrize("batch, width, ready, calls", [
+    (2, 9, True, [9]), (2, 16, True, [16]), (3, 11, True, [8, 3]), (2, 16, False, [8, 8]),
+])
+def test_ragged_verify_respects_the_batch_budget(monkeypatch, batch, width, ready, calls):
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip(reason="Requires mlx-vlm's real block verifier")
+    engine = _attention_steps(None)
+    engine._ragged_batch_rounds = True
+    engine._kwargs, engine._hidden = dict, lambda out: None
+    seen = []
+
+    def forward(ids, cache):
+        seen.append(ids.shape[1])
+        return SimpleNamespace(logits=ids[..., None], hidden_states=None, shared_kv_states=None)
+
+    engine.lm, engine._cache = forward, []
+    monkeypatch.setattr(I, "submitting_cache_writes", lambda lm: lm)
+    monkeypatch.setattr(I, "split_tree_widths", lambda lm, cache, widths: widths if ready else ())
+    ids = S.mx.arange(batch * width).reshape(batch, width)
+    logits, _, txn = engine._verify_block(ids)
+    txn.abort()
+    assert seen == calls and logits[..., 0].tolist() == ids.tolist()
+
+
 @pytest.mark.parametrize("widths, shape, compare, calls", [
     ((8, 16), (1, 16), True, [16]), ((8, 16), (1, 9), True, [9]), ((8, 16), (1, 13), True, [13]), ((8, 16), (1, 8), True, [8]), ((8, 16), (1, 17), True, [8, 8, 1]),
     ((8, 16), (2, 12), True, [8, 4]), ((4, 8), (1, 12), True, [8, 4]), ((8, 16), (1, 12), False, [8, 4]),
 ])
 def test_attention_chain_verifies_an_offered_width_in_one_pass(monkeypatch, widths, shape, compare, calls):
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("needs real mlx-vlm caches")
     from mlx_vlm.models.cache import KVCache, RotatingKVCache
 
     mx, ran, window, kept = S.mx, [], 2048, shape[1] - 1
@@ -3118,6 +3159,7 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
 @pytest.mark.parametrize("on_nax, nax_passes", [(False, False), (True, False), (True, True)])
 def test_wide_split_tree_masks_need_a_probe_of_their_own(monkeypatch, on_nax, nax_passes):
     attention, asked = I.attention, []
+    monkeypatch.setattr(attention, "mlx_setting", lambda name, default: default)
     monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {})
     monkeypatch.setattr(attention.nax, "nax_available", lambda: on_nax)
     monkeypatch.setattr(attention, "split_verify_attention_available", lambda: True)
@@ -3397,3 +3439,10 @@ def test_a_copyable_tree_rate_skips_rounds_before_the_first_price():
         budget.observe_copyable(8, 6)
     assert budget._copyable[0].count == 4
     assert budget._rate(copyable=True) == pytest.approx(6 / 0.070)
+
+
+def test_native_head_lookup_ignores_shards_outside_the_folder(tmp_path, monkeypatch):
+    names = {"a": "../outside.safetensors", "b": str(tmp_path / "outside.safetensors"), "c": "part/x.safetensors"}
+    split = SimpleNamespace(_weight_map = lambda path: names, _safetensor_files = lambda path: [])
+    monkeypatch.setitem(sys.modules, "mlx_vlm.speculative.drafters.mtp_split", split)
+    assert S._checkpoint_keys(tmp_path) == {"c": tmp_path / "part/x.safetensors"}

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Sparse attention review regressions (unsloth-zoo #2509); CUDA tests skip on CPU."""
 
 import os
 import subprocess
@@ -48,7 +33,6 @@ def clean_dispatch(monkeypatch):
     monkeypatch.delenv("UNSLOTH_SPARSE_ATTN_BACKEND", raising = False)
 
 
-# 1: an automatic window gather that failed once is latched (not retried every call).
 def test_window_gather_latch_is_consulted(monkeypatch, clean_dispatch):
     calls = []
 
@@ -65,7 +49,6 @@ def test_window_gather_latch_is_consulted(monkeypatch, clean_dispatch):
     assert len(calls) == 1
 
 
-# 25: a forced window gather that fails raises; it is not latched and rerun through the indexed path.
 def test_forced_window_gather_failure_raises(monkeypatch, clean_dispatch):
     calls = []
 
@@ -81,7 +64,6 @@ def test_forced_window_gather_failure_raises(monkeypatch, clean_dispatch):
     assert len(calls) == 1 and sa.SPARSE_ATTN_STATS["fallback"] == before
 
 
-# 2: an inference-mode mask has no version counter; the geometry scan must not read it.
 def test_geometry_of_an_inference_mask():
     with torch.inference_mode():
         mask = torch.tril(torch.ones(12, 12, dtype = torch.bool)).view(1, 1, 12, 12)
@@ -89,7 +71,6 @@ def test_geometry_of_an_inference_mask():
     assert result is not None
 
 
-# 3: without Triton nothing imports the Triton module; the CPU paths still run.
 def test_no_triton_never_imports_the_kernel_module(monkeypatch, clean_dispatch):
     monkeypatch.setitem(sys.modules, "unsloth_zoo.sparse_mqa_kernel", None)   # any import raises ImportError
     monkeypatch.setattr(sa, "_HAS_TRITON", False)
@@ -137,13 +118,13 @@ def _capture_gather(monkeypatch):
     return seen
 
 
-# 7: gather receives one KV head ([b, 1, n, d]) so it records share_kv and keeps the shared backward.
+# Gather needs one KV head ([b, 1, n, d]) to record share_kv and keep the shared backward.
 def test_gather_gets_a_single_shared_kv_head(monkeypatch):
     seen = _capture_gather(monkeypatch)
     q, kv, sink, idx = _cpu_inputs(h = 4)
     out = sa._gather_call(q, torch.randn(1, 9, 16), kv, idx, sink, 0.25, 4)
     assert seen["sparse"] == (1, 1, 11, 16) and seen["local"] == (1, 1, 9, 16)
-    assert out.is_contiguous()   # 58
+    assert out.is_contiguous()
 
 
 def test_no_sink_form(monkeypatch, clean_dispatch):
@@ -151,7 +132,7 @@ def test_no_sink_form(monkeypatch, clean_dispatch):
     no_sink = torch.full((2,), float("-inf"))
     want = sa.sparse_attn_reference(q.double(), kv.double(), no_sink.double(), idx, 0.25)
     torch.testing.assert_close(sa.sparse_attn(q, kv, None, idx, 0.25).double(), want, rtol = 1e-5, atol = 1e-5)
-    monkeypatch.setattr(sa, "_TORCH_CHUNK_ELEMS", 16)   # forces the checkpointed chunks (17: recompute gate)
+    monkeypatch.setattr(sa, "_TORCH_CHUNK_ELEMS", 16)   # forces the checkpointed chunks
     qg = q.clone().requires_grad_()
     out = sa.sparse_attn_reference(qg, kv, None, idx, 0.25)
     out.sum().backward()
@@ -192,12 +173,11 @@ def test_geometry_and_selector_decline_unsupported_masks(mask):
     assert sa.qsa_select_tokens(indexer, torch.randn(1, s, 16), (None, None), m, None) is None
 
 
-# 36: every key inside a row's interval must share the row's first key, not only the endpoints.
 def test_interval_rows_check_the_interior():
     s = 8
     visible = torch.tril(torch.ones(s, s, dtype = torch.bool))
     visible[3] = False
-    visible[3, 3] = True             # row 3 sees only itself: key 3 starts a different "document"
+    visible[3, 3] = True             # Key 3 starts a different "document".
     assert sa._contiguous_rows(visible[None]) is None
     assert sa._contiguous_rows(torch.tril(torch.ones(1, s, s, dtype = torch.bool))) is not None
 
@@ -212,7 +192,6 @@ def test_env_backend_parser_accepts_hd512_for_windows(monkeypatch):
     assert sa._forced_backend() is None
 
 
-# 30: the fast-path probe follows the execution policy (no flex inside traced regions).
 def test_fast_path_probe_agrees_with_compiled_execution(monkeypatch):
     monkeypatch.delenv("UNSLOTH_SPARSE_ATTN_BACKEND", raising = False)
     monkeypatch.setattr(sa, "_gather_eligible", lambda q, window = 0: False)
@@ -224,7 +203,6 @@ def test_fast_path_probe_agrees_with_compiled_execution(monkeypatch):
     assert not sa.sparse_gqa_fast_path(query, key, key)
 
 
-# 46: a differentiable finite sink never takes flex on a torch release where flex's LSE gradient is unverified.
 def test_flex_with_sink_gated_below_the_verified_torch(monkeypatch, clean_dispatch):
     monkeypatch.setattr(sa, "_torch_version", lambda: (2, 6))
     monkeypatch.setattr(sa, "_order", lambda q, k, backend = None, kv_len = None: ("flex", "torch"))
@@ -257,7 +235,7 @@ def test_tuner_launches_once_on_a_cold_untimed_call(monkeypatch):
     assert launches == [7, 8]
 
 
-# 45: the large-head loader also searches namespace / editable package locations (spec.origin is None).
+# spec.origin is None for namespace / editable packages.
 def test_large_head_loader_searches_package_locations(monkeypatch, tmp_path):
     pytest.importorskip("triton")
     from unsloth_zoo import sparse_mqa_kernel as mk
@@ -274,15 +252,13 @@ def test_large_head_loader_searches_package_locations(monkeypatch, tmp_path):
     sys.modules.pop(mk._LH_NAME, None)
 
 
-# ----------------------------------------------------------------------------------------------- Qwen4Exp patch
 modeling = None
 try:
     import transformers.models.qwen4_exp.modeling_qwen4_exp as modeling  # noqa: F811
 except Exception:
     pass
 qwen_only = pytest.mark.skipif(modeling is None, reason = "transformers without qwen4_exp")
-# transformers 5.26+ ships the top-k indexer (select_compression_indices), patched by qwen4_topk_attention_forward
-# and covered in test_qwen4_qsa_topk_chunked.py; these exercise the selection-mask indexer's sparse path.
+# transformers 5.26+ ships a top-k indexer; these tests exercise the selection-mask sparse path.
 selection_mask_only = pytest.mark.skipif(
     modeling is not None and hasattr(modeling, "select_compression_indices"),
     reason = "transformers with the top-k QSA indexer",
@@ -308,13 +284,12 @@ def _qwen(dtype = torch.float64, seed = 0, attn = "eager"):
 def _qwen_inputs(rotary, s, dtype = torch.float64, pe_dtype = torch.float64):
     g = torch.Generator().manual_seed(1)
     hidden = torch.randn(1, s, 64, generator = g).to(dtype)
-    # (3, batch, seq) mrope positions: the shape both older and newer Qwen4Exp rotaries accept.
+    # (3, batch, seq) mrope positions work with both older and newer Qwen4Exp rotaries.
     cos, sin = rotary(hidden.float(), torch.arange(s).expand(3, 1, -1))
     mask = torch.tril(torch.ones(s, s, dtype = torch.bool)).view(1, 1, s, s)
     return hidden, (cos.to(pe_dtype), sin.to(pe_dtype)), mask
 
 
-# 13: the configured output_attentions default keeps the reference (which returns the weights).
 @qwen_only
 @selection_mask_only
 def test_config_output_attentions_keeps_the_reference(monkeypatch):
@@ -326,7 +301,6 @@ def test_config_output_attentions_keeps_the_reference(monkeypatch):
     assert zq._qwen4_exp_sparse_attention(attention, hidden, pe, mask, None, {}) is None
 
 
-# 14: a per-head mask keeps the reference (one shared selection cannot carry per-head restrictions).
 @qwen_only
 def test_per_head_mask_keeps_the_reference(monkeypatch):
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "torch")
@@ -337,7 +311,7 @@ def test_per_head_mask_keeps_the_reference(monkeypatch):
     assert zq._qwen4_exp_sparse_attention(attention, hidden, pe, per_head, None, {}) is None
 
 
-# 39: the fast-path probe sees the real [b, h, s, d] shapes (flex's table budget is b * s * s).
+# flex's table budget is b * s * s, so real [b, h, s, d] shapes matter.
 @qwen_only
 def test_fast_path_probe_shapes(monkeypatch):
     zq, config, attention, rotary = _qwen()
@@ -360,7 +334,7 @@ def test_subclass_finds_rope(monkeypatch):
     assert zq._qwen4_exp_sparse_attention(attention, hidden, pe, mask, None, {}) is not None
 
 
-# bf16 Q/K/V with fp32 RoPE: dtypes align after RoPE; CUDA SDPA rejects mixed, sparse needs bf16 Q/K
+# Dtypes must align after fp32 RoPE: CUDA SDPA rejects mixed, sparse needs bf16 Q/K.
 @qwen_only
 @selection_mask_only
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -372,7 +346,7 @@ def test_post_rope_dtype_alignment(monkeypatch, seq, device):
     if device == "cpu":
         monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "torch")
     monkeypatch.setattr(sa, "_FAILED", {})
-    # eager: transformers' P.V matmul rejects fp32 probabilities against bf16 V (SDPA's math path upcasts).
+    # eager: transformers' P.V matmul rejects fp32 probabilities against bf16 V.
     zq, config, attention, rotary = _qwen(torch.bfloat16, attn = "eager" if seq == 12 else "sdpa")
     zq.patch_qwen4_exp()
     assert modeling.Qwen4ExpTextAttention.forward is zq.qwen4_exp_attention_forward
@@ -392,14 +366,13 @@ def test_post_rope_dtype_alignment(monkeypatch, seq, device):
     before = dict(sa.SPARSE_ATTN_STATS)
     out = attention(hidden, pe, mask)[0]
     assert out.dtype == torch.bfloat16 and torch.isfinite(out).all()
-    if device == "cuda" and seq == 40:   # the sparse path ran on a kernel, not the fp32 torch fallback
+    if device == "cuda" and seq == 40:
         ran = {k: sa.SPARSE_ATTN_STATS[k] - before[k] for k in before if sa.SPARSE_ATTN_STATS[k] != before[k]}
         assert set(ran) <= {"flex", "triton", "gather"} and ran, ran
     compiled = torch.compile(lambda h: attention(h, pe, mask)[0], backend = "aot_eager")
     torch.testing.assert_close(compiled(hidden).float(), out.float(), rtol = 2e-2, atol = 2e-2)
 
 
-# ------------------------------------------------------------------------------------------------- CUDA kernels
 @cuda_only
 @pytest.mark.parametrize("form", ["index", "window"])
 def test_strided_sink(form):
@@ -430,7 +403,6 @@ def test_native_support_checks_kv_geometry():
         assert not mk.sparse_mqa_supported(q, kv)
 
 
-# 10 (kernel path): a malformed index batch never reaches the GQA Triton fold.
 @cuda_only
 def test_gqa_index_batch_rejected_before_the_kernel(clean_dispatch):
     dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
@@ -449,7 +421,7 @@ def test_flex_sink_scaling_empty_rows_finite(clean_dispatch):
     kv = torch.randn(1, 140, 64, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
     sink = torch.tensor([0.5, float("-inf"), 1.0, float("-inf")], device = "cuda", requires_grad = True)
     idx = torch.randint(0, 140, (1, 130, 16), device = "cuda").int()
-    idx[0, :5] = -1                      # empty rows
+    idx[0, :5] = -1
     out = sa.sparse_attn(q, kv, sink, idx, 0.125, backend = "flex")
     grads = torch.autograd.grad(out.float().sum(), (q, kv, sink))
     assert torch.isfinite(out).all() and all(torch.isfinite(g).all() for g in grads)
@@ -470,7 +442,7 @@ def test_hd512_empty_inputs_and_neg_inf_rows():
     assert out.shape == q.shape and total.shape == (1, 0, 16) and lse2.shape == (1, 16, 0)
     dq, dkv = mk._hbwd_op(q, q, kv, q, lse2, 0.05, 4)
     assert dq.shape == q.shape and dkv.shape == kv.shape
-    # window 0: every interval is empty; with a -inf sink the share must be 0, not NaN.
+    # Window 0 empties every interval; with a -inf sink the share must be 0, not NaN.
     q = torch.randn(1, 20, 16, 512, device = "cuda", dtype = dtype, requires_grad = True)
     kv = torch.randn(1, 20, 512, device = "cuda", dtype = dtype, requires_grad = True)
     sink = torch.full((16,), float("-inf"), device = "cuda", requires_grad = True)
@@ -499,7 +471,7 @@ print("MAXDIFF", (got.float() - want.float()).abs().max().item())
 """
 
 
-# 29: head offsets are 64-bit: a query view whose head stride times the head index passes 2**31.
+# Head offsets are 64-bit: head stride times head index passes 2**31 here.
 @cuda_only
 def test_head_stride_past_int32():
     if torch.cuda.get_device_capability()[0] < 8:

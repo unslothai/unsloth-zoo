@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from .common import (
     TEMPORARY_PATCHES,
@@ -31,7 +18,7 @@ from .moe_utils import (
 
 
 def _make_lfm2_moe_lora_extractor():
-    """LoRA extractor for fused Lfm2MoeExperts; 3D layout gate_up_proj (E, 2*I, H), down_proj (E, H, I); io-dims read off hidden_dim / intermediate_dim."""
+    """3D layout: gate_up_proj (E, 2*I, H), down_proj (E, H, I)."""
     def _get_lfm2_moe_lora_dims(wrapper):
         if wrapper is None or not hasattr(wrapper, "get_base_layer"):
             return None, None
@@ -66,17 +53,11 @@ def _make_lfm2_moe_lora_extractor():
 
 
 def patch_lfm2_moe():
-    """Patch LFM2 MoE (lfm2_moe) fused experts for Split LoRA via grouped GEMM. The native
-    grouped-mm experts.forward can't consume a packed 2D bnb Params4bit gate_up_proj under
-    4bit QLoRA (it expects 3D (E, in, out); IndexError on backward); routing it through
-    Unsloth's MoE backend (dequantize + grouped_mm) fixes it, as for qwen3_moe / glm4_moe /
-    etc. The Lfm2MoeSparseMoeBlock keeps its native routing, calling self.experts(...) whose
-    signature matches the dispatcher, so only the experts forward is replaced.
-    """
-    # Separated LoRA on the fused experts params. Idempotent (qwen3_moe installs it too).
+    """The native grouped-mm forward cannot consume a packed 2D bnb Params4bit gate_up_proj under 4bit QLoRA."""
+    # Idempotent: qwen3_moe installs it too.
     patch_param_wrapper_for_moe()
 
-    # Transformers < 5 has no Lfm2MoeExperts -> strict no-op there.
+    # Transformers < 5 has no Lfm2MoeExperts.
     try:
         from transformers.models.lfm2_moe.modeling_lfm2_moe import Lfm2MoeExperts
     except Exception:
@@ -88,8 +69,7 @@ def patch_lfm2_moe():
     _lfm2_lora_extractor = _make_lfm2_moe_lora_extractor()
     Lfm2MoeExperts._unsloth_lora_extractor_fn = staticmethod(_lfm2_lora_extractor)
 
-    # Pass the function object directly (no closure): patch_function serializes the source into
-    # the compiled cache, so a closure var would be a NameError there. Mirrors qwen3_moe.py.
+    # Pass the function itself: patch_function serializes the source, so a closure var would be a NameError.
     patch_function(Lfm2MoeExperts, "forward", get_forward_moe_backend())
     Lfm2MoeExperts._unsloth_already_patched = True
 

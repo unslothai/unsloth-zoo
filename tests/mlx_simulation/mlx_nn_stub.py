@@ -1,34 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""
-mlx.nn — neural network primitives.
-
-Skeleton for Phase 1.  Concrete classes (Module, Linear, Embedding,
-QuantizedLinear, etc.) and value_and_grad are filled in later phases
-via mlx_helpers/.  For now we expose:
-
-  - nn.Module        (lightweight torch.nn.Module facade)
-  - nn.Linear        (torch.nn.Linear wrapper)
-  - nn.Embedding     (torch.nn.Embedding wrapper)
-  - nn.AvgPool2d     (torch.nn.AvgPool2d wrapper)
-  - nn.value_and_grad (functional autograd via torch.func.grad_and_value)
-  - nn.losses.cross_entropy and friends
-  - nn.QuantizedLinear / nn.QuantizedEmbedding (dequantize-on-forward)
-"""
 
 from __future__ import annotations
 
@@ -39,24 +10,13 @@ import torch
 import torch.nn.functional as F
 
 
-# nn.Module — lightweight wrapper around torch.nn.Module that mimics MLX's
-# dict-derived parameter model.  MLX's Module IS a dict; here we keep a
-# torch.nn.Module under the hood and expose MLX-flavored API on top.
 class Module:
-    """Lightweight stand-in for mlx.nn.Module.
-
-    We subclass nothing here — concrete classes (Linear, Embedding,
-    LoRALinear) wrap a torch.nn.Module via composition. Phase 4 fleshes
-    out the freeze/unfreeze/state surface; this skeleton is enough for
-    isinstance checks and basic attribute access.
-    """
 
     def __init__(self):
         self._mlx_inference_mode = False
         self._mlx_property_state = set()
 
     def parameters(self):
-        """Return a dict of {leaf_path: tensor} for tree_flatten consumption."""
         out = {}
         for name, child in self.named_modules():
             if child is self:
@@ -71,7 +31,6 @@ class Module:
         return self.parameters()
 
     def __contains__(self, key):
-        """Mirror membership in MLX's dict-backed module state."""
         if key in self._mlx_property_state:
             return True
         value = vars(self).get(key)
@@ -88,7 +47,6 @@ class Module:
             self._mlx_property_state.discard(key)
 
     def children(self):
-        """Return direct child Modules while preserving container structure."""
         def child_tree(value):
             if isinstance(value, Module):
                 return value
@@ -113,13 +71,6 @@ class Module:
         }
 
     def named_modules(self, prefix=""):
-        """Yield (path, module) pairs walking the full Module tree.
-
-        Mirrors torch.nn.Module.named_modules: yields self first, then
-        every Module-typed child attribute recursively.  Every Module
-        attribute counts as a child — we don't track an explicit
-        ModuleList, MLX uses plain attribute storage too.
-        """
         yield prefix, self
         seen = {id(self)}
         for attr_name, attr_val in vars(self).items():
@@ -127,7 +78,6 @@ class Module:
                 seen.add(id(attr_val))
                 sub_prefix = f"{prefix}.{attr_name}" if prefix else attr_name
                 yield from attr_val.named_modules(sub_prefix)
-            # list/tuple of Modules (MLX uses lists for stack of layers)
             elif isinstance(attr_val, (list, tuple)):
                 for i, item in enumerate(attr_val):
                     if isinstance(item, Module) and id(item) not in seen:
@@ -148,7 +98,6 @@ class Module:
         return self
 
     def update(self, params):
-        """MLX semantics: in-place merge of params dict into module attributes."""
         if isinstance(params, dict):
             for k, v in params.items():
                 if "." in k:
@@ -161,12 +110,7 @@ class Module:
         return self
 
     def update_modules(self, tree):
-        """Walk a nested dict/list of new modules and assign them in place.
-
-        ``tree`` is the result of ``tree_unflatten([(path, new_module), ...])``,
-        i.e. nested dicts with Module leaves.  Each leaf replaces the
-        corresponding attribute on this Module's submodule tree.
-        """
+        """tree is tree_unflatten output: nested dicts with Module leaves."""
         self._apply_module_tree(tree)
         return self
 
@@ -199,17 +143,11 @@ class Module:
         return None
 
     def set_inference_mode(self, mode: bool):
-        """Torch semantics: switch between train and eval modes."""
         self._mlx_inference_mode = mode
         return self
 
     def load_weights(self, source, *, strict=True):
-        """mlx.nn.Module.load_weights — accept dict or path.
-
-        PR-A monkey-patches this method to allow loading without quant
-        state; so we provide a permissive default that just stores
-        the dict on `self` for inspection.
-        """
+        """Permissive default that PR-A monkey-patches; it only stores the weights on self."""
         if isinstance(source, str):
             from safetensors.torch import load_file
             source = load_file(source)
@@ -223,10 +161,7 @@ class Module:
 
 
 class Linear(Module):
-    """mlx.nn.Linear -> torch.nn.Linear adapter.
-
-    MLX stores weight as [out_features, in_features] (same as torch).
-    """
+    """MLX stores weight as [out_features, in_features], the same as torch."""
 
     def __init__(self, in_features, out_features, bias=True):
         super().__init__()
@@ -307,7 +242,6 @@ class Embedding(Module):
         return self.embedding(x)
 
     def as_linear(self, x):
-        """MLX shortcut for tied lm_head: weight @ x."""
         return F.linear(x, self.embedding.weight)
 
 class AvgPool2d(Module):
@@ -319,8 +253,6 @@ class AvgPool2d(Module):
         return self.pool(x)
 
 
-# Quantized layers — dequantize on each forward.  Phase 4 wires these to
-# mlx_helpers/quant.py for affine bit-layouts.
 class QuantizedLinear(Module):
     def __init__(self, in_features, out_features, bias=True, group_size=64, bits=4, mode="affine"):
         super().__init__()
@@ -329,13 +261,11 @@ class QuantizedLinear(Module):
         self.group_size = group_size
         self.bits = bits
         self.mode = mode
-        # Storage for packed weight + per-group scales/biases.  Tests
-        # populate these directly; production code uses
-        # mlx_loader._dequantize_and_replace which constructs them.
+        # Tests set these directly; production code builds them in mlx_loader._dequantize_and_replace.
         self.weight = None
         self.scales = None
         self.biases = None
-        self.bias = None if not bias else None  # placeholder
+        self.bias = None if not bias else None
 
     def __call__(self, x):
         from .mlx_helpers.quant import dequantize_affine
@@ -370,14 +300,8 @@ class QuantizedEmbedding(Module):
         return F.embedding(x, w_fp)
 
 
-# value_and_grad — MLX's `nn.value_and_grad(model, fn)` returns a function
-# that computes (loss, grads) where grads is a tree shaped like the model's
-# trainable parameters.  See mlx_helpers/value_and_grad.py for the real impl.
 def value_and_grad(model, fn=None):
-    """mlx.nn.value_and_grad(model, fn) -> (model_aware_loss_and_grad).
-
-    If fn is None, returns a decorator (the user passes the loss fn after).
-    """
+    """If fn is None, returns a decorator."""
     from .mlx_helpers.value_and_grad import nn_value_and_grad
     if fn is None:
         def deco(fn_):
@@ -417,7 +341,6 @@ losses_module.l1_loss = _l1_loss
 losses_module.binary_cross_entropy = _binary_ce_loss
 
 
-# Initializers (returns callables that fill a tensor of given shape)
 def _init_constant(value):
     def _init(shape, dtype=torch.float32):
         return torch.full(shape, value, dtype=dtype)
@@ -443,8 +366,7 @@ init_module.normal = _init_normal
 init_module.uniform = _init_uniform
 
 
-# Module-level __getattr__: any unknown nn.X returns _Noop.
-from . import mlx_stub  # for _Noop
+from . import mlx_stub
 
 __path__ = []
 
@@ -455,7 +377,6 @@ def __getattr__(name):
     return mlx_stub._Noop(f"mlx.nn.{name}")
 
 
-# nn.utils.clip_grad_value_ — passthrough
 class _NNUtils:
     @staticmethod
     def clip_grad_value_(parameters, clip_value):
