@@ -125,12 +125,18 @@ class _VLLMRollout:
 _VLLM_CONFIG_OWNED = ("seed", "n", "temperature", "max_tokens", "logprobs")
 
 
+def _eos_ids(value):
+    if value is None:
+        return ()
+    return (int(value),) if isinstance(value, (int, np.integer)) else tuple(value)
+
+
 def vllm_rollout_params(sampling, eos_id, vllm_sampling_params=None):
     import inspect
 
     params = dict(
         temperature=sampling.temperature, top_p=sampling.top_p, top_k=sampling.top_k or -1,
-        min_p=sampling.min_p or 0.0, repetition_penalty=sampling.repetition_penalty, stop_token_ids=[eos_id],
+        min_p=sampling.min_p or 0.0, repetition_penalty=sampling.repetition_penalty,
     )
     if vllm_sampling_params is not None:
         kind = type(vllm_sampling_params)
@@ -145,19 +151,26 @@ def vllm_rollout_params(sampling, eos_id, vllm_sampling_params=None):
             }
         params.update((name, value) for name, value in overrides.items()
                       if name in names and name not in _VLLM_CONFIG_OWNED)
-    if params["top_p"] == 0:  # keeps only the most likely token (HF's min_tokens_to_keep=1); vLLM wants 0 < top_p <= 1
-        params.update(top_p=1.0, top_k=1)
+    # vLLM still honors explicit stop_token_ids under ignore_eos.
+    eos = () if params.get("ignore_eos") else _eos_ids(eos_id)
+    params["stop_token_ids"] = list(dict.fromkeys((*eos, *(params.get("stop_token_ids") or ()))))
+    if params["top_p"] == 0:
+        params.update(temperature=0.0, top_p=1.0, top_k=1)
     return params
 
 
-def cut_completion(token_ids, finish_reason, *, eos_id, pad_id):
-    """TRL's completion runs through the first EOS and reports whether it was truncated; the generation engine leaves the stopping id out of token_ids."""
-    ids = [int(token) for token in token_ids]
-    if finish_reason == "stop" and eos_id is not None:
-        ids.append(int(eos_id))
-    if eos_id is not None and eos_id in ids:
-        ids = ids[:ids.index(eos_id) + 1]
-    truncated = not ids or ids[-1] not in (eos_id, pad_id)
+def cut_completion(token_ids, finish_reason, *, eos_id, pad_id, stop_id=None, whole=False):
+    """Native generation omits the stop token; vLLM returns the whole sampled sequence."""
+    eos = _eos_ids(eos_id)
+    ids = []
+    for token in token_ids:
+        ids.append(int(token))
+        if not whole and ids[-1] in eos:
+            break
+    else:
+        if finish_reason == "stop" and eos:
+            ids.append(int(eos[0] if stop_id is None else stop_id))
+    truncated = not ids or ids[-1] not in (*eos, pad_id)
     return ids, truncated
 
 
@@ -732,6 +745,8 @@ def hf_logits_filter(sampling, logits):
         logits = logits / sampling.temperature
     removed = mx.array(-float("inf"), mx.float32)
     vocab = logits.shape[-1]
+    if sampling.top_p == 0:
+        return mx.where(mx.arange(vocab) == mx.argmax(logits, axis=-1, keepdims=True), logits, removed)
     if sampling.top_k:
         kept = vocab - min(int(sampling.top_k), vocab)
         cutoff = mx.sort(logits, axis=-1)[..., kept:kept + 1]
@@ -1050,6 +1065,13 @@ class GRPOBatchPlan:
     def batch_index_for_visit(self, absolute_visit):
         return int(absolute_visit) % len(self._schedule)
 
+    def stop_ids_for(self, model):
+        ids = {token for token, in generate_module._eos_stop_tokens(self._tokenizer)}
+        for config in (getattr(model, "config", None), getattr(model, "_config", None)):
+            ids.update(_eos_ids(_config_get(config, "eos_token_id")))
+        # Older generators omit the sampled ID, so keep the tokenizer's default first.
+        return (self.eos_id, *sorted(ids - {self.eos_id}))
+
     def bind(
         self, model, reward_funcs, *, trainer_state, reward_weights=None,
         reference_policy=None, rollout_context=None, keep_completions=False, scorer=None,
@@ -1061,6 +1083,7 @@ class GRPOBatchPlan:
         if self._prefix and scorer is None:
             raise ValueError("Unsloth MLX GRPO: a shared-prompt plan needs the loss's runtime CCE scorer.")
         self._model = model
+        self.stop_ids = self.stop_ids_for(model)
         self._reward_funcs = list(reward_funcs)
         self._reward_weights = (
             [1.0] * len(self._reward_funcs) if reward_weights is None
@@ -1449,7 +1472,7 @@ class GRPOBatchPlan:
         native = engine is self._model and isinstance(self._model, nn.Module)
         share = rows >= len(requests) and not (native and _length_dependent_ropes(self._model))
         defaults = GenerationDefaults(
-            max_tokens=self.sampling.max_tokens, stop_token_ids=(self.eos_id,),
+            max_tokens=self.sampling.max_tokens, stop_token_ids=self.stop_ids,
             logits_warp=_rollout_sampling(self.sampling, (), self.rollout_old)[1], batched_draws=True,
             logprob_arrays=self.rollout_old,
             token_ids_only=True,  # completions are decoded once, after the cut
@@ -1491,7 +1514,8 @@ class GRPOBatchPlan:
 
     def _finish_generation(self, visit, prompts, read, encoded, results):
         cut = [
-            cut_completion(result.token_ids, result.finish_reason, eos_id=self.eos_id, pad_id=self.pad_id)
+            cut_completion(result.token_ids, result.finish_reason, eos_id=self.stop_ids, pad_id=self.pad_id,
+                           stop_id=getattr(result, "stop_token_id", None), whole=isinstance(result, _VLLMRollout))
             for result in results
         ]
         completion_ids = [ids for ids, _ in cut]

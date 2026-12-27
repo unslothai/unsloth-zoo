@@ -9459,7 +9459,7 @@ class MLXGRPOTrainer(MLXTrainer):
     def _grpo_vllm_params(self, plan):
         if not getattr(self, "_grpo_vllm", False):
             return None
-        return vllm_rollout_params(grpo_sampling(self.args), plan.eos_id, self.args.vllm_sampling_params)
+        return vllm_rollout_params(grpo_sampling(self.args), plan.stop_ids_for(self.model), self.args.vllm_sampling_params)
 
     def _syncs_reference(self, args):
         adapted = next(iter_mlx_lora_modules(self.model), None) is not None
