@@ -59,7 +59,6 @@ def test_lora_bias_without_base_bias_refused(tmp_path):
 
 @pytest.mark.parametrize("other_merged", [False, True])
 def test_lora_bias_on_a_card_with_the_base_bias_on_the_cpu(tmp_path, other_merged):
-    # Block swapping hands out CPU copies of the base bias; the LoRA biases stay on the card.
     from peft import LoraConfig
     from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
     from unsloth_zoo.saving_utils import create_lora_statistics

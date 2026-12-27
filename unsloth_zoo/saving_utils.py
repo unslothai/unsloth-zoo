@@ -1142,7 +1142,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 state_dict[name + ".weight"]   = stats
                 bias = getattr(stats.module, "bias", None)
                 if bias is not None:
-                    # Block swapping leaves an empty tensor in the module; the state dict has the values, on the CPU.
+                    # Block swapping empties the module's bias; the state dict has the values, on the CPU.
                     bias_key = source_name.rpartition(".")[0]
                     if bias_key.startswith(name + ".modules_to_save."):
                         # Every adapter's saved copy gets here: take the active one.
