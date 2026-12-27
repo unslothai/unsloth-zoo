@@ -183,7 +183,8 @@ def test_no_grad_and_no_lora_forward(grouped_mm_device, fmt):
         assert torch.equal(packed_model(x, idx, w), dense_model(x, idx, w))
 
 
-def test_fp16_compute(grouped_mm_device):
+def test_fp16_compute(monkeypatch, grouped_mm_device):
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")  # the dense reference rounds its product before adding LoRA
     if grouped_mm_device != "cuda":
         pytest.skip("fp16 grouped GEMM parity is a CUDA check")
     packed_model, dense_model = _pair("nvfp4", grouped_mm_device, dtype = torch.float16)

@@ -258,7 +258,7 @@ def test_launch_failure_latches_only_its_bucket_and_lora_rank(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
     calls = {"launch": 0, "fallback": 0}
 
-    def launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, lora_w = None, scale = 1.0):
+    def launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, lora_w = None, scale = 1.0, addend = None):
         calls["launch"] += 1
         if x.shape[0] // w.shape[0] <= 32 or (lora_in is not None and lora_in.shape[1] > 16):
             raise RuntimeError("out of shared memory")
