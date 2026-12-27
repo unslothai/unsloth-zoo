@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import mmap
 import os
 import pathlib
 import re
@@ -300,6 +301,20 @@ def test_unknown_layout_is_refused(data):
         gt.patched_table(data)
 
 
+def _open(path, *args, **kwargs):
+    if path == "/proc/self/maps":
+        raise OSError("hidden")
+    return open(path, *args, **kwargs)
+
+
+@pytest.fixture(autouse = True)
+def no_card_of_this_machine(monkeypatch):
+    """On a Radeon this process has loaded the real hipBLASLt, and `import unsloth_zoo` has set its folder."""
+    monkeypatch.setattr(gt, "open", _open, raising = False)
+    for name in (gt.LIBPATH, gt.USE_HIPBLASLT, gt.ENV, gt.ENV_FAST):
+        monkeypatch.delenv(name, raising = False)
+
+
 @pytest.fixture
 def install(tmp_path):
     folder = tmp_path / "site" / "torch" / "lib" / "hipblaslt" / "library"
@@ -332,6 +347,22 @@ def test_folder(install):
     assert (source / NAME).stat().st_size == len(data)
     os.utime(source / NAME, ns = (stamp, stamp))
     assert gt.protect(torch, {"gfx1201"}, again, root) == "tables" and again != env
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason = "reads /proc")
+def test_the_loaded_library_comes_first(install, monkeypatch, tmp_path):
+    torch, source, _ = install
+    assert gt.library_folder(torch) == os.path.realpath(source)
+    loaded = tmp_path / "rocm" / "lib"
+    (loaded / "hipblaslt" / "library").mkdir(parents = True)
+    (loaded / "libhipblaslt.so.1").write_bytes(b"x" * 4096)
+    monkeypatch.setattr(gt, "open", open, raising = False)
+    with open(loaded / "libhipblaslt.so.1", "rb") as f, mmap.mmap(f.fileno(), 0, access = mmap.ACCESS_READ):
+        maps = pathlib.Path("/proc/self/maps")
+        if not maps.exists() or str(loaded) not in maps.read_text(errors = "replace"):
+            pytest.skip("no /proc")
+        real = [line for line in maps.read_text(errors = "replace").splitlines() if "libhipblaslt.so" in line and str(loaded) not in line]
+        assert real or gt.library_folder(torch) == os.path.realpath(loaded / "hipblaslt" / "library")
 
 
 def know(monkeypatch, *tables, version = (7, 14)):
