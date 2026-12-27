@@ -24829,7 +24829,6 @@ _BANDED_LOCK = RLock()
 _BANDED_CALL = None
 _BANDED_CONCAT = mx.concatenate
 _BANDED_MASK_OPS = (mx.where, mx.arange, mx.array)
-# Handshake across Attention hooks: `active` in __call__, `clipped` from _prepare_heads, `bound` in _attention->produce.
 _BANDED_REL_STATE = local()
 _BANDED_HOOK_NAMES = ("__call__", "_prepare_heads", "_attention")
 _L2_CLIP_OPS = (mx.sqrt, mx.sum, mx.square, mx.minimum)
@@ -25113,7 +25112,7 @@ def _banded_clipped_rel_hooks(cls, language, owns):
     except (OSError, TypeError, SyntaxError):
         return ()
 
-    # Wrap __call__ and refuse instance overrides: object identity alone does not exclude an in-place write to r.
+    # Object identity alone does not exclude an instance override that writes to r in place.
     @functools.wraps(orig_call)
     def call_route(self, /, *args, **kwargs):
         if (owns(self) and not any(name in vars(self) for name in _BANDED_HOOK_NAMES)
@@ -25184,10 +25183,9 @@ def _banded_attention_route(cls, language, producer):
                 and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0")
 
     def produce(native, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
-        # A query before the last key has that key in its future. A query at the last key has key zero beyond the band,
-        # or its self-key (dist=0) cannot be -inf when `rel` came from bounded clipping and `proj[:, 0]` is bounded.
-        # That last case is sound for any row count but limited to single-row tiles: proving a multi-row tile would
-        # move it onto the fused relative kernel, which is only verified bit-exact on the shapes it already serves.
+        # A query before the last key has that key in its future; at the last key, key zero is beyond the band, or its
+        # dist=0 self-key cannot be -inf when `rel` came from bounded clipping and `proj[:, 0]` is bounded.
+        # Single-row as scope, not soundness: multi-row would route onto the fused kernel, verified on served shapes.
         rel_bound = getattr(_BANDED_REL_STATE, "bound", None)
         proven = (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
                   and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
