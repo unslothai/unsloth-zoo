@@ -2306,7 +2306,8 @@ def _mxfp4_default_max_rows(capability, name = ""):
 def _mxfp4_auto_max_rows(device):
     """Constant under torch.compile, as the capability dict fills mid-trace."""
     if is_rocm_torch(torch):
-        return 192
+        from unsloth_zoo.rocm_expert_tiles import KERNEL_MAX_ROWS, rocm_tiles_on
+        return KERNEL_MAX_ROWS if rocm_tiles_on(device.index) else 192
     capability = _triton_grouped_mm_capability(device.index)
     name = torch.cuda.get_device_name(device.index) if capability == (8, 9) else ""
     return _mxfp4_default_max_rows(capability, name)

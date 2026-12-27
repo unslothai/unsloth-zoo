@@ -207,3 +207,25 @@ def test_mxfp4_adds_the_lora_after_the_product_where_the_kernel_was_slower(card,
     x, addend = torch.zeros(rows, 64), torch.full((rows, 64), 2.0)
     y = MX.mxfp4_grouped_mm(x, blocks, scales, torch.tensor([rows]), trans_b, addend = addend)
     assert torch.equal(y, torch.full((rows, 64), 3.0)) and (given == [None]) is after
+
+
+@pytest.mark.parametrize("arch,rocm", [("gfx1201", True), ("gfx1151", True), ("", False)])
+def test_long_batches_are_unpacked_first(card, monkeypatch, arch, rocm):
+    from unsloth_zoo import mxfp4_stacked_experts as SX
+    from unsloth_zoo.temporary_patches import moe_utils as MU
+
+    card(arch, rocm)
+    for module in (SX, MU):
+        monkeypatch.setattr(module, "is_rocm_torch", lambda *a: rocm)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *a: "")
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {0: (12, 0)})
+    assert MU._mxfp4_auto_max_rows(GPU) == (RT.KERNEL_MAX_ROWS if arch == "gfx1201" else 192 if rocm else 768)
+    if rocm:
+        assert MX.packed_grouped_mm_max_rows(GPU, "nvfp4") == MX.packed_grouped_mm_max_rows(GPU, "mxfp8") == RT.KERNEL_MAX_ROWS
+    monkeypatch.setattr(SX, "is_mxfp4_expert_param", lambda param: True)
+    monkeypatch.setattr(SX, "_tracing_or_capturing", lambda device = None: False)
+    monkeypatch.setattr(SX, "mxfp4_gemm_available", lambda device, dtype: True)
+    fused = lambda rows: SX._fused(SimpleNamespace(is_cuda = True, device = GPU, dtype = torch.bfloat16, shape = (4 * rows, 8)), torch.zeros(4, 1))
+    assert fused(511) and fused(512) is not rocm
+    monkeypatch.setenv("UNSLOTH_MXFP4_FUSED_GEMM", "1")
+    assert fused(4096)

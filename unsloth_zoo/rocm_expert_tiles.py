@@ -3,7 +3,7 @@
 
 """Fastest tiles of the packed expert products (GGUF, MXFP4, NVFP4, MXFP8) on Radeon R9700 and RX 9070 cards."""
 
-__all__ = ["rocm_expert_tile", "rocm_tiles_on"]
+__all__ = ["KERNEL_MAX_ROWS", "rocm_expert_tile", "rocm_tiles_on"]
 
 import os
 
@@ -13,6 +13,9 @@ from unsloth_zoo.rocm_build import is_rocm_torch
 
 _ARCHS = ("gfx1201",)  # Radeon AI PRO R9700 and the RX 9070 series; other cards are not measured
 _ANY = 1 << 30
+# MXFP4, NVFP4 and MXFP8 safetensors: from this many rows per expert the stack is unpacked first. At 384 rows the kernels took 0.3 to
+# 0.85 of that time, at 768 up to 1.2.
+KERNEL_MAX_ROWS = 512
 # {(format, x @ W^T): ((rows per expert over, up to, (BLOCK_M, packed rows, values, warps, unpacker, columns first), GGUF types), ...)}
 # Measured on an R9700; tiles whose kernel spills registers into scratch memory are left out.
 # Columns first: all columns of one row tile follow each other, so its rows and the expert's weights stay in the L2 cache.

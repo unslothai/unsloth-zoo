@@ -8,7 +8,7 @@ import os
 import torch
 from unsloth_zoo.fake_tensors import dispatch_modes_active
 from unsloth_zoo.rocm_build import is_rocm_torch
-from unsloth_zoo.rocm_expert_tiles import rocm_expert_tile, rocm_tiles_on
+from unsloth_zoo.rocm_expert_tiles import KERNEL_MAX_ROWS, rocm_expert_tile, rocm_tiles_on
 from .triton_specialize import jit_any_alignment as _jit_any_alignment
 
 __all__ = [
@@ -1275,6 +1275,8 @@ def packed_grouped_mm_max_rows(device = None, fmt = None):
         index = torch.device(device).index
     if index is None:
         index = torch.cuda.current_device()
+    if is_rocm_torch(torch):
+        return KERNEL_MAX_ROWS
     key = (index, fmt == "nvfp4")
     rows = _PACKED_MAX_ROWS.get(key)
     if rows is None:
