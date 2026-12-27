@@ -762,3 +762,24 @@ def test_a_fully_trained_custom_code_model_saves_its_modeling_file(tmp_path, mon
     assert saved["auto_map"]["AutoModelForCausalLM"] == "modeling_tinycustom.TinyCustomForCausalLM"
     again = load(tmp_path / "saved")
     assert all(torch.equal(v.float(), again.state_dict()[k].float()) for k, v in model.state_dict().items())
+
+
+def test_a_fully_trained_model_of_a_registered_class_saves_its_own_file(tmp_path, monkeypatch):
+    transformers = pytest.importorskip("transformers")
+    from unsloth_zoo import training_utils
+
+    (tmp_path / "modeling_tinyregistered.py").write_text(
+        "from transformers import LlamaForCausalLM\n\n\nclass TinyRegisteredForCausalLM(LlamaForCausalLM):\n    pass\n\n\n"
+        "TinyRegisteredForCausalLM.register_for_auto_class('AutoModelForCausalLM')\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import modeling_tinyregistered
+
+    model = modeling_tinyregistered.TinyRegisteredForCausalLM(transformers.LlamaConfig(
+        vocab_size = 32, hidden_size = 16, intermediate_size = 16, num_hidden_layers = 1, num_attention_heads = 2,
+        num_key_value_heads = 2)).bfloat16()
+    training_utils._wrap_forward_in_bf16_autocast(model, torch.bfloat16)
+    model.save_pretrained(tmp_path / "saved")
+
+    assert [p.name for p in (tmp_path / "saved").glob("*.py")] == ["modeling_tinyregistered.py"]
+    saved = json.loads((tmp_path / "saved" / "config.json").read_text())
+    assert saved["auto_map"] == {"AutoModelForCausalLM": "modeling_tinyregistered.TinyRegisteredForCausalLM"}
