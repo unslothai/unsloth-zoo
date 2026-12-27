@@ -1697,13 +1697,13 @@ def _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan = None):
     return _grouped_mm_with_backward_fix(inputs, weight_provider(), offsets)
 
 
-def _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source):
+def _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source, plan = None):
     """Base grouped GEMM with the separated LoRA folded in (moe_lora_fold), or None to keep the separated path."""
     try:
         from unsloth_zoo.temporary_patches.moe_lora_fold import lora_fold_base_mm
     except ImportError:
         return None
-    return lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source)
+    return lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source, plan)
 
 
 def _gc_moe_checkpoint_call():
@@ -1739,8 +1739,8 @@ def _moe_base_and_lora(inputs, offsets, weight_provider, recompute, plan, lora, 
         )
         if found is not None:
             return found
-    if lora is not None and plan is None:
-        out = _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source)
+    if lora is not None:
+        out = _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source, plan)
         if out is not None:
             return out, None
     return _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan), lora
@@ -2338,12 +2338,19 @@ def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
     return mxfp4_grouped_mm_available(param.device)
 
 
+@_assume_constant_result
+def _rocm_joins_lora(index):
+    """Measured on a Radeon AI PRO R9700, the same chip as RX 9070 (gfx1201)."""
+    arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
+    return arch.split(":")[0].strip().lower() == "gfx1201"
+
+
 def _lora_joins_packed_base(inputs) -> bool:
     """The kernels add the LoRA term to a packed product before it is rounded, so that a small LoRA is not rounded away.
-    UNSLOTH_LORA_FIRST_PEFT=0 adds it to the rounded product."""
+    UNSLOTH_LORA_FIRST_PEFT=0 adds it to the rounded product. Other Radeon cards are not measured and keep that order."""
     if inputs.dtype not in (torch.bfloat16, torch.float16) or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
         return False
-    if inputs.device.type == "cuda" and is_rocm_torch(torch):
+    if inputs.device.type == "cuda" and is_rocm_torch(torch) and not _rocm_joins_lora(inputs.device.index or 0):
         return False
     utils = sys.modules.get("unsloth.kernels.utils")
     return utils is None or bool(getattr(utils, "LORA_FUSED_PASSES", True))

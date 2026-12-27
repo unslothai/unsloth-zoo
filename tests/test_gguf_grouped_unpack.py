@@ -7,6 +7,7 @@ import torch
 
 from unsloth_zoo.gguf_kernels import ops
 from unsloth_zoo.gguf_kernels.formats import GGMLType as T
+from unsloth_zoo.gguf_kernels.reference import dequantize_reference
 from unsloth_zoo.gguf_kernels.testing import random_packed
 
 FORWARD, BACKWARD = True, False
@@ -80,3 +81,29 @@ def test_same_bits_as_the_general_decoder(monkeypatch, ggml_type, pair, groups, 
         got[on] = out
     assert torch.isfinite(got[True]).all() and got[True].abs().max() > 0
     assert torch.equal(got[True], got[False])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids = ["bf16", "fp16"])
+@pytest.mark.parametrize("trans_b", [FORWARD, BACKWARD], ids = ["fwd", "dx"])
+@pytest.mark.parametrize("mode", [1, 2])
+def test_mxfp4_words_are_as_exact_as_its_bytes(monkeypatch, mode, trans_b, dtype):
+    if not (ops._MXFP4_WORDS and ops._tensor_core_dot(0)):
+        pytest.skip(reason = "needs Triton 3.8 and tensor cores")
+    E, N, K = 6, 512, 768
+    packed = random_packed(T.MXFP4, E * N, K, seed = 3, special = False).reshape(E, N, -1).cuda()
+    dense = dequantize_reference(packed.cpu(), T.MXFP4, (E, N, K)).double().cuda()
+    counts = torch.tensor([40, 0, 90, 1, 64, 13], dtype = torch.int32, device = "cuda")
+    M = int(counts.sum())
+    inner, outer = (K, N) if trans_b else (N, K)
+    x = torch.randn(M, inner, device = "cuda", dtype = dtype) * 0.1
+    w = dense[torch.arange(E, device = "cuda").repeat_interleave(counts)]
+    want = torch.einsum("mk,mnk->mn" if trans_b else "mn,mnk->mk", x.double(), w)
+    monkeypatch.setattr(ops, "_reads_words", lambda *a: False)  # the tile below names the reader
+    error = {}
+    for unpacker in (mode, mode + 2):
+        out = torch.full((M, outer), float("nan"), device = "cuda", dtype = dtype)
+        tile = (64, 128, 64, 4, unpacker)
+        ops._mm_launch_tile(x, packed, T.MXFP4, out, None, counts, M, outer, inner, E, N, trans_b, True, 64, None, tile)
+        error[unpacker] = ((out.double() - want).norm() / want.norm()).item()
+    assert error[mode + 2] <= 1.01 * error[mode] < 0.02, error
