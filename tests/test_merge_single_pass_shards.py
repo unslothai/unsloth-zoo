@@ -598,7 +598,6 @@ def test_mxfp4_reads_packed_shard_from_source(tmp_path, monkeypatch, source):
     assert calls == [path.name]
     calls.clear()
     monkeypatch.setenv("UNSLOTH_MERGE_SINGLE_PASS", "1")
-    # The second time the export already holds the shard.
     for _ in range(2):
         H.run_merge(model, name, str(tmp_path / "direct"), save_dtype = torch.bfloat16)
     assert not calls
