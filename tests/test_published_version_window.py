@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Guards the published transformers / torch window and CI mirrors; consolidated-tests-ci.yml CEILING
-fails when pyproject moves past it; ceiling = newest tested release (CUDA: unsloth issues 9867 / 10010 / 10017 /
-10276, 5355); mlx-vlm 0.6.5+ needs transformers>=5.14.0 on darwin arm64."""
+"""consolidated-tests-ci.yml CEILING fails when pyproject moves past it; ceiling = newest tested release."""
 
 from __future__ import annotations
 
@@ -39,12 +24,10 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 
 TESTED_CEILING = Version("5.27.1")
 
-# Newest torch the matrix was run against, and the exclusive bound that admits it.
 TESTED_TORCH = Version("2.16.0")
 TORCH_BOUND = "<2.17.0"
 
-# Floor since peft declares none: peft 0.18.0 needs transformers.modeling_layers (4.52.0+); 4.51.3
-# resolves but fails unsloth_zoo.saving_utils import; 4.52.4 floor, 4.52.0-4.52.3 rejected.
+# peft declares no floor: 4.51.3 fails unsloth_zoo.saving_utils import, and 4.52.0-4.52.3 are rejected.
 DECLARED_FLOOR = Version("4.52.4")
 
 # Tested and rejected. A rewrite of the specifier must not drop one.
@@ -53,7 +36,7 @@ REJECTED = (
     "4.55.0", "4.55.1", "4.57.4", "4.57.5", "5.0.0", "5.1.0",
 )
 
-# Lanes that hand-install torch as a copy of the published ceiling; each must move when the ceiling does.
+# Lanes that hand-install a copy of the published torch ceiling; each must move with it.
 PUBLISHED_TORCH_MIRRORS = (
     "gemma4-audio-probe.yml",
     "mlx-ci.yml",
@@ -73,7 +56,6 @@ LINUX_X86 = {"sys_platform": "linux", "platform_machine": "x86_64"}
 
 
 def _requirement_lists() -> dict[str, list[str]]:
-    """Raw requirements per list; skips below 3.11 (tomllib), since requires-python is >=3.9."""
     if sys.version_info < (3, 11):
         pytest.skip("tomllib needs Python 3.11+")
     import tomllib
@@ -99,7 +81,6 @@ def _named(raws: list[str], name: str) -> list[Requirement]:
 
 
 def _live(reqs: list[Requirement], environment: dict[str, str]) -> list[Requirement]:
-    """The requirements whose marker holds in this environment, extras aside."""
     out = []
     for req in reqs:
         if req.marker is None:
@@ -109,18 +90,16 @@ def _live(reqs: list[Requirement], environment: dict[str, str]) -> list[Requirem
             if req.marker.evaluate(environment):
                 out.append(req)
         except Exception:
-            # An extra == marker has no value in a bare environment; these pyproject-sourced lists carry none.
+            # An `extra ==` marker has no value in a bare environment; these lists carry none.
             continue
     return out
 
 
 def _ceiling(spec: SpecifierSet) -> Version:
-    """Returns the tightest upper bound, not the loosest: bounds intersect, so `<=5.17.0,<5.16.0` admits nothing above 5.16.0; ties go to exclusive `<`."""
     return _ceiling_bound(spec)[0]
 
 
 def _ceiling_bound(spec: SpecifierSet) -> tuple[Version, bool]:
-    """Returns the tightest upper bound and its exclusivity: `<2.15.0` and `<=2.15.0` share a version but admit different releases, so compare both."""
     tops = [(Version(str(s.version)), s.operator == "<") for s in spec if s.operator in ("<=", "<")]
     assert tops, f"no upper bound declared: {spec}"
     return min(tops, key = lambda pair: (pair[0], pair[1]))
@@ -148,7 +127,7 @@ def test_each_platform_caps_transformers_at_the_tested_ceiling() -> None:
     for where, reqs in _transformers_lists().items():
         for platform, environment in (("off darwin", LINUX_X86), ("on darwin + arm64", DARWIN_ARM)):
             spec = _live(reqs, environment)[0].specifier
-            # Admission too: a second bound or exclusion can shut out the tested release.
+            # A second bound or exclusion can shut out the tested release.
             assert TESTED_CEILING in spec, (
                 f"{where} declares {spec} {platform}, which does not admit the "
                 f"{TESTED_CEILING} the matrix was run against."
@@ -171,7 +150,6 @@ def test_every_transformers_line_keeps_every_rejected_release_rejected() -> None
 
 
 def test_the_transformers_lines_differ_only_in_their_ceiling() -> None:
-    """If the cap is marker-split again, the lines may differ only in their ceiling, not by an exclusion or floor only one of them has."""
     for where, reqs in _transformers_lists().items():
         shapes = set()
         for req in reqs:
@@ -198,7 +176,7 @@ def test_the_torch_ceiling_admits_what_the_matrix_ran() -> None:
             f"pyproject.toml bounds torch as {req.specifier}, which excludes the "
             f"{TESTED_TORCH} the matrix was run against."
         )
-        # Compare the exact bound: a widened bound still admits the tested torch version.
+        # Compare the exact bound: a widened bound still admits the tested torch.
         assert _ceiling_bound(req.specifier) == _ceiling_bound(SpecifierSet(TORCH_BOUND)), (
             f"pyproject.toml bounds torch as {req.specifier}, not the {TORCH_BOUND} this "
             f"file declares. Moving the bound means running the matrix on the newly "
@@ -221,8 +199,6 @@ def _workflow_runs() -> list[tuple[str, str]]:
 
 
 def test_no_workflow_mirror_of_the_torch_bound_drifted() -> None:
-    """Three lanes install torch by hand before `pip install -e .` and copy the published bound; other lanes hold an
-    older window on purpose and are named, not forgotten."""
     mirrors = {}
     for name, run in _workflow_runs():
         for raw in re.findall(r'"(torch>=[^"]*)"', run):
@@ -245,7 +221,6 @@ def test_no_workflow_mirror_of_the_torch_bound_drifted() -> None:
             f"{name} installs {drifted}, which excludes the {TESTED_TORCH} pyproject now "
             f"admits, so the lane tests a torch users do not get."
         )
-        # Mirrors must copy the published bound; a <2.18.0 widening installs untested 2.17.x.
         widened = sorted(
             raw
             for raw in mirrors[name]
@@ -266,7 +241,6 @@ def test_no_workflow_mirror_of_the_torch_bound_drifted() -> None:
 
 
 def _gate_constants() -> dict[str, Version]:
-    """The policy literal in the MLX job's inline gate."""
     found = {}
     for name, run in _workflow_runs():
         match = re.search(r"^\s*CEILING = Version\(\"([^\"]+)\"\)", run, re.MULTILINE)
@@ -276,7 +250,6 @@ def _gate_constants() -> dict[str, Version]:
 
 
 def test_the_ci_policy_gate_agrees_with_pyproject() -> None:
-    """consolidated-tests-ci.yml fails the build when pyproject declares a higher cap than its literal, so both must move together or the MLX job fails every commit."""
     constants = _gate_constants()
     assert set(constants) == {"consolidated-tests-ci.yml"}, (
         f"the inline policy gate is not where this test expects it (found {sorted(constants)}); "
@@ -290,7 +263,6 @@ def test_the_ci_policy_gate_agrees_with_pyproject() -> None:
 
 CONSOLIDATED_CI = WORKFLOWS / "consolidated-tests-ci.yml"
 
-# Stdlib-only resolver in the core-drift job that turns the `__from_pyproject__` sentinel into a real pip spec.
 _RESOLVER = re.compile(
     r"resolve\(\)\s*\{\s*\n\s*python - \"\$@\" <<'PY'\n(.*?)\n\s*PY\n",
     re.DOTALL,
@@ -307,12 +279,11 @@ def _sentinel_resolver_source() -> str:
     return textwrap.dedent(match.group(1))
 
 
-# Resolver needs tomllib (3.11+); _RESOLVER_NEEDS holds that minimum, since 3.10 would fail.
+# The resolver needs tomllib, so Python 3.11+.
 _RESOLVER_NEEDS = (3, 11)
 
 
 def _resolve_sentinel(pyproject_text: str, tmp_path: Path) -> list[str]:
-    """Run the workflow's own resolver against `pyproject_text`, as the job does."""
     workdir = tmp_path / "repo"
     workdir.mkdir(exist_ok = True)
     (workdir / "pyproject.toml").write_text(pyproject_text, encoding = "utf-8")
@@ -343,8 +314,6 @@ requires_tomllib = pytest.mark.skipif(
 
 
 def test_the_sentinel_resolver_runs_on_a_python_that_has_tomllib() -> None:
-    """The resolver job must pin Python new enough for tomllib (3.11+); a 3.10 pin would skip the
-    only resolver tests instead of failing."""
     source = _sentinel_resolver_source()
     if "tomllib" not in source:
         pytest.skip("the resolver no longer imports tomllib, so there is no floor to hold")
@@ -377,7 +346,6 @@ def test_the_sentinel_resolver_runs_on_a_python_that_has_tomllib() -> None:
 
 
 def _with_second_transformers_line(text: str, marker: str) -> str:
-    """pyproject text with an extra transformers line, capped lower, under `marker`."""
     line = re.search(r'^(\s*)"(transformers[^"]*)",$', text, re.MULTILINE)
     assert line, "the transformers requirement is not spelled the way this test assumed"
     indent, spec = line.groups()
@@ -389,7 +357,6 @@ def _with_second_transformers_line(text: str, marker: str) -> str:
 @requires_tomllib
 @pytest.mark.parametrize("darwin_only_line", [False, True])
 def test_the_ci_sentinel_resolves_to_the_off_darwin_line(tmp_path, darwin_only_line) -> None:
-    """The core-drift lane is Linux, so the resolver must pick the off-darwin cap line even when a darwin-only line comes first; no other test runs this step."""
     text = PYPROJECT.read_text(encoding = "utf-8")
     if darwin_only_line:
         text = _with_second_transformers_line(
@@ -418,7 +385,6 @@ def test_the_ci_sentinel_resolves_to_the_off_darwin_line(tmp_path, darwin_only_l
 
 @requires_tomllib
 def test_the_ci_sentinel_refuses_two_different_off_darwin_specs(tmp_path) -> None:
-    """Negative control so the test above cannot pass trivially: two off-darwin transformers lines with different ceilings must be refused, not one picked."""
     widened = _with_second_transformers_line(
         PYPROJECT.read_text(encoding = "utf-8"), "sys_platform != 'darwin'"
     )
@@ -428,7 +394,6 @@ def test_the_ci_sentinel_refuses_two_different_off_darwin_specs(tmp_path) -> Non
 
 
 def test_the_checker_rejects_the_window_that_shipped_the_defect() -> None:
-    """Negative control: every assertion above is a nothing-found or equals check, which a checker that has stopped checking would also pass."""
     shipped = SpecifierSet("".join(f"!={v}," for v in REJECTED) + f">={DECLARED_FLOOR},<=5.5.0")
     assert "5.5.0" in shipped
     assert "5.17.0" not in shipped
@@ -437,7 +402,7 @@ def test_the_checker_rejects_the_window_that_shipped_the_defect() -> None:
 
 
 def test_this_file_runs_in_an_executing_ci_step():
-    """Must run in an executing CI step; the inline gate passes a lowered ceiling."""
+    """This file must run in CI, since the inline gate passes a lowered ceiling."""
     import re
     from pathlib import Path
 
@@ -458,23 +423,19 @@ def test_this_file_runs_in_an_executing_ci_step():
 
 
 def test_the_ceiling_helper_reports_the_tightest_upper_bound() -> None:
-    """Negative control: _ceiling reports the tightest of intersecting upper bounds."""
     assert _ceiling(SpecifierSet("<=5.17.0")) == Version("5.17.0")
     assert _ceiling(SpecifierSet(">=4.51.3,<=5.17.0")) == Version("5.17.0")
     assert _ceiling(SpecifierSet("<=5.17.0,<5.16.0")) == Version("5.16.0")
     assert _ceiling(SpecifierSet("<5.16.0,<=5.17.0")) == Version("5.16.0")
-    # A tie on the number is broken by exclusivity: `<5.16.0` admits strictly less.
     assert _ceiling(SpecifierSet("<5.16.0,<=5.16.0")) == Version("5.16.0")
     assert Version("5.17.0") not in SpecifierSet("<=5.17.0,<5.16.0")
 
 
 def test_a_widened_torch_bound_is_rejected_even_though_it_admits_the_tested_release() -> None:
-    """Negative control: <2.18.0 admits 2.16.0 but would publish untested torch 2.17.x."""
     widened = SpecifierSet(">=2.4.0,<2.18.0")
     assert TESTED_TORCH in widened, "the premise: an admission-only check cannot see this"
     assert _ceiling_bound(widened) != _ceiling_bound(SpecifierSet(TORCH_BOUND))
     assert _ceiling_bound(SpecifierSet(f">=2.4.0,{TORCH_BOUND}")) == _ceiling_bound(SpecifierSet(TORCH_BOUND))
-    # The case the version-only comparison could not see: same number, different set.
     assert _ceiling(SpecifierSet("<=2.16.0")) == _ceiling(SpecifierSet("<2.16.0"))
     assert _ceiling_bound(SpecifierSet("<=2.16.0")) != _ceiling_bound(SpecifierSet("<2.16.0"))
     assert Version("2.16.0") in SpecifierSet("<=2.16.0")
@@ -482,7 +443,6 @@ def test_a_widened_torch_bound_is_rejected_even_though_it_admits_the_tested_rele
 
 
 def test_every_transformers_line_declares_the_floor_that_peft_needs() -> None:
-    """No ceiling covers the floor, so a stale branch can carry >=4.51.3 onto main at 4.52.4."""
     lists = _transformers_lists()
     assert lists, "no requirement list names transformers"
     wrong = {}
@@ -589,8 +549,6 @@ def test_every_trl_ceiling_is_reachable_under_the_datasets_window() -> None:
 
 
 def test_the_linux_mlx_lane_mirrors_the_published_mlx_lm_pin() -> None:
-    """The Linux MLX lane must repeat pyproject's darwin+arm64-only mlx-lm pin; unmirrored, it resolved mlx-lm 0.32.0
-    (transformers>=5.7.0) after the cap lifted, a stack no Apple Silicon install reaches."""
     published = {
         str(req.specifier)
         for req in _live(_named(_requirement_lists()["dependencies"], "mlx-lm"), DARWIN_ARM)

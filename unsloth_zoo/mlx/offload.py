@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Serves per-layer embedding tables and quantized MoE experts from checkpoint safetensors on disk; offload_ple replaces
-tables before the load evaluates anything; disk rows can be cached without conversion; plan_offload prices
-splits from safetensors headers first."""
 
 import contextlib
 import copy
@@ -76,8 +59,7 @@ _DTYPES = {
 }
 _TRANSPORT = {np.dtype(np.uint16): mx.uint16, np.dtype(np.float16): mx.float16, np.dtype(np.float32): mx.float32,
               np.dtype(np.uint32): mx.uint32, np.dtype(np.uint8): mx.uint8, np.dtype(np.int32): mx.int32}
-# A forward that lists its fills here gets a lookup of at most this many rows staged instead of read at once, and
-# lists in `held` the submissions it defers until they are read.
+# A forward that lists its fills here gets small lookups staged; `held` lists submissions it must defer.
 STAGED_FILLS = threading.local()
 _STAGED_ROWS = 1024
 _STAGING = threading.local()
@@ -91,9 +73,7 @@ def _staged_ids(x):
     return ids
 
 
-# A GPU idling through every verify round's staged read makes Apple's power controller drop its clock after some
-# seconds (M3 Max: 1372 to ~500 MHz), so one GPU thread spins until the read ends. A running kernel sees a CPU store
-# only behind a system-scope fence, which Metal's public headers leave out.
+# An idle Apple GPU drops its clock, so a GPU thread spins; it sees CPU stores only behind a system-scope fence.
 _AWAKE_HEADER = """
 #pragma METAL internals : enable
 constexpr constant metal::thread_scope unsloth_system_scope = static_cast<metal::thread_scope>(3);
@@ -316,8 +296,7 @@ class _RowReader:
             self._release(data is not None)
 
 
-# F_NOCACHE descriptors, read in whole 4 KiB blocks: on macOS a cold block read skips the page cache's 16 KiB page
-# fill, which halves a verify round's PLE row reads from an external NVMe disk.
+# On macOS, F_NOCACHE reads of whole 4 KiB blocks skip the page cache's 16 KiB page fill.
 _UNCACHED = set()
 _BLOCK = 4096
 _blocks = threading.local()
@@ -423,8 +402,7 @@ class CheckpointTensors:
 
 
 def offload_setting(value):
-    """from_pretrained's offload: a callable kept as given, or a dict {'ple': knob, 'experts': knob} where each knob is
-    None, 'auto' or a fraction in (0, 1]; one knob sets both, a missing key is off."""
+    """A callable, or one knob / dict of 'ple' and 'experts' knobs: None, 'auto' or a fraction in (0, 1]."""
     if callable(value):
         return value
     if isinstance(value, dict):
@@ -1416,13 +1394,15 @@ def _quantization_of(module):
     return (module.group_size, module.bits, module.mode)
 
 
-def _checkpoint_tensor(store, parameter, expected):
-    """``(name, None)`` when the checkpoint stores ``parameter`` as the model holds it, else ``(None, reason)``."""
+def _checkpoint_tensor(store, parameter, expected, converted = False):
+    """``(name, None)`` when the checkpoint stores ``parameter`` as the model holds it (``converted``: in any float dtype), else ``(None, reason)``."""
     name = _checkpoint_name(store, parameter)
     if name is None:
         return None, f"the checkpoint has no tensor for {parameter}"
     _, dtype, shape, _ = store.specs[name]
-    if dtype not in _DTYPES or shape != tuple(expected.shape) or _DTYPES[dtype][1] != expected.dtype:
+    same = dtype in _DTYPES and (_DTYPES[dtype][1] == expected.dtype or converted and all(
+        mx.issubdtype(kind, mx.floating) for kind in (_DTYPES[dtype][1], expected.dtype)))
+    if not same or shape != tuple(expected.shape):
         return None, (
             f"{name} is {dtype} {list(shape)} in the checkpoint, "
             f"{expected.dtype} {list(expected.shape)} in the model"
@@ -1442,7 +1422,7 @@ def _cast_rule(model, cast_dtype):
     return cast_for
 
 
-def _table_fields(store, module, path, cast_for):
+def _table_fields(store, module, path, cast_for, converted = False):
     """The checkpoint names and casts of ``module``'s tensors, or the reason they cannot be read."""
     fields = ["weight"]
     if _quantization_of(module) is not None:
@@ -1450,7 +1430,7 @@ def _table_fields(store, module, path, cast_for):
     names, casts = {}, {}
     for field in fields:
         parameter = f"{path}.{field}"
-        name, reason = _checkpoint_tensor(store, parameter, module[field])
+        name, reason = _checkpoint_tensor(store, parameter, module[field], converted)
         if reason is not None:
             return None, reason
         names[field] = name
@@ -1458,7 +1438,7 @@ def _table_fields(store, module, path, cast_for):
     return (names, casts), None
 
 
-def _ple_parts(store, path, module, cast_for):
+def _ple_parts(store, path, module, cast_for, converted = False):
     """``[(part, (names, casts))]`` and the quantization of a PLE table, or why it stays in memory."""
     if type(module).__name__ == "ShardedEmbedding":
         parts = [(f"{path}.shards.{i}", shard) for i, shard in enumerate(module.shards)]
@@ -1469,7 +1449,7 @@ def _ple_parts(store, path, module, cast_for):
         return None, None, "its shards are quantized differently"
     found = []
     for part_path, part in parts:
-        fields, reason = _table_fields(store, part, part_path, cast_for)
+        fields, reason = _table_fields(store, part, part_path, cast_for, converted)
         if reason is not None:
             return None, None, reason
         found.append((part, fields))
@@ -1505,9 +1485,7 @@ def _warm_planes(tables):
 
 
 def offload_ple(model, model_dir, fraction, *, cast_dtype = None):
-    """Replace every PLE table of model with one read from model_dir's shards, keeping the first 1-fraction of rows
-    resident; must run before anything evaluates them; cast_dtype is the load's float cast, applied to offloaded
-    float tensors too; returns {tables, on_disk_bytes, resident_bytes, skipped}."""
+    """Must run before anything evaluates the tables; keeps the first 1 - fraction of rows resident."""
     cast_for = _cast_rule(model, cast_dtype)
     store = CheckpointTensors(model_dir)
     report = {"tables": 0, "on_disk_bytes": 0, "resident_bytes": 0, "skipped": []}
@@ -1639,8 +1617,7 @@ _engram_steps = threading.local()
 
 
 class _SteppedEngram:
-    """DeepSeek V4.1's model runs a block's Engram over the whole call, before the block; its output rows depend on the
-    call's row count (mlx 0.33.0), so where the blocks step it steps with them."""
+    """Engram output depends on the call's row count (mlx 0.33.0), so it steps where the blocks step."""
 
     def __call__(self, x, hash_ids, token_mask = None):
         step = super().__call__
@@ -1667,8 +1644,7 @@ class _EngramSteps:
 _STEPPED_CLASSES = {}
 
 
-# Wider-than-prefill calls step on its cache. Entries: token axes; masks (causal, 'array' for array
-# caches, or a (layer, arguments) function, None if not causal); optional stepping class.
+# Entries: token axes; allowed masks or a (layer, arguments) function; optional stepping class.
 _WIDE_LAYERS = {
     "mlx_vlm.models.deepseek_v41.language.DeepseekV41Block": (
         {"h": 1, "pre_mix": 1, "image_mask": 1}, (None,), _DeepseekV41Steps),
@@ -1873,8 +1849,6 @@ class _GLUPart:
 
 
 class OffloadSwitchGLU(nn.Module):
-    """Stand-in for a SwitchGLU of quantized checkpoint experts: reads routed experts into slots and
-    runs a copy of the original module; over capacity, expert by expert, once per position."""
 
     def __init__(self, glu, slots, experts):
         super().__init__()
@@ -2048,8 +2022,7 @@ class OffloadSwitchGLU(nn.Module):
         return tuple(mx.concatenate(column)[inverse] for column in zip(*outputs))
 
     def _gather_run(self, rows, compute, sort, weights = None):
-        """One route per row, as stock; sort keeps each on gather_qmm_rhs, sorted and padded to the
-        slot table's minimum; with weights ([..., top_k]), sources and compute get routes."""
+        """Sorted calls are padded to the slot table's minimum so each stays on gather_qmm_rhs."""
         slots = self._slots
         floor = max(16, 4 * slots.capacity)
 
@@ -2077,8 +2050,7 @@ class OffloadSwitchGLU(nn.Module):
         return run
 
     def _block_run(self, glu, rows, dtype):
-        """Chunks run as mlx-vlm decode blocks: each token's routes form a position, padded by
-        repeating one to at least two per block, since a route's result ignores other positions."""
+        """Repeating a route as padding is safe: a route's result ignores other positions."""
         slots = self._slots
         from mlx_vlm.models.linear import DECODE_BLOCK_SIZE
 
@@ -2186,8 +2158,7 @@ class OffloadPackedExperts(OffloadSwitchGLU):
         return (routed.reshape(*weights.shape, -1) * weights[..., None]).sum(axis = -2).astype(routed.dtype)
 
     def _sorts(self, linear, dtype, routes):
-        """Whether the stock projection computes a sorted call of ``routes`` with a sorted kernel. mlx-vlm's and MLX's
-        agree bit for bit; other sorted calls agree with the unsorted gather."""
+        """mlx-vlm's and MLX's sorted kernels agree bit for bit; other sorted calls match the unsorted gather."""
         custom = type(linear).__name__ in ("ExpertLinear", "PartitionedDown") and linear.mode == "mxfp4" and dtype == mx.bfloat16
         width = linear["weight"].shape[-1] * 32 // linear.bits
         return custom and (width >= 1024 or routes < self.experts) or _picks_rhs(1, routes, self.experts)
@@ -2238,8 +2209,6 @@ def _is_cache_mask(mask, built):
 
 
 class _WideLayer:
-    """Mixed into a _WIDE_LAYERS layer of an offloaded stack: a call wider than _PREFILL_STEP runs
-    as steps on its cache, reading all experts once per call; decode slots left alone."""
 
     def __call__(self, *args, **kwargs):
         axes = self._wide_axes
@@ -2463,8 +2432,7 @@ def _expert_fields(model, store, path, glu, cast_for):
 
 
 def offloadable(model, model_dir, *, cast_dtype = None):
-    """What offload_ple and offload_experts could take from the unevaluated model at the load's cast: bytes, experts
-    kept at full offload, and ple / experts, None or why not."""
+    """Needs the unevaluated model; `ple` / `experts` are None when offloadable, else the reason why not."""
     cast_for = _cast_rule(model, cast_dtype)
     store = CheckpointTensors(model_dir)
     loaded = lambda array, cast: array.size * (cast or array.dtype).size
@@ -2585,8 +2553,7 @@ def _tensors(model_dir, dtype_bytes):
 
 
 def offload_inventory(model_dir, dtype_bytes = None):
-    """offloadable's sizes plus total_bytes, from the safetensors headers alone (floats at dtype_bytes each), to price a
-    load first; may count experts a loaded model keeps, never an MTP head's."""
+    """May count experts a loaded model keeps, never an MTP head's."""
     total = ple = 0
     layers = {}  # prefix -> [bytes, experts, quantized projections, global scales, projections]
     tensors = list(_tensors(model_dir, dtype_bytes))
@@ -2668,8 +2635,7 @@ def offload_footprint(inventory, ple, experts):
 
 
 def context_bytes(model_dir, tokens, prefill_step = PREFILL_STEPS[0], dtype_bytes = 2):
-    """Context bytes from config: attention KV cache doubled (with transients), prefill logits, a
-    reserve; fitted above Qwen3.8-Flash-Next's peaks (13.7 GiB over weights at 262K tokens)."""
+    """Doubles the KV cache for transients; fitted above Qwen3.8-Flash-Next's peaks."""
     config = _text_config(model_dir)
     layers = config.get("num_hidden_layers", 0)
     types = config.get("layer_types")
@@ -2739,9 +2705,6 @@ def plan_offload(
     prefill_step = None,
     offload = "auto",
 ):
-    """Context gets at most half of leftover budget less SAFETY_MARGIN, more only to hit minimum; least offload that
-    fits (none, PLE, experts); experts only if _OFFLOAD_CONTEXT tokens do not fit; re-read per prefill step, so
-    fewest offloaded bytes per prompt token; non-auto parts kept; None if none fit."""
     offload = offload_setting(offload)
     ple_offload, expert_offload = offload["ple"], offload["experts"]
     ple_bytes = inventory["ple_bytes"] if inventory["ple"] is None else 0

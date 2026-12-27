@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""install_llama_cpp(just_clone_repo=True) reuses an intact unbuilt checkout: no probes, pip only for a missing dep."""
 
 from __future__ import annotations
 
@@ -44,7 +29,7 @@ class _Calls(list):
 @pytest.fixture
 def probes(monkeypatch, tmp_path):
     calls = _Calls()
-    monkeypatch.chdir(tmp_path)  # no ./llama.cpp in CWD
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("UNSLOTH_AUTO_INSTALL", raising = False)
 
     def rec(kind, ret = None):
@@ -60,7 +45,6 @@ def probes(monkeypatch, tmp_path):
     monkeypatch.setattr(llama_cpp, "try_execute", rec("try_execute"))
     monkeypatch.setattr(llama_cpp, "try_execute_with_auto_install", rec("try_execute_with_auto_install"))
     monkeypatch.setattr(llama_cpp, "_maybe_install_llama_cpp_prebuilt", rec("prebuilt"))
-    # Converter deps present regardless of this venv.
     missing = set()
     calls.missing = missing
     calls.queried = queried = []

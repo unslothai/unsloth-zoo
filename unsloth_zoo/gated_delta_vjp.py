@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Memory-saving GatedDeltaNet VJP (recomputes states); patch_gated_delta() patches mlx_lm."""
 
@@ -102,8 +89,7 @@ def gated_delta_ops_efficient(
             )
             states.append(s)
 
-        # mlx before 0.32.0: scatter-add into .at[:, t] gives wrong grads for batch rows past the
-        # first, so per-step grads are collected in lists (ml-explore/mlx 3483).
+        # mlx before 0.32.0: scatter-add into .at[:, t] gives wrong grads past batch row 0 (ml-explore/mlx 3483).
         d_q_steps = []
         d_k_steps = []
         d_v_steps = []
@@ -221,22 +207,18 @@ _WARNED_FOREIGN_GATED_DELTA: set[str] = set()
 
 
 def _is_training_call(state, use_kernel):
-    """An empty cache does not mark a training call (prefill has one too); callers pass use_kernel=not self.training,
-    but GLM-5.x passes neither, so an open training window decides. A given state trains only in a training-mode
-    layer inside the window: a shared-prompt forward continuing from the prompt's recorded state."""
+    """GLM-5.x never passes use_kernel=not self.training, so an open training window decides."""
     if state is None and not use_kernel:
         return True
     if state is not None and use_kernel:
         return False
-    # Lazy absolute import (test_relative_imports_resolve.py): the file is copied beside
-    # checkpoints.
+    # Lazy absolute import: the file is copied beside checkpoints.
     from unsloth_zoo.mlx.utils import mlx_training_patches_active
     return mlx_training_patches_active()
 
 
 def patch_gated_delta():
-    """Monkey-patches mlx_lm's gated_delta source; consumers (mlx_lm qwen3_5 / qwen3_next / kimi_linear, mlx_vlm
-    qwen3_5) bind gated_delta_update at import, so a sweep rebinds stale references."""
+    """Consumers bind gated_delta_update at import, so a sweep rebinds stale references."""
     import sys
     try:
         from mlx_lm.models import gated_delta
@@ -321,15 +303,13 @@ def patch_gated_delta():
         )
 
 
-# mlx-vlm 0.6.9 added lower_bound and 0.7.1 added cache, cache_index and state_steps, passed even as None; wrappers
-# accept whatever arrives and forward it, so one wrapper covers every supported release without version sniffing.
+# mlx-vlm 0.7.1 and later pass these keywords even when they are None.
 _VLM_CACHE_KWARGS = frozenset(("cache", "cache_index", "state_steps"))
 _WARNED_UNKNOWN_GATED_DELTA_KWARGS: set = set()
 
 
 def _vlm_must_delegate(kwargs, honored, where):
-    """Delegates when cache or state_steps is set (recurrent state the VJP does not own) or on unknown keywords
-    (silently dropping a gating modifier gives wrong numbers); delegating only costs speed."""
+    """Delegates on recurrent state the VJP does not own and on unknown keywords, which may change the result."""
     if kwargs.get("cache") is not None or kwargs.get("state_steps") is not None:
         return True
     unknown = sorted(set(kwargs) - _VLM_CACHE_KWARGS - set(honored))
@@ -412,16 +392,14 @@ def patch_gated_delta_vlm():
     _rebind_vlm_gated_delta_consumers(
         original_update, patched_vlm_gated_delta_update,
     )
-    # The identity sweep misses a consumer holding a different copy, as importlib.reload on .gated_delta leaves
-    # (tests/test_qwen35_vjp_metal.py does this); `language` always exists and training uses it, so bind it by name.
+    # The identity sweep misses a consumer holding a different copy, as importlib.reload leaves.
     if vlm_language is not None:
         vlm_language.gated_delta_update = patched_vlm_gated_delta_update
     print("Unsloth: Patched mlx-vlm GatedDeltaNet with memory-efficient custom VJP.")
 
 
 def patch_gated_delta_vlm_shared():
-    """Patches mlx_vlm's shared gated-delta update, wherever it lives (text_models in 0.6.5, models in 0.6.6); GLM-5.x
-    binds it and never passes use_kernel=not self.training, so training would hit the fused Metal kernel (no VJP)."""
+    """GLM-5.x never passes use_kernel=not self.training, so training would hit the Metal kernel without a VJP."""
     import sys
     # 0.6.5 kept this under `text_models`; 0.6.6 moved it up to `models`.
     vlm_gated_delta = (sys.modules.get("mlx_vlm.models.gated_delta")
@@ -460,20 +438,7 @@ def patch_gated_delta_vlm_shared():
     print("Unsloth: Patched shared mlx-vlm GatedDeltaNet with custom VJP.")
 
 
-# --------------------------------------------------------------------------
-# Fused Metal kernels for the training backward pass.
-#
-# The ops VJP above is memory-correct but dispatch-bound (~T*12 lazy
-# primitives per layer per step, unfusable by mx.compile). These kernels work
-# at chunk granularity: a blocked-sequential forward, and a backward that
-# checkpoints block boundaries and reverse-scans with atomics, leaving low bits
-# nondeterministic, as elsewhere on Metal.
-#
-# Must stay BELOW patch_gated_delta: the pinned-symbol suite (commit 46866ce)
-# asserts the patched training branch precedes the first `gated_delta_kernel(`
-# here. patch_gated_delta resolves these names at call time, so definition
-# order is semantically irrelevant.
-# --------------------------------------------------------------------------
+# Must stay below patch_gated_delta: a test asserts the source order.
 
 # BPTT chunk length, derived per call: longer amortizes the launch and the replay.
 _KERNEL_CHUNK_MIN = 64
@@ -481,8 +446,7 @@ _KERNEL_CHUNK_MAX = 512
 _KERNEL_CHECKPOINT_BUDGET = 128 << 20
 
 
-# Blocked-sequential layout shared by three kernels: P = Dk/W threads cover one state row and DB rows share a
-# threadgroup that stages a TB-step block once; mlx-lm uses one simdgroup per row.
+# P = Dk/W threads cover one state row; DB rows share a threadgroup that stages a TB-step block once.
 
 _BLOCKED_TG_MEMORY = 32768   # Metal threadgroup-memory limit
 _BLOCKED_TG_THREADS = 256
@@ -497,8 +461,7 @@ class _BlockedCfg(NamedTuple):
     tb_choices: tuple
 
 
-# Wide segments favour the forward (more rows per threadgroup, fewer redundant k/q reads); the backward keeps three
-# state fragments per thread and replays blocks, so it prefers narrow; first fit wins since forcing agreement is slower.
+# First fit wins: the forward favours wide segments, the backward narrow ones.
 _BLOCKED_FORWARD_CFGS = (_BlockedCfg(2, 1, 0, 0, 32, (16, 8, 4)),)
 _BLOCKED_BACKWARD_CFGS = (_BlockedCfg(2, 2, 1, 2, 16, (8, 4)),
                           _BlockedCfg(2, 2, 1, 2, 32, (8, 4)))
@@ -1026,8 +989,7 @@ def _get_blocked_kernels(vectorized=False):
 
 
 def _blocked_layouts(q, g, v):
-    """Returns (forward, backward) layouts, or None if either does not fit (backward replays forward, so a shape needs
-    both); checkpoint kernel shares the backward's layout; its checkpoint boundaries count in TB."""
+    """(forward, backward) layouts, or None unless both fit: backward replays forward."""
     Dk, Dv, vec = q.shape[-1], v.shape[-1], g.ndim == 4
     out = tuple(
         next((lay for cfg in cfgs
@@ -1102,8 +1064,7 @@ def gated_delta_blocked_backward(q, k, v, g, beta, state, dy, d_state_out):
 
 
 def gated_delta_kernel_supported(q, g, mask, v=None, k=None) -> bool:
-    """Device check first: False off Metal and when v or k is omitted, before _blocked_layouts reads
-    dtype.size (only a real mx.Dtype has it; torch dtypes made a training shim call die)."""
+    """The device check must precede _blocked_layouts, which needs a real mx.Dtype."""
     return (
         mx.metal.is_available()
         and mx.default_device() == mx.gpu
@@ -1132,11 +1093,6 @@ def gated_delta_kernel_efficient(
     state: Optional[mx.array] = None,
     mask: Optional[mx.array] = None,
 ) -> Tuple[mx.array, mx.array]:
-    """Chunked GDN forward+backward with fused Metal kernels.
-
-    Same contract as gated_delta_ops_efficient, restricted to the
-    kernel-eligible case (see gated_delta_kernel_supported).
-    """
     if not gated_delta_kernel_supported(q, g, mask, v, k):
         raise ValueError(
             "gated_delta_kernel_efficient called outside kernel support "
@@ -1152,8 +1108,7 @@ def gated_delta_kernel_efficient(
     chunk = _kernel_chunk_size(B, Hv, Dk, Dv, _blocked_layouts(q, g, v)[1][3])
 
     if (repeat_factor := Hv // Hk) > 1:
-        # Repeat outside custom_function so autodiff folds the per-group
-        # gradient sum back to [B, T, Hk, Dk].
+        # Repeat outside custom_function so autodiff folds the per-group gradient sum back to Hk.
         q = mx.repeat(q, repeat_factor, -2)
         k = mx.repeat(k, repeat_factor, -2)
 

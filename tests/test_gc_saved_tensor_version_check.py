@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Saved tensors the offload hooks keep by reference must raise on unpack if modified in place, like torch's SavedVariable."""
+"""Saved tensors kept by reference must raise on unpack if modified in place."""
 import contextlib
 
 import pytest
@@ -46,7 +33,7 @@ def G(monkeypatch):
 
 
 def _fake_device(G, stream_mode, keep_last = "1", min_bytes = 0, snapshot = True):
-    # CPU tensors play the device so the record paths run on CPU (seams of test_gc_offload_lifecycle).
+    # CPU tensors play the device so the record paths run on CPU.
     class FakeDeviceOffloader(G.NonReentrantActivationOffloader):
         def _on_host(self, x): return x.numel() == 0
         def _streamable(self, x): return True
@@ -91,7 +78,6 @@ def test_stock_checkpoint_raises_on_mutated_input():
 
 
 def test_offload_hooks_raise_on_mutated_input(G):
-    # Unpatched: backward recomputed with mask [0, 1] and returned [0, 4] instead of [2, 0].
     with pytest.raises(RuntimeError, match = VERSION_ERROR):
         _run(G.non_reentrant_offload_hooks(), mutate = True)
 

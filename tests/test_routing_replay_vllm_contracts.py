@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""MoE routing replay against vLLM output contracts (0.21 split routes, prompt start offset, async scheduling),
-duplicate completions and checkpoint recompute identity; CPU only."""
 
 import ast
 import os
@@ -85,7 +69,7 @@ def test_vllm_021_prompt_routes_on_the_request_are_placed_first(replay):
 
 
 def test_vllm_021_one_token_completion_keeps_the_prompt_routes(replay):
-    # vLLM 0.21: empty generation part is None, prompt part stays (immediate EOS).
+    # vLLM 0.21 gives None for an empty generation part (immediate EOS).
     prompt = [11, 12, 13]
     full = _routes(3, 2)
     request = SimpleNamespace(
@@ -124,7 +108,7 @@ def test_duplicate_completions_replay_only_their_common_routes(replay):
     tokens = [1, 2, 3]
     a = _routes(3, 2)
     b = a.copy()
-    b[1, 0] = (a[1, 0] + 1) % 8  # token 1, layer 0: another expert set in the second copy
+    b[1, 0] = (a[1, 0] + 1) % 8
 
     def req(routed):
         return SimpleNamespace(prompt_token_ids = tokens[:1], outputs = [SimpleNamespace(token_ids = tokens[1:], routed_experts = routed)])
@@ -150,7 +134,7 @@ def test_invalid_capture_next_to_a_valid_one_is_not_a_conflict(replay):
     tokens = [1, 2, 3]
     a = _routes(3, 3)
     b = a.copy()
-    b[1, 0] = -1  # vLLM gave no routing there (rows with repeated ids are marked -1 too)
+    b[1, 0] = -1  # vLLM marks rows without routing or with repeated ids as -1.
 
     def req(routed):
         return SimpleNamespace(prompt_token_ids = tokens[:1], outputs = [SimpleNamespace(token_ids = tokens[1:], routed_experts = routed)])
@@ -197,7 +181,7 @@ def _moe(seed = 0):
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("use_reentrant", [True, False])
 def test_recompute_of_identical_inputs_with_different_replays_keeps_gradients(replay, use_reentrant, compiled):
-    # Two rollouts with identical tokens and routes: only the layer input tensor tells recomputes apart.
+    # Identical tokens and routes: only the layer input tensor tells recomputes apart.
     ids = [5, 6, 7, 30, 31, 32]
     natural = None
     with torch.no_grad():
@@ -240,7 +224,7 @@ def test_recompute_of_identical_inputs_with_different_replays_keeps_gradients(re
 
 
 def test_recompute_records_layer_inputs_when_checkpointing_is_enabled_after_install(replay):
-    # Unsloth enables checkpointing after loading: the decoder forward wraps the function set later.
+    # Unsloth enables checkpointing after loading, so the function is set after install.
     import functools
     import pickle
     from unsloth_zoo.block_checkpointing import _owner
@@ -255,10 +239,10 @@ def test_recompute_records_layer_inputs_when_checkpointing_is_enabled_after_inst
     wrapped = layer._gradient_checkpointing_func
     assert isinstance(wrapped, rr._RecordingCheckpoint)
     m(input_ids = torch.tensor([[5, 6, 7]]))
-    assert layer._gradient_checkpointing_func is wrapped  # wrapped once, not per forward
+    assert layer._gradient_checkpointing_func is wrapped
     pickle.loads(pickle.dumps(wrapped))
 
-    # Checkpoint functions keyed on the calling layer (every_n_layers) still find it through the wrapper.
+    # Checkpoint functions keyed on the calling layer must still find it through the wrapper.
     seen = []
 
     def checkpoint(function, *args, **kwargs):
@@ -273,7 +257,7 @@ def test_recompute_records_layer_inputs_when_checkpointing_is_enabled_after_inst
 
 
 def test_replayssm_yields_to_routing_replay_on_vllm_031():
-    # Routed experts capture needs MRV2; the skip must come before use_replayssm is set.
+    # The MRV2 skip must come before use_replayssm is set.
     path = pathlib.Path(rr.__file__).with_name("vllm_utils.py")
     src = path.read_text(encoding = "utf-8-sig")
     fn = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == "load_vllm")
@@ -291,13 +275,10 @@ class _NoStream:
         pass
 
     def record_event(self, event = None):
-        # A released CPU slot keeps the event as its fence; nothing here ever waits on it.
         return object() if event is None else event
 
 
 def test_the_cpu_stream_stand_in_covers_every_stream_call():
-    """The offload path calls these on whatever stream it holds; a method the stand-in lacks stops the recompute test
-    with AttributeError instead of checking the recompute."""
     import unsloth_zoo.gradient_checkpointing as gc
 
     tree = ast.parse(pathlib.Path(gc.__file__).read_text(encoding = "utf-8"))
@@ -315,8 +296,6 @@ def test_the_cpu_stream_stand_in_covers_every_stream_call():
 
 @pytest.fixture
 def offloaded_gc(monkeypatch):
-    """UnslothCheckpointFunction with its offload branch on (CPU tensors stand in for the device): the first activation
-    is copied to host in forward and rebuilt in one reused staging buffer."""
     import contextlib
 
     from unsloth_zoo import gradient_checkpointing as gc
@@ -339,7 +318,6 @@ def offloaded_gc(monkeypatch):
 
 @pytest.mark.parametrize("prior", ["plain", "offloaded"])
 def test_recompute_identity_survives_offloaded_checkpointing(replay, offloaded_gc, prior):
-    # Same scenario on use_gradient_checkpointing = "unsloth": hidden states live in the staging buffer.
     gc, staging = offloaded_gc
     ids = [5, 6, 7, 30, 31, 32]
     with torch.no_grad():
@@ -362,8 +340,7 @@ def test_recompute_identity_survives_offloaded_checkpointing(replay, offloaded_g
         rr.reset_routing_replay()
         assert rr.install_routing_replay(m, None, SimpleNamespace(pad_token_id = PAD)) == LAYERS
         recompute_inputs = []
-        # The layer's first op, not the layer: transformers >= 5.23 checkpoints `forward`, so the
-        # recompute skips the layer's own hooks but still runs its input norm on the hidden states.
+        # transformers >= 5.23 checkpoints `forward`, so recompute skips layer hooks but runs the input norm.
         m.model.layers[0].input_layernorm.register_forward_pre_hook(
             lambda mod, args: recompute_inputs.append(args[0].data_ptr()) if not rr._STATE.in_forward else None
         )
@@ -382,7 +359,7 @@ def test_recompute_identity_survives_offloaded_checkpointing(replay, offloaded_g
         return torch.stack([l.detach() for l in losses]), {n: p.grad.clone() for n, p in m.named_parameters() if p.grad is not None}
 
     if prior == "offloaded":
-        run(True)  # a finished step first: buffers are reused, the step after must still match
+        run(True)
     losses_plain, grads_plain = run(False)
     losses_gc, grads_gc = run(True)
     torch.testing.assert_close(losses_gc, losses_plain, rtol = 1e-5, atol = 1e-6)
@@ -400,11 +377,11 @@ def runner_env(monkeypatch):
     monkeypatch.setattr(vu, "_UNSLOTH_SET_V1_RUNNER", False)
     versions = {"vllm": "0.32.0"}
     monkeypatch.setattr(importlib.metadata, "version", lambda name: versions[name])
-    # The MRV2 speculation table reads the installed vLLM, not importlib.metadata: follow the mock.
+    # The MRV2 speculation table reads the installed vLLM, so mock _vllm_release too.
     monkeypatch.setattr(
         vu, "_vllm_release", lambda: tuple(int(x) for x in versions["vllm"].split(".")[:2])
     )
-    # Hermetic: an installed vLLM would override the mocked version.
+    # An installed vLLM would override the mocked version.
     monkeypatch.setitem(sys.modules, "vllm.config.vllm", None)
     monkeypatch.setattr(vu, "_vllm_disable_envs_cache", lambda: None)
     return vu, versions
@@ -412,7 +389,7 @@ def runner_env(monkeypatch):
 
 @pytest.fixture
 def installed_vllm_029(monkeypatch):
-    # vLLM 0.29 installed: vllm.config.vllm exists but has no ROCM_DEFAULT_MRV1_ARCHITECTURES.
+    # vLLM 0.29's vllm.config.vllm has no ROCM_DEFAULT_MRV1_ARCHITECTURES.
     monkeypatch.setitem(sys.modules, "vllm.config.vllm", SimpleNamespace())
 
 
@@ -430,7 +407,7 @@ def _replay_args():
 
 
 def test_v1_runner_left_by_an_earlier_replayssm_load_is_taken_back(runner_env, monkeypatch):
-    # Earlier ReplaySSM load left VLLM_USE_V2_MODEL_RUNNER=0; vLLM 0.31 refuses capture on V1.
+    # vLLM 0.31 refuses routed expert capture on the V1 runner.
     vu, _ = runner_env
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     monkeypatch.setattr(vu, "_UNSLOTH_SET_V1_RUNNER", True)
@@ -447,12 +424,12 @@ def test_user_chosen_v1_runner_turns_routing_replay_off_with_a_warning(runner_en
     args = dict(_replay_args(), async_scheduling = False)
     with pytest.warns(UserWarning, match = "Model Runner V1"):
         assert vu._routing_replay_model_runner(args) == "replay_off"
-    assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == value  # the user's choice stays
+    assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == value
     assert "enable_return_routed_experts" not in args and "async_scheduling" not in args
 
 
 @pytest.mark.parametrize("version, env, owned", [
-    ("0.30.0", "0", True),   # before 0.31 V1 captures routed experts: nothing to do
+    ("0.30.0", "0", True),   # Before 0.31, V1 captures routed experts.
     ("0.32.0", None, False),
     ("0.32.0", "1", False),
 ])
@@ -469,7 +446,6 @@ def test_runner_is_left_alone_when_there_is_no_conflict(runner_env, monkeypatch,
 
 
 def test_load_vllm_checks_the_runner_even_when_replayssm_is_off():
-    # Check sits before the ReplaySSM block, at its own level.
     import unsloth_zoo.vllm_utils as vu
     path = pathlib.Path(vu.__file__)
     tree = ast.parse(path.read_text(encoding = "utf-8-sig"))
@@ -494,7 +470,7 @@ def test_load_vllm_checks_the_runner_even_when_replayssm_is_off():
 
 
 def _runner_and_replayssm_block(vu):
-    # Compile the load_vllm statements on their own: load_vllm itself needs a GPU.
+    # load_vllm itself needs a GPU.
     path = pathlib.Path(vu.__file__)
     src = path.read_text(encoding = "utf-8-sig")
     fn = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == "load_vllm")
@@ -557,7 +533,6 @@ def test_moe_backend_pin_stays_while_routing_replay_is_on(runner_env, monkeypatc
 
 @pytest.mark.parametrize("owned_v1", [False, True])
 def test_dropped_suffix_decoding_gives_back_its_batch_limits(runner_env, monkeypatch, owned_v1):
-    # Once routing replay drops suffix decoding, the pre-speculation limits come back.
     vu, _ = runner_env
     monkeypatch.setenv("UNSLOTH_VLLM_REPLAYSSM", "0")
     if owned_v1:
@@ -584,7 +559,6 @@ def test_kept_speculation_keeps_its_batch_limits(runner_env, monkeypatch):
 
 
 def test_user_v1_runner_keeps_replayssm_when_it_turns_routing_replay_off(runner_env, monkeypatch, capsys):
-    # User V1 runner + ReplaySSM: routing replay drops, ReplaySSM stays on.
     vu, _ = runner_env
     monkeypatch.setenv("UNSLOTH_VLLM_REPLAYSSM", "1")
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
@@ -620,7 +594,6 @@ def test_unset_runner_keeps_routing_replay_on_v2(runner_env, monkeypatch, capsys
 
 
 def test_routing_replay_is_off_without_prefix_caching(runner_env, monkeypatch):
-    # load_vllm turns prefix caching off on compute capability < 7.5 and on request.
     vu, _ = runner_env
     args = dict(_replay_args(), enable_prefix_caching = False, async_scheduling = False)
     with pytest.warns(UserWarning, match = "prefix caching"):
@@ -686,9 +659,9 @@ def test_rocm_v1_default_architectures_turn_routing_replay_off(runner_env, monke
 
 
 @pytest.mark.parametrize("hip, env, arch", [
-    (True, "1", "DeepseekV32ForCausalLM"),   # the user forces V2: vLLM honours it
-    (False, None, "DeepseekV32ForCausalLM"),  # CUDA: V2 by default
-    (True, None, "Qwen3MoeForCausalLM"),     # not a ROCm V1 default architecture
+    (True, "1", "DeepseekV32ForCausalLM"),
+    (False, None, "DeepseekV32ForCausalLM"),
+    (True, None, "Qwen3MoeForCausalLM"),
 ])
 def test_rocm_v1_default_leaves_routing_replay_on_otherwise(runner_env, monkeypatch, hip, env, arch):
     vu, _ = runner_env

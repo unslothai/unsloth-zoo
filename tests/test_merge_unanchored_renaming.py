@@ -1,28 +1,13 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Maps Ling 3.0 (bailing_hybrid) LoRA keys to checkpoint keys per shard; transformers 5.20's
-unanchored .attention. rename left attention LoRAs unmerged (unslothai/unsloth issue 13948)."""
+"""transformers 5.20's unanchored .attention. rename (unslothai/unsloth issue 13948)."""
 from collections import defaultdict
 
 import pytest
 
 import unsloth_zoo.saving_utils as su
 
-# The renaming half of transformers 5.20's `bailing_hybrid` conversion mapping, in order.
 BAILING_HYBRID = {
     r"^model\.word_embeddings\.": "model.embed_tokens.",
     r"\.attention\.": ".self_attn.",
@@ -46,7 +31,7 @@ def _lora(keys):
     return out
 
 
-# Layer 2 is linear attention (KDA), layer 3 full attention (MLA, on-disk `attention.dense`).
+# Layer 2 is linear attention (KDA), layer 3 full attention (MLA).
 SHARD = [
     "model.layers.2.attention.q_proj.weight",
     "model.layers.2.attention.k_proj.weight",
@@ -91,7 +76,6 @@ def test_bailing_hybrid_lora_keys_reach_checkpoint_names(bailing_mapping, with_e
 
 
 def test_new_format_shard_is_left_alone(bailing_mapping):
-    # A checkpoint already in transformers 5 names must not be reversed onto old names.
     shard = [k.replace(".attention.", ".self_attn.").replace("self_attn.dense", "self_attn.o_proj") for k in SHARD]
     lora = _lora(LORA)
     assert _resolved(lora, shard) == {k: k for k in LORA}

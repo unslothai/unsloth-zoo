@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+
+"""Inductor may reuse the memory of a cut graph piece's results too early, so here they count as outputs."""
+
+import functools
+import os
+
+__all__ = ["patch_inductor_partition_outputs"]
+
+PARTITION_OUTPUTS_CACHE_TAG = "unsloth/inductor-partition-outputs"
+_FLAG = "_unsloth_partition_outputs"
+
+
+def _output_names(signature):
+    from torch._inductor import ir
+    names = set()
+    for node in signature.output_nodes:
+        names.add(node.get_name())
+        layout = getattr(node, "layout", None)
+        if isinstance(layout, getattr(ir, "NonOwningLayout", ())):
+            names.add(layout.view.get_name())  # a view: the buffer it reads
+    return names
+
+
+def _tag_inductor_cache():
+    # The FX graph cache key does not see this patch.
+    try:
+        import torch.compiler.config as config
+    except Exception:
+        return
+    current = getattr(config, "cache_key_tag", None)
+    if not isinstance(current, str):
+        return
+    tags = [t for t in current.split(",") if t]
+    if PARTITION_OUTPUTS_CACHE_TAG not in tags:
+        from unsloth_zoo.torch_config import set_torch_config
+        set_torch_config(config, "cache_key_tag", ",".join(tags + [PARTITION_OUTPUTS_CACHE_TAG]))
+    # Inductor compile workers read the tag from the environment at startup.
+    os.environ["TORCH_COMPILE_CACHE_KEY_TAG"] = config.cache_key_tag
+
+
+def _guard_subprocess_compiles():
+    # TORCHINDUCTOR_FX_COMPILE_MODE=subprocess workers lack this patch but take the parent's config.
+    if "subprocess" not in os.environ.get("TORCHINDUCTOR_FX_COMPILE_MODE", "").lower():
+        return
+    import torch._inductor.config as inductor_config
+    from unsloth_zoo.torch_config import set_torch_config
+    set_torch_config(inductor_config, "memory_planning", False)
+
+
+def patch_inductor_partition_outputs():
+    """False where torch does not cut graphs."""
+    try:
+        from torch._inductor.codegen import wrapper
+        from torch._inductor.codegen.memory_planning import MemoryPlanner
+    except Exception:
+        return False
+    original = getattr(MemoryPlanner, "compute_buffer_groups", None)
+    if original is None or not hasattr(wrapper, "SubgraphPythonWrapperCodegen"):
+        return False
+    if not getattr(original, _FLAG, False):
+        if "partition_signatures" not in wrapper.SubgraphPythonWrapperCodegen.__init__.__code__.co_varnames:
+            return False
+
+        @functools.wraps(original)
+        def compute_buffer_groups(self, lines):
+            name_to_group = original(self, lines)
+            signature = getattr(self.wrapper, "partition_signatures", None)
+            if signature is not None:
+                outputs = _output_names(signature)
+                for group in self.buffer_groups or ():
+                    if not outputs.isdisjoint(group.names):
+                        group.is_output = True
+            return name_to_group
+
+        setattr(compute_buffer_groups, _FLAG, True)
+        compute_buffer_groups._unsloth_original = original
+        MemoryPlanner.compute_buffer_groups = compute_buffer_groups
+        _tag_inductor_cache()
+    _guard_subprocess_compiles()
+    return True
+
+
+try:
+    patch_inductor_partition_outputs()
+except Exception as error:
+    if os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
+        from unsloth_zoo.log import logger
+        logger.warning(f"Unsloth: Could not keep the results of Inductor's graph pieces apart: {error!r}")

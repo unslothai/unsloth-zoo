@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
 import random
@@ -28,7 +29,7 @@ from unsloth_zoo.mlx.shape_guard import (
 
 
 def _requires_mlx():
-    """Skip tests reaching unsloth_zoo.mlx.utils or trainer, which import mlx.core at module scope; shape_guard does not, so the rest of the file runs without mlx."""
+    """shape_guard imports without mlx; mlx.utils and trainer need it at module scope."""
     pytest.importorskip("mlx.core")
 
 
@@ -519,7 +520,6 @@ def test_stream_grid_anchor_and_report_contract():
 
 
 def test_audio_feature_batches_are_detected_for_eager_routing():
-    """Audio feature extents follow clip duration, so they cannot be planned."""
     _requires_mlx()
     from unsloth_zoo.mlx.utils import _vlm_batch_carries_audio
 
@@ -546,7 +546,7 @@ def _audio_plan_stub():
             assert self.surveyed, "routing must survey before asking"
             return True
 
-        # Routing asks only about batches the schedule executes, so the stub must answer per visit as well as for the whole plan.
+        # Routing asks only about executed batches, so the stub answers per visit too.
         def batch_index_for_visit(self, absolute_visit):
             return 0
 
@@ -592,12 +592,12 @@ def test_carries_audio_in_answers_only_for_the_batches_named():
     from unsloth_zoo.mlx.utils import FiniteVLMBatchPlan
 
     plan = FiniteVLMBatchPlan.__new__(FiniteVLMBatchPlan)
-    plan._audio_flags = (False, False, True)     # audio only in the trailing batch
+    plan._audio_flags = (False, False, True)
     assert plan.carries_audio() is True
     assert plan.carries_audio_in([0, 1]) is False
     assert plan.carries_audio_in([0, 1, 2]) is True
     assert plan.carries_audio_in([]) is False
-    assert plan.carries_audio_in([7]) is False   # out of range, not an IndexError
+    assert plan.carries_audio_in([7]) is False
 
     plan._audio_flags = None
     with pytest.raises(RuntimeError, match="have not been surveyed"):
@@ -605,7 +605,7 @@ def test_carries_audio_in_answers_only_for_the_batches_named():
 
 
 def test_audio_routing_asks_only_about_executed_batches():
-    """A ragged epoch drops its trailing micro-batches, so audio only in that tail must not degrade the run to eager or abort strict mode."""
+    """A ragged epoch drops trailing micro-batches, so audio only there must not force eager."""
     _requires_mlx()
     from unsloth_zoo.mlx.utils import FiniteVLMBatchPlan
 
@@ -622,7 +622,7 @@ def test_audio_routing_asks_only_about_executed_batches():
         def ensure_descriptors(self):
             pass
 
-        def carries_audio(self):               # whole-plan: batch 1 has audio
+        def carries_audio(self):
             raise AssertionError("routing must not ask the whole plan")
 
         def batch_index_for_visit(self, absolute_visit):
@@ -660,7 +660,7 @@ def test_streaming_audio_is_detected_without_consuming_the_stream():
 
 
 def test_the_peeked_stream_still_closes_the_producer_behind_it():
-    """The peek hands the run a wrapper that cleanup closes; a wrapper without its own close leaves the producer and its files, workers and buffers open."""
+    """Cleanup closes the peek wrapper, which must close the producer behind it."""
     _requires_mlx()
     from unsloth_zoo.mlx.trainer import MLXTrainer
 
@@ -684,7 +684,6 @@ def test_the_peeked_stream_still_closes_the_producer_behind_it():
         trainer._close_active_batch_iterator()
         assert closed, f"the producer outlived the run ({consumed} consumed)"
 
-    # An exhausted source is still closed by the run, and a peek with no stream is still reported as nothing to close.
     closed = []
     _, stream = MLXTrainer._peek_stream_carries_audio(producer([]))
     stream.close()
@@ -693,7 +692,7 @@ def test_the_peeked_stream_still_closes_the_producer_behind_it():
 
 
 def test_a_streamed_batch_that_turns_out_to_carry_audio_leaves_the_compiled_path():
-    """The peek sees one batch, so later batches are asked directly; otherwise audio reaches the compiled step and a strict run aborts after optimizer updates."""
+    """The peek sees one batch, so later streamed batches must be checked for audio too."""
     _requires_mlx()
     import numpy as np
 
@@ -706,12 +705,12 @@ def test_a_streamed_batch_that_turns_out_to_carry_audio_leaves_the_compiled_path
 
     assert leaves(audio_batch, None) is True
     assert leaves(plain_batch, None) is False
-    # Loaders that yield (batch, extras): audio lives in the first element.
+    # Loaders may yield (batch, extras), with audio in the first element.
     assert leaves((audio_batch, {"step": 3}), None) is True
 
-    # An empty payload is how some processors report "no audio"; reading it as audio would drop every text batch on that checkpoint to eager.
+    # Some processors report "no audio" as an empty payload.
     assert leaves({"input_features": np.zeros((0, 8, 0), np.float32)}, None) is False
 
-    # A finite plan is surveyed whole and routed by carries_audio_in, so re-deciding per batch here would fight that routing.
+    # A finite plan is already routed by carries_audio_in; per-batch checks would fight it.
     plan = FiniteVLMBatchPlan.__new__(FiniteVLMBatchPlan)
     assert leaves(audio_batch, plan) is False

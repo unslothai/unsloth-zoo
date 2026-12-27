@@ -1,10 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify it
-# under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
 
 """Pins upstream symbols zoo patches, wraps or calls; drift fails, missing optional deps skip."""
 
@@ -28,7 +23,7 @@ except Exception:
 
 
 def _skip_if_transformers_5x(reason: str) -> None:
-    """Skips on transformers 5.x, where the zoo patch wraps via a relaxed **kwargs match so runtime still works; the check stays strict on 4.57.6."""
+    """On 5.x zoo's relaxed **kwargs patch may still work at runtime, so the strict check is skipped."""
     if _TX_IS_5X:
         pytest.skip(
             f"transformers {_TX_VERSION}: {reason} (zoo patch silently "
@@ -43,7 +38,7 @@ def _names_the_target(exc: ModuleNotFoundError, dotted_module: str) -> bool:
 
 
 def _import_or_skip(dotted_module: str, *names):
-    """Skip if an existing module fails on a dependency; a removed module raises as drift."""
+    """A removed target module must raise as drift; only its failing dependencies skip."""
     try:
         mod = importlib.import_module(dotted_module)
     except ModuleNotFoundError as exc:
@@ -77,7 +72,6 @@ def _assert_params_superset(
     required: Iterable[str],
     zoo_callsite: str,
 ):
-    """Asserts every name in required is a parameter of func; upstream may add params but must not drop one zoo forwards by name."""
     got = _param_names(func)
     # 5.24 `cache` is adapted by patch_function and @deprecate_kwarg, so it serves past_key_values.
     missing = [
@@ -97,7 +91,6 @@ def _assert_positional_arity_at_least(
     arity: int,
     zoo_callsite: str,
 ):
-    """Asserts func accepts at least arity non-self positionals, catching a positional dropped upstream (e.g. in super().forward(...))."""
     sig = inspect.signature(func)
     params = list(sig.parameters.values())
     if params and params[0].name in ("self", "cls"):
@@ -108,7 +101,7 @@ def _assert_positional_arity_at_least(
                       inspect.Parameter.POSITIONAL_ONLY):
             positional += 1
         elif p.kind is inspect.Parameter.VAR_POSITIONAL:
-            return  # *args -> unlimited
+            return
     if positional < arity:
         pytest.fail(
             f"DRIFT DETECTED: {zoo_callsite}: zoo calls with >= {arity} "
@@ -122,7 +115,6 @@ pytest.importorskip("transformers")
 
 
 def test_torch_checkpoint_function_first_positional_arg():
-    """Zoo replaces torch checkpoint: keep function first positional, use_reentrant as kwarg."""
     import torch.utils.checkpoint as tuc
     sig = inspect.signature(tuc.checkpoint)
     params = list(sig.parameters.keys())
@@ -153,14 +145,13 @@ def test_transformers_modeling_utils_checkpoint_symbol_present():
 
 
 def test_replace_with_bnb_linear_signature():
-    """Zoo re-installs a getsource-rewritten copy as _unsloth_replace_with_bnb_linear; pins its params."""
     pytest.importorskip("bitsandbytes")
     try:
         from transformers.integrations.bitsandbytes import (
             _replace_with_bnb_linear,
         )
     except ImportError:
-        # transformers 5.x removed this private symbol; zoo guards it at patching_utils.py:678 and falls back to should_convert_module, which must exist.
+        # 5.x removed this private symbol; patching_utils.py then falls back to should_convert_module.
         try:
             import transformers.quantizers.quantizers_utils as qu  # noqa
         except ImportError:
@@ -185,7 +176,7 @@ def test_replace_with_bnb_linear_signature():
 
 
 def test_pretrained_model_loss_function_exists():
-    """loss_utils.py:143-146 unwraps PreTrainedModel.loss_function.fget.__wrapped__; removing the property silently aborts the patch, so no fused CE."""
+    """Without the loss_function property, the loss_utils.py patch silently aborts and fused CE is lost."""
     import transformers.modeling_utils as mu
     if not hasattr(mu.PreTrainedModel, "loss_function"):
         pytest.fail(
@@ -195,7 +186,6 @@ def test_pretrained_model_loss_function_exists():
 
 
 def test_LOSS_MAPPING_ForCausalLM_signature_compatible():
-    """loss_utils.py:140 sets LOSS_MAPPING['ForCausalLM'] to UnslothForCausalLMLoss, which takes (logits, labels, vocab_size, ...) as its first three positionals."""
     from transformers.loss.loss_utils import LOSS_MAPPING
     if "ForCausalLM" not in LOSS_MAPPING:
         pytest.fail(
@@ -211,7 +201,6 @@ def test_LOSS_MAPPING_ForCausalLM_signature_compatible():
 
 
 def test_fixed_cross_entropy_signature():
-    """loss_utils.py:99 UnslothFixedCrossEntropy keyword-forwards num_items_in_batch and ignore_index; fixed_cross_entropy must keep both params."""
     from transformers.loss.loss_utils import fixed_cross_entropy
     _assert_params_superset(
         fixed_cross_entropy,
@@ -223,7 +212,6 @@ def test_fixed_cross_entropy_signature():
 
 
 def test_Trainer_get_optimizer_cls_and_kwargs_signature():
-    """training_utils.py:354 calls Trainer.get_optimizer_cls_and_kwargs(training_args) with one positional argument."""
     from transformers import Trainer
     _assert_positional_arity_at_least(
         Trainer.get_optimizer_cls_and_kwargs,
@@ -233,7 +221,6 @@ def test_Trainer_get_optimizer_cls_and_kwargs_signature():
 
 
 def test_Trainer_get_decay_parameter_names_signature():
-    """training_utils.py:355 calls Trainer.get_decay_parameter_names(None, model), passing self=None plus a model positional."""
     from transformers import Trainer
     sig = inspect.signature(Trainer.get_decay_parameter_names)
     params = list(sig.parameters.keys())
@@ -246,7 +233,6 @@ def test_Trainer_get_decay_parameter_names_signature():
 
 
 def test_Trainer_inner_training_loop_signature_preserved():
-    """compiler.py:3966-4040 replaces Trainer._inner_training_loop with _fast_inner_training_loop via inspect.getsource; pins params the rewriter assumes exist."""
     from transformers import Trainer
     _assert_params_superset(
         Trainer._inner_training_loop,
@@ -264,7 +250,6 @@ def test_Trainer_inner_training_loop_signature_preserved():
 
 
 def test_set_seed_signature():
-    """training_utils.py:20 -- first positional must be ``seed``."""
     from transformers import set_seed
     sig = inspect.signature(set_seed)
     params = list(sig.parameters.keys())
@@ -276,7 +261,6 @@ def test_set_seed_signature():
 
 
 def test_get_scheduler_signature():
-    """training_utils.py:377 calls transformers_get_scheduler with name, optimizer, num_warmup_steps and num_training_steps as keywords."""
     from transformers import get_scheduler
     _assert_params_superset(
         get_scheduler,
@@ -287,7 +271,6 @@ def test_get_scheduler_signature():
 
 
 def test_seed_worker_imported_as_trainer_utils_seed_worker():
-    """training_utils.py:23 imports seed_worker from transformers.trainer_utils with no fallback."""
     try:
         from transformers.trainer_utils import seed_worker  # noqa: F401
     except ImportError as exc:
@@ -298,7 +281,6 @@ def test_seed_worker_imported_as_trainer_utils_seed_worker():
 
 
 def test_DataCollatorForLanguageModeling_signature():
-    """training_utils.py:346 and dataset_utils.py:686 construct DataCollatorForLanguageModeling(tokenizer=..., mlm=False, pad_to_multiple_of=4)."""
     from transformers import DataCollatorForLanguageModeling
     _assert_params_superset(
         DataCollatorForLanguageModeling.__init__,
@@ -309,7 +291,6 @@ def test_DataCollatorForLanguageModeling_signature():
 
 
 def test_DataCollatorForSeq2Seq_signature():
-    """dataset_utils.py:464 / 678 -- ``DataCollatorForSeq2Seq(tokenizer=...)``."""
     from transformers import DataCollatorForSeq2Seq
     _assert_params_superset(
         DataCollatorForSeq2Seq.__init__,
@@ -320,7 +301,7 @@ def test_DataCollatorForSeq2Seq_signature():
 
 
 def test_TrainingArguments_to_dict_signature():
-    """temporary_patches/misc.py:1334-1343 wraps TrainingArguments.to_dict with _patched_to_dict(self) and does not forward args, so upstream must stay self-only."""
+    """The to_dict wrapper in temporary_patches/misc.py forwards no args, so upstream must stay self-only."""
     from transformers import TrainingArguments
     sig = inspect.signature(TrainingArguments.to_dict)
     params = list(sig.parameters.keys())
@@ -334,7 +315,6 @@ def test_TrainingArguments_to_dict_signature():
 
 
 def test_TrainingArguments_get_warmup_steps_signature():
-    """training_utils.py:380 -- ``training_args.get_warmup_steps(max_steps)``."""
     from transformers import TrainingArguments
     _assert_positional_arity_at_least(
         TrainingArguments.get_warmup_steps,
@@ -345,7 +325,6 @@ def test_TrainingArguments_get_warmup_steps_signature():
 
 
 def test_PretrainedConfig_to_dict_signature():
-    """patching_utils.py:256-259 wraps PretrainedConfig.to_dict with *args/**kwargs; to_dict and to_diff_dict must remain methods."""
     try:
         from transformers.configuration_utils import PreTrainedConfig as Cfg
     except ImportError:
@@ -364,7 +343,6 @@ def test_PretrainedConfig_to_dict_signature():
 
 
 def test_PushToHubMixin_push_to_hub_signature():
-    """saving_utils.py:76 uses PushToHubMixin as a mixin base; pins the push_to_hub kwargs zoo expects (repo_id, commit_message, token, private, revision)."""
     from transformers.modeling_utils import PushToHubMixin
     _assert_params_superset(
         PushToHubMixin.push_to_hub,
@@ -375,7 +353,6 @@ def test_PushToHubMixin_push_to_hub_signature():
 
 
 def test_accelerate_init_empty_weights_signature():
-    """empty_model.py:252 and 329 call init_empty_weights(include_buffers=False); pins that kwarg name."""
     pytest.importorskip("accelerate")
     from accelerate import init_empty_weights
     _assert_params_superset(
@@ -387,7 +364,6 @@ def test_accelerate_init_empty_weights_signature():
 
 
 def test_masking_utils_create_causal_mask_signature():
-    """gpt_oss.py:2178-2182 wraps transformers.masking_utils.create_causal_mask with *args/**kwargs, so only the symbol itself must exist."""
     try:
         from transformers.masking_utils import create_causal_mask  # noqa
     except ImportError as exc:
@@ -398,7 +374,6 @@ def test_masking_utils_create_causal_mask_signature():
 
 
 def test_masking_utils_create_sliding_window_causal_mask_signature():
-    """gpt_oss.py:2179 + ministral.py also depend on this being importable."""
     try:
         from transformers.masking_utils import (
             create_sliding_window_causal_mask,  # noqa
@@ -412,7 +387,6 @@ def test_masking_utils_create_sliding_window_causal_mask_signature():
 
 
 def test_masking_utils_create_masks_for_generate_signature():
-    """gpt_oss.py:2184-2185 wraps transformers.masking_utils.create_masks_for_generate and its re-export in transformers.generation.utils."""
     try:
         from transformers.masking_utils import create_masks_for_generate
     except ImportError as exc:
@@ -432,7 +406,6 @@ def test_masking_utils_create_masks_for_generate_signature():
 
 
 def test_gemma3_apply_rotary_pos_emb_signature():
-    """gemma.py:399 calls apply_rotary_pos_emb(query_states, key_states, cos, sin) with 4 positionals."""
     from transformers.models.gemma3.modeling_gemma3 import apply_rotary_pos_emb
     _assert_positional_arity_at_least(
         apply_rotary_pos_emb,
@@ -442,7 +415,6 @@ def test_gemma3_apply_rotary_pos_emb_signature():
 
 
 def test_gemma3_eager_attention_forward_signature():
-    """gemma.py:399 and ministral.py:38: the relaxed-mode patch passes module, query, key, value, attention_mask, dropout and scaling."""
     from transformers.models.gemma3.modeling_gemma3 import eager_attention_forward
     _assert_params_superset(
         eager_attention_forward,
@@ -452,7 +424,6 @@ def test_gemma3_eager_attention_forward_signature():
 
 
 def test_gemma3_ALL_ATTENTION_FUNCTIONS_present():
-    """Zoo subscripts ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation] (gemma.py, ministral.py)."""
     from transformers.models.gemma3.modeling_gemma3 import ALL_ATTENTION_FUNCTIONS  # noqa
     if not hasattr(ALL_ATTENTION_FUNCTIONS, "__getitem__"):
         pytest.fail(
@@ -463,7 +434,6 @@ def test_gemma3_ALL_ATTENTION_FUNCTIONS_present():
 
 
 def test_Gemma3Processor_call_signature():
-    """gemma.py:224 patches Gemma3Processor.__call__(self, images, text, videos, audio, **kwargs) with match_level='relaxed'."""
     from transformers.models.gemma3.processing_gemma3 import Gemma3Processor
     _assert_params_superset(
         Gemma3Processor.__call__,
@@ -473,7 +443,6 @@ def test_Gemma3Processor_call_signature():
 
 
 def test_Gemma3RMSNorm_forward_signature():
-    """gemma.py:361 / 628 patch Gemma3RMSNorm.forward(self, hidden_states) with fullgraph=True."""
     from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
     sig = inspect.signature(Gemma3RMSNorm.forward)
     params = [p.name for p in sig.parameters.values() if p.name != "self"]
@@ -486,7 +455,6 @@ def test_Gemma3RMSNorm_forward_signature():
 
 
 def test_Gemma3MLP_forward_signature():
-    """gemma.py:389 patches Gemma3MLP.forward with a single-tensor forward."""
     from transformers.models.gemma3.modeling_gemma3 import Gemma3MLP
     sig = inspect.signature(Gemma3MLP.forward)
     params = [p.name for p in sig.parameters.values() if p.name != "self"]
@@ -499,7 +467,6 @@ def test_Gemma3MLP_forward_signature():
 
 
 def test_Gemma3TextScaledWordEmbedding_forward_signature():
-    """gemma.py:331 patches Gemma3TextScaledWordEmbedding.forward(self, input_ids)."""
     from transformers.models.gemma3.modeling_gemma3 import (
         Gemma3TextScaledWordEmbedding,
     )
@@ -514,7 +481,6 @@ def test_Gemma3TextScaledWordEmbedding_forward_signature():
 
 
 def test_Gemma3Attention_forward_signature():
-    """gemma.py:607 and 849 patch Gemma3Attention.forward via patch_function_past_key_values with match_level='relaxed'."""
     from transformers.models.gemma3.modeling_gemma3 import Gemma3Attention
     _assert_params_superset(
         Gemma3Attention.forward,
@@ -525,7 +491,6 @@ def test_Gemma3Attention_forward_signature():
 
 
 def test_Gemma3nMultimodalEmbedder_forward_signature():
-    """gemma3n.py:88 patches Gemma3nMultimodalEmbedder.forward(self, input_ids, inputs_embeds)."""
     Gemma3nMultimodalEmbedder = _import_or_skip(
         "transformers.models.gemma3n.modeling_gemma3n", "Gemma3nMultimodalEmbedder",
     )
@@ -537,7 +502,6 @@ def test_Gemma3nMultimodalEmbedder_forward_signature():
 
 
 def test_Gemma3nTextAltUp_predict_signature():
-    """gemma3n.py:122 patches Gemma3nTextAltUp.predict(self, hidden_states)."""
     Gemma3nTextAltUp = _import_or_skip(
         "transformers.models.gemma3n.modeling_gemma3n", "Gemma3nTextAltUp",
     )
@@ -552,7 +516,6 @@ def test_Gemma3nTextAltUp_predict_signature():
 
 
 def test_Gemma3nTextAltUp_correct_signature():
-    """gemma3n.py:146 patches Gemma3nTextAltUp.correct(self, predictions, activated)."""
     Gemma3nTextAltUp = _import_or_skip(
         "transformers.models.gemma3n.modeling_gemma3n", "Gemma3nTextAltUp",
     )
@@ -564,7 +527,6 @@ def test_Gemma3nTextAltUp_correct_signature():
 
 
 def test_Gemma3nModel_get_placeholder_mask_signature():
-    """gemma3n.py:201 patches Gemma3nModel.get_placeholder_mask with match_level='relaxed'."""
     Gemma3nModel = _import_or_skip(
         "transformers.models.gemma3n.modeling_gemma3n", "Gemma3nModel",
     )
@@ -577,8 +539,7 @@ def test_Gemma3nModel_get_placeholder_mask_signature():
 
 
 def test_MinistralAttention_forward_signature():
-    """ministral.py:99 relaxed-wraps MinistralAttention.forward; probes its stashed original for
-    hidden_states, position_embeddings, attention_mask; else probe skipped; kwargs still work."""
+    """The probe reads the stashed original forward, since ministral.py wraps it with **kwargs."""
     try:
         from transformers.models.ministral.modeling_ministral import (
             MinistralAttention,
@@ -604,7 +565,6 @@ def test_MinistralAttention_forward_signature():
 
 
 def test_MinistralModel_forward_signature():
-    """ministral.py:179 patches forward; zoo passes 7 args by name; 5.x skips (cache_position)."""
     _skip_if_transformers_5x(
         "MinistralModel.forward moved cache_position into "
         "**kwargs: Unpack[TransformersKwargs]"
@@ -631,7 +591,6 @@ def test_MinistralModel_forward_signature():
 
 
 def test_ministral_apply_rotary_pos_emb_signature():
-    """ministral.py:37 calls apply_rotary_pos_emb(query_states, key_states, cos, sin) with 4 positionals."""
     try:
         from transformers.models.ministral.modeling_ministral import (
             apply_rotary_pos_emb,
@@ -647,7 +606,6 @@ def test_ministral_apply_rotary_pos_emb_signature():
 
 
 def test_GptOssExperts_class_present_and_init_takes_config():
-    """gpt_oss.py:1060, 1070, 1849 and 1858 monkey-patch GptOssExperts; zoo's override defines __init__(self, config)."""
     try:
         from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
     except ImportError:
@@ -660,7 +618,6 @@ def test_GptOssExperts_class_present_and_init_takes_config():
 
 
 def test_GptOssExperts_forward_signature():
-    """gpt_oss.py:1845 and 1852 replace GptOssExperts.forward(self, hidden_states, router_indices=None, routing_weights=None)."""
     try:
         from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
     except ImportError:
@@ -673,7 +630,6 @@ def test_GptOssExperts_forward_signature():
 
 
 def test_GptOssTopKRouter_present():
-    """gpt_oss.py:1062/1077 monkey-patches ``GptOssTopKRouter``."""
     try:
         from transformers.models.gpt_oss.modeling_gpt_oss import (
             GptOssTopKRouter,
@@ -688,7 +644,6 @@ def test_GptOssTopKRouter_present():
 
 
 def test_GptOssAttention_forward_signature():
-    """gpt_oss.py patches GptOssAttention.forward(self, hidden_states, position_embeddings, attention_mask, ...)."""
     try:
         from transformers.models.gpt_oss.modeling_gpt_oss import (
             GptOssAttention,
@@ -703,7 +658,6 @@ def test_GptOssAttention_forward_signature():
 
 
 def test_GptOssModel_forward_signature():
-    """gpt_oss.py:2481 patches GptOssModel.forward, match_level='relaxed'."""
     try:
         from transformers.models.gpt_oss.modeling_gpt_oss import GptOssModel
     except ImportError:
@@ -722,7 +676,6 @@ def test_GptOssModel_forward_signature():
 
 
 def test_GptOssPreTrainedModel_init_weights_signature():
-    """gpt_oss.py:2853 patches ``GptOssPreTrainedModel._init_weights``."""
     try:
         from transformers.models.gpt_oss.modeling_gpt_oss import (
             GptOssPreTrainedModel,
@@ -738,7 +691,6 @@ def test_GptOssPreTrainedModel_init_weights_signature():
 
 
 def test_mxfp4_swizzle_mxfp4_signature():
-    """gpt_oss.py:190 patches transformers.integrations.mxfp4.swizzle_mxfp4 with match_level='relaxed'."""
     try:
         from transformers.integrations.mxfp4 import swizzle_mxfp4
     except (ImportError, AttributeError):
@@ -751,7 +703,6 @@ def test_mxfp4_swizzle_mxfp4_signature():
 
 
 def test_mxfp4_load_and_swizzle_mxfp4_signature():
-    """gpt_oss.py:540 patches load_and_swizzle_mxfp4 with match_level='relaxed'."""
     try:
         from transformers.integrations.mxfp4 import load_and_swizzle_mxfp4
     except (ImportError, AttributeError):
@@ -764,7 +715,6 @@ def test_mxfp4_load_and_swizzle_mxfp4_signature():
 
 
 def test_mxfp4_replace_with_mxfp4_linear_signature():
-    """gpt_oss.py:569 patches ``replace_with_mxfp4_linear``."""
     try:
         from transformers.integrations.mxfp4 import replace_with_mxfp4_linear
     except (ImportError, AttributeError):
@@ -777,7 +727,6 @@ def test_mxfp4_replace_with_mxfp4_linear_signature():
 
 
 def test_mxfp4_mlp_forward_signature():
-    """gpt_oss.py:454 patches ``mlp_forward`` -- (self, hidden_states)."""
     try:
         from transformers.integrations.mxfp4 import mlp_forward
     except (ImportError, AttributeError):
@@ -791,7 +740,6 @@ def test_mxfp4_mlp_forward_signature():
 
 
 def test_AutoHfQuantizer_merge_quantization_configs_signature():
-    """misc.py:153 patches AutoHfQuantizer.merge_quantization_configs(quantization_config, quantization_config_from_args)."""
     from transformers.quantizers.auto import AutoHfQuantizer
     _assert_params_superset(
         AutoHfQuantizer.merge_quantization_configs,
@@ -802,7 +750,6 @@ def test_AutoHfQuantizer_merge_quantization_configs_signature():
 
 
 def test_GraniteMoeHybridMambaLayer_cuda_kernels_forward_signature():
-    """Skipped on 5.x, where cache_position moved into **kwargs; misc.py:1061 patch target."""
     _skip_if_transformers_5x(
         "GraniteMoeHybridMambaLayer.cuda_kernels_forward moved cache_position "
         "into **kwargs: Unpack[TransformersKwargs]"
@@ -821,7 +768,6 @@ def test_GraniteMoeHybridMambaLayer_cuda_kernels_forward_signature():
 
 
 def test_CsmForConditionalGeneration_merge_input_ids_signature():
-    """misc.py:770 patches CsmForConditionalGeneration._merge_input_ids_with_input_values(self, input_ids, input_values, input_values_cutoffs, labels)."""
     try:
         from transformers.models.csm.modeling_csm import (
             CsmForConditionalGeneration,
@@ -838,7 +784,7 @@ def test_CsmForConditionalGeneration_merge_input_ids_signature():
 
 
 def test_MllamaVisionEncoderLayer_forward_signature():
-    """misc.py:1146-1172 uses MllamaVisionEncoderLayer.forward(self, hidden_state, attention_mask=None); upstream's name is hidden_state, not hidden_states."""
+    """Upstream's parameter is named hidden_state, not hidden_states."""
     try:
         from transformers.models.mllama.modeling_mllama import (
             MllamaVisionEncoderLayer,
@@ -857,7 +803,6 @@ def test_MllamaVisionEncoderLayer_forward_signature():
 
 
 def test_SiglipEncoderLayer_forward_signature():
-    """misc.py:1187-1228 patch reads output_attentions; keep it in SiglipEncoderLayer.forward."""
     from transformers.models.siglip.modeling_siglip import SiglipEncoderLayer
     _assert_params_superset(
         SiglipEncoderLayer.forward,
@@ -868,7 +813,6 @@ def test_SiglipEncoderLayer_forward_signature():
 
 
 def test_Qwen3MoeSparseMoeBlock_forward_signature():
-    """qwen3_moe.py patches Qwen3MoeSparseMoeBlock.forward(self, hidden_states)."""
     try:
         from transformers.models.qwen3_moe.modeling_qwen3_moe import (
             Qwen3MoeSparseMoeBlock,
@@ -883,7 +827,6 @@ def test_Qwen3MoeSparseMoeBlock_forward_signature():
 
 
 def test_Qwen3VLMoeTextSparseMoeBlock_forward_signature():
-    """qwen3_vl_moe.py:362-383 patches Qwen3VLMoeTextSparseMoeBlock.forward(self, hidden_states)."""
     try:
         from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import (
             Qwen3VLMoeTextSparseMoeBlock,
@@ -898,7 +841,7 @@ def test_Qwen3VLMoeTextSparseMoeBlock_forward_signature():
 
 
 def test_Qwen3VLMoeTextExperts_forward_signature():
-    """qwen3_vl_moe.py:376 patches Qwen3VLMoeTextExperts.forward; zoo's replacement renames params, so only positional arity (3 after self) is pinned."""
+    """zoo's replacement renames params, so only positional arity is pinned."""
     try:
         from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import (
             Qwen3VLMoeTextExperts,
@@ -914,7 +857,6 @@ def test_Qwen3VLMoeTextExperts_forward_signature():
 
 
 def test_Qwen3VLMoeTextExperts_init_signature():
-    """qwen3_vl_moe.py:242 patches Qwen3VLMoeTextExperts.__init__(self, config)."""
     try:
         from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import (
             Qwen3VLMoeTextExperts,
@@ -929,7 +871,6 @@ def test_Qwen3VLMoeTextExperts_init_signature():
 
 
 def test_Qwen3NextSparseMoeBlock_forward_signature():
-    """qwen3_next_moe.py:67 patches ``Qwen3NextSparseMoeBlock.forward``."""
     try:
         from transformers.models.qwen3_next.modeling_qwen3_next import (
             Qwen3NextSparseMoeBlock,
@@ -945,7 +886,6 @@ def test_Qwen3NextSparseMoeBlock_forward_signature():
 
 
 def test_DeepseekV3MoE_forward_signature():
-    """deepseek_v3_moe.py:125 patches DeepseekV3MoE.forward(self, hidden_states)."""
     try:
         from transformers.models.deepseek_v3.modeling_deepseek_v3 import (
             DeepseekV3MoE,
@@ -960,7 +900,6 @@ def test_DeepseekV3MoE_forward_signature():
 
 
 def test_DeepseekV3ForCausalLM_forward_signature():
-    """deepseek_v3_moe.py:213 patch; zoo forwards 7 kwargs (input_ids..use_cache) by name."""
     try:
         from transformers.models.deepseek_v3.modeling_deepseek_v3 import (
             DeepseekV3ForCausalLM,
@@ -986,7 +925,6 @@ def test_DeepseekV3ForCausalLM_forward_signature():
 
 
 def test_peft_dispatch_bnb_4bit_signature():
-    """misc.py:1297 wraps dispatch_bnb_4bit; upstream must keep two positionals and **kwargs."""
     pytest.importorskip("peft")
     try:
         import peft.tuners.lora.bnb as peft_bnb
@@ -1004,7 +942,6 @@ def test_peft_dispatch_bnb_4bit_signature():
 
 
 def test_peft_Linear4bit_importable():
-    """patching_utils.py:313 imports peft.tuners.lora Linear4bit as Peft_Linear4bit for isinstance checks."""
     pytest.importorskip("peft")
     try:
         from peft.tuners.lora import Linear4bit  # noqa
@@ -1016,7 +953,6 @@ def test_peft_Linear4bit_importable():
 
 
 def test_peft_get_peft_model_signature():
-    """peft.get_peft_model is the primary attach point after get_peft_regex in peft_utils.py; it must accept model and peft_config as positionals."""
     pytest.importorskip("peft")
     from peft import get_peft_model
     _assert_positional_arity_at_least(
@@ -1028,7 +964,6 @@ def test_peft_get_peft_model_signature():
 
 
 def test_DynamicCache_importable():
-    """gemma4.py:308 and 460 import DynamicCache and StaticCache from transformers.cache_utils; zoo instantiates them with zero args."""
     from transformers.cache_utils import DynamicCache, StaticCache  # noqa
     if not callable(DynamicCache):
         pytest.fail("DRIFT DETECTED: DynamicCache is no longer callable.")
@@ -1038,7 +973,6 @@ def test_DynamicCache_importable():
 
 
 def test_bnb_Linear4bit_forward_signature():
-    """bitsandbytes.py:108 patches bitsandbytes.nn.modules.Linear4bit.forward(self, x)."""
     bitsandbytes = pytest.importorskip("bitsandbytes")
     Linear4bit = getattr(bitsandbytes.nn.modules, "Linear4bit", None)
     if Linear4bit is None:

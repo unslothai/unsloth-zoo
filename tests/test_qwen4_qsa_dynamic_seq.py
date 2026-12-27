@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
 
@@ -36,7 +23,6 @@ def _select_topk_indices(scores, budget):
 def _inputs(seq, generator):
     q = torch.randn(1, seq, 2, HEAD_DIM, generator = generator)
     k = torch.randn(1, -(-seq // GROUP), HEAD_DIM, generator = generator)
-    # Two packed documents: cumulative counts jump at the second one's start.
     split = seq // 3
     counts = torch.cat([torch.arange(split + 1), torch.arange(split + 2, seq + 2)])[None]
     return q, k, counts
