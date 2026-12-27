@@ -50,7 +50,7 @@ if triton is not None:
         GROUP_M: tl.constexpr, EVEN_K: tl.constexpr,  # L2 row-tile group (0: 2D grid) / K % BLOCK_K == 0
         HAS_A2: tl.constexpr, BLOCK_K2: tl.constexpr,  # LoRA segment: C += a2_scale * A2 @ B2[e] / its K tile (K2 <= BLOCK_K2)
         SW_FP8: tl.constexpr = False,  # integer e4m3 decode: sm80 / sm86 have no fp8 convert
-        HAS_ADD: tl.constexpr = False,  # add ADDEND [M, N] into fp32 acc before rounding
+        HAS_ADD: tl.constexpr = False,
     ):
         # C[m, n] = sum_k A[m, k] * bf16(fp32(W[e, k, n]) * S[e, k // BSK, n // BSN]) for the rows m of expert e. W and
         # S are logical (E, K, N) views of the stored stacks (any strides), so forward and dX are the same kernel.
@@ -216,7 +216,6 @@ def _row_scales_to_input(x, w, s, counts, transpose_b, block):
 
 
 def _launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, lora_w = None, scale = 1.0, addend = None):
-    """out = x @ W[e]^T (transpose_b) or x @ W[e], plus scale * lora_in @ lora_w[e] or addend; rows sorted by expert."""
     E = w.shape[0]
     M = x.shape[0]
     N, K, sw, ss = _logical(w, s, transpose_b)
@@ -427,7 +426,7 @@ _ADD_OP = _register_add_op()
 
 
 class _Fp8BlockGroupedMM(torch.autograd.Function):
-    """Eager twin of the custom op (skips its dispatch cost); backward is dX (+ d_addend), the experts are frozen."""
+    """Eager twin of the custom op (skips its dispatch cost); backward is dX and d_addend, experts frozen."""
 
     @staticmethod
     def forward(ctx, x, w, s, counts, transpose_b, block, addend):
@@ -622,7 +621,7 @@ def _fold_lora(inputs, lora, traces = False):
 
 
 def fp8_block_base_and_lora(inputs, param, counts, offsets, transpose_b, lora, keep_slot = None, proj = None):
-    """(output, LoRA still to add): the LoRA is folded into the kernel when it can be, else joined before rounding."""
+    """(output, LoRA still to add): folded into the kernel or joined before rounding when possible."""
     prepared = _fold_lora(inputs, lora, traces = getattr(param, "_unsloth_fold_in_trace", False))
     if prepared is None:
         if lora is not None and not _keeps_base(keep_slot, inputs, _out_cols(param, transpose_b)):
@@ -650,7 +649,7 @@ def fp8_keep_fold_enabled() -> bool:
 
 
 def _keeps_base(keep_slot, inputs, cols) -> bool:
-    """The checkpoint keeps the product without the LoRA for its replay: that saves a product, so the LoRA stays beside it."""
+    """True if the checkpoint keeps the LoRA-free product for its replay, so the LoRA stays beside it."""
     if keep_slot is None or torch.compiler.is_compiling() or getattr(keep_slot.frame, "grad_forward", False):
         return False
     from unsloth_zoo.temporary_patches.moe_gc_keep_base import keep_base_budget_bytes
