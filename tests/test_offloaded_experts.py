@@ -2,6 +2,8 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """CPU tests of lift_experts; host tensors emulate the card."""
 
+import copy
+import inspect
 import sys
 import types
 from unittest.mock import patch
@@ -11,6 +13,7 @@ import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from unsloth_zoo import block_swap as mod, offloaded_experts as oe
+from unsloth_zoo.temporary_patches.moe_grouped_modulelist import FILL_EXPERTS
 
 _CARD = torch.device("cuda:0")
 _EXPERTS, _HIDDEN, _FFN = 12, 8, 16
@@ -45,14 +48,58 @@ class Experts(torch.nn.Module):
         return out
 
 
-class Layer(torch.nn.Module):
+class _Loop(torch.nn.Module):
+    def __init__(self, weight):
+        super().__init__()
+        self.base_layer = torch.nn.Linear(*weight.shape[::-1], bias = False).requires_grad_(False)
+        self.base_layer.weight = torch.nn.Parameter(weight.clone(), requires_grad = False)
+        self.base_layer.weight.quant_state = types.SimpleNamespace()
+
+    def forward(self, x):
+        return self.base_layer.weight.float() @ x
+
+
+class ListedExperts(torch.nn.Module):
     def __init__(self, seed):
+        super().__init__()
+        whole = Experts(seed)
+        self.num_experts = _EXPERTS
+        self.gate_up_projs = torch.nn.ModuleList(map(_Loop, whole.up))
+        self.down_projs = torch.nn.ModuleList(map(_Loop, whole.down))
+
+    def forward(self, hidden_states, router_indices, routing_weights):
+        out = torch.zeros_like(hidden_states)
+        for t in range(len(hidden_states)):
+            for e, w in zip(router_indices[t].tolist(), routing_weights[t]):
+                out[t] += w * self.down_projs[e](self.gate_up_projs[e](hidden_states[t]).tanh())
+        return out
+
+
+class BlockExperts(ListedExperts):
+    def __init__(self, seed):
+        super().__init__(seed)
+        self.experts = torch.nn.ModuleList(torch.nn.ModuleDict({"up": u, "down": d})
+                                           for u, d in zip(self.gate_up_projs, self.down_projs))
+        for x in self.experts:
+            x.up, x.down = x["up"], x["down"]
+        del self.gate_up_projs, self.down_projs
+        self._unsloth_moe_spec = ("up", "down")
+
+    def forward(self, x, ids, weights):
+        if FILL_EXPERTS in self.__dict__:
+            self.__dict__[FILL_EXPERTS](ids)
+        self.__dict__.update(gate_up_projs = [e.up for e in self.experts], down_projs = [e.down for e in self.experts])
+        return super().forward(x, ids, weights)
+
+
+class Layer(torch.nn.Module):
+    def __init__(self, seed, experts = Experts):
         super().__init__()
         self.norm = torch.nn.Parameter(torch.full((_HIDDEN,), 1.0 + seed), requires_grad = False)
         self.gate = torch.nn.Linear(_HIDDEN, _EXPERTS, bias = False).requires_grad_(False)
         with torch.no_grad():
             self.gate.weight.copy_(torch.randn(_EXPERTS, _HIDDEN, generator = torch.Generator().manual_seed(100 + seed)))
-        self.experts = Experts(seed)
+        self.experts = experts(seed)
 
     def forward(self, x):
         w, i = torch.topk(self.gate(x).softmax(-1), 2, dim = -1)
@@ -110,7 +157,7 @@ def _room(sw, slots):
     stacks = [oe.expert_stacks(b) for b in sw.blocks]
     nbytes = lambda b, k: oe._spec(b, k)[2]
     taken = [[k for ks in s.values() for k in ks] for s in stacks]
-    rest = sum(nbytes(b, k) + 512 for b, t in zip(sw.blocks, taken) for k in range(len(b.params)) if k not in t)
+    rest = sum(nbytes(b, k) + 512 for b, s in zip(sw.blocks, stacks) for k in range(len(b.params)) if k not in oe._weights_of(s))
     whole = max(sum(-(-nbytes(b, k) // 256) * 256 for k in t) for b, t in zip(sw.blocks, taken))
     return rest + 2 * whole + slots * sum(nbytes(b, k) for b, t in zip(sw.blocks, taken) for k in t) // _EXPERTS
 
@@ -125,8 +172,9 @@ def _room_one(sw, slots):
 @pytest.mark.parametrize("pinned", [False, True])
 @pytest.mark.parametrize("slots", [0, 1, 3, _EXPERTS])
 @pytest.mark.parametrize("prompt", [4, 40])
-def test_routed_experts_give_the_results_of_whole_layers(card, prompt, slots, pinned):
-    layers = [Layer(s) for s in range(3)]
+@pytest.mark.parametrize("experts", [Experts, ListedExperts, BlockExperts])
+def test_routed_experts_give_the_results_of_whole_layers(card, experts, prompt, slots, pinned):
+    layers = [Layer(s, experts) for s in range(3)]
     # 40 tokens take whole stacks, 4 the routed experts.
     xs = [torch.randn(4 if s % 4 else prompt, _HIDDEN, generator = torch.Generator().manual_seed(s)) for s in range(8)]
     with torch.no_grad():
@@ -160,7 +208,7 @@ def test_routed_experts_give_the_results_of_whole_layers(card, prompt, slots, pi
         for x, y in zip(xs, want):
             assert torch.equal(_run(sw, layers, x), y)
         assert sw.unlift() == 3 and sw._experts is None
-        assert not any(l.experts._forward_pre_hooks for l in layers)
+        assert not any(l.experts._forward_pre_hooks or FILL_EXPERTS in l.experts.__dict__ for l in layers)
         assert not any(hasattr(p, "_unsloth_routed_rows_only") for l in layers for p in l.parameters())
         assert all(p.numel() == 0 for b in sw.blocks for p in b.params)
 
@@ -221,6 +269,132 @@ def test_a_decode_loop_of_its_own_gets_whole_layers(card):
         sw.enter(0)
     assert sw._experts is None and fetched == sw.blocks
     assert sw.lift_experts({_CARD: 1 << 30}) == 0
+
+
+def test_unquantized_gpt_oss_experts_keep_whole_layers(card):
+    layers = [Layer(0, ListedExperts)]
+    del layers[0].experts.down_projs[3].base_layer.weight.quant_state
+    sw = _swap(layers)
+    assert oe.expert_stacks(sw.blocks[0]) == {} and sw.lift_experts({_CARD: 1 << 30}) == 0
+
+
+def test_a_decode_loop_that_runs_the_experts_module_keeps_the_cache(card):
+    layers = [Layer(s, ListedExperts) for s in range(4)]
+    x = torch.randn(2, _HIDDEN, generator = torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        want = x
+        for layer in layers:
+            want = layer(want)
+        sw = _swap(layers[:3])
+        assert sw.lift_experts({_CARD: _room(sw, 3)}) == 3
+        for _ in range(3):
+            got = x
+            for i, layer in enumerate(layers):
+                sw.enter(i, got)
+                got = layer(got)
+                sw.leave(i)
+            assert torch.equal(got, want) and sw._experts is not None
+        assert sw._experts.report()["hits"] > 0
+        sw.enter(0, x)
+        with pytest.raises(RuntimeError, match = "without asking"):
+            sw.leave(0)
+
+
+def _after_a_generate(monkeypatch, layers, x):
+    """`layers` as a generate leaves them, their weights routed rows only; then they stream from their host copies."""
+    for name in ("record", "query"):
+        monkeypatch.setattr(_Event, name, lambda *a: False, raising = False)
+    sw = _swap(layers)
+    monkeypatch.setattr(mod, "_LIVE_SWAPS", {sw})
+    assert sw.lift_experts({_CARD: _room(sw, 3)}) == len(layers)
+    sw._refill_pool, sw._input_hooked = sw._new_pools, {}
+    for _ in range(3):
+        _run(sw, layers, x)
+    assert sw._experts.report()["hits"] > 0
+    return sw
+
+
+@pytest.mark.parametrize("experts", [Experts, ListedExperts, BlockExperts])
+def test_saving_after_a_generate_reads_whole_layers(card, monkeypatch, experts):
+    layers = [Layer(s, experts) for s in range(3)]
+    want = [{n: p.detach().clone() for n, p in layer.named_parameters()} for layer in layers]
+    with torch.no_grad():
+        _after_a_generate(monkeypatch, layers, torch.randn(2, _HIDDEN, generator = torch.Generator().manual_seed(1)))
+        for layer, weights in zip(layers, want):
+            with mod.swapped_weights_resident(layer):
+                assert not [n for n, p in layer.named_parameters() if not torch.equal(p, weights[n])]
+
+
+@pytest.mark.parametrize("experts", [Experts, ListedExperts, BlockExperts])
+def test_weights_loaded_after_a_generate_replace_cached_experts(card, monkeypatch, experts):
+    layers, other = [Layer(s, experts) for s in range(3)], Layer(9, experts)
+    x = torch.randn(2, _HIDDEN, generator = torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        other.gate.weight.copy_(layers[0].gate.weight)
+        want = other(x)
+        sw = _after_a_generate(monkeypatch, layers, x)
+        state = {k: v.clone() for k, v in other.state_dict().items()}
+        for name, m in layers[0].named_modules():
+            sw._load_state_dict(0)(m, state, name + "." if name else "", {}, True, [], [], [])
+        for _ in range(2):
+            sw._enter(0, (x,), {})
+            assert torch.equal(sw._leave(0, layers[0], layers[0](x)), want)
+
+
+@pytest.mark.parametrize("experts", [Experts, ListedExperts, BlockExperts])
+def test_a_layer_can_be_copied_after_a_generate(card, monkeypatch, experts):
+    layers = [Layer(0, experts)]
+    with torch.no_grad():
+        _after_a_generate(monkeypatch, layers, torch.randn(2, _HIDDEN))
+        assert copy.deepcopy(layers[0]).state_dict().keys() == layers[0].state_dict().keys()
+
+
+def test_a_compiled_grouped_forward_starts_to_ask_for_experts():
+    from unsloth_zoo.temporary_patches import moe_grouped_modulelist as grouped
+    source = inspect.getsource(grouped.grouped_moe_forward)
+    lines = source[source.index("    fill = getattr"):source.index("    rw = rw.to(dtype)")]
+    scope = {"FILL_EXPERTS": FILL_EXPERTS}
+    exec("def forward(self, sel):\n" + lines + "    return sel + 1", scope)
+    block, filled = torch.nn.Module(), []
+    block.forward = types.MethodType(scope["forward"], block)
+    compiled = torch.compile(block, backend = "eager")
+    compiled(torch.ones(2))
+    block.__dict__[FILL_EXPERTS] = lambda ids: filled.append(ids.tolist())
+    compiled(torch.ones(2))
+    assert filled == [[1.0, 1.0]]
+
+
+@pytest.mark.parametrize("offloaded", [False, True])
+def test_grouped_forward_keeps_no_stack_of_offloaded_experts(monkeypatch, offloaded):
+    """UNSLOTH_MOE_GROUPED_CACHE=1 keeps the dense stacks of the first forward."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from unsloth_zoo.temporary_patches import moe_grouped_modulelist as grouped, moe_utils
+    block, built, filled = torch.nn.Module(), [], []
+    block.experts = torch.nn.ModuleList(torch.nn.Module() for _ in range(4))
+    block.num_experts, block.top_k, block._moe_cache = 4, 2, True
+    block._unsloth_moe_spec = ("gate", "up", "down", lambda self, logits, k: logits.topk(k))
+    if offloaded:
+        block.__dict__[FILL_EXPERTS] = filled.append
+
+    def stack(width):
+        built.append(width)
+        return torch.empty(4, 8, width, dtype = torch.bfloat16, device = "cuda:0")
+
+    def product(x, stacks, offsets):
+        return torch.empty(len(x), stacks.shape[-1], dtype = x.dtype, device = x.device)
+    monkeypatch.setattr(grouped, "_build_gate_up_stack", lambda *a: stack(16))
+    monkeypatch.setattr(grouped, "_build_down_stack", lambda *a: stack(8))
+    monkeypatch.setattr(moe_utils, "_grouped_mm_supported_on", lambda device: True)
+    monkeypatch.setattr(moe_utils, "moe_routing_sort", lambda ids, n: (None, torch.arange(6, device = ids.device), None))
+    monkeypatch.setattr(grouped, "_grouped_state", lambda *a: dict.fromkeys(("gate", "up", "down")))
+    monkeypatch.setattr(grouped, "_block_projs", lambda *a: None)
+    monkeypatch.setattr(grouped, "_grouped_mm_fix", product)
+    monkeypatch.setattr(grouped, "_grouped_expert_gemm", lambda x, offs, build, recompute: product(x, build(), offs))
+    with FakeTensorMode(), torch.no_grad():
+        block.gate = lambda x: torch.empty(len(x), 4, dtype = x.dtype, device = x.device)
+        for _ in range(2):
+            grouped.grouped_moe_forward(block, torch.empty(1, 3, 8, dtype = torch.bfloat16, device = "cuda:0"))
+    assert (len(built), len(filled), hasattr(block, "_cached_gate_up")) == ((4, 2, False) if offloaded else (2, 0, True))
 
 
 def test_a_forward_with_gradients_takes_whole_layers_again(card):

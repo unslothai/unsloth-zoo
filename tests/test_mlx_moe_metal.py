@@ -3229,7 +3229,6 @@ def test_inkling_combine_routes_shapeless_compile_on_moe_declines(monkeypatch):
         for _ in range(_ROUTE_TOPK_WARM_CALLS + 1):
             mx.eval(moe(x2))
         assert results[-1] is True
-        # Stock `_route` and `SwitchGLU` use shape-dependent slices, so swap in shapeless stubs to reach `fused_combine`.
         w_proj = mx.random.normal((256, moe.top_k), key = mx.random.key(37)).astype(mx.float32) * 0.05
         ones = mx.ones((1, 1, moe.top_k, 1), mx.bfloat16)
         mx.eval(w_proj, ones)
@@ -3262,9 +3261,7 @@ def test_inkling_verify_takes_the_expert_order_from_the_routing_launch(scale_nam
 
     monkeypatch.setattr(fusion, "_grouped_projections", track)
     base = mx.random.normal((1, 5, 256), key = mx.random.key(6))
-    # Repeated rows share their experts, so ties in the expert order span tokens.
     xs = [base[:, mx.arange(rows) // 2].astype(mx.bfloat16) for rows in range(2, 10)]
-    # Never grouped: a batch of two (first, so its routing cannot reuse a 4-row verdict), 9 rows, FP32.
     xs = [mx.concatenate([xs[2], xs[2][:, ::-1]])] + xs + [base]
     expected, stock_sorts = [], []
     for x in xs:
@@ -3278,7 +3275,7 @@ def test_inkling_verify_takes_the_expert_order_from_the_routing_launch(scale_nam
             sorts.clear(), grouped.clear()
             _identical(moe(x, speculative_verify = True), want)
             assert grouped == ([True] if x.dtype == mx.bfloat16 and x.shape[0] == 1 and x.shape[1] <= 8 else [])
-            assert len(sorts) == stock - (grouped == [True])  # only the grouping's argsort is gone
+            assert len(sorts) == stock - (grouped == [True])
         assert all(fusion._ROUTE_TOPK_VERDICTS.values()) and len(fusion._ROUTE_TOPK_VERDICTS) == 8
         monkeypatch.setattr(fusion, "_ROUTE_TOPK_VERDICTS", {})
         plain, _ = _inkling_moe(monkeypatch)
@@ -3290,7 +3287,7 @@ def test_inkling_verify_takes_the_expert_order_from_the_routing_launch(scale_nam
 
         def shifted_rows(*key):
             launch = graph(*key)
-            return lambda *a: (lambda r: (*r[:3], r[3] + 1, *r[4:]))(launch(*a))
+            return lambda *a: (lambda r: (*r[:3], r[3] + 1, *r[4:]) if len(r) > 2 else r)(launch(*a))
 
         monkeypatch.setattr(fusion, "_ROUTE_TOPK_VERDICTS", {})
         monkeypatch.setattr(fusion, "_ROUTE_TOPK_LAUNCHES", {})
@@ -3322,7 +3319,7 @@ def test_inkling_grouped_routing_reproduces_stock_grouping(top_k, dtype):
         x, w, b = _route_case("random", rows)
         w, b = w.astype(dtype), b.astype(dtype)
         hot = mx.arange(2304) == mx.arange(rows)[:, None]
-        cases = [x, x[:, mx.arange(rows) // 2],  # ties across tokens; then every route distinct: row r takes r*K..r*K+K-1
+        cases = [x, x[:, mx.arange(rows) // 2],
                  (hot * 4)[None].astype(mx.bfloat16)]
         distinct_w = ((mx.arange(128) // top_k)[:, None] == mx.arange(2304)).astype(dtype)
         for i, case in enumerate(cases):
@@ -3345,7 +3342,7 @@ def test_inkling_verify_grouping_requires_the_pinned_grouped_experts_body(monkey
     moe = _inkling_nvfp4_moe(monkeypatch)
     x = mx.random.normal((1, 4, 256), key = mx.random.key(8)).astype(mx.bfloat16)
     expected = moe(x, speculative_verify = True)
-    # A changed upstream body compiles to code objects from its own file, so only the fingerprint can refuse it.
+    # A changed body compiles from its own file, so only the fingerprint can refuse it.
     monkeypatch.setitem(fusion._GROUPED_EXPERTS_CONTRACT, "mlx_vlm.models.inkling2.grouped_experts",
                         {"grouped_expert_projections": "0" * 16})
     grouped, project = [], fusion._grouped_projections
@@ -3354,3 +3351,602 @@ def test_inkling_verify_grouping_requires_the_pinned_grouped_experts_body(monkey
         for _ in range(_ROUTE_TOPK_WARM_CALLS + 1):
             _identical(moe(x, speculative_verify = True), expected)
     assert not grouped and fusion._ROUTE_TOPK_VERDICTS and all(len(k) == 4 for k in fusion._ROUTE_TOPK_VERDICTS)
+
+
+@pytest.fixture(autouse = True)
+def _fresh_verify_experts_state(monkeypatch):
+    monkeypatch.setattr(fusion, "_VERIFY_EXPERTS_VERDICTS", {})
+    monkeypatch.setattr(fusion, "_VERIFY_EXPERTS_SCALES", {})
+
+
+def _inkling_quant_moe(monkeypatch, fmt, dims = (256, 128), experts = 32, scalar_scale = False, top_k = 8,
+                       scale_dtype = mx.bfloat16, mirror_k = 0):
+    mode, bits, gs, scale_name = fmt
+    from mlx_vlm.quantization.nvfp4 import ScaledQuantizedSwitchLinear
+    hidden, inter = dims
+    moe = vlm_inkling.SparseMoE(SimpleNamespace(
+        hidden_size = hidden, intermediate_size = inter, n_routed_experts = experts,
+        num_experts_per_tok = top_k, route_scale = 8.0, mlp_gate_softcap = 4.0, mlp_up_softcap = 25.0))
+    moe.gate_weight = mx.random.normal((experts, hidden), key = mx.random.key(7)) * 0.02
+    moe.e_score_correction_bias = mx.concatenate([
+        mx.array([6.0, 4.5, 3.0, 2.0, 1.2, 0.8][:min(6, experts)], mx.float32),
+        mx.random.normal((max(0, experts - 6),), key = mx.random.key(8)) * 0.4])
+    moe.switch_mlp.set_dtype(scale_dtype)
+    for i, name in enumerate(("gate_proj", "up_proj", "down_proj")):
+        proj = getattr(moe.switch_mlp, name).to_quantized(gs, bits, mode)
+        if mirror_k and proj.input_dims >= 2 * mirror_k:
+            reps, wt, st = proj.input_dims // mirror_k, mirror_k * bits // 32, mirror_k // gs
+            proj.weight, proj.scales = mx.tile(proj.weight[..., :wt], (1, 1, reps)), mx.tile(proj.scales[..., :st], (1, 1, reps))
+            if "biases" in proj:
+                proj.biases = mx.tile(proj.biases[..., :st], (1, 1, reps))
+        if scale_name is not None:
+            scale = mx.random.uniform(0.5, 2.0, (1,) if scalar_scale else (experts,), key = mx.random.key(11 + i))
+            proj = ScaledQuantizedSwitchLinear(proj, scale, scale_name)
+        setattr(moe.switch_mlp, name, proj)
+    moe.eval(), moe.freeze(), mx.eval(moe.parameters())
+    return moe
+
+
+@_requires_inkling
+@pytest.mark.parametrize("top_k", [1, 8])
+def test_inkling_route_runs_pack_longest_first_and_zero_tail(top_k, monkeypatch):
+    for rows in (2, 5, 8):
+        x, w, b = _route_case("random", rows)
+        x_dup = x[:, mx.arange(rows) // 2]
+        for _ in range(_ROUTE_TOPK_WARM_CALLS):
+            fusion._route_topk(vlm_inkling._route, x_dup, w, b, top_k, 8.0, fusion._ROUTE_GROUP_RUNS)
+        got = fusion._route_topk(vlm_inkling._route, x_dup, w, b, top_k, 8.0, fusion._ROUTE_GROUP_RUNS)
+        assert got is not None and len(got) == 7
+        routes = rows * top_k
+        _identical(got[6], fusion._pack_route_runs(got[2], routes))
+        packed = got[6].tolist()
+        u = packed[routes]
+        assert 1 <= u <= routes and all(v == 0 for v in packed[u:routes])
+        counts, starts = [(v >> 24) & 0xFF for v in packed[:u]], [(v >> 16) & 0xFF for v in packed[:u]]
+        assert counts == sorted(counts, reverse = True) and sum(counts) == routes
+        assert all(counts[i] > counts[i + 1] or starts[i] < starts[i + 1] for i in range(u - 1))
+    graph = fusion._route_topk_graph
+    monkeypatch.setattr(fusion, "_ROUTE_TOPK_VERDICTS", {})
+    monkeypatch.setattr(fusion, "_ROUTE_TOPK_LAUNCHES", {})
+    monkeypatch.setattr(fusion, "_route_topk_graph", lambda *k: (
+        lambda fn: lambda *a: (r := fn(*a), (*r[:6], r[6].at[int(r[6][-1].item()) - 1].add(mx.array(1, mx.uint32))))[1])(graph(*k)))
+    x, w, b = _route_case("random", 4)
+    for _ in range(_ROUTE_TOPK_WARM_CALLS + 1):
+        fusion._route_topk(vlm_inkling._route, x, w, b, top_k, 8.0, fusion._ROUTE_GROUP_RUNS)
+    assert list(fusion._ROUTE_TOPK_VERDICTS.values()) == [False]
+
+
+@_requires_inkling
+@pytest.mark.parametrize("fmt,dims,packed,top_k", [
+    (("nvfp4", 4, 16, None), (512, 256), True, 8),
+    (("nvfp4", 4, 16, "weight_global_scale"), (768, 384), False, 8),
+    (("nvfp4", 4, 16, "global_scale"), (512, 256), False, 8),
+    (("nvfp4", 4, 16, "weight_global_scale"), (1024, 512), False, 8),
+    (("affine", 4, 64, None), (768, 384), False, 8),
+    (("affine", 4, 64, None), (512, 256), True, 8),
+    (("affine", 8, 64, None), (768, 384), False, 8),
+    (("affine", 8, 64, None), (384, 256), True, 8),
+    (("affine", 4, 64, None), (256, 128), False, 1),
+])
+def test_inkling_verify_experts_bitwise_formats(fmt, dims, packed, top_k, monkeypatch):
+    import numpy as np
+    moe, hidden = _inkling_quant_moe(monkeypatch, fmt, dims, top_k = top_k), dims[0]
+    pos = mx.arange(8 * hidden + 1, dtype = mx.float32)
+    flat = (mx.sin(pos * 1.13) * mx.where((pos.astype(mx.int32) % 5) == 0, 24.0, 0.5)).astype(mx.bfloat16)
+    unaligned, aligned = flat[1:].reshape(1, 8, hidden), mx.contiguous(flat[:-1].reshape(1, 8, hidden))
+    mx.eval(flat, aligned)
+    assert np.asarray(unaligned.view(mx.uint16)).ctypes.data % 16 != 0 and np.asarray(aligned.view(mx.uint16)).ctypes.data % 16 == 0
+    xs = [unaligned[:, :4], aligned[:, :5], unaligned[:, :6], aligned[:, :7], unaligned]
+    if top_k == 8:
+        inds8 = vlm_inkling._route(unaligned, moe.gate_weight, moe.e_score_correction_bias, top_k, moe.route_scale)[0]
+        exps8 = mx.sort(inds8.reshape(-1))
+        mx.eval(inds8, exps8)
+        r8 = fusion._pack_route_runs(exps8, inds8.size).tolist()
+        counts8 = [(v >> 24) & 0xFF for v in r8[:r8[-1]]]
+        assert max(counts8) >= 6 and len(set(counts8)) >= 3
+    with (fusion.fused_moe_gate_up(moe) if packed else contextlib.nullcontext(moe)):
+        if packed:
+            assert type(moe.switch_mlp).__name__ != "SwitchGLU"
+        expected = [moe(x, speculative_verify = True) for x in xs]
+        mx.eval(expected)
+        hits, orig_run = [], fusion._run_verify_experts
+        def track_run(*a):
+            out = orig_run(*a)
+            assert out is not None
+            hits.append((a[2].shape[1], int(a[4][1].size), int(a[4][4].size)))
+            return out
+        monkeypatch.setattr(fusion, "_run_verify_experts", track_run)
+        with fusion.fused_moe_router(moe):
+            for x, want in zip(xs, expected):
+                spec_shape = (x.shape[1], x.shape[1] * top_k, x.shape[1] * top_k + 1)
+                hits.clear()
+                for _ in range(_ROUTE_TOPK_WARM_CALLS):
+                    mx.eval(moe(x, speculative_verify = True))
+                assert all(h == spec_shape for h in hits)
+                hits.clear()
+                _identical(moe(x, speculative_verify = True), want)
+                assert hits == [spec_shape]
+    want_keys = 4 if top_k == 1 else 2
+    assert len(fusion._VERIFY_EXPERTS_VERDICTS) == want_keys and all(fusion._VERIFY_EXPERTS_VERDICTS.values())
+    if packed and fmt[0] == "nvfp4":
+        want_unpacked = moe(xs[0], speculative_verify = True)
+        mx.eval(want_unpacked)
+        hits.clear()
+        with fusion.fused_moe_router(moe):
+            for _ in range(_ROUTE_TOPK_WARM_CALLS + 1):
+                _identical(moe(xs[0], speculative_verify = True), want_unpacked)
+        assert hits and len(fusion._VERIFY_EXPERTS_VERDICTS) == want_keys + 1 and all(fusion._VERIFY_EXPERTS_VERDICTS.values())
+
+
+@_requires_inkling
+@pytest.mark.parametrize("fmt", [("nvfp4", 4, 16, "weight_global_scale"), ("affine", 4, 64, None)])
+def test_inkling_verify_experts_summation_order_exact(fmt, monkeypatch):
+    moe = _inkling_quant_moe(monkeypatch, fmt, (2048, 512), experts = 32, mirror_k = 512)
+    if fmt[0] == "nvfp4":
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            p = getattr(moe.switch_mlp, name)
+            st = mx.random.randint(57, 72, (*p.scales.shape[:2], min(32, p.scales.shape[2])), key = mx.random.key(99)).astype(mx.uint8)
+            p.scales = mx.tile(st, (1, 1, p.scales.shape[2] // st.shape[2]))
+    pos = mx.arange(2048, dtype = mx.int32)
+    sign, sub = mx.where(((pos // 512) % 2) == 0, 1.0, -1.0), pos % 16
+    big = mx.where(sub == 0, 16384.0 * sign, mx.where(sub == 4, -16384.0 * sign, mx.sin(pos.astype(mx.float32) * 1.73) * 0.04))
+    x = mx.stack([big, big * 0.75 + 0.01, big * -0.5 + 0.02, big * 1.25 - 0.01])[None].astype(mx.bfloat16)
+    want = moe(x, speculative_verify = True)
+    mx.eval(x, want)
+    hits, orig_run = [], fusion._run_verify_experts
+    monkeypatch.setattr(fusion, "_run_verify_experts", lambda *a: (r := orig_run(*a)) is not None and hits.append(True) or r)
+    with fusion.fused_moe_router(moe):
+        for _ in range(_ROUTE_TOPK_WARM_CALLS):
+            mx.eval(moe(x, speculative_verify = True))
+        hits.clear()
+        _identical(moe(x, speculative_verify = True), want)
+    assert hits and list(fusion._VERIFY_EXPERTS_VERDICTS.values()) == [True]
+
+
+@_requires_inkling
+def test_inkling_verify_experts_scale_cache_tracks_updates(monkeypatch):
+    ge = pytest.importorskip("mlx_vlm.models.inkling2.grouped_experts")
+    moe = _inkling_quant_moe(monkeypatch, ("nvfp4", 4, 16, "weight_global_scale"), (256, 128), experts = 64, scalar_scale = True)
+    x = mx.random.normal((1, 4, 256), key = mx.random.key(41)).astype(mx.bfloat16)
+    hits, orig_run = [], fusion._run_verify_experts
+    monkeypatch.setattr(fusion, "_run_verify_experts", lambda *a: (r := orig_run(*a)) is not None and hits.append(True) or r)
+    with fusion.fused_moe_router(moe):
+        for _ in range(_ROUTE_TOPK_WARM_CALLS + 1):
+            mx.eval(moe(x, speculative_verify = True))
+        _, cached = fusion._verify_experts_scale(ge, moe.switch_mlp.up_proj)
+        assert fusion._verify_experts_scale(ge, moe.switch_mlp.up_proj)[1] is cached
+        moe.switch_mlp.up_proj.weight_global_scale[0] = 3.25
+        mx.eval(moe.switch_mlp.up_proj.weight_global_scale)
+        hits.clear()
+        got_inplace = moe(x, speculative_verify = True)
+        assert hits == [True] and fusion._verify_experts_scale(ge, moe.switch_mlp.up_proj)[1] is not cached
+        _identical(got_inplace, vlm_inkling.SparseMoE.__call__(moe, x, speculative_verify = True))
+        moe.switch_mlp.down_proj.weight_global_scale = mx.full((64,), 1.75, mx.float32)
+        mx.eval(moe.switch_mlp.down_proj.weight_global_scale)
+        hits.clear()
+        got_rebound = moe(x, speculative_verify = True)
+        assert hits == [True]
+    _identical(got_rebound, moe(x, speculative_verify = True))
+
+
+@_requires_inkling
+@pytest.mark.parametrize("reason", [
+    "mxfp4", "affine_gs32", "affine_2bit", "affine_f16_scales", "affine_f32_scales", "fp32_x", "rows_below_min",
+    "bias", "non_packed", "kill_switch", "training", "bad_act", "builtin_act", "rebound_act", "traced_inputs",
+])
+def test_inkling_verify_experts_fallbacks(reason, monkeypatch):
+    fmts = {"mxfp4": ("mxfp4", 4, 32, None), "affine_gs32": ("affine", 4, 32, None), "affine_2bit": ("affine", 2, 64, None),
+            "kill_switch": ("nvfp4", 4, 16, "weight_global_scale"), "rows_below_min": ("nvfp4", 4, 16, "weight_global_scale")}
+    sdtypes = {"affine_f16_scales": mx.float16, "affine_f32_scales": mx.float32}
+    moe = _inkling_quant_moe(monkeypatch, fmts.get(reason, ("affine", 4, 64, None)), (256, 128), scale_dtype = sdtypes.get(reason, mx.bfloat16))
+    if reason == "kill_switch":
+        monkeypatch.setenv("UNSLOTH_MLX_FUSED_VERIFY_EXPERTS", "0")
+    elif reason == "bias":
+        moe.switch_mlp.up_proj.bias = mx.zeros((32, 128), mx.bfloat16)
+    elif reason == "non_packed":
+        w = moe.switch_mlp.up_proj.weight
+        moe.switch_mlp.up_proj.weight = mx.concatenate([w, w], axis = 1)[:, ::2, :]
+    elif reason == "bad_act":
+        orig_act = moe.switch_mlp.activation
+        fn = lambda u, g: orig_act(u, g) - mx.mean(u, axis = -2, keepdims = True)
+        fn.limit = mx.zeros((4,))
+        moe.switch_mlp.activation = fn
+    elif reason == "builtin_act":
+        moe.switch_mlp.activation = mx.multiply
+    elif reason == "rebound_act":
+        orig_sw = vlm_inkling._softcapped_swiglu
+        monkeypatch.setattr(vlm_inkling, "_softcapped_swiglu", lambda u, g, gc, uc: orig_sw(u, g, gc, uc) - mx.mean(u, axis = -2, keepdims = True))
+    x = mx.random.normal((1, 3 if reason == "rows_below_min" else 4, 256), key = mx.random.key(51)).astype(mx.float32 if reason == "fp32_x" else mx.bfloat16)
+    if reason == "traced_inputs":
+        ge = pytest.importorskip("mlx_vlm.models.inkling2.grouped_experts")
+        x_s = (x * mx.array(0.05, mx.bfloat16)).astype(mx.bfloat16)
+        inds = vlm_inkling._route(x_s, moe.gate_weight, moe.e_score_correction_bias, moe.top_k, moe.route_scale)[0]
+        flat = inds.reshape(-1)
+        order = mx.argsort(flat)
+        exps = flat[order]
+        mx.eval(x_s, inds, exps, order)
+        grp = (exps, order // moe.top_k, mx.arange(flat.size, dtype = order.dtype), order, fusion._pack_route_runs(exps, flat.size))
+        mx.eval(grp)
+        for _ in range(2):
+            assert (w := fusion._verify_experts_fused(ge, moe.switch_mlp, x_s, inds, grp)) is not None
+            mx.eval(w)
+        assert list(fusion._VERIFY_EXPERTS_VERDICTS.values()) == [True]
+        seen, orig_scales = [], moe.switch_mlp.up_proj.scales
+        def direct_loss(inp):
+            out = fusion._verify_experts_fused(ge, moe.switch_mlp, inp, inds, grp)
+            seen.append(out is None)
+            return (moe.switch_mlp(inp, inds) if out is None else out).astype(mx.float32).sum()
+        wv, wg = mx.vjp(lambda inp: moe.switch_mlp(inp, inds).astype(mx.float32).sum(), [x_s], [mx.array(1.0, mx.float32)])
+        gv, gg = mx.vjp(direct_loss, [x_s], [mx.array(1.0, mx.float32)])
+        mx.eval(wv, wg, gv, gg)
+        assert seen == [True] and mx.allclose(gg[0], wg[0], atol = 1e-3, rtol = 1e-3).item()
+        _identical(gv[0].reshape(1), wv[0].reshape(1))
+        seen.clear()
+        def scales_loss(sc):
+            moe.switch_mlp.up_proj.scales = sc
+            out = fusion._verify_experts_fused(ge, moe.switch_mlp, x_s, inds, grp)
+            seen.append(out is None)
+            return (moe.switch_mlp(x_s, inds) if out is None else out).astype(mx.float32).sum()
+        def stock_sc(sc):
+            moe.switch_mlp.up_proj.scales = sc
+            return moe.switch_mlp(x_s, inds).astype(mx.float32).sum()
+        ws_v, ws_g = mx.vjp(stock_sc, [orig_scales], [mx.array(1.0, mx.float32)])
+        gs_v, gs_g = mx.vjp(scales_loss, [orig_scales], [mx.array(1.0, mx.float32)])
+        moe.switch_mlp.up_proj.scales = orig_scales
+        mx.eval(ws_v, ws_g, gs_v, gs_g)
+        assert seen == [True] and mx.abs(gs_g[0]).sum().item() > 0 and mx.allclose(gs_g[0], ws_g[0], atol = 0.25, rtol = 0.02).item()
+        _identical(gs_v[0].reshape(1), ws_v[0].reshape(1))
+        seen.clear()
+        out_c = mx.compile(scales_loss)(orig_scales)
+        moe.switch_mlp.up_proj.scales = orig_scales
+        mx.eval(out_c)
+        assert seen == [True]
+        _identical(out_c.reshape(1), ws_v[0].reshape(1))
+        return
+    if reason == "training":
+        moe.switch_mlp.train()
+    want = moe(x, speculative_verify = True)
+    mx.eval(want)
+    hits, orig_run = [], fusion._run_verify_experts
+    monkeypatch.setattr(fusion, "_run_verify_experts", lambda *a: (r := orig_run(*a)) is not None and hits.append(True) or r)
+    with fusion.fused_moe_router(moe):
+        for _ in range(_ROUTE_TOPK_WARM_CALLS + 1):
+            _identical(moe(x, speculative_verify = True), want)
+    assert not any(hits)
+    if reason in ("kill_switch", "rows_below_min"):
+        assert fusion._ROUTE_TOPK_VERDICTS and all(k[-1] == fusion._ROUTE_GROUP_STOCK for k in fusion._ROUTE_TOPK_VERDICTS)
+
+
+@_requires_inkling
+@pytest.mark.parametrize("fmt", [("nvfp4", 4, 16, "weight_global_scale"), ("affine", 4, 64, None)])
+@pytest.mark.parametrize("mode", ["probe_only", "real_only", "device_error"])
+def test_inkling_verify_experts_caches_mismatch_and_falls_back(fmt, mode, monkeypatch):
+    moe = _inkling_quant_moe(monkeypatch, fmt, (256, 128))
+    x_nz = mx.random.normal((1, 6, 256), key = mx.random.key(61)).astype(mx.bfloat16)
+    want = moe(x_nz, speculative_verify = True)
+    mx.eval(want)
+    calls, orig_run = [], fusion._run_verify_experts
+
+    def broken(mod, mlp, inp, inds, grp):
+        calls.append((inp.shape[1], int(grp[1].size), int(grp[4].size)))
+        if mode == "device_error":
+            raise RuntimeError("[metal::Device] injected build failure")
+        out = orig_run(mod, mlp, inp, inds, grp)
+        bad = (len(calls) == 2) if mode == "probe_only" else (len(calls) == 1)
+        return out.at[0, -1, -1, -1].add(mx.array(1.0, dtype = mx.bfloat16)) if bad else out
+
+    monkeypatch.setattr(fusion, "_run_verify_experts", broken)
+    with fusion.fused_moe_router(moe):
+        for _ in range(_ROUTE_TOPK_WARM_CALLS + 2):
+            _identical(moe(x_nz, speculative_verify = True), want)
+    assert list(fusion._VERIFY_EXPERTS_VERDICTS.values()) == [False]
+    assert calls == ([(6, 48, 49)] if mode == "device_error" else [(6, 48, 49), (6, 48, 49)])
+
+
+@_requires_inkling
+@pytest.mark.parametrize("rows,rejected,expected", [
+    (4, (), "runs"), (4, ("runs",), "grouped"), (4, ("runs", "grouped"), "plain"),
+    (4, ("runs", "grouped", "plain"), "native"), (3, ("grouped",), "plain"), (1, ("plain",), "native"),
+])
+def test_inkling_verify_experts_route_preference_order(rows, rejected, expected, monkeypatch):
+    moe = _inkling_quant_moe(monkeypatch, ("nvfp4", 4, 16, "weight_global_scale"), (256, 128))
+    x = mx.random.normal((1, rows, 256), key = mx.random.key(71)).astype(mx.bfloat16)
+    want = moe(x, speculative_verify = True)
+    mx.eval(x, want)
+    orig_graph, orig_stock, orig_run, orig_sort = (
+        fusion._route_topk_graph, fusion._stock_grouped_projections, fusion._run_verify_experts, mx.argsort)
+    launched, stock_hits, fused_hits, sort_hits = [], [], [], []
+    def tracked_graph(top_k, template, routes = 0, mode = None):
+        launch, tag = orig_graph(top_k, template, routes, mode), mode or "plain"
+        def run(inp, w, b):
+            launched.append(tag)
+            out = launch(inp, w, b)
+            return out[:-1] + (out[-1] + 1,) if tag in rejected else out
+        return run
+    monkeypatch.setattr(fusion, "_route_topk_graph", tracked_graph)
+    monkeypatch.setattr(fusion, "_stock_grouped_projections", lambda *a: stock_hits.append(True) or orig_stock(*a))
+    monkeypatch.setattr(fusion, "_run_verify_experts", lambda *a: (r := orig_run(*a)) is not None and fused_hits.append(True) or r)
+    monkeypatch.setattr(mx, "argsort", lambda *a, **kw: sort_hits.append(True) or orig_sort(*a, **kw))
+    with fusion.fused_moe_router(moe):
+        for _ in range((len(rejected) + 1) * _ROUTE_TOPK_WARM_CALLS):
+            _identical(moe(x, speculative_verify = True), want)
+        launched.clear(); stock_hits.clear(); fused_hits.clear(); sort_hits.clear()
+        _identical(moe(x, speculative_verify = True), want)
+    verdicts = {("plain" if len(k) == 4 else k[-1]): v for k, v in fusion._ROUTE_TOPK_VERDICTS.items()}
+    assert verdicts == ({m: False for m in rejected} | ({} if expected == "native" else {expected: True}))
+    assert launched == ([] if expected == "native" else [expected]) and fused_hits == ([True] if expected == "runs" else [])
+    assert stock_hits == ([True] if expected == "grouped" else []) and bool(sort_hits) == (rows > 1 and expected in ("plain", "native"))
+
+
+def _reset_nvfp4(mp):
+    mp.setattr(fusion, "_NVFP4_T1_VERDICTS", {})
+    mp.setattr(fusion, "_NVFP4_T1_LAUNCHES", {})
+
+
+def _count_qmm(mp, fn, want, warm = 0):
+    for _ in range(warm):
+        fn()
+    with mp.context() as ctx:
+        calls = _counting_gather_qmm(ctx)
+        _identical(fn(), want)
+        return len(calls)
+
+
+def _assert_down_order(mp, model, x, idx, want):
+    orig = model.activation
+    with mp.context() as ctx:
+        def swap(u, g):
+            ctx.setitem(model, "down_proj", Mock(side_effect = AssertionError))
+            return orig(u, g)
+        ctx.setitem(model, "activation", swap)
+        _identical(model(x, idx), want)
+
+
+def _nvfp4_switch(scale_name = "weight_scale_2", *, dims = (384, 128), dtype = mx.bfloat16,
+                  switch_mod = vlm, specs = None, experts = 8):
+    sc_cls = pytest.importorskip("mlx_vlm.quantization.nvfp4").ScaledQuantizedSwitchLinear if scale_name else None
+    mx.random.seed(31)
+    model = switch_mod.SwitchGLU(dims[0], dims[1], experts, bias = False)
+    model.set_dtype(dtype)
+    for seed, name in ((11, "gate_proj"), (14, "up_proj"), (12, "down_proj")):
+        q = getattr(model, name).to_quantized(16, 4, "nvfp4")
+        if sc_cls is not None:
+            spec = (specs or {}).get(name[0], (scale_name, mx.float32, False))
+            sc = mx.random.uniform(0.5, 2.0, (1,) if spec[2] else (experts,), key = mx.random.key(seed))
+            q = sc_cls(q, sc.astype(spec[1]), spec[0])
+        setattr(model, name, q)
+    return model.eval().freeze()
+
+
+@pytest.mark.parametrize("scale_name,dims,variant,dtype,specs", [
+    (None, (400, 128), "plain", mx.bfloat16, None),
+    ("weight_scale_2", (2304, 1152), "deep", mx.bfloat16, None),
+    ("weight_global_scale", (2048, 512), "fma", mx.float16, {"d": ("weight_global_scale", mx.bfloat16, True)}),
+    ("weight_global_scale", (384, 128), "mixed", mx.float16,
+     {"g": ("weight_global_scale", mx.bfloat16, True), "u": ("weight_scale_2", mx.float16, False)}),
+    ("weight_scale_2", (512, 128), "strided", mx.bfloat16, {"u": ("weight_scale_2", mx.float32, True)}),
+])
+def test_nvfp4_t1_bitwise_depth_scales_and_strides(scale_name, dims, variant, dtype, specs, monkeypatch):
+    _reset_nvfp4(monkeypatch)
+    model = _nvfp4_switch(scale_name, dims = dims, dtype = dtype, specs = specs)
+    if variant == "strided":
+        for pad, proj in zip((8, 16, 24), (model.gate_proj, model.up_proj, model.down_proj)):
+            for f in ("weight", "scales"):
+                arr = getattr(proj, f)
+                buf = mx.zeros((8, arr.shape[1] * 2 + pad, arr.shape[2] * 2), arr.dtype)
+                buf[:, :arr.shape[1] * 2:2, ::2] = arr
+                setattr(proj, f, buf[:, :arr.shape[1] * 2:2, ::2])
+    k = dims[0]
+    # Opposite-sign +-48 ends with tiny interior values expose block order; row 0 at K=2048 shows FMA contraction.
+    mag = mx.where(mx.arange(k) < 256, 48.0, mx.where(mx.arange(k) >= k - 256, -48.0, 0.015625))
+    x1 = (mx.random.normal((1, 1, k), key = mx.random.key(1)) * mag).astype(dtype)
+    if variant == "fma":
+        model.gate_proj.weight[:, 0, :] = 0
+        model.gate_proj.scales[:, 0, :] = 0x3f
+        model.gate_proj.weight[:, 0, 0] = 0x2
+        model.gate_proj.weight[:, 0, 64] = 0x22
+        x1[0, 0, 0] = 2048.0
+        x1[0, 0, 512] = -2048.0
+        x1[0, 0, 513] = -0.0009765625
+    i1 = mx.array([[list(range(8)) if k >= 2048 else [1, 3]]], dtype = mx.uint32)
+    want1 = model(x1, i1)
+    with fused_moe_gate_up(model):
+        assert _count_qmm(monkeypatch, lambda: model(x1, i1), want1, warm = 3) == 0
+        assert len(fusion._NVFP4_T1_VERDICTS) == 2 and all(fusion._NVFP4_T1_VERDICTS.values())
+        if variant == "plain":
+            x_ua = mx.concatenate([mx.zeros((1, 1, 1), dtype), x1], axis = -1)[:, :, 1:]
+            assert _count_qmm(monkeypatch, lambda: model(x_ua, i1), vlm.SwitchGLU.__call__(model, x_ua, i1)) == 0
+        if variant == "mixed":
+            x32 = mx.random.normal((1, 32, k), key = mx.random.key(2)).astype(dtype)
+            i32 = mx.random.randint(0, 8, (1, 32, 2), key = mx.random.key(3)).astype(mx.uint32)
+            assert model.sorted_experts(x32, i32) is None
+            _identical(model(x32, i32), vlm.SwitchGLU.__call__(model, x32, i32))
+        if variant == "strided":
+            for f in ("weight", "scales"):
+                g = getattr(model.gate_proj, f)
+                setattr(model.gate_proj, f, mx.broadcast_to(g[:, :1, :], g.shape))
+                setattr(model.up_proj, f, getattr(model.up_proj, f)[:, ::-1, :])
+            model.down_proj.weight[...] = model.down_proj.weight[:, :1, :]
+            model.gate_proj.weight_scale_2[3] = model.gate_proj.weight_scale_2[3] * 1.5
+            assert _count_qmm(monkeypatch, lambda: model(x1, i1), vlm.SwitchGLU.__call__(model, x1, i1)) == 0
+        if variant in ("mixed", "strided"):
+            # Scales bind as constants below 8 experts, which changes the mixed and strided splits.
+            m4 = _nvfp4_switch(scale_name, dims = dims, dtype = dtype, specs = specs, experts = 4)
+            with fused_moe_gate_up(m4):
+                assert _count_qmm(monkeypatch, lambda: m4(x1, i1), vlm.SwitchGLU.__call__(m4, x1, i1), warm = 3) == 0
+            assert len(fusion._NVFP4_T1_VERDICTS) == 4
+    if variant == "plain":
+        for reuse in (True, False):  # another thread closes the last scope right after the check
+            _reset_nvfp4(monkeypatch)
+            with fused_moe_gate_up(model):
+                pack = fusion._moe_gate_up_pack(model)
+                orig_m = pack.matches
+                monkeypatch.setattr(pack, "matches", lambda mod: orig_m(mod) and (pack.close(reuse) or True))
+                assert _count_qmm(monkeypatch, lambda: model(x1, i1), want1) == 3
+                assert isinstance(pack.gate, fusion.ref) if reuse else pack.gate is None
+
+
+def test_nvfp4_t1_guards_and_compile_disabled(monkeypatch):
+    _reset_nvfp4(monkeypatch)
+    x1 = mx.random.normal((1, 1, 384), key = mx.random.key(4)).astype(mx.bfloat16)
+    i1 = mx.array([[[0, 7]]], dtype = mx.uint32)
+    m_lm = _nvfp4_switch("weight_scale_2", switch_mod = lm)
+    with fused_moe_gate_up(m_lm):
+        assert type(m_lm) is lm.SwitchGLU
+    u512 = _nvfp4_switch(None, dims = (512, 128))
+    x512 = mx.random.normal((1, 1, 512), key = mx.random.key(8)).astype(mx.bfloat16)
+    with fused_moe_gate_up(u512):
+        assert _count_qmm(monkeypatch, lambda: u512(x512, i1), vlm.SwitchGLU.__call__(u512, x512, i1), warm = 3) == 2
+    dm = _nvfp4_switch("weight_scale_2")
+    dm.down_proj.pre_quant_scale = mx.ones((128,), mx.float32)
+    dm.freeze()
+    with fused_moe_gate_up(dm):
+        assert _count_qmm(monkeypatch, lambda: dm(x1, i1), vlm.SwitchGLU.__call__(dm, x1, i1), warm = 3) == 1
+    model = _nvfp4_switch("weight_global_scale")
+    want = model(x1, i1)
+    orig_sc = type(model.gate_proj).__call__
+    with fused_moe_gate_up(model):
+        assert _count_qmm(monkeypatch, lambda: model(x1, i1), want, warm = 3) == 0
+        for setup, idx in (
+            (lambda c: c.setenv("UNSLOTH_MLX_FUSED_NVFP4_GATE_UP", "0"), i1),
+            (lambda c: c.setattr(mx, "default_device", lambda: mx.cpu), i1),
+            (lambda c: None, mx.zeros((1, 1, 64), dtype = mx.uint32)),
+            (lambda c: None, i1.astype(mx.int64)),
+            (lambda c: c.setattr(fusion, "_SCOPED_MOE_TRACE", SimpleNamespace(get = lambda: True)), i1),
+            (lambda c: model.unfreeze(), i1),
+            (lambda c: model.gate_proj.train(), i1),
+            (lambda c: c.setattr(type(model.gate_proj), "__call__", lambda *a, **k: orig_sc(*a, **k)), i1),
+        ):
+            with monkeypatch.context() as ctx:
+                setup(ctx)
+                assert _count_qmm(ctx, lambda: model(x1, idx), vlm.SwitchGLU.__call__(model, x1, idx), warm = 3) == 3
+            model.freeze().eval()
+        assert _count_qmm(monkeypatch, lambda: mx.compile(lambda a, idx: model(a, idx))(x1, i1), want) >= 2
+        # Keep the 5D shape: mean(axis=-2) cancels u only there, not when flattened to 2D.
+        with monkeypatch.context() as ctx:
+            ctx.setitem(model, "activation", lambda u, g: (u - u.mean(axis = -2, keepdims = True)) * g)
+            _identical(model(x1, i1), vlm.SwitchGLU.__call__(model, x1, i1))
+        _assert_down_order(monkeypatch, model, x1, i1, want)
+        with monkeypatch.context() as ctx:
+            ctx.setitem(model.down_proj, "weight", mx.contiguous(model.down_proj.weight[:, :, :-1]))
+            for _ in range(2):
+                with pytest.raises(ValueError):
+                    model(x1, i1)
+    _reset_nvfp4(monkeypatch)
+    mx.disable_compile()
+    try:
+        with fused_moe_gate_up(model):
+            assert _count_qmm(monkeypatch, lambda: model(x1, i1), want, warm = 3) == 0
+            g_want = mx.grad(lambda a: vlm.SwitchGLU.__call__(model, a, i1).sum())(x1)
+            assert _count_qmm(monkeypatch, lambda: mx.grad(lambda a: model(a, i1).sum())(x1), g_want) == 3
+            assert _count_qmm(monkeypatch, lambda: model(x1, i1), want) == 0
+            monkeypatch.setattr(mx, "async_eval", Mock(side_effect = RuntimeError(f"{fusion._FAILED_BUILD}: sim")))
+            assert _count_qmm(monkeypatch, lambda: model(x1, i1), want) == 3
+            assert any(v is False for v in fusion._NVFP4_T1_VERDICTS.values())
+    finally:
+        mx.enable_compile()
+
+
+def test_nvfp4_t1_first_use_comparator_and_compile_error(monkeypatch):
+    model = _nvfp4_switch("weight_scale_2")
+    model.gate_proj.weight[:, 0, :] = 0
+    x1 = mx.random.normal((1, 1, 384), key = mx.random.key(9)).astype(mx.bfloat16)
+    i1 = mx.array([[[0, 7]]], dtype = mx.uint32)
+    x4 = mx.expand_dims(x1, (-2, -3))
+    sg = model.gate_proj(x4, i1, sorted_indices = False)
+    su = model.up_proj(x4, i1, sorted_indices = False)
+    sd = model(x1, i1)
+    assert int(sg.view(mx.uint16)[0, 0, 0, 0, 0].item()) == 0
+    neg_g = sg.view(mx.uint16) * 1
+    ulp_u = su.view(mx.uint16) * 1
+    neg_g[0, 0, 0, 0, 0] = 0x8000
+    ulp_u[0, 0, 0, 0, 1] = ulp_u[0, 0, 0, 0, 1] ^ 1
+    def fake_launch(out):
+        return lambda spec: Mock(return_value = out if isinstance(spec, fusion._NVFP4DualSpec) else sd)
+    with fused_moe_gate_up(model), monkeypatch.context() as ctx:
+        for bad in ((sg, su + 1), (sg, ulp_u.view(mx.bfloat16)), (neg_g.view(mx.bfloat16), su), (sg,)):
+            _reset_nvfp4(monkeypatch)
+            ctx.setattr(fusion, "_nvfp4_t1_launch", fake_launch(bad))
+            _identical(model(x1, i1), sd)
+            assert list(fusion._NVFP4_T1_VERDICTS.values()) == [False, True]
+            before = fusion.first_use_work()
+            _identical(model(x1, i1), sd)
+            assert fusion.first_use_work() == before
+        _reset_nvfp4(monkeypatch)
+        before = fusion.first_use_work()
+        ctx.setattr(fusion, "_nvfp4_t1_launch", fake_launch((sg, su)))
+        ctx.setattr(mx, "eval", Mock(side_effect = [None, RuntimeError("[metal::Device] pipeline"), None, None]))
+        ctx.setattr(mx, "array_equal", Mock(side_effect = ValueError("cmp fail")))
+        got = model(x1, i1)
+        assert mx.eval.call_count == 4 and fusion.first_use_work() == before + 2
+        assert list(fusion._NVFP4_T1_VERDICTS.values()) == [False, False]
+        _reset_nvfp4(monkeypatch)
+        ctx.setattr(mx, "eval", Mock(side_effect = [None, RuntimeError(f"{fusion._FAILED_BUFFER}: sim")]))
+        with pytest.raises(RuntimeError):
+            model(x1, i1)
+    _identical(got, sd)
+    m144 = _nvfp4_switch("weight_scale_2", dims = (384, 144))
+    with mx.config.scoped_update(MLX_METAL_RUNTIME_COMPILE = 0), fused_moe_gate_up(m144):
+        assert _count_qmm(monkeypatch, lambda: m144(x1, i1), vlm.SwitchGLU.__call__(m144, x1, i1), warm = 3) == 3
+        assert any(spec.n_size == 144 and v is False for spec, v in fusion._NVFP4_T1_VERDICTS.items())
+
+
+def test_packed_moe_caches_unsorted_lhs_indices_only(monkeypatch):
+    model = _model(vlm, mx.bfloat16, (512, 128), (4, "affine", 64))
+    x1 = mx.random.normal((1, 1, 512), key = mx.random.key(5)).astype(mx.bfloat16)
+    i1 = mx.array([[[1, 5]]], mx.uint32)
+    want1 = model(x1, i1)
+    monkeypatch.setattr(mx, "gather_qmm", Mock(wraps = mx.gather_qmm))
+    with fused_moe_gate_up(model):
+        _identical(model(x1, i1), want1)
+        _identical(model(x1, i1), want1)
+        seen = [c.kwargs.get("lhs_indices") for c in mx.gather_qmm.call_args_list]
+        assert len(seen) == 4 and all(lhs is not None for lhs in seen) and seen[0] is seen[2] and seen[1] is seen[3]
+        model(mx.zeros((1, 32, 512), mx.bfloat16), mx.zeros((1, 32, 2), mx.uint32))
+        assert [c.kwargs.get("lhs_indices") for c in mx.gather_qmm.call_args_list[4:]] == [None, None]
+        _assert_down_order(monkeypatch, model, x1, i1, want1)
+        orig_down = model.down_proj
+        model.down_proj = lambda a, idx, **k: orig_down(a, idx, **k)
+        _identical(model(x1, i1), want1)
+
+
+@_requires_inkling
+def test_inkling_scaled_nvfp4_verify_keeps_grouped_routing(monkeypatch):
+    from mlx_vlm.models.inkling2 import grouped_experts
+    from mlx_vlm.quantization.nvfp4 import ScaledQuantizedSwitchLinear
+    moe = _inkling_nvfp4_moe(monkeypatch)
+    mlp = moe.switch_mlp
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        setattr(mlp, name, ScaledQuantizedSwitchLinear(getattr(mlp, name), mx.ones((128,)) * 1.25, "weight_scale_2"))
+    moe.eval().freeze()
+    x = mx.random.normal((1, 4, 256), key = mx.random.key(17)).astype(mx.bfloat16)
+    want = moe(x, speculative_verify = True)
+    orig_gep = grouped_experts.grouped_expert_projections
+    monkeypatch.setattr(fusion, "_grouped_projections", Mock(wraps = fusion._grouped_projections))
+    monkeypatch.setattr(mx, "argsort", Mock(wraps = mx.argsort))
+    keys, stock = [], Mock(wraps = fusion._stock_grouped_projections)
+    monkeypatch.setattr(fusion, "_stock_grouped_projections", stock)
+    for scope in (contextlib.nullcontext, lambda: fused_moe_gate_up(moe)):
+        monkeypatch.setattr(fusion, "_VERIFY_EXPERTS_VERDICTS", {})
+        stock.reset_mock()
+        with scope(), fusion.fused_moe_router(moe):
+            for _ in range(_ROUTE_TOPK_WARM_CALLS + 1):
+                _identical(moe(x, speculative_verify = True), want)
+        keys.append((stock.call_count, fusion._VERIFY_EXPERTS_VERDICTS))
+    assert keys[0] == keys[1] == (2, dict.fromkeys(keys[0][1], True)) and keys[0][1]
+    fusion._grouped_projections.reset_mock()
+    with fused_moe_gate_up(moe), fusion.fused_moe_router(moe):
+        for _ in range(_ROUTE_TOPK_WARM_CALLS):
+            _identical(moe(x, speculative_verify = True), want)
+        for env_val, want_sorts in (("1", 0), ("0", 1)):
+            monkeypatch.setenv("UNSLOTH_MLX_FUSED_ROUTE_TOPK", env_val)
+            fusion._grouped_projections.reset_mock()
+            mx.argsort.reset_mock()
+            _identical(moe(x, speculative_verify = True), want)
+            assert fusion._grouped_projections.call_count == 1 and mx.argsort.call_count == want_sorts
+    for wrap in (lambda *a: orig_gep(*a),
+                 functools.wraps(grouped_experts.grouped_expert_projections)(lambda *a: orig_gep(*a))):
+        with monkeypatch.context() as ctx:
+            ctx.setattr(grouped_experts, "grouped_expert_projections", wrap)
+            with fused_moe_gate_up(moe):
+                assert type(mlp) is vlm.SwitchGLU
