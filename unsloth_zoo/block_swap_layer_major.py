@@ -249,7 +249,7 @@ def _recording_on(model, key):
 
 
 def _recorder_targets(model, layers):
-    """Keys a caller asks for per call are not known here; a forward swapped for them aborts the window."""
+    """Keys a caller asks for per call are unknown here; a forward swapped for them aborts the window."""
     specs = []
     for module in ([model] if model is not None else []) + list(layers):
         for m in module.modules():
@@ -304,7 +304,7 @@ def _collector_mirror_scope():
             saved["_unsloth_eager_active"] = (saved["_unsloth_eager_active"], list(saved["_unsloth_eager_active"]))
         _MIRROR[0] = (var, saved)
     if var is not None:
-        # The mirror follows the micro-batch whose turn it is, single-threaded, as in standard training.
+        # The mirror follows the current micro-batch, single-threaded, as in standard training.
         cls = type(var)
 
         def _set(value, _cls = cls, _var = var):
@@ -428,9 +428,14 @@ def _unwrapped_forward(mod):
 _NO_COMPILE_MESSAGE = "torch.compile stance is 'fail_on_recompile'"
 
 
+def compile_refused(error):
+    """A window refused a new graph and its standard retry compiles it: callers re-raise, never latch a fallback."""
+    return isinstance(error, RuntimeError) and _NO_COMPILE_MESSAGE in str(error)
+
+
 def _recompile_limit(error):
     """True for a compile the window must not do: it rolls back and the caller's standard step compiles."""
-    if isinstance(error, RuntimeError) and _NO_COMPILE_MESSAGE in str(error):
+    if compile_refused(error):
         return True
     exc = sys.modules.get("torch._dynamo.exc")
     kinds = tuple(cls for name in ("FailOnRecompileLimitHit", "RecompileLimitExceeded", "CacheLimitExceeded")
@@ -493,7 +498,7 @@ _MT_MAX_TWISTS = 1 << 18
 
 
 def _mt_twist(words):
-    """One MT19937 state regeneration (ATen's mt19937::next_state) of 624 uint32 words."""
+    """MT19937 regeneration (ATen's mt19937::next_state) of 624 uint32 words."""
     import numpy as np
     old = words
     new = np.empty_like(old)
@@ -570,7 +575,7 @@ def rng_same(a, b):
     """Whether two snapshots hold the same positions; a freshly seeded CPU state equals one 624 draws on."""
     if not _cpu_same(a[0], b[0]):
         return False
-    # A device that only one snapshot has makes them differ.
+    # A device only one snapshot has makes them differ.
     return dict(a[1]) == dict(b[1])
 
 
@@ -704,7 +709,7 @@ def _recompute_marker():
 
 @contextmanager
 def _checkpointing_off(layer):
-    """The window is the checkpoint: the layer's own checkpoint wrapper must pass the call straight through."""
+    """The window is the checkpoint: the layer's own checkpoint wrapper must pass the call through."""
     value = getattr(layer, "gradient_checkpointing", False)
     if not value:
         yield
@@ -724,7 +729,7 @@ def _checkpointing_off(layer):
                 else:
                     state.pop(k, None)
         else:
-            # A setter that keeps the value outside the instance dict: assign the old value back through it.
+            # The setter keeps the value outside the instance dict: assign the old value back through it.
             layer.gradient_checkpointing = value
 
 
@@ -1102,7 +1107,7 @@ def _unsloth_frames(layer, x, swapper = None, calls = None, last = False):
         new_attention = getattr(saved, "new_saved_attention_frame", None)
         attention_scope = getattr(saved, "saved_attention_scope", None)
         if not exact and new_attention is not None and attention_scope is not None:
-            # UnslothCheckpointFunction may keep attention outputs for its recompute: the window must keep them too.
+            # UnslothCheckpointFunction may keep attention outputs for its recompute: the window must too.
             attention = new_attention((x,))
             if attention is not None:
                 state[2] = (attention_scope, attention)
@@ -1233,7 +1238,7 @@ class _Window:
         self.layer_devices = [{p.device for p in layer.parameters() if p.is_cuda} for layer in self.layers]
         # Layers whose standard forward runs under grad mode: the no-grad forward must match its recompute.
         self.check_values = [False] * self.L
-        # Layers whose standard forward is a non-reentrant checkpoint: the window goes through that checkpoint too.
+        # Layers whose standard forward is a non-reentrant checkpoint: the window uses it too.
         self.through_checkpoint = [False] * self.L
         self.in_backward = False
         self.input_used = [False] * n
@@ -1262,7 +1267,7 @@ class _Window:
             sig += (hooks, len(mod._forward_pre_hooks), id(forward))
         return tuple(sig)
 
-    # Turn taking: exactly one worker runs at a time, in micro-batch order.
+    # Exactly one worker runs at a time, in micro-batch order.
     def _wait_turn(self, m):
         with self.cv:
             while self.turn != m and self.abort_reason is None:
@@ -1392,7 +1397,7 @@ class _Window:
         if problem is not None:
             self._abort(problem)
         if no_grad_forward and (where != 0 or not h.requires_grad):
-            # A reentrant checkpoint only yields gradients from a positional input that needs them: standard gets none here.
+            # A reentrant checkpoint only yields gradients from a positional input needing them: standard gets none here.
             self._abort("a reentrant checkpoint without a positional hidden state that needs gradients")
         self.check_values[l] = self.check_values[l] or not no_grad_forward
         kwargs = _uncached(layer, dict(kwargs))
@@ -1415,7 +1420,7 @@ class _Window:
                 frames = forward.enter_context(_unsloth_frames(layer, x, self.swapper, calls = self.gc_calls[m],
                                                                last = l == self.L - 1))
             else:
-                # Runs through the layer's own checkpoint, so compiled blocks run the same graph as standard training.
+                # Runs through the layer's own checkpoint, so compiled blocks run standard training's graph.
                 forward.enter_context(torch.enable_grad())
                 frames = [None, None, None, False, None]
                 self.through_checkpoint[l] = bool(getattr(layer, "gradient_checkpointing", False) and layer.training)
@@ -1735,7 +1740,7 @@ class _Window:
                         g[m] = extra if g[m] is None else g[m] + extra
                     del extra
                     if self.call_state is not None and self.call_state.keys:
-                        self.call_state.load(m)   # its per-call caches, which the recompute reads
+                        self.call_state.load(m)   # its per-call caches, read by the recompute
                     wanted = _aux_wanted(aux, self.check_values[l], hidden = leaf)
                     if saved is None or (g[m] is None and not any(a.grad is not None for *_, a in wanted)):
                         del leaf, aux, wanted
@@ -1748,7 +1753,7 @@ class _Window:
                         args2, kwargs2 = _with_hidden(args2, kwargs2, where, x)
                     kept, self.graphs[l][m] = self.graphs[l][m], None
                     if kept is not None:
-                        # Backpropagating the kept graph runs the checkpoint's own recompute, as standard accumulation does.
+                        # Backpropagating the kept graph runs the checkpoint's own recompute, as in standard accumulation.
                         out_h, originals = kept
                         roots, grads = ([out_h], [g[m]]) if g[m] is not None else ([], [])
                         for _, a in wanted:
@@ -1969,7 +1974,7 @@ def run_layer_major(layers, micro_fns, swapper = None, model = None, agree = Non
 
     def refuse(why):
         if agreement.stage == 0:
-            # The other ranks' forwards still issue their layout's collectives before the forward vote.
+            # Other ranks' forwards still issue their layout's collectives before the forward vote.
             _provider_call(provider, "drain")
         agreement.close()
         return None, why
@@ -2103,7 +2108,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
         # Standard checkpointing runs these hooks once around the forward; the window calls each layer twice.
         return None, "a decoder layer has forward hooks the window cannot reproduce"
     if _saved_tensor_hooks_active():
-        # Saved-tensor hooks are thread-local: the workers' loss parts would run without them.
+        # Saved-tensor hooks are thread-local: workers would run without them.
         return None, "saved-tensor hooks are active (activation offloading)"
     # Loss parts must not write decoder gradients: they would land before every recompute contribution.
     decoder, seen_dec = [], set()
@@ -2116,7 +2121,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
                 return None, "decoder layers share a trainable weight"
             seen_dec.add(id(p))
             decoder.append(p)
-    # A loss part can also write gradients directly, so an abort restores all of them.
+    # A loss part can also write gradients directly, so an abort restores them all.
     params, seen = [], set()
     for owner in ([model] if model is not None else []) + list(layers):
         for p in owner.parameters():
@@ -2140,7 +2145,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
     watched = [(p, p.grad, None if p.grad is None else p.grad._version) for p in decoder]
 
     def restore():
-        # The layout goes first: its pending collectives must settle before the gradients are restored.
+        # The layout goes first: its pending collectives must settle before gradients are restored.
         _provider_call(provider, "rollback")
         if _CALL_STATE[0] is not None:
             _CALL_STATE[0].load(None)   # a stale per-call cache would reach the standard retry
@@ -2327,7 +2332,7 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
         if error is not None and _NO_COMPILE_MESSAGE in str(error):
             w.abort_reason = f"{COMPILED_IN_WINDOW} (forward: {_first_line(error)})"
         if error is not None:
-            # The traceback's frames hold the failed forward's tensors: free them before the caller's standard step.
+            # Traceback frames hold the failed forward's tensors: free them before the caller's standard step.
             traceback.clear_frames(error.__traceback__)
             error.__traceback__ = None
         del error

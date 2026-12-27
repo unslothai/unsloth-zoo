@@ -56,7 +56,7 @@ def _stub(tmp_path):
 
 def test_replies_survive_a_non_utf8_locale(tmp_path):
     env = dict(os.environ, PYTHONUTF8 = "0", PYTHONIOENCODING = "utf-8")
-    if os.name != "nt":  # Windows already runs the ANSI code page
+    if os.name != "nt":  # Windows already runs ANSI code page
         env.update(LC_ALL = "C", LANG = "C", PYTHONCOERCECLOCALE = "0")
     run = subprocess.run(
         [sys.executable, "-X", "utf8=0", "-c", CHILD, str(ENGINE), str(_stub(tmp_path)),

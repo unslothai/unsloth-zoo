@@ -11,7 +11,7 @@ from unsloth_zoo.rocm_build import is_rocm_torch
 
 __all__ = ["apply_nf4", "STATS"]
 
-_GEMV, _GEMV_WIDE, _DEQUANT = 1, 2, 3
+_GEMV, _GEMV_WIDE, _DEQUANT, _ONE_LAUNCH = 1, 2, 3, 4
 
 
 def _gemv_k_waste(K):
@@ -87,16 +87,29 @@ def _rtx_4090_route(N, K, M):
     return (kernels[_ROWS.index(M)] or None) if kernels and M in _ROWS else None
 
 
+def _one_launch_route(N, K, M):
+    """Ahead of bitsandbytes at 1 to 32 rows on a T4 and an RTX 5060 Ti, whole answers of Llama-3.2-3B."""
+    return _ONE_LAUNCH if M <= 32 and _base_linear() else None
+
+
+def _card_route(name):
+    if name in _CARD_ROUTES:
+        return _CARD_ROUTES[name]
+    # Professional cards of the same chips are not measured.
+    return _one_launch_route if name == "Tesla T4" or name.startswith("NVIDIA GeForce RTX 50") else None
+
+
 _ARCH_ROUTES = {(8, 0): _a100_route}
 _FORCE_ARCH = (8, 0)
 # By full name: an L4 or a smaller RTX 40 shares the architecture, not the speeds.
 _CARD_ROUTES = {"NVIDIA GeForce RTX 4090": _rtx_4090_route}
 # Calls per kernel, counted in eager Python (CUDA graph captures count once, replays do not).
-STATS = {"gemv": 0, "dequant": 0, "bnb": 0}
+STATS = {"gemv": 0, "dequant": 0, "one_launch": 0, "bnb": 0}
 
 _OP = None
 _OP_ERROR = None
 _KERNELS = None
+_BASE_LINEAR = None
 _DEVICE_ROUTES = {}
 _SHAPE_ROUTES = {}
 
@@ -136,6 +149,16 @@ def _load_kernels():
     return _KERNELS
 
 
+def _base_linear():
+    global _BASE_LINEAR
+    if _BASE_LINEAR is None:
+        try:
+            from unsloth.kernels.nf4_lora_rows_cuda import nf4_base_linear as _BASE_LINEAR
+        except Exception:  # an older unsloth beside this zoo
+            _BASE_LINEAR = False
+    return _BASE_LINEAR
+
+
 def _route(device):
     index = device.index
     route = _DEVICE_ROUTES.get(index, 0)
@@ -149,7 +172,7 @@ def _route(device):
                 name = torch.cuda.get_device_name(device)
             except Exception:
                 pass
-            route = _ARCH_ROUTES.get(_FORCE_ARCH if env == "1" else arch) or _CARD_ROUTES.get(name)
+            route = _ARCH_ROUTES.get(_FORCE_ARCH if env == "1" else arch) or _card_route(name or "")
         _DEVICE_ROUTES[index] = route
     return route
 
@@ -172,10 +195,15 @@ def _shard_ok(qs, W, x, unpack):
 
 def _run_kernel(kind, kernels, x, W, qs, view, M, size):
     gemv_nf4, gemv_nf4_rows, fast_dequantize, unpack = kernels
+    if kind == _ONE_LAUNCH:
+        if _base_linear()(x, W, qs, view) is None:
+            return False
+        STATS["one_launch"] += 1
+        return True
     if kind == _DEQUANT:
         torch.mm(x, fast_dequantize(W, qs).t(), out = view)
         STATS["dequant"] += 1
-        return
+        return True
     absmax, shape, dtype, blocksize, code, code2, absmax2, offset, blocksize2 = unpack(qs)
     if M == 1:
         gemv_nf4(
@@ -188,6 +216,7 @@ def _run_kernel(kind, kernels, x, W, qs, view, M, size):
             view.unsqueeze(1), max_rows = M if kind == _GEMV_WIDE else None,
         )
     STATS["gemv"] += 1
+    return True
 
 
 def _apply_nf4(x: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, out: torch.Tensor) -> None:
@@ -216,7 +245,8 @@ def _apply_nf4(x: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, out
                 kind = None
         if kind is not None:
             try:
-                _run_kernel(kind, kernels, x, W, qs, out[:, current : current + size], M, size)
+                if not _run_kernel(kind, kernels, x, W, qs, out[:, current : current + size], M, size):
+                    kind = None
             except Exception as error:
                 if isinstance(error, torch.cuda.OutOfMemoryError):
                     raise

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A doubled N can tune a BLOCK_SIZE_N that does not divide the real N."""
+"""A doubled N can tune a BLOCK_SIZE_N not dividing the real N."""
 
 import sys
 import types

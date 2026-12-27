@@ -24,9 +24,13 @@ def test_torchao_is_not_required_on_windows(machine):
     assert not _torchao_required("win32", machine)
 
 
-@pytest.mark.parametrize("platform", [("linux", "x86_64"), ("linux", "aarch64"), ("darwin", "x86_64")])
+@pytest.mark.parametrize("platform", [("linux", "x86_64"), ("darwin", "x86_64")])
 def test_torchao_stays_required_elsewhere(platform):
     assert _torchao_required(*platform)
+
+
+def test_torchao_is_not_required_on_linux_arm64():
+    assert not _torchao_required("linux", "aarch64")
 
 
 def test_apple_silicon_never_required_it():

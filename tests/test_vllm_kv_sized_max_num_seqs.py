@@ -131,6 +131,6 @@ def test_load_vllm_wiring():
 
 
 def test_sm100_keeps_the_table(monkeypatch):
-    # Pinning the capture range on SM100 would turn off vLLM's wider default graph grids.
+    # Pinning SM100's capture range would turn off vLLM's wider default graph grids.
     monkeypatch.setattr(vllm_utils, "_wide_cudagraph_default_device", lambda: True)
     assert vllm_utils._kv_sized_max_num_seqs(32, 200, _qwen3_4b()) == 32

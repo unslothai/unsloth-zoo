@@ -16,7 +16,7 @@ D_OUTER, D_INNER = 8, 64
 def smart_gc(monkeypatch):
     gc._capture_pristine_checkpoint_once()
     pristine = torch_checkpoint._unsloth_pristine_checkpoint
-    # The outer input stays under MINIMUM_SIZE; the nested one is above it.
+    # Outer input is under MINIMUM_SIZE; the nested one is above it.
     state = dict(
         LAST_GC_INDEX = 0, CURRENT_GC_INDEX = 0, FIRST_PASS = False, BACKWARD_PASS = True,
         MINIMUM_SIZE = 4 * 4 * 32, CPU_BUFFERS = [], CPU_INDEX = 0, USE_DOUBLE_BUFFER = False,

@@ -36,6 +36,13 @@ class _Ops(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
+@pytest.fixture(autouse = True)
+def _keep_the_reduction_setting():
+    stock = torch._C._get_cublas_allow_bf16_reduced_precision_reduction()
+    yield
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = stock
+
+
 def test_vllm_finds_the_plugin():
     text = (ROOT / "pyproject.toml").read_text(encoding = "utf-8")
     group = text.partition('[project.entry-points."vllm.general_plugins"]')[2].partition("\n[")[0]
@@ -94,6 +101,54 @@ def test_the_bias_is_a_second_op_only_where_the_bug_is(monkeypatch, capfd, cuda,
             assert out.shape == want.shape and out.dtype == dtype
             assert torch.allclose(out, want, atol = 0.1)
             assert torch.equal(method.apply(layer, x), F.linear(x, layer.weight))
+
+
+@pytest.mark.parametrize(
+    "version, cards, env, before, after",
+    [
+        (131000, [(12, 1)], None, True, False),
+        (None, [(12, 1)], None, True, False),
+        (131000, [(9, 0), (12, 1)], None, True, False),
+        (131100, [(12, 1)], None, True, True),
+        (131000, [(12, 0)], None, True, True),
+        (131000, [(12, 1)], "0", True, True),
+        # The user switched it off, and split K too.
+        (131000, [(12, 1)], None, (False, False), (False, False)),
+    ],
+)
+@pytest.mark.parametrize("entry", ["register", "register_reduction"])
+def test_the_reduction_is_off_only_where_plain_products_are_wrong_too(
+    monkeypatch, version, cards, env, before, after, entry
+):
+    matmul, name = torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction"
+    read = torch._C._get_cublas_allow_bf16_reduced_precision_reduction
+    module, started = _load(), []
+    monkeypatch.setitem(sys.modules, module._VLLM_LINEAR, types.SimpleNamespace(
+        UnquantizedLinearMethod = type("UnquantizedLinearMethod", (), {"apply": lambda *args: None})
+    ))
+    monkeypatch.setattr(torch.version, "cuda", "13.5")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(cards))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i = 0: cards[i])
+    monkeypatch.setattr(torch.cuda, "_lazy_call", started.append)
+    monkeypatch.setattr(module, "_cublaslt_version", lambda: version)
+    monkeypatch.delenv("UNSLOTH_BIASED_LINEAR_FIX", raising = False)
+    if env is not None:
+        monkeypatch.setenv("UNSLOTH_BIASED_LINEAR_FIX", env)
+    if isinstance(before, tuple) and not isinstance(read(), tuple):
+        pytest.skip("this torch has no split K setting")
+    setattr(matmul, name, before)
+    want = read() if before == after else None
+    getattr(module, entry)()
+    assert getattr(matmul, name) is (before if before is True else before[0]), "CUDA has not started yet"
+    for call in started:
+        call()
+    assert getattr(matmul, name) is (after if isinstance(after, bool) else after[0])
+    assert want is None or read() == want
+
+
+def test_importing_unsloth_zoo_registers_it():
+    text = (ROOT / "unsloth_zoo" / "__init__.py").read_text(encoding = "utf-8")
+    assert "from unsloth_zoo_downloads.biased_linear import register_reduction" in text
 
 
 @pytest.mark.parametrize("shape", [(33, 384), (1, 33, 384)])

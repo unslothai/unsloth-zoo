@@ -1394,13 +1394,15 @@ def _quantization_of(module):
     return (module.group_size, module.bits, module.mode)
 
 
-def _checkpoint_tensor(store, parameter, expected):
-    """``(name, None)`` when the checkpoint stores ``parameter`` as the model holds it, else ``(None, reason)``."""
+def _checkpoint_tensor(store, parameter, expected, converted = False):
+    """``(name, None)`` when the checkpoint stores ``parameter`` as the model holds it (``converted``: in any float dtype), else ``(None, reason)``."""
     name = _checkpoint_name(store, parameter)
     if name is None:
         return None, f"the checkpoint has no tensor for {parameter}"
     _, dtype, shape, _ = store.specs[name]
-    if dtype not in _DTYPES or shape != tuple(expected.shape) or _DTYPES[dtype][1] != expected.dtype:
+    same = dtype in _DTYPES and (_DTYPES[dtype][1] == expected.dtype or converted and all(
+        mx.issubdtype(kind, mx.floating) for kind in (_DTYPES[dtype][1], expected.dtype)))
+    if not same or shape != tuple(expected.shape):
         return None, (
             f"{name} is {dtype} {list(shape)} in the checkpoint, "
             f"{expected.dtype} {list(expected.shape)} in the model"
@@ -1420,7 +1422,7 @@ def _cast_rule(model, cast_dtype):
     return cast_for
 
 
-def _table_fields(store, module, path, cast_for):
+def _table_fields(store, module, path, cast_for, converted = False):
     """The checkpoint names and casts of ``module``'s tensors, or the reason they cannot be read."""
     fields = ["weight"]
     if _quantization_of(module) is not None:
@@ -1428,7 +1430,7 @@ def _table_fields(store, module, path, cast_for):
     names, casts = {}, {}
     for field in fields:
         parameter = f"{path}.{field}"
-        name, reason = _checkpoint_tensor(store, parameter, module[field])
+        name, reason = _checkpoint_tensor(store, parameter, module[field], converted)
         if reason is not None:
             return None, reason
         names[field] = name
@@ -1436,7 +1438,7 @@ def _table_fields(store, module, path, cast_for):
     return (names, casts), None
 
 
-def _ple_parts(store, path, module, cast_for):
+def _ple_parts(store, path, module, cast_for, converted = False):
     """``[(part, (names, casts))]`` and the quantization of a PLE table, or why it stays in memory."""
     if type(module).__name__ == "ShardedEmbedding":
         parts = [(f"{path}.shards.{i}", shard) for i, shard in enumerate(module.shards)]
@@ -1447,7 +1449,7 @@ def _ple_parts(store, path, module, cast_for):
         return None, None, "its shards are quantized differently"
     found = []
     for part_path, part in parts:
-        fields, reason = _table_fields(store, part, part_path, cast_for)
+        fields, reason = _table_fields(store, part, part_path, cast_for, converted)
         if reason is not None:
             return None, None, reason
         found.append((part, fields))
