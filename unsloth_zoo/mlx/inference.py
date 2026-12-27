@@ -24729,7 +24729,6 @@ def _banded_attention_route(cls, language, producer):
                        or (rel.shape[1] == 1 and rel_bound is not None
                            and not _traced_arrays(rel, proj, shape_ref)
                            and _bounded_proj_col0(proj, rel.shape[3], extent, rel_bound))))
-        # Defer T=1 masks to join; packed caches skip join and take the eager path.
         if (matched and not packed and rel.shape[1] == 1 and 0 < rel.shape[0] and 0 < rel.shape[2]
                 and 0 < rel.shape[3] <= attention._BANDED_MASK_T1_MAX_D_REL
                 and size < 2**31 - 1 and (left_padding is None or left_padding.dtype == mx.int32)):
