@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A finite clipped policy loss must not send 0 * inf into the backward pass."""
 import pytest
 import torch
 
@@ -25,8 +24,6 @@ from unsloth_zoo.fused_losses import fused_grpo as fg
 @pytest.mark.parametrize("loss_type", ["grpo", "dapo", "sapo"])
 @pytest.mark.parametrize("level", ["token", "sequence"])
 def test_clipped_ratio_has_finite_gradient(loss_type, level):
-    # An already clipped row, a zero-advantage row, and a live row. No rollout
-    # correction, padding or rejected tokens to mask out the overflow.
     def run(dtype):
         new = torch.full((3, 2), -1.0, dtype = dtype, requires_grad = True)
         old = torch.tensor([[-101.0, -101.0], [-101.0, -101.0], [-1.0, -1.0]], dtype = dtype)
@@ -45,8 +42,7 @@ def test_clipped_ratio_has_finite_gradient(loss_type, level):
 @pytest.mark.parametrize("bias_kl", [False, True])
 def test_fused_overflow_matches_clipped_policy(monkeypatch, forward_grad, bias_kl):
     monkeypatch.setattr(fg, "GRPO_FWD_GRAD", forward_grad)
-    # Identical logps and reference: the bias-corrected KL is exactly zero,
-    # including on the token where the old policy put almost no mass.
+    # ref equals the current logps, so the bias-corrected KL is exactly zero.
     h = torch.eye(16)[:2].reshape(1, 2, 16).requires_grad_()
     w = torch.zeros(16, 16, requires_grad = True)
     ids = torch.zeros(1, 2, dtype = torch.long)
@@ -63,13 +59,12 @@ def test_fused_overflow_matches_clipped_policy(monkeypatch, forward_grad, bias_k
         )[0]
         return loss.detach(), *torch.autograd.grad(loss, (h, w))
 
-    expected = run(2.0)  # Both ratios are beyond the clip; only token 1 contributes.
+    expected = run(2.0)
     assert expected[2][:, 1].count_nonzero() > 0
     torch.testing.assert_close(run(100.0), expected)
 
 
 def test_large_but_representable_ratio_is_not_clipped_for_negative_advantage():
-    # A blanket +/-20 log-ratio cap changes the unclipped side of the objective.
     new = torch.tensor([[-1.0]], requires_grad = True)
     old = torch.tensor([[-89.5]])
     loss = rr.grpo_compute_loss(
@@ -83,8 +78,7 @@ def test_large_but_representable_ratio_is_not_clipped_for_negative_advantage():
 
 @pytest.mark.parametrize("forward_grad", [True, False])
 def test_fused_ratio_boundary_matches_autograd(monkeypatch, forward_grad):
-    # A negative advantage takes the *unclipped* branch. Compare the explicit
-    # derivative to autograd on either side of the fp32 exponential limit.
+    # A negative advantage takes the *unclipped* branch.
     monkeypatch.setattr(fg, "GRPO_FWD_GRAD", forward_grad)
     h = torch.eye(16)[:2].reshape(1, 2, 16).requires_grad_()
     w = torch.zeros(16, 16, requires_grad = True)
@@ -102,7 +96,6 @@ def test_fused_ratio_boundary_matches_autograd(monkeypatch, forward_grad):
 
 
 def test_sequence_ratio_reduces_before_bounding_exp():
-    # Opposite token gaps cancel. Bounding before averaging would clip a live row.
     new = torch.tensor([[-1.0, -101.0]], requires_grad = True)
     old = torch.tensor([[-101.0, -1.0]])
     loss = rr.grpo_compute_loss(

@@ -1736,10 +1736,8 @@ def grpo_compute_loss(
             "and 'sequence'."
         )
 
-    # A clipped token can have finite loss but a NaN gradient (0 * inf in exp backward).
-    # 88.72283172607422 is the last fp32 input with finite exp. Bound after any
-    # sequence reduction, not per token. The usual +/-20 rollout bound would
-    # also change representable, unclipped negative-advantage terms.
+    # Last fp32 input with finite exp: past it, a clipped token's backward is 0 * inf = NaN.
+    # Clamp after sequence reduction, not per token; +/-20 would wrongly clip representable terms.
     if old is not None and log_importance_weights.dtype == torch.float32:
         log_importance_weights = log_importance_weights.clamp_max(88.72283172607422)
     coef_1 = torch.exp(log_importance_weights)

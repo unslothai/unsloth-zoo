@@ -24,8 +24,7 @@ _KIND = {"grpo": 0, "bnpo": 0, "dr_grpo": 0, "dapo": 0, "luspo": 0, "cispo": 1, 
 def _token_terms(lp, adv, old, ref, isr, kind, eps_low, eps_high, delta, beta, sapo_pos, sapo_neg, bias_kl):
     """Per-token loss l and dl/dlogp as TRL builds them; old None is on-policy (ratio 1, derivative 1)."""
     log_r = lp - (old if old is not None else lp.detach())
-    # As in grpo_compute_loss, stop at the last fp32 input with finite exp.
-    # The hand-written backward must also stop the ratio derivative beyond it.
+    # Same clamp as grpo_compute_loss; the hand-written dr must vanish beyond it.
     if old is not None and log_r.dtype == torch.float32:
         limit = 88.72283172607422
         r = torch.exp(log_r.clamp_max(limit))
