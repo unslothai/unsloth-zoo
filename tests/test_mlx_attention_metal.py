@@ -1632,6 +1632,20 @@ def test_qsa_split_attention_keeps_its_sums_over_a_masked_step():
     _assert_rounding_close(split_attention(*args), _fp32_prefill(*args), "masked step")
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_qsa_split_attention_gates_its_rows_as_the_ops_do(dtype):
+    q, k, v = (mx.random.normal(shape, key = mx.random.key(i)).astype(dtype)
+               for i, shape in enumerate(((1, 16, 16, 256), (1, 2, 64, 256), (1, 2, 64, 256))))
+    args = q, k, v, mx.broadcast_to(mx.arange(16), (1, 16, 16)), mx.full((1, 16), 64, mx.int32), 256 ** -0.5
+    gates = mx.arange(65536).astype(mx.uint16).view(dtype).reshape(1, 16, 16, 256)
+    rows = split_attention(*args).transpose(0, 2, 1, 3)
+    got = split_attention(*args, gate = mx.stack([rows, gates], axis = 3).reshape(1, 16, -1))
+    assert got.shape == (1, 16, 16 * 256)
+    got = got.reshape(gates.shape)
+    same = mx.contiguous(got).view(mx.uint16) == mx.contiguous(rows * mx.sigmoid(gates)).view(mx.uint16)
+    assert mx.all(mx.where(mx.isnan(gates), mx.isnan(got), same)).item()
+
+
 def test_qsa_split_attention_rows_read_their_paths_past_the_prefix():
     past, paths, scale = 4097, [[0], [0, 1], [0, 1, 2], [0, 3]], 256 ** -0.5
     q = mx.random.normal((1, 16, 4, 256), key = mx.random.key(1)).astype(mx.bfloat16)
@@ -2343,6 +2357,10 @@ def test_relative_probe_reaches_every_key_block_and_tail():
     (130, 70, 50, 40, {"head_dim": 96, "d_rel": 5, "before": 9}), (200, 100, 0, 48, {"padding": (150, 3), "before": 64}),
     (150, 90, 64, 48, {"strided": True, "head_dim": 64, "before": 20}), (300, 1023, 1024, 1024, {"before": 500}),
     (130, 70, 512, 512, {}), (150, 90, 0, 1024, {}),
+    (2048, 0, 1024, 1024, {"required": True}), (2048, 0, 0, 1024, {"required": True}),
+    (72, 2902, 1024, 1024, {"required": True}), (1879, 1095, 1024, 1024, {"before": 72, "required": True}),
+    (1398, 2601, 0, 1024, {"before": 553, "required": True}), (553, 3446, 0, 1024, {"required": True}),
+    (64, 40, 16, 12, {"before": -40, "sink": -math.inf}),
 ])
 def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sliding, extent, options):
     pytest.importorskip("mlx_vlm.models.inkling.language")
@@ -2350,6 +2368,7 @@ def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sli
 
     options = dict(options)
     before = options.pop("before", 0)   # a query tile ending this many rows before the last query
+    required = options.pop("required", False)
     route = None
     for more, extra, earlier in ((0, 0, 0), (64, 32, 0), (0, 0, 7)):
         if earlier > history - before:
@@ -2364,6 +2383,7 @@ def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sli
                 f"the installed mlx {route.family} attention headers no longer match their pin in _RELATIVE_FAMILIES")
             if not attention.relative_attention_probe(route, q.shape[0], proj, q.shape[-1] ** -0.5,
                                                       _relative_reference(sliding, extent)):
+                assert not required, route
                 assert route.family == "nax"
                 return
         assert call == route
@@ -2372,6 +2392,20 @@ def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sli
         mx.eval(actual, expected)
         assert actual.shape == expected.shape and actual.dtype == expected.dtype
         assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+
+
+def test_relative_attention_skips_masked_blocks_on_both_sides():
+    q, k, v, rel, proj, sinks, sliding, extent, pad = _relative_operands(64, 192, 64, 64)
+    route = attention.relative_attention_route(q, k, v, rel, proj, sinks, sliding, extent, pad)
+
+    def attend(values):
+        return attention.relative_attention(route, q, k, values, rel, proj, sinks, pad, q.shape[-1] ** -0.5, 128)
+
+    expected = attend(v)
+    col = mx.arange(v.shape[2])[:, None]
+    poisoned = mx.where((col < 32) | (col == 224), mx.array(math.nan, v.dtype), v)
+    actual = attend(poisoned)
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
 
 
 @pytest.mark.parametrize("tokens,options", [
@@ -2728,11 +2762,11 @@ def test_split_tree_nax_reads_every_masked_key(monkeypatch, B, HKV, T, S):
     monkeypatch.setattr(attention, "split_verify_attention", lambda *a, **k: pytest.fail("left the NAX kernel"))
     q, k, v = (_split_rn(shape, S + i, mx.bfloat16) for i, shape in enumerate(((B, 32, T, 128), (B, HKV, S + 40, 128), (B, HKV, S + 40, 128))))
     k, v = k[:, :, :S], v[:, :, :S]
-    mask = mx.random.uniform(shape=(T, S), key=mx.random.key(T)) < 0.5
-    mask[3], mask[5] = False, mx.arange(S) >= S - 5
+    mask = mx.random.uniform(shape=(B, T, S), key=mx.random.key(T)) < 0.5
+    mask[:, 3], mask[:, 5] = False, mx.arange(S) >= S - 5
     got = attention.split_tree_attention(q, k, v, 128 ** -0.5, mask).astype(mx.float32)
     with mx.stream(mx.cpu):
-        want = attention._NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale=128 ** -0.5, mask=mask)
+        want = attention._NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale=128 ** -0.5, mask=mask[:, None])
     kept = mx.array([i for i in range(T) if i != 3])
     assert mx.allclose(got[:, :, kept], want[:, :, kept], atol=0.002, rtol=0.012).item()
     assert mx.all(got[:, :, 3] == 0).item()
@@ -2752,6 +2786,34 @@ def test_split_tree_attention_takes_nax_only_where_it_was_faster(monkeypatch, ce
     monkeypatch.setattr(attention, "split_verify_attention", lambda *args, mask: "steel")
     q, k = mx.zeros((1, 4, c["T"], c["D"]), c["dtype"]), mx.zeros((1, 2, c["S"], c["D"]), c["dtype"])
     assert attention.split_tree_attention(q, k, k, 1.0, None) == ("nax" if taken else "steel")
+
+
+@pytest.mark.parametrize("batch, rows, keys, on, pays", [
+    (2, 8, 300, True, True), (4, 5, 2063, True, False), (4, 8, 300, True, False), (4, 8, 2063, True, True), (3, 10, 300, True, True), (4, 8, 300, False, True),
+])
+def test_split_batch_pays_where_it_beat_regrouped_heads(monkeypatch, batch, rows, keys, on, pays):
+    from unsloth_zoo.mlx import attention
+
+    monkeypatch.setattr(attention.nax, "nax_available", lambda: on)
+    monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {":nax": True})
+    assert attention.split_batch_pays(batch, mx.bfloat16, 128, rows, keys) == pays
+
+
+@pytest.mark.parametrize("nax_kernel", [False, True])
+def test_split_verify_expands_shared_masks_before_launch(monkeypatch, nax_kernel):
+    q = mx.zeros((2, 32, 8, 128), mx.bfloat16)
+    k = mx.zeros((2, 2, 2049, 128), mx.bfloat16)
+    mask = mx.arange(2049)[None] <= mx.arange(8)[:, None] + 2041
+    def capture(**kwargs):
+        return kwargs["inputs"][-1]
+
+    monkeypatch.setattr(attention, "_split_verify_reduce", lambda outputs, *_: outputs)
+    monkeypatch.setattr(attention, "_split_tree_nax_kernel", lambda: capture)
+    monkeypatch.setattr(attention, "_split_verify_kernels", lambda *_: (capture,))
+    for source in (mask, mx.stack([mask, mask[::-1]])[:, None]):
+        got = (attention._split_tree_nax(q, k, k, 1.0, source) if nax_kernel else
+               attention.split_verify_attention(q, k, k, 1.0, mask=source))
+        assert got.shape == (2, 8, 2049) and mx.all(got[:, None] == source).item()
 
 
 def test_split_verify_attention_supported_guards(split_verify_env, monkeypatch):

@@ -3878,6 +3878,60 @@ def test_exact_inkling2_message_controller_single_row_layouts(monkeypatch):
                 break
 
 
+def test_exact_inkling2_message_controller_single_row_down_walk(monkeypatch):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
+    seen = []
+    launch = decode._mc_t1_launch
+    monkeypatch.setattr(decode, "_mc_t1_launch", lambda *a: seen.append(1) or launch(*a))
+    monkeypatch.setattr(decode, "_MC_T1_VERIFIED", {})
+    for hidden in (320, 258, 257):
+        cfg = SimpleNamespace(loop_config = SimpleNamespace(gate_rank = 16), hidden_size = hidden, rms_norm_eps = 1e-6)
+        mc = ink.MessageController(cfg).eval()
+        ks = mx.random.split(mx.random.key(hidden), 5)
+        down = mx.random.normal((2, hidden, 16), key = ks[0]) * 0.2
+        x, m = (mx.random.normal((1, 1, hidden), key = k) * 2.0 for k in ks[3:])
+        if hidden == 320:
+            down, m = mx.stack([down[0], -down[0]]) * 1e4, x
+        mc.down_weight = down.astype(mx.bfloat16).transpose(2, 0, 1).reshape(16, -1)
+        if hidden == 257:
+            mc.down_weight = mx.pad(mx.contiguous(mc.down_weight.T), ((0, 0), (0, 4)))[:, :16].T
+        mc.forget_weight, mc.gain_weight = ((mx.random.normal((hidden, 16), key = k) * 0.2).astype(mx.bfloat16) for k in ks[1:3])
+        mx.eval(mc.parameters(), x, m)
+        assert memoryview(mc.down_weight.T).strides == ((40 if hidden == 257 else 32), 2)
+        ref = ink.MessageController.__call__(mc, x, m)
+        with decode.exact_inkling2_message_controller(mc):
+            mx.eval(mc(x, m))
+            seen.clear()
+            _equal(mc(x, m), ref)
+        assert seen == [1]
+    assert len(decode._MC_T1_VERIFIED) == 3 and all(decode._MC_T1_VERIFIED.values())
+
+
+def test_exact_inkling2_message_controller_first_use_check_sees_summation_order(monkeypatch):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
+    native = ink.MessageController.__call__
+
+    def regrouped(ctrls, xs, msgs, offset, slots, norm_weights, norm_eps, out_dtype, *_):
+        c, x, m = ctrls[0], xs[0], msgs[..., offset, :]
+        half = x.shape[-1]
+        dw = c.down_weight.astype(mx.float32)
+        xn, mn = (mx.fast.rms_norm(v, None, c.eps).astype(c.down_weight.dtype).astype(mx.float32) for v in (x, m))
+        h = (xn @ dw[:, :half].T + mn @ dw[:, half:].T).astype(c.down_weight.dtype).astype(mx.float32)
+        out = (1 - mx.tanh(h @ c.forget_weight.T)) * x + mx.tanh(h @ c.gain_weight.T) * m
+        return [mx.fast.rms_norm(out, norm_weights[0], norm_eps).astype(out_dtype)]
+
+    ks = mx.random.split(mx.random.key(5), 5)
+    stub = decode._MCStub(*((mx.random.normal(s, key = k) * 0.2).astype(mx.bfloat16)
+                            for s, k in zip(((16, 512), (256, 16), (256, 16)), ks)), 1e-6)
+    x, m = (mx.random.normal((1, 1, 256), key = k) for k in ks[3:])
+    nw = mx.ones((256,), mx.bfloat16)
+    _equal(regrouped((stub,), (x,), m[..., None, :], 0, 1, (nw,), 1e-6, mx.bfloat16)[0],
+           mx.fast.rms_norm(native(stub, x, m), nw, 1e-6).astype(mx.bfloat16))
+    monkeypatch.setattr(decode, "_MC_T1_VERIFIED", {})
+    monkeypatch.setattr(decode, "_mc_t1_launch", regrouped)
+    assert not decode._mc_t1_verified(native, 256, 16, mx.bfloat16, mx.bfloat16, mx.bfloat16, 1e-6, 1e-6)
+
+
 def test_exact_inkling2_message_controller_reuses_graph_with_updated_weight(monkeypatch):
     ink, _, model = _inkling2_mc_model()
     mc = model.layers[2].controllers["attn"]
@@ -4030,14 +4084,45 @@ def test_exact_inkling2_message_controller_edge_cases_and_fallbacks(monkeypatch)
             _equal(sl_layer(x, list(blks), messages = msgs), ref_half)
 
 
-def test_exact_inkling2_message_controller_fast_verify_blocks_keep_stock(monkeypatch):
-    _, _, model = _inkling2_mc_model()
-    calls = [mx.array([[4]], mx.int32), mx.array([[2, 6, 8, 10]], mx.int32)]
-    refs = [model(ids) for ids in calls]
-    mx.eval(refs)
-    with decode.inference_scopes(model):   # first-use kernel checks launch too: run them before counting
-        mx.eval([model(ids) for ids in calls])
+def test_exact_inkling2_message_controller_fuses_fast_verify_blocks(monkeypatch):
+    from unsloth_zoo.mlx import speculative
+    ink, cfg, model = _inkling2_mc_model()
+    verify_forward = getattr(pytest.importorskip("mlx_vlm.speculative.common"), "verify_forward", None)
+    if verify_forward is None:
+        pytest.skip(reason = "Installed mlx-vlm lacks chunked verify_forward")
+    lm = ink.LanguageModel(cfg)
+    lm.model = model
+    lm.eval()
+    calls = [mx.array([[4]], mx.int32), mx.array([[2, 6, 8, 10]], mx.int32), mx.array([[3, 9, 1, 7, 5, 11, 2, 6]], mx.int32)]
+    wide = mx.array([[2, 6, 8, 10, 3, 9, 1, 7, 5, 11, 2, 6]], mx.int32)
     seen, fused = [], {}
+    def plain(ids, verify):
+        with decode.verify_block_attention() if verify else contextlib.nullcontext():
+            return model(ids)
+    def engine_verify(ids, marked, target = lm):
+        cache = lm.make_cache()
+        mx.eval(lm(mx.array([[1, 5, 7]], mx.int32), cache = cache).logits)
+        seen.clear()
+        with speculative._verify_buffer_budget(), decode.forward_tokens(ids.shape[1]), decode.verify_block_attention():
+            if marked:
+                out = lm(ids, cache = cache, speculative_verify = True)
+                transaction = out.gdn_states
+            else:
+                out, transaction = verify_forward(target, ids, cache)
+            mx.eval(out.logits)
+        transaction.abort()
+        return out.logits
+    shapes = {False: [lambda ids: plain(ids, False)],
+              True: [lambda ids: plain(ids, True), lambda ids: engine_verify(ids, True), lambda ids: engine_verify(ids, False)]}
+    refs = {verify: [[shape(ids) for shape in fns] for ids in calls] for verify, fns in shapes.items()}
+    chunked = lambda inputs, **kwargs: seen.append(("chunk", inputs.shape[1])) or lm(inputs, **kwargs)
+    ref_wide = engine_verify(wide, False)
+    mc = model.layers[2].controllers["attn"]
+    x, m = mx.random.normal((1, 1, 256)), mx.random.normal((1, 1, 256))
+    ref_mc = mc(x, m)
+    mx.eval(refs, ref_mc, ref_wide)
+    with decode.inference_scopes(model):
+        mx.eval([shape(ids) for fns in shapes.values() for shape in fns for ids in calls], mc(x, m), engine_verify(wide, False))
     for name in ("_mc_t1_launch", "_mc_pre_post_launch", "_attn_res_launch"):
         launch = getattr(decode, name)
         monkeypatch.setattr(decode, name, lambda *a, f = launch, n = name: seen.append((n, len(a[0]))) or f(*a))
@@ -4047,17 +4132,77 @@ def test_exact_inkling2_message_controller_fast_verify_blocks_keep_stock(monkeyp
         for fast_verify in (True, False, True):
             for verify in (False, True):
                 with decode.inference_scopes(model, fast_verify = fast_verify):
-                    with decode.verify_block_attention() if verify else contextlib.nullcontext():
-                        for i, (ids, ref) in enumerate(zip(calls, refs)):
+                    for i, ids in enumerate(calls):
+                        for shape, ref in zip(shapes[verify], refs[verify][i]):
                             seen.clear()
-                            _equal(model(ids), ref)
-                            # Every other call fuses each controller group as plain decode does; the attention-residual fusion stays.
+                            _equal(shape(ids), ref)
                             baseline = fused.setdefault(i, list(seen))
                             assert any(n != "_attn_res_launch" for n, _ in baseline)
-                            assert seen == ([s for s in baseline if s[0] == "_attn_res_launch"]
-                                            if fast_verify and verify else baseline)
+                            assert seen == baseline
+                    if verify:
+                        _equal(engine_verify(wide, False, chunked), ref_wide)
+                        assert seen == [("chunk", 8), *fused[2], ("chunk", 4), *fused[1]]
+                    seen.clear()
+                    with decode.verify_block_attention() if verify else contextlib.nullcontext():
+                        _equal(mc(x, m), ref_mc)
+                    assert seen == [("_mc_t1_launch", 1)]
     decode.release_inference_only(model)
     assert not any(k.startswith("_unsloth_mc_") for _, m in model.named_modules() for k in vars(m))
+
+
+def test_exact_inkling2_message_controller_fuses_engine_fast_verify_blocks(monkeypatch):
+    from contextlib import ExitStack
+    from unsloth_zoo.mlx import speculative
+    from unsloth_zoo.mlx.generate import generation_mode
+    ink, cfg, model = _inkling2_mc_model()
+    lm = ink.LanguageModel(cfg)
+    lm.model = model
+    lm.set_dtype(mx.bfloat16)
+    nn.quantize(lm, bits = 4, group_size = 64)
+    lm.eval()
+    mx.eval(lm.parameters())
+    status = decode.fast_verify_available(lm)
+    if not status.available:
+        pytest.skip(reason = f"Fast Verify lanes unavailable: {status.reason}")
+    prompt, draft, seen = [1, 5, 7, 9, 3, 2, 8, 6], [4, 2, 6, 8, 10, 3, 9, 1, 7, 5, 11, 2], []
+    def verify(width):
+        cache = lm.make_cache()
+        mx.eval(lm(mx.array([prompt], mx.int32), cache = cache).logits)
+        engine = speculative.SpeculativeEngine(lm, speculative.DraftController(max_depth = 15, max_copy = 16))
+        engine.add(speculative.EngineRow(cache, draft[0], prompt))
+        seen.clear()
+        with mx.stream(engine._stream), ExitStack() as budget:
+            engine._round_budget = budget
+            engine._size_round_budget(width)
+            logits, _, transaction = engine._verify(mx.array([draft[:width]], mx.int32))
+            mx.eval(logits)
+        transaction.abort()
+        return logits, list(seen)
+    for name in ("_mc_t1_launch", "_mc_pre_post_launch"):
+        launch = getattr(decode, name)
+        monkeypatch.setattr(decode, name, lambda *a, f = launch, n = name: seen.append((n, len(a[0]))) or f(*a))
+    plain = {}
+    with decode.inference_scopes(lm):
+        for width in (4, 8):
+            ids = mx.array([draft[:width]], mx.int32)
+            mx.eval(lm(ids).logits)
+            seen.clear()
+            mx.eval(lm(ids).logits)
+            plain[width] = list(seen)
+    assert plain[4] and plain[8]
+    with monkeypatch.context() as mp:
+        mp.setenv("UNSLOTH_MLX_INKLING2_MESSAGE_CTRL", "0")
+        with generation_mode(lm, call = ("batch", "speculative"), fast_verify = True):
+            refs = {width: verify(width) for width in (4, 12)}
+    assert not any(launches for _, launches in refs.values())
+    with generation_mode(lm, call = ("batch", "speculative"), fast_verify = True):
+        assert decode._fast_verify_held(lm) and lm._unsloth_lane_verify_scopes
+        assert any(vars(m).get("_unsloth_lane_qmm") for _, m in lm.named_modules())
+        mx.eval([verify(width)[0] for width in (4, 12)])
+        for width, expected in ((4, plain[4]), (12, plain[8] + plain[4])):
+            logits, launches = verify(width)
+            _equal(logits, refs[width][0])
+            assert launches == expected
 
 
 def _inkling2_submit_lm(looped = True):
@@ -4098,6 +4243,17 @@ def test_inkling2_decode_submit_matches_stock_and_cadence(monkeypatch):
         with decode.native_lane_projections(): _equal(model(t1), ref_nc)
         assert seen == []; _equal(mx.compile(lambda inp: model(inp))(t1), ref_nc)
         with pytest.raises(ValueError, match = "async_eval"): mx.compile(lambda inp: model(inp, speculative_verify = True))(t2)
+        from unsloth_zoo.mlx import generate as engine, speculative
+        mb, stock = [], speculative._mlx_buffer_setting("MLX_MAX_MB_PER_BUFFER")
+        cap = lambda: speculative._mlx_buffer_setting("MLX_MAX_MB_PER_BUFFER")
+        monkeypatch.setattr(decode, "_submit", lambda *a: mb.append(cap()))
+        scope = engine._DECODE_BUFFER_FLOOR.set([1000])
+        try:
+            with mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER = 40):  # a stock cap below the floor
+                model(t1); model(t2, skip_final_norm = True, speculative_verify = True)
+        finally:
+            engine._DECODE_BUFFER_FLOOR.reset(scope)
+        assert mb == [1000, 1000, 40, 40] and cap() == stock
     assert type(model) is lang.TextModel and "_unsloth_inkling2_schedule" not in model.__dict__
 
 
@@ -4894,6 +5050,27 @@ def test_joined_stacks_go_with_the_arrays_they_were_built_from(replace):
     assert held - mx.get_active_memory() > (0.9 if replace == "arrays" else 1.9) * stack
 
 
+@pytest.mark.parametrize("axis", ["queries", "keys"])
+def test_a_batchs_broadcast_mask_stays_with_the_stock_attention(axis, monkeypatch):
+    from mlx_vlm.models.cache import KVCache
+
+    _, model = _glimmer(heads = 16, kv_heads = 1, head_dim = 128)
+    x = mx.random.normal((2, 12, 320), key = mx.random.key(3)).astype(mx.bfloat16)
+    mask = (mx.arange(12) >= mx.array([1, 4])[:, None])[:, None, None] if axis == "queries" else mx.ones((2, 1, 5, 1), mx.bool_)
+    monkeypatch.setattr(decode.attention, "split_tree_attention_ready", lambda *_: True)
+    monkeypatch.setattr(decode.attention, "split_batch_pays", lambda *_: True)
+    monkeypatch.setattr(decode.attention, "split_tree_attention", lambda *_: pytest.fail("read past the mask"))
+    with decode.fused_centered_decoder(model):
+        outputs = []
+        for scope in (contextlib.nullcontext, decode.verify_block_attention):
+            layer, cache = model.model.layers[0].self_attn, KVCache()
+            layer(x[:, :7], cache = cache)
+            with scope():
+                outputs.append(layer(x[:, 7:], mask = mask, cache = cache))
+            assert cache.offset == 12
+        _equal(*outputs)
+
+
 def test_projections_that_cannot_share_a_stock_launch_stay_apart(monkeypatch):
     from mlx_lm.tuner.lora import LoRALinear
 
@@ -4914,29 +5091,33 @@ def test_projections_that_cannot_share_a_stock_launch_stay_apart(monkeypatch):
 
 
 @pytest.mark.parametrize("value_bits", [4, 6])
-def test_only_draft_tree_blocks_join_projections(value_bits, monkeypatch):
+def test_only_verify_blocks_join_projections(value_bits, monkeypatch):
     model, layer = _joinable_attention(value_bits)
-    tokens, calls, products = mx.random.randint(0, 64, (1, 30), key = mx.random.key(4)), [], decode._joined_products
+    tokens, calls, products = mx.random.randint(0, 64, (2, 30), key = mx.random.key(4)), [], decode._joined_products
 
-    def run(rows, tree = True):
+    def run(rows, kind = "tree", batch = 1):
         calls.clear()
-        cache = model.make_cache()
-        mx.eval(model(tokens[:, :12], cache = cache).logits)
+        cache, ids = model.make_cache(), tokens[:batch, :12 + rows]
+        mx.eval(model(ids[:, :12], cache = cache).logits)
         path = mx.arange(rows)
         block = decode.TreeBlock(path, mx.broadcast_to(path, (rows, rows)), None, None)
-        out = (decode.verify_attention_tree(model, tokens[:, 12:12 + rows], cache, block)[0] if tree else
-               model(tokens[:, 12:12 + rows], cache = cache)).logits
+        with decode.verify_block_attention() if kind == "chain" else contextlib.nullcontext():
+            out = (decode.verify_attention_tree(model, ids[:, 12:], cache, block)[0] if kind == "tree" else
+                   model(ids[:, 12:], cache = cache)).logits
         mx.eval(out)
         return out, len(calls)
 
-    monkeypatch.setattr(decode, "_joined_products", lambda layer, x: calls.append(x.shape) or products(layer, x))
+    monkeypatch.setattr(decode, "_joined_products", lambda layer, x: (made := products(layer, x)) and calls.append(x.shape) or made)
     with decode.inference_scopes(model):
         joined, launched = run(9)
-        assert launched == 3 and run(17)[1] == run(9, tree = False)[1] == run(1, tree = False)[1] == 0
+        assert launched == 3 and run(17)[1] == run(17, "chain")[1] == run(9, "plain")[1] == run(1, "plain")[1] == 0
+        for rows, batch in ((9, 1), (2, 2)):
+            verified, launched = run(rows, "chain", batch)
+            assert launched == 3 and mx.allclose(verified, run(rows, "plain", batch)[0], atol = 0.02, rtol = 0.02).item()
         for name in ("q_proj", "k_proj", "gate_proj", *["v_proj"] * (value_bits == 4)):
             monkeypatch.setattr(decode, "_joined_products", lambda layer, x: {
                 n: mx.roll(y, 1, axis = -1) if n == name else y for n, y in products(layer, x).items()})
-            assert not mx.allclose(joined, run(9)[0], atol = 0.02, rtol = 0.02).item()
+            assert not any(mx.allclose(joined, run(9, kind)[0], atol = 0.02, rtol = 0.02).item() for kind in ("tree", "chain"))
         monkeypatch.setattr(decode, "_joined_products", lambda *_: {})
         assert mx.allclose(joined, run(9)[0], atol = 0.02, rtol = 0.02).item()
         monkeypatch.setattr(decode, "_joined_products", products)
