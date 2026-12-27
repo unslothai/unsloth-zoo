@@ -19776,7 +19776,7 @@ _QSA_INDEX_PREP_SOURCE = """
     }
 """
 _QSA_INDEX_PREP_VERDICTS = {}
-_QSA_NO_GATHER = mx.zeros((8, 1), mx.int32)   # MLX builds another pipeline for an input under eight elements
+_QSA_NO_GATHER = mx.zeros((8, 1), mx.int32)
 
 
 def _qsa_tree_fused():
@@ -20232,11 +20232,10 @@ def warm_tree_select(cache, layers, widths):
         for count in (1, 2):
             keys = mx.random.normal((1, count * ratio, width), key = mx.random.key(count)).astype(dtype)
             out.append(_qsa_prefix_blocks(indexer, keys, at(count * ratio), count, out[0] is not None))
-        # MLX's matmul picks a pipeline by the row count, by whether its tile divides rows and blocks, and a smaller tile from 2048 blocks.
+        # MLX's matmul picks a pipeline by row count, whether its tile divides rows and blocks, and a smaller tile from 2048 blocks.
         top = 2 * indexer.block_topk
         for rows, count in itertools.product(range(min(widths), max(widths) + 1), (top, top + 1, 2 * top, 2 * top + 1)):
             out.append(mx.zeros((1, heads, rows, width)) @ mx.zeros((1, 1, count, width)).transpose(0, 1, 3, 2))
-        # The selector has a form with path blocks and one without, and MLX binds fewer than 8 rows' counts another way.
         if True in _qsa_tree_pick_routes(heads):
             for rows, own in itertools.product((min(widths), max(widths)), (False, True)):
                 out.append(attention.select_blocks(mx.zeros((1, heads, rows, top)), mx.zeros((1, rows), mx.int32), indexer.block_topk, width,

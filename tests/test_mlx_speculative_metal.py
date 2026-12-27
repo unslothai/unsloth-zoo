@@ -3772,7 +3772,7 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
         budget = drafter.tree_budget
         assert drafter.sized_trees and isinstance(budget, S.SizedTreeBudget) and list(budget.prior_work) == list(range(3, 9)), predrafts
         assert (budget._plain_prior is not None) == drafter.fast_verify
-    assert served and all(served) and selects   # as a batch stream's rows take their targets
+    assert served and all(served) and selects
 
     def fail_plain(*args):
         raise RuntimeError("plain timing failed")
@@ -3943,7 +3943,7 @@ def test_qsa_pools_complete_prefix_blocks_only_after_a_bitwise_check(qwen4, monk
         for _ in range(2):
             assert _bits(inference._qsa_prefix_blocks(*args, True), want)
         assert len(launches) == (0 if count > 8 else 1 if corrupt else 2)
-        if not corrupt and count <= 8:   # one verdict and one pipeline serve every block count
+        if not corrupt and count <= 8:
             for fewer in range(1, count):
                 assert _bits(inference._qsa_prefix_blocks(*args[:3], fewer, True), want[:, :, :fewer])
             assert len(inference._QSA_INDEX_PREP_VERDICTS) == 1 and all(kw["template"] == launches[0]["template"] for kw in launches)
@@ -4033,7 +4033,6 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
         launches.clear()
         assert _bits(_qwen4_verified(lm, bare, tokens, block)[0], want) and starts() == [(past + 1, past + 1)] * layers
         launches.clear()
-        # Warm-up leaves no tree width or prefix length a pipeline of its own.
         def built():
             pipelines = {(tuple(kw["template"]), *((x.dtype, x.size < 8) for x in kw["inputs"])) for kw in launches + selected}
             launches.clear(), selected.clear()
@@ -4042,7 +4041,7 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
         inference.warm_tree_select(run, lm.model.layers, (3, 8))
         warmed = built()
         assert {dict(template).get("EMPTY") for template, *_ in warmed} == {None, False, True}
-        assert sum(key[0] == "prefix" for key in inference._QSA_INDEX_PREP_VERDICTS) == 2   # one per way MLX binds the positions
+        assert sum(key[0] == "prefix" for key in inference._QSA_INDEX_PREP_VERDICTS) == 2
         for width in (3, 5, 8):
             if width != 8:
                 _qwen4_trees_settled(model, ids[1], width)
