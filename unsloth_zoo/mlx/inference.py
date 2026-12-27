@@ -7689,8 +7689,7 @@ _ROUTE_TOPK_SOURCE = """
 """
 
 
-# A one-threadgroup launch also ranks its N = rows * K routes by expert, ties in route order: the stable argsort of
-# mlx-vlm's `grouped_expert_projections`, with the sorted experts, their token rows and the identity it derives.
+# Ranks routes by expert, ties in route order: the stable argsort of mlx-vlm's `grouped_expert_projections`.
 _ROUTE_GROUP_SOURCE = """
     threadgroup uint grouped[N];
     if (lane < uint(K)) grouped[(thread_position_in_grid.x / 32) * K + lane] = mine;
@@ -10958,7 +10957,7 @@ def _combine_routes_fused(combine, out, weights):
 
 
 def _grouped_experts_module():
-    try:  # the Inkling 2 MoE imports it only at its first verify call
+    try:
         return importlib.import_module("mlx_vlm.models.inkling2.grouped_experts")
     except ImportError:
         return None
@@ -11405,6 +11404,12 @@ def _verify_experts_key(module, mlp, hidden, intermediate, routes, rows):
     return ("affine", up.bits, down.bits, 64, hidden, intermediate, spec)
 
 
+@functools.lru_cache(maxsize = 1)
+def _verify_affine_bindings(base):
+    spec = _moe_switch_specs().get(base)
+    return spec[-1] if spec else None
+
+
 def _verify_experts_accepts(module, mlp, x, top_k):
     if (_SCOPED_MOE_TRACE.get() or os.environ.get("UNSLOTH_MLX_FUSED_VERIFY_EXPERTS") == "0"
             or not mx.metal.is_available() or mx.default_device() != mx.gpu
@@ -11426,6 +11431,10 @@ def _verify_experts_accepts(module, mlp, x, top_k):
               and _verify_experts_nvfp4_proj(module, gate, num_experts, hidden, intermediate)
               and _verify_experts_nvfp4_proj(module, down, num_experts, intermediate, hidden))
     elif mode == "affine":
+        bindings = _verify_affine_bindings(module.SwitchGLU)
+        if (not bindings or not _bindings_intact(bindings)
+                or (type(mlp) is not module.SwitchGLU and _moe_generated_bindings(type(mlp)) is None)):
+            return False
         ok = (getattr(up, "bits", None) == getattr(gate, "bits", None)
               and _verify_experts_affine_proj(module, up, num_experts, hidden, intermediate)
               and _verify_experts_affine_proj(module, gate, num_experts, hidden, intermediate)
@@ -11660,7 +11669,6 @@ def _grouped_projections(module, mlp, x, indices, grouping):
 
 
 def _inkling_route_call(native, base):
-    """Fuse routing, optional expert grouping and combination; unpatched calls run stock."""
     namespace = native.__globals__
     route = namespace.get("_route")
     codes = _moe_module_codes(native.__module__)
@@ -11692,7 +11700,7 @@ def _inkling_route_call(native, base):
     grouped_ok = (len(grouped_sites) == 1 and "speculative_verify" in native.__code__.co_varnames[:native.__code__.co_argcount]
                   and bool(_resolved_bindings(_GROUPED_EXPERTS_CONTRACT, report = False))
                   and grouped_code in _moe_module_codes(experts_module.__name__).get("grouped_expert_projections", ()))
-    if grouped_ok:  # the route also learns which experts the grouped call will receive, and whether it is reached
+    if grouped_ok:
         grouped_sites[0].args.insert(0, ast.Name("grouped_expert_projections", ast.Load()))
         grouped_sites[0].func.id = "_unsloth_grouped"
         sites[0].args += ast.parse("_(self.switch_mlp, speculative_verify)").body[0].value.args
