@@ -5,6 +5,7 @@ __all__ = [
     "flash_attention_with_sink",
     "flash_sink_attention_available",
     "flash_attention_with_sink_or_none",
+    "packed_documents",
     "FLASH_SINK_STATS",
 ]
 
@@ -292,7 +293,46 @@ def _padding_layout(attention_mask, q_len, device = None):
     return result
 
 
-def flash_attention_with_sink_or_none(self_attn, query, key, value, attention_mask = None, dropout = 0.0):
+class PackedDocuments:
+    __slots__ = ("cu_seqlens", "max_seqlen", "document", "block_masks")
+
+    def __init__(self, lengths, device):
+        count = torch.tensor(lengths, dtype = torch.int64)
+        self.max_seqlen = max(lengths)
+        self.cu_seqlens = torch.nn.functional.pad(count.cumsum(0), (1, 0)).to(device = device, dtype = torch.int32)
+        self.document = torch.repeat_interleave(torch.arange(len(lengths), dtype = torch.int32), count).to(device)
+        self.block_masks = {}
+
+
+_DOCUMENTS = [None, -1, None, None]
+
+
+@torch.compiler.disable
+def packed_documents(packed_seq_lengths, bsz, q_len, device):
+    if not isinstance(packed_seq_lengths, torch.Tensor):
+        packed_seq_lengths = torch.tensor(packed_seq_lengths)
+    if packed_seq_lengths.numel() <= bsz:
+        return None   # one length per row: an ordinary batch, its padding mask counts
+    ref, version, key, result = _DOCUMENTS
+    cacheable = not packed_seq_lengths.is_inference() and not torch.is_inference_mode_enabled()
+    if cacheable and ref is not None and ref() is packed_seq_lengths and version == packed_seq_lengths._version \
+        and key == (bsz, q_len, device):
+        return result
+    lengths = [n for n in packed_seq_lengths.reshape(-1).tolist() if n > 0]
+    rest = q_len - sum(lengths)
+    if bsz != 1 or rest < 0:
+        raise ValueError(
+            f"Unsloth: packed_seq_lengths hold {sum(lengths)} tokens, but the batch has {bsz} rows of {q_len} tokens."
+        )
+    result = PackedDocuments(lengths + [rest] * (rest > 0), device)
+    if cacheable:
+        _DOCUMENTS[:] = [weakref.ref(packed_seq_lengths), packed_seq_lengths._version, (bsz, q_len, device), result]
+    return result
+
+
+def flash_attention_with_sink_or_none(
+    self_attn, query, key, value, attention_mask = None, dropout = 0.0, documents = None,
+):
     bsz, n_heads, q_len, head_dim = query.shape
     if key.shape[-2] != q_len:
         return _skip("kv_len")
@@ -301,9 +341,21 @@ def flash_attention_with_sink_or_none(self_attn, query, key, value, attention_ma
     sinks = self_attn.sinks
     scale = getattr(self_attn, "scaling", None) or getattr(self_attn, "scale", None)
     sliding_window = getattr(self_attn, "sliding_window", None)
-    if type(sliding_window) is int and 0 < sliding_window < q_len and _env_mode() == "auto" \
+    longest = q_len if documents is None else documents.max_seqlen
+    if type(sliding_window) is int and 0 < sliding_window < longest and _env_mode() == "auto" \
         and _auto_policy(query.device) == "full":
         return _skip("window")
+    if documents is not None:
+        if not _VARLEN_LSE_PACKED:
+            _count(FLASH_SINK_STATS, "fallback")
+            return _skip("varlen_lse_layout")
+        _count(FLASH_SINK_STATS, "varlen")
+        q, k, v = (x[0].transpose(0, 1) for x in (query, key, value))
+        out = flash_attention_with_sink(
+            q, k, v, sinks, scale = scale, sliding_window = sliding_window,
+            cu_seqlens = documents.cu_seqlens, max_seqlen = documents.max_seqlen,
+        )
+        return out[None]
     layout = None
     if attention_mask is not None:
         if not isinstance(attention_mask, torch.Tensor):

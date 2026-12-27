@@ -236,6 +236,22 @@ def test_steps_that_vary_by_themselves_must_gain_more_than_that(host, monkeypatc
     assert KO._STATE.phase == phase
 
 
+@pytest.mark.parametrize("gain, phase", [(-0.05, "off"), (0.0, "off"), (0.08, "on")])
+def test_the_optimizer_in_the_last_micro_batch_does_not_hide_a_gain(host, monkeypatch, gain, phase):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    monkeypatch.setattr(KO, "MICRO_BATCHES", [4], raising = False)
+    layers, x = _model(2)
+    # Milliseconds of the 4 micro-batches of an update: Qwen4-35B-A3B GGUF on an RTX 3090, the last one runs the optimizer.
+    now = [0.0]
+    for step in range(64):
+        KO.step_begin(1000, clock = lambda: now[0])
+        taken = KO.KEPT_OUTPUT_STATS["taken_experts"]
+        _run(layers, x)
+        ms = (187, 223, 222, 275)[step % 4] * (1 + 0.004 * (step % 3)) + 400 * (step == 3)
+        now[0] += ms * (1 - gain * (KO.KEPT_OUTPUT_STATS["taken_experts"] > taken)) / 1000
+    assert KO._STATE.phase == phase
+
+
 def test_little_vram_turns_it_off(host):
     layers, x = _model(2)
     KO.step_begin(1)

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""_utils.py has a twin of _cross_entropy_code."""
+"""_utils.py has a _cross_entropy_code twin."""
 
 import dataclasses
 

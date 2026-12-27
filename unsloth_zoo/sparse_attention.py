@@ -529,8 +529,9 @@ def _run(backend, q, kv, attn_sink, topk_idxs, softmax_scale):
 def _latch(backend, q, k, error):
     # Re-raise trace, capture and out-of-memory failures; latch a backend's own compile failure.
     from torch._dynamo.exc import BackendCompilerFailed
+    from unsloth_zoo.block_swap_layer_major import compile_refused
     inner = getattr(error, "inner_exception", error) if isinstance(error, BackendCompilerFailed) else error
-    if isinstance(inner, torch.OutOfMemoryError) or (inner is error and type(error).__module__.startswith("torch._dynamo")):
+    if isinstance(inner, torch.OutOfMemoryError) or compile_refused(error) or (inner is error and type(error).__module__.startswith("torch._dynamo")):
         raise error
     if q.is_cuda and torch.cuda.is_current_stream_capturing():
         raise error

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+import sys
 import threading
 
 import pytest
@@ -227,3 +228,22 @@ def test_two_answers_that_start_at_once_leave_no_wrapper(monkeypatch, which, fir
     answers[first_out].__exit__(None, None, None)
     answers[1 - first_out].__exit__(None, None, None)
     assert not any("forward" in m.__dict__ for m in model.modules())
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason = "unsloth on a Mac wraps torch.Tensor.to for MLX dtypes, which "
+                    "torch.compile(fullgraph = True) cannot trace; Macs train through MLX and never take this path")
+@pytest.mark.parametrize("kind", ["bnb", "gguf"])
+def test_a_compiled_router_answers_as_before(kind):
+    """Transformers 4: Qwen3-MoE and Qwen3-VL-MoE compile their router, a 4-bit layer, as one whole graph."""
+    model = _model(kind)
+    gate = model.model.layers[0].mlp.gate_proj
+    route = torch.compile(lambda x: gate(x).topk(2, dim = -1), dynamic = True, fullgraph = True, backend = "eager")
+    x = torch.randn(3, 64)
+    with torch.no_grad():
+        want = gate(x).topk(2, dim = -1)
+        with dd.dense_decode(model, new_tokens = 64, rows = 1) as decode:
+            assert decode.active
+            plain = gate(x).topk(2, dim = -1)
+            got = route(x)
+    for y in (plain, got):
+        assert torch.equal(y.indices, want.indices) and torch.allclose(y.values, want.values, atol = 1e-6)

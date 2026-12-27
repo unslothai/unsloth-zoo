@@ -192,7 +192,19 @@ def test_full_finetuning_loads_plain_weights(load, tmp_path, kind):
         torch.testing.assert_close(params[key].detach().float(), value, rtol = 2 ** -6, atol = 0)
 
 
-def test_an_int8_model_stays_quantized(load, tmp_path):
+@pytest.mark.parametrize("kind", list(_KINDS))
+def test_the_load_says_that_it_unpacked_the_weights(load, tmp_path, capsys, kind):
+    _checkpoint(tmp_path / "base", "llama", kind)
+    model = load(tmp_path / "base")
+    size = sum(p.numel() * p.element_size() for p in model.parameters()) / 1024 ** 3
+    text = " ".join(capsys.readouterr().out.split())
+    assert f"weights were unpacked and now take {size:.2f} GB of RAM" in text
+    model.save_pretrained(tmp_path / "plain")
+    load(tmp_path / "plain")
+    assert "unpacked" not in capsys.readouterr().out
+
+
+def test_an_int8_model_stays_quantized(load, tmp_path, capsys):
     folder = tmp_path / "base"
     _checkpoint(folder, "llama", "fp8")
     path, config = folder / "model.safetensors", json.loads((folder / "config.json").read_text())
@@ -204,6 +216,7 @@ def test_an_int8_model_stays_quantized(load, tmp_path):
     (folder / "config.json").write_text(json.dumps(config))
     model = load(folder)
     assert model.config.quantization_config is not None and model.model.layers[0].mlp.up_proj.weight.dtype == torch.int8
+    assert "unpacked" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("kind", list(_KINDS))

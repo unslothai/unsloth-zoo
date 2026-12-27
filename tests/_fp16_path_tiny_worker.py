@@ -110,7 +110,7 @@ def _apply_temporary_patches():
         try:
             patch()
         except Exception:
-            pass  # CUDA/Triton-only patches may fail here.
+            pass  # CUDA/Triton-only patches may fail.
 
 
 def run(arch):

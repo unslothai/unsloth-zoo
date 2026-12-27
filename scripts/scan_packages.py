@@ -1412,6 +1412,7 @@ def download_packages(
     else:
         for spec in specs:
             raw_name = _extract_pkg_name(spec)
+            # A hostile spec must not traverse out of dest.
             safe_name = _RE_PKG_NAME_SANITIZE.sub("_", raw_name) or "_pkg"
             pkg_dir = os.path.join(dest, safe_name)
             os.makedirs(pkg_dir, exist_ok = True)
