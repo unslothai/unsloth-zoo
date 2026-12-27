@@ -68,6 +68,15 @@ def test_programs_that_ran_before_are_left_alone(asked, monkeypatch):
         before.wait()
 
 
+def test_a_start_time_that_reads_too_early_misses_no_program(asked, monkeypatch):
+    """Linux gives the start of a program up to a second early."""
+    monkeypatch.setattr(L, "IS_WINDOWS", True)
+    real = L.psutil.Process.create_time
+    monkeypatch.setattr(L.psutil.Process, "create_time", lambda self: real(self) - 2)
+    run = L._run_at_full_speed([sys.executable, "-c", SLEEP], check = True, stdout = subprocess.PIPE, text = True)
+    assert int(run.stdout.split()[0]) in asked
+
+
 def test_errors_and_other_systems_are_as_before(asked, monkeypatch):
     failing = [sys.executable, "-c", "raise SystemExit(3)"]
     monkeypatch.setattr(L, "IS_WINDOWS", True)

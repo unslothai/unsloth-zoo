@@ -3985,6 +3985,7 @@ def prepare_saving(
     min_size_in_bytes = 100_000_000,
     use_temp_file = False,
     safe_serialization = True,
+    merges_in_place = False,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     from huggingface_hub.serialization._base import parse_size_to_int
@@ -4024,6 +4025,9 @@ def prepare_saving(
         return_state_dict = True,
     )
     save_size = _save_size_in_bytes(state_dict, element_size, safe_serialization)
+    if merges_in_place:
+        # The shards are already there: at most one is rewritten beside itself at a time.
+        save_size = min(save_size, min_size_in_bytes)
 
     if not os.path.exists(save_directory):
         try:
@@ -6445,6 +6449,11 @@ def merge_and_overwrite_lora(
         if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
             _source_config = _source_config_dict(model_name, token, _config_commit)
             _refuse_packed_quant_base(_find_quantization_config(_source_config), model_name, save_method)
+        # Only a base Unsloth wrote for this merge: running out of disk in a user's own folder would damage it.
+        _merges_in_place = (
+            not push_to_hub and getattr(get_model_name, "is_temporary_copy", False)
+            and os.path.isdir(save_directory) and os.path.samefile(model_name, save_directory)
+        )
 
         (
             username, repo_id, hf_api, token,
@@ -6464,6 +6473,7 @@ def merge_and_overwrite_lora(
             merge_into_original = True,
             min_size_in_bytes = max_size_in_bytes,
             use_temp_file = use_temp_file,
+            merges_in_place = _merges_in_place,
         )
         use_temp_file = use_temp_file or new_use_temp_file
         _save_dir_path = Path(save_directory)

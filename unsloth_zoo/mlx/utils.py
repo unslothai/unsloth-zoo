@@ -1085,7 +1085,8 @@ def _add_lora():
     return mx.compile(lambda y, z, scale: y + (scale * z).astype(y.dtype), shapeless=True)
 
 
-# One threadgroup per row: its threads sum x @ A, then each writes its share of y + scale * (z @ B).
+# One threadgroup per row: its threads sum x @ A, then each writes its share of scale * (z @ B). It does not read the
+# layer's output, so Metal runs it beside the layer; _add_lora then adds the two.
 _LORA_SOURCE = """
     uint t = thread_position_in_threadgroup.x, row = threadgroup_position_in_grid.y;
     device const T* values = x + row * D;
@@ -1105,7 +1106,7 @@ _LORA_SOURCE = """
     for (uint n = t; n < N; n += THREADS) {
         float delta = 0;
         for (uint k = 0; k < R; k++) delta = fma(z[k], b[k * N + n], delta);
-        out[row * N + n] = T(float(y[row * N + n]) + float(T(scale[0] * delta)));
+        out[row * N + n] = scale[0] * delta;
     }
 """
 _LORA_THREADS, _LORA_ROWS, _LORA_MAX_RANK = 256, range(2, 65), 64  # mx.matmul is as fast on a single row
@@ -1114,17 +1115,18 @@ _LORA_DRAFTING = [0]  # open contexts that draft tokens: a nested one also stops
 
 @functools.lru_cache(maxsize=None)
 def _lora_kernel():
-    return mx.fast.metal_kernel(name="unsloth_lora_decode", input_names=["x", "y", "a", "b", "scale"],
+    return mx.fast.metal_kernel(name="unsloth_lora_beside", input_names=["x", "a", "b", "scale"],
                                 output_names=["out"], source=_LORA_SOURCE)
 
 
 def _lora_launch(x, y, a, b, scale):
     (width, rank), outputs = a.shape, y.shape[-1]
-    return _lora_kernel()(
-        inputs=[x, y, a, b, mx.array([scale], mx.float32)],
-        template=[("T", y.dtype), ("D", width), ("N", outputs), ("R", rank), ("THREADS", _LORA_THREADS)],
+    delta = _lora_kernel()(
+        inputs=[x, a, b, mx.array([scale], mx.float32)],
+        template=[("T", x.dtype), ("D", width), ("N", outputs), ("R", rank), ("THREADS", _LORA_THREADS)],
         grid=(_LORA_THREADS, x.size // width, 1), threadgroup=(_LORA_THREADS, 1, 1),
-        output_shapes=[y.shape], output_dtypes=[y.dtype])[0]
+        output_shapes=[y.shape], output_dtypes=[mx.float32])[0]
+    return _add_lora()(y, delta, 1.0)
 
 
 @functools.lru_cache(maxsize=None)
@@ -1145,8 +1147,8 @@ def _lora_launch_works(dtype, rank):
 @contextlib.contextmanager
 def lean_lora_calls(call=None):
     """Run mlx-lm's LoRALinear with fewer Metal launches: each one waits for the one before, and on a few rows those
-    waits take longer than the arithmetic. One-token steps of 2 to 64 rows apply the adapter in one launch (`_LORA_SOURCE`), which
-    rounds differently from mx.matmul but not worse; UNSLOTH_MLX_LORA_KERNEL=0 turns that off. Elsewhere, and where
+    waits take longer than the arithmetic. One-token steps of 2 to 64 rows run the adapter in one launch beside the layer
+    (`_LORA_SOURCE`), which rounds differently from mx.matmul but not worse; UNSLOTH_MLX_LORA_KERNEL=0 turns that off. Elsewhere, and where
     `call` drafts tokens and needs every block width to agree, the bits are mlx-lm's own: the scale, cast and sum fuse
     into one, and projections that share an input (q / k / v, gate / up) share its cast to float32. Layers in training,
     which draw dropout, run mlx-lm's own call. UNSLOTH_MLX_LEAN_LORA=0 turns all of this off. The caller holds the
@@ -2705,7 +2707,7 @@ def make_baseline_loss_fn(label_smoothing=0.0):
 
 
 # Shared with the CUDA collator so the two backends cannot drift apart.
-from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS
+from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 _IMAGE_TOKEN_STRINGS = tuple(VLM_PLACEHOLDER_TOKENS)
 
 
@@ -3128,6 +3130,24 @@ def _trim_sequence_aligned_vlm_kwargs(extra_kwargs, seq_len):
     return extra_kwargs
 
 
+def _one_column_per_id(model, batch_dict, states):
+    """FastVLM's embedder turns an image's one id into all its patches: keep each id's last column, which predicts the next."""
+    ids, pixels = batch_dict["input_ids"], batch_dict.get("pixel_values")
+    config = getattr(model, "config", None)
+    if pixels is None or _mlx_vlm_canonical_model_type(_config_get(config, "model_type")) != "fastvlm":
+        return states
+    patch = _config_get(_config_get(config, "vision_config"), "patch_size")
+    patches = -(-pixels.shape[-2] // patch) * -(-pixels.shape[-1] // patch)
+    widths = mx.where(ids == _config_get(config, "image_token_index"), patches, 1)
+    if batch_dict.get("attention_mask") is not None:
+        widths = widths * batch_dict["attention_mask"].astype(widths.dtype)
+    columns = mx.cumsum(widths, axis=1) - 1
+    if _config_get(config, "tokenizer_padding_side") == "left":
+        columns = columns + states.shape[1] - widths.sum(axis=1, keepdims=True)
+    columns = mx.clip(columns, 0, states.shape[1] - 1)
+    return mx.take_along_axis(states, columns[..., None], axis=1)
+
+
 def _vlm_forward_logits(model, batch_dict):
     input_ids = batch_dict["input_ids"]
     pixel_values = batch_dict.get("pixel_values")
@@ -3179,7 +3199,7 @@ def _vlm_forward_logits(model, batch_dict):
         )
     else:
         output = model(inputs, pixel_values=pixel_values, **fwd_kwargs)
-    return _model_logits(output)
+    return _one_column_per_id(model, batch_dict, _model_logits(output))
 
 
 def make_vlm_baseline_loss_fn(model=None, assistant_token_id=0,
@@ -3469,12 +3489,12 @@ def _vlm_hidden_states(model, batch_dict, cache=None):
     if mirrors_model_call and "has_image_tokens" in backbone_params:
         backbone_kwargs["has_image_tokens"] = pixel_values is not None
 
-    return _forward_text_hidden_states(
+    return _one_column_per_id(model, batch_dict, _forward_text_hidden_states(
         model,
         inputs,
         inputs_embeds=merged_embeds,
         **backbone_kwargs,
-    )
+    ))
 
 
 def _qwen35_image_features(model, pixels, inputs):
@@ -4815,13 +4835,16 @@ def make_vlm_cce_loss_fn(model, assistant_token_id=0, ignore_token_ids=None, los
 
 
 def _get_vlm_image_size(config, processor):
-    """Target size for uniform resizing; None for a processor that sizes images to its own token budget."""
+    ip = getattr(processor, "image_processor", None)
+    if _config_get(config, "model_type") in _FIXED_BUDGET_MODEL_TYPES \
+        and getattr(ip, "max_soft_tokens", None) is None \
+        and _processor_image_size(ip, 1024, 768) is not None:
+        return partial(_shrink_to_processor_size, ip)
     vc = config.get("vision_config") if isinstance(config, dict) else getattr(config, "vision_config", None)
     if vc is not None:
         sz = vc.get("image_size") if isinstance(vc, dict) else getattr(vc, "image_size", None)
         if isinstance(sz, int) and sz > 0:
             return sz
-    ip = getattr(processor, "image_processor", None)
     # Gemma 4 resizes to its soft-token budget itself; its `size` (224) is nominal, not an input limit.
     if getattr(ip, "max_soft_tokens", None) is not None:
         return None
@@ -5410,8 +5433,7 @@ def _vlm_token_messages(processor, messages):
 
 
 def _mark_vlm_image_parts(messages, image_token):
-    """Copies shallowly, since deepcopy would duplicate the row's PIL images on every render.
-    Without keep_list, Unsloth would join the blocks of such a row with line breaks (unsloth#26857)."""
+    """Shallow copy (deepcopy duplicates PIL images); keep_list stops Unsloth newline-joining blocks (unsloth#26857)."""
     if not image_token:
         return messages
     marked = []
@@ -7108,11 +7130,14 @@ def _resize_vlm_images(images, image_size):
                 image = resolve_file_uri_to_path(image)
             if isinstance(image, bytes):
                 image = BytesIO(image)
-            image = Image.open(image)
+            from unsloth_zoo.image_orientation import turn_upright
+            image = turn_upright(Image.open(image))
         if isinstance(image, Image.Image):
             image = image.convert("RGB")
             if _is_vlm_no_resize_image_size(image_size):
                 pass
+            elif callable(image_size):
+                image = image_size(image)
             elif isinstance(image_size, int):
                 # Only shrink, as processors handle upscaling; scale by the larger side so tall images shrink too.
                 width, height = image.size
@@ -18758,9 +18783,7 @@ def _array_names(tree, names=None):
 
 
 def compile_step(step, model, inputs, outputs):
-    """`mx.compile` for a step that captures `model`. MLX writes a step's results into `outputs` by position, without a
-    look at their number or names, so a state that gained or lost an array since the trace gets them in wrong places or
-    crashes. Each set of names gets its own trace; one that changes the names while it runs is traced every time."""
+    """MLX writes `outputs` by position, so each set of array names needs its own trace."""
     # The positions Qwen-like models keep from their last forward or generation: dropped, so that they cost no trace.
     kept = [(module, name) for _, module in (model.named_modules() if isinstance(model, nn.Module) else ())
             for name in ("_position_ids", "_rope_deltas") if hasattr(module, name)]
@@ -19507,6 +19530,22 @@ def _gguf_shard_family(first_file, produced_files):
     return [f for f in produced_files if shard_stem(f) == stem]
 
 
+_MMPROJ_SUFFIX = re.compile(r"-mmproj(-\d{5}-of-\d{5})?\.gguf$", re.IGNORECASE)
+
+
+def _prefix_mmproj_names(files):
+    """X-mmproj.gguf -> mmproj-X.gguf: LM Studio only pairs a projector whose name starts with mmproj."""
+    renamed = []
+    for path in files:
+        head, name = os.path.split(path)
+        if _MMPROJ_SUFFIX.search(name) and os.path.isfile(path):
+            dst = os.path.join(head, "mmproj-" + _MMPROJ_SUFFIX.sub(r"\1.gguf", name))
+            os.replace(path, dst)
+            path = dst
+        renamed.append(path)
+    return renamed
+
+
 _GGUF_FULL_PRECISION_TYPES = ("bf16", "f16", "f32")
 _GGUF_QUANT_ALIASES = {
     "not_quantized": "bf16",
@@ -19642,7 +19681,8 @@ def save_pretrained_gguf(
             token=token,
         )
 
-        tmp_path = Path(tmp_dir) / "merged"
+        # llama.cpp takes general.name from the folder name, so merge under the save folder's name.
+        tmp_path = Path(tmp_dir) / "merged" / (os.path.basename(os.path.abspath(save_directory)) or "model")
         is_vlm_model = _is_vlm_model(model)
         print("Unsloth: Merging LoRA weights and saving to 16-bit...")
         save_merged_model(model, tokenizer, tmp_path, dequantize=True)
@@ -19753,7 +19793,7 @@ def save_pretrained_gguf(
         # Only a load that approved remote code lets the converter import auto_map code.
         try:
             with converter_remote_code_guard(loaded_remote_code(model, tokenizer)):
-                produced_files, _ = convert_to_gguf(**kwargs)
+                produced_files, has_mmproj = convert_to_gguf(**kwargs)
         finally:
             if has_local_gguf:
                 if original_pythonpath is None:
@@ -19790,6 +19830,10 @@ def save_pretrained_gguf(
                         continue
                     os.remove(stale)
                     print(f"Unsloth: Removed intermediate {Path(stale).name}")
+
+    if has_mmproj:
+        text_files = _gguf_shard_family(produced_files[0], produced_files)
+        produced_files = text_files + _prefix_mmproj_names([f for f in produced_files if f not in text_files])
 
     # Only files this export wrote, not an earlier export's; push_to_hub_gguf publishes this list.
     written = {os.path.abspath(f) for f in (*produced_files, *final_ggufs) if os.path.isfile(f)}

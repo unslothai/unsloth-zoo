@@ -6,7 +6,7 @@ _MLX = Path(__file__).resolve().parents[1] / "unsloth_zoo" / "mlx"
 
 
 def test_cooperative_tensor_operand_types_drop_the_thread_address_space():
-    # Metal 4.1 decltype keeps `thread`; MPP rejects it
+    # Metal 4.1 decltype keeps `thread`; MPP rejects
     bare = []
     for path in sorted(_MLX.glob("*.py")):
         text = path.read_text(encoding="utf-8")

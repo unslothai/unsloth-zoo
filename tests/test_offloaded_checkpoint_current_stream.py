@@ -39,7 +39,7 @@ def _run(checkpoint_fn, stream):
     side = torch.randn(SHAPE, dtype = DTYPE, device = "cuda", requires_grad = True)
     torch.cuda.synchronize()
     with torch.cuda.stream(stream):
-        # Keep the stream busy so the activation is written late.
+        # Keep the stream busy so the activation writes late.
         torch.cuda._sleep(200_000_000)
         hidden = base * 3.0
         if checkpoint_fn is None:

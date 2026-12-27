@@ -1034,6 +1034,25 @@ def _card(d):
     return torch.device(d.type, torch.cuda.current_device()) if d.type == "cuda" and d.index is None else d
 
 
+# Kernel caches viewing the expert stacks: a view pins a whole old slot on the card.
+_STACK_VIEWS = ("_unsloth_fp8_block_views", "_unsloth_fp4_mxfp4_views")
+
+
+def _evict_for_decode_switch(blocks):
+    dropped = False
+    for b in blocks:
+        b.evict()
+        for module, *_ in getattr(b, "where", ()):
+            for name in _STACK_VIEWS:
+                dropped |= bool(module.__dict__.pop(name, None))
+        for p in getattr(b, "params", ()):
+            dropped |= p.__dict__.pop("_unsloth_fused_operands", None) is not None
+    graphs = sys.modules.get("unsloth.models._decode_graphs") if dropped else None
+    if hasattr(graphs, "weights_changed"):
+        # Kept graphs read scales a view converted, and stacks may return at the same addresses.
+        graphs.weights_changed()
+
+
 class _GraphUse:
     # entered: a backward reached this call's output (else the input-grad hook is a partial backward).
     __slots__ = ("__weakref__", "entered")
@@ -2900,8 +2919,7 @@ class BlockSwap:
         for dev in self.streams:
             torch.cuda.synchronize(dev)
         self._harvest()
-        for b in self.blocks:
-            b.evict()
+        _evict_for_decode_switch(self.blocks)
         self.free, self._slab_views = {}, {}
         views, nbytes, done = [], 0, False
         try:
@@ -2946,8 +2964,7 @@ class BlockSwap:
             return 0
         for dev in self.streams:
             torch.cuda.synchronize(dev)
-        for b in self.blocks:
-            b.evict()
+        _evict_for_decode_switch(self.blocks)
         if experts is not None:
             experts.close()
             torch.cuda.empty_cache()   # its cache took all the free memory, in blocks no training step asks for
@@ -2971,8 +2988,7 @@ class BlockSwap:
         for dev in self.streams:
             torch.cuda.synchronize(dev)
         self._harvest()
-        for b in self.blocks:
-            b.evict()
+        _evict_for_decode_switch(self.blocks)
         self.free, self._slab_views = {}, {}
         experts = None
         try:
@@ -4594,7 +4610,9 @@ def _known_batch_activations(text, tokens, hidden, flash_attention, seq_len = 0)
         per_token += _POST_NORM_BYTES_PER_TOKEN * hidden
     if seq_len > _STREAM_WIDE_ROW_TOKENS:
         mlp *= streams
-    per_token = max(mlp + per_token * streams, _ACTIVATION_BYTES_PER_TOKEN_HIDDEN * hidden * streams)
+    # NemoChonk: a floor per stream was 1.5x a measured step, so batches that fit were refused.
+    floor = hidden * (1 if kind.startswith("nemochonk") else streams)
+    per_token = max(mlp + per_token * streams, _ACTIVATION_BYTES_PER_TOKEN_HIDDEN * floor)
     if flash_attention:
         per_token += _flash_backward_bytes_per_token(text, hidden)
     if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1":
@@ -4662,7 +4680,8 @@ def _config_get(config, name, default = None):
 
 
 # Same table as unsloth's _residual_width.py. A lone hc_count may mean something else in unlisted families.
-_STREAM_FAMILIES = (("qwen4", "hc_count"), ("deepseek_v41", "hc_mult"), ("glm5_next", "hc_mult"))
+_STREAM_FAMILIES = (("qwen4", "hc_count"), ("deepseek_v41", "hc_mult"), ("glm5_next", "hc_mult"),
+                    ("nemochonk", "num_residual_streams"))
 _HYPER_CONNECTION_MARKERS = ("hc_eps", "hc_sinkhorn_iters", "hc_lowrank")
 
 

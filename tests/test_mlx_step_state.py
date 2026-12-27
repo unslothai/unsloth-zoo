@@ -53,7 +53,6 @@ def test_weights_and_optimizer_stay_in_place_when_answers_are_written_between_st
 
 
 class _KeepsMemo(nn.Module):
-    """An entry that this library does not know."""
 
     def __init__(self, change):
         super().__init__()

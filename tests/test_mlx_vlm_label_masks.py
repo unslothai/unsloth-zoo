@@ -789,6 +789,20 @@ def test_vlm_resize_int_downscales_large_images_like_cuda_collator():
     assert resized[0].size == (512, 256)
 
 
+def test_vlm_phone_photo_files_are_turned_upright(tmp_path, monkeypatch):
+    import sys
+    from unsloth_zoo.mlx.utils import _resize_vlm_images
+
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.vision_utils", None)  # needs PyTorch, which Mac installs lack
+    photo = Image.new("RGB", (20, 10))
+    exif = photo.getexif()
+    exif[0x0112] = 6
+    path = tmp_path / "photo.jpg"
+    photo.save(path, exif = exif)
+    for image in (str(path), {"bytes": path.read_bytes(), "path": None}):
+        assert _resize_vlm_images([image], 512)[0].size == (10, 20)
+
+
 def test_vlm_gemma4_images_reach_the_processor_unshrunk():
     from types import SimpleNamespace
 
@@ -802,6 +816,36 @@ def test_vlm_gemma4_images_reach_the_processor_unshrunk():
     assert _resize_vlm_images([Image.new("RGB", (1024, 768))], size)[0].size == (1024, 768)
     sized = SimpleNamespace(image_processor=SimpleNamespace(size={"height": 448, "width": 448}))
     assert _resolve_vlm_image_size(None, {"vision_config": {}}, sized) == 448
+
+
+@pytest.mark.parametrize("model_type, name, options, seen", [
+    ("idefics3", "Idefics3ImageProcessor", dict(size={"longest_edge": 2048}, max_image_size={"longest_edge": 512}), (2048, 1536)),
+    ("smolvlm", "SmolVLMImageProcessor", dict(size={"longest_edge": 1536}, max_image_size={"longest_edge": 384}), (1536, 1152)),
+    ("mllama", "MllamaImageProcessor", dict(size={"height": 560, "width": 560}, max_image_tiles=4), (1120, 840)),
+    ("gemma3", "Gemma3ImageProcessor", dict(size={"height": 896, "width": 896}), (896, 896)),
+])
+def test_vlm_images_with_a_fixed_token_count_shrink_to_the_processor_size(model_type, name, options, seen, monkeypatch):
+    import importlib
+    import sys
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from unsloth_zoo.mlx.utils import _resize_vlm_images, _resolve_vlm_image_size
+
+    module = importlib.import_module(f"transformers.models.{model_type}")
+    image_processor = getattr(module, name + "Pil", None) or getattr(module, name)
+    processor = SimpleNamespace(image_processor=image_processor(**options))
+    config = {"model_type": model_type, "vision_config": {"image_size": 512}}
+    # vision_utils imports torch, which a default Mac install does not have.
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.vision_utils", None)
+    images = [Image.new("RGB", size) for size in ((4000, 3000), (640, 480))]
+    shrink = _resolve_vlm_image_size(None, config, processor)
+    assert [image.size for image in _resize_vlm_images(images, shrink)] == [seen, (640, 480)]
+    assert _resolve_vlm_image_size(256, config, processor) == 256
+    assert _resolve_vlm_image_size(None, dict(config, model_type="internvl"), processor) == 512
+    processor.image_processor.do_resize = False
+    assert _resolve_vlm_image_size(None, config, processor) == 512
 
 
 def test_vlm_image_size_skips_encoder_tile_size():
