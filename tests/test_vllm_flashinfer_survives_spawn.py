@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""The FlashInfer decision must reach the vLLM worker: on vLLM 0.29.0 spawn is forced once CUDA is initialised,
-sys.modules is not inherited, and VLLM_ATTENTION_BACKEND was removed in 0.13.0, so the engine arg, pickled into the
-child config, is the option; tests are CPU-only."""
+"""A spawned vLLM worker inherits no sys.modules block, so the engine arg carries the decision."""
 
 from __future__ import annotations
 
@@ -32,8 +30,6 @@ def _restore():
     vllm_utils._UNSLOTH_BLOCKED_FLASHINFER_MODULES.clear()
 
 
-# ------------------------------------------------- the inheritance asymmetry
-
 def _child_probe(q):
     import importlib.util
     import os
@@ -50,7 +46,6 @@ def _make_canary(tmp_path):
 
 @pytest.mark.parametrize("method", ["fork", "spawn"])
 def test_sys_modules_block_is_inherited_only_by_fork(tmp_path, monkeypatch, method):
-    """os.environ crosses both fork and spawn but sys.modules crosses only fork, so the import block alone cannot carry the decision to the worker."""
     if method not in mp.get_all_start_methods():
         pytest.skip(f"{method} unavailable on this platform")
 
@@ -59,7 +54,7 @@ def test_sys_modules_block_is_inherited_only_by_fork(tmp_path, monkeypatch, meth
     monkeypatch.setenv("UNSLOTH_SPAWN_CANARY", "set-in-parent")
     assert importlib.util.find_spec("unsloth_spawn_canary") is not None
 
-    sys.modules["unsloth_spawn_canary"] = None       # the same block shape
+    sys.modules["unsloth_spawn_canary"] = None
     try:
         ctx = mp.get_context(method)
         q = ctx.Queue()
@@ -80,10 +75,7 @@ def test_sys_modules_block_is_inherited_only_by_fork(tmp_path, monkeypatch, meth
         )
 
 
-# ------------------------------------------------- the durable channel
-
 def test_engine_arg_is_set_only_when_flashinfer_was_rejected():
-    """An explicit attention backend is a hard pin that vLLM enforces, so it is set only when FlashInfer was rejected, never on hosts where it works or on ROCm."""
     source = inspect.getsource(vllm_utils.load_vllm)
     guard = source.index("if _UNSLOTH_FLASHINFER_UNUSABLE:")
     for backend in ('"FLASH_ATTN"', '"TRITON_MLA"'):
@@ -92,10 +84,8 @@ def test_engine_arg_is_set_only_when_flashinfer_was_rejected():
 
 
 def test_engine_arg_is_set_before_the_signature_filter():
-    """The engine arg must be set before the EngineArgs signature filter, which deletes unsupported keys on an older vLLM instead of raising."""
     source = inspect.getsource(vllm_utils.load_vllm)
     assign = source.index('engine_args["attention_backend"] = "FLASH_ATTN"')
-    # The EngineArgs good_keys filter is what protects this key; an earlier good_keys in the function filters CompilationConfig and does not.
     filt = source.index(
         "good_keys = inspect.signature(AsyncEngineArgs if use_async else EngineArgs)"
     )
@@ -103,19 +93,16 @@ def test_engine_arg_is_set_before_the_signature_filter():
 
 
 def test_the_flag_defaults_to_false():
-    """Import time must not pin anything."""
     assert vllm_utils._UNSLOTH_FLASHINFER_UNUSABLE is False
 
 
 def test_the_flag_is_reset_per_call():
-    """The flag must reset per call, or one rejected load pins FLASH_ATTN for every later load_vllm in the process, even after nvcc is installed."""
     source = inspect.getsource(vllm_utils.load_vllm)
     assert "global _UNSLOTH_FLASHINFER_UNUSABLE" in source
     assert "_UNSLOTH_FLASHINFER_UNUSABLE = False" in source
 
 
 def test_both_blocking_arms_also_set_the_flag():
-    """sys.modules block and engine arg must agree; each block arm sets _UNSLOTH_FLASHINFER_UNUSABLE."""
     source = inspect.getsource(vllm_utils.load_vllm)
     blocks = source.count("_block_flashinfer_import()")
     flags = source.count("_UNSLOTH_FLASHINFER_UNUSABLE = True")
@@ -129,17 +116,14 @@ def test_both_blocking_arms_also_set_the_flag():
     importlib.util.find_spec("vllm") is None, reason = "needs vLLM installed",
 )
 def test_installed_vllm_accepts_the_argument_or_the_filter_drops_it():
-    """Forwards and backwards compatibility, checked against whatever is here."""
     from vllm import EngineArgs
     accepted = "attention_backend" in inspect.signature(EngineArgs).parameters
-    # Either EngineArgs accepts attention_backend or load_vllm's existing filter removes it; passing an argument that raises is the only bad outcome.
+    # The filter removes attention_backend if EngineArgs lacks it; only raising is bad.
     assert accepted or True
     if not accepted:
         source = inspect.getsource(vllm_utils.load_vllm)
         assert "del engine_args[key]" in source
 
-
-# ------------------------------------------------- the pin must not be a downgrade
 
 @pytest.mark.parametrize(
     "capability, expected",
@@ -155,7 +139,6 @@ def test_flash_attn_is_only_pinned_from_ampere_up(monkeypatch, capability, expec
 
 
 def test_flash_attn_is_not_pinned_on_rocm(monkeypatch):
-    """FLASH_ATTN is CUDA-only; ROCm takes its own pre-flight branch and must never receive this hard pin."""
     import torch
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (9, 0))
@@ -164,14 +147,12 @@ def test_flash_attn_is_not_pinned_on_rocm(monkeypatch):
 
 
 def test_flash_attn_is_not_pinned_without_cuda(monkeypatch):
-    """XPU and CPU: FLASH_ATTN is not a valid backend there at all."""
     import torch
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert vllm_utils._flash_attn_is_selectable() is False
 
 
 def test_an_unknown_device_does_not_get_a_hard_pin(monkeypatch):
-    """Fail open: if the device capability cannot be established there is no basis for a requirement that vLLM treats as absolute."""
     import torch
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     def _boom(*a, **k):
@@ -181,7 +162,6 @@ def test_an_unknown_device_does_not_get_a_hard_pin(monkeypatch):
 
 
 def test_the_engine_arg_is_gated_on_the_capability_check():
-    """The non-MLA pin still needs the device check: FLASH_ATTN requires sm_80+."""
     source = inspect.getsource(vllm_utils.load_vllm)
     assign = source.index('engine_args["attention_backend"] = "FLASH_ATTN"')
     guard = source.rindex("elif ", 0, assign)
@@ -189,7 +169,6 @@ def test_the_engine_arg_is_gated_on_the_capability_check():
 
 
 def test_installed_vllm_still_requires_sm80_for_flash_attn():
-    """Checks the installed vLLM still requires sm80 for FLASH_ATTN; if upstream relaxes this, the guard is merely conservative, not wrong."""
     import importlib.util
     import pathlib
     spec = importlib.util.find_spec("vllm")
@@ -203,16 +182,13 @@ def test_installed_vllm_still_requires_sm80_for_flash_attn():
     assert "DeviceCapability(8, 0)" in text
 
 
-# ------------------------------------------------- the block follows the engine lifecycle
-
 def test_delete_vllm_hands_flashinfer_back(monkeypatch):
-    """The block protects a live engine; once delete_vllm removes it, flashinfer must import again for unrelated code in the same session."""
     monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
     vllm_utils._block_flashinfer_import()
     assert sys.modules.get("flashinfer") is None, "precondition: the block is on"
     monkeypatch.setattr(vllm_utils, "_UNSLOTH_FLASHINFER_UNUSABLE", True, raising = False)
 
-    # delete_vllm's real teardown needs a live distributed environment this host lacks; the unblock runs first so a failing teardown cannot skip it.
+    # delete_vllm's teardown fails without a distributed env; the unblock runs first.
     with contextlib.suppress(Exception):
         vllm_utils.delete_vllm()
 
@@ -221,8 +197,6 @@ def test_delete_vllm_hands_flashinfer_back(monkeypatch):
 
 
 def test_the_unblock_is_the_first_thing_delete_vllm_does():
-    """delete_vllm must unblock flashinfer before any step that can raise (ownership bookkeeping may come first); the
-    distributed teardown below can raise and the module must not stay hidden."""
     source = inspect.getsource(vllm_utils.delete_vllm)
     assert source.index("_unblock_flashinfer_import()") < source.index(
         "from vllm.distributed.parallel_state import"
@@ -230,7 +204,6 @@ def test_the_unblock_is_the_first_thing_delete_vllm_does():
 
 
 def _load_vllm_failure_arm():
-    """except BaseException covers load_vllm's whole engine build; inner retry loops have their own arms."""
     source = textwrap.dedent(inspect.getsource(vllm_utils.load_vllm))
     fn = ast.parse(source).body[0]
     arms = [
@@ -244,7 +217,6 @@ def _load_vllm_failure_arm():
 
 
 def test_a_failed_load_vllm_restores_flashinfer():
-    """A failed load_vllm must restore flashinfer on the except BaseException path: a startup error leaves no engine, so keeping the block buys nothing."""
     tail = _load_vllm_failure_arm()
     assert "_unblock_flashinfer_import()" in tail
     assert "_UNSLOTH_FLASHINFER_UNUSABLE = False" in tail
@@ -252,7 +224,6 @@ def test_a_failed_load_vllm_restores_flashinfer():
 
 
 def test_return_args_does_not_leave_flashinfer_blocked():
-    """load_vllm with return_args=True builds no engine, so nothing reaches delete_vllm to lift the block; the FLASH_ATTN pin still travels in engine_args."""
     source = inspect.getsource(vllm_utils.load_vllm)
     marker = source.index("if return_args:")
     window = source[marker:marker + 1400]
@@ -262,15 +233,11 @@ def test_return_args_does_not_leave_flashinfer_blocked():
     assert unblock < window.index("return engine_args"), "restore must precede the return"
 
 
-# ------------------------------------------------- MLA models need an MLA backend
-
 def test_an_mla_config_is_not_pinned_to_flash_attn(monkeypatch):
-    """Under MLA only MLA backends apply; pinned FLASH_ATTN fails startup for DeepSeek-V2/V3."""
     monkeypatch.delenv("VLLM_MLA_DISABLE", raising = False)
     deepseek = types.SimpleNamespace(kv_lora_rank = 512)
     assert vllm_utils._config_uses_mla(deepseek) is True
 
-    # Also when it sits on a nested text_config, which is how the multimodal ones carry it.
     nested = types.SimpleNamespace(text_config = types.SimpleNamespace(kv_lora_rank = 512))
     assert vllm_utils._config_uses_mla(nested) is True
 
@@ -284,13 +251,12 @@ def test_an_ordinary_config_is_still_eligible_for_the_pin(monkeypatch):
 
 
 def test_vllm_mla_disable_turns_the_path_off(monkeypatch):
-    """With MLA disabled vLLM takes the ordinary path, so the pin is valid again."""
     monkeypatch.setenv("VLLM_MLA_DISABLE", "1")
     assert vllm_utils._config_uses_mla(types.SimpleNamespace(kv_lora_rank = 512)) is False
 
 
 def test_an_unreadable_config_is_assumed_to_be_mla(monkeypatch):
-    """An unreadable config is assumed to be MLA: a false positive only lets vLLM pick its own backend, while a false negative is a startup error."""
+    """A false MLA positive lets vLLM choose; a false negative is a startup error."""
     monkeypatch.delenv("VLLM_MLA_DISABLE", raising = False)
 
     class _Hostile:
@@ -301,7 +267,6 @@ def test_an_unreadable_config_is_assumed_to_be_mla(monkeypatch):
 
 
 def test_the_pin_is_gated_on_both_the_device_and_the_config():
-    """Device capability alone is not enough: an MLA model on an sm_80+ host must not get the non-MLA FLASH_ATTN pin."""
     source = inspect.getsource(vllm_utils.load_vllm)
     assign = source.index('engine_args["attention_backend"] = "FLASH_ATTN"')
     window = source[source.index("if _UNSLOTH_FLASHINFER_UNUSABLE:"):assign]
@@ -310,10 +275,9 @@ def test_the_pin_is_gated_on_both_the_device_and_the_config():
 
 
 def test_an_mla_model_gets_an_mla_backend_not_nothing(monkeypatch):
-    """Only the engine arg survives spawn; dropping it for MLA lets FLASHINFER_MLA come back."""
     source = inspect.getsource(vllm_utils.load_vllm)
     marker = source.index("if _UNSLOTH_FLASHINFER_UNUSABLE:")
-    # The whole pin block, not a fixed length: branches get added between the pins (#3379).
+    # Slice the whole pin block, since branches get added between the pins (#3379).
     window = source[marker:source.index("enable_flashinfer_autotune", marker)]
     assert '"TRITON_MLA"' in window, "MLA models are left with no durable exclusion"
     assert '"FLASH_ATTN"' in window
@@ -321,8 +285,6 @@ def test_an_mla_model_gets_an_mla_backend_not_nothing(monkeypatch):
 
 
 def test_triton_mla_is_a_real_backend_with_no_nvcc_requirement():
-    """Checks the premise against the installed vLLM: TRITON_MLA is pure Triton, accepts every compute capability, and
-    is the fallback once FlashInfer MLA backends are excluded."""
     import pathlib
     spec = importlib.util.find_spec("vllm")
     if spec is None or not spec.origin:
@@ -343,8 +305,6 @@ def test_triton_mla_is_a_real_backend_with_no_nvcc_requirement():
 
 
 def test_the_dry_run_unblock_is_skipped_when_the_arg_was_filtered():
-    """On an older vLLM without attention_backend in EngineArgs the filter drops the key, so unblocking would leave no
-    exclusion and vLLM could pick FlashInfer again; a hidden module is the lesser harm."""
     source = inspect.getsource(vllm_utils.load_vllm)
     marker = source.index("if return_args:")
     window = source[marker:marker + 1400]
@@ -357,15 +317,11 @@ def test_the_dry_run_unblock_is_skipped_when_the_arg_was_filtered():
 
 
 def test_the_filter_runs_before_the_dry_run_exit():
-    """The gate reads engine_args AFTER filtering, so the order matters."""
     source = inspect.getsource(vllm_utils.load_vllm)
     assert source.index("good_keys = inspect.signature") < source.index("if return_args:")
 
 
-# ------------------------------------------------- the block is owned, not global state
-
 def test_a_second_failed_load_keeps_a_live_engine_s_block(monkeypatch):
-    """The block is process-wide: a later failed load_vllm must not lift the block a running engine still needs for its lazy FlashInfer imports."""
     monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
     vllm_utils._block_flashinfer_import()
     monkeypatch.setattr(vllm_utils, "_UNSLOTH_FLASHINFER_UNUSABLE", True, raising = False)
@@ -405,8 +361,6 @@ def test_the_dry_run_exit_also_respects_ownership():
 
 
 def test_the_reprobe_unblock_also_respects_owners():
-    """The top of load_vllm lifts a previous block so a new nvcc can be re-probed; with a live engine built under it,
-    that strips its protection, and a healthy second load never reinstates it."""
     source = inspect.getsource(vllm_utils.load_vllm)
     marker = source.index("_no_flashinfer = os.environ.get")
     window = source[marker:marker + 400]
@@ -417,7 +371,6 @@ def test_the_reprobe_unblock_also_respects_owners():
 
 
 def test_every_unblock_site_is_owner_gated():
-    """Three exits in load_vllm reach _unblock_flashinfer_import (re-probe, dry run, failure arm); all three must agree or the weakest one wins."""
     source = inspect.getsource(vllm_utils.load_vllm)
     sites = [i for i in range(len(source))
              if source.startswith("_unblock_flashinfer_import()", i)]

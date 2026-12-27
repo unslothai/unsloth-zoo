@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import importlib
 import sys
@@ -31,7 +18,7 @@ def backbone(monkeypatch, compile_enabled):  # CI sets UNSLOTH_COMPILE_DISABLE, 
     monkeypatch.setenv("UNSLOTH_MODEL_NAME", "unsloth/gpt-oss-20b")
     monkeypatch.setattr(torch, "compile", lambda model = None, *a, **k: (lambda f: f) if model is None else model)
     if not torch.cuda.is_available():
-        # flex_attention reads a device's VRAM at import: reload it with one stub device.
+        # flex_attention reads VRAM at import, so reload it with one stub device.
         monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
         monkeypatch.setattr(unsloth_zoo, "flex_attention", None, raising = False)
         for name in [n for n in sys.modules if n.startswith("unsloth_zoo.flex_attention")]:
@@ -44,7 +31,7 @@ def backbone(monkeypatch, compile_enabled):  # CI sets UNSLOTH_COMPILE_DISABLE, 
         if hasattr(M, name):
             monkeypatch.setattr(M, name, getattr(M, name))
     monkeypatch.setattr(gpt_oss, "_GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED", False)
-    # patch_GptOssModel wraps transformers' mask builders for the whole process: later test files need the originals.
+    # patch_GptOssModel patches mask builders process-wide; restore them.
     import transformers.generation.utils as generation_utils
     import transformers.masking_utils as masking_utils
     for name in ("create_causal_mask", "create_sliding_window_causal_mask", "create_masks_for_generate"):
@@ -113,10 +100,9 @@ def test_one_mask_read_per_mask_and_none_on_a_side_stream(backbone, monkeypatch)
     for _ in range(2):
         backbone(input_ids = ids, attention_mask = mask, use_cache = False)
     assert flash_sink._padding_layout(mask, 10) and len(reads) == 1
-    mask[1, 0] = 0    # an in-place edit is a new mask
+    mask[1, 0] = 0
     backbone(input_ids = ids, attention_mask = mask, use_cache = False)
     assert len(reads) == 2 and seen == [False, False, True]
-    # A CUDA graph capture cannot read the mask, so it keeps it.
     monkeypatch.setattr(flash_sink, "_off_default_stream", lambda device: True)
     backbone(input_ids = ids, attention_mask = _rows([(0, 10), (0, 6)])[1], use_cache = False)
     assert len(reads) == 2 and seen[-1]

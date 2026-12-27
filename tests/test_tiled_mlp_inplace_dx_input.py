@@ -1,19 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""TiledMLP backward: a fused LoRA MLP writes dX in place into a non-view input needing grad."""
 
 import pytest
 import torch
@@ -22,7 +8,7 @@ from unsloth_zoo.tiled_mlp import patch_mlp
 
 
 class _InplaceDXLinear(torch.autograd.Function):
-    """y = x @ W.T; backward writes dX into x's storage, like fast_lora.LoRA_MLP (inplace = True)."""
+    """Mimics fast_lora.LoRA_MLP's in-place dX."""
 
     @staticmethod
     def forward(ctx, X, W):
@@ -65,7 +51,7 @@ pass
 
 @pytest.mark.parametrize(("bsz", "qlen"), [(1, 32), (2, 24)])
 def test_tiled_backward_with_inplace_dx_matches_untiled(bsz, qlen):
-    hidden = 8  # arctic chunk size = hd, so several shards
+    hidden = 8  # chunk size = hd: several shards
     ref_out, ref_dx, ref_dw = _run(False, bsz, qlen, hidden)
     out, dx, dw = _run(True, bsz, qlen, hidden)
     torch.testing.assert_close(out, ref_out)

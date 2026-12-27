@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""GLM-5.3-Flash pooled DSA: patched indexer + flex BlockMask vs upstream (CPU; GPU flex)."""
 
 import contextlib
 import importlib
@@ -57,8 +42,7 @@ def _env(monkeypatch):
     gates.reset_sparse_attn_stats()
 
 
-# transformers 5.17 attends over expanded KV states (another source layout): the patch declines there.
-# From 5.21 the layout is the supported one, so a decline is a failure, not a skip.
+# transformers 5.17 expands KV states, so the patch declines; from 5.21 a decline is a failure.
 _LAYOUT_REQUIRED = Version(transformers.__version__).release[:2] >= (5, 21)
 
 
@@ -72,13 +56,12 @@ def _patched():
 
 
 def _compressed():
-    """transformers 5.26+ layout: compressed indexer keys, cumulative-count masks, no flex path."""
     from unsloth_zoo.temporary_patches import glm5_next_sparse_flex as g
     return g._MODELING.get("layout") == "compressed"
 
 
 def _imask(mask):
-    """The indexer's mask: the boolean padding mask, or on 5.26+ its cumulative valid-token counts (no cache)."""
+    """On 5.26+ the indexer mask is cumulative valid-token counts (no cache)."""
     if not _compressed():
         return mask
     return torch.nn.functional.pad(mask.long().cumsum(-1), (1, 0))
@@ -90,7 +73,6 @@ def _flex_layout():
 
 
 def test_patch_installs_on_supported_transformers():
-    """Guard: from 5.21 a silent decline (source drift) must fail here, not skip the suite."""
     from unsloth_zoo.temporary_patches import glm5_next_sparse_flex as g
     g.patch_glm5_next_sparse()
     release = Version(transformers.__version__).release[:2]
@@ -104,7 +86,6 @@ def test_patch_installs_on_supported_transformers():
 
 
 def test_attention_needles_accept_both_expand_kv_spellings():
-    """Released (expand_kv(k_pass, k_rot)) and newer (query_length passthrough) spellings both match."""
     from unsloth_zoo.temporary_patches import glm5_next_sparse_flex as g
     others = "\n".join(n for n in g._ATTN_NEEDLES if not isinstance(n, tuple))
     old = others + "\nkey_states, value_states = self.expand_kv(k_pass, k_rot)"
@@ -169,7 +150,6 @@ def _indexer(config, seed = 0):
 
 
 def _selected(topk_indices, kv_len):
-    """[B, S, T] bool, the set each query keeps (order-free)."""
     valid = (topk_indices >= 0) & (topk_indices < kv_len)
     out = torch.zeros(*topk_indices.shape[:2], kv_len + 1, dtype = torch.bool)
     out.scatter_(-1, torch.where(valid, topk_indices, kv_len).long(), True)
@@ -222,7 +202,7 @@ def test_indexer_selects_upstream_sets(monkeypatch, seq, layout, tail):
     assert _stat("skip_full") == (1 if within else 0)
     assert _stat("indexer_chunked") == (0 if within else 1)
     if _compressed() and layout == "hole":
-        return  # 5.26+ groups are valid-token ranks: a group across the hole is not physically contiguous
+        return  # 5.26+ groups are valid-token ranks: a group across the hole is not contiguous.
     pools = ours[..., :TOPK].view(2, seq, -1, KPOOL).long()
     first = pools[..., :1]
     whole = (pools == first + torch.arange(KPOOL)) | ((pools < 0) & (first < 0))
@@ -291,7 +271,6 @@ def test_cached_prefill_then_decode_across_the_budget():
 
 
 def _dense_from_block_mask(block_mask, batch, q_len, kv_len):
-    """What flex keeps: full tiles whole, partial tiles through mask_mod, others nothing."""
     tile = sb._TILE
     def tiles(num, ids):
         n_kv = -(-kv_len // tile)
@@ -332,7 +311,7 @@ def test_block_mask_keeps_exactly_the_selection(seq, layout, tail):
 
 
 def _flex_semantics(query, key, value, block_mask, scale, score_mod = None):
-    """Dense flex reference with autograd: fully masked rows return 0 like flex."""
+    """Fully masked rows return 0, like flex."""
     keep = _dense_from_block_mask(block_mask, query.shape[0], query.shape[2], key.shape[2])[:, None]
     scores = (query @ key.transpose(-1, -2)) * scale
     scores = scores.masked_fill(~keep, float("-inf"))
@@ -364,7 +343,6 @@ def _run(model, ids, mask):
 @pytest.mark.parametrize("seq", [60, 300])
 @pytest.mark.parametrize("attn", ["sdpa", "eager"])
 def test_tiny_model_logits_and_grads_match_upstream(monkeypatch, seq, attn):
-    """Skip (60) / chunked + flex (300) vs upstream, every path engaged and counted."""
     _patched()
     model = _model()
     model.config._attn_implementation = attn
@@ -416,12 +394,11 @@ def test_flex_kill_switch_and_cpu_gate(monkeypatch):
     monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_CHUNKED", "0")
     with torch.no_grad():
         model(input_ids = ids, attention_mask = mask)
-    assert _stat("flex") == 0  # no patched layout -> no flex
+    assert _stat("flex") == 0
 
 
 @pytest.mark.parametrize("opt_in", [None, "0", "true"])
 def test_flex_is_off_by_default(monkeypatch, opt_in):
-    """Every gate but the opt-in passes (device stubbed): the default, "0" and anything but "1" stay dense."""
     _patched()
     model = _model()
     if opt_in is not None:
@@ -444,7 +421,6 @@ def test_flex_is_off_by_default(monkeypatch, opt_in):
 
 
 def test_flex_failure_does_not_keep_its_tensors_alive(monkeypatch):
-    """A flex failure raised from a frame cycle must not keep its tensors alive until a full gc."""
     import gc
     import weakref
     _patched()
@@ -459,7 +435,7 @@ def test_flex_failure_does_not_keep_its_tensors_alive(monkeypatch):
     held = []
 
     def failing(query, key, value, block_mask, scale, score_mod = None):
-        workspace = torch.empty(1 << 20)  # stands in for the inputs / buffers a failed compile references
+        workspace = torch.empty(1 << 20)
         held.append(weakref.ref(workspace))
         try:
             raise RuntimeError("No valid triton configs")
@@ -476,14 +452,13 @@ def test_flex_failure_does_not_keep_its_tensors_alive(monkeypatch):
         alive = sum(r() is not None for r in held)
     finally:
         gc.enable()
-    assert len(held) == 1 and alive == 0  # one failure latches the shape class; nothing it allocated survives
+    assert len(held) == 1 and alive == 0
     assert _stat("fallback") == 1 and _stat("flex") == 0
     torch.testing.assert_close(out, ref, atol = 1e-5, rtol = 1e-5)
 
 
 @pytest.mark.parametrize("compiled", [False, True])
 def test_cpu_flex_forward_matches_upstream(monkeypatch, compiled):
-    """Real flex kernels (CPU, forward only) against upstream dense SDPA."""
     from torch.nn.attention.flex_attention import flex_attention
     _patched()
     model = _model()
@@ -504,8 +479,7 @@ def test_cpu_flex_forward_matches_upstream(monkeypatch, compiled):
 
 
 def test_flex_without_tail_selection_keeps_upstream(monkeypatch):
-    """Without tail selection the first queries see no complete pool: eager attends uniformly there,
-    flex would return zeros, so this config stays on the dense path."""
+    """Without tail selection eager attends uniformly where flex returns zeros, so it stays dense."""
     from torch.nn.attention.flex_attention import flex_attention
     _patched()
     model = _model(index_kpool_always_select_tail = False, attn = "eager")
@@ -526,8 +500,7 @@ def test_flex_without_tail_selection_keeps_upstream(monkeypatch):
 
 @pytest.mark.parametrize("attn", ["eager", "sdpa"])
 def test_flex_matches_upstream_on_an_empty_real_selection(monkeypatch, attn):
-    """A mask hole before the first complete pool leaves a real query with no key even with the tail on: SDPA's
-    dense mask returns zeros there like flex; eager's finfo.min row cannot be mirrored, so eager stays dense."""
+    """A hole before the first pool leaves a query keyless; flex can't mirror eager's finfo.min row."""
     from torch.nn.attention.flex_attention import flex_attention
     _patched()
     model = _model(index_kpool = 16, index_topk = 64, attn = attn)
@@ -549,8 +522,7 @@ def test_flex_matches_upstream_on_an_empty_real_selection(monkeypatch, attn):
 
 @pytest.mark.parametrize("attn", ["eager", "sdpa"])
 def test_flex_grads_match_upstream_on_an_empty_real_selection(monkeypatch, attn):
-    """Training through an empty real selection: eager's finfo.min row still passes softmax gradients to Q and K
-    (and is not uniform in fp16), so flex on eager must keep that call on the dense path."""
+    """Eager's finfo.min row still passes gradients to Q and K, so flex must leave eager dense."""
     _patched()
     model = _model(index_kpool = 16, index_topk = 64, attn = attn)
     seq = 300
@@ -573,8 +545,7 @@ def test_flex_grads_match_upstream_on_an_empty_real_selection(monkeypatch, attn)
     valid = mask[..., None]
     torch.testing.assert_close(out * valid, ref_out * valid, atol = 1e-5, rtol = 1e-5)
     assert ref_grads.keys() == grads.keys()
-    # Scale atol with each gradient's max (fixed 1e-4 sat on the fp32 reduction-order floor); keep
-    # the assert_close report per parameter, not a str msg.
+    # atol scales with each gradient's max: a fixed 1e-4 sat on the fp32 reduction-order floor.
     mismatched = []
     for name in ref_grads:
         atol = 2e-5 * max(1.0, ref_grads[name].abs().max().item())
@@ -592,7 +563,6 @@ def test_flex_grads_match_upstream_on_an_empty_real_selection(monkeypatch, attn)
 
 
 def test_tiny_model_cached_greedy_decode_across_the_budget():
-    """Prefill below the budget (skip), decode past it (scored, one query): same tokens and logits."""
     _patched()
     m = _m()
     from transformers.models.glm5_next.configuration_glm5_next import Glm5NextConfig
@@ -621,7 +591,6 @@ def test_tiny_model_cached_greedy_decode_across_the_budget():
 
 
 def test_static_cache_key_length_is_the_allocation_before_the_first_prefill():
-    # An uninitialized static cache still pools its whole allocation (not the prompt length).
     g = _patched()
     config = _text_config()
     idx = _indexer(config)
@@ -640,7 +609,6 @@ def test_static_cache_key_length_is_the_allocation_before_the_first_prefill():
 
 
 def test_decode_token_skips_the_free_memory_query(monkeypatch):
-    # A decode step's scores are tiny even at long context: no per-layer mem_get_info per token.
     import types
 
     g = _patched()
@@ -656,7 +624,6 @@ def test_decode_token_skips_the_free_memory_query(monkeypatch):
 
 
 def test_unchunked_upstream_when_scores_fit_free_memory(monkeypatch):
-    # One-shot scoring (faster) when it fits free memory; chunks otherwise or when flex needs our layout.
     import types
 
     g = _patched()
@@ -714,7 +681,6 @@ def test_compressed_layout_chunks_even_when_scores_fit_free_memory(monkeypatch):
 @pytest.mark.parametrize("lengths", [(70, 150, 80), (30, 20), (16, 1, 47)])
 @pytest.mark.parametrize("tail", [True, False])
 def test_compressed_indexer_packed_sequences_match_upstream(monkeypatch, lengths, tail):
-    """5.26+ packed (varlen) counts: sequence seams start new groups; same selected sets as upstream."""
     g = _patched()
     if not _compressed():
         pytest.skip("packed counts masks are the 5.26+ compression layout")
@@ -735,7 +701,7 @@ def test_compressed_indexer_packed_sequences_match_upstream(monkeypatch, lengths
 
 
 def test_indexer_chunks_do_not_copy_pooled_keys_per_row(monkeypatch):
-    # matmul(q [B, c, H, D], keys [B, 1, D, P]) copies the keys per query row when B > 1: D/H times the scores.
+    # matmul copies pooled keys per query row when B > 1: D/H times the scores.
     from torch.utils._python_dispatch import TorchDispatchMode
     from torch.utils._pytree import tree_leaves
 
@@ -760,6 +726,5 @@ def test_indexer_chunks_do_not_copy_pooled_keys_per_row(monkeypatch):
     with Largest() as mode:
         ours = idx(hidden_states = hidden, q_resid = q_resid, attention_mask = mask, past_key_values = None)
     assert torch.equal(_selected(ours, seq), _selected(ref, seq))
-    # Copy would be B*c*D*P = 64x the [B, c, 1, P] score chunk; the largest legitimate tensors are the packed
-    # [B, T, keys | gate | valid] states and the [B, c, T] visibility masks.
+    # A key copy would be 64x the score chunk; packed states and visibility masks are legitimately large.
     assert mode.numel <= max(4 * B * chunk * seq, B * seq * (2 * 64 + 1)), (mode.numel, B * chunk * seq)

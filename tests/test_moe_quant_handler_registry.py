@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Save-side FP8 handlers in moe_utils_fp8.py; pins _MOE_QUANT_UNSAFE missing-scale path."""
 
 from __future__ import annotations
 
@@ -23,7 +8,6 @@ import torch
 
 
 def test_saving_utils_uses_registry_not_inline_helpers():
-    """saving_utils must not redefine FP8 dequant/requant locally; those helpers live in moe_utils_fp8.py and are imported in."""
     from unsloth_zoo import saving_utils
 
     for sym in (
@@ -77,7 +61,6 @@ def _build_fake_fp8_file():
 
 
 def test_fp8_handler_roundtrip_identity_merge():
-    """Identity merge (no LoRA delta) must round-trip the FP8 weight bytes within the FP8 quantization error budget."""
     from unsloth_zoo.temporary_patches.moe_utils_fp8 import (
         _fp8_save_handler,
         _fp8_dequant_blockwise,
@@ -100,14 +83,12 @@ def test_fp8_handler_roundtrip_identity_merge():
     assert scale_dtype == torch.bfloat16
     assert tuple(new_scale.shape) == tuple(scale_inv.shape)
 
-    # Dequant then requant must keep re-dequantised drift within 2x the single-pass FP8 quantisation budget.
     re_dequant = _fp8_dequant_blockwise(new_fp8, new_scale)
     max_err = (re_dequant.to(torch.float32) - W_real).abs().max().item()
     assert max_err < 0.05, f"round-trip drift too large: {max_err}"
 
 
 def test_fp8_handler_returns_sentinel_when_scale_missing():
-    """A companion scale that is absent must make the handler return the _MOE_QUANT_UNSAFE sentinel so saving_utils skips the merge."""
     from unsloth_zoo.temporary_patches.moe_utils_fp8 import (
         _fp8_save_handler,
         _fp8_requant_blockwise,
@@ -132,7 +113,6 @@ def test_fp8_handler_returns_sentinel_when_scale_missing():
 
 
 def test_fp8_handler_returns_none_for_non_fp8_keys():
-    """Non-FP8 tensors must be ignored so the generic loader path takes over."""
     from unsloth_zoo.temporary_patches.moe_utils_fp8 import _fp8_save_handler
 
     class FakeFile:
@@ -144,7 +124,6 @@ def test_fp8_handler_returns_none_for_non_fp8_keys():
 
 
 def test_apply_moe_quant_load_dispatch():
-    """apply_moe_quant_load consults handlers in order and falls back to file.get_tensor(key) when no handler matches."""
     from unsloth_zoo.temporary_patches.moe_utils_fp8 import apply_moe_quant_load
 
     class FakeFile:
@@ -172,7 +151,7 @@ class _FakeFile:
 
 
 def test_fp8_handler_partial_block_needs_block_size():
-    """Partial 130-row blocks infer bm=65, misapply scales; configured weight_block_size wins."""
+    """Partial 130-row blocks infer bm=65; the configured block size must win."""
     from unsloth_zoo.temporary_patches.moe_utils_fp8 import (
         _fp8_save_handler,
         _fp8_dequant_blockwise,
@@ -182,12 +161,11 @@ def test_fp8_handler_partial_block_needs_block_size():
     torch.manual_seed(0)
     W_real = torch.randn(130, 256, dtype=torch.float32) * 0.1
     W_fp8, scale_inv = _fp8_requant_blockwise(W_real, (128, 128), torch.float32)
-    assert tuple(scale_inv.shape) == (2, 2)  # ceil(130/128), ceil(256/128)
+    assert tuple(scale_inv.shape) == (2, 2)
 
     header = {"X.weight": {"dtype": "F8_E4M3"}, "X.weight_scale_inv": {"dtype": "F32"}}
     file = _FakeFile({"X.weight": W_fp8, "X.weight_scale_inv": scale_inv})
 
-    # Without block_size: inference (bm=65) misapplies the scale grid -> wrong dequant.
     W_inferred, _ = _fp8_save_handler(file, header, "X.weight")
     assert W_inferred is not _MOE_QUANT_UNSAFE
     err_inferred = (W_inferred.float() - W_real).abs().max().item()
@@ -200,7 +178,6 @@ def test_fp8_handler_partial_block_needs_block_size():
         f"inference should be materially worse (inferred={err_inferred}, block={err_block})"
     )
 
-    # Requant round-trips for the partial block (no reshape crash, grid preserved).
     new_fp8, write_dtype, extras = requant(W_block)
     assert write_dtype == torch.float8_e4m3fn
     scale_key, new_scale, _ = extras[0]
@@ -210,11 +187,9 @@ def test_fp8_handler_partial_block_needs_block_size():
 
 
 def test_fp8_handler_block_size_grid_mismatch_is_unsafe():
-    """A scale grid matching neither the configured block size's ceil grid nor an exact division of the weight is rejected as UNSAFE, not silently mis-tiled."""
     from unsloth_zoo.temporary_patches.moe_utils_fp8 import (
         _fp8_save_handler, _MOE_QUANT_UNSAFE,
     )
-    # A (3,2) grid for a 130x256 weight matches neither ceil(130/128)=2 nor an exact division (130 % 3 != 0), so it is UNSAFE.
     W_fp8 = (torch.randn(130, 256) * 0.1).clamp(-448, 448).to(torch.float8_e4m3fn)
     scale_inv = torch.rand(3, 2, dtype=torch.float32) + 0.5
     header = {"X.weight": {"dtype": "F8_E4M3"}, "X.weight_scale_inv": {"dtype": "F32"}}
@@ -223,7 +198,7 @@ def test_fp8_handler_block_size_grid_mismatch_is_unsafe():
 
 
 def test_fp8_handler_e5m2_is_unsafe():
-    """The MoE requant path encodes e4m3 only, so an e5m2 expert weight must be refused as UNSAFE, not merged raw with a stale scale."""
+    """MoE requant is e4m3 only: e5m2 must be refused, not merged with a stale scale."""
     if not hasattr(torch, "float8_e5m2"):
         import pytest
         pytest.skip("float8_e5m2 unavailable")
@@ -233,14 +208,13 @@ def test_fp8_handler_e5m2_is_unsafe():
     header = {"X.weight": {"dtype": "F8_E5M2"}, "X.weight_scale_inv": {"dtype": "F32"}}
     file = _FakeFile({"X.weight": W, "X.weight_scale_inv": scale})
     assert _fp8_save_handler(file, header, "X.weight") == (_MOE_QUANT_UNSAFE, None)
-    # Also when the header omits dtype (resolved by reading the tensor).
     header2 = {"X.weight": {}, "X.weight_scale_inv": {"dtype": "F32"}}
     assert _fp8_save_handler(_FakeFile({"X.weight": W, "X.weight_scale_inv": scale}),
                              header2, "X.weight") == (_MOE_QUANT_UNSAFE, None)
 
 
 def test_fp8_handler_per_channel_scale_with_block_size_merges():
-    """A per-channel (rows,1) scale still merges under a global block_size: the block does not tile it, so inference falls back per-channel instead of aborting."""
+    """A per-channel (rows,1) scale under a global block_size must fall back to per-channel."""
     from unsloth_zoo.temporary_patches.moe_utils_fp8 import (
         _fp8_save_handler, _MOE_QUANT_UNSAFE,
     )

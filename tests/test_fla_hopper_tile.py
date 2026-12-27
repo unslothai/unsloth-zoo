@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Hopper gated-deltanet policy (unslothai/unsloth 5276, fla 640): fla chunk_bwd_dqkwg is miscompiled by Triton in
-[3.4.0, 3.7.1) on Hopper at BK=64, so the vendored kernel steps down to BK=32 and keeps the Triton fast path instead
-of raising; IS_NVIDIA_HOPPER is read at call time."""
+"""Triton [3.4.0, 3.7.1) miscompiles fla chunk_bwd_dqkwg at BK=64 on Hopper (unsloth 5276, fla 640)."""
 
 import os
 import sys
@@ -42,7 +27,6 @@ def _cuda_available() -> bool:
 
 
 def _load_vendored_fla():
-    """Inject the vendored tree into this interpreter, or skip."""
     from unsloth_zoo.temporary_patches.fla_vendor import (
         _inject_vendored_fla,
         _vendored_injection_supported,
@@ -61,7 +45,6 @@ _KEEP = object()
 
 
 def _record_bk(chunk_o, K, V, hopper, monkeypatch, tensor_hopper=_KEEP):
-    """Runs chunk_bwd_dqkwg's launcher with the Triton kernel swapped for a recorder, capturing the BK it selects; nothing is compiled or launched."""
     import torch
 
     seen = {}
@@ -75,8 +58,7 @@ def _record_bk(chunk_o, K, V, hopper, monkeypatch, tensor_hopper=_KEEP):
             return launch
 
     monkeypatch.setattr(chunk_o, "chunk_bwd_kernel_dqkwg", _Recorder())
-    # The guard asks the tensor's device, then the global, so a Hopper test sets both; tensor_hopper
-    # sets the tensor probe (None = unknown); _KEEP keeps a caller's _is_hopper_tensor patch.
+    # The guard asks the tensor's device, then the global; tensor_hopper=None means unknown.
     monkeypatch.setattr(chunk_o, "IS_NVIDIA_HOPPER", hopper)
     if tensor_hopper is not _KEEP:
         monkeypatch.setattr(chunk_o, "_is_hopper_tensor", lambda x, _h=tensor_hopper: _h)
@@ -92,7 +74,7 @@ def _record_bk(chunk_o, K, V, hopper, monkeypatch, tensor_hopper=_KEEP):
     dh = torch.randn(B, NT, HV, K, V, device=dev, dtype=dt)
     g = torch.randn(B, T, HV, device=dev, dtype=torch.float32)
 
-    # chunk_bwd_dqkwg is wrapped by @dispatch('common'); call the undecorated __wrapped__ so no backend can pre-empt the block-size arithmetic.
+    # Call __wrapped__ so no @dispatch backend can pre-empt the block-size arithmetic.
     impl = getattr(chunk_o.chunk_bwd_dqkwg, "__wrapped__", chunk_o.chunk_bwd_dqkwg)
     impl(q=q, k=k, v=v, do=do, h=h, dh=dh, g=g, scale=K ** -0.5, chunk_size=BT)
     return seen
@@ -101,7 +83,6 @@ def _record_bk(chunk_o, K, V, hopper, monkeypatch, tensor_hopper=_KEEP):
 @pytest.mark.skipif(not _cuda_available(), reason="needs CUDA")
 @pytest.mark.parametrize("K", [16, 32, 60, 64, 65, 100, 128, 256])
 def test_bk_64_is_never_selected_on_suspect_hopper(K, monkeypatch):
-    """On a Hopper host in the bad Triton range the launcher must never pick the miscompiled BK=64 tile, for any head dim."""
     chunk_o = _load_vendored_fla()
     if not (chunk_o.TRITON_ABOVE_3_4_0 and not chunk_o.TRITON_ABOVE_3_7_1):
         pytest.skip("host Triton is outside the affected [3.4.0, 3.7.1) range")
@@ -112,31 +93,26 @@ def test_bk_64_is_never_selected_on_suspect_hopper(K, monkeypatch):
 
 @pytest.mark.skipif(not _cuda_available(), reason="needs CUDA")
 def test_only_the_bad_tile_is_stepped_down(monkeypatch):
-    """The override must be surgical: head dims already on a clean tile keep it, so Qwen3-Next (K=128, BK=128) is unaffected."""
     chunk_o = _load_vendored_fla()
     if not (chunk_o.TRITON_ABOVE_3_4_0 and not chunk_o.TRITON_ABOVE_3_7_1):
         pytest.skip("host Triton is outside the affected [3.4.0, 3.7.1) range")
 
-    # K=128 is what Qwen3-Next and Qwen3.5 use (linear_key_head_dim); upstream measured BK=128 clean, so it must stay untouched.
     assert _record_bk(chunk_o, K=128, V=128, hopper=True, monkeypatch=monkeypatch, tensor_hopper=True)["BK"] == 128
     assert _record_bk(chunk_o, K=128, V=128, hopper=False, monkeypatch=monkeypatch, tensor_hopper=False)["BK"] == 128
 
-    # K=64 is the only shape family that reaches the bad tile, and only on Hopper.
     assert _record_bk(chunk_o, K=64, V=128, hopper=True, monkeypatch=monkeypatch, tensor_hopper=True)["BK"] == 32
     assert _record_bk(chunk_o, K=64, V=128, hopper=False, monkeypatch=monkeypatch, tensor_hopper=False)["BK"] == 64
 
-    # BV is not implicated by #640 and must not be narrowed (it would cost speed).
+    # BV is not implicated by fla 640 and must not be narrowed.
     hop = _record_bk(chunk_o, K=64, V=128, hopper=True, monkeypatch=monkeypatch, tensor_hopper=True)
     assert hop["BV"] == 128
 
-    # The grid is derived from the *overridden* BK: NK = cdiv(64, 32) = 2.
     assert hop["grid"][0] == 2
 
 
 @pytest.mark.skipif(not _cuda_available(), reason="needs CUDA")
 def test_hopper_at_a_nonzero_device_index_still_steps_down(monkeypatch):
-    """Hopper on nonzero device must step down: IS_NVIDIA_HOPPER is frozen from device 0 at import,
-    but chunk_bwd_dqkwg picks CONST_TILING per k.device.index, so probe must be per device."""
+    """IS_NVIDIA_HOPPER is frozen from device 0 at import, so the probe must be per device."""
     import torch
 
     chunk_o = _load_vendored_fla()
@@ -162,8 +138,7 @@ def test_hopper_at_a_nonzero_device_index_still_steps_down(monkeypatch):
     finally:
         chunk_o._device_is_nvidia_hopper.cache_clear()
 
-    # With the simulation undone the real devices are not Hopper, so nothing is stepped down; check_shared_mem('hopper')
-    # is not a Hopper test since a Blackwell B200 also reports 232448 bytes, so it would wrongly narrow the tile.
+    # check_shared_mem('hopper') is no Hopper test: a B200 also reports 232448 bytes.
     monkeypatch.undo()
     chunk_o._device_is_nvidia_hopper.cache_clear()
     assert _record_bk(chunk_o, K=64, V=128, hopper=False, monkeypatch=monkeypatch, tensor_hopper=False)["BK"] == 64
@@ -171,7 +146,6 @@ def test_hopper_at_a_nonzero_device_index_still_steps_down(monkeypatch):
 
 @pytest.mark.skipif(not _cuda_available(), reason="needs CUDA")
 def test_bk_override_does_not_change_gradients(monkeypatch):
-    """Where BK=64 and BK=32 are both good, the override only repartitions; grads must match."""
     import torch
 
     chunk_o = _load_vendored_fla()
@@ -182,7 +156,7 @@ def test_bk_override_does_not_change_gradients(monkeypatch):
 
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
-    B, T, H, D = 2, 256, 4, 64      # D=64 -> BK would be 64 without the override
+    B, T, H, D = 2, 256, 4, 64
 
     def run(hopper):
         torch.manual_seed(0)
@@ -197,8 +171,7 @@ def test_bk_override_does_not_change_gradients(monkeypatch):
 
         monkeypatch.setattr(chunk_o, "IS_NVIDIA_HOPPER", hopper)
         try:
-            # Mirror Qwen3-Next's config: without the in-kernel q/k L2norm and beta sigmoid the delta recurrence
-            # diverges to NaN over T steps on random inputs, testing inputs not tiling.
+            # Without in-kernel L2norm and sigmoid, random inputs diverge to NaN.
             o, _ = chunk_gated_delta_rule(
                 q=q, k=k, v=v, g=g, beta=beta, scale=D ** -0.5,
                 output_final_state=False,
@@ -213,8 +186,8 @@ def test_bk_override_does_not_change_gradients(monkeypatch):
             assert torch.isfinite(t).all(), f"{name} is not finite (hopper={hopper})"
         return grads
 
-    baseline = run(hopper=False)   # BK = 64
-    stepped = run(hopper=True)     # BK = 32
+    baseline = run(hopper=False)
+    stepped = run(hopper=True)
 
     names = ("dq", "dk", "dv", "dbeta", "dg")
     for name, a, b in zip(names, baseline, stepped):
@@ -225,7 +198,6 @@ def test_bk_override_does_not_change_gradients(monkeypatch):
 
 @pytest.fixture
 def fake_gated_delta_modeling(monkeypatch):
-    """Stand-in transformers gated-delta modeling modules with live fla globals."""
     from unsloth_zoo.temporary_patches.fla_vendor import _GATED_DELTA_MODELING
 
     made = {}
@@ -246,8 +218,6 @@ def fake_gated_delta_modeling(monkeypatch):
 def test_installed_fla_never_stays_bound_on_suspect_hopper(
     version, monkeypatch, fake_gated_delta_modeling,
 ):
-    """Regression for unslothai/unsloth 5276: a pip-installed fla-core carries the fla 640 miscompile at any version, so
-    neither a newer nor an older install may stay unpatched and serving the backward on suspect Hopper."""
     from unsloth_zoo.temporary_patches import fla_vendor as fv
 
     real = types.ModuleType("fla")
@@ -267,7 +237,6 @@ def test_installed_fla_never_stays_bound_on_suspect_hopper(
     monkeypatch.setattr(fv, "_torch_triton_cuda_supported", lambda: True)
     monkeypatch.setattr(fv, "_patch_is_available", lambda probe=None: True)
     monkeypatch.setattr(fv, "_repair_already_imported_modeling", lambda **kw: None)
-    # Their install cannot be patched in place (a bare stub module here), so the vendored snapshot, which has the fix compiled in, must take over.
     monkeypatch.setattr(fv, "_patch_installed_fla_dqkwg", lambda: False)
 
     fv.patch_vendor_fla()
@@ -279,7 +248,6 @@ def test_installed_fla_never_stays_bound_on_suspect_hopper(
 
 
 def test_installed_fla_is_patched_in_place_when_possible(monkeypatch):
-    """On a suspect Hopper host, prefer patching only the miscompiled kernel inside the user's own fla over shadowing their deliberate install."""
     from unsloth_zoo.temporary_patches import fla_vendor as fv
 
     real = types.ModuleType("fla")
@@ -306,7 +274,6 @@ def test_installed_fla_is_patched_in_place_when_possible(monkeypatch):
 
 
 def test_installed_fla_still_wins_on_a_healthy_host(monkeypatch):
-    """The Hopper override must not hijack normal hosts; a newer user-installed fla is still preferred everywhere else."""
     from unsloth_zoo.temporary_patches import fla_vendor as fv
 
     real = types.ModuleType("fla")
@@ -324,7 +291,6 @@ def test_installed_fla_still_wins_on_a_healthy_host(monkeypatch):
 
 @pytest.mark.skipif(not _cuda_available(), reason="needs CUDA")
 def test_in_place_patch_fixes_an_unpatched_tree(monkeypatch):
-    """In-place patch must give correct grads on an unpatched fla with the blanket guard."""
     import torch
 
     chunk_o = _load_vendored_fla()
@@ -337,7 +303,7 @@ def test_in_place_patch_fixes_an_unpatched_tree(monkeypatch):
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
     import fla.ops.gated_delta_rule.chunk as gdc
 
-    B, T, H, D = 1, 128, 2, 64      # D=64 is the head dim that reaches the bad tile
+    B, T, H, D = 1, 128, 2, 64
 
     def run():
         torch.manual_seed(0)
@@ -356,7 +322,6 @@ def test_in_place_patch_fixes_an_unpatched_tree(monkeypatch):
 
     reference = run()
 
-    # Stand in for an unpatched install by restoring the old blanket guard, which refuses every gated call on Hopper regardless of the tile.
     pristine = chunk_o.chunk_bwd_dqkwg
 
     def blanket_guard(*args, **kwargs):
@@ -393,7 +358,6 @@ def test_in_place_patch_fixes_an_unpatched_tree(monkeypatch):
 
 
 def _fake_installed_fla(monkeypatch, version="0.9.0"):
-    """Stand-in user-installed fla whose chunk_o has the layout the in-place patch recognises, so the real _patch_installed_fla_dqkwg runs end to end."""
     real = types.ModuleType("fla")
     real.__version__ = version
     chunk_o = types.ModuleType("fla.ops.common.chunk_o")
@@ -411,7 +375,6 @@ def _fake_installed_fla(monkeypatch, version="0.9.0"):
 
 
 def test_second_patch_run_does_not_shadow_the_users_fla(monkeypatch):
-    """Second patch_vendor_fla run must stop at the patched install, not purge the user's fla."""
     from unsloth_zoo.temporary_patches import fla_vendor as fv
 
     real, _chunk_o = _fake_installed_fla(monkeypatch)
@@ -440,8 +403,7 @@ def test_second_patch_run_does_not_shadow_the_users_fla(monkeypatch):
 def test_purging_an_installed_fla_unbinds_the_models_we_cannot_rebind(
     monkeypatch, fake_gated_delta_modeling,
 ):
-    """Shadowing a user fla on suspect Hopper must unbind models that cannot be rebound (e.g. olmo_hybrid), or they keep
-    the unpatched chunk_gated_delta_rule and silently corrupt dk/dg."""
+    """Models that cannot be rebound (e.g. olmo_hybrid) must be unbound, or they keep the unpatched kernel."""
     from unsloth_zoo.temporary_patches import fla_vendor as fv
 
     real = types.ModuleType("fla")
@@ -451,7 +413,6 @@ def test_purging_an_installed_fla_unbinds_the_models_we_cannot_rebind(
     monkeypatch.setattr(fv, "_torch_triton_cuda_supported", lambda: True)
     monkeypatch.setattr(fv, "_patch_is_available", lambda probe=None: True)
     monkeypatch.setattr(fv, "_repair_already_imported_modeling", lambda **kw: None)
-    # Their install has an unrecognised layout, so the in-place patch cannot apply.
     monkeypatch.setattr(fv, "_patch_installed_fla_dqkwg", lambda: False)
     monkeypatch.setattr(
         fv, "_inject_vendored_fla",
@@ -464,7 +425,7 @@ def test_purging_an_installed_fla_unbinds_the_models_we_cannot_rebind(
         assert fake_gated_delta_modeling[pkg].chunk_gated_delta_rule is None, (
             f"{pkg} still points at the purged, unpatched fla kernel"
         )
-    # Vendor-covered models are rebound onto the fixed kernels instead, so they must NOT be unbound here.
+    # Vendor-covered models are rebound onto the fixed kernels, so they must not be unbound.
     for pkg in fv._REPAIR_MODELING:
         assert fake_gated_delta_modeling[pkg].chunk_gated_delta_rule is not None, pkg
 
@@ -502,9 +463,9 @@ def test_in_place_patch_is_thread_safe(monkeypatch):
     patched = chunk_o.chunk_bwd_dqkwg
 
     class _K:
-        shape = (1, 128, 2, 64)   # head dim 64 -> the tile that must be stepped down
+        shape = (1, 128, 2, 64)
         device = types.SimpleNamespace(index=0)
-        is_cuda = True            # the wrapper skips non-CUDA tensors outright
+        is_cuda = True
 
     errors = []
 
@@ -524,14 +485,11 @@ def test_in_place_patch_is_thread_safe(monkeypatch):
     t_fast.join(10)
 
     assert not errors, errors
-    # Both concurrent K=64 calls must get the safe 32-wide tile; neither override may be cancelled by the other call's restore.
     assert seen == {"fast": 32, "slow": 32}, seen
     assert fv._installed_fla_forcing_small_tile() is False
 
 
 def test_opt_out_forces_pure_torch(monkeypatch, fake_gated_delta_modeling):
-    """UNSLOTH_DISABLE_HOPPER_FLA_BWD=1 forces pure torch only on the pre-47630 Transformers layout;
-    post-47630 see test_optout_falls_through_to_protection_on_the_new_layout."""
     import transformers.utils.import_utils as iu
 
     from unsloth_zoo.temporary_patches import fla_vendor as fv
@@ -561,7 +519,6 @@ def test_opt_out_forces_pure_torch(monkeypatch, fake_gated_delta_modeling):
 
 
 def test_opt_out_covers_models_the_vendored_tree_does_not(monkeypatch):
-    """Unbind olmo_hybrid (user fla exposes); Kimi Linear's KDA never reaches chunk_bwd_dqkwg."""
     from unsloth_zoo.temporary_patches.fla_vendor import (
         _GATED_DELTA_MODELING,
         _REPAIR_MODELING,
@@ -576,8 +533,6 @@ def test_opt_out_covers_models_the_vendored_tree_does_not(monkeypatch):
 def test_opt_out_outranks_the_source_preference_flags(
     old_layout, monkeypatch, fake_gated_delta_modeling,
 ):
-    """The Hopper opt-out outranks both source flags: pre-47630 no gated-delta global may stay bound to fla; post-47630
-    neither flag may return early, so the kernel-hub fla stays patched."""
     from unsloth_zoo.temporary_patches import fla_vendor as fv
 
     monkeypatch.setattr(fv, "_hopper_dqkwg_suspect_here", lambda: True)
@@ -595,7 +550,7 @@ def test_opt_out_outranks_the_source_preference_flags(
         monkeypatch.setattr(fv, "_repair_already_imported_modeling", lambda **kw: None)
         monkeypatch.setattr(fv, "_should_defer_to_installed_fla", lambda: False)
         monkeypatch.setattr(fv, "_torch_triton_cuda_supported", lambda: True)
-        # Force not-yet-injected so fall-through is tested; earlier tests may inject the tree.
+        # Force not-yet-injected: earlier tests may have injected the tree.
         monkeypatch.setattr(fv, "_vendored_already_injected", lambda: False)
         monkeypatch.setattr(
             fv, "_inject_vendored_fla", lambda: (reached.append(True), (True, False))[1],
@@ -621,7 +576,6 @@ def test_opt_out_outranks_the_source_preference_flags(
 
 
 def test_opt_out_is_inert_off_hopper(monkeypatch, fake_gated_delta_modeling):
-    """Setting the flag on a non-suspect host must change nothing at all."""
     from unsloth_zoo.temporary_patches import fla_vendor as fv
 
     monkeypatch.setenv("UNSLOTH_DISABLE_HOPPER_FLA_BWD", "1")
@@ -649,7 +603,6 @@ def _has_qwen3_next() -> bool:
 @pytest.mark.skipif(not _cuda_available(), reason="needs CUDA")
 @pytest.mark.skipif(not _has_qwen3_next(), reason="transformers lacks qwen3_next")
 def test_qwen3_next_trains_with_simulated_hopper_tile(monkeypatch):
-    """With the Hopper flag forced on, a real Qwen3-Next gated-deltanet model must take the fla Triton path and produce finite gradients instead of raising."""
     import torch
 
     chunk_o = _load_vendored_fla()
@@ -672,7 +625,7 @@ def test_qwen3_next_trains_with_simulated_hopper_tile(monkeypatch):
         hidden_size=128, intermediate_size=256, num_hidden_layers=4,
         num_attention_heads=4, num_key_value_heads=2, vocab_size=256,
         linear_num_key_heads=2, linear_num_value_heads=4,
-        linear_key_head_dim=64, linear_value_head_dim=64,   # 64 -> the bad tile
+        linear_key_head_dim=64, linear_value_head_dim=64,
         num_experts=2, num_experts_per_tok=1, shared_expert_intermediate_size=64,
     )
     # Some torch builds lack torch.get_current_dtype(), the no-dtype fallback; set cfg.dtype.
@@ -682,7 +635,6 @@ def test_qwen3_next_trains_with_simulated_hopper_tile(monkeypatch):
     except AttributeError as e:
         pytest.skip(f"transformers/torch mismatch building Qwen3-Next: {e}")
 
-    # The layer binds the kernel per instance; confirm Triton actually serves it, since a silent fallback would make the test vacuous.
     linear_layers = [
         getattr(layer, "linear_attn", None) for layer in model.model.layers
     ]
@@ -704,8 +656,6 @@ def test_qwen3_next_trains_with_simulated_hopper_tile(monkeypatch):
 
 
 def test_this_blackwell_host_is_not_suspect():
-    """This Blackwell host runs Triton 3.5.1, inside the affected range, so only the architecture check keeps it off the
-    Hopper path; guards against slowing every Blackwell user."""
     try:
         import torch
         import triton  # noqa: F401
@@ -729,11 +679,9 @@ def test_optout_layout_probe_is_not_fooled_by_our_own_patch(monkeypatch):
 
     hub = pytest.importorskip("transformers.integrations.hub_kernels")
 
-    # Old layout: no kernel-hub fallback decorator -> the probe still steers things.
     monkeypatch.delattr(hub, "use_kernel_func_from_hub_with_fallback", raising=False)
     assert fv._transformers_uses_availability_probe() is True
 
-    # New layout: kernel-hub decorator exists, so the probe is inert despite a re-added name.
     monkeypatch.setattr(
         hub, "use_kernel_func_from_hub_with_fallback", lambda *a, **k: (lambda f: f),
         raising=False,
@@ -756,7 +704,6 @@ def test_optout_falls_through_to_protection_on_the_new_layout(monkeypatch, fake_
     monkeypatch.setattr(fv, "_repair_already_imported_modeling", lambda **kw: None)
     monkeypatch.setattr(fv, "_should_defer_to_installed_fla", lambda: False)
     monkeypatch.setattr(fv, "_torch_triton_cuda_supported", lambda: True)
-    # Force not-yet-injected so fall-through is tested; earlier tests may inject the tree.
     monkeypatch.setattr(fv, "_vendored_already_injected", lambda: False)
 
     warned = []
@@ -774,12 +721,10 @@ def test_optout_falls_through_to_protection_on_the_new_layout(monkeypatch, fake_
         "the opt-out must fall through to the normal protection path, not return "
         "and leave the decorator resolving an unpatched fla"
     )
-    # fla is not actually disabled on this path, so the loader must not be told it was.
     assert fv.fla_unavailable_reason() is None
 
 
 def test_optout_does_not_patch_the_kernel_on_the_old_layout(monkeypatch, fake_gated_delta_modeling):
-    """Where the availability probe steers selection (pre-47630), the opt-out reaches pure torch and must not touch the installed kernel or warn."""
     from unsloth_zoo.temporary_patches import fla_vendor as fv
 
     monkeypatch.setenv("UNSLOTH_DISABLE_HOPPER_FLA_BWD", "1")
@@ -803,7 +748,6 @@ def test_optout_does_not_patch_the_kernel_on_the_old_layout(monkeypatch, fake_ga
 
 
 def test_degraded_optout_outranks_disable_vendored(monkeypatch, fake_gated_delta_modeling):
-    """UNSLOTH_DISABLE_VENDORED_FLA is a source preference; post-47630 Hopper opt-out must win."""
     from unsloth_zoo.temporary_patches import fla_vendor as fv
 
     monkeypatch.setenv("UNSLOTH_DISABLE_HOPPER_FLA_BWD", "1")
@@ -827,7 +771,6 @@ def test_degraded_optout_outranks_disable_vendored(monkeypatch, fake_gated_delta
 
 
 def test_disable_vendored_still_returns_without_the_optout(monkeypatch):
-    """With only UNSLOTH_DISABLE_VENDORED_FLA set, the patch still returns early and leaves a user's own fla exactly as found."""
     from unsloth_zoo.temporary_patches import fla_vendor as fv
 
     monkeypatch.setenv("UNSLOTH_DISABLE_VENDORED_FLA", "1")
@@ -842,7 +785,6 @@ def test_disable_vendored_still_returns_without_the_optout(monkeypatch):
 
 
 def test_degraded_optout_warning_does_not_promise_pure_torch(monkeypatch, caplog):
-    """Upgrading Triton clears the miscompile and the opt-out block then skips, so the warning must not suggest the opt-out as a route to pure PyTorch."""
     import logging
 
     from unsloth_zoo.temporary_patches import fla_vendor as fv
@@ -858,8 +800,7 @@ def test_degraded_optout_warning_does_not_promise_pure_torch(monkeypatch, caplog
 
 @pytest.mark.skipif(not _cuda_available(), reason="needs CUDA")
 def test_installed_patch_leaves_non_hopper_tensors_alone(monkeypatch):
-    """The installed-fla wrapper applies process-wide when any GPU is Hopper, but fla 640 is Hopper-only; tensors on
-    Ada, Ampere or Blackwell cards keep normal tiling, or K=33..64 pays a narrowed BK and BV for nothing."""
+    """fla 640 is Hopper-only, so non-Hopper tensors must keep normal tiling."""
     import torch
 
     chunk_o = _load_vendored_fla()
@@ -889,7 +830,6 @@ def test_installed_patch_leaves_non_hopper_tensors_alone(monkeypatch):
 
 @pytest.mark.skipif(not _cuda_available(), reason="needs CUDA")
 def test_vendored_guard_uses_the_tensor_device_not_device_zero(monkeypatch):
-    """Guard reads the tensor's device: device-0 global is wrong on mixed hosts; unknown only."""
     chunk_o = _load_vendored_fla()
     if not (chunk_o.TRITON_ABOVE_3_4_0 and not chunk_o.TRITON_ABOVE_3_7_1):
         pytest.skip("host Triton is outside the affected [3.4.0, 3.7.1) range")
@@ -911,7 +851,6 @@ def test_vendored_guard_uses_the_tensor_device_not_device_zero(monkeypatch):
 
 
 def test_hopper_probes_report_unknown_rather_than_no(monkeypatch):
-    """Both Hopper probes must distinguish not Hopper from could not tell, so a probe failure never silently drops the workaround."""
     from unsloth_zoo.temporary_patches import fla_vendor as fv
 
     chunk_o = _load_vendored_fla()
@@ -925,7 +864,6 @@ def test_hopper_probes_report_unknown_rather_than_no(monkeypatch):
 
     assert chunk_o._is_hopper_tensor(_Boom()) is None
     assert chunk_o._is_hopper_tensor(None) is None
-    # fla_vendor's variant resolves unknown to True, since its wrapper is only installed when some visible GPU is already known to be Hopper.
     assert fv._tensor_on_hopper(_Boom()) is True
     monkeypatch.setattr(fv, "_device_index_is_hopper", lambda index: None)
 

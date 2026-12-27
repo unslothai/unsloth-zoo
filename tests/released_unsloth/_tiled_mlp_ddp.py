@@ -9,8 +9,7 @@ __all__ = ["patch_tiled_mlp_for_ddp"]
 
 
 class _TiledMLPWithParams(torch.autograd.Function):
-    # Stock TiledMLP's per-chunk .backward() fires DDP's grad hooks once per chunk (wrong grads / "marked ready twice");
-    # taking the params as inputs and returning summed grads accumulates each exactly once.
+    # Per-chunk .backward() refires DDP grad hooks; returning summed param grads accumulates each once.
     @staticmethod
     def forward(
         ctx, mlp_forward, mlp_module, x, preserve_rng_state, num_shards, max_flat_qlen, *params

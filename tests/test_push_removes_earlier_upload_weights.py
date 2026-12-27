@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
 """A merged push removes weights and an adapter an earlier upload left in the repo; other files stay."""
@@ -118,3 +105,11 @@ def test_four_bit_single_file_push_drops_the_earlier_shards():
     ])
     _remove_previous_remote_weights(api, TARGET, ["model.safetensors"])
     assert api.deleted == ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "model.safetensors.index.json"]
+
+
+def test_push_drops_the_modelopt_config_of_a_quantized_checkpoint():
+    # It would make the uploaded 16-bit weights load as FP8.
+    from unsloth_zoo.saving_utils import _remove_previous_remote_weights
+    api = _Api(["model.safetensors", "hf_quant_config.json", "config.json"])
+    _remove_previous_remote_weights(api, TARGET, ["model.safetensors"])
+    assert api.deleted == ["hf_quant_config.json"]

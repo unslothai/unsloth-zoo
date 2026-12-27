@@ -1,25 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Test helper: run the vendored gather_attn Triton kernels on CPU tensors under TRITON_INTERPRET=1.
-
-Import only in a process started with TRITON_INTERPRET=1 (the kernels must be decorated as
-interpreted functions). ``cpu_gather_attn()`` registers the CUDA implementations of the custom ops
-for CPU, reports a datacenter Blackwell device and makes ``torch.cuda.device`` a no-op, so the
-fused path (including its schedule choice) runs as it would on SM100."""
+"""Import only under TRITON_INTERPRET=1."""
 
 from __future__ import annotations
 
@@ -33,7 +15,7 @@ assert os.environ.get("TRITON_INTERPRET") == "1", "start this process with TRITO
 
 
 def _patch_interpreter_bf16_dot():
-    """The interpreter stores bf16 as raw uint16 and its tl.dot multiplies those integers; widen first."""
+    """The interpreter's tl.dot multiplies bf16 as raw uint16."""
     import numpy as np
     import triton.language as tl
     from triton.runtime import interpreter
@@ -58,13 +40,12 @@ def _patch_interpreter_bf16_dot():
 try:
     _patch_interpreter_bf16_dot()
     INTERPRETER_UNAVAILABLE = None
-except Exception as error:  # another Triton's interpreter internals: the worker reports a skip
+except Exception as error:
     INTERPRETER_UNAVAILABLE = f"{type(error).__name__}: {error}"
 
 
 @contextlib.contextmanager
 def cpu_gather_attn(capability = (10, 0)):
-    """Fused gather_attn on CPU tensors, interpreted, as if on a GPU of ``capability``."""
     from _attn_gym_compile_cases import cpu_ops
 
     props = SimpleNamespace(

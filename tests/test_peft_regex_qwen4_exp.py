@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Qwen4Exp auto LoRA: QSA indexer out, PLE and hyper-connection mixer in; mirrored module trees."""
 import re
@@ -108,7 +95,7 @@ def test_auto_targets_cover_every_linear_but_indexer_and_head(cls, capsys):
         if ".indexer." not in n and n != "lm_head" and not n.endswith(".shared_expert_gate")
     }
     assert got == expected, sorted(expected ^ got)
-    assert "1 QSA indexer projection" in capsys.readouterr().out
+    assert "1 sparse attention indexer projection" in capsys.readouterr().out
 
 
 def test_explicit_indexer_target_still_opts_in():
@@ -128,8 +115,7 @@ def test_mlp_off_keeps_ple_out():
 
 
 @pytest.mark.parametrize("cls,model_type", [(TextOnly, "qwen3_5_moe_text"), (Composite, "qwen3_5_moe")])
-def test_other_model_types_unchanged(cls, model_type):
-    # Same tree under another model_type: no indexer exclusion and no PLE / mixer branches.
+def test_other_model_types_get_no_ple_or_mixer(cls, model_type):
     got = selected(cls(model_type))
-    assert any(".indexer." in n for n in got)
+    assert not any(".indexer." in n for n in got)
     assert not any(".ple." in n for n in got)
