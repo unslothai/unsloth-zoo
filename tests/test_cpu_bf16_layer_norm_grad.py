@@ -97,7 +97,7 @@ def test_other_uses_keep_torchs_function(stock):
     (torch.nn.LayerNorm, (WIDTH,), torch.ones(8, WIDTH, dtype = BF16)),
 ])
 def test_functional_and_torchscript_stay_torchs_own(stock, kind, shape, x):
-    functions = F.embedding, F.layer_norm
+    functions = F.embedding, F.layer_norm  # torchao's tensors look these up
     ops.sum_embedding_gradients_in_float32()
     ops.sum_layer_norm_gradients_in_float32()
     assert (F.embedding, F.layer_norm) == functions
