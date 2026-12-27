@@ -535,6 +535,10 @@ if not _SKIP_GPU_INIT:
         _rocm_blas.ROCM_BLAS_STATE["user_pinned"] = _rocm_blas.user_pinned()
         _backend = _rocm_blas.import_backend(_rocm_arch)
         _rocm_blas.ROCM_BLAS_STATE["import"] = _backend
+        if _torch is not None:
+            from .rocm_sdpa_layout import fix_flash_backward_layout as _fix_flash_backward_layout
+            _fix_flash_backward_layout(_torch)
+            del _fix_flash_backward_layout
         _user_wants_lt = any(
             os.environ.get(_k, "").strip().lower() in ("1", "on", "true", "yes")
             for _k in _rocm_blas.USER_PINS
