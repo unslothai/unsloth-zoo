@@ -4514,7 +4514,7 @@ def test_fastvlm_embeds_whole_rows_with_their_own_pictures(monkeypatch):
 
     own = [[5, 6, 7, 0], [8, -1, -1, 9], [10, -2, -2, 11]]
     assert embed(-1, -2) == own
-    assert embed(-9, -1, -2) == own  # LLaVA's batches bring a dummy for the text row.
+    assert embed(-9, -1, -2) == own
     ids = mx.array([[5, -200, 6, 7, -200, 8]])
     assert embed(-1, -2) == [[5, -1, -1, 6, 7, -2, -2, 8]]
 
@@ -4522,7 +4522,6 @@ def test_fastvlm_embeds_whole_rows_with_their_own_pictures(monkeypatch):
 @metal_only
 @pytest.mark.parametrize("padding", ["right", "left"])
 def test_fastvlm_rows_score_in_a_batch_as_they_do_alone(monkeypatch, padding):
-    """Each image id fills 4 columns; frozen BatchNorms must not see the other pictures."""
     model = _tiny_fastvlm(monkeypatch)
     rows = [[7, 8, 9, 10, 11], [1, -200, 2, 3, 4, 5, 6], [12, -200, 13, -200, 14, 15]]
     pictures = mx.random.uniform(shape=(3, 3, 128, 100))
@@ -4556,7 +4555,6 @@ def test_a_batch_norm_follows_the_batch_only_while_it_trains():
     x = mx.random.normal((2, 8, 4)) + 3
     model.freeze()
     model.train()
-    # Its statistics stay at mean 0 and variance 1.
     assert mx.allclose(model(x), x, atol=1e-3) and mx.allclose(model(x), x, atol=1e-3)
     model.unfreeze()
     assert mx.allclose(model(x).mean(axis=(0, 1)), mx.zeros(4), atol=1e-3)

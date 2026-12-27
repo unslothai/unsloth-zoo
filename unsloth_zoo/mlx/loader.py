@@ -3838,7 +3838,6 @@ def _fix_fastvlm_embedder(model):
         rows, marker = list(np.array(input_ids)), self.config.image_token_index
         if mask is not None:
             rows = [ids[keep] for ids, keep in zip(rows, np.array(mask).astype(bool))]
-        # LLaVA's batches hold a dummy picture per text-only row, a processor's do not.
         dummies = image_features.shape[0] != sum((ids == marker).sum() for ids in rows)
         merged, picture = [], 0
         for ids in rows:
@@ -3860,7 +3859,6 @@ def _fix_fastvlm_embedder(model):
 
 
 def _fix_frozen_batch_norms(model):
-    """Keeps a frozen BatchNorm on its running statistics, as on CUDA: new ones are in no adapter."""
     if os.environ.get("UNSLOTH_FREEZE_NORM_RUNNING_STATS", "1") == "0":
         return
     import mlx.nn as nn

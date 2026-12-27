@@ -3137,7 +3137,7 @@ def _one_column_per_id(model, batch_dict, states):
     if pixels is None or _mlx_vlm_canonical_model_type(_config_get(config, "model_type")) != "fastvlm":
         return states
     patch = _config_get(_config_get(config, "vision_config"), "patch_size")
-    patches = -(-pixels.shape[-2] // patch) * -(-pixels.shape[-1] // patch)  # The tower rounds up.
+    patches = -(-pixels.shape[-2] // patch) * -(-pixels.shape[-1] // patch)
     widths = mx.where(ids == _config_get(config, "image_token_index"), patches, 1)
     if batch_dict.get("attention_mask") is not None:
         widths = widths * batch_dict["attention_mask"].astype(widths.dtype)
