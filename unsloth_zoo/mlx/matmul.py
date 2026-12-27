@@ -1131,7 +1131,6 @@ _LANE_PAIRED_HALF_LOOP = ("""
 """)
 
 def _lane_table_loop(loop, rows, activations, at):
-    """`loop` reading `_LANE_TABLE_SOURCE`'s table and sums, one of each for every eight rows, in place of x."""
     for old, new in (
         (rows, ""), (activations, ""), ("            sum[r] = float2(0.0f);\n", ""),
         ("        float2 sum[RT];\n", """
@@ -2140,7 +2139,7 @@ class _LaneSimdLayout(NamedTuple):
     nax_on: bool
     short_tail: bool
     one_row_tail: bool
-    stored: bool = False   # the launch stores x in lane order first
+    stored: bool = False
 
 
 def _lane_simd_layout(M, N, K, group_size, bits, nax_on, *, columns = None, table = False, packed = False, residual = False):
@@ -2163,15 +2162,12 @@ def _lane_table_columns(Ns, K, group_size, bits):
 
 
 def _lane_table_pays(M, Ns, K, group_size, bits, nax_on):
-    """Whether the column tiles sharing a stored x save more than storing it costs. Up to eight rows only paired codes do,
-    over weights deep enough for tiles of two."""
     return not nax_on and (M > _LANE_SIMD_ROWS and max(Ns) >= _LANE_TABLE_COLUMNS
                            or 4 < M <= _LANE_SIMD_ROWS and max(Ns) >= _LANE_PAIRED_TABLE_COLUMNS and _lane_paired(group_size, bits)
                            and _lane_table_columns(Ns, K, group_size, bits) == 2)
 
 
 def _lane_stored_layout(M, Ns, K, group_size, bits, nax_on):
-    """The layout of a launch over weights of `Ns` outputs whose own layouts match, storing x first where that pays."""
     layout = _lane_simd_layout(M, max(Ns), K, group_size, bits, nax_on)
     if layout.one_row_tail or not _lane_table_pays(M, Ns, K, group_size, bits, nax_on):
         return layout
@@ -2280,8 +2276,7 @@ def _lane_table_launch(M, K, group_size, dtype, half):
 
 
 def _lane_stored(x, group_size, bits):
-    """x in the order a table reader's lanes take it, and its group sums."""
-    half = 16 // bits if _lane_paired(group_size, bits) else 0   # codes to half a word of a paired reader
+    half = 16 // bits if _lane_paired(group_size, bits) else 0
     return _lane_table_launch(*x.shape, group_size, x.dtype, half)(inputs = [x])
 
 
@@ -2447,8 +2442,6 @@ def lane_qmm(x, w, scales, biases, group_size, bits, *, output_dtype = None, gro
 
 
 def lane_qmms_reader(N, K, group_size, bits, dtype, *, rows = 0, nax_on = None):
-    """The reader an `[N, K]` weight's calls take, which must match for a shared launch: on simdgroups the in-place layout,
-    as the widest weight decides for all whether x is stored."""
     nax_on = bool(nax.nax_available()) if nax_on is None else nax_on
     if not nax_on:
         return _lane_simd_layout(rows, N, K, group_size, bits, nax_on)

@@ -2315,7 +2315,7 @@ def test_non_nax_lanes_store_x_first_where_it_pays_with_the_same_bits(monkeypatc
         assert ["_table_" in name for name, _, _ in lane_metal_launches[1:]] == [rows in stored, False]
     assert stored == {13, 16, 17, 23, 24, 25, 32} | ({9} if bits != 8 else set()) | ({5, 8} if paired else set())
     assert [passes[rows] for rows in (17, 23, 24, 32)] == [1 if bits == 8 else 2] * 3 + [2]
-    assert not matmul._lane_stored_layout(8, (8192,), 1024, group_size, bits, False).stored   # too shallow
+    assert not matmul._lane_stored_layout(8, (8192,), 1024, group_size, bits, False).stored
     wide = _quantized(8192, k, group_size, dtype, bits, seed=3)
     with monkeypatch.context() as m:
         m.setattr(matmul, "_lane_table_pays", lambda *a: False)
@@ -2328,7 +2328,7 @@ def test_non_nax_lanes_store_x_first_where_it_pays_with_the_same_bits(monkeypatc
     with monkeypatch.context() as m:
         m.setattr(matmul, "_lane_simd_kernel", lambda *a: lambda inputs: taken.extend(inputs) or kernel(*a)(inputs=inputs))
         assert _same_bits([matmul.lane_qmm(view, *wide, group_size, bits)], [want])
-    assert taken and not any(a is view for a in taken)   # each launch taking a strided x would copy it
+    assert taken and not any(a is view for a in taken)
     odd = _quantized(1024, 65 * group_size, group_size, dtype, bits, seed=5)   # a table threadgroup makes four groups
     y = mx.random.normal((17, 65 * group_size), key=mx.random.key(31)).astype(dtype)
     got = matmul.lane_qmm(y, *odd, group_size, bits)
