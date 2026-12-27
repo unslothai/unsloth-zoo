@@ -35,7 +35,7 @@ _CHECK_EVERY_S = 0.25      # free-memory check rate per device
 # Reentrant: a weakref callback fired by a gc pass under the lock takes it too.
 _lock = threading.RLock()
 _CACHE = OrderedDict()     # key -> (source token, producing stream id, tensor)
-_SEEN = {}                 # key -> decode count
+_SEEN = {}
 _SIZES = {}                # key -> (device index, bytes, first-seen order, device)
 _REFS = {}                 # key -> weakref to the param; its callback drops the key's entries
 _LAST_CHECK = {}           # device index -> monotonic time

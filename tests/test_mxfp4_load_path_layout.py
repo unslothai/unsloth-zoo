@@ -9,7 +9,7 @@ import textwrap
 import pytest
 
 
-# Golden is captured before the patch, so it follows the installed transformers.
+# Golden is captured pre-patch, so it follows the installed transformers.
 _PROBE = textwrap.dedent(
     """
     import inspect

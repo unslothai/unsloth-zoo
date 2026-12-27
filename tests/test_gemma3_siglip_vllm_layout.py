@@ -168,6 +168,16 @@ def test_vision_name_mapping_follows_built_module(layout_patch):
                       else "model.vision_tower.vision_model.encoder.layers.{kk}.mlp.fc1")]
 
 
+def test_vision_name_mapping_keeps_where_the_checkpoint_is():
+    from collections import OrderedDict
+    from unsloth_zoo.empty_model import align_vision_tower_names
+    model = Gemma3ForConditionalGeneration(_tiny_config())
+    tensors = OrderedDict({"model.vision_tower.vision_model.post_layernorm.weight": torch.zeros(1)})
+    tensors._unsloth_checkpoint_source = ("folder", "revision", "cache")
+    renamed, *_ = align_vision_tower_names(model, tensors, [])
+    assert renamed._unsloth_checkpoint_source == ("folder", "revision", "cache")
+
+
 def test_vision_census_reports_unassigned_and_wrong_shape():
     from unsloth_zoo.empty_model import vision_tower_census
     config = _tiny_config()

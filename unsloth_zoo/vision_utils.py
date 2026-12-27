@@ -1688,6 +1688,10 @@ def _flatten_message_content(messages, placeholders):
 pass
 
 
+# Without keep_list, Unsloth turns text-only chats into strings for string-only templates (unsloth#26857), not media chats.
+_LIST_PROBE_TEXT = {"type": "text", "text": "Hello!", "keep_list": True}
+
+
 def _template_drops_audio(processor) -> bool:
     """Granite Speech templates drop audio parts or print their repr; the audio token must be in a string turn."""
     token = getattr(processor, "audio_token", None)
@@ -1698,7 +1702,7 @@ def _template_drops_audio(processor) -> bool:
             [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "Hello!"}]}], tokenize = False,
         )
         text_only = processor.apply_chat_template(
-            [{"role": "user", "content": [{"type": "text", "text": "Hello!"}]}], tokenize = False,
+            [{"role": "user", "content": [_LIST_PROBE_TEXT]}], tokenize = False,
         )
         as_string = processor.apply_chat_template(
             [{"role": "user", "content": f"{token}\nHello!"}], tokenize = False,
@@ -1713,9 +1717,7 @@ pass
 
 def _template_needs_string_content(processor) -> bool:
     try:
-        processor.apply_chat_template(
-            [{"role": "user", "content": [{"type": "text", "text": "Hello!"}]}], tokenize = False,
-        )
+        processor.apply_chat_template([{"role": "user", "content": [_LIST_PROBE_TEXT]}], tokenize = False)
         return _template_drops_audio(processor)
     except TypeError:
         pass

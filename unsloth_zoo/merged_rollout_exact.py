@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Exact in-place LoRA fold/unfold: d = s * B @ A must be bit-identical in both, so no fp fusion."""
+"""Exact in-place LoRA fold/unfold: no fp fusion, d bit-identical; chance rounding keeps tiny updates."""
 
 __all__ = [
     "exact_merge_available",
@@ -26,11 +26,11 @@ except Exception:
 
 _COUNT, _FOLD, _UNFOLD = 0, 1, 2
 _BLOCK_N, _BLOCK_K = 32, 128
-# 4 warps spill registers in the fold / unfold passes on sm75.
+# 4 warps spill registers in fold / unfold on sm75.
 _NUM_WARPS = 8
 # Max inexact elements per coded tile for the indexed form; -1 forces the stream everywhere.
 _INDEXED_PER_TILE = 128
-# Widest code: r + 1 bits for an exponent gap r <= 7, so a code spans at most two 32-bit words.
+# Widest code: r + 1 bits for an exponent gap r <= 7, so it spans at most two 32-bit words.
 _MAX_GAP = 7
 
 
@@ -44,11 +44,13 @@ def exact_merge_available(device, dtype = torch.bfloat16):
     key = (torch.device(device).index if torch.device(device).index is not None else torch.cuda.current_device(), dtype)
     if key not in _SELF_CHECK:
         try:
-            _SELF_CHECK[key] = _self_check(torch.device("cuda", key[0]), dtype)
+            for draw in (None, 1):
+                _SELF_CHECK[key] = _self_check(torch.device("cuda", key[0]), dtype, draw)
+                if _SELF_CHECK[key] is not True: break
         except Exception as error:
             from .utils import _is_out_of_memory
             if _is_out_of_memory(error):
-                return False  # no verdict on out of memory: checked again on the next call
+                return False  # no verdict on out of memory: the next call rechecks
             _SELF_CHECK[key] = repr(error)
     return _SELF_CHECK[key] is True
 pass
@@ -62,8 +64,8 @@ def exact_merge_failure(device, dtype = torch.bfloat16):
 pass
 
 
-def _self_check(device, dtype):
-    # -0.0 under a zero delta row must also restore bit-exactly.
+def _self_check(device, dtype, draw = None):
+    # -0.0 under a zero delta row must restore bit-exactly. draw: chance rounding, for updates smaller than W.
     g = torch.Generator(device = device).manual_seed(0)
     W = (torch.randn(80, 300, device = device, generator = g) * 0.02).to(dtype)
     A = torch.randn(1, 4, 300, device = device, generator = g).to(dtype)
@@ -71,13 +73,18 @@ def _self_check(device, dtype):
     B[0, 0] = 0
     W[0, :16] = -0.0
     W0 = W.clone()
-    t = ExactFoldTarget(W.unsqueeze(0), A, B, 0.37)
+    scale = 0.37 if draw is None else 0.0037
+    t = ExactFoldTarget(W.unsqueeze(0), A, B, scale, draw)
     with torch.cuda.device(device):
         exact_fold([t])
-        want = (W0.float() + (B[0].double() @ A[0].double() * 0.37).float()).to(dtype)
-        ulps = (W.view(torch.int16).int() - want.view(torch.int16).int()).abs().max().item()
+        want = (W0.float() + (B[0].double() @ A[0].double() * scale).float())
+        if draw is None:
+            ulps = (W.view(torch.int16).int() - want.to(dtype).view(torch.int16).int()).abs().max().item()
+        else:
+            step = torch.maximum(W0.float().abs(), want.abs()) * torch.finfo(dtype).eps
+            ulps = ((W.float() - want).abs() / step.clamp_min(torch.finfo(dtype).tiny * torch.finfo(dtype).eps)).max().item()
         exact_unfold([t])
-    if ulps > 1: return f"fold is {ulps} ulp from the reference"
+    if not ulps <= 1: return f"fold is {ulps} ulp from the reference"
     if not torch.equal(W.view(torch.int16), W0.view(torch.int16)): return "unfold is not bit exact"
     return True
 pass
@@ -90,6 +97,58 @@ if triton is not None:
         return tl.where(b < 0, -b - 32769, b)
 
     @triton.jit
+    def _draw(
+        e, rn, rk, key,
+        BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile over out rows / tile over in cols
+    ):
+        # One number in [0, 1) per element: rows and columns are mixed once each, their sum twice.
+        r = (rn + e * 40503 + 1) * -1640531527 + key
+        c = (rk + 1) * -2048144789
+        r = (r.to(tl.uint32) ^ (r.to(tl.uint32) >> 15)).to(tl.int32) * -1028477387
+        c = (c.to(tl.uint32) ^ (c.to(tl.uint32) >> 13)).to(tl.int32) * 668265263
+        x = r[:, None] + c[None, :]
+        x = (x.to(tl.uint32) ^ (x.to(tl.uint32) >> 15)).to(tl.int32) * -2048144777
+        x = x.to(tl.uint32) ^ (x.to(tl.uint32) >> 16)
+        return ((x >> 9) | 0x3F800000).to(tl.float32, bitcast = True) - 1.0
+
+    @triton.jit
+    def _whole_steps(
+        w, d, r,
+        MANT: tl.constexpr, EXPM: tl.constexpr,  # W's dtype: mantissa bits / exponent mask
+    ):
+        # floor(d / step + r) * step, step = one unit in the last place of w. Updates of 2^MANT steps and more, and
+        # steps below the fp32 range, keep d (rounded to nearest).
+        exp = tl.maximum((w.to(tl.int16, bitcast = True).to(tl.int32) >> MANT) & EXPM, 1) + 127 - (EXPM >> 1) - MANT
+        ok = exp > 0
+        exp = tl.where(ok, exp, 1)
+        q = d * ((254 - exp) << 23).to(tl.float32, bitcast = True)
+        steps = tl.floor(q + r) * (exp << 23).to(tl.float32, bitcast = True)
+        return tl.where(ok & (tl.abs(q) < (1 << MANT)), steps, d)
+
+    @triton.jit
+    def _forward(
+        w, d, r,
+        MANT: tl.constexpr, EXPM: tl.constexpr,  # W's dtype: mantissa bits / exponent mask
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
+    ):
+        if CHANCE: d = _whole_steps(w, d, r, MANT, EXPM)
+        return (w.to(tl.float32) + d).to(w.dtype)
+
+    @triton.jit
+    def _backward(
+        new, d, r,
+        MANT: tl.constexpr, EXPM: tl.constexpr,  # W's dtype: mantissa bits / exponent mask
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
+    ):
+        x = new.to(tl.float32)
+        if CHANCE:
+            # new has W's step unless the update crossed a power of two: take it again from the
+            # weight that gives; remaining errors go to the store.
+            back = (x - _whole_steps(new, d, r, MANT, EXPM)).to(new.dtype)
+            d = _whole_steps(back, d, r, MANT, EXPM)
+        return (x - d).to(new.dtype)
+
+    @triton.jit
     def _width(
         nb, bb,
         MANT: tl.constexpr, EXPM: tl.constexpr, MAX_GAP: tl.constexpr,  # W's dtype: mantissa bits / exponent mask / widest gap
@@ -100,14 +159,15 @@ if triton is not None:
         r = en - eb
         return tl.where((r >= 1) & (r <= MAX_GAP), r + 1, 0)
 
-    # mode is constexpr so each pass keeps only its own registers: one variant for all modes spilled on sm75.
-    @triton.jit(do_not_specialize = ["tile0", "slot", "indexed"])
+    # mode is constexpr: one variant for all modes spilled registers on sm75.
+    @triton.jit(do_not_specialize = ["tile0", "slot", "indexed", "key"])
     def _exact_merge_kernel(
-        W, A, B, counts, woff, wcnt, words, idx_out, val_out, eoff, checksum, tile0, slot, indexed,
+        W, A, B, counts, woff, wcnt, words, idx_out, val_out, eoff, checksum, tile0, slot, indexed, key,
         N, K,
         sWe, sWn, sWk, sAe, sAr, sAk, sBe, sBn, sBr,
         scale,
         mode: tl.constexpr,  # _COUNT / _FOLD / _UNFOLD: one compiled variant per pass
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
         R: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # LoRA rank / tile over out rows / tile over in cols
         MANT: tl.constexpr, EXPM: tl.constexpr, MAX_GAP: tl.constexpr,  # W's dtype: mantissa bits / exponent mask / widest gap
     ):
@@ -118,7 +178,7 @@ if triton is not None:
         g = tile0 + (e * tl.num_programs(0) + pid_n) * tl.num_programs(1) + pid_k
         rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         rk = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
-        # Row and column products need 64-bit: rn * sWn passes 2**31 on one matrix of 2**31+ elements (even e = 0).
+        # 64-bit: rn * sWn passes 2**31 on a matrix of 2**31+ elements (even e = 0).
         rn64 = rn.to(tl.int64)
         rk64 = rk.to(tl.int64)
         mn = rn < N
@@ -131,28 +191,33 @@ if triton is not None:
             a = tl.load(A + e64 * sAe + j * sAr + rk64 * sAk, mask = mk, other = 0.0).to(tl.float32)
             acc = tl.fma(b[:, None], a[None, :], acc)
         d = acc * scale
+        r = d
+        if CHANCE: r = _draw(e, rn, rk, key, BLOCK_N, BLOCK_K)
 
         ptrs = W + e64 * sWe + rn64[:, None] * sWn + rk64[None, :] * sWk
         w = tl.load(ptrs, mask = mask, other = 0.0)
-        # Each mode has its own helper: a runtime branch must not leave differently typed names behind.
+        # One helper per mode: a runtime branch must not leave differently typed names behind.
         if mode == 2:
-            _unfold_tile(w, d, ptrs, mask, g, woff, wcnt, words, checksum + slot, BLOCK_N, BLOCK_K, MANT, EXPM, MAX_GAP)
+            _unfold_tile(
+                w, d, r, ptrs, mask, g, woff, wcnt, words, checksum + slot, BLOCK_N, BLOCK_K, MANT, EXPM, MAX_GAP, CHANCE,
+            )
         elif mode == 0:
-            _count_tile(w, d, mask, g, counts, checksum + slot, MANT, EXPM, MAX_GAP)
+            _count_tile(w, d, r, mask, g, counts, checksum + slot, MANT, EXPM, MAX_GAP, CHANCE)
         else:
             _fold_tile(
-                w, d, ptrs, mask, g, e, rn, rk, N, K, counts, woff, wcnt, words, idx_out, val_out, eoff, indexed,
-                BLOCK_N, BLOCK_K, MANT, EXPM, MAX_GAP,
+                w, d, r, ptrs, mask, g, e, rn, rk, N, K, counts, woff, wcnt, words, idx_out, val_out, eoff, indexed,
+                BLOCK_N, BLOCK_K, MANT, EXPM, MAX_GAP, CHANCE,
             )
 
     @triton.jit
     def _classify(
-        w, d, mask,
+        w, d, r, mask,
         MANT: tl.constexpr, EXPM: tl.constexpr, MAX_GAP: tl.constexpr,  # W's dtype: mantissa bits / exponent mask / widest gap
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
     ):
         # (folded value, original bits, code width, correction, inexact, escape) of each element.
-        new = (w.to(tl.float32) + d).to(w.dtype)
-        back = (new.to(tl.float32) - d).to(w.dtype)
+        new = _forward(w, d, r, MANT, EXPM, CHANCE)
+        back = _backward(new, d, r, MANT, EXPM, CHANCE)
         wb = w.to(tl.int16, bitcast = True).to(tl.int32)
         nb = new.to(tl.int16, bitcast = True).to(tl.int32)
         bb = back.to(tl.int16, bitcast = True).to(tl.int32)
@@ -165,10 +230,11 @@ if triton is not None:
 
     @triton.jit
     def _count_tile(
-        w, d, mask, g, counts, checksum,
+        w, d, r, mask, g, counts, checksum,
         MANT: tl.constexpr, EXPM: tl.constexpr, MAX_GAP: tl.constexpr,  # W's dtype: mantissa bits / exponent mask / widest gap
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
     ):
-        new, wb, k, c, bad, esc = _classify(w, d, mask, MANT, EXPM, MAX_GAP)
+        new, wb, k, c, bad, esc = _classify(w, d, r, mask, MANT, EXPM, MAX_GAP, CHANCE)
         tl.store(counts + g * 3 + 0, tl.sum(tl.sum(bad.to(tl.int32), 1), 0))
         tl.store(counts + g * 3 + 1, tl.sum(tl.sum(k, 1), 0))
         tl.store(counts + g * 3 + 2, tl.sum(tl.sum(esc.to(tl.int32), 1), 0))
@@ -183,14 +249,14 @@ if triton is not None:
 
     @triton.jit
     def _fold_tile(
-        w, d, ptrs, mask, g, e, rn, rk, N, K, counts, woff, wcnt, words, idx_out, val_out, eoff, indexed,
+        w, d, r, ptrs, mask, g, e, rn, rk, N, K, counts, woff, wcnt, words, idx_out, val_out, eoff, indexed,
         BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile over out rows / tile over in cols
         MANT: tl.constexpr, EXPM: tl.constexpr, MAX_GAP: tl.constexpr,  # W's dtype: mantissa bits / exponent mask / widest gap
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
     ):
-        new, wb, k, c, bad, esc = _classify(w, d, mask, MANT, EXPM, MAX_GAP)
+        new, wb, k, c, bad, esc = _classify(w, d, r, mask, MANT, EXPM, MAX_GAP, CHANCE)
         esc = tl.where(indexed != 0, bad, esc)
         tl.store(ptrs, new, mask = mask)
-        # No codes in this tile: skip the scan and the atomics.
         if tl.load(wcnt + g).to(tl.int32) > 0:
             # 32-bit math: a tile's stream is at most 32 * 128 * (MAX_GAP + 1) bits.
             code = (c & ((1 << tl.maximum(k, 1)) - 1)).to(tl.uint32)
@@ -203,7 +269,7 @@ if triton is not None:
             hi = tl.where(shift > 0, code >> ((32 - shift) & 31).to(tl.uint32), 0).to(tl.int32, bitcast = True)
             tl.atomic_or(base + word, lo, mask = put, sem = "relaxed")
             tl.atomic_or(base + word + 1, hi, mask = put & (shift + k > 32), sem = "relaxed")
-        # Escapes can sit in a tile without codes; counts is the per-tile escape count here.
+        # Escapes can sit in a tile without codes; here counts holds escapes per tile.
         if tl.load(counts + g) > 0:
             pos = tl.load(eoff + g) + _prefix(esc.to(tl.int32))
             flat_idx = (e.to(tl.int64) * N + rn[:, None].to(tl.int64)) * K + rk[None, :].to(tl.int64)
@@ -213,16 +279,17 @@ if triton is not None:
 
     @triton.jit
     def _unfold_tile(
-        w, d, ptrs, mask, g, woff, wcnt, words, checksum,
+        w, d, r, ptrs, mask, g, woff, wcnt, words, checksum,
         BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile over out rows / tile over in cols
         MANT: tl.constexpr, EXPM: tl.constexpr, MAX_GAP: tl.constexpr,  # W's dtype: mantissa bits / exponent mask / widest gap
+        CHANCE: tl.constexpr,  # chance rounding, else to nearest
     ):
-        # w is the folded value: back = round(w - d), plus the stored correction where the stream has one.
-        back = (w.to(tl.float32) - d).to(w.dtype)
+        # w is the folded value: back undoes d, plus the stored correction where the stream has one.
+        back = _backward(w, d, r, MANT, EXPM, CHANCE)
         bb = back.to(tl.int16, bitcast = True).to(tl.int32)
         n_words = tl.load(wcnt + g).to(tl.int32)
         if n_words == 0:
-            # No codes in this tile: back is the original everywhere (escapes are applied after the kernel).
+            # No codes: back is the original (escapes apply after the kernel).
             tl.store(ptrs, back, mask = mask)
             tl.atomic_add(checksum, tl.sum(tl.sum(tl.where(mask, bb, 0), 1), 0).to(tl.int64))
         else:
@@ -235,7 +302,6 @@ if triton is not None:
     ):
         nb = w.to(tl.int16, bitcast = True).to(tl.int32)
         k = tl.where(mask, _width(nb, bb, MANT, EXPM, MAX_GAP), 0)
-        # Bit offsets inside this tile's stream; reads stay inside its n_words words.
         base = words + tl.load(woff + g)
         local = _prefix(k)
         word = local >> 5
@@ -285,16 +351,17 @@ _STORE = ("words", "wcnt", "idx", "val")
 
 
 class ExactFoldTarget:
-    """One weight to fold: w_view is a strided [E, N, K] view (E=1 for dense), a [E, R, K], b [E, N, R]."""
+    """w_view [E,N,K] strided (E=1 dense), a [E,R,K], b [E,N,R]; key: None=nearest, int=chance, repeatable per key."""
     # All Unsloth Zoo code licensed under LGPLv3
-    __slots__ = ("w", "a", "b", "scale", "store", "slot", "folded", "bad", "restoring")
+    __slots__ = ("w", "a", "b", "scale", "key", "store", "slot", "folded", "bad", "restoring")
 
-    def __init__(self, w_view, a, b, scale):
+    def __init__(self, w_view, a, b, scale, key = None):
         assert w_view.dim() == 3 and a.dim() == 3 and b.dim() == 3
         E, N, K = w_view.shape
         assert a.shape == (E, a.shape[1], K) and b.shape == (E, N, a.shape[1]), (w_view.shape, a.shape, b.shape)
         assert w_view.dtype in (torch.bfloat16, torch.float16)
         self.w, self.a, self.b, self.scale = w_view, a, b, float(scale)
+        self.key = None if key is None else int(key) & 0x7FFFFFFF
         self.store = None
         self.slot = 0
         self.folded = False
@@ -361,7 +428,7 @@ class _Store:
         x[1] = (x[1] + 31) // 32
         x = torch.cat([x, (x[1:2] > 0).to(torch.int64)])
         self.counts = x
-        # Inclusive sums at every target boundary (a zero first): one row per target plus one.
+        # Inclusive sums at each target boundary (zero first): one row per target plus one.
         zero = torch.zeros(1, dtype = torch.int64, device = self.device)
         cs0 = torch.stack([torch.cat([zero, torch.cumsum(row, 0)]) for row in x])
         return cs0[:, self.tile0 + [n_tiles]].t()
@@ -436,7 +503,6 @@ pass
 
 
 def _indexed(n_bad, coded_tiles):
-    # A weight without code words has no stream cost to save.
     return coded_tiles > 0 and n_bad <= _INDEXED_PER_TILE * coded_tiles
 pass
 
@@ -447,7 +513,7 @@ def _launch(t, mode, counts = None, woff = None, wcnt = None, words = None, idx 
     w, a, b, s = t.w, t.a, t.b, t.store
     dev = w.device
     fp16 = w.dtype == torch.float16
-    # Unused buffers get stand-ins of the same dtypes, so each mode compiles once per weight dtype.
+    # Unused buffers get same-dtype stand-ins, so each mode compiles once per weight dtype.
     _exact_merge_kernel[t.grid()](
         w, a, b,
         counts if counts is not None else _dummy(dev, torch.int32),
@@ -458,12 +524,12 @@ def _launch(t, mode, counts = None, woff = None, wcnt = None, words = None, idx 
         val if val is not None else _dummy(dev, torch.int16),
         eoff if eoff is not None else _dummy(dev, torch.int64),
         checksum if checksum is not None else s.checksum,
-        s.tile0[t.slot], t.slot, indexed,
+        s.tile0[t.slot], t.slot, indexed, t.key or 0,
         N, K,
         w.stride(0), w.stride(1), w.stride(2),
         a.stride(0), a.stride(1), a.stride(2),
         b.stride(0), b.stride(1), b.stride(2),
-        t.scale, mode,
+        t.scale, mode, t.key is not None,
         R = a.shape[1], BLOCK_N = _BLOCK_N, BLOCK_K = _BLOCK_K,
         MANT = 10 if fp16 else 7, EXPM = 31 if fp16 else 255, MAX_GAP = _MAX_GAP,
         num_warps = _NUM_WARPS, enable_fp_fusion = False,
@@ -523,7 +589,7 @@ def exact_fold(targets, stream = None):
                 with _device_ctx(s.device):
                     s.fold()
         except BaseException:
-            # Stores with no folded target go back to the arena now; the others go back at their unfold.
+            # Stores with no folded target return to the arena now, others at their unfold.
             for s in stores:
                 if not s.live: s.release()
             raise
@@ -531,13 +597,13 @@ def exact_fold(targets, stream = None):
         _offload(targets, stream)
         return {"bad": total_bad, "elements": elements, "store_bytes": store}
     finally:
-        # No store -> target cycle: dropping the folded targets frees the host lease at once.
+        # No store -> target cycle: dropping the targets frees the host lease at once.
         for s in stores: s.targets = None
 pass
 
 
 def _host_buffers(targets, stores):
-    # Pageable when pinning is disabled, over budget or refused (WSL2): still exact, only synchronous.
+    # Pageable if pinning is disabled, over budget or refused (WSL2): exact, but synchronous.
     nbytes = sum(_carve_bytes(s.shapes) for s in stores)
     from .block_swap import _pin_budget
     pin = targets[0].w.is_cuda and os.environ.get("UNSLOTH_DISABLE_PINNED_MEMORY", "0") != "1"
@@ -603,7 +669,7 @@ pass
 
 
 class _HostArena:
-    """Reused host memory for fold stores; it rewinds when the last lease returns, and live stores never move."""
+    """Reused host memory for fold stores: rewinds when the last lease returns; live stores never move."""
 
     def __init__(self, pinned):
         self.pinned = pinned
@@ -615,7 +681,7 @@ class _HostArena:
 
     def _new(self, nbytes):
         self.allocations += 1
-        # Reused across calls: an inference tensor could not be written later.
+        # Reused across calls: an inference tensor cannot be written later.
         with torch.inference_mode(False):
             return torch.empty(nbytes, dtype = torch.uint8, pin_memory = self.pinned)
 
@@ -648,7 +714,7 @@ class _HostArena:
             self.used = [0] * len(self.chunks)
             if len(self.chunks) > 1:
                 total = self.capacity()
-                # Drop the old chunks first (room for the new one); both lists stay consistent if it fails.
+                # Drop old chunks first to make room; both lists stay consistent if it fails.
                 self.chunks, self.used = [], []
                 self.chunks, self.used = [self._new(total)], [0]
 
@@ -675,7 +741,6 @@ pass
 
 
 def _offload(targets, stream):
-    # Stores go to host so they hold no GPU memory during generation.
     stores = [s for s in _stores_of(targets) if s.dev is not None]
     if not stores:
         return
@@ -689,7 +754,7 @@ def _offload(targets, stream):
         for s in stores:
             s.host.copy_(s.dev, non_blocking = s.host.is_pinned())
             s.dev.record_stream(stream)
-        # The unfold may run on another stream: it waits on this before reading the host stores.
+        # The unfold may run on another stream: it waits on this before reading the stores.
         ready = torch.cuda.Event()
         ready.record(stream)
     for s in stores:
@@ -701,7 +766,7 @@ pass
 
 
 def _escape_slices(s, group, idx, val, after):
-    # Allocate everything before the unfold kernels; targets share the scratch as they run one after another.
+    # Allocate before the unfold kernels; targets run in turn and share scratch.
     group = [t for t in group if s.escs[t.slot][1]]
     if not group:
         return []
@@ -716,19 +781,17 @@ pass
 def _escape_slice(t, start, n, idx, val, after, wrong, wrong_sum, flat):
     w = t.w
     idx, val = idx[start:start + n], val[start:start + n]
-    # The saved bits count now; the write subtracts the ones it overwrites.
+    # The saved bits count now; the write subtracts those it overwrites.
     after[t.slot].add_(val.sum(dtype = torch.int64))
     if w.is_contiguous():
-        # Flat indices: widened into the shared buffer by the write.
         flat = flat[:n]
     else:
-        # Storage offsets for a non-contiguous W.
         E, N, K = w.shape
         flat = idx.to(torch.int64)
         e, rem = flat // (N * K), flat % (N * K)
         flat = e * w.stride(0) + (rem // K) * w.stride(1) + (rem % K) * w.stride(2)
         idx = None
-    # W as one strided run of its storage; detached because out= rejects a grad-enabled view.
+    # W as one strided run of its storage; detached as out= rejects a grad-enabled view.
     span = 1 + sum((size - 1) * st for size, st in zip(w.shape, w.stride()))
     run = w.detach().as_strided((span,), (1,))
     return _write_escape_slice, (run, flat, idx, val.view(w.dtype), wrong[:n].view(w.dtype), wrong_sum, after[t.slot])
@@ -736,7 +799,7 @@ pass
 
 
 def _write_escape_slice(run, flat, idx, val, wrong, wrong_sum, total):
-    # In place and out= only: nothing is allocated after the unfold kernels.
+    # Nothing may be allocated after the unfold kernels.
     if idx is not None: flat.copy_(idx)
     torch.index_select(run, 0, flat, out = wrong)
     run.index_copy_(0, flat, val)
@@ -746,7 +809,7 @@ pass
 
 
 def _escape_table(s, group, idx, val, after):
-    # Only when all of the store's targets are being unfolded: every escape in one launch.
+    # Only when unfolding all the store's targets: every escape in one launch.
     n_esc = s.shapes[2][0]
     if not n_esc:
         return []
@@ -757,7 +820,7 @@ def _escape_table(s, group, idx, val, after):
         E, N, K = t.w.shape
         delta = t.w.data_ptr() - base.data_ptr()
         table.append((delta // 2, t.w.stride(0), t.w.stride(1), t.w.stride(2), N, K))
-    # Pinned (async) or synchronous: never a non_blocking copy from a pageable temporary.
+    # Never a non_blocking copy from a pageable temporary.
     table = _status(table, s.device)
     counts = _status([n for _, n in s.escs], s.device)
     slots = torch.repeat_interleave(torch.arange(len(group), device = s.device), counts, output_size = n_esc)
@@ -778,7 +841,6 @@ pass
 def exact_unfold(targets, stream = None):
     """Undo exact_fold bit for bit; raises if any checksum disagrees."""
     # All Unsloth Zoo code licensed under LGPLv3
-    # After a fold that failed part way, undo only what was folded.
     targets = [t for t in targets if t.folded]
     if not targets: return
     if any(t.restoring for t in targets):
@@ -790,11 +852,10 @@ def exact_unfold(targets, stream = None):
     stores = _stores_of(targets)
     for ready in {id(s.ready): s.ready for s in stores if s.ready is not None}.values():
         (stream or current).wait_event(ready)
-    # A store whose offload failed is still on the device.
     uploads = [s for s in stores if s.dev is None]
     members = {id(s): [] for s in stores}
     for t in targets: members[id(t.store)].append(t)
-    # Allocate everything before the first in-place write: an out-of-memory error leaves every weight folded.
+    # Allocate before the first in-place write: out of memory then leaves every weight folded.
     plans = []
     try:
         if stream is not None and uploads:
@@ -822,7 +883,6 @@ def exact_unfold(targets, stream = None):
                     esc = _escape_slices(s, group, idx, val, after)
                 plans.append((s, group, woff, wcnt, words, after, check, esc))
     except BaseException:
-        # Nothing was written: drop this attempt's uploads.
         plans.clear()
         for s in uploads: s.dev = None
         raise
@@ -834,7 +894,7 @@ def exact_unfold(targets, stream = None):
             for write, args in esc: write(*args)
     checks = [check for _, _, _, _, _, _, check, _ in plans]
     del plans
-    # If this readback raises, the targets stay restoring: the checksum was not compared.
+    # If this readback raises, targets stay restoring: no checksum was compared.
     pairs = [list(zip(*c.tolist())) for c in checks]
     bad = _unfolded(stores, members, pairs)
     if bad:
@@ -854,14 +914,14 @@ def _unfolded(stores, members, pairs):
             t.restoring = False
             t.store = None
             s.live -= 1
-        # The checksum readback synchronised the device: every copy out of the store has landed.
+        # Checksum readback synced the device: every copy out of the store has landed.
         if s.live <= 0: s.release()
     return bad
 pass
 
 
 def _status(rows, device):
-    # Runs after the fold, so it must not fail when pinning is refused.
+    # Runs after the fold, so must not fail when pinning is refused.
     out = torch.tensor(rows, dtype = torch.int64)
     if device.type != "cuda":
         return out

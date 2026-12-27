@@ -64,7 +64,7 @@ def test_guard_is_wired_into_convert_to_gguf():
     body = _SRC[_SRC.index("def convert_to_gguf("):]
     assert "_find_bitsandbytes_quantization(config_file)" in body
     guard = body.index("_find_bitsandbytes_quantization(config_file)")
-    launch = body.index("subprocess.run")
+    launch = body.index("_run_at_full_speed(command")
     assert guard < launch
 
 

@@ -215,6 +215,46 @@ IS_COLAB_ENVIRONMENT  = _is_colab_environment()
 IS_KAGGLE_ENVIRONMENT = _is_kaggle_environment()
 IS_WINDOWS = sys.platform == "win32"
 
+
+def _children():
+    try:
+        return psutil.Process().children(recursive = True)
+    except psutil.Error:
+        return []
+
+
+def _full_speed_for_children(stop, before):
+    """llama-quantize is a grandchild (cmd.exe starts it); power throttling is per process."""
+    try:
+        # find_spec, not import: importing would run a user's own studio.py.
+        folder = importlib.util.find_spec("studio").submodule_search_locations[0]
+        if not os.path.isfile(os.path.join(folder, "backend", "utils", "windows_power.py")):
+            return
+        from studio.backend.utils.windows_power import full_speed_without_window
+    except Exception:
+        return
+    seen = set(before)
+    for wait in (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2):
+        if stop.wait(wait):
+            return
+        for child in _children():
+            if child not in seen:
+                seen.add(child)
+                full_speed_without_window(child.pid)
+
+
+def _run_at_full_speed(command, **kwargs):
+    if not IS_WINDOWS:
+        return subprocess.run(command, **kwargs)
+    stop = threading.Event()
+    # The programs of now, not a start time: Linux rounds those by up to a second.
+    args = (stop, _children())
+    threading.Thread(target = _full_speed_for_children, args = args, daemon = True).start()
+    try:
+        return subprocess.run(command, **kwargs)
+    finally:
+        stop.set()
+
 # Not moved on Kaggle: home sits on the same large overlay as /tmp, and only /kaggle/working is small.
 UNSLOTH_HOME = os.path.join(str(Path.home()), ".unsloth")
 LLAMA_CPP_DEFAULT_DIR = os.environ.get(
@@ -6166,13 +6206,13 @@ def convert_to_gguf(
             try:
                 # encoding/errors pinned so non-UTF8 output never crashes decoding.
                 if print_output:
-                    result = subprocess.run(command, shell=False, check=True,
+                    result = _run_at_full_speed(command, shell=False, check=True,
                                           encoding="utf-8", errors="replace",
                                           env=_converter_child_env(_gguf_py_pin),
                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                     print(result.stdout)
                 else:
-                    subprocess.run(command, shell=False, check=True,
+                    _run_at_full_speed(command, shell=False, check=True,
                                    encoding="utf-8", errors="replace",
                                    env=_converter_child_env(_gguf_py_pin),
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -6558,12 +6598,12 @@ def quantize_gguf(
     while True:
         try:
             if print_output:
-                result = subprocess.run(command, shell=True, check=True, env=child_env,
+                result = _run_at_full_speed(command, shell=True, check=True, env=child_env,
                                       encoding="utf-8", errors="replace",
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 print(result.stdout)
             else:
-                subprocess.run(command, shell=True, check=True, env=child_env,
+                _run_at_full_speed(command, shell=True, check=True, env=child_env,
                                encoding="utf-8", errors="replace",
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             break
@@ -7578,6 +7618,7 @@ def _llama_cpp_chat_source_url():
 @lru_cache(1)
 def _check_llama_cpp_appended_system_message():
     # See https://github.com/ggml-org/llama.cpp/issues/18323
+    # https://docs.unsloth.ai/basics/inference-and-deployment/llama-server-and-openai-endpoint#llama-server-quirks
     llama_cpp_appended = '''Respond in JSON format, either with `tool_call` (a request to call tools) or with `response` reply to the user's request'''
     try:
         check = requests.get(_llama_cpp_chat_source_url(), timeout = 5)

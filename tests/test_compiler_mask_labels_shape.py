@@ -29,6 +29,6 @@ def test_text_encoder_mask_leaves_musicgen_codebook_labels_alone():
 
 
 def test_codebook_labels_are_left_alone_even_when_lengths_match():
-    labels = torch.randint(0, 10, (2, 7, 4))  # same length, other modality
+    labels = torch.randint(0, 10, (2, 7, 4))  # same length, not tokens
     mask = torch.tensor([[1] * 7, [1] * 5 + [0] * 2])
     assert torch.equal(_helper()(labels.clone(), mask), labels)
