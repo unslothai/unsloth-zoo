@@ -153,6 +153,21 @@ def test_identical_distributions_give_zero_loss():
         assert abs(float(loss)) < 1e-5, f"beta={beta}: self-distillation loss {float(loss)}"
 
 
+def test_candidate_k_covering_vocabulary_gives_exact_full_loss_and_gradient():
+    teacher, labels, ids = _fixture()
+    student = _new_student()(ids)
+
+    def run(k):
+        return mx.value_and_grad(lambda s: generalized_jsd_loss(s, teacher, labels, candidate_k=k))(student)
+
+    loss, grad = run(None)
+    for k in (VOCAB, VOCAB + 1):
+        value, gradient = run(k)
+        assert value.item() == loss.item() and mx.array_equal(gradient, grad).item()
+    with pytest.raises(ValueError, match="logit widths differ"):
+        generalized_jsd_loss(student[..., :-1], teacher, labels, candidate_k=3)
+
+
 def test_temperature_is_wired():
     teacher_logits, labels, ids = _fixture()
     logits = _new_student()(ids)

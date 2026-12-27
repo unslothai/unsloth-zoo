@@ -7,8 +7,10 @@ __all__ = [
     "set_torch_config",
     "publish_torch_config",
     "torch_config_is_per_thread",
+    "tag_inductor_cache",
 ]
 
+import os
 import sys
 from contextvars import ContextVar
 
@@ -75,3 +77,19 @@ def set_torch_config(config_module, name, value, force = False):
     setattr(config_module, name, value)
     _publish(config_module, name, value, force)
     return value
+
+
+def tag_inductor_cache(tag):
+    """Add `tag` to the compile cache key, which does not see our patches."""
+    try:
+        import torch.compiler.config as config
+    except ImportError:
+        return
+    current = getattr(config, "cache_key_tag", None)
+    if not isinstance(current, str):
+        return
+    tags = [t for t in current.split(",") if t]
+    if tag not in tags:
+        set_torch_config(config, "cache_key_tag", ",".join(tags + [tag]))
+    # Inductor compile workers read the tag from the environment at startup.
+    os.environ["TORCH_COMPILE_CACHE_KEY_TAG"] = config.cache_key_tag

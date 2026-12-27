@@ -3709,10 +3709,11 @@ _VLM_MIXED_MEDIA_MODEL_TYPES = {"gemma4"}
 
 
 def _vlm_encodes_both_media(model_type):
-    # Zoo's Qwen replacements also encode both media, but only once installed (not with patch_mode="unpatched").
-    from unsloth_zoo.mlx.compile import _MIXED_MEDIA_ARCHES
-
-    return model_type in _VLM_MIXED_MEDIA_MODEL_TYPES or model_type in _MIXED_MEDIA_ARCHES
+    if model_type in _VLM_MIXED_MEDIA_MODEL_TYPES:
+        return True
+    model_cls = getattr(sys.modules.get(f"mlx_vlm.models.{model_type}"), "Model", None)
+    embedder = getattr(model_cls, "get_input_embeddings", None)
+    return getattr(embedder, "_unsloth_mixed_media", False)
 
 
 # Towers that read these keys on the host, where mx.compile would pass a tracer, get Python values.
@@ -7130,7 +7131,8 @@ def _resize_vlm_images(images, image_size):
                 image = resolve_file_uri_to_path(image)
             if isinstance(image, bytes):
                 image = BytesIO(image)
-            image = Image.open(image)
+            from unsloth_zoo.image_orientation import turn_upright
+            image = turn_upright(Image.open(image))
         if isinstance(image, Image.Image):
             image = image.convert("RGB")
             if _is_vlm_no_resize_image_size(image_size):
@@ -7224,6 +7226,23 @@ def _video_element_dict(video):
             return {**video, "video": video["path"]}
         return {"video": video}
     return {"video": video}
+
+
+def _missing_local_video(element):
+    from unsloth_zoo.vision_utils import _ffmpeg_protocol, _is_network_share, resolve_file_uri_to_path
+
+    path = element.get("video")
+    if not isinstance(path, str) or _ffmpeg_protocol(path) not in ("", "file"):
+        return None
+    try:
+        path = resolve_file_uri_to_path(path)
+        if not path or path[:5].lower() == "file:" or _is_network_share(path):
+            return None
+        os.stat(path)
+    except FileNotFoundError:
+        return path
+    except (OSError, ValueError):
+        return None
 
 
 def _vlm_size_factor(processor):
@@ -7388,11 +7407,20 @@ def _extract_vlm_media(
                 if video.fps is not None:
                     sampled_fps.append(float(video.fps))
             elif isinstance(video, (str, bytes, dict)):
-                frames, fps = fetch_video(
-                    _video_element_dict(video), return_video_sample_fps=True,
-                    **({"image_factor": size_factor} if size_factor is not None else {}),
-                    **({"clip_frames": clip_frames} if clip_frames else {}),
-                )
+                element = _video_element_dict(video)
+                try:
+                    frames, fps = fetch_video(
+                        element, return_video_sample_fps=True,
+                        **({"image_factor": size_factor} if size_factor is not None else {}),
+                        **({"clip_frames": clip_frames} if clip_frames else {}),
+                    )
+                except Exception as error:
+                    missing = _missing_local_video(element)
+                    if missing is None:
+                        raise
+                    raise FileNotFoundError(
+                        f"Unsloth MLX: video file not found: {missing}. Check the video paths in your dataset."
+                    ) from error
                 decoded.append(frames)
                 sampled_fps.append(fps)
             else:
@@ -9155,6 +9183,8 @@ def _processor_vlm_inputs(
         videos, video_proc_kwargs = video_processor_kwargs(
             processor, nested, flat_fps if aligned else [],
         )
+        # mlx-vlm processors read a passed fps=None as the rate (Qwen3-Omni divides by it); omit it as unknown.
+        video_proc_kwargs = {k: v for k, v in video_proc_kwargs.items() if v is not None}
         # mlx-vlm treats each element of `videos` as one clip.
         videos = [video for row in videos for video in row]
         if any(all_images) and not _vlm_encodes_both_media(model_type):
@@ -16102,7 +16132,11 @@ def _get_src_path(model):
 
 
 def _save_mlx_config(config, config_path, *, is_vlm=False):
+    from .loader import _missing_global_quantization
+
     config = copy.deepcopy(config)
+    # Only the file gets the grid: adapter metadata reads one in the live config as a fully quantized base.
+    config.update(_missing_global_quantization(config))
     if is_vlm:
         if "quantization" in config:
             config["quantization_config"] = config["quantization"]
@@ -18695,20 +18729,15 @@ def _merged_save_cast_dtype(config):
 def _cast_merged_model_to_config_dtype(model, config):
     """Cast before quantizing, as mlx_lm.convert does, so float32 scales and norms do not reach a 4-bit file."""
     from mlx.utils import tree_map_with_path
+    from .loader import _cast_dtype
 
     dtype = _merged_save_cast_dtype(config)
     if dtype is None:
         return model
-    cast_predicate = getattr(model, "cast_predicate", None)
-
-    def _set_dtype(key, value):
-        if cast_predicate is not None and not cast_predicate(key):
-            return value
-        if mx.issubdtype(value.dtype, mx.floating) and value.dtype != dtype:
-            return value.astype(dtype)
-        return value
-
-    model.update(tree_map_with_path(_set_dtype, model.parameters()))
+    cast_dtype = _cast_dtype(model, dtype)
+    model.update(tree_map_with_path(
+        lambda k, v: v if v.dtype == cast_dtype(k, v) else v.astype(cast_dtype(k, v)), model.parameters(),
+    ))
     return model
 
 
@@ -18967,18 +18996,20 @@ def _save_model_files(path, model, blocks=None):
 def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False):
     """quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False."""
+    from . import repack
+
     refuse_released_vision(model, "saving")
-    if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
+    with repack.conversion_lock:
         repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
-    model.eval()
-    try:
-        with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
-            _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
-    finally:
-        if getattr(model, "_unsloth_tables_read_to_save", ()) or getattr(model, "_unsloth_unread_tables", ()):
-            from .batch_rows import forget_ngram_tables
-            forget_ngram_tables(model, path)
-        mx.clear_cache()
+        model.eval()
+        try:
+            with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
+                _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
+        finally:
+            if getattr(model, "_unsloth_tables_read_to_save", ()) or getattr(model, "_unsloth_unread_tables", ()):
+                from .batch_rows import forget_ngram_tables
+                forget_ngram_tables(model, path)
+            mx.clear_cache()
 
 
 def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized):
