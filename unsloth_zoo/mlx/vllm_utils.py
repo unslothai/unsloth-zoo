@@ -195,8 +195,7 @@ def _in_process_engine_loads(model):
         try:
             return original_sidecar.__func__(cls, model_path, **{"load_composite": lambda path: load_vlm(path, lazy=True), **kwargs})
         finally:
-            whole.clear()  # its text model is another one
-
+            whole.clear()
     lifecycle.mlx_lm_load_model, lifecycle.mlx_vlm_load_model = load, load_vlm
     if Gemma4VisionSidecar is not None:
         Gemma4VisionSidecar.load = classmethod(load_sidecar)
@@ -210,7 +209,6 @@ def _in_process_engine_loads(model):
 
 
 def _image_placeholders(engine):
-    """The multimodal placeholder ids of an engine running the whole mlx-vlm model, None when it refuses images."""
     config = engine.llm_engine.vllm_config.model_config
     if config.multimodal_config is None or not config.multimodal_config.get_limit_per_prompt("image"):
         return None
@@ -272,7 +270,6 @@ def load_vllm(model, *, max_seq_length, gpu_memory_utilization=0.5, max_lora_ran
 
 @contextlib.contextmanager
 def untruncated_logprobs():
-    """While active, vllm-metal's sampler reports log_softmax(logits / T) from before the filters, as CUDA Unsloth's patched vLLM."""
     from vllm_metal.v1.model_runner import Sampler
 
     sample, apply_temperature = Sampler.sample, Sampler.apply_temperature
@@ -349,7 +346,6 @@ def plain_lora(model):
 
 
 def image_placeholders(model):
-    """Placeholder ids when the engine sees images as training does, else None: the engine applies LoRA to the language model only."""
     from .utils import iter_mlx_lora_modules
 
     if any("language_model" not in name.split(".") for name, _ in iter_mlx_lora_modules(model)):

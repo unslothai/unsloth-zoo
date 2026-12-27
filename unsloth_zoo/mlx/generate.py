@@ -728,7 +728,6 @@ def _validate_vlm_defaults(defaults: GenerationDefaults, batch: bool = False) ->
     if defaults.logprob_arrays and not batch:
         raise ValueError("logprob_arrays is served by batched generation, not a BatchStream, on vision models.")
     if defaults.logprob_arrays and defaults.logits_warp is not None:
-        # mlx-vlm records the rows its logits processors make; the warp applies after, in the sampler.
         raise ValueError("logprob_arrays on vision models records logits processors' rows, so it takes no logits_warp.")
     if not batch and (defaults.token_ids_only or defaults.batched_draws or defaults.logits_warp or defaults.share_prompt_prefill):
         raise ValueError(
@@ -4181,7 +4180,6 @@ class _VLMBatchAdapter:
                 if row_processors is not None:
                     insert_kwargs["logits_processors"] = row_processors
                 if defaults.logprob_arrays and not getattr(generator, "compute_logprobs", False):
-                    # mlx-vlm reports 0.0 for each token it computed no log-prob for, as with a draft model.
                     raise ValueError(f"{_installed_mlx_vlm_version()} computes no log-probs for this batch.")
                 uids = generator.insert(token_ids, max_tokens, **insert_kwargs)
                 if row_sampler is not None:

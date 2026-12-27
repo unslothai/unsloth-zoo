@@ -852,7 +852,7 @@ def test_vlm_adapter_isolates_detokenizers_and_reads_scalar_logprobs():
     adapter.defaults = GenerationDefaults(token_ids_only=True)
     stub = _vlm_stub(events=[[(0, 1, None)], [(0, 3, "stop")]])(object(), object())
     assert [(r.token_ids, r.text, r.logprobs) for r in _results(adapter._drive(stub, [0], [0]))] == [([1], "", [])]
-    # Recorded log-probs and heads run through the stop token, which is scored but not emitted.
+    # Log-probs and heads run through the stop token: scored, not emitted.
     adapter.defaults = GenerationDefaults(token_ids_only=True, logprob_arrays=True, logprob_top_k=2)
     inf = float("inf")
     stub = _vlm_stub(events=[[(0, 1, None), (1, 2, None)], [(0, 3, "length"), (1, 4, "stop")]])(None, None)

@@ -142,7 +142,7 @@ def test_image_prompts_need_an_engine_that_runs_the_whole_vision_model(monkeypat
 def test_untruncated_logprobs_report_the_row_before_the_filters(monkeypatch):
     import torch
 
-    class Sampler:  # vllm-metal's, in the parts that matter: every step edits the logits in place
+    class Sampler:  # vllm-metal's sampler: every step edits the logits in place.
         @staticmethod
         def apply_temperature(logits, temperature):
             return logits.div_(temperature)
@@ -200,7 +200,7 @@ def test_an_in_process_engine_shares_only_matching_weights(monkeypatch, width, d
     (engine, vision, sidecar), types_of = (llm := vllm_utils.load_vllm(model, max_seq_length=64)).models, lambda m: [(p, type(x)) for p, x in m.named_modules()]
     assert llm.kwargs.get("dtype") == (dtype if multiprocess == "0" else None) and (not quant or types_of(engine) == bare) and vllm_utils._training_dtype(engine) == getattr(mx, dtype if multiprocess == "0" else "bfloat16")
     placeholders = lambda engine: getattr(engine, "_unsloth_placeholder_ids", None)
-    assert placeholders(llm) is None  # vision towers beside a text model take no image prompts
+    assert placeholders(llm) is None
     monkeypatch.setattr(sys.modules["vllm"], "LLM", lambda **kw: types.SimpleNamespace(vision=life.mlx_vlm_load_model(kw["model"])))
     assert placeholders(vllm_utils.load_vllm(model, max_seq_length=64)) == ((9,) if multiprocess == "0" else None)
     trained = {id(a) for _, a in tree_flatten(lm.parameters())}

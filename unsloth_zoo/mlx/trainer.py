@@ -1941,7 +1941,6 @@ class MLXGRPOConfig(MLXTrainingConfig):
     vespo_lambda_pos: float = field(default=3.0, kw_only=True)
     vespo_k_neg: float = field(default=3.0, kw_only=True)
     vespo_lambda_neg: float = field(default=2.0, kw_only=True)
-    # StableReinforce sampler KL: coef * KL(sampler || policy).
     unsloth_sampler_kl_coef: float = field(default=0.0, kw_only=True)
     unsloth_sampler_kl_estimator: str = field(default="k1", kw_only=True)
     scale_rewards: str | bool | None = field(default="group", kw_only=True)
@@ -1964,8 +1963,7 @@ class MLXGRPOConfig(MLXTrainingConfig):
     # None reads UNSLOTH_GRPO_PREFIX_GROUPER; when that is unset, on for the text models it fits.
     prefix_grouper: bool | None = field(default=None, kw_only=True)
     rollout_logprobs_as_old: bool | None = field(default=None, kw_only=True)
-    # None: on for a vLLM run, as in TRL and CUDA Unsloth, unless vllm_sampling_params bans or biases tokens; off without vLLM.
-    # The mode and clips below weight it, and REINFORCE under rollout_logprobs_as_old; None mode is token_truncate.
+    # None: on for a vLLM run unless vllm_sampling_params bans or biases tokens; off without vLLM.
     vllm_importance_sampling_correction: bool | None = field(default=None, kw_only=True)
     vllm_importance_sampling_mode: str | None = field(default=None, kw_only=True)
     vllm_importance_sampling_cap: float | None = field(default=2.0, kw_only=True)
@@ -2679,7 +2677,6 @@ def _preference_report(loss_fn, summed):
 
 
 def _empty_preference_stats(loss_fn, leading=()):
-    """No batch's stats after leading: zeros, and -inf where the loss's trailing fields pool by max."""
     stats = [0.0] * getattr(loss_fn, "_unsloth_preference_stats_width", len(loss_fn._unsloth_preference_metrics))
     stats[:len(leading)] = map(float, leading)
     if extremes := getattr(loss_fn, "_unsloth_preference_stats_max", 0):
@@ -2688,7 +2685,6 @@ def _empty_preference_stats(loss_fn, leading=()):
 
 
 def _pool_stats(loss_fn, left, right):
-    """left + right, but the maximum in the fields the loss pools by max (GRPO's, which never trains distributed)."""
     count = getattr(loss_fn, "_unsloth_preference_stats_max", 0)
     if left is None or not count:
         return right if left is None else left + right
@@ -6974,7 +6970,6 @@ class MLXTrainer:
                             with_reference=self._uses_reference(args),
                             max_prompt_length=args.max_prompt_length, seed=args.seed,
                             **self._grpo_vision_options(),
-                            # Training's own rollout settings, as TRL fixes its generation settings when it starts.
                             **(getattr(self, "_grpo_rollout_settings", None)
                                or self._grpo_rollout_options(args, objective.score_centering, objective.truncated_support)),
                         )
@@ -9559,7 +9554,6 @@ class MLXGRPOTrainer(MLXTrainer):
     def _grpo_reads_sampler(self, args, centering=0):
         objective = grpo_objective(args)
         reads = objective.sampler_kl_coef != 0.0 or bool(args.vllm_importance_sampling_correction)
-        # The off-policy mask reads the native engine's log-probs only where centering already records them.
         return reads or (self._grpo_vllm or bool(centering)) and objective.off_policy_mask_threshold is not None
 
     def _grpo_rollout_options(self, args, centering, support):

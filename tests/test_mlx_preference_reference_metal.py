@@ -330,7 +330,7 @@ def test_grpo_clamps_pass_the_gradient_at_their_bounds_as_torch_does():
     def grad(objective, **kwargs):
         loss = lambda values: _reduce(objective, grpo_terms(objective, values, A, M, **kwargs)[0], M, norm)  # noqa: E731
         return mx.grad(loss)(new).tolist()
-    # On policy the ratio is 1, the upper clip bound when epsilon_high=0: inside the bounds' gradient, not 0.
+    # On policy the ratio is 1, the upper clip bound at epsilon_high=0; its gradient must not vanish.
     luspo = dict(beta=0.0, importance_sampling_level="sequence")
     assert grad(GRPOObjective("luspo", epsilon_high=0.0, **luspo)) == grad(GRPOObjective("luspo", epsilon_high=1e-3, **luspo))  # noqa: E501
     # A sampler log ratio of exactly -20 and +20 keeps k1's gradient, -coef per token.
