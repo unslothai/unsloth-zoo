@@ -25177,6 +25177,7 @@ class InferenceScope(NamedTuple):
     speculative: bool = False
     fast_verify: bool = False
     per_generation: bool = False
+    row_exact: bool = False
 
     @property
     def name(self):
@@ -25706,7 +25707,7 @@ INFERENCE_SCOPES = [
     InferenceScope(dense_prefill_linear),
     InferenceScope(native_window_attention),
     InferenceScope(proven_banded_attention),
-    InferenceScope(singleton_quantized_decode, speculative = True),
+    InferenceScope(singleton_quantized_decode, speculative = True, row_exact = True),
     InferenceScope(ane_prefill_mlp, ane_prefill = True),
     InferenceScope(fused_packed_gated_delta),
     InferenceScope(fused_qsa_attention),
@@ -25782,6 +25783,12 @@ def inference_scopes(model, call = None, *, int8_prefill = None, ane_prefill = N
         _release_fast_verify(model)
 
 
+def _verifies_row_exact(modules):
+    calls = {getattr(getattr(_loaded_module(family.language), "LanguageModel", None), "__call__", None)
+             for family in SPECULATIVE_FAMILIES.values()} - {None}
+    return bool(calls) and any(getattr(type(module), "__call__", None) in calls for _, module in modules)
+
+
 def _admitted(call, decided):
     return (scope for scope in INFERENCE_SCOPES if scope.admits(call) and not (scope.fast_verify and not decided))
 
@@ -25797,6 +25804,8 @@ def _enter_scopes(stack, model, call, int8_prefill, ane_prefill, decided, on_err
     try:
         for scope in _admitted(call, decided):
             if kept is not None and kept == scope.per_generation:
+                continue
+            if scope.row_exact and not _verifies_row_exact(modules):
                 continue
             args = (int8_prefill,) if scope.int8_prefill else (ane_prefill,) if scope.ane_prefill else ()
             try:
