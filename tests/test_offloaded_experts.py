@@ -520,3 +520,63 @@ def test_decode_switch_releases_slots_aliased_by_mxfp4_triton_views(card, monkey
     training = StorageWeakRef(up.data.untyped_storage())
     assert sw.lift({_CARD: 1 << 20})[0] == 1
     assert training.expired() and not gpt_oss._OGS_WEIGHTS and graphs.epoch == 1
+
+
+@pytest.mark.parametrize("then", ["lift", "lift_experts", "stream", "fast_decode", "remove"])
+def test_every_layer_has_its_nf4_table_whatever_follows_a_decode_switch(card, monkeypatch, then):
+    from unsloth_zoo.temporary_patches import moe_routed
+
+    layers = [Layer(s).eval() for s in range(3)]
+    sw = _swap(layers)
+    _graphs(monkeypatch)
+
+    def prepare(module, hidden_dim = None):
+        assert not torch.is_grad_enabled() and module.up.numel()
+        module.__dict__["_unsloth_routed_moe"] = {"w": module.up.data.view(torch.uint8)}
+
+    monkeypatch.setattr(moe_routed, "prepare_stacked_nf4", prepare)
+    current = lambda e: isinstance(e.__dict__.get("_unsloth_routed_moe"), dict) and (  # noqa: E731
+        e._unsloth_routed_moe["w"].data_ptr() == e.up.data_ptr())
+    assert sw.lift({_CARD: 1 << 20})[0] == 3
+    with torch.no_grad():
+        for layer in layers:
+            prepare(layer.experts)
+    assert sw.unlift() == 3 and all(layer.experts._unsloth_routed_moe is None for layer in layers)
+
+    sw._auto, sw._rekey = False, lambda b: None
+    sw._input_hooked = [False] * 3
+    sw._fetch = lambda b, steal = False: mod._restore_raw_weights(b)
+    monkeypatch.setattr(mod._Block, "wait", lambda self: None)
+    for b in sw.blocks:
+        b.marks = None
+    x = (torch.zeros(1, _HIDDEN),)
+    if then == "lift":
+        assert sw.lift({_CARD: 1 << 20})[0] == 3
+    elif then == "lift_experts":
+        assert sw.lift_experts({_CARD: _room(sw, 3)}) == 3
+    elif then == "stream":
+        layers[0].train()
+        with torch.no_grad():
+            sw._enter(0, x, {})   # a checkpointed training forward
+        assert layers[0].experts._unsloth_routed_moe is None
+        layers[0].eval()
+        with torch.no_grad():
+            for i in range(3):
+                sw._enter(i, x, {})
+                assert current(layers[i].experts)
+    elif then == "fast_decode":
+        for i in range(3):
+            sw.enter(i)
+            assert current(layers[i].experts)
+    else:
+        monkeypatch.setattr(mod.BlockSwap, "_remove_hooks", lambda self: None)
+        sw.remove()
+    if then in ("lift", "lift_experts", "remove"):
+        assert all(current(layer.experts) for layer in layers)
+
+
+def test_a_layer_offloaded_again_rebuilds_its_dropped_nf4_table(card):
+    layer = Layer(0)
+    assert not _swap([layer]).blocks[0].unbuilt
+    layer.experts.__dict__["_unsloth_routed_moe"] = None
+    assert _swap([Layer(1), layer]).blocks[1].unbuilt

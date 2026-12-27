@@ -1047,7 +1047,7 @@ def _evict_for_decode_switch(blocks):
             for name in _STACK_VIEWS:
                 dropped |= bool(module.__dict__.pop(name, None))
             if isinstance(module.__dict__.get(_NF4_ROUTED), dict):
-                module.__dict__[_NF4_ROUTED], dropped = None, True   # lift() builds it again
+                module.__dict__[_NF4_ROUTED], b.unbuilt, dropped = None, True, True
         for p in getattr(b, "params", ()):
             dropped |= p.__dict__.pop("_unsloth_fused_operands", None) is not None
             key = p.__dict__.pop("_unsloth_ogs_key", None)
@@ -1063,10 +1063,14 @@ def _evict_for_decode_switch(blocks):
 def _rebuild_nf4_tables(blocks):
     """Before the first token: a compiled layer without them takes the slower path."""
     for b in blocks:
-        for module in getattr(b, "modules", ()):
+        if not getattr(b, "unbuilt", False):
+            continue
+        b.unbuilt = False
+        for module in b.modules:
             if module.__dict__.get(_NF4_ROUTED, 0) is None:
                 from .temporary_patches.moe_routed import prepare_stacked_nf4
-                prepare_stacked_nf4(module)
+                with torch.no_grad():
+                    prepare_stacked_nf4(module)
 
 
 class _GraphUse:
@@ -1087,7 +1091,7 @@ class _Block:
                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
-                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy", "modules")
+                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy", "modules", "unbuilt")
 
     def __init__(self, layer, streams, device, shared = ()):
         self.params, self.host, self.devices = [], [], []
@@ -1100,6 +1104,7 @@ class _Block:
             self.devices.append(device if p.data.device.type in ("cpu", "meta") else p.data.device)
         self.index = index
         self.modules = tuple(layer.modules())
+        self.unbuilt = any(m.__dict__.get(_NF4_ROUTED, 0) is None for m in self.modules)
         self.where = [(m, name, k) for m in self.modules for name, p in m._parameters.items()
                       for k in _slots_of(index, p) or ()]
         self.wrapped = {k: j for m, name, _ in self.where if _wraps(_held(m._parameters[name]))
@@ -2968,8 +2973,7 @@ class BlockSwap:
                 p.data = t
             b.resident = True
         self._lifted = True
-        with torch.no_grad():
-            _rebuild_nf4_tables(self.blocks)
+        _rebuild_nf4_tables(self.blocks)
         return len(self.blocks), nbytes
 
     @property
@@ -3028,6 +3032,7 @@ class BlockSwap:
                 p.data = t
             b.resident = True
         self._experts = experts
+        _rebuild_nf4_tables(self.blocks)
         return len(self.blocks)
 
     def _pool_sizes(self):
@@ -3591,6 +3596,8 @@ class BlockSwap:
             if marks is not None and b.mark_open == 1:
                 b.mark_open = 3   # keep it for _harvest; this layer call records no sample of its own
             b.wait()
+        if getattr(b, "unbuilt", False) and not torch.is_grad_enabled() and not b.modules[0].training:
+            _rebuild_nf4_tables((b,))
         # Weights kept for backward = recompute sweep, which walks layers in reverse.
         nxt = i - self.depth if _autograd_keeps_weights() else i + self.depth
         if 0 <= nxt < len(self.blocks):
@@ -3935,6 +3942,7 @@ class BlockSwap:
             b = self.blocks[i]
             self._fetch(b, steal = True)
             b.wait()
+            _rebuild_nf4_tables((b,))
             if i + self.depth < len(self.blocks):
                 self._fetch(self.blocks[i + self.depth])
 
@@ -4045,6 +4053,7 @@ class BlockSwap:
                 if getattr(b, "in_vram", None) is not None and b.in_vram():
                     # Drop the encoding now, so the restore never needs the whole raw model beside every encoding.
                     b.host_buf, b.host = {}, [None] * len(b.params)
+        _rebuild_nf4_tables(self.blocks)
         # Callers holding this object (the fast decode loop) must see a no-op, not an empty pool.
         self.blocks = []
         self._decoders = {}
