@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""RX 9070 / R9700 (gfx1201): keep hipBLASLt off its matmul kernels that now and then return wrong numbers."""
+"""RX 9070 / R9700 (gfx1201): hipBLASLt's size tables, changed. Kernels that now and then return wrong numbers are not
+used, and products with 4,096 columns or rows get the fast kernels of their neighbours."""
 
 import contextlib
 import glob
@@ -13,20 +14,39 @@ import shutil
 import tempfile
 import zlib
 
-__all__ = ["ARCHES", "ENV", "LIBPATH", "STATE", "protect", "patched_table", "entries_left", "build_folder",
-           "library_folder", "check_late", "settle", "for_children", "put_back", "without_our_tables"]
+__all__ = ["ARCHES", "ENV", "ENV_FAST", "LIBPATH", "STATE", "protect", "patched_table", "faster_table", "entries_left",
+           "build_folder", "library_folder", "check_late", "settle", "for_children", "put_back", "without_our_tables"]
 
 ENV = "UNSLOTH_ROCM_SAFE_BLAS"
+ENV_FAST = "UNSLOTH_ROCM_FAST_BLAS"  # 0: the table's own kernels for 4,096 columns or rows
 ARCHES, SAME_KERNELS = frozenset({"gfx1201"}), frozenset({"gfx1200"})
 LIBPATH, USE_HIPBLASLT = "HIPBLASLT_TENSILE_LIBPATH", "ROCBLAS_USE_HIPBLASLT"
 # Macro tile x unroll of the kernels with wrong results, and of those that were right in every test.
 BAD = ("MT128x128x32_MI16x16x1", "MT32x32x128_MI16x16x1", "MT16x32x256_MI16x16x1")
 GOOD = ("MT64x64x32_MI16x16x1", "MT64x64x64_MI16x16x1", "MT128x128x16_MI16x16x1")
-_TRUE = ("1", "on", "true", "yes")
+_TRUE, _OFF = ("1", "on", "true", "yes"), ("0", "off", "false", "no")
 _HIPBLASLT_WANTED = {"TORCH_BLAS_PREFER_HIPBLASLT": _TRUE, "TORCH_BLAS_PREFER_CUBLASLT": _TRUE,
-                     "UNSLOTH_ROCM_PREFER_ROCBLAS": ("0", "off", "false", "no")}
+                     "UNSLOTH_ROCM_PREFER_ROCBLAS": _OFF}
 RIGHT_SINCE = (7, 14)  # HIP of the first ROCm without a wrong product in our tests (ROCm 10.2 has HIP 7.17)
-VERSION = 1  # of the rewriting below: part of the folder's name
+# x @ W with exactly SLOW_LINE rows or columns gets kernels with tiny tiles, 3 to 16 times slower than those of the sizes
+# beside it. Inner sizes below SLOW_FROM stay: there the tiny tiles are about as fast.
+SLOW_LINE, SLOW_FROM, SLOW_TILE = 4096, 256, 32
+# Only in the tables whose replaced entries were all timed on an R9700: sha256 of the unpacked files, by version of HIP.
+FAST_TABLES = {
+    (7, 13): frozenset((
+        "86cf9fc2d2315700fc707375a3e534e091a79206696885613f6bba1925f69a19",
+        "a3f7aedc85a4554945310ce44ad686905cb8b3d44b3a9a5321c06cabf9c3d98c",
+        "32bed4de40cc5feeae2fa94e0ae58ef10fc5b2d061703b89f508685f466e75d2",
+        "7939b404ce6f9ba6cb42719d842f98e31cbf26c322392b618d3e7a1ef4dc38ca",
+    )),
+    (7, 14): frozenset((
+        "3eb856b187f2f46bddc32c71b1b373ff6b27286da7966de1499906845628531d",
+        "2dbce6e983e25f4dd9aa4d63531202d9329c9638e5dd010872844569c12c6b5d",
+        "2ec55b958c78b7e8043791fdf7b68bd4311a5baa53eb56f85256d82cec688e63",
+        "2352e50b25537d80b84badd8d01c22ce9609bc96a26fdef505c64d555438a008",
+    )),
+}
+VERSION = 2  # of the rewriting below: part of the folder's name
 # Fastest good kernels on an R9700, ROCm 7.13: (transposes, tile_settings, [(columns, rows, inner size)])
 PREFERRED = (
     ("Ailk_Bljk", "MT128x128x16_LDSB0_ASEM16_CLR1_DTVA1_DTVB1_EPS0_GRVWA8_LBSPPA0_LBSPPB0_LPA0_LPB0_MIWT4_NLCA4_NLCB1_ONLL0_PGR1_PLR0_SIA3_SS0_SUM0_SVW8_TLDS1_ULSGRO0_VWA1_VWB4_WG32",
@@ -230,6 +250,46 @@ def patched_table(data):
     return bytes(new)
 
 
+def _tile(name):
+    found = re.search(r"_MT(\d+)x(\d+)x", name)
+    return (int(found[1]), int(found[2])) if found else (0, 0)
+
+
+def _is_slow(sizes, name):
+    return len(sizes) == 4 and SLOW_LINE in sizes[:2] and min(sizes[0], sizes[1], sizes[3]) >= SLOW_FROM and "_Ailk_Bljk_" in name \
+        and 0 < min(_tile(name)) <= SLOW_TILE
+
+
+def _is_faster(name, than, right):
+    (a, b), (c, d) = _tile(name), _tile(than)
+    return a * b > c * d and min(a, b) > SLOW_TILE and _is(name, right)
+
+
+def faster_table(data, right):
+    import numpy as np
+
+    kernels, entries = _read_table(data)
+    slow = [e for e in entries if _is_slow(e[0], kernels[e[1]])]
+    beside = [e for e in entries if len(e[0]) == 4 and SLOW_LINE not in e[0][:2]]
+    if not slow or not beside:
+        return data
+
+    def log(sizes):
+        return np.log(np.maximum(np.array(sizes, dtype = np.float64), 1))
+
+    new, places = bytearray(data), log([(c, r, k) for (c, r, _, k), *_ in beside])
+    for (columns, rows, _, inner), number, start, end, _ in slow:
+        # The line's last inner size serves all larger ones too.
+        far = ((places - log([(columns, rows, 2 * inner if inner == SLOW_LINE else inner)])) ** 2).sum(1)
+        for i in np.argsort(far, kind = "stable")[:20]:
+            other = beside[i][1]
+            if other < 1 << 8 * (end - start - 1):  # the file must keep its length
+                if _is_faster(kernels[other], kernels[number], right):
+                    new[start + 1:end] = other.to_bytes(end - start - 1, "big")
+                break
+    return bytes(new)
+
+
 def library_folder(torch_module):
     roots = []
     try:
@@ -250,7 +310,8 @@ def library_folder(torch_module):
 
 
 def _cache_root():
-    return os.path.join(os.path.expanduser("~"), ".cache", "unsloth", "hipblaslt")
+    # "~" stays as it is without HOME and a passwd entry (containers): a relative path would break at the next chdir.
+    return os.path.abspath(os.path.join(os.path.expanduser("~"), ".cache", "unsloth", "hipblaslt"))
 
 
 def _wanted(name, archs):
@@ -283,7 +344,21 @@ def _link(source, target):
         os.link(source, target)
 
 
-def _proven(old, new):
+def _whole(folder, files, archs):
+    """False after a cache cleaner, a crash while writing, or a run with sudo whose folder this user cannot read."""
+    try:
+        for f, path in files.items():
+            target = os.path.join(folder, f)
+            if not _wanted(f, archs):
+                os.stat(target)
+            elif len(_read(target)) != os.path.getsize(path) and not f.endswith(".zlib"):
+                return False
+    except (OSError, zlib.error):
+        return False
+    return True
+
+
+def _proven(old, new, wrong = True, slow = False):
     """Checks the new bytes, so that tables of an unknown ROCm version are safe or not used at all."""
     kernels, entries = _read_table(old)
     try:
@@ -297,20 +372,29 @@ def _proven(old, new):
     for (sizes, number, start, end, first), (sizes_now, now, *place) in zip(entries, entries_now):
         if place != [start, end, first]:
             return False
-        if _is(kernels[number], BAD):
+        was_bad, was_slow = wrong and _is(kernels[number], BAD), slow and _is_slow(sizes, kernels[number])
+        if was_bad:
             if any(sizes_now) and (sizes_now != sizes or now not in named or not _is(kernels[now], GOOD)):
                 return False
+        elif was_slow and now != number:
+            if sizes_now != sizes or now not in named or not _is_faster(kernels[now], kernels[number], _right(wrong)):
+                return False
+        if was_bad or was_slow:
             if old[at:first] != new[at:first] or old[end:end + 1] != new[end:end + 1]:
                 return False
             at = end
-    return old[at:] == new[at:] and not entries_left(new)
+    return old[at:] == new[at:] and not (wrong and entries_left(new))
 
 
-def build_folder(source, archs, root = None):
-    """None if the tables name no bad kernel; ValueError for tables we do not understand."""
-    root, archs = root or _cache_root(), sorted(archs)
+def _right(wrong):
+    return GOOD if wrong else GOOD + BAD
+
+
+def build_folder(source, archs, root = None, wrong = True, fast = ()):
+    """None if nothing is to be changed; ValueError for tables we do not understand. fast: sha256 of the tables to speed up."""
+    root, archs, fast = root or _cache_root(), sorted(archs), sorted(fast)
     files = _files(source)
-    tag = hashlib.sha256(repr((VERSION, os.path.realpath(source), BAD, GOOD, PREFERRED, NEIGHBOURS)).encode())
+    tag = hashlib.sha256(repr((VERSION, os.path.realpath(source), BAD, GOOD, PREFERRED, NEIGHBOURS, wrong, fast)).encode())
     for f, path in files.items():
         if _wanted(f, archs):
             with open(path, "rb") as h:
@@ -318,24 +402,31 @@ def build_folder(source, archs, root = None):
         else:
             info = os.stat(path)
             tag.update(repr((f, info.st_size, info.st_mtime_ns)).encode())
-    folder = os.path.join(root, f"{'_'.join(archs)}_{tag.hexdigest()[:16]}")
-    if os.path.isdir(folder):
-        return folder
-    if os.path.isfile(folder + ".clean"):
+    name = os.path.join(root, f"{'_'.join(archs)}_{tag.hexdigest()[:16]}")
+    for folder in (name, name + "_2", name + "_3"):  # a damaged one stays: another process may be replacing it too
+        if not os.path.isdir(folder):
+            break
+        if _whole(folder, files, archs):
+            return folder
+    else:
+        raise ValueError("the changed tables in the cache are damaged")
+    if os.path.isfile(name + ".clean"):
         return None
     tables = {f: _read(path) for f, path in files.items() if _wanted(f, archs)}
     if not tables or not all(b"Cijk_" in data for data in tables.values()):
         raise ValueError("no matmul tables that we can read")
-    new = {}
-    if any(map(_names_bad, tables.values())):
-        for f, data in tables.items():
-            patched = patched_table(data)
-            if patched != data:
-                new[f] = patched
+    new, bad = {}, wrong and any(map(_names_bad, tables.values()))
+    known = {f for f, data in tables.items() if fast and hashlib.sha256(data).hexdigest() in fast}
+    for f, data in tables.items():
+        patched = patched_table(data) if bad else data
+        if f in known:
+            patched = faster_table(patched, _right(wrong))
+        if patched != data:
+            new[f] = patched
     if not new:
         with contextlib.suppress(OSError):  # only saves reading them again
             os.makedirs(root, mode = 0o700, exist_ok = True)
-            open(folder + ".clean", "w").close()
+            open(name + ".clean", "w").close()
         return None
     os.makedirs(root, mode = 0o700, exist_ok = True)
     work = tempfile.mkdtemp(prefix = "build_", dir = root)
@@ -347,7 +438,7 @@ def build_folder(source, archs, root = None):
                 continue
             with open(target, "wb") as h:
                 h.write(zlib.compress(new[f]) if f.endswith(".zlib") else new[f])
-            if not _proven(tables[f], _read(target)):
+            if not _proven(tables[f], _read(target), wrong, f in known):
                 raise ValueError(f"the changed copy of {f} did not pass its check")
         try:
             os.rename(work, folder)
@@ -378,7 +469,10 @@ def _version(torch_module):
 
 
 def _ours(path, root = None):
-    return os.path.dirname(os.path.realpath(path)) == os.path.realpath(root or _cache_root())
+    try:
+        return os.path.dirname(os.path.realpath(path)) == os.path.realpath(root or _cache_root())
+    except OSError:
+        return False
 
 
 def without_our_tables(environ, root = None):
@@ -444,7 +538,7 @@ def protect(torch_module, archs, environ = None, root = None, say = _say):
 
 
 def _ours_in(environ):
-    name = {"tables": LIBPATH, "rocblas": USE_HIPBLASLT}.get(STATE.get("how"))
+    name = {"tables": LIBPATH, "faster": LIBPATH, "rocblas": USE_HIPBLASLT}.get(STATE.get("how"))
     return (name, environ[name]) if name is not None and name in environ else None
 
 
@@ -453,6 +547,10 @@ def check_late(torch_module, environ = None, say = _say):
     environ = os.environ if environ is None else environ
     ours = _ours_in(environ)
     if ours is None or not _products_may_have_run(torch_module):
+        return
+    if STATE["how"] == "faster":
+        STATE["how"] = "too late"
+        del environ[ours[0]]
         return
     try:
         bad = _runs_bad_kernel(torch_module)
@@ -483,21 +581,34 @@ def settle(torch_module, model, environ = None):
 
 def _protect(torch_module, archs, environ, root, say):
     choice = environ.get(ENV, "1").strip().lower()
-    if choice in ("0", "off", "false", "no"):
+    if choice in _OFF:
         return "off"
     if environ.get(USE_HIPBLASLT) or (environ.get(LIBPATH) and not _ours(environ[LIBPATH], root)):
         return "user"
     environ.pop(LIBPATH, None)  # from a parent process, whose hipBLASLt may be another version
     version, rocm = _version(torch_module)
+    fast = () if environ.get(ENV_FAST, "1").strip().lower() in _OFF else FAST_TABLES.get(version, ())
     if choice != "rocblas" and version >= RIGHT_SINCE:
-        return "not needed"
+        try:
+            source = library_folder(torch_module) if fast else None
+            folder = source and build_folder(source, archs, root, wrong = False, fast = fast)
+        except Exception as error:
+            STATE["error"], folder = f"{type(error).__name__}: {error}", None
+        if folder:
+            environ[LIBPATH] = folder
+        return "faster" if folder else "not needed"
     reason = f"{ENV}=rocblas"
     if choice != "rocblas":
         try:
             source = library_folder(torch_module)
             if source is None:
                 raise ValueError("hipBLASLt's kernel files were not found")
-            folder = build_folder(source, archs, root)
+            try:
+                folder = build_folder(source, archs, root, fast = fast)
+            except Exception:
+                if not fast:
+                    raise
+                folder = build_folder(source, archs, root)
             if folder is None:
                 return "not needed"
             environ[LIBPATH] = folder

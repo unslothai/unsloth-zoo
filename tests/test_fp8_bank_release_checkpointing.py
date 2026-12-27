@@ -61,6 +61,29 @@ def test_reentrant_checkpoint_recompute_keeps_the_bank(bank):
     assert torch.equal(x.grad, ref_x.grad)
 
 
+def test_a_recompute_measured_as_a_kept_layer_releases_the_bank(bank):
+    from unsloth_zoo.gradient_checkpointing import _GC_RECOMPUTE_TLS, _gradient_checkpoint_recompute_marker, measured_as_kept_layer
+
+    base, quant, refills = bank
+    x = torch.randn(3, K, dtype = torch.bfloat16, requires_grad = True)
+    seen = []
+
+    def layer(h):
+        if not torch.is_grad_enabled():
+            return _layer(h, base, quant, seen)
+        with _gradient_checkpoint_recompute_marker():
+            _GC_RECOMPUTE_TLS.as_kept = True
+            return _layer(h, base, quant, seen)
+
+    out = tuc.checkpoint(layer, x, use_reentrant = True)
+    out.float().square().sum().backward()
+    assert len(seen) == 2 and seen[1] == 0 and sum(refills) == E
+    assert not measured_as_kept_layer()
+    ref_x = x.detach().clone().requires_grad_(True)
+    torch.einsum("tk,enk->tn", ref_x, (base.to(torch.bfloat16) * quant)).float().square().sum().backward()
+    assert torch.equal(x.grad, ref_x.grad)
+
+
 def test_refill_keeps_the_block_size_of_a_non_aligned_bank():
     torch.manual_seed(0)
     experts, rows, hidden = 2, 256, 192

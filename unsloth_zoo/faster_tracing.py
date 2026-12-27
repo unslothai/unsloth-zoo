@@ -53,7 +53,7 @@ def raise_sympy_cache():
         changed += 1
     if changed:
         cache.SYMPY_CACHE_SIZE = _SYMPY_CACHE_SIZE
-        # Functions of sympy modules imported later.
+        # For sympy modules imported later.
         cache.cacheit = make(_SYMPY_CACHE_SIZE)
     return changed
 

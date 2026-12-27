@@ -685,6 +685,14 @@
       "digest": "59e72c01edb14c86",
       "count": 1,
       "reason": "Iterates two fixed huggingface_hub module names."
+    },
+    {
+      "file": "unsloth_zoo_downloads/vllm_lora_add.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "8a43c55c018acccf",
+      "count": 1,
+      "reason": "Imports the two vLLM modules named in this file's _CHANGES; no input reaches the name."
     }
   ]
 }

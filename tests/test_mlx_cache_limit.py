@@ -51,7 +51,7 @@ def test_the_cache_follows_the_step_and_is_restored(machine):
     assert machine.cache == 3 * GB
     machine.active = 2 * GB
     trainer._limit_buffer_cache()
-    assert machine.cache == 3 * GB  # never lower again: a longer batch may come back
+    assert machine.cache == 3 * GB  # stays: a longer batch may come back
     trainer._restore_memory_limits()
     assert machine.cache == int(5.5 * GB)
 

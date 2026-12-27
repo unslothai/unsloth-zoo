@@ -24,7 +24,7 @@ def _tiny(dtype, patched = True):
     config = LlamaConfig(vocab_size = 96, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2,
                          num_attention_heads = 4, num_key_value_heads = 2, tie_word_embeddings = False)
     model = LlamaForCausalLM(config).to(dtype).eval()
-    model.lm_head.weight.requires_grad_(False)  # A trainable head would fold into one GEMM anyway.
+    model.lm_head.weight.requires_grad_(False)  # A trainable head folds into one GEMM anyway.
     if patched:
         assert patch_chunked_causal_lm_loss(model)
     return model

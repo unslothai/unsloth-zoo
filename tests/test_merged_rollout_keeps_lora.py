@@ -14,11 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Merged rollouts with chance rounding: the folded bf16 / fp16 weights carry the whole LoRA update on average, where
-rounding to nearest drops what is below half a step, and the unfold still returns the original bits.
-
-On CUDA the kernel runs in this process, without CUDA under TRITON_INTERPRET=1 in a subprocess."""
-
 import os
 import subprocess
 import sys
@@ -35,7 +30,7 @@ DTYPES = (torch.bfloat16, torch.float16)
 
 
 def _case(device, dtype, steps, rows = 256, cols = 2048, seed = 0):
-    """W as in a real layer and a rank 16 update of about `steps` units in the last place of a typical weight."""
+    """`steps`: update size in ulps of a typical weight."""
     g = torch.Generator(device = device).manual_seed(seed)
     W = (torch.randn(rows, cols, device = device, generator = g) * 0.03).to(dtype)
     A = torch.randn(16, cols, device = device, generator = g).to(dtype)
@@ -46,7 +41,6 @@ def _case(device, dtype, steps, rows = 256, cols = 2048, seed = 0):
 
 
 def _fold(W, A, B, scale, key):
-    """(folded copy, stats); W is back to its original bits afterwards."""
     before = W.clone()
     t = ex.ExactFoldTarget(W.unsqueeze(0), A.unsqueeze(0), B.unsqueeze(0), scale, key = key)
     stats = ex.exact_fold([t])
@@ -66,7 +60,6 @@ def check_small_updates_survive(device):
             W, A, B, scale, d = _case(device, dtype, steps)
             chance, stats = _fold(W, A, B, scale, key = 5)
             assert abs(_kept(W, chance, d) - 1) < 0.08, (dtype, steps, _kept(W, chance, d))
-            # Each output row sums thousands of rounding errors: they must not lean to one side.
             error = chance.float() - W.float() - d
             assert abs(error.mean().item()) < 4 * error.std().item() / error.numel() ** 0.5
             if steps < 1 and (dtype == torch.float16 or device != "cpu"):
@@ -76,11 +69,11 @@ def check_small_updates_survive(device):
 
 
 def check_draw(device):
-    """The same key folds to the same bits, another key to others, and tiles do not repeat each other's draws."""
+    """Tiles must not repeat each other's draws."""
     W, A, B, scale, d = _case(device, torch.float16, 0.2)
     one, two, other = (_fold(W, A, B, scale, key = k)[0] for k in (1, 1, 2))
     assert torch.equal(one, two) and not torch.equal(one, other)
-    # One weight and one update everywhere: the pattern of the elements that moved is the draw itself.
+    # Uniform weight and update: which elements moved shows the draw itself.
     W = torch.full((128, 1024), 0.03, dtype = torch.float16, device = device)
     A, B = torch.ones(1, 1024, dtype = W.dtype, device = device), torch.ones(128, 1, dtype = W.dtype, device = device)
     moved = (_fold(W, A, B, 0.3 * 2.0 ** -16, key = 3)[0] != W).float()
@@ -94,7 +87,6 @@ def check_draw(device):
 
 
 def check_every_bit_pattern(device, multipliers = edges.MULTIPLIERS):
-    """Every weight against every edge delta (ties, crossings, overflow, inf, NaN) restores exactly in both formats."""
     for fmt in (edges.STREAM, edges.INDEXED):
         with edges.store_format(fmt):
             for dtype in DTYPES:

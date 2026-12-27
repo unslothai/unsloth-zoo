@@ -157,7 +157,7 @@ def test_a_partial_scale_block_adds_one_expert_for_the_per_expert_triton_loop():
     model = _meta()
     with torch.device("meta"):
         for block in model.layers:
-            # 22 x 22 blocks leave the last row of blocks partial (66 > 64).
+            # 22 x 22 blocks leave the last block row partial (66 > 64).
             block.experts.gate_up_proj_scale_inv = nn.Parameter(torch.empty(_E, 4, 1), requires_grad = False)
             block.experts.down_proj_scale_inv = nn.Parameter(torch.empty(_E, 3, 6), requires_grad = False)
     gate_up, down = 2 * _E * 2 * _I * _H, 2 * _E * _H * _I

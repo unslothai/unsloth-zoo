@@ -25,7 +25,7 @@ class CacheArtifactManager:
 
 
 def save_cache_artifacts():
-    # Like torch, returns everything serialized so far, not just new artifacts.
+    # Like torch, returns all serialized so far, not just new artifacts.
     manager = CacheArtifactManager
     for items in manager._new_cache_artifacts.values():
         manager._serialized.extend(items)
