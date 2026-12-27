@@ -3751,7 +3751,6 @@ def test_exact_inkling2_message_controller_verify_rows_fuse_bitwise(monkeypatch,
         if not isinstance(module, language.MessageController):
             continue
         if layout in ("column", "fp32", "offset-gates") or layout == "mixed" and path.endswith(".k"):
-            # As the loader lays out the oQ checkpoints' down weight.
             module.down_weight = mx.contiguous(module.down_weight.T).T
         if layout == "offset-down":
             module.down_weight = offset(module.down_weight)
@@ -3775,7 +3774,7 @@ def test_exact_inkling2_message_controller_verify_rows_fuse_bitwise(monkeypatch,
     monkeypatch.setattr(decode, "_MC_PRE_POST_VERIFIED", {})
     widths = range(2, 9)
     refs = {width: verify(width, contextlib.nullcontext()) for width in widths}
-    for width in widths:  # first use checks each row count against stock
+    for width in widths:
         _equal(verify(width, decode.inference_scopes(lm)), refs[width])
     launches, picks = [], []
     for name in ("_mc_pre_kernel", "_mcv_down_kernel", "_mcv_up_kernel", "_mc_t1_fin_kernel", "_mc_post_kernel"):
@@ -3785,7 +3784,6 @@ def test_exact_inkling2_message_controller_verify_rows_fuse_bitwise(monkeypatch,
     monkeypatch.setattr(decode, "_mc_pre_post_launch", lambda *a: picks.append((len(a[0]), *a[10:])) or launch(*a))
     nax, gen = attention._stock_runs_nax(), decode._gpu_generation()
     column, row = "native" if nax else "splitk", "wide" if gen >= 15 else None
-    # Fusion has been seen on non-NAX M3+ GPUs whose steel GEMMs take 16-wide K tiles; elsewhere the first-use check may fall back.
     strict = not nax and gen >= 15 and decode._gpu_class() not in ("g", "p")
     expected = {"column": {3: column, 1: column}, "fp32": {3: column, 1: column}, "offset-column": {3: column, 1: column},
                 "row": {3: row, 1: row}, "mixed": {3: None, 1: row}}
