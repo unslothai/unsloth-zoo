@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""patch_processor_call keeps each processor's positional order (Qwen2.5/3-Omni take text first), and lets the
-tokenizer call `tokenizer("prompt")` reach an images-first processor (Gemma 4, Qwen3.5) as text."""
-
 import base64
 import io
 
@@ -61,12 +58,10 @@ def _as_images(images):
 
 @pytest.mark.parametrize("text", [[PROMPT], [PROMPT, "Hi"], (PROMPT,), PROMPT, "Hello", [""], ""])
 def test_plain_text_in_the_images_slot_is_the_text_when_tensors_are_asked_for(text):
-    # The classic inference cell: tokenizer([prompt], return_tensors = "pt").
     processor = patch_processor_call(_ImagesFirst())
     assert processor(text, return_tensors = "pt") == _as_text(text)
     assert processor(text, None, return_tensors = "np") == _as_text(text)
     assert processor(text, text = None, return_tensors = "pt", padding = True) == _as_text(text)
-    # As lists a processor differs from a tokenizer ([[ids]] for one string, Gemma 4 pads a batch): left as it was.
     assert processor(text) == _as_images(text)
     assert processor(text, add_special_tokens = False, return_tensors = None) == _as_images(text)
 
@@ -86,11 +81,11 @@ def test_image_sources_stay_images(tmp_path):
         "https://example.com/cat.png",
         "http://example.com/cat",
         "https://example.com/my cat.PNG?width=100",
-        str(tmp_path / "picture"),  # an existing file, whatever its name
-        "missing_cat.PNG",  # a mistyped path keeps the image loader's error
+        str(tmp_path / "picture"),
+        "missing_cat.PNG",
         "data:image/png;base64," + encoded,
         encoded,
-        base64.encodebytes(png).decode(),  # MIME base64, with newlines
+        base64.encodebytes(png).decode(),
         object(),
     ]
     for source in sources:
@@ -112,11 +107,9 @@ def test_prompt_that_opens_with_a_link_is_text(text):
 
 def test_plain_text_moves_only_without_text():
     processor = patch_processor_call(_ImagesFirst())
-    # Text given: the first argument is the caller's image, as before.
     assert processor(["not an image"], "hello", return_tensors = "pt")["images"] == ["not an image"]
     assert processor(["not an image"], text = "hello", return_tensors = "pt")["images"] == ["not an image"]
     assert processor(["a", "b"], text = CONVERSATION, return_tensors = "pt")["images"] == ["a", "b"]
-    # Named as images: no guess.
     assert processor(images = ["not an image"], return_tensors = "pt") == _as_images(["not an image"])
 
 

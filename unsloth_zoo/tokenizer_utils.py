@@ -1013,8 +1013,6 @@ _IMAGE_FILE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif"
 
 
 def _is_plain_text(value):
-    """True for a string (or list of strings) transformers' image loader refuses: not a URL, a file, a data URI
-    or base64 image bytes. A list is judged by its first string, the one the loader reads first."""
     # All Unsloth Zoo code licensed under LGPLv3
     if isinstance(value, (list, tuple)):
         if len(value) == 0 or not all(isinstance(item, str) for item in value):
@@ -1025,9 +1023,9 @@ def _is_plain_text(value):
     if value.startswith("data:image/"):
         return False
     if value.startswith(("http://", "https://")):
-        # A prompt can open with a link: "https://... Summarize this page". "https://.../my cat.png" is an image.
+        # A URL followed by words is a prompt, unless it names an image file.
         return len(value.split()) > 1 and not any(suffix in value.lower() for suffix in _IMAGE_FILE_SUFFIXES)
-    # A mistyped image path keeps the loader's error.
+    # An image-suffixed name without spaces stays an image, so a typo still gets the loader's error.
     name = value.strip()
     if name.lower().endswith(_IMAGE_FILE_SUFFIXES) and not any(c.isspace() for c in name):
         return False
@@ -1045,8 +1043,7 @@ def _is_plain_text(value):
 
 
 def patch_processor_call(processor):
-    """VLM processors (Qwen3VL) fail on a list of dicts, so apply the chat template to conversations first.
-    `tokenizer([prompt], return_tensors = "pt")` on images-first processors (Gemma 4, Qwen3.5) reads the prompt as text."""
+    """Template conversations first (Qwen3VL fails on a list of dicts); on images-first processors, plain-text prompts go to text."""
     # All Unsloth Zoo code licensed under LGPLv3
     if not hasattr(processor, "apply_chat_template"):
         return processor
@@ -1082,7 +1079,7 @@ def patch_processor_call(processor):
             text is None
             and images_first
             and images_index < len(args)
-            # Only tensor calls: as lists a processor differs from a tokenizer ([[ids]] for one string, Gemma 4 pads).
+            # Tensor calls only: list calls differ from a tokenizer's output (Gemma 4 pads a batch).
             and kwargs.get("return_tensors") is not None
             and _is_plain_text(args[images_index])
         ):
