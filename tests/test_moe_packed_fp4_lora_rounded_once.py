@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A LoRA on packed experts is added before the base product is rounded to 16 bit, so a small one is not lost."""
+"""A LoRA on packed experts is added before the base product is rounded to 16 bit."""
 
 import copy
 import sys
@@ -15,18 +15,18 @@ from torch.utils.checkpoint import checkpoint
 
 peft = pytest.importorskip("peft")
 
-from unsloth_zoo.mxfp4_dequant import mxfp4_dequantize_torch  # noqa: E402
-from unsloth_zoo.mxfp4_stacked_experts import Mxfp4StackedExperts  # noqa: E402
-from unsloth_zoo.packed_experts import (  # noqa: E402
+from unsloth_zoo.mxfp4_dequant import mxfp4_dequantize_torch
+from unsloth_zoo.mxfp4_stacked_experts import Mxfp4StackedExperts
+from unsloth_zoo.packed_experts import (
     _PackedExpertParam,
     quantize_experts_fp8_block,
     quantize_experts_mxfp4,
     quantize_experts_mxfp8,
     quantize_experts_nvfp4,
 )
-from unsloth_zoo.temporary_patches import moe_experts_interface as MEI  # noqa: E402
-from unsloth_zoo.temporary_patches import moe_utils as MU  # noqa: E402
-from unsloth_zoo.temporary_patches.mxfp4 import patch_peft_param_wrapper_mxfp4  # noqa: E402
+from unsloth_zoo.temporary_patches import moe_experts_interface as MEI
+from unsloth_zoo.temporary_patches import moe_utils as MU
+from unsloth_zoo.temporary_patches.mxfp4 import patch_peft_param_wrapper_mxfp4
 
 BF16 = torch.bfloat16
 E, H, I, M, R = 4, 128, 96, 2048, 8
@@ -441,6 +441,10 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
         p = _quantize_q8_0(w) if quantize is None else quantize(w, dtype, transposed = False)
         dense = p.dequantize(dtype)  # the kernels round each weight to 16 bit too
         product = lambda x, counts, addend: packed_expert_grouped_linear(x, p, counts, trans_b, addend)
+    if fmt == "gguf":
+        from unsloth_zoo.gguf_kernels.ops import _rocm_adds_after
+        if _rocm_adds_after(torch.device("cuda", 0), 8, rows / n_exp, trans_b):
+            pytest.skip("faster added afterwards on this Radeon card")
     counts = torch.bincount(torch.randint(0, n_exp, (rows,), generator = g), minlength = n_exp)
     x = torch.randn(rows, K if trans_b else N, generator = g).to(dtype).cuda().requires_grad_(True)
     addend = (torch.randn(rows, N if trans_b else K, generator = g) * 1e-3).to(dtype).cuda().requires_grad_(True)
@@ -461,3 +465,32 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
     assert torch.equal(ga, dy)
     want_gx = _exact(dy, dense, counts, torch.zeros_like(x), not trans_b)
     assert (gx.double().cpu() - want_gx).norm() < 4 * ulp * want_gx.norm()
+
+
+@pytest.mark.parametrize("arch,rocm,joins", [
+    ("gfx1201", True, True), ("gfx1201:sramecc-:xnack-", True, True), ("gfx1200", True, False), ("gfx1151", True, False),
+    ("gfx1030", True, False), ("", True, False), ("", False, True),
+])
+def test_r9700_joins_the_lora_inside_the_kernel_other_radeon_cards_do_not(monkeypatch, arch, rocm, joins):
+    monkeypatch.setattr(MU, "is_rocm_torch", lambda *a: rocm)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a: types.SimpleNamespace(gcnArchName = arch))
+    rows = types.SimpleNamespace(dtype = BF16, device = torch.device("cuda", 0))
+    monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", types.SimpleNamespace(LORA_FUSED_PASSES = True))
+    assert MU._lora_joins_packed_base(rows) is joins
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")
+    assert MU._lora_joins_packed_base(rows) is False
+
+
+def test_radeon_adds_the_lora_afterwards_where_the_kernel_was_slower(monkeypatch):
+    from unsloth_zoo.gguf_kernels import ops
+    from unsloth_zoo.gguf_kernels.formats import GGMLType as T
+
+    gpu, cpu = torch.device("cuda", 0), torch.device("cpu")
+    monkeypatch.setattr(ops, "is_rocm_torch", lambda *a: True)
+    assert not ops._rocm_adds_after(gpu, T.Q4_K, 500, True) and not ops._rocm_adds_after(gpu, T.Q4_K, 500, False)
+    assert not ops._rocm_adds_after(gpu, T.MXFP4, 40, True) and ops._rocm_adds_after(gpu, T.MXFP4, 40, False)
+    assert not ops._rocm_adds_after(gpu, T.Q6_K, 32, True) and ops._rocm_adds_after(gpu, T.Q6_K, 33, True)
+    assert ops._rocm_adds_after(gpu, T.Q2_K, 8, True)  # not in the list
+    assert not ops._rocm_adds_after(cpu, T.MXFP4, 40, False)
+    monkeypatch.setattr(ops, "is_rocm_torch", lambda *a: False)
+    assert not ops._rocm_adds_after(gpu, T.MXFP4, 40, False)

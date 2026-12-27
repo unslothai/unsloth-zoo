@@ -71,7 +71,7 @@ class _Kernel:
         return launch
 
 
-def _launch(monkeypatch, fits, rows, trans_b = FORWARD, times = 1):
+def _launch(monkeypatch, fits, rows, trans_b = FORWARD, times = 1, offset = 0):
     kernel = _Kernel(fits)
     monkeypatch.setattr(ops, "_tk", SimpleNamespace(mm_kernel = kernel))
     monkeypatch.setattr(ops, "_table", lambda device: None)
@@ -79,6 +79,9 @@ def _launch(monkeypatch, fits, rows, trans_b = FORWARD, times = 1):
     monkeypatch.setattr(ops, "_dx_four_warps", lambda *a: False)
     E, N, K = 4, 64, 256
     packed = random_packed(T.MXFP4, E * N, K, seed = 0, special = False)
+    if offset:
+        buf = torch.empty(packed.numel() + offset, dtype = packed.dtype)
+        packed = buf[offset:].view_as(packed).copy_(packed)
     x = torch.zeros(E * rows, K if trans_b else N, dtype = torch.float16)
     out = torch.empty(E * rows, N if trans_b else K, dtype = torch.float16)
     counts = torch.full((E,), rows, dtype = torch.int32)
@@ -87,11 +90,21 @@ def _launch(monkeypatch, fits, rows, trans_b = FORWARD, times = 1):
     return kernel.calls
 
 
-def test_launch_uses_the_measured_tile_and_unpacker(card, monkeypatch):
+@pytest.mark.parametrize("words", [False, True])
+def test_launch_uses_the_measured_tile_and_unpacker(card, monkeypatch, words):
+    monkeypatch.setattr(ops, "_MXFP4_WORDS", words)
     card((12, 0))
     rows, packed_rows, values, warps, unpacker = ops._grouped_tile(GPU, T.MXFP4, 48, BACKWARD)
     call, = _launch(monkeypatch, 999, 48, BACKWARD)
-    assert (call["BLOCK_M"], call["BLOCK_K"], call["BLOCK_N"], call["num_warps"], call["IQ_GROUPS"]) == (rows, packed_rows, values, warps, unpacker)
+    assert (call["BLOCK_M"], call["BLOCK_K"], call["BLOCK_N"], call["num_warps"], call["IQ_GROUPS"]) == (rows, packed_rows, values, warps, unpacker + 2 * words)
+    call, = _launch(monkeypatch, 999, 48, BACKWARD, offset = 1)  # not aligned to 4 bytes
+    assert call["IQ_GROUPS"] == unpacker
+    few = ops._grouped_tile(GPU, T.MXFP4, 24, BACKWARD)  # tiles of 32 rows were not faster
+    call, = _launch(monkeypatch, 999, 24, BACKWARD)
+    assert (call["BLOCK_M"], call["IQ_GROUPS"]) == (32, few[4])
+    card((8, 9))
+    call, = _launch(monkeypatch, 999, 48, BACKWARD)
+    assert call["BLOCK_M"] == 64 and call["IQ_GROUPS"] <= 2
     card((12, 0), on = False)
     call, = _launch(monkeypatch, 999, 48, BACKWARD)
     assert (call["BLOCK_M"], call["num_warps"], call["IQ_GROUPS"]) == (64, 8, 0)

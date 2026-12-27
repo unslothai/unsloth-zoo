@@ -547,17 +547,13 @@ class _Fp8LoraFold(torch.autograd.Function):
     """Y = X @ W^T + s (X @ A) @ B; dX = dY @ W + s (dY @ B^T) @ A^T, dA = s X^T (dY @ B^T), dB = s (X @ A)^T dY."""
 
     @staticmethod
-    def forward(ctx, inputs, first, second, w, s, counts, offsets, transpose_b, block, scaling, base_box = None):
+    def forward(ctx, inputs, first, second, w, s, counts, offsets, transpose_b, block, scaling, kept = None):
         from unsloth_zoo.temporary_patches.moe_lora_fold import _rank_mm
         x = inputs.contiguous()
         t = _rank_mm(x, first, offsets)
         with torch.no_grad():
-            if base_box is not None:
-                from unsloth_zoo.temporary_patches.moe_grouped_fp16 import generic_lora_accumulate_
-                base = base_box.pop()
-                keep = base_box.pop() if base_box else False
-                dst = torch.empty_like(base) if keep else base
-                out = generic_lora_accumulate_(dst, t, second, offsets, scaling, base = base if keep else None)
+            if kept is not None:
+                out = kept.pop()
             else:
                 out = _fold(x, w, s, counts, transpose_b, block, t, second, scaling)
         need_x, need_a, need_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
@@ -637,10 +633,20 @@ def fp8_block_base_and_lora(inputs, param, counts, offsets, transpose_b, lora, k
         s = param.packed_scales = s.to(w.device)
     counts = counts.to(device = inputs.device, dtype = torch.int32)
     block = tuple(param.packed_block)
-    base_box = _keep_then_fold(inputs, w, s, counts, bool(transpose_b), block, keep_slot, proj)
-    out = _Fp8LoraFold.apply(
-        inputs, first, second, w, s, counts, offsets, bool(transpose_b), block, scaling, base_box,
+    # The checkpoint keeps the output with the LoRA in it: added to a kept 16-bit base, a small LoRA is rounded away.
+    keeps = (
+        fp8_keep_fold_enabled() and _keeps_base(keep_slot, inputs, _out_cols(w, transpose_b))
+        and keep_slot.replaying == torch.is_grad_enabled()
     )
+    kept, proj = None, f"{proj}_lora"
+    if keeps and keep_slot.replaying:
+        kept = keep_slot.take(proj, inputs.shape[0], inputs.dtype, inputs.device)
+        FP8_FUSED_STATS["kept"] += kept is not None
+    out = _Fp8LoraFold.apply(
+        inputs, first, second, w, s, counts, offsets, bool(transpose_b), block, scaling, None if kept is None else [kept],
+    )
+    if keeps and not keep_slot.replaying:
+        keep_slot.store(proj, out)
     return out, None
 
 
@@ -654,25 +660,6 @@ def _keeps_base(keep_slot, inputs, cols) -> bool:
         return False
     from unsloth_zoo.temporary_patches.moe_gc_keep_base import keep_base_budget_bytes
     return inputs.shape[0] * cols * inputs.element_size() <= keep_base_budget_bytes(inputs.device)
-
-
-def _keep_then_fold(inputs, w, s, counts, transpose_b, block, keep_slot, proj):
-    if not fp8_keep_fold_enabled() or not _keeps_base(keep_slot, inputs, _out_cols(w, transpose_b)):
-        return None
-    grad = torch.is_grad_enabled()
-    if keep_slot.replaying != grad:
-        return None
-    if keep_slot.replaying:
-        base = keep_slot.take(proj, inputs.shape[0], inputs.dtype, inputs.device)
-        if base is None:
-            with torch.no_grad():
-                base = _grouped_eager(inputs, w, s, counts, transpose_b, block)
-        else:
-            FP8_FUSED_STATS["kept"] += 1
-        return [False, base]
-    base = _grouped_eager(inputs, w, s, counts, transpose_b, block)
-    keep_slot.store(proj, base)
-    return [True, base]
 
 
 _AVAILABLE = {}
