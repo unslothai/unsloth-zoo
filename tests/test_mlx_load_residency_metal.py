@@ -908,6 +908,18 @@ def test_tree_reader_stages_and_recovers(tmp_path, monkeypatch, interrupt, wide_
         assert table._cache.small_advice.step == trials
 
 
+@pytest.fixture
+def new_ram_worker():
+    """A worker that an earlier test left running has its own count of compressed bytes, and serves that test's tables."""
+    gc.collect()
+    with zoo_offload._ram_lock:
+        zoo_offload._ram_caches.clear()
+        worker = zoo_offload._ram_worker
+    if worker is not None:
+        worker.join(10)
+    assert zoo_offload._ram_worker is None
+
+
 def _ram_table(tmp_path, kind = "sharded_quantized", fraction = 1.0):
     name, module = _table(kind)
     model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
@@ -957,7 +969,7 @@ def test_available_memory_leaves_macos_its_file_cache(monkeypatch, pages, metal,
     assert _memory._available() / 2**30 == pytest.approx(spare, abs = 1e-3)
 
 
-def test_ple_ram_yields_to_compression(tmp_path, monkeypatch):
+def test_ple_ram_yields_to_compression(tmp_path, monkeypatch, new_ram_worker):
     from unsloth_zoo.mlx import _memory
 
     table, module = _ram_table(tmp_path, "quantized")
@@ -1088,7 +1100,7 @@ def test_ple_ram_bulk_misses(tmp_path, monkeypatch, active):
     assert warmed == list(table._tables)
 
 
-def test_ple_ram_warmer(tmp_path, monkeypatch):
+def test_ple_ram_warmer(tmp_path, monkeypatch, new_ram_worker):
     table, module = _ram_table(tmp_path, "quantized")
     table._ram.step = 200
     started, resume, released, unloaded = (threading.Event() for _ in range(4))
