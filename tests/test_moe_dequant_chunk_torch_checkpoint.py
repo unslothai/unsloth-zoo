@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Dequant chunk decision under torch's non-reentrant checkpoint: recompute must repeat the
-forward's choice even if free memory changed, else backward raises CheckpointError; CPU only."""
+"""Recompute must repeat the forward's dequant chunk choice, else CheckpointError."""
 
 import os
 
@@ -31,7 +17,7 @@ import unsloth_zoo.temporary_patches.moe_utils as mu
 MINI = [
     (128, (2304, 2304)),
     (128, (2304, 1152)),
-]  # Inkling-2-Mini gate_up, down: 55 experts per chunk on an L4
+]  # 55 experts per chunk on an L4.
 CUDA0 = torch.device("cuda", 0)
 needs_hook_query = pytest.mark.skipif(
     not hasattr(torch._C._autograd, "_top_saved_tensors_default_hooks"),
@@ -40,7 +26,6 @@ needs_hook_query = pytest.mark.skipif(
 
 
 class _Experts(nn.Module):
-    """Runs its experts in the chunks the automatic decision picks; every chunk saves its own tensors."""
 
     _unsloth_dequant_scratch_fraction = 0.025
 
@@ -69,10 +54,10 @@ class _Experts(nn.Module):
 
 
 def _memory(monkeypatch, forward_gib, backward_gib):
-    """Free memory reads `forward_gib` outside backward and `backward_gib` inside it (the recompute)."""
+    """The recompute (inside backward) reads backward_gib, otherwise forward_gib."""
     monkeypatch.delenv("UNSLOTH_MOE_DEQUANT_MAX_MB", raising=False)
     monkeypatch.delenv("UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS", raising=False)
-    monkeypatch.setitem(mu._DEVICE_TOTAL_BYTES, 0, int(21.96 * 2**30))  # L4
+    monkeypatch.setitem(mu._DEVICE_TOTAL_BYTES, 0, int(21.96 * 2**30))
 
     def fake(index):
         gib = backward_gib if torch._C._current_graph_task_id() != -1 else forward_gib
@@ -109,7 +94,6 @@ def test_non_reentrant_recompute_repeats_the_forward_decision(
 
 @needs_hook_query
 def test_in_flight_microbatches_keep_their_own_decisions(monkeypatch):
-    """Each recompute must use its own forward's decision, not the latest one on the module."""
     torch.manual_seed(0)
     layer = _Experts()
     xs = [torch.randn(3, 4, requires_grad=True) for _ in range(2)]

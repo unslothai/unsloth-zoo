@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""transformers >= 5.15 raises on Gemma-4 config.head_dim (256/512 per layer); never getattr it bare."""
+"""transformers >= 5.15 raises on Gemma-4 config.head_dim; never getattr it bare."""
 import inspect
 
 import pytest
@@ -53,7 +40,7 @@ class _Layer:
 
 
 class _PerLayerConfig:
-    """transformers >= 5.15 heterogeneous config on any version: per-layer attributes raise on a global read."""
+    """Mimics transformers >= 5.15: per-layer attributes raise on a global read."""
     model_type = "fake"
     hidden_size = 64
     num_hidden_layers = 2
@@ -77,7 +64,7 @@ def test_config_get_reads_the_largest_layer():
 
     config = _PerLayerConfig(head_dim = (256, 512), rope_parameters = ({"a": 1}, {"b": 2}))
     assert _config_get(config, "head_dim") == 512
-    assert _config_get(config, "rope_parameters", "default") == "default"   # unorderable
+    assert _config_get(config, "rope_parameters", "default") == "default"
     assert _config_get(config, "missing", 7) == 7
 
 
@@ -101,7 +88,7 @@ def test_cpu_estimate_uses_the_largest_layer():
 
 def test_per_layer_head_dim_estimators_read_the_largest_layer():
     config = _gemma4_text_config()
-    assert vllm_utils._vllm_flashinfer_head_size_ok(config) is False   # 512 is outside FlashInfer's sizes
+    assert vllm_utils._vllm_flashinfer_head_size_ok(config) is False
     model = torch.nn.Linear(2, 2)
     model.config = config
     assert cpu_trainer._activation_bytes_without_checkpointing(model, 1, 8) > 0
@@ -133,7 +120,7 @@ def test_cpu_estimate_counts_double_wide_mlps():
 
 def test_cpu_estimate_pairs_kv_heads_with_their_layer_head_dim():
     model = torch.nn.Linear(2, 2)
-    # Legacy Gemma-4 fields: sliding layers 4 kv heads x 16, the full-attention layer 1 kv head x 32 (k_eq_v).
+    # Legacy fields: sliding layers 4 kv heads x 16, the full layer 1 kv head x 32 (k_eq_v).
     model.config = _Layer(hidden_size = 64, num_hidden_layers = 2, intermediate_size = 128, vocab_size = 32,
                           num_attention_heads = 4, num_key_value_heads = 4, head_dim = 16, global_head_dim = 32,
                           num_global_key_value_heads = 1, attention_k_eq_v = True,
@@ -162,7 +149,7 @@ def test_widest_layer_includes_eager_attention_scores():
                           num_attention_heads = 4, num_key_value_heads = 4, head_dim = 16,
                           _attn_implementation = "eager")
     needed, loss, layers, kept, widest = cpu_trainer._activation_bytes_without_checkpointing(model, 1, 8, parts = True)
-    assert widest * layers == needed - loss   # uniform layers: the widest is the even share, scores included
+    assert widest * layers == needed - loss
 
 
 def test_cpu_estimate_reads_gemma3n_per_layer_intermediate_sizes():

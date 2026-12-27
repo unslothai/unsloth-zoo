@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""BlockSwap lifecycle on CPU: each grad-on forward keeps its own use of a block's weights, a second backward
-through one graph is refused, and a non-reentrant checkpoint with a frozen input still ends the step."""
 
 import contextlib
 import importlib.util
@@ -58,7 +42,7 @@ class _Layer(nn.Module):
         g = torch.Generator().manual_seed(k)
         self.w = nn.Linear(D, D, bias = False).requires_grad_(False)
         self.w.weight.copy_(torch.randn(D, D, generator = g) / D ** 0.5 + torch.eye(D))
-        # A second frozen weight of another dtype: the slot is one uint8 arena viewed as several dtypes.
+        # The slot is one uint8 arena viewed as several dtypes.
         self.n = nn.Parameter(torch.ones(D, dtype = torch.bfloat16), requires_grad = False)
         self.a = nn.Parameter(torch.randn(D, D, generator = g) * 0.1)
 
@@ -141,7 +125,7 @@ def test_partial_backward_through_an_activation_keeps_the_weights():
             h = layer(h)
             if i == 1:
                 mid = h
-        # The grad of layer 2's input: its input-grad hook fires, but no backward went through layer 2.
+        # Layer 2's input-grad hook fires here, but no backward went through layer 2.
         torch.autograd.grad(mid.square().sum(), mid)
         _no_grad_pass(layers, x)
         h.square().sum().backward()
@@ -170,7 +154,7 @@ def test_layer_called_twice_in_one_forward_stays_until_both_backwards():
         x = torch.randn(3, D, requires_grad = True)
         h = layers[0](x)
         h = layers[1](h)
-        h = layers[0](h)   # weight shared across depth
+        h = layers[0](h)
         h.square().sum().backward()
         return _grads(layers[:2], x), sw
 
@@ -180,7 +164,7 @@ def test_layer_called_twice_in_one_forward_stays_until_both_backwards():
     assert not any(b.pending for b in sw.blocks)
 
 
-# A reentrant checkpoint of an input that needs no grad gets no grad at all (no swap either): not covered.
+# A reentrant checkpoint of a no-grad input gets no grad even without swap: not covered.
 @pytest.mark.parametrize("checkpoint, frozen_input", [
     ("non_reentrant", True), ("non_reentrant", False), ("reentrant", False),
 ], ids = ["non_reentrant-frozen_input", "non_reentrant-grad_input", "reentrant-grad_input"])
@@ -201,7 +185,7 @@ def test_checkpointed_steps_end_once_and_match_no_swap(checkpoint, frozen_input)
     ref, _, _ = run(False)
     got, sw, ends = run(True)
     assert all(torch.equal(a, b) for a, b in zip(ref, got))
-    # One step end per backward (it arms the next forward), and only block 0 (depth 1) stays resident.
+    # Only block 0 (depth 1) stays resident.
     assert len(ends) == 2
     assert [b.resident for b in sw.blocks] == [True] + [False] * (N - 1)
     assert not any(b.pending for b in sw.blocks)
@@ -213,7 +197,7 @@ def test_frozen_input_checkpoint_backward_keeps_another_graphs_use():
         layers = _layers().train()
         sw = _swap(layers) if swap else None
         x = torch.randn(3, D, requires_grad = True)
-        first = _run(layers, x).square().sum()   # plain grad-on forward, its graph kept
+        first = _run(layers, x).square().sum()
         h = layers[0](torch.randn(3, D))
         for layer in layers[1:]:
             h = ckpt.checkpoint(layer, h.detach(), use_reentrant = False)

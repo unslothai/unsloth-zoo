@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Torch 2.12 CantSplit codegen refusal (torch.chunk ragged tail, dynamic shapes; 2.9-2.11 correct)
-must fall back to eager in _fall_back_to_eager_on_recompile_limit, not kill GRPO."""
-
 from __future__ import annotations
 
 import pytest
@@ -14,7 +11,6 @@ from unsloth_zoo.temporary_patches import utils as patch_utils
 
 @pytest.fixture(autouse = True)
 def _clear_latches():
-    """The latch is process-global and keyed by label, so tests must not leak."""
     patch_utils._LATCHED_EAGER_LABELS.clear()
     patch_utils._PENDING_EAGER_LABELS.clear()
     patch_utils._COMPILED_OK_LABELS.clear()
@@ -25,15 +21,12 @@ def _clear_latches():
 
 
 def _inductor_backend_fn(gm, example_inputs):
-    """backend_name comes from the backend's __name__, which torch sets to inductor."""
     return gm
 _inductor_backend_fn.__name__ = "inductor"
 
 
 def _inductor_error(message = "CantSplit: 202048*s47*s87 not divisible by s47*s87"):
-    """Signatures differ by torch (InductorError in 2.12; BackendCompilerFailed takes an extra frame arg from 2.9), so
-    try shapes and require an Inductor identity; on 2.6 the old (inner, None) build gives backend_name ? and
-    inner_exception None, which is rejected."""
+    """Exception signatures differ by torch version, so try several shapes."""
     errors = patch_utils._backend_compile_errors()
     if not errors:
         pytest.skip("this torch exposes no backend compile exception")
@@ -54,8 +47,7 @@ def _inductor_error(message = "CantSplit: 202048*s47*s87 not divisible by s47*s8
 
 
 class _Torch26BackendCompilerFailed(RuntimeError):
-    """Faithful copy of torch 2.6.0 BackendCompilerFailed: 2.6 has no InductorError, so the wrapped form is the only
-    form the fallback sees there; newer torch needs this stand-in."""
+    """Copy of torch 2.6.0 BackendCompilerFailed; 2.6 has no InductorError."""
     def __init__(self, backend_fn, inner_exception):
         self.backend_name = getattr(backend_fn, "__name__", "?")
         self.inner_exception = inner_exception
@@ -66,7 +58,6 @@ class _Torch26BackendCompilerFailed(RuntimeError):
 
 
 def test_the_backend_error_tuple_is_not_empty_on_this_torch():
-    """If this ever goes empty the fallback silently stops existing."""
     assert patch_utils._backend_compile_errors(), (
         "no InductorError or BackendCompilerFailed found; the wrapper would "
         "pass a codegen failure straight through"
@@ -93,7 +84,6 @@ def test_a_codegen_failure_falls_back_to_eager():
 
 
 def test_the_fallback_latches_so_the_backend_is_not_retried():
-    """A codegen refusal is deterministic; retrying pays the compile twice."""
     calls = {"compiled": 0, "eager": 0}
 
     def compiled(x):
@@ -114,7 +104,6 @@ def test_the_fallback_latches_so_the_backend_is_not_retried():
 
 
 def test_only_this_label_latches():
-    """Unlike cache exhaustion, a codegen refusal is local to one graph."""
     def compiled_bad(x):
         raise _inductor_error()
 
@@ -134,7 +123,6 @@ def test_only_this_label_latches():
 
 
 def test_a_real_runtime_error_still_raises():
-    """The net must be narrow: only backend codegen, never the user's bug."""
     def compiled(x):
         raise ValueError("a real bug in the model")
 
@@ -164,20 +152,16 @@ def test_the_hard_switch_lets_the_error_escape(monkeypatch):
 
 
 def test_the_switch_is_read_live_not_at_import(monkeypatch):
-    """A test setting the variable after import must still be honoured."""
     monkeypatch.delenv("UNSLOTH_HARD_BACKEND_FAILURE", raising = False)
     assert patch_utils._wants_hard_backend_failure() is False
     monkeypatch.setenv("UNSLOTH_HARD_BACKEND_FAILURE", "1")
     assert patch_utils._wants_hard_backend_failure() is True
 
 
-# ---- the checkpoint distinction -------------------------------------------
-# Under a non-reentrant checkpoint _give_up must re-raise, as it latches every borrower; a first-call codegen refusal
-# still falls back, having packed nothing compiled.
+# Under non-reentrant checkpoint _give_up must re-raise; a first-call refusal still falls back.
 
 
 def test_a_first_compile_refusal_falls_back_even_under_a_checkpoint(monkeypatch):
-    """The Muse Glimmer case: Inductor refuses before anything was ever packed."""
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
                         lambda **_: True)
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", True)
@@ -193,7 +177,6 @@ def test_a_first_compile_refusal_falls_back_even_under_a_checkpoint(monkeypatch)
 
 
 def test_a_later_refusal_after_a_successful_compile_still_raises(monkeypatch):
-    """After a compiled pack in a checkpoint, refusals must raise (eager recompute is wrong)."""
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
                         lambda **_: True)
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", True)
@@ -217,7 +200,6 @@ def test_a_later_refusal_after_a_successful_compile_still_raises(monkeypatch):
 
 
 def test_outside_a_checkpoint_a_later_refusal_still_falls_back(monkeypatch):
-    """Nothing is packed, so there is no pack/recompute pair to protect."""
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
                         lambda **_: False)
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", False)
@@ -237,12 +219,8 @@ def test_outside_a_checkpoint_a_later_refusal_still_falls_back(monkeypatch):
     assert wrapped(2) == "eager"
 
 
-# ---- what the review round found ------------------------------------------
-# Four holes in the checkpoint gate above: the wrapper either re-raised when the fallback was safe or fell back when it was not.
-
 
 def test_a_refusal_in_a_later_step_falls_back(monkeypatch):
-    """compiled_ok must reset per step, or a later refusal re-raises and defeats the fallback."""
     calls = {"n": 0}
 
     def compiled(x):
@@ -256,7 +234,7 @@ def test_a_refusal_in_a_later_step_falls_back(monkeypatch):
     )
     assert wrapped(1) == "compiled"
 
-    # The step boundary. This is what `apply_pending_eager_fallbacks` does.
+    # This is what apply_pending_eager_fallbacks does at a step boundary.
     patch_utils._COMPILED_OK_LABELS.clear()
 
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
@@ -266,8 +244,6 @@ def test_a_refusal_in_a_later_step_falls_back(monkeypatch):
 
 
 def test_a_successful_budget_retry_is_recorded_as_compiled(monkeypatch):
-    """A compiled budget retry must be recorded as packed under a checkpoint, since it skips the else recording; the
-    eager latch makes that divergence unreachable through this path today."""
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
                         lambda **_: True)
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", True)
@@ -290,12 +266,9 @@ def test_a_successful_budget_retry_is_recorded_as_compiled(monkeypatch):
 
 
 def test_the_compiled_pack_marker_is_restored_after_a_refusal(monkeypatch):
-    """After a refusal with nothing compiled, the process-wide marker must be restored; left set, an unrelated wrapper
-    exhausting its budget in the same checkpoint ends the step."""
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", False)
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
                         lambda **_: True)
-    # The real one sets the marker, which is precisely what has to be undone.
     monkeypatch.setattr(
         patch_utils, "_note_packed_under_checkpoint",
         lambda: setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", True),
@@ -314,7 +287,6 @@ def test_the_compiled_pack_marker_is_restored_after_a_refusal(monkeypatch):
 
 
 def test_a_non_inductor_backend_failure_still_raises():
-    """Custom backend failures must raise: swallowing them hides config bugs behind eager."""
     try:
         from torch._dynamo.exc import BackendCompilerFailed
     except Exception:
@@ -324,7 +296,7 @@ def test_a_non_inductor_backend_failure_still_raises():
     built = None
     def _backend_fn(gm, example_inputs): return gm
     for args in (
-        (_backend_fn, inner, None),   # 2.9+: (backend_fn, inner, first_useful_frame)
+        (_backend_fn, inner, None),
         (_backend_fn, inner),
         (inner, None),
         (inner,),
@@ -364,8 +336,7 @@ def _recompile_limit_error():
 
 
 def test_restoring_the_marker_cannot_erase_an_earlier_compiled_pack(monkeypatch):
-    """Restoring the prior marker value, not False, keeps an earlier region's compiled pack visible to _give_up;
-    clearing it would return wrong gradients rather than just end a step."""
+    """Restore the prior marker, not False, or an earlier compiled pack gives wrong gradients."""
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
                         lambda **_: True)
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", True)
@@ -380,19 +351,15 @@ def test_restoring_the_marker_cannot_erase_an_earlier_compiled_pack(monkeypatch)
     wrapped = patch_utils._fall_back_to_eager_on_recompile_limit(
         compiled, lambda x: "eager", "test-marker-not-erased",
     )
-    # This label itself never compiled, so it falls back rather than raising.
     assert wrapped(1) == "eager"
     assert patch_utils._PACKED_COMPILED_IN_CHECKPOINT is True, (
         "the restore erased an earlier region's compiled pack"
     )
 
 
-# ---- what the second review round found ------------------------------------
-# Five more holes of the same shape: a path where the wrapper either re-raises where fallback was safe, or never sees the refusal at all.
-
 
 def test_the_wrapped_form_is_recognised_by_its_recorded_backend_name():
-    """BackendCompilerFailed records backend_name and never backend; reading the missing attribute made the wrapped-form branch dead, so it re-raised anyway."""
+    """BackendCompilerFailed records backend_name, never backend."""
     built = _Torch26BackendCompilerFailed(
         _inductor_backend_fn, RuntimeError("CantSplit: not divisible"))
     assert built.backend_name == "inductor"
@@ -403,7 +370,6 @@ def test_the_wrapped_form_is_recognised_by_its_recorded_backend_name():
 
 
 def test_a_non_inductor_backend_name_is_still_rejected():
-    """The `backend_name` read must not widen the net to every backend."""
     def my_backend(gm, example_inputs): return gm
     built = _Torch26BackendCompilerFailed(
         my_backend, ValueError("my custom backend is misconfigured"))
@@ -412,7 +378,6 @@ def test_a_non_inductor_backend_name_is_still_rejected():
 
 
 def test_a_torch_2_6_shaped_refusal_falls_back_to_eager(monkeypatch):
-    """Drives the real wrapper with the torch 2.6-shaped exception: without the backend_name read it re-raises, so the fallback would not exist at all on 2.6."""
     monkeypatch.setattr(
         patch_utils, "_backend_compile_errors",
         lambda: (_Torch26BackendCompilerFailed,),
@@ -429,7 +394,6 @@ def test_a_torch_2_6_shaped_refusal_falls_back_to_eager(monkeypatch):
 
 
 def test_a_refusal_from_the_budget_retry_falls_back(monkeypatch):
-    """A refusal in _retry_with_more_budget must fall back, not re-raise past backend_errors."""
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
                         lambda **_: False)
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", False)
@@ -453,7 +417,6 @@ def test_a_refusal_from_the_budget_retry_falls_back(monkeypatch):
 
 
 def test_a_refusal_from_the_budget_retry_is_not_recorded_as_compiled(monkeypatch):
-    """An eager budget-retry result must not count as a compiled pack (wrong recompute mode)."""
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
                         lambda **_: True)
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", True)
@@ -475,7 +438,7 @@ def test_a_refusal_from_the_budget_retry_is_not_recorded_as_compiled(monkeypatch
 
 
 def test_a_legacy_budget_retry_is_recorded_as_compiled(monkeypatch):
-    """On torch 2.4 the retry arrives through the graph-break Unsupported arm, matched by message; that arm must record the retry as compiled too, as 2.7+ does."""
+    """On torch 2.4 the retry arrives through the graph-break Unsupported arm, matched by message."""
     graph_break_errors = patch_utils._disabled_hook_graph_break_error()
     if not graph_break_errors:
         pytest.skip("this torch exposes no graph-break exception")
@@ -504,7 +467,6 @@ def test_a_legacy_budget_retry_is_recorded_as_compiled(monkeypatch):
 
 
 def test_a_compiled_call_outside_a_checkpoint_is_not_a_compiled_pack(monkeypatch):
-    """Outside non-reentrant checkpoints nothing recomputes, so a compiled call is not a pack."""
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
                         lambda **_: False)
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", False)
@@ -519,7 +481,7 @@ def test_a_compiled_call_outside_a_checkpoint_is_not_a_compiled_pack(monkeypatch
     wrapped = patch_utils._fall_back_to_eager_on_recompile_limit(
         compiled, lambda x: "eager", "test-uncheckpointed-success",
     )
-    assert wrapped(1) == "compiled"           # generation: no region open
+    assert wrapped(1) == "compiled"
     assert "test-uncheckpointed-success" not in patch_utils._COMPILED_OK_LABELS
 
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
@@ -530,8 +492,7 @@ def test_a_compiled_call_outside_a_checkpoint_is_not_a_compiled_pack(monkeypatch
 
 
 def test_an_unknown_checkpoint_answer_still_counts_as_packed(monkeypatch):
-    """An unknown (None) checkpoint answer counts as packed, since under-recording gives wrong gradients; before torch
-    2.8 there is no hook accessor, and user hooks can sit above ours."""
+    """An unknown (None) checkpoint answer counts as packed: under-recording gives wrong gradients."""
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
                         lambda **_: None)
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", False)
@@ -558,9 +519,7 @@ def test_an_unknown_checkpoint_answer_still_counts_as_packed(monkeypatch):
 
 
 def test_a_backend_refusal_is_evidence_for_force_eager_fallback(monkeypatch):
-    """A backend refusal must be recorded in _RECENT_EAGER_LABELS, which force_eager_fallback reads; not the permanent
-    _LATCHED_EAGER_LABELS (a discarded model would answer) nor live wrappers (GRPO collects them before backward, so
-    the query returns 0 and the retry re-raises)"""
+    """force_eager_fallback reads _RECENT_EAGER_LABELS: wrappers may be collected before backward."""
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
                         lambda **_: True)
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", True)
@@ -568,7 +527,6 @@ def test_a_backend_refusal_is_evidence_for_force_eager_fallback(monkeypatch):
     monkeypatch.setattr(patch_utils, "_EAGER_FALLBACK_WRAPPERS", [])
 
     def _transient():
-        """Built inside the forward and dropped before backward, like GRPO's."""
         calls = {"n": 0}
         def compiled(x):
             calls["n"] += 1
@@ -593,7 +551,6 @@ def test_a_backend_refusal_is_evidence_for_force_eager_fallback(monkeypatch):
 
 def test_the_error_builder_produces_an_inductor_identity_on_a_2_6_shaped_torch(
         monkeypatch):
-    """The builder must not yield (inner, None) on 2.6: that gives backend_name ? and inner_exception None, which the predicate correctly rejects."""
     monkeypatch.setattr(
         patch_utils, "_backend_compile_errors",
         lambda: (_Torch26BackendCompilerFailed,),
@@ -607,13 +564,9 @@ def test_the_error_builder_produces_an_inductor_identity_on_a_2_6_shaped_torch(
     assert patch_utils._is_inductor_codegen_failure(built)
 
 
-# ---- what the SECOND review round found -----------------------------------
-# The post-call _note_compiled_ok probe runs on every success; a marker latch skips it.
-
 
 def test_a_successful_call_does_not_reprobe_once_the_marker_has_latched(
         monkeypatch):
-    """Test _PACKED_COMPILED_IN_CHECKPOINT before walking frames, or every call pays the walk."""
     probes = {"n": 0}
 
     def _counting_probe(**_):
@@ -640,7 +593,6 @@ def test_a_successful_call_does_not_reprobe_once_the_marker_has_latched(
 
 def test_the_success_probe_latches_the_marker_when_it_finds_a_checkpoint(
         monkeypatch):
-    """A definite yes must latch _PACKED_COMPILED_IN_CHECKPOINT, or refusals recompute eagerly."""
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", False)
     inside = {"yes": True}
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
@@ -663,14 +615,14 @@ def test_the_success_probe_latches_the_marker_when_it_finds_a_checkpoint(
         "marker, not only the per-label history"
     )
 
-    # The layer has returned so the region is closed, but its compiled pack still owes a recompute.
+    # The region is closed, but its compiled pack still owes a recompute.
     inside["yes"] = False
     with pytest.raises(patch_utils._backend_compile_errors()):
         wrapped(2)
 
 
 def test_an_unknown_answer_does_not_latch_the_process_wide_marker(monkeypatch):
-    """None counts as packed for this label only; latching the process-wide marker on a guess would end steps that had nothing compiled packed anywhere."""
+    """Latching the process-wide marker on a guess would end steps with nothing compiled packed."""
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", False)
     monkeypatch.setattr(patch_utils, "_in_non_reentrant_checkpoint",
                         lambda **_: None)
@@ -686,13 +638,12 @@ def test_an_unknown_answer_does_not_latch_the_process_wide_marker(monkeypatch):
 
 
 def test_a_spent_walk_budget_does_not_invent_checkpoint_history(monkeypatch):
-    """Probe is unbudgeted and definite: None after the walk budget makes a refusal re-raise."""
+    """The probe must be unbudgeted: None after the walk budget makes a refusal re-raise."""
     monkeypatch.setattr(patch_utils, "_saved_tensor_hook_accessor",
                         lambda: None)
     monkeypatch.setattr(patch_utils, "_walk_for_checkpoint_frame",
                         lambda: False)
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", False)
-    # The budget is already spent, as it would be after a long generation pass.
     monkeypatch.setattr(patch_utils, "_CHECKPOINT_PROBE_MISSES",
                         patch_utils._CHECKPOINT_PROBE_MISS_BUDGET)
 
@@ -711,7 +662,6 @@ def test_a_spent_walk_budget_does_not_invent_checkpoint_history(monkeypatch):
 
 
 def test_releasing_borrowed_budget_keeps_compiled_pack_history(monkeypatch):
-    """Restore must keep _COMPILED_OK_LABELS; only apply_pending_eager_fallbacks clears it."""
     patch_utils._COMPILED_OK_LABELS.add("test-packed-earlier")
     patch_utils._restore_recompile_limits()
     assert "test-packed-earlier" in patch_utils._COMPILED_OK_LABELS, (
@@ -752,7 +702,6 @@ def test_generation_does_not_pay_the_success_probe(monkeypatch):
 
 
 def test_a_recorded_label_is_not_probed_again(monkeypatch):
-    """The record is idempotent, and a label is probed only until its answer is known, not on every call."""
     monkeypatch.setattr(patch_utils, "_PACKED_COMPILED_IN_CHECKPOINT", False)
     probes = {"n": 0}
 
@@ -775,7 +724,7 @@ def test_a_recorded_label_is_not_probed_again(monkeypatch):
     )
 
 
-# Patch the module's compile entry, not torch.compile: CI sets UNSLOTH_COMPILE_DISABLE=1, which binds it to a no-op at import.
+# CI's UNSLOTH_COMPILE_DISABLE=1 binds torch.compile to a no-op, so patch the module's entry.
 def _raising_compile(error):
     def fake_compile(function, **kwargs):
         def compiled(*args, **kw):

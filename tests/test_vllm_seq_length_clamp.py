@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""When the KV cache estimate cannot hold max_seq_length, vLLM's max_model_len is lowered: the notice must name both
-lengths (issue 2666 printed 256 twice) and the clamp must not move; reads the source since load_vllm needs a GPU."""
+"""Reads the source since load_vllm needs a GPU."""
 
 import ast
 import pathlib
@@ -39,12 +25,12 @@ def _helper():
 
 
 @pytest.mark.parametrize("requested, kv_tokens, expected", [
-    (5120, 0,     256),   # no KV room at all: 256 floor
+    (5120, 0,     256),
     (5120, -512,  256),
-    (5120, 3072,  3072),  # partial room
-    (2048, 2048,  2048),  # exactly fits
-    (2048, 8192,  2048),  # fits
-    (128,  0,     256),   # unchanged: the floor still applies below 256
+    (5120, 3072,  3072),
+    (2048, 2048,  2048),
+    (2048, 8192,  2048),
+    (128,  0,     256),   # the floor applies even below 256
 ])
 def test_clamp_values_unchanged(requested, kv_tokens, expected, capsys):
     assert _helper()(requested, kv_tokens) == expected

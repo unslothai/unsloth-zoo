@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fp16 full finetune: forced fp16 norms broke fp32 matmuls; fp16 LoRA weights must stay bit-for-bit."""
 
 from __future__ import annotations
 
@@ -49,10 +34,9 @@ requires_gemma4 = pytest.mark.skipif(not HAS_GEMMA4, reason = "transformers gemm
 
 @pytest.fixture
 def forced(monkeypatch, request):
-    """UNSLOTH_FORCE_FLOAT32 on, compile off, every class forward restored at teardown."""
     monkeypatch.setenv("UNSLOTH_FORCE_FLOAT32", "1")
     monkeypatch.setattr(patch_utils, "UNSLOTH_COMPILE_DISABLE", True)
-    # config.patch, not monkeypatch: pytest 9.2's undo deletes a ConfigModule key it cannot see in __dict__.
+    # Not monkeypatch: pytest 9.2's undo deletes a ConfigModule key it cannot see in __dict__.
     disabled = torch._dynamo.config.patch(disable = True)
     disabled.__enter__()
     request.addfinalizer(lambda: disabled.__exit__(None, None, None))
@@ -74,7 +58,6 @@ def forced(monkeypatch, request):
 
 
 def _apply(patches, name):
-    """Run a zoo patch by name; if it is missing, stock transformers runs so the real failure shows instead of an AttributeError."""
     patch = getattr(patches, name, None)
     if patch is not None:
         patch()
@@ -106,9 +89,9 @@ def test_gemma3_projector_float32_full_finetune(forced):
     gemma_patches.patch_Gemma3RMSNorm()
     _apply(gemma_patches, "patch_Gemma3MultiModalProjector")
     projector, vision_outputs = _gemma3_projector(torch.float32)
-    # Every Gemma 3 load pins its norms to float32 (UNSLOTH_HIGH_PRECISION_LAYERNORM); only those take the forced norm.
+    # Only norms pinned to float32 (every Gemma 3 load) take the forced norm.
     projector.mm_soft_emb_norm._pre_set_compute_dtype = torch.float32
-    # The forced norm really does hand the matmul fp16: the crash precondition.
+    # This fp16 output is the crash precondition.
     assert projector.mm_soft_emb_norm(torch.randn(1, 4, 16)).dtype == torch.float16
 
     out = projector(vision_outputs)
@@ -190,7 +173,7 @@ def test_gemma4_sdpa_promotes_mixed_qkv_and_leaves_matching_dtypes_alone(monkeyp
 @requires_gemma4
 @pytest.mark.parametrize("autocast", [False, True], ids = ["no_autocast", "autocast"])
 def test_gemma4_text_attention_meets_full_finetune_weights_only_without_autocast(forced, monkeypatch, autocast):
-    # fp32 weights (full finetuning): without autocast the fp16 norm output meets them; under autocast the Linears cast for themselves, so inputs stay fp16.
+    # Under autocast the Linears cast for themselves, so inputs stay fp16.
     monkeypatch.setattr(gemma4.Gemma4TextAttention, "forward", gemma4.Gemma4TextAttention.forward)
     config = Gemma4TextConfig(
         vocab_size = 32, hidden_size = 16, intermediate_size = 32, num_hidden_layers = 2,

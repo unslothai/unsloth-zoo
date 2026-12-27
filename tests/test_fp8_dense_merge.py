@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""FP8 dense merge-to-16bit (unslothai/unsloth issue 4919): FP8 dequantizes to 16bit, scale keys drop, and a missing scale raises instead of corrupting silently."""
 
 from __future__ import annotations
 
@@ -31,8 +16,7 @@ import torch
 if not hasattr(torch, "float8_e4m3fn"):
     pytest.skip("float8_e4m3fn unavailable", allow_module_level=True)
 
-# unsloth_zoo and transformers import bitsandbytes at import time; stub it only when absent with a
-# valid __spec__ (find_spec must not raise), so CPU-only runs work and it reports unavailable.
+# Stub bitsandbytes only if absent; a valid __spec__ keeps find_spec from raising.
 try:
     import bitsandbytes  # noqa: F401
 except Exception:
@@ -43,7 +27,7 @@ except Exception:
     _bnb = _stub_module("bitsandbytes")
     _bnb.__version__ = "0.0.0"
     _bnb_nn = _stub_module("bitsandbytes.nn")
-    class _Linear4bit:  # placeholder; isinstance checks just return False here
+    class _Linear4bit:
         pass
     _bnb_nn.Linear4bit = _Linear4bit
     _bnb.nn = _bnb_nn
@@ -63,7 +47,6 @@ class _FakeLoraStats:
 
 
 def _fp8_quant_channel(W):
-    """Per-channel (out, 1) FP8 quant like compressed-tensors fp8-dynamic."""
     max_fp8 = 448.0
     amax = W.abs().amax(dim=1, keepdim=True).clamp_min(1e-12)
     scale = amax / max_fp8
@@ -72,16 +55,14 @@ def _fp8_quant_channel(W):
 
 
 def _fp8_quant_row_1d(W):
-    """Per-row 1-D scale (fbgemm_fp8 / static channel quant)."""
     max_fp8 = 448.0
-    amax = W.abs().amax(dim=1).clamp_min(1e-12)  # 1-D, len == out_features
+    amax = W.abs().amax(dim=1).clamp_min(1e-12)
     scale = amax / max_fp8
     q = (W / scale.unsqueeze(1)).clamp(-max_fp8, max_fp8).to(torch.float8_e4m3fn)
     return q, scale.to(torch.bfloat16)
 
 
 def _fp8_quant_block(W, bs=128):
-    """DeepSeek-style (ceil(rows/bs), ceil(cols/bs)) block scale (weight_scale_inv)."""
     max_fp8 = 448.0
     rows, cols = W.shape
     srows, scols = -(-rows // bs), -(-cols // bs)
@@ -109,7 +90,7 @@ def test_fp8_dense_dequantizes_and_drops_scales(tmp_path):
         "model.layers.0.mlp.down_proj.weight": W_fp8,
         "model.layers.0.mlp.down_proj.weight_scale": scale,
         "model.layers.0.mlp.down_proj.input_scale": torch.ones(1, dtype=torch.float32),
-        "lm_head.weight": torch.randn(8, 8, dtype=torch.bfloat16),  # not FP8, passthrough
+        "lm_head.weight": torch.randn(8, 8, dtype=torch.bfloat16),
     })
 
     count, seen = _merge_and_overwrite_lora(
@@ -126,7 +107,6 @@ def test_fp8_dense_dequantizes_and_drops_scales(tmp_path):
         keys = list(f.keys())
         assert all(f.get_tensor(k).dtype != torch.float8_e4m3fn for k in keys)
         assert not any(k.endswith(("weight_scale", "weight_scale_inv", "input_scale")) for k in keys)
-        # Dequantized weight matches the real value within FP8 round-trip tolerance.
         merged = f.get_tensor("model.layers.0.mlp.down_proj.weight").float()
         assert torch.allclose(merged, W_real, atol=0.05)
         assert "lm_head.weight" in keys
@@ -210,7 +190,7 @@ def test_fp8_quant_config_detection():
         "format": "nvfp4-pack-quantized",
         "config_groups": {"group_0": {"weights": {"type": "float", "num_bits": 4}}},
     })
-    # compressed-tensors MXFP8: 8-bit float but microscaling; the MX marker excludes it.
+    # The MX marker excludes compressed-tensors MXFP8, which is microscaling.
     assert not _is_fp8_quant_config({
         "quant_method": "compressed-tensors",
         "format": "mxfp8-quantized",
@@ -220,7 +200,6 @@ def test_fp8_quant_config_detection():
         "quant_method": "compressed-tensors",
         "config_groups": {"group_0": {"weights": {"type": "float", "num_bits": 8, "format": "mxfp8"}}},
     })
-    # Malformed num_bits (null / non-int) must not crash; treated as not-FP8.
     assert not _is_fp8_quant_config({
         "quant_method": "compressed-tensors",
         "config_groups": {"group_0": {"weights": {"type": "float", "num_bits": None}}},
@@ -232,12 +211,12 @@ def test_fp8_quant_config_detection():
 
 
 def test_fp8_dense_per_channel_2d_scale_ignores_block_size(tmp_path):
-    """A 2-D per-channel (out, 1) scale dequantizes correctly even when weight_block_size does not tile the weight; the block size must not be applied."""
+    """The block size must not be applied to a 2-D per-channel (out, 1) scale."""
     from unsloth_zoo.saving_utils import _merge_and_overwrite_lora
 
     torch.manual_seed(7)
     W_real = torch.randn(64, 128, dtype=torch.float32) * 0.1
-    W_fp8, scale = _fp8_quant_channel(W_real)  # scale is 2-D (64, 1)
+    W_fp8, scale = _fp8_quant_channel(W_real)
     assert scale.ndim == 2 and scale.shape == (64, 1)
     shard = tmp_path / "model.safetensors"
     _write_shard(shard, {
@@ -262,10 +241,9 @@ def test_fp8_dense_per_channel_2d_scale_ignores_block_size(tmp_path):
 
 
 def test_fp8_dense_scale_grid_mismatch_with_block_size_raises(tmp_path):
-    """A 2-D scale grid that neither exactly divides the weight nor matches the configured block's ceil grid must raise, not dequantize with inferred tiles."""
     from unsloth_zoo.saving_utils import _merge_and_overwrite_lora
 
-    # 130x256 weight with block (128,128) would need a (2,2) grid; a (3,2) grid matches neither exact division (130 % 3 != 0) nor the block-size ceil grid.
+    # A (3,2) grid matches neither exact division nor the (2,2) block-size grid.
     W_fp8 = (torch.randn(130, 256) * 0.1).clamp(-448, 448).to(torch.float8_e4m3fn)
     bad_scale = torch.rand(3, 2, dtype=torch.float32) + 0.5
     shard = tmp_path / "model.safetensors"
@@ -288,14 +266,13 @@ def test_fp8_dense_scale_grid_mismatch_with_block_size_raises(tmp_path):
 
 
 def _run_cross_shard_merge(tmp_path, weight_in, scale_in, process_order):
-    """Writes an FP8 weight and its scale into separate shards, runs the per-shard rewrite in the given order, then the order-independent scale cleanup."""
     from unsloth_zoo.saving_utils import (
         _merge_and_overwrite_lora, _drop_resolved_fp8_scales_after_rewrite,
         _collect_fp8_weight_keys,
     )
     torch.manual_seed(5)
     W_real = torch.randn(64, 128, dtype=torch.float32) * 0.1
-    W_fp8, scale = _fp8_quant_channel(W_real)  # 2-D (64, 1) scale
+    W_fp8, scale = _fp8_quant_channel(W_real)
     s1 = tmp_path / "model-00001-of-00002.safetensors"
     s2 = tmp_path / "model-00002-of-00002.safetensors"
     contents = {
@@ -330,7 +307,6 @@ def _run_cross_shard_merge(tmp_path, weight_in, scale_in, process_order):
 
 
 def test_fp8_dense_scale_in_sibling_shard_weight_first(tmp_path):
-    """Weight in shard 1, scale in shard 2, processed weight-first."""
     s1 = tmp_path / "model-00001-of-00002.safetensors"
     s2 = tmp_path / "model-00002-of-00002.safetensors"
     _run_cross_shard_merge(tmp_path, weight_in=s1, scale_in=s2, process_order=(s1.name, s2.name))
@@ -354,10 +330,10 @@ def test_fp8_post_pass_preserves_unrelated_scale(tmp_path):
     W_fp8, scale = _fp8_quant_channel(W_real)
     shard = tmp_path / "model.safetensors"
     _write_shard(shard, {
-        "model.layers.0.mlp.down_proj.weight": W_fp8,                                    # FP8 weight
-        "model.layers.0.mlp.down_proj.weight_scale": scale,                              # its companion
-        "model.layers.0.mlp.router.weight": torch.randn(4, 128, dtype=torch.bfloat16),   # never FP8
-        "model.layers.0.mlp.router_scale": torch.randn(4, dtype=torch.bfloat16),         # unrelated buffer
+        "model.layers.0.mlp.down_proj.weight": W_fp8,
+        "model.layers.0.mlp.down_proj.weight_scale": scale,
+        "model.layers.0.mlp.router.weight": torch.randn(4, 128, dtype=torch.bfloat16),
+        "model.layers.0.mlp.router_scale": torch.randn(4, dtype=torch.bfloat16),
     })
     prerewrite_fp8 = _collect_fp8_weight_keys(str(tmp_path), [shard.name])
     assert "model.layers.0.mlp.down_proj.weight" in prerewrite_fp8
@@ -373,13 +349,12 @@ def test_fp8_post_pass_preserves_unrelated_scale(tmp_path):
         keys = set(f.keys())
         merged = f.get_tensor("model.layers.0.mlp.down_proj.weight")
     assert merged.dtype == torch.bfloat16
-    assert "model.layers.0.mlp.down_proj.weight_scale" not in keys   # FP8 companion dropped
-    assert "model.layers.0.mlp.router.weight" in keys                # unrelated weight kept
-    assert "model.layers.0.mlp.router_scale" in keys                 # unrelated scale NOT dropped
+    assert "model.layers.0.mlp.down_proj.weight_scale" not in keys
+    assert "model.layers.0.mlp.router.weight" in keys
+    assert "model.layers.0.mlp.router_scale" in keys
 
 
 def test_fp8_fused_expert_3d_dequantizes(tmp_path):
-    """A 3-D fused MoE expert FP8 tensor dequantizes per-expert, not hard-fails on rank 3."""
     from unsloth_zoo.saving_utils import _merge_and_overwrite_lora
 
     torch.manual_seed(8)
@@ -399,7 +374,7 @@ def test_fp8_fused_expert_3d_dequantizes(tmp_path):
     _merge_and_overwrite_lora(
         save_directory=str(tmp_path),
         filename="model.safetensors",
-        lora_weights=defaultdict(_FakeLoraStats),  # attention-only / no expert LoRA
+        lora_weights=defaultdict(_FakeLoraStats),
         output_dtype=torch.float32,
         model_class_name="Qwen3MoeForCausalLM",
         base_model_is_quantized=True,
@@ -416,7 +391,6 @@ def test_fp8_fused_expert_3d_dequantizes(tmp_path):
 
 
 def test_fp8_dense_one_d_row_scale_dequantizes(tmp_path):
-    """A 1-D per-row weight_scale (fbgemm / static FP8) must dequantize, not raise."""
     from unsloth_zoo.saving_utils import _merge_and_overwrite_lora
 
     torch.manual_seed(2)
@@ -448,7 +422,7 @@ def test_fp8_dense_one_d_row_scale_dequantizes(tmp_path):
 
 
 def test_fp8_dense_block_scale_partial_block(tmp_path):
-    """Block-quant with a dim not a multiple of the block: weight_block_size dequantizes correctly, while inferring rows // srows is wrong."""
+    """Inferring rows // srows is wrong when a dim is not a multiple of the block."""
     from unsloth_zoo.saving_utils import _merge_and_overwrite_lora
 
     torch.manual_seed(3)
@@ -478,7 +452,6 @@ def test_fp8_dense_block_scale_partial_block(tmp_path):
 
 
 def test_fp8_dense_path_refuses_moe_expert_lora(tmp_path):
-    """Dense FP8 can't fuse per-expert LoRA adapters; dispatcher routes MoE experts in-place."""
     from unsloth_zoo.saving_utils import _merge_and_overwrite_lora_fp8
 
     W_fp8, scale = _fp8_quant_channel(torch.randn(32, 48) * 0.1)
@@ -502,7 +475,7 @@ def test_fp8_dense_path_refuses_moe_expert_lora(tmp_path):
 
 
 def test_fp8_fused_moe_gate_up_lora_refused(tmp_path):
-    """Merging LoRA onto a fused 3-D FP8 gate_up_proj expert tensor must refuse, since merging raw FP8 values silently loses the delta."""
+    """Merging onto raw FP8 values silently loses the LoRA delta, so it must refuse."""
     from unsloth_zoo.saving_utils import _merge_and_overwrite_lora
 
     n_experts, inter, hidden, r = 2, 8, 12, 4
@@ -527,13 +500,12 @@ def test_fp8_fused_moe_gate_up_lora_refused(tmp_path):
 
 
 def test_fp8_moe_expert_lora_routes_to_inplace_not_dense(tmp_path):
-    """The dispatcher must not send FP8 MoE-expert LoRA to the dense rewrite (which would raise); it goes to the in-place quant-aware path, which keeps FP8."""
     from unsloth_zoo.saving_utils import _merge_and_overwrite_lora
     from unsloth_zoo.temporary_patches.moe_utils_fp8 import _fp8_requant_blockwise, _fp8_dequant_blockwise
 
     out_f, in_f, r = 32, 48, 4
     W_hp = torch.randn(out_f, in_f, dtype=torch.float32) * 0.1
-    W_fp8, scale = _fp8_requant_blockwise(W_hp, (out_f, in_f), torch.float32)  # per-tensor-ish block
+    W_fp8, scale = _fp8_requant_blockwise(W_hp, (out_f, in_f), torch.float32)
     shard = tmp_path / "model.safetensors"
     _write_shard(shard, {
         "model.layers.0.mlp.experts.0.gate_proj.weight": W_fp8,
@@ -543,7 +515,6 @@ def test_fp8_moe_expert_lora_routes_to_inplace_not_dense(tmp_path):
     lora["model.layers.0.mlp.experts.base_layer"] = _FakeLoraStats(
         lora_A=torch.randn(r, in_f) * 0.02, lora_B=torch.randn(2 * out_f, r) * 0.02, alpha=1.0,
     )
-    # Must not raise the dense "MoE experts" error; routed to the in-place quant-aware path.
     _merge_and_overwrite_lora(
         save_directory=str(tmp_path), filename="model.safetensors",
         lora_weights=lora, output_dtype=torch.bfloat16,
@@ -551,12 +522,10 @@ def test_fp8_moe_expert_lora_routes_to_inplace_not_dense(tmp_path):
         base_model_is_quantized=True, quant_type="fp8",
     )
     with safe_open(str(shard), framework="pt", device="cpu") as f:
-        # FP8 is preserved (in-place quant-aware merge), not dequantized to 16bit.
         assert f.get_tensor("model.layers.0.mlp.experts.0.gate_proj.weight").dtype == torch.float8_e4m3fn
 
 
 def test_fp8_e5m2_dequantizes(tmp_path):
-    """float8_e5m2 weights must be dequantized (scale applied), not passed through raw."""
     if not hasattr(torch, "float8_e5m2"):
         pytest.skip("float8_e5m2 unavailable")
     from unsloth_zoo.saving_utils import _merge_and_overwrite_lora
@@ -583,12 +552,10 @@ def test_fp8_e5m2_dequantizes(tmp_path):
         merged = f.get_tensor("model.layers.0.mlp.down_proj.weight")
         assert merged.dtype not in (torch.float8_e5m2, torch.float8_e4m3fn)
         merged = merged.float()
-    # Matches the scaled dequantization; raw pass-through (no scale) would not.
     assert torch.allclose(merged, ref, atol=1e-4)
 
 
 def test_fp8_fused_expert_underscore_scale(tmp_path):
-    """Fused expert FP8 with <key>_scale_inv naming (no .weight suffix) is found and dequantized, not reported as a missing scale."""
     from unsloth_zoo.saving_utils import _merge_and_overwrite_lora
 
     torch.manual_seed(12)
@@ -635,18 +602,15 @@ def _write_16bit_model(path):
 
 def test_resolve_fp8_16bit_sibling_local(tmp_path):
     from unsloth_zoo.saving_utils import _resolve_fp8_16bit_sibling
-    # Existing non-quantized 16bit sibling -> resolved (merge onto full precision).
     _write_16bit_model(tmp_path / "GLM-5.2")
     got = _resolve_fp8_16bit_sibling(str(tmp_path / "GLM-5.2-FP8"))
     assert got is not None and str(got).endswith("GLM-5.2") and "FP8" not in str(got)
-    # No sibling on disk -> None (fall back to FP8 dequant).
     assert _resolve_fp8_16bit_sibling(str(tmp_path / "Nonexistent-FP8")) is None
     assert _resolve_fp8_16bit_sibling(str(tmp_path / "GLM-5.2")) is None
 
 
 def test_resolve_fp8_16bit_sibling_quantized_sibling_ignored(tmp_path):
     from unsloth_zoo.saving_utils import _resolve_fp8_16bit_sibling
-    # A sibling that is itself quantized must NOT be used as the 16bit base.
     base = tmp_path / "GLM-5.2"
     base.mkdir(parents=True)
     save_file({"w": torch.zeros(2, 2)}, str(base / "model.safetensors"), metadata={"format": "pt"})
@@ -657,7 +621,6 @@ def test_resolve_fp8_16bit_sibling_quantized_sibling_ignored(tmp_path):
 
 
 def test_fp8_keeps_non_companion_scale_tensors(tmp_path):
-    """Tensors named *_scale or *_scale_inv that are not companions of an FP8 weight (logit_scale, router per_expert_scale) must survive the rewrite."""
     from unsloth_zoo.saving_utils import _merge_and_overwrite_lora
 
     torch.manual_seed(3)
@@ -666,7 +629,7 @@ def test_fp8_keeps_non_companion_scale_tensors(tmp_path):
     shard = tmp_path / "model.safetensors"
     _write_shard(shard, {
         "model.layers.0.mlp.down_proj.weight": W_fp8,
-        "model.layers.0.mlp.down_proj.weight_scale": scale,          # real FP8 companion -> dropped
+        "model.layers.0.mlp.down_proj.weight_scale": scale,
         "model.layers.0.mlp.router.per_expert_scale": torch.randn(8, dtype=torch.bfloat16),
         "model.embed_scale": torch.randn(4, dtype=torch.bfloat16),
         "logit_scale": torch.tensor([2.5], dtype=torch.float32),
@@ -689,7 +652,6 @@ def test_fp8_keeps_non_companion_scale_tensors(tmp_path):
 
 
 def test_fp8_preserves_non_fp8_buffer_dtypes(tmp_path):
-    """Non-FP8, non-merged buffers (int64, bool, float32) keep their dtype rather than being cast to output_dtype like dequantized FP8 weights."""
     from unsloth_zoo.saving_utils import _merge_and_overwrite_lora
 
     torch.manual_seed(4)
@@ -719,7 +681,6 @@ def test_fp8_preserves_non_fp8_buffer_dtypes(tmp_path):
 
 
 def test_fp8_static_activation_scales_are_dropped(tmp_path):
-    """Static FP8 (Ministral-3, Mistral-Small-4) `.activation_scale` / fused `_activation_scale` are dropped."""
     from unsloth_zoo.saving_utils import _merge_and_overwrite_lora
 
     torch.manual_seed(3)
@@ -744,7 +705,6 @@ def test_fp8_static_activation_scales_are_dropped(tmp_path):
         "model.layers.0.self_attn.k_proj.activation_scale": torch.tensor(0.05),
         "model.layers.0.self_attn.k_proj.weight_scale_inv": scale.clone(),
     })
-    # k_proj weight in shard 1, its scales in shard 2: dropped by the post-pass.
     with safe_open(str(s1), framework="pt", device="cpu") as f:
         t = {k: f.get_tensor(k) for k in f.keys()}
     t["model.layers.0.self_attn.k_proj.weight"] = W_fp8.clone()
