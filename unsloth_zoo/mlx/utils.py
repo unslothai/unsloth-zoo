@@ -2707,7 +2707,7 @@ def make_baseline_loss_fn(label_smoothing=0.0):
 
 
 # Shared with the CUDA collator so the two backends cannot drift apart.
-from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS
+from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 _IMAGE_TOKEN_STRINGS = tuple(VLM_PLACEHOLDER_TOKENS)
 
 
@@ -4817,13 +4817,16 @@ def make_vlm_cce_loss_fn(model, assistant_token_id=0, ignore_token_ids=None, los
 
 
 def _get_vlm_image_size(config, processor):
-    """Target size for uniform resizing; None for a processor that sizes images to its own token budget."""
+    ip = getattr(processor, "image_processor", None)
+    if _config_get(config, "model_type") in _FIXED_BUDGET_MODEL_TYPES \
+        and getattr(ip, "max_soft_tokens", None) is None \
+        and _processor_image_size(ip, 1024, 768) is not None:
+        return partial(_shrink_to_processor_size, ip)
     vc = config.get("vision_config") if isinstance(config, dict) else getattr(config, "vision_config", None)
     if vc is not None:
         sz = vc.get("image_size") if isinstance(vc, dict) else getattr(vc, "image_size", None)
         if isinstance(sz, int) and sz > 0:
             return sz
-    ip = getattr(processor, "image_processor", None)
     # Gemma 4 resizes to its soft-token budget itself; its `size` (224) is nominal, not an input limit.
     if getattr(ip, "max_soft_tokens", None) is not None:
         return None
@@ -7114,6 +7117,8 @@ def _resize_vlm_images(images, image_size):
             image = image.convert("RGB")
             if _is_vlm_no_resize_image_size(image_size):
                 pass
+            elif callable(image_size):
+                image = image_size(image)
             elif isinstance(image_size, int):
                 # Only shrink, as processors handle upscaling; scale by the larger side so tall images shrink too.
                 width, height = image.size
