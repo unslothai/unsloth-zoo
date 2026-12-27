@@ -3,6 +3,8 @@
 
 """A small LoRA keeps its effect on a bfloat16 base: the base product adds onto the LoRA term."""
 import copy
+import sys
+import types
 
 import pytest
 import torch
@@ -133,7 +135,8 @@ def test_what_keeps_pefts_order(first, change):
     assert first == [False]
 
 
-def test_one_token_of_a_reply_and_float32_keep_pefts_order(first):
+def test_one_token_without_core_and_float32_keep_pefts_order(first, monkeypatch):
+    monkeypatch.delitem(sys.modules, "unsloth.kernels.utils", raising=False)
     layer = _layer().eval()
     with torch.no_grad():
         layer(_x(1))
@@ -142,10 +145,44 @@ def test_one_token_of_a_reply_and_float32_keep_pefts_order(first):
     assert first == [False, True, False]
 
 
-def test_grpo_with_vllm_rounds_like_vllm(first, monkeypatch):
-    import sys
-    import types
+@pytest.fixture
+def core(monkeypatch):
+    """What the decode of unsloth.kernels.utils offers."""
+    casts = []
 
+    def fast_lora_weights(A, B, dtype):
+        casts.append(dtype)
+        return A.to(dtype), B.to(dtype)
+
+    utils = types.SimpleNamespace(
+        LORA_FUSED_PASSES=True, _DECODE_LORA_FIRST=True, _fast_lora_weights=fast_lora_weights,
+        _add_product=lambda update, a, b, scale: update(a, b, beta=scale), casts=casts,
+    )
+    monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", utils)
+    return utils
+
+
+@pytest.mark.parametrize("base_bias", [False, True])
+@pytest.mark.parametrize("rows", [2, 8])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_one_token_of_a_reply_adds_the_lora_as_the_prompt_does(first, core, compiled, rows, base_bias):
+    if compiled and tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
+        pytest.skip("this torch keeps PEFT's order while compiling")
+    layer, x = _layer(base_bias=base_bias).eval(), _x(rows // 2).view(rows, 1, K)
+    step = torch.compile(layer, backend="eager", fullgraph=True) if compiled else layer
+    with torch.inference_mode():
+        prompt = layer(x.view(1, rows, K)).view(rows, 1, N)
+        got = step(x)
+        assert compiled or (first == [True, True] and core.casts == [BF16])
+        core._DECODE_LORA_FIRST = False
+        old = step(x)
+        core._DECODE_LORA_FIRST, core.LORA_FUSED_PASSES = True, False
+        assert torch.equal(step(x), old)  # vLLM's order for GRPO with vLLM
+    assert torch.equal(got, prompt)
+    assert not torch.equal(old, prompt)
+
+
+def test_grpo_with_vllm_rounds_like_vllm(first, monkeypatch):
     utils = types.SimpleNamespace(LORA_FUSED_PASSES=False)
     monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", utils)
     layer = _layer()
