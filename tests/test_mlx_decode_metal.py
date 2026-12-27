@@ -4067,7 +4067,7 @@ def test_exact_inkling2_message_controller_fuses_fast_verify_blocks(monkeypatch)
     x, m = mx.random.normal((1, 1, 256)), mx.random.normal((1, 1, 256))
     ref_mc = mc(x, m)
     mx.eval(refs, ref_mc, ref_wide)
-    with decode.inference_scopes(model):   # first-use kernel checks launch too: run them before counting
+    with decode.inference_scopes(model):
         mx.eval([shape(ids) for fns in shapes.values() for shape in fns for ids in calls], mc(x, m), engine_verify(wide, False))
     for name in ("_mc_t1_launch", "_mc_pre_post_launch", "_attn_res_launch"):
         launch = getattr(decode, name)
