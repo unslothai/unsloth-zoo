@@ -144,3 +144,12 @@ jobs:
         continue-on-error: true
         run: |
           python3 scripts/enforce_kwargs_spacing.py unsloth_zoo unsloth_zoo_downloads
+
+      - name: Comment share of changed files (warning only)
+        # Names files that this change puts (further) over the comment limit of their area.
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          python scripts/comment_share.py --self-test
+          git fetch --no-tags --deepen=1 origin "$GITHUB_SHA"
+          python scripts/comment_share.py --changed-since HEAD^1
