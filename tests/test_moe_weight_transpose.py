@@ -285,3 +285,55 @@ def test_expert_lora_kernel_runs_on_measured_radeon_cards(monkeypatch, arch, env
     assert mwt._lora_b_decline(Weight(), 64, 4, 64) is declined
     if arch and env is None:
         assert mwt._lora_b_decline(Weight(), 128, 4, 32) is True  # too few experts
+
+
+@pytest.mark.parametrize("rocm,arch,experts,launched", [
+    (True, "gfx1201", 64, True), (True, "gfx1200", 128, True), (True, "gfx1151", 256, True),
+    (True, "gfx1201", 32, False), (True, "gfx1151", 63, False), (True, "gfx1100", 128, False), (False, None, 32, True),
+])
+def test_value_and_gradient_take_the_same_path_in_a_chain(monkeypatch, rocm, arch, experts, launched):
+    from unsloth_zoo.temporary_patches import moe_utils as mu
+
+    dim, rank, layers = 96, 4, 4
+    launches = []
+    decline = mwt._lora_b_decline
+
+    class OnCard:
+        device = torch.device("cuda", 0)
+
+        def __init__(self, w):
+            self.w = w
+
+        def __getattr__(self, name):
+            return getattr(self.w, name)
+
+    class Torch:
+        Tensor = OnCard
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(src, dst, rows, cols, stride_batch, stride_row, **options):
+                launches.append((rows, cols))
+                dst.copy_(src.as_strided((rows, rank, cols), (stride_row, stride_batch, 1)).permute(2, 1, 0))
+            return launch
+
+    monkeypatch.delenv("UNSLOTH_MOE_TRITON_TRANSPOSE", raising = False)
+    monkeypatch.setattr(mwt, "torch", Torch())
+    monkeypatch.setattr(mwt, "triton", SimpleNamespace(cdiv = lambda a, b: -(-a // b)))
+    monkeypatch.setattr(mwt, "is_rocm_torch", lambda *a: rocm)
+    monkeypatch.setattr(mwt, "is_cpp_fake_tensor", lambda w: False)
+    monkeypatch.setattr(mwt, "_transpose_last2_kernel", Kernel(), raising = False)
+    monkeypatch.setattr(mwt, "_lora_b_decline", lambda w, *shape: decline(OnCard(w), *shape))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a: SimpleNamespace(gcnArchName = arch))
+
+    weights = [torch.nn.Parameter(torch.randn(dim, rank * experts)) for _ in range(layers)]
+    x = torch.randn(experts, 3, dim)
+    for w in weights:
+        b = mu._ExpertMajorGroupedOperand.apply(w, experts, rank, mu.LORA_B_LAYOUT_RANK_MAJOR)
+        x = x + torch.bmm(torch.bmm(x, b.transpose(1, 2)).tanh(), b)
+    x.sum().backward()
+    assert launches == ([(dim, experts)] * layers + [(experts, dim)] * layers if launched else [])

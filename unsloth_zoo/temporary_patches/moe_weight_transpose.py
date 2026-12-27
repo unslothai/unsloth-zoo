@@ -173,7 +173,7 @@ def _rocm_declines(device, experts):
 
 def _lora_b_decline(w, rows, rank, cols):
     return (
-        triton is None or w.device.type != "cuda" or _rocm_declines(w.device, cols)
+        triton is None or w.device.type != "cuda" or _rocm_declines(w.device, min(rows, cols))  # the gradient swaps them
         or type(w) not in (torch.Tensor, torch.nn.Parameter) or is_cpp_fake_tensor(w)
         or w.dtype not in _DTYPES or not w.is_contiguous() or w.is_neg() or w.is_conj()
         or min(rows, cols) < 32 or not 1 < rank <= _MAX_EXPERTS or w.numel() != rows * rank * cols
