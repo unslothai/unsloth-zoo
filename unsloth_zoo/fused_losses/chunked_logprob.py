@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Per-token log-probabilities of `hidden @ lm_head.T` without keeping `[tokens, vocab]` logits for backward.
-
-Forward keeps only per-token logsumexp; backward recomputes each chunk's logits. Peak memory is one chunk.
-"""
+"""Chunked per-token log-probs: forward keeps only the logsumexp, backward recomputes each chunk's logits."""
 
 __all__ = [
     "UnslothChunkedLogProbs",
@@ -61,8 +45,7 @@ def _default_chunk_gb(device = None):
 
 
 def chunked_logprob_rows(vocab_size, target_gb = None, n_rows = None, device = None):
-    """Rows per chunk keeping one chunk's logits near `target_gb`. At least 2: a one-row head gradient is a K=1
-    matmul Inductor mis-lowers under dynamic shapes."""
+    """At least 2 rows: Inductor mis-lowers a one-row head gradient (K=1 matmul) under dynamic shapes."""
     target_gb = _default_chunk_gb(device) if target_gb is None else target_gb
     rows = int(target_gb * (1024**3) / (max(int(vocab_size), 1) * _BYTES_PER_LOGIT))
     if n_rows is not None:
@@ -74,12 +57,9 @@ def chunked_logprob_rows(vocab_size, target_gb = None, n_rows = None, device = N
 
 
 _FUSED_LINEAR = os.environ.get("UNSLOTH_FUSED_LINEAR", "1") != "0"
-# aten::mm.dtype (torch >= 2.8): a 16-bit GEMM with float32 output, CUDA / ROCm kernels only, no autograd formula.
-# Used on CUDA only: ROCm keeps the float32 head copy it always had.
+# aten::mm.dtype (torch >= 2.8): 16-bit GEMM, float32 output, no autograd formula; not used on ROCm.
 _MM_OUT_DTYPE = hasattr(torch.ops.aten, "mm") and hasattr(torch.ops.aten.mm, "dtype") and not is_rocm_torch(torch)
-# The fused kernels already score with float32-out logits here (fused_linear._logits_mode), so an fp32 lm_head
-# request keeps them instead of falling back to a float32 copy of the head. ROCm and
-# UNSLOTH_LOGPROB_FP32_LOGITS=0 / 2 give 16-bit logits there.
+# The fused kernels already give float32 logits here, so an fp32 lm_head request needs no float32 head copy.
 _FUSED_FP32_LOGITS = (
     _FUSED_LINEAR and _MM_OUT_DTYPE and not is_rocm_torch(torch)
     and os.environ.get("UNSLOTH_LOGPROB_FP32_LOGITS", "1") == "1"
@@ -88,8 +68,7 @@ _FUSED_FP32_LOGITS = (
 
 
 def fused_fp32_logits_ok(weight):
-    """True when the fused kernels project this 16-bit CUDA head with float32-out logits. A float32 head is excluded:
-    under autocast the fused kernels round its weights to the autocast dtype, which an fp32 lm_head must not do."""
+    """Excludes a float32 head: under autocast the fused kernels would round its weights to the autocast dtype."""
     return (
         _FUSED_FP32_LOGITS and torch.is_tensor(weight) and weight.is_cuda
         and weight.dtype in (torch.float16, torch.bfloat16)
@@ -97,13 +76,12 @@ def fused_fp32_logits_ok(weight):
 
 
 def fp32_lm_head_auto_ok(weight):
-    """The unset default's scope: a 16-bit CUDA head (an fp32 head keeps its previous scorer unless =1)."""
+    """Scope of the unset default: a 16-bit CUDA head."""
     return torch.is_tensor(weight) and weight.is_cuda and weight.dtype in (torch.float16, torch.bfloat16)
 
 
 def fp32_out_linear_ok(weight):
-    """True when `fp32_out_linear` can project through this head without a float32 copy of it. A trainable head keeps
-    the copy: its gradient then accumulates over the chunks in float32 and is rounded once."""
+    """A trainable head keeps the float32 copy, so its gradient accumulates in float32 and is rounded once."""
     return (
         _MM_OUT_DTYPE and torch.is_tensor(weight) and weight.is_cuda
         and weight.dtype in (torch.float16, torch.bfloat16) and not weight.requires_grad
@@ -111,9 +89,7 @@ def fp32_out_linear_ok(weight):
 
 
 def half_logit_grad(grad, dtype):
-    """A float32 logit gradient in a 16-bit GEMM dtype, plus the scale to multiply the float32 GEMM result by.
-    float16 flushes GRPO's small per-token weights (1 / tokens times small probabilities) to zero, so it gets the
-    gradient divided by its absolute max first; bfloat16 has float32's range and is cast as is (scale None)."""
+    """Returns (grad, scale): float16 would flush small gradients to zero, so it is divided by its abs max first."""
     if dtype != torch.float16:
         return grad.to(dtype), None
     scale = grad.abs().amax().to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny)
@@ -121,9 +97,7 @@ def half_logit_grad(grad, dtype):
 
 
 class _Fp32OutLinear(torch.autograd.Function):
-    # x @ w.T (+ b) in the 16-bit dtype with float32 accumulation and output: the float32 logits of an fp32
-    # lm_head, without a float32 copy of the weight. Backward runs the 16-bit GEMMs with float32 output on the logit
-    # gradient in the weight dtype (float16 rescaled first, see half_logit_grad).
+    # x @ w.T (+ b) with float32 output; dX = dY @ W, dW = dY.T @ X, with dY cast to the weight dtype.
     @staticmethod
     def forward(ctx, x, w, b):
         out = torch.mm(x, w.t(), out_dtype = torch.float32)
@@ -203,7 +177,7 @@ _eager = set()
 
 
 def _device_scalars(values, device):
-    """A small float32 vector on `device` without a host sync: staged in pinned memory, copied without blocking."""
+    """Staged in pinned memory and copied without blocking, to avoid a host sync."""
     host = torch.tensor(values, dtype = torch.float32, device = "cpu")  # pinned staging, whatever the default device
     if device.type != "cuda" or not torch.cuda.is_available():
         return host.to(device)
@@ -267,10 +241,7 @@ def _project(hidden, weight, bias, compute_dtype, fp32_out = False):
 
 
 class UnslothChunkedLogProbs(torch.autograd.Function):
-    """logp[i] = log_softmax(transform(hidden[i] @ weight.T + bias) / temperature)[targets[i]] for hidden [N, H].
-
-    Returns (logps [N] float32, mean_logits [N] float32 or None, non-differentiable, pre-temperature).
-    """
+    """Returns (logps [N], mean_logits [N] or None); mean_logits is pre-temperature and non-differentiable."""
 
     @staticmethod
     def forward(
@@ -363,10 +334,7 @@ def unsloth_chunked_logprobs(
     return_mean_logits: bool = False,
     max_rows_per_chunk: Optional[int] = None,
 ):
-    """Per-token log-probs for hidden_states [..., H] and index [...] (valid token ids), shape [...] float32.
-
-    Same contract as chunked_hidden_states_selective_log_softmax, but backward recomputes logits per chunk.
-    """
+    """Per-token float32 log-probs for hidden_states [..., H]; index [...] must hold valid token ids."""
     if _FUSED_LINEAR:
         from unsloth_zoo.fused_losses.fused_linear import fused_linear_logprobs
 
@@ -401,8 +369,7 @@ _MASKED_LOGPROBS_KWARGS = frozenset((
 
 
 def unsloth_masked_logprobs(hidden_states, lm_head, labels, mask = None, ignore_index = -100, **kwargs):
-    """Like unsloth_chunked_logprobs, but only rows where `mask` (default labels != ignore_index) is set reach the head;
-    the rest are 0. `masked_scatter` keeps an all-masked batch connected to the graph."""
+    """Log-probs of masked-in rows, 0 elsewhere; masked_scatter keeps an all-masked batch in the graph."""
     if mask is None:
         mask = labels != ignore_index
     mask = mask.to(device = hidden_states.device, dtype = torch.bool)  # a 0 / 1 integer mask selects, never indexes
@@ -428,10 +395,7 @@ def unsloth_masked_logprobs(hidden_states, lm_head, labels, mask = None, ignore_
 
 
 class UnslothChunkedCE(torch.autograd.Function):
-    """sum(-logp[i] for labelled rows) / divisor, with the gradient taken chunk by chunk in forward.
-
-    `scaling` (fp16 GradScaler) multiplies the stored gradients; backward divides it back out.
-    """
+    """Gradients are computed chunk by chunk in forward, times `scaling`; backward divides it back out."""
 
     @staticmethod
     def forward(
@@ -492,7 +456,7 @@ class UnslothChunkedCE(torch.autograd.Function):
 
 
 def _ce_targets(labels, mask, shift_labels, ignore_index, device):
-    """Flat next-token targets with unlabelled (and `mask == 0`) positions at ignore_index; plain torch so it traces."""
+    """Flat next-token targets, ignore_index where unlabelled or `mask == 0`; plain torch so it traces."""
     labels = labels.to(device)
     if mask is not None:
         mask = mask.to(device)
@@ -522,8 +486,7 @@ def unsloth_chunked_ce_loss(
     logit_softcapping = 0.0, rows_per_chunk = None,
     target_gb = None, label_smoothing = 0.0, logits_bias = None, fp32_head_grad = False,
 ):
-    """Drop-in for the chunked fused CE (same shift / mask / n_items / scaling contract), scoring only labelled rows.
-    A zero `scaling` stores unscaled gradients, so a collapsed GradScaler gives zeros rather than 0 * inf."""
+    """Chunked CE over labelled rows; a zero `scaling` stores unscaled gradients, avoiding 0 * inf."""
     device = lm_head_weight.device
     targets = _ce_targets(labels, mask, shift_labels, ignore_index, device)
     divisor = _ce_divisor(n_items, targets, ignore_index, device)

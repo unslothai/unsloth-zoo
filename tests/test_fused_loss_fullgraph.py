@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Fused preference logps and no-grad fused CE scoring compile with fullgraph=True; traced code must avoid boolean-mask
-row compaction (data-dependent size) and GradScaler.get_scale(), which Dynamo skips."""
+"""Traced code must avoid boolean-mask row compaction and GradScaler.get_scale(), which Dynamo skips."""
 
 import os
 
@@ -23,7 +9,7 @@ import pytest
 import torch
 from torch._dynamo.utils import counters
 
-# UNSLOTH_ALLOW_CPU is read once at import, so set it only around the zoo imports and restore the old value; a module-scope write leaks into later tests.
+# UNSLOTH_ALLOW_CPU is read once at import; restore it so it does not leak into later tests.
 _PREVIOUS_ALLOW_CPU = os.environ.get("UNSLOTH_ALLOW_CPU")
 try:
     os.environ.setdefault("UNSLOTH_ALLOW_CPU", "1")
@@ -100,28 +86,53 @@ def test_preference_logps_explain_zero_breaks():
     assert explanation.graph_count == 1
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def _direct(states, weight, labels, mask, sliced):
+    hidden, targets, head = states.detach()[mask], labels[mask], weight.detach()
+    stats = []
+    for start in range(0, hidden.shape[0], 3):
+        logits = preference._chunk_logits(hidden[start:start + 3], head, None, (0.0, 0.0, 0.0))
+        mean, lse_sq = logits.mean(-1), (2.0 * logits).logsumexp(-1)
+        logp, lse = preference.target_logprob_(logits, targets[start:start + 3])
+        stats.append(torch.stack([logp, mean, lse_sq - 2.0 * lse, lse]))
+    stats = torch.cat(stats, 1) if stats else torch.zeros(4, 0)
+    logps, mean_logits, lssp = (torch.zeros(mask.shape).masked_scatter(mask, x) for x in stats[:3])
+    grad = torch.linspace(0.5, 1.5, mask.shape[-1]).expand(mask.shape)[mask]
+    ctx = preference._BackwardContext((True, weight.requires_grad, False), 3, (0.0, 0.0, 0.0), sliced)
+    if sliced:
+        grads = preference._sliced_backward(ctx, hidden, head, None, targets, stats[3], stats[0], grad)
+    else:
+        grads = preference._chunked_backward(ctx, hidden, head, None, targets, stats[0], grad)
+    grad_hidden = torch.zeros_like(states)
+    grad_hidden[mask] = grads[0]
+    return logps, mean_logits, lssp, (grad_hidden, grads[1])
+
+
+def _full_logits(states, weight, labels, mask):
+    logits = states @ weight.t()
+    logp = logits.log_softmax(-1)
+    picked = logp.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    return tuple(x * mask for x in (picked, logits.mean(-1).detach(), (2.0 * logp).logsumexp(-1).detach()))
+
+
+@pytest.mark.parametrize("dtype, rtol", [(torch.float32, 1e-5), (torch.bfloat16, 2e-2), (torch.float16, 3e-3)])
 @pytest.mark.parametrize("head_grad", [True, False])
-def test_preference_logps_matches_autograd_function_path(dtype, head_grad, monkeypatch):
-    # Matches autograd.Function bitwise, incl. vocab-sliced backward of trainable half heads.
-    legacy = getattr(preference, "_fused_linear_token_logps_function", None)
-    if legacy is None:
-        pytest.skip("no custom op path")
+def test_preference_logps_match_direct_loops_and_full_logits(dtype, rtol, head_grad, monkeypatch):
     monkeypatch.setattr(preference, "_FUSED_LINEAR", False)
-    def old(states, weight, labels, mask):
-        out = legacy(states, weight, None, labels, mask, 0.0, 0.0, 0.0, 3, True, True)
-        return out["per_token_logps"], out["mean_logits"], out["log_sum_sq_probs"]
-    # (64, 60) selects more than 2 * vocab rows, so a trainable half head takes the per chunk backward.
+    # (64, 60) selects over 2 * vocab rows, so a trainable half head takes per-chunk backward.
     for seq_len, valid in ((8, 6), (64, 60), (8, 0)):
-        a = _run(old, _inputs(seq_len, valid, dtype, head_grad = head_grad))
-        b = _run(_score, _inputs(seq_len, valid, dtype, head_grad = head_grad))
-        for x, y in zip(a[:3], b[:3]):
-            assert x.dtype == y.dtype and torch.equal(x, y)
-        for x, y in zip(a[3], b[3]):
-            assert (x is None) == (y is None)
+        inputs = _inputs(seq_len, valid, dtype, head_grad = head_grad)
+        sliced = head_grad and dtype != torch.float32 and seq_len == 8
+        want = _direct(*inputs, sliced)
+        states, weight = (x.detach().double().requires_grad_(x.requires_grad) for x in inputs[:2])
+        full = _run(_full_logits, (states, weight, *inputs[2:]))
+        got = _run(_score, inputs)
+        pairs = list(zip(got[:3] + got[3], want[:3] + want[3], full[:3] + full[3]))
+        for x, y, z in pairs:
+            assert (x is None) == (z is None) and (x is None) == (y is None)
             if x is not None:
                 assert x.dtype == y.dtype and torch.equal(x, y)
-    assert torch.count_nonzero(b[3][0][~_inputs(8, 0)[3]]) == 0
+                assert (x.double() - z).abs().max() <= rtol * z.abs().max()
+    assert torch.count_nonzero(got[3][0][~inputs[3]]) == 0
 
 
 def test_preference_logps_custom_op_opcheck():
@@ -138,7 +149,6 @@ def test_preference_logps_custom_op_opcheck():
 
 @pytest.mark.parametrize("seq_len, valid", [(8, 5), (64, 60)])
 def test_preference_logps_custom_op_opcheck_half_head_hidden_grad(seq_len, valid):
-    # fp16: (64, 60) (>2*vocab rows) uses per-chunk backward; op must return lse at fake shape.
     if not hasattr(torch.library, "opcheck"):
         pytest.skip("torch.library.opcheck unavailable")
     states, weight, labels, mask = _inputs(seq_len, valid, dtype = torch.float16)
@@ -181,11 +191,11 @@ def test_fused_ce_no_grad_fullgraph_with_real_grad_scaler():
         assert explanation.graph_break_count == 0, explanation.break_reasons
         torch._dynamo.reset()
         got = torch.compile(score, backend = "aot_eager", fullgraph = True)(states)
-    # Eager may run the inner chunk compiled by inductor, so compare both to a float64 oracle.
+    # Eager may run the inner chunk compiled by inductor, so compare both to float64.
     logits = states[:, :-1].double() @ head.weight.double().t()
     oracle = torch.nn.functional.cross_entropy(logits.reshape(-1, 16), labels[:, 1:].reshape(-1))
-    torch.testing.assert_close(eager.double(), oracle, rtol = 1e-3, atol = 2e-3)  # fp16 logits
-    torch.testing.assert_close(got.double(), oracle, rtol = 1e-3, atol = 2e-3)  # fp16 logits
+    torch.testing.assert_close(eager.double(), oracle, rtol = 1e-3, atol = 2e-3)
+    torch.testing.assert_close(got.double(), oracle, rtol = 1e-3, atol = 2e-3)
 
 
 def test_fused_ce_training_still_reads_grad_scaler(monkeypatch):

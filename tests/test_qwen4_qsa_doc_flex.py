@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
 
@@ -252,9 +239,7 @@ def test_gpu_packed_flex_matches_stock_forward_and_backward(patched, monkeypatch
 
 
 def test_compiled_doc_flex_attention_keeps_one_graph_across_lengths(patched, monkeypatch):
-    # The attention compiled inside a decoder block graph-breaks at the doc-flex check and the attend call. Its
-    # resumes restart from eager values: ints (input_shape) and the eager attend output carried no dynamic mark,
-    # so each resume compiled the first batch length static and recompiled on the second.
+    # Graph-break resumes restart from eager values, which need dynamic marks to avoid recompiles.
     from torch._dynamo.testing import CompileCounter
 
     monkeypatch.setenv("UNSLOTH_QWEN4_QSA_DOC_FLEX", "force")
@@ -285,3 +270,49 @@ def test_compiled_doc_flex_attention_keeps_one_graph_across_lengths(patched, mon
         frames.append(counter.frame_count)
     torch._dynamo.reset()
     assert frames[1] == frames[0] and frames[2] == frames[0], frames
+
+
+@pytest.mark.skipif(not hasattr(torch.compiler, "set_stance"), reason = "needs torch.compile stances")
+@pytest.mark.parametrize("layers", [1, 3])
+def test_doc_flex_retries_after_a_layer_major_cache_miss(patched, monkeypatch, layers):
+    from torch._dynamo.testing import CompileCounter
+    from unsloth_zoo import block_swap_layer_major as lm, sparse_attention
+
+    monkeypatch.delenv("UNSLOTH_QWEN4_QSA_DOC_FLEX", raising = False)
+    monkeypatch.setattr(zoo, "_DOC_FLEX_FAILED", {})
+    monkeypatch.setattr(zoo, "QWEN4_QSA_DOC_FLEX_STATS", dict.fromkeys(zoo.QWEN4_QSA_DOC_FLEX_STATS, 0))
+    monkeypatch.setattr(sparse_attention, "_flex_eligible", lambda q, kv_len = None: q.shape[:3] == (1, 1, 1))
+    counter = CompileCounter()
+    monkeypatch.setattr(sparse_attention, "_FLEX", torch.compile(flex_attention.flex_attention, backend = counter))
+    model = _model(layers = layers).train()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": True})
+
+    def step(n):
+        ids = torch.cat(_docs([32] * n))[None]
+        pos = torch.arange(32).repeat(n)[None]
+        cu = torch.arange(n + 1, dtype = torch.int32) * 32
+        out = model(input_ids = ids, position_ids = pos, cu_seq_lens_q = cu, use_cache = False)
+        loss = out.logits.square().mean()
+        loss.backward()
+        return loss.detach()
+
+    torch._dynamo.reset()
+    try:
+        step(8)
+        model.zero_grad(set_to_none = True)
+        calls = [lambda: step(16)] * 2
+        result, why = lm.run_layer_major(model.model.layers, calls, model = model)
+        assert not zoo._DOC_FLEX_FAILED
+        if result is None:
+            assert why.startswith(lm.COMPILED_IN_WINDOW), why
+            assert all(p.grad is None for p in model.parameters())
+            for call in calls:
+                call()
+        model.zero_grad(set_to_none = True)
+        before = zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"]
+        result, why = lm.run_layer_major(model.model.layers, calls, model = model)
+        assert why is None, why
+        assert zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] == before + 2 * layers
+        assert zoo.QWEN4_QSA_DOC_FLEX_STATS["fallback"] == 0
+    finally:
+        torch._dynamo.reset()

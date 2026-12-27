@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""lift_experts: offloaded MoE layers read only the routed experts, from a cache on the card or the host copy, with the
-results of whole layers. CPU: the card is emulated by host tensors."""
+"""CPU tests of lift_experts; host tensors emulate the card."""
 
 from unittest.mock import patch
 
@@ -126,6 +112,13 @@ def _room(sw, slots):
     return rest + 2 * whole + slots * sum(nbytes(b, k) for b, t in zip(sw.blocks, taken) for k in t) // _EXPERTS
 
 
+def _room_one(sw, slots):
+    """_room with one scratch stack; `slots` / _EXPERTS of a second one more."""
+    stack = max(sum(-(-oe._spec(b, k)[2] // 256) * 256 for ks in oe.expert_stacks(b).values() for k in ks)
+                for b in sw.blocks)
+    return _room(sw, 0) - stack + slots * stack // _EXPERTS
+
+
 @pytest.mark.parametrize("pinned", [False, True])
 @pytest.mark.parametrize("slots", [0, 1, 3, _EXPERTS])
 @pytest.mark.parametrize("prompt", [4, 40])
@@ -169,11 +162,33 @@ def test_routed_experts_give_the_results_of_whole_layers(card, prompt, slots, pi
         assert all(p.numel() == 0 for b in sw.blocks for p in b.params)
 
 
+@pytest.mark.parametrize("slots", [-_EXPERTS, -1])
+def test_one_scratch_stack_where_two_do_not_fit(card, slots):
+    layers = [Layer(s) for s in range(3)]
+    xs = [torch.randn(n, _HIDDEN, generator = torch.Generator().manual_seed(n)) for n in (40, 4, 3, 41, 2)]
+    with torch.no_grad():
+        want = []
+        for x in xs:
+            for layer in layers:
+                x = layer(x)
+            want.append(x)
+        sw = _swap(layers)
+        assert sw.lift_experts({_CARD: _room_one(sw, slots + _EXPERTS)}) == 3
+        ex = sw._experts
+        assert ex.scratch_stacks == {_CARD: 1} and not ex.following
+        for x, y in zip(xs, want):
+            assert torch.equal(_run(sw, layers, x), y)
+        report = ex.report()
+        assert report["whole"] == 5 and report["slots"] <= slots + _EXPERTS and sw.unlift() == 3
+
+
 def test_no_room_or_no_stacks_keeps_whole_layers(card):
     layers = [Layer(0), Layer(1)]
     sw = _swap(layers)
-    assert sw.lift_experts({_CARD: _room(sw, 0) - 1}) == 0
+    kept = sw.free = {"key": []}
+    assert sw.lift_experts({_CARD: _room_one(sw, 0) - 1}) == 0
     assert sw._experts is None and not any(b.resident for b in sw.blocks)
+    assert sw.free is kept   # the slots the layers stream through were not given up
     with patch.object(oe, "_ID_ARGS", ("other",)):
         assert sw.lift_experts({_CARD: 1 << 30}) == 0
 
@@ -368,3 +383,27 @@ def test_a_closed_reader_frees_its_buffers_and_the_next_has_another_serial(card)
     sw.lift_experts({_CARD: _room(sw, 3)})
     assert sw._experts.serial != first.serial
     sw.unlift()
+
+
+def test_cache_copy_skips_intermediate_rows(monkeypatch):
+    import numpy as np
+
+    pytest.importorskip("triton", minversion = "3.3")
+    from triton.runtime.interpreter import InterpretedFunction
+
+    kernel = getattr(oe, "_expert_cache_copy_kernel", None)
+    if kernel is not None and not isinstance(kernel, InterpretedFunction):
+        monkeypatch.setattr(oe, "_expert_cache_copy_kernel", InterpretedFunction(kernel.fn))
+    monkeypatch.setattr(oe, "_expert_copy_enabled", lambda pair: True, raising = False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    reader = oe.OffloadedExperts.__new__(oe.OffloadedExperts)
+    reader.np, reader.stats = np, {}
+    src = torch.arange(23 * 1031, dtype = torch.int64).reshape(23, -1) - (1 << 60)
+    dst = torch.full_like(src, -1)
+    to, at = np.arange(19, dtype = np.int64), np.arange(18, -1, -1, dtype = np.int64)
+    expected = dst.clone()
+    expected[:19] = src[:19].flip(0)
+    with patch.object(torch.Tensor, "index_select", side_effect = AssertionError("temporary row gather")):
+        reader._copy([dst], to, [src], at)
+    assert torch.equal(dst, expected)
+    assert reader.stats.get("direct_copies", 0) == 1

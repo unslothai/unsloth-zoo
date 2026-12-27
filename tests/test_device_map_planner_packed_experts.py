@@ -1,23 +1,10 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Per-expert NVFP4 checkpoints whose experts Unsloth keeps packed are planned at their packed bytes, not bf16."""
 
 import json
 import os
+import sys
+import types
 
 import pytest
 import torch
@@ -26,7 +13,7 @@ pytest.importorskip("compressed_tensors")
 pytest.importorskip("accelerate")
 pytest.importorskip("safetensors")
 transformers = pytest.importorskip("transformers")
-# transformers 5 fuses the experts into 3-D stacks; 4.x keeps per-expert Linears its quantizer already sizes.
+# transformers 4.x keeps per-expert Linears its quantizer already sizes.
 pytestmark = pytest.mark.skipif(int(transformers.__version__.split(".")[0]) < 5, reason = "transformers 4.x")
 
 from safetensors.torch import save_file  # noqa: E402
@@ -39,7 +26,7 @@ L, E, H, FF, V = 12, 8, 256, 128, 512
 
 @pytest.fixture(autouse = True)
 def packed_loader(monkeypatch):
-    """Stand in for unsloth's packed expert loader patch, which the planner requires before sizing packed."""
+    """The planner requires unsloth's packed expert loader patch before sizing packed."""
     from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
 
     original = CompressedTensorsHfQuantizer._process_model_before_weight_loading
@@ -50,7 +37,7 @@ def packed_loader(monkeypatch):
     hook._unsloth_packed_experts = True
     monkeypatch.setattr(CompressedTensorsHfQuantizer, "_process_model_before_weight_loading", hook)
     return original
-# Per expert: gate and up (FF x H), down (H x FF); codes are two per byte, fp8 scales one per 16, one fp32 global each.
+# Codes are two per byte, fp8 scales one per 16, plus one fp32 global each.
 CODES = E * 3 * FF * H // 2
 KEPT = E * 3 * FF * H // 16 + E * 3 * 4
 PACKED = CODES + KEPT
@@ -86,7 +73,7 @@ def _write(path, experts = E, fmt = "nvfp4", projs = ("gate_proj", "up_proj", "d
                     tensors[base + ".weight_packed"] = torch.zeros(n, k // 2, dtype = torch.uint8)
                     tensors[base + ".weight_scale"] = torch.zeros(n, k // 16, dtype = torch.float8_e4m3fn)
                     tensors[base + ".weight_global_scale"] = torch.ones(1, dtype = torch.float32)
-                else:  # 16-bit experts: nothing for the packed loader to keep
+                else:
                     tensors[base + ".weight"] = torch.zeros(n, k, dtype = torch.bfloat16)
     save_file(tensors, os.path.join(path, "model.safetensors"))
     return str(path)
@@ -105,7 +92,6 @@ def test_packed_experts_are_charged_their_checkpoint_bytes(tmp_path):
     experts = model.model.layers[0].mlp.experts
     assert sizes["model.layers.0.mlp.experts"] == PACKED
     assert sum(kept for _, kept in stacks.values()) == L * KEPT
-    # Everything outside the experts is unchanged: the 16-bit size less the 16-bit stacks plus the packed bytes.
     dense = sum(p.numel() * p.element_size() for p in experts.parameters())
     assert dense == E * 3 * FF * H * 2
     os.environ["UNSLOTH_PACKED_EXPERTS"] = "0"
@@ -159,3 +145,64 @@ def test_without_the_packed_loader_experts_stay_16_bit(tmp_path, monkeypatch, pa
     model, _, sizes = _layer_sizes(_write(tmp_path))
     assert planner._packed_stack_bytes(model) == {}
     assert sizes["model.layers.0.mlp.experts"] == E * 3 * FF * H * 2
+
+
+@pytest.mark.parametrize("fmt, handled, joins", (
+    ("nvfp4_modelopt", True, True), ("nvfp4_modelopt", False, True),
+    ("fp8_row", True, False), ("fp8_row", False, False), ("fp8_row", True, True), ("fp8_row", True, None),
+))
+def test_experts_without_a_gate_are_charged_packed_when_the_loader_keeps_them(monkeypatch, fmt, handled, joins):
+    nemotron = pytest.importorskip("transformers.models.nemotron_h.modeling_nemotron_h")
+    if not hasattr(nemotron, "NemotronHExperts"):
+        pytest.skip("this transformers keeps one Linear per expert")
+    if not hasattr(nemotron.NemotronHExperts.forward, "__wrapped__"):
+        pytest.skip("this transformers has no choice of experts implementation for Nemotron-H")
+    loader = types.SimpleNamespace(_runs_packed = lambda *args: True)
+    if joins is not None:
+        loader._transformers_joins_experts = lambda *args: joins
+    monkeypatch.setitem(sys.modules, "unsloth.models.packed_expert_loader", loader)
+    config = transformers.NemotronHConfig(
+        vocab_size = V, hidden_size = H, layers_block_type = ["mlp", "moe"], num_hidden_layers = 2, intermediate_size = FF,
+        moe_intermediate_size = FF, moe_shared_expert_intermediate_size = FF, n_routed_experts = E,
+        num_experts_per_tok = 2, num_attention_heads = 4, num_key_value_heads = 4,
+    )
+    with torch.device("meta"):
+        model = transformers.NemotronHForCausalLM(config)
+    model.config._experts_implementation = "unsloth" if handled else "grouped_mm"
+    entries = []
+    for prefix in ("backbone.layers.1", "mtp.layers.1"):   # MTP layers count from 0 again
+        for e in range(E):
+            for proj, (n, k) in (("up_proj", (FF, H)), ("down_proj", (H, FF))):
+                key = f"{prefix}.mixer.experts.{e}.{proj}"
+                if fmt == "fp8_row":
+                    entries += [(f"{key}.weight", "F8_E4M3", (n, k)), (f"{key}.weight_scale", "F32", (n, 1))]
+                else:
+                    entries += [(f"{key}.weight", "U8", (n, k // 2)), (f"{key}.weight_scale", "F8_E4M3", (n, k // 16)),
+                                (f"{key}.weight_scale_2", "F32", ())]
+    quantizer = type("CompressedTensorsHfQuantizer", (), {"quantization_config": None})()
+    stacks = planner.packed_expert_stack_bytes(model, quantizer, entries)
+    if not handled or (fmt == "fp8_row" and joins is not False):
+        return pytest.fail("counted packed") if stacks else None
+    codes = E * 2 * FF * H // (1 if fmt == "fp8_row" else 2)
+    scales = E * (FF + H) * 4 if fmt == "fp8_row" else E * 2 * FF * H // 16 + E * 2 * 4
+    assert set(stacks) == {f"model.layers.1.mixer.experts.{n}" for n in ("up_proj", "down_proj")}
+    assert sum(n for n, _ in stacks.values()) == codes + scales
+    assert sum(kept for _, kept in stacks.values()) == scales
+
+
+@pytest.mark.parametrize("joins", (True, False))
+def test_fp8_with_a_scale_per_row_is_charged_as_the_loader_leaves_it(tmp_path, monkeypatch, joins):
+    monkeypatch.setitem(sys.modules, "unsloth.models.packed_expert_loader", types.SimpleNamespace(
+        _transformers_joins_experts = lambda model, stack: joins,
+    ))
+    model, quantizer, _ = planner.build_meta_model(_write(tmp_path), dtype = torch.bfloat16)
+    entries = [
+        (f"model.layers.{layer}.mlp.experts.{e}.{proj}.{suffix}", dtype, (n, k if suffix == "weight" else 1))
+        for layer in range(L) for e in range(E)
+        for proj, n, k in (("gate_proj", FF, H), ("up_proj", FF, H), ("down_proj", H, FF))
+        for suffix, dtype in (("weight", "F8_E4M3"), ("weight_scale", "BF16"))
+    ]
+    stacks = planner.packed_expert_stack_bytes(model, quantizer, entries)
+    assert len(stacks) == (0 if joins else 2 * L)
+    want = 0 if joins else L * E * (3 * FF * H + 2 * (2 * FF + H))
+    assert 0 <= want - sum(n for n, _ in stacks.values()) <= len(stacks)   # each size is rounded down

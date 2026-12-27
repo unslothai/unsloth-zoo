@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
 
-"""patch_torch_compile lets graphs that hold one of Unsloth's SDPA guards use the AOTAutograd cache: a second process
-hits it, edited guard code or another SDPA switch misses, and UNSLOTH_CACHE_SDPA_GUARDS=0 leaves torch as it is."""
+"""AOTAutograd caching of graphs that hold Unsloth's SDPA guards."""
 
 import json
 import os
@@ -78,7 +77,7 @@ def _start(tmp_path, scale = 1.0, **env):
 
 def test_second_start_loads_and_a_changed_guard_does_not(tmp_path):
     assert _start(tmp_path).get("miss") == 3
-    assert _start(tmp_path) == {"hit": 3}  # every layer of the chain
+    assert _start(tmp_path) == {"hit": 3}
     assert _start(tmp_path, scale = 3.0).get("miss") == 3
     assert _start(tmp_path, scale = 3.0, UNSLOTH_ALLOW_ROCM_WIDE_HEAD_FUSED_SDPA = "1").get("miss") == 3
 

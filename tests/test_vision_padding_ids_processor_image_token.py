@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-
-"""A placeholder token held only on the processor (Inkling 2) must still be masked from the loss."""
 
 import pytest
 
@@ -56,7 +41,7 @@ def test_processor_only_image_token_is_a_padding_id():
 
 
 def test_tokenizer_image_token_still_counts_and_none_is_ignored():
-    # Outside IMAGE_TOKENS, so only the tokenizer.image_token lookup can find it.
+    # Outside IMAGE_TOKENS, so only tokenizer.image_token can find it.
     tok = _Tokenizer({"<|test_tokenizer_only_image|>": 7})
     tok.image_token = "<|test_tokenizer_only_image|>"
     assert _ids(_Processor(tok, None)) == {1, 7}
@@ -88,7 +73,6 @@ def _truncating_collator(max_seq_length):
     from unsloth_zoo.vision_utils import UnslothVisionDataCollator
 
     collator = UnslothVisionDataCollator.__new__(UnslothVisionDataCollator)
-    # Audio Flamingo 3 shape: <sound> lives on the processor, not the tokenizer.
     proc = _Processor(_AudioTokenizer({"<sound>": 500}), None)
     proc.audio_token = "<sound>"
     collator.processor = proc
@@ -120,7 +104,7 @@ def test_truncation_of_text_only_keeps_processor_only_audio_span():
 def test_truncation_ignores_non_string_tokenizer_audio_token():
     torch = pytest.importorskip("torch")
     collator = _truncating_collator(4)
-    collator.processor.tokenizer.audio_token = object()  # AddedToken-like: a fast tokenizer raises TypeError on it
+    collator.processor.tokenizer.audio_token = object()
     batch = {
         "input_ids": torch.tensor([[2, 500, 500, 500, 5, 6]]),
         "attention_mask": torch.ones(1, 6, dtype=torch.long),

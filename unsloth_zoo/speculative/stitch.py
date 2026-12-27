@@ -1,25 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Write a trained MTP head into a saved checkpoint, or beside a LoRA adapter.
-
-transformers drops `mtp.*` on load, so the merge copies the stock head through from the
-original shards. These helpers replace it with the trained one, touching only the bytes of
-`mtp.*` tensors, so llama.cpp's converter and `reconcile_mtp_config` see a real head.
-"""
+"""transformers drops `mtp.*` on load, so a merge copies the stock head; this writes the trained one."""
 
 __all__ = [
     "MTP_HEAD_WEIGHTS_NAME",
@@ -161,11 +143,7 @@ def _staged_copy(path):
 
 
 def _patch_shard(path, replacements):
-    """Overwrite the data bytes of `replacements` in a copy of `path`, then swap it in.
-
-    Every other byte, header included, is untouched: shape and dtype are unchanged, so the
-    data offsets are too.
-    """
+    """Shape and dtype are unchanged, so the header and data offsets stay valid."""
     header, data_start = _read_header(path)
     staged = _staged_copy(path)
     try:
@@ -302,20 +280,7 @@ def _append_mtp_shard(directory, layout, has_index, head, prefix, dtype, keep_fp
 def write_mtp_tensors(save_directory, head_state_dict, prefix = None, strict = True, verify = False,
                       append_prefix = "mtp.", is_mtp_name = None, config_key = None, num_layers = None,
                       append_extra = None, keep_fp32_names = None):
-    """Replace (or add) a checkpoint's `mtp.*` tensors with `head_state_dict`.
-
-    `head_state_dict` uses head-relative names (`fc.weight`, `layers.0.mlp.up_proj.weight`);
-    fully prefixed names are accepted too. Tensors already in the checkpoint keep their stored
-    dtype and only their bytes change. A checkpoint without a head gets a new
-    `model-mtp.safetensors` part, an index entry per tensor and `mtp_num_hidden_layers` in
-    config.json. `prefix` picks the stored spelling (autodetected when None); `append_prefix` is
-    the spelling for a head that is added. `verify` adds sha256 of every untouched shard before
-    and after to the report.
-
-    Families other than Qwen3.5 (NextNHead.stitch_kwargs()) pass full checkpoint names plus
-    `is_mtp_name` (which stored tensors are the head's), `config_key` and `num_layers`;
-    `append_extra` is written only when the checkpoint has no MTP tensors yet (a head's own frozen copies).
-    """
+    """Names may be head-relative or fully prefixed; `append_extra` is written only when no MTP tensors exist yet."""
     directory = Path(save_directory)
     if is_mtp_name is not None:
         return _write_named_mtp_tensors(directory, dict(head_state_dict), is_mtp_name, config_key,

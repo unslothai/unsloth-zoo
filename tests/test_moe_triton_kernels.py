@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The Triton MoE kernels must match the eager path they replace, or return None."""
 import os
 
 import pytest
@@ -45,15 +31,14 @@ def _need_triton():
 
 
 def _ptxas_fuses_rn_mul_add():
-    # ptxas-blackwell 12.9 (Triton 3.6, torch 2.10/2.11) fuses mul.rn + add.rn into FFMA2 on sm_100+ even under
-    # --fmad=false; Triton 3.7+ (ptxas 13.x) keeps them apart.
+    # ptxas 12.9 (Triton < 3.7) fuses mul.rn + add.rn into FFMA2 on sm_100+ despite --fmad=false.
     import triton
     version = tuple(int(v) for v in triton.__version__.split(".")[:2])
     return torch.cuda.get_device_capability()[0] >= 10 and version < (3, 7)
 
 
 def _max_fp32_bit_distance(out, ref, step = 1 << 24):
-    """Max bit distance in int64: int32 would wrap a sign flip (2**31) to a negative value."""
+    """int64 because an int32 sign-flip difference (2**31) would wrap negative."""
     a, b = out.reshape(-1).view(torch.int32), ref.reshape(-1).view(torch.int32)
     worst = 0
     for i in range(0, a.numel(), step):
@@ -77,7 +62,7 @@ def test_nf4_dequant_matches_bitsandbytes_bitwise(shape, nested, dtype):
     numel = 1
     for s in shape:
         numel *= s
-    # Largest shape needs ~5.5 GB fp32: skip only on a short card (15 GB T4), never shrink.
+    # Skip only on a short card, never shrink the largest shape.
     need = numel * dtype.itemsize * 2 + numel // 2 + (512 << 20)
     free = torch.cuda.mem_get_info()[0]
     if free < need:
@@ -91,7 +76,7 @@ def test_nf4_dequant_matches_bitsandbytes_bitwise(shape, nested, dtype):
     assert out is not None
     assert out.shape == ref.shape and out.dtype == ref.dtype
     if dtype == torch.float16:
-        # bitsandbytes' fp16 kernel rounds a few elements one ulp differently, so compare in fp32 slices, never a full fp32 copy of both (4x the fp16 bytes).
+        # bnb fp16 rounds some elements one ulp apart.
         bound = 2 ** -10 * ref.abs().max().float().item()
         flat_out, flat_ref = out.reshape(-1), ref.reshape(-1)
         step = 1 << 26
@@ -120,7 +105,6 @@ def test_nf4_dequant_other_quant_storage_dtypes(storage):
 
 @cuda
 def test_nf4_dequant_reloaded_quant_state():
-    """A prequantized checkpoint arrives through QuantState.from_dict."""
     _need_triton()
     w = torch.randn(8, 64, 256, device = "cuda", dtype = torch.bfloat16)
     q, qs = quantize_4bit(w, blocksize = 64, compress_statistics = True, quant_type = "nf4")
@@ -130,7 +114,6 @@ def test_nf4_dequant_reloaded_quant_state():
 
 @cuda
 def test_nf4_dequant_offset_as_python_float():
-    """Older bitsandbytes kept the nested-absmax offset as a float."""
     _need_triton()
     import copy
     w = torch.randn(4, 64, 128, device = "cuda", dtype = torch.bfloat16)
@@ -146,14 +129,14 @@ def test_nf4_dequant_declines_other_states():
     import copy
     w = torch.randn(4, 256, device = "cuda", dtype = torch.bfloat16)
     q, qs = quantize_4bit(w, blocksize = 128, quant_type = "nf4")
-    assert nf4_dequant_triton(q, qs) is None            # blocksize 128: not this kernel
+    assert nf4_dequant_triton(q, qs) is None
     q, qs = quantize_4bit(w, blocksize = 64, quant_type = "fp4")
-    assert nf4_dequant_triton(q, qs) is None            # fp4 codebook
+    assert nf4_dequant_triton(q, qs) is None
     q, qs = quantize_4bit(w, blocksize = 64, quant_type = "nf4")
-    assert nf4_dequant_triton(q, qs, out_shape = (4, 128)) is None   # wrong element count
+    assert nf4_dequant_triton(q, qs, out_shape = (4, 128)) is None
     qsc = copy.copy(qs)
     qsc.code = qs.code.cpu()
-    assert nf4_dequant_triton(q, qsc) is None           # state tensor on another device
+    assert nf4_dequant_triton(q, qsc) is None
     w = torch.randn(7, 9, device = "cuda", dtype = torch.bfloat16)   # odd numel: bnb pads a byte
     q, qs = quantize_4bit(w, blocksize = 64, quant_type = "nf4")
     assert nf4_dequant_triton(q, qs) is None
@@ -170,7 +153,6 @@ def test_env_disable(monkeypatch):
 
 @cuda
 def test_failed_launch_falls_back_and_disables(monkeypatch):
-    """A Triton that imports but cannot compile must not take the run down."""
     _need_triton()
     monkeypatch.setattr(mk, "_DISABLED_REASON", None)
     def boom():
@@ -180,7 +162,7 @@ def test_failed_launch_falls_back_and_disables(monkeypatch):
     q, qs = quantize_4bit(w, blocksize = 64, quant_type = "nf4")
     assert nf4_dequant_triton(q, qs) is None
     assert mk._DISABLED_REASON is not None and "no compiler" in mk._DISABLED_REASON
-    assert moe_triton_kernels_available() is False     # and stays off for the process
+    assert moe_triton_kernels_available() is False
     y = torch.randn(8, 16, device = "cuda", dtype = torch.bfloat16)
     assert weighted_unpermute(y, torch.arange(8, device = "cuda"), torch.rand(8, device = "cuda"), 4, 2) is None
     monkeypatch.setattr(mk, "_DISABLED_REASON", None)
@@ -194,11 +176,10 @@ def _reference_combine(y, sorted_indices, w_perm, num_tokens, top_k, out_dtype):
 
 
 def _assert_combine_matches(out, ref, y, sorted_indices, w, num_tokens, top_k):
-    """Bitwise, except where ptxas fuses acc += w * y (fp32 router, top_k > 4 leaves a non-zero accumulator)."""
     if not (w.dtype == torch.float32 and top_k > 4 and _ptxas_fuses_rn_mul_add()):
         assert torch.equal(out, ref)
         return
-    # One rounding instead of two per add: fp32-level error on the sum of |w * y|, then the bf16 rounding of the output.
+    # ptxas fusion gives fp32-level error on sum |w * y|, before bf16 rounding.
     scale = _reference_combine(y.detach().abs(), sorted_indices, w.detach().abs(), num_tokens, top_k, torch.float32)
     diff = (out.float() - ref.float()).abs()
     bound = 2 ** -7 * ref.float().abs() + 2 ** -20 * scale   # 2 ** -7: one bf16 ulp at worst
@@ -225,7 +206,7 @@ def test_weighted_unpermute_matches_eager(num_tokens, top_k, hidden, E, w_dtype)
     g = torch.randn_like(ref)
     out.backward(g); ref.backward(g)
     assert torch.equal(y.grad, y2.grad)
-    # dw sums over hidden in a different order, so it gets a tolerance.
+    # dw sums over hidden in a different order.
     dw_tol = (2 ** -7 if w_dtype != torch.float32 else 1e-4) * w2.grad.float().abs().max().item() + 1e-6
     assert (w.grad.float() - w2.grad.float()).abs().max().item() <= dw_tol
 
@@ -234,7 +215,6 @@ def test_weighted_unpermute_matches_eager(num_tokens, top_k, hidden, E, w_dtype)
 @pytest.mark.parametrize("w_dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("y_dtype", [torch.bfloat16, torch.float16])
 def test_weighted_unpermute_dtype_pairings(w_dtype, y_dtype):
-    """bf16 router with fp16 activations promotes to fp32 and must not round the product."""
     _need_triton()
     torch.manual_seed(1)
     num_tokens, top_k, hidden = 33, 4, 1500
@@ -263,7 +243,7 @@ def test_weighted_unpermute_detached_weights_skip_dw():
     num_tokens, top_k, hidden = 16, 2, 64
     sorted_indices = torch.argsort(torch.randint(0, 4, (num_tokens * top_k,), device = "cuda"), stable = True)
     y = torch.randn(num_tokens * top_k, hidden, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
-    w = torch.rand(num_tokens * top_k, device = "cuda")           # no grad: the gate-grad identity path
+    w = torch.rand(num_tokens * top_k, device = "cuda")
     out = weighted_unpermute(y, sorted_indices, w, num_tokens, top_k, out_dtype = torch.bfloat16)
     out.sum().backward()
     assert y.grad is not None and torch.isfinite(y.grad).all()
@@ -284,7 +264,6 @@ def test_weighted_unpermute_is_deterministic():
 @cuda
 @pytest.mark.parametrize("w_dtype", [torch.float32, torch.bfloat16])
 def test_a_backward_kernel_failure_finishes_in_eager(monkeypatch, w_dtype):
-    """A backward compile failure happens after the forward's fallback; it must still produce gradients."""
     _need_triton()
     monkeypatch.setattr(mk, "_DISABLED_REASON", None)
     torch.manual_seed(0)

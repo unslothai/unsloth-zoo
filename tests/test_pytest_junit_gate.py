@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Tests scripts/pytest_junit_gate.py against real pytest JUnit XML and malformed reports, matching the old greps; a
-module-level skip, one testcase with skipped, is refused by both policies."""
 
 from __future__ import annotations
 
@@ -27,7 +25,7 @@ def _load_gate():
 gate = _load_gate()
 
 
-# Maps case name to (source, expected pytest exit status); the status is asserted so a pytest that stops writing a report for one shows up here.
+# The exit status is asserted so a pytest that stops writing a report shows up.
 _SOURCES = {
     "all_pass": ("def test_a():\n    assert True\n\ndef test_b():\n    assert True\n", 0),
     "one_skip": (
@@ -62,7 +60,6 @@ _SOURCES = {
 
 @pytest.fixture(scope = "module")
 def reports(tmp_path_factory) -> dict[str, Path]:
-    """Real `--junitxml` output for each source, keyed by name."""
     workdir = tmp_path_factory.mktemp("junit_gate")
     out = {}
     for name, (source, expected_status) in _SOURCES.items():
@@ -96,14 +93,12 @@ def test_a_clean_run_satisfies_every_policy(reports, policy: str) -> None:
 
 
 def test_no_skips_rejects_a_single_skip_that_one_passed_accepts(reports) -> None:
-    """The two policies are not interchangeable, which is why both exist."""
     assert _run(reports["one_skip"], "no-skips") == 1
     assert _run(reports["one_skip"], "one-passed") == 0
 
 
 @pytest.mark.parametrize("policy", list(gate.POLICIES))
 def test_a_module_skipped_at_import_fails_every_policy(reports, policy: str) -> None:
-    """The case the whole gate exists for: exit 0, nothing ran."""
     assert _run(reports["module_skipped"], policy) == 1
 
 
@@ -123,7 +118,7 @@ def test_a_report_with_no_tests_fails_every_policy(reports, policy: str) -> None
 
 
 def test_xfail_is_neither_a_skip_nor_a_pass(reports) -> None:
-    """pytest writes an xfail as <skipped type=pytest.xfail> yet summarises it as xfailed; it must trip neither no-skips nor one-passed, as the greps did."""
+    """pytest writes an xfail as <skipped type=pytest.xfail>; it must trip neither policy."""
     counts = gate.read_report(reports["xfail"])
     assert (counts.xfailed, counts.skipped, counts.passed) == (1, 0, 1)
     assert _run(reports["xfail"], "no-skips") == 0
@@ -150,7 +145,7 @@ def test_a_missing_report_fails_rather_than_passing(tmp_path) -> None:
         ("wrong_root", "<coverage line-rate='1'/>"),
         (
             "count_mismatch",
-            # Declares two cases but writes one: a partial write must not be read as a clean run of the one case that reached disk.
+            # Declares two cases but writes one: a partial write must not read as a clean run.
             '<testsuites><testsuite tests="2" errors="0" failures="0" skipped="0">'
             '<testcase classname="t" name="test_a"/></testsuite></testsuites>',
         ),
@@ -184,14 +179,13 @@ def test_unknown_policy_is_rejected() -> None:
 
 
 def test_the_workflow_gates_use_this_script_and_do_not_re_run_pytest() -> None:
-    """Gate steps must read the JUnit report rather than re-run pytest on the gated file; a second invocation would undo the saving."""
     yaml = pytest.importorskip("yaml")
     workflow = REPO_ROOT / ".github" / "workflows" / "consolidated-tests-ci.yml"
     doc = yaml.safe_load(workflow.read_text(encoding = "utf-8"))
     steps = doc["jobs"]["mlx-cpu-linux"]["steps"]
 
     gates = [ s for s in steps if (s.get("name") or "").startswith("Fail if") ]
-    # Counts gates against the reports, not a fixed number: each MLX suite adds a gated step (issues 968, 819, 965), and every report needs exactly one gate.
+    # No fixed gate count: each MLX suite adds one, and every report needs exactly one gate.
     assert gates, "no gate steps found in mlx-cpu-linux"
 
     reports_written = {

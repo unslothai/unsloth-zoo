@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Packed GRPO path (UNSLOTH_GRPO_SEQ_PACKING=1) fed vocab-wide logits to lm_head; it must dispatch
-on hidden width as compute_logprobs_chunk does, and a real mismatch must still name both operands
-(a message-less torch._check would not; Dynamo rejects message-carrying ones)."""
 
 import ast
 import sys
@@ -28,13 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 SRC = (ROOT / "unsloth_zoo" / "rl_replacements.py").read_text(encoding = "utf-8")
-# One shared parse: AST nodes from separate parses never compare equal, which would make the containment tests below vacuous.
+# Share one parse: nodes from separate parses never compare equal.
 TREE = ast.parse(SRC)
 
 
 
 def _mismatched_call(fn, torch):
-    """Vocab-wide logits for hidden states; real report [1536, 151936] beside symbolic s33."""
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     hidden, vocab = 32, 128
     logits  = torch.randn(2, 8, vocab, device = dev, dtype = torch.float32)
@@ -46,7 +28,7 @@ def _mismatched_call(fn, torch):
 
 
 def test_the_width_mismatch_names_both_operands():
-    """A bare torch._check names neither operand and Dynamo rejects one with a message, so the matmul itself must be left to raise, naming both widths."""
+    """The matmul must raise: torch._check names no operand and Dynamo rejects a message."""
     torch = pytest.importorskip("torch")
     from unsloth_zoo.rl_replacements import (
         chunked_hidden_states_selective_log_softmax as fn,
@@ -55,13 +37,11 @@ def test_the_width_mismatch_names_both_operands():
         _mismatched_call(fn, torch)()
     message = str(excinfo.value)
     assert "Expected cond to be True" not in message, message
-    # Both widths, so the reader can see which operand is wrong.
     assert "32" in message and "128" in message, message
 
 
 
 def _packed_block():
-    """Locates the packed call inside grpo_accumulated_loss by AST, so reformatting cannot make the test vacuous."""
     for node in ast.walk(TREE):
         if not isinstance(node, ast.Call):
             continue
@@ -75,7 +55,6 @@ def _packed_block():
 
 
 def _enclosing_width_test(call_node):
-    """Returns the nearest if whose test compares a .shape[-1] against lm_head.shape[...] and contains call_node."""
     for node in ast.walk(TREE):
         if not isinstance(node, ast.If):
             continue
@@ -99,7 +78,6 @@ def test_the_packed_call_site_dispatches_on_width():
 
 
 def test_the_packed_fallback_is_the_raw_logits_helper():
-    """Raw logits skip the matmul path: scale and softcapping were already applied by the forward, so the fallback is the raw-logits helper."""
     call = _packed_block()
     guard = _enclosing_width_test(call)
     assert guard is not None
@@ -109,7 +87,6 @@ def test_the_packed_fallback_is_the_raw_logits_helper():
 
 
 def test_the_padded_path_still_dispatches():
-    """The behaviour being mirrored."""
     assert "new_hidden_states_chunk.shape[-1] == lm_head.shape[1]" in SRC
 
 

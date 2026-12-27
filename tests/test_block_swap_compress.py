@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Lossless bf16 block swap codec (unsloth_zoo/block_swap_codec.py): CPU round trips; GPU decode
-kernel, torch fallback and BlockSwap with UNSLOTH_BLOCK_SWAP_COMPRESS=1 match raw fetches."""
 
 import importlib.util
 import os
@@ -36,13 +20,13 @@ def _load(name, file):
 
 C = _load("block_swap_codec_under_test", "block_swap_codec.py")
 _bs = _load("block_swap_compress_under_test", "block_swap.py")
-# block_swap finds its codec through the package import; standalone, hand it the copy loaded above.
+# block_swap finds its codec through the package import; standalone, hand it this copy.
 _bs._CODEC.append(C)
 
 
 @pytest.fixture(autouse = True)
 def _fixed_width_format(monkeypatch):
-    # This file covers the fixed-width format; tests/test_block_swap_codec_huff.py covers the Huffman one.
+    # This file covers the fixed-width format, so Huffman is turned off.
     monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_CODEC", "v1")
 
 
@@ -79,7 +63,6 @@ def _weights(words, seed = 0, scale = 0.02):
 
 
 def test_every_16_bit_word_round_trips():
-    # All 65536 words (NaN payloads, infs, subnormals, -0) in one region, twice in a shuffled order.
     words = torch.arange(-32768, 32768, dtype = torch.int32).to(torch.int16)
     g = torch.Generator().manual_seed(1)
     words = torch.cat((words, words[torch.randperm(words.numel(), generator = g)]))
@@ -98,7 +81,6 @@ def test_weight_like_words_compress_by_a_quarter_and_round_trip():
 
 
 def test_patching_is_what_makes_escapes_exact():
-    # Flip check: skipping the escape patch must break the round trip whenever escapes exist.
     raw = _weights(2 * C.GROUP)
     raw.view(torch.int16)[::1000] = 0x7F80   # inf: never among a weight group's 15 common exponents
     codec, blob = _encode(raw)
@@ -143,10 +125,10 @@ def test_incompressible_words_stay_raw():
     g = torch.Generator().manual_seed(0)
     raw = torch.randint(0, 256, (4 * C.GROUP,), dtype = torch.uint8, generator = g)
     assert C.encode_region(raw) is None
-    # fp16 weights: bits 14..7 mix exponent and mantissa, so the 4 bit table cannot cover them.
+    # In fp16, bits 14..7 mix exponent and mantissa, so the 4 bit table cannot cover them.
     fp16 = (torch.randn(2 * C.GROUP, generator = g) * 0.02).half().view(torch.uint8).clone()
     assert C.encode_region(fp16) is None
-    # Not a whole number of 512 byte units: left alone.
+    # Not a whole number of 512 byte units.
     assert C.encode_region(torch.zeros(1000, dtype = torch.uint8)) is None
 
 
@@ -175,7 +157,7 @@ def test_bad_geometry_is_refused():
 
 
 def test_kernels_resolve_names_from_module_globals():
-    # Triton 3.2 looks names in a kernel body up in the defining module's globals (not an enclosing function).
+    # Triton 3.2 resolves names in a kernel body from the defining module's globals.
     if not C.triton_decode_available():
         pytest.skip("no Triton")
     for k in C._triton_kernels():
@@ -194,7 +176,7 @@ def test_encode_works_under_strict_determinism():
 
 
 def test_packing_keeps_the_encoder_scratch_in_the_published_reservation(monkeypatch):
-    # Peers read the published bytes while this rank still has blocks to encode through one raw region of scratch.
+    # Peers read the published bytes while this rank still needs one raw region of scratch.
     seen = []
     monkeypatch.setattr(_bs, "_publish_host_pending", lambda n: seen.append(n))
     monkeypatch.setattr(_bs, "_trim_host_heap", lambda: None)
@@ -218,8 +200,7 @@ def test_packing_keeps_the_encoder_scratch_in_the_published_reservation(monkeypa
 
 
 def test_remove_releases_decoder_buffers_before_the_host_decode_retry(monkeypatch):
-    # A card where the restored weights fit but not beside the staging ring + aux buffers: the GPU decode OOMs,
-    # and the host-decode uploads only fit once every reference to the decoders (controller and blocks) is gone.
+    # Host-decode uploads fit only once every reference to the GPU decoders is gone.
     raw = _weights(2 * C.GROUP)
     codec, blob = _encode(raw, chunk = C.GROUP)
     from types import SimpleNamespace
@@ -263,7 +244,6 @@ def test_remove_releases_decoder_buffers_before_the_host_decode_retry(monkeypatc
 
 
 def test_compression_is_auto_by_default(monkeypatch):
-    # Unset: auto (decided by the host copy rate), not an explicit request.
     monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
     assert _bs._compress_mode() == "auto" and not _bs._compress_requested()
     monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS", "1")
@@ -282,7 +262,6 @@ def test_compress_mode_reads_the_env(monkeypatch):
         assert _bs._compress_mode() == want, v
 
 
-# ----------------------------------------------------------------------------------------------------------- GPU
 def _device_round_trip(raw, chunk, use_triton):
     codec, blob = _encode(raw, chunk = chunk, max_ratio = 10.0)
     dec = C.DeviceDecoder("cuda", min(chunk, codec.words) * 3 // 2, codec.aux_nbytes, use_triton = use_triton)
@@ -309,7 +288,6 @@ def test_device_decode_is_bitwise(use_triton, vec, monkeypatch):
 
 
 def test_a_failed_submission_leaves_the_decoder_usable(monkeypatch):
-    # An OOM mid-fetch propagates; every ring / aux slot is released after queued work, so the next fetch is exact.
     _cuda()
     raw = _weights(4 * C.GROUP)
     codec, blob = _encode(raw, chunk = C.GROUP)
@@ -374,7 +352,7 @@ class _Layer(nn.Module):
         super().__init__()
         self.w = nn.Linear(d, d, bias = False, dtype = torch.bfloat16).requires_grad_(False)
         self.up = nn.Linear(d, 2 * d, bias = bias, dtype = torch.bfloat16).requires_grad_(False)
-        # Named like a norm's `.weight` (real models: input_layernorm.weight).
+        # Named like a norm's `.weight`.
         self.norm_weight = nn.Parameter(torch.ones(d, dtype = torch.bfloat16), requires_grad = False)
         self.lora_A = nn.Parameter(torch.randn(d, 8, dtype = torch.bfloat16) * 0.01)
 
@@ -452,7 +430,7 @@ def test_state_dict_and_remove_restore_the_exact_weights(monkeypatch):
     sw.remove()
     for k, v in layers.state_dict().items():
         assert torch.equal(v, ref[k]) and v.device.type == "cuda", k
-    # Each restored weight owns its storage (safetensors refuses shared ones).
+    # safetensors refuses shared storages.
     ptrs = [p.untyped_storage().data_ptr() for p in evicted]
     assert len(set(ptrs)) == len(ptrs)
 
@@ -473,7 +451,7 @@ def _peft_state(compress, monkeypatch, tmp_path):
     from safetensors.torch import load_file, save_file
     net = _Net(_layers(4, 256, bias = True))
     model = peft.get_peft_model(net, peft.LoraConfig(r = 4, target_modules = ["w"], modules_to_save = ["up"], bias = "all"))
-    # Frozen copies peft still saves by key: modules_to_save weights and (bias = "all") every bias.
+    # PEFT still saves modules_to_save weights and, with bias = "all", every bias by key.
     for name, p in model.named_parameters():
         if "lora_" not in name:
             p.requires_grad_(False)
@@ -483,7 +461,7 @@ def _peft_state(compress, monkeypatch, tmp_path):
     evicted = sum(not b.resident for b in sw.blocks)
     state = peft.get_peft_model_state_dict(model)
     path = os.path.join(str(tmp_path), f"adapter_{int(compress)}.safetensors")
-    # Own storage per entry, as peft's save_pretrained does for tensors that share a buffer.
+    # Own storage per entry, as PEFT's save_pretrained does for shared buffers.
     save_file({k: v.detach().cpu().clone() for k, v in state.items()}, path)
     back = load_file(path)
     stats = sw.compression_stats()
@@ -552,7 +530,7 @@ def test_no_decoders_are_kept_when_every_region_stays_raw(monkeypatch):
     _require_compression()
     layers = _layers(3, 256)
     g = torch.Generator().manual_seed(0)
-    for p in layers.parameters():   # random bit patterns: bf16 dtype, nothing to compress
+    for p in layers.parameters():   # Random bit patterns leave nothing to compress.
         if not p.requires_grad:
             p.data.view(torch.int16).copy_(torch.randint(-32768, 32767, p.shape, generator = g, dtype = torch.int16))
     monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS", "1")
@@ -670,9 +648,7 @@ def _train_steps(layers, sw, steps, x):
 @pytest.mark.parametrize("env,stall,want,inference", [(None, "0", True, False), (None, "0", True, True),
                                                       (None, "2", False, False), ("0", "0", False, False)])
 def test_auto_encodes_the_host_layers_once_copies_bound_the_step(monkeypatch, env, stall, want, inference):
-    """Unset (auto): raw at install; after the measured copy stall share passes the threshold (here forced by
-    UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL) the host RAM layers are encoded in place and fetches decode. Every
-    step, before and after the switch, is bitwise the no-swap step; 0 never switches."""
+    """Auto encodes only past the copy stall threshold, forced by the env var; 0 never switches."""
     _require_compression()
     layers = _layers()
     torch.manual_seed(0)
@@ -683,7 +659,7 @@ def test_auto_encodes_the_host_layers_once_copies_bound_the_step(monkeypatch, en
     else:
         monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS", env)
     monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL", stall)
-    # Installed under inference mode (a load inside an inference context): the arena holds inference tensors.
+    # Under inference mode the arena holds inference tensors.
     with torch.inference_mode(inference):
         sw = _bs.BlockSwap(layers, [1, 3, 5], prefetch_depth = 1, device = "cuda")
     first = sw.stats(reset = False)["compression"]
@@ -691,7 +667,7 @@ def test_auto_encodes_the_host_layers_once_copies_bound_the_step(monkeypatch, en
     got, stats = _train_steps(layers, sw, 6, x.clone())
     for step, (a, b) in enumerate(zip(ref, got)):
         assert all(torch.equal(u, v) for u, v in zip(a, b)), step
-    # Raw for the measured steps (baseline after step 2, decided after step 4), encoded from then on.
+    # Auto takes its baseline after step 2 and decides after step 4.
     assert all(not s["enabled"] for s in stats[:3]), stats
     last = stats[-1]
     assert last["enabled"] is want and (last["layers"] == 3) is want and (last["fetches"] > 0) is want, last
@@ -705,7 +681,7 @@ def test_auto_encodes_the_host_layers_once_copies_bound_the_step(monkeypatch, en
 
 
 def test_auto_stays_raw_under_layer_major_accumulation(monkeypatch):
-    """One fetch serves every micro-batch there, so the decode would only add GPU time: auto never switches."""
+    """One fetch serves every micro-batch there, so decoding would only add GPU time."""
     _require_compression()
     layers = _layers()
     monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
@@ -722,8 +698,6 @@ def test_auto_stays_raw_under_layer_major_accumulation(monkeypatch):
 
 @pytest.mark.parametrize("inference", [False, True])
 def test_auto_goes_back_to_raw_when_layer_major_accumulation_starts(monkeypatch, inference):
-    """Encoded by auto, then layer-major accumulation starts (its own probe runs plain steps first): the host
-    layers are decoded back to raw in place and fetched raw; every step stays bitwise the no-swap step."""
     _require_compression()
     layers = _layers()
     want = [b.w.weight.detach().clone() for b in layers]
@@ -753,8 +727,7 @@ def test_auto_goes_back_to_raw_when_layer_major_accumulation_starts(monkeypatch,
 
 
 def test_auto_stays_raw_without_room_for_the_decoders_beside_the_step_peak(monkeypatch):
-    """The decoder buffers it would keep must fit beside the next step's peak (measured between steps, after
-    the activations are gone): with no such room auto leaves the host layers raw."""
+    """Decoder buffers must fit beside the next step's peak, measured between steps."""
     _require_compression()
     layers = _layers()
     monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
@@ -770,8 +743,6 @@ def test_auto_stays_raw_without_room_for_the_decoders_beside_the_step_peak(monke
 
 
 def test_auto_frees_a_refused_scratch_and_every_decoder_reference(monkeypatch):
-    """A region the codec refuses stays raw and its host scratch is gone before the next block's is made;
-    going back to raw then drops the decoders from every host block, the refused raw one included."""
     _require_compression()
     import weakref
     layers = _layers()

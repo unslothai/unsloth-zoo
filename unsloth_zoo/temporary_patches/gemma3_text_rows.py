@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Gemma 3 with vision: Transformers 5.0.0 to 5.5.4 refuse a training step without `token_type_ids`, even on text rows.
-Build the plain causal mask there, as other versions do. A step with `pixel_values` still needs the ids to mark images."""
+"""Transformers 5.0.0-5.5.4 refuse Gemma 3 vision training on text rows without token_type_ids."""
 
 import inspect
 
@@ -28,7 +14,7 @@ __all__ = ["patch_gemma3_text_rows"]
 def _plain_mask_for_text_rows(original):
     names = list(inspect.signature(original).parameters)
 
-    # No functools.wraps: the compiler would follow __wrapped__ and copy the original's source instead.
+    # No functools.wraps: the compiler would copy the source behind __wrapped__.
     def create_causal_mask_mapping(*args, **kwargs):
         given = {**dict(zip(names, args)), **kwargs}
         if given.get("token_type_ids") is None and given.get("pixel_values") is None:
