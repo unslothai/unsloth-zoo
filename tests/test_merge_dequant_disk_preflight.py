@@ -212,3 +212,36 @@ def test_fresh_merge_uses_real_free_space_and_respects_existing_files(tmp_path, 
         S._check_disk_for_new_merge(tmp_path, names, 101)
     (tmp_path / names[0]).touch()
     S._check_disk_for_new_merge(tmp_path, names, 101)
+
+
+def _raise_disk_error(path):
+    raise OSError("unsupported")
+
+
+@pytest.mark.parametrize("disk_usage", [_raise_disk_error, lambda path: _Usage(0, 0, 0)])
+def test_fresh_merge_goes_on_when_the_drive_reports_nothing(tmp_path, monkeypatch, disk_usage):
+    from unsloth_zoo import saving_utils as S
+
+    monkeypatch.delenv("UNSLOTH_DISK_PREFLIGHT", raising = False)
+    monkeypatch.setattr(S.shutil, "disk_usage", disk_usage)
+    S._check_disk_for_new_merge(tmp_path, ["model.safetensors"], 101)
+
+
+def test_fresh_merge_counts_a_partial_download_and_root_blocks(tmp_path, monkeypatch):
+    from unsloth_zoo import saving_utils as S
+
+    monkeypatch.delenv("UNSLOTH_DISK_PREFLIGHT", raising = False)
+    monkeypatch.setattr(S.os, "geteuid", lambda: 1000, raising = False)
+    monkeypatch.setattr(S.shutil, "disk_usage", lambda path: _Usage(200, 80, 100))
+    names = ["model.safetensors"]
+    with pytest.raises(RuntimeError, match = "16-bit model needs"):
+        S._check_disk_for_new_merge(tmp_path, names, 110)
+    with monkeypatch.context() as m:
+        m.setattr(S.os, "geteuid", lambda: 0, raising = False)
+        S._check_disk_for_new_merge(tmp_path, names, 120)
+        with pytest.raises(RuntimeError, match = "16-bit model needs"):
+            S._check_disk_for_new_merge(tmp_path, names, 121)
+    partial = tmp_path / ".cache" / "huggingface" / "download" / "x.incomplete"
+    partial.parent.mkdir(parents = True)
+    partial.write_bytes(bytes(10))
+    S._check_disk_for_new_merge(tmp_path, names, 110)

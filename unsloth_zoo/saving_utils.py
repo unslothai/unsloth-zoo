@@ -4917,12 +4917,24 @@ def _check_disk_for_new_merge(save_directory, filenames, source_bytes):
     if any(os.path.lexists(os.path.join(save_directory, name)) for name in filenames):
         return
     # prepare_saving reserves 5%. Only reject a definite shortfall against the actual free bytes.
-    free = shutil.disk_usage(save_directory).free
-    if free < source_bytes:
+    try:
+        usage = shutil.disk_usage(save_directory)
+        free = usage.free
+        # Root may also write to the blocks a filesystem reserves for it.
+        if getattr(os, "geteuid", lambda: 1)() == 0: free = max(free, usage.total - usage.used)
+        # An interrupted download resumes from its partial files.
+        partial = sum(
+            p.stat().st_size for p in Path(save_directory, ".cache", "huggingface").rglob("*.incomplete")
+        )
+    except OSError:
+        return
+    # A drive without usable numbers reports 0.
+    if 0 < free < source_bytes - partial:
         raise RuntimeError(
             f"Unsloth: Not enough disk space for the 16-bit merge in {save_directory}. "
             f"The 16-bit model needs {source_bytes / 2**30:.1f} GiB, and {free / 2**30:.1f} GiB are free. "
-            "Nothing was written. Save the LoRA adapter instead, or save to a larger disk."
+            "Nothing was written. Save the LoRA adapter instead, or save to a larger disk. "
+            "UNSLOTH_DISK_PREFLIGHT=0 skips this check."
         )
 pass
 
