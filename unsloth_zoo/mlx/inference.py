@@ -19257,13 +19257,13 @@ def _vector_attention_source():
 
 @functools.cache
 def _gpu_class():
-    info = mx.device_info()
+    info = mx.device_info(mx.gpu)
     return str(info.get("architecture", ""))[-1:]
 
 
 @functools.cache
 def _gpu_generation():
-    info = mx.device_info()
+    info = mx.device_info(mx.gpu)
     match = re.match(r"applegpu_g(\d+)", str(info.get("architecture", "")))
     return int(match.group(1)) if match else 0
 
@@ -21168,7 +21168,7 @@ def _ple_packed(arrays):
 
 def _ple_runs(shards):
     """First shard of each packed run, or None if a run outgrows a Metal buffer; packs one run at a time to save memory."""
-    per, limit = -(-len(shards) // _PLE_WINDOW), mx.device_info().get("max_buffer_length", 0)
+    per, limit = -(-len(shards) // _PLE_WINDOW), mx.device_info(mx.gpu).get("max_buffer_length", 0)
     firsts = range(0, len(shards), per)
     runs = [shards[first : first + per] for first in firsts]
     if any(sum(shard[name].nbytes for shard in run) > limit for run in runs for name in _PLE_FIELDS):
