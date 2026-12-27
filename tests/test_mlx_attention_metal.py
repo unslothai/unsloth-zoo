@@ -2347,9 +2347,9 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
                 mx.array([-math.inf, math.inf, 1.0, -1.0] * 8, mx.bfloat16).reshape(1, 1, 32),
                 mx.full((1, 1, 32), 1e20, mx.bfloat16),
             ):
-                patch.setattr(sliding_loop, "r_proj", lambda x, v = bad: v)
+                patch.setitem(sliding_loop, "r_proj", lambda x, v = bad: v)
                 check(sliding_loop, True, size = 8, batch = 1)
-                patch.setattr(sliding_plain, "r_proj", lambda x, v = bad: v)
+                patch.setitem(sliding_plain, "r_proj", lambda x, v = bad: v)
                 check(sliding_plain, True, size = 8, batch = 1)
         sliding_loop.rel_proj[1, 0] = -mx.inf
         check(sliding_loop, False, size = 8, batch = 1)
@@ -2365,7 +2365,7 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
         with monkeypatch.context() as patch:
             big_cfg = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 1e20})
             small_cfg = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 8.0})
-            patch.setattr(sliding_d32, "rel_proj", mx.full((16, 8), -1e22, mx.bfloat16))
+            patch.setitem(sliding_d32, "rel_proj", mx.full((16, 8), -1e22, mx.bfloat16))
             mx.eval(sliding_d32.rel_proj)
             big_r = mx.full((1, 1, 32), 1e18, mx.bfloat16)
 
@@ -2374,7 +2374,7 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
                 return big_r
 
             patch.setattr(sliding_d32, "config", big_cfg)
-            patch.setattr(sliding_d32, "r_proj", swap_cfg)
+            patch.setitem(sliding_d32, "r_proj", swap_cfg)
             assert (check(sliding_d32, False, setup = lambda: setattr(sliding_d32, "config", big_cfg),
                           size = 8, batch = 1) == 0).all().item()
 
@@ -2384,11 +2384,11 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
 
             mut_cfg = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 8.0})
             patch.setattr(sliding_d32, "config", mut_cfg)
-            patch.setattr(sliding_d32, "r_proj", mutate_thresh)
+            patch.setitem(sliding_d32, "r_proj", mutate_thresh)
             assert (check(sliding_d32, False, setup = lambda: setattr(mut_cfg, "rel_l2_clip_threshold", 8.0),
                           size = 8, batch = 1) == 0).all().item()
 
-            patch.setattr(sliding_d32, "rel_proj", mx.full((16, 8), 0.25, mx.bfloat16))
+            patch.setitem(sliding_d32, "rel_proj", mx.full((16, 8), 0.25, mx.bfloat16))
             mx.eval(sliding_d32.rel_proj)
             same_a = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 8.0})
             same_b = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 8.0})
@@ -2398,7 +2398,7 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
                 return mx.ones((1, 1, 32), mx.bfloat16)
 
             patch.setattr(sliding_d32, "config", same_a)
-            patch.setattr(sliding_d32, "r_proj", swap_same_thresh)
+            patch.setitem(sliding_d32, "r_proj", swap_same_thresh)
             check(sliding_d32, False, setup = lambda: setattr(sliding_d32, "config", same_a), size = 8, batch = 1)
 
         def evil_prepare(x, k, v):
