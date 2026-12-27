@@ -1118,6 +1118,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
         for name, param in old_state_dict.items():
             # PEFT holds GPTQ / AWQ base layers twice; skip the quant_linear_module copy.
             if ".quant_linear_module." in name: continue
+            source_name = name
 
             if name.endswith(".base_layer.weight"):
                 name = name[:-len(".base_layer.weight")]
@@ -1140,6 +1141,9 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 stats = lora_weights[name]
                 state_dict[name + ".weight"]   = stats
                 bias = getattr(stats.module, "bias", None)
+                if bias is not None:
+                    # Block swapping leaves an empty tensor in the module; the state dict has the values.
+                    bias = old_state_dict.get(source_name.rpartition(".")[0] + ".bias", bias)
                 if bias is not None and stats.merged_other_lora_biases:
                     bias_f32 = bias.float()
                     for other_alpha, other_bias in stats.merged_other_lora_biases:
