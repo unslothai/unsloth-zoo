@@ -7379,14 +7379,34 @@ _ROUTE_TOPK_SOURCE = """
 """
 
 
+# Ranks routes by expert, ties in route order: the stable argsort of mlx-vlm's `grouped_expert_projections`.
+_ROUTE_GROUP_SOURCE = """
+    threadgroup uint grouped[N];
+    if (lane < uint(K)) grouped[(thread_position_in_grid.x / 32) * K + lane] = mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint i = thread_position_in_grid.x;
+    if (i < uint(N)) {
+        const uint e = grouped[i];
+        uint rank = 0;
+        for (uint j = 0; j < uint(N); ++j) rank += grouped[j] < e || (grouped[j] == e && j < i);
+        experts[rank] = e;
+        perm[rank] = i;
+        source[rank] = i / uint(K);
+        identity[i] = i;
+    }
+"""
+
+
 @functools.cache
-def _route_topk_kernel():
+def _route_topk_kernel(grouped = False):
     try:
         if not mx.metal.is_available():
             return None
         return mx.fast.metal_kernel(
-            name = "unsloth_route_topk", input_names = ["logits", "bias"], output_names = ["inds", "weights"],
-            header = _MOE_ROUTER_SIGMOID, source = _ROUTE_TOPK_SOURCE, compile_options = {"math_mode": "safe"})
+            name = "unsloth_route_topk_grouped" if grouped else "unsloth_route_topk", input_names = ["logits", "bias"],
+            output_names = ["inds", "weights"] + (["experts", "source", "identity", "perm"] if grouped else []),
+            header = _MOE_ROUTER_SIGMOID, source = _ROUTE_TOPK_SOURCE + (_ROUTE_GROUP_SOURCE if grouped else ""),
+            compile_options = {"math_mode": "safe"})
     except (AttributeError, TypeError):
         return None
 
@@ -7400,16 +7420,16 @@ _ROUTE_TOPK_LOCK = RLock()
 _ROUTE_TRACE = local()
 
 
-def _route_topk_graph(top_k, template):
+def _route_topk_graph(top_k, template, routes = 0):
     def graph(x, weight, bias):
         # A compiled function reruns its Python body only for a new signature or for inputs being traced.
         _ROUTE_TRACE.seen = True
         logits = x.astype(mx.float32) @ weight.astype(mx.float32).T
         rows, shape = logits.size // logits.shape[-1], (*x.shape[:-1], top_k)
-        return tuple(_route_topk_kernel()(
-            inputs = [logits, bias], template = template, grid = (rows * 32, 1, 1),
-            threadgroup = (min(rows * 32, 256), 1, 1), output_shapes = [shape, shape],
-            output_dtypes = _ROUTE_TOPK_OUT))
+        return tuple(_route_topk_kernel(bool(routes))(
+            inputs = [logits, bias], template = template + ([("N", routes)] if routes else []), grid = (rows * 32, 1, 1),
+            threadgroup = (min(rows * 32, 256), 1, 1), output_shapes = [shape, shape] + [(routes,)] * (4 if routes else 0),
+            output_dtypes = _ROUTE_TOPK_OUT + [mx.uint32] * (4 if routes else 0)))
 
     return mx.compile(graph)
 
@@ -7427,14 +7447,18 @@ def _route_topk_launch(key):
     """The key must cover what MLX keys its library on: the template values and the bias dtype."""
     launch = _ROUTE_TOPK_LAUNCHES.get(key)
     if launch is None:
-        experts, top_k, scale, bias_dtype = key
-        launch = _route_topk_graph(top_k, [("E", experts), ("K", top_k), ("SCALE", scale), ("BT", bias_dtype)])
+        experts, top_k, scale, bias_dtype, *routes = key
+        launch = _route_topk_graph(top_k, [("E", experts), ("K", top_k), ("SCALE", scale), ("BT", bias_dtype)], *routes)
         _ROUTE_TOPK_LAUNCHES[key] = launch
     return launch
 
 
 def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, key):
     stock = route(x, weight, bias, top_k, route_scale)
+    if len(key) > 4:
+        flat = stock[0].reshape(-1)
+        order = mx.argsort(flat)
+        stock = (*stock, flat[order], order // top_k, mx.arange(flat.size, dtype = order.dtype), order)
     _staged_ready()
     mx.eval(stock)
     try:
@@ -7444,7 +7468,7 @@ def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, ke
             raise
         logger.warning("the fused MoE routing does not build (%s); the native `_route` stays in use", error)
         routed = None
-    matches = routed is not None and all(
+    matches = routed is not None and len(routed) == len(stock) and all(
         a.dtype == b.dtype and a.shape == b.shape and mx.array_equal(a.view(mx.uint32), b.view(mx.uint32)).item()
         for a, b in zip(stock, routed))
     verdict = _settled(matches)
@@ -7457,8 +7481,7 @@ def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, ke
     return stock
 
 
-def _route_topk(route, x, weight, bias, top_k, route_scale):
-    """Stock `_route` from one launch, or None; a kernel key's first compiled call returns stock after a bitwise check."""
+def _route_topk(route, x, weight, bias, top_k, route_scale, grouped = False):
     if (_SCOPED_MOE_TRACE.get() or type(x) is not mx.array or type(weight) is not mx.array
             or type(bias) is not mx.array or type(top_k) is not int or type(route_scale) not in _ROUTE_TOPK_SCALES
             or (scale := _route_topk_scale(route_scale)) is None
@@ -7470,6 +7493,8 @@ def _route_topk(route, x, weight, bias, top_k, route_scale):
             or os.environ.get("UNSLOTH_MLX_FUSED_ROUTE_TOPK") == "0"):
         return None
     key = (weight.shape[0], top_k, scale, bias.dtype)
+    if grouped:
+        key += (x.size // x.shape[-1] * top_k,)
     verdict = _ROUTE_TOPK_VERDICTS.get(key)
     if verdict is False:
         return None
@@ -10420,6 +10445,7 @@ def _gemma4_router_call(native, base):
 
 _ROUTE_TOPK_CONTRACT = {"mlx_vlm.models.inkling2.language": {"_route": "dcf62bde4f0559b4"}}
 _COMBINE_ROUTES_CONTRACT = {"mlx_vlm.models.inkling2.language": {"_combine_routes": "4343541c38068f2b"}}
+_GROUPED_EXPERTS_CONTRACT = {"mlx_vlm.models.inkling2.grouped_experts": {"grouped_expert_projections": "4f361bf6caf1f7a7"}}
 _COMBINE_ROUTES_FLOATS = (mx.bfloat16, mx.float16, mx.float32)
 _COMBINE_ROUTES_LAUNCHES = {}
 _COMBINE_ROUTES_VERDICTS = {}
@@ -10538,6 +10564,33 @@ def _combine_routes_fused(combine, out, weights):
     return fused if verdict else _combine_routes_first_use(combine, out, weights, fused, key)
 
 
+def _grouped_experts_module():
+    try:
+        return importlib.import_module("mlx_vlm.models.inkling2.grouped_experts")
+    except ImportError:
+        return None
+
+
+def _grouped_accepts(module, mlp, x, top_k):
+    """Whether stock `grouped_expert_projections` projects for `x` and `mlp`; the GPU-only route settles its device checks."""
+    if (x.dtype != mx.bfloat16 or x.ndim != 3 or x.shape[0] != 1 or not 2 <= x.shape[1] <= 8 or top_k >= 64
+            or type(mlp) is not module.SwitchGLU or mlp.training):
+        return False
+    hidden, intermediate, supported = x.shape[-1], getattr(mlp.up_proj, "output_dims", None), module._supports_projection
+    return intermediate is not None and (supported(mlp.up_proj, mlp.num_experts, hidden, intermediate)
+                                         and supported(mlp.gate_proj, mlp.num_experts, hidden, intermediate)
+                                         and supported(mlp.down_proj, mlp.num_experts, intermediate, hidden))
+
+
+def _grouped_projections(module, mlp, x, indices, grouping):
+    experts, source, identity, order = grouping
+    x = x.reshape(x.shape[1:])
+    up = module._project(x, mlp.up_proj, experts, source, identity)
+    gate = module._project(x, mlp.gate_proj, experts, source, identity)
+    down = module._project(mlp.activation(up, gate), mlp.down_proj, experts, identity, order)
+    return down.reshape(*indices.shape, x.shape[-1])
+
+
 def _inkling_route_call(native, base):
     namespace = native.__globals__
     route = namespace.get("_route")
@@ -10561,10 +10614,22 @@ def _inkling_route_call(native, base):
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_combine_routes":
                 node.func.id = "_unsloth_combine"
+    grouped_sites = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                     and node.func.id == "grouped_expert_projections"]
+    experts_module = _grouped_experts_module()
+    grouped = getattr(experts_module, "grouped_expert_projections", None)
+    grouped_code = getattr(grouped, "__code__", None)
+    grouped_ok = (len(grouped_sites) == 1 and "speculative_verify" in native.__code__.co_varnames[:native.__code__.co_argcount]
+                  and bool(_resolved_bindings(_GROUPED_EXPERTS_CONTRACT, report = False))
+                  and grouped_code in _moe_module_codes(experts_module.__name__).get("grouped_expert_projections", ()))
+    if grouped_ok:
+        grouped_sites[0].args.insert(0, ast.Name("grouped_expert_projections", ast.Load()))
+        grouped_sites[0].func.id = "_unsloth_grouped"
+        sites[0].args += ast.parse("_(self.switch_mlp, speculative_verify)").body[0].value.args
     tree.decorator_list, tree.returns = [], None
     for arg in tree.args.args:
         arg.annotation = None
-    factory = ast.parse("def _unsloth_factory(_unsloth_route, _unsloth_combine):\n    pass").body[0]
+    factory = ast.parse("def _unsloth_factory(_unsloth_route, _unsloth_combine, _unsloth_grouped):\n    pass").body[0]
     factory.body = [tree, ast.Return(ast.Name(tree.name, ast.Load()))]
     built = {}
     exec(compile(ast.fix_missing_locations(ast.Module(body = [factory], type_ignores = [])),
@@ -10574,14 +10639,25 @@ def _inkling_route_call(native, base):
     route_code = route.__code__
     owners = _MOE_ROUTER_OWNERS.get
     entry = vars(base).get
+    pending = local()
 
-    def fused_route(x, weight, bias, top_k, route_scale):
+    def fused_route(x, weight, bias, top_k, route_scale, mlp = None, verify = False):
+        pending.routed = None
         current = namespace.get("_route")
         if current is route and route.__code__ is route_code:
-            routed = _route_topk(route, x, weight, bias, top_k, route_scale)
+            routed = _route_topk(route, x, weight, bias, top_k, route_scale,
+                                 bool(verify) and _grouped_accepts(experts_module, mlp, x, top_k))
             if routed is not None:
-                return routed
+                pending.routed = (routed, mlp) if len(routed) > 2 else None
+                return routed[:2]
         return current(x, weight, bias, top_k, route_scale)
+
+    def fused_grouped(native_grouped, mlp, x, indices):
+        (routed, routed_mlp), pending.routed = getattr(pending, "routed", None) or (None, None), None
+        if (routed is not None and routed[0] is indices and routed_mlp is mlp and native_grouped is grouped
+                and grouped.__code__ is grouped_code):
+            return _grouped_projections(experts_module, mlp, x, indices, routed[2:])
+        return native_grouped(mlp, x, indices)
 
     def fused_combine(out, weights):
         current = namespace.get("_combine_routes")
@@ -10591,7 +10667,7 @@ def _inkling_route_call(native, base):
                 return combined
         return current(out, weights)
 
-    body = built["_unsloth_factory"](fused_route, fused_combine)
+    body = built["_unsloth_factory"](fused_route, fused_combine, fused_grouped)
     body.__defaults__ = defaults
 
     def __call__(self, /, *args, **kwargs):
@@ -25318,7 +25394,7 @@ def _banded_call_sites(original, code):
         name = _source_expression(call.func) if isinstance(call, ast.Call) else None
         if isinstance(stmt, ast.Assign) and name == "banded_additive_mask":
             stmt.targets = [ast.Tuple(elts = [stmt.targets[0], ast.Name("proven", ast.Store())], ctx = ast.Store())]
-            call.args[:0] = [call.func]
+            call.args[:0] = [call.func, ast.Name("packed", ast.Load())]
             call.func = ast.Name("_banded_produce", ast.Load())
             sites.append(name)
         elif isinstance(stmt, ast.Return) and name == "mx.fast.scaled_dot_product_attention":
@@ -25344,9 +25420,13 @@ class _BandedProof(NamedTuple):
     extent: int
     left_padding: mx.array | None
     sinks: mx.array | None = None
+    size: int = 0
+    unmasked: bool = True
+    shape_ref: mx.array | None = None
 
 
 _RELATIVE_VERDICTS = {}
+_BANDED_MASK_VERDICTS = {}
 _RELATIVE_PROBE_BYTES = 300 << 20
 _RELATIVE_PROBE_TILE = 1 << 24  # elements per comparison tile, whose boolean temporary takes one byte each
 _RELATIVE_BITS = {2: mx.uint16, 4: mx.uint32}
@@ -25633,27 +25713,74 @@ def _banded_attention_route(cls, language, producer):
                 and not layer.training and not mlx_training_patches_active()
                 and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0")
 
-    def produce(native, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
+    def produce(native, packed, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
         # Last key: key 0 is outside the band, or bounded clipping keeps its self-key finite; single row is scope.
         rel_bound = getattr(_BANDED_REL_STATE, "bound", None)
-        proven = (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
-                  and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
-                  and (mx.where, mx.arange, mx.array) == _BANDED_MASK_OPS and mx.default_device() == mx.gpu
-                  and mx.metal.is_available() and all(type(a) is mx.array for a in (rel, proj, shape_ref))
-                  and all(type(n) is int for n in (offset, size, sliding, extent))
-                  and rel.dtype in (mx.bfloat16, mx.float32) and rel.ndim == shape_ref.ndim == 4
-                  and proj.shape == (rel.shape[3], extent) and size == shape_ref.shape[2]
-                  and 0 < rel.shape[1] and 0 <= offset and offset + rel.shape[1] <= size < 2**31
-                  and 0 < extent < 2**31 and 0 <= sliding < 2**31
-                  and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],))
+        matched = (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
+                   and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
+                   and (mx.where, mx.arange, mx.array) == _BANDED_MASK_OPS and mx.default_device() == mx.gpu
+                   and mx.metal.is_available() and all(type(a) is mx.array for a in (rel, proj, shape_ref))
+                   and all(type(n) is int for n in (offset, size, sliding, extent))
+                   and rel.dtype in (mx.bfloat16, mx.float32) and rel.ndim == shape_ref.ndim == 4
+                   and proj.shape == (rel.shape[3], extent) and size == shape_ref.shape[2]
+                   and 0 < rel.shape[1] and 0 <= offset and offset + rel.shape[1] <= size < 2**31
+                   and 0 < extent < 2**31 and 0 <= sliding < 2**31
+                   and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],)))
+        proven = (matched
                   and (offset + rel.shape[1] < size or size - 1 >= (min(sliding, extent) if sliding else extent)
                        or (rel.shape[1] == 1 and rel_bound is not None
                            and not _traced_arrays(rel, proj, shape_ref)
                            and _bounded_proj_col0(proj, rel.shape[3], extent, rel_bound))))
+        if (matched and not packed and rel.shape[1] == 1 and 0 < rel.shape[0] and 0 < rel.shape[2]
+                and 0 < rel.shape[3] <= attention._BANDED_MASK_T1_MAX_D_REL
+                and size < 2**31 - 1 and (left_padding is None or left_padding.dtype == mx.int32)
+                and os.environ.get("UNSLOTH_MLX_BANDED_MASK_T1", "1") != "0"):
+            return None, _BandedProof(offset, rel, proj, sliding, extent, left_padding,
+                                      size = size, unmasked = proven, shape_ref = shape_ref)
         result = native(rel, proj, offset, size, sliding, extent, left_padding = left_padding, shape_ref = shape_ref)
         return result, _BandedProof(offset, rel, proj, sliding, extent, left_padding) if proven else None
 
+    def with_sink(proof, sink):
+        rel, proj, pad = proof.rel, proof.proj, proof.left_padding
+        key = (rel.dtype, proj.dtype, rel.shape[3], proof.sliding, proof.extent, pad is not None)
+        verdict = _BANDED_MASK_VERDICTS.get(key)
+        if verdict is False or (verdict is None and (_SCOPED_MOE_TRACE.get() or
+                rel.shape[0] * rel.shape[2] * (proof.size + 1) * rel.dtype.size > _RELATIVE_PROBE_BYTES)):
+            return None
+        if verdict is None:
+            raw = builder(rel, proj, proof.offset, proof.size, proof.sliding, proof.extent,
+                          left_padding = pad, shape_ref = proof.shape_ref)
+            reference = _BANDED_CONCAT([raw, sink], axis = -1)
+            _staged_ready()
+            mx.eval(reference)
+        try:
+            mask = attention.banded_mask_with_sink(rel, proj, sink, proof.offset, proof.size,
+                                                   proof.sliding, proof.extent, pad)
+            if verdict:
+                return mask
+            mx.eval(mask)
+        except RuntimeError as error:
+            if not str(error).startswith(_FAILED_BUILD):
+                raise
+            _BANDED_MASK_VERDICTS[key] = False
+            return None
+        matches = _settled(_relative_matches(mask, reference))
+        with _BANDED_LOCK:
+            matches = _BANDED_MASK_VERDICTS[key] = matches and _BANDED_MASK_VERDICTS.get(key, True)
+        return mask if matches else reference
+
     def join(native, proven, columns, *, axis):
+        if columns[0] is None:
+            rel, proj, sink = proven.rel, proven.proj, columns[1] if len(columns) == 2 else None
+            if (native is _BANDED_CONCAT and axis in (-1, 3) and type(sink) is mx.array
+                    and sink.shape == (rel.shape[0], rel.shape[2], rel.shape[1], 1) and sink.dtype == rel.dtype
+                    and not _traced_arrays(*(a for a in (rel, proj, sink, proven.shape_ref, proven.left_padding) if a is not None))):
+                mask = with_sink(proven, sink)
+                if mask is not None:
+                    return mask, proven._replace(sinks = sink) if proven.unmasked else None
+            raw = builder(rel, proj, proven.offset, proven.size, proven.sliding, proven.extent,
+                          left_padding = proven.left_padding, shape_ref = proven.shape_ref)
+            columns, proven = [raw, *columns[1:]], proven if proven.unmasked else None
         mask = native(columns, axis = axis)
         if proven and native is _BANDED_CONCAT and mask.dtype == columns[0].dtype:
             return mask, proven._replace(sinks = columns[1])
