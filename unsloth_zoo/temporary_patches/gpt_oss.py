@@ -3855,9 +3855,11 @@ def patch_GptOssModel():
         ) or _gpt_oss_layers_span_devices(self.layers, hidden_states.device)
         # The in-place decode fast path has no backward, so grad-bearing embeddings skip it.
         _needs_grad = torch.is_grad_enabled() and hidden_states.requires_grad
+        # This loop runs the experts past their module, whose hook brings the routed experts of offloaded layers.
+        _routed_offload = getattr(block_swap, "_experts", None) is not None
         if (
             not self.training and qlen == 1 and isinstance(attention_mask, dict)
-            and not _cross_card and not _needs_grad
+            and not _cross_card and not _needs_grad and not _routed_offload
         ):
             # Residuals seem to need cloning outside the torch.compile region; marking a new step frees past residuals.
             if not torch.compiler.is_compiling():

@@ -445,6 +445,10 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
         from unsloth_zoo.gguf_kernels.ops import _rocm_adds_after
         if _rocm_adds_after(torch.device("cuda", 0), 8, rows / n_exp, trans_b):
             pytest.skip("faster added afterwards on this Radeon card")
+    if fmt == "mxfp4":
+        from unsloth_zoo.mxfp4_gemm import _rocm_adds_after as mxfp4_adds_after
+        if mxfp4_adds_after(torch.device("cuda", 0), rows / n_exp, trans_b):
+            pytest.skip("faster added afterwards on this Radeon card")
     counts = torch.bincount(torch.randint(0, n_exp, (rows,), generator = g), minlength = n_exp)
     x = torch.randn(rows, K if trans_b else N, generator = g).to(dtype).cuda().requires_grad_(True)
     addend = (torch.randn(rows, N if trans_b else K, generator = g) * 1e-3).to(dtype).cuda().requires_grad_(True)
@@ -487,6 +491,7 @@ def test_radeon_adds_the_lora_afterwards_where_the_kernel_was_slower(monkeypatch
 
     gpu, cpu = torch.device("cuda", 0), torch.device("cpu")
     monkeypatch.setattr(ops, "is_rocm_torch", lambda *a: True)
+    monkeypatch.setattr(ops, "_grouped_tile", lambda *a: None)  # a card without measured tiles
     assert not ops._rocm_adds_after(gpu, T.Q4_K, 500, True) and not ops._rocm_adds_after(gpu, T.Q4_K, 500, False)
     assert not ops._rocm_adds_after(gpu, T.MXFP4, 40, True) and ops._rocm_adds_after(gpu, T.MXFP4, 40, False)
     assert not ops._rocm_adds_after(gpu, T.Q6_K, 32, True) and ops._rocm_adds_after(gpu, T.Q6_K, 33, True)

@@ -1427,8 +1427,13 @@ class _Window:
             if frames[0] is not None:
                 self._abort(frames[0])
             _mirror_pin()
-            with _no_compiles():
-                out = orig_call(layer, *args2, **kwargs2)
+            # saved[l][m] already holds this exact input until its backward.
+            _TLS.held_input = None if no_grad_forward else x
+            try:
+                with _no_compiles():
+                    out = orig_call(layer, *args2, **kwargs2)
+            finally:
+                _TLS.held_input = None
         if any(len(c) for c in empties):
             for c in empties:
                 c.clear()   # they were empty: the standard retry must find them so
