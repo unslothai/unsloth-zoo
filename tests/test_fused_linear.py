@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Fused linear CE and log-probs vs an fp64 oracle, the chunked CE, and torch.compile(fullgraph=True)."""
 
@@ -50,8 +37,7 @@ def _no_blas_workspace():
 
 @pytest.fixture(autouse = True)
 def _triton_never_fell_back():
-    # A silent torch fallback would pass every accuracy test; no test may leave a device marked broken.
-    # Seeded: the torch.randn draws in the tests are otherwise unseeded.
+    # A silent torch fallback would pass accuracy tests.
     torch.manual_seed(0)
     yield
     broken = set(fl._TRITON_BROKEN)
@@ -514,8 +500,7 @@ def test_opcheck():
 @pytest.mark.parametrize("V", [4096, 4096 * 3 + 5, 151936])
 @pytest.mark.parametrize("mode", ["0", "1", "2"])
 def test_gpu_accuracy_modes_and_inplace(monkeypatch, V, mode):
-    """Every accuracy mode (fp32 logits + in-place half grad; half logits + exact target; plain half), several vocab
-    blocks per row so in-place grad overlaps logits other warps read."""
+    """Vocab blocks make in-place grad overlap logits other warps read."""
     monkeypatch.setattr(fl, "_ACCURACY", mode)
     dtype = torch.bfloat16 if _half_ok("cuda") else torch.float16
     N, H = 300, 64

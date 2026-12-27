@@ -1,13 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
 
-"""Shared-memory gate in temporary_patches.flex_attention_bwd: its estimate scales with num_stages (fitted on sm8x), so
-sm10x-sm12x at num_stages=1 undercounted, letting GB10 head_dim 256 bf16 block 64 through; tests are GPU-free."""
+"""The shmem estimate scaled with num_stages, so sm10x-sm12x undercounted at num_stages=1."""
 
 from __future__ import annotations
 
@@ -19,7 +13,6 @@ torch = pytest.importorskip("torch")
 
 
 def _dtypes():
-    """Every dtype the backward is reached with, including any float8 this torch has."""
     out = [torch.bfloat16, torch.float16, torch.float32]
     for name in ("float8_e4m3fn", "float8_e5m2"):
         dt = getattr(torch, name, None)
@@ -29,7 +22,6 @@ def _dtypes():
 
 
 def _staged(block, stages, head_dim, dtype):
-    """Shipped formula kept as the floor: any dtype but bf16/fp16 counts as 4 bytes."""
     size = 2 if dtype in (torch.bfloat16, torch.float16) else 4
     return stages * block * head_dim * size * 2 + flex._SHMEM_OVERHEAD
 
@@ -50,7 +42,6 @@ class TestTheEstimateIsNeverLowerThanItWas:
 
 
 class TestTheMeasuredRequirementIsCovered:
-    """The numbers Triton itself reported on GB10, head_dim 256 bf16."""
 
     # (block, num_stages, what Triton said it Required)
     MEASURED = [(64, 1, 114688), (64, 2, 114688), (128, 1, 229376)]
@@ -64,17 +55,14 @@ class TestTheMeasuredRequirementIsCovered:
         )
 
     def test_the_stage_one_case_that_slipped_through(self):
-        """The exact config GB10 was handed, against the limit Triton enforces."""
         assert flex._estimate_shmem(64, 1, 256, torch.bfloat16) > 101376
-        # And the old formula, which is why it slipped: 1 * 64 * 256 * 2 * 2 + 10240.
         assert _staged(64, 1, 256, torch.bfloat16) == 75776
 
     def test_a_head_dim_that_fits_still_fits(self):
-        """head_dim 128 compiles on GB10 today, so the gate must stay shut for it."""
         assert flex._estimate_shmem(64, 1, 128, torch.bfloat16) <= 101376
 
     def test_a_large_shared_memory_gpu_is_untouched(self):
-        """A100 opt-in is 166,912, so nothing here fires and autotune time is unchanged."""
+        """A100 opt-in limit is 166,912 bytes."""
         assert flex._estimate_shmem(64, 2, 256, torch.bfloat16) <= 166912
 
 
@@ -142,7 +130,6 @@ class TestTheFallbackLadder:
 
 
 class TestFewConfigsInsteadOfTheLadder:
-    """Without max_autotune a GeForce card compiles one or three backward kernels per attention, not nine."""
 
     LIMIT = 101376
     C = TestTheFallbackLadder.FakeConfig

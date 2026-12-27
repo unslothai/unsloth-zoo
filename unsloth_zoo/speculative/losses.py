@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import torch
 import torch.nn.functional as F
@@ -121,8 +108,7 @@ LOGITS_BUDGET_BYTES = 256 << 20
 
 
 def _checkpoint():
-    """torch's own checkpoint (gradient_checkpointing._torch_checkpoint); this module is also loaded on its own,
-    without the package, by tests/test_speculative_losses.py when unsloth is not installed."""
+    """Tests load this module without the package when unsloth is not installed."""
     try:
         from unsloth_zoo.gradient_checkpointing import _torch_checkpoint
     except ImportError:
@@ -143,16 +129,13 @@ def chunked_lm_loss(
     lk_eta = 3.0,
     logit_softcap = None,
 ):
-    """Returns (loss_sum, n_tokens, n_correct) over rows with label != ignore_index so callers
-    normalize across microbatches."""
     if loss_type not in LOSS_TYPES:
         raise ValueError(f"Unsloth: loss_type must be one of {LOSS_TYPES}, got {loss_type!r}.")
     if loss_type != "ce" and teacher_hidden is None:
         raise ValueError(f"Unsloth: loss_type = {loss_type!r} needs teacher_hidden.")
     if chunk_size < 1:
         raise ValueError(f"Unsloth: chunk_size must be >= 1, got {chunk_size}.")
-    # A chunk holds ~2 (ce) or ~6 (teacher losses) fp32 [rows, V] tensors: keep that near the budget.
-    # The fused kl_div keeps only the fp32 logits plus the teacher logits.
+    # fp32 [rows, V] tensors per chunk: 2 for ce, 3 fused, 6 otherwise.
     fused_kl = (
         loss_type == "kl_div" and lm_head_weight.dtype in _soft_ce._DTYPES
         and _soft_ce.fused_soft_kl_may_run(hidden)
@@ -184,8 +167,7 @@ def chunked_lm_loss(
         # Keep the graph connected so backward on an all-ignored batch is a no-op, not an error.
         return loss_sum + hidden.sum() * 0.0, 0, 0
     needs_grad = torch.is_grad_enabled() and (hidden.requires_grad or lm_head_weight.requires_grad)
-    # Forward-mode AD and jit.trace run the chunks directly: neither _FrozenChunkCE nor torch's non-reentrant
-    # checkpoint (_NoopSaveInputs, torch 2.10) defines a jvp, and a traced checkpoint differs across invocations.
+    # Neither _FrozenChunkCE nor torch 2.10's non-reentrant checkpoint defines a jvp.
     forward_ad = _fwd_ad.unpack_dual(hidden).tangent is not None or _fwd_ad.unpack_dual(lm_head_weight).tangent is not None
     direct = forward_ad or torch.jit.is_tracing()
     precompute = (

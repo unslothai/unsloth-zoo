@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from typing import Any, List, Optional, Tuple, Union, Dict, Set, Callable
 import torch
@@ -52,8 +39,7 @@ _UNSLOTH_FLEX_ATTENTION_DISABLED = os.environ.get("UNSLOTH_ENABLE_FLEX_ATTENTION
 
 
 def _storage_only_float_dtypes():
-    """Float8 dtypes are storage formats, not compute (is_floating_point is True); looked up by name
-    so a torch missing or adding one neither raises nor stops excluding it."""
+    """Float8 dtypes are storage formats, not compute, though is_floating_point is True."""
     names = ("float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2", "float8_e5m2fnuz",
              "float8_e8m0fnu")
     return frozenset(
@@ -66,7 +52,7 @@ _STORAGE_ONLY_FLOAT_DTYPES = _storage_only_float_dtypes()
 
 
 def _packed_compute_dtype(linear):
-    """Dtype of a packed (GGUF, MXFP4) base, else None. Its `weight` decodes the whole matrix per read and, compiled, guards on the block type."""
+    """A packed base's `weight` decodes the whole matrix per read and, compiled, guards on the block type."""
     base = linear
     while base is not None:
         if "weight_packed" in getattr(base, "_parameters", ()):
@@ -77,15 +63,14 @@ pass
 
 
 def _linear_boundary_dtype(module, *attr_names):
-    """Projection dtype from the first float weight (hard-coded fp16 breaks fp32); quant_state
-    weights skipped (dtype is only bnb_4bit_quant_storage); None means no cast, not fp16."""
+    """Dtype of the first float weight; None means no cast, not fp16."""
     for name in attr_names:
         module_or_param = getattr(module, name, None)
         if module_or_param is None: continue
         dtype = _packed_compute_dtype(module_or_param)
         if dtype is not None: return dtype
         weight = getattr(module_or_param, "weight", module_or_param)
-        # Quantized weights describe storage, not the activation dtype; test quant_state before the dtype checks, since a float quant_storage passes them.
+        # Test quant_state before the dtype checks, since a float quant_storage passes them.
         if getattr(weight, "quant_state", None) is not None: continue
         dtype = getattr(weight, "dtype", None)
         if dtype is None or not dtype.is_floating_point: continue
@@ -96,8 +81,7 @@ pass
 
 
 def _to_boundary_dtype(x, dtype):
-    """Casts x to a Linear's dtype at input boundaries only (x is float16 from RMSNorm); None or a matching dtype is
-    identity. Not for forced outputs, where identity leaks float32: use _to_forced_output_dtype."""
+    """Not for forced outputs, where identity leaks float32: use _to_forced_output_dtype."""
     if dtype is None or x.dtype == dtype: return x
     return x.to(dtype)
 pass
@@ -162,8 +146,7 @@ def _prepare_gemma3_sdpa_attention_mask(attention_mask, query_states, key_states
     if attention_mask is None:
         if sliding_window is None: return None
         q_len, kv_len = query_states.shape[2], key_states.shape[2]
-        # FA2 applies the window (and cached-chunk offset) in its kernel, but SDPA needs them explicit; the mask is
-        # batch-invariant [1, 1, q, kv], no larger than transformers' sdpa mask.
+        # FA2 applies the window and cached-chunk offset in its kernel, but SDPA needs them explicit.
         if kv_len > sliding_window or (1 < q_len < kv_len):
             return _gemma3_causal_window_mask(q_len, kv_len, sliding_window, query_states.device)
         return None
@@ -190,7 +173,7 @@ def _prepare_gemma3_sdpa_attention_mask(attention_mask, query_states, key_states
 
 
 def _gemma3_rms_norm(x, weight, eps, out_dtype):
-    # Inline Gemma3RMSNorm so compiled prepare() does not nest another compiled forward, which broke Dynamo on older torch (unsloth#3535).
+    # Inlined because nesting another compiled forward in prepare() broke Dynamo on older torch (unsloth#3535).
     x_fp32 = x.to(torch.float32)
     variance = x_fp32.pow(2).mean(-1, keepdim=True)
     hidden_states_fp32 = x_fp32 * torch.rsqrt(variance + eps)
@@ -219,7 +202,7 @@ def _gemma3_norm_offloaded(norm, x):
     if not isinstance(weight, torch.Tensor) or weight.device != x.device: return True
     if norm._forward_pre_hooks: return True
     if "forward" not in vars(norm): return False
-    # AlignDevicesHook without offload only moves inputs/outputs; weights stay resident, so compiled prepare() is valid.
+    # AlignDevicesHook without offload only moves inputs/outputs, so compiled prepare() is valid.
     hook = getattr(norm, "_hf_hook", None)
     hooks = getattr(hook, "hooks", None) or (hook,)
     return not all(type(h).__name__ == "AlignDevicesHook" and getattr(h, "offload", True) is False for h in hooks)
@@ -235,7 +218,7 @@ def _gemma3_prepare_through_norms(
     attn, apply_rotary_pos_emb, query_states, key_states, value_states,
     query_hidden_shape, kv_hidden_shape, position_embeddings, attention_mask, forced_float32,
 ):
-    """Eager prepare() that calls q_norm / k_norm so their offload hooks onload the weights; same math as prepare()."""
+    """Calls q_norm / k_norm so their offload hooks onload the weights; same math as prepare()."""
     if not (isinstance(position_embeddings, tuple) and len(position_embeddings) == 2):
         raise ValueError("Position embeddings not provided as (cos, sin) tuple to Gemma3Attention")
     query_states = query_states.view(query_hidden_shape)
@@ -266,7 +249,6 @@ def _gemma3_prepare_through_norms(
 
 
 def _make_gemma3_attn_forwards(forward_function, has_cache_position):
-    """Build the past_key_value / past_key_values forward variants."""
     functions = []
     if has_cache_position:
         def forward_past_key_value(self, hidden_states, position_embeddings=None, attention_mask=None, past_key_value=None, cache_position=None, **kwargs):
@@ -284,8 +266,7 @@ def _make_gemma3_attn_forwards(forward_function, has_cache_position):
 
 
 def _resolve_truncation(padding, truncation, max_length):
-    # HF activates longest_first truncation when max_length is set with padding=False and no explicit truncation;
-    # padding is dropped here, so pin the same strategy explicitly.
+    # HF truncates longest_first when max_length is set with padding=False and truncation unset.
     if truncation is not None:
         return truncation
     return "longest_first" if (max_length is not None and padding is False) else False
@@ -297,8 +278,7 @@ def _fix_double_bos_and_pad(
     return_mm_token_type_ids, padding, padding_side, return_tensors,
     max_length = None, pad_to_multiple_of = None, model_max_length = None,
 ):
-    # Gemma3 doubles BOS (chat template + tokenizer): strip per row and per-token fields, re-pad;
-    # honours do_not_pad, max_length, model max, pad_to_multiple_of, return_tensors=None lists.
+    # Gemma3 doubles BOS (chat template + tokenizer): strip it per row, then re-pad.
     n_rows = len(text_inputs["input_ids"])
     input_lens = [len(x) for x in text_inputs["input_ids"]]
     double_bos = [bos_token_id, bos_token_id]
@@ -337,15 +317,14 @@ def _fix_double_bos_and_pad(
         for key in per_token_keys:
             fill = fill_for(key)
             text_inputs[key] = [pad_seq(x, fill) for x in text_inputs[key]]
-    if "length" in text_inputs:   # return_length: report the post-strip/pad token counts
+    if "length" in text_inputs:
         text_inputs["length"] = [len(x) for x in text_inputs["input_ids"]]
     return text_inputs
 pass
 
 
 def _resolve_Gemma3ProcessorKwargs():
-    """Use real Gemma3ProcessorKwargs (has Gemma 3 _defaults) for 4.57.6-5.22; else
-    ProcessingKwargs, avoiding the 5.23+ alias that warns on every access; 5.29 removes it."""
+    """transformers 5.23+ aliases Gemma3ProcessorKwargs and warns on every access; 5.29 removes it."""
     import transformers.models.gemma3.processing_gemma3 as processing_gemma3
     kwargs_class = vars(processing_gemma3).get("Gemma3ProcessorKwargs", None)
     if kwargs_class is not None:
@@ -366,7 +345,6 @@ def patch_Gemma3Processor():
     except Exception as e:
         return raise_error("Gemma3Processor.__call__", e)
 
-    # Check if the target __call__ has `videos` or `audio` arguments
     target_call = transformers.models.gemma3.processing_gemma3.Gemma3Processor.__call__
     target_params = inspect.signature(target_call).parameters
     has_videos = "videos" in target_params
@@ -411,10 +389,8 @@ def patch_Gemma3Processor():
         text_replacement_offsets = [[] for _ in text] if isinstance(text, list) else []
         image_inputs = {}
         if images is not None:
-            # batched_images = make_nested_list_of_images(images)
             image_inputs = self.image_processor(batched_images, **output_kwargs["images_kwargs"])
 
-            # Create empty text to be replaced with placeholders
             if not text:
                 text = [" ".join([self.boi_token] * len(images)) for images in batched_images]
 
@@ -423,8 +399,7 @@ def patch_Gemma3Processor():
                     f"Received inconsistently sized batches of images ({len(batched_images)}) and text ({len(text)})."
                 )
 
-            # Replace each image token by its full expanded sequence (plus Pan-and-Scan crops), in one pass so the
-            # original and expanded char spans can be reported like upstream's get_text_with_replacements.
+            # One pass, so original and expanded char spans can be reported like upstream's get_text_with_replacements.
             batch_num_crops = to_py_obj(image_inputs.pop("num_crops"))
             text_replacement_offsets = [[] for _ in text]
             boi_pattern = re.escape(self.boi_token)
@@ -459,7 +434,6 @@ def patch_Gemma3Processor():
                 for k, m in enumerate(matches):
                     num = iterable_num_crops[k] if k < len(iterable_num_crops) else 0
                     if isinstance(num, int) and num > 0:
-                        # Pan-and-Scan: the original image followed by its crops
                         replacement = (
                             f"Here is the original image {self.full_image_sequence} and here are some crops to help you see better "
                             + " ".join([self.full_image_sequence] * num)
@@ -484,24 +458,21 @@ def patch_Gemma3Processor():
             text = expanded_text
 
         return_tensors = output_kwargs["text_kwargs"].pop("return_tensors", None)
-        # text_inputs = self.tokenizer(text=text, **output_kwargs["text_kwargs"], return_tensors="np")
         return_mm_token_type_ids = output_kwargs["text_kwargs"].pop("return_mm_token_type_ids", True)
 
         # Tokenize unpadded so the double-BOS strip cannot desync row lengths, then pad afterwards.
         padding = output_kwargs["text_kwargs"].pop("padding", False)
         padding_side = output_kwargs["text_kwargs"].pop("padding_side", None) or \
             getattr(self.tokenizer, "padding_side", "left")
-        # HF derives truncation from padding + max_length (max_length with padding=False and no explicit
-        # truncation truncates). We drop padding to pad manually, so pin the truncation the tokenizer would
-        # have used from the original padding, keeping truncation behaviour identical.
+        # Padding is dropped here, so pin the truncation HF would derive from the original padding.
         max_length = output_kwargs["text_kwargs"].get("max_length", None)
         output_kwargs["text_kwargs"]["truncation"] = _resolve_truncation(
             padding, output_kwargs["text_kwargs"].get("truncation", None), max_length)
         text_inputs = self.tokenizer(text=text, **output_kwargs["text_kwargs"])
-        # ignore the tokenizer's uninitialised model_max_length sentinel (~1e30) for "max_length" padding
+        # Ignore the tokenizer's uninitialised model_max_length sentinel (~1e30).
         _mml = getattr(self.tokenizer, "model_max_length", None)
         if not (isinstance(_mml, int) and 0 < _mml < int(1e15)): _mml = None
-        # transformers >= 5.15 sets processor.image_token_id to the BOI token; token_type_ids must mark the soft tokens.
+        # transformers >= 5.15 sets processor.image_token_id to BOI; token_type_ids must mark the soft tokens.
         image_token_id = getattr(self.tokenizer, "image_token_id", None)
         if image_token_id is None: image_token_id = self.image_token_id
         text_inputs = _fix_double_bos_and_pad(
@@ -562,8 +533,7 @@ def patch_Gemma3ForConditionalGeneration_causal_mask():
             return attention_mask
 
         if attention_mask is not None and attention_mask.dim() == 4:
-            # In this case we assume that the mask comes already in inverted
-            # form and requires no inversion or slicing.
+            # A 4D mask is assumed to be already inverted and to need no slicing.
             return attention_mask
 
         using_static_cache = isinstance(past_key_values, StaticCache)
@@ -572,8 +542,7 @@ def patch_Gemma3ForConditionalGeneration_causal_mask():
         if using_static_cache:
             target_length = past_key_values.get_max_cache_shape()
         elif HAS_HYBRID_CACHE and isinstance(past_key_values, HybridCache):
-            # Gated on HAS_HYBRID_CACHE: transformers 5.x removed HybridCache,
-            # and the typing.Any fallback from utils.py would raise here.
+            # transformers 5.x removed HybridCache; the typing.Any fallback would raise in isinstance.
             target_length = past_key_values.get_max_cache_shape()
         else:
             target_length = (
@@ -583,24 +552,21 @@ def patch_Gemma3ForConditionalGeneration_causal_mask():
             )
 
         if attention_mask is not None and attention_mask.dim() == 4:
-            # In this case we assume that the mask comes already in inverted form and requires no inversion or slicing.
             return attention_mask
 
         causal_mask = torch.full(
             (sequence_length, target_length), fill_value=min_dtype, dtype=torch.float16, device=cache_position.device
         )
 
-        # Causal diagonal mask only if training, otherwise attend to the whole prefix. Training-specific attn for prefix is handled below
         if sequence_length != 1:
             causal_mask = torch.triu(causal_mask, diagonal=1)
 
         causal_mask *= torch.arange(target_length, device=cache_position.device) > cache_position.reshape(-1, 1)
         causal_mask = causal_mask[None, None, :, :].expand(inputs_lead_dim, 1, -1, -1)
 
-        # Apply bidirectional mask on images if token type ids are provided
         if token_type_ids is not None and sequence_length != 1:
             token_type_mask = token_type_ids.unsqueeze(1) == token_type_ids.unsqueeze(2)
-            token_type_mask[token_type_ids == 0] = False  # if text token do not change anything
+            token_type_mask[token_type_ids == 0] = False
             token_type_mask = token_type_mask.unsqueeze(1).to(causal_mask.device, dtype=torch.bool)
             causal_mask = causal_mask.clone()
             causal_mask[:, :, :, :sequence_length] = causal_mask[:, :, :, :sequence_length].masked_fill(
@@ -611,7 +577,6 @@ def patch_Gemma3ForConditionalGeneration_causal_mask():
             causal_mask = causal_mask.clone()  # copy to contiguous memory for in-place edit
             mask_length = attention_mask.shape[-1]
 
-            # Then apply padding mask (will mask pad tokens)
             padding_mask = causal_mask[:, :, :, :mask_length] + attention_mask[:, None, None, :].to(causal_mask.device)
             padding_mask = padding_mask == 0
             causal_mask[:, :, :, :mask_length] = causal_mask[:, :, :, :mask_length].masked_fill(
@@ -644,7 +609,7 @@ def patch_Gemma3TextScaledWordEmbedding():
             weight = self.weight,
             padding_idx = self.padding_idx,
         )
-        # Forced float32 loads never keep bf16 weights; a bf16 one is a model loaded outside Unsloth in this process.
+        # A bf16 weight here means a model loaded outside Unsloth in this process.
         if self.weight.dtype == torch.bfloat16:
             return input_embeds * self.embed_scale.to(self.weight.dtype)
         return input_embeds.to(torch.float32) * self.embed_scale
@@ -655,8 +620,7 @@ TEMPORARY_PATCHES.append(patch_Gemma3TextScaledWordEmbedding)
 
 
 def patch_Gemma3TextConfig_bidirectional_window():
-    # Bidirectional init sets sliding_window = w // 2 + 1; saving that converted value halves the window on
-    # every reload (512 -> 257 -> 129), so serialize the original, as transformers 5 does.
+    # Saving the converted sliding_window (w // 2 + 1) would halve the window on every reload.
     try:
         from transformers.models.gemma3.configuration_gemma3 import Gemma3TextConfig
     except Exception as e:
@@ -683,8 +647,7 @@ _GEMMA3_FP16_MAX = float(torch.finfo(torch.float16).max)
 _GEMMA3_FP16_MIN = float(torch.finfo(torch.float16).min)
 
 
-# All Gemma3 RMSNorms share this kernel, so Dynamo caches the product of its guard axes; a Tensor weight keeps width
-# dynamic and rank 2 input drops rank, leaving dtype, grad mode and requires_grad.
+# All Gemma3 RMSNorms share this kernel; a Tensor weight and rank 2 input keep Dynamo guards few.
 def _gemma3_rms_norm_float32(hidden_states_2d, weight_1d, eps):
     x_fp32 = hidden_states_2d.to(torch.float32)
     variance = x_fp32.pow(2).mean(-1, keepdim = True)
@@ -695,7 +658,7 @@ def _gemma3_rms_norm_float32(hidden_states_2d, weight_1d, eps):
     return clamped_output_fp32.to(torch.float16)
 pass
 
-# Not a bare decorator: under `fullgraph = True` cache exhaustion raises, and only this wrapper latches to eager instead of aborting the run.
+# Under `fullgraph = True` cache exhaustion raises; this wrapper falls back to eager.
 _gemma3_rms_norm_float32 = compile_with_eager_fallback(_gemma3_rms_norm_float32, "Gemma3RMSNorm.forward (float32)")
 
 
@@ -711,7 +674,7 @@ _gemma3_rms_norm_generic = compile_with_eager_fallback(_gemma3_rms_norm_generic,
 
 
 def _match_gemma3_norm_param(norm_cls, _gemma3_rms_norm_forward):
-    """transformers 5.28 renamed Gemma3RMSNorm.forward's `x` to `hidden_states`; patch_function refuses another name."""
+    """transformers 5.28 renamed `x` to `hidden_states`; patch_function refuses another name."""
     if "hidden_states" not in inspect.signature(norm_cls.forward).parameters:
         return _gemma3_rms_norm_forward
     # Compiled cache copies this source, so publish the closure under its name.
@@ -745,18 +708,14 @@ def patch_Gemma3RMSNorm():
     def forward(self, x): # x can be fp32 (from embeddings) or fp16 (from MLP/Attn)
         x_2d, shape = flatten_for_elementwise_norm(x)
         weight = unwrap_norm_weight(self.weight)
-        # A forced float32 load leaves norm weights fp16, or fp32 pinned by `_pre_set_compute_dtype`
-        # (UNSLOTH_HIGH_PRECISION_LAYERNORM, set for every Gemma 3 load). Any other norm belongs to a model
-        # loaded without Unsloth later in this process; the class patch is global, so it keeps the input
-        # dtype as transformers does (else fp16 meets its bf16 / fp32 lm_head).
+        # Only Unsloth loads take the fp32 path; norms of models loaded without Unsloth keep the input dtype.
         if weight.dtype == torch.float16 or getattr(self, "_pre_set_compute_dtype", None) is torch.float32:
             out = _gemma3_rms_norm_float32(x_2d, weight, self.eps)
         else:
             out = _gemma3_rms_norm_generic(x_2d, weight, self.eps)
         return out.reshape(shape)
     pass
-    # No `fullgraph`: the kernel is the compiled unit; compiling this wrapper too
-    # would put `self` back into the guards.
+    # Not `fullgraph`: compiling this wrapper too would put `self` back into the guards.
     norm_cls = transformers.models.gemma3.modeling_gemma3.Gemma3RMSNorm
     patch_function(norm_cls, "forward", _match_gemma3_norm_param(norm_cls, forward))
 pass
@@ -776,21 +735,18 @@ def patch_Gemma3MLP():
     _publish_boundary_helpers(transformers.models.gemma3.modeling_gemma3)
 
     def forward(self, x): # x is fp16 from RMSNorm, or fp32 once full finetuning upcasts
-        # RMSNorm always emits fp16. That matches fp16 projection weights (LoRA),
-        # but full finetuning upcasts these Linears to fp32, so meet them there.
+        # Full finetuning upcasts these Linears to fp32, while RMSNorm may emit fp16.
         boundary_dtype = _linear_boundary_dtype(self, "gate_proj", "up_proj", "down_proj")
         x = _to_boundary_dtype(x, boundary_dtype)
         gate_proj_out = self.gate_proj(x)
         up_proj_out = self.up_proj(x)
 
-        # Upcast to fp32
         gate_proj_fp32 = gate_proj_out.to(torch.float32)
         up_proj_fp32 = up_proj_out.to(torch.float32)
-        activated_fp32 = self.act_fn(gate_proj_fp32) # Activation in fp32
-        intermediate_fp32 = activated_fp32 * up_proj_fp32 # Product in fp32
+        activated_fp32 = self.act_fn(gate_proj_fp32)
+        intermediate_fp32 = activated_fp32 * up_proj_fp32
 
-        # Downcast and down_proj. Forced output boundary: intermediate_fp32 is the
-        # upcast reduction, so a weight that does not answer still means fp16.
+        # An unknown weight dtype still means fp16 here, because intermediate_fp32 is the upcast.
         intermediate = _to_forced_output_dtype(intermediate_fp32, boundary_dtype)
         down_proj_out = self.down_proj(intermediate)
         return down_proj_out
@@ -826,8 +782,7 @@ def patch_Gemma3MultiModalProjector():
         pooled_vision_outputs = pooled_vision_outputs.transpose(1, 2)
 
         normed_vision_outputs = self.mm_soft_emb_norm(pooled_vision_outputs)
-        # mm_soft_emb_norm emits fp16; full finetuning has an fp32 weight and no autocast,
-        # so torch.matmul would see Half against float.
+        # mm_soft_emb_norm emits fp16, but full finetuning has an fp32 weight and no autocast.
         normed_vision_outputs = _to_boundary_dtype(
             normed_vision_outputs, _linear_boundary_dtype(self, "mm_input_projection_weight")
         )
@@ -867,13 +822,12 @@ def patch_Gemma3Attention():
         q_norm,
         k_norm,
     ):
-        # 2. Upcast Q, K, V for norm and RoPE, and then transpose for attention
         # (bsz, num_specific_heads, q_len, head_dim)
         query_states_fp32 = query_states_fp16.view(query_hidden_shape).to(torch.float32).transpose(1, 2)
         key_states_fp32   = key_states_fp16.view(kv_hidden_shape).to(torch.float32).transpose(1, 2)
-        value_states_fp32 = value_states_fp16.view(kv_hidden_shape).to(torch.float32).transpose(1, 2) # V for attention also fp32
+        value_states_fp32 = value_states_fp16.view(kv_hidden_shape).to(torch.float32).transpose(1, 2)
 
-        # 3. Normalization: inline RMSNorm, then clamp+emit fp16 to match patch_Gemma3RMSNorm.
+        # Clamp and emit fp16 to match patch_Gemma3RMSNorm.
         fp16_max = torch.finfo(torch.float16).max
         query_norm_out_fp16 = _gemma3_rms_norm(query_states_fp32, q_norm.weight, q_norm.eps, torch.float32)
         key_norm_out_fp16   = _gemma3_rms_norm(key_states_fp32,   k_norm.weight, k_norm.eps, torch.float32)
@@ -883,7 +837,6 @@ def patch_Gemma3Attention():
         query_states_fp32 = query_norm_out_fp16.to(torch.float32)
         key_states_fp32   = key_norm_out_fp16.to(torch.float32)
 
-        # 4. Rotary Positional Embeddings in fp32
         if not (isinstance(position_embeddings, tuple) and len(position_embeddings) == 2):
             raise ValueError("Position embeddings not provided as (cos, sin) tuple to Gemma3Attention")
 
@@ -892,7 +845,6 @@ def patch_Gemma3Attention():
         sin_fp32 = sin.to(torch.float32)
         query_states_fp32, key_states_fp32 = apply_rotary_pos_emb(query_states_fp32, key_states_fp32, cos = cos_fp32, sin = sin_fp32)
 
-        # 6. Core Attention mechanism (SDPA) in fp32
         attn_mask_for_sdpa = attention_mask
         if isinstance(attn_mask_for_sdpa, torch.Tensor) and attn_mask_for_sdpa.dtype != torch.bool:
             attn_mask_for_sdpa = attn_mask_for_sdpa.to(torch.float32)
@@ -919,26 +871,20 @@ def patch_Gemma3Attention():
         bsz, q_len, _ = hidden_states.shape
         input_shape = hidden_states.shape[:-1]
 
-        # Head shapes (fall back to config if attrs are absent)
         num_heads = getattr(self, "num_heads", self.config.num_attention_heads)
         num_key_value_heads = getattr(self, "num_key_value_heads", self.config.num_key_value_heads)
         head_dim = self.head_dim
 
-        # Projection view shape: (bsz, q_len, num_specific_heads, head_dim)
         query_hidden_shape = (bsz, q_len, num_heads, head_dim)
         kv_hidden_shape    = (bsz, q_len, num_key_value_heads, head_dim)
 
-        # 1. Projections (q, k, v). RMSNorm hands us fp16, which matches fp16
-        # projection weights (LoRA); full finetuning upcasts them to fp32, so
-        # move the activation onto whatever dtype the weights actually are.
+        # RMSNorm emits fp16, but full finetuning upcasts the projection weights to fp32.
         boundary_dtype = _linear_boundary_dtype(self, "q_proj", "k_proj", "v_proj", "o_proj")
         hidden_states = _to_boundary_dtype(hidden_states, boundary_dtype)
-        query_states_fp16 = self.q_proj(hidden_states) # output fp16
-        key_states_fp16   = self.k_proj(hidden_states) # output fp16
-        value_states_fp16 = self.v_proj(hidden_states) # output fp16
+        query_states_fp16 = self.q_proj(hidden_states)
+        key_states_fp16   = self.k_proj(hidden_states)
+        value_states_fp16 = self.v_proj(hidden_states)
 
-        # 2. Upcast Q, K, V for norm and RoPE, and then transpose for attention
-        # (bsz, num_specific_heads, q_len, head_dim)
         """ ####### REPLACED WITH TORCH_COMPILED_MODULE
         query_states_fp32 = query_states_fp16.view(query_hidden_shape).to(torch.float32).transpose(1, 2)
         key_states_fp32   = key_states_fp16.view(kv_hidden_shape).to(torch.float32).transpose(1, 2)
@@ -983,25 +929,21 @@ def patch_Gemma3Attention():
             self.k_norm,
         )
 
-        # 5. KV Cache update (using fp32 K, V)
         if past_key_value is not None:
             cache_kwargs = {
                 "sin": sin_fp32, "cos": cos_fp32, "cache_position": cache_position
             }
-            # Add sliding_window if the attribute exists (common in newer models)
             if hasattr(self, "sliding_window") and self.sliding_window is not None:
                  cache_kwargs["sliding_window"] = self.sliding_window
             key_states_fp32, value_states_fp32 = past_key_value.update(
                 key_states_fp32, value_states_fp32, self.layer_idx, cache_kwargs
             )
 
-        # 6. Core Attention mechanism (SDPA) in fp32
         """ ####### REPLACED WITH TORCH_COMPILED_MODULE
         attn_mask_for_sdpa = attention_mask
         if attn_mask_for_sdpa is not None and attn_mask_for_sdpa.dtype != torch.bool:
             attn_mask_for_sdpa = attn_mask_for_sdpa.to(torch.float32)
         """
-        # output_attentions = kwargs.get("output_attentions", False)
         attn_impl = getattr(self.config, "_attn_implementation", "sdpa")
         if _UNSLOTH_FLEX_ATTENTION_DISABLED:
             attn_impl = "sdpa"
@@ -1049,25 +991,20 @@ def patch_Gemma3Attention():
                 getattr(self, "scaling", None),
                 getattr(self, "num_key_value_groups", 1) or 1,
             )
-            attn_weights = None # Defaulting to None
+            attn_weights = None
 
-        # 7. Reshape and downcast for output projection.
-        # SDPA returns (bsz, heads, q_len, head_dim) needing transpose;
-        # flex_attention returns (bsz, q_len, heads, head_dim) already transposed.
+        # SDPA returns (bsz, heads, q_len, head_dim); flex_attention returns (bsz, q_len, heads, head_dim).
         if attn_impl != "flex_attention":
             attn_output_fp32 = attn_output_fp32.transpose(1, 2).contiguous()
 
         attn_output_fp32 = attn_output_fp32.reshape(bsz, q_len, -1)
 
-        # Forced output boundary: fp16 (and a 4bit weight that cannot answer)
-        # keep the exact bare cast this line always did; fp32 full-finetuning
-        # weights leave it in fp32 rather than crashing o_proj.
+        # Cast to fp16 unless full finetuning made the weights fp32, which would crash o_proj.
         attn_output_fp16 = _to_forced_output_dtype(attn_output_fp32, boundary_dtype)
 
-        # 8. Output Projection (o_proj) in fp16
-        attn_output_projected = self.o_proj(attn_output_fp16) # fp16 output
+        attn_output_projected = self.o_proj(attn_output_fp16)
 
-        return attn_output_projected, attn_weights # 3-tuple return
+        return attn_output_projected, attn_weights
     pass
 
     has_cache_position = "cache_position" in inspect.signature(
@@ -1080,7 +1017,7 @@ TEMPORARY_PATCHES.append(patch_Gemma3Attention)
 
 
 def patch_Gemma3RMSNorm_generic():
-    # Must do this since torch.compile cannot trace through def prepare for q_norm, k_norm
+    # Needed since torch.compile cannot trace through q_norm, k_norm in prepare.
     if _other_family_load(): return
     if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1": return
     try:
@@ -1108,7 +1045,6 @@ TEMPORARY_PATCHES.append(patch_Gemma3RMSNorm_generic)
 
 
 def patch_Gemma3Attention_generic():
-    # Non float16 forced also has some benefits
     if _other_family_load(): return
     if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1": return
     try:
@@ -1136,32 +1072,29 @@ def patch_Gemma3Attention_generic():
         q_norm,
         k_norm,
     ):
-        # 2. Upcast Q, K, V for norm and RoPE, and then transpose for attention
         # (bsz, num_specific_heads, q_len, head_dim)
         query_states_fp32 = query_states_fp16.view(query_hidden_shape).transpose(1, 2)
         key_states_fp32   = key_states_fp16.view(kv_hidden_shape).transpose(1, 2)
-        value_states_fp32 = value_states_fp16.view(kv_hidden_shape).transpose(1, 2) # V for attention also fp32
+        value_states_fp32 = value_states_fp16.view(kv_hidden_shape).transpose(1, 2)
 
-        # 3. Normalization: inline RMSNorm, output dtype mirrors input to match patch_Gemma3RMSNorm_generic.
+        # Output dtype mirrors the input to match patch_Gemma3RMSNorm_generic.
         query_norm_out_fp16 = _gemma3_rms_norm(query_states_fp32, q_norm.weight, q_norm.eps, query_states_fp32.dtype)
         key_norm_out_fp16   = _gemma3_rms_norm(key_states_fp32,   k_norm.weight, k_norm.eps, key_states_fp32.dtype)
 
-        query_states_fp32 = query_norm_out_fp16#.to(torch.float32)
-        key_states_fp32   = key_norm_out_fp16#.to(torch.float32)
+        query_states_fp32 = query_norm_out_fp16
+        key_states_fp32   = key_norm_out_fp16
 
-        # 4. Rotary Positional Embeddings in fp32
         if not (isinstance(position_embeddings, tuple) and len(position_embeddings) == 2):
             raise ValueError("Position embeddings not provided as (cos, sin) tuple to Gemma3Attention")
 
         cos, sin = position_embeddings
-        cos_fp32 = cos#.to(torch.float32)
-        sin_fp32 = sin#.to(torch.float32)
+        cos_fp32 = cos
+        sin_fp32 = sin
         query_states_fp32, key_states_fp32 = apply_rotary_pos_emb(query_states_fp32, key_states_fp32, cos = cos_fp32, sin = sin_fp32)
 
-        # 6. Core Attention mechanism (SDPA) in fp32
         attn_mask_for_sdpa = attention_mask
         if isinstance(attn_mask_for_sdpa, torch.Tensor) and attn_mask_for_sdpa.dtype != torch.bool:
-            attn_mask_for_sdpa = attn_mask_for_sdpa#.to(torch.float32)
+            attn_mask_for_sdpa = attn_mask_for_sdpa
             attn_mask_for_sdpa = attn_mask_for_sdpa.to(query_states_fp32.dtype)
         return (
             query_states_fp32.contiguous(),
@@ -1172,7 +1105,6 @@ def patch_Gemma3Attention_generic():
             attn_mask_for_sdpa,
         )
     pass
-    # We must patch RMSNorm as well since q_norm, k_norm can't be traced correctly!
     prepare = _gemma3_prepare_compile(prepare)
 
     def forward_function(
@@ -1187,26 +1119,20 @@ def patch_Gemma3Attention_generic():
         bsz, q_len, _ = hidden_states.shape
         input_shape = hidden_states.shape[:-1]
 
-        # Head shapes (fall back to config if attrs are absent)
         num_heads = getattr(self, "num_heads", self.config.num_attention_heads)
         num_key_value_heads = getattr(self, "num_key_value_heads", self.config.num_key_value_heads)
         head_dim = self.head_dim
 
-        # Projection view shape: (bsz, q_len, num_specific_heads, head_dim)
         query_hidden_shape = (bsz, q_len, num_heads, head_dim)
         kv_hidden_shape    = (bsz, q_len, num_key_value_heads, head_dim)
 
-        # 1. Projections (q, k, v). RMSNorm hands us fp16, which matches fp16
-        # projection weights (LoRA); full finetuning upcasts them to fp32, so
-        # move the activation onto whatever dtype the weights actually are.
+        # RMSNorm emits fp16, but full finetuning upcasts the projection weights to fp32.
         boundary_dtype = _linear_boundary_dtype(self, "q_proj", "k_proj", "v_proj", "o_proj")
         hidden_states = _to_boundary_dtype(hidden_states, boundary_dtype)
-        query_states_fp16 = self.q_proj(hidden_states) # output fp16
-        key_states_fp16   = self.k_proj(hidden_states) # output fp16
-        value_states_fp16 = self.v_proj(hidden_states) # output fp16
+        query_states_fp16 = self.q_proj(hidden_states)
+        key_states_fp16   = self.k_proj(hidden_states)
+        value_states_fp16 = self.v_proj(hidden_states)
 
-        # 2. Upcast Q, K, V for norm and RoPE, and then transpose for attention
-        # (bsz, num_specific_heads, q_len, head_dim)
         """ ####### REPLACED WITH TORCH_COMPILED_MODULE
         query_states_fp32 = query_states_fp16.view(query_hidden_shape).to(torch.float32).transpose(1, 2)
         key_states_fp32   = key_states_fp16.view(kv_hidden_shape).to(torch.float32).transpose(1, 2)
@@ -1251,25 +1177,21 @@ def patch_Gemma3Attention_generic():
             self.k_norm,
         )
 
-        # 5. KV Cache update (using fp32 K, V)
         if past_key_value is not None:
             cache_kwargs = {
                 "sin": sin_fp32, "cos": cos_fp32, "cache_position": cache_position
             }
-            # Add sliding_window if the attribute exists (common in newer models)
             if hasattr(self, "sliding_window") and self.sliding_window is not None:
                  cache_kwargs["sliding_window"] = self.sliding_window
             key_states_fp32, value_states_fp32 = past_key_value.update(
                 key_states_fp32, value_states_fp32, self.layer_idx, cache_kwargs
             )
 
-        # 6. Core Attention mechanism (SDPA) in fp32
         """ ####### REPLACED WITH TORCH_COMPILED_MODULE
         attn_mask_for_sdpa = attention_mask
         if attn_mask_for_sdpa is not None and attn_mask_for_sdpa.dtype != torch.bool:
             attn_mask_for_sdpa = attn_mask_for_sdpa.to(torch.float32)
         """
-        # output_attentions = kwargs.get("output_attentions", False)
         attn_impl = getattr(self.config, "_attn_implementation", "sdpa")
         if _UNSLOTH_FLEX_ATTENTION_DISABLED:
             attn_impl = "sdpa"
@@ -1317,22 +1239,19 @@ def patch_Gemma3Attention_generic():
                 getattr(self, "scaling", None),
                 getattr(self, "num_key_value_groups", 1) or 1,
             )
-            attn_weights = None # Defaulting to None
+            attn_weights = None
 
-        # 7. Reshape and downcast for output projection.
-        # SDPA returns (bsz, heads, q_len, head_dim) needing transpose;
-        # flex_attention returns (bsz, q_len, heads, head_dim) already transposed.
+        # SDPA returns (bsz, heads, q_len, head_dim); flex_attention returns (bsz, q_len, heads, head_dim).
         if attn_impl != "flex_attention":
             attn_output_fp32 = attn_output_fp32.transpose(1, 2).contiguous()
 
         attn_output_fp32 = attn_output_fp32.reshape(bsz, q_len, -1)
 
-        attn_output_fp16 = attn_output_fp32#.to(torch.float16)
+        attn_output_fp16 = attn_output_fp32
 
-        # 8. Output Projection (o_proj) in fp16
-        attn_output_projected = self.o_proj(attn_output_fp16) # fp16 output
+        attn_output_projected = self.o_proj(attn_output_fp16)
 
-        return attn_output_projected, attn_weights # 3-tuple return
+        return attn_output_projected, attn_weights
     pass
 
     has_cache_position = "cache_position" in inspect.signature(

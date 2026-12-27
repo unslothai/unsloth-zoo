@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Quantized MoE experts on a CPU without native bf16 compute in float32 (torch emulates bf16 GEMMs there)."""
 
 import sys
 
@@ -29,7 +14,7 @@ import test_packed_experts_moe as tp
 
 @pytest.fixture(autouse = True)
 def _restore_cached_answer():
-    # moe_utils (and its compile-cache copy) hold this list itself: restore it in place.
+    # moe_utils and its compile-cache copy hold this list, so restore it in place.
     cached = list(getattr(pe, "CPU_BF16_NATIVE", []))
     yield
     if cached:
@@ -56,7 +41,6 @@ def test_float32_compute_on_a_cpu_without_native_bf16(cpu_bf16):
     x32 = torch.randn(4, 8)
     cpu_bf16(False)
     assert mu.moe_compute_dtype(x32) is torch.float32
-    # A half activation, autocast and other devices keep their 16-bit dtype.
     assert mu.moe_compute_dtype(x32.bfloat16()) is torch.bfloat16
     assert mu.moe_compute_dtype(x32.half()) is torch.float16
     assert mu.moe_compute_dtype(torch.empty(4, 8, device = "meta")) is torch.bfloat16
@@ -70,7 +54,7 @@ def test_bf16_compute_on_a_cpu_with_native_bf16(cpu_bf16):
 
 
 def test_unknown_cpu_keeps_bf16(monkeypatch):
-    # No CPU route loaded (a GPU host running a CPU reference): the previous 16-bit choice, nothing imported.
+    # No CPU route loaded (GPU host, CPU reference) keeps bf16 and imports nothing.
     monkeypatch.delitem(sys.modules, "unsloth_zoo.cpu.runtime", raising = False)
     _forget()
     assert mu.moe_compute_dtype(torch.randn(4, 8)) is torch.bfloat16
@@ -87,7 +71,6 @@ def test_trace_reads_the_cached_answer_without_a_graph_break(cpu_bf16):
 
 
 def _oracle(dense_model, x, idx, w):
-    """The dense twin in float64, forward + backward of the same loss."""
     model = dense_model.double()
     xi = x.double().clone().requires_grad_(True)
     out = model(xi, idx, w.double())
@@ -99,8 +82,6 @@ def _oracle(dense_model, x, idx, w):
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_packed_lora_step_runs_float32_on_a_cpu_without_native_bf16(monkeypatch, cpu_bf16, fmt):
-    """End to end on CPU: the packed stack's GEMMs (forward and dX) get float32 rows, and the float32 step matches a
-    float64 oracle far closer than the bf16 one did."""
     monkeypatch.setenv("UNSLOTH_PACKED_EXPERTS_FUSED", "0")
     monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "0")
     import unsloth_zoo.mxfp4_stacked_experts as mse

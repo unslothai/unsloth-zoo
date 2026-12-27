@@ -1,24 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Stable on-device counting sort of MoE routing ids, bit-identical to scatter_add count +
-stable argsort + int32 cumsum, sync free and CUDA graph capturable. No atomics, so deterministic.
-Out of range ids are not counted and go to the tail. UNSLOTH_MOE_TRITON_ROUTING=0 kills it, =1
-forces it (e.g. ROCm); the first call per (device, E, launch shape) is verified against torch.
-"""
+"""Stable counting sort, bit-identical to torch argsort; ids out of range are uncounted and go to the tail."""
 
 __all__ = [
     "moe_routing_sort",
@@ -44,7 +27,7 @@ except Exception:  # pragma: no cover
 _ENV = os.environ.get("UNSLOTH_MOE_TRITON_ROUTING", "auto").strip().lower()
 _KILLED = _ENV in ("0", "false", "off", "no")
 _FORCED = _ENV in ("1", "true", "on", "yes")
-# Composite sort key expert * BLOCK + position fits int32; single programs hold pow2(E + 2) bins.
+# The sort key expert * BLOCK + position must fit int32.
 _MAX_EXPERTS = 2048
 _MAX_ROWS = (1 << 31) - (1 << 16)
 _SINGLE_BLOCK_MAX = 512
@@ -159,8 +142,7 @@ def _pow2(n):
 
 
 def _route_scratch(NB, E, device):
-    """hist, rank_base, starts int32 slices of one buffer, offsets rounded up to 4 int32 (16 bytes): an offset
-    following NB (tokens) changed the pointer alignment class and recompiled four kernels per prefill length."""
+    """Slices are rounded to 16 bytes: pointer alignment that varies with NB would recompile the kernels."""
     size = (NB * (E + 1) + 3) // 4 * 4
     scratch = torch.empty(2 * size + E + 1, dtype = torch.int32, device = device)
     return scratch[:size], scratch[size: 2 * size], scratch[2 * size:]
@@ -174,7 +156,6 @@ def _as_2d(top_k_index):
 
 
 def torch_moe_routing_sort(top_k_index, num_experts):
-    """The reference path: scatter_add count, stable argsort, int32 cumsum. Sync free."""
     flat = top_k_index.reshape(-1)
     index = flat if flat.dtype == torch.int64 else flat.long()
     counts = torch.zeros(num_experts, dtype = torch.int32, device = flat.device)
@@ -247,7 +228,6 @@ def _is_capturing(device):
 
 
 def triton_routing_available(device) -> bool:
-    """Static gate: Triton present, not killed or disabled, a CUDA device (ROCm only when forced)."""
     return not (
         triton is None
         or _KILLED
@@ -259,8 +239,7 @@ def triton_routing_available(device) -> bool:
 
 
 def _verified_launch(top_k_index, num_experts, key):
-    """First call per (device, E, launch shape): run both paths on the real input and compare (one
-    host sync, sync debug mode suspended). A mismatch disables the kernel for the process."""
+    """The first call per key is compared with torch (one host sync); a mismatch disables the kernel."""
     got = _launch(top_k_index, num_experts)
     ref = torch_moe_routing_sort(top_k_index, num_experts)
     mode = torch.cuda.get_sync_debug_mode()
@@ -336,10 +315,7 @@ _OP = _register_op() if triton is not None else None
 
 
 def moe_routing_sort(top_k_index, num_experts):
-    """(counts int32 [E], argsort(flat, stable) int64 [N], cumsum(counts) int32 [E]), sync free.
-
-    The gate reads only device, constants and shape, so it never guards on data.
-    """
+    """Returns counts [E], stable argsort [N] and cumsum(counts) [E]; the gate must not read tensor data."""
     num_experts = int(num_experts)
     if (
         _OP is not None

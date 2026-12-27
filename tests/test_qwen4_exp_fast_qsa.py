@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen4Exp QSA fast path equals the reference whenever kv_length < budget + ratio."""
 import pytest
 
 def _qsa_selects_topk():
@@ -25,8 +11,7 @@ def _qsa_selects_topk():
     return hasattr(modeling, "select_compression_indices")
 
 
-# These paths re-implement the selection-mask QSA of transformers 5.22 - 5.25; on the top-k one (5.26+) Unsloth leaves
-# the indexer and attention stock (test_qwen4_exp_transformers_5_26.py).
+# These tests cover the selection-mask QSA of transformers 5.22 - 5.25, not top-k (5.26+).
 pytestmark = pytest.mark.skipif(_qsa_selects_topk(), reason = "transformers' QSA selects top-k blocks; left stock")
 import torch
 
@@ -114,7 +99,6 @@ def test_fast_path_matches_reference(kind, floaty, T):
 
 
 def test_long_context_still_selects():
-    """Beyond the budget the reference really drops blocks; the patch must defer to it."""
     from unsloth_zoo.temporary_patches.qwen4_exp import _make_fast_indexer_forward
     idx = make_indexer()
     reference = transformers_forward()
@@ -140,7 +124,7 @@ def test_patch_installed_and_kill_switch(monkeypatch):
         cls.forward = original
         monkeypatch.setenv("UNSLOTH_QWEN4_EXP_FAST_QSA", "0")
         patch.patch_qwen4_exp()
-        # kill switch: no fast path, only the filled-slot guard in front of the reference
+        # Kill switch: only the filled-slot guard sits in front of the reference.
         assert cls.forward is patch.qwen4_exp_qsa_indexer_forward_guarded
         assert patch._reference_qsa_forward is original
         monkeypatch.delenv("UNSLOTH_QWEN4_EXP_FAST_QSA")
@@ -158,7 +142,7 @@ def test_patch_installed_and_kill_switch(monkeypatch):
         with torch.no_grad():
             out = idx(torch.randn(2, T, 64), rope(T), m, None)
         assert torch.equal(out, m) and calls == []
-        # The compiler's generated copy lives outside transformers: never taken as the reference.
+        # The compiler's copy lives outside transformers: never take it as the reference.
         def compiled_copy(self, *a, **k):
             return patch.qwen4_exp_qsa_indexer_forward(self, *a, **k)
         compiled_copy.__module__ = original.__module__  # the compiler keeps the identity
@@ -171,7 +155,7 @@ def test_patch_installed_and_kill_switch(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA for torch._grouped_mm")
 def test_grouped_mm_experts_take_fp32_input_under_autocast():
-    # bf16 autocast + fp32 PLE residual used to make torch._grouped_mm raise on bf16 stacks.
+    # bf16 autocast + fp32 PLE residual made torch._grouped_mm raise on bf16 stacks.
     from unsloth_zoo.temporary_patches import moe_utils
     if not moe_utils._check_torch_grouped_mm_supported():
         pytest.skip("torch._grouped_mm unsupported on this device")
@@ -197,7 +181,6 @@ def test_grouped_mm_experts_take_fp32_input_under_autocast():
 
 
 class StaticIndexerCache:
-    """StaticIndexedLayer's contract: keys written in place, the whole max_cache_len buffer returned."""
 
     def __init__(self, batch, max_cache_len, dim):
         self.keys = torch.zeros(batch, max_cache_len, dim)
@@ -218,7 +201,6 @@ def static_left_pad_inputs(T=40, max_len=56, pad=5):
 
 
 def test_static_cache_left_pad_kill_switch_keeps_guard(monkeypatch):
-    """UNSLOTH_QWEN4_EXP_FAST_QSA=0 must not bring the batched static-cache crash back."""
     from unsloth_zoo.temporary_patches import qwen4_exp as patch
     cls = modeling.Qwen4ExpTextQSAIndexer
     saved = cls.forward
@@ -242,18 +224,17 @@ def test_static_cache_left_pad_kill_switch_keeps_guard(monkeypatch):
 
 @pytest.mark.parametrize("floaty", [False, True])
 def test_static_cache_left_pad_rows_given_every_slot(floaty):
-    """Unsloth's sdpa_mask fix gives left-pad rows every slot, unfilled ones included; the reference
-    reads past its position table, so real rows must match a filled-slot mask."""
+    """The reference reads past its position table on the unfilled slots left-pad rows see."""
     from unsloth_zoo.temporary_patches.qwen4_exp import _make_fast_indexer_forward
     idx = make_indexer()
     reference = transformers_forward()
     fast = _make_fast_indexer_forward(reference)
-    T, max_len, pad = 40, 56, 5            # > budget + ratio = 20: the reference path; 16 unfilled slots
+    T, max_len, pad = 40, 56, 5
     m = torch.zeros(2, 1, T, max_len, dtype=torch.bool)
     m[..., :T] = torch.ones(T, T, dtype=torch.bool).tril()
-    m[1, :, :, :pad] = False                # row 1 is left padded
-    m = m | ~m.any(dim=-1, keepdim=True)    # unsloth.import_fixes._unmask_rows_attending_to_nothing
-    assert bool(m[1, 0, :pad, T:].all())    # the pad rows now see the unfilled slots
+    m[1, :, :, :pad] = False
+    m = m | ~m.any(dim=-1, keepdim=True)
+    assert bool(m[1, 0, :pad, T:].all())
     torch.manual_seed(2)
     h = torch.randn(2, T, 64)
     pe = rope(T)

@@ -1,18 +1,15 @@
-"""Network test, off unless UNSLOTH_TEST_VLM_COLLATOR=1: train_on_responses_only must mask vision labels
-content-exactly, via the collator constructor or in place on a bare collator; models needing newer transformers skip;
-UNSLOTH_VLM_PROC_CACHE sets the cache dir."""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Network test, off unless UNSLOTH_TEST_VLM_COLLATOR=1."""
 import os, sys, types, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-# unsloth_zoo is imported lazily inside _check: its module-scope __init__ raises ImportError without the unsloth package and would break collection.
+# unsloth_zoo is imported lazily: without unsloth it raises ImportError and would break collection.
 
 ENABLED = os.environ.get("UNSLOTH_TEST_VLM_COLLATOR", "") not in ("", "0", "false")
 CACHE = os.environ.get("UNSLOTH_VLM_PROC_CACHE", os.path.join(tempfile.gettempdir(), "unsloth_vlm_proc"))
 ALLOW = ["*.json", "*.jinja", "*.model", "*.txt", "tokenizer*", "merges*", "vocab*"]
 
-# One model per marker style: ChatML, Gemma-3-turn, Gemma-4-turn, Llama-header, Mistral-[INST]; Gemma-4 and Qwen3.5
-# entries skip, not fail, on too-old transformers.
 MODELS = [
     ("unsloth/Qwen2-VL-2B-Instruct", "<|im_start|>user\n", "<|im_start|>assistant\n"),
     ("unsloth/Qwen3.5-2B", "<|im_start|>user\n", "<|im_start|>assistant\n"),
@@ -30,8 +27,7 @@ def _fetch(repo):
     path = os.path.join(CACHE, repo.replace("/", "__"))
     cached = os.path.isdir(path) and any(f.startswith("tokenizer") for f in os.listdir(path))
     if not cached:
-        # Downloads are opt-in (UNSLOTH_TEST_VLM_COLLATOR=1): an uncached repo raises (-> _check SKIP) instead of
-        # fetching, even if CACHE exists from a partial run.
+        # Downloads are opt-in: an uncached repo raises, even if CACHE exists from a partial run.
         if not ENABLED:
             raise RuntimeError(f"{repo} not cached; set UNSLOTH_TEST_VLM_COLLATOR=1 to download")
         from huggingface_hub import snapshot_download
@@ -69,8 +65,6 @@ def _content_exact(collator, proc):
 
 
 def _check(repo, ins, res):
-    # Import inside the try: without the unsloth package unsloth_zoo/__init__ raises ImportError, which must SKIP (not
-    # error) for a cached run with the flag unset.
     try:
         from transformers import AutoProcessor, AutoConfig
         from unsloth_zoo.vision_utils import UnslothVisionDataCollator

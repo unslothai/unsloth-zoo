@@ -1,27 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fast_inference for Qwen3.8-Flash-Next (model_type qwen4_exp) and Qwen4 MoE (model_type qwen4_moe, Qwen4-35B-A3B).
-
-vLLM >= 0.34 serves Qwen4Exp (Gated DeltaNet + QSA sparse attention + hyper-connections + a PLE n-gram table).
-This module maps every vLLM tensor onto the transformers names as views of vLLM's storage, refuses what cannot
-be shared, and carries the one vLLM 0.34.0 load fix the model needs.
-
-Qwen4 MoE is the same network under another model_type; vLLM without its architecture serves it as Qwen4Exp.
-"""
+"""Qwen4 MoE is the same network as Qwen4Exp; vLLM without its architecture serves it as Qwen4Exp."""
 
 __all__ = [
     "is_qwen4_exp_config",
@@ -62,10 +42,7 @@ pass
 
 
 def _patch_gated_residual_padding(cls):
-    """vLLM 0.34.0 builds the hyper-connection down + inject GEMM with a 16-row alignment pad registered as a
-    third checkpoint shard (`_input_mix_padding`). No checkpoint ships it, so the unquantized load fails its
-    weight tracking ('...input_mix_weight_down_block_inject.weight.2 not initialized'), and the pad rows are
-    torch.empty. vLLM 0.34.1 zeroes the pad and drops it from the shard ids; do the same on older builds."""
+    """vLLM 0.34.0 registers its alignment pad as a shard no checkpoint ships, so the unquantized load fails."""
     # All Unsloth Zoo code licensed under LGPLv3
     if getattr(cls.__init__, "_unsloth_hc_padding", False): return False
     original_init = cls.__init__
@@ -95,11 +72,7 @@ pass
 
 
 def _patch_gated_residual_lora(cls):
-    """vLLM's fused hyper-connection down + SiLU kernel (CuTeDSL, M <= 48 tokens: decode and short prompts) reads
-    input_mix_weight_down_block_inject.weight directly. Under LoRA that is the wrapper's base weight, so an adapter
-    on input_mix_weight_down / block_inject_weight would be dropped in decode while prefill applies it. When the
-    projection is LoRA-wrapped, use the unfused path, which calls the wrapper.
-    UNSLOTH_QWEN4_EXP_HC_LORA_FALLBACK=0 keeps the fused kernel."""
+    """vLLM's fused down + SiLU kernel reads the base weight directly, so decode would drop a LoRA adapter."""
     # All Unsloth Zoo code licensed under LGPLv3
     original = getattr(cls, "_down_and_inject", None)
     if original is None or getattr(original, "_unsloth_hc_lora", False): return False
@@ -118,7 +91,7 @@ def _patch_gated_residual_lora(cls):
 pass
 
 
-# Hyper-connections switched to the unfused down + inject GEMM because the projection is LoRA-wrapped.
+# Counts switches to the unfused down + inject path under LoRA.
 _HC_LORA_FALLBACKS = [0]
 
 
@@ -160,8 +133,7 @@ pass
 
 
 class Qwen4MoeAsQwen4ExpConfig:
-    """hf_overrides callable: qwen4_moe config rebuilt as Qwen4ExpConfig, then the dict `overrides` (vLLM applies a
-    dict or a callable, not both). Module level so a spawned engine core can unpickle it."""
+    """hf_overrides callable that also applies a dict, as vLLM takes only one; module level so spawn can unpickle it."""
     # All Unsloth Zoo code licensed under LGPLv3
     def __init__(self, overrides = None):
         self.overrides = dict(overrides or {})
@@ -189,7 +161,7 @@ pass
 
 
 def _qwen4_compat_tokenizer(model_name):
-    """tokenizer-compat/ when the root tokenizer is remote code: vLLM loads tokenizers without trust_remote_code."""
+    """Returns tokenizer-compat/ for remote-code tokenizers: vLLM loads them without trust_remote_code."""
     # All Unsloth Zoo code licensed under LGPLv3
     import json
     model_name = str(model_name)
@@ -221,8 +193,7 @@ pass
 
 
 def check_qwen4_moe_speculative(config, speculative_config, supported = None):
-    """MTP needs vLLM's Qwen4ExpMTP draft, but vLLM rewrites the draft config for MTP before the target's
-    hf_overrides callable runs, so through the Qwen4Exp alias the draft would be a second full model."""
+    """Via the Qwen4Exp alias the MTP draft is a second full model: vLLM rewrites it before hf_overrides runs."""
     # All Unsloth Zoo code licensed under LGPLv3
     if not isinstance(speculative_config, dict): return
     method = str(speculative_config.get("method", None) or "")
@@ -257,7 +228,6 @@ pass
 
 
 def check_vllm_supports_qwen4_exp(config, supported = None):
-    """Refuse before vLLM starts when it has no Qwen4Exp implementation (added in vLLM 0.34)."""
     # All Unsloth Zoo code licensed under LGPLv3
     if supported is None: supported = _vllm_supported_architectures()
     if supported is None: return
@@ -280,9 +250,7 @@ pass
 
 
 def _mark_stacked_moe_lora(module):
-    """transformers keeps Qwen4Exp's routed experts stacked (gate_up_proj [E, 2I, H]); PEFT adapts them through
-    target_parameters, which only vLLM's FusedMoE3DWithLoRA reads. vLLM picks it when the model class sets
-    is_3d_moe_weight (as Unsloth does for Qwen3-MoE and DeepSeek-V2 / V3)."""
+    """PEFT adapts the stacked experts; only vLLM's FusedMoE3DWithLoRA, chosen by is_3d_moe_weight, reads them."""
     # All Unsloth Zoo code licensed under LGPLv3
     marked = []
     for name in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"):
@@ -295,7 +263,6 @@ pass
 
 
 def patch_vllm_qwen4_exp(config = None, enable_lora = False):
-    """Idempotent vLLM patches for Qwen4Exp. Returns the names of the classes patched."""
     # All Unsloth Zoo code licensed under LGPLv3
     if config is not None: check_vllm_supports_qwen4_exp(config)
     patched = []
@@ -321,11 +288,7 @@ def patch_vllm_qwen4_exp(config = None, enable_lora = False):
 pass
 
 
-# HF names of the Qwen4Exp tensors the generic layer loop does not know. Linears go through the standard Linear /
-# Linear4bit rebuild, norms through the layernorm path (vLLM keeps the same module paths for every norm here), and
-# the PLE depthwise conv weight is a bare parameter on the HF Conv1d (its groups / dilation come from the meta model).
-# The n-gram table and the int hash buffers are installed after finalize: the table can live in pinned host memory
-# (vLLM's PLE CPU offload), and finalize's .to(device) would copy it onto the GPU.
+# The n-gram table installs after finalize: finalize's .to(device) would copy a pinned host table to GPU.
 _QWEN4_EXP_LINEARS = (
     "attn_hyper_connection.input_mix_weight_down",
     "attn_hyper_connection.input_mix_weight_up",
@@ -358,8 +321,7 @@ _QWEN4_EXP_HASH_BUFFERS = (
 
 
 def qwen4_exp_layer_templates():
-    """{category: set of templates} merged into empty_model.get_model_layer_config()."""
-    # Qwen4ExpForConditionalGeneration nests the text model at model.language_model, Qwen4ExpForCausalLM at model
+    # The text model is at model.language_model in ForConditionalGeneration, at model in ForCausalLM.
     prefixes = ("model.language_model.layers.{kk}.", "model.layers.{kk}.")
     return {
         "standard_layers": {p + x for p in prefixes for x in _QWEN4_EXP_LINEARS + _QWEN4_EXP_PARAMS},
@@ -369,8 +331,7 @@ pass
 
 
 def qwen4_exp_empty_config_attrs(text_config):
-    """Shrink the placeholder model: the PLE table is sum(primes near ngram_vocab_size_base) rows (about 320M on the
-    real model) and must not be allocated for the empty model. Shapes are restored from the meta model."""
+    """The real PLE table has about 320M rows, too many for the placeholder; the meta model restores shapes."""
     heads = max(1, (int(getattr(text_config, "ngram_size", 2) or 2) - 1) * int(getattr(text_config, "heads_per_ngram", 1) or 1))
     return {
         "ple_embed_dim": heads,
@@ -394,8 +355,7 @@ pass
 
 
 def _extract_gated_residual(hc, prefix, state_dict, quant_state_dict, get_state_dict):
-    """One vLLM GatedResidual (hyper-connection) onto HF names. vLLM packs [input_mix_weight_down | block_inject_weight
-    | 16-row pad] into one MergedColumnParallelLinear; the HF rows are views of its first two shards."""
+    """vLLM packs [input_mix_weight_down | block_inject_weight | 16-row pad]; HF rows are views of shards 0, 1."""
     # All Unsloth Zoo code licensed under LGPLv3
     if hc is None: _refuse(f"vLLM's Qwen4Exp layer has no hyper-connection at {prefix}.")
     fused = getattr(hc, "input_mix_weight_down_block_inject", None)
@@ -414,9 +374,14 @@ def _extract_gated_residual(hc, prefix, state_dict, quant_state_dict, get_state_
 pass
 
 
+def _is_scaled_fp8_table(table, embedding):
+    scale = getattr(embedding, "weight_scale", None)
+    return table.dtype == getattr(torch, "float8_e4m3fn", None) and isinstance(scale, torch.Tensor) and scale.numel() == 1
+pass
+
+
 def extract_qwen4_exp_layer(layer, prefix, state_dict, quant_state_dict, get_state_dict):
-    """Hyper-connections, PLE and the QSA indexer of one vLLM Qwen4ExpDecoderLayer. `prefix` is the HF layer prefix
-    (model.language_model.layers.{kk}). Attention, GDN and MoE go through the generic extractors."""
+    """Attention, GDN and MoE go through the generic extractors."""
     # All Unsloth Zoo code licensed under LGPLv3
     for name in ("attn_hyper_connection", "mlp_hyper_connection"):
         _extract_gated_residual(getattr(layer, name, None), f"{prefix}.{name}", state_dict, quant_state_dict, get_state_dict)
@@ -433,8 +398,8 @@ def extract_qwen4_exp_layer(layer, prefix, state_dict, quant_state_dict, get_sta
         table = getattr(embedding, "weight", None)
         if not isinstance(table, torch.Tensor):
             _refuse(f"cannot find vLLM's PLE n-gram table at {prefix}.ple.")
-        if table.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-            _refuse(f"vLLM stores the PLE n-gram table at {prefix}.ple in {table.dtype}; training needs it in 16-bit.")
+        if table.dtype not in (torch.bfloat16, torch.float16, torch.float32) and not _is_scaled_fp8_table(table, embedding):
+            _refuse(f"vLLM stores the PLE n-gram table at {prefix}.ple in {table.dtype}; training needs it in 16-bit or in FP8 with one scale.")
         if int(getattr(embedding, "tp_size", 1) or 1) != 1:
             _refuse("vLLM shards the PLE n-gram table across tensor-parallel ranks; fast_inference needs it whole.")
         _store(state_dict, quant_state_dict, f"{prefix}.{_QWEN4_EXP_TABLE}", table)
@@ -460,7 +425,7 @@ pass
 
 
 def extract_qwen4_exp_model(vllm_text_model, prefix, state_dict, quant_state_dict, get_state_dict):
-    """Model-level Qwen4Exp tensors: the final hyper-connection mixer (Qwen4Exp has no final RMSNorm)."""
+    """Qwen4Exp has no final RMSNorm, only the final hyper-connection mixer."""
     # All Unsloth Zoo code licensed under LGPLv3
     mixer = getattr(vllm_text_model, "hyper_connection_mixer", None)
     if mixer is None: _refuse("vLLM's Qwen4Exp model has no hyper_connection_mixer (pipeline parallel is not supported).")
@@ -486,11 +451,36 @@ def _module_and_attr(root, dotted):
 pass
 
 
+def _bind_fp8_tables(new_model, tables, source):
+    """Binds the frozen table a normal load uses (it applies the checkpoint's scale) to the FP8 rows vLLM holds."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    from .empty_model import _resolve_safetensors_index
+    from .frozen_table_store import UnslothFrozenTableEmbedding, bind_frozen_tables
+    from unsloth_zoo.temporary_patches.qwen4_exp import _NgramIds
+    weight_map = _resolve_safetensors_index(*source) if source is not None else None
+    files = sorted({file for name, file in (weight_map or {}).items() if ".ngram_embedding." in name})
+    if not files: _refuse("cannot find the checkpoint files of the FP8 PLE n-gram table.")
+    modules = {}
+    for key in tables:
+        name = key[:-len(".weight")]
+        parent, attr = _module_and_attr(new_model, name)
+        old = getattr(parent, attr)
+        module = UnslothFrozenTableEmbedding(old.num_embeddings, old.embedding_dim, dtype = old.weight.dtype, table_name = name)
+        module._unsloth_ids_of_tokens = _NgramIds.of(parent)
+        setattr(parent, attr, module)
+        modules[key] = module
+    try:
+        bind_frozen_tables(new_model, files, mode = "disk")
+        for key, module in modules.items():
+            module.frozen_table_store.share_rows(tables[key])
+    except (OSError, RuntimeError, ValueError) as error:
+        _refuse(f"cannot share vLLM's FP8 PLE n-gram table ({error})")
+pass
+
+
 @torch.no_grad()
 def install_qwen4_exp_shared_tensors(new_model, quant_state_dict, config):
-    """After finalize: install the tensors finalize must not move or cast (the PLE n-gram table, which may live in
-    pinned host memory, and GDN A_log, which vLLM keeps in float32), share the PLE hash buffers, then check every
-    language-model parameter is a view of a vLLM tensor. Anything unshared is refused. Returns the number installed."""
+    """Run after finalize, which must not move the PLE table (may be pinned host memory) or cast GDN's A_log."""
     # All Unsloth Zoo code licensed under LGPLv3
     def unwrap(v): return getattr(v, "data", v)
     inner = getattr(new_model, "model", new_model)
@@ -498,7 +488,7 @@ def install_qwen4_exp_shared_tensors(new_model, quant_state_dict, config):
         text_prefix, language_model = "model.language_model.", inner.language_model
     else:
         text_prefix, language_model = "model.", inner
-    installed = 0
+    installed, fp8_tables = 0, {}
     for key, value in quant_state_dict.items():
         value = unwrap(value)
         if not isinstance(value, torch.Tensor) or not key.startswith(text_prefix): continue
@@ -516,6 +506,9 @@ def install_qwen4_exp_shared_tensors(new_model, quant_state_dict, config):
             module._buffers[attr] = value
             installed += 1
             continue
+        if is_table and value.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            fp8_tables[key] = value
+            continue
         if is_table:
             rows = int(getattr(module, "num_embeddings", value.shape[0]))
             if value.shape[0] < rows or value.shape[1] != int(getattr(module, "embedding_dim", value.shape[1])):
@@ -523,6 +516,10 @@ def install_qwen4_exp_shared_tensors(new_model, quant_state_dict, config):
             value = value[:rows]
         module._parameters[attr] = torch.nn.Parameter(value, requires_grad = False)
         installed += 1
+
+    if fp8_tables:
+        _bind_fp8_tables(new_model, fp8_tables, getattr(quant_state_dict, "_unsloth_checkpoint_source", None))
+        installed += len(fp8_tables)
 
     shared = {k for k in (_storage_key(unwrap(v)) for v in quant_state_dict.values() if isinstance(unwrap(v), torch.Tensor)) if k}
     roots = [(text_prefix, language_model), ("lm_head.", getattr(new_model, "lm_head", None))]
