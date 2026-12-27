@@ -4104,9 +4104,10 @@ def test_grpo_scalerl_weights_follow_unsloth_cuda(monkeypatch):
     assert np.allclose(rescore(excluded)[1], 2 * score(rest)[1], rtol=1e-6) and plan.pop_metrics()["frac_reward_zero_std_excluded"] == 0.5  # noqa: E501
     (plain, score, _), (varied, rescore, _) = run([0.0, 1.0, 3.0, 1.0], None), run([0.0, 1.0, 3.0, 1.0], (True, False))
     assert all(np.allclose(got, want, rtol=1e-6) for got, want in zip(rescore(varied)[:2], score(plain)[:2]))  # no degenerate group: dapo  # noqa: E501
-    # An unscored completion gives its group no variance: the first group agrees on 1 and is dropped.
-    unscored = _grpo_window(monkeypatch, GRPOObjective("dapo", 0.0, max_completion_length=60), [1.0, 1.0, 1.0, None, 0.0, 1.0, 3.0, 1.0], num_generations=4, batch_size=4, sample_weighting=(True, False))[2]  # noqa: E501
-    assert unscored.pop_metrics()["frac_reward_zero_std_excluded"] == 0.5
+    # An unscored completion gives its group no variance: the first group agrees and is dropped.
+    for alike in (1.0, 12345.678):
+        unscored = _grpo_window(monkeypatch, GRPOObjective("dapo", 0.0, max_completion_length=60), [alike] * 3 + [None, 0.0, 1.0, 3.0, 1.0], num_generations=4, batch_size=4, sample_weighting=(True, False))[2]  # noqa: E501
+        assert unscored.pop_metrics()["frac_reward_zero_std_excluded"] == 0.5
     batches = run([0.0, 1.0, 3.0, 1.0], (False, True), sizes=(4, 17, 30, 43))[0]  # Group tokens are 21 and 73.
     assert all(np.allclose(np.array(batch[8]), [1 / (2 * (21 if prompt == 130 else 73)) for prompt, _ in batch[1].tolist()]) for batch in batches)  # noqa: E501
 
@@ -4538,6 +4539,8 @@ def test_grpo_leaves_an_unscored_completion_out(scale_rewards):
     nan = np.nan
     for alike in ((-1, -1, -1, nan), (1, 1, 1, nan), (1, nan, nan, nan), (nan, nan, nan, nan)):
         assert not advantages(*alike)[0].any()
+    uneven, stats = advantages(12345.678, 12345.678, 12345.678, nan)  # a third of their float32 sum is not that reward
+    assert not uneven.any() and stats["reward_std"] == 0.0 and stats["frac_reward_zero_std"] == 1.0
     mixed, stats = advantages(1, -1, 1, nan)
     assert np.allclose(mixed, np.array([2, -4, 2, 0]) / 3 / (1 if scale_rewards == "none" else np.sqrt(4 / 3) + 1e-4), rtol=1e-6)  # noqa: E501
     assert stats == pytest.approx({"reward": 1 / 3, "reward_std": np.sqrt(4 / 3), "frac_reward_zero_std": 0.0})
