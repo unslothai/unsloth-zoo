@@ -109,7 +109,6 @@ try:
     _ONE_BLOCK_MISCOMPILE = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2]) < (2, 13)
 
     def _compile_block_mask(bsz, head, M, N, block_size = None):
-        # torch 2.10 dynamic create_block_mask miscompiles 1-block lengths (reads past buffer), per BLOCK_SIZE in use.
         blk = FLEX_ATTENTION_BLOCK_SIZE if block_size is None else block_size
         q_blk, kv_blk = blk if isinstance(blk, tuple) else (blk, blk)
         if not _ONE_BLOCK_MISCOMPILE or (M > q_blk and N > kv_blk):

@@ -13,13 +13,11 @@ import pytest
 import torch
 
 NAMES = ("kv_num_blocks", "q_num_blocks", "full_kv_num_blocks", "full_q_num_blocks")
-# Two long lengths make the compiled builder dynamic; the short ones then hit the one-block case.
 LONG_THEN_SHORT = (512, 700, 100, 64, 128, 129, 300)
 FAKE_CUDA_MEMORY = 8 << 30
 
 
 def _utils_on_a_fake_cuda_device(utils):
-    # The module reads its kernel options from the CUDA devices at import and turns itself off without one.
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
         monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(total_memory = FAKE_CUDA_MEMORY))
