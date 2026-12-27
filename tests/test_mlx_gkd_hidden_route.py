@@ -125,6 +125,25 @@ def test_base_teacher_is_the_adapter_off_student(monkeypatch, route):
     assert loss > 1e-4 and loss == pytest.approx(expected, abs = 1e-5)
 
 
+@pytest.mark.parametrize("route", [True, False])
+def test_base_teacher_disables_dropout_only_for_teacher(monkeypatch, route):
+    student = _model(64, True, 0)
+    student.freeze()
+    linear_to_lora_layers(student, 2, {"rank": 4, "scale": 2.0, "dropout": 0.0, "keys": ["self_attn.q_proj"]})
+    block = student.model.layers[0]
+    block.mlp = nn.Sequential(block.mlp, nn.Dropout(0.5))
+    batch, lengths = mx.random.randint(1, 64, (2, 12)), mx.array([[4, 12], [6, 10]])
+    fn = _loss_fn(monkeypatch, route, student, None, 0.0, 4, 1.0, 12, distill.adapter_off_teacher(student))
+    base = student.eval()(batch[:, :-1])
+    student.train()
+    student.model.norm.eval()
+    mx.random.seed(11)
+    expected = distill.generalized_jsd_loss(student(batch[:, :-1]), base, _labels(lengths, 12), beta = 0.0).item()
+    mx.random.seed(11)
+    assert expected > 0 and fn(student, batch, lengths)[0].item() == pytest.approx(expected, abs = 1e-5)
+    assert student.training and not student.model.norm.training
+
+
 def test_candidate_k_is_the_jsd_over_the_teachers_top_k(monkeypatch):
     student, teacher = _model(256, False, 0), _model(256, False, 1)
     batch, lengths = mx.random.randint(0, 256, (3, 40)), mx.array([[5, 40], [12, 27], [1, 9]])

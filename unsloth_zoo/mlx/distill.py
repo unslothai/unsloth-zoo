@@ -6,7 +6,7 @@
 # Bound at import: a deferred `import mlx.core` would resolve to the tests/mlx_simulation stub once that has replaced sys.modules["mlx.core"].
 import functools
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager
 from typing import NamedTuple
 
 import mlx.core as mx
@@ -591,8 +591,20 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         if student_spec is not None and teacher_spec is not None:
             hidden_route = (student_spec, teacher_spec._replace(trainable = False))
 
+    @contextmanager
     def teacher_of(model):
-        return teacher_policy.activate(model) if teacher_policy is not None else nullcontext(teacher_model)
+        if teacher_policy is None:
+            yield teacher_model
+            return
+        with teacher_policy.activate(model) as teacher:
+            training = [m for m in teacher.modules() if m.training]
+            try:
+                for module in training:
+                    module._set_training_mode(False)
+                yield teacher
+            finally:
+                for module in training:
+                    module._set_training_mode(True)
 
     def loss_fn(model, batch, lengths, labels=None):
         # Same positions as make_baseline_loss_fn: lengths window AND labels != -100.
