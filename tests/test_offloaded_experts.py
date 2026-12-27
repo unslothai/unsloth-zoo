@@ -2,10 +2,13 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """CPU tests of lift_experts; host tensors emulate the card."""
 
+import sys
+import types
 from unittest.mock import patch
 
 import pytest
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from unsloth_zoo import block_swap as mod, offloaded_experts as oe
 
@@ -409,26 +412,37 @@ def test_cache_copy_skips_intermediate_rows(monkeypatch):
     assert reader.stats.get("direct_copies", 0) == 1
 
 
-@pytest.mark.parametrize("whole", [False, True])
-def test_decode_switch_releases_slots_aliased_by_fp8_views(card, whole):
-    from torch.multiprocessing.reductions import StorageWeakRef
+def _graphs(monkeypatch):
+    graphs = types.ModuleType("unsloth.models._decode_graphs")
+    graphs.epoch = 0
+    graphs.weights_changed = lambda: setattr(graphs, "epoch", graphs.epoch + 1)
+    monkeypatch.setitem(sys.modules, graphs.__name__, graphs)
+    return graphs
 
+
+def _streamed(layer):
+    """A swap whose only layer is resident in a pool slot, as between two training steps."""
+    sw = _swap([layer])
+    block = sw.blocks[0]
+    sw._new_pools()
+    with patch.object(_Event, "record", _Event.wait_stream, create = True):
+        block.prefetch(sw.free[block.sig].pop())
+    return sw
+
+
+@pytest.mark.parametrize("cache", ["_unsloth_fp8_block_views", "_unsloth_fp4_mxfp4_views"])
+@pytest.mark.parametrize("whole", [False, True])
+def test_decode_switch_releases_slots_aliased_by_stack_views(card, monkeypatch, whole, cache):
     layer = Layer(0)
     experts = layer.experts
     experts.gate_up_proj = torch.nn.Parameter(experts.up.to(torch.float8_e4m3fn), requires_grad = False)
     del experts.up
-    sw = _swap([layer])
-    block = sw.blocks[0]
-    sw._new_pools()
-    slot = sw.free[block.sig].pop()
-    with patch.object(_Event, "record", _Event.wait_stream, create = True):
-        block.prefetch(slot)
-    del slot
+    graphs, sw = _graphs(monkeypatch), _streamed(layer)
 
     def remember():
-        # Same unregistered alias as moe_fp8_grouped._stack_view, without launching the CUDA kernel.
+        # The unregistered alias the kernels keep, without launching them.
         view = experts.gate_up_proj.detach().view(torch.uint8)
-        experts._unsloth_fp8_block_views = {("gate_up_proj", view.data_ptr()): view}
+        experts.__dict__[cache] = {("gate_up_proj", view.data_ptr()): view}
         return StorageWeakRef(view.untyped_storage())
 
     training = remember()
@@ -436,7 +450,38 @@ def test_decode_switch_releases_slots_aliased_by_fp8_views(card, whole):
         assert sw.lift({_CARD: 1 << 20})[0] == 1
     else:
         assert sw.lift_experts({_CARD: _room(sw, 0)}) == 1
-    assert training.expired()
+    assert training.expired() and graphs.epoch == 1
     decode = remember()
     assert sw.unlift() == 1
-    assert decode.expired()
+    assert decode.expired() and graphs.epoch == 2
+
+
+def test_decode_switch_releases_slots_aliased_by_mxfp4_operands(card, monkeypatch):
+    from unsloth_zoo.mxfp4_dequant import Mxfp4ExpertParam
+    from unsloth_zoo.temporary_patches.gpt_oss import _mxfp4_static_operands
+
+    layer = Layer(0)
+    experts = layer.experts
+    experts.hidden_size = 64
+    blocks = torch.randint(0, 256, (_EXPERTS, 32, 2, 16), dtype = torch.uint8)
+    experts.gate_up_proj = Mxfp4ExpertParam(
+        blocks.clone(), mxfp4_scales = torch.full((_EXPERTS, 32, 2), 127, dtype = torch.uint8), mxfp4_transposed = False)
+    graphs, sw = _graphs(monkeypatch), _streamed(layer)
+
+    def remember():
+        held = _mxfp4_static_operands(experts.gate_up_proj, experts, "gate_up")[0]
+        assert torch.equal(held, blocks)
+        return StorageWeakRef(held.untyped_storage())
+
+    training = remember()
+    assert sw.lift({_CARD: 1 << 20})[0] == 1
+    assert training.expired() and graphs.epoch == 1
+    decode = remember()
+    assert sw.unlift() == 1
+    assert decode.expired() and graphs.epoch == 2
+
+
+def test_decode_switch_keeps_decode_graphs_without_stack_views(card, monkeypatch):
+    graphs, sw = _graphs(monkeypatch), _streamed(Layer(0))
+    assert sw.lift({_CARD: 1 << 20})[0] == 1 and sw.unlift() == 1
+    assert graphs.epoch == 0
