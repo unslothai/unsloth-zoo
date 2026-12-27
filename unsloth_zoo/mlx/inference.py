@@ -3188,7 +3188,7 @@ inline T q4_add(T a, T b) { return a + b; }
 
 
 @functools.cache
-def _qwen4_hc_norm_inject_kernels():
+def _qwen4_hc_norm_inject_kernels(include_wide = False):
     if not mx.metal.is_available():
         return None
     # Chunked 128-element partial sums match `_qwen4_hc_norm` and MLX `qmv_impl` bit for bit.
@@ -3312,6 +3312,25 @@ def _qwen4_hc_norm_inject_kernels():
                 input_names = in_names, output_names = out_names,
                 header = _QWEN4_HC_QDOT_HEADER, source = src,
             )
+        if not include_wide:
+            return kernels
+        # The MLP reads one pending update. The next layer applies both and stores their FP32 sum.
+        for count in (1, 2):
+            elem = ("float v = float(x[xbase + base_k + i])"
+                    " + float(a[bbase + base_k + i]) * float(ag[size_t(row) * STREAMS + s]);")
+            if count == 2:
+                elem += (" v += float(b[bbase + base_k + i]) * float(bg[size_t(row) * STREAMS + s]);"
+                         " y_out[xbase + base_k + i] = v;")
+            src = (base_src.replace("@TGEM_DECL@", tgem_combine)
+                   .replace("@LOAD_RES@", "const size_t bbase = size_t(row) * G;")
+                   .replace("@LOAD_ELEM@", elem + " yv[slot][i] = v;"))
+            kernels["wide", count] = mx.fast.metal_kernel(
+                name = f"unsloth_qwen4_hc_wide_{count}",
+                input_names = ["x", "a", "ag"] + (["b", "bg"] if count == 2 else [])
+                              + ["inv_n", "eps", "w", "iw", "isc", "ibs", "sigmoid_tbl"],
+                output_names = (["y_out"] if count == 2 else []) + ["xn", "inj_out"],
+                header = _QWEN4_HC_QDOT_HEADER, source = src,
+            )
         return kernels
     except (AttributeError, TypeError, RuntimeError):
         return None
@@ -3373,17 +3392,23 @@ def _qwen4_hc_quant_ok(linear, dtype, rows = 0):
             and "bias" not in linear and linear.scales.dtype == dtype and linear.biases.dtype == dtype)
 
 
-def _qwen4_hc_norm_inject(x, weight, group, streams, eps, inject, pending = None):
+def _qwen4_hc_norm_inject(x, weight, group, streams, eps, inject, pending = None, wide = ()):
     rows, width, dtype = _qwen4_rows(x), group * streams, x.dtype
-    write_res = pending is not None
-    inputs = [x.reshape(rows, width)]
-    if write_res:
+    write_res = pending is not None or len(wide) == 4
+    variant = ("wide", len(wide) // 2) if wide else write_res
+    if wide or dtype == mx.float32:
+        dtype = weight.dtype
+    inputs = [x.reshape(rows, width), *wide]
+    if pending is not None:
         inputs += [pending[0].reshape(rows, group), pending[1].reshape(rows, streams)]
     inputs += [_qwen4_scalar(1.0 / group, mx.float32), _qwen4_scalar(eps, mx.float32), weight,
                inject.weight, inject.scales, inject.biases, _qwen4_table(mx.sigmoid, dtype)]
     shapes = ([x.shape] if write_res else []) + [x.shape, (*x.shape[:-1], streams)]
     dtypes = [dtype] * len(shapes)
-    return _qwen4_hc_norm_inject_kernels()[write_res](
+    if wide and write_res:
+        dtypes[0] = mx.float32
+    kernels = _qwen4_hc_norm_inject_kernels(True) if wide else _qwen4_hc_norm_inject_kernels()
+    return kernels[variant](
         inputs = inputs, template = [("T", dtype), ("G", group), ("STREAMS", streams),
                                      ("BITS_I", inject.bits), ("GS", inject.group_size)],
         grid = (128, rows, 1), threadgroup = (128, 1, 1),
@@ -3461,6 +3486,9 @@ def _qwen4_hc_read(module, x, native, pending = None):
         if pending is not None:
             x = _qwen4_hc_write(x, pending[0], pending[1])
         return native(module, x)
+    if operands := getattr(x, "operands", ()):
+        # The next layer waits for this BF16 sum: a tap read after the prefill would hold the FP32 operands until then.
+        x.operands = mx.depends(operands[0], x), operands[1]
     language, norm = _loaded_module("mlx_vlm.models.qwen4_exp.language"), module.hc_norm
     combine = "block_inject_weight" in module
     inject = module.block_inject_weight if combine else None
@@ -3888,23 +3916,185 @@ def _qwen4_prefill_class(base):
 
 
 @functools.cache
+def _qwen4_wide_output_class():
+    """A layer's BF16 output that also holds the FP32 operands of its sum. Writing to it in place drops them."""
+    def drops(name):
+        native = getattr(mx.array, name)
+
+        def write(self, *args):
+            self.operands = ()
+            return native(self, *args)
+        return write
+
+    writes = [n for n in dir(mx.array) if n == "__setitem__" or n.startswith("__i") and hasattr(mx.array, "__" + n[3:])]
+    return type("_Qwen4WideOutput", (mx.array,), {"operands": (), **{n: drops(n) for n in writes}})
+
+
+def _qwen4_hc_wide_ok(hc, language):
+    if (not hasattr(type(hc), "_unsloth_hc_pending") or not _qwen4_hc_eligible(language, hc)
+            or hc.hc_count != 4 or hc.hidden_size <= 128 or hc.hc_norm.weight.dtype != mx.bfloat16
+            or "block_inject_weight" not in hc):
+        return False
+    inject, width = hc.block_inject_weight, 4 * hc.hidden_size
+    return (_qwen4_hc_quant_ok(inject, mx.bfloat16, 128) and not hc.hidden_size % inject.group_size
+            and inject.weight.dtype == mx.uint32 and inject.weight.shape == (4, width * inject.bits // 32)
+            and inject.scales.shape == inject.biases.shape == (4, width // inject.group_size))
+
+
+def _qwen4_hc_wide_stack(model, language):
+    inner = getattr(getattr(model, "language_model", model), "model", model)
+    if (type(inner) is not getattr(language, "Qwen4ExpModel", None) or not nax.nax_available()
+            or vars(model).get("_unsloth_nax_int8_prefill_scope", (0, False))[1]
+            or _qwen4_hc_norm_inject_kernels(True) is None):
+        return ()
+    for layer in inner.layers:
+        if (not isinstance(layer, language.Qwen4ExpDecoderLayer) or not vars(layer).get("_unsloth_qwen4_prefill_scopes")
+                or layer.training or ("ple" in layer and type(layer.ple) is not language.Qwen4ExpPLELayer)
+                or not _qwen4_hc_wide_ok(layer.attn_hyper_connection, language)
+                or not _qwen4_hc_wide_ok(layer.mlp_hyper_connection, language)
+                or layer.attn_hyper_connection.hidden_size != layer.mlp_hyper_connection.hidden_size):
+            return ()
+    try:
+        _qwen4_hc_output_kernel()
+    except (AttributeError, TypeError, RuntimeError):
+        return ()
+    return inner.layers
+
+
+def _qwen4_hc_sum(x, updates):
+    x = x.astype(mx.float32)
+    for branch, gate in zip(updates[::2], updates[1::2]):
+        x = _qwen4_hc_write(x, branch.astype(mx.float32), gate)
+    return x
+
+
+def _qwen4_hc_plain_read(module, x):
+    """The read of an FP32 residual with nothing to add, or of the rounded one while its kernel has not passed."""
+    inject = module.block_inject_weight
+    key = ("plain read", x.dtype, module.hidden_size, inject.bits, inject.group_size)
+    if not _QWEN4_PREFILL_VERDICTS.get(key):
+        rounded = x.astype(module.hc_norm.weight.dtype)
+        native = module(rounded)
+        _qwen4_verified(key, lambda: _qwen4_hc_wide_launch(module, rounded.astype(mx.float32), ())[::2],
+                        lambda: native[::2], "read of an FP32 residual")
+        if not _QWEN4_PREFILL_VERDICTS.get(key):
+            return native
+    return _qwen4_hc_wide_launch(module, x, ())
+
+
+def _qwen4_hc_wide_read(module, x, updates):
+    if not updates:
+        return _qwen4_hc_plain_read(module, x)
+
+    def separate():
+        total = _qwen4_hc_sum(x, updates)
+        mixed, _, gate = _qwen4_hc_plain_read(module, total)
+        return mixed, x if len(updates) == 2 else total, gate
+
+    inject = module.block_inject_weight
+    key = ("wide read", len(updates), x.dtype, module.hidden_size, inject.bits, inject.group_size)
+    return _qwen4_verified(key, lambda: _qwen4_hc_wide_launch(module, x, updates), separate, "FP32 residual read")
+
+
+def _qwen4_hc_wide_launch(module, x, updates):
+    group, streams, norm = module.hidden_size, module.hc_count, module.hc_norm
+    *summed, normed, gate = _qwen4_hc_norm_inject(x, norm.weight, group, streams, norm.eps, module.block_inject_weight, wide = updates)
+    x = summed[0] if summed else x
+    down, up = module.input_mix_weight_down, module.input_mix_weight_up
+    fuse = _qwen4_hc_up_mix_ok(up, down, x, streams, group, normed.dtype)
+    activate, mix, _ = _loaded_module("mlx_vlm.models.qwen4_exp.language")._qwen4_hyper_pointwise(streams, group)
+    return _qwen4_hc_mix_up(up, activate(down(normed)), normed, streams, group, mix, fuse is not None), x, gate
+
+
+@functools.cache
+def _qwen4_hc_output_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_qwen4_hc_final",
+        input_names = ["x", "a", "ag", "b", "bg"], output_names = ["out"],
+        source = """
+        uint k = thread_position_in_grid.x;
+        uint row = k / G, col = k % G;
+        for (uint s = 0; s < STREAMS; ++s) {
+            size_t j = size_t(row) * STREAMS + s;
+            size_t i = j * G + col;
+            out[i] = Y((float(x[i]) + float(a[k]) * float(ag[j])) + float(b[k]) * float(bg[j]));
+        }
+        """,
+    )
+
+
+def _qwen4_hc_output(x, updates, dtype):
+    group, streams = updates[0].shape[-1], updates[1].shape[-1]
+    return _qwen4_verified(("wide sum", x.dtype, dtype, group, streams), lambda: _qwen4_hc_output_kernel()(
+        inputs = [x, *updates], template = [("Y", dtype), ("G", group), ("STREAMS", streams)],
+        grid = (_qwen4_rows(x) * group, 1, 1), threadgroup = (256, 1, 1),
+        output_shapes = [x.shape], output_dtypes = [dtype],
+    )[0], lambda: _qwen4_hc_sum(x, updates).astype(dtype), "FP32 residual sum")
+
+
+def _qwen4_wide_update_ok(x, branch, gate, group):
+    return (branch.dtype == gate.dtype == mx.bfloat16 and branch.shape == (*x.shape[:-1], group)
+            and gate.shape == (*x.shape[:-1], 4) and x.shape[-1] == 4 * group)
+
+
+def _qwen4_layer_ple(module, hidden_states, input_ids, cache, mask):
+    return type(module).__call__(_FusedNormPLE(module), hidden_states, input_ids, cache, mask)
+
+
+@functools.cache
 def _qwen4_layer_prefill_class(base):
     def call(self, hidden_states, input_ids, mask, cache, position_ids):
         if (self.training or not isinstance(hidden_states, mx.array) or hidden_states.ndim != 3
                 or _qwen4_rows(hidden_states) < _QWEN4_PREFILL_MIN_ROWS or hidden_states.dtype not in _HALF
                 or _QWEN4_LAYER_PREFILL_BINDINGS[0] is None or not _bindings_intact(_QWEN4_LAYER_PREFILL_BINDINGS[0])):
             return base.__call__(self, hidden_states, input_ids, mask, cache, position_ids)
+        language = _loaded_module(_QSA_LANGUAGE)
+        successor = vars(self).get("_unsloth_hc_successor")
+        bindings = _QWEN4_PREFILL_BINDINGS[0]
+        wide = (successor is not None and hidden_states.dtype == mx.bfloat16 and hidden_states.shape[0] == 1
+                and hidden_states.shape[1] >= 128 and _INT8_PREFILL_CHECKS.get() is None and mx.default_device() == mx.gpu
+                and bindings is not None and _bindings_intact(bindings)
+                and _qwen4_hc_wide_ok(self.attn_hyper_connection, language)
+                and _qwen4_hc_wide_ok(self.mlp_hyper_connection, language)
+                and hidden_states.shape[2] == 4 * self.attn_hyper_connection.hidden_size == 4 * self.mlp_hyper_connection.hidden_size)
+        incoming = hidden_states
         if "ple" in self:
-            ple_class = _loaded_module(_QSA_LANGUAGE).Qwen4ExpPLELayer
-            if type(self.ple) is not ple_class:
+            if type(self.ple) is not language.Qwen4ExpPLELayer:
                 return base.__call__(self, hidden_states, input_ids, mask, cache, position_ids)
-            hidden_states = hidden_states + ple_class.__call__(_FusedNormPLE(self.ple), hidden_states, input_ids, cache, mask)
-        mixed, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
+            if wide and getattr(incoming, "operands", ()):
+                x = _qwen4_hc_output(*incoming.operands, mx.float32)
+            ple = _qwen4_layer_ple(self.ple, hidden_states, input_ids, cache, mask)
+            wide = wide and ple.dtype == hidden_states.dtype == mx.bfloat16 and ple.shape == hidden_states.shape
+            hidden_states = hidden_states + ple
+        # Read after PLE since a hook can edit the input in place.
+        if wide and getattr(incoming, "operands", ()):
+            x, updates = (x + ple, ()) if "ple" in self else incoming.operands
+            incoming.operands = ()
+            mixed, hyper_input, injection_weights = _qwen4_hc_wide_read(self.attn_hyper_connection, x, updates)
+        else:
+            mixed, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
         if self.is_linear:
             branch = self.linear_attn(mixed, mask = mask, cache = cache)
         else:
             branch = self.self_attn(mixed, mask = mask, cache = cache, position_ids = position_ids)
         mlp_hc = self.mlp_hyper_connection
+        if wide and _qwen4_wide_update_ok(hyper_input, branch, injection_weights, mlp_hc.hidden_size):
+            first = (branch, injection_weights)
+            mixed, _, gate = _qwen4_hc_wide_read(mlp_hc, hyper_input, first)
+            second = self.mlp(mixed)
+            if not _qwen4_wide_update_ok(hyper_input, second, gate, mlp_hc.hidden_size):
+                # Use the same FP32 sum the MLP consumed, with ordinary broadcasting and output promotion.
+                return _qwen4_hc_sum(hyper_input, (*first, second, gate)).astype(mx.result_type(hidden_states, second, gate))
+            updates = (*first, second, gate)
+            output = _qwen4_hc_output(hyper_input, updates, hidden_states.dtype)
+            if successor:
+                # The next layer adds the updates as it reads, so the GPU skips this BF16 sum unless something else reads it.
+                output = _qwen4_wide_output_class()(output)
+                # Copies, since a caller can later edit its own arrays in place. They share the buffers.
+                output.operands = copy.copy(hyper_input), tuple(map(copy.copy, updates))
+            return output
+        if wide:
+            hyper_input = hyper_input.astype(hidden_states.dtype)
         pending = getattr(type(mlp_hc), "_unsloth_hc_pending", None)
         if callable(pending):
             mixed, hyper_input, injection_weights = pending(mlp_hc, hyper_input, branch, injection_weights)
@@ -4052,6 +4242,10 @@ def fused_qwen4_prefill(model, *, _modules = None):
                             module.__class__ = _gdn_norm_prefill_class(type(module), matched_norm[1])
                     module._unsloth_qwen4_prefill_scopes = 1
                     changed.append(module)
+                if layer_ready:
+                    stack = _qwen4_hc_wide_stack(model, language)
+                    for i, layer in enumerate(stack):
+                        vars(layer)["_unsloth_hc_successor"] = i + 1 < len(stack)
         yield model
     finally:
         with _QWEN4_PREFILL_LOCK:
@@ -4062,6 +4256,7 @@ def fused_qwen4_prefill(model, *, _modules = None):
                     if native is not None:
                         module.__class__ = native
                     module.__dict__.pop("_unsloth_qwen4_prefill_scopes", None)
+                    vars(module).pop("_unsloth_hc_successor", None)
 
 
 # Qwen4-Exp decode: the batch-invariant forward's hyper-connection read, built from

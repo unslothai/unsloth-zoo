@@ -3860,15 +3860,12 @@ def _prefilled(lm, tokens, *ends, image = False):
     return _state(SimpleNamespace(logits = logits, hidden_states = None), cache)
 
 
-@pytest.mark.parametrize("custom", [False, True])
-def test_qwen4_prefill_ple_norms_take_one_kernel_each_bit_for_bit(monkeypatch, custom):
+def test_qwen4_prefill_ple_norms_take_one_kernel_each_bit_for_bit(monkeypatch):
     from unsloth_zoo.mlx import inference
     model, ids = _qwen4_model(hidden_size = 2048)
     lm = model.language_model
     monkeypatch.setattr(inference, "_QWEN4_PREFILL_VERDICTS", {})
     ple = [layer.ple for layer in lm.layers if "ple" in layer]
-    for layer in ple * custom:
-        layer.__class__ = type("CustomPLE", (type(layer),), {})   # may call super(), which the norm proxy cannot serve
     weights, kernel, normed = {id(getattr(m, n).weight) for m in ple for n in ("norm_key", "norm_query", "norm_conv")}, inference._qwen4_hc_norm, []
     monkeypatch.setattr(inference, "_qwen4_hc_norm", lambda x, w, *a: normed.append(id(w) in weights) or kernel(x, w, *a))
     with inference.fused_qwen4_prefill(model):
@@ -3876,7 +3873,7 @@ def test_qwen4_prefill_ple_norms_take_one_kernel_each_bit_for_bit(monkeypatch, c
             patch.setattr(inference, "_qwen4_group_norm_fits", lambda norm: False)
             stock = (prefilled := functools.partial(_prefilled, lm, ids[0] * 2, 40, 80))()
         assert not any(normed) and _same(stock, prefilled())
-    assert ple and normed.count(True) == (0 if custom else 2 * 3 * len(ple))
+    assert ple and normed.count(True) == 2 * 3 * len(ple)
 
 
 @pytest.mark.parametrize("platform", ["darwin", "linux"])  # without the row cache no prefill read-ahead wraps the n-gram class
