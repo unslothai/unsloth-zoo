@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Muse Glimmer 1.5 looks its image positions up as (height, width), 1.0 as (width, height)."""
-
 import copy
 import inspect
 
@@ -35,7 +33,6 @@ def _positions(embedder, grid = GRID, **kwargs):
 
 
 def _sampled(embedder, swap):
-    """The positions from torch's own grid_sample, as in the checkpoint's reference code."""
     side = embedder.num_grid_per_side
     table = embedder.position_embedding_table.weight.view(1, side, side, -1).permute(0, 3, 1, 2)
     out = []
@@ -53,7 +50,6 @@ def test_each_version_gets_its_own_positions(ij, monkeypatch):
     model = _model(ij)
     embedder = model.model.vision_tower.patch_embedder
     before = _positions(embedder)
-    # Transformers 5.15 to 5.23 uses (height, width) for both versions, 5.24 to 5.27 (width, height).
     mirrored = torch.allclose(before, _sampled(embedder, swap = True), atol = 1e-5, rtol = 0)
     monkeypatch.setenv("UNSLOTH_MUSE_IJ_POSITIONS", "0")
     _protect_muse_glimmer_vision(model)
@@ -65,14 +61,12 @@ def test_each_version_gets_its_own_positions(ij, monkeypatch):
     grid = GRID.clone()
     after = _positions(embedder, grid)
     assert torch.equal(grid, GRID)
-    # 5.15 samples the table with aligned corners.
     if ij and hasattr(embedder, "interpolation_mode"):
         torch.testing.assert_close(after, _sampled(embedder, swap = False), atol = 1e-5, rtol = 0)
     assert torch.equal(after, _positions(embedder, named = True))
     assert torch.equal(after, _positions(copy.deepcopy(embedder)))
     if not ij:
         assert torch.equal(after, before)
-    # A square image has the same positions either way.
     assert torch.equal(after[-64:], before[-64:]) or ij
 
 
