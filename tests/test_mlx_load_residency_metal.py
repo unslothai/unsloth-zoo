@@ -499,8 +499,6 @@ def test_a_mistral5_oq_quant_loads_as_mlx_vlms_own_layout(tmp_path, monkeypatch,
             assert mx.array_equal(value, found[key]), key
     assert mx.array_equal(model(ids).logits, parts["trunk"](ids).logits)
 
-    monkeypatch.setattr(mistral5.Model, "cast_predicate", None, raising = False)
-    monkeypatch.delattr(mistral5.Model, "cast_predicate")
     _convert_mlx_dtype(model, mx.bfloat16)
     assert {key.rpartition(".")[2] for key, value in tree_flatten(model.parameters()) if value.dtype == mx.float32} == {"router_biases"}
 
