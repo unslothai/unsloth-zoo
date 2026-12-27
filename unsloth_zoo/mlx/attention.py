@@ -691,8 +691,8 @@ def select_blocks(scores, complete, topk, head_dim, own = None):
         raise ValueError(f"Unsloth: QSA path block scores {own.shape} do not fit {scores.shape}")
     threads = _select_threads()
     out, _ = (_select_kernel() if own is None else _select_kernel(True))(
-        inputs = [mx.contiguous(scores), mx.contiguous(complete.astype(mx.int32)), _divisor(head_dim),
-                  mx.array([nb, L, extra], dtype = mx.int32), *([] if own is None else [mx.contiguous(own)])],
+        inputs = [scores, mx.contiguous(complete.astype(mx.int32)), _divisor(head_dim),
+                  mx.array([nb, L, extra], dtype = mx.int32), *([] if own is None else [own])],
         template = [("H", H), ("TOPK", topk), ("TG", threads)],
         grid = (threads, B * L, 1), threadgroup = (threads, 1, 1),
         output_shapes = [(B, L, topk), (B * L, max(nb + extra, 1))], output_dtypes = [mx.int32, mx.uint32],
@@ -1710,6 +1710,12 @@ _SPLIT_MERGE_SOURCE = """
     const int r = at / H, head = at - r * H;
     out[(size_t(head) * L + r) * D_SIZE + d] = static_cast<T>(den == 0.0f ? 0.0f : num / den);"""
 
+# Each value times MLX's sigmoid of its gate, which sits after it in `gate`.
+_SPLIT_MERGE_GATED_SOURCE = _SPLIT_MERGE_SOURCE.replace("out[(size_t(head) * L + r) * D_SIZE + d] =", """const size_t row = size_t(at) * D_SIZE;
+    const T g = gate[2 * row + D_SIZE + d];
+    const auto y = 1 / (1 + metal::precise::exp(metal::abs(g)));
+    out[row + d] = static_cast<T>(g < 0 ? y : 1 - y) *""")
+
 SPLIT_BLOCKS = 16  # enough simdgroups to hide latency at 3 to 8 rows, few enough partials to merge
 
 
@@ -1724,7 +1730,10 @@ def _split_kernels():
                 ensure_row_contiguous = False),
             mx.fast.metal_kernel(
                 name = "unsloth_qsa_split_merge", input_names = ["part_o", "part_m", "part_l"], output_names = ["out"],
-                source = _SPLIT_MERGE_SOURCE))
+                source = _SPLIT_MERGE_SOURCE),
+            mx.fast.metal_kernel(
+                name = "unsloth_qsa_split_merge_gated", input_names = ["part_o", "part_m", "part_l", "gate"], output_names = ["out"],
+                source = _SPLIT_MERGE_GATED_SOURCE))
 
 
 def split_attention_supported(queries, keys, values, block_size):
@@ -2000,8 +2009,9 @@ def _split_attention_uses_nax(head_dim, dtype, *, nax_ok = None):
     return nax.nax_available() if nax_ok is None else (bool(nax_ok) and nax._nax_gpu() and nax._stock_nax_kernels())
 
 
-def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False, *, use_nax = None):
-    """With `rows` and `past`, key position p >= past reads past + rows[row, p - past]; `ascending`: sorted picks."""
+def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False, *, use_nax = None, gate = None):
+    """With `rows` and `past`, key position p >= past reads past + rows[row, p - past]; `ascending`: sorted picks.
+    With `gate` ([1, L, 2 * H * D] from the query projection), returns the gated rows as [1, L, H * D]."""
     _, H, L, D = queries.shape
     topk, kv = block_indices.shape[-1], keys.shape[1]
     if rows is None:
@@ -2010,7 +2020,7 @@ def split_attention(queries, keys, values, block_indices, query_ends, scale, row
     qends = mx.contiguous(query_ends.astype(mx.int32))
     trows = mx.contiguous(rows.astype(mx.int32))
     scale_arr = mx.array([scale], dtype = mx.float32)
-    first, merge = _split_kernels()
+    first, merge, gated = _split_kernels()
     if _split_attention_uses_nax(D, queries.dtype, nax_ok = use_nax) and (nax_k := _nax_split_kernel()) is not None:
         split_blocks = 32
         splits = max(1, (topk + split_blocks - 1) // split_blocks)
@@ -2029,8 +2039,9 @@ def split_attention(queries, keys, values, block_indices, query_ends, scale, row
             template = [("T", queries.dtype), ("D_SIZE", D), ("GQA", H // kv), ("TOPK", topk), ("SPLIT_BLOCKS", SPLIT_BLOCKS), ("DC", dc)],
             grid = (32 * splits, L, kv), threadgroup = (32, 1, 1),
             output_shapes = [(splits, L, H, D), (splits, L, H), (splits, L, H)], output_dtypes = [mx.float32] * 3)
-    return merge(inputs = [o, m, l], template = [("T", queries.dtype), ("D_SIZE", D), ("SPLITS", splits)], grid = (D, L * H, 1),
-                 threadgroup = (D, 1, 1), output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
+    kernel, extra, shape = (merge, [], queries.shape) if gate is None else (gated, [gate], (1, L, H * D))
+    return kernel(inputs = [o, m, l, *extra], template = [("T", queries.dtype), ("D_SIZE", D), ("SPLITS", splits)], grid = (D, L * H, 1),
+                  threadgroup = (D, 1, 1), output_shapes = [shape], output_dtypes = [queries.dtype])[0]
 
 
 # One threadgroup per (8 rows, prefix split, KV head); padded rows keep a fragment's lanes on distinct banks.
@@ -2856,6 +2867,11 @@ _RELATIVE_PROLOGUE = r"""
   const int qL = geo[0], kL = geo[1], gqa_factor = geo[2], NK = geo[3], NQ_aligned = geo[4], NK_aligned = geo[5];
   const int qL_rem = geo[6], kL_rem = geo[7], H = geo[8], qoff = geo[9];
   const int pad_b = HAS_PAD ? pad[tid.z] : 0;
+  // Only a visible key clears earlier masked sums. Always keep the sink block.
+  const int row_lo = int(tid.x) * BQ + qoff, row_hi = min(int(tid.x) * BQ + BQ, qL) - 1 + qoff;
+  const bool banded = pad_b <= row_lo && row_hi < kL - 1;
+  const int kb_lo = banded && SLIDING > 0 ? max(0, row_lo - SLIDING + 1) / BK : 0;
+  const int kb_hi = banded ? row_hi / BK + 1 : NK;
 
   ulong3 tidl{tid.x, tid.y, tid.z};
   const device T* Q = q + tidl.z * q_strides[0] + tidl.y * q_strides[1] + tidl.x * BQ * q_strides[2];
@@ -2951,6 +2967,11 @@ _RELATIVE_STEEL_SOURCE = _RELATIVE_PROLOGUE + r"""
   }
 """ + _relative_rows("TQ", "int(tid.x) * BQ + tm + sm", "kFragSize") + r"""
   for (int kb = 0; kb < NK; kb++) {
+    if (kb < kb_lo || (kb >= kb_hi && kb < NK - 1)) {
+      loader_k.next();
+      loader_v.next();
+      continue;
+    }
     const bool last_k = !ALIGNED_K && kb == NK_aligned;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (last_k) {
@@ -3105,6 +3126,11 @@ _RELATIVE_NAX_SOURCE = _RELATIVE_PROLOGUE + r"""
   const short lim_rows_k = kL_rem;
 """ + _relative_rows("kRowsPT", "int(tid.x) * BQ + tm + sm", "otile_t::kFragRowsJump") + r"""
   for (int kb = 0; kb < NK; kb++) {
+    if (kb < kb_lo || (kb >= kb_hi && kb < NK - 1)) {
+      K += BK * int(k_strides[2]);
+      V += BK * int(v_strides[2]);
+      continue;
+    }
     const int is_last_k = (kb == NK_aligned);
     using stile_t = NAXTile<AccumType, TQ, TK>;
     stile_t Stile;
@@ -3565,7 +3591,7 @@ static void _unsloth_sv_steel_run(
         STEEL_PRAGMA_UNROLL
         for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; jj++) {
           const int column = col_pos + jj;
-          const bool masked = HAS_MASK ? (column >= kL || !tree_mask[r * kL + column]) : q_pos < column;
+          const bool masked = HAS_MASK ? (column >= kL || !tree_mask[(int64_t(batch) * qL + r) * kL + column]) : q_pos < column;
           if (masked) {
             Stile.frag_at(0, j)[jj] = neg_inf;
           }
@@ -3802,7 +3828,7 @@ _SPLIT_TREE_NAX_SOURCE = r"""
       for (short r = 0; r < 2; r++) {
         const int column = at + 16 * t + coord.x;
         const bool4 seen = rows[r] < n_rows
-            ? bool4(*(const device packed_uchar4*)(tree_mask + int64_t(rows[r] % qL) * kL + column)) : bool4(false);
+            ? bool4(*(const device packed_uchar4*)(tree_mask + (int64_t(batch) * qL + rows[r] % qL) * kL + column)) : bool4(false);
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < 4; j++)
           s.frag_at(0, t)[4 * r + j] = seen[j] && column + j >= from ? S[8 * t + 4 * r + j] * scale2 : NONE;
@@ -3967,10 +3993,14 @@ def split_tree_attention_ready(rows = 8):
     return _SPLIT_TREE_PROBES[key]
 
 
-def _split_tree_nax_serves(queries, keys):
-    return (queries.dtype == mx.bfloat16 and keys.shape[-1] == _SPLIT_TREE_NAX_HEAD_DIM
-            and queries.shape[2] >= _SPLIT_TREE_NAX_MIN_ROWS and keys.shape[2] >= _SPLIT_TREE_NAX_MIN_KEYS
+def _split_tree_nax_serves(dtype, dim, rows, keys):
+    return (dtype == mx.bfloat16 and dim == _SPLIT_TREE_NAX_HEAD_DIM
+            and rows >= _SPLIT_TREE_NAX_MIN_ROWS and keys >= _SPLIT_TREE_NAX_MIN_KEYS
             and _SPLIT_TREE_PROBES.get(":nax", False) and nax.nax_available())
+
+
+def split_batch_pays(batch, dtype, dim, rows, keys):
+    return (rows > 8 or batch * rows <= 16 or not nax.nax_available() or _split_tree_nax_serves(dtype, dim, rows, keys))
 
 
 def probe_wide_split_tree_attention():
@@ -3980,25 +4010,27 @@ def probe_wide_split_tree_attention():
 def probe_split_tree_nax():
     for rows, length in ((8, 2055), (16, 2080)):
         q, k, v = [mx.random.normal(shape, key = key).astype(mx.bfloat16)
-                   for shape, key in zip(((1, 32, rows, 128), *[(1, 2, length, 128)] * 2), mx.random.split(mx.random.key(rows), 3))]
+                   for shape, key in zip(((2, 32, rows, 128), *[(2, 2, length, 128)] * 2), mx.random.split(mx.random.key(rows), 3))]
         mask = mx.arange(length)[None] <= mx.arange(rows)[:, None] + length - rows
+        mask = mx.stack([mask, mask[::-1]])
         got = _split_tree_nax(q, k, v, 128 ** -0.5, mask).astype(mx.float32)
         with mx.stream(mx.cpu):
-            ref = _NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale = 128 ** -0.5, mask = mask)
+            ref = _NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale = 128 ** -0.5, mask = mask[:, None])
         assert mx.allclose(got, ref, atol = 0.002, rtol = 0.012).item(), rows
 
 
 def probe_split_tree_attention(rows = 8):
     for dtype in (mx.bfloat16, mx.float16):
-        shapes = ((1, 32, rows, 128), (1, 2, 271 + rows, 128), (1, 2, 271 + rows, 128))
+        shapes = ((2, 32, rows, 128), (2, 2, 271 + rows, 128), (2, 2, 271 + rows, 128))
         q, k, v = [mx.random.normal(shape, key = key).astype(dtype)
                    for shape, key in zip(shapes, mx.random.split(mx.random.key(99), 3))]
         prefix = mx.arange(271)[None] > mx.arange(rows)[:, None] + 235
         mask = mx.concatenate([prefix, mx.eye(rows, dtype = mx.bool_) | (mx.arange(rows)[None] == 0)], axis = -1)
+        mask = mx.stack([mask, mask[::-1]])
         scale = 128 ** -0.5
         got = split_verify_attention(q, k, v, scale, mask = mask)
         with mx.stream(mx.cpu):
-            ref = _NATIVE_SDPA(q.astype(mx.float32), k.astype(mx.float32), v.astype(mx.float32), scale = scale, mask = mask)
+            ref = _NATIVE_SDPA(q.astype(mx.float32), k.astype(mx.float32), v.astype(mx.float32), scale = scale, mask = mask[:, None])
         assert mx.allclose(got.astype(mx.float32), ref, atol = 0.008, rtol = 0.012).item(), dtype
 
 
@@ -4061,6 +4093,15 @@ def _split_verify_reduce(outputs, queries, sinks, blocks):
     )[0]
 
 
+def _split_mask(mask, batch, rows, keys):
+    # Both kernels index a full plane per request, including for a shared tree mask.
+    if mask.shape != (batch, rows, keys):
+        if mask.ndim == 4 and mask.shape[1] == 1:
+            mask = mask.squeeze(1)
+        mask = mx.broadcast_to(mask, (batch, rows, keys))
+    return mx.contiguous(mask)
+
+
 def _split_tree_nax(queries, keys, values, scale, mask):
     B, H, qL, D = queries.shape
     HKV, kL = keys.shape[1:3]
@@ -4069,7 +4110,7 @@ def _split_tree_nax(queries, keys, values, scale, mask):
     blocks = -(-key_blocks // split_blocks)
     threads, cells = 32 * _SPLIT_TREE_NAX_SIMDGROUPS, B * H * qL * blocks
     outputs = _split_tree_nax_kernel()(
-        inputs = [queries, keys, values, float(scale), split_blocks, blocks, mx.contiguous(mask)],
+        inputs = [queries, keys, values, float(scale), split_blocks, blocks, _split_mask(mask, B, qL, kL)],
         template = [("T", queries.dtype), ("D", D)],
         grid = (-(-row_blocks * blocks // _SPLIT_TREE_NAX_SIMDGROUPS) * threads, HKV, B), threadgroup = (threads, 1, 1),
         output_shapes = [(cells * D,), (cells,), (cells,)], output_dtypes = [mx.float32] * 3,
@@ -4078,8 +4119,8 @@ def _split_tree_nax(queries, keys, values, scale, mask):
 
 
 def split_tree_attention(queries, keys, values, scale, mask):
-    """`split_verify_attention` under a boolean mask over a cache's own rows: the NAX kernel needs unit feature strides."""
-    if _split_tree_nax_serves(queries, keys):
+    """`split_verify_attention` under each request's boolean mask over a cache's own rows: the NAX kernel needs unit feature strides."""
+    if _split_tree_nax_serves(queries.dtype, keys.shape[3], queries.shape[2], keys.shape[2]):
         return _split_tree_nax(queries, keys, values, scale, mask)
     return split_verify_attention(queries, keys, values, scale, mask = mask)
 
@@ -4099,7 +4140,7 @@ def split_verify_attention(queries, keys, values, scale, *, window_size = -1, si
     bq, wn = wm * 8, (1 if D == 64 else 2)
     inputs = [queries, keys, values, float(scale), split_blocks, window_size if has_window else 0]
     if mask is not None:
-        inputs.append(mx.contiguous(mask))
+        inputs.append(_split_mask(mask, B, qL, kL))
     outputs = first(
         inputs = inputs,
         template = [("T", queries.dtype), ("BQ", bq), ("BK", bk), ("BD", D), ("WM", wm), ("WN", wn),
