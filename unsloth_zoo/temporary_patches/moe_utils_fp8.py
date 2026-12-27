@@ -925,13 +925,21 @@ def _forward_native_fp8_expert_loop(self, hidden_states, top_k_index, top_k_weig
     return final_hidden_states.to(input_dtype).view(original_shape)
 
 
+def _measured_as_kept_layer():
+    try:
+        from unsloth_zoo.gradient_checkpointing import measured_as_kept_layer
+        return measured_as_kept_layer()
+    except Exception:
+        return False
+
+
 def _release_dequantized_banks_until_backward(output, inputs, banks):
     """Frees frozen experts' BF16 banks after forward; a prehook refills the same storage before backward."""
     if not torch.is_grad_enabled() or not isinstance(output, torch.Tensor) or output.grad_fn is None:
         return
     # A forward inside backward is a checkpoint recompute: releasing would only re-dequantize.
     _graph_task_id = getattr(torch._C, "_current_graph_task_id", None)
-    if _graph_task_id is not None and _graph_task_id() != -1:
+    if _graph_task_id is not None and _graph_task_id() != -1 and not _measured_as_kept_layer():
         return
     # Non-reentrant checkpointing recomputes banks, so a refill would hold two; torch < 2.8 cannot detect it.
     _top_hooks = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)

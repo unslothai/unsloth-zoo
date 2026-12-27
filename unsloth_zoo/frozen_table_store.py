@@ -206,7 +206,8 @@ def _checkpoint_files(source: Union[str, Sequence[str]]) -> Tuple[Optional[dict]
         with open(source, "r", encoding="utf-8") as f:
             weight_map = json.load(f)["weight_map"]
         base = os.path.dirname(source)
-        weight_map = {k: os.path.join(base, v) for k, v in weight_map.items()}
+        from .shard_names import _shard_name_stays_inside
+        weight_map = {k: os.path.join(base, v) for k, v in weight_map.items() if _shard_name_stays_inside(v)}
         return weight_map, sorted(set(weight_map.values()))
     return None, [source]
 
@@ -1070,6 +1071,27 @@ class FrozenTableStore:
             self._pool.shutdown(wait=True)   # no worker may still read a descriptor released below
             self._pool = None
         self._finalizer()
+
+    def share_rows(self, rows: torch.Tensor):
+        """Read this one-plane table from vLLM's copy, which may have padding rows, instead of from the files."""
+        (plane,) = self.planes.values()
+        raw = rows.detach().view(torch.uint8)
+        if raw.dim() != 2 or raw.shape[0] < self.num_rows or raw.shape[1] != plane.row_bytes:
+            raise ValueError(f"Unsloth: {tuple(raw.shape)} bytes do not hold frozen table {self.name} "
+                             f"({self.num_rows} rows of {plane.row_bytes} bytes).")
+        at = _fingerprint_index(self.num_rows)
+        ours = torch.empty((at.numel(), plane.row_bytes), dtype=torch.uint8)
+        self._read_mmap(plane, at, ours)
+        if not torch.equal(raw.index_select(0, at.to(raw.device)).cpu(), ours):
+            raise ValueError(f"Unsloth: the rows given for frozen table {self.name} are not the checkpoint's.")
+        raw = raw[:self.num_rows]
+        if raw.device.type != "cpu":
+            self._device_planes = {plane.name: raw}
+            return
+        for shard in plane.shards:
+            if shard.view is not None:
+                shard.view = raw[shard.row_start:shard.row_start + shard.rows]
+        self.mode, self.reader = "ram", "mmap"  # pread would read the files
 
     def __deepcopy__(self, memo):
         return self  # read-only, shared

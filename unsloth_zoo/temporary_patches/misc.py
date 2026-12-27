@@ -2795,7 +2795,7 @@ def patch_MllamaVisionEncoderLayer():
         return raise_error("transformers.models.mllama.modeling_mllama", e)
 
 
-    # https://github.com/huggingface/transformers/blob/main/src/transformers/models/mllama/modeling_mllama.py
+    # https://github.com/huggingface/transformers/blob/main/src/transformers/models/mllama/modeling_mllama.py#L275C1-L315C28
     class MllamaVisionEncoderLayer(GradientCheckpointingLayer):
         def __init__(self, config: MllamaVisionConfig, is_gated: bool = False):
             super().__init__()

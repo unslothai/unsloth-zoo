@@ -188,7 +188,7 @@ def test_self_check_passes_and_is_cached():
 
 def test_failed_self_check_disables_exact(monkeypatch):
     monkeypatch.setattr(ex, "_SELF_CHECK", {})
-    monkeypatch.setattr(ex, "_self_check", lambda device, dtype: "unfold is not bit exact")
+    monkeypatch.setattr(ex, "_self_check", lambda *args: "unfold is not bit exact")
     assert not ex.exact_merge_available(torch.device("cuda"), torch.bfloat16)
     assert ex.exact_merge_failure(torch.device("cuda"), torch.bfloat16) == "unfold is not bit exact"
 

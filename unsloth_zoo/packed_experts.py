@@ -714,15 +714,19 @@ def _fused_grouped_ok(inputs, codes, fmt):
     return mxfp4_gemm.packed_grouped_mm_available(inputs.device, fmt, inputs.dtype)
 
 
-def _grouped_impl(inputs, codes, scales, glob, counts, fmt, transpose_b, multiply):
+def _grouped_impl(inputs, codes, scales, glob, counts, fmt, transpose_b, multiply, addend = None):
     if _fused_grouped_ok(inputs, codes, fmt):
         from unsloth_zoo.mxfp4_gemm import packed_grouped_mm
         PACKED_EXPERT_STATS["fused"] += 1
-        return packed_grouped_mm(inputs.contiguous(), codes, scales, glob, counts, fmt, transpose_b, multiply)
+        return packed_grouped_mm(
+            inputs.contiguous(), codes, scales, glob, counts, fmt, transpose_b, multiply, addend = addend,
+        )
     from unsloth_zoo.mxfp4_stacked_experts import _chunked_grouped_mm
     param = _rebuild(fmt, codes, scales, glob, False, multiply)
     # Contiguous like the fake: an unaligned N comes back as a column slice of a padded GEMM output.
-    return _chunked_grouped_mm(inputs.contiguous(), param, counts, None, inputs.dtype, transpose_b).contiguous()
+    return _chunked_grouped_mm(
+        inputs.contiguous(), param, counts, None, inputs.dtype, transpose_b, addend = addend,
+    ).contiguous()
 
 
 def _grouped_fake(inputs, codes, scales, glob, counts, fmt, transpose_b, multiply):
@@ -730,6 +734,48 @@ def _grouped_fake(inputs, codes, scales, glob, counts, fmt, transpose_b, multipl
 
 
 _OP = None
+_ADD_OPS = {}  # the same products with a tensor added before they are rounded: {name: op}
+
+
+def _keep_add_op(name, define):
+    """define() registers it; a second copy of this module finds the first one's."""
+    try:
+        _ADD_OPS[name] = getattr(torch.ops.unsloth_zoo, name).default
+    except (AttributeError, RuntimeError):
+        try:
+            _ADD_OPS[name] = define()
+        except Exception:
+            _ADD_OPS[name] = None  # added to the rounded product, as before
+
+
+def _define_add_op(custom_op, tags, name):
+    @custom_op(f"unsloth_zoo::{name}", mutates_args = (), **tags)
+    def packed_experts_add_mm(
+        addend: torch.Tensor, inputs: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, glob: torch.Tensor,
+        counts: torch.Tensor, fmt: str, transpose_b: bool, multiply: bool,
+    ) -> torch.Tensor:
+        return _grouped_impl(inputs, codes, scales, None if glob.numel() == 0 else glob, counts, fmt,
+                             transpose_b, multiply, addend)
+
+    @packed_experts_add_mm.register_fake
+    def _(addend, inputs, *rest):
+        return _grouped_fake(inputs, *rest)
+
+    def _setup(ctx, inputs, output):
+        _, _, codes, scales, glob, counts, ctx.fmt, ctx.transpose_b, ctx.multiply = inputs
+        ctx.save_for_backward(codes, scales, glob, counts)
+
+    def _backward(ctx, grad):
+        codes, scales, glob, counts = ctx.saved_tensors
+        dx = None
+        if ctx.needs_input_grad[1]:
+            dx = torch.ops.unsloth_zoo.packed_experts_mm_v2(
+                grad.contiguous(), codes, scales, glob, counts, ctx.fmt, not ctx.transpose_b, ctx.multiply,
+            )
+        return (grad if ctx.needs_input_grad[0] else None, dx, *[None] * 7)
+
+    packed_experts_add_mm.register_autograd(_backward, setup_context = _setup)
+    return getattr(torch.ops.unsloth_zoo, name).default
 
 
 def _register_op():
@@ -781,6 +827,7 @@ def _register_op():
             op = torch.ops.unsloth_zoo.packed_experts_mm_v2.default
         except Exception:
             return None
+    _keep_add_op("packed_experts_add_mm_v1", lambda: _define_add_op(custom_op, tags, "packed_experts_add_mm_v1"))
     _OP = op
     return op
 
@@ -794,11 +841,11 @@ except Exception:  # pragma: no cover
 
 class _PackedGroupedLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, inputs, codes, scales, glob, counts, fmt, transpose_b, multiply):
+    def forward(ctx, inputs, codes, scales, glob, counts, fmt, transpose_b, multiply, addend = None):
         ctx.save_for_backward(codes, scales, glob, counts)
         ctx.fmt, ctx.transpose_b, ctx.multiply = fmt, transpose_b, multiply
         with torch.no_grad():
-            return _grouped_impl(inputs, codes, scales, glob, counts, fmt, transpose_b, multiply)
+            return _grouped_impl(inputs, codes, scales, glob, counts, fmt, transpose_b, multiply, addend)
 
     @staticmethod
     def backward(ctx, grad):
@@ -808,7 +855,7 @@ class _PackedGroupedLinear(torch.autograd.Function):
             with torch.no_grad():
                 dx = _grouped_impl(grad.contiguous(), codes, scales, glob, counts, ctx.fmt, not ctx.transpose_b,
                                    ctx.multiply)
-        return dx, None, None, None, None, None, None, None
+        return dx, None, None, None, None, None, None, None, grad if ctx.needs_input_grad[8] else None
 
 
 # Callers check these flags before relying on stacks of other formats running through this module.
@@ -818,24 +865,41 @@ PACKED_EXPERT_OWN_GROUPED_OP = True
 _BUILTIN_FORMATS = ("nvfp4", "mxfp8")
 
 
-def _own_grouped_impl(inputs, param, counts, transpose_b):
+def _own_product(own, inputs, param, counts, transpose_b, addend):
+    """packed_grouped_mm takes no addend, so the GGUF kernels read it from grouped_addend. Other kernels leave it to us."""
+    if addend is None:
+        return own(param, inputs, counts, transpose_b)
+    scales = getattr(param, "packed_scales", None)
+    if inputs.dtype == torch.float16 and scales is not None and scales.numel():
+        # Such a stack multiplies its fp16 product by a power of two afterwards.
+        out = own(param, inputs, counts, transpose_b)
+        return None if out is None else out + addend
+    from unsloth_zoo.gguf_kernels.ops import grouped_addend
+    with grouped_addend(addend) as box:
+        out = own(param, inputs, counts, transpose_b)
+    return out if out is None or box.used else out + addend
+
+
+def _own_grouped_impl(inputs, param, counts, transpose_b, addend = None):
     # A stack class may bring its own packed_grouped_mm, which returns None to decline.
     own = getattr(type(param), "packed_grouped_mm", None)
     if own is not None:
-        out = own(param, inputs.contiguous(), counts, transpose_b)
+        out = _own_product(own, inputs.contiguous(), param, counts, transpose_b, addend)
         if out is not None:
             return out.contiguous()
     from unsloth_zoo.mxfp4_stacked_experts import _chunked_grouped_mm
-    return _chunked_grouped_mm(inputs.contiguous(), param, counts, None, inputs.dtype, transpose_b).contiguous()
+    return _chunked_grouped_mm(
+        inputs.contiguous(), param, counts, None, inputs.dtype, transpose_b, addend = addend,
+    ).contiguous()
 
 
 class _OwnPackedGroupedLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, inputs, param, counts, transpose_b):
+    def forward(ctx, inputs, param, counts, transpose_b, addend = None):
         ctx.save_for_backward(counts)
         ctx.param, ctx.transpose_b = param, transpose_b
         with torch.no_grad():
-            return _own_grouped_impl(inputs, param, counts, transpose_b)
+            return _own_grouped_impl(inputs, param, counts, transpose_b, addend)
 
     @staticmethod
     def backward(ctx, grad):
@@ -844,7 +908,7 @@ class _OwnPackedGroupedLinear(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             with torch.no_grad():
                 dx = _own_grouped_impl(grad.contiguous(), ctx.param, counts, not ctx.transpose_b)
-        return dx, None, None, None
+        return dx, None, None, None, grad if ctx.needs_input_grad[4] else None
 
 
 # The op takes a stack's bytes and companions as tensors, its other constructor arguments as one constant string.
@@ -966,7 +1030,7 @@ def _is_the_stack(codes, scales, glob, key, meta, ints = ()):
     return _own_op_meta(codes) == meta
 
 
-def _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b, ints = ()):
+def _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b, ints = (), addend = None):
     # Eager calls run under the caller's autocast and compiled ones do not: keep it off so both agree.
     with torch.no_grad(), _autocast_off(inputs.device.type):
         if _is_the_stack(codes, scales, glob, key, meta, ints):
@@ -976,10 +1040,45 @@ def _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, tra
             if type(codes) is not torch.Tensor:
                 codes = codes.as_subclass(torch.Tensor)
             param = _own_rebuild(key, codes, scales, glob, meta, ints)
-        return _own_grouped_impl(inputs, param, counts, transpose_b)
+        return _own_grouped_impl(inputs, param, counts, transpose_b, addend)
 
 
 _OWN_OP = None
+
+
+def _own_add_setup(ctx, inputs, output):
+    _, _, codes, scales, glob, counts, *ctx.rest, ctx.transpose_b = inputs
+    ctx.save_for_backward(codes, scales, glob, counts)
+
+
+def _own_add_backward(op_name, constants):
+    def backward(ctx, grad):
+        codes, scales, glob, counts = ctx.saved_tensors
+        dx = None
+        if ctx.needs_input_grad[1]:
+            dx = getattr(torch.ops.unsloth_zoo, op_name)(
+                grad.contiguous(), codes, scales, glob, counts, *ctx.rest, not ctx.transpose_b,
+            )
+        return (grad if ctx.needs_input_grad[0] else None, dx, *[None] * (4 + constants))
+    return backward
+
+
+def _define_own_add_op(custom_op, name):
+    @custom_op(f"unsloth_zoo::{name}", mutates_args = ())
+    def packed_experts_own_add_mm(
+        addend: torch.Tensor, inputs: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, glob: torch.Tensor,
+        counts: torch.Tensor, key: str, meta: str, rows: int, cols: int, transpose_b: bool,
+    ) -> torch.Tensor:
+        return _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b, (), addend)
+
+    @packed_experts_own_add_mm.register_fake
+    def _(addend, inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b):
+        return inputs.new_empty((inputs.shape[0], rows if transpose_b else cols))
+
+    packed_experts_own_add_mm.register_autograd(
+        _own_add_backward("packed_experts_own_mm_v1", 5), setup_context = _own_add_setup,
+    )
+    return getattr(torch.ops.unsloth_zoo, name).default
 
 
 def _register_own_op():
@@ -1028,6 +1127,7 @@ def _register_own_op():
             op = torch.ops.unsloth_zoo.packed_experts_own_mm_v1.default
         except Exception:
             return None
+    _keep_add_op("packed_experts_own_add_mm_v1", lambda: _define_own_add_op(custom_op, "packed_experts_own_add_mm_v1"))
     _OWN_OP = op
     return op
 
@@ -1039,6 +1139,26 @@ except Exception:  # pragma: no cover
 
 
 _OWN_OP_V2 = None
+
+
+def _define_own_add_op_v2(custom_op, name):
+    from typing import List
+
+    @custom_op(f"unsloth_zoo::{name}", mutates_args = ())
+    def packed_experts_own_add_mm(
+        addend: torch.Tensor, inputs: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, glob: torch.Tensor,
+        counts: torch.Tensor, key: str, meta: str, ints: List[int], rows: int, cols: int, transpose_b: bool,
+    ) -> torch.Tensor:
+        return _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b, ints, addend)
+
+    @packed_experts_own_add_mm.register_fake
+    def _(addend, inputs, codes, scales, glob, counts, key, meta, ints, rows, cols, transpose_b):
+        return inputs.new_empty((inputs.shape[0], rows if transpose_b else cols))
+
+    packed_experts_own_add_mm.register_autograd(
+        _own_add_backward("packed_experts_own_mm_v2", 6), setup_context = _own_add_setup,
+    )
+    return getattr(torch.ops.unsloth_zoo, name).default
 
 
 def _register_own_op_v2():
@@ -1088,6 +1208,7 @@ def _register_own_op_v2():
             op = torch.ops.unsloth_zoo.packed_experts_own_mm_v2.default
         except Exception:
             return None
+    _keep_add_op("packed_experts_own_add_mm_v2", lambda: _define_own_add_op_v2(custom_op, "packed_experts_own_add_mm_v2"))
     _OWN_OP_V2 = op
     return op
 
@@ -1113,7 +1234,7 @@ def _own_op_enabled():
     return _OWN_OP_ENABLED[0]
 
 
-def _own_grouped_linear(inputs, param, counts, transpose_b):
+def _own_grouped_linear(inputs, param, counts, transpose_b, addend = None):
     if not torch.compiler.is_compiling():
         PACKED_EXPERT_STATS["calls"] += 1
     counts = counts.to(device = inputs.device)
@@ -1131,7 +1252,7 @@ def _own_grouped_linear(inputs, param, counts, transpose_b):
         inputs = inputs.to(autocast_dtype)
     meta = None if op is None or key is None else _own_op_meta(param)
     if meta is None:
-        return torch.compiler.disable(_OwnPackedGroupedLinear.apply)(inputs, param, counts, bool(transpose_b))
+        return torch.compiler.disable(_OwnPackedGroupedLinear.apply)(inputs, param, counts, bool(transpose_b), addend)
     if torch.compiler.is_compiling():
         # Dynamo before torch 2.7 cannot trace .data / .device of a param subclass: read plain attributes.
         scales, glob = param.packed_scales, param.packed_global
@@ -1148,17 +1269,28 @@ def _own_grouped_linear(inputs, param, counts, transpose_b):
     if symbolic:
         values = getattr(param, "packed_symbolic_values", None)
         ints = list(values()) if values is not None else [getattr(param, n) for n in symbolic]
-        return op(inputs, param, scales, glob, counts, key, meta, ints, int(rows), int(cols), bool(transpose_b))
-    return op(inputs, param, scales, glob, counts, key, meta, int(rows), int(cols), bool(transpose_b))
+        args = (inputs, param, scales, glob, counts, key, meta, ints, int(rows), int(cols), bool(transpose_b))
+        return _call_op(op, "packed_experts_own_add_mm_v2", addend, args)
+    args = (inputs, param, scales, glob, counts, key, meta, int(rows), int(cols), bool(transpose_b))
+    return _call_op(op, "packed_experts_own_add_mm_v1", addend, args)
 
 
-def packed_expert_grouped_linear(inputs, param, counts, transpose_b):
-    """Rows of inputs must be expert-sorted; transpose_b computes x @ W_e^T. Forward and dX only (frozen base)."""
+def _call_op(op, adding, addend, args):
+    if addend is None:
+        return op(*args)
+    adding = _ADD_OPS.get(adding)
+    return op(*args) + addend if adding is None else adding(addend, *args)
+
+
+def packed_expert_grouped_linear(inputs, param, counts, transpose_b, addend = None):
+    """Rows of inputs must be expert-sorted; transpose_b computes x @ W_e^T. Forward and dX only (frozen base).
+    addend: a tensor of the product's shape, added to it before the result is rounded."""
     if param.packed_format == "fp8_block":
         from unsloth_zoo.temporary_patches.moe_fp8_grouped import fp8_block_grouped_linear
-        return fp8_block_grouped_linear(inputs, param, counts, transpose_b)
+        out = fp8_block_grouped_linear(inputs, param, counts, transpose_b)
+        return out if addend is None else out + addend
     if param.packed_format not in _BUILTIN_FORMATS:
-        return _own_grouped_linear(inputs, param, counts, transpose_b)
+        return _own_grouped_linear(inputs, param, counts, transpose_b, addend)
     if not torch.compiler.is_compiling():
         PACKED_EXPERT_STATS["calls"] += 1
     scales, glob = param._companions()
@@ -1169,9 +1301,10 @@ def packed_expert_grouped_linear(inputs, param, counts, transpose_b):
     op = _register_op()
     if op is not None:
         g = glob if glob is not None else codes.new_empty((0,), dtype = torch.float32)
-        return op(inputs, codes, scales, g, counts, fmt, bool(transpose_b), multiply)
+        args = (inputs, codes, scales, g, counts, fmt, bool(transpose_b), multiply)
+        return _call_op(op, "packed_experts_add_mm_v1", addend, args)
     return torch.compiler.disable(_PackedGroupedLinear.apply)(
-        inputs, codes, scales, glob, counts, fmt, bool(transpose_b), multiply,
+        inputs, codes, scales, glob, counts, fmt, bool(transpose_b), multiply, addend,
     )
 
 

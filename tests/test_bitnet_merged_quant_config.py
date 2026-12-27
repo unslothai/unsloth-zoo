@@ -33,7 +33,7 @@ def test_bitnet_online_quantization_config_is_kept(tmp_path):
     {"quant_method": "torchao", "quant_type": {"default": {}}},
     {"quant_method": "bitnet", "linear_class": "autobitlinear", "quantization_mode": "offline"},
     {"quant_method": "bitnet", "linear_class": "bitlinear"},
-    # Only AutoBitLinear quantizes online; BitLinear (the default) expects packed weights.
+    # Only AutoBitLinear quantizes online; default BitLinear expects packed weights.
     {"quant_method": "bitnet", "linear_class": "bitlinear", "quantization_mode": "online"},
     {"quant_method": "bitnet", "quantization_mode": "online"},
 ])
