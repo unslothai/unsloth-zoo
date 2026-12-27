@@ -20,14 +20,17 @@ IMAGE_PROCESSORS = {
     "idefics3": ("idefics3", "Idefics3ImageProcessorPil", dict(size = {"longest_edge": 2048}, max_image_size = {"longest_edge": 512})),
     "smolvlm": ("smolvlm", "SmolVLMImageProcessorPil", dict(size = {"longest_edge": 1536}, max_image_size = {"longest_edge": 384})),
     "mllama": ("mllama", "MllamaImageProcessor", dict(size = {"height": 560, "width": 560}, max_image_tiles = 4)),
+    "llava": ("clip", "CLIPImageProcessor", dict(size = {"shortest_edge": 336}, crop_size = {"height": 336, "width": 336})),
+    "vipllava": ("clip", "CLIPImageProcessor", dict(size = {"shortest_edge": 336}, crop_size = {"height": 336, "width": 336})),
     "qwen2_5_vl": ("qwen2_vl", "Qwen2VLImageProcessor", {}),
     "qwen3_vl": ("qwen2_vl", "Qwen2VLImageProcessor", dict(patch_size = 16, size = {"shortest_edge": 65536, "longest_edge": 16777216})),
 }
 PATCH = {
     "gemma4": 16, "gemma3": 14, "gemma3n": 16, "paligemma": 14, "idefics3": 16, "smolvlm": 14, "mllama": 14,
+    "llava": 14, "vipllava": 14,
     "qwen2_5_vl": 14, "qwen3_vl": 16,
 }
-SIDE = {"gemma3": 896, "paligemma": 448, "idefics3": 512, "smolvlm": 384, "mllama": 560}
+SIDE = {"gemma3": 896, "paligemma": 448, "idefics3": 512, "smolvlm": 384, "mllama": 560, "llava": 336, "vipllava": 336}
 
 
 class _Processor:
@@ -83,7 +86,7 @@ def test_small_images_reach_the_processor_unchanged(family, size):
     assert seen.size == size and seen.tobytes() == image.tobytes()
 
 
-@pytest.mark.parametrize("family", ["gemma4", "gemma3", "gemma3n", "paligemma", "idefics3", "smolvlm", "mllama"])
+@pytest.mark.parametrize("family", ["gemma4", "gemma3", "gemma3n", "paligemma", "idefics3", "smolvlm", "mllama", "llava", "vipllava"])
 @pytest.mark.parametrize("size", [(640, 480), (800, 100), (1600, 900), (900, 1600), (4000, 3000), (3000, 4000), (1600, 801), (1482, 894), (3000, 1800), (4000, 300), (150, 6000)])
 def test_fixed_budget_models_train_on_the_pixels_inference_sees(family, size):
     collator, image = _collator(family), _image(*size)
@@ -102,6 +105,13 @@ def test_the_tile_count_of_the_processor_counts():
     collator, image = _collator("mllama"), _image(4000, 3000)
     collator.processor.image_processor.max_image_tiles = 2
     assert _seen(collator, image).size == _processor_image_size(collator.processor.image_processor, *image.size) == (746, 560)
+
+
+def test_a_llava_that_pads_or_sizes_like_pixtral_keeps_its_limit():
+    padded, pixtral = _collator("llava"), dict(do_resize = True, size = {"longest_edge": 1024})
+    padded.processor.image_processor.do_pad = True
+    assert _processor_image_size(padded.processor.image_processor, 1600, 900) is None
+    assert _processor_image_size(SimpleNamespace(**pixtral), 1600, 900) is None
 
 
 @pytest.mark.parametrize("family", ["qwen2_5_vl", "qwen3_vl"])
