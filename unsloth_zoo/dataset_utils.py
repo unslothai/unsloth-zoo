@@ -1936,7 +1936,8 @@ def train_on_responses_only(
         if num_proc is None or num_proc == 1: return None
         if not _num_proc_was_auto: return num_proc
         try:
-            if len(dataset) < _MIN_ROWS_FOR_MULTIPROC: return None
+            # Automatic counts need 4x the rows (20,000); other counts keep 5,000.
+            if len(dataset) < _MIN_ROWS_FOR_MULTIPROC * (4 if getattr(num_proc, "automatic", False) else 1): return None
         except TypeError:
             return None
         return num_proc
@@ -3705,6 +3706,14 @@ def _tokenizer_threads(num_proc):
         os.environ["TOKENIZERS_PARALLELISM"] = "False"
 
 
+def _tokenizer_has_threads():
+    import os
+
+    with _tokenizer_threads(None):
+        value = os.environ.get("TOKENIZERS_PARALLELISM")
+    return value is None or value.lower() not in ("", "off", "false", "f", "no", "n", "0")
+
+
 def _map_to_disk_kwargs(dataset):
     """map() kwargs to memory-map an in-memory dataset's result from a temp file; by default only for large data."""
     global _MAP_TO_DISK_DIR
@@ -4130,8 +4139,15 @@ def sft_prepare_dataset(
             )
         else:
             map_kwargs["batch_size"] = _iterable_batch_size(dataset)
-        from unsloth_zoo.dataset_utils import _map_to_disk_kwargs, _tokenizer_threads
+        from unsloth_zoo.dataset_utils import _map_to_disk_kwargs, _tokenizer_has_threads, _tokenizer_threads
         _tokenize_map_kwargs = {**map_kwargs, **_map_to_disk_kwargs(dataset)}
+        if getattr(tokenizer, "is_fast", False) and not isinstance(dataset, IterableDataset):
+            from unsloth_zoo.dataset_num_proc import workers_that_pay
+            # Its own threads fill every core, so workers help only without them or with much Python per row.
+            _workers_help = do_messages or do_prompt_completion or do_formatting_func or not _tokenizer_has_threads()
+            _tokenize_map_kwargs["num_proc"] = workers_that_pay(
+                map_kwargs["num_proc"], dataset, 10_001 if _workers_help else float("inf"),
+            )
 
         if do_messages or do_prompt_completion:
             assistant_only_loss = bool(getattr(args, "assistant_only_loss", False))
@@ -4320,7 +4336,7 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
-                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(
                         _batched_rows(_tokenize_pc, _tokenize_pc_rows) if _batch_map else _tokenize_pc,
                         batched=_batch_map,
@@ -4414,7 +4430,7 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message = ".*couldn't be hashed properly.*")
-                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(
                         _batched_rows(_tokenize_messages, _tokenize_messages_rows) if _batch_map else _tokenize_messages,
                         batched=_batch_map,
@@ -4427,7 +4443,7 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
-                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(_tokenize, batched = True, remove_columns = source_column_names, **_tokenize_map_kwargs)
 
         # transformers' collator rebuilds labels from input_ids, dropping assistant masks: keep TRL's for messages.
