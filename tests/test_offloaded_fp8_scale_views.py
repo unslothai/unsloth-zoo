@@ -7,7 +7,7 @@ import types
 import pytest
 import torch
 
-from unsloth_zoo.temporary_patches import moe_fp8_grouped, moe_utils_fp8
+from unsloth_zoo.temporary_patches import moe_fp8_grouped, moe_utils_fp8, moe_utils_sonic
 
 if not hasattr(torch, "float8_e8m0fnu"):
     pytest.skip("needs FP8 scales", allow_module_level = True)
@@ -60,3 +60,11 @@ def test_experts_that_stay_on_the_card_convert_their_scales_once(case):
     build, weight, grid = _CASES[case]
     module = _experts(weight, torch.full(grid, 0.5, dtype = torch.bfloat16), block_size = (32, 32) if case == "fp8" else None)
     assert build(module)[0] is build(module)[0]
+
+
+def test_no_interleaved_copy_of_offloaded_experts(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MOE_SONIC_CACHE_GIB", "1")
+    weight = torch.nn.Parameter(torch.arange(16.0).view(2, 2, 4), requires_grad = False)
+    assert moe_utils_sonic._interleaved_gate_up(weight).tolist()[0][0] == [0.0, 2.0, 1.0, 3.0]
+    weight._unsloth_routed_rows_only = True
+    assert moe_utils_sonic._interleaved_gate_up(weight) is None
