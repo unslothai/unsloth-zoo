@@ -1093,7 +1093,7 @@ class _WarpedLogits(_Delegate):
         return self._warp(self._target(*args, **kwargs))
 
 
-# Model types verified per-row; True: prefill each prompt alone, since a pad in Qwen3.5's linear-attention state stays.
+# Model types verified per-row; True: prefill without pads, since one stays in Qwen3.5's linear-attention state.
 _PREFILL_ALONE_BY_VERIFIED_TYPE = {"gemma4": False, "qwen3_5": True}
 
 
@@ -2073,6 +2073,68 @@ class _PromptProgress:
         return self.callback is not None
 
 
+# First mlx-lm release in which each recurrent family keeps a shorter row's pads out of its state.
+_PADS_MASKED_SINCE = {
+    **dict.fromkeys(("lfm2", "lfm2_moe"), "0.31.3"),
+    **dict.fromkeys(("bailing_hybrid", "bailing_moe_v3", "falcon_h1", "gear", "kimi_k3", "kimi_linear",
+                     "qwen3_5", "qwen3_5_moe", "qwen3_next"), "0.32.0"),
+    **dict.fromkeys(("granitemoehybrid", "mamba2", "plamo2"), "0.32.2"),
+}
+
+
+def _masks_pads(model) -> bool:
+    from importlib.metadata import version
+    from packaging.version import Version
+
+    package, _, family = type(model).__module__.rpartition(".")
+    since = _PADS_MASKED_SINCE.get(family) if package == "mlx_lm.models" else None
+    try:
+        return since is not None and Version(version("mlx-lm")) >= Version(since)
+    except Exception:
+        return False
+
+
+def _pads_reach_state(model) -> bool:
+    entries = list(getattr(model, "make_cache", list)())
+    while entries:
+        entry = entries.pop()
+        if type(entry).__name__ == "ArraysCache":
+            return not _masks_pads(model)
+        entries += getattr(entry, "caches", ())
+    return False
+
+
+def _without_pads(prompt_batch):
+    # Rows run together: each leaves where its tokens end, then all rejoin.
+    class UnpaddedPrompts(prompt_batch):
+        def prompt(self, tokens):
+            import mlx.core as mx
+
+            if len({len(row) for row in tokens}) < 2:
+                return super().prompt(tokens)
+            for history, row in zip(self.tokens, tokens):
+                history += row
+            cache, left, start, done = self.prompt_cache, list(range(len(tokens))), 0, {}
+            while left:
+                end = min(start + self.prefill_step_size, *(len(tokens[row]) for row in left))
+                self.model(mx.array([tokens[row][start:end] for row in left]), cache=cache)
+                mx.eval([entry.state for entry in cache])
+                for at, row in enumerate(left):
+                    if len(tokens[row]) == end:
+                        done[row] = [entry.extract(at) for entry in cache]
+                        mx.eval([entry.state for entry in done[row]])  # a lazy copy would hold the whole batch's buffers
+                stay = [at for at, row in enumerate(left) if row not in done]
+                if 0 < len(stay) < len(left):
+                    for entry in cache:
+                        entry.filter(stay)
+                left, start = [left[at] for at in stay], end
+            self.prompt_cache = [rows[0].merge(list(rows)) for rows in zip(*(done[row] for row in range(len(tokens))))]
+            mx.eval([entry.state for entry in self.prompt_cache])
+            mx.clear_cache()
+
+    return UnpaddedPrompts
+
+
 class _TextBatchSession:
     """One mlx-lm ``BatchGenerator`` with its row set left open."""
 
@@ -2092,6 +2154,9 @@ class _TextBatchSession:
             max_kv_size=defaults.max_kv_size,
             **_prefill_step_option(defaults, model=adapter.model),
         )
+        if adapter.unpadded:
+            prompts = self.generator._prompt_batch
+            prompts.__class__ = _without_pads(type(prompts))
         self._draws = (
             _BatchedDraws(self.generator)
             if defaults.batched_draws and _BatchedDraws.serves(self.generator) else None
@@ -2205,14 +2270,13 @@ class _TextBatchSession:
         )
         return ids[-1:], ids[:-1], cache
 
-    def prefix_counts(self, requests, alone=False) -> dict:
-        """Rows per text prompt worth prefilling once: shared by several rows, or every prompt when ``alone``."""
+    def prefix_counts(self, requests) -> dict:
         counts = {}
         for request in requests:
             if request.image is None:
                 key = tuple(_encode_prompt(self.adapter.tokenizer, request))
                 counts[key] = counts.get(key, 0) + 1
-        return {ids: count for ids, count in counts.items() if (alone or count > 1) and len(ids) >= 2}
+        return {ids: count for ids, count in counts.items() if count > 1 and len(ids) >= 2}
 
     def prefill_prompt(self, ids, progress = None) -> tuple:
         import mlx.core as mx
@@ -2341,6 +2405,8 @@ class _TextBatchSession:
 
 
 class _TextBatchAdapter:
+    unpadded = False
+
     def __init__(self, model, tokenizer, defaults: GenerationDefaults):
         generate_module = importlib.import_module("mlx_lm.generate")
         sample_utils_module = importlib.import_module("mlx_lm.sample_utils")
@@ -2350,6 +2416,7 @@ class _TextBatchAdapter:
         self.make_sampler = sample_utils_module.make_sampler
         self.sample_utils = sample_utils_module
         self.model = model
+        self.unpadded = getattr(model, "prefill_alone", False) or _pads_reach_state(model)
         self.tokenizer = tokenizer
         self.defaults = defaults
 
@@ -2357,8 +2424,8 @@ class _TextBatchAdapter:
         session = _TextBatchSession(self)
         active_error = None
         try:
-            alone = getattr(self.model, "prefill_alone", False)
-            sharing = session.prefix_counts(requests, alone) if self.defaults.share_prompt_prefill or alone else {}
+            share = self.defaults.share_prompt_prefill or getattr(self.model, "prefill_alone", False)
+            sharing = session.prefix_counts(requests) if share else {}
             # A prefix is kept only while a row within the next window reuses it, which bounds retained prefixes.
             window = max(1, int(self.defaults.completion_batch_size)) if sharing else len(requests)
             pending = collections.deque(

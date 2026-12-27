@@ -3261,6 +3261,33 @@ def test_shared_prefixes_live_only_while_their_rows_can_decode(monkeypatch, layo
     assert added == [(ids, ids) for ids in order] and peak[0] <= 2 * 4
 
 
+def _recurrent_model(module, *entries):
+    return type("Model", (), {"__module__": module, "make_cache": lambda self: list(entries)})()
+
+
+def test_recurrent_state_is_found_inside_a_cache_list():
+    from unsloth_zoo.mlx import generate as engine
+
+    recurrent, attention = type("ArraysCache", (), {})(), type("KVCache", (), {})()
+    nested = types.SimpleNamespace(caches=(recurrent, attention))
+    for entries, found in (([attention, nested], True), ([recurrent], True), ([attention], False), ([], False)):
+        assert engine._pads_reach_state(_recurrent_model("mlx_lm.models.mamba", *entries)) is found
+    assert not engine._pads_reach_state(object())
+
+
+@pytest.mark.parametrize("module, installed, alone", [
+    ("mlx_lm.models.lfm2", "0.31.3", False), ("mlx_lm.models.qwen3_5", "0.31.3", True), ("mlx_lm.models.qwen3_5", "0.32.0", False),
+    ("mlx_lm.models.mamba2", "0.32.1", True), ("mlx_lm.models.mamba2", "0.32.2", False), ("mlx_lm.models.mamba", "0.32.2", True),
+    ("custom_model.lfm2", "0.32.2", True), ("mlx_lm.models.lfm2", None, True),
+])
+def test_only_models_that_mask_their_pads_prefill_padded(monkeypatch, module, installed, alone):
+    import importlib.metadata
+    from unsloth_zoo.mlx import generate as engine
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: installed)
+    assert engine._pads_reach_state(_recurrent_model(module, type("ArraysCache", (), {})())) is alone
+
+
 @pytest.mark.parametrize("installed, served", [("0.31.3", False), ("0.32.0", True), ("0.32.2", True)])
 def test_batched_draws_decline_an_mlx_lm_that_samples_each_row_alone(monkeypatch, installed, served):
     import importlib.metadata
