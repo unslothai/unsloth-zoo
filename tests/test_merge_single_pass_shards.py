@@ -559,3 +559,50 @@ def test_shard_merge_skips_frozen_disk_reads(tmp_path, monkeypatch, mode):
         bs._LIVE_SWAPS.discard(swap)
         for p, x in zip(params, saved):
             p.data = x
+
+@pytest.mark.parametrize("source", ["local", "cache"])
+def test_mxfp4_reads_packed_shard_from_source(tmp_path, monkeypatch, source):
+    import json
+    from pathlib import Path
+    from safetensors.torch import load_file, save_file
+    from unsloth_zoo import saving_utils as S
+
+    monkeypatch.setattr(H, "_MOE_I", 64)  # multiples of 32 for MXFP4
+    base, model = _moe(tmp_path, "gpt_oss", "5GB")
+    path = Path(base) / "model.safetensors"
+    tensors = load_file(path)
+    packed = {}
+    for key, t in tensors.items():
+        if ".experts." in key and t.ndim == 3:
+            e, h, o = t.shape
+            packed[key + "_blocks"] = torch.randint(256, (e, o, h // 32, 16), dtype = torch.uint8)
+            packed[key + "_scales"] = torch.full((e, o, h // 32), 119, dtype = torch.uint8)
+        else:
+            packed[key] = t.clone()
+    assert any(k.endswith("_blocks") for k in packed)
+    del tensors, t
+    save_file(packed, str(path), metadata = {"format": "pt"})
+    config = Path(base) / "config.json"
+    cfg = json.loads(config.read_text())
+    cfg["quantization_config"] = {"quant_method": "mxfp4"}
+    config.write_text(json.dumps(cfg))
+    original = _digests(base)
+    name = base
+    if source == "cache":
+        name = _fake_cached_hub(monkeypatch, tmp_path, base)
+        monkeypatch.setattr(S, "determine_base_model_source", lambda *a, **kw: (name, False, "hub", True, "mxfp4"))
+    monkeypatch.setattr(S, "should_split_shards", lambda *a, **kw: False)
+    calls = _count_shard_copies(monkeypatch)
+    monkeypatch.setenv("UNSLOTH_MERGE_SINGLE_PASS", "0")
+    H.run_merge(model, name, str(tmp_path / "copied"), save_dtype = torch.bfloat16)
+    assert calls == [path.name]
+    calls.clear()
+    monkeypatch.setenv("UNSLOTH_MERGE_SINGLE_PASS", "1")
+    # The second time the export already holds the shard.
+    for _ in range(2):
+        H.run_merge(model, name, str(tmp_path / "direct"), save_dtype = torch.bfloat16)
+    assert not calls
+    assert _digests(tmp_path / "direct") == _digests(tmp_path / "copied")
+    assert _digests(base) == original
+    if source == "cache":
+        assert _digests(tmp_path / "hub" / "models--fake--repo" / "snapshots" / ("0" * 40)) == original
