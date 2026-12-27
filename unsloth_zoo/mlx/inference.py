@@ -26704,6 +26704,7 @@ def _inkling2_enter_compile(model, cache, x):
     if (env_get("UNSLOTH_MLX_INKLING2_COMPILE", "1") == "0"
             or env_get("UNSLOTH_MLX_FUSED_SHORT_CONV", "1") == "0"
             or env_get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") == "0"
+            or env_get("UNSLOTH_MLX_BANDED_MASK_T1", "1") == "0"
             or env_get("UNSLOTH_MLX_FUSED_ROUTE_TOPK") == "0"
             or env_get("UNSLOTH_MLX_FUSED_COMBINE_ROUTES") == "0"
             or _combine_routes_kernel() is None
@@ -27070,7 +27071,8 @@ def _inkling2_collect_visit(layer, step, x, blocks, kv, conv, messages):
             or slots[2].shape != (1, 3, H) or slots[3].shape != (1, 3, H)):
         return None
     rel_clip = cfg_vars.get("rel_l2_clip_threshold")
-    if not _valid_rel_clip(rel_clip):
+    mask_key = (dt, dt, cfg.d_rel, attn.sliding, attn.rel_extent, False)
+    if not _valid_rel_clip(rel_clip) or not _BANDED_MASK_VERDICTS.get(mask_key):
         return None
     is_sliding, is_boundary = layer.is_sliding, layer.is_block_boundary
     if attn.is_sliding != is_sliding:
@@ -27662,6 +27664,7 @@ class _BandedProof(NamedTuple):
 
 
 _RELATIVE_VERDICTS = {}
+_BANDED_MASK_VERDICTS = {}
 _RELATIVE_PROBE_BYTES = 300 << 20
 _RELATIVE_PROBE_TILE = 1 << 24  # elements per comparison tile, whose boolean temporary takes one byte each
 _RELATIVE_BITS = {2: mx.uint16, 4: mx.uint32}
@@ -27892,7 +27895,7 @@ def _banded_clipped_rel_hooks(cls, language, owns):
                 and language.l2_clip is orig_l2_clip and orig_l2_clip.__code__ is l2_clip_code
                 and language.mx is mx and (mx.sqrt, mx.sum, mx.square, mx.minimum) == _L2_CLIP_OPS)
 
-    # Wrap __call__ and refuse instance overrides: object identity alone does not exclude an in-place write to r.
+    # Object identity alone does not exclude an instance override that writes to r in place.
     @functools.wraps(orig_call)
     def call_route(self, /, *args, **kwargs):
         if owns(self) and not any(name in vars(self) for name in _BANDED_HOOK_NAMES) and _call_pins_ok():
@@ -27967,8 +27970,7 @@ def _banded_attention_route(cls, language, producer):
                 and original.__defaults__ is adapted.__defaults__ and original.__kwdefaults__ is adapted.__kwdefaults__)
 
     def produce(native, packed, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
-        # Proven: a query before the last key (that key is in its future) or a last-key query whose band excludes key 0;
-        # single-row tiles also prove under bounded clipping (self-key finite); multi-row would reach the unverified fused kernel.
+        # Last key: key 0 is outside the band, or bounded clipping keeps its self-key finite; single row is scope.
         rel_bound = getattr(_BANDED_REL_STATE, "bound", None)
         matched = (_mask_pins_ok(native) and mx.default_device() == mx.gpu
                    and mx.metal.is_available() and all(type(a) is mx.array for a in (rel, proj, shape_ref))
@@ -27985,11 +27987,41 @@ def _banded_attention_route(cls, language, producer):
                            and _bounded_proj_col0(proj, rel.shape[3], extent, rel_bound))))
         if (matched and not packed and rel.shape[1] == 1 and 0 < rel.shape[0] and 0 < rel.shape[2]
                 and 0 < rel.shape[3] <= attention._BANDED_MASK_T1_MAX_D_REL
-                and size < 2**31 - 1 and (left_padding is None or left_padding.dtype == mx.int32)):
+                and size < 2**31 - 1 and (left_padding is None or left_padding.dtype == mx.int32)
+                and os.environ.get("UNSLOTH_MLX_BANDED_MASK_T1", "1") != "0"):
             return None, _BandedProof(offset, rel, proj, sliding, extent, left_padding,
                                       size = size, unmasked = proven, shape_ref = shape_ref)
         result = native(rel, proj, offset, size, sliding, extent, left_padding = left_padding, shape_ref = shape_ref)
         return result, _BandedProof(offset, rel, proj, sliding, extent, left_padding) if proven else None
+
+    def with_sink(proof, sink):
+        rel, proj, pad = proof.rel, proof.proj, proof.left_padding
+        key = (rel.dtype, proj.dtype, rel.shape[3], proof.sliding, proof.extent, pad is not None)
+        verdict = _BANDED_MASK_VERDICTS.get(key)
+        if verdict is False or (verdict is None and (_SCOPED_MOE_TRACE.get() or
+                rel.shape[0] * rel.shape[2] * (proof.size + 1) * rel.dtype.size > _RELATIVE_PROBE_BYTES)):
+            return None
+        if verdict is None:
+            raw = builder(rel, proj, proof.offset, proof.size, proof.sliding, proof.extent,
+                          left_padding = pad, shape_ref = proof.shape_ref)
+            reference = _BANDED_CONCAT([raw, sink], axis = -1)
+            _staged_ready()
+            mx.eval(reference)
+        try:
+            mask = attention.banded_mask_with_sink(rel, proj, sink, proof.offset, proof.size,
+                                                   proof.sliding, proof.extent, pad)
+            if verdict:
+                return mask
+            mx.eval(mask)
+        except RuntimeError as error:
+            if not str(error).startswith(_FAILED_BUILD):
+                raise
+            _BANDED_MASK_VERDICTS[key] = False
+            return None
+        matches = _settled(_relative_matches(mask, reference))
+        with _BANDED_LOCK:
+            matches = _BANDED_MASK_VERDICTS[key] = matches and _BANDED_MASK_VERDICTS.get(key, True)
+        return mask if matches else reference
 
     def join(native, proven, columns, *, axis):
         if columns[0] is None:
@@ -27997,9 +28029,9 @@ def _banded_attention_route(cls, language, producer):
             if (native is _BANDED_CONCAT and axis in (-1, 3) and type(sink) is mx.array
                     and sink.shape == (rel.shape[0], rel.shape[2], rel.shape[1], 1) and sink.dtype == rel.dtype
                     and not _traced_arrays(*(a for a in (rel, proj, sink, proven.shape_ref, proven.left_padding) if a is not None))):
-                mask = attention.banded_mask_with_sink(rel, proj, sink, proven.offset, proven.size,
-                                                       proven.sliding, proven.extent, proven.left_padding)
-                return mask, proven._replace(sinks = sink) if proven.unmasked else None
+                mask = with_sink(proven, sink)
+                if mask is not None:
+                    return mask, proven._replace(sinks = sink) if proven.unmasked else None
             raw = builder(rel, proj, proven.offset, proven.size, proven.sliding, proven.extent,
                           left_padding = proven.left_padding, shape_ref = proven.shape_ref)
             columns, proven = [raw, *columns[1:]], proven if proven.unmasked else None

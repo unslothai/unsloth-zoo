@@ -5560,6 +5560,7 @@ def _assert_inkling2_caches_equal(got, ref):
 
 
 _INKLING2_COMPILE_TABLES = (
+    "_BANDED_MASK_VERDICTS",
     "_INKLING2_COMPILED_VERIFIED", "_INKLING2_COMPILED_BUNDLES", "_NVFP4_T1_VERDICTS", "_NVFP4_T1_LAUNCHES",
 )
 
@@ -5784,6 +5785,13 @@ def test_inkling2_compiled_visit_guards(monkeypatch):
             _equal(run(), ref)
             assert {type(h) for h in _probe()} == {mx.array}
             with _no_compiled(monkeypatch) as mp:
+                mp.setenv("UNSLOTH_MLX_BANDED_MASK_T1", "0")
+                _equal(run(), ref)
+            with monkeypatch.context() as mp:
+                assert decode._BANDED_MASK_VERDICTS
+                mp.setattr(decode, "_BANDED_MASK_VERDICTS", dict.fromkeys(decode._BANDED_MASK_VERDICTS, False))
+                assert set(_probe(mp)) == {None}
+            with _no_compiled(monkeypatch) as mp:
                 mp.setenv("UNSLOTH_MLX_INKLING2_COMPILE", "0")
                 _equal(run(), ref)
             with _no_compiled(monkeypatch) as mp:
@@ -5876,6 +5884,7 @@ def test_inkling2_compiled_visit_retrace_and_rollback(monkeypatch):
         mx.eval(ref_next, ref_after)
         bad_kernel = mx.fast.metal_kernel(name = "test_inkling2_bad_m", input_names = ["x"], output_names = ["y"], source = "bad")
         with decode.inference_scopes(lm):
+            _equal(primed[2](), ref_next)
             _equal(primed[2](), ref_next)
             warmed_v, warmed_b = dict(decode._INKLING2_COMPILED_VERIFIED), dict(decode._INKLING2_COMPILED_BUNDLES)
             orig_build = decode._inkling2_build_visit_compiled

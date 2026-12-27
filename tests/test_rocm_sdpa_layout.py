@@ -71,14 +71,14 @@ def test_only_the_wrong_rule_is_replaced_and_the_disk_cache_tagged(fresh):
     assert torch.compiler.config.cache_key_tag == os.environ["TORCH_COMPILE_CACHE_KEY_TAG"] == tag
 
 
-@pytest.mark.parametrize("broken", ["_tag_inductor_cache", "_key_gradient_strides"])
+@pytest.mark.parametrize("broken", ["tag_inductor_cache", "_key_gradient_strides"])
 def test_false_means_that_torch_keeps_its_rule(fresh, monkeypatch, broken):
     if layout._key_gradient_strides(torch, fresh) == (96, 4, 32, 1):
         pytest.skip("the rule of this torch is right")
     code, strides = fresh.__code__, layout._key_gradient_strides
 
     def fail(*args):
-        if not args or args[1].__code__ is not code:
+        if len(args) < 2 or args[1].__code__ is not code:
             raise RuntimeError
         return strides(*args)
     monkeypatch.setattr(layout, broken, fail)

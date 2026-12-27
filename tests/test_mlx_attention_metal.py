@@ -1886,6 +1886,7 @@ def banded_case(monkeypatch, request):
     monkeypatch.delenv("UNSLOTH_MLX_PROVEN_BANDED_MASK", raising = False)
     monkeypatch.setenv("UNSLOTH_MLX_INKLING2_ATTN", "0")
     monkeypatch.setattr(inference, "_RELATIVE_VERDICTS", {})
+    monkeypatch.setattr(inference, "_BANDED_MASK_VERDICTS", {})
 
     head_dim = getattr(request, "param", 32)
     hidden_size = 2 * head_dim
@@ -3344,7 +3345,9 @@ def test_banded_mask_t1_fuses_sink_and_respects_fallbacks(banded_case, monkeypat
 
     def run(target, x, cache, *, expect_fused, expect_delegated, expect_guards):
         expected = case.stock(target, x, cache)
-        fused_calls.clear(); case.delegates.clear(); case.guards.clear()
+        fused_calls.clear()
+        case.delegates.clear()
+        case.guards.clear()
         actual = target(x, cache = cache)
         assert (len(fused_calls), len(case.delegates), len(case.guards)) == (expect_fused, expect_delegated, expect_guards)
         assert actual.dtype == expected.dtype
@@ -3367,7 +3370,7 @@ def test_banded_mask_t1_fuses_sink_and_respects_fallbacks(banded_case, monkeypat
             run(clipped, *case.inputs(size = 4, tokens = 1, padding = None), expect_fused = 1, expect_delegated = 1, expect_guards = 0)
         layer.sliding = 4
         with monkeypatch.context() as patch:
-            patch.setattr(layer, "rel_proj", mx.ones((4, 8), mx.bfloat16))
+            patch.setitem(layer, "rel_proj", mx.ones((4, 8), mx.bfloat16))
             patch.setattr(layer, "_prepare_heads", base_heads)
             patch.setattr(layer, "sink_proj", lambda x: mx.full((*x.shape[:2], layer.n_heads), -mx.inf, x.dtype))
             out = run(layer, *case.inputs(size = 4, tokens = 1, padding = None), expect_fused = 1, expect_delegated = 0, expect_guards = 1)
@@ -3380,7 +3383,9 @@ def test_banded_mask_t1_fuses_sink_and_respects_fallbacks(banded_case, monkeypat
         run(layer, *case.inputs(size = 20, tokens = 2), expect_fused = 0, expect_delegated = 1, expect_guards = 0)
         x_pack, _ = case.inputs(size = 1, tokens = 1, batch = 1, padding = None)
         expected_pack = case.stock(layer, x_pack, (QuantizedKVCache(group_size = 32, bits = 8), None))
-        fused_calls.clear(); case.delegates.clear(); case.guards.clear()
+        fused_calls.clear()
+        case.delegates.clear()
+        case.guards.clear()
         actual_pack = layer(x_pack, cache = (QuantizedKVCache(group_size = 32, bits = 8), None))
         assert (len(fused_calls), len(case.delegates), len(case.guards)) == (0, 0, 0)
         assert mx.array_equal(actual_pack.view(mx.uint8), expected_pack.view(mx.uint8)).item()
@@ -3447,6 +3452,27 @@ def test_banded_mask_t1_fuses_sink_and_respects_fallbacks(banded_case, monkeypat
             patch.setenv("UNSLOTH_MLX_PROVEN_BANDED_MASK", "0")
             run(layer, *case.inputs(size = 20, tokens = 1), expect_fused = 0, expect_delegated = 0, expect_guards = 1)
     run(layer, *case.inputs(size = 20, tokens = 1), expect_fused = 0, expect_delegated = 0, expect_guards = 1)
+
+
+@pytest.mark.parametrize("failure", ["mismatch", "build", "disabled"])
+def test_banded_mask_t1_uses_stock_after_failed_probe(banded_case, monkeypatch, failure):
+    case = banded_case
+    case.install()
+    calls = []
+
+    def broken(rel, proj, sink, offset, size, sliding, extent, pad):
+        calls.append(size)
+        if failure == "build":
+            raise RuntimeError("[metal::Device] Unable to build metal library")
+        return mx.zeros((*sink.shape[:3], size + 1), dtype = rel.dtype)
+
+    monkeypatch.setattr(case.attention, "banded_mask_with_sink", broken)
+    if failure == "disabled":
+        monkeypatch.setenv("UNSLOTH_MLX_BANDED_MASK_T1", "0")
+    with case.inference.proven_banded_attention(case.layer):
+        for size in (20, 21):
+            case.exercise(True, size = size, tokens = 1)
+    assert calls == ([] if failure == "disabled" else [20])
 
 
 def test_banded_mask_t1_trace_probe_primes_per_thread():

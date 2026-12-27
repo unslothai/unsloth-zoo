@@ -4294,7 +4294,6 @@ def _banded_mask_t1_kernel():
 
 
 def banded_mask_with_sink(rel, proj, sinks, offset, size, sliding, extent, left_padding):
-    """Single-query (LQ=1) banded relative-bias mask with trailing sink column, bitwise matching mlx-vlm's _mask_v2_kernel."""
     B, _, H, d_rel = rel.shape
     tg, h_tile = _BANDED_MASK_T1_TG, _BANDED_MASK_T1_H_TILE
     geo = mx.array([size, offset], mx.int32)
