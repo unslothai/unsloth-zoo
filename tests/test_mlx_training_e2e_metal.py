@@ -4515,6 +4515,10 @@ def test_fastvlm_embeds_whole_rows_with_their_own_pictures(monkeypatch):
     own = [[5, 6, 7, 0], [8, -1, -1, 9], [10, -2, -2, 11]]
     assert embed(-1, -2) == own
     assert embed(-9, -1, -2) == own
+    model.config.tokenizer_padding_side = "left"
+    batch = {"input_ids": ids, "attention_mask": mx.ones_like(ids), "pixel_values": mx.zeros((2, 3, 64, 128))}
+    kept = mlx_utils._one_column_per_id(model, batch, mx.array(embed(-1, -2))[..., None])[..., 0].tolist()
+    assert kept == [[5, 6, 7], [8, -1, 9], [10, -2, 11]]
     ids = mx.array([[5, -200, 6, 7, -200, 8]])
     assert embed(-1, -2) == [[5, -1, -1, 6, 7, -2, -2, 8]]
 

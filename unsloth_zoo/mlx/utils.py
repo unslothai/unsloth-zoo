@@ -3141,7 +3141,10 @@ def _one_column_per_id(model, batch_dict, states):
     widths = mx.where(ids == _config_get(config, "image_token_index"), patches, 1)
     if batch_dict.get("attention_mask") is not None:
         widths = widths * batch_dict["attention_mask"].astype(widths.dtype)
-    columns = mx.clip(mx.cumsum(widths, axis=1) - 1, 0, states.shape[1] - 1)
+    columns = mx.cumsum(widths, axis=1) - 1
+    if _config_get(config, "tokenizer_padding_side") == "left":
+        columns = columns + states.shape[1] - widths.sum(axis=1, keepdims=True)
+    columns = mx.clip(columns, 0, states.shape[1] - 1)
     return mx.take_along_axis(states, columns[..., None], axis=1)
 
 
