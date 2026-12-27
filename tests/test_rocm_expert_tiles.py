@@ -41,7 +41,8 @@ def test_measured_cards_have_tiles(card, arch):
         for rows in ROWS:
             assert ops._grouped_tile(GPU, T.MXFP4, rows, trans_b) is not None
             assert ops._grouped_tile(GPU, T.Q4_K, rows, trans_b) is not None
-            assert rows < 24 or MX._rocm_config(GPU, "mxfp4", rows * 8, 8, trans_b)[0] is not None
+            assert trans_b == FORWARD or MX._rocm_config(GPU, "mxfp4", rows * 8, 8, trans_b)[0] is not None
+    assert MX._rocm_config(GPU, "mxfp4", 48 * 8, 8, FORWARD)[0] is not None
 
 
 @pytest.mark.parametrize("arch,rocm", [("gfx1200", True), ("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
