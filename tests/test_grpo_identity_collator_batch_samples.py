@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Identity-collator batches are lists: .get raised AttributeError on TRL 0.22.2 and 1.13.0
-(unsloth-zoo 1217); .get plus .ndim declines non-tensor labels, which 'in' cannot tell; CPU only."""
 
 import inspect
 
@@ -27,7 +11,6 @@ def _loss_utils():
 
 
 def _fake_trainer(model, accepts = True, compute_loss_func = None, shifts = True):
-    """The minimum of a Trainer that _unsloth_get_batch_samples reads."""
     from transformers.training_args import ParallelMode
 
     class Args:
@@ -73,7 +56,6 @@ def _causal_model():
 
 
 def _grpo_rows(n_prompts = 4):
-    """Rows as a GRPO dataset holds them: prompt text, no tensors, no labels."""
     return [
         {"prompt": f"What is {i} + {i}? Answer with the number only.", "answer": str(2 * i)}
         for i in range(n_prompts)
@@ -88,12 +70,7 @@ def _call(trainer, batches):
     return fn(trainer, iter(batches), len(batches))
 
 
-# ---------------------------------------------------------------------------
-# The regression: a batch that is a list, not a mapping.
-# ---------------------------------------------------------------------------
-
 def test_grpo_identity_collator_batch_is_a_list_of_dicts():
-    """Pins that GRPOTrainer's data_collator=identity hands the sampler's list of dicts through untouched, the same on TRL 0.22.x and 1.x."""
     trl = pytest.importorskip("trl")
     torch = pytest.importorskip("torch")
     from trl.trainer.grpo_trainer import GRPOTrainer, identity
@@ -112,7 +89,6 @@ def test_grpo_identity_collator_batch_is_a_list_of_dicts():
 
 
 def test_a_list_batch_is_not_countable_and_does_not_raise():
-    """Regression: list batch raised AttributeError on every GRPO step since unsloth-zoo 1217."""
     pytest.importorskip("torch")
     batches = [_grpo_rows(), _grpo_rows()]
     samples, count = _call(_fake_trainer(_causal_model()), batches)
@@ -121,8 +97,6 @@ def test_a_list_batch_is_not_countable_and_does_not_raise():
 
 
 def test_a_list_batch_is_not_countable_on_the_widened_route_either():
-    """unsloth-zoo 1217 widened which trainers may use compute_loss_func without **kwargs; that route reads
-    batch_samples[0] the same way, so it crashed on lists too."""
     pytest.importorskip("torch")
     trainer = _fake_trainer(
         _causal_model(), accepts = False, compute_loss_func = lambda *a, **k: None,
@@ -132,23 +106,18 @@ def test_a_list_batch_is_not_countable_on_the_widened_route_either():
 
 
 @pytest.mark.parametrize("batch", [
-    [],                                   # empty rows, still a list
-    [{"prompt": "hi"}],                   # rows with no labels at all
-    [{"labels": [0, 1, 2]}],              # a row that does carry the key
+    [],
+    [{"prompt": "hi"}],
+    [{"labels": [0, 1, 2]}],
 ])
 def test_no_list_batch_shape_reaches_the_counting_body(batch):
-    """The guard must hold for every list batch, even rows carrying labels: x['labels'] in the loop would fail on a list just as .get does."""
     pytest.importorskip("torch")
     _, count = _call(_fake_trainer(_causal_model()), [batch])
     assert count is None
 
 
-# ---------------------------------------------------------------------------
-# Negative controls: the mapping case must still take #1217's path.
-# ---------------------------------------------------------------------------
-
 def test_a_mapping_batch_still_counts_exactly_what_it_counted_before():
-    """Control: a mapping of tensors must still be counted to the same number: 2 rows x 5 shifted targets minus 3 masked."""
+    """7 is 2 rows x 5 shifted targets minus 3 masked."""
     torch = pytest.importorskip("torch")
     ids = torch.randint(0, 11, (2, 6), generator = torch.Generator().manual_seed(7))
     labels = ids.clone()
@@ -158,14 +127,13 @@ def test_a_mapping_batch_still_counts_exactly_what_it_counted_before():
 
 
 def test_a_mapping_with_non_tensor_labels_declines_instead_of_raising():
-    """Non-tensor labels must be declined: 'in' would enter a try that re-raises RuntimeError."""
+    """'in' on non-tensor labels would enter a try that re-raises RuntimeError."""
     pytest.importorskip("torch")
     _, count = _call(_fake_trainer(_causal_model()), [{"labels": [[1, 2, 3]]}])
     assert count is None, "labels with no .ndim must be declined, not counted"
 
 
 def test_a_mapping_that_is_not_a_dict_subclass_still_counts():
-    """Accept any Mapping, not just dict: BatchEncoding is a UserDict and must be counted."""
     torch = pytest.importorskip("torch")
     from transformers.tokenization_utils_base import BatchEncoding
 

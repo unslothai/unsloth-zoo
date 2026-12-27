@@ -1,20 +1,8 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Ungated MoE experts (NemotronH experts.up_proj of I rows, no gate_proj) merge their up LoRA."""
+import pytest
 import torch
 
 from unsloth_zoo import saving_utils as SU
@@ -116,3 +104,45 @@ def test_up_only_expert_lora_lands_on_up_proj_not_down_proj(tmp_path):
     for got_up, exp_up, got_down, orig_down in _merge_shard(tmp_path, "up_proj"):
         torch.testing.assert_close(got_up, exp_up, atol=1e-4, rtol=1e-4)
         assert torch.equal(got_down, orig_down)
+
+
+@pytest.mark.parametrize("legacy", (False, True), ids = ("mlp.experts", "block_sparse_moe"))
+@pytest.mark.parametrize("gated", (True, False), ids = ("gated", "ungated"))
+@pytest.mark.parametrize("wrapped", (("up",), ("down",), ("up", "down")), ids = "+".join)
+def test_expert_lora_lands_on_the_parameter_it_wraps(tmp_path, legacy, gated, wrapped):
+    from collections import defaultdict
+    from safetensors.torch import load_file, save_file
+
+    torch.manual_seed(4)
+    E, r, I, H, alpha = 4, 2, 12, 16, 2.0
+    disk = "model.layers.0.block_sparse_moe.experts" if legacy else "model.layers.0.mlp.experts"
+    names = {"gate": "w1", "up": "w3", "down": "w2"} if legacy else {x: f"{x}_proj" for x in ("gate", "up", "down")}
+    roles = ("gate", "up", "down") if gated else ("up", "down")
+    base = {(e, role): torch.randn(*((H, I) if role == "down" else (I, H))) for e in range(E) for role in roles}
+    shard = tmp_path / "model.safetensors"
+    save_file({f"{disk}.{e}.{names[role]}.weight": W for (e, role), W in base.items()}, str(shard),
+              metadata = {"format": "pt"})
+    expected = {k: W.clone() for k, W in base.items()}
+    lora = defaultdict(lambda: LoraStats(None, None, None, 0))
+    for depth, part in enumerate(reversed(wrapped)):
+        rows, cols = (H, I) if part == "down" else (2 * I if gated else I, H)
+        A, B = torch.randn(E * r, cols), torch.randn(rows, E * r)
+        name = "down_proj" if part == "down" else "gate_up_proj" if gated else "up_proj"
+        lora["model.layers.0.mlp.experts" + ".base_layer" * depth] = LoraStats(None, A, B, alpha, parameter_name = name)
+        for e in range(E):
+            delta = alpha * (_peft_expert_lora_b(B, e, E) @ A[e * r:(e + 1) * r])
+            if part == "down":
+                expected[e, "down"] += delta
+            else:
+                expected[e, "up"] += delta[-I:]
+                if gated:
+                    expected[e, "gate"] += delta[:I]
+    _reset()
+    SU._merge_and_overwrite_lora(
+        save_directory = str(tmp_path), filename = "model.safetensors", lora_weights = lora,
+        output_dtype = torch.float32, model_class_name = "Qwen3MoeForCausalLM",
+    )
+    assert SU._MOE_MERGE_STATE["fallback"] == 0
+    merged = load_file(str(shard))
+    for (e, role), W in expected.items():
+        torch.testing.assert_close(merged[f"{disk}.{e}.{names[role]}.weight"], W, atol = 1e-4, rtol = 1e-4)

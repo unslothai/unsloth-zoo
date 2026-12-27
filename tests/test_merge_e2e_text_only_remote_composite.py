@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """merged_16bit of a text_only repo-code composite must save the composite config plus its code (#969)."""
 
@@ -20,12 +7,15 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import warnings
 
 import pytest
 import torch
 
 import _merge_e2e_helpers as H
+
+pytestmark = pytest.mark.usefixtures("own_remote_code_cache")
 
 _CONFIGURATION = '''
 from transformers import PretrainedConfig, LlamaConfig
@@ -114,7 +104,6 @@ def _text_only_peft(base, state, trusted):
 def test_remote_composite_export_is_the_composite_with_its_code(tmp_path):
     import transformers as T
     H.set_offline_cpu_env()
-    os.environ["HF_MODULES_CACHE"] = os.path.join(str(tmp_path), "modules")
     base, state = _write_base(tmp_path)
     out = os.path.join(str(tmp_path), "merged")
     pm = _text_only_peft(base, state, trusted = True)
@@ -149,7 +138,6 @@ def test_checkpoint_model_type_survives_a_different_config_class_type(tmp_path):
     # config.json says deepseek_vl_v2, not the DeepseekOCR model_type; vLLM reads only that (issue 3911).
     import transformers as T
     H.set_offline_cpu_env()
-    os.environ["HF_MODULES_CACHE"] = os.path.join(str(tmp_path), "modules")
     base, state = _write_base(tmp_path, model_type = "tiny_vl_zoo")
     out = os.path.join(str(tmp_path), "merged")
     H.run_merge(_text_only_peft(base, state, trusted = True), base, out, save_dtype = torch.float32)
@@ -161,7 +149,6 @@ def test_checkpoint_model_type_survives_a_different_config_class_type(tmp_path):
 
 def test_untrusted_load_keeps_the_warned_fallback(tmp_path):
     H.set_offline_cpu_env()
-    os.environ["HF_MODULES_CACHE"] = os.path.join(str(tmp_path), "modules")
     base, state = _write_base(tmp_path)
     out = os.path.join(str(tmp_path), "merged")
     pm = _text_only_peft(base, state, trusted = False)
@@ -191,23 +178,23 @@ def test_trust_marker_found_through_peft_layers():
     assert not SU._loaded_with_trust_remote_code(NS(_unsloth_trust_remote_code = "yes"))
 
 
-def test_trust_is_not_carried_to_a_different_repo(tmp_path):
+def test_trust_is_not_carried_to_a_different_repo(tmp_path, own_remote_code_cache):
     from unsloth_zoo import saving_utils as S
     H.set_offline_cpu_env()
-    os.environ["HF_MODULES_CACHE"] = os.path.join(str(tmp_path), "modules")
     base, state = _write_base(tmp_path)
     pm = _text_only_peft(base, state, trusted = True)
     assert type(S._read_export_base_config(base, None, pm, source_is_loaded_repo = True)).__name__.startswith("TinyOmni")
+    copied = os.path.join(own_remote_code_cache, "transformers_modules", "base")
+    assert os.path.isdir(copied)
+    shutil.rmtree(copied)
     with pytest.raises(Exception):
         S._read_export_base_config(base, None, pm, source_is_loaded_repo = False)
-    assert not os.path.isdir(os.path.join(str(tmp_path), "modules", "transformers_modules", "base"))
+    assert not os.path.isdir(copied)
 
 
 def test_trust_is_not_carried_to_a_substituted_source(tmp_path, monkeypatch):
-    import shutil
     from unsloth_zoo import saving_utils as S
     H.set_offline_cpu_env()
-    os.environ["HF_MODULES_CACHE"] = os.path.join(str(tmp_path), "modules")
     base, state = _write_base(tmp_path)
     other = os.path.join(str(tmp_path), "substituted")
     shutil.copytree(base, other)
@@ -224,7 +211,6 @@ def test_trust_is_not_carried_to_a_substituted_source(tmp_path, monkeypatch):
 
 def test_a_relative_load_path_is_the_same_trusted_source(tmp_path, monkeypatch):
     H.set_offline_cpu_env()
-    os.environ["HF_MODULES_CACHE"] = os.path.join(str(tmp_path), "modules")
     base, state = _write_base(tmp_path)
     monkeypatch.chdir(os.path.dirname(base))
     pm = _text_only_peft(base, state, trusted = True)
@@ -294,7 +280,6 @@ def test_hub_code_without_a_commit_is_never_copied(monkeypatch, tmp_path):
 
 
 def test_code_of_a_substituted_source_is_never_copied(tmp_path):
-    import shutil
     from unsloth_zoo import saving_utils as S
     base, state = _write_base(tmp_path)
     other = os.path.join(str(tmp_path), "substituted")

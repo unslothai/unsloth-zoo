@@ -1,5 +1,5 @@
-"""A dict image row with bytes path must hit the same network-share guard as str; PIL's Image.open
-accepts bytes, so a UNC bytes path would open an SMB connection (NTLM leak) on Windows."""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""PIL opens bytes paths too, so a UNC one would leak NTLM."""
 import os
 
 import pytest

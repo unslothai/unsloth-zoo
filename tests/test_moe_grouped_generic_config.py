@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """generic_gemm_config / generic_wgrad_config tiles: every table config vs fp64, GROUP_M / EVEN_K bitwise."""
 import os
@@ -185,7 +172,7 @@ def test_generic_configs_end_to_end(rows, rank, dtype):
 
 def test_config_helpers(monkeypatch):
     for fam, cap, smem in (("sm80", (8, 0), 166912), ("sm89", (8, 9), 101376), ("sm120", (12, 0), 101376),
-                           ("sm89", (8, 6), 101376), ("sm80", (9, 0), 232448), ("sm89", (8, 7), 49152)):
+                           ("sm86", (8, 6), 101376), ("sm80", (9, 0), 232448), ("sm89", (8, 7), 49152)):
         monkeypatch.setitem(mg._SM, DEV.index, cap)
         monkeypatch.setitem(mg._SMEM, DEV.index, smem)
         assert mg._generic_family(DEV) == fam

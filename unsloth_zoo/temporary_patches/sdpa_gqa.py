@@ -1,22 +1,9 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Pre torch 2.14 mem-efficient rejects enable_gqa and flash rejects fp32, so GQA SDPA falls to math; repeat k/v instead,
-# unless SDPA would run the enable_gqa call on cuDNN, which takes GQA natively.
+# Before torch 2.14 GQA SDPA may fall to math, so repeat k/v unless cuDNN would take the GQA call.
 
+import functools
 import torch
 
 __all__ = []
@@ -119,3 +106,83 @@ def make_gqa_sdpa(scaled_dot_product_attention = None):
             enable_gqa = groups != 1,
         )
     return gqa_sdpa
+
+
+def _packed_lengths(packed_seq_lengths):
+    # Kept on the tensor: one host sync per batch, not per layer.
+    cached = getattr(packed_seq_lengths, "_unsloth_lengths_tuple", None)
+    if cached is None:
+        cached = packed_seq_lengths.reshape(-1).tolist() if torch.is_tensor(packed_seq_lengths) else packed_seq_lengths
+        cached = tuple(int(x) for x in cached)
+        try:
+            packed_seq_lengths._unsloth_lengths_tuple = cached
+        except Exception:
+            pass
+    return tuple(x for x in cached if x > 0)
+
+
+@functools.lru_cache(maxsize = 4)
+@torch.inference_mode(False)  # kept for training steps, whose backward saves the indices
+def _packed_groups(lengths, device):
+    """The causal mask keeps the right padding out."""
+    starts, total = [], 0
+    for length in lengths:
+        starts.append(total)
+        total += length
+    groups, back, offset, i = [], torch.empty(total, dtype = torch.long), 0, 0
+    order = sorted(range(len(lengths)), key = lambda d: -lengths[d])
+    while i < len(order):
+        longest, j = lengths[order[i]], i + 1
+        while j < len(order) and 3 * lengths[order[j]] >= 2 * longest: j += 1
+        begin = torch.tensor([starts[d] for d in order[i:j]])[:, None]
+        size = torch.tensor([lengths[d] for d in order[i:j]])[:, None]
+        step = torch.arange(longest)[None]
+        cells = begin + step.expand(j - i, -1)
+        inside = step < size
+        back[cells[inside]] = offset + inside.reshape(-1).nonzero()[:, 0]
+        groups.append((j - i, longest, torch.where(inside, cells, begin).reshape(-1).to(device)))
+        offset += (j - i) * longest
+        i = j
+    return groups, back.to(device)
+
+
+def has_packed_documents(packed_seq_lengths, rows):
+    # Unpacked batches carry one length per row.
+    if packed_seq_lengths is None: return False
+    return (packed_seq_lengths.numel() if isinstance(packed_seq_lengths, torch.Tensor) else len(packed_seq_lengths)) > rows
+
+
+def make_packed_sdpa(sdpa, window_mask, padding_mask):
+    """flash_attention_2 builds no mask, so lengths separate the documents."""
+
+    from .gemma4_banded_attention import _mask_is_block_causal
+
+    @torch.compiler.disable(recursive = True)
+    def packed_sdpa(query, key, value, mask, packed_seq_lengths, sliding_window, dropout_p, scale, groups):
+        lengths, total = _packed_lengths(packed_seq_lengths), query.shape[2]
+        if mask is not None and mask.shape == (1, total) and key.shape[2] == total and bool(mask[0, :sum(lengths)].all()):
+            mask = None  # a 2D mask that hides only the padded tail
+        if mask is not None and not (key.shape[2] == total and _mask_is_block_causal(mask, lengths, sliding_window)):
+            if mask.dim() == 2: mask = padding_mask(mask, query, key, sliding_window)
+            if mask.dtype != torch.bool: mask = mask.to(query.dtype)
+            return sdpa(query, key, value, mask, dropout_p, False, scale, groups)
+        if query.shape[0] != 1 or key.shape[2] != total or sum(lengths) > total:
+            raise ValueError(
+                f"Unsloth: packed_seq_lengths {sum(lengths)} tokens do not fit a row of shape {tuple(query.shape)}."
+            )
+        # A collator may pad the row: its tail is one more document.
+        if sum(lengths) < total: lengths = lengths + (total - sum(lengths),)
+        batches, back = _packed_groups(lengths, query.device)
+        outputs = []
+        for documents, longest, cells in batches:
+            q, k, v = (
+                x[0].index_select(1, cells).unflatten(1, (documents, longest)).transpose(0, 1)
+                for x in (query, key, value)
+            )
+            window = None
+            if sliding_window is not None and longest > sliding_window:
+                window = window_mask(longest, longest, sliding_window, query.device)
+            out = sdpa(q, k, v, window, dropout_p, window is None and longest > 1, scale, groups)
+            outputs.append(out.transpose(0, 1).flatten(1, 2))
+        return torch.cat(outputs, dim = 1).index_select(1, back)[None]
+    return packed_sdpa
