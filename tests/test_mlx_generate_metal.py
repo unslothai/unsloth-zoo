@@ -595,7 +595,6 @@ def test_batched_generation_rows_hear_their_prompt_chunks_and_decode_unchanged()
 @metal_only
 @pytest.mark.parametrize("step", [2048, 8])
 def test_a_resumed_speculative_row_reads_its_own_per_layer_inputs(step):
-    """Gemma 4 E2B and E4B add an embedding of the token itself at every layer."""
     from mlx_vlm.models.cache import make_prompt_cache
     from mlx_vlm.models.gemma4 import config, gemma4
     from tokenizers import Tokenizer, models
