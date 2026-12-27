@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU torch.multinomial with one draw: same samples and RNG state as torch, no serial exponential_ fill."""
 
 import pytest
 import torch
@@ -33,10 +18,10 @@ def _probs(shape, trial):
     if trial == 1:
         p[..., ::3] = 0
     if trial == 2:
-        p = p * 7.5  # unnormalised weights
+        p = p * 7.5
     if trial == 3:
         p = torch.zeros(shape)
-        p[..., 5] = 1.0  # one-hot
+        p[..., 5] = 1.0
     return p.contiguous()
 
 
@@ -168,7 +153,7 @@ def test_cpu_model_attach_installs_once_and_generate_samples_match(monkeypatch):
         installed = torch.multinomial
         assert getattr(installed, "_unsloth_cpu_fast_multinomial", False)
         FastCPUModel._attach(model)
-        assert torch.multinomial is installed  # never wrapped twice
+        assert torch.multinomial is installed
         ids = torch.randint(3, 8192, (3, 6))
 
         def run():
@@ -215,13 +200,7 @@ print("GRAPHS", len(graphs))
 
 
 def test_compiled_dynamic_sampling_adds_no_shape_guard():
-    """Under torch.compile the wrapper is torch's call: no guard on the fast path's size threshold, so a marked
-    dynamic range across it compiles once and lengths on both sides of it reuse one graph.
-
-    Runs in a fresh interpreter. Dynamo builds its table of torch functions once per process, the first time it
-    compiles; a test elsewhere that compiles while torch.multinomial is swapped (the wrapper installed by
-    FastCPUModel, then restored) leaves that table pointing at the swap, and this compile then fails with
-    "Attempted to call function marked as skipped" for reasons that have nothing to do with the wrapper."""
+    """Fresh interpreter: Dynamo builds its torch function table once, possibly with a swapped multinomial."""
     import subprocess
     import sys
 

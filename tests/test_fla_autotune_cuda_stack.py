@@ -1,24 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The vendored fla autotuner gives back the CUDA per-thread stack a spilling candidate grew (fla PR #1868).
-
-The driver sizes the stack of every resident thread for the largest frame it has launched and keeps it, so one
-spilling autotune candidate held that memory for the rest of the process. Each case runs in a fresh process (a
-fresh CUDA context) with its own Triton cache, so the candidates are compiled and benchmarked."""
+"""fla PR #1868: a spilling candidate grows the CUDA per-thread stack, which the driver keeps."""
 
 import json
 import os
@@ -118,7 +101,7 @@ def _run(tmp_path, autotuner = "fla", **env):
 @pytest.mark.parametrize("autotuner", ["fla", "plain"])
 def test_spilling_candidate_gives_the_stack_back(tmp_path, autotuner):
     result = _run(tmp_path, autotuner, UNSLOTH_FLA_RESTORE_CUDA_STACK = "1")
-    assert result["spills"] > 0, result  # the candidate really spills
+    assert result["spills"] > 0, result
     if result["best"] != 1024:
         pytest.skip(f"the spilling config won the benchmark here, so its launch needs the stack: {result}")
     assert result["restores"] >= 1, result
@@ -134,7 +117,7 @@ def test_kill_switch_keeps_the_grown_stack(tmp_path):
 
 
 def test_plain_autotune_kernels_get_the_restoring_bench():
-    """Plain triton.autotune kernels get the restoring do_bench; fla_cache_autotune ones restore in _bench."""
+    """fla_cache_autotune kernels restore the stack in _bench, not in do_bench."""
     code = textwrap.dedent(
         """
         import pathlib, sys, types

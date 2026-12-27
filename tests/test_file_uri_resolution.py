@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Tests resolve_file_uri_to_path and file:// handling in media readers: naive path[7:] stripping broke file://localhost/... URIs and never decoded percent-escapes."""
 import pytest
 

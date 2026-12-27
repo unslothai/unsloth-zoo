@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Standalone TrainableTokensConfig: the merged vocab export must keep the trained rows, not the untrained base_layer."""
 
 import os
 import sys
@@ -57,7 +42,7 @@ def test_standalone_trainable_tokens_merge_writes_the_trained_rows(tmp_path, tar
             if delta is not None and "default" in delta:
                 delta["default"].fill_(0.5)
     if not active:
-        # Disabled adapters are not merged, so the untrained table is expected.
+        # Disabled adapters are not merged.
         model.base_model.disable_adapter_layers()
     out = str(tmp_path / "merged")
     run_merge(model, base_dir, out, save_dtype = torch.float32)

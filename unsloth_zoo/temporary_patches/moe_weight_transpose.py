@@ -1,26 +1,10 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Tiled Triton transpose for input-major MoE expert banks ([E, K, N]) on the unsloth_triton backend.
-
-ATen's strided transpose(-2, -1).contiguous() reaches ~27 GB/s on gfx1151, about half the MoE block's fwd + bwd.
-Bit identical to it. Default on ROCm only; UNSLOTH_MOE_TRITON_TRANSPOSE=1 / 0 forces it on / off.
-"""
+"""Tiled transposes for ROCm expert banks and CUDA rank-major expert LoRA B."""
 
 __all__ = [
     "transpose_expert_bank",
+    "transpose_lora_b",
     "MOE_WEIGHT_TRANSPOSE_STATS",
 ]
 
@@ -52,6 +36,7 @@ if triton is not None:
         src, dst, R, C, stride_se, stride_sr,
         BLOCK_R: tl.constexpr,  # tile rows (source dim -2)
         BLOCK_C: tl.constexpr,  # tile columns (source dim -1)
+        INTERLEAVED: tl.constexpr = False,  # batch on the middle axis for rank-major LoRA
     ):
         # int64 offsets: a bank can pass 2**31 elements.
         pid_r = tl.program_id(0)
@@ -61,7 +46,10 @@ if triton is not None:
         offs_c = (pid_c * BLOCK_C + tl.arange(0, BLOCK_C)).to(tl.int64)
         mask = (offs_r[:, None] < R) & (offs_c[None, :] < C)
         tile = tl.load(src + e * stride_se + offs_r[:, None] * stride_sr + offs_c[None, :], mask = mask)
-        dst_ptrs = dst + e * R * C + offs_c[:, None] * R + offs_r[None, :]
+        if INTERLEAVED:
+            dst_ptrs = dst + (offs_c[:, None] * tl.num_programs(2) + e) * R + offs_r[None, :]
+        else:
+            dst_ptrs = dst + e * R * C + offs_c[:, None] * R + offs_r[None, :]
         tl.store(dst_ptrs, tl.trans(tile), mask = (offs_c[:, None] < C) & (offs_r[None, :] < R))
 
 
@@ -167,3 +155,48 @@ def transpose_expert_bank(w):
         return view.contiguous()
     MOE_WEIGHT_TRANSPOSE_STATS["triton"] += 1
     return out
+
+
+_LORA_B_FAILED = set()
+_LORA_B_ROCM = ("gfx1151", "gfx1200", "gfx1201")  # measured: Radeon 8060S; RX 9060 XT; Radeon AI PRO R9700 and RX 9070 series
+
+
+def _rocm_declines(device, experts):
+    """With 32 experts (gpt-oss) the kernel was not always faster on Radeon."""
+    if not is_rocm_torch(torch) or _env_choice():
+        return False
+    if experts < 64:
+        return True
+    arch = str(getattr(torch.cuda.get_device_properties(device), "gcnArchName", "") or "")
+    return arch.split(":")[0].strip().lower() not in _LORA_B_ROCM
+
+
+def _lora_b_decline(w, rows, rank, cols):
+    return (
+        triton is None or w.device.type != "cuda" or _rocm_declines(w.device, min(rows, cols))  # the gradient swaps them
+        or type(w) not in (torch.Tensor, torch.nn.Parameter) or is_cpp_fake_tensor(w)
+        or w.dtype not in _DTYPES or not w.is_contiguous() or w.is_neg() or w.is_conj()
+        or min(rows, cols) < 32 or not 1 < rank <= _MAX_EXPERTS or w.numel() != rows * rank * cols
+        or w.device in _LORA_B_FAILED or _traced() or _env_choice() is False
+    )
+
+
+def transpose_lora_b(w, rows, rank, cols):
+    """(rows, rank, cols) to (cols, rank, rows) for PEFT expert B. Return None to use index_select."""
+    if _lora_b_decline(w, rows, rank, cols):
+        return None
+    try:
+        out = torch.empty((cols, rank, rows), dtype = w.dtype, device = w.device)
+        grid = (triton.cdiv(rows, _BLOCK), triton.cdiv(cols, _BLOCK), rank)
+        with torch.cuda.device(w.device):
+            _transpose_last2_kernel[grid](
+                w, out, rows, cols, cols, rank * cols, BLOCK_R = _BLOCK, BLOCK_C = _BLOCK,
+                INTERLEAVED = True, num_warps = _NUM_WARPS, enable_fp_fusion = True,
+            )
+        return out
+    except Exception as exc:
+        if _reraise(exc):
+            raise
+        _LORA_B_FAILED.add(w.device)
+        print(f"Unsloth: Triton expert LoRA transpose failed ({type(exc).__name__}: {exc}); using index_select.")
+        return None

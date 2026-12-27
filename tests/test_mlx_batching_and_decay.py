@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
 import collections
@@ -184,8 +185,6 @@ def test_ordered_text_torch_randperm_can_materialize_multiple_epochs():
 
 
 def test_ordered_text_fractional_num_epochs_builds_the_partial_pass():
-    # Fractional num_epochs must not be truncated by int(): 0 < epochs < 1 built an empty plan blamed on the dataset;
-    # 1.5 built one pass only; 5 rows at batch 1 give 3 batches at 0.5 and 8 at 1.5.
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import create_ordered_batches
 
@@ -206,8 +205,7 @@ def test_ordered_text_fractional_num_epochs_builds_the_partial_pass():
 
 
 def test_ordered_text_fractional_epochs_match_transformers_step_budget():
-    # Matches transformers.Trainer, which quantizes fractional num_train_epochs to whole accumulation windows and
-    # re-iterates the dataloader: 0.5 epochs of 5 rows (batch 2, accum 2) is 4 rows.
+    # transformers.Trainer quantizes fractional epochs to whole accumulation windows.
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import create_ordered_batches
 
@@ -378,7 +376,7 @@ class _CountingProcessor(_ContentProcessor):
 
 
 def _digest_vlm_batches(batches):
-    """Complete-pytree digest: sorted keys, per-array dtype, shape and values, constants verbatim; matches the frozen goldens serialization."""
+    """The serialization must match the frozen goldens."""
     out = []
     for batch in batches:
         entry = []
@@ -401,8 +399,6 @@ def _digest_vlm_batches(batches):
 
 
 class _MultiModalityStyleProcessor(_ContentProcessor):
-    """Representative of prepare-time sequence expansion: placeholder ids are repeated by _expand_image_token_sequences
-    for multi_modality types, changing text width."""
 
     def __call__(self, text, **kwargs):
         rows = [[int(t), 250, 2] for t in text]
@@ -420,8 +416,7 @@ class _FakeWorld:
 
 
 def test_finite_vlm_plan_reproduces_merged_main_goldens():
-    """Independent oracle: digests frozen from the pre-plan eager builder, re-frozen after the finalizer stopped
-    emitting the raw-input-ids carrier; both still come from the eager builder"""
+    """The goldens are frozen from the eager builder, as an independent oracle."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
@@ -449,7 +444,6 @@ def test_finite_vlm_plan_reproduces_merged_main_goldens():
 
 
 def test_checker_reaches_collective_without_materialization_on_fake_rank(monkeypatch):
-    """A rank with bad>0 metadata must reach the all_sum collective with no processor call or materialization, so a failing rank cannot strand its peers."""
     _skip_if_mlx_core_was_replaced()
     import mlx.core as mx_core
     from unsloth_zoo.mlx.trainer import _check_vlm_all_masked
@@ -494,9 +488,6 @@ def test_checker_reaches_collective_without_materialization_on_fake_rank(monkeyp
 
 
 def test_vlm_family_invariant_against_live_mx_compile_traces():
-    """Checks family invariant vs live mx.compile traces, families computed before the compile walk: merge pairs share
-    one plannable family and trace; split pairs get two traces and two plannable families; guard pairs may share a
-    family only if unplannable; compile-rejected leaves are unplannable."""
     _skip_if_mlx_core_was_replaced()
     import collections
 
@@ -540,7 +531,7 @@ def test_vlm_family_invariant_against_live_mx_compile_traces():
         if kind == "merge":
             assert same_key and fam_left == fam_right and plannable(fam_left)
         elif kind == "split":
-            # Both must stay plannable while splitting: marking common constants unplannable would regress ordinary batches to eager.
+            # Marking common constants unplannable would regress ordinary batches to eager.
             assert not same_key and fam_left != fam_right
             assert plannable(fam_left) and plannable(fam_right)
         elif kind == "kind":
@@ -564,8 +555,7 @@ def test_vlm_family_invariant_against_live_mx_compile_traces():
 
 
 def test_per_row_audio_spans_stay_plannable():
-    """Audio spans are one array per row because clip counts differ and stacking raises; host arrays would mark the
-    family opaque, sending it to eager and failing strict runs."""
+    """Audio spans are one array per row: clip counts differ and stacking raises."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import (
         _to_mx_vlm_batch,
@@ -583,13 +573,12 @@ def test_per_row_audio_spans_stay_plannable():
             "input_ids": np.zeros((2, 8), dtype=np.int32),
             "audio_bounds": spans,
         })
-        # Values must be checked too: the generic conversion is also plannable, stacking equal rows and keeping only the first of ragged ones.
+        # Check values: generic conversion stacks equal rows and keeps only the first of ragged ones.
         assert [np.asarray(row).tolist() for row in batch["audio_bounds"]] == expected
         assert plannable(family(batch))
 
 
 def test_clips_of_different_lengths_keep_their_own_patch_positions():
-    """Gemma 4 returns ragged clips as lists; the vision tower reads positions per clip, so they must stay paired."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import _to_mx_vlm_batch
 
@@ -605,7 +594,6 @@ def test_clips_of_different_lengths_keep_their_own_patch_positions():
 
 
 class _VarWidthProcessor(_CountingProcessor):
-    """Batch width and structure follow content, so batches produce distinct families even after the text axis is symbolic; odd widths add a sidecar."""
 
     def __call__(self, text, **kwargs):
         self.calls += 1
@@ -622,8 +610,6 @@ class _VarWidthProcessor(_CountingProcessor):
 
 
 def test_vlm_plan_survey_is_lazy_idempotent_per_index_and_cache_free():
-    """ensure_descriptors() never runs at construction; it stores each index's own family, builds once per batch,
-    invalidates the plan cache instead of reusing it, and is idempotent with no further processor work."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import (
         _create_vlm_batch_plan,
@@ -668,14 +654,13 @@ def test_vlm_plan_survey_is_lazy_idempotent_per_index_and_cache_free():
 
 
 def test_vlm_plan_survey_does_not_consume_preprocessing_rng():
-    """The survey must not consume preprocessing RNG: the save/restore keeps augmenting draws identical, so enabling compile cannot shift the data stream."""
     _skip_if_mlx_core_was_replaced()
     import random as _random
 
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
     class _AugmentingProcessor(_VarWidthProcessor):
-        """Width depends only on the items, so shapes are call-order independent; pixel content is a random augmentation draw."""
+        """Shapes must not depend on call order; only pixel content is random."""
 
         def __call__(self, text, **kwargs):
             batch = super().__call__(text, **kwargs)
@@ -708,7 +693,6 @@ def test_vlm_plan_survey_does_not_consume_preprocessing_rng():
 
 
 def test_vlm_plan_survey_releases_each_batch_before_the_next_build(monkeypatch):
-    """Tensors are owned one batch at a time: the previous batch's mx.array leaves are collected before the next build, and none survive the survey."""
     _skip_if_mlx_core_was_replaced()
     import gc
     import weakref
@@ -742,7 +726,6 @@ def test_vlm_plan_survey_releases_each_batch_before_the_next_build(monkeypatch):
             "previous survey batch's tensors still alive at next build"
         )
         batch = inner_build(self, index)
-        # Nest one array so the tracker binds nested leaves, not just top level.
         batch["nested"] = [{"probe": mx.zeros((2, 2), dtype=mx.int32)}]
         tracked = 0
         for leaf in _array_leaves(batch):
@@ -759,7 +742,6 @@ def test_vlm_plan_survey_releases_each_batch_before_the_next_build(monkeypatch):
 
 
 def _open_fd_count():
-    """Count this process's open descriptors, or None where we cannot."""
     import os
 
     for probe in ("/proc/self/fd", "/dev/fd"):
@@ -792,7 +774,7 @@ def test_vlm_plan_padding_free_admits_sparse_shapes_and_keeps_fallbacks_padded(m
 
 
 def test_vlm_plan_does_not_pin_one_file_descriptor_per_row(tmp_path):
-    """File ownership: PIL.Image.open holds the file open until the raster loads, so the plan must not pin one descriptor per row past macOS's 256 soft limit."""
+    """PIL.Image.open holds files open, and macOS's soft descriptor limit is 256."""
     Image = pytest.importorskip("PIL.Image")
     import gc
 
@@ -806,7 +788,6 @@ def test_vlm_plan_does_not_pin_one_file_descriptor_per_row(tmp_path):
         paths.append(str(path))
 
     class _LazyImageRows:
-        """The textbook dataset idiom: open in __getitem__, decode later."""
 
         def __len__(self):
             return n_rows
@@ -843,7 +824,6 @@ def test_vlm_plan_does_not_pin_one_file_descriptor_per_row(tmp_path):
 
 
 def test_vlm_family_drift_check_fails_hard_with_location():
-    """The drift check accepts a faithful rebuild of its own index and hard-fails on added keys, dtype, shape, key-order or cross-index drift, naming the batch."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
@@ -862,7 +842,7 @@ def test_vlm_family_drift_check_fails_hard_with_location():
     retyped = {**batch, "input_ids": batch["input_ids"].astype(mx.int16)}
     with pytest.raises(RuntimeError, match=r"'input_ids'.*int16"):
         plan.check_family_drift(1, retyped)
-    # A width change alone is not drift since the text axis is symbolic; an inconsistent one, with one array narrowed and siblings unchanged, is.
+    # A consistent width change is not drift (symbolic text axis); narrowing one array is.
     narrowed = {**batch, "input_ids": batch["input_ids"][:, :-1]}
     with pytest.raises(RuntimeError, match=r"batch 1 drifted"):
         plan.check_family_drift(1, narrowed)
@@ -877,7 +857,6 @@ def test_vlm_family_drift_check_fails_hard_with_location():
         for key, value in batch.items()
     }
     assert plan.check_family_drift(1, uniformly_narrowed) is None
-    # Non-first leaves are checked too, so pinning to input_ids cannot pass.
     other_key = next(
         key for key, value in batch.items()
         if key != "input_ids" and isinstance(value, mx.array)
@@ -888,7 +867,6 @@ def test_vlm_family_drift_check_fails_hard_with_location():
     reordered = dict(reversed(list(batch.items())))
     with pytest.raises(RuntimeError, match="drifted"):
         plan.check_family_drift(1, reordered)
-    # Families genuinely differ, so the cross-index check cannot pass vacuously.
     assert plan.batch_family(0) != plan.batch_family(1)
     with pytest.raises(RuntimeError, match="batch 0 drifted"):
         plan.check_family_drift(0, batch)
@@ -922,7 +900,6 @@ def _vlm_planner_fixtures(processor=None, rows=6):
 
 
 def test_vlm_should_raise_decision_aborts_inside_the_coordinated_block():
-    """A compile decision that mandates abort must raise inside the coordinated block, not become a benign state that strands peers at a later raise."""
     _skip_if_mlx_core_was_replaced()
     from types import SimpleNamespace
 
@@ -944,8 +921,6 @@ def test_vlm_should_raise_decision_aborts_inside_the_coordinated_block():
 
 
 def test_vlm_shape_planning_follows_the_resolved_override_mode():
-    """The resolved mode decides: an arch override selecting strict under a best_effort base must abort on
-    shape-planning failure; the reverse must still degrade under a strict base."""
     _skip_if_mlx_core_was_replaced()
     from types import SimpleNamespace
 
@@ -962,7 +937,6 @@ def test_vlm_shape_planning_follows_the_resolved_override_mode():
         pytest.skip(f"{arch} is not training-compile qualified here")
 
     class _UnstableFamilyProcessor(_CountingProcessor):
-        """An opaque batch key makes the compile-key family unplannable."""
 
         def __call__(self, text, **kwargs):
             batch = dict(super().__call__(text, **kwargs))
@@ -1001,7 +975,6 @@ def test_vlm_shape_planning_follows_the_resolved_override_mode():
 
 
 class _TailUnplannableProcessor(_ContentProcessor):
-    """Makes exactly one surveyed batch unplannable, chosen by call order."""
 
     def __init__(self, poison_call):
         self.poison_call = poison_call
@@ -1011,19 +984,17 @@ class _TailUnplannableProcessor(_ContentProcessor):
         batch = dict(super().__call__(text, **kwargs))
         self.calls += 1
         if self.calls == self.poison_call:
-            batch[object()] = 1      # an unstable key: never plannable
+            batch[object()] = 1
         return batch
 
 
 def test_vlm_admission_covers_only_the_batches_the_loop_visits():
-    """Admission only checks visited batches: an unplannable family in the unreached tail (length not a multiple of
-    accumulation) must not force eager or abort strict."""
     _skip_if_mlx_core_was_replaced()
     from types import SimpleNamespace
 
     from unsloth_zoo.mlx.trainer import _plan_single_process_vlm_shapes
 
-    # 10 scheduled batches vs 2 steps x 4 accumulation = 8 visits: batches 8 and 9 are surveyed but never trained.
+    # Batches 8 and 9 are surveyed but never trained: 2 steps x 4 accumulation.
     args = SimpleNamespace(
         compile_max_variants=None, gradient_accumulation_steps=4,
     )
@@ -1047,7 +1018,6 @@ def test_vlm_admission_covers_only_the_batches_the_loop_visits():
 
 
 def test_vlm_automatic_planning_stays_exact_below_ceiling():
-    """Below the ceiling: canonical event widths, no budget compression."""
     _skip_if_mlx_core_was_replaced()
     from types import SimpleNamespace
 
@@ -1079,7 +1049,6 @@ def test_vlm_automatic_planning_stays_exact_below_ceiling():
 
 
 class _ProcessorNativeLimitProcessor:
-    """Emits its own native width and honours ``max_length`` only when given."""
 
     def __init__(self, native_width=12):
         self.tokenizer = _TinyTokenizer()
@@ -1101,7 +1070,6 @@ class _ProcessorNativeLimitProcessor:
 
 
 def test_vlm_batches_keep_unbounded_max_seq_length_as_none():
-    """``max_seq_length=None`` means "use the processor's own limit"."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan, create_vlm_batches
 
@@ -1143,7 +1111,6 @@ def test_vlm_batches_keep_unbounded_max_seq_length_as_none():
 
 
 def test_vlm_plan_refreshes_visit_dependent_formatting_per_occurrence():
-    """Stochastic or epoch-dependent formatting_func must re-run on every scheduled visit, as the eager builder did, while re-materialization runs no user code."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
@@ -1177,7 +1144,6 @@ def test_vlm_plan_refreshes_visit_dependent_formatting_per_occurrence():
 
 
 class _RandomAugmentingProcessor(_ContentProcessor):
-    """Augments from the process-global RNG and stamps the draw into the ids, so a batch reveals its stream position; log records (rows, draw) per call."""
 
     def __init__(self, log=None):
         self.log = log
@@ -1198,8 +1164,7 @@ class _RandomAugmentingProcessor(_ContentProcessor):
 
 def _train_stochastic_vlm(monkeypatch, tmp_path, *, resume_step=0,
                           eval_dataset=None, grad_accum=1, max_steps=4,
-                          seed=3407, processor_log=None):
-    """Runs the real training loop and returns the ids each micro-step saw; only the model math is stubbed, all data paths stay real."""
+                          seed=3407, processor_log=None, unread=False):
     import os
     import random
     import mlx.nn as nn
@@ -1251,12 +1216,15 @@ def _train_stochastic_vlm(monkeypatch, tmp_path, *, resume_step=0,
             max_grad_norm=0.0,
             max_grad_leaf_norm=0.0,
             disable_memory_limits=True,
-            # Large enough that evaluation never fires inside the loop; eval batches are still built before the loop.
+            # Large eval_steps keeps evaluation from firing inside the loop.
             eval_steps=(10 ** 6 if eval_dataset is not None else 0),
         ),
         processor=processor,
     )
     trainer._is_vlm = True
+    if unread:
+        trainer.model.vision_tower = nn.Linear(4, 4).freeze()
+        trainer.model._unsloth_unread_modules = frozenset({"vision_tower"})
 
     def fake_value_and_grad(model, loss_fn):
         params = model.trainable_parameters()
@@ -1292,8 +1260,7 @@ def _train_stochastic_vlm(monkeypatch, tmp_path, *, resume_step=0,
     if resume_step:
         checkpoint = os.path.join(output_dir, f"checkpoint-{resume_step}")
         os.makedirs(checkpoint, exist_ok=True)
-        # Write the files a real checkpoint carries: the trainer refuses a checkpoint missing resume state rather than
-        # restarting from step 0, though loaders are stubbed.
+        # The trainer refuses a checkpoint missing resume state, even with loaders stubbed.
         mx.save_safetensors(
             os.path.join(checkpoint, "adapters.safetensors"),
             {"placeholder": mx.zeros((1,))},
@@ -1313,7 +1280,7 @@ def _train_stochastic_vlm(monkeypatch, tmp_path, *, resume_step=0,
                              "train_loss_history": []},
         )
 
-    # Warm one-time lazy imports first, since some draw from the global RNG when loaded, so only the processor's own draws are counted.
+    # Warm lazy imports first, since some draw from the global RNG when loaded.
     utils_mod.create_vlm_batches(
         dataset=[{"text": "0"}, {"text": "1"}],
         processor=_RandomAugmentingProcessor(),
@@ -1328,10 +1295,10 @@ def _train_stochastic_vlm(monkeypatch, tmp_path, *, resume_step=0,
     return consumed
 
 
+@pytest.mark.parametrize("unread", [False, True])
 def test_vlm_resume_replays_the_skipped_preprocessing_stream(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, unread,
 ):
-    """Resume must replay skipped micro-batches through the processor, as the eager builder did up front, so augmentation does not restart at the resume point."""
     _skip_if_mlx_core_was_replaced()
 
     full = _train_stochastic_vlm(
@@ -1339,7 +1306,7 @@ def test_vlm_resume_replays_the_skipped_preprocessing_stream(
     )
     resumed = _train_stochastic_vlm(
         monkeypatch, tmp_path / "resumed", grad_accum=2, max_steps=4,
-        resume_step=2,
+        resume_step=2, unread=unread,
     )
 
     assert len(full) == 8 and len(resumed) == 4
@@ -1349,8 +1316,6 @@ def test_vlm_resume_replays_the_skipped_preprocessing_stream(
 def test_vlm_eval_batches_leave_the_training_preprocessing_stream_alone(
     monkeypatch, tmp_path,
 ):
-    """Building eval batches must not consume draws owed to training; eager built training batches first, so adding an
-    eval split never shifted the augmentation stream."""
     _skip_if_mlx_core_was_replaced()
 
     without_eval = _train_stochastic_vlm(
@@ -1368,8 +1333,7 @@ def test_vlm_eval_batches_leave_the_training_preprocessing_stream_alone(
 def test_vlm_eval_splits_each_draw_their_own_augmentation_stretch(
     monkeypatch, tmp_path,
 ):
-    """A dict eval_dataset must advance the preprocessing stream across splits: preserve RNG once around all splits,
-    since restoring per split replays identical draws; training stream stays untouched."""
+    """Preserve RNG once around all eval splits; restoring per split replays identical draws."""
     _skip_if_mlx_core_was_replaced()
 
     without_eval = _train_stochastic_vlm(
@@ -1402,7 +1366,6 @@ def test_vlm_eval_splits_each_draw_their_own_augmentation_stretch(
 
 
 def test_vlm_plan_pins_each_visit_against_an_in_place_formatting_func():
-    """An in-place formatting_func must not let a later visit rewrite a row an earlier visit stored; each batch keeps the value eager collation saw."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
@@ -1428,7 +1391,6 @@ def test_vlm_plan_pins_each_visit_against_an_in_place_formatting_func():
 
 
 def test_vlm_plan_reads_scheduled_rows_only_once_per_occurrence():
-    """Unscheduled rows never reach the formatter or dataset; each scheduled slot gets exactly one read, as in the eager builder."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
@@ -1477,7 +1439,6 @@ def test_vlm_plan_reads_scheduled_rows_only_once_per_occurrence():
 
 
 def test_vlm_plan_resamples_a_visit_dependent_dataset_per_occurrence():
-    """A map-style dataset with stochastic __getitem__ augmentation is re-read on every visit, so a revisited index does not replay the first draw."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
@@ -1515,7 +1476,7 @@ def test_vlm_plan_resamples_a_visit_dependent_dataset_per_occurrence():
 
 
 def test_vlm_plan_pins_each_visit_against_a_nested_in_place_formatting_func():
-    """A nested in-place formatting_func must not let a later visit rewrite an earlier stored one; pinning must reference row payloads, not copy them."""
+    """Pinning must reference row payloads, not copy them."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
@@ -1552,7 +1513,6 @@ def test_vlm_plan_pins_each_visit_against_a_nested_in_place_formatting_func():
 
 
 class _AugProcessor:
-    """Index-deterministic widths, globally-drawn pixel content."""
 
     def __init__(self):
         self.calls = 0
@@ -1618,14 +1578,12 @@ def _pixels(batch):
 
 
 def test_vlm_plan_is_excluded_from_eager_fallback_refetch():
-    """Fallback refetch only for free rebuilds: FiniteTextBatchPlan rebuilds from stored ids with no RNG;
-    FiniteVLMBatchPlan reruns the processor, so it reuses the batch."""
+    """Only free, RNG-less rebuilds are refetched; the VLM plan would rerun the processor."""
     from unsloth_zoo.mlx import trainer as trainer_module
     from unsloth_zoo.mlx.utils import FiniteTextBatchPlan, FiniteVLMBatchPlan
 
     assert FiniteTextBatchPlan in trainer_module._FINITE_BATCH_PLAN_TYPES
     assert FiniteVLMBatchPlan in trainer_module._FINITE_BATCH_PLAN_TYPES
-    # Absent constant means the fallback still refetches every finite plan.
     refetchable = getattr(
         trainer_module,
         "_EAGER_REFETCHABLE_PLAN_TYPES",
@@ -1636,7 +1594,6 @@ def test_vlm_plan_is_excluded_from_eager_fallback_refetch():
 
 
 def test_vlm_fallback_refetch_would_shift_the_augmentation_stream():
-    """The refetch is a second processor call whose draws would offset every later batch; the reuse it replaces is loss-safe."""
     plan = _make_plan()
     eager = [_pixels(plan[i]) for i in range(len(plan))]
     eager_tail = int(np.random.randint(0, 1 << 30))
@@ -1672,7 +1629,6 @@ def _install_and_get():
 
 
 def test_reused_padded_vlm_batch_is_loss_equivalent():
-    """The reused batch carries planned padding; masking makes it free."""
     plan = _make_plan()
     widths = _install(plan)
     raw = [plan.batch_width(i) for i in range(len(plan))]
@@ -1713,7 +1669,6 @@ class _NoPadTokenizer:
 
 
 class _UniformNoPadProcessor:
-    """Uniform width with no tokenizer pad id: every planned endpoint equals the raw width, so the plan looks like it never needs padding."""
 
     image_processor = object()
 
@@ -1749,7 +1704,6 @@ def _plan_for(processor, rows=6):
 
 
 def _vlm_shape_plan(plan, mode, args=None):
-    """Run the real VLM planner for one policy mode."""
     from types import SimpleNamespace
 
     from unsloth_zoo.mlx.trainer import _plan_single_process_vlm_shapes
@@ -1766,7 +1720,6 @@ def _vlm_shape_plan(plan, mode, args=None):
 
 
 class _WideningNoPadProcessor(_UniformNoPadProcessor):
-    """One wider batch, so the shared rounded width really does widen the rest."""
 
     def __init__(self, widths=(40, 32, 32, 32, 32, 32)):
         super().__init__(width=widths[0])
@@ -1780,7 +1733,7 @@ class _WideningNoPadProcessor(_UniformNoPadProcessor):
 
 
 def test_vlm_exact_plan_compiles_without_a_pad_token():
-    """A pad id is required by the built plan, not the processor: if no admitted endpoint widens a batch, nothing is padded."""
+    """The built plan needs a pad id only if some admitted endpoint widens a batch."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.shape_guard import FULL_STEP_SCOPE, phase_for_microstep
 
@@ -1804,7 +1757,7 @@ def test_vlm_exact_plan_compiles_without_a_pad_token():
 
 
 def test_vlm_declined_only_plan_compiles_without_a_pad_token():
-    """A sidecar sharing the text extent declines every batch, so the width finalizer returns them untouched without consulting a pad id."""
+    """A sidecar sharing the text extent declines every batch, so no pad id is consulted."""
     _skip_if_mlx_core_was_replaced()
 
     class _DeclinedNoPadProcessor(_UniformNoPadProcessor):
@@ -1825,7 +1778,6 @@ def test_vlm_declined_only_plan_compiles_without_a_pad_token():
 
 
 def test_vlm_widening_plan_still_requires_a_pad_token():
-    """Widening still needs a fill value, including the forbidden-width bump on batches whose raw widths are identical."""
     _skip_if_mlx_core_was_replaced()
 
     processor = _WideningNoPadProcessor()
@@ -1838,7 +1790,7 @@ def test_vlm_widening_plan_still_requires_a_pad_token():
     raw = tuple(plan.batch_width(index) for index in range(len(plan)))
     planned = plan.planned_event_widths()
     assert raw == (40, 32, 32, 32, 32, 32)
-    # The five identical raw widths are bumped off a forbidden extent.
+    # Identical raw widths are bumped off a forbidden extent.
     assert planned == (40, 33, 33, 33, 33, 33)
 
     strict_plan = _plan_for(_WideningNoPadProcessor())
@@ -1847,12 +1799,11 @@ def test_vlm_widening_plan_still_requires_a_pad_token():
 
 
 def test_vlm_planned_width_steps_above_the_surveyed_maximum_on_collision():
-    """Forbidden-extent bump outranks the surveyed-maximum cap, since declining the capped width would split shared
-    endpoints per raw width; endpoints must stay reachable."""
+    """The forbidden-extent bump outranks the surveyed-maximum cap."""
     _skip_if_mlx_core_was_replaced()
 
     class _ForeignExtentProcessor(_UniformNoPadProcessor):
-        # The last two batches carry a sidecar whose extent equals the widest surveyed text width, so the union forbids that width for every batch.
+        # The last two sidecars match the widest text width, forbidding it for every batch.
         _ROWS = ((20, 6), (32, 6), (20, 6), (32, 6), (20, 32), (20, 32))
 
         def __init__(self):
@@ -1891,7 +1842,6 @@ def test_vlm_planned_width_steps_above_the_surveyed_maximum_on_collision():
 
 
 def test_vlm_plan_rejects_a_rebuild_that_leaves_its_frozen_endpoint():
-    """Endpoints freeze at survey time, so a processor rebuilding at a new width hard-fails on the planned fetch, with or without a pad id."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.shape_guard import FULL_STEP_SCOPE, phase_for_microstep
 
@@ -1919,13 +1869,11 @@ def test_vlm_plan_rejects_a_rebuild_that_leaves_its_frozen_endpoint():
     processor.training = True
     assert plan.check_family_drift(0, plan._build_batch(0)) is None
 def test_vlm_drift_error_names_the_survey_for_privately_owned_draw_state():
-    """Survey runs the processor once and only preserves process RNGs, so privately owned draw state drifts; no generic
-    restore exists, so the error must name the survey as the cause."""
+    """The survey preserves only process RNGs, so privately owned draw state drifts."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
     class _PrivateCounterProcessor(_ContentProcessor):
-        """Carries private augmentation counter state that no RNG preservation reaches, advanced once per call."""
 
         def __init__(self):
             self.calls = 0
@@ -1949,7 +1897,6 @@ def test_vlm_drift_error_names_the_survey_for_privately_owned_draw_state():
     assert processor.calls == 4
 
     rebuilt = plan._build_batch(0)
-    # Training resumes the private stream past the survey, so batch 0 rebuilds into a structure its surveyed family never had.
     assert processor.calls == 5 and "extra_mask" in rebuilt
     with pytest.raises(RuntimeError) as excinfo:
         plan.check_family_drift(0, rebuilt)
@@ -1960,7 +1907,6 @@ def test_vlm_drift_error_names_the_survey_for_privately_owned_draw_state():
 def test_vlm_plan_releases_the_previous_batch_before_building_the_next(
     monkeypatch,
 ):
-    """Plan drops its last-batch cache before building the next batch so two batches never coexist (the loop already clears batch_data); repeat fetches still hit it."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import FiniteVLMBatchPlan, _create_vlm_batch_plan
 
@@ -1986,7 +1932,6 @@ def test_vlm_plan_releases_the_previous_batch_before_building_the_next(
             alive["now"] -= 1
 
     class _TrackedBatch(dict):
-        """A batch whose lifetime is observable through refcounting."""
 
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -2020,11 +1965,9 @@ def test_vlm_plan_releases_the_previous_batch_before_building_the_next(
 
 
 def _reused_buffer_vlm_datasets():
-    """Datasets whose __getitem__ hands back memory it later overwrites."""
     from PIL import Image
 
     class _SameArray:
-        """Refills and returns one preallocated ndarray."""
         def __init__(self): self.buffer = np.zeros((4, 4, 3), np.uint8)
         def __len__(self): return 4
         def __getitem__(self, index):
@@ -2032,7 +1975,6 @@ def _reused_buffer_vlm_datasets():
             return {"text": str(index), "images": [self.buffer]}
 
     class _SharedMemoryView:
-        """Fresh ndarray per read, but a view over one reused byte buffer."""
         def __init__(self): self.raw = bytearray(4 * 4 * 3)
         def __len__(self): return 4
         def __getitem__(self, index):
@@ -2043,7 +1985,6 @@ def _reused_buffer_vlm_datasets():
             }
 
     class _MutatedImage:
-        """Repaints and returns one PIL image."""
         def __init__(self): self.image = Image.new("RGB", (4, 4))
         def __len__(self): return 4
         def __getitem__(self, index):
@@ -2051,7 +1992,6 @@ def _reused_buffer_vlm_datasets():
             return {"text": str(index), "images": [self.image]}
 
     class _TupleWrapped:
-        """Reused ndarray delivered inside a tuple rather than a list."""
         def __init__(self): self.buffer = np.zeros((4, 4, 3), np.uint8)
         def __len__(self): return 4
         def __getitem__(self, index):
@@ -2062,8 +2002,7 @@ def _reused_buffer_vlm_datasets():
 
 
 def test_vlm_plan_reports_a_dataset_that_overwrites_a_media_buffer():
-    """Rows are collected before processing, so a dataset reusing one decode buffer aliases earlier rows to the last
-    image; the plan probes and reports it, since copying each payload would cost one image per slot."""
+    """The plan only probes for reused buffers, since copying payloads costs one image per slot."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
@@ -2081,13 +2020,11 @@ def test_vlm_plan_reports_a_dataset_that_overwrites_a_media_buffer():
 
 
 def test_vlm_plan_rechecks_media_between_setup_and_the_batch_that_uses_it():
-    """Batches are built on demand, so media mutated after setup is still live at read time; the eager builder had already converted rows to tensors."""
     _skip_if_mlx_core_was_replaced()
     import numpy as np
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
     class _OwnArrayPerRow:
-        """Distinct array per row, handed out by reference on every read."""
         def __init__(self):
             self.arrays = [np.full((4, 4, 3), i + 1, np.uint8) for i in range(4)]
         def __len__(self): return 4
@@ -2109,12 +2046,10 @@ def test_vlm_plan_rechecks_media_between_setup_and_the_batch_that_uses_it():
     dataset.arrays[2][:] = 99
     with pytest.raises(ValueError, match="between trainer setup and the batch"):
         plan.materialize(1)
-    # The untouched batch still builds, so the check is per row, not per plan.
     assert plan.materialize(0) is not None
 
 
 def test_vlm_plan_keeps_referencing_media_payloads_it_does_not_own():
-    """The probe must stay a probe: a dataset returning images by reference keeps one object per row across slots, since copying would scale with steps, not rows."""
     _skip_if_mlx_core_was_replaced()
     from PIL import Image
 
@@ -2136,13 +2071,11 @@ def test_vlm_plan_keeps_referencing_media_payloads_it_does_not_own():
 
     assert len(plan.rows) == 9
     stored = [row.item["images"][0] for row in plan.rows]
-    # Nine slots, still only the three images the dataset owns.
     assert len({id(image) for image in stored}) == 3
     assert all(image is dataset[i % 3]["images"][0] for i, image in enumerate(stored))
 
 
 def test_vlm_plan_accepts_a_dataset_that_returns_a_fresh_image_per_read():
-    """The probe must not fire on datasets that decode a fresh image per read, such as HuggingFace datasets or a plain list of rows."""
     _skip_if_mlx_core_was_replaced()
     from PIL import Image
 
@@ -2171,7 +2104,7 @@ def test_vlm_plan_accepts_a_dataset_that_returns_a_fresh_image_per_read():
 
 
 def test_vlm_media_probe_sees_a_change_that_a_sparse_sample_would_miss():
-    # A sampled probe reads a fixed stride, so mutations between samples are invisible; the digest reads every byte, so cancelling sum changes still register.
+    # The digest must read every byte; a sampled probe misses mutations between samples.
     Image = pytest.importorskip("PIL.Image")
     from unsloth_zoo.mlx.utils import _vlm_media_fingerprint
 
@@ -2193,7 +2126,6 @@ def test_vlm_media_probe_sees_a_change_that_a_sparse_sample_would_miss():
     assert _vlm_media_fingerprint(original) == _vlm_media_fingerprint(
         original.copy()
     )
-    # Same gap through PIL, whose probe used spread getpixel reads.
     assert _vlm_media_fingerprint(Image.fromarray(original)) \
         != _vlm_media_fingerprint(Image.fromarray(mutated))
     # A sum alone is blind to a change that cancels; the xor half is not.
@@ -2206,7 +2138,7 @@ def test_vlm_media_probe_sees_a_change_that_a_sparse_sample_would_miss():
 
 
 def test_vlm_media_probe_sees_an_in_place_byte_permutation():
-    """Media digest must be order sensitive, or in-place geometric byte permutations pass as unchanged, since a byte sum and a byte xor are both blind to them."""
+    """The digest must be order sensitive; byte sum and xor miss permutations."""
     Image = pytest.importorskip("PIL.Image")
     torch = pytest.importorskip("torch")
     from unsloth_zoo.mlx.utils import _vlm_media_fingerprint
@@ -2234,7 +2166,7 @@ def test_vlm_media_probe_sees_an_in_place_byte_permutation():
         ), f"{name} must be a byte permutation, or it is not the gap under test"
         assert _vlm_media_fingerprint(base) != _vlm_media_fingerprint(mutated), name
 
-    # Byte permutation also for float payloads: reversing an axis moves whole 4-byte groups, so the byte multiset survives.
+    # Flipping floats moves whole 4-byte groups, so the byte multiset survives.
     tensor = torch.from_numpy(base.astype(np.float32) / 255.0)
     assert _vlm_media_fingerprint(tensor) != _vlm_media_fingerprint(
         torch.flip(tensor, dims=[1]).contiguous()
@@ -2245,12 +2177,10 @@ def test_vlm_media_probe_sees_an_in_place_byte_permutation():
 
 
 def test_vlm_plan_reports_an_in_place_augmentation_over_a_reused_buffer():
-    """One decode buffer with an in-place flip per read aliases every row to the final image; a commutative digest sees no change, so it must be order sensitive."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
     class _FlipInPlace:
-        """Augments one shared buffer in place, like a single-sample or repeated-row dataset with in-place geometric augmentation."""
 
         def __init__(self):
             self.buffer = np.arange(4 * 4 * 3, dtype=np.uint8).reshape(4, 4, 3)
@@ -2282,8 +2212,7 @@ def test_vlm_plan_reports_an_in_place_augmentation_over_a_reused_buffer():
 
 
 def test_vlm_plan_releases_image_handles_nested_in_a_tuple(tmp_path):
-    # The snapshot walker traverses tuples, so release and restore must too; otherwise a tuple-nested Image.open keeps
-    # every descriptor open for the plan's life.
+    # The snapshot walker traverses tuples, so image handle release and restore must too.
     Image = pytest.importorskip("PIL.Image")
     from unsloth_zoo.mlx.utils import (
         _release_vlm_row_image_handles,
@@ -2326,14 +2255,12 @@ def test_vlm_plan_releases_image_handles_nested_in_a_tuple(tmp_path):
 
 
 def test_vlm_plan_reports_a_dataset_that_reuses_one_temporary_image_path(tmp_path):
-    """After releasing handles, a reused temp path makes the file the payload and aliases rows like a reused buffer; only reachable since rows are collected first."""
     Image = pytest.importorskip("PIL.Image")
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
     shared = tmp_path / "row.png"
 
     class _OneSharedPath:
-        """Writes every sample to one scratch file, like a dataset that renders or downloads to a fixed temporary path."""
 
         def __init__(self):
             self.written = []
@@ -2365,7 +2292,6 @@ def test_vlm_plan_reports_a_dataset_that_reuses_one_temporary_image_path(tmp_pat
 
 
 def test_vlm_plan_materializes_per_row_image_files_unchanged(tmp_path):
-    """Control case: one file per sample is the normal shape and must plan, materialize and read back its own pixels."""
     Image = pytest.importorskip("PIL.Image")
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
@@ -2406,7 +2332,6 @@ def test_vlm_plan_materializes_per_row_image_files_unchanged(tmp_path):
 
 
 def test_vlm_plan_reports_an_image_file_rewritten_after_the_plan_was_built(tmp_path):
-    """Released rows reopen their file only at materialize, so a file rewritten after the plan is built is also reported."""
     Image = pytest.importorskip("PIL.Image")
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
@@ -2439,7 +2364,6 @@ def test_vlm_plan_reports_an_image_file_rewritten_after_the_plan_was_built(tmp_p
 
 
 def test_stream_grid_widens_vlm_batches_at_the_consumer_width_seam():
-    """VLM widens at the post-expansion width; unmaterializable targets are refused or bumped."""
     _skip_if_mlx_core_was_replaced()
     from unsloth_zoo.mlx.shape_guard import StreamShapeGrid
     from unsloth_zoo.mlx.utils import _build_response_masked_vlm_batch
@@ -2497,8 +2421,7 @@ def test_stream_grid_widens_vlm_batches_at_the_consumer_width_seam():
     assert target is not None and target > guarded_width
 
 
-# Per family: rebindings as (module, class or None, attribute[, unsloth_zoo.mlx.compile attribute]); merge as (class or
-# None, attribute, upstream requires equal counts) or None when delegating.
+# Rebindings: (module, class, attr[, mc attr]); merge: (class, attr, exact counts) or None if delegating.
 HOST_GRID_FAMILIES = [
     ("dots_ocr",
      [("vision", "VisionModel", "__call__"),
@@ -2554,8 +2477,7 @@ _UPSTREAM_COPIES = {}
 
 
 def _upstream_member(module, owner_name, name):
-    """mlx-vlm's own member from a private re-exec of the module: installers keep no original, and an earlier VLM
-    load in the session has already patched every family."""
+    """Re-exec mlx-vlm's module privately: an earlier VLM load may have patched the original."""
     import importlib.util
 
     copy = _UPSTREAM_COPIES.get(module.__name__)
@@ -2570,7 +2492,7 @@ def _upstream_member(module, owner_name, name):
 
 @contextlib.contextmanager
 def _installer_patches_restored(arch):
-    """Runs an installer and restores both modules afterwards, since installers rebind methods and module names that later tests would otherwise see."""
+    """Installers rebind methods and module names that later tests would otherwise see."""
     import importlib
 
     import unsloth_zoo.mlx.compile as mc
@@ -2602,8 +2524,6 @@ def _installer_patches_restored(arch):
 
 @pytest.mark.parametrize("arch,bindings,merge", HOST_GRID_FAMILIES)
 def test_each_host_grid_family_is_qualified_and_really_patched(arch, bindings, merge):
-    """Each host-grid family needs a real installer, since an unpatched tower reads the grid back on the host; a no-op
-    installer would pass wiring yet leave it unpatched; the merge must refuse what upstream refuses."""
     _skip_if_mlx_core_was_replaced()
     import ast
     import inspect
@@ -2661,7 +2581,7 @@ def test_each_host_grid_family_is_qualified_and_really_patched(arch, bindings, m
         if isinstance(node, ast.Call)
         and getattr(node.func, "id", None) == "_raise_on_feature_count_mismatch"]
     assert len(calls) == 1, method
-    # Three positional args: the mask, the features, and the embeddings whose width turns the feature block into a placeholder count it can fill.
+    # Three args: the embeddings' width turns the feature block into a placeholder count.
     assert len(calls[0].args) == 3, method
     relaxed = any(
         keyword.arg == "exact" and keyword.value.value is False
@@ -2670,8 +2590,6 @@ def test_each_host_grid_family_is_qualified_and_really_patched(arch, bindings, m
 
 
 def test_qwen3_omni_thinker_merges_on_device_and_trains_without_eval(monkeypatch):
-    """Qwen3-Omni reuses the Qwen3 VL patches; its embedder keeps upstream's exact count refusal and hands audio
-    upstream; backbone drops per-layer eval only in training."""
     from types import SimpleNamespace as NS
 
     import unsloth_zoo.mlx.compile as mc
@@ -2716,7 +2634,6 @@ def test_qwen3_omni_thinker_merges_on_device_and_trains_without_eval(monkeypatch
     audio = model.get_input_embeddings(mx.array([[10]]), images, input_features=video,
                                        position_ids="P", image_grid_thw=((1, 2, 2),))
     assert audio["image_grid_thw"].tolist() == [[1, 2, 2]]
-    # Model.__call__ reaches the language model through the patched merge.
     routed = model(mx.array([[10, 5, 20, 10]]), images, video, position_ids="P")
     assert routed["inputs_embeds"].tolist() == [[[1.0], [0.0], [3.0], [2.0]]]
     model.training = False
@@ -2735,18 +2652,16 @@ def test_qwen3_omni_thinker_merges_on_device_and_trains_without_eval(monkeypatch
     assert backbone(None) == "original"
     backbone.training, backbone.norm = True, lambda h: h + 1
     backbone.layers = [lambda h, *args: h] * 2
-    # Compiled end to end, since a per-layer eval would raise; the embedder's deepstack rows (vision rows * 10) must land on their own positions, then norm.
+    # Compiled, so a per-layer eval would raise; deepstack rows are vision rows * 10.
     trained = mx.compile(lambda h: backbone(
         None, inputs_embeds=h, mask="m", visual_pos_masks=out.visual_pos_masks,
         deepstack_visual_embeds=out.deepstack_visual_embeds))
     assert trained(out.inputs_embeds).tolist() == [[[12.0], [1.0], [34.0], [23.0]]]
-    # Upstream's embedder hands full-length residuals that are added in place, never gathered as rows, which would put
-    # row 0's residual on the first image token.
+    # Upstream's full-length residuals are added in place, never gathered as rows.
     full = mx.array([[[0.0], [0.0], [5.0], [7.0]]])
     assert backbone._deepstack_process(
         mx.zeros((1, 4, 1)), mx.array([[False, False, True, True]]), full
     ).tolist() == [[[0.0], [0.0], [5.0], [7.0]]]
-    # They reach the backbone as one array with a level per column, each for its own layer.
     backbone.layers = [lambda h, *args: h, lambda h, *args: h * 2]
     assert backbone(
         None, inputs_embeds=mx.zeros((1, 4, 1)), mask="m",
@@ -2756,7 +2671,6 @@ def test_qwen3_omni_thinker_merges_on_device_and_trains_without_eval(monkeypatch
 
 
 def test_the_glm5_next_merge_really_refuses_a_count_mismatch():
-    """Upstream refuses a count mismatch in either direction, so the installed glm5_next replacement must too; its merge takes no model and can be called directly."""
     _skip_if_mlx_core_was_replaced()
 
     with _installer_patches_restored("glm5_next") as (mc, modules):
@@ -2776,7 +2690,7 @@ def test_the_glm5_next_merge_really_refuses_a_count_mismatch():
 
 
 def test_glm4v_moe_is_patched_but_not_qualified_for_compiled_training():
-    """glm4v_moe decoder does not compile on MLX 0.32 (IndexError the runtime fallback does not catch), so it stays eager even though its tower is patched."""
+    """The decoder does not compile on MLX 0.32 (uncaught IndexError), so it stays eager."""
     _skip_if_mlx_core_was_replaced()
     from types import SimpleNamespace
 
@@ -2795,7 +2709,7 @@ def test_glm4v_moe_is_patched_but_not_qualified_for_compiled_training():
 
 
 def test_glm5_next_on_an_older_tower_contract_stays_eager(monkeypatch):
-    """mlx-vlm 0.7.0's glm5_next lacks VisionAttention: install must neither raise, which would abort every family's install, nor qualify the family."""
+    """mlx-vlm 0.7.0 glm5_next lacks VisionAttention; raising would abort every family's install."""
     _skip_if_mlx_core_was_replaced()
 
     with _installer_patches_restored("glm5_next") as (mc, modules):
@@ -2811,7 +2725,6 @@ def test_glm5_next_on_an_older_tower_contract_stays_eager(monkeypatch):
 
 @pytest.mark.parametrize("arch", ["kimi_vl", "moondream2"])
 def test_a_family_qualified_without_a_patch_still_has_to_clear_the_gate(arch):
-    """No compile patch needed: qualification alone decides."""
     _skip_if_mlx_core_was_replaced()
     from types import SimpleNamespace
 
@@ -2853,7 +2766,6 @@ def test_a_family_qualified_without_a_patch_still_has_to_clear_the_gate(arch):
     ("mage_vl", "qwen3"),
 ])
 def test_nested_text_decoder_qualification_decides_its_parent(parent, decoder):
-    """An unqualified `text_config` decoder keeps a qualified parent eager."""
     _skip_if_mlx_core_was_replaced()
     from types import SimpleNamespace
 
@@ -2890,7 +2802,6 @@ def test_nested_text_decoder_qualification_decides_its_parent(parent, decoder):
 
 
 def test_gemma4_loss_masks_follow_the_reference_without_a_host_read(monkeypatch):
-    """Reference overlays vision blocks on sliding layers only, bounded by the window on past keys."""
     _skip_if_mlx_core_was_replaced()
     from functools import partial
     from types import SimpleNamespace as NS
@@ -2941,7 +2852,7 @@ def test_gemma4_loss_masks_follow_the_reference_without_a_host_read(monkeypatch)
             traced = mx.compile(lambda h, t: patched(stack("vision"), h, loss_cache, t)[0])
             assert traced(h, types).tolist() == want[0]
     from unsloth_zoo.mlx.utils import _PaddingFreeLayout, _padding_free_scope
-    with _padding_free_scope(_PaddingFreeLayout(mx.arange(12), 2, 6)):  # a flat stream keeps the row-width overlay
+    with _padding_free_scope(_PaddingFreeLayout(mx.arange(12), 2, 6)):
         assert arrays(patched(stack("vision"), mx.zeros((1, 12, 1)), [None, None], ids))[0] == reference(ids)
     want = arrays(upstream(stack(None), h, [None, None], ids))
     traced = mx.compile(lambda h, t: [
@@ -2962,7 +2873,6 @@ def test_gemma4_loss_masks_follow_the_reference_without_a_host_read(monkeypatch)
 
 
 def test_gemma4_unified_call_hands_image_token_types_to_the_text_model(monkeypatch):
-    """Upstream's call drops them, so training saw no vision overlay while generation did."""
     from types import SimpleNamespace as NS
 
     import unsloth_zoo.mlx.compile as mc
@@ -3010,7 +2920,7 @@ def test_gemma4_unified_call_hands_image_token_types_to_the_text_model(monkeypat
 
 
 def test_cce_only_compile_family_is_refused_on_the_standard_loss():
-    """ernie's upstream forward, run when use_cce=False, still reads on the host, so compile must be refused up front, not fail mid-run."""
+    """ernie's use_cce=False forward reads on the host."""
     _skip_if_mlx_core_was_replaced()
     from types import SimpleNamespace as NS
 
@@ -3023,7 +2933,7 @@ def test_cce_only_compile_family_is_refused_on_the_standard_loss():
     refused = mc.resolve_training_compile(ernie, policy=policy, args=NS(use_cce=False))
     assert not refused.enabled and refused.fallback_allowed
     assert "use_cce=False" in refused.reason
-    # A CCE factory fallback (e.g. a LoRA-wrapped lm_head) lands on the same forward.
+    # A CCE factory fallback (e.g. LoRA-wrapped lm_head) hits this forward.
     fell_back = mc.resolve_training_compile(ernie, policy=policy, args=NS(use_cce=True), use_cce=False)
     assert not fell_back.enabled and "use_cce=False" in fell_back.reason
     import unsloth_zoo.mlx.trainer as mt
@@ -3075,7 +2985,7 @@ def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monk
     monkeypatch.setattr(mc, "_PATCHED_ARCHES", set(mc._PATCHED_ARCHES))
     mx.random.seed(0)
     table = language.ShardedEmbedding(100, 8, 7)
-    mx.eval(table.parameters())   # unevaluated init would be fused into the compiled gather and rounded differently
+    mx.eval(table.parameters())   # unevaluated init would fuse into the compiled gather and round differently
     ranges = ((0, 31), (31, 70), (70, 100))
     edges = [[i for edge in table.shard_offsets for i in (edge - 1, edge) if low <= i < high] for low, high in ranges]
     ids = mx.stack([mx.concatenate([mx.array(edge), mx.random.randint(low, high, (26 - len(edge),))])
@@ -3098,7 +3008,7 @@ def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monk
     with pytest.raises(ValueError, match = "eval"):
         mx.compile(lambda indices: table(indices))(ids)
 
-    # Unsloth Studio may serve oMLX's qwen4_exp instead, whose table takes column ranges and may be fused.
+    # Unsloth Studio may serve oMLX's qwen4_exp, whose table takes column ranges.
     from mlx.utils import tree_flatten
     calls = []
     class OMLXTable(language.ShardedEmbedding):

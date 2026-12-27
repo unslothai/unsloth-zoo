@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import glob
 import json
@@ -126,3 +113,52 @@ def test_checkpoint_dtype_probe_runs_no_config_code(tmp_path, monkeypatch):
         raise AssertionError("AutoConfig would run remote config code")
     monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", refuse)
     assert _stored_checkpoint_dtype(src, local_files_only = True) == torch.bfloat16
+
+
+@pytest.mark.parametrize("kind", ["buffer", "parameter"])
+def test_copied_16bit_save_keeps_the_router_bias_in_float32(kind):
+    from transformers import DeepseekV3Config, DeepseekV3ForCausalLM
+    from unsloth_zoo.cpu import loader
+    model = DeepseekV3ForCausalLM(DeepseekV3Config(
+        vocab_size = 64, hidden_size = 32, intermediate_size = 64, moe_intermediate_size = 16, num_hidden_layers = 1,
+        num_attention_heads = 2, num_key_value_heads = 2, n_routed_experts = 4, num_experts_per_tok = 2, n_group = 1,
+        topk_group = 1, first_k_dense_replace = 0, q_lora_rank = 8, kv_lora_rank = 8, qk_rope_head_dim = 8,
+        v_head_dim = 8, qk_nope_head_dim = 8, max_position_embeddings = 64,
+    )).float()
+    model._keep_in_fp32_modules_strict = ["e_score_correction_bias"]
+    gate, bias = model.model.layers[0].mlp.gate, torch.tensor([0.1234567, 0.2345671, 0.3456712, 0.4567123])
+    del gate.e_score_correction_bias
+    if kind == "buffer":
+        gate.register_buffer("e_score_correction_bias", bias.clone())
+    else:
+        gate.e_score_correction_bias = torch.nn.Parameter(bias.clone())
+    merged, _ = loader._merged_copy(model, "merged_16bit")
+    saved = merged.model.layers[0].mlp.gate.e_score_correction_bias
+    assert saved.dtype == torch.float32 and torch.equal(saved, bias)
+    assert merged.model.embed_tokens.weight.dtype in (torch.bfloat16, torch.float16)
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+def test_16bit_save_keeps_a_trained_float32_module_in_float32(tmp_path, monkeypatch, streamed):
+    from peft import LoraConfig, get_peft_model
+    from safetensors.torch import load_file
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    from unsloth_zoo.cpu import loader
+    monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", str(int(streamed)))
+    model = Qwen3ForCausalLM(Qwen3Config(
+        vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 1, num_attention_heads = 2,
+        num_key_value_heads = 1, head_dim = 16, max_position_embeddings = 64,
+    )).float()
+    model._keep_in_fp32_modules_strict = ["up_proj.weight"]
+    model = get_peft_model(model, LoraConfig(target_modules = ["up_proj", "down_proj"]))
+    for name, p in model.named_parameters():
+        if "lora_B" in name:
+            torch.nn.init.normal_(p, std = 0.1)
+    up = model.base_model.model.model.layers[0].mlp.up_proj
+    want = up.base_layer.weight.detach() + up.get_delta_weight("default").detach()
+    loader._save_merged(model, str(tmp_path), "merged_16bit")
+    saved = load_file(tmp_path / "model.safetensors")
+    got = saved["model.layers.0.mlp.up_proj.weight"]
+    assert got.dtype == torch.float32
+    torch.testing.assert_close(got, want, rtol = 0, atol = 1e-6)
+    assert saved["model.layers.0.mlp.down_proj.weight"].dtype in (torch.bfloat16, torch.float16)

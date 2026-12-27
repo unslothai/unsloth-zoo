@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""CPU SFTTrainer without an SFTConfig (no args, or a plain TrainingArguments) trains on rows up to the load's
-max_seq_length, as with an SFTConfig and as on GPU. TRL built the SFTConfig itself after Unsloth's defaults had run,
-so rows were cut to TRL's 1024 tokens with no message."""
-
 import json
 import os
 import subprocess

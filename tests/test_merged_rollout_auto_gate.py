@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Decision table for the automatic UNSLOTH_VLLM_MERGED_ROLLOUT default (CPU only): unset or "auto" is on for one
-synchronous 16-bit LoRA text engine on NVIDIA CUDA under Linux with the exact Triton fold and vLLM >= 0.11.2; "0" is
-always off and "1" forces it on every engine."""
-
 import types
 
 import pytest
@@ -18,7 +14,7 @@ _PLATFORM_GATE = vllm_utils._merged_rollout_auto_platform
 
 @pytest.fixture(autouse = True)
 def _fresh_platform_cache():
-    # The real gate is cached per process; clear it around every test (tests may patch the name).
+    # The real gate is cached per process.
     _PLATFORM_GATE.cache_clear()
     yield
     _PLATFORM_GATE.cache_clear()
@@ -103,7 +99,7 @@ def test_engine_gate_automatic(monkeypatch, change, ok):
 
 @pytest.mark.parametrize("value", ["1", "attention"])
 def test_engine_gate_forced_wraps_every_engine(monkeypatch, value):
-    # Forced modes keep the pre-default behaviour: every engine is wrapped, prepare decides per model.
+    # Forced modes wrap every engine; prepare decides per model.
     monkeypatch.setenv("UNSLOTH_VLLM_MERGED_ROLLOUT", value)
     for change in ({"use_bitsandbytes": True}, {"is_vision_model": True}, {"engine_args": {"tensor_parallel_size": 2}}):
         assert vllm_utils._merged_rollout_auto_engine_ok(**{**_OK, **change}) is True
