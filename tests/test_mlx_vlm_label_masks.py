@@ -789,9 +789,11 @@ def test_vlm_resize_int_downscales_large_images_like_cuda_collator():
     assert resized[0].size == (512, 256)
 
 
-def test_vlm_phone_photo_files_are_turned_upright(tmp_path):
+def test_vlm_phone_photo_files_are_turned_upright(tmp_path, monkeypatch):
+    import sys
     from unsloth_zoo.mlx.utils import _resize_vlm_images
 
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.vision_utils", None)  # needs PyTorch, which Mac installs lack
     photo = Image.new("RGB", (20, 10))
     exif = photo.getexif()
     exif[0x0112] = 6

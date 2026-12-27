@@ -7,7 +7,7 @@ from __future__ import annotations
 import io
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 
 import unsloth_zoo.vision_utils as vu
 from unsloth_zoo.vision_utils import UnslothVisionDataCollator
@@ -131,7 +131,7 @@ def _column_image(image):
 def _exif_after_pixels(png):
     start = png.index(b"eXIf") - 4
     end = start + 12 + int.from_bytes(png[start:start + 4], "big")
-    return png[:start] + png[end:-12] + png[start:end] + png[-12:]
+    return png[:start] + png[end:-12] + png[start:end] + b"\0\x20\0\0prVt" + b"\0" * (2 ** 21 + 4) + png[-12:]
 
 
 @pytest.mark.parametrize("load", [_chat_image, _column_image])
@@ -145,6 +145,7 @@ def test_exif_orientation_matches_datasets_decode(load, format):
         image = load({"bytes": data, "path": None})
         assert image.size == expected.size == ((10, 20) if orientation > 4 else (20, 10))
         assert image.tobytes() == expected.tobytes()
+        assert ImageOps.exif_transpose(image).tobytes() == expected.tobytes()  # not turned twice
 
 
 def test_a_phone_photo_given_as_a_path_is_upright(tmp_path):
@@ -164,12 +165,11 @@ def test_a_picture_that_is_upright_is_not_decoded_early(format):
 def test_damaged_exif_does_not_stop_training():
     data = _phone_photo()
     start = data.index(b"Exif\0\0") + 6
-    # An XResolution that is text: Pillow turns the picture, then cannot write the tags back.
+    # An XResolution that is text: Pillow's exif_transpose cannot write such tags back.
     tags = b"MM\0*\0\0\0\x08\0\x02" + b"\x01\x12\0\x03\0\0\0\x01\0\x06\0\0" + b"\x01\x1a\0\x02\0\0\0\x03ab\0\0" + b"\0" * 4
     length = int.from_bytes(data[start - 8:start - 6], "big")
     unwritable = data[:start - 8] + (len(tags) + 8).to_bytes(2, "big") + b"Exif\0\0" + tags + data[start - 8 + length:]
     assert _chat_image({"bytes": unwritable}).size == (10, 20)
-    assert vu.ImageOps.exif_transpose(_chat_image({"bytes": unwritable})).size == (10, 20)
 
     from PIL import PngImagePlugin
     info = PngImagePlugin.PngInfo()

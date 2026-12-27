@@ -25,12 +25,13 @@ __all__ = [
 ]
 
 # Re-exported here for backwards compatibility.
+from .image_orientation import turn_upright
 from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS
 
 import torch
 import numpy as np
 try:
-    from PIL import Image, ImageOps
+    from PIL import Image
 except ImportError:  # a --no-deps install can lack pillow
 
     class _MissingPillow:
@@ -44,7 +45,7 @@ except ImportError:  # a --no-deps install can lack pillow
                 "Install it with `pip install pillow`."
             )
 
-    Image, ImageOps = _MissingPillow("PIL.Image"), _MissingPillow("PIL.ImageOps")
+    Image = _MissingPillow("PIL.Image")
 import base64
 import contextvars
 from io import BytesIO
@@ -563,26 +564,6 @@ def _refuse_network_share_image(path):
     return path
 
 
-def _turn_upright(image):
-    # Decode only when needed: a row of pictures would otherwise sit in RAM at full size.
-    if image.format == "PNG" and "exif" not in image.info:
-        position = image.fp.tell()
-        image.fp.seek(max(position, image.fp.seek(0, 2) - 2 ** 20))
-        exif_after_pixels = b"eXIf" in image.fp.read()
-        image.fp.seek(position)
-        if exif_after_pixels: image.load()
-    try:
-        # Not image.getexif(): the one for PNG decodes the pixels.
-        if Image.Image.getexif(image).get(0x0112, 1) not in range(2, 9): return
-    except Exception:
-        return
-    image.load()
-    try:
-        ImageOps.exif_transpose(image, in_place = True)
-    except Exception:  # turned, but the other tags cannot be written back
-        image.info.pop("exif", None)
-
-
 def _decode_image(image) -> Image.Image:
     # datasets Image(decode=False) rows are {"bytes": None, "path": <str>}; the path may be a URL.
     if isinstance(image, dict) and not image.get("bytes") and isinstance(image.get("path"), str):
@@ -623,7 +604,7 @@ def _decode_image(image) -> Image.Image:
     if image_obj is None:
         raise ValueError(f"Unrecognized image input. We support local path, http url, base64 and PIL.Image, bytes and dict formats. Instead we got `{type(image).__name__}`")
     if image_obj is not image:
-        _turn_upright(image_obj)
+        image_obj = turn_upright(image_obj)
     if image_obj.mode != "RGB":
         return image_obj.convert("RGB")
     return image_obj
