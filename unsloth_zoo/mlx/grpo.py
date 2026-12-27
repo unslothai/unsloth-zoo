@@ -827,7 +827,6 @@ def _npr_settings():
 
 
 def _npr_row_key(row):
-    """A row's identity across epochs and runs: every column, with images and tensors by content."""
     return hashlib.sha1(repr(_npr_content(row)).encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -846,11 +845,11 @@ def _npr_content(value):
     if getattr(value, "mode", None) in ("P", "PA") and hasattr(value, "convert"):
         value = value.convert("RGBA")
     if getattr(getattr(value, "dtype", None), "hasobject", False):
-        return _npr_content(value.tolist())  # its bytes are addresses; numpy-formatted lists of strings are such arrays
+        return _npr_content(value.tolist())  # object-dtype bytes are addresses, not content
     if hasattr(value, "tobytes") and (hasattr(value, "size") or hasattr(value, "shape")):
         return (hashlib.sha1(value.tobytes()).hexdigest(),
                 *(getattr(value, name, None) for name in ("mode", "size", "shape", "dtype")))
-    # An opaque object's repr may hold its address, which changes at every read.
+    # An opaque object's repr may embed an address, which differs across runs.
     return repr(value) if isinstance(value, str) else re.sub(" at 0x[0-9a-fA-F]+", "", repr(value))
 
 
@@ -861,7 +860,7 @@ class _RepeatSamplerOrder:
         self._size = size
         self._epoch = -1
         self._permute = None
-        self._stream = (lambda: None), (lambda state: None)  # read and set the generator, as JSON values
+        self._stream = (lambda: None), (lambda state: None)
         if not shuffle:
             return
         try:
@@ -887,7 +886,6 @@ class _RepeatSamplerOrder:
         return self._stream[0]()
 
     def restore(self, epoch, state):
-        """Continue after ``epoch``, the last one drawn before state was read."""
         self._epoch = epoch
         self._stream[1](state)
 
@@ -1136,7 +1134,7 @@ class GRPOBatchPlan:
         if self._families is not None:
             return True
         # An engaged shared prompt lays out whole groups per micro-step, which the surveyed families do not plan.
-        # No-Positive-Resampling draws later epochs' prompts as training reaches them, after the survey.
+        # Later epochs are drawn as training reaches them, so the survey cannot cover their prompts.
         if self._processor is None or self._prefix or self._npr is not None:
             return False
         surveyed, entries = {}, []
@@ -1208,8 +1206,6 @@ class GRPOBatchPlan:
         self._record("npr/batch_pass_rate", passes.sum() / max(attempts.sum(), 1))
 
     def _npr_draw_epoch(self, visit):
-        """Each later epoch is drawn when reached, as CUDA's sampler: TRL's permutation without solved prompts,
-        refilled to its length by further draws over the sorted unsolved ones."""
         epoch = (visit % len(self._schedule)) // self._cycle_length
         if epoch <= self._npr_epoch:
             return
@@ -1234,8 +1230,6 @@ class GRPOBatchPlan:
         self._schedule[start:start + self._cycle_length] = batches[:max(0, len(self._schedule) - start)]
 
     def npr_state(self):
-        """What a run resumed between generations needs to sample as this one goes on: the pass history, the epoch
-        drawn last and the sampler stream after it. None when No-Positive-Resampling is off."""
         return None if self._npr is None else {
             "stats": self._npr_stats.copy(), "solved": sorted(self._npr_solved), "epoch": self._npr_epoch,
             "indexes": self._npr_indexes, "stream": self._npr[2].state()}

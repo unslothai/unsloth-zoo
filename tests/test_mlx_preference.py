@@ -4663,7 +4663,6 @@ def test_grpo_no_positive_resampling_follows_unsloth_cuda(monkeypatch):
     monkeypatch.setenv("UNSLOTH_GRPO_NPR_PASS_RATE", "0.5")
     monkeypatch.setattr(generate_module, "generate_batch", lambda model, tokenizer, requests, defaults=None: [
         types.SimpleNamespace(token_ids=[3], finish_reason="length") for _ in requests])
-    # Rows 0 and 5 share a prompt; the answer column tells them apart. Row 4 passes exactly the pass rate.
     dataset = [{"prompt": "q" * (1 + 20 * (index % 5)), "answer": index, "passes": passes}
                for index, passes in enumerate((0, 2, 0, 2, 1, 2))]
     reward = lambda completion_ids, passes, **_: [float(row % 2 < count) for row, count in enumerate(passes)]  # noqa: E731
@@ -4690,8 +4689,7 @@ def test_grpo_no_positive_resampling_follows_unsloth_cuda(monkeypatch):
     while len(kept) < 6:
         kept.extend(pool[j] for j in torch.randperm(len(pool), generator=generator).tolist())
     assert [entry[0] for entry in plan.schedule[6:12]] == kept[:6] and plan.schedule[12:] == plan.schedule[:6]
-    assert {plan.width_rungs(index) for index in range(len(plan.schedule))} == {(33, 65, 97)}  # any prompt may come later
-    # A checkpoint of a run cut inside its second epoch resumes as the longer run goes on, mid-epoch and at the epoch's end.
+    assert {plan.width_rungs(index) for index in range(len(plan.schedule))} == {(33, 65, 97)}
     short = build(num_batches=8)
     for index in range(7):
         short[index]
@@ -4704,24 +4702,22 @@ def test_grpo_no_positive_resampling_follows_unsloth_cuda(monkeypatch):
         run[12]
     assert plan.schedule[12:] == resumed.schedule[12:] == at_end.schedule[12:] != plan.schedule[6:12]
     assert plan.npr_state() == resumed.npr_state() == at_end.npr_state()
-    # Structured columns tell tasks sharing a prompt apart, whatever their key order, and never equal their own text.
     keys = [_npr_row_key({"prompt": "q", "rubric": value}) for value in (
         {"a": 1, "b": ["x"]}, {"b": ["x"], "a": 1}, {"a": 1, "b": ["y"]}, '{"a":1,"b":["x"]}')]
     assert keys[0] == keys[1] and len(set(keys)) == 3
-    # Tensors, as torch-formatted datasets hold images and numbers, tell rows apart; inside a prompt too.
     tensors = [torch.zeros(2), torch.ones(2), torch.tensor(1), torch.tensor(2, dtype=torch.bfloat16)]
     for row in (lambda value: {"prompt": "q", "image": value}, lambda value: {"prompt": [{"content": [value]}]}):
         assert len({_npr_row_key(row(value)) for value in tensors}) == 4
         assert _npr_row_key(row(tensors[0])) == _npr_row_key(row(tensors[0].clone().requires_grad_()))
     one, two = tensors[2:]
     assert len({_npr_row_key({"prompt": "q", "answer": a, "low": b, "high": c}) for a, b, c in (
-        (one, one, two), (two, one, two), (one, two, one))}) == 3  # which column holds which number counts
+        (one, one, two), (two, one, two), (one, two, one))}) == 3
     assert _npr_row_key({"prompt": "q", "images": [one, two]}) != _npr_row_key({"prompt": "q", "images": [two, one]})
     rubric = lambda answer, held: _npr_row_key({"prompt": "q", "rubric": {"value": held, "answer": answer}})  # noqa: E731
     assert rubric("yes", one) != rubric("no", one) and rubric("1", one) != rubric(1, one)
     assert rubric("yes", [object(), lambda: 0]) == rubric("yes", [object(), lambda: 0])
     words = lambda *parts: rubric("yes", np.array(["".join(part) for part in parts], dtype=object))  # noqa: E731
-    assert words("ab", "c") == words("ab", "c") != words("ab", "d")  # each call builds new strings
+    assert words("ab", "c") == words("ab", "c") != words("ab", "d")
     assert rubric("yes", np.array([-1], np.int8)) != rubric("yes", np.array([255], np.uint8))
 
 
@@ -5453,7 +5449,7 @@ def test_a_grpo_run_resumes_by_generating_afresh_and_refuses_another_objective(t
     trainer = resume(build(), resumed)
     assert len(fresh) == 2 and len(resumed) == 1 and trainer.state.num_input_tokens_seen == 32
     assert resumed[0]["requests"][0].sampling.seed != fresh[0]["requests"][0].sampling.seed
-    assert attempts(3) == 2 * attempts(1) > 0  # the pass history goes on from the checkpoint
+    assert attempts(3) == 2 * attempts(1) > 0
     state_file = checkpoint / "trainer_state.json"
     state = json.loads(state_file.read_text())
     for provenance, match in (({"kind": "parameter_snapshot", "objective": "grpo"}, "reference mode"),
