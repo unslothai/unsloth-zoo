@@ -262,6 +262,50 @@ def test_compiled_training_state_survives_generation(monkeypatch):
         remove_gradient_checkpointing(model)
 
 
+@metal_only
+@pytest.mark.parametrize("seed", [None, 42])
+def test_ordered_filter_preserves_masks_draws_and_fallback(monkeypatch, seed):
+    from mlx_lm import sample_utils as utils
+    from unsloth_zoo.mlx import generate as engine, inference
+
+    if mx.__version__ != "0.33.0" or not inference._resolved_bindings(engine._SAMPLING_ORDER, report=False):
+        pytest.skip("requires the checked Metal sampling order")
+    params = engine.SamplingParams(temperature=.85, top_p=.75, top_k=5, seed=seed)
+    ordered = engine._ordered_filter(utils, params, utils.make_sampler)
+    assert ordered is not None and engine._ordered_filter(utils, params, lambda: None) is None
+    assert engine._ordered_filter(utils, engine.SamplingParams(1., .9, 20, .1), utils.make_sampler) is None
+    assert engine._ordered_filter(utils, engine.SamplingParams(1., 1e-60, 20), utils.make_sampler) is None
+    assert ordered(mx.zeros((2, 32768))) is None and ordered(mx.zeros((1, 4))) is None
+    with mx.stream(mx.cpu):
+        assert ordered(mx.zeros((1, 32768))) is None
+    ids = mx.arange(32768)[None]
+    rows = []
+    for dtype in (mx.float32, mx.bfloat16):
+        for logits in (ids % 19, mx.where(ids % 14999 == 8, 5., -mx.inf), mx.where(ids == 21, 12., 0.),
+                       mx.where(ids >= 24107, (24107 - ids) * .2, -mx.inf)):
+            row = (logits - mx.logsumexp(logits.astype(mx.float32), axis=-1, keepdims=True)).astype(dtype)
+            rows.append(row)
+            assert mx.array_equal(ordered(row), utils.apply_top_k(utils.apply_top_p(row, .75), 5)).item()
+    assert not mx.array_equal(ordered(rows[-1]), utils.apply_top_p(utils.apply_top_k(rows[-1], 5), .75)).item()
+
+    def draws(fn):
+        mx.random.seed(401)
+        return [fn(row).item() for row in rows] + [mx.random.uniform().item()]
+
+    stock = engine._seeded_sampler(utils, params) if seed else utils.make_sampler(temp=.85, top_p=.75, top_k=5)
+    candidate = engine._sampler_for(utils, params, utils.make_sampler)
+    with patch.object(engine, "_ordered_filter", wraps=engine._ordered_filter) as factory:
+        monitored = Mock(wraps=ordered)
+        factory.return_value = monitored
+        assert draws(engine._sampler_for(utils, params, utils.make_sampler)) == draws(stock)
+        assert monitored.call_count == len(rows)
+    hooked = Mock(wraps=utils.apply_top_p)
+    monkeypatch.setattr(utils, "apply_top_p", hooked)
+    assert ordered(rows[0]) is None
+    candidate(rows[-1]).item()
+    hooked.assert_called_once()
+
+
 @real_mlx_only
 def test_batched_draws_keep_each_row_on_its_own_seeded_stream_as_rows_join_and_leave(monkeypatch):
     from unsloth_zoo.mlx import generate as engine
