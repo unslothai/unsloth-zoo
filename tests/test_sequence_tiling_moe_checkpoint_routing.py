@@ -161,8 +161,8 @@ def test_nested_tiles_keep_the_kept_base_outputs(monkeypatch, checkpointer):
 
 @pytest.mark.skipif(not H._CUDA, reason = "the LoRA fold needs CUDA Triton grouped GEMM")
 @pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
-def test_tile_recompute_with_lora_fold_onto_the_kept_base(monkeypatch, checkpointer):
-    # The replay folds LoRA into its base in place; recompute needs the untouched kept base.
+def test_tile_recompute_with_a_kept_lora_fold(monkeypatch, checkpointer):
+    # The tile's recompute takes the output that its replay took.
     dtype = H._setup(monkeypatch, "cuda")
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
     monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "1")
@@ -172,10 +172,10 @@ def test_tile_recompute_with_lora_fold_onto_the_kept_base(monkeypatch, checkpoin
     if torch.cuda.get_device_capability() < (8, 0) or not MG.triton_grouped_available(torch.device("cuda")):
         pytest.skip("Triton grouped GEMM unavailable")
     _, untiled = _run("cuda", dtype, 1, checkpointer)
-    folds = LF.LORA_FOLD_STATS["accumulate"]
+    folds = LF.LORA_FOLD_STATS["kept"]
     KB.KEEP_BASE_STATS.clear()
     _, tiled = _run("cuda", dtype, 2, checkpointer)
-    assert LF.LORA_FOLD_STATS["accumulate"] > folds and not KB.KEEP_BASE_STATS.get("missing"), dict(KB.KEEP_BASE_STATS)
+    assert LF.LORA_FOLD_STATS["kept"] > folds and not KB.KEEP_BASE_STATS.get("missing"), dict(KB.KEEP_BASE_STATS)
     worst = max(((g.double() - r.double()).norm() / r.double().norm().clamp_min(1e-12)).item()
                 for g, r in zip(tiled, untiled))
     assert worst < 2e-2, worst   # bf16 fold rounding ~3e-3; folding LoRA twice gave 0.17

@@ -138,7 +138,7 @@ _TILE_TAKES = threading.local()
 
 
 def tile_kept_take(frame, key, tensor):
-    """Notes the kept output for the tile's recompute; a copy, since the LoRA fold writes into the base it gets."""
+    """Notes the kept output for the tile's recompute; a copy, since autograd marks the tensor it gets."""
     noted = False
     for owner, taken in getattr(_TILE_TAKES, "stack", ()):
         if owner is frame:

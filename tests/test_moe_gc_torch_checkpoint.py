@@ -308,10 +308,10 @@ def test_with_lora_fold(monkeypatch, nf4):
     layers, x0 = _layers("cuda", torch.bfloat16, n = 1, nf4 = nf4), _x("cuda", torch.bfloat16)
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "0")
     off = _step(layers, x0)
-    LF.LORA_FOLD_STATS["accumulate"] = 0
+    LF.LORA_FOLD_STATS["kept"] = 0
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")
     on = _step(layers, x0)
-    assert LF.LORA_FOLD_STATS["accumulate"] == 4
+    assert LF.LORA_FOLD_STATS["kept"] == 2
     assert KB.KEEP_BASE_STATS["reused"] == 2
     for a, b in zip(on, off):
         cos = torch.nn.functional.cosine_similarity(a.double().flatten(), b.double().flatten(), dim = 0)

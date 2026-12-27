@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""Keeps frozen base expert outputs from the no-grad first pass for the gradient checkpoint replay."""
+"""Keeps frozen base expert outputs, with a folded LoRA in them, from the first pass for the gradient checkpoint replay."""
 
 __all__ = [
     "KEEP_BASE_STATS",
@@ -211,23 +211,21 @@ def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot
     if (slot.replaying or grad_forward) != grad:
         return None
     try:
-        from unsloth_zoo.temporary_patches.moe_lora_fold import lora_fold_onto_base, lora_fold_prepare
+        from unsloth_zoo.temporary_patches.moe_lora_fold import lora_fold_kept, lora_fold_prepare
     except ImportError:
-        lora_fold_onto_base = lora_fold_prepare = None
+        lora_fold_kept = lora_fold_prepare = None
     prepared = lora_fold_prepare(inputs, lora, source) if (lora is not None and lora_fold_prepare is not None) else None
+    if prepared is not None:
+        return lora_fold_kept(inputs, offsets, weight_provider, prepared, slot, proj), None
     if slot.replaying:
         base = slot.take(proj, inputs.shape[0], inputs.dtype, inputs.device)
         if base is None:
             with torch.no_grad():
                 base = mu._base_grouped_mm(inputs, offsets, weight_provider, recompute, None)
-        if prepared is not None:
-            return lora_fold_onto_base(inputs, offsets, weight_provider, prepared, base), None
         return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base]), lora
     with torch.no_grad():
         base = mu._base_grouped_mm(inputs, offsets, weight_provider, recompute, None)
     slot.store(proj, base)
-    if prepared is not None:
-        return lora_fold_onto_base(inputs, offsets, weight_provider, prepared, base, keep_base = True), None
     if grad_forward:
         # New tensor over the kept storage, so the kept one keeps no autograd history.
         return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base.detach()]), lora

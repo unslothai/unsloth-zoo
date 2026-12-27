@@ -8,7 +8,7 @@ __all__ = [
     "lora_fold_decline_reason",
     "lora_fold_base_mm",
     "lora_fold_prepare",
-    "lora_fold_onto_base",
+    "lora_fold_kept",
 ]
 
 import collections
@@ -17,7 +17,7 @@ import os
 import torch
 
 # Eager calls only: traced calls are counted in moe_grouped_fp16.LORA_CALLS.
-LORA_FOLD_STATS = {"fold": 0, "accumulate": 0, "backward": 0, "declined": 0}
+LORA_FOLD_STATS = {"fold": 0, "kept": 0, "backward": 0, "declined": 0}
 LAST_DECLINE = {"reason": None}
 DECLINE_REASONS = collections.Counter()
 
@@ -127,6 +127,17 @@ def _fold_mm(inputs, weight, offsets, lora_in, lora_w, scale):
     return _mg().generic_grouped_mm_lora(inputs, weight, offsets, lora_in, lora_w, scale)
 
 
+def _fold_plan(inputs, weight_of, plan, lora_in, lora_w, scale):
+    """_fold_mm with only a few experts decoded at a time."""
+    out = inputs.new_empty((inputs.shape[0], lora_w.shape[-1])) if len(plan.chunks) > 1 else None
+    for experts, lo, hi, offsets in plan.chunks:
+        part = _fold_mm(inputs[lo:hi], weight_of(experts), offsets, lora_in[lo:hi], lora_w[experts], scale)
+        if out is None:
+            return part
+        out[lo:hi] = part
+    return out
+
+
 def _register_fold_op():
     """Never add `from __future__ import annotations` to this module: it breaks torch 2.4 schema inference."""
     if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
@@ -177,21 +188,19 @@ class _GroupedLoraFold(torch.autograd.Function):
     """Y = X @ W + s (X @ A) @ B; U = dY @ B^T, dX = [dY | s U] @ [W^T ; A^T], dA = s X^T U, dB = s T^T dY."""
 
     @staticmethod
-    def forward(ctx, inputs, first, second, offsets, scaling, weight_provider, recompute, base_box):
-        mg = _mg()
+    def forward(ctx, inputs, first, second, offsets, scaling, weight_provider, recompute, kept, plan = None):
         x = inputs.contiguous()
         t = _rank_mm(x, first, offsets)
         with torch.no_grad():
-            if base_box is not None:
-                base, keep = base_box.pop(), base_box.pop() if base_box else False
-                # keep: the base is held elsewhere (the checkpoint's kept output), so write a new tensor.
-                dst = torch.empty_like(base) if keep else base
-                out = mg.generic_lora_accumulate_(dst, t, second, offsets, scaling, base = base if keep else None)
-                weight = None
-                LORA_FOLD_STATS["accumulate"] += 1
+            if kept is not None:
+                out, weight = kept.pop(), None
+                LORA_FOLD_STATS["kept"] += 1
             else:
-                weight = weight_provider()
-                out = _fold_mm(x, weight, offsets, t, second, scaling)
+                if plan is None:
+                    weight = weight_provider()
+                    out = _fold_mm(x, weight, offsets, t, second, scaling)
+                else:
+                    weight, out = None, _fold_plan(x, weight_provider, plan, t, second, scaling)
                 if not torch.compiler.is_compiling():
                     LORA_FOLD_STATS["fold"] += 1
         need_x, need_a, need_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
@@ -201,7 +210,7 @@ class _GroupedLoraFold(torch.autograd.Function):
             second if (need_x or need_a) else None, weight if keep_weight else None, offsets,
         )
         ctx.weight_provider = weight_provider if (need_x and not keep_weight) else None
-        ctx.scaling = scaling
+        ctx.scaling, ctx.plan = scaling, plan
         return out
 
     @staticmethod
@@ -219,8 +228,11 @@ class _GroupedLoraFold(torch.autograd.Function):
             if need_x or need_a:
                 u = _rank_mm(g, _scaled(second, pre).transpose(-2, -1), offsets)
             if need_x:
-                weight_t = _weight_t(ctx.weight_provider, weight)
-                gx = _fold_mm(g, weight_t, offsets, u, first.transpose(-2, -1), post)
+                first_t = first.transpose(-2, -1)
+                if ctx.plan is None:
+                    gx = _fold_mm(g, _weight_t(ctx.weight_provider, weight), offsets, u, first_t, post)
+                else:
+                    gx = _fold_plan(g, lambda e: ctx.weight_provider(e).transpose(-2, -1), ctx.plan, u, first_t, post)
                 if not torch.compiler.is_compiling():
                     LORA_FOLD_STATS["backward"] += 1
             if need_a:
@@ -231,7 +243,7 @@ class _GroupedLoraFold(torch.autograd.Function):
                 gb = _wgrad(_scaled(t, pre), g, offsets)
                 if post != 1.0:
                     gb.mul_(post)
-        return gx, ga, gb, None, None, None, None, None
+        return gx, ga, gb, None, None, None, None, None, None
 
 
 def _scale_sites(s):
@@ -258,7 +270,7 @@ def _differentiable_backward(ctx, g, x, t, first, second, weight, offsets, s):
         ga = _scaled(mu._grouped_mm_fp16_wgrad_eager(x, u, offsets), post)
     if need_b:
         gb = _scaled(mu._grouped_mm_fp16_wgrad_eager(_scaled(t, pre), g, offsets), post)
-    return gx, ga, gb, None, None, None, None, None
+    return gx, ga, gb, None, None, None, None, None, None
 
 
 _SCALE_MIN, _SCALE_MAX = 2.0 ** -24, 2.0 ** 24
@@ -291,8 +303,8 @@ def _decline(reason):
     return None
 
 
-def lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source):
-    """None means the caller keeps the separated path."""
+def lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source, plan = None):
+    """None means the caller keeps the separated path. plan: the experts to decode, in chunks."""
     first, second, scaling = lora
     reason = lora_fold_decline_reason(inputs, first, second, source)
     if reason is not None:
@@ -301,7 +313,7 @@ def lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source)
     if prepared is None:
         return _decline("scaling")
     first, second, scaling = prepared
-    return _GroupedLoraFold.apply(inputs, first, second, offsets, scaling, weight_provider, recompute, None)
+    return _GroupedLoraFold.apply(inputs, first, second, offsets, scaling, weight_provider, recompute, None, plan)
 
 
 
@@ -316,7 +328,15 @@ def lora_fold_prepare(inputs, lora, source):
     return prepared
 
 
-def lora_fold_onto_base(inputs, offsets, weight_provider, prepared, base, keep_base = False):
-    """base goes in a list so that autograd does not see it as an input; it is overwritten unless keep_base."""
+def lora_fold_kept(inputs, offsets, weight_provider, prepared, slot, proj):
+    """The checkpoint keeps the output with the LoRA in it: added to a kept 16-bit base, a small LoRA is rounded away."""
     first, second, scaling = prepared
-    return _GroupedLoraFold.apply(inputs, first, second, offsets, scaling, weight_provider, True, [keep_base, base])
+    proj = f"{proj}_lora"
+    kept = slot.take(proj, inputs.shape[0], inputs.dtype, inputs.device) if slot.replaying else None
+    # The list hides the kept output from autograd.
+    out = _GroupedLoraFold.apply(
+        inputs, first, second, offsets, scaling, weight_provider, True, None if kept is None else [kept],
+    )
+    if not slot.replaying:
+        slot.store(proj, out.detach())
+    return out
