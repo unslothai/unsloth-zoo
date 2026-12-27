@@ -448,6 +448,116 @@ def test_4096_cannot_cost_the_protection(install, monkeypatch):
     assert gt.protect(rocm(torch, "7.14.60850", "7.14.1"), {"gfx1201"}, env, root) == "not needed" and env == {}
 
 
+def fast_install(install, monkeypatch, hip = "7.14.60850"):
+    torch, source, root = install
+    data = library(KERNELS, TABLE + SLOW_TABLE)
+    (source / NAME).write_bytes(data)
+    version = tuple(map(int, hip.split(".")[:2]))
+    know(monkeypatch, data, version = version)
+    return rocm(torch, hip, "x"), source, root, gt.faster_table(data, gt.GOOD + gt.BAD) if version >= gt.RIGHT_SINCE else \
+        gt.faster_table(gt.patched_table(data), gt.GOOD)
+
+
+@pytest.mark.parametrize("hip, how", [("7.13.99004", "tables"), ("7.14.60850", "faster")])
+@pytest.mark.parametrize("zipped", [False, True])
+@pytest.mark.parametrize("damage", ["deleted", "empty", "short", "link", "all", "sudo"])
+def test_a_damaged_folder_is_not_used(install, monkeypatch, hip, how, zipped, damage):
+    """The next import builds another one with the same tables, and the imports after it use that one."""
+    torch, source, root, want = fast_install(install, monkeypatch, hip)
+    name = NAME
+    if zipped:
+        name = NAME + ".zlib"
+        (source / name).write_bytes(zlib.compress((source / NAME).read_bytes()))
+        (source / NAME).unlink()
+    env = {}
+    assert gt.protect(torch, {"gfx1201"}, env, root, say = lambda _: None) == how
+    first = pathlib.Path(env[gt.LIBPATH])
+    table = (first / name).read_bytes()
+    if damage == "sudo":
+        real = gt.os.stat
+        def stat(path, *a, **k):
+            if os.path.dirname(str(path)) == str(first):
+                raise PermissionError(13, "not yours")
+            return real(path, *a, **k)
+        monkeypatch.setattr(gt.os, "stat", stat)
+    elif damage in ("empty", "short"):
+        (first / name).write_bytes(table[:-9] if damage == "short" else b"")
+    else:
+        for p in list(first.iterdir()):
+            if damage == "all" or p.name == {"deleted": name, "link": "Kernels.so-000-gfx1201.hsaco"}[damage]:
+                p.unlink()
+    for _ in range(2):
+        env = {}
+        assert gt.protect(torch, {"gfx1201"}, env, root, say = lambda _: None) == how
+        second = pathlib.Path(env[gt.LIBPATH])
+        assert second.name == first.name + "_2" and gt._read(str(second / name)) == want
+        assert sorted(p.name for p in second.iterdir()) == sorted(p.name for p in source.iterdir())
+    assert sorted(os.listdir(root)) == [first.name, second.name]
+
+
+def test_folders_that_break_again_and_again(install, monkeypatch):
+    torch, _, root, _ = fast_install(install, monkeypatch)
+    for how in ("faster", "faster", "faster", "not needed", "not needed"):
+        env = {}
+        assert gt.protect(torch, {"gfx1201"}, env, root) == how and (gt.LIBPATH in env) == (how == "faster")
+        if env:
+            os.remove(os.path.join(env[gt.LIBPATH], NAME))
+    assert len(os.listdir(root)) == 3
+
+
+def test_no_home(install, monkeypatch, tmp_path):
+    """A container's user without HOME and passwd entry: "~" is not replaced."""
+    torch, _, _, want = fast_install(install, monkeypatch)
+    monkeypatch.setattr(gt.os.path, "expanduser", lambda path: path)
+    monkeypatch.chdir(tmp_path)
+    env = {}
+    assert gt.protect(torch, {"gfx1201"}, env) == "faster"
+    monkeypatch.chdir(tmp_path.parent)
+    assert (pathlib.Path(env[gt.LIBPATH]) / NAME).read_bytes() == want
+
+    def deleted():
+        raise FileNotFoundError(2, "No such file or directory")
+    monkeypatch.setattr(gt.os, "getcwd", deleted)
+    monkeypatch.setattr(gt, "_cache_root", lambda: os.path.join(gt.os.getcwd(), "~"))
+    for start, how in (({}, "not needed"), ({gt.LIBPATH: "/of/a/parent"}, "user")):
+        env = dict(start)
+        assert gt.protect(torch, {"gfx1201"}, env) == how and env == start
+
+
+@pytest.mark.parametrize("hip", ["7.13.99004", "7.14.60850", "7.99.1", "7.2.1"])
+@pytest.mark.parametrize("safe, fast", [("1", "1"), ("1", "0"), ("0", "1"), ("0", "0")])
+def test_both_switches(install, monkeypatch, hip, safe, fast):
+    torch, source, root, _ = fast_install(install, monkeypatch)
+    data, version = (source / NAME).read_bytes(), tuple(map(int, hip.split(".")[:2]))
+    monkeypatch.setattr(gt, "FAST_TABLES", {v: {hashlib.sha256(data).hexdigest()} for v in ((7, 13), (7, 14))})
+    wrong, measured = version < (7, 14), version in ((7, 13), (7, 14))
+    start = {gt.ENV: safe, gt.ENV_FAST: fast}
+    env, want = dict(start), data
+    how = gt.protect(rocm(torch, hip, "x"), {"gfx1201"}, env, root, say = lambda _: None)
+    if safe == "1":
+        want = gt.patched_table(data) if wrong else data
+        if fast == "1" and measured:
+            want = gt.faster_table(want, gt.GOOD if wrong else gt.GOOD + gt.BAD)
+    if want == data:
+        assert how == ("off" if safe == "0" else "not needed") and env == start and not os.path.exists(root)
+    else:
+        assert how == ("tables" if wrong else "faster") and (pathlib.Path(env[gt.LIBPATH]) / NAME).read_bytes() == want
+
+
+def test_other_cards_and_versions_read_no_file(install, monkeypatch):
+    torch, _, root = install
+
+    def read(*_a, **_k):
+        raise AssertionError("a file was read")
+    for name in ("library_folder", "build_folder", "_files", "_read"):
+        monkeypatch.setattr(gt, name, read)
+    for hip in ("7.13.99004", "7.14.60850", "7.2.1", None):
+        for archs in (set(), {"gfx1200"}, {"gfx1100", "gfx1036"}, {"gfx1151"}, {"gfx90a"}, {"gfx942"}):
+            env = {}
+            assert gt.protect(rocm(torch, hip, "x"), archs, env, root) is None and env == {}
+    assert gt.protect(rocm(torch, "7.99.1", "x"), {"gfx1201"}, env, root) == "not needed" and env == {}
+
+
 @pytest.mark.parametrize("used", [False, True])
 def test_4096_after_products_before_the_import(install, monkeypatch, used):
     """ROCm has read its own tables then: that costs speed only, so nothing runs and nothing is said."""

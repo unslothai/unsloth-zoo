@@ -312,7 +312,8 @@ def library_folder(torch_module):
 
 
 def _cache_root():
-    return os.path.join(os.path.expanduser("~"), ".cache", "unsloth", "hipblaslt")
+    # "~" stays as it is without HOME and a passwd entry (containers): a relative path would break at the next chdir.
+    return os.path.abspath(os.path.join(os.path.expanduser("~"), ".cache", "unsloth", "hipblaslt"))
 
 
 def _wanted(name, archs):
@@ -343,6 +344,20 @@ def _link(source, target):
         os.symlink(source, target)
     except OSError:  # Windows without the right to make symbolic links; copies would take over 1 GB
         os.link(source, target)
+
+
+def _whole(folder, files, archs):
+    """False after a cache cleaner, a crash while writing, or a run with sudo whose folder this user cannot read."""
+    try:
+        for f, path in files.items():
+            target = os.path.join(folder, f)
+            if not _wanted(f, archs):
+                os.stat(target)
+            elif len(_read(target)) != os.path.getsize(path) and not f.endswith(".zlib"):
+                return False
+    except (OSError, zlib.error):
+        return False
+    return True
 
 
 def _proven(old, new, wrong = True, slow = False):
@@ -390,10 +405,15 @@ def build_folder(source, archs, root = None, wrong = True, fast = ()):
         else:
             info = os.stat(path)
             tag.update(repr((f, info.st_size, info.st_mtime_ns)).encode())
-    folder = os.path.join(root, f"{'_'.join(archs)}_{tag.hexdigest()[:16]}")
-    if os.path.isdir(folder):
-        return folder
-    if os.path.isfile(folder + ".clean"):
+    name = os.path.join(root, f"{'_'.join(archs)}_{tag.hexdigest()[:16]}")
+    for folder in (name, name + "_2", name + "_3"):  # a damaged one stays: another process may be replacing it too
+        if not os.path.isdir(folder):
+            break
+        if _whole(folder, files, archs):
+            return folder
+    else:
+        raise ValueError("the changed tables in the cache are damaged")
+    if os.path.isfile(name + ".clean"):
         return None
     tables = {f: _read(path) for f, path in files.items() if _wanted(f, archs)}
     if not tables or not all(b"Cijk_" in data for data in tables.values()):
@@ -409,7 +429,7 @@ def build_folder(source, archs, root = None, wrong = True, fast = ()):
     if not new:
         with contextlib.suppress(OSError):  # only saves reading them again
             os.makedirs(root, mode = 0o700, exist_ok = True)
-            open(folder + ".clean", "w").close()
+            open(name + ".clean", "w").close()
         return None
     os.makedirs(root, mode = 0o700, exist_ok = True)
     work = tempfile.mkdtemp(prefix = "build_", dir = root)
@@ -452,7 +472,10 @@ def _version(torch_module):
 
 
 def _ours(path, root = None):
-    return os.path.dirname(os.path.realpath(path)) == os.path.realpath(root or _cache_root())
+    try:
+        return os.path.dirname(os.path.realpath(path)) == os.path.realpath(root or _cache_root())
+    except OSError:  # the current folder was deleted
+        return False
 
 
 def without_our_tables(environ, root = None):
