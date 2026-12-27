@@ -4352,13 +4352,11 @@ def generate_batch(
 # mlx-vlm flushes cache states every 50 steps and each flush idles the GPU for about a step; mlx-lm uses 256.
 _VLM_CACHE_EVAL_INTERVAL = 256
 _PACKED_DECODE_BYTES = ContextVar("packed_decode_bytes", default = None)
-# The expert-bank floor cell inference._decode_submit reads; cleared as the step ends, so a copied context drops it.
 _DECODE_BUFFER_FLOOR = ContextVar("decode_buffer_floor", default = None)
 
 
 class _DecodeForward(_Delegate):
-    """A generation batch's own forward (prompts call the model directly), armed only for rows that ran the previous
-    one together: a joining row's lazy state (inputs, a quantized or reopened cache) is encoded at mlx's caps."""
+    """Armed only for rows that ran the last forward together; a joiner's lazy state encodes at mlx's caps."""
 
     def __init__(self, target, cell, batch, generator):
         super().__init__(target)
@@ -4460,14 +4458,14 @@ def _next_vlm_batch(generator):
     try:
         from .speculative import _decode_buffer_floor
 
-        # Disarmed for the step, so a stream that code in this forward advances runs its prompt path at mlx's caps.
+        # Disarmed for the step: a stream advanced from inside a forward runs its prompt path at mlx's caps.
         scope = _DECODE_BUFFER_FLOOR.set(None)
         if not getattr(batch, "is_speculative", False) and callable(getattr(batch, "_language_model", None)):
             cell[0] = _decode_buffer_floor(getattr(generator, "model", None)) or None
         if cell[0]:
             wrapped = _DecodeForward(batch._language_model, cell, batch, generator)
             batch._language_model, forward = wrapped, wrapped._target
-        else:  # the speculative engine budgets its own rounds; the next plain forward starts unsettled
+        else:  # No floor (speculative rounds budget their own); the next plain forward starts unsettled
             generator._unsloth_decode_rows = None
         return generator.next()
     except BaseException:

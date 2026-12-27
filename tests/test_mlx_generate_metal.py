@@ -5171,7 +5171,7 @@ def test_vlm_decode_steps_size_command_buffers_by_expert_banks(monkeypatch, requ
         hidden = mx.zeros((inputs.shape[0], 1, 8)) + (joined.pop() if joined else 0)
         inference._decode_submit(hidden)
         inference._submit(hidden)  # how zoo routes some families' mlx-vlm submits
-        # Python in the forward may copy the context or advance another stream: neither keeps this step's floor.
+        # Neither a copied context nor a stream advanced inside the forward keeps this step's floor.
         copies.append(contextvars.copy_context())
         generate._next_vlm_batch(nested)
         return hidden
@@ -5184,14 +5184,13 @@ def test_vlm_decode_steps_size_command_buffers_by_expert_banks(monkeypatch, requ
     nested = types.SimpleNamespace(_generation_batch = types.SimpleNamespace(uids = []),
                                    next = lambda: inference._decode_submit(mx.zeros((1,))))
 
-    # mlx-vlm's real decode step around a stub forward: processors, sampler and stop criteria run after it.
     batch = GenerationBatch(types.SimpleNamespace(language_model = language_model), list(range(5)), mx.arange(5),
                             [], lambda lp: tag("sample", mx.argmax(lp, -1)),
                             lambda token: tag("stop", False), [1000] * 5,
                             logits_processors = [[lambda tokens, logits: tag("processor", logits)]] * 5)
     generator = types.SimpleNamespace(_generation_batch = batch, _prompt_batch = None, _unprocessed_sequences = (),
                                       apc = None)
-    class Prompt:  # mlx-vlm's real prompt path calls the model itself, one column per chunk here
+    class Prompt:
         language_model = staticmethod(lambda *args, **kwargs: pytest.fail("the prompt path ran the decode forward"))
 
         def __call__(self, input_ids, cache = None, **kwargs):
@@ -5216,8 +5215,7 @@ def test_vlm_decode_steps_size_command_buffers_by_expert_banks(monkeypatch, requ
         assert all(entry[1] == stock for i, entry in enumerate(log) if i not in zoo) and caps() == stock
         return [log[i][1] for i in sorted(zoo)]
 
-    # Elements, not bytes; every array of 2+ dims led by num_experts counts, so the second bank's bias (98 Mi + 8 is 99)
-    # and the third's router (90.25 Mi), not its shared experts (leading dim 2).
+    # Mi elements (not bytes) of num_experts-led arrays of 2+ dims: routers and biases count, shared experts don't.
     wide = (4, 3, 1 << 22)
     moe = model((projection(SwitchLinear, weight = mx.zeros((4, 1024, 10240), mx.uint32)), None),
                 (projection(QuantizedSwitchLinear, weight = mx.zeros(wide, mx.uint8),
@@ -5229,7 +5227,6 @@ def test_vlm_decode_steps_size_command_buffers_by_expert_banks(monkeypatch, requ
     moe.switch_mlp.weight = mx.zeros((200 << 20,), mx.uint8)
     raised_caps = (50, 99)
     generator.model = moe
-    # The first step on a row set keeps mlx's caps; later ones raise only zoo's submit, never mlx-vlm's own work.
     assert step() == [stock] and step() == [raised_caps]
     for prompt, queued in ((object(), ()), (None, (1,)), (None, ())):
         generator._prompt_batch, generator._unprocessed_sequences = prompt, queued
@@ -5253,7 +5250,6 @@ def test_vlm_decode_steps_size_command_buffers_by_expert_banks(monkeypatch, requ
     assert step() == [stock] and step() == [raised_caps]
     batch.max_tokens[0] = batch._num_tokens[0] + 1
     assert step() == [raised_caps] and len(batch) == 3 and step() == [stock] and step() == [raised_caps]
-    # A row joining before the forward of the same step brings lazy state, which that forward encodes at mlx's caps.
     joiner = GenerationBatch(types.SimpleNamespace(language_model = language_model), [7], mx.arange(1), [],
                              lambda lp: mx.argmax(lp, -1), lambda token: False, [1000])
     joiner._next_lps = batch._next_lps[:1]
@@ -5268,7 +5264,7 @@ def test_vlm_decode_steps_size_command_buffers_by_expert_banks(monkeypatch, requ
     generator.model = model((projection(SwitchLinear, weight = mx.zeros((4, 1024, 17920), mx.uint8)), None))
     assert step() == [(50, 70)]
     generator.model = model((projection(QuantizedSwitchLinear, weight = mx.zeros((4, 1024, 25344), mx.uint8)), Block))
-    assert step() == [(50, 100)]  # 99 Mi of experts and the router's 0.25 Mi
+    assert step() == [(50, 100)]
     inference._decode_submit(mx.zeros((1,)))
     assert log[-1] == ("submit", stock)
 

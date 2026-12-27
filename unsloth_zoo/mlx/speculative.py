@@ -2274,15 +2274,14 @@ def _verify_buffer_budget():
 
 
 def _decode_buffer_floor(model):
-    # mlx caps a buffer's bound inputs in 2**20 elements; in decode they are resident expert banks, so a cap that holds
-    # a bank leaves the split to the op cap. Prefill keeps the cap: there a larger buffer pins its temporaries.
+    # Decode buffers are resident expert banks: a cap that holds one leaves the split to the op cap.
+    # Prefill keeps the cap: a larger buffer there pins its temporaries.
     state = getattr(model, "__dict__", None)
     if state is None:
         return 0
     floor = state.get("_unsloth_decode_buffer_floor")
     if floor is None:
-        # mlx's switch layers, and the formats and adapters that replace them, all expose an integer num_experts; a
-        # bank is the per-expert arrays (leading dimension num_experts) the block's experts bind.
+        # Switch layers and their replacements expose an int num_experts; a block's bank sums num_experts-led arrays.
         banks = {}
         for path, module in model.named_modules():
             experts = getattr(module, "num_experts", None)
