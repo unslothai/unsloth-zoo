@@ -6419,7 +6419,7 @@ def merge_and_overwrite_lora(
 
         # Per repo: an mxfp4 save can move on to a second one.
         _hub_files = _hub_index_path = None
-        _indexed = set()
+        _absent = []
 
         # config._name_or_path can be a local path: https://github.com/unslothai/unsloth/issues/2140
         is_local_path = False
@@ -6451,6 +6451,7 @@ def merge_and_overwrite_lora(
                                 _name for _name in index_data["weight_map"].values()
                                 if _shard_name_stays_inside(_name)
                             }
+                            _absent = _absent_shards(indexed_files, lambda name: os.path.isfile(os.path.join(model_name, name)))
                             if not safetensors_list:
                                 safetensors_list = list(indexed_files)
                                 for file in safetensors_list:
@@ -6545,6 +6546,8 @@ def merge_and_overwrite_lora(
                     if _hub_files is not None: _hub_index_path = _idx_path
                     with open(_idx_path, "r", encoding = "utf-8") as f:
                         _weight_map = json.load(f).get("weight_map", {})
+                    _root_files = {os.path.split(x["name"])[-1] for x in file_list}
+                    _absent = _absent_shards({v for v in _weight_map.values() if "/" not in v}, _root_files.__contains__)
                 _indexed = {os.path.split(v)[-1] for v in _weight_map.values()}
                 if _indexed and not set(safetensors_list).issubset(_indexed):
                     _kept = [s for s in safetensors_list if s in _indexed]
@@ -6570,11 +6573,10 @@ def merge_and_overwrite_lora(
         if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
             _source_config = _source_config_dict(model_name, token, _config_commit)
             _refuse_packed_quant_base(_find_quantization_config(_source_config), model_name, save_method)
-        _absent = sorted(_indexed - {os.path.split(f)[-1] for f in safetensors_list})
-        if _absent and push_to_hub and save_method == "mxfp4" and base_model_is_quantized:
+        if _absent and save_method not in _MERGES_FROM_LOADED_WEIGHTS:
             raise RuntimeError(
                 f"Unsloth: `{model_name}` is incomplete: its index names {', '.join(_absent)}, which it does not have. "
-                "Nothing was uploaded. Download the base model again."
+                "Nothing was written or uploaded. Download the base model again."
             )
         # Only a base Unsloth wrote for this merge: running out of disk in a user's own folder would damage it.
         _merges_in_place = (
@@ -9813,6 +9815,12 @@ _MERGES_FROM_LOADED_WEIGHTS = ("merged_4bit", "forced_merged_4bit")
 _SHARD_NAME = re.compile(r"^(.+)-(\d+)-of-(\d+)\.safetensors$")
 
 _CONSOLIDATED = "consolidated.safetensors"
+
+def _absent_shards(names, is_there):
+    """Files the index names but the checkpoint lacks; with none of them there, the index is from another save."""
+    absent = sorted(name for name in names if not is_there(name))
+    return absent if len(absent) < len(names) else []
+
 
 def _local_snapshot_is_complete(local_path, *, allow_zero_based = False):
     """An interrupted download can miss shards, and merging it would export a model with missing layers."""

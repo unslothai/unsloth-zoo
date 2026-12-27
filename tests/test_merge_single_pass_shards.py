@@ -1082,6 +1082,44 @@ def test_mxfp4_push_of_a_base_that_misses_a_file_stops_before_the_hub(tmp_path, 
             _counted_push(monkeypatch, tmp_path, model, name, 10**9, save_method = "mxfp4")
 
 
+@pytest.mark.parametrize("push", [False, True])
+@pytest.mark.parametrize("source", ["local", "cold"])
+@pytest.mark.parametrize("kind", ["16bit", "mxfp4_to_16bit", "mxfp4"])
+def test_a_base_that_misses_a_file_is_never_merged(tmp_path, monkeypatch, kind, source, push):
+    from pathlib import Path
+    from unsloth_zoo import saving_utils as S
+
+    monkeypatch.chdir(tmp_path)
+    if kind == "16bit":
+        name, model = _build(tmp_path, "20KB")
+        gone = sorted(Path(name).glob("*.safetensors"))[1]
+    else:
+        name, model, path = _packed_gpt_oss(tmp_path, monkeypatch, attention_only = True)
+        _split_like_gpt_oss_20b(path)
+        gone = path.parent / "model-00001-of-00002.safetensors"
+    gone.unlink()
+    if source == "cold":
+        name, downloads = _cold_hub(monkeypatch, tmp_path, name)
+        found = (name, False, "hub", kind != "16bit", None if kind == "16bit" else "mxfp4")
+        monkeypatch.setattr(S, "determine_base_model_source", lambda *a, **k: found)
+    monkeypatch.setattr(S, "create_huggingface_repo", lambda **k: pytest.fail("this creates the repository"))
+    with pytest.raises(RuntimeError, match = f"incomplete.*{gone.name}"):
+        S.merge_and_overwrite_lora(
+            lambda *a, **k: name, model = model, save_directory = "me/out", push_to_hub = push, low_disk_space_usage = True,
+            token = "offline", output_dtype = torch.bfloat16, save_method = "mxfp4" if kind == "mxfp4" else "merged_16bit",
+        )
+    assert not (tmp_path / "me").exists()
+    if source == "cold": assert not downloads
+
+
+def test_an_index_of_an_older_save_does_not_stop_a_merge(tmp_path):
+    base, model = _build(tmp_path)
+    with open(os.path.join(base, "model.safetensors.index.json"), "w") as f:
+        json.dump({"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}}, f)
+    H.run_merge(model, base, str(tmp_path / "out"), save_dtype = torch.bfloat16)
+    assert (tmp_path / "out" / "model.safetensors").is_file()
+
+
 @pytest.mark.parametrize("attention_only", [True, False])
 def test_mxfp4_push_goes_file_by_file_only_without_expert_lora(tmp_path, monkeypatch, attention_only):
     from unsloth_zoo import saving_utils as S
