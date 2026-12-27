@@ -14,7 +14,7 @@ from unsloth_zoo.rocm_build import is_rocm_torch
 _ARCHS = ("gfx1201",)  # Radeon AI PRO R9700 and the RX 9070 series; other cards are not measured
 _ANY = 1 << 30
 # {(format, x @ W^T): ((rows per expert over, up to, (BLOCK_M, packed rows, values, warps, unpacker, columns first), GGUF types), ...)}
-# Measured on an R9700; tiles whose kernel spills registers into scratch memory are left out: some gave wrong values or a memory fault.
+# Measured on an R9700; tiles whose kernel spills registers into scratch memory are left out.
 # Columns first: all columns of one row tile follow each other, so its rows and the expert's weights stay in the L2 cache.
 # The unpacker is PAIR_Q4_K for Q4_K and Q5_K, IQ_GROUPS for the other GGUF types, SPLIT for MXFP4. What is absent keeps the general rule.
 _TILES = {
