@@ -682,8 +682,9 @@ def _rocm_adds_after(device, rows_per_expert, transpose_b):
 
 def _ordered(grid, columns_first):
     """(grid, kernel options): with columns first, all columns of one row tile follow each other.
-    RDNA4 counts work groups of the second dimension in 16 bits."""
-    return (grid[::-1], {"N_FIRST": True}) if columns_first and grid[0] < 1 << 16 else (grid, {})
+    RDNA4 counts work groups of the second dimension in 16 bits. torch.compile refuses a kernel call that leaves out an option."""
+    swap = columns_first and grid[0] < 1 << 16
+    return grid[::-1] if swap else grid, {"N_FIRST": bool(swap)}
 
 
 def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias = None, addend = None):

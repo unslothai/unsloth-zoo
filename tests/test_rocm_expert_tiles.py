@@ -4,6 +4,7 @@
 """Radeon R9700 and RX 9070 cards take a measured tile per packed expert format; every other card keeps its rule."""
 
 import contextlib
+from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
@@ -166,8 +167,30 @@ def test_mxfp4_config_puts_the_packed_side_right(card, trans_b):
 
 def test_columns_first_turns_the_grid_unless_it_is_too_long():
     assert MX._ordered((100, 7), True) == ((7, 100), {"N_FIRST": True})
-    assert MX._ordered((100, 7), False) == ((100, 7), {})
-    assert MX._ordered((1 << 16, 7), True) == ((1 << 16, 7), {})
+    assert MX._ordered((100, 7), False) == ((100, 7), {"N_FIRST": False})
+    assert MX._ordered((1 << 16, 7), True) == ((1 << 16, 7), {"N_FIRST": False})
+
+
+@pytest.mark.skipif(not MX._HAS_TRITON, reason = "needs Triton")
+@pytest.mark.parametrize("arch", ["gfx1201", "gfx1151", ""])
+@pytest.mark.parametrize("rows,trans_b", [(2, FORWARD), (48, FORWARD), (48, BACKWARD), (300, FORWARD)])
+def test_mxfp4_launch_names_every_argument(card, monkeypatch, arch, rows, trans_b):
+    """torch.compile traces these kernels and raises when an argument is left to its default."""
+    card(arch, rocm = bool(arch))
+    monkeypatch.setattr(MX, "_asm_ok", lambda *a, **k: False)
+    monkeypatch.setattr(MX, "_big_tiles", lambda *a: False)
+    missing = []
+
+    def launcher(kernel):
+        def launch(*args, **options):
+            missing.extend(set(kernel.arg_names[len(args):]) - set(options))
+        return defaultdict(lambda: launch)
+
+    E, R, G = 4, 128, 2
+    blocks, scales = torch.zeros(E, R, G, 16, dtype = torch.uint8), torch.zeros(E, R, G, dtype = torch.uint8)
+    x, out = torch.zeros(rows, G * 32 if trans_b else R), torch.zeros(rows, R if trans_b else G * 32)
+    MX._launch(x, blocks, scales, torch.full((E,), rows // E, dtype = torch.int32), out, trans_b, None, launcher)
+    assert missing == []
 
 
 @pytest.mark.parametrize("arch,rocm,on", [("gfx1201", True, True), ("gfx1151", True, False), ("", False, True)])
