@@ -26,6 +26,8 @@ def workers(monkeypatch):
         raise _Started
 
     monkeypatch.delenv(dataset_num_proc.NUM_PROC_ENV_VAR, raising = False)
+    # datasets leaves "false" here when the pool below raises.
+    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "true")
     monkeypatch.setattr(dataset_num_proc, "_workers_unusable_reason", lambda: None)
     monkeypatch.setattr(dataset_num_proc, "_auto_num_proc", lambda: 2)
     monkeypatch.setattr(dataset_num_proc, "_clamp_by_memory", lambda n: n)
