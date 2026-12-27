@@ -910,10 +910,7 @@ def test_generation_prompt_and_reply_can_open_different_parts():
     assert _auto_loss(tok, messages) == "<call>lookup<end><think>Reason<text>Final<end>"
 
 
-@pytest.mark.parametrize("last", [False, True])
-@pytest.mark.parametrize("sequential", [False, True])
-@pytest.mark.parametrize("explicit", [False, True])
-def test_text_tool_wrapper_after_assistant_eos(last, sequential, explicit):
+def _tool_tokenizer():
     tok = _tokenizer(("<user>", "<bot>", "<end>"))
     tok.eos_token = "<end>"
     tok.chat_template = (
@@ -924,10 +921,19 @@ def test_text_tool_wrapper_after_assistant_eos(last, sequential, explicit):
         "{% else %}<bot>{{ m.content }}<end>{% endif %}{% endfor %}"
         "{% if add_generation_prompt %}<bot>{% endif %}"
     )
+    return tok
+
+
+@pytest.mark.parametrize("last", [False, True])
+@pytest.mark.parametrize("sequential", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("result", ["Result1", "Result1 quotes <｜tool▁outputs▁end｜> in text"])
+def test_text_tool_wrapper_after_assistant_eos(last, sequential, explicit, result):
+    tok = _tool_tokenizer()
     messages = [
         {"role": "user", "content": "Q"},
         {"role": "assistant", "content": "Call"},
-        {"role": "tool", "content": "Result1"},
+        {"role": "tool", "content": result},
         *([{"role": "assistant", "content": "Again"}] if sequential else []),
         {"role": "tool", "content": "Result2"},
         {"role": "assistant", "content": "Final"},
@@ -939,6 +945,25 @@ def test_text_tool_wrapper_after_assistant_eos(last, sequential, explicit):
     ids = tok(text, add_special_tokens = False).input_ids
     mask = train_on_responses_only(None, tokenizer = tok, return_function = True, **parts)
     assert tok.decode([i for i in mask({"input_ids": [ids]})["labels"][0] if i != -100]) == earlier
+
+
+def test_nested_tool_closer_quoted_in_result_and_reply():
+    tok = _tool_tokenizer()
+    tok.chat_template = tok.chat_template.replace(
+        "{{ m.content }}<｜tool▁outputs▁end｜>",
+        "<｜tool▁output▁begin｜>{{ m.content }}<｜tool▁output▁end｜><｜tool▁outputs▁end｜>",
+    )
+    messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "Call"},
+        {"role": "tool", "content": "Literal <｜tool▁outputs▁end｜> inside"},
+        {"role": "assistant", "content": "Explain <｜tool▁outputs▁end｜> here"},
+    ]
+    assert _auto_loss(tok, messages) == "Call<end>Explain <｜tool▁outputs▁end｜> here<end>"
+    text = tok.apply_chat_template(messages, tokenize = False).split("<｜tool▁output▁end｜>")[0]
+    ids = tok(text, add_special_tokens = False).input_ids
+    mask = train_on_responses_only(None, tokenizer = tok, return_function = True)
+    assert tok.decode([i for i in mask({"input_ids": [ids]})["labels"][0] if i != -100]) == "Call<end>"
 
 
 if __name__ == "__main__":
