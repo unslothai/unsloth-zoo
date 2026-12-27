@@ -56,20 +56,19 @@ def ktail_pad(x):
     return bool(KTAIL_DEVICES) and x.is_cuda and x.device.index in KTAIL_DEVICES
 
 
-# Bytes that must follow an input, and PyTorch's rounding of every allocation: up to there the memory is ours.
+# The kernel reads up to 126 bytes past an input; PyTorch rounds allocations to 512, so memory up to there is ours.
 _SPARE = 128
 _ROUND = 512
 
 
 def _with_spare(x):
-    """x, or a copy with spare memory behind it when x ends too close to the end of its memory."""
     rows, cols = x.shape
     down, along = x.stride()
     fast = cols if along == 1 else rows
     if not KTAIL_FORCE:
         if x.numel() == 0 or fast % _KTAIL == 0:
             return x
-        # PyTorch clones any other layout (expanded, every second value), and that clone has no spare memory.
+        # PyTorch clones other layouts (expanded, strided), and such a clone has no spare memory.
         as_is = down >= cols if along == 1 else down == 1 and along >= rows
         last = x.data_ptr() + ((rows - 1) * down + (cols - 1) * along + 1) * x.element_size()
         if as_is and -last % _ROUND >= _SPARE:
@@ -93,10 +92,10 @@ def _tokens_mm_impl(a, b, alpha):
 
 
 def _define_ops():
-    """Compiled graphs call the op: only there, at run time, are the addresses known."""
+    """Compiled code calls this op: padding depends on tensor addresses, known only at run time."""
     global _LIB
     if hasattr(torch.ops.unsloth_zoo, "tokens_mm"):
-        return True  # a re-executed module: the first definition stays registered
+        return True
     try:
         _LIB = torch.library.Library("unsloth_zoo", "FRAGMENT")
         _LIB.define("tokens_mm(Tensor a, Tensor b, float alpha) -> Tensor")
@@ -112,13 +111,12 @@ _HAS_OPS = _define_ops()
 
 
 def tokens_addmm_(out, a, b, alpha = 1.0):
-    """out = alpha * a @ b, summed over the tokens, in one product. Eager only; compiled code takes tokens_mm."""
     _tokens_addmm_impl(out, a, b, alpha)
     return out
 
 
 def _tokens_mm_padded(a, b, alpha = 1.0):
-    """alpha * a @ b over K = tokens; no addmm (torch 2.8/2.9 inductor miscompiles addmm with alpha, unsloth#3271)."""
+    """Plain mm, not addmm: torch 2.8/2.9 inductor miscompiles addmm with alpha (unsloth#3271)."""
     K = a.shape[1]
     K0 = K - K % _KTAIL
     tail_a = a.new_zeros((a.shape[0], _KTAIL))
@@ -130,14 +128,12 @@ def _tokens_mm_padded(a, b, alpha = 1.0):
 
 
 def tokens_mm(a, b, alpha = 1.0):
-    """alpha * a @ b, summed over the tokens."""
     if _HAS_OPS:
         return torch.ops.unsloth_zoo.tokens_mm(a, b, float(alpha))
     return _tokens_mm_padded(a, b, alpha)
 
 
 def spare_rows(x):
-    """x with memory behind it that x.T @ g may read. Only widths off 64 fault."""
     if not ktail_pad(x) or x.shape[-1] % _KTAIL == 0:
         return x
     if torch.compiler.is_compiling() or type(x) not in (torch.Tensor, torch.nn.Parameter):

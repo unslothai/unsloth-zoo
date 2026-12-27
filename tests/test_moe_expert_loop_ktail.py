@@ -16,8 +16,6 @@ ENDS = [40, 110, 110, 149]
 
 
 class _RowSums(TorchDispatchMode):
-    """For each [IN, rows] @ [rows, OUT] product: bytes of memory behind the end of each operand."""
-
     def __init__(self, wide_in, wide_out):
         super().__init__()
         self.wide, self.behind = (wide_in, wide_out), []

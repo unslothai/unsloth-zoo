@@ -257,7 +257,6 @@ def test_result_gradient_kept_exact_under_autocast():
 
 
 def _ends_before(boundary, rows, cols, transposed = False):
-    """A bf16 [rows, cols] whose last value ends `boundary` bytes before a multiple of 512."""
     block = torch.zeros(rows * cols + 1024, dtype = torch.bfloat16)
     first = (-(block.data_ptr() + 2 * rows * cols) - boundary) % 512 // 2
     x = block[first : first + rows * cols]
@@ -334,7 +333,7 @@ def test_a_chain_of_layers_copies_only_at_the_end_of_memory(monkeypatch, compile
     grads()
     seen.clear()
     got = grads()
-    assert len(seen) == 4 * layers  # two products per layer, two inputs each
+    assert len(seen) == 4 * layers
     for width, behind, kept in seen:
         assert kept is (width == wide or behind >= kt._SPARE), (width, behind)
     assert sum(kept for *_, kept in seen) >= 2 * layers
@@ -388,7 +387,6 @@ def test_the_kernel_stays_inside_the_tensors(tmp_path):
     assert done.returncode == 0 and "no fault" in done.stdout, done.stdout[-1000:] + done.stderr[-2000:]
 
 
-# What torch.version.hip and torch.__version__ of AMD's wheels say, and wheels that name no HIP version.
 @pytest.mark.parametrize(
     "hip, tag, padded",
     [

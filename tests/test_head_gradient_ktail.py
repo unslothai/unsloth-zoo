@@ -151,7 +151,6 @@ def _whole_tile(hidden, head, index):
 @pytest.mark.parametrize("vocab, affected", [(200, True), (128, False)])
 @pytest.mark.parametrize("path", [_fp32_out, _preference, _whole_tile], ids = lambda f: f.__name__[1:])
 def test_half_heads_with_a_float32_gradient(padded, monkeypatch, path, vocab, affected):
-    """These products write float32: AMD's kernels for them read past the end just the same."""
     from unsloth_zoo.fused_losses import fused_linear as fl, preference_loss as pl
     behind, real = [], torch.mm
 
@@ -163,7 +162,7 @@ def test_half_heads_with_a_float32_gradient(padded, monkeypatch, path, vocab, af
             return product(*args, **kwargs)
         return run
 
-    def half(a, b, out_dtype = None, out = None):  # the CPU has no float32 output for 16-bit inputs
+    def half(a, b, out_dtype = None, out = None):
         y = real(a.float(), b.float())
         return y if out is None else out.copy_(y)
 
