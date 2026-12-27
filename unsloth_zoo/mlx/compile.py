@@ -32,9 +32,8 @@ from typing import Any, Callable, Iterable, Mapping
 
 _PATCHES_INSTALLED = False
 _PATCHED_ARCHES: set[str] = set()
-# Installed embedders that encode the images and videos of one batch (`_encode_media_streams`); families that
-# inherit one (Qwen4, Prism) encode both too.
-_MIXED_MEDIA_EMBEDDERS: set = set()
+# Qwen4 and Prism inherit Qwen3.5's embedder.
+_MIXED_MEDIA_EMBEDDERS: set[Callable] = set()
 _PATCHED_PATTERN_BUNDLES: set[str] = set()
 _PATCH_BINDINGS: set[tuple[str, str, str, str]] = set()
 
@@ -3804,10 +3803,9 @@ def _install_qwen3_omni_compile_patches(
 
     @wraps(original_backbone_call)
     def training_backbone_call(self, *args, **kwargs):
-        # The replacement embedder's list-form deepstack (mixed batches in eval too) only reads here.
-        replaced = isinstance(kwargs.get("deepstack_visual_embeds"), list)
-        call = patched_backbone_call if getattr(self, "training", False) or replaced else original_backbone_call
-        return call(self, *args, **kwargs)
+        if getattr(self, "training", False) or isinstance(kwargs.get("deepstack_visual_embeds"), list):
+            return patched_backbone_call(self, *args, **kwargs)
+        return original_backbone_call(self, *args, **kwargs)
 
     def patched_get_input_embeddings(self, input_ids=None, pixel_values=None, **kwargs):
         # Audio trains eagerly through upstream, whose rope index wants array grids.

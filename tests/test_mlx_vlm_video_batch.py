@@ -116,9 +116,9 @@ def test_a_missing_clip_file_names_its_path(monkeypatch, tmp_path):
 
     monkeypatch.setattr(vu, "fetch_video", unreadable)
     with pytest.raises(FileNotFoundError, match = "video file not found: .*gone.mp4"):
-        _extract_vlm_media({}, _video_messages(f"file://{tmp_path}/gone.mp4"), None)
-    (tmp_path / "broken.mp4").write_bytes(b"")  # an existing file, or a refused source, keeps the reader's own error
-    for source in (str(tmp_path / "broken.mp4"), "concat:a.mp4|b.mp4", "file://host/share/gone.mp4"):
+        _extract_vlm_media({}, _video_messages((tmp_path / "gone.mp4").as_uri()), None)
+    (tmp_path / "broken.mp4").write_bytes(b"")
+    for source in (str(tmp_path), str(tmp_path / "broken.mp4"), "concat:a.mp4|b.mp4", "file://host/share/gone.mp4"):
         with pytest.raises(ValueError, match = "nframes"):
             _extract_vlm_media({}, _video_messages(source), None)
 
@@ -466,10 +466,10 @@ def test_video_refused_for_families_whose_embedder_drops_videos(model_type):
 
 
 def test_unknown_clip_rate_is_omitted_not_passed_as_none():
-    class Processor(_FakeVideoProcessor):  # mlx-vlm Qwen3-Omni divides by a passed fps
-        def __call__(self, text = None, videos = None, **kwargs):
-            assert kwargs.get("fps", 1.0) is not None
-            return self._call(text = text, videos = videos, **{"padding": None, "return_tensors": None, "add_special_tokens": None, **kwargs})
+    class Processor(_FakeVideoProcessor):
+        def __call__(self, **kwargs):
+            assert "fps" not in kwargs
+            return super().__call__(**kwargs)
 
     processor = Processor()
     _processor_vlm_inputs(processor, ["t1"], [[]], 32, all_videos = [["clip-a"]], all_video_kwargs = [{}])
@@ -498,20 +498,12 @@ def test_mixed_image_and_video_batch_is_refused_for_single_stream_embedders(mode
         )
 
 
-@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen4", "gemma4"])
-def test_mixed_image_and_video_batch_reaches_two_stream_embedders(model_type, monkeypatch):
-    import sys
-    import types
+@pytest.mark.parametrize("model_type", ["qwen2_5_vl", "qwen3_5", "qwen4", "prism_hadamard_qwen35", "qwen3_omni_moe", "gemma4"])
+def test_mixed_image_and_video_batch_reaches_two_stream_embedders(model_type):
     import unsloth_zoo.mlx.compile as mc
 
-    class Installed:  # zoo's two-stream embedder; Qwen4 inherits Qwen3.5's
-        def get_input_embeddings(self): ...
-
-    class Inheriting(Installed): ...
-
-    monkeypatch.setattr(mc, "_MIXED_MEDIA_EMBEDDERS", {Installed.get_input_embeddings})
-    for name, model in (("qwen3_5", Installed), ("qwen4", Inheriting)):
-        monkeypatch.setitem(sys.modules, f"mlx_vlm.models.{name}", types.SimpleNamespace(Model = model))
+    pytest.importorskip(f"mlx_vlm.models.{model_type}")
+    mc.install_mlx_compile_patches()
     processor = _FakeVideoProcessor()
     processor._unsloth_model_type = model_type
     _processor_vlm_inputs(processor, ["t1", "t2"], [["img"], []], 32, all_videos = [[], ["clip-a"]])

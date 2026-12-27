@@ -3713,7 +3713,6 @@ def _vlm_encodes_both_media(model_type):
 
     if model_type in _VLM_MIXED_MEDIA_MODEL_TYPES:
         return True
-    # Looked up, not imported: a loaded model's module is always there.
     model_cls = getattr(sys.modules.get(f"mlx_vlm.models.{model_type}"), "Model", None)
     return getattr(model_cls, "get_input_embeddings", None) in _MIXED_MEDIA_EMBEDDERS
 
@@ -7231,17 +7230,20 @@ def _video_element_dict(video):
 
 
 def _missing_local_video(element):
-    """The local path of a clip whose file does not exist, as CUDA's missing-video check resolves it."""
     from unsloth_zoo.vision_utils import _ffmpeg_protocol, _is_network_share, resolve_file_uri_to_path
 
     path = element.get("video")
     if not isinstance(path, str) or _ffmpeg_protocol(path) not in ("", "file"):
         return None
-    local = resolve_file_uri_to_path(path)
-    # A file: URL naming a host, or a share, keeps the reader's own refusal.
-    if not local or local.startswith("file:") or _is_network_share(local):
+    try:
+        path = resolve_file_uri_to_path(path)
+        if not path or path[:5].lower() == "file:" or _is_network_share(path):
+            return None
+        os.stat(path)
+    except FileNotFoundError:
+        return path
+    except (OSError, ValueError):
         return None
-    return local if not os.path.isfile(local) else None
 
 
 def _vlm_size_factor(processor):
@@ -7414,7 +7416,6 @@ def _extract_vlm_media(
                         **({"clip_frames": clip_frames} if clip_frames else {}),
                     )
                 except Exception as error:
-                    # A missing file decodes as zero frames and fails with an unrelated frame-count error.
                     missing = _missing_local_video(element)
                     if missing is None:
                         raise
