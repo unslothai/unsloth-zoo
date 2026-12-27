@@ -91,7 +91,7 @@ def test_a_selectively_quantized_model_reloads_from_its_merged_4bit_save(tmp_pat
         out = model(mx.array([[5, 9, 17, 33]]))
         return grids, {**dict(mlx_tree_flatten(model.parameters())), "logits": getattr(out, "logits", out)}
 
-    def mixed(path, module):  # the first entry is not the common grid, and {} leaves a module dense
+    def mixed(path, module):
         return {"group_size": 32, "bits": 8} if path.endswith("layers.0.self_attn.q_proj") else "layers.0" in path or {}
 
     _write_tiny_checkpoint(tmp_path / "base", kind)
