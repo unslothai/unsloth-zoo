@@ -1,21 +1,9 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Video decoding without decord / torchcodec / torchvision.io.read_video (gone in recent torchvision, e.g. 0.29): an
-Apple Silicon MLX install has neither torchvision nor PyAV, only mlx-vlm's opencv-python."""
+"""An Apple Silicon MLX install has neither torchvision nor PyAV, only opencv-python."""
+
+from types import SimpleNamespace
 
 import pytest
 
@@ -108,7 +96,6 @@ def test_cv2_reader_matches_pyav_frames(monkeypatch, clip):
     got, got_fps = vision_utils._read_video_cv2(ele)
     assert got.dtype == torch.uint8 and got.shape == want.shape
     assert got_fps == pytest.approx(want_fps)
-    # Same frames in the same order, RGB not BGR: red channel ramps, blue stays dark.
     assert (got[:, 0].float().mean((1, 2)) - want[:, 0].float().mean((1, 2))).abs().max() < 4
     assert got[:, 0].float().mean() > got[:, 2].float().mean() + 20
     assert torch.all(got[1:, 0].float().mean((1, 2)) > got[:-1, 0].float().mean((1, 2)))
@@ -218,7 +205,7 @@ def test_cv2_reader_still_rejects_a_truly_invalid_request(clip):
 def test_fetch_video_through_cv2_only(backends, monkeypatch, clip):
     pytest.importorskip("cv2")
     backends("cv2")
-    # The Apple Silicon case: no torchvision module at all, so the resize must not touch it either.
+    # No torchvision module at all, so the resize must not touch it either.
     monkeypatch.delattr(vision_utils, "transforms", raising = False)
     frames, fps = vision_utils.fetch_video({"video": clip, "nframes": 4}, return_video_sample_fps = True)
     assert frames.shape[0] == 4 and fps > 0
@@ -243,3 +230,72 @@ def test_resize_without_torchvision_matches_torchvision(monkeypatch):
     got = vision_utils._resize_video(video, 28, 56)
     assert got.dtype == want.dtype and got.shape == want.shape
     assert torch.equal(got, want)
+
+
+def _video_processor(**attributes):
+    from transformers.video_processing_utils import BaseVideoProcessor
+
+    video_processor = type("VideoProcessor", (), {"sample_frames": BaseVideoProcessor.sample_frames})()
+    video_processor.__dict__.update(attributes)
+    return SimpleNamespace(video_processor = video_processor)
+
+
+@pytest.mark.parametrize("hints, start", [
+    ({}, 0), ({"nframes": 4}, 0), ({"nframes": 4, "video_start": 1.0, "video_end": 2.5}, 10),
+])
+@pytest.mark.parametrize("attributes", [
+    {}, {"do_sample_frames": True, "num_frames": 3},
+], ids = ["takes the clip as it is", "fixed count (Gemma 4)"])
+@pytest.mark.parametrize("reader, module", [("_read_video_cv2", "cv2"), ("_read_video_torchvision", "av")])
+def test_the_times_written_next_to_the_frames_are_true(monkeypatch, clip, reader, module, attributes, hints, start):
+    pytest.importorskip(module)
+    monkeypatch.setattr(vision_utils, "_torchvision_read_video", lambda: None)
+    monkeypatch.setattr(vision_utils, "_PROCESSOR_TAKES_VIDEO_METADATA", True)
+    monkeypatch.setattr(vision_utils, "_VIDEO_RATE_FROM_METADATA", True)
+    read = getattr(vision_utils, reader)
+    every_frame, _ = read({"video": clip, "nframes": FRAMES})
+    video, rate = read({"video": clip, **hints})
+    ((video,),), kwargs = vision_utils.video_processor_kwargs(_video_processor(**attributes), [[video]], [rate])
+    metadata, = kwargs["video_metadata"]
+    written = torch.tensor(metadata["frames_indices"]) / metadata["fps"]
+    assert torch.equal(every_frame[start + (written * 10).round().long()], video)
+    if not attributes:
+        assert len(metadata["frames_indices"]) / metadata["total_num_frames"] * metadata["fps"] == pytest.approx(rate)
+
+
+@pytest.mark.parametrize("hints", [{}, {"nframes": 4}, {"nframes": 4, "video_start": 1.0, "video_end": 2.9}])
+@pytest.mark.parametrize("module, name", [("qwen3_vl", "Qwen3VLVideoProcessor"), ("glm4v", "Glm4vVideoProcessor"), (None, None)],
+                         ids = ["Qwen3-VL", "GLM-4V", "takes every second frame"])
+def test_a_processor_that_samples_again_gets_its_own_frames_and_their_true_times(monkeypatch, clip, module, name, hints):
+    pytest.importorskip("cv2")
+    monkeypatch.setattr(vision_utils, "_PROCESSOR_TAKES_VIDEO_METADATA", True)
+    monkeypatch.setattr(vision_utils, "_VIDEO_RATE_FROM_METADATA", True)
+    if module is None:
+        processor = _video_processor(do_sample_frames = True, fps = 2)
+        type(processor.video_processor).sample_frames = lambda self, metadata, fps = None: range(0, metadata.total_num_frames, 2)
+    else:
+        pytest.importorskip("torchvision")
+        module = pytest.importorskip(f"transformers.models.{module}.video_processing_{module}")
+        processor = SimpleNamespace(video_processor = getattr(module, name)())
+    every_frame, _ = vision_utils._read_video_cv2({"video": clip, "nframes": FRAMES})
+    read, rate = vision_utils._read_video_cv2({"video": clip, **hints})
+    ((video,),), kwargs = vision_utils.video_processor_kwargs(processor, [[read]], [rate])
+    metadata, = kwargs["video_metadata"]
+    start = int(hints.get("video_start", 0) * 10)
+    written = torch.tensor(metadata["frames_indices"]) / metadata["fps"]
+    assert torch.equal(every_frame[start + (written * 10).round().long()], video)
+    assert torch.equal(video, read[::2] if module is None else read)
+    assert kwargs["do_sample_frames"] is False
+
+
+def test_a_sampler_that_cannot_be_asked_still_samples_by_the_average_rate(monkeypatch, clip):
+    pytest.importorskip("cv2")
+    monkeypatch.setattr(vision_utils, "_PROCESSOR_TAKES_VIDEO_METADATA", True)
+    monkeypatch.setattr(vision_utils, "_VIDEO_RATE_FROM_METADATA", True)
+    processor = _video_processor(do_sample_frames = True, fps = 2)
+    type(processor.video_processor).sample_frames = lambda self, metadata, needed: None
+    video, rate = vision_utils._read_video_cv2({"video": clip})
+    ((same,),), kwargs = vision_utils.video_processor_kwargs(processor, [[video]], [rate])
+    metadata, = kwargs["video_metadata"]
+    assert same is video and "do_sample_frames" not in kwargs
+    assert metadata["fps"] == rate and metadata["frames_indices"] == list(range(len(video)))

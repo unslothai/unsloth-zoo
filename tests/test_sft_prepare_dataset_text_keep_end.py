@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Raw text rows honor truncation_mode = "keep_end", like prompt/completion and messages rows."""
 
 import pytest

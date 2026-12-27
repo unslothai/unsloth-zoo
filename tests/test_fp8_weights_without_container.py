@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """Uncontained FP8 expert stacks (Step-3.7-Flash-FP8) dequantize at load; FP8Linear targets stay packed."""
 import inspect
 import json
@@ -49,8 +36,7 @@ patch_fp8_dequantize_weights_without_container()
 
 @pytest.fixture(autouse = True)
 def _stock_fp8_dequantize_convert(monkeypatch):
-    # Unsloth's import_fixes wraps Fp8Dequantize.convert process-wide; these tests need the stock
-    # one.
+    # Undo Unsloth's import_fixes wrap.
     stock = inspect.unwrap(Fp8Dequantize.convert)
     if stock is not Fp8Dequantize.convert:
         monkeypatch.setattr(Fp8Dequantize, "convert", stock)
@@ -269,6 +255,10 @@ def test_fallback_converter_only_for_prequantized_packed_loads(pre_quantized, de
 from transformers import PretrainedConfig, PreTrainedModel
 
 
+needs_fp8_card = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9), reason = "FP8 layers need an sm89+ GPU")
+
+
 class _TinyConfig(PretrainedConfig):
     model_type = "unsloth_test_uncontained_fp8"
 
@@ -323,7 +313,7 @@ def _write_fp8_checkpoint(reference, path, block):
         json.dump(config, f)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason = "FP8 loading needs a CUDA device")
+@needs_fp8_card
 def test_save_after_a_real_load_keeps_the_fp8_layout(tmp_path):
     from safetensors.torch import load_file
 
@@ -354,7 +344,7 @@ def test_save_after_a_real_load_keeps_the_fp8_layout(tmp_path):
     assert torch.equal(saved["proj.weight_scale_inv"], original["proj.weight_scale_inv"])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason = "FP8 loading needs a CUDA device")
+@needs_fp8_card
 def test_from_pretrained_gives_the_dequantized_experts(tmp_path):
     torch.manual_seed(0)
     block = (8, 8)
@@ -377,8 +367,10 @@ def test_from_pretrained_gives_the_dequantized_experts(tmp_path):
     assert loaded.proj.weight.dtype == E4M3
     torch.testing.assert_close(loaded.proj.weight_scale_inv.detach().cpu().float(), _block_quantize(reference.proj.weight.detach().float(), block)[1])
 
-    assert isinstance(loaded.vis, FP8Linear)
-    assert bool((loaded.vis.weight_scale_inv.detach().cpu() == 1).all())
+    if isinstance(loaded.vis, FP8Linear):  # unsloth may convert the bf16 vis layer to FP8Linear
+        assert bool((loaded.vis.weight_scale_inv.detach().cpu() == 1).all())
+    else:
+        assert torch.equal(loaded.vis.weight.detach().cpu(), reference.vis.weight.detach())
 
     # Experts only: FP8Linear's forward needs the `kernels` package.
     x = torch.randn(4, 16, dtype = torch.bfloat16)

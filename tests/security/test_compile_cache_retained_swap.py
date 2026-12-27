@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Guards a cache-file swap between create_new_function(overwrite = False)'s equality read and rank
-0's second digest, which executed its bytes even without UNSLOTH_COMPILE_OVERWRITE=0."""
 import os
 import sys
 import tempfile
@@ -48,7 +33,7 @@ def _swap_before_decision(monkeypatch, name, cache_dir):
     original = compiler._compiled_cache_decision
 
     def swapped(function_location, *args, **kwargs):
-        # The equality read already passed; another writer replaces the file now.
+        # Another writer replaces the file after the equality read has passed.
         planted = cache_dir / f".{name}.planted"
         planted.write_text(_PLANTED)
         os.replace(planted, function_location)
@@ -60,7 +45,7 @@ def _swap_before_decision(monkeypatch, name, cache_dir):
 def test_file_swapped_after_equality_check_is_not_executed(cache_dir, monkeypatch):
     monkeypatch.delenv("UNSLOTH_COMPILE_OVERWRITE", raising = False)
     name = "UnslothRetainedSwapProbe"
-    compiler.create_new_function(name, _GENUINE, "math", [], overwrite = False)  # warm, genuine cache
+    compiler.create_new_function(name, _GENUINE, "math", [], overwrite = False)
     sys.modules.pop(name, None)
     _swap_before_decision(monkeypatch, name, cache_dir)
 
@@ -71,7 +56,6 @@ def test_file_swapped_after_equality_check_is_not_executed(cache_dir, monkeypatc
 
 
 def test_overwrite_zero_still_keeps_an_edited_cache(cache_dir, monkeypatch):
-    """UNSLOTH_COMPILE_OVERWRITE=0 keeps the user's own edited file, as before."""
     name = "UnslothRetainedSwapProbeEdited"
     compiler.create_new_function(name, _GENUINE, "math", [], overwrite = False)
     sys.modules.pop(name, None)

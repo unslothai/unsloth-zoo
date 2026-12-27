@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
 
 """Post-lm_head scales (Falcon-H1, HyperCLOVAX) must reach the fused kernel; dropping one trained on 128x-off logits and NaN'd on step 1. CPU only."""
 

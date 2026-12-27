@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""higher_precision_softmax must not downcast a float32 softmax; a bf16 cast flips near-tied experts."""
+"""higher_precision_softmax must not downcast float32, since bf16 flips near-tied experts."""
 
 import inspect
 import textwrap
@@ -100,7 +87,6 @@ def test_compiled_router_keeps_float32_weights():
 
 @pytest.mark.parametrize("dtype, tol", [(torch.float32, 1e-5), (torch.bfloat16, 0.0)])
 def test_compiled_router_model_parity(monkeypatch, dtype, tol):
-    """Logits and every decoder submodule's output match transformers with the compiler-rewritten router."""
     mg = _gemma4()
     ids = _ids()
     ref_logits, ref_acts = _forward(_tiny_model(mg, dtype), ids)

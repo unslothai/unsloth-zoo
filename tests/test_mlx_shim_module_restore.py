@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Shim fixtures must restore unsloth_zoo.mlx.* in both sys.modules and parent attributes; restoring only sys.modules (issue 1131) broke six other test files."""
 
 from __future__ import annotations
 
@@ -38,7 +23,6 @@ def _owned(name):
 
 
 def _walk_parent_attributes(name):
-    """Resolve a dotted module name the way `import a.b.c as x` does."""
     parts = name.split(".")
     module = sys.modules.get(parts[0])
     for part in parts[1:]:
@@ -49,7 +33,6 @@ def _walk_parent_attributes(name):
 
 
 def test_restore_puts_parent_attributes_back():
-    """A drop-and-reimport cycle must leave both lookup paths on one module."""
     from mlx_simulation import restore_modules, snapshot_modules
 
     import unsloth_zoo.mlx.trainer  # noqa: F401
@@ -74,12 +57,10 @@ def test_restore_puts_parent_attributes_back():
 
 
 def test_restore_drops_attributes_for_modules_it_cannot_restore():
-    """A submodule imported only under the shim must not stay bound as parent.child with nothing in sys.modules; that split is the same bug in reverse."""
     from mlx_simulation import restore_modules, snapshot_modules
 
     saved = snapshot_modules(_owned)
-    # Put every module back afterwards: evicting them for good made later files (test_mlx_speculative.py) re-import
-    # unsloth_zoo.mlx.speculative, so their collection-time names pointed at a different module than the code under test.
+    # Restore all modules, or names bound by later test files go stale (issue 1131).
     original = dict(saved)
     fresh = [
         name for name in ("unsloth_zoo.mlx.trainer", "unsloth_zoo.mlx.utils")
@@ -103,7 +84,6 @@ def test_restore_drops_attributes_for_modules_it_cannot_restore():
 
 
 def test_the_shim_files_use_the_shared_restore():
-    """Both shim fixtures must use restore_modules, not sys.modules.update, which shipped in issue 1131 and caused six failures in unrelated files."""
     from pathlib import Path
 
     here = Path(__file__).resolve().parent

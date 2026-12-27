@@ -1,6 +1,4 @@
-# Unsloth Zoo - Utilities for Unsloth
-# Test the bf16->fp16 downcast warning in unsloth_zoo.mlx.loader._convert_mlx_dtype.
-# Warning gated on model_type being in unsloth_zoo.FORCE_FLOAT32.
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -15,7 +13,6 @@ def _install_mlx_shim():
 
 
 class _FakeArray:
-    """Minimal stand-in for an mx.array carrying just .dtype/.nbytes/.astype."""
     def __init__(self, dtype):
         import torch
         self._t = torch.zeros((1,), dtype=dtype)
@@ -57,7 +54,6 @@ def _bf_fp_msgs(caught):
 
 
 def test_force_float32_list_exported():
-    """FORCE_FLOAT32 is importable from the top-level unsloth_zoo namespace."""
     import unsloth_zoo
     assert "gemma3," in unsloth_zoo.FORCE_FLOAT32
     assert "gpt_oss" in unsloth_zoo.FORCE_FLOAT32
@@ -65,14 +61,13 @@ def test_force_float32_list_exported():
 
 
 def test_force_float32_matches_config_json_model_types():
-    """Real on-disk config.json model_type strings; the MLX matcher must accept them verbatim."""
     from unsloth_zoo.mlx.loader import _is_force_float32_arch
     real_world = [
-        "gemma3",       # google/gemma-3-*
-        "gemma3_text",  # google/embeddinggemma-*
-        "gemma3n",      # google/gemma-3n-*
-        "gpt_oss",      # openai/gpt-oss-*
-        "qwen3_5",      # Qwen/Qwen3.5-*
+        "gemma3",
+        "gemma3_text",
+        "gemma3n",
+        "gpt_oss",
+        "qwen3_5",
     ]
     for model_type in real_world:
         assert _is_force_float32_arch(model_type) is True, (
@@ -81,7 +76,6 @@ def test_force_float32_matches_config_json_model_types():
 
 
 def test_warns_on_bf16_to_fp16_for_gemma3():
-    """The production scenario: gemma3 bf16 weights downcast to fp16."""
     import torch
     from unsloth_zoo.mlx.loader import _convert_mlx_dtype
 
@@ -98,7 +92,6 @@ def test_warns_on_bf16_to_fp16_for_gemma3():
 
 
 def test_warns_for_other_force_float32_archs():
-    """gpt_oss and qwen3_5 also need the warning."""
     import torch
     from unsloth_zoo.mlx.loader import _convert_mlx_dtype
 
@@ -111,7 +104,6 @@ def test_warns_for_other_force_float32_archs():
 
 
 def test_no_warning_for_safe_architecture():
-    """A model NOT in FORCE_FLOAT32 (e.g. llama) downcasts silently."""
     import torch
     from unsloth_zoo.mlx.loader import _convert_mlx_dtype
 
@@ -128,10 +120,9 @@ def test_no_warning_for_safe_architecture():
 
 
 def test_gemma3_comma_does_not_match_gemma3n():
-    """The trailing-comma trick: 'gemma3,' must NOT prefix-match other variants."""
+    """The trailing comma in 'gemma3,' stops it prefix-matching other variants."""
     import torch
     from unsloth_zoo.mlx.loader import _is_force_float32_arch
-    # gemma3n matches via its own entry, not by 'gemma3,' prefix-swallowing.
     assert _is_force_float32_arch("gemma3") is True
     assert _is_force_float32_arch("gemma3n") is True
     assert _is_force_float32_arch("gemma3text") is True
@@ -139,7 +130,6 @@ def test_gemma3_comma_does_not_match_gemma3n():
 
 
 def test_no_warning_on_bf16_to_fp32_upcast():
-    """Upcasts are safe; no warning even for gemma3."""
     import torch
     from unsloth_zoo.mlx.loader import _convert_mlx_dtype
 
@@ -153,7 +143,6 @@ def test_no_warning_on_bf16_to_fp32_upcast():
 
 
 def test_no_warning_on_fp32_to_fp16_downcast():
-    """fp32->fp16 is a different (explicit) regime; no warning."""
     import torch
     from unsloth_zoo.mlx.loader import _convert_mlx_dtype
 
@@ -167,7 +156,6 @@ def test_no_warning_on_fp32_to_fp16_downcast():
 
 
 def test_no_warning_when_no_cast_needed():
-    """All params already at target_dtype -> early return."""
     import torch
     from unsloth_zoo.mlx.loader import _convert_mlx_dtype
 
@@ -181,7 +169,6 @@ def test_no_warning_when_no_cast_needed():
 
 
 def test_cast_still_happens_after_warning():
-    """The warning is advisory only — the cast still occurs."""
     import torch
     from unsloth_zoo.mlx.loader import _convert_mlx_dtype
 

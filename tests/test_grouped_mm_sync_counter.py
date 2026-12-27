@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""GROUPED_MM_SYNC_CALLS counts the grouped GEMMs that read expert offsets on the host."""
 
 import pytest
 import torch
@@ -118,7 +103,6 @@ def test_fallback_predicate(monkeypatch, rocm, cap, cuda, dtype, groups, expecte
 
 
 def test_compiled_site_counted_once_per_trace_without_graph_break():
-    # CPU stands in for a card torch serves with its fallback; fullgraph=True fails on any graph break.
     torch._dynamo.reset()
     x, w, _ = _case()
 
@@ -143,7 +127,6 @@ def test_eager_torch_fallback_counted_per_call():
 
 
 def test_compiled_cache_copy_counts_into_package():
-    # Unsloth execs a copy of moe_utils from its compiled cache; its calls must land in the package's counters.
     import types
     copy = types.ModuleType("unsloth_compiled_cache.moe_utils_copy")
     copy.__dict__.update({k: v for k, v in vars(M).items() if not k.startswith("__")})
@@ -156,7 +139,7 @@ def test_compiled_cache_copy_counts_into_package():
 
 
 def test_transformers_wrapper_classifies_at_weight_dtype(monkeypatch):
-    # transformers casts input.to(weight.dtype) before torch._grouped_mm: fp32 input + bf16 weight is a bf16 call.
+    # transformers casts input to weight.dtype, so fp32 input + bf16 weight is a bf16 call.
     seen = []
     monkeypatch.setattr(
         M, "_torch_grouped_mm_takes_fallback",
@@ -166,7 +149,7 @@ def test_transformers_wrapper_classifies_at_weight_dtype(monkeypatch):
     import types
     import transformers.integrations
     from unsloth_zoo.temporary_patches import moe_experts_interface as MEI
-    tm = types.ModuleType("transformers.integrations.moe")  # stand-in: the real one moves across versions
+    tm = types.ModuleType("transformers.integrations.moe")
     tm._grouped_mm = lambda i, w, o: None
     monkeypatch.setitem(sys.modules, "transformers.integrations.moe", tm)
     monkeypatch.setattr(transformers.integrations, "moe", tm, raising = False)
@@ -181,7 +164,7 @@ def test_transformers_wrapper_classifies_at_weight_dtype(monkeypatch):
 
 
 def test_compiled_site_with_symbolic_expert_count():
-    # dynamic=True makes the expert count a SymInt: tracing must not fail, and each trace counts once.
+    # dynamic=True makes the expert count a SymInt.
     torch._dynamo.reset()
 
     @torch.compile(fullgraph = True, dynamic = True, backend = "eager")
@@ -215,7 +198,7 @@ def _patched_transformers_module(monkeypatch, can_use):
 
 
 def test_transformers_own_fallback_counts_as_loop(monkeypatch):
-    # transformers' grouped_mm_fallback reads offs.tolist(): a sync whatever the card.
+    # transformers' grouped_mm_fallback reads offs.tolist(): a sync on any card.
     monkeypatch.setattr(M, "_torch_grouped_mm_takes_fallback", lambda *args: False)
     tm = _patched_transformers_module(monkeypatch, lambda i, w, o: False)
     x, w, offsets = _case()

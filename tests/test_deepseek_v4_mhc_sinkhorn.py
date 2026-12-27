@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""DeepSeek-V4 / V4.1 mHC mixer compile modes (`UNSLOTH_DSV4_MHC_FAST`)."""
 
 import json
 import os
@@ -96,7 +81,6 @@ def test_forward_is_bitwise_stock_and_backward_tracks_fp64(kind, device):
 
 
 def test_unrolled_function_gradcheck_fp64_and_matches_stock():
-    # Checks the compiled path's autograd.Function run eagerly: exact derivative via gradcheck in fp64, and the same values as the stock loop.
     from unsloth_zoo.temporary_patches.mhc_sinkhorn import _SinkhornKnopp
 
     x = (torch.randn(3, 4, 4, dtype = torch.float64) * 3).softmax(-1) + EPS
@@ -137,7 +121,7 @@ def test_compiled_path_is_the_unrolled_function_and_eager_is_stock():
     torch._dynamo.reset()
     torch.compile(lambda c: unsloth_sinkhorn_knopp(c, ITERS, EPS), backend = backend, fullgraph = True)(x)
     assert graphs and "autograd_function_apply" in graphs[-1], graphs
-    # The unrolled form has no reductions at all; the stock loop has one per normalisation.
+    # The unrolled form has no reductions; the stock loop has one per normalisation.
     assert "sum" not in graphs[-1], graphs[-1]
     # hc > 8 keeps the vectorised loop even when compiling.
     graphs.clear()
@@ -184,7 +168,7 @@ def test_rewrite_registered_for_v4_and_v41_and_kill_switch(tmp_path, monkeypatch
 
     for model_type, cls in (("deepseek_v4", "DeepseekV4HyperConnection"), ("deepseek_v41", "DeepseekV41HyperConnection")):
         assert cls in compiler.MODULE_FORWARD_SOURCE_REWRITES[model_type]
-        # Still listed: without a matching rewrite (or with the kill switch) the mixer stays eager.
+        # Still listed: without a rewrite (or with the kill switch) the mixer stays eager.
         assert cls in compiler.DISABLE_COMPILE_MODULES
 
     module = _module_from_source(tmp_path, "mhc_stock_src", MHC_SINKHORN_SOURCE)
@@ -215,7 +199,6 @@ def test_changed_upstream_source_is_not_rewritten(tmp_path, monkeypatch, mode):
     changed = MHC_SINKHORN_SOURCE.replace("self.hc_eps)\n", "self.hc_eps * 2)\n", 1)
     module = _module_from_source(tmp_path, "mhc_changed_src", changed)
     assert compiler.module_forward_source_rewrites(module, "deepseek_v4") == {}
-    # Two copies of the loop: ambiguous, not rewritten either.
     module = _module_from_source(tmp_path, "mhc_twice_src", MHC_SINKHORN_SOURCE * 2)
     assert compiler.module_forward_source_rewrites(module, "deepseek_v4") == {}
 
@@ -309,7 +292,6 @@ def test_v4_mixer_compiles_through_the_rewrite(tmp_path):
     # HyperHead has no Sinkhorn and runs once per forward: it stays eager.
     assert child["DeepseekV4HyperHead"] == "torch_compiler_disable_unless_decode", child
     assert child["finite"], child
-    # post / comb / collapsed / dx / dfn / dbase / dscale vs the stock eager module.
     assert max(child["rel_errs"]) < 2e-2, child
 
 
