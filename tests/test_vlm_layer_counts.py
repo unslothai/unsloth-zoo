@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""get_model_type returns the vision name, so a top-level branch is dead; the bound falls back to 32 and Mllama loses cross-attn gates on text layers 33 and 38."""
+"""A top-level branch is dead because get_model_type returns the vision name."""
 import pytest
 import torch
 
@@ -122,7 +109,6 @@ def test_plain_causal_lm_still_returns_an_int():
 
 @pytest.mark.parametrize("model_type", ["mllama", "gemma3", "gemma4"])
 def test_missing_sub_configs_do_not_raise(model_type):
-    # A vision model_type with no text_config used to raise AttributeError.
     assert isinstance(get_model_layer_counts(Cfg(model_type = model_type)), dict)
 
 

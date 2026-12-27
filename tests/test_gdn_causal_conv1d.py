@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Triton GatedDeltaNet causal conv vs the transformers torch fallback."""
 
 import copy
 import inspect
@@ -93,15 +78,13 @@ def test_matches_reference(B, D, T, W, dtype, bias, act, channel_last):
         if dtype == torch.float32:
             assert e_ours < 1e-5, (name, e_ours, e_torch)
         else:
-            # At most 2x torch's own rounding error, plus a small floor.
             floor = 4e-3 if dtype == torch.bfloat16 else 5e-4
             assert e_ours <= 2 * e_torch + floor, (name, e_ours, e_torch)
             assert _rel(o, t.to(o.dtype)) < 2 * floor + 2 * e_torch, (name, _rel(o, t), e_torch)
 
 
 def _native_reference(x, w, b, act):
-    """causal-conv1d's arithmetic: fp32 accumulate, bias and SiLU on the fp32 accumulator, one cast.
-    Shifted multiply-adds, not F.conv1d, so cuDNN TF32 cannot change the fp32 sums."""
+    """causal-conv1d arithmetic: fp32 accumulate and SiLU, one cast; shifts avoid cuDNN TF32."""
     T, W = x.shape[-1], w.shape[-1]
     xp = torch.nn.functional.pad(x.float(), (W - 1, 0))
     acc = sum(xp[:, :, j:j + T] * w.float()[:, j, None] for j in range(W))
@@ -124,7 +107,7 @@ def test_bitwise_forward_no_bias(dtype):
 
 @requires_cuda
 def test_large_fp16_preactivation_stays_finite():
-    # fp16 x and weights, fp32 pre-activation -80000 < -65504: causal-conv1d returns -0.
+    # The fp32 pre-activation -80000 overflows fp16; causal-conv1d returns -0.
     B, T, D, W = 1, 64, 128, 4
     x = torch.full((B, D, T), -40000.0, device = "cuda", dtype = torch.float16)
     w = torch.zeros(D, W, device = "cuda", dtype = torch.float16)
@@ -217,7 +200,7 @@ def test_legacy_keeps_configured_activation_cpu():
 
 def test_legacy_seq_idx_cpu():
     import inspect
-    # Named and honoured: unsloth's hybrid packing gate keys on a named `seq_idx`.
+    # unsloth's hybrid packing gate keys on a named `seq_idx`.
     assert "seq_idx" in inspect.signature(gcc._legacy_causal_conv1d_fn).parameters
     g = torch.Generator().manual_seed(0)
     x = torch.randn(1, 8, 10, generator = g, dtype = torch.float64)
@@ -249,7 +232,7 @@ def hub_kernels(monkeypatch):
     if not hasattr(hub_kernels, "use_kernel_func_from_hub_with_fallback"):
         pytest.skip("transformers without use_kernel_func_from_hub_with_fallback")
     import transformers.integrations as integrations
-    # On a CUDA host importing unsloth_zoo already patched it: start unpatched.
+    # Importing unsloth_zoo on CUDA already patched it: start unpatched.
     original = _unpatched_decorator(hub_kernels.use_kernel_func_from_hub_with_fallback)
     monkeypatch.setattr(hub_kernels, "use_kernel_func_from_hub_with_fallback", original)
     monkeypatch.setattr(integrations, "use_kernel_func_from_hub_with_fallback", original)
@@ -264,7 +247,7 @@ def _unpatched_decorator(decorator):
 
 @pytest.fixture(autouse = True)
 def _restore_modeling_modules(monkeypatch):
-    """The patch rebinds every imported target modeling module, not just the one a test asks for; restoring all keeps later tests starting from the same state."""
+    """The patch rebinds every imported target modeling module, so restore them all."""
     import sys
     for module_name, module in list(sys.modules.items()):
         if module is None or not module_name.startswith("transformers.models.") or ".modeling_" not in module_name:
@@ -280,13 +263,13 @@ def _real_gdn_modeling(monkeypatch, name = "transformers.models.qwen3_5.modeling
     if getattr(modeling, "causal_conv1d_fn", None) is None or not hasattr(modeling, "use_kernel_func_from_hub_with_fallback"):
         pytest.skip(f"transformers < 5.15 {name}")
     decorator = _unpatched_decorator(modeling.use_kernel_func_from_hub_with_fallback)
-    # Both attributes are rebound: the patch also rebinds the decode update, and a test that leaves it patched changes what the next test starts from.
+    # The patch also rebinds the decode update, so restore both attributes.
     for attr in ("causal_conv1d_fn", "causal_conv1d_update"):
         fn = getattr(modeling, attr, None)
         if fn is None:
             continue
         if gcc._is_marked(fn):
-            # Rebuild from the first unpatched layer: functools.wraps copies the mark, so a patched one stays marked.
+            # functools.wraps copies the mark, so rebuild from the first unpatched layer.
             base = fn
             while gcc._is_marked(base) and getattr(base, "__wrapped__", None) is not None:
                 base = base.__wrapped__
@@ -302,7 +285,7 @@ def test_hub_decorator_wraps_only_gdn_fallbacks(hub_kernels):
     assert gcc._patch_hub_decorator() is patched
     gdn_fn = _gdn_fn("transformers.models.qwen3_5.modeling_qwen3_5")
     assert gcc._is_marked(patched("causal_conv1d_fn", "causal_conv1d")(gdn_fn))
-    # Mamba2 mixers share both dispatches; models outside both lists keep the hub wrapper.
+    # Mamba2 mixers share both dispatches.
     for name in ("transformers.models.mamba2.modeling_mamba2", "transformers.models.nemotron_h.modeling_nemotron_h"):
         assert gcc._is_marked(patched("causal_conv1d_fn", "causal_conv1d")(_gdn_fn(name)))
         assert gcc._is_marked(patched("causal_conv1d_update", "causal_conv1d")(_gdn_fn(name)))
@@ -387,7 +370,7 @@ def test_gated_delta_net_layer_engages_triton(hub_kernels, monkeypatch):
     ours = run()
     assert gcc.GDN_CAUSAL_CONV1D_STATS["triton_fwd"] == stats["triton_fwd"] + 1
     assert gcc.GDN_CAUSAL_CONV1D_STATS["triton_bwd"] == stats["triton_bwd"] + 1
-    # Against fp32, not the bf16 torch path: SiLU on the fp32 accumulator differs from it by design.
+    # Compare to fp32: SiLU on the fp32 accumulator differs from the bf16 torch path by design.
     for o, r, t in zip(ours, oracle, ref):
         assert _rel(o, r) <= 2 * _rel(t, r) + 4e-3, (_rel(o, r), _rel(t, r))
     monkeypatch.setenv(gcc._KILL_SWITCH, "1")
@@ -458,7 +441,7 @@ def test_legacy_modeling_imported_at_patch_time(monkeypatch):
 
 
 def test_fallback_counter_is_not_read_while_tracing(monkeypatch):
-    # A global read inside a compiled region would become a guard and recompile every call.
+    # A global read in a compiled region becomes a guard and recompiles every call.
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     x, w = torch.randn(1, 8, 5), torch.randn(8, 4)
     before = dict(gcc.GDN_CAUSAL_CONV1D_STATS)
@@ -522,7 +505,7 @@ def test_install_mamba_ssm_triton_conv_only_fills_missing_functions(monkeypatch)
     assert gcc.install_mamba_ssm_triton_conv()
     assert fake.causal_conv1d_fwd_function is gcc.mamba_causal_conv1d_fwd_function
     assert gcc.mamba_fused_uses_triton_conv()
-    assert gcc.install_mamba_ssm_triton_conv()  # idempotent
+    assert gcc.install_mamba_ssm_triton_conv()
 
     real = lambda *a: None
     fake.causal_conv1d_fwd_function = real
@@ -548,7 +531,7 @@ def test_conv_launches_reuse_a_cached_plan(monkeypatch):
     seq_idx = torch.zeros(2, 70, dtype = torch.int32, device = "cuda")
     seq_idx[:, 40:] = 1
     outs = []
-    for _ in range(3):  # full launch (plan cached), self-checked cached launch, cached launch
+    for _ in range(3):  # Full launch, self-checked cached launch, then cached launch.
         y = gcc._launch_fwd(x.transpose(1, 2), w, b, "silu", seq_idx)
         dx, dw, db = gcc._launch_bwd(x.transpose(1, 2), w, b, dy.transpose(1, 2), "silu", True, True, True, seq_idx)
         outs.append((y, dx, dw, db))
@@ -568,7 +551,7 @@ def test_conv_launch_skips_the_cache_when_unsafe(monkeypatch):
     gcc._launch_fwd(x.transpose(1, 2), w, b, "silu")
     assert gcc._conv_plans == {}
     monkeypatch.setattr(gcc, "_triton_launcher_verified", lambda: True)
-    # 2-byte offset: Triton would have specialized the plan on 16-byte alignment.
+    # Triton would have specialized the plan on 16-byte alignment.
     xu = torch.empty(x.numel() + 1, dtype = x.dtype, device = "cuda")[1:].view_as(x).copy_(x)
     gcc._launch_fwd(xu.transpose(1, 2), w, b, "silu")
     assert gcc._conv_plans == {}
@@ -606,7 +589,7 @@ def test_mamba_drop_ins_take_the_torch_path_when_autograd_tracks(monkeypatch):
 
 
 def _oracle_seq(x, w, b, seq_idx, act = "silu"):
-    """fp64 per-position oracle with causal_conv1d's packing rules: taps stay in their segment and seq_idx < 0 padding outputs 0."""
+    """Taps stay in their segment; seq_idx < 0 outputs 0."""
     x, w = x.double(), w.double()
     b = b.double() if b is not None else None
     B, D, T = x.shape
@@ -631,7 +614,7 @@ def _oracle_seq(x, w, b, seq_idx, act = "silu"):
 @requires_cuda
 @pytest.mark.parametrize("wdtype", [torch.float32, torch.bfloat16])
 def test_mamba_drop_ins_keep_the_parameter_dtype(wdtype):
-    # Autocast gives causal_conv1d bf16 x with fp32 parameter: no downcast, fp32 accumulate, output in x dtype, dW/db in parameter dtype (DISPATCH_WTYPE).
+    # fp32 params with bf16 x: no downcast, output in x dtype, dW/db in parameter dtype.
     B, T, D, W = 2, 70, 96, 4
     g = torch.Generator(device = "cuda").manual_seed(0)
     x = torch.randn(B, T, D, device = "cuda", generator = g).to(torch.bfloat16).transpose(1, 2)
@@ -656,8 +639,7 @@ def test_mamba_drop_ins_keep_the_parameter_dtype(wdtype):
 @requires_cuda
 @pytest.mark.parametrize("act", ["silu", None])
 def test_negative_seq_idx_is_padding(act):
-    # causal_conv1d zeroes output at seq_idx < 0 and no padding tap reaches a real position; the gradient of that
-    # constant 0 is exact 0, so padding adds nothing to dx, dW, db.
+    # Padding (seq_idx < 0) outputs 0 and contributes nothing to dx, dW, db.
     B, T, D, W = 2, 40, 64, 4
     g = torch.Generator(device = "cuda").manual_seed(1)
     x = torch.randn(B, T, D, device = "cuda", generator = g).to(torch.bfloat16).transpose(1, 2)
@@ -665,11 +647,11 @@ def test_negative_seq_idx_is_padding(act):
     b = (torch.randn(D, device = "cuda", generator = g) * 0.1).to(torch.bfloat16)
     dout = torch.randn(B, T, D, device = "cuda", generator = g).to(torch.bfloat16).transpose(1, 2)
     seq_idx = torch.zeros(B, T, dtype = torch.int32, device = "cuda")
-    seq_idx[0, :5] = -1          # left padding
+    seq_idx[0, :5] = -1
     seq_idx[0, 20:] = 1
-    seq_idx[1, 25:30] = -1       # padding between two segments
+    seq_idx[1, 25:30] = -1
     seq_idx[1, 30:] = 2
-    seq_idx[1, 36:] = -1         # right padding
+    seq_idx[1, 36:] = -1
     silu = act is not None
     y = gcc.mamba_causal_conv1d_fwd_function(x, w, b, seq_idx, None, None, silu)
     dx, dw, db, _ = gcc.mamba_causal_conv1d_bwd_function(x, w, b, dout, seq_idx, None, None, None, False, silu)
@@ -683,7 +665,6 @@ def test_negative_seq_idx_is_padding(act):
     assert _rel(dx, xr.grad) < 2e-2
     assert _rel(dw, wr.grad) < 2e-2
     assert _rel(db, br.grad) < 2e-2
-    # The torch reference the drop-ins fall back to follows the same rule.
     xr2, wr2, br2 = (t.detach().double().requires_grad_(True) for t in (x, w, b))
     ref2 = gcc._causal_conv1d_reference_seq_idx(xr2, wr2, br2, act, seq_idx, pad_negative = True)
     ref2.backward(dout.double())
@@ -694,7 +675,7 @@ def test_negative_seq_idx_is_padding(act):
 
 @requires_cuda
 def test_mamba_drop_ins_launch_with_the_fp32_parameter(monkeypatch):
-    # No bf16 copy of an fp32 weight / bias: the kernels read the parameter itself.
+    # No bf16 copy of an fp32 weight or bias: kernels read the parameter itself.
     seen = []
     real_fwd, real_bwd = gcc._launch_fwd, gcc._launch_bwd
     monkeypatch.setattr(gcc, "_launch_fwd", lambda x, w, b, *a, **k: seen.append((w.dtype, b.dtype)) or real_fwd(x, w, b, *a, **k))
@@ -708,7 +689,7 @@ def test_mamba_drop_ins_launch_with_the_fp32_parameter(monkeypatch):
 
 @requires_cuda
 def test_cuda_graph_capture_after_one_warmup(monkeypatch):
-    # The launcher's self-check syncs to the host and would invalidate CUDA graph capture; one eager warm-up builds plans so capture takes the full launch.
+    # The self-check syncs to host and breaks CUDA graph capture, so warm up eagerly once.
     if not gcc._triton_launcher_verified():
         pytest.skip("cached launcher needs Triton 3.6+")
     monkeypatch.setattr(gcc, "_conv_plans", {})
@@ -740,7 +721,7 @@ def test_cuda_graph_capture_after_one_warmup(monkeypatch):
     assert torch.equal(y, eager)
     for t, ref in zip((x, w, b), eager_grads):
         assert torch.equal(t.grad, ref)
-    # No verdict was recorded while capturing: the next eager call still runs the self-check.
+    # No verdict is recorded during capture, so the next eager call self-checks.
     assert gcc._conv_fast_ok == {}
     for t in (x, w, b):
         t.grad = None
@@ -750,13 +731,12 @@ def test_cuda_graph_capture_after_one_warmup(monkeypatch):
 
 @requires_cuda
 def test_wrong_cached_launch_still_caught_after_a_capture(monkeypatch):
-    # Skipping the self-check during capture must not skip it for good: a wrong cached launch is still caught on the first eager cached launch.
     if not gcc._triton_launcher_verified():
         pytest.skip("cached launcher needs Triton 3.6+")
     monkeypatch.setattr(gcc, "_conv_plans", {})
     monkeypatch.setattr(gcc, "_conv_fast_ok", {})
     x, w, b, _ = _inputs(1, 64, 64, 4, torch.float32, True, False)
-    ref = gcc._launch_fwd(x.transpose(1, 2), w, b, "silu")  # builds the plan
+    ref = gcc._launch_fwd(x.transpose(1, 2), w, b, "silu")
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = gcc._launch_fwd(x.transpose(1, 2), w, b, "silu")
@@ -771,7 +751,7 @@ def test_wrong_cached_launch_still_caught_after_a_capture(monkeypatch):
 @requires_cuda
 @pytest.mark.parametrize("xdtype", [torch.float16, torch.bfloat16])
 def test_mamba_mixed_dtype_preactivation_stays_in_the_parameter_dtype(xdtype):
-    # fp16 x with fp32 parameter: SiLU must see the fp32 pre-activation, as narrowing -360000 to fp16 first gives -inf and SiLU then NaN; bf16 must agree too.
+    # Narrowing the fp32 pre-activation to fp16 gives -inf, then SiLU NaN.
     B, T, D, W = 1, 8, 64, 4
     x = torch.full((B, T, D), -30000.0, device = "cuda", dtype = xdtype).transpose(1, 2)
     w = torch.full((D, W), 3.0, device = "cuda")
@@ -810,7 +790,7 @@ print("RESULT " + json.dumps(out))
 
 
 def test_reverse_mixed_dtype_preactivation_does_not_overflow():
-    # fp16 weights with wider x: rounding the fp32 accumulator to fp16 before SiLU gives -inf, then NaN.
+    # Rounding the fp32 accumulator to fp16 weights' dtype before SiLU gives NaN.
     pytest.importorskip("triton")
     import json
     import subprocess
@@ -822,7 +802,6 @@ def test_reverse_mixed_dtype_preactivation_does_not_overflow():
     result = json.loads(line[len("RESULT "):])
     assert result.pop("file") == gcc.__file__
     assert result == {"torch.float32": [0, 0, 0], "torch.bfloat16": [0, 0, 0]}
-    # The torch references the drop-ins fall back to follow the same rule.
     for xdtype in (torch.float32, torch.bfloat16):
         x = torch.full((1, 64, 8), -30000.0, dtype = xdtype)
         w = torch.full((64, 4), 3.0, dtype = torch.float16)
@@ -863,8 +842,7 @@ print("RESULT " + json.dumps(out))
 
 
 def test_silu_runs_on_the_fp32_accumulator():
-    # causal-conv1d applies SiLU to the fp32 accumulator, then casts once. Rounding the accumulator
-    # to fp16 first turns a finite input into -inf, then NaN, in the output and both gradients.
+    # SiLU runs on the fp32 accumulator; rounding to fp16 first gives -inf, then NaN.
     pytest.importorskip("triton")
     import json
     import subprocess
@@ -876,13 +854,12 @@ def test_silu_runs_on_the_fp32_accumulator():
     result = json.loads(line[len("RESULT "):])
     assert result.pop("file") == gcc.__file__
     assert result["nonfinite"] == [0, 0, 0], result
-    # An fp32 sigmoid is off in the last bit, which moves 1 of 5120 values; rounding the accumulator first misses ~25%.
+    # An fp32 sigmoid may be off in the last bit.
     assert result["mismatch"] < 0.002 and result["max_ulps"] <= 1, result
 
 
 def _kernels_func_layer(func):
-    # kernels' use_kernel_forward_from_hub on a function: a Func() module whose class forward
-    # closes over the decorated function and that keeps no __wrapped__ (kernels 0.16 / 0.17).
+    # Mimics kernels 0.16 / 0.17: a Func() module that keeps no __wrapped__.
     class Func(torch.nn.Module):
         def forward(self, *args, **kwargs):
             return func(*args, **kwargs)
@@ -891,17 +868,15 @@ def _kernels_func_layer(func):
 
 
 def test_patch_rebinds_a_hub_layer_imported_before_the_patch(hub_kernels, monkeypatch):
-    # Modeling module imported with kernels installed before the patch: its conv is already a hub
-    # layer. Packed calls must still reach the Triton dispatch, not the "install causal_conv1d" error.
+    # A hub layer imported before the patch must still reach Triton on packed calls.
     pytest.importorskip("triton")
     modeling = _real_gdn_modeling(monkeypatch)
     monkeypatch.setattr(hub_kernels, "use_kernel_forward_from_hub", lambda name: _kernels_func_layer)
     decorator = hub_kernels.use_kernel_func_from_hub_with_fallback
     for attr in ("causal_conv1d_fn", "causal_conv1d_update"):
         fn = getattr(modeling, attr)
-        # Without kernels the module holds transformers' wrapper; decorate its torch function again as import would.
         if isinstance(fn, torch.nn.Module):
-            # Skip because with kernels installed the module already holds the real layer (no __wrapped__ to rebuild from).
+            # With kernels installed the real layer has no __wrapped__ to rebuild from.
             pytest.skip("kernels installed: test_patch_rebinds_the_real_modeling_module covers the real layer")
         layer = decorator(attr, "causal_conv1d")(fn.__wrapped__)
         assert isinstance(layer, torch.nn.Module) and not hasattr(layer, "__wrapped__")
@@ -935,7 +910,7 @@ def test_qwen4_exp_gdn_conv_honours_seq_idx(hub_kernels, monkeypatch):
     assert gcc._is_marked(modeling.causal_conv1d_update)
     g = torch.Generator().manual_seed(0)
     x, w, b = torch.randn(1, 8, 12, generator = g), torch.randn(8, 4, generator = g), torch.randn(8, generator = g)
-    cuts = ((0, 1), (1, 6), (6, 12))   # a 1-token document, one wider than the kernel, the rest
+    cuts = ((0, 1), (1, 6), (6, 12))
     seq_idx = torch.cat([torch.full((e - s,), i, dtype = torch.int32) for i, (s, e) in enumerate(cuts)])[None]
     y = modeling.causal_conv1d_fn(x, w, b, activation = "silu", seq_idx = seq_idx)
     expected = torch.cat([gcc.causal_conv1d_reference(x[..., s:e], w, b, "silu") for s, e in cuts], dim = -1)

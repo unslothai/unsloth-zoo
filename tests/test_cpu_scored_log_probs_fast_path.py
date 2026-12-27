@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
 
@@ -105,8 +92,7 @@ def test_entropy_or_grad_keeps_the_gradient_path(monkeypatch):
 @pytest.mark.parametrize("vocab", [64, 32768])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_no_grad_scoring_keeps_confident_log_probs(dtype, vocab):
-    # Leads of 5..30 over the other logits, target at index 0 or random: z_t - logsumexp rounds log p_t to 0 (or
-    # absorbs the other classes into exp(0) = 1) in fp32; the fast path must match float64 and the gradient path.
+    # Confident targets: fp32 z_t - logsumexp can round log p_t to 0.
     torch.manual_seed(0)
     n = 16
     targets = torch.randint(0, vocab, (n,))

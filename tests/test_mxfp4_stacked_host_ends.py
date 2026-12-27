@@ -78,7 +78,7 @@ def test_saved_tensor_hooks_keep_one_read_per_layer(monkeypatch, hooks):
         reads.append(1)
         return real_tolist(self)
 
-    def grouped(inputs, param, counts, ends, transpose, host_ends = None):
+    def grouped(inputs, param, counts, ends, transpose, host_ends = None, addend = None):
         assert mse._read_host_ends(counts, host_ends) == [2, 2, 5, 6]
         return inputs * 2
 

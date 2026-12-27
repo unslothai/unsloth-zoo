@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from typing import Any, List, Optional, Tuple, Union, Dict, Set, Callable
 import os
@@ -113,14 +100,11 @@ def _patch_deepseek_v3_naive_moe():
 
 
 def _patch_deepseek_v3_causal_lm_forward():
-    # Patch DeepseekV3ForCausalLM.forward for GRPO: return hidden_states instead
-    # of logits when UNSLOTH_RETURN_HIDDEN_STATES=1.
     try:
         from transformers.models.deepseek_v3 import modeling_deepseek_v3
         from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3ForCausalLM
 
-        # transformers 5.19 returns MoeCausalLMOutputWithPast and no longer imports
-        # CausalLMOutputWithPast into this module; earlier versions only have the latter.
+        # transformers 5.19 no longer imports CausalLMOutputWithPast into modeling_deepseek_v3.
         _output_class = getattr(modeling_deepseek_v3, "MoeCausalLMOutputWithPast", None) or getattr(
             modeling_deepseek_v3, "CausalLMOutputWithPast", None
         )
@@ -206,8 +190,7 @@ def _patch_deepseek_v3_causal_lm_forward():
                 **extra,
             )
 
-        # Preserve __qualname__ so _unsloth_get_batch_samples can detect
-        # this is a CausalLM forward and compute num_items_in_batch properly.
+        # _unsloth_get_batch_samples detects CausalLM forwards by __qualname__.
         _patched_causal_lm_forward.__qualname__ = _original_causal_lm_forward.__qualname__
         # Lets the compiler read (and fuse the loss of) the real forward, as with functools.wraps.
         _patched_causal_lm_forward.__wrapped__ = _original_causal_lm_forward

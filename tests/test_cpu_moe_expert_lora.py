@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import copy
 
@@ -438,9 +425,7 @@ def _lora_linears(model):
                   if hasattr(m, "base_layer") and len(getattr(m, "lora_A", {})) and ".experts" not in n)
 
 
-# Qwen3-MoE / Qwen3-Next: PEFT's v5 MoE conversion maps the bare gate_proj / up_proj / down_proj names onto the
-# fused expert stacks. When lora_dropout / DoRA keep the stacks frozen, those names must not bring them back
-# as a ParamWrapper that raises; attention and shared-expert projections keep their LoRA.
+# When lora_dropout / DoRA freeze the expert stacks, bare MLP names must not re-add them.
 @pytest.mark.parametrize("arch", ["qwen3_moe", "qwen3_next"])
 @pytest.mark.parametrize("kwargs", [dict(lora_dropout = 0.05), dict(use_dora = True)],
                          ids = ["lora_dropout", "use_dora"])
@@ -540,3 +525,18 @@ def test_packed_expert_stacks_take_the_float_stack_rank(packed_leaves):
     assert _lora_shapes(packed) == want
     config = packed.peft_config["default"]
     assert not config.rank_pattern and not config.alpha_pattern
+
+
+@pytest.mark.parametrize("line", ["LoRA cost of these experts", None])
+def test_expert_lora_cost_line_comes_before_the_adapters(line, capsys, monkeypatch):
+    model, seen = _model("llama"), []
+
+    def note(self, config):
+        seen.append((config.r, any("lora_" in n for n, _ in self.named_parameters())))
+        return line
+
+    monkeypatch.setattr(type(model), "unsloth_expert_lora_cost_note", note, raising = False)
+    out = _peft(model)
+    assert seen == [(4, False)] and any("lora_" in n for n, _ in out.named_parameters())
+    printed = capsys.readouterr().out.splitlines()
+    assert printed.count(str(line)) == (1 if line else 0)

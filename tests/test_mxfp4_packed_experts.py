@@ -27,8 +27,7 @@ TRANSFORMERS_5 = Version(importlib_version("transformers")) >= Version("5.0.0")
 def _exact_packed_decode(monkeypatch):
     # These tests pin the exact packed decode; test_mxfp4_ogs_decode.py covers the matmul_ogs one.
     monkeypatch.setenv("UNSLOTH_MXFP4_OGS", "0")
-    # The offload flag is process-wide and an earlier cpu/disk device_map load (tests/test_cpu_backend.py) sets it, so
-    # this fixture resets _LOAD_OFFLOADS to [False]; a test that wants it set must say so.
+    # The offload flag is process-wide and an earlier cpu/disk device_map load sets it, so reset it.
     monkeypatch.setattr(mx, "_LOAD_OFFLOADS", [False])
 
 
@@ -376,6 +375,9 @@ def _train_step(model, x, idx, w, checkpoint):
 
 @pytest.mark.parametrize("checkpoint", [False, True])
 def test_packed_experts_train_like_the_load_time_dequant(monkeypatch, grouped_mm_device, checkpoint):
+    # Both sides round the product before adding LoRA; a card would otherwise fold it in.
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")
+    monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "0")
     if checkpoint and grouped_mm_device != "cuda":
         pytest.skip("Unsloth gradient checkpointing offloads to a CUDA device")
     packed_model, dense_model = _peft_pair(grouped_mm_device)
@@ -563,8 +565,6 @@ def test_full_save_of_a_loaded_model_writes_experts_under_their_own_names(tmp_pa
 
 @pytest.mark.skipif(not TRANSFORMERS_5, reason = "weight conversions are transformers 5")
 def test_full_save_after_merge_writes_dense_experts_under_their_own_names(tmp_path):
-    """merge_and_unload() leaves dense experts but keeps the load's Mxfp4Dequantize converters; 5.22+ then
-    reversed them and wrote the dense bf16 stacks as "gate_up_proj_blocks" with no scales."""
     safetensors = pytest.importorskip("safetensors.torch")
     from transformers.core_model_loading import WeightConverter
     from transformers.integrations.mxfp4 import Mxfp4Dequantize

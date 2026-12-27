@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Empty rank returns before the TRL 0.22 gather; 2 gloo ranks finish and match TRL >= 0.24."""
 
 import datetime
 import os
@@ -29,7 +14,6 @@ import unsloth_zoo.rl_replacements as rr
 
 
 class _Accelerator:
-    """The two collectives get_high_entropy_mask uses, on torch.distributed (pads with pad_index)."""
 
     def __init__(self):
         self.num_processes = dist.get_world_size()
@@ -80,7 +64,7 @@ ENTROPIES = [
     torch.tensor([[1.5, 0.6, 2.0], [0.8, 0.05, 1.1]]),
 ]
 MASKS = [
-    torch.zeros(2, 3),                          # rank 0: every completion masked (e.g. truncated)
+    torch.zeros(2, 3),
     torch.tensor([[1., 1., 1.], [1., 0., 1.]]),
 ]
 
@@ -91,7 +75,7 @@ def _worker(rank, port, method_name, empty_rank0, out):
     try:
         trainer = types.SimpleNamespace(accelerator = _Accelerator())
         trainer.get_high_entropy_mask = globals()[method_name].__get__(trainer)
-        masks = MASKS if empty_rank0 else [MASKS[1], torch.ones(2, 3)]  # 5 vs 6 valid tokens
+        masks = MASKS if empty_rank0 else [MASKS[1], torch.ones(2, 3)]
         got = rr.grpo_high_entropy_mask(trainer, ENTROPIES[rank], masks[rank], 0.5)
         want = _trl_0_24_mask(trainer, ENTROPIES[rank], masks[rank], 0.5)
         dist.barrier()

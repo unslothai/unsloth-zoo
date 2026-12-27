@@ -1,19 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Train-mode CPU rollouts of float32 weights under bf16 autocast cast each projection to bf16 once, not per token."""
 
 import pytest
 import torch
@@ -72,14 +58,14 @@ def test_rollout_casts_each_projection_once_with_the_same_tokens(bf16_host, monk
     linears = [m for m in model.modules() if isinstance(m, torch.nn.Linear)]
     before = getattr(bf16_host, "ROLLOUT_BF16_CACHE_ENGAGED", [0])[0]
     tokens, scores, casts = _rollout(model)
-    assert casts <= len(linears)  # once per projection for the whole rollout
+    assert casts <= len(linears)
     assert bf16_host.ROLLOUT_BF16_CACHE_ENGAGED[0] == before + 1
-    assert all("forward" not in m.__dict__ for m in linears)  # restored
+    assert all("forward" not in m.__dict__ for m in linears)
     monkeypatch.setenv("UNSLOTH_CPU_ROLLOUT_BF16_CACHE", "0")
     tokens_off, scores_off, casts_off = _rollout(model)
-    assert casts_off >= 12 * len(linears)  # per decoded token
+    assert casts_off >= 12 * len(linears)
     assert bf16_host.ROLLOUT_BF16_CACHE_ENGAGED[0] == before + 1
-    assert torch.equal(tokens, tokens_off) and torch.equal(scores, scores_off)  # bit for bit
+    assert torch.equal(tokens, tokens_off) and torch.equal(scores, scores_off)
 
 
 def test_training_forward_after_a_rollout_still_trains_the_float32_weights(bf16_host):

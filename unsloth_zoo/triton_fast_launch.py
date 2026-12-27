@@ -1,26 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Cached eager Triton launches for small, frequently launched kernels (gpt-oss decode).
-
-JITFunction.run re-binds every argument per call (15-30 us host time); launch() keeps the compiled
-kernel from the first call per specialization and calls its launcher directly afterwards. The key is
-at least as fine as Triton's specialization. Each kernel's first fast launch is checked bitwise against
-the full launch (outputs poisoned first); a mismatch or exception falls back to Triton's own path.
-Kill switch: UNSLOTH_TRITON_FAST_LAUNCH=0, read at import.
-"""
+"""Cached eager Triton launches; the cache key must be at least as fine as Triton's specialization."""
 
 __all__ = [
     "launch",
@@ -30,6 +10,8 @@ __all__ = [
 import os
 
 import torch
+
+from unsloth_zoo.rocm_build import is_rocm_torch
 
 try:
     import triton
@@ -49,19 +31,20 @@ def _launcher_verified():
     return (major, minor) >= (3, 6)
 
 
+_HIP = is_rocm_torch(torch)
+_INT32 = 1 << 31
 _ENABLED = (
     HAS_TRITON
     and _raw_stream is not None
     and _current_device is not None
-    and torch.version.hip is None
     and os.environ.get("TRITON_INTERPRET") != "1"
     and os.environ.get("UNSLOTH_TRITON_FAST_LAUNCH", "1") != "0"
     and _launcher_verified()
 )
 FAST_LAUNCH_STATS = {"fast": 0, "full": 0}
-_PLANS = {}  # keyed by id(kernel): the kernels are module globals, never freed
+_PLANS = {}  # id(kernel) is safe: kernels are module globals, never freed
 _PLANS_MAX = 4096
-_KERNEL_OK = {}  # id(kernel) -> True after its bitwise self-check, False when it failed
+_KERNEL_OK = {}
 _runtime_hooks = None
 
 
@@ -113,6 +96,10 @@ def _spec(arg):
     if arg is None:
         return None
     if isinstance(arg, _Tensor):
+        if _HIP:
+            # ROCm Triton uses 32 bit offsets below 2 GiB of storage (limit moved one byte after 3.9).
+            size = arg.untyped_storage().nbytes()
+            return (arg.dtype, not (_Tensor.data_ptr(arg) & 15), (size < _INT32 - 1) + (size < _INT32))
         return (arg.dtype, not (_Tensor.data_ptr(arg) & 15))
     return (kind, arg)
 
@@ -159,15 +146,14 @@ def _run(entry, grid, device, args):
 
 
 def launch(kernel, grid, args, constexprs, device, outs, **options):
-    """kernel[grid](*args, **constexprs, **options). device: index, -1 for CPU. constexprs must be the
-    signature arguments after args, in order. outs: tensors written but never read (self-checked)."""
+    """constexprs must be the signature arguments after args, in order; outs are written, never read."""
     global _ENABLED
     if (
         not _ENABLED or device < 0 or device != _current_device() or _hooks_set()
         or getattr(kernel, "pre_run_hooks", None) or _knobs_set()
     ):
         return _full_on(kernel, grid, args, constexprs, options, device)
-    # id: JITFunction hashes its source cache key (a Python property) on every hash.
+    # id(), as hashing a JITFunction recomputes its source cache key.
     key = (id(kernel), device, *constexprs.values(), *options.items(), *map(_spec, args))
     entry = _PLANS.get(key)
     if entry is None:
@@ -187,7 +173,7 @@ def launch(kernel, grid, args, constexprs, device, outs, **options):
         try:
             refs = [t.clone() for t in outs]
         except torch.cuda.OutOfMemoryError:
-            return compiled  # outs already hold the full launch's result; check on a later call
+            return compiled  # outs are already valid; check on a later call
         for t in outs:  # flip bits so an unwritten element cannot match
             _poison(t)
         try:
@@ -197,7 +183,7 @@ def launch(kernel, grid, args, constexprs, device, outs, **options):
             for t, r in zip(outs, refs):
                 t.copy_(r)
             if isinstance(exc, torch.cuda.OutOfMemoryError):
-                return compiled  # transient: neither a verdict nor a reason to disable fast launch
+                return compiled  # Out of memory is transient: record no verdict and keep fast launch on.
             _ENABLED = False
             _PLANS.clear()
             return compiled
@@ -213,7 +199,7 @@ def launch(kernel, grid, args, constexprs, device, outs, **options):
     except torch.cuda.OutOfMemoryError:
         return _full(kernel, grid, args, constexprs, options)  # transient: keep fast launch on
     except Exception:
-        # Incompatible launcher signature (raises before launching): disable globally.
+        # An incompatible launcher signature raises before launching.
         _ENABLED = False
         _PLANS.clear()
         return _full(kernel, grid, args, constexprs, options)

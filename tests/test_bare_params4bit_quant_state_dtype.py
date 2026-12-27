@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Bare Params4bit expert stacks dequantize to quant_state.dtype; patch_model_and_tokenizer uses the
-compute dtype like Linear4bit (pre-quantized bf16 checkpoints on fp16 GPUs gave bf16 experts:
-slower, more memory, different losses); forced float32 keeps loaded dtype."""
-
 import pytest
 import torch
 
@@ -82,7 +78,7 @@ def test_matching_dtype_and_forced_float32_are_untouched():
 
 
 def test_feature_flag_for_unsloth():
-    # unsloth reads this to decide whether a 4-bit load may use a pre-quantized repo with bare 4-bit stacks.
+    # unsloth reads this to decide whether 4-bit loads may use repos with bare 4-bit stacks.
     from unsloth_zoo import patching_utils
 
     assert patching_utils.BARE_PARAMS4BIT_COMPUTE_DTYPE is True

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Injecting vendored fla ignores only Triton 3.9's enable_fp_fusion-unset warning; others still escape."""
 
 import os
 import pathlib
@@ -64,8 +49,7 @@ def _run(*w_flags):
 
 
 def test_fp_fusion_warning_ignored_under_error_but_others_raise():
-    # -W error semantics; the CPU fallback notice of the vendored tree is allowed so it can inject on CPU.
-    # Dependency deprecations (huggingface_hub on HF_HUB_ENABLE_HF_TRANSFER) are not under test; UserWarnings still raise.
+    # The CPU fallback notice and dependency deprecations are ignored; other UserWarnings still raise.
     out = _run(
         "-W", "error",
         "-W", "ignore:Triton is not supported on current platform:UserWarning",

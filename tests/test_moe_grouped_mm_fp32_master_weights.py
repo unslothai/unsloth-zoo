@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fp16 (no bf16): autocast skips torch._grouped_mm; fp32 masters mismatch, equal dtypes exact."""
 
 import pytest
 import torch
@@ -24,7 +9,7 @@ from unsloth_zoo.temporary_patches import moe_utils
 
 @pytest.fixture(autouse = True)
 def native_grouped_mm(monkeypatch):
-    """Use the real torch._grouped_mm on CPU: the probe answers no there, and the per-group matmul fallback would be cast by CPU autocast, hiding the GPU failure"""
+    """On CPU the probe says no, and autocast would cast the matmul fallback, hiding the GPU failure."""
     if not hasattr(torch, "_grouped_mm"):
         pytest.skip("torch._grouped_mm unavailable")
     monkeypatch.setattr(moe_utils, "_grouped_mm_supported_on", lambda device: True)
@@ -91,7 +76,6 @@ def _compile_counters():
 
 @pytest.mark.parametrize("fullgraph", [True, False])
 def test_fp16_activation_meets_fp32_master_compiles(fullgraph):
-    """Compiled fp16 x fp32-master grouped_mm: one graph, no breaks, bitwise equal to eager."""
     _cpu_half_autocast_or_skip()
     if moe_utils._GROUPED_MM_FP16_OP is None:
         pytest.skip("torch.library.custom_op unavailable")

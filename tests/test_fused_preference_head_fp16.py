@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Trainable fp16 head, vocab sliced backward: no fp16 overflow, no long context memory rise."""
 
 import pytest
 import torch
@@ -37,7 +22,7 @@ def _run(hidden, weight, upstream):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_sliced_head_grad_does_not_overflow_fp16(monkeypatch, device):
-    # Doubled rows per GEMM: fp16 GEMM overflowed (NaN) before opposite-signed grads canceled.
+    # An fp16 GEMM would overflow before opposite-signed grads cancel.
     monkeypatch.setattr(module, "_target_chunk_bytes", lambda: 1024 * 1024)
     hidden = torch.full((1, 4, 8), 1.5, device = device, dtype = torch.float16)
     weight = torch.zeros((65536, 8), device = device, dtype = torch.float16)
@@ -51,7 +36,7 @@ def test_sliced_head_grad_does_not_overflow_fp16(monkeypatch, device):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_sliced_hidden_grad_does_not_overflow_fp16(monkeypatch, device):
-    # Each vocab slice's hidden partial overflows fp16 before the slices cancel.
+    # Each vocab slice's hidden partial overflows fp16 before slices cancel.
     monkeypatch.setattr(module, "_target_chunk_bytes", lambda: 1024 * 1024)
     hidden = torch.zeros((1, 1, 128), device = device, dtype = torch.float16)
     weight = torch.full((4096, 128), 4.0, device = device, dtype = torch.float16)
@@ -67,7 +52,6 @@ def test_sliced_hidden_grad_does_not_overflow_fp16(monkeypatch, device):
     (64, False, True),
 ])
 def test_long_context_keeps_per_chunk_backward(monkeypatch, n_rows, hidden_grad, want_sliced):
-    # Past ~2x vocab rows, float32 sliced grads outgrow per-chunk copies, so keep per-chunk.
     monkeypatch.setattr(module, "_FUSED_LINEAR", False)
     calls = []
     real = module._sliced_backward
@@ -85,8 +69,8 @@ def test_long_context_keeps_per_chunk_backward(monkeypatch, n_rows, hidden_grad,
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_per_chunk_head_grad_does_not_overflow_fp16(monkeypatch, device):
-    # Rows past about twice the vocab take the per chunk loop; its head GEMM must not round each chunk to fp16 either, or +inf and -inf chunks sum to NaN.
-    monkeypatch.setattr(module, "_target_chunk_bytes", lambda: 1024)  # 4 rows per chunk
+    # Rows past about 2x vocab take the per-chunk loop.
+    monkeypatch.setattr(module, "_target_chunk_bytes", lambda: 1024)
     monkeypatch.setattr(module, "_FUSED_LINEAR", False)
     calls = []
     real = module._sliced_backward
@@ -103,7 +87,7 @@ def test_per_chunk_head_grad_does_not_overflow_fp16(monkeypatch, device):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_per_chunk_bf16_hidden_grad_with_fp16_head_does_not_overflow(monkeypatch, device):
-    # Row 0's hidden grad (about -72000) fits bf16 but overflows an fp16 GEMM output to -inf.
+    # Row 0's hidden grad fits bf16 but overflows an fp16 GEMM output.
     monkeypatch.setattr(module, "_target_chunk_bytes", lambda: 1024 * 1024)
     vocab, hidden_size, n_rows = 129, 2048, 259
     weight = torch.full((vocab, hidden_size), 600.0, device = device)
@@ -122,5 +106,4 @@ def test_per_chunk_bf16_hidden_grad_with_fp16_head_does_not_overflow(monkeypatch
     (want,) = torch.autograd.grad((logps * 120.0).sum(), [h])
     assert grad_hidden.isfinite().all()
     assert grad_weight.isfinite().all()
-    # Within bf16 / fp16 rounding of the float64 oracle.
     assert float((grad_hidden.double() - want).abs().max()) <= 2 ** -7 * float(want.abs().max())

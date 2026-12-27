@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A composite VLM merge must merge every tower or refuse (issue 5290); the checkpoint conversion mapping moved into a
-registry in Transformers 5, and without it language adapters vanish and base weights get written back."""
+"""A composite VLM merge must merge every tower or refuse (issue 5290)."""
 
 from __future__ import annotations
 
@@ -49,7 +35,6 @@ def _skip_unless_vl_available():
 
 
 def _build_tiny_vl(base_dir, dtype=torch.float32):
-    """A tiny real Qwen2.5-VL; tests read back the layout save_pretrained writes instead of assuming it."""
     import transformers as T
 
     cfg = T.AutoConfig.for_model(_VL_FAMILY)
@@ -98,7 +83,7 @@ def _stage_tiny_vl(work_dir):
     return base_dir, out_dir, base_tensors, peft_model, adapted
 
 
-# Spelled out, independent of the code under test; tried after identity, so composite layouts pass.
+# Spelled out to stay independent of the code under test; identity is tried first.
 _EXPECTED_DISK_RENAMES = (
     ("model.language_model.", "model."),
     ("model.visual.",        "visual."),
@@ -115,7 +100,7 @@ def _resolve_composite_key(adapted_key, base_keys):
 
 
 def _assert_merge_values(base_tensors, merged, adapted):
-    """An independent float64 reference, not a re-run of the merge's own arithmetic."""
+    """An independent float64 reference, not the merge's own arithmetic."""
     base_keys = set(base_tensors)
     resolved = {}
     for adapted_key, record in adapted.items():
@@ -156,7 +141,7 @@ def _language_weight_keys(base_tensors):
 
 
 def test_conversion_mapping_available_for_composite_vl():
-    """An empty mapping caused issue 5290; only the language rename is needed, vision is inferred."""
+    """An empty mapping caused issue 5290; only the language rename is needed."""
     _skip_unless_vl_available()
     mapping = _get_checkpoint_conversion_mapping(_VL_CLASS)
     assert mapping, (
@@ -168,7 +153,6 @@ def test_conversion_mapping_available_for_composite_vl():
 
 
 def test_partial_mapping_does_not_shadow_prefix_inference():
-    """A partial language mapping must not shadow prefix inference; literal Gemma 3 keys match no shard."""
     if not H.family_available("gemma3"):
         pytest.skip("gemma3 unavailable in this transformers")
     lora_keys = [f"model.language_model.layers.{i}.self_attn.q_proj" for i in range(2)]
@@ -187,7 +171,6 @@ def test_partial_mapping_does_not_shadow_prefix_inference():
 
 
 @pytest.mark.parametrize("pattern, literal", [
-    # The Qwen2.5-VL renamings, in every shape Transformers has written them.
     (r"^visual",                                        "visual"),
     (r"^model(?!\.(language_model|visual))",            "model"),
     (r"(?<!_)model(?!\.(language_model|visual))",       "model"),
@@ -196,7 +179,6 @@ def test_partial_mapping_does_not_shadow_prefix_inference():
     (r"^language_model\.model\.",                       "language_model.model."),
     (r"^embed_out\.",                                   "embed_out."),
     (r"\.ln1\.",                                        ".ln1."),
-    # A capture or a class ends the literal.
     (r"blocks\.(\d+)\.",                               "blocks."),
     (r"^model\.(?:(?!language_model\.))(.+)$",           "model."),
     (r"(?!x)",                                          ""),
@@ -204,13 +186,10 @@ def test_partial_mapping_does_not_shadow_prefix_inference():
     ("",                                                ""),
 ])
 def test_pattern_literal_prefix(pattern, literal):
-    """A mapping entry is a regex on one side, so reversing it needs the literal head."""
     assert SU._pattern_literal_prefix(pattern) == literal
 
 
 def test_escaped_separator_in_a_rename_still_resolves(monkeypatch):
-    r"""`^backbone\.` must reverse to `backbone.`, separator included: truncating at the
-    backslash concatenates the adapter's next component onto it and holds no shard's key."""
     monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping",
                         lambda name: {r"^backbone\.": "model."})
     disk_keys = [f"backbone.encoder.layer.{i}.attention.query.weight" for i in range(2)]
@@ -226,9 +205,7 @@ def test_escaped_separator_in_a_rename_still_resolves(monkeypatch):
 
 
 def test_two_renames_onto_one_target_pick_the_one_with_backing(monkeypatch):
-    r"""`hunyuan_vl` registers both `^model\.vit` and `^vit` onto `model.vision_tower`, so
-    keying the reverse map by target, or taking the first match blind, reverses the vision tower
-    onto a prefix the checkpoint does not have."""
+    r"""`hunyuan_vl` maps both `^model\.vit` and `^vit` onto `model.vision_tower`."""
     monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping", lambda name: {
         r"^model(?!\.(language_model|vit|vision_tower))" : "model.language_model",
         r"^model\.vit"                                    : "model.vision_tower",
@@ -249,7 +226,6 @@ def test_two_renames_onto_one_target_pick_the_one_with_backing(monkeypatch):
 
 
 def test_vl_merge_covers_language_and_vision_towers(tmp_path):
-    """The whole point of #5290: no tower is silently left at its base weights."""
     _skip_unless_vl_available()
     base_dir, out_dir, base_tensors, peft_model, adapted = _stage_tiny_vl(str(tmp_path))
 
@@ -277,7 +253,7 @@ def test_vl_merge_covers_language_and_vision_towers(tmp_path):
 
 
 def test_vl_merge_refuses_when_the_bridge_is_unavailable(tmp_path, monkeypatch):
-    """Mapping is removed, not mocked lower down: a Transformers release can leave Unsloth in that state."""
+    """A Transformers release can leave Unsloth without the mapping."""
     _skip_unless_vl_available()
     base_dir, out_dir, base_tensors, peft_model, _ = _stage_tiny_vl(str(tmp_path))
     monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping", lambda name: {})
@@ -291,7 +267,7 @@ def test_vl_merge_refuses_when_the_bridge_is_unavailable(tmp_path, monkeypatch):
     assert "Refusing to write a partially merged model" in message, message
     assert "UNSLOTH_ALLOW_PARTIAL_LORA_MERGE" in message, message
 
-    # Refuse before the first shard is rewritten; a refusal after the loop leaves a half-merged export.
+    # A refusal after the shard loop would leave a half-merged export.
     if os.path.isdir(out_dir):
         staged = H.read_safetensors_dir(out_dir)
         for key, tensor in staged.items():
@@ -310,7 +286,6 @@ def test_partial_merge_escape_hatch_downgrades_the_refusal(tmp_path, monkeypatch
     H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
     merged = H.read_safetensors_dir(out_dir)
     assert merged
-    # Unmerged, as the message advertises: the old behaviour, opted into.
     language_keys = _language_weight_keys(base_tensors)
     assert all(torch.equal(merged[k], base_tensors[k]) for k in language_keys)
 
@@ -353,7 +328,6 @@ def test_accounting_reports_a_missed_prefix_bridge(monkeypatch):
 
 
 def test_accounting_ignores_a_tower_absent_from_the_export(monkeypatch):
-    """A tower the export omits has nothing to merge onto, and its hidden size differs."""
     monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping", lambda name: {})
     keys = [f"model.vision_tower.vision_model.encoder.layers.{i}.self_attn.q_proj"
             for i in range(4)]
@@ -364,7 +338,6 @@ def test_accounting_ignores_a_tower_absent_from_the_export(monkeypatch):
 
 
 def test_accounting_ignores_a_shape_coincidence_on_a_merged_tensor(monkeypatch):
-    """Those tensors are already merge targets of adapters that DID resolve."""
     monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping", lambda name: {})
     vision_keys = [f"model.vision_tower.vision_model.encoder.layers.{i}.self_attn.q_proj"
                    for i in range(4)]
@@ -394,7 +367,7 @@ def test_even_one_unplaced_module_refuses_and_states_its_share(tmp_path, monkeyp
     model = H.build_and_save_base(spec, base_dir)
     peft_model = H.attach_lora(model, spec, "full")
 
-    # Named so deleting `extra.` lands on a real tensor of the same shape nothing else claims.
+    # Deleting `extra.` must land on a real same-shape tensor nothing else claims.
     lora_weights, _ = SU.create_lora_statistics(peft_model, merge_into_original = True)
     placed = sum(1 for key, stats in lora_weights.items()
                  if isinstance(key, str) and stats.lora_A is not None)
@@ -408,7 +381,6 @@ def test_even_one_unplaced_module_refuses_and_states_its_share(tmp_path, monkeyp
         lora_B = torch.ones(hidden, 8),
         alpha  = 1.0,
     )
-    # Free that tensor so the extra module is the only claimant.
     lora_weights.pop(target, None)
 
     with pytest.raises(PartialLoraMergeError) as excinfo:
@@ -423,7 +395,6 @@ def test_even_one_unplaced_module_refuses_and_states_its_share(tmp_path, monkeyp
 
 
 def test_a_convolution_target_is_named_instead_of_crashing_the_matmul():
-    """name-based target_modules adapts a vision Conv2d named proj; report it, not crash in matmul."""
     stats = LoraStats(
         module = _FakeLinear(32, 3), lora_A = torch.zeros(8, 3),
         lora_B = torch.zeros(32, 8), alpha = 1.0,
@@ -431,7 +402,6 @@ def test_a_convolution_target_is_named_instead_of_crashing_the_matmul():
     with pytest.raises(ValueError, match = "patch_embed.proj"):
         SU._merge_lora(torch.zeros(32, 3, 8, 8), stats, "vision_tower.patch_embed.proj.weight")
 
-    # The 2-D case is untouched: same call, exact arithmetic.
     weight = torch.arange(6, dtype = torch.float32).reshape(3, 2)
     stats_2d = LoraStats(
         module = _FakeLinear(3, 2), lora_A = torch.ones(1, 2),
@@ -442,7 +412,7 @@ def test_a_convolution_target_is_named_instead_of_crashing_the_matmul():
 
 
 def test_save_method_lora_warns_that_it_is_not_an_adapter_save(tmp_path):
-    """save_method "lora" falls to a 16bit merge; warn, since raising would break existing calls."""
+    """save_method "lora" only warns, since raising would break existing calls."""
     if not H.family_available("llama"):
         pytest.skip("llama unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -472,7 +442,6 @@ def test_save_method_lora_warns_that_it_is_not_an_adapter_save(tmp_path):
 
 @pytest.mark.parametrize("family", ["llama", "qwen3"])
 def test_exact_merge_is_unchanged_by_the_accounting(family, tmp_path):
-    """The accounting runs on every merge, so a false refusal shows up here."""
     if not H.family_available(family):
         pytest.skip(f"{family} unavailable in this transformers")
     n_adapted, n_passthrough = H.run_case(family, "full", str(tmp_path))
@@ -520,7 +489,6 @@ _ATTENTION_AND_MLP = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_p
     ids = ["text_only", "tied_embeddings", "tied_plus_modules_to_save", "embedding_and_head"],
 )
 def test_a_text_only_merge_is_never_refused(tmp_path, tie, targets, kwargs):
-    """The refusal exists for towers under another prefix; a plain text model has none."""
     H.set_offline_cpu_env()
     base_dir = str(tmp_path / "base")
     out_dir  = str(tmp_path / "merged")
@@ -552,7 +520,6 @@ def _one_unplaced_lora(hidden = _H):
     [("1", False), ("0", True), ("", True), ("true", True), ("yes", True)],
 )
 def test_only_an_exact_1_opens_the_escape_hatch(tmp_path, monkeypatch, value, refuses):
-    """Exact `1`, like the other UNSLOTH_ALLOW_* switches: a truthy typo must still refuse."""
     from safetensors.torch import save_file
 
     shard = tmp_path / "model.safetensors"
@@ -570,19 +537,17 @@ def test_only_an_exact_1_opens_the_escape_hatch(tmp_path, monkeypatch, value, re
 
 
 def test_the_guard_is_a_noop_when_no_shard_is_staged_yet(tmp_path):
-    """Header reads skip a shard that is not on disk, so no shards means no report."""
     assert SU._check_lora_merge_is_complete(
         str(tmp_path), ["absent.safetensors"], _one_unplaced_lora(), "LlamaForCausalLM",
     ) == {}
 
 
 def test_a_quantized_module_is_measured_by_its_feature_counts():
-    """A 4-bit layer's packed shape is not the merged tensor's shape; read its feature counts instead."""
     class _Packed(torch.nn.Module):
         in_features, out_features = _H, 2 * _H
         def __init__(self):
             super().__init__()
-            # What bitsandbytes stores: a flat uint8 buffer, not (out, in).
+            # bitsandbytes stores a flat uint8 buffer, not (out, in).
             self.weight = torch.nn.Parameter(
                 torch.zeros(_H * 2 * _H // 2, 1, dtype = torch.uint8), requires_grad = False,
             )
@@ -593,12 +558,10 @@ def test_a_quantized_module_is_measured_by_its_feature_counts():
 
     lora_weights = collections.defaultdict(lambda: LoraStats(None, None, None, 0))
     lora_weights["model.language_model.layers.0.self_attn.q_proj"] = stats
-    # The logical shape is what the export holds, so the missed bridge is still reported.
     assert _unresolved_lora_targets(
         lora_weights, {"model.layers.0.self_attn.q_proj.weight"},
         {"model.layers.0.self_attn.q_proj": (2 * _H, _H)}, "LlamaForCausalLM",
     )
-    # A packed shape is not the module's shape, so no match and no report.
     assert _unresolved_lora_targets(
         lora_weights, {"model.layers.0.self_attn.q_proj.weight"},
         {"model.layers.0.self_attn.q_proj": (_H * 2 * _H // 2, 1)}, "LlamaForCausalLM",
@@ -606,7 +569,6 @@ def test_a_quantized_module_is_measured_by_its_feature_counts():
 
 
 def test_the_guard_stays_cheap_on_a_large_adapter():
-    """Every unplaced module walks its own prefix deletions, so pin the worst case."""
     import time
 
     lora_weights = collections.defaultdict(lambda: LoraStats(None, None, None, 0))
@@ -633,7 +595,7 @@ def test_the_guard_stays_cheap_on_a_large_adapter():
 
 
 def test_a_packed_target_gets_a_logical_shape_so_the_bridge_is_still_reported(tmp_path, monkeypatch):
-    """mxfp4 <module>_blocks has no .weight: dropped from disk shapes, count cancels out (issue 5290)."""
+    """mxfp4 <module>_blocks has no .weight and needs a logical disk shape (issue 5290)."""
     from safetensors.torch import save_file
 
     monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping", lambda name: {})
@@ -648,12 +610,10 @@ def test_a_packed_target_gets_a_logical_shape_so_the_bridge_is_still_reported(tm
 
     disk_keys, disk_shapes = SU._disk_module_shapes(str(tmp_path), [shard])
 
-    # The raw names are still reported as written, which is what the backing test reads.
     assert "model.layers.0.self_attn.q_proj_blocks" in disk_keys
     assert "model.layers.0.self_attn.q_proj_scales" in disk_keys
     assert disk_shapes.get("model.layers.0.self_attn.q_proj") == (2048, 2048)
 
-    # So a LoRA under a different prefix is reported rather than silently skipped.
     keys = [f"model.language_model.layers.{i}.self_attn.q_proj" for i in range(4)]
     unresolved = _unresolved_lora_targets(
         _fake_lora_weights(keys, (2048, 2048)), disk_keys, disk_shapes, _VL_CLASS,
@@ -663,7 +623,7 @@ def test_a_packed_target_gets_a_logical_shape_so_the_bridge_is_still_reported(tm
 
 
 def test_a_packed_moe_stack_is_not_given_a_two_dimensional_shape(tmp_path):
-    """`_lora_target_logical_shape` is always 2-D, so a 3D expert stack could never equal it."""
+    """`_lora_target_logical_shape` is always 2-D, so a 3D expert stack never matches."""
     from safetensors.torch import save_file
 
     shard = "model-00001-of-00001.safetensors"
