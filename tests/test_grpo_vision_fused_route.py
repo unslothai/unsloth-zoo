@@ -190,12 +190,16 @@ class _LoraVLM(_VLM):
             setattr(self, extra, torch.nn.Linear(2, 2))
 
 
-def _equal_rewards(monkeypatch, on, old = None, model = None):
+def _equal_rewards(monkeypatch, on, old = None, model = None, no_state = ()):
     monkeypatch.setattr(fg, "GRPO_FWD_GRAD", False)
     monkeypatch.setenv("UNSLOTH_GRPO_EQUAL_REWARDS_NO_BACKWARD", "1" if on else "0")
     model = model or _LoraVLM()
     trainer = _trainer(model.train(), 2, 0.0, 0.0)
-    trainer.state, trainer._metrics = types.SimpleNamespace(global_step = 3), {"train": {}}
+    trainer.state = types.SimpleNamespace(global_step = 503, _unsloth_grpo_first_step = 500)
+    trainer._metrics = {"train": {}}
+    # As after the first steps: a weight that got a gradient has optimizer state.
+    trainer.optimizer = types.SimpleNamespace(
+        state = {p: {"step": 1} for n, p in model.named_parameters() if n.removesuffix(".weight") not in no_state})
     mask = (INPUT_IDS[:, -LTK:] != 0).long()
     out = rr.grpo_accumulated_loss(
         trainer, INPUT_IDS, (INPUT_IDS != 0).long(), LTK, mask, torch.zeros(ROWS), old, None,
@@ -219,8 +223,9 @@ def test_equal_rewards_for_pictures_need_no_forward(monkeypatch):
         assert torch.equal(grad, head_grads[name]) and not grad.any(), name
 
 
-@pytest.mark.parametrize("case", ["old scores", "full finetuning", "audio LoRA"])
+@pytest.mark.parametrize("case", ["old scores", "full finetuning", "audio LoRA", "LoRA that no step reached"])
 def test_pictures_are_scored_otherwise(monkeypatch, case):
     kw = {"old scores": dict(old = OLD), "full finetuning": dict(model = _LoraVLM("projector")),
-          "audio LoRA": dict(model = _LoraVLM("audio_lora_A"))}[case]
+          "audio LoRA": dict(model = _LoraVLM("audio_lora_A")),
+          "LoRA that no step reached": dict(no_state = ("mix.lora_A",))}[case]
     assert _equal_rewards(monkeypatch, True, **kw)[2] == [3, 2]

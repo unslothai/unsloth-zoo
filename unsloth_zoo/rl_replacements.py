@@ -4196,26 +4196,29 @@ RL_REPLACEMENTS["grpo_zero_advantage_expand"] = grpo_zero_advantage_expand
 
 
 def grpo_no_signal(trainer, advantages):
-    """Every answer got the same reward: loss and gradients are 0. Not in the first steps, which other code measures."""
+    """Every answer got the same reward: loss and gradients are 0. Not in a run's first steps, which other code measures."""
+    state = getattr(trainer, "state", None)
+    step = getattr(state, "global_step", 0)
     return (
         torch.is_grad_enabled() and torch.is_tensor(advantages)
         and os.environ.get("UNSLOTH_GRPO_EQUAL_REWARDS_NO_BACKWARD", "1") != "0"
-        and getattr(getattr(trainer, "state", None), "global_step", 0) >= 3
+        and step - getattr(state, "_unsloth_grpo_first_step", step) >= 3
         and bool((advantages == 0).all())
     )
 pass
 
 
-def grpo_trains_only_lora(model):
-    """Then a step with pictures reaches every trained weight. An audio tower gets none."""
-    names = [n for n, p in model.named_parameters() if p.requires_grad]
-    return bool(names) and all("lora_" in n and "audio" not in n for n in names)
+def grpo_pictures_reach_every_weight(model, optimizer):
+    """Only LoRA, none on audio. A weight without optimizer state never got a gradient (LLaVA's last vision layer)."""
+    state = getattr(optimizer, "state", None) or {}
+    trained = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+    return bool(trained) and all("lora_" in n and "audio" not in n and state.get(p) for n, p in trained)
 pass
 
 
 def grpo_zero_gradient_loss(model, lm_head, lm_head_bias, input_ids, pictures = False):
     """0 whose backward gives zeros, not None, to each weight a policy forward trains: AdamW still decays them."""
-    if pictures:   # grpo_trains_only_lora
+    if pictures:   # grpo_pictures_reach_every_weight
         return sum((torch.nan_to_num(p) * 0.0).sum().float().to(input_ids.device) for p in model.parameters() if p.requires_grad)
     ids = input_ids[:1, :3].repeat(2, 1)   # two rows, as in every other policy forward: one row compiles new graphs
     if getattr(model, "_unsloth_seq_packing_grad_ok", None) is True:
@@ -4661,6 +4664,9 @@ def grpo_accumulated_loss(
     _store_old = bool(kwargs.pop("store_old_logps", False)) and _old_from_new
     _row_keep = None
     _no_signal = False
+    if torch.is_grad_enabled() and getattr(trainer, "state", None) is not None:
+        # The state is new in each train(), so a resumed run counts its own steps.
+        vars(trainer.state).setdefault("_unsloth_grpo_first_step", getattr(trainer.state, "global_step", 0))
     # StableReinforce sampler KL: an explicit kwarg wins over the config field; 0 is off.
     _sampler_kl_coef = kwargs.get("sampler_kl_coef", None)
     if _sampler_kl_coef is None:
@@ -5169,8 +5175,8 @@ def grpo_accumulated_loss(
                 )
                 trainer._unsloth_zero_advantage_policy_ok = _row_policy_ok
         if _row_policy_ok and pixel_values is not None:
-            from unsloth_zoo.rl_replacements import grpo_trains_only_lora as _only_lora
-            _no_signal = _only_lora(trainer.model)
+            from unsloth_zoo.rl_replacements import grpo_pictures_reach_every_weight as _reach_every_weight
+            _no_signal = _reach_every_weight(trainer.model, getattr(trainer, "optimizer", None))
             _row_policy_ok = False
         if _row_policy_ok:
             from unsloth_zoo.rl_replacements import grpo_zero_advantage_keep as _grpo_zero_advantage_keep

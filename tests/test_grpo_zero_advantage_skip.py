@@ -941,7 +941,7 @@ def _equal_rewards(monkeypatch, on, **kw):
 @pytest.mark.parametrize("case", ["old", "old from new", "no vllm", "prefix grouper"])
 @pytest.mark.parametrize("loss_type", ["grpo", "bnpo", "dapo"])
 def test_equal_rewards_change_nothing_but_the_backward(monkeypatch, model_fn, case, loss_type):
-    kw = dict(loss_type = loss_type, model_fn = model_fn, trainer_attrs = {"state": types.SimpleNamespace(global_step = 3)})
+    kw = dict(loss_type = loss_type, model_fn = model_fn, trainer_attrs = {"state": types.SimpleNamespace(global_step = 3, _unsloth_grpo_first_step = 0)})
     if case == "old":
         kw["old"] = _score_old(model_fn())
     elif case == "old from new":
@@ -963,9 +963,10 @@ def test_equal_rewards_change_nothing_but_the_backward(monkeypatch, model_fn, ca
     assert torch.is_grad_enabled()
 
 
-@pytest.mark.parametrize("case", ["first steps", "one answer differs", "no gradients"])
+@pytest.mark.parametrize("case", ["first steps", "first steps after a resume", "one answer differs", "no gradients"])
 def test_the_full_backward_stays_otherwise(monkeypatch, case):
-    trainer = types.SimpleNamespace(state = types.SimpleNamespace(global_step = 2 if case == "first steps" else 9))
+    first = {"first steps": 7, "first steps after a resume": 9}.get(case, 6)
+    trainer = types.SimpleNamespace(state = types.SimpleNamespace(global_step = 9, _unsloth_grpo_first_step = first))
     adv = torch.tensor([0.0, 1e-8 if case == "one answer differs" else 0.0])
     with torch.set_grad_enabled(case != "no gradients"):
         assert not rr.grpo_no_signal(trainer, adv)
@@ -976,5 +977,14 @@ def test_gradients_come_back_on_when_the_scoring_fails(monkeypatch):
         def forward(self, *args, **kwargs):
             raise ValueError("no")
     with pytest.raises(ValueError):
-        _equal_rewards(monkeypatch, True, model_fn = Fails, trainer_attrs = {"state": types.SimpleNamespace(global_step = 3)})
+        _equal_rewards(monkeypatch, True, model_fn = Fails, trainer_attrs = {"state": types.SimpleNamespace(global_step = 3, _unsloth_grpo_first_step = 0)})
     assert torch.is_grad_enabled()
+
+
+def test_a_run_counts_its_own_steps(monkeypatch):
+    state = types.SimpleNamespace(global_step = 500)
+    sizes = []
+    for state.global_step in range(500, 504):
+        out = _equal_rewards(monkeypatch, True, use_vllm = False, correction = False, trainer_attrs = {"state": state})
+        sizes.append(out[2])
+    assert sizes[:3] == [sizes[0]] * 3 and sizes[0] != [(2, 3)] and sizes[3] == [(2, 3)]
