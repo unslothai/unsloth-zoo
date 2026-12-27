@@ -210,7 +210,6 @@ def _merged_save_cast(model, dtype="bfloat16"):
 
 @pytest.mark.parametrize("cast", [_loader_cast, _merged_save_cast])
 def test_casts_keep_the_routes_of_a_router_with_a_large_common_bias(cast):
-    """GLM-4.5V's published biases all lie in about 27.0 to 27.4, where bfloat16 has 4 values: only float32 orders the experts."""
     from types import SimpleNamespace
     language = pytest.importorskip("mlx_vlm.models.glm4v_moe.language")
 

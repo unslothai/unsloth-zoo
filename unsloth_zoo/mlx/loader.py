@@ -107,7 +107,7 @@ _ROUTER_BIAS = re.compile(r"score_correction_bias|expert_bias|router_bias|balanc
 
 
 def _cast_dtype(model, target_dtype):
-    """(name, value) -> dtype after a cast. Router biases get float32: 16 bits make most of GLM-4.5V's 128 equal."""
+    """Returns a (name, value) -> dtype rule. Router biases get float32: 16 bits make most of GLM-4.5V's 128 equal."""
     import mlx.core as mx
     casts = getattr(model, "cast_predicate", lambda _: True)
 
