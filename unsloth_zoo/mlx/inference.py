@@ -6447,8 +6447,168 @@ def _centered_finish(residual, output, weight, eps):
     return _centered_add(residual, output, _row_sum(_centered_square(output)), weight, eps, 1.0 / output.shape[-1])
 
 
-_CENTERED_FUSED = {"_centered_rms_norm": (_centered_norm, 0), "_prepare_mlp_input": (_centered_mlp_input, 1),
-                   "_finish_mlp": (_centered_finish, 1)}
+_CENTERED_JOIN_HEADER = """
+// The native chain rounds every product before it adds.
+#pragma METAL fp contract(off)
+
+template <typename T>
+METAL_FUNC T centered(float x, float scale, T w) {
+  return T(x * scale * (1.0f + float(w)));
+}
+
+// MLX's row_reduce order: each thread's part, then each simdgroup's, then theirs.
+METAL_FUNC float row_total(float part, threadgroup float* sums, uint lane, uint simd, uint simds) {
+  part = simd_sum(part);
+  if (simds == 1) {
+    return part;
+  }
+  if (lane == 0) {
+    sums[simd] = part;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return simd_sum(lane < simds ? sums[lane] : 0.0f);
+}
+"""
+
+_CENTERED_JOIN = """
+  constexpr uint STEP = 4 * GROUP, BLOCKS = (W + STEP - 1) / STEP;
+  constexpr float INVERSE = 1.0f / W;   // mx.mean multiplies the sum by it
+  const uint lid = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup;
+  const uint simd = simdgroup_index_in_threadgroup, simds = simdgroups_per_threadgroup;
+  const size_t row = threadgroup_position_in_grid.y * size_t(W);
+  threadgroup float post_sums[32], next_sums[32];
+  float v[BLOCKS][4];
+  float part = 0;
+  for (uint b = 0; b < BLOCKS; b++) {
+    for (uint i = 0, at = b * STEP + 4 * lid; i < 4 && at < W; i++, at++) {
+      v[b][i] = float(x[row + at]);
+      part += v[b][i] * v[b][i];
+    }
+  }
+  float scale = metal::precise::rsqrt(row_total(part, post_sums, lane, simd, simds) * INVERSE + eps[0]);
+  part = 0;
+  for (uint b = 0; b < BLOCKS; b++) {
+    for (uint i = 0, at = b * STEP + 4 * lid; i < 4 && at < W; i++, at++) {
+      const T sum = residual[row + at] + centered<T>(v[b][i], scale, post[at]);
+      h[row + at] = sum;
+      v[b][i] = float(sum);
+      part += v[b][i] * v[b][i];
+    }
+  }
+  scale = metal::precise::rsqrt(row_total(part, next_sums, lane, simd, simds) * INVERSE + eps[1]);
+  for (uint b = 0; b < BLOCKS; b++) {
+    for (uint i = 0, at = b * STEP + 4 * lid; i < 4 && at < W; i++, at++) {
+      normed[row + at] = centered<T>(v[b][i], scale, next[at]);
+    }
+  }
+"""
+
+
+def _transformable(fused, separate):
+    """Use the separate operations for differentiation and vectorization."""
+    routed = mx.custom_function(fused)
+
+    @routed.vjp
+    def vjp(primals, cotangents, outputs):
+        return mx.vjp(separate, primals, cotangents)[1]
+
+    @routed.jvp
+    def jvp(primals, tangents):
+        return mx.jvp(separate, primals, [mx.zeros_like(p) if t is None else t for p, t in zip(primals, tangents)])[1]
+
+    @routed.vmap
+    def vmap(inputs, axes):
+        return mx.vmap(separate, in_axes = axes)(*inputs), (0, 0)
+
+    return routed
+
+
+@functools.cache
+def _centered_join_kernel():
+    return mx.fast.metal_kernel(name = "unsloth_centered_join", input_names = ["residual", "x", "post", "next", "eps"],
+                                output_names = ["h", "normed"], header = _CENTERED_JOIN_HEADER, source = _CENTERED_JOIN)
+
+
+@functools.lru_cache(maxsize = 64)
+def _centered_join_plan(shape, dtype, post_eps, next_eps):
+    width = shape[-1]
+    # row_reduce's threadgroup for a row this wide.
+    group = 32 if width <= 512 else 128 if width <= 1024 else min(1024, 32 * -(-width // 128))
+    args = dict(template = [("T", dtype), ("W", width), ("GROUP", group)], grid = (group, math.prod(shape) // width, 1),
+                threadgroup = (group, 1, 1), output_shapes = [shape, shape], output_dtypes = [dtype, dtype])
+    kernel, eps = _centered_join_kernel(), mx.array([post_eps, next_eps], mx.float32)
+    return mx.compile(_transformable(lambda *inputs: tuple(kernel(inputs = [*inputs, eps], **args)),
+                                     lambda *inputs: _centered_mlp_input(*inputs, post_eps, next_eps)))
+
+
+def _centered_join(residual, x, post_weight, next_weight, post_eps, next_eps):
+    return _centered_join_plan(x.shape, x.dtype, post_eps, next_eps)(residual, x, post_weight, next_weight)
+
+
+def _check_centered_kernel(key, compare):
+    with _CENTERED_LOCK:
+        if key in _CENTERED_VERDICTS:
+            return _CENTERED_VERDICTS[key]
+        _staged_ready()
+        try:
+            verdict = _settled(_same_bits(compare()))
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
+            message = str(error)
+            if not (message.startswith(_FAILED_BUILD) or "maximum allowed threads per threadgroup (" in message):
+                return False   # A transformation can defer evaluation; retry outside it.
+            verdict = _settled(False)
+        _CENTERED_VERDICTS[key] = verdict
+        return verdict
+
+
+def _centered_joins(residual, x, *weights):
+    width = x.shape[-1]
+    if (width <= 64 or not x.size or residual.shape != x.shape   # row_reduce sums narrower rows in another order
+            or any(a.dtype != x.dtype for a in (residual, *weights)) or any(w.shape != (width,) for w in weights)):
+        return False
+    key = ("join", x.dtype, width)
+    verdict = _CENTERED_VERDICTS.get(key)
+    if verdict is None:
+        def compare():
+            keys = mx.random.split(mx.random.key(width), 4)
+            w1, w2 = ((mx.random.normal((width,), key = k) * 0.5).astype(x.dtype) for k in keys[2:])
+            pairs = []
+            for shape in ((1, 1, width), (2, 17, width)):   # MLX sums 32 rows or more in another kernel
+                r, m = ((mx.random.normal(shape, key = k) * 4).astype(x.dtype) for k in keys[:2])
+                pairs += zip(_centered_join(r, m, w1, w2, 1e-8, 1e-5), _centered_mlp_input(r, m, w1, w2, 1e-8, 1e-5))
+            return pairs
+
+        verdict = _check_centered_kernel(key, compare)
+        if not verdict and key in _CENTERED_VERDICTS:
+            logger.warning("the joined centered RMS norms differ from the separate ones, failed to build or need more threads than this GPU "
+                           "allows, for %s rows of %d; the separate ones stay in use", x.dtype, width)
+    return verdict
+
+
+def _routed_norm(x, weight, eps):
+    normed, _CENTERED_NATIVE.normed = getattr(_CENTERED_NATIVE, "normed", None), None
+    if normed is not None and normed[0] is x and normed[2] is weight and normed[3] == eps:
+        return normed[1]
+    return _centered_norm(x, weight, eps)
+
+
+def _routed_mlp_input(residual, attention, post_weight, pre_weight, post_eps, pre_eps):
+    joined = _centered_joins(residual, attention, post_weight, pre_weight)
+    return (_centered_join if joined else _centered_mlp_input)(residual, attention, post_weight, pre_weight, post_eps, pre_eps)
+
+
+def _routed_finish(residual, output, weight, eps):
+    after, _CENTERED_NATIVE.after = getattr(_CENTERED_NATIVE, "after", None), None
+    if after is None or not _centered_joins(residual, output, weight, after.weight):
+        return _centered_finish(residual, output, weight, eps)
+    h, normed = _centered_join(residual, output, weight, after.weight, eps, after.eps)
+    _CENTERED_NATIVE.normed = h, normed, after.weight, after.eps
+    return h
+
+
+_CENTERED_FUSED = {"_centered_rms_norm": (_routed_norm, 0), "_prepare_mlp_input": (_routed_mlp_input, 1),
+                   "_finish_mlp": (_routed_finish, 1)}
 
 
 def _centered_verified(dtype, width, natives):
@@ -6517,6 +6677,8 @@ def _centered_routed_class(base):
         if (self.training or getattr(_CENTERED_NATIVE, "depth", 0) or kwargs.get("verify_block")
                 or len(args) > verify_at and args[verify_at] or not _holds(pins)):
             return _run_native(base, self, args, kwargs)
+        if "_finish_mlp" in routes:
+            _CENTERED_NATIVE.after = self.__dict__.get("_unsloth_next_norm")
         return routed(self, *args, **kwargs)
 
     return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base})
@@ -6627,6 +6789,123 @@ def _gated_prologue(layer, queries, keys, rope, offset, positions = None):
     return _scaled_rope(queries, cos, sin, layer.qk_scale_factor), _scaled_rope(keys, cos, sin, None)
 
 
+_HEADS_NORM_CALL = "32b8f290a79fb506"
+_PREPARED_HEADS = """
+  constexpr uint HALF = D / 2, TURN = D / 8;
+  const uint lane = thread_index_in_simdgroup;
+  const uint head = threadgroup_position_in_grid.x, row = threadgroup_position_in_grid.y, batch = threadgroup_position_in_grid.z;
+  const uint rows = threadgroups_per_grid.y;
+  const bool key = head >= HEADS, active = lane < D / 4;
+  const int64_t step = key ? k_strides[2] : q_strides[2];
+  const device T* in = key ? k + batch * k_strides[0] + row * k_strides[1] + (head - HEADS) * D * step
+                           : q + batch * q_strides[0] + row * q_strides[1] + head * D * step;
+  device T* out = key ? keys + ((batch * size_t(KV_HEADS) + head - HEADS) * rows + row) * D
+                      : queries + ((batch * size_t(HEADS) + head) * rows + row) * D;
+  // MLX's rms_norm of a row one simdgroup reads, and its weight of one.
+  float acc = 0;
+  float v[4];
+  for (uint i = 0; i < 4; i++) {
+    v[i] = active ? float(in[(4 * lane + i) * step]) : 0.0f;
+    acc += v[i] * v[i];
+  }
+  const float scale = metal::precise::rsqrt(simd_sum(acc) / D + eps[0]);
+  T y[4];
+  for (uint i = 0; i < 4; i++) {
+    y[i] = static_cast<T>(v[i] * scale);
+    if (!key) {
+      y[i] = T(float(y[i]) * factor[0]);
+    }
+  }
+  if (ROPE) {
+    const bool low = lane < TURN;
+    const float4 other = simd_shuffle(float4(y[0], y[1], y[2], y[3]), ushort((low ? lane + TURN : lane - TURN) & 31));
+    const float at = PLACED ? float(position[row * position_strides[0]])
+                            : float(row) + float(position[OFFSETS == 1 ? 0 : batch * position_strides[0]]);
+    for (uint i = 0; i < 4; i++) {
+      const float angle = at * rope_scale[0] * frequencies[(4 * lane + i) % HALF];
+      const T straight = y[i] * T(metal::precise::cos(angle));
+      const T turned = T(low ? -other[i] : other[i]) * T(metal::precise::sin(angle));
+      y[i] = straight + turned;
+    }
+  }
+  for (uint i = 0; active && i < 4; i++) {
+    out[4 * lane + i] = y[i];
+  }
+"""
+
+
+@functools.cache
+def _prepared_heads_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_prepared_heads", input_names = ["q", "k", "eps", "factor", "position", "rope_scale", "frequencies"],
+        output_names = ["queries", "keys"], source = _PREPARED_HEADS, ensure_row_contiguous = False)
+
+
+@functools.lru_cache(maxsize = 64)
+def _prepared_heads_plan(batch, rows, heads, kv_heads, dim, dtype, eps, factor, rope, placed, offsets):
+    args = dict(
+        template = [("T", dtype), ("D", dim), ("HEADS", heads), ("KV_HEADS", kv_heads), ("ROPE", rope), ("PLACED", placed),
+                    ("OFFSETS", offsets)],
+        grid = (32 * (heads + kv_heads), rows, batch), threadgroup = (32, 1, 1),
+        output_shapes = [(batch, heads, rows, dim), (batch, kv_heads, rows, dim)], output_dtypes = [dtype, dtype])
+    kernel, constants = _prepared_heads_kernel(), [mx.array([eps], mx.float32), mx.array([factor], mx.float32)]
+
+    def separate(q, k, position, scale, frequencies):
+        normed = (mx.fast.rms_norm(a.reshape(batch, rows, -1, dim), None, eps) for a in (q, k))
+        turn = SimpleNamespace(_scale = scale, _frequencies = frequencies) if rope else None
+        return _gated_prologue(SimpleNamespace(qk_scale_factor = factor), *normed, turn, position, position if placed else None)
+
+    return mx.compile(_transformable(lambda q, k, *rotation: tuple(kernel(inputs = [q, k, *constants, *rotation], **args)), separate))
+
+
+def _prepared_heads(layer, queries, keys, rope, offset, positions = None):
+    batch, rows, _ = queries.shape
+    if rope is None:
+        rotation = [_epsilon(0.0).reshape(1)] * 3
+    else:
+        rotation = [offset.reshape(-1) if positions is None else positions, rope._scale.reshape(1), rope._frequencies]
+    return _prepared_heads_plan(
+        batch, rows, layer.n_heads, layer.n_kv_heads, layer.head_dim, queries.dtype, layer.qk_norm.eps, layer.qk_scale_factor,
+        rope is not None, positions is not None, rotation[0].size)(queries, keys, *rotation)
+
+
+@functools.cache
+def _heads_norm_pins(cls, call):
+    if not _pinned_body(call, _HEADS_NORM_CALL):
+        return None
+    return _pinned((*_pins_of(cls, call), (vars(mx), "fast", mx.fast), (vars(mx.fast), "rms_norm", mx.fast.rms_norm)))
+
+
+def _heads_prepare(layer, batch, rows, queries, keys, rope, offset, positions):
+    dtype, dim, norm = queries.dtype, layer.head_dim, type(layer.qk_norm)
+    if queries.shape != (batch, rows, layer.n_heads * dim) or keys.shape != (batch, rows, layer.n_kv_heads * dim):
+        return False   # a replaced projection may shape its product otherwise
+    pins = _heads_norm_pins(norm, vars(norm).get("__call__"))
+    if (pins is None or not _holds(pins) or dim % 8 or dim > 128 or keys.dtype != dtype   # a row one simdgroup reads
+            or rope is not None and (offset.ndim > 1 or offset.size not in (1, batch) if positions is None else positions.shape != (rows,))):
+        return False
+    key = ("heads", dtype, layer.n_heads, layer.n_kv_heads, dim, layer.qk_scale_factor, layer.qk_norm.eps,
+           None if rope is None else (type(rope), rope.base, rope.scale))
+    verdict = _CENTERED_VERDICTS.get(key)
+    if verdict is None:
+        def compare():
+            pairs = []
+            widths = [layer.n_heads * dim, layer.n_kv_heads * dim]
+            for batch, length, offset, placed in ((1, 1, 70000, None), (2, 9, [2047, 70000], None), (3, 4, 5, None), (1, 5, 0, [7, 8, 8, 9, 70000])):
+                product = (mx.random.normal((batch, length, sum(widths)), key = mx.random.key(dim)) * 3).astype(dtype)
+                q, k = mx.split(product, widths[:1], axis = -1)
+                args = rope, mx.array(offset, mx.float32), None if placed is None else mx.array(placed)
+                normed = (layer.qk_norm(a.reshape(batch, length, -1, dim)) for a in (q, k))
+                pairs += zip(_prepared_heads(layer, q, k, *args), _gated_prologue(layer, *normed, *args))
+            return pairs
+
+        verdict = _check_centered_kernel(key, compare)
+        if not verdict and key in _CENTERED_VERDICTS:
+            logger.warning("the attention heads prepared in one launch differ or the kernel is unavailable for %s; the separate "
+                           "launches stay in use", key)
+    return verdict
+
+
 _GATED_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "gate_proj")
 _JOINED_PROJECTIONS = "_unsloth_joined_projections"
 _QUANTIZED_ARRAYS = ("weight", "scales", "biases")
@@ -6691,7 +6970,7 @@ def _splits_batch(layer, x, mask):
 
 @functools.cache
 def _gated_attention_class(base):
-    """`base` with the query rescale, RoPE and output gate each in one launch, or None if its call is not pinned."""
+    """`base` with its heads' norm, rescale and RoPE in one launch and its output gate in one, or None if its call is not pinned."""
     call = vars(base).get("__call__")
     if not isinstance(call, FunctionType) or not _pinned_body(call, _GATED_ATTENTION_CALLS):
         return None
@@ -6735,15 +7014,20 @@ def _gated_attention_class(base):
         batch, length, _ = x.shape
         joined = _joined_products(self, x) if length <= 16 and (verifying or isinstance(cache, _AttentionTreeCache)) else {}
         project = lambda name: joined[name] if name in joined else getattr(self, name)(x)
-        queries = self.qk_norm(project("q_proj").reshape(batch, length, self.n_heads, head_dim))
-        keys = self.qk_norm(project("k_proj").reshape(batch, length, self.n_kv_heads, head_dim))
+        queries, keys = project("q_proj"), project("k_proj")
         values = project("v_proj").reshape(batch, length, self.n_kv_heads, head_dim).transpose(0, 2, 1, 3)
         if queries.dtype != dtype or keys.dtype != dtype:   # unverified dtype
             return _run_native(base, self, args, kwargs)
         # Read once, where stock reads it.
         offset = None if rope is None else mx.array(0 if cache is None else cache.offset, dtype = mx.float32)
         positions = cache.positions if isinstance(cache, _AttentionTreeCache) else None
-        queries, keys = _gated_prologue(self, queries, keys, rope, offset, positions)
+        if _heads_prepare(self, batch, length, queries, keys, rope, offset, positions):
+            queries, keys = _prepared_heads(self, queries, keys, rope, offset, positions)
+        else:
+            queries, keys = (self.qk_norm(a.reshape(batch, length, -1, head_dim)) for a in (queries, keys))
+            if queries.dtype != dtype or keys.dtype != dtype:
+                return _run_native(base, self, args, kwargs)
+            queries, keys = _gated_prologue(self, queries, keys, rope, offset, positions)
         if positions is not None:
             keys, values = cache.update_positioned(keys, values)
         elif cache is not None:
@@ -6785,15 +7069,23 @@ def fused_centered_decoder(model, *, _modules = None):
                         module.__class__ = patched
                         module._unsloth_centered_scopes = 1
                         changed.append(module)
+                for _, module in _fusion_modules(model, _modules) if changed else ():
+                    layers = module.get("layers") if isinstance(module, dict) else None
+                    for layer, after in zip(layers, layers[1:]) if isinstance(layers, list) else ():
+                        norm = after.get("input_layernorm") if isinstance(after, dict) else None
+                        if hasattr(type(layer), "_unsloth_centered_native") and hasattr(type(norm), "_unsloth_centered_native"):
+                            layer.__dict__["_unsloth_next_norm"] = norm
         yield model
     finally:
+        _CENTERED_NATIVE.normed = _CENTERED_NATIVE.after = None
         with _CENTERED_LOCK:
             for module in reversed(changed):
                 scopes = module.__dict__.get("_unsloth_centered_scopes", 0)
                 if scopes > 1:
                     module._unsloth_centered_scopes = scopes - 1
                     continue
-                module.__dict__.pop("_unsloth_centered_scopes", None)
+                for name in ("_unsloth_centered_scopes", "_unsloth_next_norm"):
+                    module.__dict__.pop(name, None)
                 native = getattr(type(module), "_unsloth_centered_native", None)
                 if native is not None:
                     module.__class__ = native
@@ -8844,9 +9136,10 @@ def _plain_moe_kernels(rows = False):
                     (const device uint8_t*)(b + expert * b_strides[0]), I, row, lane);
                 dots::template run<1>(&projection, h + slot * I, I, lane, value);
             }
-            if (lane == 0) {
-                for (int r = 0; r < DR; ++r) products[slot * DR + r] = common ? T(value[r]) : T(value[r]) * scores[slot];
-            }
+            float own = value[0];
+            #pragma clang loop unroll(full)
+            for (int r = 1; r < DR; ++r) own = select(own, value[r], lane == uint(r));
+            if (lane < DR) products[slot * DR + lane] = common ? T(own) : T(own) * scores[slot];
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (simd == 0 && lane < DR) {
                 y[row + lane] = shared_add(slot_sum<T>(products + lane, DR, TOP), shared_scale[0], products[TOP * DR + lane]);
@@ -17423,6 +17716,10 @@ def _draft_selector_kernel():
                     for (uint j = 1; j < TOP; ++j) if (scores[j] > scores[best]) best = j;
                     previous = ids[(b * LENGTH + p) * TOP + best];
                     path[b * LENGTH + p] = previous;
+                    if (SOFTCAP) {
+                        const float cap = as_type<float>(uint(SOFTCAP));
+                        for (uint j = 0; j < TOP; ++j) scores[j] = cap * metal::precise::tanh(scores[j] / cap);
+                    }
                     float denominator = 0.0f;
                     for (uint j = 0; j < TOP; ++j) denominator += exp(scores[j] - scores[best]);
                     confidence[b * LENGTH + p] = 1.0f / denominator;
@@ -17432,7 +17729,7 @@ def _draft_selector_kernel():
         """)
 
 
-def _draft_selector(selector, previous, hidden, candidates, unary):
+def _draft_selector(selector, previous, hidden, candidates, unary, softcap = None):
     pred, succ = selector.predecessor_codebook, selector.successor_codebook
     if (mx.default_device() != mx.gpu or selector.training or hidden.dtype not in _HALF
             or hidden.ndim != 3 or candidates.ndim != 3 or candidates.shape[:2] != hidden.shape[:2]
@@ -17448,7 +17745,8 @@ def _draft_selector(selector, previous, hidden, candidates, unary):
         return None
     path, confidence = _draft_selector_kernel()(
         inputs = [pred.weight, projected, succ.weight, unary, candidates, previous[:, 0, 0]],
-        template = [("T", hidden.dtype), ("TOP", candidates.shape[-1]), ("LENGTH", hidden.shape[1]), ("RANK", projected.shape[-1])],
+        template = [("T", hidden.dtype), ("TOP", candidates.shape[-1]), ("LENGTH", hidden.shape[1]), ("RANK", projected.shape[-1]),
+                    ("SOFTCAP", 0 if softcap is None else struct.unpack("<i", struct.pack("<f", softcap))[0])],
         grid = (32 * candidates.shape[-1] * hidden.shape[0], 1, 1), threadgroup = (32 * candidates.shape[-1], 1, 1),
         output_shapes = [hidden.shape[:2], hidden.shape[:2]], output_dtypes = [candidates.dtype, mx.float32])
     if selector.__dict__.get("_unsloth_wants_confidence"):
@@ -17492,8 +17790,8 @@ def _candidate_scores(predecessors, hidden, successors, unary):
 
 
 @mx.compile
-def _candidate_walk(predecessors, hidden, successors, unary, candidates, with_confidence = False):
-    # The greedy walk over the edge tables.
+def _candidate_walk(predecessors, hidden, successors, unary, candidates, with_confidence = False, softcap = None):
+    # The softcap is monotone: only confidence needs the capped scores.
     scores = _candidate_scores(predecessors, hidden, successors, unary)
     choice, path, confidence = mx.zeros((candidates.shape[0],), mx.int32), [], []
     for position in range(candidates.shape[1]):
@@ -17501,20 +17799,23 @@ def _candidate_walk(predecessors, hidden, successors, unary, candidates, with_co
         selected = mx.argmax(row, axis = -1)
         path.append(mx.take_along_axis(candidates[:, position], selected[:, None], axis = -1)[:, 0])
         if with_confidence:
-            confidence.append(mx.take_along_axis(mx.softmax(row.astype(mx.float32), axis = -1), selected[:, None], axis = -1)[:, 0])
+            row = row.astype(mx.float32)
+            if softcap is not None:
+                row = softcap * mx.tanh(row / softcap)
+            confidence.append(mx.take_along_axis(mx.softmax(row, axis = -1), selected[:, None], axis = -1)[:, 0])
         choice = selected.astype(mx.int32)
     path = mx.stack(path, axis = 1)
     return (path, mx.stack(confidence, axis = 1)) if with_confidence else path
 
 
-def _selector_walk(selector, previous, hidden, candidates, unary):
+def _selector_walk(selector, previous, hidden, candidates, unary, softcap = None):
     """The selector's greedy walk; a selector asked for confidences also leaves each drafted position's probability."""
-    if (path := _draft_selector(selector, previous, hidden, candidates, unary)) is not None:
+    if (path := _draft_selector(selector, previous, hidden, candidates, unary, softcap)) is not None:
         return path
     tables = (selector.predecessor_codebook(previous), selector.hidden_projection(hidden),
               selector.successor_codebook(candidates), unary)
     if selector.__dict__.get("_unsloth_wants_confidence"):
-        path, selector.__dict__["_unsloth_confidence"] = _candidate_walk(*tables, candidates, True)
+        path, selector.__dict__["_unsloth_confidence"] = _candidate_walk(*tables, candidates, True, softcap)
         return path
     return _candidate_walk(*tables, candidates)
 
@@ -17536,11 +17837,12 @@ def _fused_dflash2_class(base):
         def select(self, hidden, logits, anchor_ids, sampler):
             if callable(getattr(sampler, "sample_proposal", None)) or not _fused_dflash2_serves(self):
                 return base.select(self, hidden, logits, anchor_ids, sampler)
+            logits, softcap = _corrected_selection(self, hidden) or (logits, None)
             candidates = _top_candidates(logits, self.top_k)
             # Position 0 follows the anchor, each later one every candidate before it.
             previous = mx.concatenate([mx.broadcast_to(anchor_ids.reshape(-1, 1, 1), (candidates.shape[0], 1, self.top_k)),
                                        candidates[:, :-1]], axis = 1)
-            return _selector_walk(self, previous, hidden, candidates, mx.take_along_axis(logits, candidates, axis = -1))
+            return _selector_walk(self, previous, hidden, candidates, mx.take_along_axis(logits, candidates, axis = -1), softcap)
         return type(f"_Fused{base.__name__}", (base,), {"select": select, "_unsloth_fused_native": base})
 
     def prepare(self, hidden):
@@ -17563,7 +17865,7 @@ def _fused_dflash2_class(base):
 
 
 def fused_drafter_ops(model) -> int:
-    """Fuse a DFlash2 drafter's convolutions and greedy selection, drafts unchanged; returns the module count."""
+    """Return the number of fused DFlash2 modules. FP32 edge sums can break near ties differently."""
     module = _loaded_module(_DFLASH2)
     bindings = _resolved_bindings(_DFLASH2_CONTRACT) if module is not None else None
     if bindings is None:
@@ -19054,8 +19356,11 @@ def _shared_vocabulary_class(base, bindings):
     project.func = ast.parse("self._unsloth_vocabulary_project", mode = "eval").body
     routed = _function_from_ast(native, tree)
 
+    def head(self):
+        return self._unsloth_vocabulary_project if _bindings_intact(bindings) else None
+
     def logits(self, hidden):
-        return routed(self, hidden) if _bindings_intact(bindings) else base._logits(self, hidden)
+        return base._logits(self, hidden) if self._unsloth_vocabulary_head() is None else routed(self, hidden)
 
     def project(self, x):
         head = self.lm_head
@@ -19068,7 +19373,8 @@ def _shared_vocabulary_class(base, bindings):
         return head(x) if output is None else output
 
     return type(f"_SharedVocabulary{base.__name__}", (base,), {
-        "_logits": logits, "_unsloth_vocabulary_project": project, "_unsloth_vocabulary_native": base,
+        "_logits": logits, "_unsloth_vocabulary_head": head, "_unsloth_vocabulary_project": project,
+        "_unsloth_vocabulary_native": base,
     })
 
 
@@ -19091,6 +19397,57 @@ def share_drafter_vocabulary(model, target):
         model.lm_head = head
         model.__class__ = shared
         return True
+
+
+_CORRECTED_LINKS = ("_logits", "draft_block", "draft_batch")
+
+
+def _corrected_selection(selector, hidden):
+    record = selector.__dict__.get("_unsloth_selection_correction")
+    if record is None:
+        return None
+    drafter, owner, cls, rows, bindings = record
+    model = drafter()
+    softcap = getattr(getattr(model, "config", None), "final_logit_softcapping", None)
+    if (type(model) is not cls or owner() is not selector or model.candidate_selector is not selector
+            or any(name in vars(model) for name in _CORRECTED_LINKS) or not _bindings_intact(bindings)
+            or not isinstance(softcap, (float, int)) or not 0 < softcap < math.inf):
+        return None
+    project = model.lm_head
+    if hasattr(cls, "_unsloth_vocabulary_head"):
+        project = model._unsloth_vocabulary_head() or project
+    logits = project(hidden) * model.config.output_multiplier
+    return (logits if rows is None else logits[..., :rows]), float(softcap)
+
+
+def correct_drafter_selection(model, target, mode) -> bool:
+    """Recover the raw logits for after_correction without changing the drafter's public logits."""
+    if mode != "after_correction":
+        return False
+    module = _loaded_module(_DFLASH2)
+    selector = getattr(model, "candidate_selector", None)
+    softcap = getattr(getattr(model, "config", None), "final_logit_softcapping", None)
+    if (module is None
+            or vars(type(model)).get("_unsloth_vocabulary_native", type(model)) is not module.DFlash2DraftModel
+            or type(selector) is not _fused_dflash2_class(module.CandidateSelector)
+            or not isinstance(softcap, (float, int)) or not 0 < softcap < math.inf):
+        return False
+    # Both draft entry points must pass stock logits to select.
+    batch = {"DFlash2DraftModel.draft_batch": ("bfa3141183b15d64", "2c44fd8ee7a12373")}
+    contracts = ({_DFLASH2: {**contract[_DFLASH2], **batch}} for contract in _SPARSE_DFLASH2_CONTRACTS)
+    bindings = next(filter(None, (_resolved_bindings(contract, report = False) for contract in contracts)), None)
+    if bindings is None:
+        return False
+    from .utils import _kept_head_rows
+
+    rows = _kept_head_rows(target, model.config.vocab_size)
+    for cls in type(model).__mro__:
+        if cls is module.DFlash2DraftModel:
+            break
+        namespace = vars(cls)
+        bindings.extend((namespace, name, namespace.get(name)) for name in _CORRECTED_LINKS)
+    selector.__dict__["_unsloth_selection_correction"] = (ref(model), ref(selector), type(model), rows, bindings)
+    return True
 
 
 def _sparse_head_shape(head):
@@ -19805,13 +20162,13 @@ def _vector_attention_source():
 
 @functools.cache
 def _gpu_class():
-    info = mx.device_info()
+    info = mx.device_info(mx.gpu)
     return str(info.get("architecture", ""))[-1:]
 
 
 @functools.cache
 def _gpu_generation():
-    info = mx.device_info()
+    info = mx.device_info(mx.gpu)
     match = re.match(r"applegpu_g(\d+)", str(info.get("architecture", "")))
     return int(match.group(1)) if match else 0
 
@@ -21716,7 +22073,7 @@ def _ple_packed(arrays):
 
 def _ple_runs(shards):
     """First shard of each packed run, or None if a run outgrows a Metal buffer; packs one run at a time to save memory."""
-    per, limit = -(-len(shards) // _PLE_WINDOW), mx.device_info().get("max_buffer_length", 0)
+    per, limit = -(-len(shards) // _PLE_WINDOW), mx.device_info(mx.gpu).get("max_buffer_length", 0)
     firsts = range(0, len(shards), per)
     runs = [shards[first : first + per] for first in firsts]
     if any(sum(shard[name].nbytes for shard in run) > limit for run in runs for name in _PLE_FIELDS):
@@ -25725,6 +26082,7 @@ class InferenceScope(NamedTuple):
     speculative: bool = False
     fast_verify: bool = False
     per_generation: bool = False
+    row_exact: bool = False
 
     @property
     def name(self):
@@ -25743,6 +26101,9 @@ _BANDED_LOCK = RLock()
 _BANDED_CALL = None
 _BANDED_CONCAT = mx.concatenate
 _BANDED_MASK_OPS = (mx.where, mx.arange, mx.array)
+_BANDED_REL_STATE = local()
+_BANDED_HOOK_NAMES = ("__call__", "_prepare_heads", "_attention")
+_L2_CLIP_OPS = (mx.sqrt, mx.sum, mx.square, mx.minimum)
 
 
 @functools.lru_cache(maxsize = 2)
@@ -25774,7 +26135,7 @@ def _known_banded_kernel(kernel):
                                            (False, False, False)], False, [], False, 0, 0])
 
 
-@functools.lru_cache(maxsize = 8)
+@functools.lru_cache(maxsize = 32)
 def _banded_source_matches(code, expected):
     # Source lookup alone cannot detect a replacement code object at the same file and line.
     lines, _ = inspect.findsource(code)
@@ -25850,21 +26211,23 @@ def _trace_probe(*arrays):
     return arrays[0]
 
 
-def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
-    """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
-    arrays = (q, k, v)
-    for operand in (kwargs["mask"], kwargs.get("sinks")):
-        if isinstance(operand, mx.array):
-            arrays += (operand,)
+def _traced_arrays(*arrays):
     _TRACED.seen = False
     _trace_probe(*arrays)
     if _TRACED.seen:
         # A cold cache also runs the probe body once, including on a new thread.
         _TRACED.seen = False
         _trace_probe(*arrays)
-        if _TRACED.seen:
-            return True
-    if attention.mlx_setting("MLX_SDPA_VJP_FALLBACK", 0):
+    return _TRACED.seen
+
+
+def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
+    """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
+    arrays = (q, k, v)
+    for operand in (kwargs["mask"], kwargs.get("sinks")):
+        if isinstance(operand, mx.array):
+            arrays += (operand,)
+    if _traced_arrays(*arrays) or attention.mlx_setting("MLX_SDPA_VJP_FALLBACK", 0):
         return True
     if not check_untraced_grad:
         return False
@@ -25935,6 +26298,155 @@ def _relative_attend(dispatch, builder, layer, proof, q, k, v, kwargs):
     return out if verdict else reference
 
 
+class _ClippedRel(NamedTuple):
+    layer: object
+    rel: mx.array
+    threshold: float
+
+
+@functools.lru_cache(maxsize = 2)
+def _known_head_kernel_export(kernel):
+    primitives = []
+
+    def trace(q, k, v, r, qs, rs):
+        return kernel(
+            inputs = [q, k, v, r, qs, rs, mx.array([8.0, 8.0, 1e-6], mx.float32)],
+            grid = (32, 8, 1), threadgroup = (32, 1, 1),
+            output_shapes = [q.shape, k.shape, v.shape, r.shape], output_dtypes = [mx.bfloat16] * 4,
+        )[3]
+
+    def record(node):
+        if node["type"] == "primitive":
+            primitives.append(node)
+
+    try:
+        mx.export_function(
+            record, trace,
+            mx.zeros((1, 1, 2, 128), mx.bfloat16), mx.zeros((1, 1, 1, 128), mx.bfloat16),
+            mx.zeros((1, 1, 1, 128), mx.bfloat16), mx.zeros((1, 1, 2, 16), mx.bfloat16),
+            mx.zeros((2, 128), mx.bfloat16), mx.zeros((2, 16), mx.bfloat16),
+        )
+        kernel_node, = [node for node in primitives if node["name"] == "CustomKernel"]
+        _, source, _, *abi = kernel_node["arguments"]
+        source_hash = hashlib.sha256(re.sub(r"\bcustom_kernel_\w+", "custom_kernel", source).encode()).hexdigest()
+    except (TypeError, ValueError, RuntimeError, AttributeError, KeyError):
+        return False
+    return (source_hash == "c20c508ec3799ab506bd0fd4929d590c63f74a9cbefc98c3ae472b69ba1b7554"
+            and abi == [32, 8, 1, 32, 1, 1,
+                        [(True, False, False), (True, False, False), (False, False, False),
+                         (False, False, False), (False, False, False), (False, False, False),
+                         (False, False, False)],
+                        True, [], False, 0, 0])
+
+
+def _head_kernel_module_pinned(kernels):
+    if kernels is None or getattr(kernels, "mx", None) is not mx:
+        return False
+    prepare_fn = getattr(kernels, "prepare_attention_heads", None)
+    params_fn = getattr(kernels, "_head_parameters", None)
+    kernel_fn = getattr(kernels, "_attention_head_kernel", None)
+    params_wrapped = getattr(params_fn, "__wrapped__", None)
+    lru_type = type(_known_head_kernel_export)
+    if not (type(prepare_fn) is FunctionType and not hasattr(prepare_fn, "__wrapped__")
+            and prepare_fn.__globals__ is vars(kernels)
+            and type(params_fn) is lru_type and type(params_wrapped) is FunctionType
+            and params_wrapped.__globals__ is vars(kernels)
+            and type(kernel_fn) is lru_type):
+        return False
+    try:
+        if not (_banded_source_matches(prepare_fn.__code__, "568e330d8148b923")
+                and _banded_source_matches(params_wrapped.__code__, "857a2dbfd3aaf56e")):
+            return False
+        kernel = kernel_fn()
+    except (OSError, TypeError, SyntaxError, ValueError, RuntimeError):
+        return False
+    return type(kernel) is type(mx.add) and _known_head_kernel_export(kernel)
+
+
+def _bounded_proj_col0(proj, d_rel, extent, threshold):
+    if sys.byteorder != "little":
+        return False
+    if d_rel == 0:
+        return True
+    # MLX can reuse the clip graph for an integer with the same bits as the float threshold.
+    max_p = 1.5e38 / (d_rel * max(2**64, threshold))
+    limit = struct.unpack("<I", struct.pack("<f", max_p))[0]
+    try:
+        mv = memoryview(proj)
+        if not mv.c_contiguous or mv.ndim != 2:
+            return False
+        if proj.dtype == mx.bfloat16:
+            limit >>= 16
+            return all((v & 0x7FFF) < limit for v in mv.cast("B").cast("H")[::extent])
+        return all((v & 0x7FFFFFFF) < limit for v in mv.cast("B").cast("I")[::extent])
+    except (TypeError, ValueError, RuntimeError, BufferError):
+        return False
+
+
+def _banded_clipped_rel_hooks(cls, language, owns):
+    orig_call = vars(cls).get("__call__")
+    orig_prepare = vars(cls).get("_prepare_heads")
+    orig_l2_clip = getattr(language, "l2_clip", None)
+    if not (type(orig_call) is FunctionType and not hasattr(orig_call, "__wrapped__")
+            and orig_call.__globals__ is vars(language)
+            and type(orig_prepare) is FunctionType and not hasattr(orig_prepare, "__wrapped__")
+            and orig_prepare.__globals__ is vars(language)
+            and type(orig_l2_clip) in (FunctionType, type(_trace_probe))
+            and not hasattr(orig_l2_clip, "__wrapped__") and orig_l2_clip.__globals__ is vars(language)):
+        return ()
+    forward_code, prepare_code, l2_clip_code = orig_call.__code__, orig_prepare.__code__, orig_l2_clip.__code__
+    call_defaults, call_kwdefaults = orig_call.__defaults__, orig_call.__kwdefaults__
+    try:
+        if not (_banded_source_matches(forward_code, "a4dee85b1dac58b0")
+                and _banded_source_matches(prepare_code, "76404b79eccb5fbe")
+                and _banded_source_matches(l2_clip_code, "fd1b3db7ab17e1cc")):
+            return ()
+    except (OSError, TypeError, SyntaxError):
+        return ()
+
+    # Object identity alone does not exclude an instance override that writes to r in place.
+    @functools.wraps(orig_call)
+    def call_route(self, /, *args, **kwargs):
+        if (owns(self) and not any(name in vars(self) for name in _BANDED_HOOK_NAMES)
+                and vars(cls).get("__call__") is call_route and orig_call.__code__ is forward_code
+                and orig_call.__defaults__ is call_defaults and orig_call.__kwdefaults__ is call_kwdefaults):
+            prev_active = getattr(_BANDED_REL_STATE, "active", None)
+            prev_clipped = getattr(_BANDED_REL_STATE, "clipped", None)
+            _BANDED_REL_STATE.active = self
+            _BANDED_REL_STATE.clipped = None
+            try:
+                return orig_call(self, *args, **kwargs)
+            finally:
+                _BANDED_REL_STATE.active = prev_active
+                _BANDED_REL_STATE.clipped = prev_clipped
+        return orig_call(self, *args, **kwargs)
+
+    @functools.wraps(orig_prepare)
+    def prepare_route(self, x, k, v):
+        cfg = self.config
+        cfg_vars = vars(cfg) if type(cfg) is language.TextConfig else None
+        threshold = cfg_vars.get("rel_l2_clip_threshold") if cfg_vars is not None else None
+        out = orig_prepare(self, x, k, v)
+        if (getattr(_BANDED_REL_STATE, "active", None) is self and owns(self)
+                and not any(name in vars(self) for name in _BANDED_HOOK_NAMES)
+                and vars(cls).get("_prepare_heads") is prepare_route and orig_prepare.__code__ is prepare_code
+                and language.l2_clip is orig_l2_clip and orig_l2_clip.__code__ is l2_clip_code
+                and language.mx is mx and (mx.sqrt, mx.sum, mx.square, mx.minimum) == _L2_CLIP_OPS
+                and self.config is cfg and cfg_vars is not None
+                and cfg_vars.get("rel_l2_clip_threshold") == threshold
+                and (type(threshold) is float and 2**-126 <= threshold <= 1e30
+                     or type(threshold) is int and 0 < threshold <= 2**24)
+                and type(out) in (tuple, list) and len(out) == 4 and type(out[3]) is mx.array):
+            fused = (cfg_vars.get("loop_config") is not None and self.sharding_group is None
+                     and bool(cfg_vars.get("use_value_norm_no_gamma"))
+                     and type(x) is mx.array and x.dtype == mx.bfloat16)
+            if not fused or _head_kernel_module_pinned(sys.modules.get("mlx_vlm.models.inkling2.kernels")):
+                _BANDED_REL_STATE.clipped = _ClippedRel(self, out[3], float(threshold))
+        return out
+
+    return (("__call__", orig_call, call_route), ("_prepare_heads", orig_prepare, prepare_route))
+
+
 def _banded_attention_route(cls, language, producer):
     original = vars(cls).get("_attention")
     builder = getattr(language, "banded_additive_mask", None)
@@ -25963,7 +26475,8 @@ def _banded_attention_route(cls, language, producer):
                 and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0")
 
     def produce(native, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
-        # A query before the last key has that key in its future. A query at the last key has key zero beyond the band.
+        # Last key: key 0 is outside the band, or bounded clipping keeps its self-key finite; single row is scope.
+        rel_bound = getattr(_BANDED_REL_STATE, "bound", None)
         proven = (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
                   and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
                   and (mx.where, mx.arange, mx.array) == _BANDED_MASK_OPS and mx.default_device() == mx.gpu
@@ -25974,7 +26487,10 @@ def _banded_attention_route(cls, language, producer):
                   and 0 < rel.shape[1] and 0 <= offset and offset + rel.shape[1] <= size < 2**31
                   and 0 < extent < 2**31 and 0 <= sliding < 2**31
                   and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],))
-                  and (offset + rel.shape[1] < size or size - 1 >= (min(sliding, extent) if sliding else extent)))
+                  and (offset + rel.shape[1] < size or size - 1 >= (min(sliding, extent) if sliding else extent)
+                       or (rel.shape[1] == 1 and rel_bound is not None
+                           and not _traced_arrays(rel, proj, shape_ref)
+                           and _bounded_proj_col0(proj, rel.shape[3], extent, rel_bound))))
         result = native(rel, proj, offset, size, sliding, extent, left_padding = left_padding, shape_ref = shape_ref)
         return result, _BandedProof(offset, rel, proj, sliding, extent, left_padding) if proven else None
 
@@ -25999,12 +26515,27 @@ def _banded_attention_route(cls, language, producer):
 
     @functools.wraps(original)
     def route(self, /, *args, **kwargs):
+        clipped = getattr(_BANDED_REL_STATE, "clipped", None)
+        _BANDED_REL_STATE.clipped = None
         if (owns(self) and original.__code__ is call_code and original.__defaults__ is adapted.__defaults__
                 and original.__kwdefaults__ is adapted.__kwdefaults__):
-            return adapted(produce, join, attend, self, *args, **kwargs)
+            k_arg = args[1] if len(args) > 1 else kwargs.get("k")
+            rel_arg = args[3] if len(args) > 3 else kwargs.get("r")
+            weight = getattr(self, "rel_proj", None)
+            prev_bound = getattr(_BANDED_REL_STATE, "bound", None)
+            if (clipped is not None and clipped.layer is self and clipped.rel is rel_arg
+                    and not any(name in vars(self) for name in _BANDED_HOOK_NAMES)
+                    and type(k_arg) is mx.array and type(weight) is mx.array and weight.dtype == rel_arg.dtype):
+                _BANDED_REL_STATE.bound = clipped.threshold
+            else:
+                _BANDED_REL_STATE.bound = None
+            try:
+                return adapted(produce, join, attend, self, *args, **kwargs)
+            finally:
+                _BANDED_REL_STATE.bound = prev_bound
         return original(self, *args, **kwargs)
 
-    return route
+    return (("_attention", original, route), *_banded_clipped_rel_hooks(cls, language, owns))
 
 
 @contextmanager
@@ -26020,11 +26551,12 @@ def proven_banded_attention(model, *, _modules = None):
         with _BANDED_LOCK:
             if layers and producer and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0":
                 if _BANDED_CALL is None and all(hasattr(producer, key) for key in ("_mask_v2_kernel", "_rup")):
-                    route = _banded_attention_route(cls, language, producer)
-                    if route is not None:
-                        _BANDED_CALL = cls, vars(cls)["_attention"], route
-                        cls._attention = route
-                if _BANDED_CALL and _BANDED_CALL[0] is cls and vars(cls).get("_attention") is _BANDED_CALL[2]:
+                    hooks = _banded_attention_route(cls, language, producer)
+                    if hooks is not None:
+                        _BANDED_CALL = cls, hooks
+                        for attr, _, replacement in hooks:
+                            setattr(cls, attr, replacement)
+                if _BANDED_CALL and _BANDED_CALL[0] is cls and vars(cls).get("_attention") is _BANDED_CALL[1][0][2]:
                     for layer in layers:
                         _BANDED_OWNERS.setdefault(id(layer), [layer, 0])[1] += 1
                         entered.append(id(layer))
@@ -26036,9 +26568,10 @@ def proven_banded_attention(model, *, _modules = None):
                 if not _BANDED_OWNERS[key][1]:
                     del _BANDED_OWNERS[key]
             if _BANDED_CALL and not _BANDED_OWNERS:
-                cls, original, route = _BANDED_CALL
-                if vars(cls).get("_attention") is route:
-                    cls._attention = original
+                cls, hooks = _BANDED_CALL
+                for attr, original, replacement in hooks:
+                    if vars(cls).get(attr) is replacement:
+                        setattr(cls, attr, original)
                 _BANDED_CALL = None
 
 
@@ -26079,7 +26612,7 @@ INFERENCE_SCOPES = [
     InferenceScope(dense_prefill_linear),
     InferenceScope(native_window_attention),
     InferenceScope(proven_banded_attention),
-    InferenceScope(singleton_quantized_decode, speculative = True),
+    InferenceScope(singleton_quantized_decode, speculative = True, row_exact = True),
     InferenceScope(ane_prefill_mlp, ane_prefill = True),
     InferenceScope(fused_packed_gated_delta),
     InferenceScope(fused_qsa_attention),
@@ -26155,6 +26688,12 @@ def inference_scopes(model, call = None, *, int8_prefill = None, ane_prefill = N
         _release_fast_verify(model)
 
 
+def _verifies_row_exact(modules):
+    calls = {getattr(getattr(_loaded_module(family.language), "LanguageModel", None), "__call__", None)
+             for family in SPECULATIVE_FAMILIES.values()} - {None}
+    return bool(calls) and any(getattr(type(module), "__call__", None) in calls for _, module in modules)
+
+
 def _admitted(call, decided):
     return (scope for scope in INFERENCE_SCOPES if scope.admits(call) and not (scope.fast_verify and not decided))
 
@@ -26170,6 +26709,8 @@ def _enter_scopes(stack, model, call, int8_prefill, ane_prefill, decided, on_err
     try:
         for scope in _admitted(call, decided):
             if kept is not None and kept == scope.per_generation:
+                continue
+            if scope.row_exact and not _verifies_row_exact(modules):
                 continue
             args = (int8_prefill,) if scope.int8_prefill else (ane_prefill,) if scope.ane_prefill else ()
             try:

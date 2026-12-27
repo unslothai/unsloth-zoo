@@ -45,6 +45,24 @@ FAST_TABLES = {
         "2ec55b958c78b7e8043791fdf7b68bd4311a5baa53eb56f85256d82cec688e63",
         "2352e50b25537d80b84badd8d01c22ce9609bc96a26fdef505c64d555438a008",
     )),
+    (7, 15): frozenset((  # ROCm 10.0
+        "19d543049b17dfedaaa87652e4b9c88685cfea20d32b51f21d6faecf4e131ac1",
+        "995ed19cf2f0e6fab65b9e9bf5a5edac1eefc76d29e63af4376edf1c61b727f4",
+        "f925f4e83d66fe3c8a6cea103075fc2c311bb0508539ddef1ae9bf43d1378d73",
+        "75d577c5bb70b5ea449f9933b66c683363c29a20496d2026e31c6b68042329d2",
+    )),
+    (7, 16): frozenset((  # ROCm 10.1
+        "95370c72a1b6c9b94f87489b8c784a0d8769bd868b6a7c4c29d747afb84a88cb",
+        "f9c56c5ff3849b8629111a37235d668158931456c74ac7fcb22c23574ed9deb8",
+        "3a72ce283a832fb0fcd01a47cd94cf93d50202dc6ec383111da3bdbbbbac2ac8",
+        "0eb3237f573a0c71af5ea1693929733c7ed8c5b91ae9cc4fc9d39c8edfd8a7f1",
+    )),
+    (7, 17): frozenset((  # ROCm 10.2
+        "2b77b0bfd80a6caa88c2cfe8e6149be32fd3f4395944f7ab4d91debf79cbe8e3",
+        "2b668912854867126a6e6aa0538fe430575653fb26f986f081772eadb4902765",
+        "5ab9017ad96b890cf0e819974cfb98a03870e0ccfdd0398cbf5189f39e6552ea",
+        "b64af890c7b9da9a2bf2ec6033e39e575c779c5870acaea718496b943f70f57f",
+    )),
 }
 VERSION = 2  # of the rewriting below: part of the folder's name
 # Fastest good kernels on an R9700, ROCm 7.13: (transposes, tile_settings, [(columns, rows, inner size)])

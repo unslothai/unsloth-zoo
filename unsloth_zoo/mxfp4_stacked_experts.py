@@ -11,6 +11,8 @@ import torch.nn.functional as F
 
 from .mxfp4_dequant import Mxfp4ExpertParam, is_mxfp4_expert_param, mxfp4_dequantize
 from .mxfp4_gemm import _gemv_rows, mxfp4_gemm_available, mxfp4_grouped_gemv_available, mxfp4_grouped_matmul
+from .rocm_build import is_rocm_torch
+from .rocm_expert_tiles import KERNEL_MAX_ROWS
 
 try:
     # Bit-identical to the eager combine; returns None off CUDA or without Triton.
@@ -434,6 +436,11 @@ def _fused_fallback_ok(inputs, param):
 def _fused(inputs, param, transpose = True):
     # `mxfp4_transposed` only names the logical shape: packed rows are the output features either way.
     if not (inputs.is_cuda and is_mxfp4_expert_param(param)):
+        return False
+    if (
+        is_rocm_torch(torch) and inputs.shape[0] >= KERNEL_MAX_ROWS * param.shape[0]
+        and os.environ.get("UNSLOTH_MXFP4_FUSED_GEMM", "auto") != "1" and not _tracing_or_capturing(inputs.device)
+    ):
         return False
     if mxfp4_gemm_available(inputs.device, inputs.dtype):
         return True
