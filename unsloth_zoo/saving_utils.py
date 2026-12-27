@@ -6548,6 +6548,7 @@ def merge_and_overwrite_lora(
             and os.path.isdir(save_directory) and os.path.samefile(model_name, save_directory)
         )
 
+        # Stand-ins hold no weights: keep them out of `save_directory`, which `upload_folder` sends whole.
         _stand_ins, _stand_in_folder = {}, None
         def _keeps_one_shard():
             nonlocal _stand_in_folder
