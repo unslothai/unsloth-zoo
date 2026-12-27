@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -1175,3 +1176,37 @@ def test_the_hatch_wins_on_a_small_split_too(monkeypatch, dnp):
     small = type("t", (), {"train_dataset": _Split(100)})()
     assert dnp.resolve_responses_only_num_proc(small, None) == 16
 
+
+def test_only_an_automatic_count_gives_way(dnp):
+    import copy
+    import json
+    import pickle
+
+    auto = dnp.AutoWorkers(4)
+    few, many = range(4_999), range(5_000)
+    assert dnp.workers_that_pay(auto, few) is None and dnp.workers_that_pay(auto, many) is auto
+    assert dnp.workers_that_pay(4, few) == 4 and dnp.workers_that_pay(None, many) is None
+    assert dnp.workers_that_pay(auto, many, float("inf")) is None
+    assert json.dumps({"n": auto}) == '{"n": 4}'
+    # Saved arguments must load without this module.
+    plain = types.ModuleType(dnp.__name__)
+    plain.AutoWorkers = dnp.AutoWorkers
+    sys.modules[dnp.__name__] = plain
+    try:
+        assert type(pickle.loads(pickle.dumps(auto))) is int
+    finally:
+        del sys.modules[dnp.__name__]
+    assert copy.copy(auto) == 4
+
+
+def test_a_count_stays_automatic_through_a_config(monkeypatch, dnp):
+    _force_start_method(monkeypatch, dnp, "fork")
+    pytest.importorskip("psutil")
+    _force_cpus(monkeypatch, dnp, 32)
+    automatic = lambda n: getattr(n, "automatic", False)  # noqa: E731
+    config = dnp.get_dataset_num_proc(None, serial_as_none = False)
+    assert config == dnp.AUTO_NUM_PROC_CAP and automatic(config)
+    assert automatic(dnp.get_dataset_num_proc(config))
+    assert not automatic(dnp.get_dataset_num_proc(3))
+    monkeypatch.setenv(dnp.NUM_PROC_ENV_VAR, "2")
+    assert dnp.get_dataset_num_proc(config) == 2 and not automatic(dnp.get_dataset_num_proc(config))
