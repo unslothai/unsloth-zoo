@@ -4074,7 +4074,7 @@ def _split_tree_nax(queries, keys, values, scale, mask):
 
 
 def split_tree_attention(queries, keys, values, scale, mask):
-    """The NAX kernel needs keys and values with unit feature stride."""
+    """`split_verify_attention` under each request's boolean mask over a cache's own rows: the NAX kernel needs unit feature strides."""
     if _split_tree_nax_serves(queries.dtype, keys.shape[3], queries.shape[2], keys.shape[2]):
         return _split_tree_nax(queries, keys, values, scale, mask)
     return split_verify_attention(queries, keys, values, scale, mask = mask)
