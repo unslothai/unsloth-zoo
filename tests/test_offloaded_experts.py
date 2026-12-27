@@ -421,7 +421,6 @@ def _graphs(monkeypatch):
 
 
 def _streamed(layer):
-    """A swap whose only layer is resident in a pool slot, as between two training steps."""
     sw = _swap([layer])
     block = sw.blocks[0]
     sw._new_pools()
@@ -440,7 +439,6 @@ def test_decode_switch_releases_slots_aliased_by_stack_views(card, monkeypatch, 
     graphs, sw = _graphs(monkeypatch), _streamed(layer)
 
     def remember():
-        # The unregistered alias the kernels keep, without launching them.
         view = experts.gate_up_proj.detach().view(torch.uint8)
         experts.__dict__[cache] = {("gate_up_proj", view.data_ptr()): view}
         return StorageWeakRef(view.untyped_storage())

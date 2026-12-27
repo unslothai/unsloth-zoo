@@ -1034,7 +1034,7 @@ def _card(d):
     return torch.device(d.type, torch.cuda.current_device()) if d.type == "cuda" and d.index is None else d
 
 
-# Kernel caches on a module that view its expert stacks: one view holds a whole old slot on the card.
+# Kernel caches viewing the expert stacks: a view pins a whole old slot on the card.
 _STACK_VIEWS = ("_unsloth_fp8_block_views", "_unsloth_fp4_mxfp4_views")
 
 
@@ -1049,7 +1049,7 @@ def _evict_for_decode_switch(blocks):
             dropped |= p.__dict__.pop("_unsloth_fused_operands", None) is not None
     graphs = sys.modules.get("unsloth.models._decode_graphs") if dropped else None
     if hasattr(graphs, "weights_changed"):
-        # A kept graph reads the scales a view converted, and the stacks may return at the same addresses.
+        # Kept graphs read scales a view converted, and stacks may return at the same addresses.
         graphs.weights_changed()
 
 
