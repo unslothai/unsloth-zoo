@@ -4,6 +4,7 @@
 """transpose_expert_bank must equal transpose(-2, -1).contiguous() bit for bit, values, strides and gradients."""
 
 import contextlib
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -187,12 +188,13 @@ def test_negative_view_takes_the_torch_copy(monkeypatch):
     _reset()
 
 
-@pytest.mark.skipif(not _GPU or torch.version.hip is not None, reason = "requires CUDA and Triton")
+@pytest.mark.skipif(not _GPU, reason = "needs a CUDA / HIP GPU and Triton")
 @pytest.mark.parametrize("enabled", [False, True])
 def test_rank_major_expert_lora_operand(monkeypatch, enabled):
     from unsloth_zoo.temporary_patches import moe_utils as mu
 
-    monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", "auto" if enabled else "0")
+    on = "1" if torch.version.hip is not None else "auto"  # a Radeon that is not measured is off by default
+    monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", on if enabled else "0")
     calls = []
     original = mu._moe_lora_b_column_permutation
 
@@ -245,3 +247,39 @@ def test_every_layer_of_a_chain_launches_the_expert_lora_kernel(monkeypatch):
     assert len(launches) == 2 * layers and not mwt._LORA_B_FAILED
     assert all(o["INTERLEAVED"] and o["enable_fp_fusion"] for o in launches)
     assert all(torch.equal(a, b) for a, b in zip(got, want))
+
+
+@pytest.mark.parametrize("arch,env,declined", [
+    ("gfx1201", None, False), ("gfx1201:sramecc-:xnack-", None, False), ("gfx1201", "0", True), ("gfx1200", None, True),
+    ("gfx1151", None, True), ("gfx1151", "1", False), ("", None, True), (None, None, False),
+])
+def test_expert_lora_kernel_runs_on_measured_radeon_cards(monkeypatch, arch, env, declined):
+    monkeypatch.delenv("UNSLOTH_MOE_TRITON_TRANSPOSE", raising = False)
+    if env is not None:
+        monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", env)
+    monkeypatch.setattr(mwt, "is_rocm_torch", lambda *a: arch is not None)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a: SimpleNamespace(gcnArchName = arch))
+    monkeypatch.setattr(mwt, "triton", object())
+    device = torch.device("cuda", 0)
+
+    class Weight:
+        dtype = torch.float32
+
+        def __init__(self):
+            self.device = device
+
+        def is_contiguous(self):
+            return True
+
+        def is_neg(self):
+            return False
+
+        is_conj = is_neg
+
+        def numel(self):
+            return 64 * 4 * 64
+
+    monkeypatch.setattr(mwt.torch, "Tensor", Weight)
+    monkeypatch.setattr(mwt, "is_cpp_fake_tensor", lambda w: False)
+    monkeypatch.setattr(mwt, "_traced", lambda: False)
+    assert mwt._lora_b_decline(Weight(), 64, 4, 64) is declined
