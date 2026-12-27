@@ -409,7 +409,6 @@ def chunk_bwd_kernel_dqkwg(
         tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_qk)
 
     else:
-        # Unsloth: backported from fla PR #2056
         b_dq *= scale
         b_ds = tl.where(m_A, b_ds, 0) * scale
         b_ds = b_ds.to(b_k.dtype)
