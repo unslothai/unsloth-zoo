@@ -257,10 +257,9 @@ def test_the_times_written_next_to_the_frames_are_true(monkeypatch, clip, reader
     video, rate = read({"video": clip, **hints})
     ((video,),), kwargs = vision_utils.video_processor_kwargs(_video_processor(**attributes), [[video]], [rate])
     metadata, = kwargs["video_metadata"]
-    # Processors write frames_indices / fps into the prompt: the 10 fps file must show that frame at that time.
     written = torch.tensor(metadata["frames_indices"]) / metadata["fps"]
     assert torch.equal(every_frame[start + (written * 10).round().long()], video)
-    if not attributes:  # Qwen2.5-VL reads the rate from these three, as before
+    if not attributes:
         assert len(metadata["frames_indices"]) / metadata["total_num_frames"] * metadata["fps"] == pytest.approx(rate)
 
 

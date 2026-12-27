@@ -830,7 +830,6 @@ def _sample_frame_indices(ele: dict, total_frames: int, video_fps: float) -> tor
 
 
 class _SampledFps(float):
-    """Frames per second left after sampling. `source`: which frames of the clip were taken, its length in frames, its fps."""
     source = None
 
 
@@ -1312,7 +1311,6 @@ def _second_sampling_loses_frames(video_processor, rates):
 
 
 def _processor_picks(video_processor, videos, rates, asked_rate):
-    """The frames a processor that samples again takes from each clip; None when only the processor can tell."""
     import inspect
     try:
         from transformers.video_utils import VideoMetadata
@@ -1343,7 +1341,6 @@ def video_processor_kwargs(processor, videos, fps):
     stacks = "num_frames_per_video" not in (getattr(video_processor, "model_input_names", None) or ())
     kwargs = {}
     if not _VIDEO_RATE_FROM_METADATA:
-        # transformers 4.x Qwen2.5-VL takes the rate from fps= and ignores the metadata
         kwargs["fps"] = collapse_fps(fps)
     as_is = bool(cap) or _second_sampling_loses_frames(video_processor, fps)
     exact, picks = as_is or not getattr(video_processor, "do_sample_frames", False), None
@@ -1372,7 +1369,6 @@ def video_processor_kwargs(processor, videos, fps):
                 "frames_indices": indices,
             }
             if exact and source is not None and len(source[0]) == n:
-                # Processors write frames_indices / fps into the prompt as each frame's time.
                 picked, total_frames, file_fps = source
                 entry.update(total_num_frames = total_frames, fps = file_fps, frames_indices = [picked[j] for j in indices])
             metadata.append(entry)
