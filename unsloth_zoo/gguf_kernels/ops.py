@@ -1125,7 +1125,6 @@ _SM75_FAILED = set()
 
 
 def _sm75_check(device, ggml_type, block_bytes, trans_b, launch):
-    # Exercise the actual decoder and tile layout once per direction, including an empty expert.
     from .reference import dequantize_reference
 
     g = torch.Generator("cpu").manual_seed(123)

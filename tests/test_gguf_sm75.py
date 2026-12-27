@@ -21,7 +21,6 @@ def fresh(monkeypatch):
 @pytest.mark.parametrize("kind", [T.Q4_K, T.Q5_K, T.Q6_K])
 @pytest.mark.parametrize("trans", [True, False])
 def test_one_launch_instead_of_a_dense_chunk(fresh, monkeypatch, kind, trans):
-    # Exercise the pre-sm80 dispatch with CPU tensors. Count only after the device self-check.
     monkeypatch.setattr(ops, "_fused_ok", lambda *a: True)
     monkeypatch.setattr(ops, "_tensor_core_dot", lambda index: False)
     monkeypatch.setattr(sm, "sm75_on", lambda index: True)
