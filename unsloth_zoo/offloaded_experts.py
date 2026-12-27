@@ -11,7 +11,7 @@ import time
 
 import torch
 
-from .temporary_patches.moe_grouped_modulelist import FILL_EXPERTS
+from unsloth_zoo.temporary_patches.moe_grouped_modulelist import FILL_EXPERTS
 
 __all__ = ["OffloadedExperts", "expert_stacks", "plan_scratch"]
 
