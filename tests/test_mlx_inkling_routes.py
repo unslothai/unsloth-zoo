@@ -19,13 +19,19 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 
 
-@pytest.mark.parametrize("k,width", [(4, 32), (2, 2)])
-def test_combine_checks_each_metal_address_space(monkeypatch, k, width):
+@pytest.fixture
+def fusion(monkeypatch):
     from mlx_simulation import mlx_is_simulated
 
     if mlx_is_simulated():
         pytest.skip(reason = "Requires native MLX array and quantization operations")
     from unsloth_zoo.mlx import inference as fusion
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    return fusion
+
+
+@pytest.mark.parametrize("k,width", [(4, 32), (2, 2)])
+def test_combine_checks_each_metal_address_space(monkeypatch, fusion, k, width):
 
     def stock(y, w):
         return (y * w[..., None]).sum(axis = -2)
@@ -37,7 +43,6 @@ def test_combine_checks_each_metal_address_space(monkeypatch, k, width):
     monkeypatch.setattr(fusion, "_COMBINE_ROUTES_LAUNCHES", {})
     monkeypatch.setattr(fusion, "_COMBINE_ROUTES_VERDICTS", {})
     monkeypatch.setattr(fusion, "_combine_routes_kernel", lambda: kernel)
-    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
     for rows in (2, 1, 2):
         y = mx.ones((1, rows, k, width))
         w = mx.ones((1, rows, k))
@@ -46,3 +51,23 @@ def test_combine_checks_each_metal_address_space(monkeypatch, k, width):
             if result is not None:
                 assert mx.array_equal(result, stock(y, w)).item()
         assert (result is None) == (rows == 1)
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_verify_checks_tied_expert_order(monkeypatch, fusion, corrupt):
+    indices = mx.array([[[3, 1], [2, 1]]], dtype = mx.uint32)
+    stock = indices, mx.ones(indices.shape)
+    expected = tuple(mx.array(v, dtype = mx.uint32) for v in (
+        [1, 1, 2, 3], [0, 1, 1, 0], [0, 1, 2, 3], [1, 3, 2, 0]
+    ))
+    order = mx.array([3, 1, 2, 0], dtype = mx.uint32) if corrupt else expected[-1]
+    candidate = (*stock, *expected[:-1], order)
+    monkeypatch.setattr(fusion, "_ROUTE_TOPK_VERDICTS", {})
+    monkeypatch.setattr(fusion, "_route_topk_launch", lambda key: lambda *args: candidate)
+    args = (lambda *args: stock, mx.ones((1, 2, 4)), mx.ones((32, 4)), mx.zeros(32), 2, 8.0)
+    first = fusion._route_topk(*args, grouped = True)
+    assert len(first) == 6
+    for actual, want in zip(first[2:], expected):
+        assert mx.array_equal(actual, want).item()
+    assert list(fusion._ROUTE_TOPK_VERDICTS.values()) == [not corrupt]
+    assert fusion._route_topk(*args, grouped = True) is (None if corrupt else candidate)
