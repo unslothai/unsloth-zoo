@@ -2010,7 +2010,8 @@ def _split_attention_uses_nax(head_dim, dtype, *, nax_ok = None):
 
 
 def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False, *, use_nax = None, gate = None):
-    """With `rows` and `past`, key position p >= past reads past + rows[row, p - past]; `ascending`: picks already sorted."""
+    """With `rows` and `past`, key position p >= past reads past + rows[row, p - past]; `ascending`: sorted picks.
+    With `gate` ([1, L, 2 * H * D] from the query projection), returns the gated rows as [1, L, H * D]."""
     _, H, L, D = queries.shape
     topk, kv = block_indices.shape[-1], keys.shape[1]
     if rows is None:
