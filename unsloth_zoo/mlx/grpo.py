@@ -206,35 +206,53 @@ def calculate_rewards(
         details = {key: values[row] for key, values in kwargs.items() if key != "trainer_state"}
         warnings.warn(
             "Unsloth MLX GRPO: every reward function returned None for the "
-            f"completion with {details}; it scores 0.",
+            f"completion with {details}; it gets no advantage.",
             stacklevel=2,
         )
     return rewards
 
 
-def group_advantages(rewards_per_func, reward_weights, num_generations, scale_rewards):
-    """Advantages and the reward statistics TRL logs for one generation batch."""
+def weighted_rewards(rewards_per_func, reward_weights):
     rewards = np.nansum(
         rewards_per_func * np.asarray(reward_weights, dtype=np.float32)[None, :], axis=1,
     ).astype(np.float32)
-    groups = rewards.reshape(-1, num_generations)
-    mean = np.repeat(groups.mean(axis=1), num_generations)
-    advantages = rewards - mean
-    if scale_rewards in ("group", "none"):
-        std = np.repeat(groups.std(axis=1, ddof=1), num_generations)
-    elif scale_rewards == "batch":
-        std = np.full_like(rewards, rewards.std(ddof=1))
-    else:
+    rewards[np.isnan(rewards_per_func).all(axis=1)] = np.nan
+    return rewards
+
+
+def scored_mean(values):
+    values = np.asarray(values)
+    scored = values[~np.isnan(values)]
+    return float(np.mean(scored)) if scored.size else math.nan
+
+
+def group_statistics(groups):
+    """Constant rows take their exact value, not a mean with rounding residue: residue over 1e-4 would become a real advantage."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        mean, std = np.nanmean(groups, axis=1), np.nanstd(groups, axis=1, ddof=1)
+        low = np.nanmin(groups, axis=1)
+        constant = low == np.nanmax(groups, axis=1)
+    return np.where(constant, low, mean), np.where(constant & ~np.isnan(std), np.float32(0), std)
+
+
+def group_advantages(rewards_per_func, reward_weights, num_generations, scale_rewards):
+    """As in TRL 1.6+, an unscored completion stays out and gets no advantage."""
+    rewards = weighted_rewards(rewards_per_func, reward_weights)
+    mean, std = (np.repeat(value, num_generations) for value in group_statistics(rewards.reshape(-1, num_generations)))
+    if scale_rewards == "batch":
+        std = np.full_like(rewards, group_statistics(rewards[None])[1][0])
+    elif scale_rewards not in ("group", "none"):
         raise ValueError(
             f"Unsloth MLX GRPO: scale_rewards must be one of "
             f"{', '.join(GRPO_SCALE_REWARDS)}, got {scale_rewards!r}."
         )
-    std = std.astype(np.float32)
+    advantages = rewards - mean
     if scale_rewards != "none":
         advantages = advantages / (std + np.float32(1e-4))
-    return advantages.astype(np.float32), {
-        "reward": float(mean.mean()),
-        "reward_std": float(std.mean()),
+    return np.nan_to_num(advantages, nan=0.0), {
+        "reward": scored_mean(rewards),
+        "reward_std": scored_mean(std),
         "frac_reward_zero_std": float(np.isclose(std, 0.0, rtol=1e-5, atol=1e-8).mean()),
     }
 
@@ -242,7 +260,8 @@ def group_advantages(rewards_per_func, reward_weights, num_generations, scale_re
 def scalerl_sample_weights(rewards, num_generations, lengths, exclude, prompt_level):
     """ScaleRL weights: exclude drops zero-variance groups from both the loss and the token count."""
     groups = rewards.reshape(-1, num_generations)
-    keep = ~np.isclose(groups.std(axis=1, ddof=1), 0.0) if exclude else np.ones(len(groups), dtype=bool)
+    # Also drops a NaN std: with fewer than two scored completions the group has no advantage to train on.
+    keep = group_statistics(groups)[1] > 1e-8 if exclude else np.ones(len(groups), dtype=bool)
     rows = np.repeat(keep, num_generations).astype(np.float64)
     tokens = (lengths * rows).reshape(-1, num_generations).sum(axis=1)
     if prompt_level:
@@ -1088,8 +1107,7 @@ class GRPOBatchPlan:
         return drift
 
     def pop_metrics(self):
-        """Generation-side metrics recorded since the last call, each averaged."""
-        values = {name: float(np.mean(recorded)) for name, recorded in self._metrics.items()}
+        values = {name: scored_mean(recorded) for name, recorded in self._metrics.items()}
         self._metrics = {}
         return values
 
@@ -1371,9 +1389,8 @@ class GRPOBatchPlan:
         kept = ~truncated if self.mask_truncated_completions else np.ones_like(truncated)
         weights = None
         if self.sample_weighting is not None:
-            combined = np.nansum(rewards * np.asarray(self._reward_weights, dtype=np.float32)[None, :], axis=1)
             weights, excluded = scalerl_sample_weights(
-                combined.astype(np.float32), self.num_generations, lengths * kept, *self.sample_weighting,
+                weighted_rewards(rewards, self._reward_weights), self.num_generations, lengths * kept, *self.sample_weighting,
             )
             self._record("frac_reward_zero_std_excluded", excluded)
         if self._keep_completions:
@@ -1389,7 +1406,7 @@ class GRPOBatchPlan:
             }
         # Shuffled before scoring so each old/reference chunk is one micro-batch at its own width, and a first iteration's ratio is exactly 1 when eager.
         order = self._shuffled(visit, len(prompts))
-        # Exactly zero, not TRL's zero std: a rounded group mean leaves a tiny advantage that still has gradient.
+        # Exactly zero, not TRL's zero std: rewards closer than its tolerance still have a gradient.
         dead = (advantages == 0) & self.skip_zero_advantage
         eager = False
         if self._prefix:

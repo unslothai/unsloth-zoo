@@ -258,7 +258,7 @@ def test_launch_failure_latches_only_its_bucket_and_lora_rank(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
     calls = {"launch": 0, "fallback": 0}
 
-    def launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, lora_w = None, scale = 1.0):
+    def launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, lora_w = None, scale = 1.0, addend = None):
         calls["launch"] += 1
         if x.shape[0] // w.shape[0] <= 32 or (lora_in is not None and lora_in.shape[1] > 16):
             raise RuntimeError("out of shared memory")
@@ -339,7 +339,7 @@ def test_folded_lora_keeps_the_base_for_the_checkpoint_replay(monkeypatch, trans
     assert (n0, kept0) == (3, 0) and (n1, kept1) == (2, 1)
     for got, want in zip(grads1, grads0):
         assert torch.equal(got, want)
-    torch.testing.assert_close(out1.float(), out0.float(), rtol = 2e-2, atol = 2e-2 * out0.abs().max().item())
+    assert torch.equal(out1, out0)   # the LoRA is in what the checkpoint keeps: nothing is rounded twice
 
 
 def test_sm80_software_decode_is_exact_for_every_finite_code():

@@ -3438,7 +3438,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
         _fp8_method = getattr(proj, "quant_method", None)
         if "Fp8" in type(_fp8_method).__name__ and (
-            type(getattr(_fp8_method, "fp8_linear", None)).__name__ in _VLLM_REPACKING_FP8_BLOCK_KERNELS
+            _vllm_repacks_fp8_block(type(getattr(_fp8_method, "fp8_linear", None)).__name__)
             or (not qweight.dtype.is_floating_point and (
                 getattr(_fp8_method, "use_marlin", False) or isinstance(getattr(proj, "weight_block_size", None), (list, tuple))
             ))
@@ -5225,15 +5225,14 @@ def _get_vllm_online_fp8_quantization(fp8_mode, quantization_methods = None, dev
     return scheme
 
 
-# These kernels rewrite the weight or its scales in place, so training can no longer share them.
-_VLLM_REPACKING_FP8_BLOCK_KERNELS = (
-    "MarlinFP8ScaledMMLinearKernel", "HummingFP8ScaledMMLinearKernel",
-    "DeepGemmFp8BlockScaledMMKernel", "FlashInferFp8DeepGEMMDynamicBlockScaledKernel",
-)
+# These rewrite the weight or scales training shares. Lower-case name prefixes: vLLM 0.36 renamed every class.
+_VLLM_REPACKING_FP8_BLOCK_KERNELS = ("marlinfp8", "hummingfp8", "deepgemmfp8", "flashinferfp8deepgemm")
 # Block-FP8 kernels that keep the checkpoint layout, fastest first, with their --linear-backend name.
-_VLLM_LAYOUT_KEEPING_FP8_BLOCK_BACKENDS = (
-    ("CutlassFp8BlockScaledMMKernel", "cutlass"), ("TritonFp8BlockScaledMMKernel", "triton"),
-)
+_VLLM_LAYOUT_KEEPING_FP8_BLOCK_BACKENDS = (("cutlassfp8block", "cutlass"), ("tritonfp8block", "triton"))
+
+
+def _vllm_repacks_fp8_block(kernel_name):
+    return kernel_name.lower().startswith(_VLLM_REPACKING_FP8_BLOCK_KERNELS)
 
 
 def _vllm_fp8_block_supported_kernels(device_capability = None):
@@ -5287,10 +5286,11 @@ def _kernel_config_get(kernel_config, key):
 def _vllm_fp8_block_share_backend_args(engine_args, good_keys, device_capability = None):
     """Pins a block-FP8 kernel that keeps the checkpoint layout, since training shares vLLM's weight tensors."""
     supported = _vllm_fp8_block_supported_kernels(device_capability)
-    if not supported or supported[0] not in _VLLM_REPACKING_FP8_BLOCK_KERNELS:
+    if not supported or not _vllm_repacks_fp8_block(supported[0]):
         return {}, None
     picked = supported[0]
-    backend = next((name for kernel, name in _VLLM_LAYOUT_KEEPING_FP8_BLOCK_BACKENDS if kernel in supported), None)
+    backend = next((name for start, name in _VLLM_LAYOUT_KEEPING_FP8_BLOCK_BACKENDS
+                    if any(kernel.lower().startswith(start) for kernel in supported)), None)
     if backend is None:
         return {}, None
     user_kernel_config = engine_args.get("kernel_config")
@@ -5339,9 +5339,9 @@ def _vllm_fp8_repacked_weight_error(prefix, proj, qweight):
     kernel = type(getattr(quant_method, "fp8_linear", None)).__name__
     return RuntimeError(
         f"Unsloth: vLLM rewrote the FP8 weight of {prefix} for its {kernel} kernel (weight {qweight.dtype} "
-        f"{tuple(qweight.shape)}), so training cannot share it. Use a block FP8 kernel that keeps the checkpoint "
-        "layout with kernel_config = {'linear_backend_per_quant': {'fp8_block_w8a8': 'cutlass'}} on sm90+ or "
-        "'triton' on sm89 (linear_backend = ... on vLLM 0.29), or set fast_inference = False."
+        f"{tuple(qweight.shape)}), so training cannot share it. Unsloth normally makes vLLM use a kernel that keeps the "
+        "checkpoint's layout; this vLLM version or a VLLM_DISABLED_KERNELS setting prevented it. Update unsloth_zoo, unset "
+        "VLLM_DISABLED_KERNELS, or set fast_inference = False."
     )
 
 

@@ -28,9 +28,8 @@ _marked._unsloth_eager_mask_builder = True
 
 @pytest.fixture(scope = "module")
 def patched():
-    """Patch with the compiled builder: CI sets UNSLOTH_COMPILE_DISABLE=1, under which patch_transformers_masks keeps the
-    eager builder and nothing graph-breaks. Compile is switched on the way the compile_enabled fixture does it, and the
-    patched modules are restored afterwards, so later tests in the worker see the CI patch state."""
+    """Patch with the compiled builder: under CI's UNSLOTH_COMPILE_DISABLE=1 nothing graph-breaks. The patched
+    modules are restored afterwards."""
     import transformers.generation.utils as generation_utils
     from conftest import _enable_compile
     from unsloth_zoo.temporary_patches.misc import patch_transformers_masks

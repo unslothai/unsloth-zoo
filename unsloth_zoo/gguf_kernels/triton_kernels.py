@@ -6,6 +6,7 @@
 import triton
 import triton.language as tl
 
+from unsloth_zoo.mxfp4_gemm import _mxfp4_scale_factors
 from .formats import GGMLType as _T, TABLE_OFFSETS as _OFF
 
 __all__ = ["dequantize_experts_kernel", "dequantize_kernel", "gemv_grouped_kernel", "gemv_kernel", "gemv_rows_kernel", "mm_kernel"]
@@ -106,7 +107,7 @@ def _signed(v, s):
 def _decode(
     b, j, jh, m, tab,
     TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
-    PAIR_Q4_K: tl.constexpr = False,
+    PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read scales and packed bytes once each
 ):
     """jh = j // 8 * 8: fields it indexes load once per 8 values."""
     if TYPE == _Q8_0:
@@ -151,9 +152,13 @@ def _decode(
         if PAIR_Q4_K:
             # Four groups of 32 bytes, each with low nibbles before high ones.
             off = tl.arange(0, 4)[:, None] * 32 + tl.arange(0, 32)[None, :]
-            packed = _u8(b + 16 + off[None, None, :, :], m)
+            packed = _u8(b + (48 if TYPE == _Q5_K else 16) + off[None, None, :, :], m)
             both = tl.permute(tl.join(packed & 15, packed >> 4), (0, 1, 2, 4, 3))
             q = tl.reshape(both, (b.shape[0], b.shape[1], 8, 32))
+            if TYPE == _Q5_K:
+                # Bit s of these 32 bytes is the high bit of group s.
+                high = _u8(b + 16 + tl.arange(0, 32)[None, None, None, :], m)
+                q = q | (((high >> s) & 1) << 4)
         elif TYPE == _Q4_K:
             q = (_u8(b + 16 + (jh // 64) * 32 + j % 32, m) >> (4 * ((jh % 64) // 32))) & 0xF
         else:
@@ -293,7 +298,7 @@ def _decode(
 
 
 @triton.jit
-def _iq_eight(b, ib, k, m, tab, aux, db, PART: tl.constexpr, TYPE: tl.constexpr):
+def _iq_eight(b, ib, k, m, tab, aux, db, PART: tl.constexpr, TYPE: tl.constexpr):  # which 8 of 32 values; ggml type id
     if TYPE == _IQ2_XS:
         code = _u16(b + 2 + 2 * (4 * ib + PART), m)
         grid = _lut(tab + _IQ2XS_T, (code & 511) * 8 + k, m)
@@ -327,7 +332,7 @@ def _iq3_quad(tab, idx, signs, m):
 
 
 @triton.jit
-def _iq3_eight(b, ib, m, tab, aux, db, PART: tl.constexpr):
+def _iq3_eight(b, ib, m, tab, aux, db, PART: tl.constexpr):  # which 8 of 32 values
     code = ((aux >> (7 * PART)) & 0x7F).to(tl.int32)
     # Bit n of 0x6996 is the parity of nibble n. The eighth sign makes the parity even.
     parity = (0x6996 >> ((code ^ (code >> 4)) & 15)) & 1
@@ -341,10 +346,10 @@ def _iq3_eight(b, ib, m, tab, aux, db, PART: tl.constexpr):
 @triton.jit
 def _iq_groups(
     b, m, tab,
-    TYPE: tl.constexpr,
-    QUADS: tl.constexpr,
-    G: tl.constexpr,
-    W: tl.constexpr,
+    TYPE: tl.constexpr,  # ggml type id
+    QUADS: tl.constexpr,  # IQ3_XXS: 4 values per table read
+    G: tl.constexpr,  # groups per block
+    W: tl.constexpr,  # values per group
 ):
     ib = tl.arange(0, 8)[None, None, :, None]
     k = tl.arange(0, 8)[None, None, None, :]
@@ -384,13 +389,13 @@ def _iq_groups(
 
 
 @triton.jit
-def _iq1_s_eight(b, ib, k, m, tab, qh, dl, delta, PART: tl.constexpr):
+def _iq1_s_eight(b, ib, k, m, tab, qh, dl, delta, PART: tl.constexpr):  # which 8 of 32 values
     idx = _u8(b + 2 + 4 * ib + PART, m) | (((qh >> (3 * PART)) & 7) << 8)
     return dl * (_lut(tab + _IQ1S_T, idx * 8 + k, m).to(tl.float32) + delta)
 
 
 @triton.jit
-def _iq1_m_eight(b, ib, k, m, tab, sc, d, PART: tl.constexpr):
+def _iq1_m_eight(b, ib, k, m, tab, sc, d, PART: tl.constexpr):  # which 8 of 32 values
     dl = d * (2 * ((sc >> (3 * (PART // 2))) & 7) + 1).to(tl.float32)
     hb = _u8(b + 32 + 2 * ib + PART // 2, m) >> (4 * (PART % 2))
     idx = _u8(b + 4 * ib + PART, m) | ((hb & 7) << 8)
@@ -399,7 +404,7 @@ def _iq1_m_eight(b, ib, k, m, tab, sc, d, PART: tl.constexpr):
 
 
 @triton.jit
-def _iq1_groups(b, m, tab, TYPE: tl.constexpr):
+def _iq1_groups(b, m, tab, TYPE: tl.constexpr):  # IQ1_S or IQ1_M
     ib = tl.arange(0, 8)[None, None, :, None]
     k = tl.arange(0, 8)[None, None, None, :]
     if TYPE == _IQ1_S:
@@ -426,7 +431,7 @@ def _iq1_groups(b, m, tab, TYPE: tl.constexpr):
 
 
 @triton.jit
-def _iq3_s_eight(b, m, tab, ib, high, db, PART: tl.constexpr):
+def _iq3_s_eight(b, m, tab, ib, high, db, PART: tl.constexpr):  # which 8 of 32 values
     lane = tl.arange(0, 4)[None, None, None, :]
     j: tl.constexpr = 2 * PART
     i0 = _u8(b + 2 + 8 * ib + j, m) | (((high >> j) & 1) << 8)
@@ -455,6 +460,48 @@ def _iq3_s_groups(b, m, tab):
 
 
 @triton.jit
+def _mxfp4_groups(b, m, NB: tl.constexpr, MODE: tl.constexpr):  # NB: blocks per tile; MODE as below
+    """One MXFP4 block per group, each byte read once for its two values. Modes 1/3 compute in fp32, 2/4 set bf16 bits."""
+    R: tl.constexpr = b.shape[0]
+    if MODE >= 3:
+        # Each block spans exactly five aligned words. The first and last can share bytes with a
+        # neighbour. The launcher checks alignment at both ends of the full stack.
+        addr = b.to(tl.int64)
+        base = (addr & -4).to(tl.pointer_type(tl.uint32))
+        shift = ((addr & 3) << 3).to(tl.uint32)
+        a0 = tl.load(base, mask = m, other = 0)
+        a1 = tl.load(base + 1, mask = m, other = 0)
+        a2 = tl.load(base + 2, mask = m, other = 0)
+        a3 = tl.load(base + 3, mask = m, other = 0)
+        a4 = tl.load(base + 4, mask = m, other = 0)
+        e = ((a0 >> shift) & 255).to(tl.int32)
+        low = tl.reshape(tl.join(tl.join(a0, a2), tl.join(a1, a3)), (R, NB, 1, 4))
+        high = tl.reshape(tl.join(tl.join(a1, a3), tl.join(a2, a4)), (R, NB, 1, 4))
+        words = ((low >> 8) >> shift) | (high << (24 - shift))
+        even = tl.join(words, words >> 16)
+        q = tl.reshape(tl.join(even, even >> 8), (R, NB, 1, 16)).to(tl.int32) & 255
+    else:
+        q = tl.load(b + 1 + tl.arange(0, 16)[None, None, None, :], mask = m, other = 0).to(tl.int32)
+        e = tl.load(b, mask = m, other = 0).to(tl.int32)
+    if MODE == 1 or MODE == 3:
+        d = _bits2f(tl.where(e < 2, 0x00200000 << e, (e - 1) << 23))
+        lo = _mxfp4_f32(q & 15) * d
+        hi = _mxfp4_f32(q >> 4) * d
+    else:
+        f1, f2 = _mxfp4_scale_factors(e)
+        lo = (((q & 0x07) << 6) | ((q & 0x08) << 12)).to(tl.uint16).to(tl.bfloat16, bitcast = True) * f1 * f2
+        hi = (((q & 0x70) << 2) | ((q & 0x80) << 8)).to(tl.uint16).to(tl.bfloat16, bitcast = True) * f1 * f2
+    return tl.reshape(tl.permute(tl.join(lo, hi), (0, 1, 2, 4, 3)), (R, NB, 1, 32))
+
+
+@triton.jit
+def _mxfp4_f32(q):
+    # 2 * |value| of code n is nibble n of the constant.
+    mag = (tl.full(q.shape, 0xC8643210, tl.uint32) >> ((q & 7) * 4).to(tl.uint32)) & 15
+    return _signed(mag.to(tl.int32).to(tl.float32), q & 8)
+
+
+@triton.jit
 def _tile3(
     P, rows, blk0, rmask, row_bytes, nblk, tab,
     TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
@@ -462,8 +509,8 @@ def _tile3(
     BS: tl.constexpr,  # bytes per ggml block
     NB: tl.constexpr,  # ggml blocks per tile along the value axis
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
-    PAIR_Q4_K: tl.constexpr = False,
-    IQ_GROUPS: tl.constexpr = 0,
+    PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read scales and packed bytes once each
+    IQ_GROUPS: tl.constexpr = 0,  # IQ types: 1 reads shared fields once, 2 also QUADS
 ):
     """float32 tile (rows, NB, G, QK // G) from block blk0."""
     G: tl.constexpr = QK // 8 if (QK >= 8 and SPLIT) else 1  # groups per block
@@ -471,20 +518,23 @@ def _tile3(
     blk = blk0 + tl.arange(0, NB)
     b = P + rows.to(tl.int64)[:, None, None, None] * row_bytes + (blk * BS)[None, :, None, None]
     m = rmask[:, None, None, None] & (blk < nblk)[None, :, None, None]
-    if IQ_GROUPS:
+    if IQ_GROUPS and TYPE == _MXFP4:
+        return _mxfp4_groups(b, m, NB, IQ_GROUPS)
+    elif IQ_GROUPS:
         if TYPE == _IQ1_S or TYPE == _IQ1_M:
             return _iq1_groups(b, m, tab, TYPE)
         elif TYPE == _IQ3_S:
             return _iq3_s_groups(b, m, tab)
         else:
             return _iq_groups(b, m, tab, TYPE, IQ_GROUPS == 2, G, W)
-    if G > 1:
-        jh = (tl.arange(0, G) * W)[None, None, :, None]
-        j = jh + tl.arange(0, W)[None, None, None, :]
     else:
-        j = tl.arange(0, W)[None, None, None, :]
-        jh = j
-    return _decode(b, j, jh, m, tab, TYPE, PAIR_Q4_K)
+        if G > 1:
+            jh = (tl.arange(0, G) * W)[None, None, :, None]
+            j = jh + tl.arange(0, W)[None, None, None, :]
+        else:
+            j = tl.arange(0, W)[None, None, None, :]
+            jh = j
+        return _decode(b, j, jh, m, tab, TYPE, PAIR_Q4_K)
 
 
 @triton.jit
@@ -667,8 +717,8 @@ def mm_kernel(
     BLOCK_N: tl.constexpr,  # output columns per program
     BLOCK_K: tl.constexpr,  # reduction elements per loop step
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
-    PAIR_Q4_K: tl.constexpr = False,
-    IQ_GROUPS: tl.constexpr = 0,
+    PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read scales and packed bytes once each
+    IQ_GROUPS: tl.constexpr = 0,  # IQ types: 1 reads shared fields once, 2 also QUADS
 ):
     """W[e] is (R, C): x @ W[e]^T (K = C) if TRANS_B, else x @ W[e] (K = R)."""
     pid_m = tl.program_id(0)

@@ -39,17 +39,18 @@ if triton is not None:
 
     @triton.jit
     def _fp8_block_grouped_kernel(
-        A, W, S, C, COUNTS, A2, B2,
+        A, W, S, C, COUNTS, A2, B2, ADDEND,
         E, N, K, K2, a2_scale,
         stride_am, stride_cm,
         stride_we, stride_wk, stride_wn,
         stride_se, stride_sk, stride_sn,
-        stride_a2m, stride_b2e, stride_b2k, stride_b2n,
+        stride_a2m, stride_b2e, stride_b2k, stride_b2n, stride_addm,
         E_POW2: tl.constexpr, BSK: tl.constexpr, BSN: tl.constexpr,  # num experts pow2 / scale block along K / N
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M / N / K (BSK % BLOCK_K == 0)
         GROUP_M: tl.constexpr, EVEN_K: tl.constexpr,  # L2 row-tile group (0: 2D grid) / K % BLOCK_K == 0
         HAS_A2: tl.constexpr, BLOCK_K2: tl.constexpr,  # LoRA segment: C += a2_scale * A2 @ B2[e] / its K tile (K2 <= BLOCK_K2)
         SW_FP8: tl.constexpr = False,  # integer e4m3 decode: sm80 / sm86 have no fp8 convert
+        HAS_ADD: tl.constexpr = False,  # add ADDEND [M, N] into fp32 acc before rounding
     ):
         # C[m, n] = sum_k A[m, k] * bf16(fp32(W[e, k, n]) * S[e, k // BSK, n // BSN]) for the rows m of expert e. W and
         # S are logical (E, K, N) views of the stored stacks (any strides), so forward and dX are the same kernel.
@@ -122,6 +123,9 @@ if triton is not None:
                          mask = mask_k2[:, None] & mask_n[None, :], other = 0.0)
             a2 = (a2.to(tl.float32) * a2_scale).to(b2.dtype)
             acc = tl.dot(a2, b2, acc)
+        if HAS_ADD:
+            acc += tl.load(ADDEND + offs_m64[:, None] * stride_addm + offs_n[None, :],
+                           mask = mask_m[:, None] & mask_n[None, :], other = 0.0).to(tl.float32)
         c = C + offs_m64[:, None] * stride_cm + offs_n[None, :]
         tl.store(c, acc.to(C.dtype.element_ty), mask = mask_m[:, None] & mask_n[None, :])
 
@@ -211,8 +215,7 @@ def _row_scales_to_input(x, w, s, counts, transpose_b, block):
     return x, top[:, :, None].expand(E, -(-R // 128), -(-C // 128)).contiguous(), (128, 128)
 
 
-def _launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, lora_w = None, scale = 1.0):
-    """out = x @ W[e]^T (transpose_b) or x @ W[e], plus scale * lora_in @ lora_w[e]; rows sorted by expert."""
+def _launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, lora_w = None, scale = 1.0, addend = None):
     E = w.shape[0]
     M = x.shape[0]
     N, K, sw, ss = _logical(w, s, transpose_b)
@@ -223,20 +226,22 @@ def _launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, 
     n_n = -(-N // BN)
     grid = (n_m * n_n,) if group_m else (n_m, n_n)
     has_a2 = lora_in is not None
+    has_add = addend is not None
     K2 = lora_in.shape[1] if has_a2 else 0
     sw_fp8 = _capability(x.device) < (8, 9)
     if sw_fp8:
         w = w.view(torch.uint8)
     launcher(_fp8_block_grouped_kernel)[grid](
-        x, w, s, out, counts, lora_in if has_a2 else x, lora_w if has_a2 else x,
+        x, w, s, out, counts, lora_in if has_a2 else x, lora_w if has_a2 else x, addend if has_add else x,
         E, N, K, K2, float(scale),
         x.stride(0), out.stride(0),
         sw[0], sw[1], sw[2],
         ss[0], ss[1], ss[2],
         lora_in.stride(0) if has_a2 else 0, *(lora_w.stride() if has_a2 else (0, 0, 0)),
+        addend.stride(0) if has_add else 0,
         E_POW2 = max(16, _pow2(E)), BSK = BSK, BSN = BSN,
         BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, GROUP_M = group_m, EVEN_K = K % BK == 0,
-        HAS_A2 = has_a2, BLOCK_K2 = max(16, _pow2(K2)), SW_FP8 = sw_fp8,
+        HAS_A2 = has_a2, BLOCK_K2 = max(16, _pow2(K2)), SW_FP8 = sw_fp8, HAS_ADD = has_add,
         num_warps = warps, num_stages = stages, enable_fp_fusion = True,
     )
     return out
@@ -259,16 +264,26 @@ def _dequant_stack(w, s, block, dtype):
     return out
 
 
-def _fallback(x, w, s, counts, transpose_b, block, lora_in = None, lora_w = None, scale = 1.0):
+def _fallback(x, w, s, counts, transpose_b, block, lora_in = None, lora_w = None, scale = 1.0, addend = None):
     from unsloth_zoo.temporary_patches.moe_utils import _grouped_mm_with_backward_fix
     dense = _dequant_stack(w, s, block, x.dtype)
     rhs = dense.transpose(-2, -1) if transpose_b else dense
     offsets = torch.cumsum(counts, dim = 0, dtype = torch.int32)
     with torch.no_grad():
-        out = _grouped_mm_with_backward_fix(x.contiguous(), rhs, offsets)
-        if lora_in is not None:
-            out = out + _grouped_mm_with_backward_fix(lora_in.contiguous(), lora_w, offsets) * scale
-        return out.contiguous()
+        if lora_in is None and addend is None:
+            return _grouped_mm_with_backward_fix(x.contiguous(), rhs, offsets)
+        # One rounding, as in the kernel.
+        out = torch.empty((x.shape[0], rhs.shape[-1]), dtype = x.dtype, device = x.device)
+        ends = [0, *offsets.tolist()]
+        for e, (start, end) in enumerate(zip(ends, ends[1:])):
+            if start < end:
+                acc = x[start:end].float() @ rhs[e].float()
+                if lora_in is not None:
+                    acc.add_(lora_in[start:end].float() @ lora_w[e].float(), alpha = float(scale))
+                if addend is not None:
+                    acc.add_(addend[start:end])
+                out[start:end] = acc
+    return out
 
 
 def _passthrough_errors():
@@ -280,14 +295,14 @@ def _passthrough_errors():
     return flow + (torch.cuda.OutOfMemoryError,)
 
 
-def _failure_key(x, w, s, transpose_b, block, lora_in):
+def _failure_key(x, w, s, transpose_b, block, lora_in, addend = None):
     """Key on tile config and BLOCK_K2: a failing bucket or rank must not latch dequant for the whole stack."""
     N, K, _, _ = _logical(w, s, transpose_b)
     BSK = block[1] if transpose_b else block[0]
     K2 = lora_in.shape[1] if lora_in is not None else 0
     return (
         tuple(w.shape), tuple(s.shape), tuple(block), bool(transpose_b), x.dtype, str(x.device), lora_in is not None,
-        _config(x.shape[0], w.shape[0], N, K, BSK, x.device), max(16, _pow2(K2)),
+        _config(x.shape[0], w.shape[0], N, K, BSK, x.device), max(16, _pow2(K2)), addend is not None,
     )
 
 
@@ -295,31 +310,33 @@ def _on_cuda(x):
     return x.is_cuda
 
 
-def _grouped_eager(x, w, s, counts, transpose_b, block, lora_in = None, lora_w = None, scale = 1.0, out_dtype = None):
+def _grouped_eager(x, w, s, counts, transpose_b, block, lora_in = None, lora_w = None, scale = 1.0, out_dtype = None, addend = None):
     x = x.contiguous()
     if lora_in is not None:
         lora_in = lora_in.contiguous()
+    if addend is not None:
+        addend = addend.contiguous()
     out = x.new_empty((x.shape[0], _out_cols(w, transpose_b)), dtype = out_dtype or x.dtype)
     if x.shape[0] == 0:
         return out
     if not _on_cuda(x):
         FP8_FUSED_STATS["fallback"] += 1
-        return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale).to(out.dtype)
+        return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale, addend).to(out.dtype)
     kx, ks, kblock = _row_scales_to_input(x, w, s, counts, transpose_b, block)
-    key = _failure_key(kx, w, ks, transpose_b, kblock, lora_in)
+    key = _failure_key(kx, w, ks, transpose_b, kblock, lora_in, addend)
     if key in FAILED_SHAPES:
         FP8_FUSED_STATS["fallback"] += 1
-        return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale).to(out.dtype)
+        return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale, addend).to(out.dtype)
     try:
         with torch.cuda.device(x.device):
-            _launch(kx, w, ks, counts, out, transpose_b, kblock, lambda kernel: kernel, lora_in, lora_w, scale)
+            _launch(kx, w, ks, counts, out, transpose_b, kblock, lambda kernel: kernel, lora_in, lora_w, scale, addend)
     except Exception as exc:
         if isinstance(exc, _passthrough_errors()):
             raise
         FAILED_SHAPES[key] = f"{type(exc).__name__}: {exc}"[:800]
         logger.warning(f"Unsloth: the FP8 W8A16 grouped GEMM failed for {key}; dequantizing instead: {FAILED_SHAPES[key]}")
         FP8_FUSED_STATS["fallback"] += 1
-        return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale).to(out.dtype)
+        return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale, addend).to(out.dtype)
     FP8_FUSED_STATS["fwd" if transpose_b else "dx"] += 1
     if lora_in is not None:
         FP8_FUSED_STATS["lora_fold"] += 1
@@ -361,14 +378,62 @@ if triton is not None:
         _OP = None
 
 
+def _register_add_op():
+    if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
+        return None
+    try:
+        return torch.ops.unsloth_zoo.fp8_block_grouped_add_mm_v1.default
+    except (AttributeError, RuntimeError):
+        pass
+    try:
+        @torch.library.custom_op("unsloth_zoo::fp8_block_grouped_add_mm_v1", mutates_args = ())
+        def fp8_block_grouped_add_mm_v1(
+            addend: torch.Tensor, x: torch.Tensor, w: torch.Tensor, s: torch.Tensor, counts: torch.Tensor,
+            transpose_b: bool, block_r: int, block_c: int,
+        ) -> torch.Tensor:
+            with torch.no_grad():
+                return _grouped_eager(x, w, s, counts, transpose_b, (block_r, block_c), addend = addend)
+
+        @fp8_block_grouped_add_mm_v1.register_fake
+        def _(addend, x, w, s, counts, transpose_b, block_r, block_c):
+            return x.new_empty((x.shape[0], _out_cols(w, transpose_b)))
+
+        def _add_setup(ctx, inputs, output):
+            addend, _, w, s, counts, transpose_b, block_r, block_c = inputs
+            ctx.save_for_backward(w, s, counts)
+            ctx.transpose_b, ctx.block, ctx.add_dtype = transpose_b, (block_r, block_c), addend.dtype
+
+        def _add_backward(ctx, grad):
+            w, s, counts = ctx.saved_tensors
+            dx = None
+            if ctx.needs_input_grad[1]:
+                g = grad.contiguous()
+                if g.is_cuda and _OP is not None:
+                    dx = torch.ops.unsloth_zoo.fp8_block_grouped_mm_v1(
+                        g, w, s, counts, not ctx.transpose_b, ctx.block[0], ctx.block[1],
+                    )
+                else:
+                    dx = fp8_block_grouped_mm(g, w, s, counts, not ctx.transpose_b, ctx.block)
+            return (grad.to(ctx.add_dtype) if ctx.needs_input_grad[0] else None, dx, None, None, None, None, None, None)
+
+        fp8_block_grouped_add_mm_v1.register_autograd(_add_backward, setup_context = _add_setup)
+        return torch.ops.unsloth_zoo.fp8_block_grouped_add_mm_v1.default
+    except Exception:  # pragma: no cover
+        return None
+
+
+_ADD_OP = _register_add_op()
+
+
 class _Fp8BlockGroupedMM(torch.autograd.Function):
-    """Eager twin of the custom op (skips its dispatch cost); backward is dX only, the experts are frozen."""
+    """Eager twin of the custom op (skips its dispatch cost); backward is dX and d_addend, experts frozen."""
 
     @staticmethod
-    def forward(ctx, x, w, s, counts, transpose_b, block):
+    def forward(ctx, x, w, s, counts, transpose_b, block, addend):
         ctx.save_for_backward(w, s, counts)
         ctx.transpose_b, ctx.block = transpose_b, block
-        return _grouped_eager(x, w, s, counts, transpose_b, block)
+        ctx.add_dtype = None if addend is None else addend.dtype
+        return _grouped_eager(x, w, s, counts, transpose_b, block, addend = addend)
 
     @staticmethod
     def backward(ctx, grad):
@@ -376,15 +441,22 @@ class _Fp8BlockGroupedMM(torch.autograd.Function):
         dx = None
         if ctx.needs_input_grad[0]:
             dx = _grouped_eager(grad, w, s, counts, not ctx.transpose_b, ctx.block)
-        return dx, None, None, None, None, None
+        d_add = grad.to(ctx.add_dtype) if ctx.needs_input_grad[6] else None
+        return dx, None, None, None, None, None, d_add
 
 
-def fp8_block_grouped_mm(x, w, s, counts, transpose_b = True, block = (128, 128)):
+def fp8_block_grouped_mm(x, w, s, counts, transpose_b = True, block = (128, 128), addend = None):
     """x @ W[e]^T (transpose_b) or x @ W[e]; x rows must be sorted by expert, counts is int32 (E,)."""
+    if addend is not None:
+        if torch.compiler.is_compiling() and _ADD_OP is not None:
+            return _ADD_OP(addend, x, w, s, counts, bool(transpose_b), int(block[0]), int(block[1]))
+        if torch.is_grad_enabled() and (x.requires_grad or addend.requires_grad):
+            return _Fp8BlockGroupedMM.apply(x, w, s, counts, bool(transpose_b), tuple(block), addend)
+        return _grouped_eager(x, w, s, counts, bool(transpose_b), tuple(block), addend = addend)
     if torch.compiler.is_compiling() and _OP is not None and x.is_cuda:
         return _OP(x, w, s, counts, bool(transpose_b), int(block[0]), int(block[1]))
     if torch.is_grad_enabled() and x.requires_grad:
-        return _Fp8BlockGroupedMM.apply(x, w, s, counts, bool(transpose_b), tuple(block))
+        return _Fp8BlockGroupedMM.apply(x, w, s, counts, bool(transpose_b), tuple(block), None)
     return _grouped_eager(x, w, s, counts, bool(transpose_b), tuple(block))
 
 
@@ -406,7 +478,7 @@ class _KeptBase(torch.autograd.Function):
         return dx, None, None, None, None, None, None
 
 
-def fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = None, proj = None):
+def fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = None, proj = None, addend = None):
     """In an Unsloth checkpoint (keep_slot) the no-grad first pass keeps its output and the replay reuses it."""
     w = param.data.view(_FP8_DTYPE)
     s = param.packed_scales
@@ -414,6 +486,8 @@ def fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = Non
         s = param.packed_scales = s.to(w.device)
     counts = counts.to(device = inputs.device, dtype = torch.int32)
     block = tuple(param.packed_block)
+    if addend is not None:
+        return fp8_block_grouped_mm(inputs, w, s, counts, transpose_b, block, addend = addend)
     # Not under torch's non-reentrant checkpoint (grad_forward): its recompute must save what its forward saved.
     if keep_slot is not None and not torch.compiler.is_compiling() and not getattr(keep_slot.frame, "grad_forward", False):
         if keep_slot.replaying and torch.is_grad_enabled():
@@ -473,17 +547,13 @@ class _Fp8LoraFold(torch.autograd.Function):
     """Y = X @ W^T + s (X @ A) @ B; dX = dY @ W + s (dY @ B^T) @ A^T, dA = s X^T (dY @ B^T), dB = s (X @ A)^T dY."""
 
     @staticmethod
-    def forward(ctx, inputs, first, second, w, s, counts, offsets, transpose_b, block, scaling, base_box = None):
+    def forward(ctx, inputs, first, second, w, s, counts, offsets, transpose_b, block, scaling, kept = None):
         from unsloth_zoo.temporary_patches.moe_lora_fold import _rank_mm
         x = inputs.contiguous()
         t = _rank_mm(x, first, offsets)
         with torch.no_grad():
-            if base_box is not None:
-                from unsloth_zoo.temporary_patches.moe_grouped_fp16 import generic_lora_accumulate_
-                base = base_box.pop()
-                keep = base_box.pop() if base_box else False
-                dst = torch.empty_like(base) if keep else base
-                out = generic_lora_accumulate_(dst, t, second, offsets, scaling, base = base if keep else None)
+            if kept is not None:
+                out = kept.pop()
             else:
                 out = _fold(x, w, s, counts, transpose_b, block, t, second, scaling)
         need_x, need_a, need_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
@@ -547,9 +617,14 @@ def _fold_lora(inputs, lora, traces = False):
 
 
 def fp8_block_base_and_lora(inputs, param, counts, offsets, transpose_b, lora, keep_slot = None, proj = None):
-    """(output, LoRA still to add): the LoRA is folded into the kernel when it can be, else returned to the caller."""
+    """(output, LoRA still to add): folded into the kernel or joined before rounding when possible."""
     prepared = _fold_lora(inputs, lora, traces = getattr(param, "_unsloth_fold_in_trace", False))
     if prepared is None:
+        if lora is not None and not _keeps_base(keep_slot, inputs, _out_cols(param, transpose_b)):
+            from unsloth_zoo.temporary_patches.moe_utils import _lora_joins_packed_base, _separated_lora_delta
+            if _lora_joins_packed_base(inputs):
+                addend = _separated_lora_delta(inputs, lora, offsets)
+                return fp8_block_grouped_linear(inputs, param, counts, transpose_b, addend = addend), None
         return fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = keep_slot, proj = proj), lora
     first, second, scaling = prepared
     w = param.data.view(_FP8_DTYPE)
@@ -558,10 +633,20 @@ def fp8_block_base_and_lora(inputs, param, counts, offsets, transpose_b, lora, k
         s = param.packed_scales = s.to(w.device)
     counts = counts.to(device = inputs.device, dtype = torch.int32)
     block = tuple(param.packed_block)
-    base_box = _keep_then_fold(inputs, w, s, counts, bool(transpose_b), block, keep_slot, proj)
-    out = _Fp8LoraFold.apply(
-        inputs, first, second, w, s, counts, offsets, bool(transpose_b), block, scaling, base_box,
+    # The checkpoint keeps the output with the LoRA in it: added to a kept 16-bit base, a small LoRA is rounded away.
+    keeps = (
+        fp8_keep_fold_enabled() and _keeps_base(keep_slot, inputs, _out_cols(w, transpose_b))
+        and keep_slot.replaying == torch.is_grad_enabled()
     )
+    kept, proj = None, f"{proj}_lora"
+    if keeps and keep_slot.replaying:
+        kept = keep_slot.take(proj, inputs.shape[0], inputs.dtype, inputs.device)
+        FP8_FUSED_STATS["kept"] += kept is not None
+    out = _Fp8LoraFold.apply(
+        inputs, first, second, w, s, counts, offsets, bool(transpose_b), block, scaling, None if kept is None else [kept],
+    )
+    if keeps and not keep_slot.replaying:
+        keep_slot.store(proj, out)
     return out, None
 
 
@@ -569,26 +654,12 @@ def fp8_keep_fold_enabled() -> bool:
     return os.environ.get("UNSLOTH_MOE_FP8_KEEP_FOLD", "1").strip().lower() not in ("0", "false", "off", "no")
 
 
-def _keep_then_fold(inputs, w, s, counts, transpose_b, block, keep_slot, proj):
-    if (
-        keep_slot is None or torch.compiler.is_compiling() or getattr(keep_slot.frame, "grad_forward", False)
-        or not fp8_keep_fold_enabled()
-    ):
-        return None
-    grad = torch.is_grad_enabled()
-    if keep_slot.replaying != grad:
-        return None
-    if keep_slot.replaying:
-        base = keep_slot.take(proj, inputs.shape[0], inputs.dtype, inputs.device)
-        if base is None:
-            with torch.no_grad():
-                base = _grouped_eager(inputs, w, s, counts, transpose_b, block)
-        else:
-            FP8_FUSED_STATS["kept"] += 1
-        return [False, base]
-    base = _grouped_eager(inputs, w, s, counts, transpose_b, block)
-    keep_slot.store(proj, base)
-    return [True, base]
+def _keeps_base(keep_slot, inputs, cols) -> bool:
+    """True if the checkpoint keeps the LoRA-free product for its replay, so the LoRA stays beside it."""
+    if keep_slot is None or torch.compiler.is_compiling() or getattr(keep_slot.frame, "grad_forward", False):
+        return False
+    from unsloth_zoo.temporary_patches.moe_gc_keep_base import keep_base_budget_bytes
+    return inputs.shape[0] * cols * inputs.element_size() <= keep_base_budget_bytes(inputs.device)
 
 
 _AVAILABLE = {}

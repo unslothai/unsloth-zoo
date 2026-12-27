@@ -5352,7 +5352,8 @@ def _ast_fused_lm_head_fallback(source, module = None, module_class = None):
         return None  # already rewritten by the import hook
     try:
         from unsloth_zoo.fused_losses.ast_rewriter import rewrite_forward_source_spliced
-        new_source, cap = rewrite_forward_source_spliced(source)
+        from unsloth_zoo.fused_losses.forward_install import _decoder_only
+        new_source, cap = rewrite_forward_source_spliced(source, hidden_states = _decoder_only(module_class))
     except Exception as e:
         if os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
             print(f"Unsloth: AST fused lm_head fallback failed for {module}: {e}")
@@ -5432,7 +5433,6 @@ def _fused_lm_head_forward(module, module_class, modeling_module_name, source, i
     fused_source, supports_return_hidden_states = apply_fused_lm_head(new_source, module)
     route = "regex" if supports_return_hidden_states else None
     if not supports_return_hidden_states and defined_here:
-        # AST fallback has no UNSLOTH_RETURN_HIDDEN_STATES branch: GRPO keeps its wrapper.
         ast_source = _ast_fused_lm_head_fallback(new_source, module, module_class)
         if ast_source is not None:
             fused_source, route = ast_source, "ast"
@@ -5440,6 +5440,8 @@ def _fused_lm_head_forward(module, module_class, modeling_module_name, source, i
             count_source = _count_aware_ce_fallback(new_source, module, module_class)
             if count_source is not None:
                 fused_source, route = count_source, "count"
+        # From the rewrite above or the import hook; otherwise GRPO's wrapper asks for every layer's hidden states.
+        supports_return_hidden_states = "UNSLOTH_RETURN_HIDDEN_STATES" in fused_source
     if route is not None:
         from unsloth_zoo.fused_losses.aux_loss import rewrite_aux_loss_ga
         fused_source = rewrite_aux_loss_ga(fused_source)
