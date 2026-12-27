@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 __all__ = [
     "unsloth_fused_ce_loss",
@@ -52,7 +39,7 @@ from unsloth_zoo.fused_losses.packed_head import (
 _aten_linear = torch._C._nn.linear
 TARGET_GB = os.environ.get("UNSLOTH_CE_LOSS_TARGET_GB", None)
 N_CHUNKS = os.environ.get("UNSLOTH_CE_LOSS_N_CHUNKS", None)
-# Opt-in: accumulate a trainable lm_head weight grad across chunks in float32 (one extra fp32 copy of the head); the bias grad is always float32.
+# Opt-in: accumulate a trainable lm_head weight grad in float32, at the cost of one fp32 copy of the head.
 FP32_HEAD_GRAD = os.environ.get("UNSLOTH_CE_FP32_HEAD_GRAD", "0") == "1"
 _HALF_DTYPES = (torch.float16, torch.bfloat16)
 
@@ -67,7 +54,7 @@ try:
 except Exception:
     pass
 
-# Module-level flag: None = untested, True = works, False = skip compile.
+# None = untested, True = works, False = skip compile.
 _FUSED_CE_COMPILE_DISABLED = os.environ.get("UNSLOTH_FUSED_CE_COMPILE_DISABLE", "0") == "1"
 _FUSED_CE_COMPILE_SUPPORTED = None if not _FUSED_CE_COMPILE_DISABLED else False
 
@@ -100,12 +87,7 @@ pass
 
 def unsloth_fsdp_unshard(module):
     # All Unsloth Zoo code licensed under LGPLv3
-    """All-gather an FSDP2-sharded module (lm_head) whose weight the fused losses read without calling it.
-
-    FSDP2 unshards in the module's pre-forward hook, which never fires here; accelerate shards an
-    untied lm_head in its own group, so the weight would reach the matmul as a DTensor (unsloth-zoo#1751).
-    Traceable unless an FSDP2 unit is found, so compiled non-FSDP forwards keep one graph.
-    """
+    """FSDP2 unshards in a pre-forward hook, which never fires when the losses read the weight directly."""
     if module is None or not torch.distributed.is_available() or not torch.distributed.is_initialized():
         return
     # fully_shard lives here, so no FSDP2 unit can exist before this module was imported.
@@ -120,7 +102,7 @@ pass
 
 def unsloth_zero3_partitioned(tensor):
     # All Unsloth Zoo code licensed under LGPLv3
-    """True for a DeepSpeed ZeRO-3 parameter that may be a released placeholder outside its module's forward."""
+    """True for a ZeRO-3 parameter that may be a released placeholder outside its module's forward."""
     if tensor is None or not hasattr(tensor, "ds_id") or not hasattr(tensor, "ds_status"):
         return False
     if not getattr(tensor, "ds_persist", False):
@@ -132,7 +114,7 @@ pass
 
 def unsloth_zero3_gathered(tensor):
     # All Unsloth Zoo code licensed under LGPLv3
-    """Detached gathered copy of a ZeRO-3 param (collective: all ranks call it); no grad, so trainable heads are refused."""
+    """Detached gathered copy of a ZeRO-3 param; collective, so all ranks must call it."""
     if not unsloth_zero3_partitioned(tensor):
         return tensor
     if tensor.requires_grad and torch.is_grad_enabled():
@@ -164,19 +146,7 @@ def compute_fused_ce_loss(
     shift_labels   : bool = True,
     **kwargs,
 ) -> Tuple[torch.Tensor, Tuple[torch.Tensor,],]:
-    """
-    Computes cross_entropy_loss(X @ W + b, labels)
-    * shift_labels does hidden_states[..., :-1] and labels[..., 1:]
-    * If n_items is not given, does mean(ce_loss), otherwise sum(ce_loss)/n_items
-    * Allows scaling factor from mixed precision fp16, fp8
-    * Upcasts to float32 and allows kwargs to have:
-    1) logit_scale_multiply (X = X * logit_scale_multiply)
-    2) logit_scale_divide   (X = X / logit_scale_divide)
-    3) logit_softcapping    (X = tanh(X / logit_softcapping) * logit_softcapping)
-    4) ignore_index         (passed to F.cross_entropy; defaults to -100)
-    5) label_smoothing      (passed to F.cross_entropy; defaults to 0.0)
-    6) logits_bias          (X = X + logits_bias, right after the head; no gradient)
-    """
+    """CE of X @ W.T + b: sum / n_items, else the mean; returns (scaled loss, (detached loss,))."""
     ignore_index = int(kwargs.get("ignore_index", -100))
     device = lm_head_weight.device
     if shift_labels:
@@ -192,7 +162,6 @@ def compute_fused_ce_loss(
         lm_head_bias,
     )
     loss = _logits_ce_loss(logits, labels, n_items, kwargs)
-    # Scale loss if needed for mixed precision training
     scaled_loss = loss * scaling if scaling is not None else loss
     # Must add .loss.detach otherwise autograd uses 2x VRAM
     return scaled_loss, (loss.detach(),)
@@ -200,15 +169,12 @@ pass
 
 
 def _logits_ce_loss(logits, labels, n_items, kwargs):
-    """compute_fused_ce_loss after the head projection: vocab bias, logit transforms in the logits' dtype, then a
-    stable fp32 (smoothed) nll summed over labelled rows / n_items (else the labelled token count)."""
     ignore_index = int(kwargs.get("ignore_index", -100))
-    # As fused_linear_cross_entropy: None is no smoothing, anything outside [0, 1] is rejected.
     label_smoothing = float(kwargs.get("label_smoothing", 0.0) or 0.0)
     if not 0.0 <= label_smoothing <= 1.0:
         raise ValueError(f"Unsloth: label_smoothing must be between 0.0 and 1.0, got {label_smoothing}.")
     device = logits.device
-    # Extra vocab bias added after the head (Bart `final_logits_bias`), with the stock dtype promotion.
+    # Vocab bias added after the head (Bart `final_logits_bias`), with the stock dtype promotion.
     logits_bias = kwargs.get("logits_bias", None)
     if logits_bias is not None:
         # Promote before the add: torch 2.7 inductor folds a bare add into a mixed dtype addmm under autocast.
@@ -228,7 +194,7 @@ def _logits_ce_loss(logits, labels, n_items, kwargs):
         logits = torch.tanh(logits)
         logits = logits * logit_softcapping
 
-    # sum / n_items, else sum / labelled tokens (the stock mean); not F.cross_entropy, which collapses.
+    # Not F.cross_entropy, which collapses; without n_items this is the mean over labelled tokens.
     target = labels.view(-1).to(device).contiguous()
     keep = target != ignore_index
     nll = smoothed_nll(
@@ -241,28 +207,15 @@ def _logits_ce_loss(logits, labels, n_items, kwargs):
 pass
 
 
-# Per (token x vocab) element over the whole eager chain: bf16 logits + fp32 upcast + saved log_softmax + backward grad
-# = 14 bytes, 16 under softcapping; logits alone = 4.
+# Bytes per (token x vocab) element: bf16 logits, fp32 upcast, saved log_softmax, grad, softcapping.
 _CE_BYTES_PER_LOGIT = 16.0
 
-# Cap the per-chunk target: on very large GPUs half the free pool rounds to a single chunk, materializing full float32 logits and dominating peak memory.
+# Cap: on very large GPUs half the free pool gives a single chunk of full float32 logits.
 _CE_TARGET_GB_CAP = 4.0
 
 
 def _free_target_gb(device = None):
-    """Half the memory actually available on `device` (None = current device), capped.
-
-    `_default_target_gb` already answers this for every backend the zoo supports, and it
-    answers it for the reason this needed: it checks `is_available()` before asking a device
-    how much memory it has, and budgets CPU, MPS and other unified-memory backends from host
-    RAM. `DEVICE_TYPE` is legitimately "cpu" or "mlx", and on a torch built without CUDA
-    `mem_get_info` does not return a number, it raises "Torch not compiled with CUDA enabled".
-    That query sat under the ordinary forward, so a CPU or Apple Silicon run died inside a
-    memory lookup rather than on anything it was computing.
-
-    Reused rather than reimplemented: a second copy that measured something different would be
-    the same bug again, one module over.
-    """
+    """Half the memory available on `device`, capped; _default_target_gb also handles CPU and MPS."""
 
     # Absolute import: relative imports break remote-code saves via dynamic_module_utils.
     from unsloth_zoo.memory_budget import _default_target_gb  # noqa: PLC0415  (avoids an import cycle)
@@ -278,16 +231,14 @@ def _measured_target_gb(device = None):
 
 @functools.cache
 def _get_chunk_multiplier(vocab_size, target_gb = None, fixed_gb = 0.0, device = None):
-    """Chunk multiplier sized to fit target max memory usage."""
     if target_gb is None:
         target_gb = _measured_target_gb(device)
     pass
 
-    # Prevent ZeroDivisionError when GPU memory is exhausted
-    if target_gb <= 1e-9: # Use a small epsilon for float comparison
+    if target_gb <= 1e-9:
         raise RuntimeError("Unsloth: No or negligible GPU memory available for fused cross entropy.")
 
-    # Unchunkable allocations share the budget; if they alone exceed the target no chunk count helps, so keep the full budget.
+    # Unchunkable allocations share the budget; if they alone exceed it no chunk count helps, so keep it full.
     if 0.0 < fixed_gb < target_gb:
         target_gb = target_gb - fixed_gb
     pass
@@ -305,13 +256,12 @@ _get_chunk_multiplier.cache_clear = _clear_chunk_budget_caches
 _get_explicit_chunk_multiplier = _get_chunk_multiplier
 
 def get_chunk_size(bsz, qlen, vocab_size, target_gb = None, fixed_gb = 0.0, device = None):
-    """Number of chunks that fits the target max memory usage."""
     if target_gb is None:
         multiplier = _get_chunk_multiplier(vocab_size, None, fixed_gb, device)
     else:
         multiplier = _get_explicit_chunk_multiplier(vocab_size, target_gb, fixed_gb)
     n_splits = (bsz*qlen) * multiplier
-    # n_splits * 4 == (chunk transient GiB) / target; round UP, since nearest rounding (round(0.5) gives 0) collapses a large transient into one uncapped chunk.
+    # Round up: nearest rounding (round(0.5) gives 0) collapses a large transient into one uncapped chunk.
     exact = n_splits * 4
     if exact <= 1.0 + 1e-9:
         return 1
@@ -340,22 +290,13 @@ class UnslothFusedLoss(torch.autograd.Function):
         extra_kwargs   : Optional[Dict] = None,
         compute_gradients : bool = True,
     ):
-        """
-        Computes chunked fused loss_function(chunk(X) @ W + b, chunk(labels))
-        * If n_items is not given, does mean(loss), otherwise sum(loss)/n_items
-        * shift_labels does hidden_states[..., :-1] and labels[..., 1:]
-        * Allows scaling factor from mixed precision fp16, fp8
-        * target_gb specifies the max GB memory the fused loss can use - default detects VRAM left
-        * overwrite allows hidden_states to be overwritten with gradients
-        * Place extra args in extra_kwargs which will be passed to (loss_function)
-        """
+        """Chunked loss_function; target_gb caps its memory, overwrite lets gradients overwrite hidden_states."""
         device = lm_head_weight.device
         if extra_kwargs is None: extra_kwargs = {}
-        # A float scale is value-guarded (recompile per GradScaler step); a 0-dim float32 tensor gives the same product.
+        # A float scale would recompile per GradScaler step; a 0-dim float32 tensor gives the same product.
         chunk_scaling = scaling
         if scaling is not None and not torch.is_tensor(scaling):
             chunk_scaling = torch.full((), float(scaling), dtype = torch.float32, device = device)
-        # Thread ignore_index through label-shift and the inner CE call.
         ignore_index = int(extra_kwargs.get("ignore_index", -100))
 
         if shift_labels:
@@ -369,7 +310,7 @@ class UnslothFusedLoss(torch.autograd.Function):
             _labels = _labels.view(-1)
             labels = _labels
         else:
-            # Caller already shifted (e.g. trl padding_free passes shift_labels=<tensor>); flatten so chunking aligns with hidden_states.reshape(-1, hd).
+            # The caller already shifted; flatten so chunks align with hidden_states.reshape(-1, hd).
             labels = labels.contiguous().view(-1).to(device = device)
         pass
 
@@ -377,7 +318,7 @@ class UnslothFusedLoss(torch.autograd.Function):
         if not torch.is_tensor(divisor):
             # torch.full is a fill kernel; torch.tensor(..., device = cuda) is a blocking H2D copy.
             divisor = torch.full((), divisor, dtype = torch.float32, device = device)
-        # Counteract DataParallel having multiple items since it does scatter & gather
+        # DataParallel's scatter & gather can give n_items multiple elements.
         if divisor.numel() != 1: divisor = divisor.ravel()[0]
         divisor = _nonzero_count(divisor.to(dtype = torch.float32, device = device))
         lm_head_requires_grad = lm_head_weight is not None and lm_head_weight.requires_grad
@@ -386,13 +327,13 @@ class UnslothFusedLoss(torch.autograd.Function):
 
         grad_inputs = None
         if compute_gradients:
-            # contiguous_format: empty_like would keep a transposed hidden view's strides and break grad_inputs.view(-1, hd).
+            # contiguous_format: empty_like would keep a transposed view's strides and break grad_inputs.view(-1, hd).
             if overwrite and hidden_states.is_contiguous():
                 grad_inputs = hidden_states
             else:
                 overwrite = False
                 grad_inputs = torch.empty_like(hidden_states, device = device, memory_format = torch.contiguous_format)
-        # Summing per-chunk half precision grads in half rounds once per chunk; at 16 chunks the bias grad is 2-15x further from an fp64 oracle than unfused.
+        # Summing per-chunk half precision grads in half rounds once per chunk.
         grad_lm_head = torch.zeros_like(
             lm_head_weight, device = device,
             dtype = torch.float32 if FP32_HEAD_GRAD and lm_head_weight.dtype in _HALF_DTYPES else None,
@@ -408,7 +349,7 @@ class UnslothFusedLoss(torch.autograd.Function):
         if "n_chunks" in extra_kwargs:
             n_chunks = extra_kwargs.pop("n_chunks")
         else:
-            # Memory no chunk count can shrink: under overwrite grad_inputs aliases hidden_states, and the head gradient counts twice (per chunk).
+            # Memory no chunk count shrinks: grad_inputs unless it aliases hidden_states (overwrite), head grads twice.
             fixed_bytes = 0
             if grad_inputs is not None and not overwrite:
                 fixed_bytes += grad_inputs.numel() * grad_inputs.element_size()
@@ -479,7 +420,7 @@ class UnslothFusedLoss(torch.autograd.Function):
                     labels_j,
                     divisor,
                     scaling,
-                    False, # Outer pre-shifted (or caller did); inner skips
+                    False, # labels are already shifted
                     **kwargs,
                 )
                 grad_lm_head.add_(chunk_grad_lm_head)
@@ -497,7 +438,7 @@ class UnslothFusedLoss(torch.autograd.Function):
                     labels_j,
                     divisor,
                     scaling,
-                    False, # Outer pre-shifted (or caller did); inner skips
+                    False,
                     **kwargs,
                 )
                 grad_lm_head.add_(chunk_grad_lm_head)
@@ -514,7 +455,7 @@ class UnslothFusedLoss(torch.autograd.Function):
                     labels_j,
                     divisor,
                     scaling,
-                    False, # Outer pre-shifted (or caller did); inner skips
+                    False,
                     **kwargs,
                 )
                 grad_lm_head_bias.add_(chunk_grad_lm_head_bias)
@@ -531,7 +472,7 @@ class UnslothFusedLoss(torch.autograd.Function):
                     labels_j,
                     divisor,
                     scaling,
-                    False, # Outer pre-shifted (or caller did); inner skips
+                    False,
                     **kwargs,
                 )
             pass
@@ -542,7 +483,6 @@ class UnslothFusedLoss(torch.autograd.Function):
         global _FUSED_CE_COMPILE_SUPPORTED
         uncompiled_accumulate_chunk = accumulate_chunk
 
-        # UNSLOTH_COMPILE_DISABLE runs the same chunks eagerly; callers that pass no torch_compile default to True.
         if torch_compile and not UNSLOTH_COMPILE_DISABLE and _FUSED_CE_COMPILE_SUPPORTED is not False:
             try:
                 accumulate_chunk = torch.compile(
@@ -653,11 +593,11 @@ class UnslothFusedLoss(torch.autograd.Function):
         scaling = ctx.scaling if ctx.scaling is not None else 1.0
         (grad_inputs, grad_lm_head, grad_lm_head_bias, ) = ctx.saved_tensors
 
-        # Callers pass a float (GradScaler.get_scale()); a tensor scale costs one .item() sync.
+        # A tensor scale costs one .item() sync.
         if torch.is_tensor(scaling):
             scaling = float(scaling.detach().item())
 
-        # Scaling 0 zeroes grads (loss*scaling); unrecoverable, grad_output must be 0 or raise.
+        # Scaling 0 zeroed the saved grads, so a non-zero grad_output cannot be recovered.
         if scaling == 0.0:
             if torch.is_tensor(grad_output):
                 go_is_zero = bool(torch.all(grad_output == 0).item())
@@ -727,17 +667,17 @@ pass
 # Resolved at import: torch.compile ignores functools.cache; inspect.signature graph-breaks.
 _FUSED_LOSS_PARAMETERS, _FUSED_LOSS_DEFAULTS = _get_mapping(UnslothFusedLoss)
 
-# torch 2.11 alone traces UnslothFusedLoss into a graph that saves zero gradients (right loss, nothing trains).
+# torch 2.11 alone traces UnslothFusedLoss into a graph that saves zero gradients, with the right loss.
 _FUSED_LOSS_OPAQUE = torch.__version__.split("+")[0].split(".")[:2] == ["2", "11"]
 
 @torch.compiler.disable
 def _fused_loss_opaque(*args):
     return UnslothFusedLoss.apply(*args)
 
-# UNSLOTH_CHUNKED_CE=0 keeps the torch.func path below for every call.
+# UNSLOTH_CHUNKED_CE=0 keeps the torch.func path for every call.
 _CHUNKED_CE = os.environ.get("UNSLOTH_CHUNKED_CE", "1") != "0"
 _CHUNKED_CE_KWARGS = frozenset(("ignore_index", "logit_scale_multiply", "logit_scale_divide", "logit_softcapping"))
-# The fused linear kernel also implements these; UNSLOTH_FUSED_LINEAR=0 sends them back to the torch.func path.
+# Only the fused linear kernel adds these; UNSLOTH_FUSED_LINEAR=0 sends them to the torch.func path.
 _FUSED_LINEAR_CE_KWARGS = _CHUNKED_CE_KWARGS | frozenset(("label_smoothing", "logits_bias"))
 
 
@@ -748,7 +688,7 @@ def _use_chunked_ce(kwargs, target_gb):
         return False
     if _chunked_logprob._FUSED_LINEAR:
         return all(k in _FUSED_LINEAR_CE_KWARGS for k in kwargs)
-    # Fused kernel: plain token CE only; fp32 head-gradient accumulation stays on the old path.
+    # fp32 head-gradient accumulation stays on the torch.func path.
     if FP32_HEAD_GRAD:
         return False
     if float(kwargs.get("label_smoothing", 0.0) or 0.0) != 0.0:
@@ -757,7 +697,7 @@ def _use_chunked_ce(kwargs, target_gb):
 
 
 def _scaler_scale(scaling):
-    """GradScaler -> its scale as a device tensor (get_scale() is a host sync, and a graph break when compiled)."""
+    """GradScaler -> its scale as a device tensor; get_scale() is a host sync and a graph break when compiled."""
     if not hasattr(scaling, "get_scale"):
         return scaling
     # Attributes, not is_enabled() / get_scale(): dynamo skips torch.amp methods (graph break every step).
@@ -808,7 +748,7 @@ def _chunked_ce_opaque(hidden_states, lm_head_weight, lm_head_bias, labels, mask
 
 
 class _LabelSmoothingOverride:
-    """Only `active` is read in traced code (no graph break when off); the rest behind torch.compiler.disable."""
+    """Only `active` is read in traced code, so there is no graph break when off."""
     active = False
     epsilon = 0.0
     n_items = None
@@ -820,8 +760,7 @@ _LABEL_SMOOTHING = _LabelSmoothingOverride()
 
 @contextlib.contextmanager
 def unsloth_label_smoothing_override(epsilon, n_items):
-    """Fused CE uses label_smoothing = epsilon, divided by `n_items` instead of the caller's. `engaged` counts
-    applied calls (0 = caller should fall back). Not reentrant."""
+    """Fused CE uses this epsilon and `n_items`; if `engaged` stays 0 the caller should fall back. Not reentrant."""
     state = _LABEL_SMOOTHING
     if state.active:
         raise RuntimeError("Unsloth: unsloth_label_smoothing_override is not reentrant.")
@@ -852,7 +791,6 @@ def _apply_label_smoothing_override(n_items, kwargs):
 
 
 def _adapter_containers_fully_merged(module):
-    """True only when every adapter a PEFT tuner layer holds is merged into its base (forward == base_layer(x))."""
     merged = getattr(module, "merged_adapters", None) or ()
     found = False
     for layer_name in getattr(module, "adapter_layer_names", None) or ():
@@ -870,8 +808,7 @@ def _adapter_containers_fully_merged(module):
 
 
 def _lm_head_module_reason(lm_head):
-    """Why lm_head.forward() is not `hidden @ lm_head.weight.T + bias` (a live PEFT adapter), else None.
-    Conservative: anything ambiguous takes the head's own forward, which is always right, only slower."""
+    """Why lm_head.forward() is not hidden @ weight.T + bias, else None; if unsure, a reason (slower but right)."""
     for module in lm_head.modules():
         if module._forward_pre_hooks:  # torch 2.4 Dynamo cannot iterate an empty hook dict
             for hook in module._forward_pre_hooks.values():
@@ -880,18 +817,18 @@ def _lm_head_module_reason(lm_head):
         if getattr(type(module), "adapter_layer_names", None) is None or not hasattr(module, "base_layer"):
             continue
         if getattr(module, "disable_adapters", False):
-            # Merged+disabled: refused, PEFT unmerges first. Unmerged, base_layer(x) is scored.
+            # Merged and disabled is refused: PEFT unmerges first.
             if getattr(module, "merged_adapters", None):
                 return f"disabled {type(module).__name__}"
         elif not _adapter_containers_fully_merged(module):
             return type(module).__name__
-        # Merged or disabled: the base layer's forward must be x @ weight.T + bias, for every tuner in the head.
+        # Merged or disabled: the base layer's forward must be x @ weight.T + bias.
         base = module
         while getattr(base, "base_layer", None) is not None:
             base = base.base_layer
         if type(base) is not torch.nn.Linear:
             return f"{type(base).__name__} under {type(module).__name__}"
-        # The kernel reads getattr(lm_head, "bias"); a wrapper exposing only weight (TrainableTokensWrapper) hides it.
+        # The kernel reads lm_head.bias; a wrapper exposing only weight (TrainableTokensWrapper) hides it.
         if base.bias is not None and getattr(lm_head, "bias", None) is not base.bias:
             return f"a bias {type(lm_head).__name__} does not expose"
     return None
@@ -925,8 +862,7 @@ def quantized_head_weight(lm_head):
 
 
 def _forward_quantized_head(lm_head):
-    """True for torchao linears whose quantization runs inside forward() over plain nn.Parameter weights
-    (Float8Linear, NVFP4FakeQuantizedLinear, MXFakeQuantizedLinear). Reads sys.modules only."""
+    """True for torchao linears that quantize inside forward() over plain nn.Parameter weights."""
     if not isinstance(lm_head, torch.nn.Module):
         return False
     classes = []
@@ -951,7 +887,7 @@ def _forward_quantized_head(lm_head):
 
 
 def _offloaded_head(lm_head):
-    """accelerate keeps the weight in RAM or on disk: empty here, loaded by its hook for the module's own call only."""
+    """accelerate offload: the weight is empty here, loaded by its hook for the module's own call only."""
     while getattr(lm_head, "base_layer", None) is not None: lm_head = lm_head.base_layer
     weight = getattr(lm_head, "_parameters", {}).get("weight")
     return weight is not None and weight.device.type == "meta"
@@ -963,7 +899,6 @@ def lm_head_needs_module_forward(lm_head):
         return True
     if quantized_head_weight(lm_head) or _offloaded_head(lm_head):
         return True
-    # Only a module can carry a PEFT tuner; a plain Linear, or a head object without submodules, has none.
     if lm_head is None or type(lm_head) is torch.nn.Linear or not isinstance(lm_head, torch.nn.Module):
         return False
     if _forward_quantized_head(lm_head):
@@ -971,7 +906,7 @@ def lm_head_needs_module_forward(lm_head):
     reason = _lm_head_module_reason(lm_head)
     if reason is None:
         return False
-    # Printing inside a trace would break fullgraph capture; an eager call prints it.
+    # Printing inside a trace would break fullgraph capture.
     if not torch.compiler.is_compiling():
         _warn_module_head(reason)
     return True
@@ -981,8 +916,7 @@ _ASSERT_ASYNC_MSG = "msg" in torch.ops.aten._assert_async.overloads()
 
 
 def _check_ce_targets(targets, vocab_size, ignore_index):
-    """Reject a labelled target outside the vocabulary like F.cross_entropy and the fused kernel do; on GPU (and
-    in a trace) a device-side assert, since a host read would sync every step."""
+    """Reject out-of-vocabulary targets; on GPU or in a trace by a device-side assert: a host read syncs every step."""
     bad = (targets != ignore_index) & ((targets < 0) | (targets >= vocab_size))
     if targets.is_cuda or torch.compiler.is_compiling():
         ok = torch.logical_not(bad.any())
@@ -997,11 +931,11 @@ def _check_ce_targets(targets, vocab_size, ignore_index):
 
 # UNSLOTH_CHUNKED_MODULE_HEAD=0 runs a live adapter head over all rows at once (full float32 logits).
 _CHUNKED_MODULE_HEAD = os.environ.get("UNSLOTH_CHUNKED_MODULE_HEAD", "1") != "0"
-_MODULE_HEAD_ROWS = 0  # rows per chunk; 0 sizes it from the vocabulary like the chunked CE
-_MODULE_HEAD_CHUNKED_CALLS = 0  # engagement count (tests)
-# UNSLOTH_CHUNKED_DROPOUT_HEAD=0 runs a head with a live lora_dropout over all rows at once (full logits).
+_MODULE_HEAD_ROWS = 0  # rows per chunk; 0 sizes it from the vocabulary
+_MODULE_HEAD_CHUNKED_CALLS = 0
+# UNSLOTH_CHUNKED_DROPOUT_HEAD=0 runs a head with a live lora_dropout over all rows at once.
 _CHUNKED_DROPOUT_HEAD = os.environ.get("UNSLOTH_CHUNKED_DROPOUT_HEAD", "1") != "0"
-_MODULE_HEAD_DROPOUT_CHUNKED_CALLS = 0  # engagement count (tests)
+_MODULE_HEAD_DROPOUT_CHUNKED_CALLS = 0
 # Trainable head tensors up to this many elements accumulate their per-chunk gradients in float32.
 _MODULE_HEAD_FP32_ACCUM_NUMEL = 1 << 26
 _TT_HEAD_CHUNKED = os.environ.get("UNSLOTH_TT_HEAD_CHUNKED_CE", "1") != "0"
@@ -1009,8 +943,7 @@ _TT_HEAD_CHUNKED_CALLS = 0
 
 
 def _fp16_without_scaler(lm_head, hidden_states, scaling):
-    """Float16 gradients with no loss scale: per-chunk sums (a bias gradient) underflow where one all-rows sum does
-    not, so such a head keeps the all-rows forward. With a GradScaler the chunk losses are scaled first."""
+    """Float16 gradients with no loss scale: per-chunk sums underflow where one all-rows sum does not."""
     if not torch.is_grad_enabled():
         return False
     scale = _scaler_scale(scaling)
@@ -1030,8 +963,7 @@ def _fp16_without_scaler(lm_head, hidden_states, scaling):
 
 
 _PER_EXAMPLE_HEAD_HOOKS = ("_adapter_names_pre_forward_hook", "_alora_offsets_pre_forward_hook")
-# Row-wise PEFT LoRA variants (chunking is exact). Others are not: VeLoRA batch_average averages each call's
-# rows, MonteCLoRA samples per call, Arrow routes per call, aLoRA indexes positions.
+# Row-wise PEFT LoRA variants, where chunking is exact; others average, sample or route per call.
 _ROWWISE_LORA_VARIANTS = frozenset((
     "DoraLinearVariant", "QALoraLinearVariant", "BdLoraLinearVariant", "MiCALinearVariant", "KasaLinearVariant",
 ))
@@ -1061,7 +993,7 @@ def _module_head_chunkable(lm_head, base, hidden_states, n_targets, scaling):
         return False
     if _fp16_without_scaler(lm_head, hidden_states, scaling):
         return False
-    # Only PEFT LoRA is row-wise/deterministic; LoHa/LoKr draw per forward; FSDP1 hides params.
+    # Only PEFT LoRA is row-wise/deterministic; LoHa/LoKr draw per forward.
     if not type(lm_head).__module__.startswith("peft.tuners.lora"):
         return False
     # A quantized head's activation scale can read every row; a row subset would change it.
@@ -1073,8 +1005,7 @@ def _module_head_chunkable(lm_head, base, hidden_states, n_targets, scaling):
     for module in lm_head.modules():
         if not _lora_variants_rowwise(module):
             return False
-        # A LoRA input dropout gets one all-rows mask per loss call (_ChunkDropout); any other dropout's
-        # mask, drawn per chunk, would not be the all-rows forward's mask.
+        # Only a LoRA input dropout gets one all-rows mask per loss call (_ChunkDropout).
         if isinstance(module, torch.nn.modules.dropout._DropoutNd) and module.training and module.p > 0:
             if not (_CHUNKED_DROPOUT_HEAD and id(module) in lora_dropouts and type(module) is torch.nn.Dropout
                     and module.p < 1 and "forward" not in module.__dict__):
@@ -1094,7 +1025,6 @@ def _module_head_chunkable(lm_head, base, hidden_states, n_targets, scaling):
 
 
 def _lora_dropout_ids(lm_head):
-    """ids of the dropout modules PEFT LoRA layers apply to their input (lora_dropout[adapter](x))."""
     ids = set()
     for module in lm_head.modules():
         dropouts = getattr(module, "lora_dropout", None)
@@ -1104,9 +1034,7 @@ def _lora_dropout_ids(lm_head):
 
 
 class _ChunkDropout:
-    """Live nn.Dropout modules of a chunked LoRA head: one mask per module over all labelled rows, drawn before
-    the chunk loop, so every row is dropped as one all-rows forward would drop it (a mask per chunk call would
-    not be). Each chunk's call reads its rows of the mask; the modules' own forward is restored afterwards."""
+    """One mask per module over all labelled rows, so chunks drop rows as one all-rows forward would."""
 
     def __init__(self, lm_head, n_rows, width, device):
         self.start = 0
@@ -1141,7 +1069,7 @@ class _ChunkDropout:
 
 
 def _module_head_chunks(hidden, lm_head, keep, targets, divisor, scale, rows, kwargs, params):
-    """Chunk loop of _ModuleHeadChunkedCE: (loss, grad of hidden or None, per-param gradient or None)."""
+    """Returns (loss, grad of hidden or None, per-param gradient or None)."""
     need_h = hidden.requires_grad
     need_grad = need_h or len(params) > 0
     grad_hidden = torch.zeros_like(hidden) if need_h else None
@@ -1177,16 +1105,13 @@ def _module_head_chunks(hidden, lm_head, keep, targets, divisor, scale, rows, kw
                 del grads
             chunk = chunk.detach()
             loss = chunk if loss is None else loss + chunk.to(loss.device)
-    if loss is None:  # no labelled row: as the all-rows path, a zero loss and zero gradients
+    if loss is None:  # no labelled row: a zero loss and zero gradients
         loss = torch.zeros((), device = hidden.device, dtype = torch.float32)
     return loss, grad_hidden, accum
 
 
 class _ModuleHeadChunkedCE(torch.autograd.Function):
-    """Sum of _logits_ce_loss(lm_head(h[rows])) over row chunks of the labelled rows, each chunk's gradients
-    (hidden, every trainable head tensor) taken in forward: no full logits and no recompute in backward.
-    `scale` (fp16 GradScaler) multiplies the chunk losses so half precision gradients do not underflow;
-    backward divides it back out."""
+    """Chunk gradients are taken in forward; `scale` keeps fp16 from underflowing and backward divides it out."""
 
     @staticmethod
     def forward(ctx, hidden, lm_head, keep, targets, divisor, scale, rows, kwargs, *params):
@@ -1194,7 +1119,7 @@ class _ModuleHeadChunkedCE(torch.autograd.Function):
                                                        params)
         ctx.need_h = grad_hidden is not None
         ctx.dtypes = [p.dtype for p in params]
-        # Unused tensors keep grad None (zeros would let weight decay move a parked adapter); no labelled row: zeros.
+        # Unused tensors keep grad None: zeros would let weight decay move a parked adapter.
         if keep.numel() == 0:
             accum = [torch.zeros_like(p) for p in params]
         ctx.save_for_backward(scale, *(() if grad_hidden is None else (grad_hidden,)), *accum)
@@ -1220,7 +1145,7 @@ def _module_head_chunked_ce(lm_head, vocab_size, hidden_states, targets, n_items
     hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
     targets = targets.to(hidden.device)
     _check_ce_targets(targets, vocab_size, ignore_index)
-    # Only labelled rows enter the head: an ignored row adds 0 and gets a zero gradient, as on the all-rows path.
+    # Only labelled rows enter the head: an ignored row adds 0 and gets a zero gradient.
     keep = (targets != ignore_index).nonzero().reshape(-1)
     divisor = _chunked_logprob._ce_divisor(n_items, targets, ignore_index, hidden.device)
     rows = _MODULE_HEAD_ROWS or _chunked_logprob.chunked_logprob_rows(
@@ -1239,8 +1164,7 @@ def _module_head_chunked_ce(lm_head, vocab_size, hidden_states, targets, n_items
 
 
 class _TrainableTokensHeadCE(torch.autograd.Function):
-    """Chunked CE of an active TrainableTokensWrapper head with no merged [V, H] weight; grads are taken in forward.
-    `scaling` (fp16 GradScaler) multiplies the stored grads; backward divides it back out."""
+    """Chunked CE of a TrainableTokensWrapper head with no merged [V, H] weight; grads are taken in forward."""
 
     @staticmethod
     def forward(ctx, hidden, delta, weight, index, targets, divisor, scaling, rows_per_chunk, mul, div, cap):
@@ -1300,7 +1224,7 @@ class _TrainableTokensHeadCE(torch.autograd.Function):
 
 
 def trainable_tokens_head_parts(lm_head):
-    """(weight, index, delta) if the head's forward is F.linear(h, W.index_copy(0, rows, delta)) over frozen W, else None."""
+    """(weight, index, delta) if the head is F.linear(h, W.index_copy(0, rows, delta)) over frozen W, else None."""
     if not _TT_HEAD_CHUNKED or not _CHUNKED_MODULE_HEAD or not isinstance(lm_head, torch.nn.Module):
         return None
     if type(lm_head).__name__ != "TrainableTokensWrapper" or not type(lm_head).__module__.startswith("peft."):
@@ -1339,7 +1263,7 @@ def trainable_tokens_head_parts(lm_head):
         rows = [int(r) for r in rows]
     except (TypeError, ValueError):
         return None
-    # A repeated row makes index_copy pick a writer nondeterministically; PEFT's own forward keeps it.
+    # A repeated row makes index_copy pick a writer nondeterministically.
     if len(rows) != delta.shape[0] or len(set(rows)) != len(rows) or not rows:
         return None
     if min(rows) < -weight.shape[0] or max(rows) >= weight.shape[0]:
@@ -1424,10 +1348,8 @@ def _packed_head_chunkable(lm_head, hidden_states, n_targets, scaling, kwargs):
 
 
 def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_labels, kwargs, scaling = None):
-    """unsloth_fused_ce_loss on lm_head(hidden_states): the chunked path's targets (shift, mask on shifted or
-    pre-aligned labels) and compute_fused_ce_loss's reduction (_logits_ce_loss), on the head's own logits."""
     ignore_index = int(kwargs.get("ignore_index", -100))
-    # Placement from the resident base weight: a TrainableTokensWrapper's .weight builds the merged [V, H] weight.
+    # A TrainableTokensWrapper's .weight builds the merged [V, H] weight, so read the base weight.
     base = getattr(lm_head, "original_module", None)
     base = lm_head if base is None else base
     while getattr(base, "base_layer", None) is not None:
@@ -1467,9 +1389,9 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
             f"Unsloth: the LM head produced {logits.shape[0]} rows for {targets.shape[0]} target tokens."
         )
     _check_ce_targets(targets, logits.shape[-1], ignore_index)
-    # An ignored row never reaches the loss; zeroing it keeps a half precision overflow there out of backward.
+    # Zeroing ignored rows keeps a half precision overflow there out of backward.
     logits = logits.masked_fill((targets == ignore_index).unsqueeze(-1), 0)
-    # One count (a DataParallel replica passes several) on the loss device: the head may sit on another GPU.
+    # A DataParallel replica passes several counts, and the head may sit on another GPU.
     n_items = _chunked_logprob._ce_divisor(n_items, targets, ignore_index, logits.device)
     if all(not kwargs.get(key, None) for key in _LOGIT_TRANSFORM_KEYS) and kwargs.get("logits_bias", None) is None:
         # Row-bounded float32 statistics: no float32 copy of the whole vocabulary tensor.
@@ -1494,23 +1416,9 @@ def unsloth_fused_ce_loss(
     lm_head_module : Optional[torch.nn.Module] = None,
     **kwargs,
 ):
-    """
-    Computes chunked fused cross_entropy_loss(chunk(X) @ W + b, chunk(labels))
-    * If n_items is not given, does mean(ce_loss), otherwise sum(ce_loss)/n_items
-    * shift_labels=True (default) shifts internally: hidden_states[..., :-1] and labels[..., 1:].
-      Set False when caller already pre-shifted (e.g. trl padding_free).
-    * Allows scaling factor from mixed precision fp16, fp8
-    * target_gb specifies the max GB memory the fused loss can use - default detects VRAM left
-    * lm_head_module: the head module; one with a live PEFT adapter is scored through its own forward
-    * Upcasts to float32 and allows kwargs to have:
-    1) logit_scale_multiply (X = X * logit_scale_multiply)
-    2) logit_scale_divide   (X = X / logit_scale_divide)
-    3) logit_softcapping    (X = tanh(X / logit_softcapping) * logit_softcapping)
-    """
+    """Chunked fused CE: sum / n_items, or the mean without it; set shift_labels=False if labels are pre-shifted."""
     scaler = trainer.accelerator.scaler if trainer is not None else None
-    # Read the scale lazily (get_scale() syncs the host); it only multiplies saved forward grads (returned loss is
-    # unscaled), so no-grad scoring skips GradScaler: torch.compile cannot trace get_scale() (fullgraph eval would
-    # fail).
+    # No-grad scoring skips GradScaler: torch.compile cannot trace get_scale().
     if not torch.is_grad_enabled():
         scaler = None
         if hasattr(scaling, "get_scale"): scaling = None
@@ -1531,8 +1439,7 @@ def unsloth_fused_ce_loss(
     if TARGET_GB: target_gb = float(TARGET_GB)
     elif N_CHUNKS: kwargs["n_chunks"] = max(int(N_CHUNKS), 1)
 
-    # Move hidden_states to lm_head's device (multi-GPU): torch.func.grad_and_value fails with
-    # 'Cannot access storage of TensorWrapper'; autograd .to() returns grads to original device.
+    # Multi-GPU: move hidden_states to lm_head's device outside torch.func.grad_and_value, which fails on it.
     device = lm_head_weight.device
     if hidden_states.device != device:
         hidden_states = hidden_states.to(device = device)
@@ -1587,11 +1494,7 @@ def unsloth_count_aware_cross_entropy(
     vocab_size = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
-    """Token CE as sum / n_items when the GA count is given, else the stock mean.
-
-    Runs in the logits' own dtype as stock does (no fp32 copy); with a count the per-token losses are
-    summed in fp32 so a half precision sum cannot overflow.
-    """
+    """Token CE as sum / n_items when the GA count is given, else the stock mean."""
     if shift:
         logits = logits[..., :-1, :]
         labels = labels[..., 1:]
@@ -1603,7 +1506,7 @@ def unsloth_count_aware_cross_entropy(
         vocab_size = logits.shape[-1]
     logits = logits.reshape(-1, vocab_size)
     labels = labels.reshape(-1).to(logits.device)
-    # float32 per token losses without a float32 copy of the logits (stock rounds each to the logits' dtype).
+    # float32 per token losses without a float32 copy of the logits.
     nll = cross_entropy_rows(logits, labels, ignore_index = ignore_index)
     if n_items is None:
         # Stock dtype (NaN if all ignored); autocast CE is fp32, so half overflows GradScaler.
@@ -1648,23 +1551,6 @@ pass
 
 def unsloth_loss_count_kwargs(loss_function, n_items):
     # All Unsloth Zoo code licensed under LGPLv3
-    """`{"num_items_in_batch": n_items}`, or {} without a count or for a loss that cannot take it."""
     if n_items is None or not _loss_takes_count(loss_function):
         return {}
     return {"num_items_in_batch": n_items}
-
-# Unsloth Zoo - Utilities for Unsloth
-# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.

@@ -1,16 +1,4 @@
-"""Tests for the layout-aware convert_hf_to_gguf.py patcher.
-
-Covers the helpers that distinguish upstream llama.cpp's old monolithic
-convert_hf_to_gguf.py from the new conversion/ package layout, plus the
-in-place branding patch on conversion/base.py and the Qwen2MoE-skip path.
-
-Two flavours:
-
-  - synthetic_*: hand-crafted fixture trees that match the upstream layouts
-    structurally; no network. These are the load-bearing CI gates.
-  - latest_*  : pulls the current files from raw.githubusercontent.com and
-    asserts the patcher still understands master. Skipped when offline.
-"""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -35,7 +23,6 @@ def _load_llama_cpp_module():
 
 
 
-# New-layout entrypoint. The structural anchor we detect on is `from conversion import`.
 _PACKAGE_ENTRYPOINT = b"""\
 #!/usr/bin/env python3
 import argparse
@@ -56,7 +43,6 @@ from conversion import (
 )
 """
 
-# conversion/base.py: canonical Metadata.load at 8-space indent (base.py:912).
 _PACKAGE_BASE_PY = b"""\
 import gguf
 from enum import IntEnum
@@ -79,7 +65,6 @@ class ModelBase:
             self.metadata.name = self.remote_hf_model_id
 """
 
-# conversion/__init__.py TEXT_MODEL_MAP + MMPROJ_MODEL_MAP (__init__.py:19-231,234-283).
 _PACKAGE_INIT_PY = b"""\
 from __future__ import annotations
 from .base import ModelBase, ModelType
@@ -109,7 +94,7 @@ def get_model_class(name, mmproj=False):
     return ModelBase
 """
 
-# The qwen.py fixture puts both expert-key literals in one find_hparam call, since upstream already handles the alias.
+# Both expert keys share one find_hparam call, as upstream already handles the alias.
 _PACKAGE_QWEN_PY = b"""\
 from .base import ModelBase
 
@@ -120,7 +105,7 @@ class Qwen2MoeModel(ModelBase):
         return n_experts
 """
 
-# The OLD monolith: NO `from conversion import`, the anchor for layout detection.
+# The monolith has no `from conversion import`, the anchor for layout detection.
 _MONOLITH = b"""\
 import argparse
 import gguf
@@ -150,7 +135,6 @@ def main():
 
 @pytest.fixture
 def package_layout(tmp_path):
-    """Build a synthetic new-layout llama.cpp tree on disk and return its root."""
     root = tmp_path / "llama.cpp"
     root.mkdir()
     (root / "convert_hf_to_gguf.py").write_bytes(_PACKAGE_ENTRYPOINT)
@@ -164,7 +148,6 @@ def package_layout(tmp_path):
 
 @pytest.fixture
 def monolith_layout(tmp_path):
-    """Build a synthetic old-layout llama.cpp tree on disk and return its root."""
     root = tmp_path / "llama.cpp"
     root.mkdir()
     (root / "convert_hf_to_gguf.py").write_bytes(_MONOLITH)
@@ -186,7 +169,6 @@ def test_detect_layout_returns_monolith_for_old_tree(monolith_layout):
 
 
 def test_detect_layout_reports_incomplete_when_conversion_dir_missing(tmp_path):
-    """Package anchor present but conversion/ missing is "incomplete", not "monolith"."""
     llama_cpp = _load_llama_cpp_module()
     assert llama_cpp._detect_converter_layout(_PACKAGE_ENTRYPOINT, str(tmp_path)) == "incomplete"
 
@@ -222,7 +204,6 @@ def test_extract_returns_empty_for_missing_dict(package_layout):
 
 
 def test_extract_returns_empty_for_unparseable_file(tmp_path):
-    """A missing or unparseable conversion/__init__.py yields an empty set instead of raising; the patcher then warns and does not abort."""
     llama_cpp = _load_llama_cpp_module()
     assert llama_cpp._extract_dict_keys_from_conversion_init(str(tmp_path / "nope.py"), "TEXT_MODEL_MAP") == set()
 
@@ -245,7 +226,6 @@ def test_branding_patch_applies_and_is_idempotent(package_layout):
 
 
 def test_branding_patch_pattern_missing_when_metadata_load_absent(tmp_path):
-    """A conversion/base.py without the Metadata.load call returns 'pattern-missing'."""
     llama_cpp = _load_llama_cpp_module()
     base_py = tmp_path / "base.py"
     base_py.write_bytes(b"# completely different file content\n")
@@ -276,7 +256,7 @@ def test_qwen_aliases_detected_when_both_keys_present(package_layout):
 def test_qwen_aliases_not_detected_when_only_one_key_present(tmp_path):
     llama_cpp = _load_llama_cpp_module()
     qwen_py = tmp_path / "qwen.py"
-    qwen_py.write_bytes(b'n = self.hparams["num_experts"]\n')  # only num_experts
+    qwen_py.write_bytes(b'n = self.hparams["num_experts"]\n')
     assert llama_cpp._qwen_already_handles_expert_aliases(str(qwen_py)) is False
 
 
@@ -287,7 +267,6 @@ def test_conversion_sibling_info_changes_when_base_py_changes(package_layout):
     info_before = llama_cpp._conversion_sibling_info(str(package_layout))
     assert info_before is not None
 
-    # Touch base.py with new content (mtime + size both change).
     base_py = package_layout / "conversion" / "base.py"
     base_py.write_bytes(base_py.read_bytes() + b"\n# extra trailing comment\n")
 
@@ -300,7 +279,7 @@ def test_conversion_sibling_info_changes_when_base_py_changes(package_layout):
 
 
 def test_conversion_sibling_info_still_keys_a_monolith_on_its_own_directory(monolith_layout):
-    """A monolith keys the patcher cache on its own directory, sys.path[0] for the converter subprocess, so a module shadowing an import is noticed between exports."""
+    """sys.path[0] is the monolith's directory, so a shadowing module there must change the key."""
     llama_cpp = _load_llama_cpp_module()
     info = llama_cpp._conversion_sibling_info(str(monolith_layout))
     assert info is not None
@@ -317,7 +296,7 @@ def test_conversion_sibling_info_none_when_there_is_nothing_on_disk(tmp_path):
 
 
 def test_conversion_sibling_info_covers_a_module_the_patcher_never_edits(package_layout):
-    """Key must cover every conversion/ module, even unedited ones, or changes skip the rescan."""
+    """The key must cover unedited conversion/ modules too, or their changes skip the rescan."""
     llama_cpp = _load_llama_cpp_module()
     other = package_layout / "conversion" / "zz_helper.py"
     other.write_bytes(b"VALUE = 1\n")
@@ -332,14 +311,11 @@ def test_conversion_sibling_info_covers_a_module_the_patcher_never_edits(package
 
 
 def test_conversion_sibling_info_notices_a_module_appearing(package_layout):
-    """A new module is a change too, and one an mtime on the old files misses."""
     llama_cpp = _load_llama_cpp_module()
     before = llama_cpp._conversion_sibling_info(str(package_layout))
     (package_layout / "conversion" / "zz_new.py").write_bytes(b"VALUE = 1\n")
     assert llama_cpp._conversion_sibling_info(str(package_layout)) != before
 
-
-# --- _get_llama_cpp_dir resolution (addresses PR #667 review) ---------------
 
 
 def test_llama_cpp_dir_defaults_when_no_local_script():
@@ -348,10 +324,6 @@ def test_llama_cpp_dir_defaults_when_no_local_script():
 
 
 def test_llama_cpp_dir_resolves_to_source_dir_when_local_script_set(tmp_path):
-    """UNSLOTH_LLAMA_CPP_SCRIPTS_DIR override: the patcher must operate
-    against the directory containing the selected converter, not the
-    hard-coded default. Mirrors `_resolve_local_convert_script`'s 3-tuple
-    return shape `(abs_path, mtime_ns, size)`."""
     llama_cpp = _load_llama_cpp_module()
     custom = tmp_path / "custom_llama_cpp"
     custom.mkdir()
@@ -362,19 +334,10 @@ def test_llama_cpp_dir_resolves_to_source_dir_when_local_script_set(tmp_path):
 
 
 def test_package_layout_does_not_require_module_import(tmp_path, monkeypatch):
-    """Regression for Codex P1 on 3a9a23c: when UNSLOTH_LLAMA_CPP_SCRIPTS_DIR
-    points at a package-layout checkout, the patcher must NOT call
-    `_load_module_from_path` on the entrypoint. Importing it would resolve
-    `from conversion import ...` against LLAMA_CPP_DEFAULT_DIR (a different
-    dir than the override) and raise ModuleNotFoundError, aborting the
-    patcher before AST arch extraction + branding could run.
-
-    We assert the contract by replacing the monolith-only arch extractor with
-    a sentinel that fails the test if called, then driving the patcher end-
-    to-end with `UNSLOTH_LLAMA_CPP_SCRIPTS_DIR` set."""
+    """The patcher must not import a package-layout entrypoint: `conversion` resolves against the default dir."""
     llama_cpp = _load_llama_cpp_module()
 
-    # A parse_args() stub so the end-to-end pipeline can finish its flag parsing.
+    # A parse_args() stub lets the end-to-end pipeline finish its flag parsing.
     entry_with_args = _PACKAGE_ENTRYPOINT + (
         b"\n"
         b"def parse_args():\n"
@@ -396,14 +359,13 @@ def test_package_layout_does_not_require_module_import(tmp_path, monkeypatch):
 
     monkeypatch.setenv("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR", str(root))
 
-    # A call here means the patcher fell through to the monolith path on package layout, which is the bug this test guards against.
     called = {"hit": False}
     def _trap(*a, **kw):
         called["hit"] = True
         raise AssertionError("monolith-only arch extraction ran on package layout")
     monkeypatch.setattr(llama_cpp, "_extract_archs_from_monolith_source", _trap)
 
-    # @lru_cache(1) keys include local_script_info; a stale entry short-circuits.
+    # A stale @lru_cache entry would short-circuit the patcher.
     llama_cpp._download_convert_hf_to_gguf_cached.cache_clear()
 
     patched_path, text_archs, vision_archs = llama_cpp._download_convert_hf_to_gguf("regression_no_module_import")
@@ -417,7 +379,6 @@ def test_package_layout_does_not_require_module_import(tmp_path, monkeypatch):
 
 
 def test_patcher_anchors_on_custom_dir_when_override_set(tmp_path):
-    """When an override dir is set, sibling info and layout detection must target that custom llama.cpp tree, not the hardcoded default."""
     llama_cpp = _load_llama_cpp_module()
     root = tmp_path / "custom_llama_cpp"
     root.mkdir()
@@ -437,11 +398,9 @@ def test_patcher_anchors_on_custom_dir_when_override_set(tmp_path):
     assert resolved == str(root)
     sib = llama_cpp._conversion_sibling_info(resolved)
     assert sib is not None
-    # Tuple holds every conversion/ module by membership, so any change re-runs the scan; element 0
-    # is the header, the rest one entry per module; pinned because widening the header in place
-    # silently handed this slice a bare flag, not a (path, digest) pair.
+    # sib[0] is the header; the rest are one entry per conversion/ module.
     assert isinstance(sib[0], tuple), sib[0]
-    # Each sibling entry is a (path, size, digest) tuple; the slice is pinned rather than open-ended, so widening it is a deliberate edit.
+    # Entry length is pinned so that widening the tuple is a deliberate edit.
     assert all(isinstance(entry, tuple) and len(entry) == 3 for entry in sib[1:]), sib
     paths = {entry[0] for entry in sib[1:]}
     assert str(conv / "base.py") in paths, paths
@@ -450,14 +409,9 @@ def test_patcher_anchors_on_custom_dir_when_override_set(tmp_path):
     assert layout == "package"
 
 
-# --- Network smoke against current upstream llama.cpp ----------------------
-
 
 @pytest.fixture
 def latest_llama_cpp(tmp_path):
-    """Fetch the current convert_hf_to_gguf.py + conversion/{__init__,base,qwen}.py
-    from raw.githubusercontent.com. Skips the test cleanly when offline or rate-
-    limited (raw.githubusercontent.com is documented at 60 req/hour unauthed)."""
     requests = pytest.importorskip("requests")
     root = tmp_path / "llama.cpp"
     (root / "conversion").mkdir(parents=True)
@@ -492,7 +446,6 @@ def test_latest_upstream_detected_as_package_layout(latest_llama_cpp):
 
 
 def test_latest_upstream_branding_patch_applies(latest_llama_cpp):
-    """Fails fast if upstream conversion/base.py changes Metadata.load indentation or arguments, so the branding regex can be updated."""
     llama_cpp = _load_llama_cpp_module()
     base_py = latest_llama_cpp / "conversion" / "base.py"
     status = llama_cpp._apply_branding_patch_to_base(str(base_py))
@@ -503,7 +456,6 @@ def test_latest_upstream_branding_patch_applies(latest_llama_cpp):
 
 
 def test_latest_upstream_qwen_already_handles_aliases(latest_llama_cpp):
-    """Upstream Qwen module is expected to call find_hparam with both keys."""
     llama_cpp = _load_llama_cpp_module()
     qwen_py = latest_llama_cpp / "conversion" / "qwen.py"
     if not qwen_py.exists():
@@ -512,7 +464,6 @@ def test_latest_upstream_qwen_already_handles_aliases(latest_llama_cpp):
 
 
 def test_latest_upstream_arch_enumeration_non_empty(latest_llama_cpp):
-    """Upstream TEXT_MODEL_MAP in conversion/__init__.py must yield a non-empty arch allowlist; this guards against the 'No supported architectures' warning."""
     llama_cpp = _load_llama_cpp_module()
     init_py = latest_llama_cpp / "conversion" / "__init__.py"
     text_archs = llama_cpp._extract_dict_keys_from_conversion_init(str(init_py), "TEXT_MODEL_MAP")
@@ -520,14 +471,9 @@ def test_latest_upstream_arch_enumeration_non_empty(latest_llama_cpp):
         f"upstream TEXT_MODEL_MAP missing LlamaForCausalLM; "
         f"got {sorted(text_archs)[:10]}..."
     )
-    # Qwen* entries: the user's reported architecture family.
     qwen_keys = {k for k in text_archs if k.startswith("Qwen")}
     assert qwen_keys, f"upstream TEXT_MODEL_MAP has no Qwen* entries: {sorted(text_archs)[:20]}..."
 
-
-# ---------------------------------------------------------------------------
-# num_experts patch: indentation and the write-time syntax gate (unsloth#4557)
-# ---------------------------------------------------------------------------
 
 def _converter_at_indent(indent, quote = b'"', newline = b"\n", pad = b" "):
     outer = pad * (indent - 4) if pad == b" " else pad
@@ -568,7 +514,6 @@ def test_patched_content_parses_gate():
 @pytest.mark.parametrize("indent", [8, 12, 16, 20])
 @pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
 def test_num_experts_patch_preserves_the_line_ending(indent, newline):
-    """Inserted lines must reuse the file's own line ending, not a bare LF, or a CRLF checkout comes out with mixed endings."""
     import ast
 
     module = _load_llama_cpp_module()
@@ -601,7 +546,6 @@ def test_num_experts_patch_on_a_file_with_no_trailing_newline(newline):
     import ast
 
     module = _load_llama_cpp_module()
-    # The target is the last line and the buffer has no trailing newline.
     source = (
         b"class Model:" + newline +
         b"    def set_gguf_parameters(self):" + newline +
@@ -636,10 +580,8 @@ def test_num_experts_patch_is_not_fooled_by_a_similar_line():
         (b"def f():\r\n    return 1\r\n", True),
         # A utf-8 BOM must be accepted; parsing a decoded str would reject it.
         (b"\xef\xbb\xbfx = 1\n", True),
-        # PEP 263 coding cookie, honoured by ast.parse on bytes.
         (b"# -*- coding: utf-8 -*-\nx = 1\n", True),
         (b"# -*- coding: no-such-codec -*-\nx = 1\n", False),
-        # Undecodable bytes and embedded NULs must be rejected, not raised.
         (b"x = '\xff\xfe'\n", False),
         (b"x = 1\x00\n", False),
     ],
@@ -650,7 +592,6 @@ def test_patched_content_parses_gate_cases(content, expected):
 
 
 def test_the_gate_rejects_the_hardcoded_indent_failure_mode():
-    """The old hardcoded replacement at 16-space indent put the statement at 12 spaces, one dedent below the comment, and wrote it without a syntax check."""
     module = _load_llama_cpp_module()
     broken = (
         b"class Model:\n"
@@ -661,16 +602,11 @@ def test_the_gate_rejects_the_hardcoded_indent_failure_mode():
     assert module._patched_content_parses(broken) is False
 
 
-# ---------------------------------------------------------------------------
-# Verification pass: a target line with a trailer, and the staged fallback
-# ---------------------------------------------------------------------------
-
 @pytest.mark.parametrize(
     "trailer",
     [b"  ", b"\t", b"  # noqa", b"  # keep this comment", b" #x"],
 )
 def test_num_experts_patch_keeps_a_trailing_comment_or_spaces(trailer):
-    """Whole-line anchoring must still match a line with a trailing comment or spaces, as the old unanchored regex did, and keep that trailer."""
     import ast
 
     module = _load_llama_cpp_module()
@@ -690,7 +626,6 @@ def test_num_experts_patch_keeps_a_trailing_comment_or_spaces(trailer):
 
 
 def test_num_experts_patch_ignores_a_commented_out_target():
-    """A commented-out target must stay a comment, not become a statement."""
     module = _load_llama_cpp_module()
     source = b'class Model:\n    # n_experts = self.hparams["num_experts"]\n    pass\n'
     patched, applied = module._patch_num_experts(source)
@@ -732,7 +667,6 @@ def test_choose_content_falls_back_to_the_original_when_the_first_patch_broke_it
 
 
 def test_choose_content_does_not_blame_our_patches_when_upstream_needs_a_newer_python():
-    """If the untouched converter does not parse on this interpreter, dropping our patches fixes nothing and would silently disable them, so keep them."""
     module = _load_llama_cpp_module()
     broken_base = b"class C[T]:\n    pass\n" if sys.version_info < (3, 12) else b"def f(:\n"
     stages = _stage_list(("base", broken_base), ("p1", broken_base + b"x = 1\n"))
@@ -823,7 +757,6 @@ def _drive_patcher(llama_cpp, tmp_path, monkeypatch, source, name = "convert_hf_
 @pytest.mark.parametrize("indent", [12, 16])
 @pytest.mark.parametrize("trailer", [b"", b"  # inline"])
 def test_end_to_end_monolith_patch_is_written_and_parses(tmp_path, monkeypatch, indent, trailer):
-    """Runs the whole patcher on a monolith whose target sits at a depth the old hardcoded replacement could not produce; the output must parse and be patched."""
     import ast
 
     llama_cpp = _load_llama_cpp_module()
@@ -838,7 +771,6 @@ def test_end_to_end_monolith_patch_is_written_and_parses(tmp_path, monkeypatch, 
 
 
 def test_end_to_end_keeps_earlier_patches_when_the_last_one_breaks_the_file(tmp_path, monkeypatch):
-    """A broken num_experts patch must not cost the gguf guards and the branding."""
     import ast
 
     llama_cpp = _load_llama_cpp_module()
@@ -864,8 +796,7 @@ def test_end_to_end_writes_the_original_when_every_patch_stage_is_broken(tmp_pat
 
     def _broken_first(content, *args, **kwargs):
         return content + b"\n  not python(\n"
-    # Break the very first patch stage: everything after it inherits the breakage.
-    # A copy: patching `re` itself also breaks pytest's own junit writer.
+    # Patch a copy of `re`: patching `re` itself breaks pytest's junit writer.
     broken_re = types.SimpleNamespace(**{**vars(re), "sub": lambda *a, **k: _broken_first(a[2])})
     monkeypatch.setattr(llama_cpp, "re", broken_re)
 
@@ -876,7 +807,6 @@ def test_end_to_end_writes_the_original_when_every_patch_stage_is_broken(tmp_pat
 
 @pytest.mark.parametrize("prefix", [b"", b"\xef\xbb\xbf"])
 def test_end_to_end_crlf_and_bom_monolith(tmp_path, monkeypatch, prefix):
-    """CRLF throughout, optionally with a utf-8 BOM: the written converter must still parse and must not gain a bare LF."""
     import ast
 
     llama_cpp = _load_llama_cpp_module()
@@ -893,8 +823,6 @@ def test_end_to_end_crlf_and_bom_monolith(tmp_path, monkeypatch, prefix):
 
 @pytest.fixture
 def real_monolith_converter(tmp_path):
-    """The real pre-package convert_hf_to_gguf.py from llama.cpp b4600, a monolith
-    whose two Qwen MoE sites use the patch target's spelling."""
     requests = pytest.importorskip("requests")
     url = "https://raw.githubusercontent.com/ggml-org/llama.cpp/b4600/convert_hf_to_gguf.py"
     try:
@@ -921,7 +849,6 @@ def test_real_monolith_converter_patch_applies_to_every_site(real_monolith_conve
     ast.parse(patched)
     assert patched.count(b"or self.hparams.get('num_local_experts')") == expected
     assert b'n_experts = self.hparams["num_experts"]\n' not in patched
-    # Indentation of every rewritten site is the one the file used (12 spaces).
     for line in patched.split(b"\n"):
         if b"or self.hparams.get('num_local_experts')" in line:
             assert line.startswith(b" " * 12) and not line.startswith(b" " * 13), line
@@ -947,7 +874,6 @@ def test_real_monolith_converter_patch_survives_a_crlf_checkout(real_monolith_co
         (b"a = 1\r\nb = 2\r\n", b"\r\n"),
         (b"", b"\n"),
         (b"a = 1", b"\n"),
-        # Mixed, majority wins.
         (b"a\r\nb\r\nc\n", b"\r\n"),
         (b"a\nb\nc\r\n", b"\n"),
     ],
@@ -958,7 +884,6 @@ def test_dominant_newline(content, expected):
 
 
 def test_branding_patch_on_a_crlf_base_py_stays_crlf(tmp_path):
-    """The branding lines inserted into a CRLF base.py must use CRLF, not a bare LF."""
     module = _load_llama_cpp_module()
     base_py = tmp_path / "base.py"
     base_py.write_bytes(_PACKAGE_BASE_PY.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
@@ -971,7 +896,6 @@ def test_branding_patch_on_a_crlf_base_py_stays_crlf(tmp_path):
 
 
 def test_gguf_attribute_patch_keeps_the_blank_lines_after_the_import(tmp_path, monkeypatch):
-    """The gguf attribute guards go straight after the import gguf line; the lines that followed it keep their place."""
     module = _load_llama_cpp_module()
     source = _MONOLITH_HEAD.replace(b"import gguf\n", b"import gguf\n\n\n") + b"\n"
     written, _ = _drive_patcher(module, tmp_path, monkeypatch, source)
@@ -981,7 +905,7 @@ def test_gguf_attribute_patch_keeps_the_blank_lines_after_the_import(tmp_path, m
 
 @pytest.mark.parametrize("indent", [12, 16])
 def test_patching_an_already_patched_monolith_converges(tmp_path, monkeypatch, indent):
-    """Re-patching patched output must be a no-op: the branding patch has no marker in the file it edits, so it matched Metadata.load again and appended copies."""
+    """The branding patch leaves no marker in its file, so re-patching once appended copies."""
     import ast
 
     llama_cpp = _load_llama_cpp_module()
@@ -997,14 +921,13 @@ def test_patching_an_already_patched_monolith_converges(tmp_path, monkeypatch, i
     assert once.count(b"self.metadata.quantized_by = 'Unsloth'") == 1
     assert twice.count(b"self.metadata.quantized_by = 'Unsloth'") == 1
     assert twice.count(b"num_local_experts") == once.count(b"num_local_experts")
-    # Same for the gguf guards: the arch scan finds the `gguf.X` names inside them.
+    # The arch scan finds the `gguf.X` names inside the guards too.
     guards = once.count(b"except AttributeError: gguf.")
     assert guards > 0, "fixture did not exercise the gguf attribute guard patch"
     assert twice.count(b"except AttributeError: gguf.") == guards
 
 
 def test_a_pristine_converter_is_still_branded(tmp_path, monkeypatch):
-    """The idempotency guard keys on a line upstream never ships, so a fresh checkout is still branded exactly as before."""
     llama_cpp = _load_llama_cpp_module()
     source = _monolith_with_num_experts(12)
     assert b"quantized_by" not in source
@@ -1017,8 +940,7 @@ def test_a_pristine_converter_is_still_branded(tmp_path, monkeypatch):
 def test_a_new_gguf_reference_is_guarded_on_a_converter_already_patched_once(
     tmp_path, monkeypatch
 ):
-    """Guards must be per attribute: a single-substring guard left a new gguf enum unguarded on a converter already
-    patched once, the AttributeError this patch prevents."""
+    """Guards must be per attribute, or new gguf enums stay unguarded on patched converters."""
     import ast
 
     llama_cpp = _load_llama_cpp_module()
@@ -1044,7 +966,6 @@ def test_a_new_gguf_reference_is_guarded_on_a_converter_already_patched_once(
     assert twice.count(b"except AttributeError: gguf.MODEL_ARCH.LLAMA = None") == 1
     assert twice.count(b"except AttributeError: gguf.LATER_ENUM = None") == 1
 
-    # A third pass changes nothing: the convergence the substring check bought survives.
     third = tmp_path / "third"
     third.mkdir()
     thrice, _ = _drive_patcher(llama_cpp, third, monkeypatch, twice)
@@ -1052,7 +973,6 @@ def test_a_new_gguf_reference_is_guarded_on_a_converter_already_patched_once(
 
 
 def test_a_converter_with_nothing_new_is_still_byte_identical(tmp_path, monkeypatch):
-    """Per-attribute detection is only safe if re-patching a fully covered file writes identical bytes; otherwise every conversion grows the converter."""
     llama_cpp = _load_llama_cpp_module()
     first, second = tmp_path / "first", tmp_path / "second"
     first.mkdir(); second.mkdir()
@@ -1062,7 +982,6 @@ def test_a_converter_with_nothing_new_is_still_byte_identical(tmp_path, monkeypa
 
 
 def test_an_unterminated_final_target_keeps_the_files_line_ending():
-    """An unterminated last-line target inherits the file's dominant ending; a bare LF fallback would leave a CRLF checkout with mixed endings that still parses."""
     llama_cpp = _load_llama_cpp_module()
     crlf = (
         b"class M:\r\n"
@@ -1074,7 +993,6 @@ def test_an_unterminated_final_target_keeps_the_files_line_ending():
     assert b"num_local_experts" in patched
     assert patched.replace(b"\r\n", b"") .count(b"\n") == 0, patched
 
-    # And an LF file is untouched by the change: its dominant ending is LF.
     lf = crlf.replace(b"\r\n", b"\n")
     patched_lf, applied_lf = llama_cpp._patch_num_experts(lf)
     assert applied_lf is True
@@ -1082,7 +1000,6 @@ def test_an_unterminated_final_target_keeps_the_files_line_ending():
 
 
 def test_a_terminated_target_still_reuses_its_own_ending():
-    """Fallback only applies with nothing to reuse: a terminated target keeps its own line ending even when the file's dominant ending differs."""
     llama_cpp = _load_llama_cpp_module()
     mostly_lf = (
         b"class M:\n"

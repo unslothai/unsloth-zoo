@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Expert parallel vLLM splits the routed experts over the ranks: the KV estimate must charge 1 / ep of them,
-not all 128 of Qwen3-30B-A3B's (61 GB on a 48 GB budget left KV = 0)."""
+"""Under expert parallel, the KV estimate must charge 1 / ep of the routed experts."""
 
 import sys
 import os
@@ -81,7 +67,7 @@ def test_formula_path_splits_routed_experts(monkeypatch):
 
 
 def test_uneven_split_charges_the_largest_rank(monkeypatch):
-    # vLLM's linear placement gives rank 0 ceil(128 / 3) = 43 experts, not 128 / 3.
+    # vLLM's linear placement gives rank 0 ceil(128 / 3) = 43 experts.
     assert vllm_utils._routed_expert_share(_qwen3_30b_a3b(), 3) == 43 / 128
     kwargs = dict(account_for_gradients = False, enable_lora = False, cuda_graph_overhead = False,
                   gpu_memory_utilization = 1.0)

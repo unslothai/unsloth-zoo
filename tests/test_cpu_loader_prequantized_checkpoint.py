@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""FP8 and compressed-tensors checkpoints keep their own config, not a BitsAndBytesConfig; the
-decision reads the config the load uses: config=, subfolder, composite LM."""
 
 import json
 import os
@@ -27,7 +11,6 @@ import types
 FP8 = {"quant_method": "fp8", "weight_block_size": [32, 32], "scale_fmt": "ue8m0", "expert_dtype": "fp4"}
 NVFP4 = {"quant_method": "compressed-tensors", "format": "nvfp4-pack-quantized"}
 
-# A tiny, local Qwen3 config: no hub access needed.
 _CONFIG = {
     "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "vocab_size": 128, "hidden_size": 16,
     "intermediate_size": 32, "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
@@ -57,7 +40,7 @@ def _load_kwargs(monkeypatch, path, bnb_cpu = True, **load):
     printed = []
 
     def capture(name, *args, **kwargs):
-        # Keyword names and the quantization config type only: the loader also forwards the hub token.
+        # Record only names and the config type: the loader also forwards the hub token.
         seen.update({k: type(v).__name__ for k, v in kwargs.items()})
         raise _Captured
 
@@ -179,7 +162,7 @@ def test_a_model_without_fp8_dequantize_never_imports_the_gpu_model_stack(monkey
 
 @pytest.mark.parametrize("quant", [None, FP8], ids = ["dense", "deepseek-fp8"])
 def test_a_model_without_compressed_tensors_never_imports_the_gpu_patches(monkeypatch, quant):
-    """saving_utils imports unsloth_zoo.temporary_patches, the GPU patch modules."""
+    """saving_utils imports the GPU patch modules."""
     import sys
 
     from unsloth_zoo.cpu import loader
@@ -191,7 +174,7 @@ def test_a_model_without_compressed_tensors_never_imports_the_gpu_patches(monkey
 
 
 def test_a_plain_lm_head_never_imports_the_gpu_patches(monkeypatch):
-    """Every CPU generate asks whether the head is packed; fused_losses imports unsloth_zoo.temporary_patches."""
+    """fused_losses imports the GPU patch modules, and every CPU generate asks about the head."""
     import builtins
 
     from unsloth_zoo.cpu import ops
@@ -209,7 +192,6 @@ def test_a_plain_lm_head_never_imports_the_gpu_patches(monkeypatch):
 
 
 def test_a_plain_checkpoint_loads_16bit_when_the_weights_fit_in_ram(tmp_path, monkeypatch):
-    """4-bit only costs CPU time when the 16-bit weights fit: load those (UNSLOTH_CPU_LOAD_IN_4BIT=1 keeps 4-bit)."""
     from unsloth_zoo.cpu import loader
     path = _write(tmp_path)
     monkeypatch.setattr(loader, "available_ram", lambda: 1 << 40)
@@ -468,8 +450,6 @@ def _captured_quantization(monkeypatch, path, **load):
 @pytest.mark.parametrize("load_in_4bit", [True, False])
 @pytest.mark.parametrize("as_dict", [False, True])
 def test_a_caller_fp4_config_reaches_the_weights(tmp_path, monkeypatch, load_in_4bit, as_dict):
-    """A caller's BitsAndBytesConfig(bnb_4bit_quant_type = "fp4") was dropped: NF4 loaded with load_in_4bit = True,
-    16-bit weights (no message) with load_in_4bit = False."""
     import transformers
 
     config = transformers.BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "fp4",
@@ -508,7 +488,6 @@ def test_full_finetuning_never_quantizes_a_caller_config(tmp_path, monkeypatch):
 
 
 def test_the_load_mode_that_ran_is_recorded_on_the_model(tmp_path, monkeypatch):
-    """load_in_4bit = True can end up 16-bit on CPU; the model says which mode ran and why."""
     import torch
     import transformers
     from unsloth_zoo.cpu import loader

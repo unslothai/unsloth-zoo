@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU 4-bit loads keep the modules below a skipped name in 16-bit, as GPU loads do: transformers 5 matches a skip name
-only at the start or end of the path, so `router` missed Gemma 4's `layers.0.router.proj`."""
+"""transformers 5 matches skip names only at path start or end, so `router` missed Gemma 4's router.proj."""
 
 import importlib.util
 
@@ -61,7 +47,7 @@ def _jetmoe():
 
 @pytest.fixture
 def plain_transformers(monkeypatch):
-    """The matching of transformers itself, as in a process that never imports the GPU patches."""
+    """Plain transformers matching, as in a process that never imports the GPU patches."""
     utils = pytest.importorskip("transformers.quantizers.quantizers_utils")
     if not hasattr(utils, "should_convert_module"):
         return  # transformers 4.x

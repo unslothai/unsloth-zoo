@@ -1,15 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
-# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
 # SPDX-License-Identifier: AGPL-3.0-or-later
-
-# With no gpu given the visual-server env builder keeps one card: the first entry of an
-# inherited CUDA_VISIBLE_DEVICES (it used to force "0", a GPU the mask may hide), GPU 0
-# when none is inherited; a given gpu replaces the mask verbatim.
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
 from __future__ import annotations
 
@@ -32,7 +22,6 @@ def _env(base_env, **kw):
     ("MIG-GPU-8a1b2c3d/1/0", "MIG-GPU-8a1b2c3d/1/0"),
 ])
 def test_inherited_mask_keeps_one_visible_gpu_by_default(mask, expected):
-    # Identical GPUs under "0,1" still run on GPU 0 alone, as before; a hidden GPU 0 is never used.
     assert _env({"PATH": "/usr/bin", "CUDA_VISIBLE_DEVICES": mask})["CUDA_VISIBLE_DEVICES"] == expected
 
 
@@ -42,7 +31,7 @@ def test_unset_mask_keeps_gpu_0_by_default():
 
 @pytest.mark.parametrize("gpu", ["0", "3", "", "2,1", "GPU-8a1b2c3d", 1])
 def test_explicit_gpu_replaces_inherited_mask(gpu):
-    # Studio always passes an explicit token ("" = CPU-masked); that must still win.
+    # An explicit "" means CPU-masked and must still win.
     env = _env({"PATH": "/usr/bin", "CUDA_VISIBLE_DEVICES": "5"}, gpu = gpu)
     assert env["CUDA_VISIBLE_DEVICES"] == str(gpu)
 

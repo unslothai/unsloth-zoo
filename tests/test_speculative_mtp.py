@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import json
 import math
@@ -56,7 +43,7 @@ def _random_state_dict(config, seed = 0):
     head = build_mtp_head(config)
     sd = {}
     for name, tensor in head.state_dict().items():
-        # Norm weights are (1 + w); keep them away from zero so a dropped norm shows.
+        # Norm weights are (1 + w); keep w small so a dropped norm shows.
         scale = 0.3 if "norm" in name else 1.0 / math.sqrt(tensor.shape[-1])
         sd[name] = torch.randn(tensor.shape, generator = gen) * scale
     return sd
@@ -89,7 +76,7 @@ def _rms(x, w, eps = 1e-6):
 
 
 def _reference_catch_up(sd, config, h_prev, emb, positions):
-    """llama.cpp graph_mtp written out with plain ops over a causal sequence (one batch row)."""
+    """llama.cpp graph_mtp written with plain ops, for one causal batch row."""
     S = emb.shape[0]
     D = config.head_dim
     Hq, Hkv = config.num_attention_heads, config.num_key_value_heads
@@ -133,8 +120,7 @@ def _swiglu(x, sd, p):
 
 
 def _reference_moe(sd, config, x):
-    """Token-by-token reference of the llama.cpp qwen35moe graph_mtp FFN: softmax router, top-k with renormalised
-    weights, SiLU experts (gate_up_proj = [gate; up] on dim -2), plus sigmoid-gated shared expert."""
+    """llama.cpp qwen35moe FFN reference; gate_up_proj is [gate; up] on dim -2."""
     p = "layers.0.mlp."
     n_ff = config.moe_intermediate_size
     out = torch.zeros_like(x)
@@ -219,7 +205,7 @@ def test_moe_names_and_shapes_match_the_checkpoint_layout(moe_setup):
         assert "layers.0." + extra in names
     sd = moe_setup.head.state_dict()
     c = moe_setup.config
-    # Same orientation as the shipped Qwen3.6-35B-A3B checkpoint: [E, 2I, H] and [E, H, I].
+    # Shapes are oriented as in Qwen3.6-35B-A3B: [E, 2I, H] and [E, H, I].
     assert tuple(sd["layers.0.mlp.experts.gate_up_proj"].shape) == (c.num_experts, 2 * c.moe_intermediate_size, HIDDEN)
     assert tuple(sd["layers.0.mlp.experts.down_proj"].shape) == (c.num_experts, HIDDEN, c.moe_intermediate_size)
     assert set(load_mtp_state_dict(moe_setup.ckpt)[0]) == names
@@ -354,8 +340,6 @@ def test_gradients_reach_head_only(setup):
 
 @pytest.mark.parametrize("pread", ["1", "0"])
 def test_load_reads_with_pread_where_wanted(setup, monkeypatch, pread):
-    """UNSLOTH_SAFETENSORS_PREAD=1 (a unified-memory GPU's default) reads the head with pread, 0 keeps mmap;
-    the tensors are bit-identical either way."""
     import safetensors
     from unsloth_zoo import safetensors_pread as sp
 

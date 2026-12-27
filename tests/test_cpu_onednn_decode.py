@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import pytest
 import torch
@@ -106,6 +93,7 @@ def test_calls_that_keep_the_stock_path(dtype, monkeypatch, case):
 def test_part_of_the_weights_when_ram_is_short(dtype, monkeypatch):
     model = _model(dtype)
     first = model.model.layers[0].self_attn.q_proj.weight.numel() * dtype.itemsize
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     monkeypatch.setattr(runtime, "available_ram", lambda: int(first / onednn_decode._RAM_SHARE))
     with onednn_decode.onednn_decode(model, 4) as ctx:
         assert ctx.active == 1
@@ -116,6 +104,7 @@ def test_the_ram_share_covers_packs_kept_from_earlier_rollouts(dtype, monkeypatc
     total = sum(m.weight.numel() for m, _, _ in onednn_decode._candidates(model)) * dtype.itemsize
     def held():
         return sum(m.weight.numel() for m in _packs(model)) * dtype.itemsize
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     monkeypatch.setattr(runtime, "available_ram", lambda: 2 * total - held())
     for _ in range(4):
         _generate(model)
@@ -155,6 +144,7 @@ def test_packs_of_some_layers_do_not_replace_the_fp32_copy(monkeypatch, fits):
     model._unsloth_frozen_bf16_storage = True
     total = 4 * sum(m.weight.numel() for m, _, _ in onednn_decode._candidates(model))
     monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: False)
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     monkeypatch.setattr(runtime, "available_ram", lambda: total * (8 if fits else 2))
     monkeypatch.setattr(loader, "_frozen_bf16_mode", lambda model: "training")
     monkeypatch.setattr(loader, "_fp32_rollout_fits", lambda *a: True)
@@ -192,3 +182,14 @@ def test_models_with_packed_layers_take_no_ram(dtype, kind):
         layer.__class__ = type("Linear4bit", (torch.nn.Linear,), {})
     _generate(model)
     assert onednn_decode.ENGAGED[0] == 0 and not _packs(model)
+
+
+def test_packs_for_another_number_of_rows_take_the_room_of_the_old_ones(dtype, monkeypatch):
+    model, kept = _model(dtype), runtime._KeptBesideSteps()
+    monkeypatch.setattr(runtime, "kept_beside_steps", kept)
+    kept.reset(training = True)
+    size = dtype.itemsize * sum(m.weight.numel() for m, _, _ in onednn_decode._candidates(model))
+    kept.note(runtime._step_leaves() + size)
+    for rows in (2, 4, 2, 4):
+        with onednn_decode.onednn_decode(model, rows):
+            assert len(_packs(model)) == 15 and kept.low == runtime._step_leaves() and not kept.as_before

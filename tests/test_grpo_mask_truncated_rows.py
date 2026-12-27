@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""mask_truncated_completions must survive the text path's mask rebuild in grpo_accumulated_loss."""
 import inspect
 import types
 
@@ -26,13 +12,13 @@ import unsloth_zoo.rl_replacements as _rl
 
 @pytest.fixture(autouse = True)
 def _score_every_row(monkeypatch):
-    # These batches carry zero advantages: they test the rows the forward sees, not the zero-advantage skip.
+    # Advantages are zero here, so disable the skip to see the forward's rows.
     monkeypatch.setenv("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", "0")
 
 
 @pytest.fixture(autouse = True)
 def _log_prob_route(monkeypatch):
-    # These stub UnslothEfficientGRPO, the log-prob route; test_grpo_fused_route.py covers the forward-gradient one.
+    # These stub the log-prob route, so GRPO_FWD_GRAD is off.
     import unsloth_zoo.fused_losses.fused_grpo as _fused_grpo
     monkeypatch.setattr(_fused_grpo, "GRPO_FWD_GRAD", False)
 
@@ -57,13 +43,12 @@ class _Model(torch.nn.Module):
         return types.SimpleNamespace(logits = hidden)
 
 
-# Prompt of 2 tokens, completion of 3, pad id 0. Row 1 is a truncated completion TRL zeroed.
+# Row 1 is a truncated completion TRL zeroed; pad id is 0.
 INPUT_IDS = torch.tensor([[1, 2, 3, 4, 5], [1, 2, 6, 7, 3], [0, 2, 5, 5, 0]])
 TRL_MASK = torch.tensor([[1, 1, 1], [0, 0, 0], [1, 1, 0]])
 
 
 def _forward_arguments(args):
-    """Stale apply() args fail on the real forward; trailing params (unsloth-zoo 1399) pass."""
     return inspect.signature(_REAL_FORWARD).bind(None, *args).arguments
 
 
@@ -71,7 +56,6 @@ _REAL_FORWARD = _rl.UnslothEfficientGRPO.forward
 
 
 def _loss_mask(monkeypatch, completion_mask, **trainer_attrs):
-    """The completion_mask grpo_accumulated_loss passes to the loss."""
     monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "0")
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
     monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "0")
@@ -111,7 +95,6 @@ def test_a_truncated_row_stays_out_of_the_loss(monkeypatch):
     rebuilt = _loss_mask(monkeypatch, TRL_MASK, mask_truncated_completions = False)
     assert rebuilt[1].sum() > 0, "control: the rebuild alone must bring the row back"
     assert kept[1].sum() == 0
-    # Only the dropped row moves; the kept rows keep the rebuilt, left-pad aligned mask.
     torch.testing.assert_close(kept[[0, 2]], rebuilt[[0, 2]])
 
 
@@ -132,7 +115,6 @@ def test_without_the_option_the_rebuilt_mask_is_untouched(monkeypatch, trainer_a
 
 
 def test_the_kl_metric_leaves_dropped_rows_out():
-    """A dropped row must not drag the logged KL toward 0, and an all-dropped batch logs 0."""
     torch.manual_seed(0)
     B, T = 4, 5
     new = torch.randn(B, T, dtype = torch.float64)
@@ -157,7 +139,6 @@ def test_the_kl_metric_leaves_dropped_rows_out():
 
 @pytest.mark.parametrize("training, expected", [(True, 4), (False, None)])
 def test_steps_per_generation_reaches_the_loss_only_in_training(monkeypatch, training, expected):
-    """An eval batch is not split across steps, so its count must not be rescaled."""
     monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "0")
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
     seen = {}

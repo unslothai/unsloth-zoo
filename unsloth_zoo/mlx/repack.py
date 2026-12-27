@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """In-place weight repacking for Apple Silicon NAX affine projections."""
 
@@ -424,8 +411,7 @@ def _spread_code(bits):
 """
 
 
-# Every simdgroup of the threadgroup refines a share of each flagged output: one simdgroup refining them alone
-# held the threadgroup for most of the guard's cost on deep weights.
+# Every simdgroup refines a share of each flagged output, since one alone would hold the threadgroup.
 _INLINE_GUARD = """
     // The flagged outputs, their shares and their count, in the partial sums' storage once those are read.
     threadgroup uint* guard_items = storage;
@@ -480,8 +466,7 @@ _INLINE_GUARD = """
 """
 _GUARD_WORDS = "EL * 32 + 64 * NSG + 1"
 
-# One simdgroup's float-float share of a record column's dot product with `input`: units of 32 inputs (whole words
-# of codes) from unit t on, every `stride` units.
+# One simdgroup's share of a column's dot product: every `stride`-th unit of 32 inputs from t.
 _REFINE_PART = """
 inline float2 refine_part(const device T* input, const device uint* w, uint n, uint t, uint stride, uint G) {
     constexpr uint UNITS = GS / 32;
@@ -549,8 +534,7 @@ def _inline_refinement():
     )
 
 
-# Lanes load their runs of four codes into matmul2d's right operand themselves, without a staged tile: element
-# NC / 2 * s + 4 * j + i is column r0 + 8 * j, input 16 * s + c0 + i.
+# Right operand element NC / 2 * s + 4 * j + i is column r0 + 8 * j, input 16 * s + c0 + i.
 LANE_CODES = """
         _Pragma("unroll") for (int j = 0; j < NC / 8; ++j) {
             const device uint* codes = record_codes(w, n0 + r0 + 8 * j, g, G);
@@ -1502,9 +1486,7 @@ def _float_qmm(probe):
 
 @_float_qmm
 def _stock_split_budget():
-    """The threadgroups stock's NAX split-K route grants a K = 2048 product, read off stock itself: twice the most
-    64-column tiles of a 64-row product it still splits (it is unsplit where it matches the staged tile). Probed
-    once on first use; None where it cannot run, which keeps every split-K shape off the packed reader."""
+    """Probed threadgroup budget of stock's NAX split-K route; None keeps split-K shapes off the packed reader."""
     if _SPLIT_BUDGET:
         return _SPLIT_BUDGET[0]
     from .attention import _stock_runs_nax
@@ -1857,9 +1839,7 @@ def _wide_product(x, tile, bits = 4, group_size = 64):
 
 @_float_qmm
 def _stock_vector_limits():
-    """Stock's qmv batch limit for products whose wider side is at most 2048, at most 4096, or more, read off stock
-    itself: the first row count at which it no longer matches the qmv_wide copy. K is an odd number of groups of 64, so
-    stock takes neither qmv_nax nor its NAX split. Probed once on first use; None where it cannot run or found no limit."""
+    """K is an odd number of groups of 64, so stock takes neither qmv_nax nor its NAX split."""
     if _VECTOR_LIMITS:
         return _VECTOR_LIMITS[0]
     from .attention import _stock_runs_nax
@@ -2921,8 +2901,7 @@ _REPACKED_QMM_VERIFIED = {}
 
 
 def repacked_qmm_ready(module, x, stock = None):
-    """Whether MLX's quantized matmul of a multi-row call of this packed projection runs the 64-row tile the staged
-    kernel reproduces, so the call can read the tile. Compared bit for bit on first use per shape and dtype."""
+    """Whether the call can read the packed tile, compared bit for bit with MLX on first use per key."""
     N, K = module.logical_shape
     if (x.ndim < 2 or x.shape[-1] != K or not K or x.dtype != module.dtype
             or x.dtype not in (mx.bfloat16, mx.float16)):
@@ -4128,12 +4107,9 @@ _SMALL_ROWS = ("small_rows",)
 _ROW_QMV = ("row_qmv",)
 # Measured record mean ratios to stock reach 1.0043, against a 1.0069–1.0113 null p99.
 _VERIFY_MEAN_FACTOR = 1.005
-# Exact rows by stock's multi-row QMV, reading the record layout, in one launch of the named kind; records share a
-# launch only when they pick the same kind, and prepared inputs are built once for all of them.
 _EXACT_KINDS = {("row_qmv_prepared",): "prepared", ("row_qmv_inline",): "inline"}
 VERIFY_BANDS = (2, 4, 8, 16, matmul.LANE_QMM_MAX_ROWS)
-# A record reader's cost grows with the code width and stock's barely does, so 3-bit record launches pay on NAX GPUs (g64)
-# from this many weight elements, and wider codes from proportionally more.
+# 3-bit g64 record launches pay on NAX GPUs from this many elements, wider codes from proportionally more.
 _REPACK_MIN_ELEMENTS = 1 << 23
 # Stock reads 4- and 8-bit codes as whole aligned words; their tiles pay only on launches this wide and this deep.
 _ALIGNED_BITS = (4, 8)
@@ -4336,8 +4312,6 @@ def record_exact_rows_route(n, k, bits, route, rows, group_size=64):
 
 
 def record_exact_rows(x, records, bits, route, *, group_size=64):
-    """Each record's rows of x, bit for bit as stock's multi-row QMV, in one launch of the route's kind each;
-    the records share its launch inputs."""
     args = matmul.qmv_rows_args(x, bits, _EXACT_KINDS[route])
     return [matmul.qmv_rows(x, w, None, None, group_size, bits, *args, record=False) for w in records]
 
@@ -4491,8 +4465,7 @@ def _decode_profile(value):
     return RepackProfile(*map(freeze, value))
 
 
-# One-row readers from the fastest measured to the slowest: stock's multi-row QMV on the record layout, then the
-# record QMV by simdgroups per output strip, then the small-row reader, then prepared lane sums.
+# Ordered from the fastest measured reader to the slowest.
 _ONE_ROW_ORDER = (("row_qmv_inline",), 2, 4, 1, 8, _SMALL_ROWS, ("row_qmv_prepared",))
 
 

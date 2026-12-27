@@ -1,4 +1,4 @@
-"""Tests patch_deepseek_v2_moe_alias: alias only if just new name exists (transformers 5.x)."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import types
 
 import pytest
 
-# Side-effect import populates TEMPORARY_PATCHES and exposes the function.
+# This import also populates TEMPORARY_PATCHES.
 from unsloth_zoo.temporary_patches.misc import patch_deepseek_v2_moe_alias
 
 _PARENT = "transformers.models.deepseek_v2"
@@ -15,9 +15,8 @@ _LEAF = "transformers.models.deepseek_v2.modeling_deepseek_v2"
 
 
 def _inject(monkeypatch, **attrs):
-    """Inject a fake leaf module with a package parent, so the dotted import resolves purely from sys.modules, carrying the given attributes."""
     parent = types.ModuleType(_PARENT)
-    parent.__path__ = []  # mark as package
+    parent.__path__ = []
     leaf = types.ModuleType(_LEAF)
     for k, v in attrs.items():
         setattr(leaf, k, v)
@@ -33,9 +32,9 @@ def _set_tf_version(monkeypatch, version):
 
 
 def test_aliases_new_name_to_old(monkeypatch):
-    _set_tf_version(monkeypatch, "5.0.0")  # rename only exists on 5.x
+    _set_tf_version(monkeypatch, "5.0.0")
 
-    class DeepseekV2Moe:  # transformers 5 only exposes the new name
+    class DeepseekV2Moe:
         pass
 
     leaf = _inject(monkeypatch, DeepseekV2Moe=DeepseekV2Moe)
@@ -48,9 +47,9 @@ def test_aliases_new_name_to_old(monkeypatch):
 
 def test_skips_eager_import_on_transformers_4(monkeypatch):
     _set_tf_version(monkeypatch, "4.57.6")
-    monkeypatch.setitem(sys.modules, _LEAF, None)  # import would raise if reached
+    monkeypatch.setitem(sys.modules, _LEAF, None)
 
-    patch_deepseek_v2_moe_alias()  # must not raise
+    patch_deepseek_v2_moe_alias()
 
 
 def test_noop_when_old_name_already_present(monkeypatch):
@@ -69,20 +68,20 @@ def test_noop_when_old_name_already_present(monkeypatch):
 
 def test_noop_when_neither_name_present(monkeypatch):
     _set_tf_version(monkeypatch, "5.0.0")
-    leaf = _inject(monkeypatch)  # empty module
+    leaf = _inject(monkeypatch)
 
-    patch_deepseek_v2_moe_alias()  # must not raise
+    patch_deepseek_v2_moe_alias()
 
     assert not hasattr(leaf, "DeepseekV2MoE")
     assert not hasattr(leaf, "DeepseekV2Moe")
 
 
 def test_noop_when_module_import_fails(monkeypatch):
-    # None in sys.modules makes import_module raise ImportError, which the try/except must swallow.
+    # None in sys.modules makes import_module raise ImportError.
     _set_tf_version(monkeypatch, "5.0.0")
     monkeypatch.setitem(sys.modules, _LEAF, None)
 
-    patch_deepseek_v2_moe_alias()  # must not raise
+    patch_deepseek_v2_moe_alias()
 
 
 def test_registered_in_temporary_patches():

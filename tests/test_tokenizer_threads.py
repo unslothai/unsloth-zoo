@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Tokenizing without worker processes (Windows, macOS, offload_layers, little RAM) uses the tokenizer's threads."""
-
 import faulthandler
 import multiprocessing
 import os
@@ -55,7 +53,7 @@ def tokenizer(monkeypatch):
     tok = _tokenizer()
     tok.__class__ = _Seen
     _Seen.log = []
-    # As unsloth_zoo leaves it where the user set nothing, whatever launched pytest had.
+    # As unsloth_zoo leaves it when the user set nothing.
     if WINDOWS:
         monkeypatch.delenv(ENV, raising = False)
     else:
@@ -90,7 +88,7 @@ def test_a_map_without_workers_uses_the_tokenizer_threads(tokenizer, kind, monke
     before = os.environ.get(ENV)
     ids = _prepare(tokenizer, kind)
     assert len(ids) == 64 and _Seen.log
-    # The last call is the map's; the ones before it only look at single rows.
+    # The last call is the map's; earlier ones only look at single rows.
     assert _Seen.log[-1] is None, _Seen.log
     assert os.environ.get(ENV) == before
     monkeypatch.setenv(ENV, "false")  # set after the import
@@ -114,7 +112,7 @@ def test_threads_are_off_again_after_an_error_and_with_workers(tokenizer, monkey
 
 
 def test_an_earlier_map_with_workers_does_not_leave_the_threads_off(tokenizer, monkeypatch):
-    # datasets restores os.environ by replacing the object, so the value it set stays in the process environment.
+    # datasets restores os.environ by replacing the object, so the process env keeps its value.
     import ctypes
 
     if WINDOWS:
@@ -160,7 +158,6 @@ def _in_fork(work, tokenizer):
 @pytest.mark.parametrize("during", [False, True])
 @pytest.mark.parametrize("work, rows", [(_encode, 256), (_prepare_text, 64)])
 def test_a_forked_process_never_waits_for_the_parents_threads(tokenizer, work, rows, during):
-    # DataLoader workers, a launcher that prepares the dataset again, or another thread forking during the map.
     if during:
         with dataset_utils._tokenizer_threads(None):
             _encode(tokenizer)
@@ -184,7 +181,6 @@ def _reward(tokenizer, text):
 
 
 def _run_workers():
-    """Run as a script: every kind of worker process tokenizes after a map that used the tokenizer's threads."""
     from torch.utils.data import DataLoader
     from unsloth_zoo.rl_environments import execute_with_time_limit
 
