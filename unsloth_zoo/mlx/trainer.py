@@ -1663,7 +1663,7 @@ class MLXTrainingConfig:
     padding_free: bool | None = None
     # Appended LAST (positional binding).
     fp16_loss_scaling: bool | None = None
-    # GKD over each position's teacher top-K ids, both distributions renormalized over them; None is the full JSD.
+    # Renormalize both distributions over each position's teacher top-K ids; None is the full JSD.
     gkd_candidate_k: int | None = None
 
     def __init__(self, *args, **kwargs):

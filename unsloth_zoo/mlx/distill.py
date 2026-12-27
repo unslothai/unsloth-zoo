@@ -77,7 +77,6 @@ def _jsd_chunk_kernel(beta, temperature, candidate_k = None):
     def chunk_value_and_grad(student_logits, teacher_logits, weights):
         full = student_logits
         if candidate_k:
-            # Both distributions renormalized over the teacher's top-K ids, from the gathered logits themselves.
             ids = mx.argpartition(-teacher_logits, kth = candidate_k - 1, axis = -1)[..., :candidate_k]
             student_logits = mx.take_along_axis(student_logits, ids, axis = -1)
             teacher_logits = mx.take_along_axis(teacher_logits, ids, axis = -1)
@@ -303,7 +302,6 @@ def generalized_jsd_loss(
     chunk_size = DEFAULT_CHUNK_SIZE,
     candidate_k = None,
 ):
-    """Mean generalized JSD per unmasked position, optionally renormalized over the teacher's top K."""
     if labels is None:
         mask = mx.ones(student_logits.shape[:2])
     else:
@@ -331,7 +329,7 @@ SKIP_TOKENIZER_CHECK = "UNSLOTH_DISTILLATION_SKIP_TOKENIZER_CHECK"
 
 def assert_tokenizers_compatible(student_tokenizer, teacher_tokenizer,
                                  student_vocab_size = None, teacher_vocab_size = None):
-    """Raise unless logit widths and token ids match, as CUDA Unsloth checks; other differences warn. The skip env keeps widths."""
+    """As CUDA Unsloth: raise on mismatched logit widths or vocabulary ids, and on mismatched encodings when there is no vocabulary to compare; other differences warn."""
     import warnings
 
     if (student_vocab_size is not None and teacher_vocab_size is not None
@@ -384,7 +382,7 @@ def _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer):
     try:
         student_vocab = student_tokenizer.get_vocab()
         teacher_vocab = teacher_tokenizer.get_vocab()
-    except Exception:  # noqa: BLE001 - a tokenizer without a vocabulary: only its encodings can be compared
+    except Exception:  # noqa: BLE001
         return None
     pad = getattr(student_tokenizer, "pad_token", None)
     ignore = {pad} if isinstance(pad, str) and pad not in teacher_vocab else set()
@@ -401,7 +399,7 @@ def _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer):
             "this check."
         )
     added = [getattr(tokenizer, "added_tokens_decoder", None) for tokenizer in (student_tokenizer, teacher_tokenizer)]
-    added = [found if isinstance(found, dict) else {} for found in added]  # a method on Mistral's tokenizers
+    added = [found if isinstance(found, dict) else {} for found in added]
     shown = lambda token: getattr(token, "content", token)  # noqa: E731
     differ = sorted(i for i in added[0].keys() | added[1].keys()
                     if shown(added[0].get(i)) != shown(added[1].get(i)) and shown(added[0].get(i)) not in ignore)
@@ -500,12 +498,10 @@ ADAPTER_OFF_TEACHER = "base"
 
 
 def is_adapter_off_teacher(name):
-    """True for ``"base"``, the student's own base weights with its adapters off (a local folder named base is ``"./base"``)."""
     return isinstance(name, str) and name.strip().lower() == ADAPTER_OFF_TEACHER
 
 
 def adapter_off_teacher(model, neftune=(), who="GKD"):
-    """The student with its LoRA adapters (and NEFTune) off, as a ``ReferencePolicy`` to score the teacher under."""
     import warnings
 
     from .preference import build_reference_policy
@@ -518,7 +514,6 @@ def adapter_off_teacher(model, neftune=(), who="GKD"):
         )
     try:
         with warnings.catch_warnings():
-            # A loaded adapter's delta is exactly what the base teacher leaves out.
             warnings.filterwarnings("ignore", message=r".*already carries a delta.*")
             policy, _ = build_reference_policy(
                 model, reference_free=False, resume_provenance=None, neftune=neftune, objective_name=who,
@@ -564,7 +559,7 @@ def load_teacher(model_name_or_path):
 
 def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
                       resident_bytes, system_bytes, student_model = None, teacher_policy = None):
-    """``teacher_policy``: score the teacher as the student under it (the adapter-off base); ``teacher_model`` is then unused."""
+    """``teacher_policy`` scores the teacher as the student under it (adapters off); ``teacher_model`` is then unused."""
     beta = float(getattr(args, "gkd_beta", 0.5))
     temperature = float(getattr(args, "gkd_temperature", 1.0))
     chunk_size = int(getattr(args, "gkd_chunk_size", DEFAULT_CHUNK_SIZE))

@@ -112,7 +112,6 @@ def test_base_teacher_is_the_adapter_off_student(monkeypatch, route):
     linear_to_lora_layers(student, 2, {"rank": 4, "scale": 2.0, "dropout": 0.0, "keys": ["self_attn.q_proj"]})
     policy = distill.adapter_off_teacher(student)
     batch, lengths = mx.random.randint(1, 64, (2, 12)), mx.array([[4, 12], [6, 10]])
-    # A fresh adapter is the base itself: forward KL gives exactly zero loss and gradient.
     loss, _, grads, _ = _step(_loss_fn(monkeypatch, route, student, None, 0.0, 4, 1.0, 12, policy), student, batch, lengths)
     assert loss == 0.0 and all(mx.all(g == 0).item() for g in grads.values())
     student.update(tree_unflatten([(k, 0.05 * mx.random.normal(g.shape)) for k, g in grads.items() if k.endswith("lora_b")]))
@@ -129,7 +128,7 @@ def test_candidate_k_is_the_jsd_over_the_teachers_top_k(monkeypatch):
     logits = teacher(batch[:, :-1])
     top = lambda x: mx.take_along_axis(x, mx.argsort(-logits, axis = -1)[..., :k], axis = -1)  # noqa: E731
     oracle = lambda m: distill.generalized_jsd_loss(top(m(batch[:, :-1])), top(logits), _labels(lengths, 40))  # noqa: E731
-    for route, k in ((True, 7), (False, 7), (True, 300)):  # over the vocabulary is all of it
+    for route, k in ((True, 7), (False, 7), (True, 300)):
         want, want_grads = nn.value_and_grad(student, oracle)(student)
         fn = _loss_fn(monkeypatch, route, student, teacher, 0.5, 8, 1.0, 40, gkd_candidate_k = k)
         loss, _, grads, _ = _step(fn, student, batch, lengths)
