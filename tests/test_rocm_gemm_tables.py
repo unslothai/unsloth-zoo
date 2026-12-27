@@ -6,6 +6,8 @@
 import hashlib
 import importlib.util
 import io
+import json
+import mmap
 import os
 import pathlib
 import re
@@ -299,6 +301,20 @@ def test_unknown_layout_is_refused(data):
         gt.patched_table(data)
 
 
+def _open(path, *args, **kwargs):
+    if path == "/proc/self/maps":
+        raise OSError("hidden")
+    return open(path, *args, **kwargs)
+
+
+@pytest.fixture(autouse = True)
+def no_card_of_this_machine(monkeypatch):
+    """On a Radeon this process has loaded the real hipBLASLt, and `import unsloth_zoo` has set its folder."""
+    monkeypatch.setattr(gt, "open", _open, raising = False)
+    for name in (gt.LIBPATH, gt.USE_HIPBLASLT, gt.ENV, gt.ENV_FAST):
+        monkeypatch.delenv(name, raising = False)
+
+
 @pytest.fixture
 def install(tmp_path):
     folder = tmp_path / "site" / "torch" / "lib" / "hipblaslt" / "library"
@@ -333,12 +349,28 @@ def test_folder(install):
     assert gt.protect(torch, {"gfx1201"}, again, root) == "tables" and again != env
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason = "reads /proc")
+def test_the_loaded_library_comes_first(install, monkeypatch, tmp_path):
+    torch, source, _ = install
+    assert gt.library_folder(torch) == os.path.realpath(source)
+    loaded = tmp_path / "rocm" / "lib"
+    (loaded / "hipblaslt" / "library").mkdir(parents = True)
+    (loaded / "libhipblaslt.so.1").write_bytes(b"x" * 4096)
+    monkeypatch.setattr(gt, "open", open, raising = False)
+    with open(loaded / "libhipblaslt.so.1", "rb") as f, mmap.mmap(f.fileno(), 0, access = mmap.ACCESS_READ):
+        maps = pathlib.Path("/proc/self/maps")
+        if not maps.exists() or str(loaded) not in maps.read_text(errors = "replace"):
+            pytest.skip("no /proc")
+        real = [line for line in maps.read_text(errors = "replace").splitlines() if "libhipblaslt.so" in line and str(loaded) not in line]
+        assert real or gt.library_folder(torch) == os.path.realpath(loaded / "hipblaslt" / "library")
+
+
 def know(monkeypatch, *tables, version = (7, 14)):
     monkeypatch.setattr(gt, "FAST_TABLES", {version: {hashlib.sha256(t).hexdigest() for t in tables}})
 
 
 def test_the_measured_tables():
-    assert set(gt.FAST_TABLES) == {(7, 13), (7, 14)}
+    assert set(gt.FAST_TABLES) == {(7, 13), (7, 14), (7, 15), (7, 16), (7, 17)}
     assert all(len(v) == 4 and all(re.fullmatch("[0-9a-f]{64}", h) for h in v) for v in gt.FAST_TABLES.values())
 
 
@@ -384,6 +416,41 @@ def test_4096_only_in_the_measured_tables(install, monkeypatch, hip, name, how):
         assert gt.protect(rocm(torch, hip, name), {"gfx1201"}, env, root, say = lambda _: None) == how
         assert (gt.LIBPATH in env) == (how == "tables")
         assert not env or (pathlib.Path(env[gt.LIBPATH]) / NAME).read_bytes() == gt.patched_table(data)
+
+
+def card_with_a_measured_table():
+    import torch
+
+    return torch.cuda.is_available() and gt._version(torch)[0] in gt.FAST_TABLES \
+        and str(getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")).split(":")[0] in gt.ARCHES
+
+
+def test_4096_forward_and_backward_on_the_card():
+    if not card_with_a_measured_table():
+        pytest.skip("needs an R9700 or RX 9070 with a measured ROCm")
+    code = """if 1:
+        import json, torch, unsloth_zoo
+        from torch.profiler import ProfilerActivity, profile
+        def kernels(run):
+            with profile(activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]) as p:
+                out = run()
+                torch.cuda.synchronize()
+            return out, sorted({e.name for e in p.events() if "Cijk_" in e.name})
+        said = {}
+        for wide, out in ((4096, 14336), (4096, 128), (2048, 14336)):
+            layer = torch.nn.Linear(wide, out, bias = False, device = "cuda", dtype = torch.bfloat16).requires_grad_(False)
+            x = torch.ones(1024, wide, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
+            y, forward = kernels(lambda: layer(x))
+            said[f"{wide} {out}"] = [forward, kernels(lambda: y.backward(y.detach()))[1]]
+        print("SAID", json.dumps(said))"""
+    said = {}
+    for fast in ("0", "1"):
+        env = {**os.environ, gt.ENV_FAST: fast, "PYTHONPATH": str(ROOT)}
+        out = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True, timeout = 300)
+        said[fast] = json.loads(out.stdout.rsplit("SAID ", 1)[1]) if "SAID " in out.stdout else pytest.fail(out.stderr[-2000:])
+    assert all(forward and backward for case in said.values() for forward, backward in case.values())
+    changed = {size: [old != new for old, new in zip(said["0"][size], said["1"][size])] for size in said["0"]}
+    assert changed == {"4096 14336": [False, True], "4096 128": [False, False], "2048 14336": [False, False]}
 
 
 def test_4096_in_many_processes_and_with_a_read_only_install(install):

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-# The one-token decode loop calls kernels that index all E experts: a layer split over ranks must use its own forward.
+# The one-token decode loop calls kernels that index all E experts: layers split over ranks or with offloaded experts use their own forward.
 from __future__ import annotations
 
 import json
@@ -48,6 +48,13 @@ _LOOP = textwrap.dedent('''
         def block(module, args):
             calls["block"] += args[0].shape[1] == 1
         layer.mlp.register_forward_pre_hook(block)
+    if sys.argv[1] == "offload":
+        class Swap:   # offloaded layers whose routed experts a hook of the experts module copies in
+            _experts = object()
+            def enter(self, i):
+                raise AssertionError("whole layers were asked for")
+            leave = enter
+        model.model.layers._unsloth_block_swap = Swap()
     ids = torch.randint(1, 128, (2, 7), generator = torch.Generator().manual_seed(1))
     with torch.no_grad():
         out = model.generate(ids, attention_mask = torch.ones_like(ids), max_new_tokens = 6, do_sample = False,
@@ -75,3 +82,9 @@ def test_split_experts_decode_through_the_block(tmp_path):
     assert whole["kernels"] >= 10 and whole["block"] == 0, whole
     assert split["kernels"] == 0 and split["block"] == 10, split
     assert whole["tokens"] == split["tokens"]
+
+
+def test_offloaded_experts_decode_through_the_block(tmp_path):
+    whole, offload = _run(tmp_path, "whole"), _run(tmp_path, "offload")
+    assert offload["kernels"] == 0 and offload["block"] == 10, offload
+    assert whole["tokens"] == offload["tokens"]

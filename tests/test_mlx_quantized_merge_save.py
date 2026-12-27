@@ -3,6 +3,7 @@
 
 import importlib
 import json
+import shutil
 import sys
 
 import pytest
@@ -41,6 +42,118 @@ class _Stack(nn.Module):
 
 def _linear():
     return nn.Linear(DIMS, DIMS, bias=False)
+
+
+def _write_tiny_checkpoint(path, kind):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+
+    text = dict(
+        hidden_size=128, num_hidden_layers=2, intermediate_size=256, num_attention_heads=2, num_key_value_heads=2,
+        head_dim=64, rms_norm_eps=1e-5, vocab_size=128, max_position_embeddings=128, tie_word_embeddings=False,
+    )
+    mx.random.seed(0)
+    if kind == "vlm":
+        glimmer = pytest.importorskip("mlx_vlm.models.muse_glimmer.muse_glimmer")
+        config = {
+            "model_type": "Muse_Glimmer", "image_token_id": 3, "video_token_id": 4,
+            "out_hidden_size": 256, "projector_hidden_size": 64,
+            "text_config": {**text, "bos_token_id": 1, "eos_token_id": 2},
+            "vision_config": {"hidden_size": 64, "intermediate_size": 128, "num_attention_heads": 1,
+                              "num_hidden_layers": 1, "patch_size": 2, "use_ij_pos_encoding": True},
+        }
+        model = glimmer.Model(glimmer.ModelConfig.from_dict(config))
+    else:
+        from mlx_lm.models import llama
+
+        config = {"model_type": "llama", **text}
+        model = llama.Model(llama.ModelArgs(**config))
+    path.mkdir()
+    (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    mx.save_safetensors(str(path / "model.safetensors"), dict(mlx_tree_flatten(model.parameters())), metadata={"format": "mlx"})
+    vocab = {"<unk>": 0, "<s>": 1, "</s>": 2, "<|patch|>": 3, "<|video|>": 4, **{f"w{i}": i for i in range(5, 128)}}
+    PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="<unk>")), unk_token="<unk>", bos_token="<s>", eos_token="</s>",
+    ).save_pretrained(path)
+
+
+@pytest.mark.parametrize("lora", [False, True], ids=["base", "lora"])
+@pytest.mark.parametrize("kind", ["vlm", "text"])
+def test_a_selectively_quantized_model_reloads_from_its_merged_4bit_save(tmp_path, kind, lora):
+    from mlx.utils import tree_unflatten
+    from unsloth_zoo.mlx.loader import FastMLXModel
+    from unsloth_zoo.mlx.utils import _effective_mlx_quantization_map, _fuse_mlx_module
+
+    def state(model):
+        grids = {name: (m.group_size, m.bits, m.mode) for name, m in model.named_modules() if isinstance(m, nn.QuantizedLinear)}
+        out = model(mx.array([[5, 9, 17, 33]]))
+        return grids, {**dict(mlx_tree_flatten(model.parameters())), "logits": getattr(out, "logits", out)}
+
+    def mixed(path, module):
+        return {"group_size": 32, "bits": 8} if path.endswith("layers.0.self_attn.q_proj") else "layers.0" in path or {}
+
+    _write_tiny_checkpoint(tmp_path / "base", kind)
+    model, tokenizer = FastMLXModel.from_pretrained(
+        str(tmp_path / "base"), max_seq_length=64, patch_mode="unpatched", quant_predicate=mixed if kind == "text" else None)
+    if lora:
+        FastMLXModel.get_peft_model(model, r=4, lora_alpha=8, use_gradient_checkpointing=False)
+        for name, module in model.named_modules():
+            if "lora_b" in module:
+                module.lora_b = mx.random.normal(module.lora_b.shape) * 0.1
+    model.save_pretrained_merged(str(tmp_path / "merged"), tokenizer, save_method="merged_4bit")
+    if lora:
+        fused = [(n, _fuse_mlx_module(m, False, n)) for n, m in model.named_modules() if hasattr(m, "fuse")]
+        assert fused
+        model.update_modules(tree_unflatten(fused))
+    grids, tensors = state(model)
+    assert set(grids.values()) == ({(64, 4, "affine")} if kind == "vlm" else {(64, 4, "affine"), (32, 8, "affine")})
+    assert not any("vision" in name or (kind == "text" and "layers.1" in name) for name in grids)
+    assert "bits" not in model._config["quantization"], "an adapter saved now would claim a fully quantized base"
+
+    config = json.loads((tmp_path / "merged" / "config.json").read_text(encoding="utf-8"))
+    entries = {path: entry for path, entry in model._config["quantization"].items() if entry}
+    assert config["quantization"] == {"group_size": 64, "bits": 4, "mode": "affine", **entries}
+    assert config["quantization_config"] == config["quantization"]
+    shutil.copytree(tmp_path / "merged", tmp_path / "gridless")
+    config["quantization"] = config["quantization_config"] = model._config["quantization"]
+    (tmp_path / "gridless" / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    for folder in ("merged", "gridless"):
+        for flags in ({}, {"load_in_4bit": False}):
+            reloaded, _ = FastMLXModel.from_pretrained(str(tmp_path / folder), max_seq_length=64, patch_mode="unpatched", **flags)
+            found_grids, found = state(reloaded)
+            assert found_grids == grids and found.keys() == tensors.keys()
+            assert _effective_mlx_quantization_map(reloaded).keys() == grids.keys(), "what an adapter records of its base"
+            for key, value in tensors.items():
+                assert found[key].dtype == value.dtype and mx.array_equal(found[key], value), (folder, flags, key)
+        with pytest.raises(ValueError, match="already quantized with"):
+            FastMLXModel.from_pretrained(str(tmp_path / folder), max_seq_length=64, load_in_8bit=True)
+
+
+@pytest.mark.parametrize("quantization", [
+    {"group_size": 64, "bits": 4, "lm_head": {"group_size": 64, "bits": 8}},
+    {"quant_method": "fp8", "modules_to_not_convert": ["lm_head"]},
+    {"group_0": {"weights": {"num_bits": 4}}},
+    {"proj": {"mode": "nf4_dense", "storage": "dense_dequantized", "bits": 4}},
+    {"proj": {"bits": []}},
+    {"lm_head": {}},
+    {},
+])
+def test_other_quantization_metadata_gets_no_grid(quantization):
+    from unsloth_zoo.mlx.loader import _mlx_vlm_config_override_data
+
+    assert _mlx_vlm_config_override_data({"quantization": quantization}) is None
+
+
+@pytest.mark.parametrize("mode", ["mxfp4", "nvfp4", "mxfp8"])
+def test_selective_grid_uses_native_mode_defaults(tmp_path, mode):
+    from unsloth_zoo.mlx.utils import _save_mlx_config
+
+    layer = _linear().to_quantized(mode=mode)
+    path = tmp_path / "config.json"
+    _save_mlx_config({"quantization": {"proj": {"mode": mode}}}, path)
+    grid = json.loads(path.read_text(encoding="utf-8"))["quantization"]
+    assert (grid["group_size"], grid["bits"], grid["mode"]) == (layer.group_size, layer.bits, mode)
 
 
 def test_unquantized_model_is_detected_as_unquantized():
