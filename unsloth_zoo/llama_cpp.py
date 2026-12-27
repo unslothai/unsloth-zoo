@@ -4678,7 +4678,6 @@ def _patch_tensor_mapping_for_qwen35(llama_cpp_dir: str):
     _atomic_write_bytes(tensor_mapping_path, patched.encode("utf-8"))
 
 
-# Converters of older llama.cpp copies that compare with layer names Transformers renamed: file, old name, edits.
 _OLD_LAYER_NAMES = (
     # Until 3 December 2026. Without a ratio llama.cpp attends to every token instead of the indexed ones.
     ("qwen4exp.py", b'== "full_attention"', (
