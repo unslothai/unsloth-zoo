@@ -29,6 +29,7 @@ import tokenize
 import types
 import warnings
 import weakref
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -1009,6 +1010,9 @@ def _mlx_lm_config_backfill(model_name, model_path, model_config):
         from mlx_lm.utils import _get_classes
         with open(os.path.join(model_path, "config.json"), encoding="utf-8") as file:
             config = {**json.load(file), **model_config}
+        if grid := _missing_global_quantization(config):
+            config.update(grid)
+            model_config = {**model_config, **grid}
         if config.get("model_file") is not None:
             return model_config
         _, args_class = _get_classes(config=config)
@@ -1673,6 +1677,8 @@ def _normalize_tokenizer_config_extra_special_tokens(
 
 
 def _mlx_vlm_config_override_data(config_data):
+    if grid := _missing_global_quantization(config_data):
+        config_data = {**config_data, **grid}
     quantization = _omlx_deepseek_v41_quantization(config_data)
     if quantization is not None:
         return {**config_data, "quantization": quantization}
@@ -1684,7 +1690,7 @@ def _mlx_vlm_config_override_data(config_data):
         corrected_model_type is None
         or config_data.get("model_type") == corrected_model_type
     ):
-        return None
+        return config_data if grid else None
 
     patched_config = dict(config_data)
     patched_config["model_type"] = corrected_model_type
@@ -6626,6 +6632,34 @@ def _global_quant_params(quantization):
             "mode": quantization.get("mode", "affine"),
         }
     return None
+
+
+def _missing_global_quantization(config):
+    entries = config.get("quantization")
+    keys = {"group_size", "bits", "mode"}
+    if not isinstance(entries, dict) or not keys.isdisjoint(entries):
+        return {}
+    counts = Counter()
+    modules = {}
+    for path, entry in entries.items():
+        if not isinstance(entry, dict):
+            return {}
+        if not entry:  # The predicate left this module dense.
+            continue
+        mode = entry.get("mode", "affine")
+        if keys.isdisjoint(entry) or mode not in ("affine", "mxfp4", "mxfp8", "nvfp4"):
+            return {}
+        group, bits = entry.get("group_size"), entry.get("bits")
+        if any(v is not None and (type(v) is not int or v <= 0) for v in (group, bits)):
+            return {}
+        default_group, default_bits = _MLX_QUANT_MODE_DEFAULTS[mode]
+        counts[group or default_group, bits or default_bits, mode] += 1
+        modules[path] = entry
+    if not counts:
+        return {}
+    group, bits, mode = max(counts, key=counts.get)
+    grid = {"group_size": group, "bits": bits, "mode": mode, **modules}
+    return {"quantization": grid, "quantization_config": grid}
 
 
 def _ensure_quantization_compatible(config_data, spec: _MLXQuantizationSpec, model_name):
