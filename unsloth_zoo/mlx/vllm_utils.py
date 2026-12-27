@@ -158,12 +158,12 @@ def _in_process_engine_loads(model):
     try:
         import vllm_metal.v1.model_lifecycle as lifecycle
     except ImportError:
-        yield
+        yield ()
         return
     from .utils import exempt_from_gradient_checkpointing
 
     original, original_vlm = lifecycle.mlx_lm_load_model, lifecycle.mlx_vlm_load_model
-    outcomes = []
+    outcomes, whole = [], []
 
     def shared(load_engine, lazy):
         # Lazy so that replaced checkpoint arrays are never read.
@@ -182,6 +182,7 @@ def _in_process_engine_loads(model):
         return shared(lambda lazy: original(model_path, lazy=lazy, **kwargs), lazy)
 
     def load_vlm(model_path, lazy=False, **kwargs):
+        whole.append(model_path)
         return shared(lambda lazy: (original_vlm(model_path, lazy=lazy, **kwargs),), lazy)[0]
 
     try:  # Gemma 4 serves vision from an mlx-vlm composite it loads itself, next to the mlx-lm text model.
@@ -191,19 +192,30 @@ def _in_process_engine_loads(model):
     original_sidecar = Gemma4VisionSidecar and Gemma4VisionSidecar.__dict__["load"]
 
     def load_sidecar(cls, model_path, **kwargs):
-        return original_sidecar.__func__(cls, model_path, **{"load_composite": lambda path: load_vlm(path, lazy=True), **kwargs})
-
+        try:
+            return original_sidecar.__func__(cls, model_path, **{"load_composite": lambda path: load_vlm(path, lazy=True), **kwargs})
+        finally:
+            whole.clear()
     lifecycle.mlx_lm_load_model, lifecycle.mlx_vlm_load_model = load, load_vlm
     if Gemma4VisionSidecar is not None:
         Gemma4VisionSidecar.load = classmethod(load_sidecar)
     try:
-        yield
-        # Only an engine holding the training arrays samples from the base being trained.
+        yield whole
         model._unsloth_vllm_shared = bool(outcomes) and all(outcomes)
     finally:
         lifecycle.mlx_lm_load_model, lifecycle.mlx_vlm_load_model = original, original_vlm
         if Gemma4VisionSidecar is not None:
             Gemma4VisionSidecar.load = original_sidecar
+
+
+def _image_placeholders(engine):
+    config = engine.llm_engine.vllm_config.model_config
+    if config.multimodal_config is None or not config.multimodal_config.get_limit_per_prompt("image"):
+        return None
+    text = config.hf_config.get_text_config()
+    found = {getattr(holder, f"{kind}_token_{end}", None) for holder in (config.hf_config, text)
+             for kind in ("image", "video", "audio") for end in ("id", "index")}
+    return tuple(sorted(i for i in found if type(i) is int and 0 <= i < text.vocab_size))
 
 
 def load_vllm(model, *, max_seq_length, gpu_memory_utilization=0.5, max_lora_rank=64, enable_lora=True, seed=0):
@@ -229,6 +241,8 @@ def load_vllm(model, *, max_seq_length, gpu_memory_utilization=0.5, max_lora_ran
         max_model_len=int(max_seq_length),
         gpu_memory_utilization=float(gpu_memory_utilization),
         seed=seed,
+        # The sampler's own distribution, as CUDA Unsloth reports it (vLLM's default is raw_logprobs).
+        logprobs_mode="processed_logprobs",
         # Consent from_pretrained recorded; its loader scope has ended by now.
         trust_remote_code=bool(getattr(model, "_unsloth_trust_remote_code", False)),
     )
@@ -245,12 +259,37 @@ def load_vllm(model, *, max_seq_length, gpu_memory_utilization=0.5, max_lora_ran
 
     token = _MLX_MODEL_FILE_TRUST.set(engine_kwargs["trust_remote_code"])
     try:
-        with _in_process_engine_loads(model):
+        with _in_process_engine_loads(model) as whole:
             engine = LLM(**engine_kwargs)
     finally:
         _MLX_MODEL_FILE_TRUST.reset(token)
+    engine._unsloth_placeholder_ids = _image_placeholders(engine) if whole else None
     engine._unsloth_in_memory_lora = _serve_in_memory_loras(engine)
     return engine
+
+
+@contextlib.contextmanager
+def untruncated_logprobs():
+    from vllm_metal.v1.model_runner import Sampler
+
+    sample, apply_temperature = Sampler.sample, Sampler.apply_temperature
+    scaled = []
+
+    def record(*args, **kwargs):
+        logits = apply_temperature(*args, **kwargs)
+        scaled.append(logits.log_softmax(-1))  # before the filters edit logits in place
+        return logits
+
+    def reported(self, *args, **kwargs):
+        scaled.clear()
+        sampled, logprobs = sample(self, *args, **kwargs)
+        return sampled, scaled.pop() if scaled and logprobs is not None else logprobs
+
+    Sampler.sample, Sampler.apply_temperature = reported, staticmethod(record)
+    try:
+        yield
+    finally:
+        Sampler.sample, Sampler.apply_temperature = sample, staticmethod(apply_temperature)
 
 
 def _serve_in_memory_loras(engine):
@@ -304,6 +343,14 @@ def plain_lora(model):
     modules = list(iter_mlx_lora_modules(model))
     trainable = (name.rsplit(".", 1)[-1] for name, _ in tree_flatten(model.trainable_parameters()))
     return bool(modules) and all(type(m) is LoRALinear for _, m in modules) and all(n in ("lora_a", "lora_b") for n in trainable)
+
+
+def image_placeholders(model):
+    from .utils import iter_mlx_lora_modules
+
+    if any("language_model" not in name.split(".") for name, _ in iter_mlx_lora_modules(model)):
+        return None
+    return getattr(model.vllm_engine, "_unsloth_placeholder_ids", None)
 
 
 def _live_adapter(model):
