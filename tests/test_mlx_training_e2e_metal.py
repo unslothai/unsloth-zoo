@@ -4515,20 +4515,22 @@ def test_fastvlm_embeds_whole_rows_with_their_own_pictures(monkeypatch):
     own = [[5, 6, 7, 0], [8, -1, -1, 9], [10, -2, -2, 11]]
     assert embed(-1, -2) == own
     assert embed(-9, -1, -2) == own  # LLaVA's batches bring a dummy for the text row.
+    ids = mx.array([[5, -200, 6, 7, -200, 8]])
+    assert embed(-1, -2) == [[5, -1, -1, 6, 7, -2, -2, 8]]
 
 
 @metal_only
 @pytest.mark.parametrize("padding", ["right", "left"])
 def test_fastvlm_rows_score_in_a_batch_as_they_do_alone(monkeypatch, padding):
-    """An image id fills 4 columns, so answers sit 3 further right; frozen BatchNorms must not see the other pictures."""
+    """Each image id fills 4 columns; frozen BatchNorms must not see the other pictures."""
     model = _tiny_fastvlm(monkeypatch)
-    rows = [[7, 8, 9, 10, 11], [1, -200, 2, 3, 4, 5, 6], [12, 13, -200, 14, 15, 16]]
-    pictures = mx.random.uniform(shape=(2, 3, 128, 100))
+    rows = [[7, 8, 9, 10, 11], [1, -200, 2, 3, 4, 5, 6], [12, -200, 13, -200, 14, 15]]
+    pictures = mx.random.uniform(shape=(3, 3, 128, 100))
     nll = []
     for ids, picture in zip(rows, (None, pictures[:1], pictures[1:])):
-        alone, patches = mx.array([ids]), 4 if picture is not None else 1
+        alone, shift = mx.array([ids]), 3 * ids.count(-200)
         logits = model(alone, picture, mask=mx.ones_like(alone)).logits[0]
-        nll += [nn.losses.cross_entropy(logits[i + patches - 2], mx.array(ids[i])) for i in range(len(ids) - 2, len(ids))]
+        nll += [nn.losses.cross_entropy(logits[i + shift - 1], mx.array(ids[i])) for i in range(len(ids) - 2, len(ids))]
 
     def padded(row, fill):
         pads = [fill] * (7 - len(row))
