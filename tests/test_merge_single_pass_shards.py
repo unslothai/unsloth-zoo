@@ -998,17 +998,10 @@ def test_two_uploads_at_once_each_remove_their_own_folder(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["outer", "second"]
 
 
-@pytest.mark.parametrize("source", ["local", "cache", "cold"])
-def test_mxfp4_push_keeps_one_packed_shard(tmp_path, monkeypatch, source):
+def _split_like_gpt_oss_20b(path):
+    """Its index numbers the three files from 00000 through 00002, "of 00002"."""
     from safetensors.torch import load_file, save_file
-    from transformers import AutoConfig
-    from unsloth_zoo import saving_utils as S
 
-    if source == "cold" and os.name == "nt":
-        pytest.skip("needs sparse files")
-    monkeypatch.chdir(tmp_path)
-    base, model, path = _packed_gpt_oss(tmp_path, monkeypatch, attention_only = True)
-    # The GPT-OSS 20B index numbers its three files from 00000 through 00002.
     shards, weight_map = [{}, {}, {}], {}
     for k, v in load_file(path).items():
         i = 0 if ".layers.0." in k else 1 if ".layers.1." in k else 2
@@ -1020,6 +1013,18 @@ def test_mxfp4_push_keeps_one_packed_shard(tmp_path, monkeypatch, source):
         weight_map.update(dict.fromkeys(shard, name))
     index = path.parent / "model.safetensors.index.json"
     index.write_text(json.dumps({"weight_map": weight_map}))
+
+
+@pytest.mark.parametrize("source", ["local", "cache", "cold"])
+def test_mxfp4_push_keeps_one_packed_shard(tmp_path, monkeypatch, source):
+    from transformers import AutoConfig
+    from unsloth_zoo import saving_utils as S
+
+    if source == "cold" and os.name == "nt":
+        pytest.skip("needs sparse files")
+    monkeypatch.chdir(tmp_path)
+    base, model, path = _packed_gpt_oss(tmp_path, monkeypatch, attention_only = True)
+    _split_like_gpt_oss_20b(path)
     before = _digests(base)
     sizes = [p.stat().st_size for p in path.parent.glob("*.safetensors")]
     quota = max(sizes) + 24 * 1024  # allow for the index, config and sparse headers
@@ -1052,16 +1057,41 @@ def test_mxfp4_push_keeps_one_packed_shard(tmp_path, monkeypatch, source):
     if source == "cold":
         assert sorted(downloads) == sorted(sent)
     if source == "local":
-        # A partial zero-based set is never a complete local source, even with a stale index.
-        missing = path.parent / sorted(expected)[1]
-        hidden = missing.with_suffix(".tmp")
-        missing.rename(hidden)
-        try:
-            with monkeypatch.context() as m, pytest.raises(RuntimeError, match = "disk space"):
-                _counted_push(m, tmp_path, model, name, quota, save_method = "mxfp4")
-        finally:
-            hidden.rename(missing)
         with monkeypatch.context() as m, pytest.raises(OSError, match = "network"):
             _counted_push(m, tmp_path, model, name, quota, failing = sorted(expected)[1], save_method = "mxfp4")
         assert not (tmp_path / "me" / "out").exists()  # the next try needs no room for a second file
         assert _digests(base) == before
+
+
+@pytest.mark.parametrize("missing", [0, 1, 2])
+@pytest.mark.parametrize("source", ["local", "cold"])
+def test_mxfp4_push_of_a_base_that_misses_a_file_stops_before_the_hub(tmp_path, monkeypatch, source, missing):
+    from unsloth_zoo import saving_utils as S
+
+    monkeypatch.chdir(tmp_path)
+    name, model, path = _packed_gpt_oss(tmp_path, monkeypatch, attention_only = True)
+    _split_like_gpt_oss_20b(path)
+    gone = path.parent / f"model-{missing:05d}-of-00002.safetensors"
+    gone.unlink()
+    if source == "cold":
+        name, _ = _cold_hub(monkeypatch, tmp_path, name)
+        monkeypatch.setattr(S, "determine_base_model_source", lambda *a, **k: (name, False, "hub", True, "mxfp4"))
+    monkeypatch.setattr(S, "_prepare_shard_merge", lambda **k: pytest.fail("this creates the repository"))
+    for switch in ("1", "0"):
+        monkeypatch.setenv("UNSLOTH_PUSH_ONE_SHARD", switch)
+        with pytest.raises(RuntimeError, match = f"incomplete.*{gone.name}"):
+            _counted_push(monkeypatch, tmp_path, model, name, 10**9, save_method = "mxfp4")
+
+
+@pytest.mark.parametrize("attention_only", [True, False])
+def test_mxfp4_push_goes_file_by_file_only_without_expert_lora(tmp_path, monkeypatch, attention_only):
+    from unsloth_zoo import saving_utils as S
+
+    class Stop(Exception): pass
+    def prepare(**kwargs):
+        assert (kwargs["keeps_one_shard"] is not None) == attention_only
+        raise Stop
+    base, model, path = _packed_gpt_oss(tmp_path, monkeypatch, attention_only)
+    monkeypatch.setattr(S, "_prepare_shard_merge", prepare)
+    with pytest.raises(Stop):
+        _counted_push(monkeypatch, tmp_path, model, base, 10**9, save_method = "mxfp4")

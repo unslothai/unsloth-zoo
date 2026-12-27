@@ -1610,7 +1610,7 @@ def _merge_and_overwrite_lora(
 
                 is_save_mxfp4 = base_model_is_quantized and quant_type == "mxfp4" and save_method == "mxfp4"
                 if is_save_mxfp4 and (key.endswith("_blocks") or key.endswith("_scales")):
-                    # In-place merges leave these untouched. The single-pass writer copies untouched spans.
+                    # Not written here: the shard, or its single-pass copy, already holds these bytes.
                     if UNSLOTH_ENABLE_LOGGING:
                         logger.info(f"[DEBUG] Preserving MXFP4 tensor: {key}")
                     continue
@@ -6420,6 +6420,7 @@ def merge_and_overwrite_lora(
 
         # Per repo: an mxfp4 save can move on to a second one.
         _hub_files = _hub_index_path = None
+        _indexed = set()
 
         # config._name_or_path can be a local path: https://github.com/unslothai/unsloth/issues/2140
         is_local_path = False
@@ -6570,6 +6571,12 @@ def merge_and_overwrite_lora(
         if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
             _source_config = _source_config_dict(model_name, token, _config_commit)
             _refuse_packed_quant_base(_find_quantization_config(_source_config), model_name, save_method)
+        _absent = sorted(_indexed - {os.path.split(f)[-1] for f in safetensors_list})
+        if _absent and push_to_hub and save_method == "mxfp4" and base_model_is_quantized:
+            raise RuntimeError(
+                f"Unsloth: `{model_name}` is incomplete: its index names {', '.join(_absent)}, which it does not have. "
+                "Nothing was uploaded. Download the base model again."
+            )
         # Only a base Unsloth wrote for this merge: running out of disk in a user's own folder would damage it.
         _merges_in_place = (
             not push_to_hub and getattr(get_model_name, "is_temporary_copy", False)
@@ -6578,12 +6585,13 @@ def merge_and_overwrite_lora(
 
         # Stand-ins hold no weights: keep them out of `save_directory`, which `upload_folder` sends whole.
         _stand_ins, _stand_in_folder = {}, None
-        # Native GPT-OSS pushes update attention in place. The packed experts retain their size.
+        # This save leaves the packed experts as they are, so every tensor keeps its size.
         _push_packed_mxfp4 = (
             push_to_hub and low_disk_space_usage and save_method == "mxfp4"
             and base_model_is_quantized and quant_type == "mxfp4"
             and (_source_config or {}).get("model_type") == "gpt_oss"
             and (_find_quantization_config(_source_config) or {}).get("quant_method") == "mxfp4"
+            and not any(".experts" in name and hasattr(module, "lora_A") for name, module in model.named_modules())
             and os.environ.get("UNSLOTH_PUSH_ONE_SHARD", "1") != "0"
         )
         def _keeps_one_shard():
