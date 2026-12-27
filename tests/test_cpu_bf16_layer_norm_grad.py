@@ -106,8 +106,9 @@ def test_functional_and_torchscript_stay_torchs_own(stock, kind, shape, x):
         pass
 
     module = Module(*shape).to(BF16)
-    for compiled in (torch.jit.script(module), torch.jit.trace(module, x)):
-        assert torch.equal(compiled(x), module(x))
+    if hasattr(torch.jit, "script"):  # gone in torch 2.16
+        for compiled in (torch.jit.script(module), torch.jit.trace(module, x)):
+            assert torch.equal(compiled(x), module(x))
 
 
 @pytest.mark.parametrize("kind", ["full finetuning", "LoRA", "saved LoRA"])
