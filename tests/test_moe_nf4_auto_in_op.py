@@ -368,7 +368,7 @@ def test_an_eager_replay_takes_the_first_pass_product(monkeypatch, lora, room, l
     module, scale = torch.nn.Module().train(), torch.full((1,), 0.5, requires_grad = True)
 
     def layer(x, keep = True):
-        gc._moe_checkpoint_route_impl(route, route.float(), torch.is_grad_enabled())   # as every MoE call does
+        gc._moe_checkpoint_route_impl(route, route.float(), torch.is_grad_enabled())
         slot = kb.keep_base_slot(module) if keep else None
         return ng.nf4_grouped_mm(x, ends, spec, x[:, :N_].float() * scale if lora else None, slot, "down") * 2
 

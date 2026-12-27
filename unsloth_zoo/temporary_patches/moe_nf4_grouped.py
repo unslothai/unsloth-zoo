@@ -642,7 +642,7 @@ def nf4_auto_in_op() -> bool:
 
 
 class _KeptProduct(torch.autograd.Function):
-    """The first pass's product, LoRA included, as this replay's; box is a list so the product is no autograd input."""
+    """Returns the first pass's product (LoRA included); the list box keeps it out of autograd's inputs."""
 
     @staticmethod
     def forward(ctx, x, addend, tensors, meta, box):
