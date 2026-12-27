@@ -1610,7 +1610,7 @@ def _merge_and_overwrite_lora(
 
                 is_save_mxfp4 = base_model_is_quantized and quant_type == "mxfp4" and save_method == "mxfp4"
                 if is_save_mxfp4 and (key.endswith("_blocks") or key.endswith("_scales")):
-                    # The file is overwritten in place, so skipped MXFP4 tensors stay untouched.
+                    # In-place merges leave these untouched. The single-pass writer copies untouched spans.
                     if UNSLOTH_ENABLE_LOGGING:
                         logger.info(f"[DEBUG] Preserving MXFP4 tensor: {key}")
                     continue
@@ -6578,25 +6578,33 @@ def merge_and_overwrite_lora(
 
         # Stand-ins hold no weights: keep them out of `save_directory`, which `upload_folder` sends whole.
         _stand_ins, _stand_in_folder = {}, None
+        # Native GPT-OSS pushes update attention in place. The packed experts retain their size.
+        _push_packed_mxfp4 = (
+            push_to_hub and low_disk_space_usage and save_method == "mxfp4"
+            and base_model_is_quantized and quant_type == "mxfp4"
+            and (_source_config or {}).get("model_type") == "gpt_oss"
+            and (_find_quantization_config(_source_config) or {}).get("quant_method") == "mxfp4"
+            and os.environ.get("UNSLOTH_PUSH_ONE_SHARD", "1") != "0"
+        )
         def _keeps_one_shard():
             nonlocal _stand_in_folder
             if not _source_config: return False
             text, vocab_size = _source_config.get("text_config") or _source_config, _config_vocab_size(config)
             if (
-                base_model_is_quantized or _find_quantization_config(_source_config)
+                (not _push_packed_mxfp4 and (base_model_is_quantized or _find_quantization_config(_source_config)))
                 or os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") == "0"
                 or os.environ.get("UNSLOTH_PUSH_ONE_SHARD", "1") == "0"
                 or any(_has_directory_component(f) for f in safetensors_list)
                 or any(getattr(m, "modules_to_save", None) is not None for m in model.modules())
                 or text.get("vocab_size", vocab_size) != vocab_size
-                or should_split_shards(
+                or (not _push_packed_mxfp4 and should_split_shards(
                     DEVICE_TYPE == "cuda" and "Tesla T4" in torch.cuda.get_device_name(0),
                     config, safetensors_list, max_size_in_bytes,
-                )
+                ))
             ): return False
             base = find_lora_base_model(model)
             if is_local_path:
-                return _local_snapshot_is_complete(model_name) and not has_single_experts(
+                return _local_snapshot_is_complete(model_name, allow_zero_based = _push_packed_mxfp4) and not has_single_experts(
                     [os.path.join(model_name, f) for f in safetensors_list], base)
             if _hub_revision is None: return False
             paths = {}
@@ -6637,7 +6645,7 @@ def merge_and_overwrite_lora(
             min_size_in_bytes = max_size_in_bytes,
             use_temp_file = use_temp_file,
             merges_in_place = _merges_in_place,
-            keeps_one_shard = _keeps_one_shard if push_to_hub and low_disk_space_usage and save_method == "merged_16bit" else None,
+            keeps_one_shard = _keeps_one_shard if push_to_hub and low_disk_space_usage and (save_method == "merged_16bit" or _push_packed_mxfp4) else None,
             source_size = total_size_in_bytes if push_to_hub and low_disk_space_usage and not is_local_path else 0,
             created_folders = _UPLOAD_FOLDERS.get() if push_to_hub and low_disk_space_usage else None,
         )
@@ -6976,7 +6984,7 @@ def merge_and_overwrite_lora(
     _fp8_only = base_model_is_quantized and quant_type == "fp8" and not _ct_int_schemes and not _ct_mxfp4_dequant
     _native_mxfp4 = base_model_is_quantized and quant_type == "mxfp4" and not _ct_dequant and _ct_packed_format is None
     _single_pass_merge = (
-        save_method == "merged_16bit"
+        (save_method == "merged_16bit" or _push_packed_mxfp4)
         # FP8, NVFP4 and native MXFP4 rebuild each output shard from its source.
         and (_fp8_only or _native_mxfp4 or not (base_model_is_quantized or _is_quant_dequant or _ct_dequant or _ct_packed_format is not None))
         and not needs_splitting
@@ -7071,7 +7079,7 @@ def merge_and_overwrite_lora(
             _deferred_sources.pop(filename, None)
             del _stand_ins[filename]
 
-        if copied_all_from_cache or base_model_is_quantized or not _single_pass_merge: _stand_ins.clear()
+        if copied_all_from_cache or (base_model_is_quantized and not _push_packed_mxfp4) or not _single_pass_merge: _stand_ins.clear()
         _reset_moe_merge_state()
 
         for filename in ProgressBar(safetensors_list, desc = "Unsloth: Preparing safetensor model files"):
@@ -9800,7 +9808,7 @@ _SHARD_NAME = re.compile(r"^(.+)-(\d+)-of-(\d+)\.safetensors$")
 
 _CONSOLIDATED = "consolidated.safetensors"
 
-def _local_snapshot_is_complete(local_path):
+def _local_snapshot_is_complete(local_path, *, allow_zero_based = False):
     """An interrupted download can miss shards, and merging it would export a model with missing layers."""
     # Every subfolder shard the root index names is on disk (Cosmos3).
     if _local_index_subfolder_shards(local_path): return True
@@ -9824,7 +9832,10 @@ def _local_snapshot_is_complete(local_path):
 
     selected = _safetensors_the_merge_would_read(entries, indexed)
     if not _one_snapshot_on_disk(selected):
-        return False
+        # GPT-OSS 20B numbers shards 0..N and writes N (the last number) after "of".
+        if not allow_zero_based or not indexed or indexed != {
+            f"model-{i:05d}-of-{len(indexed) - 1:05d}.safetensors" for i in range(len(indexed))
+        }: return False
     # The merge's own filters can disagree with the index, so check that it would read exactly the indexed files.
     if indexed is not None and set(selected) != indexed:
         return False
