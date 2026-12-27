@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Placeholder tokens masked from the loss, shared by CUDA and MLX: import neither torch nor mlx here."""
+"""Shared by CUDA and MLX: import neither torch nor mlx here."""
+
+import sys
+from collections.abc import Mapping
 
 __all__ = [
     "IMAGE_TOKENS",
@@ -69,3 +72,56 @@ AUDIO_TOKENS = [
 ]
 
 VLM_PLACEHOLDER_TOKENS = IMAGE_TOKENS + AUDIO_TOKENS
+
+# Token count is fixed for these models, so a 512 pixel limit would only blur.
+_FIXED_BUDGET_MODEL_TYPES = (
+    "gemma3", "gemma3n", "gemma4", "gemma4_unified", "paligemma", "idefics3", "smolvlm", "mllama",
+)
+
+
+def _processor_image_size(image_processor, width, height):
+    if not getattr(image_processor, "do_resize", False): return None
+    module = sys.modules.get(type(image_processor).__module__)
+    preserving = getattr(module, "get_aspect_ratio_preserving_size", None)
+    tokens = getattr(image_processor, "max_soft_tokens", None)
+    if preserving is not None and tokens:
+        pooling = image_processor.pooling_kernel_size
+        try:
+            height, width = preserving(height, width, image_processor.patch_size, tokens * pooling ** 2, pooling)
+        except ValueError:
+            return None
+        return width, height
+    size = getattr(image_processor, "size", None)
+    size_of = size.get if isinstance(size, Mapping) else lambda k: getattr(size, k, None)
+    longest = size_of("longest_edge")
+    if longest and getattr(image_processor, "max_image_size", None):
+        # Matches Idefics3 / SmolVLM, which round the short side up to even.
+        aspect = width / height
+        side = int(longest / aspect if width >= height else longest * aspect)
+        side = max(1, side + side % 2)
+        return (longest, side) if width >= height else (side, longest)
+    canvas = getattr(module, "get_optimal_tiled_canvas", None)
+    if canvas is not None:  # Mllama: `size` is one tile, not the output size
+        tiles, tile = image_processor.max_image_tiles, size_of("height")
+        grid = tuple(canvas(height, width, tiles, tile))
+        height, width = module.get_image_size_fit_to_canvas(height, width, *grid, tile)
+        # 1600x801 gets 4 tiles, but only 2 once it is 1120x560: such an image stays whole.
+        return (int(width), int(height)) if tuple(canvas(height, width, tiles, tile)) == grid else None
+    height, width = size_of("height"), size_of("width")
+    if height and width and not getattr(image_processor, "do_pan_and_scan", False):
+        return int(width), int(height)
+    return None
+
+
+def _shrink_to_processor_size(image_processor, img):
+    w, h = img.size
+    target = _processor_image_size(image_processor, w, h)
+    if target is None or target[0] * target[1] >= w * h: return img
+    if _processor_image_size(image_processor, *target) != target:
+        # Gemma 4 would stretch 1008x576 again to 1056x576; keep the aspect ratio at 2x the target.
+        scale = 2 * max(target[0] / w, target[1] / h)
+        smaller = (round(w * scale), round(h * scale))
+        if scale >= 1 or _processor_image_size(image_processor, *smaller) != target: return img
+        target = smaller
+    if img.mode in ("1", "P"): img = img.convert("RGB")  # PIL resizes these with NEAREST
+    return img.resize(target, getattr(image_processor, "resample", None))

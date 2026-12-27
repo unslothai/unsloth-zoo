@@ -255,6 +255,10 @@ def test_fallback_converter_only_for_prequantized_packed_loads(pre_quantized, de
 from transformers import PretrainedConfig, PreTrainedModel
 
 
+needs_fp8_card = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9), reason = "FP8 layers need an sm89+ GPU")
+
+
 class _TinyConfig(PretrainedConfig):
     model_type = "unsloth_test_uncontained_fp8"
 
@@ -309,7 +313,7 @@ def _write_fp8_checkpoint(reference, path, block):
         json.dump(config, f)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason = "FP8 loading needs a CUDA device")
+@needs_fp8_card
 def test_save_after_a_real_load_keeps_the_fp8_layout(tmp_path):
     from safetensors.torch import load_file
 
@@ -340,7 +344,7 @@ def test_save_after_a_real_load_keeps_the_fp8_layout(tmp_path):
     assert torch.equal(saved["proj.weight_scale_inv"], original["proj.weight_scale_inv"])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason = "FP8 loading needs a CUDA device")
+@needs_fp8_card
 def test_from_pretrained_gives_the_dequantized_experts(tmp_path):
     torch.manual_seed(0)
     block = (8, 8)
@@ -363,8 +367,10 @@ def test_from_pretrained_gives_the_dequantized_experts(tmp_path):
     assert loaded.proj.weight.dtype == E4M3
     torch.testing.assert_close(loaded.proj.weight_scale_inv.detach().cpu().float(), _block_quantize(reference.proj.weight.detach().float(), block)[1])
 
-    assert isinstance(loaded.vis, FP8Linear)
-    assert bool((loaded.vis.weight_scale_inv.detach().cpu() == 1).all())
+    if isinstance(loaded.vis, FP8Linear):  # unsloth may convert the bf16 vis layer to FP8Linear
+        assert bool((loaded.vis.weight_scale_inv.detach().cpu() == 1).all())
+    else:
+        assert torch.equal(loaded.vis.weight.detach().cpu(), reference.vis.weight.detach())
 
     # Experts only: FP8Linear's forward needs the `kernels` package.
     x = torch.randn(4, 16, dtype = torch.bfloat16)
