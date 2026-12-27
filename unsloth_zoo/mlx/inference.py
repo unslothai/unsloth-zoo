@@ -10933,6 +10933,11 @@ def _combine_routes_first_use(combine, out, weights, fused, key):
     return stock
 
 
+def _combine_routes_key(dtype, weight_dtype, top_k, width, routes):
+    # MLX specializes each input under eight elements for the constant address space.
+    return dtype, weight_dtype, top_k, width, routes * width < 8, routes < 8
+
+
 def _combine_routes_fused(combine, out, weights):
     if (_SCOPED_MOE_TRACE.get() or type(out) is not mx.array or type(weights) is not mx.array
             or out.ndim < 2 or weights.ndim != out.ndim - 1 or out.shape[:-1] != weights.shape
@@ -10944,8 +10949,7 @@ def _combine_routes_fused(combine, out, weights):
             or os.environ.get("UNSLOTH_MLX_FUSED_COMBINE_ROUTES") == "0"
             or _combine_routes_kernel() is None):
         return None
-    # MLX compiles a separate Metal kernel for each input under eight elements (constant vs device).
-    key = (out.dtype, weights.dtype, out.shape[-2], out.shape[-1], out.size < 8, weights.size < 8)
+    key = _combine_routes_key(out.dtype, weights.dtype, out.shape[-2], out.shape[-1], weights.size)
     verdict = _COMBINE_ROUTES_VERDICTS.get(key)
     if verdict is False:
         return None
@@ -26412,7 +26416,8 @@ def _inkling2_collect_visit(layer, step, x, blocks, kv, conv, messages):
         kv_dt = kv.keys.dtype
     else:
         kv_dt = dt
-    rkey, ckey = (gate_w.shape[0], top_k, scale_bits, e_bias.dtype), (dt, mx.float32, top_k, H)
+    rkey = _route_topk_key(x, gate_w, e_bias, top_k, scale_bits, None)
+    ckey = _combine_routes_key(dt, mx.float32, top_k, H, top_k)
     if not _ROUTE_TOPK_VERDICTS.get(rkey) or not _COMBINE_ROUTES_VERDICTS.get(ckey):
         return None
     sm = _DICT_GET(mlp, "switch_mlp")
