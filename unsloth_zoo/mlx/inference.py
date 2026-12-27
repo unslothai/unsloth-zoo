@@ -16506,7 +16506,7 @@ def _candidate_scores(predecessors, hidden, successors, unary):
 
 @mx.compile
 def _candidate_walk(predecessors, hidden, successors, unary, candidates, with_confidence = False, softcap = None):
-    # The greedy walk over the edge tables; a softcap, monotone, changes only the confidences.
+    # The softcap is monotone: only confidence needs the capped scores.
     scores = _candidate_scores(predecessors, hidden, successors, unary)
     choice, path, confidence = mx.zeros((candidates.shape[0],), mx.int32), [], []
     for position in range(candidates.shape[1]):
@@ -16514,7 +16514,9 @@ def _candidate_walk(predecessors, hidden, successors, unary, candidates, with_co
         selected = mx.argmax(row, axis = -1)
         path.append(mx.take_along_axis(candidates[:, position], selected[:, None], axis = -1)[:, 0])
         if with_confidence:
-            row = row.astype(mx.float32) if softcap is None else softcap * mx.tanh(row.astype(mx.float32) / softcap)
+            row = row.astype(mx.float32)
+            if softcap is not None:
+                row = softcap * mx.tanh(row / softcap)
             confidence.append(mx.take_along_axis(mx.softmax(row, axis = -1), selected[:, None], axis = -1)[:, 0])
         choice = selected.astype(mx.int32)
     path = mx.stack(path, axis = 1)
@@ -16550,10 +16552,7 @@ def _fused_dflash2_class(base):
         def select(self, hidden, logits, anchor_ids, sampler):
             if callable(getattr(sampler, "sample_proposal", None)) or not _fused_dflash2_serves(self):
                 return base.select(self, hidden, logits, anchor_ids, sampler)
-            if (corrected := _corrected_selection(self, hidden)) is not None:
-                logits, softcap = corrected
-            else:
-                softcap = None
+            logits, softcap = _corrected_selection(self, hidden) or (logits, None)
             candidates = _top_candidates(logits, self.top_k)
             # Position 0 follows the anchor, each later one every candidate before it.
             previous = mx.concatenate([mx.broadcast_to(anchor_ids.reshape(-1, 1, 1), (candidates.shape[0], 1, self.top_k)),
@@ -18073,7 +18072,6 @@ def _shared_vocabulary_class(base, bindings):
     routed = _function_from_ast(native, tree)
 
     def head(self):
-        # The projection `_logits` applies to the hidden states, or None where it falls back to the base's.
         return self._unsloth_vocabulary_project if _bindings_intact(bindings) else None
 
     def logits(self, hidden):
@@ -18120,45 +18118,50 @@ _CORRECTED_LINKS = ("_logits", "draft_block", "draft_batch")
 
 
 def _corrected_selection(selector, hidden):
-    # The drafter's raw head logits over the target's real vocabulary and its softcap, while the logits it hands this
-    # select are stock's: its class and that class's links as at load, no instance override, and this selector its own.
-    # The bindings alone guard a subclass whose `_logits` delegates to a rebound base.
     record = selector.__dict__.get("_unsloth_selection_correction")
     if record is None:
         return None
-    model, owner, cls, links, rows, bindings = record[0](), record[1](), *record[2:]
+    drafter, owner, cls, rows, bindings = record
+    model = drafter()
     softcap = getattr(getattr(model, "config", None), "final_logit_softcapping", None)
-    if (model is None or owner is not selector or model.candidate_selector is not selector or type(model) is not cls
-            or any(inspect.getattr_static(cls, name, None) is not link for name, link in zip(_CORRECTED_LINKS, links))
+    if (type(model) is not cls or owner() is not selector or model.candidate_selector is not selector
             or any(name in vars(model) for name in _CORRECTED_LINKS) or not _bindings_intact(bindings)
             or not isinstance(softcap, (float, int)) or not 0 < softcap < math.inf):
         return None
-    project = getattr(model, "_unsloth_vocabulary_head", lambda: None)() or model.lm_head
+    project = model.lm_head
+    if hasattr(cls, "_unsloth_vocabulary_head"):
+        project = model._unsloth_vocabulary_head() or project
     logits = project(hidden) * model.config.output_multiplier
     return (logits if rows is None else logits[..., :rows]), float(softcap)
 
 
 def correct_drafter_selection(model, target, mode) -> bool:
-    """A DFlash2 drafter whose config asks for `selector_softcap_mode: after_correction`, which mlx-vlm drops, selects
-    from its head's raw logits over the target's real vocabulary and caps unary plus edge; whether it now does. Its
-    `_logits` stay stock: the fused select recomputes the head from the hidden states it is given."""
+    """Recover the raw logits for after_correction without changing the drafter's public logits."""
+    if mode != "after_correction":
+        return False
     module = _loaded_module(_DFLASH2)
     selector = getattr(model, "candidate_selector", None)
     softcap = getattr(getattr(model, "config", None), "final_logit_softcapping", None)
-    if (mode != "after_correction" or module is None
+    if (module is None
             or vars(type(model)).get("_unsloth_vocabulary_native", type(model)) is not module.DFlash2DraftModel
             or type(selector) is not _fused_dflash2_class(module.CandidateSelector)
             or not isinstance(softcap, (float, int)) or not 0 < softcap < math.inf):
         return False
-    # Without `_sparse_dflash2_bindings`' pins on MLX's quantized layers: this projects through the head's own call.
-    bindings = next(filter(None, (_resolved_bindings(contract, report = False) for contract in _SPARSE_DFLASH2_CONTRACTS)), None)
+    # Both draft entry points must pass stock logits to select.
+    batch = {"DFlash2DraftModel.draft_batch": ("bfa3141183b15d64", "2c44fd8ee7a12373")}
+    contracts = ({_DFLASH2: {**contract[_DFLASH2], **batch}} for contract in _SPARSE_DFLASH2_CONTRACTS)
+    bindings = next(filter(None, (_resolved_bindings(contract, report = False) for contract in contracts)), None)
     if bindings is None:
         return False
     from .utils import _kept_head_rows
 
     rows = _kept_head_rows(target, model.config.vocab_size)
-    links = tuple(inspect.getattr_static(type(model), name, None) for name in _CORRECTED_LINKS)
-    selector.__dict__["_unsloth_selection_correction"] = (ref(model), ref(selector), type(model), links, rows, bindings)
+    for cls in type(model).__mro__:
+        if cls is module.DFlash2DraftModel:
+            break
+        namespace = vars(cls)
+        bindings.extend((namespace, name, namespace.get(name)) for name in _CORRECTED_LINKS)
+    selector.__dict__["_unsloth_selection_correction"] = (ref(model), ref(selector), type(model), rows, bindings)
     return True
 
 

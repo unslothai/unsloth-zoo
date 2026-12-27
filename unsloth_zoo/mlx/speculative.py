@@ -5161,7 +5161,6 @@ def companion_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool =
     if kind == "dflash" and isinstance(dflash := source_config.get("dflash_config"), dict):
         from .inference import correct_drafter_selection
 
-        # After every check of the drafter's class and `_logits` while it is built.
         correct_drafter_selection(model, target, dflash.get("selector_softcap_mode"))
     return drafter
 

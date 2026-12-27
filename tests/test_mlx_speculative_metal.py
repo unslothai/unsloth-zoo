@@ -5746,7 +5746,9 @@ def test_a_dflash2_companion_selects_as_its_softcap_mode_says_over_the_targets_r
     monkeypatch.setattr(inference, "_draft_selector", lambda *args: walks.append(path := walk(*args)) or path)
     anchors, greedy = mx.array([3, 29]), lambda scores: mx.argmax(scores, axis = -1)
     capped = mx.tanh(raw / cap) * cap
-    native = lambda logits: CandidateSelector.select(selector, hidden, logits, anchors, greedy)
+    def native(logits):
+        return CandidateSelector.select(selector, hidden, logits, anchors, greedy)
+
     close, loose = (functools.partial(mx.allclose, atol = 2e-5, rtol = 0),
                     functools.partial(mx.allclose, atol = 2e-6, rtol = 2 * mx.finfo(mx.bfloat16).eps))
 
@@ -5801,7 +5803,8 @@ def test_a_corrected_dflash2_companion_corrects_only_while_its_drafter_would_han
     real, cap, anchors, greedy = 400, 2.0, mx.array([3, 29]), lambda scores: mx.argmax(scores, axis = -1)
     lm, model, hidden, raw = _softcapped_companion(inkling2, tmp_path, monkeypatch, "after_correction", real, cap)
     capped, native, original = mx.tanh(raw / cap) * cap, CandidateSelector.select, model.candidate_selector
-    passthrough = lambda method: lambda self, *args: method(self, *args)
+    def passthrough(method):
+        return lambda self, *args: method(self, *args)
 
     def walk(logits, softcap = None):
         candidates = mx.argpartition(logits, -16, axis = -1)[..., -16:]
@@ -5820,6 +5823,8 @@ def test_a_corrected_dflash2_companion_corrects_only_while_its_drafter_would_han
         sampler, owner, logits = greedy, CandidateSelector if link.endswith("select") else DFlash2DraftModel, capped
         if link.startswith("class "):
             patch.setattr(owner, link[6:], passthrough(getattr(owner, link[6:])))
+            if link == "class draft_batch":
+                assert not inference.correct_drafter_selection(model, lm, "after_correction")
         elif link.startswith("instance "):
             instance = original if owner is CandidateSelector else model
             patch.setitem(vars(instance), link[9:], MethodType(getattr(owner, link[9:]), instance))
@@ -5905,7 +5910,10 @@ def test_a_dflash2_drafter_convolves_bit_for_bit_and_selects_with_fp32_edges_in_
     from unsloth_zoo.mlx import inference, speculative
     model, _ = qwen
     ran, convolve, walk = [], inference._draft_convolution, inference._draft_selector
-    record = lambda name, result: ran.append(name if result is not None else "declined") or result
+    def record(name, result):
+        ran.append(name if result is not None else "declined")
+        return result
+
     monkeypatch.setattr(inference, "_draft_convolution", lambda *args: record("conv", convolve(*args)))
     monkeypatch.setattr(inference, "_draft_selector", lambda *args: record("walk", walk(*args)))
     mx.random.seed(0)
