@@ -380,7 +380,6 @@ def test_accounting_reports_a_prefix_one_component_short(monkeypatch):
 
 
 def _tiny_vlm_in_hub_layout(family, base_dir):
-    """Saves a tiny VLM with Hub-style keys (`[model.]vision_tower.vision_model.`), which Transformers 5.6+ no longer writes."""
     import transformers as T
     from safetensors.torch import load_file, save_file
 
@@ -394,7 +393,6 @@ def _tiny_vlm_in_hub_layout(family, base_dir):
     elif family == "llava":
         config = T.LlavaConfig(text_config = T.LlamaConfig(**text), vision_config = T.CLIPVisionConfig(**vision))
     else:
-        # LFM2-VL has no top-level rename to hang the nested one on, so its flat prefix keeps `model.`.
         flat = "model.vision_tower."
         config = T.AutoConfig.for_model("lfm2_vl")
         for key, value in dict(hidden_size = 32, intermediate_size = 64, block_ff_dim = 64, num_hidden_layers = 2,

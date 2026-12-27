@@ -7901,7 +7901,6 @@ _MERGE_MODEL_CLASSES = {}
 
 
 class _MergeModelName(str):
-    """Keep the checkpoint mapping local to this export, including across shards."""
     def __new__(cls, model):
         name = super().__new__(cls, type(model).__name__)
         name.model_class = type(model)
@@ -8580,7 +8579,6 @@ pass
 
 
 def _prefix_insertion_candidates(disk_module_shapes, unbacked):
-    """Disk modules that are an unbacked key plus one nested prefix component, never at the first or last two components."""
     candidates = defaultdict(list)
     for module in disk_module_shapes:
         parts = module.split(".")
@@ -8638,7 +8636,7 @@ pass
 
 def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_class_name,
                              tie_word_embeddings = False, count_packed_mxfp4 = True):
-    """LoRA targets whose weight is on disk under another prefix (one deleted or inserted component); the count check misses them (#5290)."""
+    """LoRA targets on disk under another prefix that the count check misses (#5290)."""
     converted = _convert_lora_keys_to_safetensor_format(
         lora_weights, disk_keys, model_class_name = model_class_name,
     )
@@ -8662,7 +8660,7 @@ def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_
             if candidate in backed: continue
             if _lora_adds_nothing(lora_stats): break
             groups[(lora_prefix, disk_prefix)][key] = candidate
-            break       # one vote per module: its smallest deletion, else an insertion
+            break
     # A rewrite aliasing two modules onto one tensor is a coincidence, not a missed bridge.
     return {
         prefixes : claimed for prefixes, claimed in groups.items()
