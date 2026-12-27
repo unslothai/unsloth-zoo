@@ -3687,7 +3687,7 @@ def test_loader_generate_turns_dropout_off_for_the_reply(monkeypatch, vlm, state
     monkeypatch.setattr(mlx_vlm if vlm else mlx_lm, "stream_generate", stream)
     loader._mlx_generate(root, input_ids = [[1, 2]], max_new_tokens = 1)
     assert any(before) == (state != "loaded") and during == [False] * len(before) and training() == before
-    assert locked == [int(state != "loaded")]   # replies of a model without dropout may still overlap
+    assert locked == [int(state != "loaded")]   # with dropout inactive, replies may overlap
 
 
 @real_mlx_only
