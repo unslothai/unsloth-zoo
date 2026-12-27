@@ -35,7 +35,7 @@ def card(monkeypatch):
     return use
 
 
-@pytest.mark.parametrize("arch", ["gfx1201", "gfx1201:xnack-"])
+@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201", "gfx1201:xnack-"])
 def test_measured_cards_have_tiles(card, arch):
     card(arch)
     for trans_b in (FORWARD, BACKWARD):
@@ -46,7 +46,18 @@ def test_measured_cards_have_tiles(card, arch):
     assert MX._rocm_config(GPU, "mxfp4", 48 * 8, 8, FORWARD)[0] is not None
 
 
-@pytest.mark.parametrize("arch,rocm", [("gfx1200", True), ("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
+@pytest.mark.parametrize("arch,on", [("gfx1201", True), ("gfx1200", False)])
+def test_what_only_the_r9700_was_timed_with(card, arch, on):
+    card(arch)
+    for name in RT._R9700_ONLY:
+        fmt = name if name == "mxfp8" else "gguf"
+        found = [RT.rocm_expert_tile(0, fmt, rows, trans_b, name) for trans_b in (FORWARD, BACKWARD) for rows in ROWS]
+        # The ternary types have no tile of their own: only the LoRA inside was timed.
+        assert any(found) is (on and not name.startswith("TQ")) and RT.rocm_tiles_on(0, name) is on
+    assert RT.rocm_tiles_on(0)
+
+
+@pytest.mark.parametrize("arch,rocm", [("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
 def test_other_cards_keep_the_general_rule(card, arch, rocm):
     card(arch, rocm)
     for trans_b in (FORWARD, BACKWARD):
@@ -63,7 +74,7 @@ def test_switch_brings_the_general_rule_back(card, monkeypatch, name, gguf_only)
     assert (MX._rocm_config(GPU, "mxfp4", 400, 8, FORWARD)[0] is None) is not gguf_only
 
 
-@pytest.mark.parametrize("arch,rocm,on", [("gfx1201", True, True), ("gfx1151", True, False), ("", False, True)])
+@pytest.mark.parametrize("arch,rocm,on", [("gfx1201", True, True), ("gfx1200", True, ("nvfp4",)), ("gfx1151", True, False), ("", False, True)])
 def test_nvfp4_and_mxfp8_kernels_run_on_measured_radeon_cards(card, monkeypatch, arch, rocm, on):
     card(arch, rocm)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -76,8 +87,8 @@ def test_nvfp4_and_mxfp8_kernels_run_on_measured_radeon_cards(card, monkeypatch,
     monkeypatch.setattr(torch.cuda, "device", lambda index: contextlib.nullcontext())
     monkeypatch.setattr(MX, "_PACKED_AVAILABLE", {})
     for fmt in ("nvfp4", "mxfp8"):
-        assert MX.packed_grouped_mm_available(GPU, fmt) is on
-    assert probed == (["nvfp4", "mxfp8"] if on else [])
+        assert MX.packed_grouped_mm_available(GPU, fmt) is (on if isinstance(on, bool) else fmt in on)
+    assert probed == (["nvfp4", "mxfp8"] if on is True else list(on or ()))
 
 
 def test_table_is_well_formed():
@@ -272,3 +283,32 @@ def test_columns_first_and_the_row_map_never_swap_the_grid_twice(card, monkeypat
     assert {name for name in ("N_FIRST", "ROW_MAP") if call.get(name)} == {swapped_by}
     assert call["grid"] == (-(-K // call["BLOCK_N"]), -(-E * per // call["BLOCK_M"]) + E)
     assert len(rows.calls) == (swapped_by == "ROW_MAP")
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and torch.version.hip), reason = "needs a Radeon")
+@pytest.mark.parametrize("rows", [1, 48, 700])
+@pytest.mark.parametrize("ggml_type", [T.Q4_K, T.MXFP4, T.Q8_0])
+def test_product_and_gradient_take_the_same_side(monkeypatch, ggml_type, rows):
+    """Forward and backward on the card, with the tiles on and off: which launches had a measured tile."""
+    E, N, K = 8, 256, 512
+    launches, real = [], ops._mm_launch_tile
+
+    def spy(*args, tile = None, **kwargs):
+        launches.append((args[11], tile is not None))
+        return real(*args, tile = tile, **kwargs)
+
+    monkeypatch.setattr(ops, "_mm_launch_tile", spy)
+    monkeypatch.setattr(ops, "_grouped_row_cap", lambda *a: 1 << 30)
+    packed = random_packed(ggml_type, E * N, K, seed = 0, special = False).reshape(E, N, -1).cuda()
+    counts = torch.full((E,), rows, dtype = torch.int32, device = "cuda")
+    seen = {}
+    for on in (True, False):
+        monkeypatch.setattr(RT, "_CARD", {0: on})
+        x = torch.randn(E * rows, K, generator = torch.Generator().manual_seed(0)).to("cuda", torch.bfloat16).requires_grad_()
+        launches.clear()
+        y = ops.gguf_grouped_mm(x, packed, ggml_type, (E, N, K), counts)
+        y.backward(torch.ones_like(y))
+        assert list(dict.fromkeys(launches)) == [(FORWARD, on), (BACKWARD, on)]  # the general rule tries a smaller tile where one does not fit
+        seen[on] = y.detach().float(), x.grad.float()
+    for a, b in zip(seen[True], seen[False]):
+        assert (a - b).norm() < 0.01 * b.norm()
