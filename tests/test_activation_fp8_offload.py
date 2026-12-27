@@ -55,7 +55,7 @@ def test_inf_nan_roundtrip(G):
     x[2, 7] = float("nan")
     _, y = _roundtrip(G, x)
     assert y[0, 3].item() == float("inf") and y[0, 9].item() == float("-inf")
-    # Infinities stay out of the amax, so finite values in their block keep precision.
+    # Infinities stay out of the amax, so the rest of the block keeps precision.
     finite = torch.isfinite(x[0])
     assert torch.allclose(y[0][finite].float(), x[0][finite].float(), rtol = 1 / 16, atol = 1e-2)
     assert y[1, 1].item() == float("inf")
@@ -134,7 +134,7 @@ def test_offloader_fp8_records(G, monkeypatch, dtype, stream_mode):
     monkeypatch.setenv("UNSLOTH_ACTIVATION_FP8", "1")
     off = _fake_offloader(G, stream_mode = stream_mode)
     grads = _run(off, dtype)
-    # Stream mode keeps the last of 3 checkpoint inputs on the device unquantized.
+    # Streaming keeps the last of 3 inputs unquantized.
     expected = 2 if stream_mode else 3
     assert off.stats["fp8"] == expected
     assert off.stats["fp8_saved_bytes"] == expected * 512 * 256

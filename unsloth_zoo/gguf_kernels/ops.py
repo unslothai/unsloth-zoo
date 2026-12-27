@@ -627,6 +627,7 @@ def _env_triton_38(name):
 
 _PAIR_Q4_K = _env_triton_38("UNSLOTH_GGUF_Q4_K_PAIRS")
 _PAIR_Q5_K = _env_triton_38("UNSLOTH_GGUF_Q5_K_PAIRS")
+_MXFP4_WORDS = _env_triton_38("UNSLOTH_GGUF_MXFP4_WORDS")
 _TILES_ON = _env_triton_38("UNSLOTH_GGUF_GROUPED_TILES")
 _IQ_GROUPS = _env_triton_38("UNSLOTH_GGUF_IQ_GROUPS")
 _PAIR_ARCHS = {T.Q4_K: frozenset(((8, 6), (12, 0))), T.Q5_K: frozenset(((8, 6), (8, 9), (12, 0)))}
@@ -677,6 +678,13 @@ def _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, device):
     return False, 0 if decoders is None else decoders[0 if trans_b else 1][BLOCK_M.bit_length() - 5]
 
 
+def _reads_words(packed, BLOCK_M):
+    """Whether MXFP4 blocks are read as words: 5 to 21% faster on RTX 5060 Ti with 64 rows per tile, up to 4% slower with fewer. No gain on RTX 4060 Ti."""
+    if BLOCK_M < 64 or packed.numel() % 4 or packed.data_ptr() % 4:
+        return False
+    return tuple(torch.cuda.get_device_capability(packed.device.index or 0)) == (12, 0)
+
+
 def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M, num_warps = None, tile = None):
     qk, bs = GGML_BLOCK[ggml_type]
     row_bytes = ggml_row_bytes(ggml_type, K if trans_b else N)
@@ -699,6 +707,8 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         stages = 3 if qk <= 64 else 2
         if unpacker is not None and (_IQ_GROUPS or ggml_type == T.MXFP4):
             iq_groups = unpacker
+            if ggml_type == T.MXFP4 and _MXFP4_WORDS and _reads_words(packed, BLOCK_M):
+                iq_groups += 2  # the same decoder, but five aligned words instead of 17 bytes
     BLOCK_N, BLOCK_K = (packed_rows, values) if trans_b else (values, packed_rows)
     tiles_m = (-(-M // BLOCK_M) + min(E, M)) if grouped else -(-M // BLOCK_M)
     grid = (tiles_m, -(-N // BLOCK_N))
@@ -1057,11 +1067,30 @@ def _few_rows(x, ggml_type, shape):
     return _FEW_ROWS if _FEW_ROWS and x.is_cuda and _FEW_ROWS.takes(x, int(ggml_type), shape) else None
 
 
+_ANY_ROWS = 1 << 30
+# On a Radeon AI PRO R9700 the LoRA joins these products in the kernel: {type: most rows per expert for (x @ W^T, x @ W)}.
+# With the others and with more rows it took longer than adding it afterwards.
+_ROCM_ADDEND_ROWS = {
+    T.Q4_K: (_ANY_ROWS, _ANY_ROWS), T.Q5_K: (64, 64), T.Q6_K: (32, _ANY_ROWS), T.Q3_K: (64, 0),
+    T.Q8_0: (32, _ANY_ROWS), T.Q5_1: (_ANY_ROWS, 32), T.Q5_0: (128, 0), T.Q4_0: (0, _ANY_ROWS),
+    T.MXFP4: (_ANY_ROWS, 0), T.Q2_0: (_ANY_ROWS, _ANY_ROWS), T.IQ4_NL: (0, _ANY_ROWS), T.IQ4_XS: (128, 64),
+    T.IQ3_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ2_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ1_S: (_ANY_ROWS, _ANY_ROWS),
+}
+
+
+def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
+    if device.type != "cuda" or not is_rocm_torch():
+        return False
+    return rows_per_expert > _ROCM_ADDEND_ROWS.get(ggml_type, (0, 0))[0 if trans_b else 1]
+
+
 def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     """addend: a tensor of the product's shape and dtype, added to it before the result is rounded."""
     E, N, K = shape
     inner, outer = (K, N) if trans_b else (N, K)
     M = x.shape[0]
+    if addend is not None and _rocm_adds_after(x.device, ggml_type, M / max(E, 1), trans_b):
+        return _add_after(_grouped_impl(x, packed, ggml_type, shape, counts, trans_b), addend)
     out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
     if M == 0:
         return out
