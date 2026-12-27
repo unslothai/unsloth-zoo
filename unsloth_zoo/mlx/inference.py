@@ -699,7 +699,9 @@ def _nvfp4_t1_run(spec, inputs, stock_fn):
     _NVFP4_T1_TRACE.seen = False
     fused = _nvfp4_t1_launch(spec)(*inputs)
     if _NVFP4_T1_TRACE.seen:
-        if not _nvfp4_compile_disabled() or not _nvfp4_eval_fused(lambda: mx.async_eval(fused), spec)[0]:
+        if getattr(offload.STAGED_FILLS, "fills", None) or not _nvfp4_compile_disabled():
+            return None
+        if not _nvfp4_eval_fused(lambda: mx.async_eval(fused), spec)[0]:
             return None
     if verdict:
         return fused
