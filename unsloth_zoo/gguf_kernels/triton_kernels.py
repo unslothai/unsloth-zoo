@@ -461,11 +461,29 @@ def _iq3_s_groups(b, m, tab):
 
 @triton.jit
 def _mxfp4_groups(b, m, NB: tl.constexpr, MODE: tl.constexpr):  # NB: blocks per tile; MODE as below
-    """One MXFP4 block per group, each byte read once for its two values. MODE: 1 computes in fp32, 2 sets bf16 bits."""
+    """One MXFP4 block per group, each byte read once for its two values. Modes 1/3 compute in fp32, 2/4 set bf16 bits."""
     R: tl.constexpr = b.shape[0]
-    q = tl.load(b + 1 + tl.arange(0, 16)[None, None, None, :], mask = m, other = 0).to(tl.int32)
-    e = tl.load(b, mask = m, other = 0).to(tl.int32)
-    if MODE == 1:
+    if MODE >= 3:
+        # Each block spans exactly five aligned words. The first and last can share bytes with a
+        # neighbour. The launcher checks alignment at both ends of the full stack.
+        addr = b.to(tl.int64)
+        base = (addr & -4).to(tl.pointer_type(tl.uint32))
+        shift = ((addr & 3) << 3).to(tl.uint32)
+        a0 = tl.load(base, mask = m, other = 0)
+        a1 = tl.load(base + 1, mask = m, other = 0)
+        a2 = tl.load(base + 2, mask = m, other = 0)
+        a3 = tl.load(base + 3, mask = m, other = 0)
+        a4 = tl.load(base + 4, mask = m, other = 0)
+        e = ((a0 >> shift) & 255).to(tl.int32)
+        low = tl.reshape(tl.join(tl.join(a0, a2), tl.join(a1, a3)), (R, NB, 1, 4))
+        high = tl.reshape(tl.join(tl.join(a1, a3), tl.join(a2, a4)), (R, NB, 1, 4))
+        words = ((low >> 8) >> shift) | (high << (24 - shift))
+        even = tl.join(words, words >> 16)
+        q = tl.reshape(tl.join(even, even >> 8), (R, NB, 1, 16)).to(tl.int32) & 255
+    else:
+        q = tl.load(b + 1 + tl.arange(0, 16)[None, None, None, :], mask = m, other = 0).to(tl.int32)
+        e = tl.load(b, mask = m, other = 0).to(tl.int32)
+    if MODE == 1 or MODE == 3:
         d = _bits2f(tl.where(e < 2, 0x00200000 << e, (e - 1) << 23))
         lo = _mxfp4_f32(q & 15) * d
         hi = _mxfp4_f32(q >> 4) * d
