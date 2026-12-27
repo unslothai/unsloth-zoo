@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT))
 
 
 class _Stop(Exception):
-    """Raised by the stub right after the sizing block, so no GPU work is needed."""
+    """Stops right after sizing, before any GPU work."""
 
 
 def _trainer(torch, mini_batch = None, multiplier = None):
@@ -102,7 +102,7 @@ def test_the_out_of_memory_fallback_never_asks_for_zero_chunks(monkeypatch, rows
     torch = pytest.importorskip("torch")
     from unsloth_zoo import rl_replacements as rr
 
-    # No accelerator -> 8 GB budget, which one row of this sequence alone exceeds.
+    # No accelerator: 8 GB budget, which one such row exceeds.
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     if hasattr(torch, "xpu"):
         monkeypatch.setattr(torch.xpu, "is_available", lambda: False)

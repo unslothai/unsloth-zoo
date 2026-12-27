@@ -60,10 +60,34 @@ _CHUNK_BUDGET = {}
 _CHUNK_RETRY_CALLS = 1024
 
 
-def _grouped_mm(inputs, weight, offsets):
+def _grouped_mm(inputs, weight, offsets, addend = None):
+    """addend: a tensor of the product's shape, added to it before the result is rounded."""
+    if addend is not None:
+        from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg, moe_utils as mu
+        M, (E, K, N) = inputs.shape[0], weight.shape
+        if M and inputs.is_cuda and not torch.compiler.is_compiling() and mg.triton_grouped_available(inputs.device) \
+                and mu._triton_grouped_mm_rows_ok(inputs.device, M, E, K, N):  # else torch's own product is faster
+            out = inputs.new_empty((M, N))
+            return mg.grouped_gemm(
+                inputs, weight, offsets, inputs.dtype, b_trans = False, num_experts = E, out = out,
+                config = mg.generic_gemm_config(M, E, N, K, inputs.device, inputs.dtype), backend = "triton", ends = True,
+                acc_in = True, acc_src = addend.contiguous(),
+            )
+        if inputs.device.type == "cpu":
+            out, start = inputs.new_empty((M, N)), 0
+            with torch.autocast("cpu", enabled = False):
+                for e, end in enumerate(offsets.tolist()):
+                    out[start:end] = (inputs[start:end].float() @ weight[e].float()).add_(addend[start:end])
+                    start = end
+            return out
+        return _grouped_mm(inputs, weight, offsets).add_(addend)
     # Imported late: moe_utils imports this package's mxfp4_dequant at module load.
     from unsloth_zoo.temporary_patches.moe_utils import _grouped_mm_with_backward_fix
     return _grouped_mm_with_backward_fix(inputs, weight, offsets)
+
+
+def _add_after(out, addend):
+    return out if addend is None else out.add_(addend)
 
 
 def _dequantize_chunk(param, start, end, dtype, transpose, counts):
@@ -122,7 +146,7 @@ def _packed_expert_bytes(param):
     return (param.data.numel() * param.data.element_size() + scales.numel() * scales.element_size()) / E
 
 
-def _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim, budget = None):
+def _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim, budget = None, addend = None):
     """Decode only the M routed experts, or None; an OOM lowers the learned budget so later calls skip it."""
     M = inputs.shape[0]
     E = param._original_shape[0]
@@ -141,9 +165,9 @@ def _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim, budget 
         ends = torch.cumsum(sub_counts, 0, dtype = torch.int32)
         weight = _dequantize_experts_by_id(param, experts, dtype, transpose, sub_counts)
         if _no_host_sync(inputs.device) and not _grouped_mm_capture_safe(inputs, weight):
-            out = _masked_grouped_mm(inputs, weight, ends, 0, inputs.new_zeros((M, out_dim)))
+            out = _add_after(_masked_grouped_mm(inputs, weight, ends, 0, inputs.new_zeros((M, out_dim))), addend)
         else:
-            out = _grouped_mm(inputs, weight, ends)
+            out = _grouped_mm(inputs, weight, ends, addend)
     except torch.cuda.OutOfMemoryError:
         if _tracing_or_capturing(inputs.device):
             raise
@@ -192,7 +216,8 @@ def _read_host_ends(counts, host_ends):
     return torch.cumsum(counts, 0).tolist() if host_ends is None else host_ends.read(counts)
 
 
-def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends = None):
+def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends = None, addend = None):
+    """addend: a tensor of the product's shape, added to it before the result is rounded."""
     E = param._original_shape[0] if ends is None else len(ends)
     rows, cols = _packed_rows_cols(param)
     out_dim = rows if transpose else cols
@@ -204,9 +229,9 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
     if state is not None and _expert_bytes(param, dtype) >= state[2] and _fused_fallback_ok(inputs, param):
         # One expert of this size or less already failed to allocate: skip straight to the fused kernel.
         del out
-        return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose)
+        return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose, addend = addend)
     if adaptive and ends is None:
-        result = _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim, budget)
+        result = _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim, budget, addend)
         if result is not None:
             return result
         state = _CHUNK_BUDGET.get(device.index)
@@ -234,7 +259,7 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
         if ends is None and (first > 0 or last < E):
             if _no_host_sync(device):
                 # A CUDA graph capture (or a decode step planned for one) cannot read the offsets on the host.
-                return _chunked_grouped_mm_on_device(inputs, param, counts, dtype, transpose, step, out_dim)
+                return _chunked_grouped_mm_on_device(inputs, param, counts, dtype, transpose, step, out_dim, addend)
             ends = _read_host_ends(counts, host_ends)
         if ends is None:
             # One chunk covers every expert and every row: no host offsets needed.
@@ -244,8 +269,9 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
             try:
                 weight = _dequantize_chunk(param, 0, E, dtype, transpose, counts)
                 if _no_host_sync(device) and not _grouped_mm_capture_safe(inputs, weight):
-                    return _masked_grouped_mm(inputs, weight, ends_device, 0, inputs.new_zeros((inputs.shape[0], out_dim)))
-                return _grouped_mm(inputs, weight, ends_device)
+                    out = _masked_grouped_mm(inputs, weight, ends_device, 0, inputs.new_zeros((inputs.shape[0], out_dim)))
+                    return _add_after(out, addend)
+                return _grouped_mm(inputs, weight, ends_device, addend)
             except torch.cuda.OutOfMemoryError:
                 if not adaptive:
                     raise
@@ -257,7 +283,7 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
                         f"Unsloth: one dequantized MXFP4 expert ({_expert_bytes(param, dtype)} bytes) does not fit"
                     )
                 _CHUNK_BUDGET[device.index] = [0, _CHUNK_RETRY_CALLS, _expert_bytes(param, dtype)]
-                return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose)
+                return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose, addend = addend)
             step = max(1, E // 2)
             _CHUNK_BUDGET[device.index] = [step * _expert_bytes(param, dtype), _CHUNK_RETRY_CALLS,
                                            E * _expert_bytes(param, dtype)]
@@ -274,7 +300,9 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
             out = inputs.new_empty((inputs.shape[0], out_dim))
         try:
             weight = _dequantize_chunk(param, first, last, dtype, transpose, counts)
-            result = _grouped_mm(inputs[row_start:row_end], weight, offsets)
+            result = _grouped_mm(
+                inputs[row_start:row_end], weight, offsets, None if addend is None else addend[row_start:row_end],
+            )
             if out is None:
                 # One window holds every row, so its GEMM output is the result.
                 return result
@@ -297,7 +325,7 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
                 )
             _CHUNK_BUDGET[device.index] = [0, _CHUNK_RETRY_CALLS, failed]
             del out
-            return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose)
+            return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose, addend = addend)
         del weight
         first = last
     return out if out is not None else inputs.new_empty((inputs.shape[0], out_dim))
@@ -348,7 +376,7 @@ def _masked_grouped_mm(inputs, weight, ends, first, out):
     return out
 
 
-def _chunked_grouped_mm_on_device(inputs, param, counts, dtype, transpose, step, out_dim):
+def _chunked_grouped_mm_on_device(inputs, param, counts, dtype, transpose, step, out_dim, addend = None):
     """Each chunk's GEMM runs over every row with absolute ends as offsets; only the chunk's own rows are kept."""
     E = param._original_shape[0]
     M = inputs.shape[0]
@@ -385,14 +413,14 @@ def _chunked_grouped_mm_on_device(inputs, param, counts, dtype, transpose, step,
                     raise
                 if device.type == "cuda":
                     _CHUNK_BUDGET[device.index] = [0, _CHUNK_RETRY_CALLS, failed]
-                return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose)
+                return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose, addend = addend)
             step //= 2
             if device.type == "cuda":
                 _CHUNK_BUDGET[device.index] = [step * _expert_bytes(param, dtype), _CHUNK_RETRY_CALLS, failed]
             continue
         del weight, part
         first = last
-    return out
+    return _add_after(out, addend)
 
 
 def _fused_fallback_ok(inputs, param):
@@ -438,22 +466,22 @@ def _scales(param):
     return scales
 
 
-def _grouped(inputs, param, counts, ends, transpose, host_ends = None):
+def _grouped(inputs, param, counts, ends, transpose, host_ends = None, addend = None):
     if _fused(inputs, param, transpose):
-        return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose)
-    return _chunked_grouped_mm(inputs, param, counts, ends, inputs.dtype, transpose, host_ends)
+        return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose, addend = addend)
+    return _chunked_grouped_mm(inputs, param, counts, ends, inputs.dtype, transpose, host_ends, addend)
 
 
 class _Mxfp4GroupedLinear(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, inputs, param, counts, ends, host_ends = None):
+    def forward(ctx, inputs, param, counts, ends, host_ends = None, addend = None):
         ctx.param = param
         ctx.ends = ends
         ctx.host_ends = host_ends
         ctx.save_for_backward(counts)
         with torch.no_grad():
-            return _grouped(inputs, param, counts, ends, True, host_ends)
+            return _grouped(inputs, param, counts, ends, True, host_ends, addend)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -463,19 +491,21 @@ class _Mxfp4GroupedLinear(torch.autograd.Function):
             host_ends = None if ctx.host_ends is None else ctx.host_ends.adopt(counts)
             with torch.no_grad():
                 grad_input = _grouped(grad_output.contiguous(), ctx.param, counts, ctx.ends, False, host_ends)
-        return grad_input, None, None, None, None
+        return grad_input, None, None, None, None, grad_output if ctx.needs_input_grad[5] else None
 
 
-def mxfp4_grouped_linear(inputs, param, counts, ends = None, host_ends = None):
-    """Grouped `inputs @ W_e` over expert-sorted rows; `ends` is the host cumsum of `counts`, or None."""
+def mxfp4_grouped_linear(inputs, param, counts, ends = None, host_ends = None, addend = None):
+    """Grouped `inputs @ W_e` over expert-sorted rows; `ends` is the host cumsum of `counts`, or None.
+    addend: a tensor of the product's shape, added to it before the result is rounded."""
     if not is_mxfp4_expert_param(param):
         offsets = torch.cumsum(counts, 0, dtype = torch.int32)
-        return _grouped_mm(inputs.contiguous(), param.to(inputs.dtype), offsets)
+        out = _grouped_mm(inputs.contiguous(), param.to(inputs.dtype), offsets)
+        return out if addend is None else out + addend
     inputs = inputs.contiguous()
-    if not (torch.is_grad_enabled() and inputs.requires_grad):
+    if not (torch.is_grad_enabled() and (inputs.requires_grad or (addend is not None and addend.requires_grad))):
         with torch.no_grad():
-            return _grouped(inputs, param, counts, ends, True, host_ends)
-    return _Mxfp4GroupedLinear.apply(inputs, param, counts, ends, host_ends)
+            return _grouped(inputs, param, counts, ends, True, host_ends, addend)
+    return _Mxfp4GroupedLinear.apply(inputs, param, counts, ends, host_ends, addend)
 
 
 def _lora_delta(experts, name, inputs, ends_device):
@@ -578,6 +608,15 @@ class Mxfp4StackedExperts(nn.Module):
         gate, up = gate_up.chunk(2, dim = -1)
         return self.act_fn(gate) * up
 
+    def _product(self, name, rows, counts, ends, host_ends, ends_device):
+        from unsloth_zoo.temporary_patches.moe_utils import _lora_joins_packed_base
+        param = getattr(self, name)
+        delta = _lora_delta(self, name, rows, ends_device)
+        if delta is not None and _lora_joins_packed_base(rows):
+            return mxfp4_grouped_linear(rows, param, counts, ends, host_ends, delta)
+        out = mxfp4_grouped_linear(rows, param, counts, ends, host_ends)
+        return out if delta is None else out + delta
+
     def forward(self, hidden_states, topk_idx, topk_weight):
         self.finalize()
         num_tokens, top_k = topk_idx.shape
@@ -598,15 +637,9 @@ class Mxfp4StackedExperts(nn.Module):
             ends = ends_device.tolist()
         host_ends = None if ends is not None or torch.compiler.is_compiling() else _HostEnds(counts)
 
-        gate_up = mxfp4_grouped_linear(rows, self.gate_up_proj, counts, ends, host_ends)
-        delta = _lora_delta(self, "gate_up_proj", rows, ends_device)
-        if delta is not None:
-            gate_up = gate_up + delta
+        gate_up = self._product("gate_up_proj", rows, counts, ends, host_ends, ends_device)
         hidden = self._activate(gate_up).to(rows.dtype)
-        out = mxfp4_grouped_linear(hidden, self.down_proj, counts, ends, host_ends)
-        delta = _lora_delta(self, "down_proj", hidden, ends_device)
-        if delta is not None:
-            out = out + delta
+        out = self._product("down_proj", hidden, counts, ends, host_ends, ends_device)
 
         # Avoids a [T, top_k, H] fp32 product.
         if _weighted_unpermute is not None and out.is_cuda and num_tokens > 0:

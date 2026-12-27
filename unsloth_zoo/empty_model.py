@@ -1547,6 +1547,7 @@ def align_vision_tower_names(new_model, quant_state_dict, layer_names):
     from collections import OrderedDict
     cache = {}
     renamed = OrderedDict()
+    renamed.__dict__.update(getattr(quant_state_dict, "__dict__", {}))  # _unsloth_checkpoint_source
     for key, value in quant_state_dict.items():
         new_key = vllm_vision_name_to_hf(key, new_model, cache)
         if new_key != key and new_key in quant_state_dict:
@@ -1872,7 +1873,8 @@ def _resolve_safetensors_index(model_path, revision = None, cache_dir = None):
         index = get("model.safetensors.index.json")
         if index is not None:
             with open(index) as f: weight_map = json.load(f)["weight_map"]
-            files = {name: get(name) for name in set(weight_map.values())}
+            from .shard_names import _shard_name_stays_inside
+            files = {name: get(name) if _shard_name_stays_inside(name) else None for name in set(weight_map.values())}
             if any(v is None for v in files.values()): return None
             return {k: files[v] for k, v in weight_map.items()}
         single = get("model.safetensors")

@@ -7,6 +7,7 @@ import copy
 import hashlib
 import math
 import os
+import re
 import sys
 import warnings
 from collections.abc import Mapping
@@ -26,6 +27,7 @@ from .preference import (
 )
 from .batch_rows import reads_batch_rows
 from .utils import (
+    compile_step,
     live_state,
     _RAW_INPUT_IDS_FOR_LABELS,
     _VIDEO_PART_TYPES,
@@ -123,12 +125,18 @@ class _VLLMRollout:
 _VLLM_CONFIG_OWNED = ("seed", "n", "temperature", "max_tokens", "logprobs")
 
 
+def _eos_ids(value):
+    if value is None:
+        return ()
+    return (int(value),) if isinstance(value, (int, np.integer)) else tuple(value)
+
+
 def vllm_rollout_params(sampling, eos_id, vllm_sampling_params=None):
     import inspect
 
     params = dict(
         temperature=sampling.temperature, top_p=sampling.top_p, top_k=sampling.top_k or -1,
-        min_p=sampling.min_p or 0.0, repetition_penalty=sampling.repetition_penalty, stop_token_ids=[eos_id],
+        min_p=sampling.min_p or 0.0, repetition_penalty=sampling.repetition_penalty,
     )
     if vllm_sampling_params is not None:
         kind = type(vllm_sampling_params)
@@ -143,19 +151,26 @@ def vllm_rollout_params(sampling, eos_id, vllm_sampling_params=None):
             }
         params.update((name, value) for name, value in overrides.items()
                       if name in names and name not in _VLLM_CONFIG_OWNED)
-    if params["top_p"] == 0:  # keeps only the most likely token (HF's min_tokens_to_keep=1); vLLM wants 0 < top_p <= 1
-        params.update(top_p=1.0, top_k=1)
+    # vLLM still honors explicit stop_token_ids under ignore_eos.
+    eos = () if params.get("ignore_eos") else _eos_ids(eos_id)
+    params["stop_token_ids"] = list(dict.fromkeys((*eos, *(params.get("stop_token_ids") or ()))))
+    if params["top_p"] == 0:
+        params.update(temperature=0.0, top_p=1.0, top_k=1)
     return params
 
 
-def cut_completion(token_ids, finish_reason, *, eos_id, pad_id):
-    """TRL's completion runs through the first EOS and reports whether it was truncated; the generation engine leaves the stopping id out of token_ids."""
-    ids = [int(token) for token in token_ids]
-    if finish_reason == "stop" and eos_id is not None:
-        ids.append(int(eos_id))
-    if eos_id is not None and eos_id in ids:
-        ids = ids[:ids.index(eos_id) + 1]
-    truncated = not ids or ids[-1] not in (eos_id, pad_id)
+def cut_completion(token_ids, finish_reason, *, eos_id, pad_id, stop_id=None, whole=False):
+    """Native generation omits the stop token; vLLM returns the whole sampled sequence."""
+    eos = _eos_ids(eos_id)
+    ids = []
+    for token in token_ids:
+        ids.append(int(token))
+        if not whole and ids[-1] in eos:
+            break
+    else:
+        if finish_reason == "stop" and eos:
+            ids.append(int(eos[0] if stop_id is None else stop_id))
+    truncated = not ids or ids[-1] not in (*eos, pad_id)
     return ids, truncated
 
 
@@ -205,35 +220,53 @@ def calculate_rewards(
         details = {key: values[row] for key, values in kwargs.items() if key != "trainer_state"}
         warnings.warn(
             "Unsloth MLX GRPO: every reward function returned None for the "
-            f"completion with {details}; it scores 0.",
+            f"completion with {details}; it gets no advantage.",
             stacklevel=2,
         )
     return rewards
 
 
-def group_advantages(rewards_per_func, reward_weights, num_generations, scale_rewards):
-    """Advantages and the reward statistics TRL logs for one generation batch."""
+def weighted_rewards(rewards_per_func, reward_weights):
     rewards = np.nansum(
         rewards_per_func * np.asarray(reward_weights, dtype=np.float32)[None, :], axis=1,
     ).astype(np.float32)
-    groups = rewards.reshape(-1, num_generations)
-    mean = np.repeat(groups.mean(axis=1), num_generations)
-    advantages = rewards - mean
-    if scale_rewards in ("group", "none"):
-        std = np.repeat(groups.std(axis=1, ddof=1), num_generations)
-    elif scale_rewards == "batch":
-        std = np.full_like(rewards, rewards.std(ddof=1))
-    else:
+    rewards[np.isnan(rewards_per_func).all(axis=1)] = np.nan
+    return rewards
+
+
+def scored_mean(values):
+    values = np.asarray(values)
+    scored = values[~np.isnan(values)]
+    return float(np.mean(scored)) if scored.size else math.nan
+
+
+def group_statistics(groups):
+    """Constant rows take their exact value, not a mean with rounding residue: residue over 1e-4 would become a real advantage."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        mean, std = np.nanmean(groups, axis=1), np.nanstd(groups, axis=1, ddof=1)
+        low = np.nanmin(groups, axis=1)
+        constant = low == np.nanmax(groups, axis=1)
+    return np.where(constant, low, mean), np.where(constant & ~np.isnan(std), np.float32(0), std)
+
+
+def group_advantages(rewards_per_func, reward_weights, num_generations, scale_rewards):
+    """As in TRL 1.6+, an unscored completion stays out and gets no advantage."""
+    rewards = weighted_rewards(rewards_per_func, reward_weights)
+    mean, std = (np.repeat(value, num_generations) for value in group_statistics(rewards.reshape(-1, num_generations)))
+    if scale_rewards == "batch":
+        std = np.full_like(rewards, group_statistics(rewards[None])[1][0])
+    elif scale_rewards not in ("group", "none"):
         raise ValueError(
             f"Unsloth MLX GRPO: scale_rewards must be one of "
             f"{', '.join(GRPO_SCALE_REWARDS)}, got {scale_rewards!r}."
         )
-    std = std.astype(np.float32)
+    advantages = rewards - mean
     if scale_rewards != "none":
         advantages = advantages / (std + np.float32(1e-4))
-    return advantages.astype(np.float32), {
-        "reward": float(mean.mean()),
-        "reward_std": float(std.mean()),
+    return np.nan_to_num(advantages, nan=0.0), {
+        "reward": scored_mean(rewards),
+        "reward_std": scored_mean(std),
         "frac_reward_zero_std": float(np.isclose(std, 0.0, rtol=1e-5, atol=1e-8).mean()),
     }
 
@@ -241,7 +274,8 @@ def group_advantages(rewards_per_func, reward_weights, num_generations, scale_re
 def scalerl_sample_weights(rewards, num_generations, lengths, exclude, prompt_level):
     """ScaleRL weights: exclude drops zero-variance groups from both the loss and the token count."""
     groups = rewards.reshape(-1, num_generations)
-    keep = ~np.isclose(groups.std(axis=1, ddof=1), 0.0) if exclude else np.ones(len(groups), dtype=bool)
+    # Also drops a NaN std: with fewer than two scored completions the group has no advantage to train on.
+    keep = group_statistics(groups)[1] > 1e-8 if exclude else np.ones(len(groups), dtype=bool)
     rows = np.repeat(keep, num_generations).astype(np.float64)
     tokens = (lengths * rows).reshape(-1, num_generations).sum(axis=1)
     if prompt_level:
@@ -336,8 +370,8 @@ def _scored_as_step(logps, step_compiled):
                 if key not in compiled:
                     run = lambda batch, lengths, indices, prefix: mx.value_and_grad(
                         lambda anchor: (anchor, logps(model, batch, lengths, indices, prefix)))(mx.array(0.0))[0][1]
-                    compiled[key] = reads_batch_rows(model, mx.compile(
-                        run, inputs=[live_state(model), mx.random.state], outputs=[mx.random.state]))
+                    compiled[key] = reads_batch_rows(model, compile_step(
+                        run, model, inputs=[live_state(model), mx.random.state], outputs=[mx.random.state]))
                 return compiled[key](batch, lengths, indices, prefix)
             except Exception as error:
                 # Scoring runs while a batch is fetched, outside the step's compile fallback: score eagerly instead.
@@ -711,6 +745,8 @@ def hf_logits_filter(sampling, logits):
         logits = logits / sampling.temperature
     removed = mx.array(-float("inf"), mx.float32)
     vocab = logits.shape[-1]
+    if sampling.top_p == 0:
+        return mx.where(mx.arange(vocab) == mx.argmax(logits, axis=-1, keepdims=True), logits, removed)
     if sampling.top_k:
         kept = vocab - min(int(sampling.top_k), vocab)
         cutoff = mx.sort(logits, axis=-1)[..., kept:kept + 1]
@@ -791,13 +827,55 @@ def _derived_seed(*parts):
                .generate_state(1, np.uint64)[0])
 
 
+_NPR_ENV = "UNSLOTH_GRPO_NO_POSITIVE_RESAMPLING"
+
+
+def _npr_settings():
+    """ScaleRL No-Positive-Resampling (arXiv 2510.13786) switches, as on CUDA: (pass_reward, pass_rate) or None."""
+    if os.environ.get(_NPR_ENV, "0").strip().lower() not in ("1", "true", "on", "yes"):
+        return None
+    pass_reward = float(os.environ.get("UNSLOTH_GRPO_NPR_PASS_REWARD", "1.0"))
+    pass_rate = float(os.environ.get("UNSLOTH_GRPO_NPR_PASS_RATE", "0.9"))
+    if not 0.0 < pass_rate <= 1.0:
+        raise ValueError(f"Unsloth: UNSLOTH_GRPO_NPR_PASS_RATE must be in (0, 1], got {pass_rate}.")
+    return pass_reward, pass_rate
+
+
+def _npr_row_key(row):
+    return hashlib.sha1(repr(_npr_content(row)).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _npr_content(value):
+    if isinstance(value, (list, tuple)):
+        return [_npr_content(item) for item in value]
+    if isinstance(value, Mapping):
+        return {name: _npr_content(value[name]) for name in sorted(value, key=str)}
+    if hasattr(value, "detach"):
+        import torch
+        data = value.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
+        return (value.dtype, tuple(value.shape), hashlib.sha1(data).hexdigest())
+    if isinstance(value, mx.array):
+        data = np.asarray(value.reshape(-1).view(mx.uint8))
+        return (value.dtype, value.shape, hashlib.sha1(data.tobytes()).hexdigest())
+    if getattr(value, "mode", None) in ("P", "PA") and hasattr(value, "convert"):
+        value = value.convert("RGBA")
+    if getattr(getattr(value, "dtype", None), "hasobject", False):
+        return _npr_content(value.tolist())  # object-dtype bytes are addresses, not content
+    if hasattr(value, "tobytes") and (hasattr(value, "size") or hasattr(value, "shape")):
+        return (hashlib.sha1(value.tobytes()).hexdigest(),
+                *(getattr(value, name, None) for name in ("mode", "size", "shape", "dtype")))
+    # An opaque object's repr may embed an address, which differs across runs.
+    return repr(value) if isinstance(value, str) else re.sub(" at 0x[0-9a-fA-F]+", "", repr(value))
+
+
 class _RepeatSamplerOrder:
     """TRL's RepeatSampler order: one generator seeded once, one permutation per epoch."""
 
     def __init__(self, size, seed, shuffle):
         self._size = size
-        self._orders = []
-        self._draw = None
+        self._epoch = -1
+        self._permute = None
+        self._stream = (lambda: None), (lambda state: None)
         if not shuffle:
             return
         try:
@@ -810,18 +888,35 @@ class _RepeatSamplerOrder:
                 stacklevel=3,
             )
             rng = np.random.default_rng(seed)
-            self._draw = lambda: rng.permutation(size).tolist()
+            self._permute = lambda n: rng.permutation(n).tolist()
+            self._stream = (lambda: rng.bit_generator.state), (lambda state: setattr(rng.bit_generator, "state", state))
         else:
             generator = torch.Generator()
             generator.manual_seed(seed)
-            self._draw = lambda: torch.randperm(size, generator=generator).tolist()
+            self._permute = lambda n: torch.randperm(n, generator=generator).tolist()
+            self._stream = (lambda: generator.get_state().tolist()), (
+                lambda state: generator.set_state(torch.tensor(state, dtype=torch.uint8)))
+
+    def state(self):
+        return self._stream[0]()
+
+    def restore(self, epoch, state):
+        self._epoch = epoch
+        self._stream[1](state)
+
+    def permutation(self, n):
+        return list(range(n)) if self._permute is None else self._permute(n)
 
     def __call__(self, epoch):
-        while len(self._orders) <= epoch:
-            self._orders.append(
-                list(range(self._size)) if self._draw is None else self._draw()
-            )
-        return self._orders[epoch]
+        while self._epoch < epoch:
+            self._indexes = self.permutation(self._size)
+            self._epoch += 1
+        return self._indexes
+
+
+def _grpo_batches(indexes, chunk, repeats):
+    return tuple(tuple(indexes[at:at + chunk]) for at in range(0, len(indexes) - chunk + 1, chunk)
+                 for _ in range(repeats))
 
 
 def grpo_row_layout(order, block, key, classes=None):
@@ -898,9 +993,18 @@ class GRPOBatchPlan:
         with_old_logps, with_reference, max_seq_length, seed, counts_tokens=True,
         processor=None, model_config=None, vision=False, rollout_old=False, group_by_length=False, layout_block=1,
         skip_zero_advantage=False, sample_weighting=None, media_signatures=None, prefix_grouping=False,
-        first_pass_slots=0,
+        first_pass_slots=0, no_positive_resampling=None,
     ):
         self._dataset = dataset
+        # (pass reward, pass rate, sampler order, prompts per generation)
+        self._npr = no_positive_resampling
+        if no_positive_resampling is not None:
+            self._npr_stats, self._npr_solved, self._npr_keys, self._npr_epoch = {}, set(), {}, 0
+            schedule, self._npr_indexes = list(schedule), no_positive_resampling[2](0)
+            # Any prompt may come later: the shortest, and the longest with its completion, bound every width.
+            rows = range(len(prompt_ids))
+            self._npr_extremes = (min(rows, key=lambda row: len(prompt_ids[row])),
+                                  max(rows, key=lambda row: len(prompt_ids[row]) + max_tokens[row]))
         self._first_pass_slots = first_pass_slots
         self._media_signatures = media_signatures
         self._tokenizer = tokenizer
@@ -961,6 +1065,13 @@ class GRPOBatchPlan:
     def batch_index_for_visit(self, absolute_visit):
         return int(absolute_visit) % len(self._schedule)
 
+    def stop_ids_for(self, model):
+        ids = {token for token, in generate_module._eos_stop_tokens(self._tokenizer)}
+        for config in (getattr(model, "config", None), getattr(model, "_config", None)):
+            ids.update(_eos_ids(_config_get(config, "eos_token_id")))
+        # Older generators omit the sampled ID, so keep the tokenizer's default first.
+        return (self.eos_id, *sorted(ids - {self.eos_id}))
+
     def bind(
         self, model, reward_funcs, *, trainer_state, reward_weights=None,
         reference_policy=None, rollout_context=None, keep_completions=False, scorer=None,
@@ -972,6 +1083,7 @@ class GRPOBatchPlan:
         if self._prefix and scorer is None:
             raise ValueError("Unsloth MLX GRPO: a shared-prompt plan needs the loss's runtime CCE scorer.")
         self._model = model
+        self.stop_ids = self.stop_ids_for(model)
         self._reward_funcs = list(reward_funcs)
         self._reward_weights = (
             [1.0] * len(self._reward_funcs) if reward_weights is None
@@ -1006,6 +1118,8 @@ class GRPOBatchPlan:
     def width_rungs(self, index):
         """Every padded width a micro-step of this entry's generation can take."""
         chunk = self._schedule[self._generation_start(index) % len(self._schedule)]
+        if self._npr is not None:
+            chunk = self._npr_extremes
         low = self._width(min(len(self._prompt_ids[prompt]) for prompt in chunk) + 1)
         high = self._width(max(
             len(self._prompt_ids[prompt]) + self._max_tokens[prompt] for prompt in chunk
@@ -1043,7 +1157,8 @@ class GRPOBatchPlan:
         if self._families is not None:
             return True
         # An engaged shared prompt lays out whole groups per micro-step, which the surveyed families do not plan.
-        if self._processor is None or self._prefix:
+        # Later epochs are drawn as training reaches them, so the survey cannot cover their prompts.
+        if self._processor is None or self._prefix or self._npr is not None:
             return False
         surveyed, entries = {}, []
         with _preserved_preprocessing_rng():
@@ -1087,13 +1202,70 @@ class GRPOBatchPlan:
         return drift
 
     def pop_metrics(self):
-        """Generation-side metrics recorded since the last call, each averaged."""
-        values = {name: float(np.mean(recorded)) for name, recorded in self._metrics.items()}
+        values = {name: scored_mean(recorded) for name, recorded in self._metrics.items()}
         self._metrics = {}
         return values
 
     def _record(self, name, value):
         self._metrics.setdefault(name, []).append(float(value))
+
+    def _npr_key(self, prompt, row=None):
+        if prompt not in self._npr_keys:
+            self._npr_keys[prompt] = _npr_row_key(self._dataset[prompt] if row is None else row)
+        return self._npr_keys[prompt]
+
+    def _npr_record(self, prompts, rewards):
+        pass_reward, pass_rate, *_ = self._npr
+        groups = weighted_rewards(rewards, self._reward_weights).reshape(-1, self.num_generations)
+        passes = (groups >= pass_reward).sum(axis=1)
+        attempts = (~np.isnan(groups)).sum(axis=1)
+        for group, (passed, tried) in enumerate(zip(passes.tolist(), attempts.tolist())):
+            key = self._npr_keys[prompts[group * self.num_generations]]
+            total_passed, total_tried = self._npr_stats.get(key, (0, 0))
+            self._npr_stats[key] = (total_passed + passed, total_tried + tried)
+            if total_tried + tried and (total_passed + passed) / (total_tried + tried) >= pass_rate:
+                self._npr_solved.add(key)
+        self._record("npr/solved_prompts", len(self._npr_solved))
+        self._record("npr/batch_pass_rate", passes.sum() / max(attempts.sum(), 1))
+
+    def _npr_draw_epoch(self, visit):
+        epoch = (visit % len(self._schedule)) // self._cycle_length
+        if epoch <= self._npr_epoch:
+            return
+        order = self._npr[2]
+        indexes = order(epoch)
+        if self._npr_solved:
+            kept = [index for index in indexes if self._npr_key(index) not in self._npr_solved]
+            if not kept:
+                warnings.warn("Unsloth: No-Positive-Resampling marked every prompt solved; sampling all of them again.",
+                              stacklevel=3)
+            elif len(kept) < len(indexes):
+                pool = sorted(kept)
+                while len(kept) < len(indexes):
+                    kept.extend(pool[j] for j in order.permutation(len(pool)))
+                indexes = kept[:len(indexes)]
+        self._npr_schedule(epoch, indexes)
+
+    def _npr_schedule(self, epoch, indexes):
+        self._npr_epoch, self._npr_indexes = epoch, indexes
+        start = epoch * self._cycle_length
+        batches = _grpo_batches(indexes, self._npr[3], self._repeats)
+        self._schedule[start:start + self._cycle_length] = batches[:max(0, len(self._schedule) - start)]
+
+    def npr_state(self):
+        return None if self._npr is None else {
+            "stats": self._npr_stats.copy(), "solved": sorted(self._npr_solved), "epoch": self._npr_epoch,
+            "indexes": self._npr_indexes, "stream": self._npr[2].state()}
+
+    def load_npr_state(self, state):
+        if self._npr is None or not state:
+            return
+        self._npr_stats = {key: tuple(counts) for key, counts in state["stats"].items()}
+        self._npr_solved = set(state["solved"])
+        if len(state["indexes"]) != len(self._dataset):
+            raise ValueError("Unsloth MLX GRPO: dataset size changed since the resampling checkpoint.")
+        self._npr[2].restore(state["epoch"], state["stream"])
+        self._npr_schedule(state["epoch"], state["indexes"])
 
     def _pack(self, sequences, prompt_lengths, width):
         batch = np.full((len(sequences), width), self.pad_id, dtype=np.int32)
@@ -1270,8 +1442,13 @@ class GRPOBatchPlan:
     def _generate(self, visit):
         if self._model is None:
             raise RuntimeError("Unsloth MLX GRPO: bind the plan before fetching batches.")
+        if self._npr is not None:
+            self._npr_draw_epoch(visit)
         prompts = self._generation_prompts(visit)
         read = {prompt: self._dataset[prompt] for prompt in dict.fromkeys(prompts)}
+        if self._npr is not None:
+            for prompt, row in read.items():
+                self._npr_key(prompt, row)
         # Read again each generation and held only for it: the plan keeps no pixels.
         encoded = {prompt: self._reencode(prompt, row) for prompt, row in read.items()} if self.vision else {}
         images = any(inputs is not None for *_, inputs in encoded.values())
@@ -1295,7 +1472,7 @@ class GRPOBatchPlan:
         native = engine is self._model and isinstance(self._model, nn.Module)
         share = rows >= len(requests) and not (native and _length_dependent_ropes(self._model))
         defaults = GenerationDefaults(
-            max_tokens=self.sampling.max_tokens, stop_token_ids=(self.eos_id,),
+            max_tokens=self.sampling.max_tokens, stop_token_ids=self.stop_ids,
             logits_warp=_rollout_sampling(self.sampling, (), self.rollout_old)[1], batched_draws=True,
             logprob_arrays=self.rollout_old,
             token_ids_only=True,  # completions are decoded once, after the cut
@@ -1337,7 +1514,8 @@ class GRPOBatchPlan:
 
     def _finish_generation(self, visit, prompts, read, encoded, results):
         cut = [
-            cut_completion(result.token_ids, result.finish_reason, eos_id=self.eos_id, pad_id=self.pad_id)
+            cut_completion(result.token_ids, result.finish_reason, eos_id=self.stop_ids, pad_id=self.pad_id,
+                           stop_id=getattr(result, "stop_token_id", None), whole=isinstance(result, _VLLMRollout))
             for result in results
         ]
         completion_ids = [ids for ids, _ in cut]
@@ -1367,12 +1545,13 @@ class GRPOBatchPlan:
             rewards, self._reward_weights, self.num_generations, self.scale_rewards,
         )
         self._record_generation(lengths, truncated, rewards, reward_stats)
+        if self._npr is not None:
+            self._npr_record(prompts, rewards)
         kept = ~truncated if self.mask_truncated_completions else np.ones_like(truncated)
         weights = None
         if self.sample_weighting is not None:
-            combined = np.nansum(rewards * np.asarray(self._reward_weights, dtype=np.float32)[None, :], axis=1)
             weights, excluded = scalerl_sample_weights(
-                combined.astype(np.float32), self.num_generations, lengths * kept, *self.sample_weighting,
+                weighted_rewards(rewards, self._reward_weights), self.num_generations, lengths * kept, *self.sample_weighting,
             )
             self._record("frac_reward_zero_std_excluded", excluded)
         if self._keep_completions:
@@ -1388,7 +1567,7 @@ class GRPOBatchPlan:
             }
         # Shuffled before scoring so each old/reference chunk is one micro-batch at its own width, and a first iteration's ratio is exactly 1 when eager.
         order = self._shuffled(visit, len(prompts))
-        # Exactly zero, not TRL's zero std: a rounded group mean leaves a tiny advantage that still has gradient.
+        # Exactly zero, not TRL's zero std: rewards closer than its tolerance still have a gradient.
         dead = (advantages == 0) & self.skip_zero_advantage
         eager = False
         if self._prefix:
@@ -1689,14 +1868,11 @@ def create_grpo_batch_plan(
     # A generation opens a multiple of gcd(repeats, grad_accum) micro-steps into its accumulation window.
     first_pass = math.gcd(repeats, grad_accum) if first_pass_old_logps and with_old_logps else 0
     order = _RepeatSamplerOrder(len(prompt_ids), _normalize_seed(seed), shuffle)
+    npr = _npr_settings()
 
     def batches_for_epoch(epoch):
-        prompts = order(epoch)
-        return tuple(
-            tuple(prompts[start:start + chunk])
-            for start in range(0, len(prompts) - chunk + 1, chunk)
-            for _ in range(repeats)
-        )
+        prompts = order(0 if npr else epoch)  # No-Positive-Resampling draws each later epoch as it starts
+        return _grpo_batches(prompts, chunk, repeats)
 
     schedule, cycle_length = _finite_batch_schedule(
         batches_for_epoch, num_batches=num_batches, num_epochs=num_epochs,
@@ -1731,6 +1907,7 @@ def create_grpo_batch_plan(
         group_by_length=group_by_length, layout_block=math.gcd(steps_per_generation, grad_accum),
         skip_zero_advantage=skip_zero_advantage, sample_weighting=sample_weighting, media_signatures=signatures,
         prefix_grouping=prefix_grouping, first_pass_slots=first_pass,
+        no_positive_resampling=None if npr is None else (*npr, order, chunk),
     )
 
 

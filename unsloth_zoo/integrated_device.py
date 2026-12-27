@@ -26,7 +26,7 @@ _ENV_FALSE = ("0", "false", "no", "off")
 # 1 allows expandable segments on an excluded board, 0 disables them everywhere.
 FORCE_ENV = "UNSLOTH_FORCE_EXPANDABLE_SEGMENTS"
 
-# The DMI pair is included because ACPI-booted ARM boards have no /proc/device-tree.
+# The DMI pair is for ACPI-booted ARM boards, which have no /proc/device-tree.
 BOARD_IDENTITY_FILES = (
     "/etc/nv_tegra_release",
     "/proc/device-tree/model",

@@ -522,3 +522,100 @@ def test_an_unread_table_that_no_longer_matches_its_checkpoint_is_read(hashed):
             shard.weight = mx.concatenate([shard.weight, shard.weight[:1]])
     assert mx.array_equal(model.language_model.model(TOKENS, None), kept.language_model.model(TOKENS, None)).item()
     assert not model._unsloth_unread_tables
+
+
+@pytest.fixture
+def too_large(model, monkeypatch, tmp_path):
+    """The table is in one tensor that Metal could not hold: any mx.eval of it fails, as there."""
+    limit = model.table.weight.nbytes - 1
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "0")  # not a matter of choice then
+    monkeypatch.setattr(batch_rows, "_has_metal", lambda: True)
+    monkeypatch.setattr(batch_rows, "_MIN_TABLE_BYTES", 1)
+    monkeypatch.setattr(batch_rows, "_COPIED_BYTES", limit // 4)
+    monkeypatch.setattr(batch_rows, "_HELD_ROWS", 16)
+    monkeypatch.setattr(mx, "device_info", lambda *_: {"max_recommended_working_set_size": 10 ** 12, "max_buffer_length": limit})
+    kept = {name: mx.array(value) for name, value in model.table.items()}
+    mx.eval(kept)
+    for name, value in mx.load(str(tmp_path / "model.safetensors")).items():
+        model.table[name.rpartition(".")[2]] = value
+    real = mx.eval
+
+    def limited(*args):
+        assert all(value.nbytes <= limit for _, value in tree_flatten(args) if isinstance(value, mx.array)), "over the largest buffer"
+        return real(*args)
+
+    monkeypatch.setattr(mx, "eval", limited)
+    model._unsloth_unread_tables = batch_rows.leave_ngram_tables(model, tmp_path)
+    return model, kept
+
+
+def test_a_table_over_the_largest_buffer_is_only_read_by_rows(too_large):
+    model, kept = too_large
+    ids = mx.array([[1, 5, 4095], [0, 7, 1]])
+    table = nn.QuantizedEmbedding(ROWS, DIMS) if "scales" in kept else nn.Embedding(ROWS, DIMS)
+    table.update(kept)
+    want = table(ids)
+    assert model._unsloth_unread_tables == {NAME} == set(batch_rows.tables_over_the_buffer_limit(model))
+    assert mx.array_equal(model(ids), want).item()
+    loader.read_unread_weights(model)  # what a save asks for
+    assert model._unsloth_unread_tables == {NAME}
+    said = []
+    with batch_rows.tables_on_disk(model, said.append, generates = True):
+        assert "single buffer" in said[0] and mx.array_equal(model(ids), want).item()
+    for name, rows in batch_rows.rows_to_save(model).items():
+        parts = list(rows())
+        assert (len(parts) > 1 or not name.endswith("weight")) and mx.array_equal(mx.concatenate(parts), kept[name.rpartition(".")[2]]).item()
+
+
+def _save_over_its_checkpoint(model, folder, rows):
+    with utils._mlx_module_state_restored(list(model.modules())):
+        utils._save_model_files(folder, model, rows)
+
+
+def test_a_table_over_the_largest_buffer_can_be_saved_over_its_own_checkpoint(too_large, tmp_path):
+    model, kept = too_large
+    ids = mx.array([[1, 5, 4095], [0, 7, 1]])
+    table = nn.QuantizedEmbedding(ROWS, DIMS) if "scales" in kept else nn.Embedding(ROWS, DIMS)
+    table.update(kept)
+    _save_over_its_checkpoint(model, tmp_path, batch_rows.rows_to_save(model))
+    saved = mx.load(str(tmp_path / "model.safetensors"))
+    assert all(mx.array_equal(saved[f"{NAME}.{name}"], value).item() for name, value in kept.items())
+    assert mx.array_equal(model(ids), table(ids)).item() and not list(tmp_path.glob("*.tmp*"))
+
+
+def test_a_save_over_the_checkpoint_that_fails_leaves_it_whole(too_large, tmp_path):
+    model, _ = too_large
+    before = (tmp_path / "model.safetensors").read_bytes()
+
+    def full():
+        yield mx.zeros((1, 1))
+        raise OSError("No space left on device")
+
+    with pytest.raises(OSError, match = "No space"):
+        _save_over_its_checkpoint(model, tmp_path, dict.fromkeys(batch_rows.rows_to_save(model), full))
+    assert (tmp_path / "model.safetensors").read_bytes() == before and not list(tmp_path.glob("*.tmp*"))
+
+
+@pytest.mark.parametrize("same_folder", [False, True])
+def test_a_save_during_a_run_leaves_a_table_over_the_largest_buffer_on_disk(too_large, tmp_path, monkeypatch, same_folder):
+    model, kept = too_large
+    table = nn.QuantizedEmbedding(ROWS, DIMS) if "scales" in kept else nn.Embedding(ROWS, DIMS)
+    table.update(kept)
+    (tmp_path / "other").mkdir()
+    ids, other = mx.array([[1, 5, 4095]]), mx.array([[7, 2, 9]])
+    monkeypatch.setattr(utils, "_write_merged_model", lambda model, _, path, *__: _save_over_its_checkpoint(model, path, batch_rows.rows_to_save(model)))
+    with batch_rows.tables_on_disk(model, lambda *_: None) as run:
+        step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
+        assert mx.allclose(step(ids), table(ids)).item()
+        utils.save_merged_model(model, None, tmp_path if same_folder else tmp_path / "other")
+        assert run.on_disk() and isinstance(model.table, batch_rows.BatchRowEmbedding)
+        assert mx.allclose(step(other), table(other)).item()
+
+
+def test_a_16_bit_save_unpacks_a_table_over_the_largest_buffer(too_large, tmp_path, monkeypatch):
+    model, kept = too_large
+    want = mx.dequantize(kept["weight"], kept["scales"], kept["biases"], 64, 4) if "scales" in kept else kept["weight"]
+    monkeypatch.setattr(utils, "_save_tokenizer", lambda *_: None)
+    utils.save_merged_model(model, None, tmp_path / "other", dequantize = True)
+    saved = mx.load(str(tmp_path / "other" / "model.safetensors"))
+    assert list(saved) == [f"{NAME}.weight"] and mx.array_equal(saved[f"{NAME}.weight"], want).item()

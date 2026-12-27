@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+import contextlib
 import types
 from pathlib import Path
 
@@ -86,3 +87,39 @@ def test_imatrix_that_the_export_would_overwrite_is_still_refused(monkeypatch, t
     with pytest.raises(RuntimeError, match = "is also where this export writes"):
         _export(monkeypatch, tmp_path, "/models/Foo/", quantization_method = "q4_k_m", imatrix_file = str(imatrix))
     assert imatrix.read_bytes() == b"imatrix"
+
+
+@pytest.mark.parametrize("folder, fails", [("My-Model-7B", False), ("My-Model-7B", True), ("imatrix", False)])
+@pytest.mark.parametrize("push", [False, True])
+def test_the_converter_reads_a_folder_with_the_save_or_repo_name(monkeypatch, tmp_path, folder, fails, push):
+    import tempfile
+    import huggingface_hub
+    import test_mlx_save_export_regressions as regressions
+    import unsloth_zoo.llama_cpp as llama_cpp
+    import unsloth_zoo.mlx.utils as mutils
+
+    regressions._stub_gguf_export(monkeypatch, tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda **kwargs: types.SimpleNamespace(upload_file = lambda **kw: None))
+    monkeypatch.setattr(mutils, "_ensure_hub_repo_visibility", lambda *args: None)
+    convert, seen = llama_cpp.convert_to_gguf, []
+
+    def record(**kwargs):
+        seen.append(Path(kwargs["input_folder"]))
+        assert (seen[0] / "config.json").is_file()
+        if fails:
+            raise OSError(28, "No space left on device")
+        return convert(**kwargs)
+
+    monkeypatch.setattr(llama_cpp, "convert_to_gguf", record)
+    model = types.SimpleNamespace(_hf_repo = "org/Base")
+    with pytest.raises(OSError) if fails else contextlib.nullcontext():
+        if push:
+            mutils.push_to_hub_gguf(model, object(), f"me/{folder}", f"me/{folder}", quantization_method = "f16")
+        else:
+            mutils.save_pretrained_gguf(model, object(), folder, quantization_method = "f16")
+    assert seen[0].name == folder and scratch in seen[0].parents
+    assert list(scratch.iterdir()) == []

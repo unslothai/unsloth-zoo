@@ -3,6 +3,8 @@
 
 """Grouped GEMM that decodes MXFP4 per tile; packed stack is blocks (E, R, G, 16) + scales (E, R, G)."""
 
+import os
+
 import torch
 from unsloth_zoo.fake_tensors import dispatch_modes_active
 from unsloth_zoo.rocm_build import is_rocm_torch
@@ -187,12 +189,13 @@ if _HAS_TRITON:
     # M: rows per call; == 1 kept, no % 16 binary.
     @_jit_any_alignment("M")
     def _mxfp4_grouped_mm_kernel(
-        x_ptr, blocks_ptr, scales_ptr, out_ptr, counts_ptr, bias_ptr,
+        x_ptr, blocks_ptr, scales_ptr, out_ptr, counts_ptr, bias_ptr, add_ptr,
         E, R, G, K, N, M,
-        stride_xm, stride_om,
+        stride_xm, stride_om, stride_am,
         TRANS_B: tl.constexpr, E_POW2: tl.constexpr,  # weight is [E, N, K] / num experts pow2
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M rows / N cols / K reduction
         SPLIT: tl.constexpr, GROUPED: tl.constexpr, HAS_BIAS: tl.constexpr, ASM: tl.constexpr,  # even/odd nibble split / routed rows / bias / decode mode 0-2
+        HAS_ADD: tl.constexpr,  # add_ptr (out's shape) joins the product before it is rounded
     ):
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
@@ -219,6 +222,9 @@ if _HAS_TRITON:
         mask_m = offs_m < row_end
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype = tl.float32)
+        if HAS_ADD:
+            mask_add = mask_m[:, None] & (offs_n[None, :] < (R if TRANS_B else G * 32))
+            acc = tl.load(add_ptr + offs_m.to(tl.int64)[:, None] * stride_am + offs_n[None, :], mask = mask_add, other = 0.0).to(tl.float32)
         x_rows = x_ptr + offs_m.to(tl.int64)[:, None] * stride_xm
         C = G * 32
         if TRANS_B:
@@ -284,7 +290,7 @@ if _HAS_TRITON:
                     lo, hi = _decode_mxfp4_halves(packed, scale, BLOCK_K, BLOCK_N // 2)
                     acc_lo = tl.dot(a, lo.to(a.dtype), acc_lo)
                     acc_hi = tl.dot(a, hi.to(a.dtype), acc_hi)
-                acc = tl.reshape(tl.join(acc_lo, acc_hi), (BLOCK_M, BLOCK_N))
+                acc += tl.reshape(tl.join(acc_lo, acc_hi), (BLOCK_M, BLOCK_N))
             else:
                 offs_nb = pid_n * (BLOCK_N // 2) + tl.arange(0, BLOCK_N // 2)
                 offs_ng = pid_n * (BLOCK_N // 32) + tl.arange(0, BLOCK_N // 32)
@@ -317,9 +323,10 @@ if _HAS_TRITON:
 
     @triton.jit
     def _mxfp4_grouped_gemv_kernel(
-        x_ptr, blocks_ptr, scales_ptr, out_ptr, counts_ptr,
-        E, R, G, stride_xm, stride_om,
+        x_ptr, blocks_ptr, scales_ptr, out_ptr, counts_ptr, add_ptr,
+        E, R, G, stride_xm, stride_om, stride_am,
         E_POW2: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, ASM: tl.constexpr,  # num experts pow2 / tile N / tile K / decode mode
+        HAS_ADD: tl.constexpr,  # add_ptr (out's shape) joins the product before it is rounded
     ):
         # out[m] = x[m] @ P[e(m)]^T, one routed row per program: near one row per expert the MMA tiles are latency bound.
         m = tl.program_id(0)
@@ -352,6 +359,8 @@ if _HAS_TRITON:
             else:
                 w = _decode_mxfp4_tile(packed.to(tl.int32), scale.to(tl.int32), BLOCK_N, BLOCK_K)
             acc += tl.sum(w.to(tl.float32) * a[None, :], axis = 1)
+        if HAS_ADD:
+            acc += tl.load(add_ptr + m * stride_am + offs_n, mask = mask_n, other = 0.0).to(tl.float32)
         tl.store(out_ptr + m * stride_om + offs_n, acc.to(out_ptr.dtype.element_ty), mask = mask_n)
 
     @triton.jit
@@ -374,10 +383,20 @@ if _HAS_TRITON:
     # Same fp32 decode as the packed_experts.py dequantize kernels; no fp8 instructions, so sm_80 works.
     from .packed_experts import _e2m1_value, _e4m3_value, _e8m0_value
 
+    # fp16 holds every FP4 value * 2^-14 in its top bits: shift the code there and let one conversion do the rest.
+    _HALF_DECODE = os.environ.get("UNSLOTH_NVFP4_GROUPED_HALF_DECODE", "1") != "0" and not is_rocm_torch(torch)
+
+    @triton.jit
+    def _e2m1_pair_scaled(byte):
+        low = ((byte & 7) << 9) | ((byte & 8) << 12)
+        high = ((byte & 0x70) << 5) | ((byte & 0x80) << 8)
+        both = tl.join(low, high).to(tl.int16)
+        return both.to(tl.float16, bitcast = True).to(tl.float32)
+
     @triton.jit
     def _decode_packed_tile(
         codes_ptr, scales_ptr, glob_ptr, e64, rows, col0, NR, KC, ROWS_PER_PART, PARTS,
-        ROWS: tl.constexpr, COLS: tl.constexpr, FMT: tl.constexpr, MULTIPLY: tl.constexpr,  # tile rows / decoded cols (% 32) / 0 NVFP4, 1 MXFP8 / global multiplies
+        ROWS: tl.constexpr, COLS: tl.constexpr, FMT: tl.constexpr, MULTIPLY: tl.constexpr, HALF_DECODE: tl.constexpr,  # tile rows / decoded cols (% 32) / 0 NVFP4, 1 MXFP8 / global multiplies
     ):
         """fp32 values of packed rows ``rows``, decoded columns ``col0 .. col0 + COLS``; out of range reads 0."""
         mask_r = rows < NR
@@ -400,7 +419,12 @@ if _HAS_TRITON:
                 group = scale * glob[:, None]
             else:
                 group = tl.math.div_rn(scale, glob[:, None])
-            values = tl.reshape(tl.join(_e2m1_value(byte & 15), _e2m1_value(byte >> 4)), (ROWS, COLS // 16, 16))
+            if HALF_DECODE:
+                values = _e2m1_pair_scaled(byte)
+                group = group * 16384.0
+            else:
+                values = tl.join(_e2m1_value(byte & 15), _e2m1_value(byte >> 4))
+            values = tl.reshape(values, (ROWS, COLS // 16, 16))
             values = tl.reshape(values * group[:, :, None], (ROWS, COLS))
         else:
             groups = KC // 32
@@ -420,12 +444,14 @@ if _HAS_TRITON:
     # M: rows per call; == 1 kept, no % 16 binary.
     @_jit_any_alignment("M")
     def _packed_grouped_mm_kernel(
-        x_ptr, codes_ptr, scales_ptr, glob_ptr, out_ptr, counts_ptr,
+        x_ptr, codes_ptr, scales_ptr, glob_ptr, out_ptr, counts_ptr, add_ptr,
         E, NR, KC, K, N, M, ROWS_PER_PART, PARTS,
-        stride_xm, stride_om,
+        stride_xm, stride_om, stride_am,
         TRANS_B: tl.constexpr, E_POW2: tl.constexpr,  # x @ W[e]^T (W packed (E, NR, KC)) / num experts pow2
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M rows / N cols / K reduction
         FMT: tl.constexpr, MULTIPLY: tl.constexpr,  # 0 NVFP4, 1 MXFP8 / NVFP4 global multiplies (else divides)
+        HALF_DECODE: tl.constexpr,  # NVFP4 codes through fp16 bits
+        HAS_ADD: tl.constexpr,  # add_ptr (out's shape) joins the product before it is rounded
     ):
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
@@ -443,8 +469,8 @@ if _HAS_TRITON:
         mask_m = offs_m < row_end
         e64 = e.to(tl.int64)
         x_rows = x_ptr + offs_m.to(tl.int64)[:, None] * stride_xm
-        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype = tl.float32)
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype = tl.float32)
         if TRANS_B:
             # out[m, n] = sum_k x[m, k] * W[e, n, k]: packed rows are n, decoded columns k.
             for k0 in range(0, K, BLOCK_K):
@@ -452,7 +478,7 @@ if _HAS_TRITON:
                 a = tl.load(x_rows + offs_k[None, :], mask = mask_m[:, None] & (offs_k[None, :] < K), other = 0.0)
                 w = _decode_packed_tile(
                     codes_ptr, scales_ptr, glob_ptr, e64, offs_n, k0, NR, KC, ROWS_PER_PART, PARTS,
-                    BLOCK_N, BLOCK_K, FMT, MULTIPLY,
+                    BLOCK_N, BLOCK_K, FMT, MULTIPLY, HALF_DECODE,
                 )
                 acc = tl.dot(a, tl.trans(w.to(a.dtype)), acc)
         else:
@@ -462,9 +488,12 @@ if _HAS_TRITON:
                 a = tl.load(x_rows + offs_k[None, :], mask = mask_m[:, None] & (offs_k[None, :] < K), other = 0.0)
                 w = _decode_packed_tile(
                     codes_ptr, scales_ptr, glob_ptr, e64, offs_k, pid_n * BLOCK_N, NR, KC, ROWS_PER_PART, PARTS,
-                    BLOCK_K, BLOCK_N, FMT, MULTIPLY,
+                    BLOCK_K, BLOCK_N, FMT, MULTIPLY, HALF_DECODE,
                 )
                 acc = tl.dot(a, w.to(a.dtype), acc)
+        if HAS_ADD:
+            add = add_ptr + offs_m.to(tl.int64)[:, None] * stride_am + offs_n[None, :]
+            acc += tl.load(add, mask = mask_m[:, None] & (offs_n[None, :] < N), other = 0.0).to(tl.float32)
         out = out_ptr + offs_m.to(tl.int64)[:, None] * stride_om + offs_n[None, :]
         tl.store(out, acc.to(out_ptr.dtype.element_ty), mask = mask_m[:, None] & (offs_n[None, :] < N))
 
@@ -617,25 +646,27 @@ def _gemv_rows(M, E, transpose_b):
     return transpose_b and 2 * M <= E
 
 
-def _launch_gemv(x, blocks, scales, counts, out, launcher):
+def _launch_gemv(x, blocks, scales, counts, out, launcher, addend = None):
     E, R, G, _ = blocks.shape
     BN, BK = 32, 256
     launcher(_mxfp4_grouped_gemv_kernel)[(x.shape[0], -(-R // BN))](
-        x, blocks, scales, out, counts, E, R, G, x.stride(0), out.stride(0),
+        x, blocks, scales, out, counts, x if addend is None else addend, E, R, G, x.stride(0), out.stride(0),
+        0 if addend is None else addend.stride(0),
         E_POW2 = 1 << (E - 1).bit_length(), BLOCK_N = BN, BLOCK_K = BK, ASM = _asm_ok(x.device),
+        HAS_ADD = addend is not None,
         num_warps = 4, num_stages = 2,
         enable_fp_fusion = True,
     )
     return out
 
 
-def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias = None):
+def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias = None, addend = None):
     E, R, G, _ = blocks.shape
     M, K = x.shape
     N = out.shape[1]
     grouped = counts is not None
     if config is None and grouped and bias is None and _gemv_rows(M, E, transpose_b):
-        return _launch_gemv(x, blocks, scales, counts, out, launcher)
+        return _launch_gemv(x, blocks, scales, counts, out, launcher, addend)
     if config is None:
         asm, big = _asm_ok(x.device), _big_tiles(x.device)
         config = (
@@ -651,11 +682,12 @@ def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias 
     grid = (-(-M // BM) + (torch.sym_min(E, M) if grouped else 0), -(-N // BN))
     launcher(_mxfp4_grouped_mm_kernel)[grid](
         x, blocks, scales, out, x if counts is None else counts, x if bias is None else bias,
+        x if addend is None else addend,
         E, R, G, K, N, M,
-        x.stride(0), out.stride(0),
+        x.stride(0), out.stride(0), 0 if addend is None else addend.stride(0),
         TRANS_B = transpose_b, E_POW2 = 1 << (E - 1).bit_length(),
         BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, SPLIT = split,
-        GROUPED = grouped, HAS_BIAS = bias is not None, ASM = asm,
+        GROUPED = grouped, HAS_BIAS = bias is not None, ASM = asm, HAS_ADD = addend is not None,
         num_warps = warps, num_stages = stages,
         enable_fp_fusion = True,
     )
@@ -672,8 +704,22 @@ def _out_shape(x, blocks, transpose_b):
     return (M, R if transpose_b else G * 32)
 
 
-def mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = True, out = None, config = None):
-    """Grouped x @ P[e]^T (transpose_b) or x @ P[e]; x rows sorted by expert, counts (E,) int32 on device."""
+def _addend_for(addend, shape):
+    if tuple(addend.shape) != tuple(shape):
+        raise ValueError(f"Unsloth: cannot add {tuple(addend.shape)} to a product of shape {tuple(shape)}")
+    if addend.stride(-1) != 1:
+        addend = addend.contiguous()
+    ADDEND_STATS["launches"] += 1
+    return addend
+
+
+# Products that a kernel added to a given tensor (the LoRA term) before it rounded.
+ADDEND_STATS = {"launches": 0}
+
+
+def mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = True, out = None, config = None, addend = None):
+    """Grouped x @ P[e]^T (transpose_b) or x @ P[e]; x rows sorted by expert, counts (E,) int32 on device.
+    addend: a tensor of the product's shape, added to it before the result is rounded."""
     shape = _out_shape(x, blocks, transpose_b)
     if x.stride(-1) != 1:
         x = x.contiguous()
@@ -681,8 +727,10 @@ def mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = True, out = None, 
         out = torch.empty(shape, dtype = x.dtype, device = x.device)
     if x.shape[0] == 0:
         return out
+    if addend is not None:
+        addend = _addend_for(addend, shape)
     with torch.cuda.device(x.device):
-        return _launch(x, blocks, scales, counts, out, transpose_b, config, lambda kernel: kernel)
+        return _launch(x, blocks, scales, counts, out, transpose_b, config, lambda kernel: kernel, addend = addend)
 
 
 # Custom op so torch.compile can capture the kernel.
@@ -752,22 +800,24 @@ class Mxfp4GroupedMM(torch.autograd.Function):
     """Grouped GEMM against a frozen packed stack; backward returns dX only (the transposed product)."""
 
     @staticmethod
-    def forward(ctx, x, counts, blocks, scales, transpose_b):
+    def forward(ctx, x, counts, blocks, scales, transpose_b, addend = None):
         ctx.save_for_backward(counts, blocks, scales)
         ctx.transpose_b = transpose_b
-        return mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = transpose_b)
+        return mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = transpose_b, addend = addend)
 
     @staticmethod
     def backward(ctx, grad_out):
         counts, blocks, scales = ctx.saved_tensors
-        grad_x = mxfp4_grouped_mm(grad_out.contiguous(), blocks, scales, counts, transpose_b = not ctx.transpose_b)
-        return grad_x, None, None, None, None
+        grad_x = None
+        if ctx.needs_input_grad[0]:
+            grad_x = mxfp4_grouped_mm(grad_out.contiguous(), blocks, scales, counts, transpose_b = not ctx.transpose_b)
+        return grad_x, None, None, None, None, grad_out if ctx.needs_input_grad[5] else None
 
 
-def mxfp4_expert_grouped_mm(x, blocks, scales, counts, transpose_b = True):
-    if torch.is_grad_enabled() and x.requires_grad:
-        return Mxfp4GroupedMM.apply(x, counts, blocks, scales, transpose_b)
-    return mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = transpose_b)
+def mxfp4_expert_grouped_mm(x, blocks, scales, counts, transpose_b = True, addend = None):
+    if torch.is_grad_enabled() and (x.requires_grad or (addend is not None and addend.requires_grad)):
+        return Mxfp4GroupedMM.apply(x, counts, blocks, scales, transpose_b, addend)
+    return mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = transpose_b, addend = addend)
 
 
 _AVAILABLE = {}
@@ -906,12 +956,14 @@ def _probe(device):
         )
 
 
-def mxfp4_grouped_matmul(x, blocks, scales, counts, trans = False):
+def mxfp4_grouped_matmul(x, blocks, scales, counts, trans = False, addend = None):
     """``trans=False``: ``x @ W^T``; ``trans=True``: ``x @ W``. No autograd."""
     counts = counts.to(device = x.device, dtype = torch.int32)
     if scales.device != blocks.device:
         scales = scales.to(blocks.device)
-    return mxfp4_grouped_mm(x, blocks.contiguous(), scales.contiguous(), counts.contiguous(), transpose_b = not trans)
+    return mxfp4_grouped_mm(
+        x, blocks.contiguous(), scales.contiguous(), counts.contiguous(), transpose_b = not trans, addend = addend,
+    )
 
 
 def mxfp4_matmul(x, blocks, scales, trans = False, out = None, bias = None):
@@ -1070,6 +1122,7 @@ def _available(device, dtype, tiles):
 
 
 _PACKED_FORMATS = {"nvfp4": 0, "mxfp8": 1}
+_ROCM_MXFP8_AFTER = True  # MXFP8 on Radeon: the LoRA inside the kernel was up to a third slower than adding it afterwards
 
 
 def _pick_packed_config(M, E, transpose_b):
@@ -1090,8 +1143,21 @@ def _pick_packed_config(M, E, transpose_b):
     return (64, 128, 64, 4, 3)
 
 
-def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, multiply = False, out = None, config = None):
-    """x rows sorted by expert; NVFP4 low nibble = even column; glob is (E, P) NVFP4 scales, None for MXFP8."""
+def _half_decode_pays(device, transpose_b, BM, NR, KC):
+    if not _HALF_DECODE:
+        return False
+    if device.type != "cuda":
+        return True
+    card = tuple(torch.cuda.get_device_capability(device))
+    if card in ((8, 6), (12, 0)):  # RTX 3090, 5060 Ti; a 16-row backward tile lost 3.5% on the 3090
+        return bool(transpose_b) or BM > 16
+    # RTX 4090: 12-34% faster when KC < NR (forward); up to 10% slower otherwise.
+    return card == (8, 9) and bool(transpose_b) and KC < NR
+
+
+def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, multiply = False, out = None, config = None, addend = None):
+    """x rows sorted by expert; NVFP4 low nibble = even column; glob is (E, P) NVFP4 scales, None for MXFP8.
+    addend: a tensor of the product's shape, added to it before the result is rounded."""
     f = _PACKED_FORMATS[fmt]
     E, NR, packed_cols = codes.shape
     KC = packed_cols * 2 if f == 0 else packed_cols
@@ -1105,6 +1171,10 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
         out = torch.empty((M, N), dtype = x.dtype, device = x.device)
     if M == 0:
         return out
+    if addend is not None and f == 1 and _ROCM_MXFP8_AFTER and is_rocm_torch(torch):
+        return packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b, multiply, out, config).add_(addend)
+    if addend is not None:
+        addend = _addend_for(addend, (M, N))
     if f == 0:
         g = glob.to(torch.float32).reshape(E, -1).contiguous()
         parts = g.shape[1]
@@ -1112,13 +1182,16 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
         g, parts = x, 1
     BM, BN, BK, warps, stages = config or _pick_packed_config(M, E, transpose_b)
     grid = (-(-M // BM) + min(E, M), -(-N // BN))
+    half = f == 0 and _half_decode_pays(x.device, transpose_b, BM, NR, KC)
     with torch.cuda.device(x.device):
         _packed_grouped_mm_kernel[grid](
             x, codes.contiguous(), scales.contiguous(), g, out, counts.to(device = x.device, dtype = torch.int32).contiguous(),
+            x if addend is None else addend,
             E, NR, KC, K, N, M, NR // parts, parts,
-            x.stride(0), out.stride(0),
+            x.stride(0), out.stride(0), 0 if addend is None else addend.stride(0),
             TRANS_B = bool(transpose_b), E_POW2 = 1 << (E - 1).bit_length(),
-            BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, FMT = f, MULTIPLY = bool(multiply),
+            BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, FMT = f, MULTIPLY = bool(multiply), HALF_DECODE = half,
+            HAS_ADD = addend is not None,
             num_warps = warps, num_stages = stages,
             enable_fp_fusion = True,
         )

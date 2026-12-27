@@ -258,7 +258,7 @@ def test_launch_failure_latches_only_its_bucket_and_lora_rank(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
     calls = {"launch": 0, "fallback": 0}
 
-    def launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, lora_w = None, scale = 1.0):
+    def launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, lora_w = None, scale = 1.0, addend = None):
         calls["launch"] += 1
         if x.shape[0] // w.shape[0] <= 32 or (lora_in is not None and lora_in.shape[1] > 16):
             raise RuntimeError("out of shared memory")
@@ -339,7 +339,7 @@ def test_folded_lora_keeps_the_base_for_the_checkpoint_replay(monkeypatch, trans
     assert (n0, kept0) == (3, 0) and (n1, kept1) == (2, 1)
     for got, want in zip(grads1, grads0):
         assert torch.equal(got, want)
-    torch.testing.assert_close(out1.float(), out0.float(), rtol = 2e-2, atol = 2e-2 * out0.abs().max().item())
+    assert torch.equal(out1, out0)   # the LoRA is in what the checkpoint keeps: nothing is rounded twice
 
 
 def test_sm80_software_decode_is_exact_for_every_finite_code():
@@ -373,3 +373,47 @@ def test_sm80_gate_and_kill_switch(monkeypatch):
     assert F._min_capability() == (8, 0)
     monkeypatch.setenv("UNSLOTH_MOE_FP8_FUSED_SM80", "0")
     assert F._min_capability() == (8, 9)
+
+
+def test_rtx50_groups_row_tiles_of_large_stacks_only(monkeypatch):
+    monkeypatch.setattr(F, "_capability", lambda device: (12, 0))
+    large, small = (64, 4096, 2048), (60, 1040, 1000)
+    for rows, (E, N, K), group in (
+        (1024, large, 8), (64, large, 8), (63, large, 0), (4096, large, 8), (512, small, 0), (4096, small, 8),
+    ):
+        config = F._config(rows, E, N, K, 128, None)
+        assert config[5] == group, (rows, E, N, K)
+        # Tile sizes decide the rounding: grouping must not change them.
+        assert config[:3] == ((32, 128, 128) if rows <= 32 * E else (64, 128, 64)), config
+    monkeypatch.setattr(F, "_capability", lambda device: (9, 0))
+    assert F._config(1024, *large, 128, None)[5] == 0
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks = needs_fused)])
+@pytest.mark.parametrize("transpose_b", [True, False])
+def test_lora_fold_is_one_op_in_a_compiled_graph(device, transpose_b):
+    from torch._dynamo.utils import counters
+    q, s = _quantize(8, 256, 384, device = device)
+    counts = torch.tensor([5, 0, 19, 1, 0, 0, 40, 7], dtype = torch.int32, device = device)
+    K, N = (384, 256) if transpose_b else (256, 384)
+    g = torch.Generator(device = device).manual_seed(3)
+    rand = lambda *shape: torch.randn(*shape, device = device, generator = g).to(torch.bfloat16)
+    x, lora_in, lora_w = rand(72, K), rand(72, 16), rand(8, 16, N)
+
+    def fn(t):
+        return F._fold(t, q, s, counts, transpose_b, (128, 128), lora_in, lora_w, 0.5) * 2.0
+
+    want = fn(x)
+    torch._dynamo.reset()
+    counters.clear()
+    assert torch.equal(torch.compile(fn, fullgraph = True, backend = "aot_eager")(x), want)
+    assert sum(counters["graph_break"].values()) == 0
+
+
+def test_a_traced_lora_folds_only_where_it_is_asked_for(monkeypatch):
+    lora = (torch.zeros(2, 8, 4), torch.zeros(2, 4, 6), 1.0)
+    x = torch.zeros(3, 8)
+    assert F._fold_lora(x, lora) is not None
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert F._fold_lora(x, lora) is None
+    assert F._fold_lora(x, lora, traces = True) is not None
