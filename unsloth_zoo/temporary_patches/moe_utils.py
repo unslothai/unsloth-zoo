@@ -734,8 +734,7 @@ def _triton_grouped_mm_policy(index, kind, mode, disabled, override, standin = F
 
 @_assume_constant_result
 def _triton_grouped_mm_lora_max_rank(index):
-    """Largest rank that counts as a LoRA product: 128 on Radeon AI PRO R9700 / RX 9070, where the per-expert loop is
-    2 to 40 times slower at every rank, 32 on all other cards. UNSLOTH_ROCM_WIDE_LORA=0 keeps 32 everywhere."""
+    """128 on gfx1201 (R9700 / RX 9070, where the per-expert loop is 2 to 40 times slower at every rank), else 32."""
     if index is None or os.environ.get("UNSLOTH_ROCM_WIDE_LORA", "1") == "0" or not is_rocm_torch(torch):
         return 32
     try:
