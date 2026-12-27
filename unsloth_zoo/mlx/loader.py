@@ -20,6 +20,7 @@ import math
 import os
 import traceback
 import re
+import reprlib
 import shutil
 import sys
 import tempfile
@@ -922,18 +923,39 @@ def _hf_config_default(model_type, key):
 
 # Transformers re-saves drop keys mlx-lm needs (unsloth issue 8126).
 _MLX_LM_CONFIG_BACKFILLS = {
-    "rope_theta": lambda config: (
-        config["rope_parameters"].get("rope_theta")
-        if isinstance(config.get("rope_parameters"), dict) else None
-    ),
     "block_ff_dim": lambda config: config.get("intermediate_size"),
     "tie_word_embeddings": lambda config: _hf_config_default(config.get("model_type"), "tie_word_embeddings"),
 }
 
 
+def _rope_backfills(config, parameters):
+    """The RoPE keys transformers 5 folds into rope_parameters. Most model classes default them, so a missing one raises nothing."""
+    rope = config.get("rope_parameters")
+    if not isinstance(rope, dict):
+        return {}
+    if "rope_parameters" in parameters:
+        # Such a class reads it, yet mlx-vlm's mistral3 leaves rope_theta unset.
+        if getattr(parameters.get("rope_theta"), "default", 0) not in (None, inspect.Parameter.empty):
+            return {}
+        parameters = {"rope_theta": parameters["rope_theta"]}
+    local = rope.get("sliding_attention") or {}
+    rope = rope.get("full_attention") or rope  # Gemma 3: one dict per layer type
+    values = {key: rope.get(key) for key in ("rope_theta", "partial_rotary_factor", "original_max_position_embeddings")}
+    values["rope_local_base_freq"] = local.get("rope_theta")
+    values["rope_global_base_freq"] = values["rotary_emb_base"] = rope.get("rope_theta")  # mlx-vlm's gemma3, GPT-NeoX
+    values["rotary_pct"] = rope.get("partial_rotary_factor")
+    rope_type = rope.get("rope_type", "default")
+    required = getattr(parameters.get("rope_scaling"), "default", None) is inspect.Parameter.empty
+    # Plain dynamic only scales past max_position_embeddings, and mlx-lm 0.31 refuses it; Hunyuan's alpha always applies.
+    if required or "mrope_section" in rope or rope_type != "default" and (rope_type != "dynamic" or rope.get("alpha")):
+        # mlx-lm's phi3 reads the older `type`.
+        values["rope_scaling"] = {**{k: v for k, v in rope.items() if k != "rope_theta"}, "type": rope_type}
+    return {k: v for k, v in values.items() if v is not None and k in parameters and config.get(k) is None}
+
+
 def _mlx_lm_backfills(config, args_class):
     parameters = inspect.signature(args_class).parameters
-    filled = {}
+    filled = _rope_backfills(config, parameters)
     for key, derive in _MLX_LM_CONFIG_BACKFILLS.items():
         parameter = parameters.get(key)
         if parameter is None or parameter.default is not inspect.Parameter.empty or key in config:
@@ -941,11 +963,47 @@ def _mlx_lm_backfills(config, args_class):
         value = derive(config)
         if value is not None:
             filled[key] = value
+    if isinstance(config.get("text_config"), dict):
+        module = sys.modules.get(args_class.__module__)
+        inner = getattr(module, "TextArgs", None) or getattr(module, "TextConfig", None)
+        if inner is None:  # another mlx-lm model: mistral3 picks it by model_type, qwen3_vl always builds qwen3
+            model = _get_mlx_lm_model_class(config["text_config"].get("model_type"))
+            inner = getattr(sys.modules.get(getattr(model, "__module__", None)), "ModelArgs", None)
+            inner = inner or next((m.ModelArgs for m in vars(module).values() if inspect.ismodule(m) and hasattr(m, "ModelArgs")), None)
+        filled.update(_text_config_backfill(config["text_config"], inner))
     return filled
 
 
+def _text_config_backfill(text_config, args_class):
+    filled = _rope_backfills(text_config, inspect.signature(args_class).parameters) if args_class else {}
+    return {"text_config": {**text_config, **filled}} if filled else {}
+
+
+def _mlx_vlm_rope_backfill(model_name, config):
+    """config plus the RoPE keys its mlx-vlm classes do not read from rope_parameters."""
+    model = _resolve_mlx_vlm_model_class(config.get("model_type"))
+    package = sys.modules.get(getattr(model, "__module__", "").rpartition(".")[0])
+    if isinstance(config.get("text_config"), dict):
+        filled = _text_config_backfill(config["text_config"], getattr(package, "TextConfig", None))
+    else:
+        args_class = getattr(package, "ModelConfig", None)
+        filled = _rope_backfills(config, inspect.signature(args_class).parameters) if args_class else {}
+    return _with_backfills(model_name, config, config, filled)
+
+
+def _with_backfills(model_name, config, target, filled):
+    if not filled:
+        return target
+    text = config.get("text_config") or {}
+    listed = {k: v for k, v in filled.get("text_config", {}).items() if v is not None and text.get(k) is None}
+    listed.update((k, v) for k, v in filled.items() if k != "text_config")
+    listed = ", ".join(f"{key}={reprlib.repr(value)}" for key, value in listed.items())
+    print(f"Unsloth: {model_name}'s config.json is missing {listed}; filled in as transformers reads it.")
+    return {**target, **filled}
+
+
 def _mlx_lm_config_backfill(model_name, model_path, model_config):
-    """model_config plus the required mlx-lm ModelArgs fields config.json lacks but implies."""
+    """model_config plus the mlx-lm ModelArgs fields config.json lacks but implies."""
     try:
         from mlx_lm.utils import _get_classes
         with open(os.path.join(model_path, "config.json"), encoding="utf-8") as file:
@@ -956,11 +1014,7 @@ def _mlx_lm_config_backfill(model_name, model_path, model_config):
         filled = _mlx_lm_backfills(config, args_class)
     except Exception:
         return model_config
-    if not filled:
-        return model_config
-    listed = ", ".join(f"{key}={value!r}" for key, value in filled.items())
-    print(f"Unsloth: {model_name}'s config.json is missing {listed}; filled in as transformers reads it.")
-    return {**model_config, **filled}
+    return _with_backfills(model_name, config, model_config, filled)
 
 
 def _raise_if_qk_norm_version_gap(model_type, message, error):
@@ -11097,6 +11151,10 @@ class FastMLXModel:
                     "Install via: pip install mlx-vlm\n"
                     "Or pass text_only=True to load as text-only via mlx-lm."
                 )
+            filled_config_data = _mlx_vlm_rope_backfill(model_name, config_data)
+            if filled_config_data is not config_data:
+                config_data = filled_config_data
+                vlm_config_override_data = dict(config_data)
             vlm_load = _bind_mlx_vlm_processor_loader(
                 vlm_load,
                 allow_remote_code=trust_remote_code,
