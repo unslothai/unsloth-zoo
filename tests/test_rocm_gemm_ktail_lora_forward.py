@@ -279,6 +279,71 @@ def test_only_an_input_at_the_end_of_its_memory_is_copied(monkeypatch, behind, c
     assert kt._with_spare(wide) is wide
 
 
+@pytest.mark.parametrize("name, copied", [("expand_rows", True), ("expand_cols", True), ("expand_all", True), ("step_cols", True),
+                                          ("step_rows", False), ("slice", False)])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_a_layout_that_pytorch_clones_is_copied(monkeypatch, name, copied, transposed):
+    monkeypatch.setattr(kt, "KTAIL_FORCE", False)
+    block = _ends_before(256, 1, 77 * 40)[0]
+    x = {
+        "expand_rows": lambda: block[-12:].view(1, 12).expand(77, 12),
+        "expand_cols": lambda: block[-77:].view(77, 1).expand(77, 12),
+        "expand_all": lambda: block[-1:].view(1, 1).expand(77, 12),
+        "step_cols": lambda: block[-77 * 24:].view(77, 24)[:, 1::2],
+        "step_rows": lambda: block[-76 * 40:].view(76, 40)[1::2],
+        "slice": lambda: block.view(77, 40)[:, -12:],
+    }[name]()
+    x = x.t() if transposed else x
+    y = kt._with_spare(x)
+    assert (y is not x) is copied and torch.equal(x, y)
+    if copied:
+        assert y.untyped_storage().nbytes() - y.nbytes == kt._SPARE
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_a_chain_of_layers_copies_only_at_the_end_of_memory(monkeypatch, compiled, checkpointed):
+    from torch.utils.checkpoint import checkpoint
+    monkeypatch.setattr(kt, "KTAIL_FORCE", False)
+    layers, tokens, wide, rank = 8, 77, 128, 12
+    seen, real = [], kt._with_spare
+
+    def spy(x):
+        y = real(x)
+        if type(x) is torch.Tensor:
+            seen.append((min(x.shape[0] * x.shape[1] // tokens, wide), -(x.data_ptr() + x.nbytes) % 512, y is x))
+        return y
+
+    monkeypatch.setattr(kt, "_with_spare", spy)
+    g = torch.Generator().manual_seed(0)
+    A = [(torch.randn(rank, wide, generator = g) / wide**0.5).requires_grad_() for _ in range(layers)]
+    B = [(torch.randn(wide, rank, generator = g) / wide**0.5).requires_grad_() for _ in range(layers)]
+
+    def layer(x, a, b):
+        return x + kt.lora_ktail_forward(None, x, a, b, 0.5)
+
+    torch._dynamo.reset()
+    run = torch.compile(layer, backend = "aot_eager") if compiled else layer
+
+    def grads():
+        x = torch.randn(tokens, wide, generator = torch.Generator().manual_seed(1))
+        for a, b in zip(A, B):
+            x = checkpoint(run, x, a, b, use_reentrant = False) if checkpointed else run(x, a, b)
+        return torch.autograd.grad(x.square().sum(), A + B)
+
+    grads()
+    seen.clear()
+    got = grads()
+    assert len(seen) == 4 * layers  # two products per layer, two inputs each
+    for width, behind, kept in seen:
+        assert kept is (width == wide or behind >= kt._SPARE), (width, behind)
+    assert sum(kept for *_, kept in seen) >= 2 * layers
+    monkeypatch.setattr(kt, "tokens_mm", lambda a, b, alpha = 1.0: alpha * (a @ b))
+    torch._dynamo.reset()
+    for ours, plain in zip(got, grads()):
+        torch.testing.assert_close(ours, plain, rtol = 1e-4, atol = 1e-5)
+
+
 @pytest.mark.parametrize("tokens, looks", [(64, 0), (128, 0), (63, 2), (77, 2)])
 def test_one_product_for_any_token_count(monkeypatch, tokens, looks):
     seen, real = [], kt._with_spare
@@ -333,6 +398,7 @@ def test_the_kernel_stays_inside_the_tensors(tmp_path):
         ("7.16.26385", "10.1", False),
         ("7.17.26434", "10.2", False),
         (None, "10.0", True),
+        (None, "10", True),
         (None, "10.1", False),
         ("unknown", "10.1", True),
     ],

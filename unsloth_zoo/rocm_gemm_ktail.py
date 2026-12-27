@@ -23,7 +23,7 @@ def _rocm_repaired(version):
         version = tuple(int(part) for part in str(version).split(".")[:2])
     except ValueError:
         return False
-    return (7, 16) <= version < (10, 0) or version >= (10, 1)
+    return (7, 16) <= version < (10,) or version >= (10, 1)
 
 
 def _gfx12_device_indices():
@@ -64,13 +64,18 @@ _ROUND = 512
 def _with_spare(x):
     """x, or a copy with spare memory behind it when x ends too close to the end of its memory."""
     rows, cols = x.shape
-    fast = cols if x.stride(1) == 1 else rows
+    down, along = x.stride()
+    fast = cols if along == 1 else rows
     if not KTAIL_FORCE:
-        last = x.data_ptr() + ((rows - 1) * x.stride(0) + (cols - 1) * x.stride(1) + 1) * x.element_size()
-        if x.numel() == 0 or fast % _KTAIL == 0 or -last % _ROUND >= _SPARE:
+        if x.numel() == 0 or fast % _KTAIL == 0:
+            return x
+        # PyTorch clones any other layout (expanded, every second value), and that clone has no spare memory.
+        as_is = down >= cols if along == 1 else down == 1 and along >= rows
+        last = x.data_ptr() + ((rows - 1) * down + (cols - 1) * along + 1) * x.element_size()
+        if as_is and -last % _ROUND >= _SPARE:
             return x
     room = x.new_empty(rows * cols + _SPARE // x.element_size())[: rows * cols]
-    return (room.view(rows, cols) if x.stride(1) == 1 else room.view(cols, rows).t()).copy_(x)
+    return (room.view(rows, cols) if along == 1 else room.view(cols, rows).t()).copy_(x)
 
 
 @torch._disable_dynamo
