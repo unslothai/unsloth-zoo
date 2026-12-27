@@ -2441,12 +2441,16 @@ def plan_block_swap(
     placement: str = "tail",
     trust_remote_code: bool = False,
     max_host_bytes: int | None = None,
+    margin_bytes: int = 0,
     **config_kwargs: Any,
 ) -> BlockSwapPlan:
-    """How many decoder layers to keep in host RAM to fit; `max_host_bytes` caps them if no disk tier backs them."""
+    """How many decoder layers to keep in host RAM to fit; `max_host_bytes` caps them if no disk tier backs them.
+
+    `margin_bytes` stays free beside what a step takes; the room that the reserve leaves for logits counts towards it."""
     from .block_swap import (
         find_decoder_layers, estimate_training_reserve_bytes, lora_param_count, _pool_bytes, _layer_signature,
         extra_input_embeddings, swap_indices, tables_load_straight_to_host, remember_small_logits, training_step_bytes,
+        decoded_layer_bytes,
     )
 
     config = None
@@ -2508,24 +2512,34 @@ def plan_block_swap(
     estimated = reserve_bytes is None
     if estimated:
         lora_params = lora_param_count(layers, lora_rank)
+        # Only the packed GGUF load sets this: its recompute keeps a layer's weights decoded.
+        decoded = decoded_layer_bytes(layers) if getattr(hf_quantizer, "keeps_decoded_layer", False) else 0
         reserve_bytes, small_reserve = (estimate_training_reserve_bytes(
             config, seq_len, batch_size, extra_bytes = _lora_training_bytes(lora_params), device = devices[0],
-            small_logits = small,
+            small_logits = small, decoded_bytes = decoded,
         ) for small in (False, True))
+        margin = int(margin_bytes)
+        if margin:
+            reserve_bytes = max(reserve_bytes, margin + estimate_training_reserve_bytes(
+                config, seq_len, batch_size, extra_bytes = _lora_training_bytes(lora_params), device = devices[0],
+                known_batch = True, decoded_bytes = decoded,
+            ))
         reserve_basis = f"LoRA rank {lora_rank} with adamw_8bit"
         # MoE fallback when LoRA on every expert stack fits no count: adapters on dense linears only.
         dense_params = lora_param_count(layers, lora_rank, expert_stacks = False)
         if dense_params < lora_params:
             small_reserve = None   # the full logits charge is also the room expert stacks are decoded in
-            dense_reserve = estimate_training_reserve_bytes(
-                config, seq_len, batch_size, extra_bytes = _lora_training_bytes(dense_params), device = devices[0]
+            dense_reserve = margin + estimate_training_reserve_bytes(
+                config, seq_len, batch_size, extra_bytes = _lora_training_bytes(dense_params), device = devices[0],
+                decoded_bytes = decoded,
             )
             # Before dropping the expert stacks, try a lower rank there (expert LoRA is linear in r).
             expert_rank = lora_rank // 2
             while expert_rank >= _MIN_EXPERT_LORA_RANK:
                 params = dense_params + (lora_params - dense_params) * expert_rank // lora_rank
-                expert_reserves.append((expert_rank, estimate_training_reserve_bytes(
-                    config, seq_len, batch_size, extra_bytes = _lora_training_bytes(params), device = devices[0]
+                expert_reserves.append((expert_rank, margin + estimate_training_reserve_bytes(
+                    config, seq_len, batch_size, extra_bytes = _lora_training_bytes(params), device = devices[0],
+                    decoded_bytes = decoded,
                 )))
                 expert_rank //= 2
         reserve_note = len(notes)
@@ -2694,6 +2708,7 @@ def plan_block_swap(
                 config, seq_len, batch_size, device = devices[0],
                 extra_bytes = _lora_training_bytes(dense_params),
                 logit_rows = 2048,   # also the room expert stacks are decoded in
+                decoded_bytes = decoded,
             )
         except Exception:
             raise error

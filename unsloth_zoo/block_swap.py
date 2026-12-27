@@ -4548,7 +4548,7 @@ def _fused_loss_rows(tokens, hidden, vocab):
         return 0
 
 
-def _small_logits_peak(text, tokens, hidden, vocab, activations, batch_size, wide):
+def _small_logits_peak(text, tokens, hidden, vocab, activations, batch_size, wide, decoded_bytes = 0):
     """MoE keeps `wide` to cover decoded 4-bit expert stacks; a DDP rank because its batch 1 plan is never redone."""
     try:
         if _has_experts(text) or int(os.environ.get("WORLD_SIZE", "1") or 1) > 1:
@@ -4562,7 +4562,8 @@ def _small_logits_peak(text, tokens, hidden, vocab, activations, batch_size, wid
         activations = activations * 2  # measured in 16-bit; the loader sets this where the model trains in float32
     # The load plans batch 1 before the trainer's batch is known: leave room for the notebooks' 2 rows.
     activations = activations * max(2, batch_size) // batch_size
-    return min(wide, max(activations, chunk) + _SMALL_LOGITS_MARGIN_BYTES + activations // 4)
+    held = _with_decoded_layer(activations, decoded_bytes)
+    return int(min(wide, max(held, chunk) + _SMALL_LOGITS_MARGIN_BYTES + activations // 4))
 
 
 def _flash_backward_bytes_per_token(text, hidden):
@@ -4582,6 +4583,32 @@ _STREAM_WIDE_ROW_TOKENS = 16384
 _KNOWN_BATCH_FRAGMENTATION = 1 / 16
 _KNOWN_BATCH_SAFETY_BYTES = 128 << 20
 _KNOWN_BATCH_MARGIN_BYTES = 256 << 20
+
+
+# Without compiled blocks a packed GGUF step held 1.5x the activations per token (Muse Glimmer 30B).
+_EAGER_PACKED_ACTIVATIONS = 1.5
+
+
+def decoded_layer_bytes(layers, is_packed = None):
+    """16-bit bytes of the largest layer's packed GGUF linears: its recompute keeps them decoded for the backward."""
+    most = 0
+    for layer in layers:
+        total = 0
+        for module in layer.modules():
+            i, o = getattr(module, "in_features", None), getattr(module, "out_features", None)
+            if (isinstance(i, int) and isinstance(o, int) and not list(module.children())
+                    and (is_packed is None or is_packed(module))):
+                total += 2 * i * o
+        most = max(most, total)
+    return most
+
+
+def _with_decoded_layer(activations, decoded_bytes):
+    if not decoded_bytes:
+        return activations
+    if os.environ.get("UNSLOTH_COMPILE_DISABLE", "0") in ("1", "partial"):
+        activations = activations * _EAGER_PACKED_ACTIVATIONS
+    return activations + int(decoded_bytes)
 
 
 def _known_batch_activations(text, tokens, hidden, flash_attention, seq_len = 0):
@@ -4605,7 +4632,7 @@ def _known_batch_activations(text, tokens, hidden, flash_attention, seq_len = 0)
 
 
 def training_step_bytes(config, seq_len, batch_size = 1, extra_bytes = 0, flash_attention = None, device = None,
-                        logit_rows = None):
+                        logit_rows = None, decoded_bytes = 0):
     """Card memory a known batch of `batch_size` rows of `seq_len` tokens needs besides the weights."""
     text = _text_config(config)
     hidden = int(getattr(text, "hidden_size", None) or getattr(text, "n_embd", None) or getattr(text, "d_model", None) or 0)
@@ -4616,15 +4643,18 @@ def training_step_bytes(config, seq_len, batch_size = 1, extra_bytes = 0, flash_
     if logit_rows is None:
         logit_rows = _fused_loss_rows(tokens, hidden, vocab) or 2048
     kernel, states = _linear_attention_bytes(text, seq_len, batch_size)
-    base = max(_known_batch_activations(text, tokens, hidden, flash_attention, int(seq_len)), min(tokens, logit_rows) * vocab * 4)
+    activations = _with_decoded_layer(
+        _known_batch_activations(text, tokens, hidden, flash_attention, int(seq_len)), decoded_bytes)
+    base = max(activations, min(tokens, logit_rows) * vocab * 4)
     base += int(extra_bytes) + states
     return int(base + base * _KNOWN_BATCH_FRAGMENTATION + _KNOWN_BATCH_SAFETY_BYTES + kernel)
 
 
-def _known_batch_reserve_bytes(config, seq_len, batch_size, extra_bytes, flash_attention, device):
+def _known_batch_reserve_bytes(config, seq_len, batch_size, extra_bytes, flash_attention, device, decoded_bytes = 0):
     rows = 2048 if _has_experts(_text_config(config)) else None
     return _KNOWN_BATCH_MARGIN_BYTES + training_step_bytes(
-        config, seq_len, batch_size, extra_bytes, flash_attention, device, logit_rows = rows)
+        config, seq_len, batch_size, extra_bytes, flash_attention, device, logit_rows = rows,
+        decoded_bytes = decoded_bytes)
 
 
 def _flash_attention_backward(device = None):
@@ -4684,10 +4714,12 @@ def residual_streams(text):
 
 def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes = 0,
                                     logit_rows = 2048, safety_bytes = 256 << 20, fragmentation = 1 / 16,
-                                    flash_attention = None, device = None, known_batch = False, small_logits = None):
+                                    flash_attention = None, device = None, known_batch = False, small_logits = None,
+                                    decoded_bytes = 0):
     """Takes the max of activations and logits: the loss peak and the backward peak never coexist."""
     if known_batch:
-        return _known_batch_reserve_bytes(config, seq_len, batch_size, extra_bytes, flash_attention, device)
+        return _known_batch_reserve_bytes(config, seq_len, batch_size, extra_bytes, flash_attention, device,
+                                          decoded_bytes)
     text = _text_config(config)
     hidden = (getattr(text, "hidden_size", None) or getattr(text, "n_embd", None)
               or getattr(text, "d_model", None) or 0)
@@ -4699,11 +4731,12 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
         flash_attention = _flash_attention_backward(device)
     if flash_attention:
         activations += tokens * _flash_backward_bytes_per_token(text, hidden)
-    peak = max(activations, min(tokens, int(logit_rows)) * int(vocab) * 4)
+    peak = max(_with_decoded_layer(activations, decoded_bytes), min(tokens, int(logit_rows)) * int(vocab) * 4)
     if small_logits is None:
         small_logits = _plan_key(text) in _SMALL_LOGITS_LOADS
     if small_logits:
-        peak = _small_logits_peak(text, tokens, int(hidden), int(vocab), activations, max(1, int(batch_size)), peak)
+        peak = _small_logits_peak(text, tokens, int(hidden), int(vocab), activations, max(1, int(batch_size)), peak,
+                                  decoded_bytes)
     # fla's kernel memory sits outside torch's allocator: no fragmentation on it.
     kernel, states = _linear_attention_bytes(text, seq_len, batch_size)
     base = peak + int(extra_bytes) + states
