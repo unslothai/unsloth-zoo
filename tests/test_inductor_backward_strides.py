@@ -7,6 +7,7 @@ Only CUDA pads by itself. Here padding is forced, so the CPU builds the same gra
 
 import pytest
 import torch
+import torch._inductor
 
 
 @pytest.fixture
@@ -21,7 +22,8 @@ def padded_matmuls(monkeypatch):
     padded = []
     pad_mm_op = pad_mm.pad_mm
     monkeypatch.setattr(pad_mm, "check_device", lambda *args, **kwargs: True)
-    monkeypatch.setattr(pad_mm, "has_triton", lambda: True)
+    for name in ("has_triton", "has_triton_for_device", "_pad_pass_measured"):  # the last two: torch 2.16
+        if hasattr(pad_mm, name): monkeypatch.setattr(pad_mm, name, lambda *args: True)
     monkeypatch.setattr(pad_mm, "pad_mm", lambda *args, **kwargs: padded.append(1) or pad_mm_op(*args, **kwargs))
     monkeypatch.setattr(config, "force_shape_pad", True)
     monkeypatch.setattr(config, "fx_graph_cache", False)
@@ -61,6 +63,33 @@ def test_compiled_backward_takes_batches_of_different_length(padded_matmuls, bui
             grads.append(leaf.grad.float())
         assert torch.linalg.vector_norm(grads[0] - grads[1]) < 0.02 * torch.linalg.vector_norm(grads[1])
     assert padded_matmuls, "no matmul was padded, so this test proves nothing"
+
+
+def test_symbolic_strides_add_no_recompile():
+    import unsloth_zoo.temporary_patches.common  # noqa: F401
+
+    vector = torch.nn.Parameter(torch.randn(64))
+    linear = torch.nn.Linear(64, 64)
+    graphs = []
+
+    def backend(gm, inputs):
+        graphs.append(1)
+        return torch._inductor.compile(gm, inputs)
+
+    # Saves tensors of strides (length, 1) and (length * 64, 64, 1), which equal those of the backward placeholders.
+    function = lambda x: (x @ vector).sin().unsqueeze(-1) * linear(x).sin()
+    torch._dynamo.reset()
+    compiled = torch.compile(function, dynamic = True, backend = backend)
+    for length in (240, 241, 33, 97):
+        x = torch.randn(2, length, 64)
+        grads = []
+        for run in (compiled, function):
+            leaf = x.clone().requires_grad_()
+            run(leaf).square().sum().backward()
+            grads.append(leaf.grad)
+        torch.testing.assert_close(*grads, rtol = 1e-3, atol = 1e-3)
+    torch._dynamo.reset()
+    assert len(graphs) == 1
 
 
 def test_the_flag_of_the_tracing_context_is_put_back():
