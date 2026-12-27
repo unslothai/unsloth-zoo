@@ -155,7 +155,7 @@ class SamplingParams:
 
 @dataclass(frozen=True)
 class GenerationDefaults:
-    """stop_token_ids replaces the EOS set; batched_draws needs one shared temperature and no other filter."""
+    """Generation options; draw_filter shapes only the draw, so logprob_arrays record the rows before it."""
 
     max_tokens: int = 256
     sampling: SamplingParams = field(default_factory=SamplingParams)
@@ -174,11 +174,16 @@ class GenerationDefaults:
     logits_warp: Callable[[Any], Any] | None = None
     batched_draws: bool = False
     share_prompt_prefill: bool = False
+    logprob_top_k: int = 0
+    draw_filter: Callable[[Any], Any] | None = None
 
     def __post_init__(self):
         _validate_positive_int(self.max_tokens, "defaults.max_tokens")
-        if self.logits_warp is not None and not callable(self.logits_warp):
-            raise TypeError("defaults.logits_warp must be callable.")
+        for name in ("logits_warp", "draw_filter"):
+            if getattr(self, name) is not None and not callable(getattr(self, name)):
+                raise TypeError(f"defaults.{name} must be callable.")
+        if self.draw_filter is not None and not self.logprob_arrays:
+            raise ValueError("defaults.draw_filter needs logprob_arrays.")
         for name in ("token_ids_only", "logprob_arrays", "batched_draws", "share_prompt_prefill"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"defaults.{name} must be a bool.")
@@ -190,6 +195,10 @@ class GenerationDefaults:
             self.completion_batch_size,
             "defaults.completion_batch_size",
         )
+        if not (isinstance(self.logprob_top_k, Integral) and not isinstance(self.logprob_top_k, bool) and self.logprob_top_k == 0):
+            _validate_positive_int(self.logprob_top_k, "defaults.logprob_top_k")
+            if not self.logprob_arrays:
+                raise ValueError("defaults.logprob_top_k needs logprob_arrays.")
         if self.max_kv_size is not None:
             _validate_positive_int(self.max_kv_size, "defaults.max_kv_size")
         if self.prefill_step_size is not None:
@@ -299,6 +308,9 @@ class GenerationResult:
     draft_tokens: int = 0
     accepted_draft_tokens: int = 0
     logprob_array: Any = None
+    # (ids, log-probs), [len(logprob_array), k], in no order; id -1 / -inf where the vocabulary is narrower than k.
+    logprob_head: Any = None
+    stop_token_id: int | None = None
 
 
 def _validate_positive_int(value: Any, name: str):
@@ -714,8 +726,10 @@ def _generation_processor(adapter):
 
 
 def _validate_vlm_defaults(defaults: GenerationDefaults, batch: bool = False) -> None:
-    if defaults.logprob_arrays:
-        raise ValueError("logprob_arrays is served by text batches only.")
+    if defaults.logprob_arrays and not batch:
+        raise ValueError("logprob_arrays is served by batched generation, not a BatchStream, on vision models.")
+    if defaults.logprob_arrays and defaults.logits_warp is not None:
+        raise ValueError("logprob_arrays on vision models records logits processors' rows, so it takes no logits_warp.")
     if not batch and (defaults.token_ids_only or defaults.batched_draws or defaults.logits_warp or defaults.share_prompt_prefill):
         raise ValueError(
             "token_ids_only, logits_warp, batched_draws and share_prompt_prefill are served by batched generation, not a BatchStream.")
@@ -1051,6 +1065,10 @@ class _BatchedDraws(_RowKeys):
         return self.draw(uids, logprobs)
 
 
+def _filtered_draw(sampler, draw_filter):
+    return sampler if draw_filter is None else lambda logprobs: sampler(draw_filter(logprobs))
+
+
 def _require_batched_draw(params: SamplingParams) -> None:
     if params.seed is None or params.temperature == 0 or 0 < params.top_p < 1 or params.top_k or params.min_p:
         raise ValueError("batched_draws takes seeded rows sampled at a temperature with no other filter.")
@@ -1093,7 +1111,7 @@ class _WarpedLogits(_Delegate):
         return self._warp(self._target(*args, **kwargs))
 
 
-# Model types verified per-row; True: prefill each prompt alone, since a pad in Qwen3.5's linear-attention state stays.
+# Model types verified per-row; True: prefill without pads, since one stays in Qwen3.5's linear-attention state.
 _PREFILL_ALONE_BY_VERIFIED_TYPE = {"gemma4": False, "qwen3_5": True}
 
 
@@ -1855,6 +1873,7 @@ class _PendingResult:
     released: int = 0
     finish_reason: Literal["stop", "length", "stop_string"] | None = None
     stop_match: str | None = None
+    stop_token_id: int | None = None
     draft_tokens: int = 0
     accepted_draft_tokens: int = 0
     sampled: list[int] = field(default_factory=list)
@@ -1915,6 +1934,7 @@ class _PendingResult:
         # On "length" the caller already added the last token as text.
         if reason == "stop" and token is not None:
             self.sampled.append(token)
+            self.stop_token_id = token
         self.detokenizer.finalize()
         self.text += self.detokenizer.last_segment
         match = self.scanner.feed(self.text)
@@ -1932,11 +1952,13 @@ class _PendingResult:
             logprobs=list(self.logprobs),
             finish_reason=self.finish_reason,
             stop_match=self.stop_match,
+            stop_token_id=self.stop_token_id if self.finish_reason == "stop" else None,
             prompt_token_count=self.prompt_token_count,
             cached_token_count=self.cached_token_count,
             draft_tokens=self.draft_tokens,
             accepted_draft_tokens=self.accepted_draft_tokens,
-            logprob_array=_stacked(self.logprob_values),
+            logprob_array=_stacked([value[0] if isinstance(value, tuple) else value for value in self.logprob_values]),
+            logprob_head=_stacked_head(self.logprob_values),
         )
 
 
@@ -1946,6 +1968,12 @@ def _stacked(values):
     import mlx.core as mx
 
     return mx.stack(values)
+
+
+def _stacked_head(values):
+    if not values or not isinstance(values[0], tuple):
+        return None
+    return _stacked([value[1] for value in values]), _stacked([value[2] for value in values])
 
 
 def _encode_prompt(tokenizer, request: GenerationRequest) -> list[int]:
@@ -2073,6 +2101,68 @@ class _PromptProgress:
         return self.callback is not None
 
 
+# First mlx-lm release in which each recurrent family keeps a shorter row's pads out of its state.
+_PADS_MASKED_SINCE = {
+    **dict.fromkeys(("lfm2", "lfm2_moe"), "0.31.3"),
+    **dict.fromkeys(("bailing_hybrid", "bailing_moe_v3", "falcon_h1", "gear", "kimi_k3", "kimi_linear",
+                     "qwen3_5", "qwen3_5_moe", "qwen3_next"), "0.32.0"),
+    **dict.fromkeys(("granitemoehybrid", "mamba2", "plamo2"), "0.32.2"),
+}
+
+
+def _masks_pads(model) -> bool:
+    from importlib.metadata import version
+    from packaging.version import Version
+
+    package, _, family = type(model).__module__.rpartition(".")
+    since = _PADS_MASKED_SINCE.get(family) if package == "mlx_lm.models" else None
+    try:
+        return since is not None and Version(version("mlx-lm")) >= Version(since)
+    except Exception:
+        return False
+
+
+def _pads_reach_state(model) -> bool:
+    entries = list(getattr(model, "make_cache", list)())
+    while entries:
+        entry = entries.pop()
+        if type(entry).__name__ == "ArraysCache":
+            return not _masks_pads(model)
+        entries += getattr(entry, "caches", ())
+    return False
+
+
+def _without_pads(prompt_batch):
+    # Rows run together: each leaves where its tokens end, then all rejoin.
+    class UnpaddedPrompts(prompt_batch):
+        def prompt(self, tokens):
+            import mlx.core as mx
+
+            if len({len(row) for row in tokens}) < 2:
+                return super().prompt(tokens)
+            for history, row in zip(self.tokens, tokens):
+                history += row
+            cache, left, start, done = self.prompt_cache, list(range(len(tokens))), 0, {}
+            while left:
+                end = min(start + self.prefill_step_size, *(len(tokens[row]) for row in left))
+                self.model(mx.array([tokens[row][start:end] for row in left]), cache=cache)
+                mx.eval([entry.state for entry in cache])
+                for at, row in enumerate(left):
+                    if len(tokens[row]) == end:
+                        done[row] = [entry.extract(at) for entry in cache]
+                        mx.eval([entry.state for entry in done[row]])  # a lazy copy would hold the whole batch's buffers
+                stay = [at for at, row in enumerate(left) if row not in done]
+                if 0 < len(stay) < len(left):
+                    for entry in cache:
+                        entry.filter(stay)
+                left, start = [left[at] for at in stay], end
+            self.prompt_cache = [rows[0].merge(list(rows)) for rows in zip(*(done[row] for row in range(len(tokens))))]
+            mx.eval([entry.state for entry in self.prompt_cache])
+            mx.clear_cache()
+
+    return UnpaddedPrompts
+
+
 class _TextBatchSession:
     """One mlx-lm ``BatchGenerator`` with its row set left open."""
 
@@ -2092,10 +2182,14 @@ class _TextBatchSession:
             max_kv_size=defaults.max_kv_size,
             **_prefill_step_option(defaults, model=adapter.model),
         )
+        if adapter.unpadded:
+            prompts = self.generator._prompt_batch
+            prompts.__class__ = _without_pads(type(prompts))
         self._draws = (
             _BatchedDraws(self.generator)
             if defaults.batched_draws and _BatchedDraws.serves(self.generator) else None
         )
+        self._shared_draw = None if self._draws is None else _filtered_draw(self._draws, defaults.draw_filter)
         self._row_signature = None
         self._pending: dict[int, _PendingResult] = {}
         self._row_of: dict[int, int] = {}
@@ -2124,15 +2218,15 @@ class _TextBatchSession:
         if defaults.batched_draws:
             _require_batched_draw(params)
         sampler = (
-            self._draws if self._draws is not None
-            else _seeded_sampler(adapter.sample_utils, params)
+            self._shared_draw if self._draws is not None
+            else _filtered_draw(_seeded_sampler(adapter.sample_utils, params), defaults.draw_filter)
             if params.seed is not None
-            else adapter.make_sampler(
+            else _filtered_draw(adapter.make_sampler(
                 temp=params.temperature,
                 top_p=params.top_p,
                 top_k=params.top_k,
                 min_p=params.min_p,
-            )
+            ), defaults.draw_filter)
         )
         try:
             uids = self.generator.insert(
@@ -2205,14 +2299,13 @@ class _TextBatchSession:
         )
         return ids[-1:], ids[:-1], cache
 
-    def prefix_counts(self, requests, alone=False) -> dict:
-        """Rows per text prompt worth prefilling once: shared by several rows, or every prompt when ``alone``."""
+    def prefix_counts(self, requests) -> dict:
         counts = {}
         for request in requests:
             if request.image is None:
                 key = tuple(_encode_prompt(self.adapter.tokenizer, request))
                 counts[key] = counts.get(key, 0) + 1
-        return {ids: count for ids, count in counts.items() if (alone or count > 1) and len(ids) >= 2}
+        return {ids: count for ids, count in counts.items() if count > 1 and len(ids) >= 2}
 
     def prefill_prompt(self, ids, progress = None) -> tuple:
         import mlx.core as mx
@@ -2292,8 +2385,19 @@ class _TextBatchSession:
         if not live:
             return {}
         picked = mx.stack([response.logprobs[int(response.token)] for response in live])
-        mx.async_eval(picked)
-        return {response.uid: picked[row] for row, response in enumerate(live)}
+        k = self.adapter.defaults.logprob_top_k
+        if not k:
+            mx.async_eval(picked)
+            return {response.uid: picked[row] for row, response in enumerate(live)}
+        rows = mx.stack([response.logprobs for response in live])
+        width = min(k, rows.shape[-1])
+        ids = mx.argpartition(-rows, kth=width - 1, axis=-1)[:, :width].astype(mx.int32)
+        head = mx.take_along_axis(rows, ids, axis=-1)
+        if width < k:
+            ids = mx.concatenate([ids, mx.full((len(live), k - width), -1, mx.int32)], axis=-1)
+            head = mx.concatenate([head, mx.full((len(live), k - width), -mx.inf, head.dtype)], axis=-1)
+        mx.async_eval(picked, ids, head)
+        return {response.uid: (picked[row], ids[row], head[row]) for row, response in enumerate(live)}
 
     def close(self):
         self._progress.clear()
@@ -2341,6 +2445,8 @@ class _TextBatchSession:
 
 
 class _TextBatchAdapter:
+    unpadded = False
+
     def __init__(self, model, tokenizer, defaults: GenerationDefaults):
         generate_module = importlib.import_module("mlx_lm.generate")
         sample_utils_module = importlib.import_module("mlx_lm.sample_utils")
@@ -2350,6 +2456,7 @@ class _TextBatchAdapter:
         self.make_sampler = sample_utils_module.make_sampler
         self.sample_utils = sample_utils_module
         self.model = model
+        self.unpadded = getattr(model, "prefill_alone", False) or _pads_reach_state(model)
         self.tokenizer = tokenizer
         self.defaults = defaults
 
@@ -2357,8 +2464,8 @@ class _TextBatchAdapter:
         session = _TextBatchSession(self)
         active_error = None
         try:
-            alone = getattr(self.model, "prefill_alone", False)
-            sharing = session.prefix_counts(requests, alone) if self.defaults.share_prompt_prefill or alone else {}
+            share = self.defaults.share_prompt_prefill or getattr(self.model, "prefill_alone", False)
+            sharing = session.prefix_counts(requests) if share else {}
             # A prefix is kept only while a row within the next window reuses it, which bounds retained prefixes.
             window = max(1, int(self.defaults.completion_batch_size)) if sharing else len(requests)
             pending = collections.deque(
@@ -3862,8 +3969,8 @@ class _VLMBatchAdapter:
                 RuntimeWarning,
                 stacklevel = self.audio_warn_stacklevel,
             )
-        if audio_rows and (self.defaults.logits_warp is not None or self.defaults.token_ids_only):
-            raise ValueError("Audio requests decode one at a time, which takes no logits_warp or token_ids_only.")
+        if audio_rows and (self.defaults.logits_warp is not None or self.defaults.token_ids_only or self.defaults.logprob_arrays):
+            raise ValueError("Audio requests decode one at a time, which takes no logits_warp, token_ids_only or logprob_arrays.")
         for index in audio_rows:
             yield from self._stream_sequentially(index, requests[index])
         groups: dict[Any, list[int]] = {}
@@ -4012,17 +4119,19 @@ class _VLMBatchAdapter:
         row_sampler = None
         if any(_draws_seeded(params) for params in row_sampling) or len(
             {_sampler_key(params) for params in row_sampling}
-        ) > 1 or defaults.logits_warp is not None or defaults.batched_draws:
+        ) > 1 or defaults.logits_warp is not None or defaults.batched_draws or defaults.draw_filter is not None:
             row_sampler = _PerRowSampler(
                 row_sampling,
                 sample_utils_module=self.sample_utils,
                 make_sampler=self.make_sampler,
-                warp=defaults.logits_warp,
+                warp=defaults.logits_warp or defaults.draw_filter,  # never both: capture takes no logits_warp here
                 batched=defaults.batched_draws,
             )
             options["sampler"] = row_sampler
         if "compute_logprobs" in self.constructor_params:
-            options["compute_logprobs"] = not defaults.token_ids_only
+            options["compute_logprobs"] = not defaults.token_ids_only or defaults.logprob_arrays
+        if defaults.logprob_top_k:
+            options["top_logprobs_k"] = defaults.logprob_top_k
         options.update(_batch_kv_quant_options(self.defaults))
         options.update(_prefill_step_option(self.defaults, model=self.model))
         max_tokens = [
@@ -4074,6 +4183,8 @@ class _VLMBatchAdapter:
                 insert_kwargs = {"prompt_kwargs": [dict(rows[source]) for source in sources]}
                 if row_processors is not None:
                     insert_kwargs["logits_processors"] = row_processors
+                if defaults.logprob_arrays and not getattr(generator, "compute_logprobs", False):
+                    raise ValueError(f"{_installed_mlx_vlm_version()} computes no log-probs for this batch.")
                 uids = generator.insert(token_ids, max_tokens, **insert_kwargs)
                 if row_sampler is not None:
                     row_sampler.bind_uids(uids)
@@ -4129,8 +4240,9 @@ class _VLMBatchAdapter:
         tokenizer = getattr(self.processor, "tokenizer", self.processor)
         if prompt_token_counts is None:
             prompt_token_counts = [prompt_token_count] * len(uids)
-        ids_only = self.defaults.token_ids_only
+        ids_only, capture = self.defaults.token_ids_only, self.defaults.logprob_arrays
         logprob = (lambda event: None) if ids_only else _event_logprob
+        value = (lambda event: _vlm_logprob_value(event, self.defaults.logprob_top_k)) if capture else (lambda event: None)
         pending = {
             uid: _PendingResult(
                 detokenizer=_NoText() if ids_only else _new_detokenizer(tokenizer, require_independent=True),
@@ -4173,6 +4285,7 @@ class _VLMBatchAdapter:
                         tokenizer,
                         int(event.token),
                         logprob(event),
+                        value(event),
                     )
                     if not stopped:
                         yield from _text_events(row_of[event.uid], state)
@@ -4191,12 +4304,24 @@ class _VLMBatchAdapter:
                         f"{finish_reason!r}."
                     )
                 if finish_reason == "length":
-                    state.add_terminal(int(event.token), logprob(event))
+                    state.add_terminal(int(event.token), logprob(event), value(event))
+                elif capture:
+                    state.logprob_values.append(value(event))
                 state.finish(tokenizer, finish_reason, int(event.token))
                 yield from _finished_events(row_of[event.uid], state, tokenizer)
                 del pending[event.uid]
                 progress.pop(event.uid, None)
                 prefilling = prefilling if progress else ()
+
+
+def _vlm_logprob_value(event, k):
+    import mlx.core as mx
+
+    picked = mx.array(float(event.token_logprob), mx.float32)
+    if not k:
+        return picked
+    ids, values = zip(*event.top_logprobs, *[(-1, -math.inf)] * (k - len(event.top_logprobs)))
+    return picked, mx.array(ids, mx.int32), mx.array(values, mx.float32)
 
 
 def _after(first, rest):
@@ -4239,6 +4364,27 @@ def generate_batch(
 # mlx-vlm flushes cache states every 50 steps and each flush idles the GPU for about a step; mlx-lm uses 256.
 _VLM_CACHE_EVAL_INTERVAL = 256
 _PACKED_DECODE_BYTES = ContextVar("packed_decode_bytes", default = None)
+_DECODE_BUFFER_FLOOR = ContextVar("decode_buffer_floor", default = None)
+
+
+class _DecodeForward(_Delegate):
+    """A generation batch's own forward (prompts call the model directly), armed only for rows that ran the previous
+    one together: a joining row's lazy state (inputs, a quantized or reopened cache) is encoded at mlx's caps."""
+
+    def __init__(self, target, cell, batch, generator):
+        super().__init__(target)
+        self._cell, self._batch, self._generator = cell, batch, generator
+
+    def __call__(self, *args, **kwargs):
+        rows = tuple(self._batch.uids)
+        settled = getattr(self._generator, "_unsloth_decode_rows", None) == rows
+        scope = _DECODE_BUFFER_FLOOR.set(self._cell if settled else None)
+        try:
+            output = self._target(*args, **kwargs)
+        finally:
+            _DECODE_BUFFER_FLOOR.reset(scope)
+        self._generator._unsloth_decode_rows = rows
+        return output
 
 
 _TERMINAL_STEP_FINGERPRINT = "d5ab35a07f7873e5"
@@ -4321,13 +4467,33 @@ def _next_vlm_batch(generator):
 
         batch._step = _terminal_step
         batch.filter = _terminal_filter
+    cell, scope, forward = [None], None, None
     try:
+        from .speculative import _decode_buffer_floor
+
+        # Disarmed for the step: a stream advanced from inside a forward runs its prompt path at mlx's caps.
+        scope = _DECODE_BUFFER_FLOOR.set(None)
+        if not getattr(batch, "is_speculative", False) and callable(getattr(batch, "_language_model", None)):
+            cell[0] = _decode_buffer_floor(getattr(generator, "model", None)) or None
+        if cell[0]:
+            wrapped = _DecodeForward(batch._language_model, cell, batch, generator)
+            batch._language_model, forward = wrapped, wrapped._target
+        else:
+            generator._unsloth_decode_rows = None
         return generator.next()
+    except BaseException:
+        generator._unsloth_decode_rows = None
+        raise
     finally:
         if terminal:
             batch.__dict__.pop("_step", None)
             batch.__dict__.pop("filter", None)
         _PACKED_DECODE_BYTES.reset(token)
+        cell[0] = None
+        if forward is not None:
+            batch._language_model = forward
+        if scope is not None:
+            _DECODE_BUFFER_FLOOR.reset(scope)
 
 
 _MLX_CACHE_CLEAR_MIN_BYTES = 512 * 1024 * 1024

@@ -230,12 +230,15 @@ def _stop_row_reader(sock, process):
         process.wait()
 
 
+# Two readers overlap ~30 us of kernel time per cold row; a third gains nothing.
+_ROW_READERS = 2
+
+
 class _RowReader:
-    """A single outstanding batch of mapped PLE rows, read in a separate process outside this one's GIL."""
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.sock = None
+        self.socks, self.stops, self.counts = [], [], []
         self.disabled = False
 
     def _start(self, tables):
@@ -244,26 +247,29 @@ class _RowReader:
         fds = {fd for table in fields for fd, _, _ in table}
         info = json.dumps(fields).encode()
         source = _row_reader_source()
-        parent, child = socket.socketpair()
-        try:
-            with child:
-                process = subprocess.Popen([sys.executable, "-I", "-S", "-c", source, str(child.fileno())],
-                                           pass_fds = (*fds, child.fileno()), stdin = subprocess.DEVNULL)
-        except BaseException:
-            parent.close()
-            raise
-        self.close = weakref.finalize(self, _stop_row_reader, parent, process)
-        self.sock = parent
-        parent.settimeout(5)
-        parent.sendall(struct.pack("I", len(info)) + info)
+        for _ in range(_ROW_READERS):
+            parent, child = socket.socketpair()
+            try:
+                with child:
+                    process = subprocess.Popen([sys.executable, "-I", "-S", "-c", source, str(child.fileno())],
+                                               pass_fds = (*fds, child.fileno()), stdin = subprocess.DEVNULL)
+            except BaseException:
+                parent.close()
+                raise
+            self.stops.append(weakref.finalize(self, _stop_row_reader, parent, process))
+            self.socks.append(parent)
+            parent.settimeout(5)
+            parent.sendall(struct.pack("I", len(info)) + info)
 
     def _release(self, complete):
         # A partial message would shift every subsequent reply, even after an interrupt.
         try:
             if not complete:
                 self.disabled = True
-                if self.sock is not None:
-                    self.close()
+                for sock in self.socks:
+                    sock.close()
+                for stop in self.stops:
+                    stop()
         finally:
             self.lock.release()
 
@@ -274,9 +280,12 @@ class _RowReader:
         try:
             if self.disabled:
                 return False
-            if self.sock is None:
+            if not self.socks:
                 self._start(tables)
-            self.sock.sendall(bytes([len(pairs)]) + pairs.tobytes())
+            parts = np.array_split(pairs, len(self.socks))
+            self.counts = [len(part) for part in parts]
+            for sock, part in zip(self.socks, parts):
+                sock.sendall(bytes([len(part)]) + part.tobytes())
             sent = True
             return True
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -285,10 +294,10 @@ class _RowReader:
             if not sent:
                 self._release(False)
 
-    def receive(self, size):
+    def receive(self, row_bytes):
         data = None
         try:
-            data = _receive_exactly(self.sock, size)
+            data = b"".join([_receive_exactly(sock, count * row_bytes) for sock, count in zip(self.socks, self.counts)])
             return data
         except (OSError, EOFError):
             return None
@@ -686,6 +695,12 @@ class _RowCache:
         self.lock = threading.Lock()
         self.small_advice = _SmallFieldAdvice()
 
+    def store(self, slots, ids, rows):
+        with self.lock:
+            self.ids[slots] = -1   # an interrupt must not leave these bytes under the ids they replace
+            self.rows[slots] = rows
+            self.ids[slots] = ids
+
 
 _RAM_CHUNK = 512 << 20
 _RAM_HYSTERESIS = 256 << 20
@@ -967,6 +982,8 @@ class DiskEmbedding(nn.Module):
         object.__setattr__(self, "_ram", ram)
         object.__setattr__(self, "_advised_decode", False)
         object.__setattr__(self, "_tree_reader", None)
+        object.__setattr__(self, "_stageable", len(widths) == 1 and all(
+            not table.resident and all(field.apart is None for field in table.fields) for table in tables))
         object.__setattr__(self, "_planes", None)
         object.__setattr__(self, "_plane_start", 0)
         object.__setattr__(self, "_plane_files", None if cache is None else _plane_files(tables))
@@ -994,10 +1011,7 @@ class DiskEmbedding(nn.Module):
         return values.reshape(*x.shape, self.dims)
 
     def _can_stage(self, count):
-        widths = [f.row_bytes for f in self._tables[0].fields]
-        return (count <= _STAGED_ROWS and not any(table.resident for table in self._tables)
-                and not any(f.apart is not None for table in self._tables for f in table.fields)
-                and all([f.row_bytes for f in table.fields] == widths for table in self._tables))
+        return count <= _STAGED_ROWS and self._stageable
 
     def _staged(self, x, *, submitted = None):
         """(lookup, fill): fill runs first; None when x is too big or a table is resident."""
@@ -1129,7 +1143,7 @@ class DiskEmbedding(nn.Module):
                 return None  # leave ordinary reads for the fill
 
             def collect(abandon):
-                data = reader.receive(len(miss) * ends[-1])
+                data = reader.receive(ends[-1])
                 if abandon:
                     return
                 if data is None:
@@ -1137,9 +1151,7 @@ class DiskEmbedding(nn.Module):
                 batch = np.frombuffer(data, np.uint8).reshape(len(miss), ends[-1])
                 for view, start, end in zip(views, [0] + ends, ends):
                     view[miss] = batch[:, start:end]
-                with cache.lock:
-                    cache.rows[slots[miss]] = batch
-                    cache.ids[slots[miss]] = ids[miss]
+                cache.store(slots[miss], ids[miss], batch)
             return collect
         planes = decode and self._advised_decode and len(miss) > _SERIAL_READS
         trial = None
@@ -1184,11 +1196,10 @@ class DiskEmbedding(nn.Module):
         read_ranges(jobs, gather if here else ())
         if miss.size:
             elapsed = time.perf_counter() - start if start is not None else None
-            with cache.lock:
-                if elapsed is not None:
+            if elapsed is not None:
+                with cache.lock:
                     cache.small_advice.observe(trial, planes, elapsed)
-                cache.rows[slots[miss]] = np.concatenate([view[miss] for view in views], axis = 1)
-                cache.ids[slots[miss]] = ids[miss]
+            cache.store(slots[miss], ids[miss], np.concatenate([view[miss] for view in views], axis = 1))
 
     def _rewarm(self, start, settled):
         with self._cache.lock:

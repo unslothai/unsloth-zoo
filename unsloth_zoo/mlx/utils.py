@@ -3709,10 +3709,11 @@ _VLM_MIXED_MEDIA_MODEL_TYPES = {"gemma4"}
 
 
 def _vlm_encodes_both_media(model_type):
-    # Zoo's Qwen replacements also encode both media, but only once installed (not with patch_mode="unpatched").
-    from unsloth_zoo.mlx.compile import _MIXED_MEDIA_ARCHES
-
-    return model_type in _VLM_MIXED_MEDIA_MODEL_TYPES or model_type in _MIXED_MEDIA_ARCHES
+    if model_type in _VLM_MIXED_MEDIA_MODEL_TYPES:
+        return True
+    model_cls = getattr(sys.modules.get(f"mlx_vlm.models.{model_type}"), "Model", None)
+    embedder = getattr(model_cls, "get_input_embeddings", None)
+    return getattr(embedder, "_unsloth_mixed_media", False)
 
 
 # Towers that read these keys on the host, where mx.compile would pass a tracer, get Python values.
@@ -7130,7 +7131,8 @@ def _resize_vlm_images(images, image_size):
                 image = resolve_file_uri_to_path(image)
             if isinstance(image, bytes):
                 image = BytesIO(image)
-            image = Image.open(image)
+            from unsloth_zoo.image_orientation import turn_upright
+            image = turn_upright(Image.open(image))
         if isinstance(image, Image.Image):
             image = image.convert("RGB")
             if _is_vlm_no_resize_image_size(image_size):
@@ -7224,6 +7226,23 @@ def _video_element_dict(video):
             return {**video, "video": video["path"]}
         return {"video": video}
     return {"video": video}
+
+
+def _missing_local_video(element):
+    from unsloth_zoo.vision_utils import _ffmpeg_protocol, _is_network_share, resolve_file_uri_to_path
+
+    path = element.get("video")
+    if not isinstance(path, str) or _ffmpeg_protocol(path) not in ("", "file"):
+        return None
+    try:
+        path = resolve_file_uri_to_path(path)
+        if not path or path[:5].lower() == "file:" or _is_network_share(path):
+            return None
+        os.stat(path)
+    except FileNotFoundError:
+        return path
+    except (OSError, ValueError):
+        return None
 
 
 def _vlm_size_factor(processor):
@@ -7388,11 +7407,20 @@ def _extract_vlm_media(
                 if video.fps is not None:
                     sampled_fps.append(float(video.fps))
             elif isinstance(video, (str, bytes, dict)):
-                frames, fps = fetch_video(
-                    _video_element_dict(video), return_video_sample_fps=True,
-                    **({"image_factor": size_factor} if size_factor is not None else {}),
-                    **({"clip_frames": clip_frames} if clip_frames else {}),
-                )
+                element = _video_element_dict(video)
+                try:
+                    frames, fps = fetch_video(
+                        element, return_video_sample_fps=True,
+                        **({"image_factor": size_factor} if size_factor is not None else {}),
+                        **({"clip_frames": clip_frames} if clip_frames else {}),
+                    )
+                except Exception as error:
+                    missing = _missing_local_video(element)
+                    if missing is None:
+                        raise
+                    raise FileNotFoundError(
+                        f"Unsloth MLX: video file not found: {missing}. Check the video paths in your dataset."
+                    ) from error
                 decoded.append(frames)
                 sampled_fps.append(fps)
             else:
@@ -9155,6 +9183,8 @@ def _processor_vlm_inputs(
         videos, video_proc_kwargs = video_processor_kwargs(
             processor, nested, flat_fps if aligned else [],
         )
+        # mlx-vlm processors read a passed fps=None as the rate (Qwen3-Omni divides by it); omit it as unknown.
+        video_proc_kwargs = {k: v for k, v in video_proc_kwargs.items() if v is not None}
         # mlx-vlm treats each element of `videos` as one clip.
         videos = [video for row in videos for video in row]
         if any(all_images) and not _vlm_encodes_both_media(model_type):
