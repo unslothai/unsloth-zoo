@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+import os
+import subprocess
+import sys
 import types
 
 import pytest
@@ -251,3 +254,96 @@ def test_result_gradient_kept_exact_under_autocast():
     assert out.dtype == torch.float32
     (g,) = torch.autograd.grad(out, (result,), cot)
     assert torch.equal(g, cot)
+
+
+def _ends_before(boundary, rows, cols, transposed = False):
+    """A bf16 [rows, cols] whose last value ends `boundary` bytes before a multiple of 512."""
+    block = torch.zeros(rows * cols + 1024, dtype = torch.bfloat16)
+    first = (-(block.data_ptr() + 2 * rows * cols) - boundary) % 512 // 2
+    x = block[first : first + rows * cols]
+    x = x.view(cols, rows).t() if transposed else x.view(rows, cols)
+    assert -(x.data_ptr() + 2 * rows * cols) % 512 == boundary % 512
+    return x
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("behind, copied", [(0, True), (2, True), (126, True), (128, False), (256, False), (510, False)])
+def test_only_an_input_at_the_end_of_its_memory_is_copied(monkeypatch, behind, copied, transposed):
+    monkeypatch.setattr(kt, "KTAIL_FORCE", False)
+    x = _ends_before(behind, 8, 13, transposed)
+    y = kt._with_spare(x)
+    assert (y is not x) is copied and torch.equal(x, y)
+    if copied:
+        assert y.untyped_storage().nbytes() - y.nbytes == kt._SPARE
+    wide = _ends_before(behind, 3, 64)
+    assert kt._with_spare(wide) is wide
+
+
+@pytest.mark.parametrize("tokens, looks", [(64, 0), (128, 0), (63, 2), (77, 2)])
+def test_one_product_for_any_token_count(monkeypatch, tokens, looks):
+    seen, real = [], kt._with_spare
+    monkeypatch.setattr(kt, "_with_spare", lambda x: seen.append(1) or real(x))
+    a, b = torch.randn(tokens, 8), torch.randn(tokens, 30)
+    with _InnerDims() as dims:
+        out = kt.tokens_addmm_(torch.empty(8, 30), a.t(), b, 0.5)
+    assert dims.inner == [tokens] and len(seen) == looks
+    torch.testing.assert_close(out, 0.5 * a.t() @ b)
+
+
+_AT_THE_END = """
+import torch
+from unsloth_zoo import rocm_gemm_ktail as kt
+
+def at_end(rows, cols):
+    block = torch.empty(10 << 20, dtype = torch.bfloat16, device = "cuda")
+    KEEP.append(block)
+    return block[block.numel() - rows * cols:].view(rows, cols).normal_()
+
+KEEP = []
+for wide in (4096, 5760):
+    for rank in (8, 12, 16, 96):
+        for tokens in (377, 1001):
+            KEEP.clear()
+            g, x = at_end(tokens, rank), at_end(tokens, wide)
+            want = g.double().t() @ x.double()
+            for fn in (kt.tokens_mm, torch.compile(kt.tokens_mm)):
+                got = fn(g.t(), x)
+                torch.cuda.synchronize()
+                assert (got.double() - want).norm() < 0.01 * want.norm()
+print("no fault")
+"""
+
+
+@pytest.mark.skipif(not kt.KTAIL_DEVICES, reason = "needs a Radeon RX 9000 (gfx12)")
+def test_the_kernel_stays_inside_the_tensors(tmp_path):
+    script = tmp_path / "at_the_end.py"
+    script.write_text(_AT_THE_END)
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    done = subprocess.run([sys.executable, str(script)], env = env, capture_output = True, text = True, timeout = 300)
+    assert done.returncode == 0 and "no fault" in done.stdout, done.stdout[-1000:] + done.stderr[-2000:]
+
+
+# What torch.version.hip and torch.__version__ of AMD's wheels say, and wheels that name no HIP version.
+@pytest.mark.parametrize(
+    "hip, tag, padded",
+    [
+        ("7.2.26015", "7.2", True),
+        ("7.14.60850", "7.14.1", True),
+        ("7.15.26333", "10.0", True),
+        ("7.16.26385", "10.1", False),
+        ("7.17.26434", "10.2", False),
+        (None, "10.0", True),
+        (None, "10.1", False),
+        ("unknown", "10.1", True),
+    ],
+)
+def test_no_padding_from_rocm_10_1(monkeypatch, hip, tag, padded):
+    monkeypatch.setattr(kt, "KTAIL_OFF", False)
+    monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setattr(torch.version, "__version__", f"2.16.0+rocm{tag}")
+    monkeypatch.setattr(torch, "__version__", f"2.16.0+rocm{tag}")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda i: types.SimpleNamespace(gcnArchName = "gfx1201")
+    )
+    assert (0 in kt._gfx12_device_indices()) is padded

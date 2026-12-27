@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Pad the token-count K tail of LoRA weight-grad GEMMs on ROCm gfx12 (bf16 GEMM reads past K tail, unsloth#22051)."""
+"""ROCm before 10.1 on gfx12: a 16-bit product summed over the tokens reads up to 126 bytes past an input (unsloth#22051)."""
 
-__all__ = ["KTAIL_DEVICES", "ktail_pad", "lora_ktail_forward", "spare_rows", "token_parts", "tokens_mm"]
+__all__ = ["KTAIL_DEVICES", "ktail_pad", "lora_ktail_forward", "spare_rows", "token_parts", "tokens_addmm_", "tokens_mm"]
 
 import os
 
 import torch
+
+from unsloth_zoo.rocm_build import is_rocm_torch, rocm_version
 
 _KTAIL = 64
 _MODE = os.environ.get("UNSLOTH_ROCM_GEMM_KTAIL_PAD", "auto").strip().lower()
@@ -15,9 +17,18 @@ KTAIL_FORCE = _MODE in ("1", "true", "yes", "on")
 KTAIL_OFF = _MODE in ("0", "false", "no", "off")
 
 
+def _rocm_repaired(version):
+    """AMD repaired it in ROCm 10.1 (HIP 7.16; ROCm 10.0 is HIP 7.15). A wheel without a HIP version names ROCm's own."""
+    try:
+        version = tuple(int(part) for part in str(version).split(".")[:2])
+    except ValueError:
+        return False
+    return (7, 16) <= version < (10, 0) or version >= (10, 1)
+
+
 def _gfx12_device_indices():
     """Read once at import: a lazy fill inside a compiled block is a graph break."""
-    if KTAIL_OFF or torch.version.hip is None:
+    if KTAIL_OFF or not is_rocm_torch(torch) or _rocm_repaired(rocm_version(torch)):
         return frozenset()
     try:
         count = torch.cuda.device_count()
@@ -45,7 +56,63 @@ def ktail_pad(x):
     return bool(KTAIL_DEVICES) and x.is_cuda and x.device.index in KTAIL_DEVICES
 
 
-def tokens_mm(a, b, alpha = 1.0):
+# Bytes that must follow an input, and PyTorch's rounding of every allocation: up to there the memory is ours.
+_SPARE = 128
+_ROUND = 512
+
+
+def _with_spare(x):
+    """x, or a copy with spare memory behind it when x ends too close to the end of its memory."""
+    rows, cols = x.shape
+    fast = cols if x.stride(1) == 1 else rows
+    if not KTAIL_FORCE:
+        last = x.data_ptr() + ((rows - 1) * x.stride(0) + (cols - 1) * x.stride(1) + 1) * x.element_size()
+        if x.numel() == 0 or fast % _KTAIL == 0 or -last % _ROUND >= _SPARE:
+            return x
+    room = x.new_empty(rows * cols + _SPARE // x.element_size())[: rows * cols]
+    return (room.view(rows, cols) if x.stride(1) == 1 else room.view(cols, rows).t()).copy_(x)
+
+
+@torch._disable_dynamo
+def _tokens_addmm_impl(out, a, b, alpha):
+    if a.shape[1] % _KTAIL:
+        a, b = _with_spare(a), _with_spare(b)
+    out.addmm_(a, b, alpha = alpha, beta = 0)
+
+
+@torch._disable_dynamo
+def _tokens_mm_impl(a, b, alpha):
+    out = a.new_empty((a.shape[0], b.shape[1]))
+    _tokens_addmm_impl(out, a, b, alpha)
+    return out
+
+
+def _define_ops():
+    """Compiled graphs call the op: only there, at run time, are the addresses known."""
+    global _LIB
+    if hasattr(torch.ops.unsloth_zoo, "tokens_mm"):
+        return True  # a re-executed module: the first definition stays registered
+    try:
+        _LIB = torch.library.Library("unsloth_zoo", "FRAGMENT")
+        _LIB.define("tokens_mm(Tensor a, Tensor b, float alpha) -> Tensor")
+        for key in ("CPU", "CUDA"):
+            _LIB.impl("tokens_mm", _tokens_mm_impl, key)
+        torch.library.register_fake("unsloth_zoo::tokens_mm", lambda a, b, alpha: a.new_empty((a.shape[0], b.shape[1])), lib = _LIB)
+        return True
+    except Exception:
+        return False
+
+
+_HAS_OPS = _define_ops()
+
+
+def tokens_addmm_(out, a, b, alpha = 1.0):
+    """out = alpha * a @ b, summed over the tokens, in one product. Eager only; compiled code takes tokens_mm."""
+    _tokens_addmm_impl(out, a, b, alpha)
+    return out
+
+
+def _tokens_mm_padded(a, b, alpha = 1.0):
     """alpha * a @ b over K = tokens; no addmm (torch 2.8/2.9 inductor miscompiles addmm with alpha, unsloth#3271)."""
     K = a.shape[1]
     K0 = K - K % _KTAIL
@@ -57,11 +124,20 @@ def tokens_mm(a, b, alpha = 1.0):
     return out if alpha == 1.0 else out * alpha
 
 
+def tokens_mm(a, b, alpha = 1.0):
+    """alpha * a @ b, summed over the tokens."""
+    if _HAS_OPS:
+        return torch.ops.unsloth_zoo.tokens_mm(a, b, float(alpha))
+    return _tokens_mm_padded(a, b, alpha)
+
+
 def spare_rows(x):
-    """x with 64 zero rows behind it in memory: x.T @ g then reads them, not what follows. Only widths off 64 fault."""
+    """x with memory behind it that x.T @ g may read. Only widths off 64 fault."""
     if not ktail_pad(x) or x.shape[-1] % _KTAIL == 0:
         return x
-    return torch.cat((x, x.new_zeros((_KTAIL, x.shape[-1]))))[: x.shape[0]]
+    if torch.compiler.is_compiling() or type(x) not in (torch.Tensor, torch.nn.Parameter):
+        return torch.cat((x, x.new_zeros((_KTAIL, x.shape[-1]))))[: x.shape[0]]
+    return _with_spare(x)
 
 
 def token_parts(a, b):
