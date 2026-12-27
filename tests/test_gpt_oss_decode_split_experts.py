@@ -51,9 +51,10 @@ _LOOP = textwrap.dedent('''
     if sys.argv[1] == "offload":
         class Swap:   # offloaded layers whose routed experts a hook of the experts module copies in
             _experts = object()
-            def enter(self, i):
-                raise AssertionError("whole layers were asked for")
-            leave = enter
+            def enter(self, i, hidden_states = None):
+                assert hidden_states is not None, "whole layers were asked for"
+            def leave(self, i):
+                pass
         model.model.layers._unsloth_block_swap = Swap()
     ids = torch.randint(1, 128, (2, 7), generator = torch.Generator().manual_seed(1))
     with torch.no_grad():

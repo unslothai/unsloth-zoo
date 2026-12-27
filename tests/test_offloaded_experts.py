@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from unsloth_zoo import block_swap as mod, offloaded_experts as oe
+from unsloth_zoo.temporary_patches.moe_grouped_modulelist import FILL_EXPERTS
 
 _CARD = torch.device("cuda:0")
 _EXPERTS, _HIDDEN, _FFN = 12, 8, 16
@@ -42,14 +43,63 @@ class Experts(torch.nn.Module):
         return out
 
 
-class Layer(torch.nn.Module):
+class _Loop(torch.nn.Module):
+    """A frozen linear under a LoRA-like wrapper."""
+
+    def __init__(self, weight):
+        super().__init__()
+        self.base_layer = torch.nn.Linear(*weight.shape[::-1], bias = False).requires_grad_(False)
+        self.base_layer.weight = torch.nn.Parameter(weight.clone(), requires_grad = False)
+
+    def forward(self, x):
+        return self.base_layer.weight.float() @ x
+
+
+class ListedExperts(torch.nn.Module):
+    """gpt-oss in 4 bits: every expert is a layer of its own, and only the routed ones are read."""
+
     def __init__(self, seed):
+        super().__init__()
+        whole = Experts(seed)
+        self.num_experts = _EXPERTS
+        self.gate_up_projs = torch.nn.ModuleList(map(_Loop, whole.up))
+        self.down_projs = torch.nn.ModuleList(map(_Loop, whole.down))
+
+    def forward(self, hidden_states, router_indices, routing_weights):
+        out = torch.zeros_like(hidden_states)
+        for t in range(len(hidden_states)):
+            for e, w in zip(router_indices[t].tolist(), routing_weights[t]):
+                out[t] += w * self.down_projs[e](self.gate_up_projs[e](hidden_states[t]).tanh())
+        return out
+
+
+class BlockExperts(ListedExperts):
+    """A transformers 4 block: it routes by itself, so it asks for the experts in the middle of its forward."""
+
+    def __init__(self, seed):
+        super().__init__(seed)
+        self.experts = torch.nn.ModuleList(torch.nn.ModuleDict({"up": u, "down": d})
+                                           for u, d in zip(self.gate_up_projs, self.down_projs))
+        for x in self.experts:
+            x.up, x.down = x["up"], x["down"]
+        del self.gate_up_projs, self.down_projs
+        self._unsloth_moe_spec = ("up", "down")
+
+    def forward(self, x, ids, weights):
+        if FILL_EXPERTS in self.__dict__:
+            self.__dict__[FILL_EXPERTS](ids)
+        self.__dict__.update(gate_up_projs = [e.up for e in self.experts], down_projs = [e.down for e in self.experts])
+        return super().forward(x, ids, weights)
+
+
+class Layer(torch.nn.Module):
+    def __init__(self, seed, experts = Experts):
         super().__init__()
         self.norm = torch.nn.Parameter(torch.full((_HIDDEN,), 1.0 + seed), requires_grad = False)
         self.gate = torch.nn.Linear(_HIDDEN, _EXPERTS, bias = False).requires_grad_(False)
         with torch.no_grad():
             self.gate.weight.copy_(torch.randn(_EXPERTS, _HIDDEN, generator = torch.Generator().manual_seed(100 + seed)))
-        self.experts = Experts(seed)
+        self.experts = experts(seed)
 
     def forward(self, x):
         w, i = torch.topk(self.gate(x).softmax(-1), 2, dim = -1)
@@ -107,7 +157,7 @@ def _room(sw, slots):
     stacks = [oe.expert_stacks(b) for b in sw.blocks]
     nbytes = lambda b, k: oe._spec(b, k)[2]
     taken = [[k for ks in s.values() for k in ks] for s in stacks]
-    rest = sum(nbytes(b, k) + 512 for b, t in zip(sw.blocks, taken) for k in range(len(b.params)) if k not in t)
+    rest = sum(nbytes(b, k) + 512 for b, s in zip(sw.blocks, stacks) for k in range(len(b.params)) if k not in oe._weights_of(s))
     whole = max(sum(-(-nbytes(b, k) // 256) * 256 for k in t) for b, t in zip(sw.blocks, taken))
     return rest + 2 * whole + slots * sum(nbytes(b, k) for b, t in zip(sw.blocks, taken) for k in t) // _EXPERTS
 
@@ -122,8 +172,9 @@ def _room_one(sw, slots):
 @pytest.mark.parametrize("pinned", [False, True])
 @pytest.mark.parametrize("slots", [0, 1, 3, _EXPERTS])
 @pytest.mark.parametrize("prompt", [4, 40])
-def test_routed_experts_give_the_results_of_whole_layers(card, prompt, slots, pinned):
-    layers = [Layer(s) for s in range(3)]
+@pytest.mark.parametrize("experts", [Experts, ListedExperts, BlockExperts])
+def test_routed_experts_give_the_results_of_whole_layers(card, experts, prompt, slots, pinned):
+    layers = [Layer(s, experts) for s in range(3)]
     # 40 tokens take whole stacks, 4 the routed experts.
     xs = [torch.randn(4 if s % 4 else prompt, _HIDDEN, generator = torch.Generator().manual_seed(s)) for s in range(8)]
     with torch.no_grad():
@@ -157,7 +208,7 @@ def test_routed_experts_give_the_results_of_whole_layers(card, prompt, slots, pi
         for x, y in zip(xs, want):
             assert torch.equal(_run(sw, layers, x), y)
         assert sw.unlift() == 3 and sw._experts is None
-        assert not any(l.experts._forward_pre_hooks for l in layers)
+        assert not any(l.experts._forward_pre_hooks or FILL_EXPERTS in l.experts.__dict__ for l in layers)
         assert not any(hasattr(p, "_unsloth_routed_rows_only") for l in layers for p in l.parameters())
         assert all(p.numel() == 0 for b in sw.blocks for p in b.params)
 
@@ -218,6 +269,28 @@ def test_a_decode_loop_of_its_own_gets_whole_layers(card):
         sw.enter(0)
     assert sw._experts is None and fetched == sw.blocks
     assert sw.lift_experts({_CARD: 1 << 30}) == 0
+
+
+def test_a_decode_loop_that_runs_the_experts_module_keeps_the_cache(card):
+    layers = [Layer(s, ListedExperts) for s in range(4)]
+    x = torch.randn(2, _HIDDEN, generator = torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        want = x
+        for layer in layers:
+            want = layer(want)
+        sw = _swap(layers[:3])   # the fourth layer stays on the card
+        assert sw.lift_experts({_CARD: _room(sw, 3)}) == 3
+        for _ in range(3):
+            got = x
+            for i, layer in enumerate(layers):
+                sw.enter(i, got)
+                got = layer(got)
+                sw.leave(i)
+            assert torch.equal(got, want) and sw._experts is not None
+        assert sw._experts.report()["hits"] > 0
+        sw.enter(0, x)
+        with pytest.raises(RuntimeError, match = "without asking"):
+            sw.leave(0)
 
 
 def test_a_forward_with_gradients_takes_whole_layers_again(card):

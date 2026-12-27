@@ -197,6 +197,7 @@ _BLOCK_SPECS = {
 }
 
 
+FILL_EXPERTS = "_unsloth_fill_experts"
 _NF4_STACK_CALLS = {"stacked": 0, "fallback": 0}
 
 
@@ -888,6 +889,8 @@ def grouped_moe_forward(self, hidden_states: torch.Tensor):
 
     router_logits = self.gate(hidden_states)
     rw, sel = spec[3](self, router_logits, top_k)
+    if FILL_EXPERTS in self.__dict__:   # offloaded experts: copies the routed ones to the card
+        self.__dict__[FILL_EXPERTS](sel)
     rw = rw.to(dtype)
 
     flat_w = rw.reshape(-1)
