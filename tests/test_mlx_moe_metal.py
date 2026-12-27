@@ -3110,7 +3110,7 @@ def test_inkling_combine_routes_caches_mismatch_verdict(monkeypatch):
     y_bad = mx.random.normal((1, 2, 8, 66), key = mx.random.key(3)).astype(mx.float32)
     w = mx.softmax(mx.random.normal((1, 2, 8), key = mx.random.key(2)), axis = -1)
     expected_bad = vlm_inkling._combine_routes(y_bad, w)
-    bad_key = (mx.float32, w.dtype, 8, 66)
+    bad_key = (mx.float32, w.dtype, 8, 66, False, False)
     with monkeypatch.context() as bad_ctx:
         bad_ctx.setattr(fusion, "_COMBINE_ROUTES_VERDICTS", {})
         bad_ctx.setattr(fusion, "_combine_routes_launch", lambda k: (lambda a, b: expected_bad + 1.0))
@@ -3154,7 +3154,8 @@ def test_inkling_combine_routes_in_moe_scope(monkeypatch):
     called, orig_fused, orig_combine = [], fusion._combine_routes_fused, vlm_inkling._combine_routes
     def track(*a):
         out = orig_fused(*a)
-        if out is not None: called.append(a[1].shape)
+        if out is not None:
+            called.append(a[1].shape)
         return out
     monkeypatch.setattr(fusion, "_combine_routes_fused", track)
     with fusion.fused_moe_router(moe):

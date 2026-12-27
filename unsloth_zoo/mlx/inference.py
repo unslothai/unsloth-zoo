@@ -10186,7 +10186,7 @@ def _combine_routes_graph(out_dtype, top_k, width):
 def _combine_routes_launch(key):
     launch = _COMBINE_ROUTES_LAUNCHES.get(key)
     if launch is None:
-        out_dtype, _, top_k, width = key
+        out_dtype, _, top_k, width = key[:4]
         launch = _combine_routes_graph(out_dtype, top_k, width)
         _COMBINE_ROUTES_LAUNCHES[key] = launch
     return launch
@@ -10227,7 +10227,8 @@ def _combine_routes_fused(combine, out, weights):
             or os.environ.get("UNSLOTH_MLX_FUSED_COMBINE_ROUTES") == "0"
             or _combine_routes_kernel() is None):
         return None
-    key = (out.dtype, weights.dtype, out.shape[-2], out.shape[-1])
+    # MLX compiles a separate Metal kernel for each input under eight elements (constant vs device).
+    key = (out.dtype, weights.dtype, out.shape[-2], out.shape[-1], out.size < 8, weights.size < 8)
     verdict = _COMBINE_ROUTES_VERDICTS.get(key)
     if verdict is False:
         return None
