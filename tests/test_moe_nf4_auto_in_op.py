@@ -161,7 +161,7 @@ def test_rtx_30_reads_packed_experts_for_short_batches_only(monkeypatch):
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
     _cap(monkeypatch, (8, 6))
     cuda = torch.device("cuda", 0)
-    assert ng.nf4_auto_fused(1024 * 8, 256, cuda) and not ng.nf4_auto_fused(1025 * 8, 256, cuda)
+    assert ng.nf4_auto_fused(2048 * 8, 256, cuda) and not ng.nf4_auto_fused(2049 * 8, 256, cuda)
     monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
     assert ng.nf4_fused_mode(cuda) == "0"
 
@@ -350,3 +350,34 @@ def test_fp4_stacks_skip_the_nf4_row_cap(monkeypatch):
 
     assert mu._nf4_fused_base_mm(Inputs(), torch.zeros(4, dtype = torch.int32), FP4(), "gate_up", 8, "x", None) is None
     assert asked == []
+
+
+@pytest.mark.parametrize("lora", [False, True])
+@pytest.mark.parametrize("room, launches", [("64", 2), ("0", 3)])
+def test_an_eager_replay_takes_the_first_pass_product(monkeypatch, lora, room, launches):
+    from unsloth_zoo import gradient_checkpointing as gc
+    from unsloth_zoo.temporary_patches import moe_gc_keep_base as kb
+
+    calls = []
+    monkeypatch.setattr(ng, "_launch", lambda *a, **k: calls.append(1) or ng._launch_eager(*a, **k))
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", room)
+    names = ("packed", "absmax", "code", "absmax2", "code2", "offset")
+    spec = dict(zip(names, _stack(True)), K = K_, N = N_, kn_layout = True, blocksize = 64, blocksize2 = 256, nested = True, w_dtype = 1)
+    ends = torch.tensor([3, 3, 9, 16], dtype = torch.int32)
+    route = torch.zeros(16, 1, dtype = torch.int64)
+    module, scale = torch.nn.Module().train(), torch.full((1,), 0.5, requires_grad = True)
+
+    def layer(x, keep = True):
+        gc._moe_checkpoint_route_impl(route, route.float(), torch.is_grad_enabled())   # as every MoE call does
+        slot = kb.keep_base_slot(module) if keep else None
+        return ng.nf4_grouped_mm(x, ends, spec, x[:, :N_].float() * scale if lora else None, slot, "down") * 2
+
+    x = torch.randn(16, K_, dtype = torch.bfloat16, requires_grad = True)
+    want = layer(x, False)
+    leaves = (x, scale) if lora else (x,)
+    grads = torch.autograd.grad(want.float().square().sum(), leaves)
+    calls.clear()
+    y = gc.Unsloth_Gradient_Checkpointer.apply(layer, x)
+    y.float().square().sum().backward()
+    assert torch.equal(y, want) and len(calls) == launches
+    assert all(torch.equal(leaf.grad, grad) for leaf, grad in zip(leaves, grads))
