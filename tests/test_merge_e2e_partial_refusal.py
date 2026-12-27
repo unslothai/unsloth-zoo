@@ -432,13 +432,13 @@ def test_vision_tower_lora_merges_from_a_hub_layout_checkpoint(tmp_path, family)
     """`vision_model.` is renamed on the Siglip / CLIP sub-model, not the composite class: the export kept the base
     vision tower and printed that the merge was complete."""
     if not H.family_available(family):
-        pytest.skip(f"{family} unavailable in this transformers")
+        pytest.skip(reason = f"{family} unavailable in this transformers")
     import transformers as T
     from peft import LoraConfig, get_peft_model
 
     # Transformers 4 saves model_type `lfm2-vl`, which its own AutoConfig cannot load back.
     if family == "lfm2_vl" and int(T.__version__.split(".")[0]) < 5:
-        pytest.skip("Transformers 4 cannot reload a saved lfm2_vl checkpoint")
+        pytest.skip(reason = "Transformers 4 cannot reload a saved lfm2_vl checkpoint")
     H.set_offline_cpu_env()
     base_dir, out_dir = os.path.join(str(tmp_path), "base"), os.path.join(str(tmp_path), "merged")
     model = _tiny_vlm_in_hub_layout(family, base_dir)
@@ -451,14 +451,17 @@ def test_vision_tower_lora_merges_from_a_hub_layout_checkpoint(tmp_path, family)
     H.seed_lora(peft_model)
     adapted = H.extract_adapted(peft_model)
     assert any(".vision_tower." in key for key in adapted), sorted(adapted)[:5]
+    assert any(".language_model." in key for key in adapted)
     for key, lora in adapted.items():
         expected[key] = H._ref_dense(expected[key], lora).to(torch.float32)
 
     H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
     merged = T.AutoModelForImageTextToText.from_pretrained(out_dir).state_dict()
 
+    assert merged.keys() == expected.keys()
     wrong = sorted(key for key, value in expected.items()
-                   if not torch.allclose(merged[key], value, atol = 1e-5, rtol = 1e-5))
+                   if not (torch.allclose(merged[key], value, atol = 1e-5, rtol = 1e-5)
+                           if key in adapted else torch.equal(merged[key], value)))
     assert not wrong, f"{len(wrong)} of {len(adapted)} adapted weights not merged, e.g. {wrong[:3]}"
 
 
