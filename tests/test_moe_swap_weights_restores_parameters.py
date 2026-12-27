@@ -32,7 +32,7 @@ def test_swap_does_not_shadow_registered_parameters():
     assert "gate_up_proj" not in experts.__dict__
     assert "down_proj" not in experts.__dict__
     assert set(dict(experts.named_parameters())) == {"gate_up_proj", "down_proj"}
-    # FSDP2's unsafe_setattr_param replaces the registered Parameter like this.
+    # FSDP2's unsafe_setattr_param replaces a Parameter like this.
     replacement = nn.Parameter(torch.full((2, 8, 4), 3.0), requires_grad = False)
     experts._parameters["gate_up_proj"] = replacement
     assert experts.gate_up_proj is replacement

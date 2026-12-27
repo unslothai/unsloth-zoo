@@ -14,6 +14,7 @@ from .granitemoehybrid import *
 from .gemma3n import *
 from .gemma4 import *
 from .mistral_large4 import *
+from .per_layer_inputs import *
 from .gemma4_float32 import *
 from .gemma4_banded_attention import *
 from .gemma4_flash_sliding import *
@@ -72,6 +73,7 @@ from .inductor_nonowning_inplace import *
 from unsloth_zoo.inductor_thread_compile import patch_inductor_threaded_kernels
 from unsloth_zoo.inductor_partition_outputs import patch_inductor_partition_outputs
 from .remote_code_vlm import *
+from .sliding_cache import *
 from .vl_video_rope_index import *
 # Eager fallback for backward in checkpointing; imported by name as utils exports extra names.
 from .utils import (

@@ -97,6 +97,32 @@ def test_gpt_oss_role_marker_is_not_cut_to_shared_opener():
     assert "<|call|>" in trained  # the model must learn to end a tool call
 
 
+GPT_OSS_PARTS = dict(
+    instruction_part = "<|start|>user<|message|>",
+    response_part = "<|start|>assistant<|channel|>final<|message|>",
+)
+
+
+@pytest.mark.parametrize("last_response_only", [False, True])
+@pytest.mark.parametrize("end", [3, None])  # ends in a tool call, or in an answer
+def test_gpt_oss_notebook_markers_train_what_auto_detection_trains(end, last_response_only):
+    tokenizer = _tokenizer("unsloth/gpt-oss-20b")
+    text = tokenizer.apply_chat_template(CONVERSATION[:end], tools = TOOLS, tokenize = False)
+    input_ids = tokenizer(text, add_special_tokens = False)["input_ids"]
+
+    def labels(**parts):
+        return train_on_responses_only(
+            None, tokenizer = tokenizer, return_function = True, last_response_only = last_response_only, **parts
+        )({"input_ids": [input_ids]})["labels"][0]
+
+    trained = labels(**GPT_OSS_PARTS)
+    assert trained == labels()
+    if not last_response_only: assert "<|call|>" in _trained_text(tokenizer, input_ids, trained)
+    # Any other marker keeps its literal meaning: only the final channel.
+    literal = labels(**{**GPT_OSS_PARTS, "instruction_part": "<|start|>user"})
+    assert "<|call|>" not in _trained_text(tokenizer, input_ids, literal)
+
+
 def _prepare(tokenizer, chat_template = None, fallback = False, assistant_only_loss = True, text = None, max_length = 4096, return_dataset = False):
     rows = [{"messages": CONVERSATION, "tools": TOOLS}] * 2
     if text is not None:

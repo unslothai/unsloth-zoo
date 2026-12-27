@@ -36,7 +36,7 @@ def one_expert(monkeypatch):
         calls.dequant += 1
         raise torch.cuda.OutOfMemoryError("CUDA out of memory (simulated)")
 
-    def fused(inputs, blocks, scales, counts, trans):
+    def fused(inputs, blocks, scales, counts, trans, addend = None):
         calls.fused += 1
         return torch.full((inputs.shape[0], N), 7.0)
 

@@ -906,11 +906,12 @@ pass
 
 # Thread-local; active only while checkpoint backward re-runs forward.
 class _RecomputeState(threading.local):
-    """Set both up front: Dynamo guards on attribute existence, so adding one later forces a recompile."""
+    """Set all up front: Dynamo guards on attribute existence, so adding one later forces a recompile."""
 
     def __init__(self):
         self.active = False
         self.function = None
+        self.as_kept = False
 
 
 _GC_RECOMPUTE_TLS = _RecomputeState()
@@ -920,17 +921,25 @@ def in_gradient_checkpoint_recompute() -> bool:
     return getattr(_GC_RECOMPUTE_TLS, "active", False)
 
 
+def measured_as_kept_layer() -> bool:
+    """Unsloth's planner runs this replay as a layer without a checkpoint, to measure what one holds."""
+    return getattr(_GC_RECOMPUTE_TLS, "as_kept", False)
+
+
 @contextmanager
 def _gradient_checkpoint_recompute_marker(function = None):
     previous = getattr(_GC_RECOMPUTE_TLS, "active", False)
     previous_function = getattr(_GC_RECOMPUTE_TLS, "function", None)
+    previous_as_kept = getattr(_GC_RECOMPUTE_TLS, "as_kept", False)
     _GC_RECOMPUTE_TLS.active = True
     _GC_RECOMPUTE_TLS.function = function
+    _GC_RECOMPUTE_TLS.as_kept = False
     try:
         yield
     finally:
         _GC_RECOMPUTE_TLS.active = previous
         _GC_RECOMPUTE_TLS.function = previous_function
+        _GC_RECOMPUTE_TLS.as_kept = previous_as_kept
 
 
 def _module_forward_chain(module):
@@ -2574,7 +2583,7 @@ def _new_offload_stats():
              "shared": 0, "shared_bytes": 0, "fp8": 0, "fp8_saved_bytes": 0, "fp8_scale_bytes": 0,
              "auto_stream": 0, "auto_stream_declined": 0, "kept_snapshots": 0, "snapshot_oom": 0,
              "layout_oom": 0}
-    for reason in ("small", "expanded", "unified", "param"):
+    for reason in ("small", "expanded", "unified", "param", "window"):
         stats["kept_" + reason] = 0
         stats["kept_" + reason + "_bytes"] = 0
     return stats
@@ -2838,6 +2847,11 @@ class NonReentrantActivationOffloader:
     pass
 
     def _keep_reason(self, x, nbytes):
+        # A layer-major window keeps its layer input on device for x.grad. Preserve lossy FP8 replay.
+        window = sys.modules.get("unsloth_zoo.block_swap_layer_major")
+        held = getattr(getattr(window, "_TLS", None), "held_input", None)
+        if held is x and not self.fp8 and _offload_share_enabled():
+            return "window"
         if nbytes < self.min_bytes:
             return "small"
         # Expanded views only: a host copy would materialise every repeat.

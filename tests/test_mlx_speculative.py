@@ -3362,3 +3362,10 @@ def test_a_copyable_tree_rate_skips_rounds_before_the_first_price():
         budget.observe_copyable(8, 6)
     assert budget._copyable[0].count == 4
     assert budget._rate(copyable=True) == pytest.approx(6 / 0.070)
+
+
+def test_native_head_lookup_ignores_shards_outside_the_folder(tmp_path, monkeypatch):
+    names = {"a": "../outside.safetensors", "b": str(tmp_path / "outside.safetensors"), "c": "part/x.safetensors"}
+    split = SimpleNamespace(_weight_map = lambda path: names, _safetensor_files = lambda path: [])
+    monkeypatch.setitem(sys.modules, "mlx_vlm.speculative.drafters.mtp_split", split)
+    assert S._checkpoint_keys(tmp_path) == {"c": tmp_path / "part/x.safetensors"}

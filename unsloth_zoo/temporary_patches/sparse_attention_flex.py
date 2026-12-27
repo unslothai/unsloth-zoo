@@ -79,8 +79,9 @@ def _flex_or_none(kind, label, fn, query, key, value, *args):
         probe_flex_backward(_sb._failure_key(kind, query, key, value), fn, args)
         return fn(*args)
     except Exception as error:
+        from unsloth_zoo.block_swap_layer_major import compile_refused
         # Under CUDA graph capture the graph is invalid; re-raise, shape class is not at fault.
-        if query.is_cuda and torch.cuda.is_current_stream_capturing():
+        if compile_refused(error) or (query.is_cuda and torch.cuda.is_current_stream_capturing()):
             raise
         _sb.record_failure(kind, query, key, value, error)
         logger.warning(f"Unsloth: {label} sparse flex attention failed, using the dense path: {error}")

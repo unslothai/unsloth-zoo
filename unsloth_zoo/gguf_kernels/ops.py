@@ -3,7 +3,9 @@
 
 """Public GGUF kernel entry points: Triton kernels on CUDA / ROCm, torch reference elsewhere."""
 
+import contextlib
 import os
+import threading
 from typing import List, Optional
 
 import torch
@@ -403,9 +405,7 @@ def _out_of_resources(err):
     return type(err).__name__ == "OutOfResources"
 
 
-# Grouped x @ W above 32 rows per expert, 256-value blocks: 64-row tiles with 4 warps on these cards, else the tiles below.
-# RTX 3090 and 5060 Ti, 40 to 64 rows: IQ2_XXS 1.2 to 1.3 times as fast, IQ4_XS and Q4_K 1.4 to 1.6 times, the same output
-# bit for bit. At 32 rows and fewer the smaller tiles below are often faster. Other cards are not measured.
+# Cards where 64-row, 4-warp tiles win for grouped x @ W, 256-value blocks, above 32 rows per expert.
 _DX_FOUR_WARPS_ARCHS = frozenset(((8, 6), (12, 0)))
 
 
@@ -415,8 +415,190 @@ def _dx_four_warps(device, ggml_type, rows_per_expert):
     return tuple(torch.cuda.get_device_capability(device.index or 0)) in _DX_FOUR_WARPS_ARCHS
 
 
+# Fastest tiles by card and direction (True: x @ W^T) on RTX 3090, 4060 Ti and 5060 Ti, kept where a second run at other sizes and rows, also on RTX 4090, was nowhere slower.
+# (rows per expert over, up to, (BLOCK_M, packed rows, values, warps, unpacker), types); anything absent keeps the general rule.
+_GROUPED_TILES = {
+    (8, 6, True): (
+        (7, 16, (16, 128, 64, 4, None), (T.Q5_1,)),
+        (7, 16, (16, 64, 256, 4, None), (T.Q4_K,)),
+        (7, 16, (16, 64, 64, 4, None), (T.IQ4_NL, T.Q4_0, T.Q5_0, T.Q8_0)),
+        (7, 16, (16, 64, 64, 4, 2), (T.MXFP4,)),
+        (7, 16, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_XXS)),
+        (7, 16, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 128, 64, 4, 1), (T.MXFP4,)),
+        (16, 32, (32, 32, 256, 8, None), (T.IQ4_XS,)),
+        (16, 32, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_S, T.IQ2_XXS)),
+        (16, 32, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 64, 256, 4, None), (T.Q4_K,)),
+        (16, 32, (32, 64, 64, 4, None), (T.IQ4_NL, T.Q4_0, T.Q5_0, T.Q5_1, T.Q8_0)),
+        (16, 32, (64, 64, 64, 4, None), (T.Q2_0,)),
+        (32, 48, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_S)),
+        (32, 48, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (32, 48, (64, 64, 256, 8, 0), (T.IQ2_XS,)),
+        (32, 64, (32, 64, 256, 4, None), (T.Q4_K,)),
+        (32, 64, (64, 64, 256, 8, None), (T.Q5_K,)),
+        (32, 64, (64, 64, 64, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1, T.Q8_0)),
+        (32, 64, (64, 64, 64, 4, 2), (T.MXFP4,)),
+        (64, 96, (32, 64, 256, 4, None), (T.Q4_K,)),
+        (64, 96, (64, 64, 64, 4, None), (T.Q8_0,)),
+        (64, 128, (64, 64, 64, 4, 2), (T.MXFP4,)),
+    ),
+    (8, 6, False): (
+        (7, 16, (16, 16, 256, 4, None), (T.Q3_K,)),
+        (7, 16, (16, 16, 256, 4, 0), (T.IQ2_XS,)),
+        (7, 16, (16, 16, 256, 4, 1), (T.IQ2_XXS,)),
+        (7, 16, (16, 16, 256, 4, 2), (T.IQ3_XXS,)),
+        (7, 16, (16, 64, 128, 4, None), (T.IQ4_NL, T.Q4_0, T.Q5_0)),
+        (7, 16, (16, 64, 128, 4, 2), (T.MXFP4,)),
+        (7, 16, (32, 32, 256, 4, None), (T.Q6_K,)),
+        (7, 16, (32, 32, 256, 8, 0), (T.IQ1_S,)),
+        (7, 16, (32, 32, 256, 8, 1), (T.IQ2_S, T.IQ3_S)),
+        (16, 32, (32, 32, 256, 8, 1), (T.IQ2_S, T.IQ2_XXS, T.IQ3_S)),
+        (16, 32, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 64, 128, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0)),
+        (16, 32, (32, 64, 128, 4, 2), (T.MXFP4,)),
+        (32, 48, (32, 32, 256, 4, None), (T.Q4_K,)),
+        (32, 48, (32, 32, 256, 8, 0), (T.IQ1_S, T.IQ2_XS)),
+        (32, 48, (64, 16, 256, 4, None), (T.Q3_K,)),
+        (32, 48, (64, 16, 256, 4, 1), (T.IQ3_S,)),
+        (32, 48, (64, 16, 256, 4, 2), (T.IQ3_XXS,)),
+        (32, 48, (64, 64, 64, 4, None), (T.Q5_1,)),
+        (32, 64, (64, 16, 256, 4, 1), (T.IQ2_XXS,)),
+        (32, 64, (64, 64, 128, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q8_0)),
+        (32, 64, (64, 64, 128, 4, 2), (T.MXFP4,)),
+        (32, 64, (64, 64, 64, 4, None), (T.Q5_0,)),
+        (64, 96, (64, 64, 128, 4, None), (T.Q4_0,)),
+        (64, 128, (64, 16, 256, 4, None), (T.Q3_K,)),
+        (64, 128, (64, 16, 256, 4, 1), (T.IQ2_XXS, T.IQ3_S)),
+        (64, 128, (64, 64, 128, 4, None), (T.Q8_0,)),
+        (64, 192, (64, 64, 128, 4, 2), (T.MXFP4,)),
+    ),
+    (8, 9, True): (
+        (7, 16, (16, 128, 64, 4, None), (T.Q5_1,)),
+        (7, 16, (16, 64, 128, 4, 1), (T.MXFP4,)),
+        (7, 16, (16, 64, 64, 4, None), (T.Q5_0,)),
+        (7, 16, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_S, T.IQ2_XXS)),
+        (16, 32, (32, 128, 64, 4, 1), (T.MXFP4,)),
+        (16, 32, (32, 32, 256, 8, None), (T.IQ4_XS,)),
+        (16, 32, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_S, T.IQ2_XXS)),
+        (16, 32, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 64, 64, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1)),
+        (32, 64, (32, 128, 64, 4, 1), (T.MXFP4,)),
+        (32, 64, (32, 32, 256, 8, 1), (T.IQ2_S, T.IQ2_XXS)),
+        (32, 64, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (32, 64, (64, 64, 256, 8, None), (T.Q4_K, T.Q5_K)),
+        (32, 64, (64, 64, 256, 8, 0), (T.IQ2_XS,)),
+        (32, 64, (64, 64, 64, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1)),
+        (64, 96, (64, 64, 256, 8, None), (T.Q5_K,)),
+        (64, 96, (64, 64, 256, 8, 0), (T.IQ2_XS,)),
+        (64, 96, (64, 64, 256, 8, 1), (T.IQ1_S,)),
+        (64, 96, (64, 64, 64, 4, None), (T.Q8_0,)),
+        (64, 128, (64, 128, 64, 4, None), (T.IQ4_NL,)),
+        (64, 128, (64, 64, 256, 8, None), (T.Q4_K,)),
+        (64, 128, (64, 64, 64, 4, None), (T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1)),
+        (64, 192, (32, 128, 64, 4, 1), (T.MXFP4,)),
+    ),
+    (8, 9, False): (
+        (7, 16, (16, 16, 256, 4, None), (T.Q3_K,)),
+        (7, 16, (16, 16, 256, 4, 1), (T.IQ2_XXS,)),
+        (7, 16, (16, 64, 128, 4, None), (T.IQ4_NL, T.Q4_0)),
+        (7, 16, (16, 64, 128, 4, 1), (T.MXFP4,)),
+        (7, 16, (32, 32, 256, 8, 1), (T.IQ2_S, T.IQ3_S)),
+        (7, 16, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 32, 256, 8, None), (T.IQ4_XS,)),
+        (16, 32, (32, 32, 256, 8, 0), (T.IQ1_S,)),
+        (16, 32, (32, 32, 256, 8, 1), (T.IQ2_S, T.IQ2_XXS, T.IQ3_S)),
+        (16, 32, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 64, 128, 4, 1), (T.MXFP4,)),
+        (32, 64, (32, 32, 256, 8, 1), (T.IQ2_XXS,)),
+        (32, 64, (64, 32, 256, 4, None), (T.IQ4_XS, T.Q3_K, T.Q4_K, T.Q5_K, T.Q6_K)),
+        (32, 64, (64, 32, 256, 4, 0), (T.IQ1_S, T.IQ2_S, T.IQ2_XS)),
+        (32, 64, (64, 32, 256, 4, 1), (T.IQ3_S, T.IQ3_XXS)),
+        (32, 64, (64, 32, 256, 8, None), (T.Q5_1,)),
+        (32, 64, (64, 64, 128, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q8_0)),
+        (32, 64, (64, 64, 128, 4, 1), (T.MXFP4,)),
+        (64, 96, (64, 16, 256, 4, None), (T.Q2_K,)),
+        (64, 96, (64, 32, 256, 4, None), (T.IQ4_XS, T.Q3_K, T.Q6_K)),
+        (64, 96, (64, 32, 256, 4, 1), (T.IQ2_XXS, T.IQ3_XXS)),
+        (64, 128, (64, 32, 256, 8, None), (T.Q5_1,)),
+        (64, 128, (64, 64, 128, 4, None), (T.Q5_0,)),
+        (64, 192, (128, 32, 256, 8, 1), (T.IQ3_S,)),
+        (64, 192, (64, 32, 256, 4, None), (T.Q4_K, T.Q5_K)),
+        (64, 192, (64, 32, 256, 4, 0), (T.IQ1_S, T.IQ2_S, T.IQ2_XS)),
+        (64, 192, (64, 64, 128, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q8_0)),
+        (64, 192, (64, 64, 128, 4, 1), (T.MXFP4,)),
+    ),
+    (12, 0, True): (
+        (7, 16, (16, 64, 128, 4, 1), (T.MXFP4,)),
+        (7, 16, (16, 64, 256, 4, None), (T.Q4_K,)),
+        (7, 16, (16, 64, 64, 4, None), (T.Q4_0, T.Q5_0, T.Q5_1, T.Q8_0)),
+        (7, 16, (32, 32, 256, 8, 1), (T.IQ2_XXS,)),
+        (7, 16, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_XXS)),
+        (16, 32, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (16, 32, (32, 64, 128, 4, 1), (T.MXFP4,)),
+        (16, 32, (32, 64, 256, 4, None), (T.Q4_K,)),
+        (16, 32, (32, 64, 64, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1, T.Q8_0)),
+        (32, 64, (32, 32, 256, 8, 1), (T.IQ1_S, T.IQ2_XXS)),
+        (32, 64, (32, 32, 256, 8, 2), (T.IQ3_XXS,)),
+        (32, 64, (32, 64, 256, 4, None), (T.IQ4_XS, T.Q4_K)),
+        (32, 64, (64, 128, 64, 4, 1), (T.MXFP4,)),
+        (32, 64, (64, 64, 256, 8, None), (T.Q5_K,)),
+        (32, 64, (64, 64, 256, 8, 0), (T.IQ2_XS,)),
+        (32, 64, (64, 64, 256, 8, 1), (T.IQ2_S, T.IQ3_S)),
+        (32, 64, (64, 64, 64, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1, T.Q8_0)),
+        (64, 96, (64, 64, 256, 8, None), (T.Q5_K,)),
+        (64, 96, (64, 64, 256, 8, 0), (T.IQ2_XS,)),
+        (64, 128, (64, 64, 64, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q5_1, T.Q8_0)),
+        (64, 192, (32, 64, 256, 4, None), (T.Q4_K,)),
+        (64, 192, (64, 128, 64, 4, 1), (T.MXFP4,)),
+    ),
+    (12, 0, False): (
+        (7, 16, (16, 16, 256, 4, None), (T.Q3_K,)),
+        (7, 16, (16, 16, 256, 4, 1), (T.IQ2_XS, T.IQ2_XXS, T.IQ3_S)),
+        (7, 16, (16, 16, 256, 4, 2), (T.IQ3_XXS,)),
+        (7, 16, (16, 64, 128, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0)),
+        (7, 16, (16, 64, 128, 4, 2), (T.MXFP4,)),
+        (7, 16, (16, 64, 64, 4, None), (T.Q5_0, T.Q5_1)),
+        (16, 32, (32, 32, 256, 8, None), (T.IQ4_XS,)),
+        (16, 32, (32, 32, 256, 8, 0), (T.IQ1_S,)),
+        (16, 32, (32, 32, 256, 8, 1), (T.IQ2_S, T.IQ2_XS, T.IQ2_XXS, T.IQ3_S)),
+        (16, 32, (32, 64, 128, 4, 2), (T.MXFP4,)),
+        (32, 48, (32, 32, 256, 4, None), (T.Q2_K, T.Q4_K)),
+        (32, 48, (32, 32, 256, 8, 1), (T.IQ2_XS, T.IQ3_S)),
+        (32, 64, (64, 64, 128, 4, None), (T.IQ4_NL, T.Q2_0, T.Q4_0, T.Q5_0, T.Q8_0)),
+        (32, 64, (64, 64, 128, 4, 2), (T.MXFP4,)),
+        (32, 64, (64, 64, 64, 4, None), (T.Q5_1,)),
+        (64, 128, (64, 64, 128, 4, None), (T.IQ4_NL, T.Q5_0)),
+        (64, 128, (64, 64, 64, 4, None), (T.Q5_1,)),
+        (64, 192, (64, 64, 128, 4, None), (T.Q2_0, T.Q4_0, T.Q8_0)),
+        (64, 192, (64, 64, 128, 4, 2), (T.MXFP4,)),
+    ),
+}
+_GROUPED_TILE_FAILED = set()  # (device, type, direction) whose tile does not fit the card
+
+
+def _grouped_tile(device, ggml_type, rows_per_expert, trans_b):
+    """The fastest tile measured on this card for these rows per expert, or None: the general rule."""
+    index = device.index or 0
+    if not _TILES_ON or is_rocm_torch() or (index, ggml_type, trans_b) in _GROUPED_TILE_FAILED:
+        return None
+    for over, most, tile, types in _GROUPED_TILES.get((*torch.cuda.get_device_capability(index), trans_b), ()):
+        if over < rows_per_expert <= most and ggml_type in types:
+            return tile
+    return None
+
+
 def _mm_launch(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped):
     rows_per_tile = M / E if grouped else M
+    tile = _grouped_tile(x2.device, ggml_type, rows_per_tile, trans_b) if grouped else None
+    if tile is not None:
+        try:
+            return _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, True, tile[0], tile = tile)
+        except Exception as err:
+            if not _out_of_resources(err):
+                raise
+            _GROUPED_TILE_FAILED.add((x2.device.index or 0, ggml_type, trans_b))
     BLOCK_M = 16 if rows_per_tile <= 16 else (32 if rows_per_tile <= 32 else (64 if rows_per_tile <= 64 else 128))
     warps = None
     if grouped and not trans_b and _dx_four_warps(x2.device, ggml_type, rows_per_tile):
@@ -434,9 +616,92 @@ def _mm_launch(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b,
             _MM_BLOCK_M_CAP[key] = BLOCK_M
 
 
-def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M, num_warps = None):
+def _env_triton_38(name):
+    if not _HAS_TRITON or is_rocm_torch() or not _env_on(name):
+        return False
+    try:
+        return tuple(int(v) for v in triton.__version__.split(".")[:2]) >= (3, 8)
+    except (AttributeError, ValueError):
+        return False
+
+
+_PAIR_Q4_K = _env_triton_38("UNSLOTH_GGUF_Q4_K_PAIRS")
+_PAIR_Q5_K = _env_triton_38("UNSLOTH_GGUF_Q5_K_PAIRS")
+_ROW_MAP = _env_triton_38("UNSLOTH_GGUF_ROW_MAP")
+_MXFP4_WORDS = _env_triton_38("UNSLOTH_GGUF_MXFP4_WORDS")
+_TILES_ON = _env_triton_38("UNSLOTH_GGUF_GROUPED_TILES")
+_IQ_GROUPS = _env_triton_38("UNSLOTH_GGUF_IQ_GROUPS")
+_PAIR_ARCHS = {T.Q4_K: frozenset(((8, 6), (12, 0))), T.Q5_K: frozenset(((8, 6), (8, 9), (12, 0)))}
+# {card: {type: (x @ W^T, x @ W)}} per 16/32/64/128-row tile: 0 general, 1 reads what a group shares once, 2 (IQ3_XXS) also grid rows as words.
+# Fastest on RTX 3090, 4060 Ti, 4090, 5060 Ti; sm89 keeps only what won on both RTX 40 cards and in training.
+_IQ_DECODERS = {
+    (8, 6): {
+        T.IQ1_S: ((0, 1, 1, 0), (0, 0, 0, 0)),
+        T.IQ1_M: ((0, 1, 1, 0), (0, 0, 0, 0)),
+        T.IQ2_XXS: ((1, 1, 1, 1), (1, 1, 1, 1)),
+        T.IQ2_XS: ((1, 1, 1, 0), (0, 0, 0, 0)),
+        T.IQ2_S: ((0, 1, 1, 0), (0, 0, 0, 0)),
+        T.IQ3_XXS: ((1, 2, 2, 0), (1, 1, 1, 1)),
+        T.IQ3_S: ((1, 1, 1, 0), (0, 0, 1, 0)),
+    },
+    (8, 9): {
+        T.IQ1_S: ((1, 1, 1, 0), (0, 0, 0, 0)),
+        T.IQ1_M: ((0, 1, 1, 0), (0, 0, 0, 0)),
+        T.IQ2_XXS: ((1, 1, 1, 1), (1, 1, 1, 0)),
+        T.IQ2_XS: ((1, 1, 1, 0), (0, 0, 1, 0)),
+        T.IQ2_S: ((0, 1, 1, 0), (0, 1, 1, 1)),
+        T.IQ3_XXS: ((1, 2, 2, 2), (1, 1, 2, 2)),
+        T.IQ3_S: ((1, 1, 1, 0), (0, 0, 1, 0)),
+    },
+    (12, 0): {
+        T.IQ1_S: ((0, 0, 1, 0), (0, 0, 0, 0)),
+        T.IQ1_M: ((1, 1, 1, 0), (0, 0, 1, 1)),
+        T.IQ2_XXS: ((1, 1, 1, 1), (1, 1, 1, 1)),
+        T.IQ2_XS: ((0, 0, 1, 0), (0, 1, 1, 1)),
+        T.IQ2_S: ((1, 0, 1, 1), (0, 1, 1, 1)),
+        T.IQ3_XXS: ((2, 2, 2, 2), (1, 1, 2, 1)),
+        T.IQ3_S: ((0, 1, 1, 0), (0, 0, 1, 0)),
+    },
+}
+# Each row tile's expert and rows are looked up once, not by every program: same bits, 2 to 50% faster on RTX 3090, 4060 Ti, 5060 Ti.
+_ROW_MAP_MIN = 2 ** 19  # values of one expert: the smallest that was measured
+_ROW_MAP_TYPES = frozenset((T.Q3_K, T.Q4_K, T.Q5_K, T.Q6_K, T.IQ1_S, T.IQ2_XXS, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS, T.MXFP4))
+_ROW_MAP_LOSES = frozenset((  # (type, x @ W^T, rows per tile) that got slower on one of them
+    (T.IQ3_S, True, 16), (T.IQ3_XXS, True, 32), (T.MXFP4, True, 32),
+    (T.Q6_K, False, 16), (T.IQ3_S, False, 32), (T.IQ3_S, False, 64), (T.Q3_K, False, 64), (T.MXFP4, False, 64),
+))
+_IQ_TYPES = frozenset(t for types in _IQ_DECODERS.values() for t in types)
+
+
+def _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, device):
+    """(PAIR_Q4_K (also for Q5_K), IQ_GROUPS) of a grouped tile: same values, fewer reads per block. Only where it measured faster."""
+    pair = (_PAIR_Q4_K and ggml_type == T.Q4_K) or (_PAIR_Q5_K and ggml_type == T.Q5_K)
+    groups = _IQ_GROUPS and ggml_type in _IQ_TYPES
+    if not grouped or not (pair or groups):
+        return False, 0
+    arch = tuple(torch.cuda.get_device_capability(device.index or 0))
+    if pair:
+        return arch in _PAIR_ARCHS[ggml_type] and BLOCK_M <= 32, 0
+    decoders = _IQ_DECODERS.get(arch, {}).get(ggml_type)
+    return False, 0 if decoders is None else decoders[0 if trans_b else 1][BLOCK_M.bit_length() - 5]
+
+
+def _reads_words(packed, BLOCK_M):
+    """Whether MXFP4 blocks are read as words: 5 to 21% faster on RTX 5060 Ti with 64 rows per tile, up to 4% slower with fewer. No gain on RTX 4060 Ti."""
+    if BLOCK_M < 64 or packed.numel() % 4 or packed.data_ptr() % 4:
+        return False
+    return tuple(torch.cuda.get_device_capability(packed.device.index or 0)) == (12, 0)
+
+
+def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M, num_warps = None, tile = None):
     qk, bs = GGML_BLOCK[ggml_type]
     row_bytes = ggml_row_bytes(ggml_type, K if trans_b else N)
+    has_bias = _bias_kind(bias)
+    if grouped and has_bias == 2 and BLOCK_M > 16:
+        # Same sum, but Triton builds a different loop. Starting from the LoRA term is up to 11% faster with 32 rows per tile and more,
+        # and up to 39% slower with 16 (RTX 3090, 4060 Ti, 5060 Ti).
+        has_bias = 3
+    pair_q4_k, iq_groups = _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, x2.device)
     # Tile configs from an L4 sweep; the value axis must hold whole blocks.
     if BLOCK_M <= 32:
         packed_rows, values, warps, stages = 32, 256, 4, (3 if qk <= 64 else 2)
@@ -445,20 +710,39 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
     else:
         packed_rows, values, warps, stages = 32, 256, 8, 2
     warps = num_warps or warps
+    if tile is not None:
+        _, packed_rows, values, warps, unpacker = tile
+        stages = 3 if qk <= 64 else 2
+        if unpacker is not None and (_IQ_GROUPS or ggml_type == T.MXFP4):
+            iq_groups = unpacker
+            if ggml_type == T.MXFP4 and _MXFP4_WORDS and _reads_words(packed, BLOCK_M):
+                iq_groups += 2  # the same decoder, but five aligned words instead of 17 bytes
     BLOCK_N, BLOCK_K = (packed_rows, values) if trans_b else (values, packed_rows)
     tiles_m = (-(-M // BLOCK_M) + min(E, M)) if grouped else -(-M // BLOCK_M)
     grid = (tiles_m, -(-N // BLOCK_N))
     host_sched = grouped and _OLD_TRITON
     sched = None
-    if host_sched:
+    mapped = (
+        grouped and _ROW_MAP and not has_bias and ggml_type in _ROW_MAP_TYPES and (ggml_type, trans_b, BLOCK_M) not in _ROW_MAP_LOSES
+        and BLOCK_M <= 64 and 32 <= E <= 512 and 7 * E < M <= 64 * E and K <= 2048 and N <= 2048 and N * K >= _ROW_MAP_MIN
+        and tuple(torch.cuda.get_device_capability(x2.device.index or 0)) in ((8, 6), (8, 9), (12, 0))
+    )
+    if mapped:
+        grid = (grid[1], tiles_m)
+        sched = torch.empty((tiles_m, 3), dtype = torch.int32, device = x2.device)
+        _tk.grouped_rows_kernel[(tiles_m,)](
+            counts, sched, E, E_POW2 = 1 << (E - 1).bit_length(), BLOCK_M = BLOCK_M, num_warps = 1, enable_fp_fusion = True,
+        )
+    elif host_sched:
         sched = torch.stack((torch.cumsum((counts + BLOCK_M - 1) // BLOCK_M, 0), torch.cumsum(counts, 0))).to(torch.int32)
     _tk.mm_kernel[grid](
         x2, packed, out, x2 if bias is None else bias, x2 if counts is None else counts,
         x2 if sched is None else sched, _table(x2.device),
         M, N, K, E, R, row_bytes, x2.stride(0), out.stride(0),
         TYPE = ggml_type, QK = qk, BS = bs, TRANS_B = trans_b, GROUPED = grouped,
-        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = bias is not None, HOST_SCHED = host_sched,
+        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = has_bias, HOST_SCHED = host_sched, ROW_MAP = mapped,
         BLOCK_M = BLOCK_M, BLOCK_N = BLOCK_N, BLOCK_K = BLOCK_K, SPLIT = ggml_type in _SPLIT_MM,
+        PAIR_Q4_K = pair_q4_k, IQ_GROUPS = iq_groups,
         num_warps = warps, num_stages = stages, enable_fp_fusion = True,
     )
     return out
@@ -512,11 +796,16 @@ def _gemv_rows_launch(x2, packed, ggml_type, out, bias, M, N, K):
     _tk.gemv_rows_kernel[grid](
         x2, packed, out, x2 if bias is None else bias, _table(x2.device), M, N, K, ggml_row_bytes(ggml_type, K),
         x2.stride(0), out.stride(0),
-        TYPE = ggml_type, QK = qk, BS = bs, HAS_BIAS = bias is not None,
+        TYPE = ggml_type, QK = qk, BS = bs, HAS_BIAS = _bias_kind(bias),
         ROWS = ROWS, BLOCK_N = BLOCK_N, NB = max(1, values // qk), SPLIT = _gemv_split(ggml_type), num_warps = warps,
         enable_fp_fusion = True,
     )
     return out
+
+
+def _bias_kind(bias):
+    """HAS_BIAS of the multi-row kernels: one value per output column (N,), or one per value of the output (M, N)."""
+    return 0 if bias is None else bias.dim()
 
 
 def _bias_like(bias, x):
@@ -545,21 +834,41 @@ def _autocast_off(t):
         return contextlib.nullcontext()
 
 
+# Unsloth's kernel for a few rows in one launch, set by unsloth: (rows it takes for (device index, ggml type, N, K),
+# the product or None for (x [M, K], packed, ggml type, N, bias)).
+ONE_LAUNCH = [None]
+
+
+@torch.compiler.assume_constant_result
+def _one_launch_rows(index, ggml_type, N, K):
+    kernel = ONE_LAUNCH[0]
+    return 0 if kernel is None else kernel[0](index, ggml_type, N, K)
+
+
 def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     """trans_b: y = x @ W^T (+ bias), W = (N, K). Else: y = x @ W."""
     N, K = shape
+    if trans_b and ONE_LAUNCH[0] is not None and x.is_cuda and x.dtype != torch.float32 and x.numel():
+        if x.numel() <= K * _one_launch_rows(x.device.index or 0, ggml_type, N, K):
+            y = ONE_LAUNCH[0][1](x.reshape(-1, K), packed, ggml_type, N, _bias_like(bias, x))
+            if y is not None:
+                return y.reshape(*x.shape[:-1], N)
     inner, outer = (K, N) if trans_b else (N, K)
     lead = x.shape[:-1]
     x2 = x.reshape(-1, inner)
     M = x2.shape[0]
     gemv = M == 1 and trans_b
-    # Kernels add one bias element per output column; a scalar or per-row bias broadcasts through F.linear.
+    # Kernels add a bias per output column, or per output value (a LoRA's part: one rounding); other shapes broadcast through F.linear.
     if (
         bias is not None and 1 < bias.dim() <= x.dim()
         and bias.shape[-1] == outer and bias.numel() == outer
     ):
         bias = bias.reshape(outer)
-    fused = M > 0 and (bias is None or (bias.dim() == 1 and bias.numel() == outer)) and _fused_ok(x, ggml_type)
+    per_value = bias is not None and trans_b and M > 1 and bias.shape == (*lead, outer)
+    if per_value:
+        bias = bias.reshape(M, outer)
+    fits = bias is None or per_value or (bias.dim() == 1 and bias.numel() == outer)
+    fused = M > 0 and fits and _fused_ok(x, ggml_type)
     half = x.dtype != torch.float32
     if fused and not gemv:
         fused = half and M <= (_linear_fused_rows(x, ggml_type, shape) if trans_b else _fused_max_rows(x.device, ggml_type))
@@ -584,7 +893,9 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
                 raise
             _warn_fallback("fused GEMM", err)
     w = _dequantize_impl(packed, ggml_type, (N, K), x.dtype)
-    if trans_b:
+    if per_value:
+        y = torch.nn.functional.linear(x2, w, _bias_like(bias, x)).reshape(*lead, outer)
+    elif trans_b:
         y = torch.nn.functional.linear(x, w, _bias_like(bias, x))
     else:
         y = x @ w
@@ -604,6 +915,9 @@ def _traced_linear_ok(x, packed, ggml_type, shape, bias, trans_b):
         M = M * d
     if M == 1:
         return False
+    one_launch = _one_launch_rows(x.device.index or 0, ggml_type, int(shape[0]), int(shape[1]))
+    if one_launch and x.dtype != torch.float32:
+        return not M <= max(one_launch, _linear_fused_rows(x, ggml_type, shape, compiled = True))
     return not M <= _linear_fused_rows(x, ggml_type, shape, compiled = True)
 
 
@@ -652,6 +966,10 @@ def _linear_backward(ctx, grad):
 
 
 torch.library.register_autograd("unsloth_zoo::gguf_linear", _linear_backward, setup_context = _linear_setup)
+
+
+# gguf_linear's kernels take a bias as large as the output: base + LoRA with one rounding, at no extra launch.
+FUSED_BIAS_PER_VALUE = True
 
 
 def gguf_linear(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -708,8 +1026,15 @@ def _no_host_sync(device):
     return False
 
 
+def _few_rows_pay_on_rocm(device):
+    """RX 9000 / R9700 (major 12): pays off in recorded decode steps; eager ones wait for the CPU and lose 3%."""
+    if not is_rocm_torch() or not _no_host_sync(device):
+        return False
+    return tuple(torch.cuda.get_device_capability(device.index or 0))[0] == 12
+
+
 def _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
-    """Decode with at most one row per two experts; by default below sm80 only, where tl.dot is FMA."""
+    """Decode with at most one row per two experts: below sm80, where tl.dot is FMA, and see _few_rows_pay_on_rocm."""
     if not (trans_b and 2 * M <= E):
         return False
     mode = os.environ.get("UNSLOTH_GGUF_GROUPED_GEMV", "auto").strip().lower()
@@ -717,37 +1042,92 @@ def _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
         return False
     if not _fused_ok(x, ggml_type):
         return False
-    return mode in ("1", "true", "yes", "on") or _fma_dot(x.device)
+    return mode in ("1", "true", "yes", "on") or _fma_dot(x.device) or _few_rows_pay_on_rocm(x.device)
 
 
-def _gemv_grouped_launch(x2, packed, ggml_type, out, counts, M, N, K, E):
+def _gemv_grouped_launch(x2, packed, ggml_type, out, counts, M, N, K, E, addend = None):
     qk, bs = GGML_BLOCK[ggml_type]
     # The one-row GEMV's tile (4 rows x 512 values per step), so each row is that kernel's product.
     BLOCK_N, NB = 4, max(1, 512 // qk)
     # Triton < 3.3 (and gfx1151 Triton 3.2) scan a replicated layout wrongly: row ends come from torch.
     sched = torch.cumsum(counts, 0).to(torch.int32) if (_OLD_TRITON or is_rocm_torch()) else None
     _tk.gemv_grouped_kernel[(M, -(-N // BLOCK_N))](
-        x2, packed, out, counts, counts if sched is None else sched, _table(x2.device),
-        M, N, K, E, ggml_row_bytes(ggml_type, K), x2.stride(0), out.stride(0),
+        x2, packed, out, counts, counts if sched is None else sched, x2 if addend is None else addend, _table(x2.device),
+        M, N, K, E, ggml_row_bytes(ggml_type, K), x2.stride(0), out.stride(0), 0 if addend is None else addend.stride(0),
         TYPE = ggml_type, QK = qk, BS = bs, E_POW2 = 1 << max(E - 1, 0).bit_length(), HOST_SCHED = sched is not None,
-        BLOCK_N = BLOCK_N, NB = NB, SPLIT = _gemv_split(ggml_type, one_row = True), num_warps = 4,
+        BLOCK_N = BLOCK_N, NB = NB, SPLIT = _gemv_split(ggml_type, one_row = True),
+        HAS_ADD = addend is not None, num_warps = 4,
         enable_fp_fusion = True,
     )
     return out
 
 
-def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
+# Products that a kernel added to a given tensor (the LoRA term) before it rounded, and those that took it afterwards.
+GROUPED_ADDEND_STATS = {"kernel": 0, "after": 0}
+
+
+def _add_after(out, addend):
+    if addend is None:
+        return out
+    GROUPED_ADDEND_STATS["after"] += 1
+    return out.add_(addend)
+
+
+_FEW_ROWS = None  # unsloth's kernel for a few rows: each routed expert is read once, in one launch
+
+
+def _few_rows(x, ggml_type, shape):
+    global _FEW_ROWS
+    if _FEW_ROWS is None:
+        try:
+            from unsloth.kernels import packed_experts_cuda as _FEW_ROWS
+        except Exception:  # an older unsloth beside this zoo
+            _FEW_ROWS = False
+    return _FEW_ROWS if _FEW_ROWS and x.is_cuda and _FEW_ROWS.takes(x, int(ggml_type), shape) else None
+
+
+_ANY_ROWS = 1 << 30
+# On a Radeon AI PRO R9700 the LoRA joins these products in the kernel: {type: most rows per expert for (x @ W^T, x @ W)}.
+# With the others and with more rows it took longer than adding it afterwards.
+_ROCM_ADDEND_ROWS = {
+    T.Q4_K: (_ANY_ROWS, _ANY_ROWS), T.Q5_K: (64, 64), T.Q6_K: (32, _ANY_ROWS), T.Q3_K: (64, 0),
+    T.Q8_0: (32, _ANY_ROWS), T.Q5_1: (_ANY_ROWS, 32), T.Q5_0: (128, 0), T.Q4_0: (0, _ANY_ROWS),
+    T.MXFP4: (_ANY_ROWS, 0), T.Q2_0: (_ANY_ROWS, _ANY_ROWS), T.IQ4_NL: (0, _ANY_ROWS), T.IQ4_XS: (128, 64),
+    T.IQ3_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ2_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ1_S: (_ANY_ROWS, _ANY_ROWS),
+}
+
+
+def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
+    if device.type != "cuda" or not is_rocm_torch():
+        return False
+    return rows_per_expert > _ROCM_ADDEND_ROWS.get(ggml_type, (0, 0))[0 if trans_b else 1]
+
+
+def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
+    """addend: a tensor of the product's shape and dtype, added to it before the result is rounded."""
     E, N, K = shape
     inner, outer = (K, N) if trans_b else (N, K)
     M = x.shape[0]
+    if addend is not None and _rocm_adds_after(x.device, ggml_type, M / max(E, 1), trans_b):
+        return _add_after(_grouped_impl(x, packed, ggml_type, shape, counts, trans_b), addend)
     out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
     if M == 0:
+        return out
+    if addend is not None:
+        addend = addend.contiguous()
+    few = _few_rows(x, ggml_type, shape) if trans_b else None
+    if few is not None and few.grouped_rows(
+        x.contiguous(), packed, int(ggml_type), shape, counts.to(torch.int32).contiguous(), addend, out
+    ):
+        GROUPED_ADDEND_STATS["kernel"] += addend is not None
         return out
     if _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
         try:
             with torch.cuda.device(x.device):
-                return _gemv_grouped_launch(x.contiguous(), packed, ggml_type, out, counts.to(torch.int32).contiguous(),
-                                            M, N, K, E)
+                _gemv_grouped_launch(x.contiguous(), packed, ggml_type, out, counts.to(torch.int32).contiguous(),
+                                     M, N, K, E, addend)
+            GROUPED_ADDEND_STATS["kernel"] += addend is not None
+            return out
         except Exception as err:
             if not _launch_ok(err):
                 raise
@@ -761,12 +1141,14 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         device_cap = _device_chunk_row_cap(x.device, ggml_type, trans_b)
         if device_cap is not None and min(cap, device_cap) * E < M <= max(cap, device_cap) * E and _device_chunks_ok(x):
             cap = device_cap
-        fused = M <= cap * E
+        fused = M <= cap * E or not _GROUPED_MAX_ROWS_ENV and _grouped_tile(x.device, ggml_type, M / E, trans_b) is not None
     if fused:
         try:
             with torch.cuda.device(x.device):
-                return _mm_launch(x.contiguous(), packed, ggml_type, out, None, counts.to(torch.int32).contiguous(),
-                                  M, outer, inner, E, N, trans_b, True)
+                _mm_launch(x.contiguous(), packed, ggml_type, out, addend, counts.to(torch.int32).contiguous(),
+                           M, outer, inner, E, N, trans_b, True)
+            GROUPED_ADDEND_STATS["kernel"] += addend is not None
+            return out
         except Exception as err:
             if not _launch_ok(err):
                 raise
@@ -778,7 +1160,9 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     if not _no_host_sync(x.device) and _device_chunks_ok(x):
         try:
             with torch.cuda.device(x.device):
-                return _grouped_device_chunks(x, packed, ggml_type, (E, N, K), counts, trans_b, out, per)
+                _grouped_device_chunks(x, packed, ggml_type, (E, N, K), counts, trans_b, out, per, addend)
+            GROUPED_ADDEND_STATS["kernel"] += addend is not None
+            return out
         except Exception as err:
             if not _launch_ok(err):
                 raise
@@ -786,7 +1170,7 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
             _warn_fallback("grouped GEMM over device-side chunks", err)
         # Retry outside the handler so the failed window's decode is freed; del out keeps the peak at one output.
         del out
-        return _grouped_impl(x, packed_in, ggml_type, shape, counts, trans_b)
+        return _grouped_impl(x, packed_in, ggml_type, shape, counts, trans_b, addend)
     if _no_host_sync(x.device):
         # In a capture, or a decode step planned for one, the expert bounds must stay on the device.
         ends = torch.cumsum(counts.to(torch.int64), 0)
@@ -800,9 +1184,10 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
                 out = torch.where(keep, x @ (we.t() if trans_b else we), out)
             # Free before the next decode allocates, else two chunks are alive at once.
             del w, we
-        return out
+        return _add_after(out, addend)
     ends = torch.cumsum(counts.to(torch.int64), 0).tolist()
     spans = [(e, ends[e - 1] if e else 0, end) for e, end in enumerate(ends) if end > (ends[e - 1] if e else 0)]
+    on_cpu = addend is not None and x.device.type == "cpu"
     for c in range(0, len(spans), per):
         chunk = spans[c:c + per]
         e0, e1 = chunk[0][0], chunk[-1][0] + 1
@@ -811,14 +1196,19 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         else:
             blocks = packed.index_select(0, _expert_index([e for e, _, _ in chunk], packed.device))
         w = _dequantize_impl(blocks, ggml_type, (len(chunk), N, K), x.dtype)
-        if not _chunk_grouped_mm(x, w, chunk, trans_b, out) and not _chunk_expert_mm(x, w, chunk, trans_b, out):
+        if on_cpu:
+            for i, (_, start, end) in enumerate(chunk):
+                we = w[i].float()
+                out[start:end] = (x[start:end].float() @ (we.t() if trans_b else we)).add_(addend[start:end])
+            del we
+        elif not _chunk_grouped_mm(x, w, chunk, trans_b, out) and not _chunk_expert_mm(x, w, chunk, trans_b, out):
             for i, (_, start, end) in enumerate(chunk):
                 we = w[i]
                 out[start:end] = x[start:end] @ (we.t() if trans_b else we)
             del we
         # Free before the next decode allocates, else two chunks are alive at once.
         del w, blocks
-    return out
+    return out if on_cpu else _add_after(out, addend)
 
 
 _GROUPED_TORCH_MM_FAILED = set()
@@ -827,6 +1217,21 @@ _DEVICE_CHUNK_ARCHS = frozenset(((8, 0), (8, 6), (8, 9)))
 _DEVICE_CHUNKS_FAILED = set()
 _DEVICE_CHUNKS_DEFAULT = {}
 GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
+# Row caps (x @ W^T, x @ W) for 32-value-block types, measured on RTX 3090, 4060 Ti, 4090 and 5060 Ti.
+_GROUPED_CAP_SMALL_BLOCKS = {
+    (8, 6): {T.Q5_1: (16, 32), T.Q5_0: (16, 48), T.Q4_0: (16, 64), T.IQ4_NL: (32, 48)},
+    (8, 9): {T.Q5_1: (96, 64), T.Q5_0: (64, 112), T.Q4_0: (96, 112)},
+    (12, 0): {T.Q5_1: (64, 32), T.Q5_0: (32, 64), T.Q4_0: (32, 64), T.IQ4_NL: (64, 64), T.Q8_0: (64, 96)},
+}
+
+
+def _small_block_cap(arch, ggml_type, trans_b):
+    if not _env_on("UNSLOTH_GGUF_SMALL_BLOCK_ROWS"):
+        return None
+    caps = _GROUPED_CAP_SMALL_BLOCKS.get(arch, {}).get(ggml_type)
+    return None if caps is None else caps[0 if trans_b else 1]
+
+
 # {trans_b: row caps for (other 256-value blocks, Q6_K, smaller blocks, 256-value i-quants)}
 _GROUPED_CAP_DEVICE = {
     (8, 0): {True: (40, 8, 48, 16), False: (80, 24, 48, 40)},
@@ -834,9 +1239,10 @@ _GROUPED_CAP_DEVICE = {
     (8, 9): {True: (96, 64, 128, 80), False: (320, 160, 112, 256)},
     (12, 0): {True: (96, 64, 96, 64), False: (224, 96, 96, 224)},
 }
-# x @ W^T of IQ2_XXS: from 33 rows on, where the tiles grow to 64 rows, decoding first is faster. At 40 rows 1.1 to 1.3 times
-# on an RTX 3090 and 1.0 to 1.3 times on an RTX 5060 Ti, at 48 rows 1.3 to 1.4 times on both.
-_GROUPED_CAP_DEVICE_IQ2_XXS = {(8, 6): 32, (12, 0): 32}
+_GROUPED_CAP_DEVICE_FORWARD = {
+    (8, 6): {T.IQ2_XXS: 32, T.IQ4_XS: 32},
+    (8, 9): {T.IQ4_XS: 64},
+}
 _I_QUANTS_256 = frozenset((T.IQ1_S, T.IQ1_M, T.IQ2_XXS, T.IQ2_XS, T.IQ2_S, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS))
 _DEVICE_CHUNK_ROW_CAPS = {}
 
@@ -847,13 +1253,17 @@ def _device_chunk_row_cap(device, ggml_type, trans_b):
     key = (device.index or 0, ggml_type, bool(trans_b))
     if key not in _DEVICE_CHUNK_ROW_CAPS:
         arch = tuple(torch.cuda.get_device_capability(key[0]))
+        small = _small_block_cap(arch, ggml_type, trans_b)
+        if small is not None:
+            _DEVICE_CHUNK_ROW_CAPS[key] = small
+            return small
         caps = _GROUPED_CAP_DEVICE.get(arch)
         if caps is not None:
             caps = caps[key[2]]
             caps = (caps[1] if ggml_type == T.Q6_K else caps[3] if ggml_type in _I_QUANTS_256 else
                     caps[0] if GGML_BLOCK[ggml_type][0] >= 256 else caps[2])
-            if ggml_type == T.IQ2_XXS and key[2]:
-                caps = _GROUPED_CAP_DEVICE_IQ2_XXS.get(arch, caps)
+            if key[2]:
+                caps = _GROUPED_CAP_DEVICE_FORWARD.get(arch, {}).get(ggml_type, caps)
         _DEVICE_CHUNK_ROW_CAPS[key] = caps
     return _DEVICE_CHUNK_ROW_CAPS[key]
 
@@ -888,7 +1298,7 @@ def _device_chunks_ok(x):
     return mg.triton_grouped_available(x.device)
 
 
-def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, per):
+def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, per, addend = None):
     """Chunked fallback without host reads: each window's GEMM writes only its own experts' rows of out."""
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     E, N, K = shape
@@ -903,7 +1313,7 @@ def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, pe
         w = _dequant_window(packed[e0:e1], ggml_type, (e1 - e0, N, K), x.dtype, counts, e0)
         # w[e] is (N, K): read transposed for x @ W^T, as is for x @ W.
         mg.grouped_gemm(x, w, counts, x.dtype, b_trans = trans_b, e_lo = e0, e_hi = e1, num_experts = E, out = out,
-                        config = config, backend = "triton")
+                        config = config, backend = "triton", acc_in = addend is not None, acc_src = addend)
         GROUPED_DEVICE_CHUNK_STATS["chunks"] += 1
         # Free before the next decode allocates, else two chunks are alive at once.
         del w
@@ -1021,6 +1431,28 @@ def _grouped_backward(ctx, grad):
 torch.library.register_autograd("unsloth_zoo::gguf_grouped_mm", _grouped_backward, setup_context = _grouped_setup)
 
 
+_GROUPED_ADDEND = threading.local()  # a backward runs in threads of its own
+
+
+class _Addend:
+    __slots__ = ("tensor", "used")
+
+    def __init__(self, tensor):
+        self.tensor, self.used = tensor, False
+
+
+@contextlib.contextmanager
+def grouped_addend(tensor):
+    """Inside, the next gguf_grouped_mm whose product has this shape and dtype adds the tensor before it rounds, and sets
+    .used on what this yields. For callers that reach gguf_grouped_mm through a signature without an addend."""
+    previous = getattr(_GROUPED_ADDEND, "value", None)
+    _GROUPED_ADDEND.value = box = _Addend(tensor)
+    try:
+        yield box
+    finally:
+        _GROUPED_ADDEND.value = previous
+
+
 def gguf_grouped_mm(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, counts: torch.Tensor, transpose_b: bool = True) -> torch.Tensor:
     """Grouped GEMM on a packed (E, N, K) stack; x rows sorted by expert, counts[e] each; differentiable in x."""
     ggml_type = ggml_type_id(ggml_type)
@@ -1032,7 +1464,15 @@ def gguf_grouped_mm(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, cou
         raise ValueError(f"Unsloth: x of shape {tuple(x.shape)} does not match the GGUF expert stack {shape}")
     if counts.dim() != 1 or counts.shape[0] != shape[0]:
         raise ValueError(f"Unsloth: counts must be ({shape[0]},), got {tuple(counts.shape)}")
-    return _grouped_op(_autocast_input(x), packed.contiguous(), ggml_type, shape, counts, transpose_b)
+    x = _autocast_input(x)
+    # A trace never comes here with an addend: the stack's own operator runs this eagerly.
+    box = None if torch.compiler.is_compiling() else getattr(_GROUPED_ADDEND, "value", None)
+    if box is not None and not box.used and not torch.is_grad_enabled() and box.tensor.dtype == x.dtype and \
+            tuple(box.tensor.shape) == (x.shape[0], shape[1] if transpose_b else shape[2]):
+        box.used = True
+        with _autocast_off(x):
+            return _grouped_impl(x, packed.contiguous(), ggml_type, tuple(shape), counts, transpose_b, box.tensor)
+    return _grouped_op(x, packed.contiguous(), ggml_type, shape, counts, transpose_b)
 
 
 def gguf_kernels_available(device = None) -> bool:

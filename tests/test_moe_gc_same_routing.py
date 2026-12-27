@@ -374,7 +374,8 @@ def test_active_gpt_oss_bnb4bit_forward_applies_the_replay_routing():
 
 
 @pytest.mark.parametrize("backend", ["grouped_mm", "native_torch"])
-def test_gpt_oss_v5_lora_forward_applies_the_replay_routing_once(monkeypatch, backend):
+@pytest.mark.parametrize("packed", [False, True])
+def test_gpt_oss_v5_lora_forward_applies_the_replay_routing_once(monkeypatch, backend, packed):
     import importlib
     import sys
     import types
@@ -402,8 +403,12 @@ def test_gpt_oss_v5_lora_forward_applies_the_replay_routing_once(monkeypatch, ba
     monkeypatch.setattr(gpt_oss, "forward_native_moe_loop", lambda self, h, i, w: ("native_torch", i, w))
     monkeypatch.setattr(gpt_oss, "_checkpoint_routing", lambda m, i, w: (seen.append(1), (i + 1, w * 2))[1])
     gpt_oss.patch_gpt_oss_moe_for_lora()
-    which, i, w = GptOssExperts().forward(torch.zeros(2, 4), torch.tensor([[0, 1]]), torch.tensor([[0.5, 0.5]]))
-    assert which == backend and len(seen) == 1
+    experts = GptOssExperts()
+    if packed:
+        from unsloth_zoo.packed_experts import quantize_experts_nvfp4
+        experts.gate_up_proj = quantize_experts_nvfp4(torch.ones(2, 64, 64), transposed = True)
+    which, i, w = experts.forward(torch.zeros(2, 4), torch.tensor([[0, 1]]), torch.tensor([[0.5, 0.5]]))
+    assert which == ("grouped_mm" if packed else backend) and len(seen) == 1
     assert torch.equal(i, torch.tensor([[1, 2]])) and torch.equal(w, torch.tensor([[1.0, 1.0]]))
 
 

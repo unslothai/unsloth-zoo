@@ -434,10 +434,7 @@ def model_function_source_rewrites(modeling_file, model_type):
 
 
 def calls_disable_compile_function(source, disable_compile_functions):
-    """Names from `DISABLE_COMPILE_FUNCTIONS` that `source` CALLS: a superset of the
-    `called_functions` test above, which also wants `def <name>` locally and so misses
-    imported-only helpers. `[^\\w.]` excludes attribute calls: qwen3_vl, glm4v and
-    qwen2_5_vl define a method of the same name."""
+    """Attribute calls are excluded: qwen3_vl, glm4v and qwen2_5_vl define a method of the same name."""
     return sorted(
         name
         for name in disable_compile_functions
@@ -2918,9 +2915,7 @@ pass
 
 
 def _standalone_compile_options(module):
-    """A norm compiled on its own (the last norm of a model) sums its squares in one fixed block size. Inductor would
-    time two sizes at first use, once for the graph with gradients and once without: chance decides, and a DPO policy
-    and its reference could round apart. Unsloth's _block_compile.py reads this option and fixes the size."""
+    """Inductor would time two block sizes, so a DPO policy and its reference could round apart."""
     if (
         module.endswith("Norm")
         and os.environ.get("UNSLOTH_BLOCK_FIXED_SUM_BLOCKS", "1").strip() != "0"
@@ -5357,7 +5352,8 @@ def _ast_fused_lm_head_fallback(source, module = None, module_class = None):
         return None  # already rewritten by the import hook
     try:
         from unsloth_zoo.fused_losses.ast_rewriter import rewrite_forward_source_spliced
-        new_source, cap = rewrite_forward_source_spliced(source)
+        from unsloth_zoo.fused_losses.forward_install import _decoder_only
+        new_source, cap = rewrite_forward_source_spliced(source, hidden_states = _decoder_only(module_class))
     except Exception as e:
         if os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
             print(f"Unsloth: AST fused lm_head fallback failed for {module}: {e}")
@@ -5437,7 +5433,6 @@ def _fused_lm_head_forward(module, module_class, modeling_module_name, source, i
     fused_source, supports_return_hidden_states = apply_fused_lm_head(new_source, module)
     route = "regex" if supports_return_hidden_states else None
     if not supports_return_hidden_states and defined_here:
-        # AST fallback has no UNSLOTH_RETURN_HIDDEN_STATES branch: GRPO keeps its wrapper.
         ast_source = _ast_fused_lm_head_fallback(new_source, module, module_class)
         if ast_source is not None:
             fused_source, route = ast_source, "ast"
@@ -5445,6 +5440,8 @@ def _fused_lm_head_forward(module, module_class, modeling_module_name, source, i
             count_source = _count_aware_ce_fallback(new_source, module, module_class)
             if count_source is not None:
                 fused_source, route = count_source, "count"
+        # From the rewrite above or the import hook; otherwise GRPO's wrapper asks for every layer's hidden states.
+        supports_return_hidden_states = "UNSLOTH_RETURN_HIDDEN_STATES" in fused_source
     if route is not None:
         from unsloth_zoo.fused_losses.aux_loss import rewrite_aux_loss_ga
         fused_source = rewrite_aux_loss_ga(fused_source)

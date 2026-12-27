@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Harden runner (audit)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c  # v2.24.1
         with:
           egress-policy: audit
 
@@ -144,3 +144,13 @@ jobs:
         continue-on-error: true
         run: |
           python3 scripts/enforce_kwargs_spacing.py unsloth_zoo unsloth_zoo_downloads
+
+      - name: Comment share of changed files (warning only)
+        # Names files that this change puts (further) over the comment limit of their area.
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          python scripts/comment_share.py --self-test
+          git fetch --no-tags --deepen=1 origin "$GITHUB_SHA"
+          python scripts/comment_share.py --changed-since HEAD^1

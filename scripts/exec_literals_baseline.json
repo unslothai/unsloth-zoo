@@ -607,6 +607,27 @@
       "digest": "e1ac0cbebe50a698",
       "count": 1,
       "reason": "Assigns and reads vLLM internals by attribute path; the names are this file's own constants and the layer names of the loaded model."
+    },
+    {
+      "file": "unsloth_zoo_downloads/vllm_lora_add.py",
+      "sink": "compile",
+      "digest": "534d81e5062180be",
+      "count": 2,
+      "reason": "Source is inspect.getsource of the installed vLLM's LoRA expand kernel or _apply_async_impl, with one fixed anchor swapped for text written out in this file; nothing user supplied reaches it."
+    },
+    {
+      "file": "unsloth_zoo_downloads/vllm_lora_add.py",
+      "sink": "exec",
+      "digest": "67c073822ffa5562",
+      "count": 1,
+      "reason": "Runs that recompiled _apply_async_impl of the installed vLLM in its own module globals; the only edit is one fixed line swapped for a call written out in this file."
+    },
+    {
+      "file": "unsloth_zoo_downloads/vllm_lora_add.py",
+      "sink": "exec",
+      "digest": "e3e97a9500623ea0",
+      "count": 1,
+      "reason": "Runs those recompiled kernels of the installed vLLM in a copy of their own globals; the only edit is one fixed addition swapped for text written out in this file."
     }
   ]
 }
