@@ -1661,9 +1661,8 @@ class MLXTrainingConfig:
     loss_type: str = "nll"
     # None: on for text models it fits, where it saves enough, unless UNSLOTH_MLX_PADDING_FREE=0.
     padding_free: bool | None = None
-    # Appended LAST (positional binding).
     fp16_loss_scaling: bool | None = None
-    # Renormalize both distributions over each position's teacher top-K ids; None is the full JSD.
+    # Renormalize both distributions over each position's teacher top-K ids.
     gkd_candidate_k: int | None = None
 
     def __init__(self, *args, **kwargs):
