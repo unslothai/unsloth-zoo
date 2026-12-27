@@ -691,8 +691,8 @@ def select_blocks(scores, complete, topk, head_dim, own = None):
         raise ValueError(f"Unsloth: QSA path block scores {own.shape} do not fit {scores.shape}")
     threads = _select_threads()
     out, _ = (_select_kernel() if own is None else _select_kernel(True))(
-        inputs = [mx.contiguous(scores), mx.contiguous(complete.astype(mx.int32)), _divisor(head_dim),
-                  mx.array([nb, L, extra], dtype = mx.int32), *([] if own is None else [mx.contiguous(own)])],
+        inputs = [scores, mx.contiguous(complete.astype(mx.int32)), _divisor(head_dim),
+                  mx.array([nb, L, extra], dtype = mx.int32), *([] if own is None else [own])],
         template = [("H", H), ("TOPK", topk), ("TG", threads)],
         grid = (threads, B * L, 1), threadgroup = (threads, 1, 1),
         output_shapes = [(B, L, topk), (B * L, max(nb + extra, 1))], output_dtypes = [mx.int32, mx.uint32],
@@ -1710,6 +1710,12 @@ _SPLIT_MERGE_SOURCE = """
     const int r = at / H, head = at - r * H;
     out[(size_t(head) * L + r) * D_SIZE + d] = static_cast<T>(den == 0.0f ? 0.0f : num / den);"""
 
+# Each value times MLX's sigmoid of its gate, which sits after it in `gate`.
+_SPLIT_MERGE_GATED_SOURCE = _SPLIT_MERGE_SOURCE.replace("out[(size_t(head) * L + r) * D_SIZE + d] =", """const size_t row = size_t(at) * D_SIZE;
+    const T g = gate[2 * row + D_SIZE + d];
+    const auto y = 1 / (1 + metal::precise::exp(metal::abs(g)));
+    out[row + d] = static_cast<T>(g < 0 ? y : 1 - y) *""")
+
 SPLIT_BLOCKS = 16  # enough simdgroups to hide latency at 3 to 8 rows, few enough partials to merge
 
 
@@ -1724,7 +1730,10 @@ def _split_kernels():
                 ensure_row_contiguous = False),
             mx.fast.metal_kernel(
                 name = "unsloth_qsa_split_merge", input_names = ["part_o", "part_m", "part_l"], output_names = ["out"],
-                source = _SPLIT_MERGE_SOURCE))
+                source = _SPLIT_MERGE_SOURCE),
+            mx.fast.metal_kernel(
+                name = "unsloth_qsa_split_merge_gated", input_names = ["part_o", "part_m", "part_l", "gate"], output_names = ["out"],
+                source = _SPLIT_MERGE_GATED_SOURCE))
 
 
 def split_attention_supported(queries, keys, values, block_size):
@@ -1798,16 +1807,10 @@ _NAX_SPLIT_SOURCE = r"""
     auto vb_ct = pv_op.template get_right_input_cooperative_tensor<half, T, float>();
     using pa_t = metal::remove_addrspace_t<decltype(pa_ct)>;
     using vb_t = metal::remove_addrspace_t<decltype(vb_ct)>;
-    auto of0 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    auto of1 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    auto of2 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    auto of3 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    UNROLL for (short i = 0; i < 16; ++i) {
-      of0[i] = 0.0f;
-      if (NO > 1) of1[i] = 0.0f;
-      if (NO > 2) of2[i] = 0.0f;
-      if (NO > 3) of3[i] = 0.0f;
-    }
+    // Registers held between products bound this kernel, so a lane keeps only its 8 sums a column block, and each step
+    // looks its own blocks up and reads the queries again.
+    float sums[NO][8];
+    UNROLL for (short jj = 0; jj < NO; ++jj) UNROLL for (short i = 0; i < 8; ++i) sums[jj][i] = 0.0f;
     float max_s = -INFINITY;
     float sum_s = 0.0f;
 
@@ -1817,11 +1820,6 @@ _NAX_SPLIT_SOURCE = r"""
       UNROLL for (short e = 0; e < 8; ++e) out[e] = ptr[e * stride_d];
       return out;
     };
-
-    vec<T, 8> qa_reg[NO];
-    UNROLL for (short jj = 0; jj < NO; ++jj) {
-      qa_reg[jj] = r_ok ? load_vec8(qp + 32 * jj, 1, qvec) : vec<T, 8>(0);
-    }
 
     int nrow_b[4];
     int nrow_n[4];
@@ -1863,10 +1861,10 @@ _NAX_SPLIT_SOURCE = r"""
         }
       }
     };
-    if (nsteps > 0) fetch(u0_split);
     const int tail_lim = min(past, kL);
 
     for (int step = 0; step < nsteps; ++step) {
+      fetch(u0_split + step * STEP_BLOCKS);
       uint krow[4];
       bool rvalid[4];
       UNROLL for (short rr = 0; rr < 4; ++rr) {
@@ -1896,13 +1894,12 @@ _NAX_SPLIT_SOURCE = r"""
           col_mask[f] = m;
         }
       }
-      if (step + 1 < nsteps) fetch(u0_split + (step + 1) * STEP_BLOCKS);
       if (!simd_any((col_mask[0] | col_mask[1]) != 0u)) continue;
 
       auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
       UNROLL for (short i = 0; i < 16; ++i) s_ct[i] = 0.0f;
       UNROLL for (short jj = 0; jj < NO; ++jj) {
-        const vec<T, 8> qa = qa_reg[jj];
+        const vec<T, 8> qa = r_ok ? load_vec8(qp + 32 * jj, 1, qvec) : vec<T, 8>(0);
         const vec<T, 8> a0 = load_vec8(kb + size_t(krow[0]) * ks + 32 * jj * kd, kd, kvec);
         const vec<T, 8> a1 = load_vec8(kb + size_t(krow[1]) * ks + 32 * jj * kd, kd, kvec);
         const vec<T, 8> a2 = load_vec8(kb + size_t(krow[2]) * ks + 32 * jj * kd, kd, kvec);
@@ -1946,37 +1943,30 @@ _NAX_SPLIT_SOURCE = r"""
       }
       sum_s = sum_s * factor + row_sum(psum);
 
-      if (simd_any(factor != 1.0f)) {
-        UNROLL for (short h = 0; h < 2; ++h) {
-          UNROLL for (short j = 0; j < 4; ++j) {
-            of0[8 * h + j] *= factor;
-            if (NO > 1) of1[8 * h + j] *= factor;
-            if (NO > 2) of2[8 * h + j] *= factor;
-            if (NO > 3) of3[8 * h + j] *= factor;
-          }
-        }
-      }
-
+      // The rounded weights fill the product's rows 0 to 7, what the rounding left its rows 8 to 15.
+      half w[2][8];
       UNROLL for (short f = 0; f < 2; ++f) {
         UNROLL for (short i = 0; i < 4; ++i) {
-          const half hi = half(s[f][i]);
-          pa_ct[i] = hi;
-          pa_ct[4 + i] = half(0);
-          pa_ct[8 + i] = half(s[f][i] - float(hi));
-          pa_ct[12 + i] = half(0);
+          w[f][i] = half(s[f][i]);
+          w[f][4 + i] = half(s[f][i] - float(w[f][i]));
         }
-        UNROLL for (short jj = 0; jj < NO; ++jj) {
-          const vec<T, 8> ra = rvalid[2 * f] ? load_vec8(vb + size_t(krow[2 * f]) * vs + 32 * jj * vd, vd, vvec) : vec<T, 8>(0);
-          const vec<T, 8> rb = rvalid[2 * f + 1] ? load_vec8(vb + size_t(krow[2 * f + 1]) * vs + 32 * jj * vd, vd, vvec) : vec<T, 8>(0);
-          UNROLL for (short j = 0; j < 4; ++j) {
-            vb_ct[j] = ra[j]; vb_ct[4 + j] = rb[j]; vb_ct[8 + j] = ra[4 + j]; vb_ct[12 + j] = rb[4 + j];
-            vb_ct[16 + j] = ra[j]; vb_ct[20 + j] = rb[j]; vb_ct[24 + j] = ra[4 + j]; vb_ct[28 + j] = rb[4 + j];
-          }
-          if (jj == 0) pv_op.run(pa_ct, vb_ct, of0);
-          else if (jj == 1 && NO > 1) pv_op.run(pa_ct, vb_ct, of1);
-          else if (jj == 2 && NO > 2) pv_op.run(pa_ct, vb_ct, of2);
-          else if (NO > 3) pv_op.run(pa_ct, vb_ct, of3);
+      }
+      UNROLL for (short jj = 0; jj < NO; ++jj) {
+        auto o_ct = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+        UNROLL for (short i = 0; i < 4; ++i) {
+          o_ct[i] = sums[jj][i] * factor; o_ct[4 + i] = 0.0f; o_ct[8 + i] = sums[jj][4 + i] * factor; o_ct[12 + i] = 0.0f;
         }
+        const vec<T, 8> va0 = rvalid[0] ? load_vec8(vb + size_t(krow[0]) * vs + 32 * jj * vd, vd, vvec) : vec<T, 8>(0);
+        const vec<T, 8> va1 = rvalid[1] ? load_vec8(vb + size_t(krow[1]) * vs + 32 * jj * vd, vd, vvec) : vec<T, 8>(0);
+        const vec<T, 8> va2 = rvalid[2] ? load_vec8(vb + size_t(krow[2]) * vs + 32 * jj * vd, vd, vvec) : vec<T, 8>(0);
+        const vec<T, 8> va3 = rvalid[3] ? load_vec8(vb + size_t(krow[3]) * vs + 32 * jj * vd, vd, vvec) : vec<T, 8>(0);
+        UNROLL for (short j = 0; j < 4; ++j) {
+          pa_ct[j] = w[0][j]; pa_ct[4 + j] = w[0][4 + j]; pa_ct[8 + j] = w[1][j]; pa_ct[12 + j] = w[1][4 + j];
+          vb_ct[j] = va0[j]; vb_ct[4 + j] = va1[j]; vb_ct[8 + j] = va0[4 + j]; vb_ct[12 + j] = va1[4 + j];
+          vb_ct[16 + j] = va2[j]; vb_ct[20 + j] = va3[j]; vb_ct[24 + j] = va2[4 + j]; vb_ct[28 + j] = va3[4 + j];
+        }
+        pv_op.run(pa_ct, vb_ct, o_ct);
+        UNROLL for (short i = 0; i < 4; ++i) { sums[jj][i] = o_ct[i] + o_ct[4 + i]; sums[jj][4 + i] = o_ct[8 + i] + o_ct[12 + i]; }
       }
     }
 
@@ -1985,11 +1975,7 @@ _NAX_SPLIT_SOURCE = r"""
       device float* orow = part_o + at * D + dh * DH + fcol;
       UNROLL for (short jj = 0; jj < NO; ++jj) {
         UNROLL for (short j = 0; j < 4; ++j) {
-          float e0, e1;
-          if (jj == 0) { e0 = of0[j]; e1 = of0[8 + j]; }
-          else if (jj == 1) { e0 = of1[j]; e1 = of1[8 + j]; }
-          else if (jj == 2) { e0 = of2[j]; e1 = of2[8 + j]; }
-          else { e0 = of3[j]; e1 = of3[8 + j]; }
+          const float e0 = sums[jj][j], e1 = sums[jj][4 + j];
           orow[32 * jj + j] = e0;
           orow[32 * jj + 4 + j] = e1;
         }
@@ -2023,8 +2009,9 @@ def _split_attention_uses_nax(head_dim, dtype, *, nax_ok = None):
     return nax.nax_available() if nax_ok is None else (bool(nax_ok) and nax._nax_gpu() and nax._stock_nax_kernels())
 
 
-def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False, *, use_nax = None):
-    """With `rows` and `past`, key position p >= past reads past + rows[row, p - past]; `ascending`: sorted picks."""
+def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False, *, use_nax = None, gate = None):
+    """With `rows` and `past`, key position p >= past reads past + rows[row, p - past]; `ascending`: sorted picks.
+    With `gate` ([1, L, 2 * H * D] from the query projection), returns the gated rows as [1, L, H * D]."""
     _, H, L, D = queries.shape
     topk, kv = block_indices.shape[-1], keys.shape[1]
     if rows is None:
@@ -2033,7 +2020,7 @@ def split_attention(queries, keys, values, block_indices, query_ends, scale, row
     qends = mx.contiguous(query_ends.astype(mx.int32))
     trows = mx.contiguous(rows.astype(mx.int32))
     scale_arr = mx.array([scale], dtype = mx.float32)
-    first, merge = _split_kernels()
+    first, merge, gated = _split_kernels()
     if _split_attention_uses_nax(D, queries.dtype, nax_ok = use_nax) and (nax_k := _nax_split_kernel()) is not None:
         split_blocks = 32
         splits = max(1, (topk + split_blocks - 1) // split_blocks)
@@ -2052,8 +2039,9 @@ def split_attention(queries, keys, values, block_indices, query_ends, scale, row
             template = [("T", queries.dtype), ("D_SIZE", D), ("GQA", H // kv), ("TOPK", topk), ("SPLIT_BLOCKS", SPLIT_BLOCKS), ("DC", dc)],
             grid = (32 * splits, L, kv), threadgroup = (32, 1, 1),
             output_shapes = [(splits, L, H, D), (splits, L, H), (splits, L, H)], output_dtypes = [mx.float32] * 3)
-    return merge(inputs = [o, m, l], template = [("T", queries.dtype), ("D_SIZE", D), ("SPLITS", splits)], grid = (D, L * H, 1),
-                 threadgroup = (D, 1, 1), output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
+    kernel, extra, shape = (merge, [], queries.shape) if gate is None else (gated, [gate], (1, L, H * D))
+    return kernel(inputs = [o, m, l, *extra], template = [("T", queries.dtype), ("D_SIZE", D), ("SPLITS", splits)], grid = (D, L * H, 1),
+                  threadgroup = (D, 1, 1), output_shapes = [shape], output_dtypes = [queries.dtype])[0]
 
 
 # One threadgroup per (8 rows, prefix split, KV head); padded rows keep a fragment's lanes on distinct banks.
@@ -3337,6 +3325,48 @@ def relative_attention_route(queries, keys, values, rel, proj, sinks, sliding, e
     constant = tuple(name for name, a in operands.items() if a is not None and a.size < _MLX_CONSTANT_ELEMENTS)
     return RelativeRoute("nax" if nax else "steel", dtype, block_q, block_k, D, d_rel, extent, sliding,
                          L % block_q == 0, S % block_k == 0, left_padding is not None, constant)
+
+
+def _relative_probe_geometry(route, batch):
+    bq, bk = route.block_q, route.block_k
+    # Whole key blocks follow the first query block; an unaligned query tail spans both register-row halves.
+    rows = max(2 * bq, bq + 2 * bk) + (0 if route.align_q else bq // 2 + 9)
+    keys = (-(-(max(route.extent, route.sliding) + bk + rows + 1) // bk) * bk
+            + (0 if route.align_k else bk // 2 + 3))
+    offset = keys - 1 - rows
+    # `pad` keeps its memory space; one padding edge falls mid way through the first key block, the next inside the query rows.
+    n = _MLX_CONSTANT_ELEMENTS if route.padded and batch >= _MLX_CONSTANT_ELEMENTS else 2
+    padding = tuple(bk // 2 if b % 2 == 0 else offset + rows // 2 + 3 for b in range(n)) if route.padded else ()
+    return n, 4, 2, rows, keys, offset, padding
+
+
+def relative_attention_probe_bytes(route, batch):
+    B, H, KV, L, S, _, _ = _relative_probe_geometry(route, batch)
+    queries = B * H * L * route.head_dim
+    keys = B * KV * S * route.head_dim
+    mask = B * H * L * S
+    rel, sinks = B * L * H * route.d_rel, B * H * L
+    return route.dtype.size * (3 * queries + 2 * keys + 2 * mask + rel + sinks)
+
+
+def relative_attention_probe(route, batch, proj, scale, reference):
+    """Check this build bitwise against stock on blocks and tails a short first call can miss."""
+    if _relative_kernel(route.family) is None:
+        return None
+    B, H, KV, L, S, offset, padding = _relative_probe_geometry(route, batch)
+    dtype, D = route.dtype, route.head_dim
+    keys = mx.random.split(mx.random.key(0), 5)
+    q = mx.random.normal((B, H, L, D), key = keys[0]).astype(dtype)
+    k, v = (mx.concatenate([mx.random.normal((B, KV, S - 1, D), key = key).astype(dtype),
+                            mx.zeros((B, KV, 1, D), dtype)], axis = 2) for key in keys[1:3])
+    rel = (0.3 * mx.random.normal((B, L, H, route.d_rel), key = keys[3])).astype(dtype)
+    sinks = mx.random.normal((B, H, L, 1), key = keys[4]).astype(dtype)
+    pad = mx.array(padding, mx.int32) if route.padded else None
+    if relative_attention_route(q, k, v, rel, proj, sinks, route.sliding, route.extent, pad) != route:
+        return False
+    out = relative_attention(route, q, k, v, rel, proj, sinks, pad, scale, offset)
+    expected = reference(q, k, v, rel, proj, sinks, offset, pad)
+    return mx.array_equal(out.view(mx.uint16), expected.view(mx.uint16)).item()
 
 
 def relative_attention(route, queries, keys, values, rel, proj, sinks, left_padding, scale, offset):

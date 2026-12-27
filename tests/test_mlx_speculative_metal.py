@@ -1486,6 +1486,64 @@ def test_dspark_drafts_trees_over_its_markov_lattice_and_keeps_its_replies(qwen_
     assert not isinstance(sparse._draft, inference._MarkovTreeDrafter)
 
 
+def test_an_inkling2_dspark_round_evaluates_only_the_drafts_it_reads(inkling2, tmp_path, monkeypatch):
+    from mlx.utils import tree_map
+    from unsloth_zoo.mlx import speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+    dspark = pytest.importorskip("mlx_vlm.speculative.drafters.inkling2_dspark.dspark", reason = "this mlx-vlm has no Inkling 2 DSpark")
+    (model, ids), lm = inkling2, inkling2[0].language_model
+    mtp = dict(hidden_size = 256, intermediate_size = 128, num_hidden_layers = 2, num_attention_heads = 4, num_key_value_heads = 2,
+               head_dim = 64, markov_rank = 16, max_position_embeddings = 4096, sliding_window_size = 16, rope_theta = 10000.0,
+               rms_norm_eps = 1e-6, target_layer_ids = [1, 3, len(lm.model.layer_indices)], local_layer_ids = [0], block_size = 8,
+               markov_head_type = "rnn_hidden")
+    tiny = dspark.Model(dspark.ModelConfig.from_dict(dict(text_config = {**lm.config.to_dict(), "mtp_config": mtp})))
+    tiny.update(tree_map(lambda a: mx.random.normal(a.shape, key = mx.random.key(a.size)) * 0.5, tiny.parameters()))
+    tiny.set_dtype(mx.bfloat16)
+    drafter, dot = S._built(S.ContextDrafter, tiny, lm), tmp_path / "step.dot"
+    assert drafter._stepwise and drafter.trained_depth == 7
+    def lazy(a):
+        mx.export_to_dot(str(dot), a)
+        return "ArgReduce" in dot.read_text(encoding = "utf-8")
+
+    native, drafted, seen = S.ContextDrafter.draft, [], dict(extended = 0, unread = 0)
+
+    def draft(self, cache, rows, depth, target):
+        row = rows[0]
+        read, steps = row.requested_depth, row.prefetched_steps if row.prefetched is not None else None
+        out = native(self, cache, rows, depth, target)
+        drafted.append(out.tolist())
+        if steps is not None:
+            seen["extended"] += depth > read
+            seen["unread"] += len(steps) - max(read, depth)
+            assert not any(map(lazy, steps[:depth])) and all(map(lazy, steps[max(read, depth):]))
+        return out
+    monkeypatch.setattr(S.ContextDrafter, "draft", draft)
+
+    def script():
+        return _script(("draft", 2), ("draft", 5), ("draft", 3), ("draft", 3))
+
+    reply = _run(model, ids[:1], 40, script(), SamplingParams(), drafter = drafter)[0]
+    assert seen["extended"] and seen["unread"]
+    stepwise, drafted[:] = list(drafted), []
+    drafter._stepwise = False
+    whole_reply = _run(model, ids[:1], 40, script(), SamplingParams(), drafter = drafter)[0]
+    assert drafted == stepwise and whole_reply == reply
+
+    hidden = _prefill(lm, ids[0], SamplingParams(), drafter = drafter)[2]
+    drafter._stepwise, own = True, drafter._draft
+    drafter._draft = lambda *args, **kwargs: (own(*args, **kwargs) + 1) % lm.config.vocab_size
+    for before_init in (False, True):
+        wrapper = drafter
+        if before_init:
+            tiny.draft_block = drafter._draft
+            wrapper = S.ContextDrafter(tiny, lm)
+        row, _ = wrapper.start(ids[0], hidden, 7)
+        row.requested_depth = 2
+        wrapper.prefetch([row])
+        whole = row.prefetched[:, :3].tolist()
+        assert native(wrapper, [], [row], 3, None).tolist() == whole
+
+
 def test_tree_and_chain_rounds_commit_on_the_engines_stream(qwen_4bit, monkeypatch):
     from unsloth_zoo.mlx import inference
     from unsloth_zoo.mlx.generate import SamplingParams
@@ -3441,6 +3499,7 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
                 patch.setattr(inference, "_verify_gdn_tree_kernel", spy)
                 logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
             assert built and all(built) and (sparse.call_count > called) == (split.call_count > split_called) == (prompt > 2048), width
+            assert all(call.kwargs["gate"] is not None for call in split.call_args_list[split_called:]), width
             assert (dense.call_count > dense_called) == (prompt < 2048), width
             transaction.abort()
             assert inference._PLE_HASH_VERDICTS[next(key for key in inference._PLE_HASH_VERDICTS if key[0] == (width, 1))], width
@@ -3724,7 +3783,7 @@ def test_sized_tree_warmup_prices_and_settles_without_device_queries(monkeypatch
                               tree_widths=(3, 4, 5, 8), sized_trees=True, fast_verify=False)
     lm._unsloth_warm_drafter = lambda: drafter
     engine = Mock(lm=lm, _exact=False, _invariant=True, _rows=[Mock()], _stream=mx.default_stream(mx.gpu))
-    monkeypatch.setattr(S, "SpeculativeEngine", lambda *_: engine)
+    monkeypatch.setattr(S, "SpeculativeEngine", lambda *_, **__: engine)
     monkeypatch.setattr(S, "_warm_tree_transitions", lambda *_: None)
     monkeypatch.setattr(I, "_tree_rows_exact", lambda _: False)
     monkeypatch.setattr(I, "tree_verify_matches", lambda *_: True)
@@ -3761,6 +3820,9 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
     _tree_mode(model, monkeypatch, held = False)
     drafter = _tree_drafter(model)
     drafter._tree = lambda anchor, context, cache, width, scan = None, **_: _crafted_tree(drafter, anchor, list(range(2, 9)), width, context, cache)
+    served, target, selects, warm_select = [], S.SpeculativeEngine._greedy_tree_target, [], inference.warm_tree_select
+    monkeypatch.setattr(inference, "warm_tree_select", lambda *args: selects.append(args[2]) or warm_select(*args))
+    monkeypatch.setattr(S.SpeculativeEngine, "_greedy_tree_target", lambda self, row, logits: served.append(row.greedy and row.normalizes) or target(self, row, logits))
     for predrafts in (True, False):
         if not predrafts:
             drafter, drafter._tree = monkeypatch.setattr(inference, "predraft_attention", lambda model: 0) or _tree_drafter(model), drafter._tree
@@ -3768,6 +3830,7 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
         budget = drafter.tree_budget
         assert drafter.sized_trees and isinstance(budget, S.SizedTreeBudget) and list(budget.prior_work) == list(range(3, 9)), predrafts
         assert (budget._plain_prior is not None) == drafter.fast_verify
+    assert served and all(served) and selects
 
     def fail_plain(*args):
         raise RuntimeError("plain timing failed")
@@ -3797,7 +3860,7 @@ def test_qwen4_tree_rounds_keep_the_reply_and_each_committed_paths_history(qwen4
         sequence, commit, held = ids[0] + expected, inference.tree_commit, []
 
         def checked(transaction, cache, path):
-            held.append(len(found := inference.tree_index_rows(cache)) == 2 * len(qsa) and (submitted.keys() >= set(map(id, found))) != inference._verify_nax_gpu())
+            held.append(len(found := inference.tree_index_rows(cache)) == 2 * len(qsa) and submitted.keys() >= set(map(id, found)))
             commit(transaction, cache, path)
             fed = cache[qsa[0]].offset
             held.append(cache[ple][3].tolist() == [sequence[fed - 2 : fed]] and all(
@@ -3892,7 +3955,8 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
             patch.setattr(attention, "split_attention", failing)
             inference._qsa_tree_admit(lm, cache, 8)
             assert all(inference._QSA_TREE_VERDICTS.values()) and all(inference._QSA_TREE_SPLIT.values())
-        for broken in (lambda *args, **kwargs: split(*args, **kwargs) * 1.1, nudged, failing):
+        gate_only = lambda *args, **kwargs: split(*args, **kwargs) * (1 if kwargs.get("gate") is None else 1.1)
+        for broken in (lambda *args, **kwargs: split(*args, **kwargs) * 1.1, nudged, failing, gate_only):
             with monkeypatch.context() as patch:
                 patch.setattr(attention, "split_attention", spy := Mock(side_effect = broken))
                 patch.setattr(inference, "_QSA_TREE_VERDICTS", {})
@@ -3937,6 +4001,10 @@ def test_qsa_pools_complete_prefix_blocks_only_after_a_bitwise_check(qwen4, monk
         for _ in range(2):
             assert _bits(inference._qsa_prefix_blocks(*args, True), want)
         assert len(launches) == (0 if count > 8 else 1 if corrupt else 2)
+        if not corrupt and count <= 8:
+            for fewer in range(1, count):
+                assert _bits(inference._qsa_prefix_blocks(*args[:3], fewer, True), want[:, :, :fewer])
+            assert len(inference._QSA_INDEX_PREP_VERDICTS) == 1 and all(kw["template"] == launches[0]["template"] for kw in launches)
 
 
 def test_qsa_path_blocks_read_prefix_and_projected_keys(qwen4, monkeypatch):
@@ -3975,6 +4043,8 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
     monkeypatch.setattr(attention, "select_blocks", lambda *args: owns.append(args[4] is not None) or blocks.append(
         args[0].shape[-1]) or select(*args))
     monkeypatch.setattr(inference, "_qsa_tree_kernel_picks", lambda indexer: picks)
+    selector, selected = attention._select_kernel, []
+    monkeypatch.setattr(attention, "_select_kernel", lambda own = False: lambda **kw: selected.append(kw) or selector(own)(**kw))
     (block, _), tokens, layers = _tree_block(QWEN4_TREES[8]), ids[1][:8], sum(not layer.is_linear for layer in lm.layers)
     with _tree_mode(model, monkeypatch, held = False):
         _qwen4_trees_settled(model, ids[1], 8)
@@ -3990,7 +4060,7 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
             logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
             transaction.abort()
             assert _bits(logits, stock)
-        assert len(launches) == 2 * layers and all(dict(kw["template"])["EXTRA"] == 2 for kw in launches)
+        assert len(launches) == 2 * layers and all(kw["inputs"][2].shape[1] == 2 * indexer.compress_ratio for kw in launches)
         suffix = past % indexer.compress_ratio
         assert all(kw["inputs"][1].shape[1] == kw["inputs"][7].shape[-1] == suffix + len(tokens) for kw in launches)
         assert owns == [True] * 2 * layers * picks and inference._QSA_INDEX_PREP_VERDICTS and all(
@@ -4009,9 +4079,36 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
         with monkeypatch.context() as patch:
             patch.setenv("UNSLOTH_MLX_QSA_TREE_FUSED", "0")
             want = _qwen4_verified(lm, _clone(run), tokens, block)[0]
+        bare = _clone(run)
+        for entry in bare:
+            if hasattr(entry, "index_block_keys"):
+                entry.index_block_keys = None
+        starts = lambda: [(kw["inputs"][2][0, 0].item(), kw["inputs"][1].shape[1]) for kw in launches if dict(kw["template"])["H"]]
         blocks.clear(), launches.clear()
         assert _bits(_qwen4_verified(lm, run, tokens, block)[0], want) and blocks == [(past + 1) // indexer.compress_ratio] * picks
         assert sum(dict(kw["template"])["H"] == 0 for kw in launches) == layers
+        assert starts() == [(4, 4)] * layers
+        launches.clear()
+        assert _bits(_qwen4_verified(lm, bare, tokens, block)[0], want) and starts() == [(past + 1, past + 1)] * layers
+        launches.clear()
+        def built():
+            pipelines = {(tuple(kw["template"]), *((x.dtype, x.size < 8) for x in kw["inputs"])) for kw in launches + selected}
+            launches.clear(), selected.clear()
+            return pipelines
+        built()
+        inference.warm_tree_select(run, lm.model.layers, (3, 8))
+        warmed = built()
+        assert {dict(template).get("EMPTY") for template, *_ in warmed} == {None, False, True}
+        assert sum(key[0] == "prefix" for key in inference._QSA_INDEX_PREP_VERDICTS) == 2
+        for width in (3, 5, 8):
+            if width != 8:
+                _qwen4_trees_settled(model, ids[1], width)
+            built()
+            for committed in ([0], [0, 1], [0]):
+                _qwen4_verified(lm, _clone(run), tokens[:width], _tree_block(QWEN4_TREES[width])[0])[1].abort()
+                inference.tree_commit(_qwen4_verified(lm, run, tokens, block)[1], run, committed)
+            seen = built()
+            assert seen and seen <= warmed
         qk, keys, ids = mx.zeros((1, 3, 5 * 128), mx.bfloat16), mx.zeros((1, 8, 128), mx.bfloat16), mx.arange(8)[None]
         assert inference._qsa_index_prep(indexer, qk, keys, ids, ids[:, :3], None, 0) is not None
         with monkeypatch.context() as patch:
