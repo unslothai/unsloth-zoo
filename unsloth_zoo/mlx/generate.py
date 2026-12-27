@@ -1360,13 +1360,11 @@ def _require_evaluable(model):
     return switch
 
 
-# id(model) -> [replies in progress, modes to restore]
 _EVALUATED: dict[int, list] = {}
 _EVALUATED_LOCK = threading.RLock()
 
 
 def _hold_evaluation(model, modules):
-    """Put `model` in eval mode for one reply. Overlapping replies share it: the last one to finish restores the modes."""
     switch = _require_evaluable(model)
     with _EVALUATED_LOCK:
         states = _snapshot_training_flags([module for _, module in modules] or [model])
@@ -1393,8 +1391,7 @@ def _release_evaluation(model):
 
 @contextmanager
 def dropout_off(model):
-    """Eval mode for one reply where dropout is on: training leaves it on, and so does adding LoRA to a loaded model.
-    Yields the modules walked, None for an inference-only model, whose scopes put added layers in eval mode."""
+    """Eval mode for one reply where dropout would stay on, e.g. LoRA added to a loaded model. Yields the modules, or None for an inference-only model."""
     from .inference import _RESIDENT_SCOPES, _fusion_modules
     from .utils import _get_mlx_dropout_probability, gradient_checkpointing_bypassed
 
