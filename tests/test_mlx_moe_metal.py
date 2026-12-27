@@ -3255,8 +3255,13 @@ def test_inkling_verify_takes_the_expert_order_from_the_routing_launch(scale_nam
     mx.eval(moe.parameters())
     sorts, argsort, grouped, project = [], mx.argsort, [], fusion._grouped_projections
     monkeypatch.setattr(mx, "argsort", lambda *a, **k: sorts.append(a[0].shape) or argsort(*a, **k))
-    monkeypatch.setattr(fusion, "_grouped_projections", lambda *a: grouped.append(project(*a) is not None) or project(*a))
-    base = mx.random.normal((1, 4, 256), key = mx.random.key(6))
+    def track(*args):
+        result = project(*args)
+        grouped.append(result is not None)
+        return result
+
+    monkeypatch.setattr(fusion, "_grouped_projections", track)
+    base = mx.random.normal((1, 5, 256), key = mx.random.key(6))
     # Repeated rows share their experts, so ties in the expert order span tokens.
     xs = [base[:, mx.arange(rows) // 2].astype(mx.bfloat16) for rows in range(2, 10)]
     # Never grouped: a batch of two (first, so its routing cannot reuse a 4-row verdict), 9 rows, FP32.
