@@ -339,7 +339,7 @@ def test_folded_lora_keeps_the_base_for_the_checkpoint_replay(monkeypatch, trans
     assert (n0, kept0) == (3, 0) and (n1, kept1) == (2, 1)
     for got, want in zip(grads1, grads0):
         assert torch.equal(got, want)
-    torch.testing.assert_close(out1.float(), out0.float(), rtol = 2e-2, atol = 2e-2 * out0.abs().max().item())
+    assert torch.equal(out1, out0)   # the LoRA is in what the checkpoint keeps: nothing is rounded twice
 
 
 def test_sm80_software_decode_is_exact_for_every_finite_code():

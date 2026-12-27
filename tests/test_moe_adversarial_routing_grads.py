@@ -276,10 +276,10 @@ def _require_engaged(backend, mode = "lora"):
     if backend == "grouped_triton":
         # The fold defaults on, so this case pins it off to cover the separated LoRA backward.
         from unsloth_zoo.temporary_patches import moe_lora_fold as LF
-        assert not (LF.LORA_FOLD_STATS.get("fold") or LF.LORA_FOLD_STATS.get("accumulate")), LF.LORA_FOLD_STATS
+        assert not (LF.LORA_FOLD_STATS.get("fold") or LF.LORA_FOLD_STATS.get("kept")), LF.LORA_FOLD_STATS
     if backend == "grouped_triton_fold":
         from unsloth_zoo.temporary_patches import moe_lora_fold as LF
-        if not (LF.LORA_FOLD_STATS.get("fold") or LF.LORA_FOLD_STATS.get("accumulate")):
+        if not (LF.LORA_FOLD_STATS.get("fold") or LF.LORA_FOLD_STATS.get("kept")):
             pytest.skip("the LoRA fold declined on this card (not run)")
 
 
