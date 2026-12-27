@@ -7,7 +7,7 @@ import torch
 ops = pytest.importorskip("unsloth_zoo.gguf_kernels.ops")
 if ops._tk is None:
     pytest.skip("the GGUF Triton kernels and the cached launcher need Triton installed", allow_module_level = True)
-from unsloth_zoo.gguf_kernels.formats import GGMLType as T, ggml_packed_bytes  # noqa: E402
+from unsloth_zoo.gguf_kernels.formats import GGMLType as T, ggml_packed_bytes
 
 
 def _capture(monkeypatch, fast):
@@ -42,8 +42,8 @@ def test_decode_launch_route(monkeypatch, fast):
 
 
 def test_constexprs_follow_the_runtime_arguments():
-    # The cached launch needs constexprs as the signature's tail, in order, or it silently falls back to the slow launch.
+    # Constexprs last, in order, else the slow launch runs.
     import inspect
     kernel = ops._tk.dequantize_kernel
-    names = list(inspect.signature(getattr(kernel, "fn", kernel)).parameters)   # without Triton it is the plain function
+    names = list(inspect.signature(getattr(kernel, "fn", kernel)).parameters)
     assert names[6:] == ["TYPE", "QK", "BS", "BLOCK_R", "NB", "SPLIT"]
