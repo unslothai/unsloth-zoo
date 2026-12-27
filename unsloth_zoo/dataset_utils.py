@@ -1936,7 +1936,8 @@ def train_on_responses_only(
         if num_proc is None or num_proc == 1: return None
         if not _num_proc_was_auto: return num_proc
         try:
-            if len(dataset) < _MIN_ROWS_FOR_MULTIPROC: return None
+            # Below 20,000 rows one process has masked them all before workers have started.
+            if len(dataset) < 4 * _MIN_ROWS_FOR_MULTIPROC: return None
         except TypeError:
             return None
         return num_proc
@@ -4132,6 +4133,13 @@ def sft_prepare_dataset(
             map_kwargs["batch_size"] = _iterable_batch_size(dataset)
         from unsloth_zoo.dataset_utils import _map_to_disk_kwargs, _tokenizer_threads
         _tokenize_map_kwargs = {**map_kwargs, **_map_to_disk_kwargs(dataset)}
+        if getattr(tokenizer, "is_fast", False) and not isinstance(dataset, IterableDataset):
+            from unsloth_zoo.dataset_num_proc import workers_that_pay
+            # Its own threads fill every core. Workers help only with much Python: chat templates and formatting_func.
+            _python_rows = do_messages or do_prompt_completion or do_formatting_func
+            _tokenize_map_kwargs["num_proc"] = workers_that_pay(
+                map_kwargs["num_proc"], dataset, 10_001 if _python_rows else float("inf"),
+            )
 
         if do_messages or do_prompt_completion:
             assistant_only_loss = bool(getattr(args, "assistant_only_loss", False))
@@ -4320,7 +4328,7 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
-                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(
                         _batched_rows(_tokenize_pc, _tokenize_pc_rows) if _batch_map else _tokenize_pc,
                         batched=_batch_map,
@@ -4414,7 +4422,7 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message = ".*couldn't be hashed properly.*")
-                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(
                         _batched_rows(_tokenize_messages, _tokenize_messages_rows) if _batch_map else _tokenize_messages,
                         batched=_batch_map,
@@ -4427,7 +4435,7 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
-                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(_tokenize, batched = True, remove_columns = source_column_names, **_tokenize_map_kwargs)
 
         # transformers' collator rebuilds labels from input_ids, dropping assistant masks: keep TRL's for messages.
