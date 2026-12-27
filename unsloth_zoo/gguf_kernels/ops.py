@@ -4,6 +4,7 @@
 """Public GGUF kernel entry points: Triton kernels on CUDA / ROCm, torch reference elsewhere."""
 
 import contextlib
+import operator
 import os
 import threading
 from typing import List, Optional
@@ -984,8 +985,9 @@ def _traced_linear_ok(x, packed, ggml_type, shape, bias, trans_b):
         M = M * d
     if M == 1:
         return False
-    # Without a kernel to ask, a shape that is symbolic in this trace never has to become a constant.
-    one_launch = 0 if ONE_LAUNCH[0] is None else _one_launch_rows(x.device.index or 0, ggml_type, int(shape[0]), int(shape[1]))
+    # The kernel answers for constant sizes only: index() pins one that is symbolic in this trace, int() does not.
+    one_launch = 0 if ONE_LAUNCH[0] is None else _one_launch_rows(
+        x.device.index or 0, ggml_type, operator.index(shape[0]), operator.index(shape[1]))
     if one_launch and x.dtype != torch.float32:
         return not M <= max(one_launch, _linear_fused_rows(x, ggml_type, shape, compiled = True))
     return not M <= _linear_fused_rows(x, ggml_type, shape, compiled = True)

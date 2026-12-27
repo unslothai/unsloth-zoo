@@ -36,6 +36,20 @@ def _assert_bf16_within_one_ulp(got, want, msg = None):
     assert ((_bf16_order(got) - _bf16_order(want)).abs().le(1) | cancelled).all(), msg
 
 
+def _assert_rounded_once(got, rows, weight, ends, addend = None):
+    """got = rows @ weight[e] (+ addend), summed in float32 and rounded to bf16 once, whatever the order of the sum."""
+    start = 0
+    for w, end in zip(weight, ends.tolist()):
+        x, w = rows[start:end].detach().double(), w.detach().double()
+        exact = x @ w
+        if addend is not None:
+            exact = exact + addend[start:end].detach().double()
+        half_step = 2.0 ** (torch.frexp(exact)[1] - 1).double() * torch.finfo(torch.bfloat16).eps / 2 * (exact != 0)
+        summed = w.shape[0] * 2.0 ** -23 * (x.abs() @ w.abs())
+        assert ((got[start:end].detach().double() - exact).abs() <= half_step + summed).all()
+        start = end
+
+
 class _Situ(nn.Module):
     def forward(self, x):
         d = x.shape[-1] // 2
@@ -112,7 +126,8 @@ def _routing(tokens = 48, top_k = 2, experts = None, seed = 1):
     return x.to(DEVICE), idx.to(DEVICE), weight.to(DEVICE)
 
 
-def _grouped_reference(module, x, idx, weight, gate_up_w, down_w, lora = None):
+def _grouped_reference(module, x, idx, weight, gate_up_w, down_w, lora = None, joined = None):
+    """joined: takes (the LoRA added to the rounded product, rows, offsets, the LoRA), returns what the rest runs on."""
     T, k = idx.shape
     order = torch.argsort(idx.reshape(-1), stable = True)
     rows = x[order // k]
@@ -120,7 +135,10 @@ def _grouped_reference(module, x, idx, weight, gate_up_w, down_w, lora = None):
     gate_up = mu._grouped_mm_with_backward_fix(rows, gate_up_w, offsets)
     if lora is not None:
         first, second, scaling = lora
-        gate_up = gate_up + mu._apply_lora_grouped_mm(rows, first, second, offsets, scaling)
+        delta = mu._apply_lora_grouped_mm(rows, first, second, offsets, scaling)
+        gate_up = gate_up + delta
+        if joined is not None:
+            gate_up = joined(gate_up, rows, offsets, delta)
     out = mu._grouped_mm_with_backward_fix(module._activate(gate_up).to(rows.dtype), down_w, offsets)
     unsorted = torch.empty_like(out)
     unsorted[order] = out

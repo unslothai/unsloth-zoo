@@ -46,6 +46,13 @@ def _conv_step(fn, ple, length, device, dtype, seed = 0):
     return out.detach(), xgrad, wgrad
 
 
+def _causal(ple):
+    """Not ple._short_conv: newer transformers call causal_conv1d_fn there, which never reaches ple.conv1d."""
+    conv = ple.conv1d
+    left = (conv.kernel_size[0] - 1) * conv.dilation[0]
+    return lambda x: conv(torch.nn.functional.pad(x.transpose(1, 2), (left, 0))).transpose(1, 2)
+
+
 def test_ple_conv_is_the_dynamic_subclass_and_keeps_its_state():
     ple = _ple()
     assert type(ple.conv1d) is zoo_qwen4_exp.UnslothDilatedDepthwiseConv1d
@@ -61,14 +68,14 @@ def test_kill_switch_keeps_nn_conv1d(monkeypatch):
 def test_traced_conv_matches_nn_conv1d_in_float64():
     ple = _ple(dtype = torch.float64)
     reference = torch.nn.Conv1d.forward
-    compiled = torch.compile(lambda x: ple._short_conv(x, None), backend = "aot_eager", fullgraph = True)
+    compiled = torch.compile(_causal(ple), backend = "aot_eager", fullgraph = True)
     torch._dynamo.reset()
     try:
         for length in LENGTHS[:3]:
             got = _conv_step(compiled, ple, length, "cpu", torch.float64)
             ple.conv1d.__class__.forward, saved = reference, ple.conv1d.__class__.forward
             try:
-                want = _conv_step(lambda x: ple._short_conv(x, None), ple, length, "cpu", torch.float64)
+                want = _conv_step(_causal(ple), ple, length, "cpu", torch.float64)
             finally:
                 ple.conv1d.__class__.forward = saved
             for a, b in zip(got, want):
@@ -82,17 +89,13 @@ def test_traced_conv_matches_nn_conv1d_in_float64():
 def test_inductor_compiles_the_ple_conv_once_across_lengths():
     from torch._dynamo.utils import counters
     ple = _ple("cuda")
-    conv = ple.conv1d
-    left = (conv.kernel_size[0] - 1) * conv.dilation[0]
-    # Not ple._short_conv: newer transformers call causal_conv1d_fn there, which unsloth replaces in its blocks.
-    step = lambda x: conv(torch.nn.functional.pad(x.transpose(1, 2), (left, 0))).transpose(1, 2)
-    compiled = torch.compile(step)
+    compiled = torch.compile(_causal(ple))
     torch._dynamo.reset()
     counters.clear()
     try:
         for length in LENGTHS:
             got = _conv_step(compiled, ple, length, "cuda", torch.float32)
-            want = _conv_step(step, ple, length, "cuda", torch.float32)
+            want = _conv_step(_causal(ple), ple, length, "cuda", torch.float32)
             for a, b in zip(got, want):
                 torch.testing.assert_close(a, b, rtol = 1e-4, atol = 1e-4)
         assert counters["stats"]["unique_graphs"] == 1, dict(counters["stats"])

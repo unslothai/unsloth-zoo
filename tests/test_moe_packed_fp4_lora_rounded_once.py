@@ -420,7 +420,7 @@ def _exact(x, dense, counts, addend, trans_b):
 @pytest.mark.parametrize("rows", [1, 60, 900, 3000])
 @pytest.mark.parametrize("trans_b", [True, False])
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp4", "mxfp8", "gguf", "fp8_block"])
-def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
+def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype, monkeypatch):
     """Every route within one rounding of float64."""
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("no bfloat16")
@@ -456,13 +456,19 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
     counts = torch.bincount(torch.randint(0, n_exp, (rows,), generator = g), minlength = n_exp)
     x = torch.randn(rows, K if trans_b else N, generator = g).to(dtype).cuda().requires_grad_(True)
     addend = (torch.randn(rows, N if trans_b else K, generator = g) * 1e-3).to(dtype).cuda().requires_grad_(True)
+    float_weights = []
+    if fmt == "gguf" and trans_b:
+        from unsloth_zoo.gguf_kernels import ops
+        few = ops._few_rows(x, 8, (n_exp, N, K))
+        if few is not None:
+            grouped_rows = few.grouped_rows
+            monkeypatch.setattr(few, "grouped_rows", lambda *a: float_weights.append(grouped_rows(*a)) or float_weights[-1])
     y = product(x, counts.to("cuda", torch.int32), addend)
+    if any(float_weights):  # unsloth's kernel for a few rows does not round the weights
+        dense = p.dequantize(torch.float32)
     want = _exact(x.detach(), dense, counts, addend.detach(), trans_b)
     ulp = torch.finfo(dtype).eps
     error = (y.detach().double().cpu() - want).abs()
-    if fmt == "gguf":  # unsloth's kernel for a few rows keeps each weight in float32
-        exact = _exact(x.detach(), p.dequantize(torch.float32), counts, addend.detach(), trans_b)
-        error = torch.minimum(error, (y.detach().double().cpu() - exact).abs())
     assert (error <= 0.55 * ulp * want.abs() * 2 + 2e-5).float().mean() > 0.99
     # On average the addend survives whole.
     base = product(x.detach(), counts.to("cuda", torch.int32), None)

@@ -10,6 +10,7 @@ from unsloth_zoo.temporary_patches import moe_grouped_modulelist as ML
 from unsloth_zoo.temporary_patches import moe_ready_epoch
 
 import test_moe_grouped_modulelist_lora as L  # noqa: E402  (pytest puts tests/ on sys.path)
+from test_mxfp4_stacked_experts import _assert_rounded_once  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not (L.DEV == "cuda" and ML._grouped_mm_supported()),
@@ -81,17 +82,39 @@ def _step(blk, x, gout, ckpt):
     return out.detach(), x.grad.clone(), grads
 
 
-def _assert_bitwise(new, ref, same = torch.equal):
+def _assert_bitwise(new, ref):
     (o, dx, g), (ro, rdx, rg) = new, ref
-    assert same(o, ro), "output"
-    assert same(dx, rdx), "dX"
+    assert torch.equal(o, ro), "output"
+    assert torch.equal(dx, rdx), "dX"
     assert set(g) == set(rg) and "gate.weight" in g
     for k in rg:
-        assert same(g[k], rg[k]), k
+        assert torch.equal(g[k], rg[k]), k
 
 
-def _close(a, b):
-    return bool((a.float() - b.float()).norm() <= 1e-2 * b.float().norm())
+def _one_kernel_for_view_and_copy(monkeypatch):
+    """torch's bf16 product may pick another kernel for a view (RTX 3090). Then both must round the same sum once, and
+    the step goes on with the copy's product, so all that is not torch's kernel stays bit exact."""
+    real = torch._grouped_mm
+
+    def product(x, w, offs = None, **kwargs):
+        out = real(x, w, offs = offs, **kwargs)
+        if w.is_contiguous():
+            return out
+        dy = torch.randn(out.shape, generator = torch.Generator().manual_seed(7)).to(out)
+        pairs = []
+        with torch.enable_grad():
+            for weight in (w, w.contiguous()):
+                rows = x.detach().clone().requires_grad_(True)
+                y = real(rows, weight.detach(), offs = offs, **kwargs)
+                pairs.append((y.detach(), torch.autograd.grad(y, rows, dy)[0]))
+        if all(torch.equal(a, b) for a, b in zip(*pairs)):
+            return out
+        for y, dx in pairs:
+            _assert_rounded_once(y, x, w, offs)
+            _assert_rounded_once(dx, dy, w.transpose(1, 2), offs)
+        return real(x, w.contiguous(), offs = offs, **kwargs)
+
+    monkeypatch.setattr(torch, "_grouped_mm", product)
 
 
 def _inputs(dt, routing, seed = 1):
@@ -133,6 +156,8 @@ def test_view_layout_bitwise_equals_copy_layout(lora, backend, dt, base, policy,
     views = []
     real_ok = ML._view_weight_ok
     monkeypatch.setattr(ML, "_view_weight_ok", lambda w: views.append(real_ok(w)) or views[-1])
+    if backend == "torch" and dt == torch.bfloat16:
+        _one_kernel_for_view_and_copy(monkeypatch)
     new = _step(blk, x, gout, ckpt = False)
     monkeypatch.setattr(ML, "_view_weight_ok", real_ok)
     if backend == "torch":
@@ -144,8 +169,7 @@ def test_view_layout_bitwise_equals_copy_layout(lora, backend, dt, base, policy,
     blk.__dict__.pop("_cached_down", None)
     with _copy_layout(monkeypatch):
         ref = _step(blk, x, gout, ckpt = False)
-    # torch's own bf16 product may pick another kernel for the view (RTX 3090).
-    _assert_bitwise(new, ref, _close if backend == "torch" and dt == torch.bfloat16 else torch.equal)
+    _assert_bitwise(new, ref)
 
 
 @pytest.mark.parametrize("policy", ["recompute", "pinned"])

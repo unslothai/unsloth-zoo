@@ -9,7 +9,7 @@ import unsloth_zoo.mxfp4_stacked_experts as mse
 from unsloth_zoo.temporary_patches import moe_triton_kernels as K
 from unsloth_zoo.temporary_patches import moe_utils as mu
 
-from test_mxfp4_stacked_experts import E, H, I, _dense, _experts, _grouped_reference, _routing
+from test_mxfp4_stacked_experts import E, H, I, _assert_rounded_once, _dense, _experts, _grouped_reference, _routing
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and K.moe_triton_kernels_available(torch.device("cuda"))),
@@ -38,6 +38,16 @@ def _lora(r = 8, seed = 5):
     return first, second
 
 
+class _Instead(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, value, other):
+        return other.clone()
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad, None
+
+
 @pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("lora", [False, True])
 def test_fused_combine_matches_eager_and_trains_the_router(monkeypatch, weight_dtype, lora):
@@ -51,6 +61,8 @@ def test_fused_combine_matches_eager_and_trains_the_router(monkeypatch, weight_d
     adapters = _lora() if lora else None
     if lora:
         setattr(module, mu.moe_lora_stash_name("gate_up_proj"), (*adapters, 2.0, E))
+    products, product = {}, module._product
+    monkeypatch.setattr(module, "_product", lambda name, *a: products.setdefault(name, product(name, *a)), raising = False)
     got = module(x1, idx, w1)
     assert calls == [True], calls
     dy = torch.randn(got.shape, generator = torch.Generator().manual_seed(3)).to("cuda", got.dtype)
@@ -58,22 +70,26 @@ def test_fused_combine_matches_eager_and_trains_the_router(monkeypatch, weight_d
 
     x2, w2 = leaves()
     ref_adapters = tuple(a.detach().clone().requires_grad_(True) for a in adapters) if lora else None
+
+    def joined(after, rows, offsets, delta):
+        taken = products["gate_up_proj"].detach()
+        if torch.equal(taken, after):
+            return after
+        # Some cards add the LoRA inside the kernel, before the product is rounded. Everything else stays bit exact.
+        _assert_rounded_once(taken, rows, _dense(module)[0], offsets, delta)
+        return _Instead.apply(after, taken)
+
     want = _grouped_reference(
-        module, x2, idx, w2, *_dense(module), lora = (*ref_adapters, 2.0) if lora else None,
+        module, x2, idx, w2, *_dense(module), lora = (*ref_adapters, 2.0) if lora else None, joined = joined,
     )
     want_grads = torch.autograd.grad(want, [x2, w2, *(ref_adapters or ())], dy)
 
-    # Some cards add the LoRA before they round, the reference afterwards.
-    same = torch.equal if not lora else lambda a, b: bool((a.float() - b.float()).norm() <= 1e-2 * b.float().norm())
-    assert same(got, want)
-    assert same(got_grads[0], want_grads[0])
+    assert torch.equal(got, want)
+    assert torch.equal(got_grads[0], want_grads[0])
     for a, b in zip(got_grads[2:], want_grads[2:]):
-        assert same(a, b)
+        assert torch.equal(a, b)
     assert got_grads[1].dtype == weight_dtype and got_grads[1].abs().sum() > 0
-    if lora:
-        assert same(got_grads[1], want_grads[1])
-    else:
-        torch.testing.assert_close(got_grads[1].float(), want_grads[1].float(), rtol = 2e-5, atol = 2e-5)
+    torch.testing.assert_close(got_grads[1].float(), want_grads[1].float(), rtol = 2e-5, atol = 2e-5)
 
 
 def test_no_fp32_token_by_expert_product_is_saved_for_backward():

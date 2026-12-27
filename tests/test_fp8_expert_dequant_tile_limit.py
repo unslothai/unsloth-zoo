@@ -21,7 +21,7 @@ def _needs_the_triton_kernel():
         pytest.skip(f"unsloth.kernels.fp8 is not importable ({type(e).__name__}: {e})")
     unsupported = getattr(importlib.import_module("unsloth.kernels.fp8"), "_fp8_kernel_unsupported", None)
     if unsupported is not None and unsupported(_weight(1, 1, 1, "cuda")):
-        pytest.skip("Triton cannot compile FP8 for this card (CUDA before sm89)")
+        pytest.skip(reason = "Triton cannot compile FP8 for this card (CUDA before sm89)")
 
 
 def _weight(E, M, N, device):
