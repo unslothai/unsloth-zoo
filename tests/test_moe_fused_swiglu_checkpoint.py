@@ -1,19 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""The fused SwiGLU first-use self-check inside a non-reentrant gradient checkpoint (CPU + GPU)."""
 
 import contextlib
 
@@ -42,7 +28,7 @@ def _cpu_probe(monkeypatch):
 
 @pytest.mark.parametrize("use_reentrant", [False, True])
 def test_self_check_inside_checkpoint_cpu(monkeypatch, use_reentrant):
-    # The probe's kernels replaced by the eager expression: only its autograd interplay is under test.
+    # Kernels are replaced by eager code: only the probe's autograd interplay is tested.
     monkeypatch.setattr(sw, "_launch_fwd", sw.moe_swiglu_reference)
     monkeypatch.setattr(sw, "_launch_bwd", _autograd_bwd)
     _cpu_probe(monkeypatch)
@@ -80,7 +66,7 @@ def test_self_check_hooks_disabled_is_not_cached(monkeypatch):
 
 
 def test_bf16_gate_is_per_operand_device(monkeypatch):
-    # A visible sm75 card must not disable bf16 fusion on an sm90 operand device, and vice versa.
+    # An sm75 card must not disable bf16 fusion on an sm90 operand device, or vice versa.
     import types
 
     caps = {0: (7, 5), 1: (9, 0)}
@@ -91,7 +77,7 @@ def test_bf16_gate_is_per_operand_device(monkeypatch):
     on = lambda d: types.SimpleNamespace(device = torch.device(d))
     assert sw._bf16_capable(on("cuda:1")) is True
     assert sw._bf16_capable(on("cuda:0")) is False
-    assert sw._bf16_capable(on("cuda")) is True  # bare "cuda" = the current device
+    assert sw._bf16_capable(on("cuda")) is True
 
 
 def _gpu_dtypes():
@@ -152,7 +138,7 @@ def test_fused_moe_activation_non_reentrant_checkpoint(dtype, expert_cls, interl
 
     for step in range(2):
         y_f, gx_f, gw_f, calls = run(True)
-        # forward + recompute, then backward: the fused path stays engaged on every call.
+        # Calls are forward + recompute, then backward.
         assert calls == [2, 1], (step, calls)
         y_e, gx_e, gw_e, _ = run(False)
         assert torch.equal(y_f, y_e) and torch.equal(gx_f, gx_e) and torch.equal(gw_f, gw_e)
@@ -161,8 +147,7 @@ def test_fused_moe_activation_non_reentrant_checkpoint(dtype, expert_cls, interl
 
 
 def test_self_check_failing_before_backward_frees_its_graph(monkeypatch):
-    # The gpt-oss reference saves a sigmoid output: under an identity pack hook it holds its own node,
-    # so a probe whose grad raises keeps the eager graph (and its input clone) alive.
+    # The gpt-oss reference saves its output; under an identity pack hook a raising grad leaks the graph.
     import gc
 
     from torch.multiprocessing.reductions import StorageWeakRef

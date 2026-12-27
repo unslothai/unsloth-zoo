@@ -2,8 +2,6 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""The native Pixtral tower must keep packed images independent on the FA2 path."""
-
 import pytest
 import torch
 import torch.nn.functional as F
@@ -17,7 +15,7 @@ def test_pixtral_flash_attention_keeps_images_isolated(monkeypatch):
     from transformers.integrations import flash_attention
     from unsloth_zoo.temporary_patches import pixtral as patch
 
-    # Real patch and HF dispatch; only the FA kernel call is replaced by a CPU reference.
+    # Only the FA kernel call is faked, on CPU.
     monkeypatch.setattr(patch, "patch_function", lambda cls, name, fn, **kw: monkeypatch.setattr(cls, name, fn))
     patch.patch_PixtralAttention()
 
@@ -25,7 +23,6 @@ def test_pixtral_flash_attention_keeps_images_isolated(monkeypatch):
                         position_ids = None, cu_seq_lens_q = None, **kwargs):
         assert attention_mask is None and not is_causal
         if cu_seq_lens_q is not None:
-            # Transformers 5.20+ passes the image boundaries directly.
             starts = torch.zeros(1, q.shape[1], dtype = torch.long)
             starts[0, cu_seq_lens_q[:-1].long()] = 1
             image_ids = starts.cumsum(-1)
@@ -49,7 +46,7 @@ def test_pixtral_flash_attention_keeps_images_isolated(monkeypatch):
     pixels = torch.randn(2, 3, 8, 8, requires_grad = True)
     sizes = [(8, 8), (4, 8)]
     expected = model(pixels, image_sizes = sizes).last_hidden_state
-    # Select FA2 after construction so CPU CI needs no installed CUDA kernel.
+    # FA2 is set after construction: CPU CI has no CUDA kernel.
     config._attn_implementation = "flash_attention_2"
     actual = model(pixels, image_sizes = sizes).last_hidden_state
     torch.testing.assert_close(actual, expected)

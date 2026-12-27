@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""sparse_attn must match deepseek-ai's reference sparse_attn (K = V = kv, sink only in the denominator,
--1 = unused slot, empty row -> 0) forward and backward on every backend."""
 
 import math
 import os
@@ -27,7 +11,6 @@ from unsloth_zoo import sparse_attention as sa
 
 
 def _naive(q, kv, sink, idxs, scale):
-    """Row-by-row fp64 transcription of the reference TileLang kernel's math."""
     b, s, h, d = q.shape
     out = torch.zeros(b, s, h, d, dtype = torch.float64)
     for bi in range(b):
@@ -180,7 +163,7 @@ def test_cuda_backend_matches_fp64(monkeypatch, backend, dtype, shape):
     for name, x, r, lo in zip(("out", "dq", "dkv", "dsink"), got, ref, low):
         err = (x.double() - r).abs().max().item()
         base = (lo.double() - r).abs().max().item()
-        # Same-dtype torch reference error, with 4 ulp headroom of the output dtype for the fused order.
+        # Allow twice the same-dtype torch error plus 4 ulp of the output dtype for the fused order.
         bound = 2 * base + 4 * torch.finfo(dtype).eps * max(1.0, r.abs().max().item())
         assert err <= bound, f"{backend} {name}: err {err:.3e} > bound {bound:.3e} (torch-same-dtype {base:.3e})"
     assert got[0][0, 0].abs().max() == 0 and got[0][b - 1, s - 1].abs().max() == 0
@@ -196,8 +179,6 @@ def _window_cases():
 @pytest.mark.parametrize("s", [40, 300])
 @pytest.mark.parametrize("k", [32, 0])
 def test_cuda_window_form_matches_concatenated(monkeypatch, backend, dtype, s, k):
-    # Forward and backward of the window form (DeepSeek window-only and compressed layers, head_dim 512, 16 heads)
-    # on the backend this device dispatches to: gather on sm100+, the Triton kernel elsewhere (T4 / L4 / A100).
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", backend)
     g = torch.Generator().manual_seed(2)
     from unsloth_zoo import sparse_mqa_kernel as mk
@@ -223,7 +204,7 @@ def test_cuda_window_form_matches_concatenated(monkeypatch, backend, dtype, s, k
     before = dict(sa.SPARSE_ATTN_STATS)
     got = run(lambda q, win, comp, sink: sa.sparse_attn_window(q, win, comp, cidx, sink, d ** -0.5, w), q, win, comp, sink)
     assert sa.SPARSE_ATTN_STATS[backend] == before[backend] + 1 and sa.SPARSE_ATTN_STATS["fallback"] == before["fallback"]
-    if banded:   # the banded window kernel ran (forward and backward), not the index path over a concatenation
+    if banded:
         assert mk.SPARSE_MQA_STATS["window_fwd"] == window_calls["window_fwd"] + 1
         assert mk.SPARSE_MQA_STATS["window_bwd"] == window_calls["window_bwd"] + 1
     def ref_fn(q, win, comp, sink):
@@ -240,7 +221,7 @@ def test_cuda_window_form_matches_concatenated(monkeypatch, backend, dtype, s, k
 @pytest.mark.parametrize("dtype", _cuda_dtypes())
 @pytest.mark.parametrize("d", [512, 256])
 def test_cuda_triton_kernel_on_a_64kb_shared_memory_tier(monkeypatch, dtype, d):
-    # The configs a T4 (64 KB per block) gets, run here: head_dim 512 backward splits D in two programs.
+    # Forces a T4's 64 KB per block, where head_dim 512 backward splits D in two programs.
     from unsloth_zoo import sparse_mqa_kernel as mk
     monkeypatch.setattr(mk, "_shared_memory", lambda device: 64 * 1024)
     monkeypatch.setattr(mk, "_CHOSEN", {})
@@ -251,7 +232,7 @@ def test_cuda_triton_kernel_on_a_64kb_shared_memory_tier(monkeypatch, dtype, d):
     got = _grads(lambda q, kv, sink: sa.sparse_attn(q, kv, sink, idxs, d ** -0.5), q, kv, sink, go)
     chosen = {key[3]: mk._configs(None, d, key[3])[i] for key, i in mk._CHOSEN.items() if key[0] != "window"}
     if d == 512:
-        assert chosen[True][3] == d // 2, chosen   # backward split
+        assert chosen[True][3] == d // 2, chosen
     ref = _grads(lambda q, kv, sink: sa.sparse_attn_reference(q, kv, sink, idxs, d ** -0.5),
                  q.double(), kv.double(), sink.double(), go.double())
     low = _grads(lambda q, kv, sink: sa.sparse_attn_reference(q, kv, sink, idxs, d ** -0.5), q, kv, sink, go)
@@ -263,8 +244,7 @@ def test_cuda_triton_kernel_on_a_64kb_shared_memory_tier(monkeypatch, dtype, d):
 
 @pytest.mark.skipif(not _CUDA, reason = "CUDA backends")
 def test_cuda_refused_kernel_config_steps_down(monkeypatch):
-    # A part whose limit is below what the first config needs: the refusal moves to the next (split) config, the
-    # result is unchanged, and the choice is remembered (one refusal, not one per call).
+    # A refused config must step down to the split one once, and that choice must be remembered.
     import triton
     from unsloth_zoo import sparse_mqa_kernel as mk
     monkeypatch.setattr(mk, "_CHOSEN", {})
@@ -295,7 +275,7 @@ def test_cuda_refused_kernel_config_steps_down(monkeypatch):
 def test_gather_eligibility_is_the_shared_schedule_only():
     def q(d, h, dt = torch.bfloat16):
         return torch.empty(1, 1, h, d, dtype = dt, device = "meta")
-    # meta tensors are not CUDA: never eligible; the shape rules are checked through a CUDA stand-in below.
+    # Meta tensors are not CUDA, so they are never eligible.
     assert not sa._gather_eligible(q(512, 16))
     if _gather_runs():
         def cuda(d, h, dt = torch.bfloat16):
@@ -323,7 +303,7 @@ def test_cuda_gather_compiles_without_graph_breaks(monkeypatch):
 
 
 def test_chunked_reference_recomputes_in_backward_with_identical_grads(monkeypatch):
-    # The torch path must not keep every gathered [chunk, k, d] slab for backward: chunks are recomputed.
+    # The torch path must recompute chunks in backward, not keep every gathered slab.
     q, kv, sink, idxs = _inputs(1, 33, 2, 8, 20, 6, torch.float64, "cpu", empty_rows = [(0, 5)])
     sink = sink.double()
     go = torch.randn(1, 33, 2, 8, dtype = torch.float64)
@@ -374,7 +354,6 @@ def test_cuda_all_pad_rows_are_zero_and_finite(monkeypatch, backend, with_sink):
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", backend)
     q, kv, idxs = _all_pad_inputs("cuda", dtype)
     if backend == "flex" and not sa._flex_eligible(q, kv.shape[1]):
-        # Dispatch never picks flex here (sm75 shared memory).
         pytest.skip("flex is not eligible on this device")
     sink = (torch.randn(16) if with_sink else torch.full((16,), float("-inf"))).cuda()
     q, kv = q.requires_grad_(), kv.requires_grad_()
@@ -401,16 +380,38 @@ def test_cuda_triton_kernel_compiles_without_graph_breaks(monkeypatch):
     fn(q, kv, sink).backward()
     assert counters["stats"]["unique_graphs"] >= 1
     assert sum(counters["graph_break"].values()) == 0, dict(counters["graph_break"])
-    # The kernels ran inside the compiled graph (opaque custom ops, not an eager fallback).
     assert SPARSE_MQA_STATS["fwd"] > before["fwd"] and SPARSE_MQA_STATS["bwd"] > before["bwd"]
     compiled = [t.grad.clone() for t in (q, kv, sink)]
     for t in (q, kv, sink):
         t.grad = None
     sa.sparse_attn(q, kv, sink, idxs, 0.05).float().square().sum().backward()
-    # Inductor fuses the loss backward and the dO . O delta around the opaque ops in another order than eager
-    # (1 ulp on a few elements); dkv also uses fp32 atomics. Compare to bf16 rounding.
+    # Inductor reorders ops around the opaque kernels and dkv uses fp32 atomics: compare to bf16 rounding.
     for got, want in zip((q.grad, kv.grad, sink.grad), compiled):
         torch.testing.assert_close(got.float(), want.float(), rtol = 2e-2, atol = 1e-4)
+
+
+@pytest.mark.skipif(not _CUDA, reason = "CUDA backends")
+@pytest.mark.parametrize("dtype", _cuda_dtypes())
+@pytest.mark.parametrize("b,s,h,n,k", [(1, 300, 64, 600, 512), (2, 90, 40, 90, 33)])
+def test_cuda_two_kernel_backward_is_as_exact_as_one_kernel(monkeypatch, dtype, b, s, h, n, k):
+    import unsloth_zoo.sparse_mqa_kernel as mk
+    if mk._split_bwd_config(torch.device("cuda", 0), h, 512) is None:
+        pytest.skip("64 KB of shared memory: one kernel stays")
+    d, scale = 512, 512 ** -0.5
+    q, kv, sink, idxs = _inputs(b, s, h, d, n, k, dtype, "cuda", empty_rows = [(0, 1)])
+    go = torch.randn(b, s, h, d, device = "cuda", dtype = dtype)
+    ran, split_bwd = [], mk._launch_split_bwd
+    monkeypatch.setattr(mk, "_launch_split_bwd", lambda *a: ran.append(split_bwd(*a)) or ran[-1])
+    kernel = lambda q, kv, sink: sa.sparse_attn(q, kv, sink, idxs, scale, backend = "triton")
+    two = _grads(kernel, q, kv, sink, go)
+    monkeypatch.setattr(mk, "_split_bwd_config", lambda *a: None)
+    one = _grads(kernel, q, kv, sink, go)
+    assert ran == [True, False]
+    ref = _grads(lambda q, kv, sink: sa.sparse_attn_reference(q, kv, sink, idxs, scale),
+                 q.double(), kv.double(), sink.double(), go.double())
+    for label, x, y, r in zip(("out", "dq", "dkv", "dsink"), two, one, ref):
+        err, base = (x.double() - r).norm().item(), (y.double() - r).norm().item()
+        assert err <= 1.05 * base + 1e-6 * r.norm().item(), (label, err, base)
 
 
 _INTERP = """
@@ -440,8 +441,29 @@ for (b, s, h, d, n, k, sink_on) in ((1, 7, 3, 16, 9, 5, True), (2, 5, 17, 32, 11
     want = [ref] + list(torch.autograd.grad(ref, ref_leaves, go.double()))
     worst = max(worst, max(float((x.double() - y).abs().max()) for x, y in zip(got, want)))
     assert out[0, 1].abs().max() == 0
-# The D-split backward (64 KB parts at head_dim 512), forced at a small head_dim.
 import unsloth_zoo.sparse_mqa_kernel as mk
+# The two-kernel backward (head_dim 512, more than one head block), forced at a small head_dim: heads and slots not a
+# multiple of the tiles, a row without a slot, one index row shared by two batches.
+calls, split_bwd = [], mk._launch_split_bwd
+mk._launch_split_bwd = lambda *a: calls.append(split_bwd(*a)) or calls[-1]
+for config, (b, g, s, h, d, n, k) in (((16, 4), (1, 1, 6, 40, 16, 30, 21)), ((32, 4), (2, 2, 5, 17, 32, 50, 40))):
+    mk._split_bwd_config = lambda device, h, d, config = config: config
+    q = torch.randn(b * g, s, h, d, requires_grad = True)
+    kv = torch.randn(b * g, n, d, requires_grad = True)
+    idx = torch.stack([torch.stack([torch.randperm(n)[:k] for _ in range(s)]) for _ in range(b)])
+    idx = torch.where(torch.rand(idx.shape) < 0.25, -1, idx).int()
+    idx[0, 1] = -1
+    go = torch.randn(b * g, s, h, d)
+    out = sparse_mqa_attention(q, kv, None, idx, d ** -0.5)
+    got = [out] + list(torch.autograd.grad(out, [q, kv], go))
+    ref_leaves = [t.detach().double().requires_grad_() for t in (q, kv)]
+    ref = sa.sparse_attn_reference(*ref_leaves, torch.full((h,), float("-inf"), dtype = torch.float64),
+                                   idx.repeat_interleave(g, 0), d ** -0.5)
+    want = [ref] + list(torch.autograd.grad(ref, ref_leaves, go.double()))
+    worst = max(worst, max(float((x.double() - y).abs().max()) for x, y in zip(got, want)))
+assert calls == [True, True], calls
+mk._split_bwd_config = lambda device, h, d: None
+# The D-split backward (64 KB parts at head_dim 512), forced at a small head_dim.
 mk._configs = lambda device, d, backward: ((16, 4, 1, d // 4),) if backward else ((16, 4, 1, d),)
 mk._CHOSEN.clear()
 b, s, h, d, n, k = 1, 6, 5, 64, 13, 18
@@ -487,8 +509,7 @@ def test_triton_kernel_math_in_the_interpreter(_interpreter_run):
 
 @pytest.mark.skipif(not _CUDA, reason = "CUDA backends")
 def test_flex_gate_follows_shared_memory():
-    # head_dim 512 flex needs ~160 KB per block: on smaller parts (T4, L4, sm86 / 89, sm120) it must never be picked;
-    # sm75 never gets flex at any head_dim (it failed to compile there).
+    # head_dim 512 flex needs ~160 KB per block, and sm75 never gets flex since it fails to compile there.
     q = torch.empty(1, 4, 16, 512, device = "cuda", dtype = _cuda_dtypes()[-1])
     sm80 = torch.cuda.get_device_capability()[0] >= 8 and sa._HAS_FLEX   # torch < 2.5: no flex_attention
     big_enough = sm80 and sa._shared_memory(q.device) >= sa._FLEX_D512_MIN_SHARED_MEMORY
@@ -498,8 +519,6 @@ def test_flex_gate_follows_shared_memory():
 
 
 def test_refused_launch_latches_and_falls_through(monkeypatch):
-    # A backend whose launch is refused (Triton OutOfResources: shared memory over the device limit) is latched off
-    # for that shape class and the next backend runs; later calls skip it; the result is the next backend's.
     from triton.runtime.errors import OutOfResources
     q, kv, sink, idxs = _inputs(1, 6, 2, 8, 9, 4, torch.float32, "cpu")
     monkeypatch.setattr(sa, "_order", lambda q, k, backend = None, kv_len = None: tuple(
@@ -521,11 +540,10 @@ def test_refused_launch_latches_and_falls_through(monkeypatch):
     assert calls == ["triton", "torch"]
     assert sa.SPARSE_ATTN_STATS["fallback"] == before["fallback"] + 1 and len(sa._FAILED) == 1
     sa.sparse_attn(q, kv, sink, idxs, 0.3)
-    assert calls == ["triton", "torch", "torch"]  # latched: the refused backend is not retried
+    assert calls == ["triton", "torch", "torch"]
 
 
 def test_out_of_memory_is_not_latched(monkeypatch):
-    # A CUDA OOM is not a property of the shape class: it propagates instead of silently switching backends.
     q, kv, sink, idxs = _inputs(1, 6, 2, 8, 9, 4, torch.float32, "cpu")
     monkeypatch.setattr(sa, "_order", lambda q, k, backend = None, kv_len = None: ("triton", "torch"))
     monkeypatch.setattr(sa, "_run", lambda backend, *a: (_ for _ in ()).throw(torch.OutOfMemoryError("oom")))
@@ -535,7 +553,7 @@ def test_out_of_memory_is_not_latched(monkeypatch):
     assert not sa._FAILED
 
 
-# (name, capability, shared memory per block, dtype): the parts below sm100 plus sm120, as their dispatch sees them.
+# (name, capability, shared memory per block, dtype)
 _TIERS = [("T4", (7, 5), 64 * 1024, torch.float16), ("A100", (8, 0), 163 * 1024, torch.bfloat16),
           ("L4", (8, 9), 99 * 1024, torch.bfloat16), ("G4", (12, 0), 99 * 1024, torch.bfloat16)]
 
@@ -543,11 +561,7 @@ _TIERS = [("T4", (7, 5), 64 * 1024, torch.float16), ("A100", (8, 0), 163 * 1024,
 @pytest.mark.skipif(not _CUDA, reason = "CUDA backends")
 @pytest.mark.parametrize("tier", _TIERS, ids = [t[0] for t in _TIERS])
 def test_deepseek_head_dim_512_dispatch_below_sm100(monkeypatch, tier):
-    # DeepSeek-V4.1 attention (head_dim 512, 16 heads, window 128 + compressed top-k) with no backend forced, on
-    # each tier's capability and shared memory: sm80+ tiers must pick the Triton kernel (not gather, not torch) for
-    # the plain and the window form; T4 (sm75, where Triton has no tensor-core dot) must pick torch, and the forced
-    # Triton kernel still runs there. All match the fp64 reference. Configs run on this device's codegen (independent
-    # of the real part); their per-target shared memory is checked by smem_targets.py.
+    # sm80+ tiers must pick Triton; sm75 must pick torch, as Triton has no tensor-core dot there.
     from unsloth_zoo import sparse_mqa_kernel as mk
     name, cap, smem, dtype = tier
     real_smem = mk._shared_memory(torch.device("cuda"))
@@ -570,7 +584,7 @@ def test_deepseek_head_dim_512_dispatch_below_sm100(monkeypatch, tier):
     out_w = sa.sparse_attn_window(q, win, kv, idxs, sink, d ** -0.5, 128)
     delta = {key: sa.SPARSE_ATTN_STATS[key] - before[key] for key in before}
     assert delta == {**{key: 0 for key in before}, want: 2}, delta
-    if want == "torch":   # opt-in still reaches the kernel
+    if want == "torch":
         forced = _grads(lambda q, kv, sink: sa.sparse_attn(q, kv, sink, idxs, d ** -0.5, backend = "triton"), q, kv, sink, go)
         assert sa.SPARSE_ATTN_STATS["triton"] == before["triton"] + 1
         for x, y in zip(forced, got):
@@ -649,9 +663,7 @@ def test_window_kernel_and_shared_index_rows_in_the_interpreter(_interpreter_run
                                            ((8, 0), 64 * 1024, "triton"), ((7, 5), 64 * 1024, "torch")],
                          ids = ["sm100", "sm89", "sm80_64KB", "sm75"])
 def test_qsa_gqa_dispatch_prefers_flex_where_it_compiles(monkeypatch, cap, smem, want):
-    # QSA (8 q / 2 kv heads x 256): flex where head_dim 256 flex compiles (sm80+, > 64 KB), else the [K | V] fold
-    # through the Triton kernel with one shared index row per KV head (no repeat), and torch on sm75 (where the
-    # Qwen patch keeps transformers' path: sparse_gqa_fast_path is False); all match the fp64 reference.
+    # QSA picks flex where head_dim 256 flex compiles, else the Triton [K | V] fold, and torch on sm75.
     from unsloth_zoo import sparse_mqa_kernel as mk
     real_cap = torch.cuda.get_device_capability()
     if want == "flex" and real_cap[0] < 8:
@@ -708,8 +720,7 @@ def test_qsa_gqa_dispatch_prefers_flex_where_it_compiles(monkeypatch, cap, smem,
 @pytest.mark.parametrize("backend", [None, "hd512", "triton", "torch"] + (["gather"] if _gather_runs() else []))
 @pytest.mark.parametrize("with_sink", [True, False])
 def test_cuda_window_only_layer_with_no_compressed_rows(monkeypatch, backend, with_sink):
-    # DeepSeek window-only layers (compress_ratio 0) call sparse_attn_window with an empty compressed set:
-    # compress_kv [b, 0, d], compress_idxs [b, s, 0]. Every backend accepts it and matches the reference.
+    # DeepSeek window-only layers (compress_ratio 0) pass an empty compressed set.
     monkeypatch.delenv("UNSLOTH_SPARSE_ATTN_BACKEND", raising = False)
     dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
     g = torch.Generator().manual_seed(9)
@@ -750,7 +761,7 @@ def _opcheck_cases():
     def rnd(*shape):
         return (torch.randn(*shape, generator = g) * 0.5).cuda().to(dtype)
     b, s, h, d, n, k = 1, 40, 4, 64, 30, 12
-    # q as a transposed view ([b, h, s, d] storage): outputs must still match the fake kernels' contiguous layout.
+    # q is a transposed view; outputs must still match the fake kernels' contiguous layout.
     q = rnd(b, h, s, d).transpose(1, 2)
     kv, wkv, ckv = rnd(b, n, d), rnd(b, s, d), rnd(b, n, d)
     idx = _unique_idxs(b, s, k, n, 0.2, g).cuda()
@@ -775,7 +786,6 @@ def _opcheck_cases():
 @pytest.mark.skipif(not _CUDA, reason = "CUDA backends")
 @pytest.mark.parametrize("name,op,args", _opcheck_cases(), ids = [c[0] for c in _opcheck_cases()])
 def test_custom_op_opcheck(name, op, args):
-    # Schema, fake-tensor (shapes, dtypes and strides of the real outputs), autograd registration, AOT dispatch.
     args = tuple(a.detach().requires_grad_() if isinstance(a, torch.Tensor) and a.is_floating_point() and name.endswith("fwd") else a
                  for a in args)
     torch.library.opcheck(op, args)
@@ -784,8 +794,6 @@ def test_custom_op_opcheck(name, op, args):
 @pytest.mark.skipif(not _CUDA, reason = "CUDA backends")
 @pytest.mark.parametrize("with_sink", [True, False])
 def test_window_only_hd512_compiles_fullgraph(with_sink):
-    # DeepSeek window-only layer (head_dim 512, no compressed set) under torch.compile(fullgraph = True): the hd512
-    # path engages and the compiled forward + backward match eager.
     from unsloth_zoo import sparse_mqa_kernel as mk
     dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
     g = torch.Generator().manual_seed(12)
@@ -811,7 +819,7 @@ def test_window_only_hd512_compiles_fullgraph(with_sink):
 
 
 def _bool_membership(topk_idxs, kv_len, block = 128):
-    """The [b, s, n] bool table the flex path used to keep for backward: the allowed-key oracle."""
+    """The [b, s, n] bool table of allowed keys, used as the oracle."""
     b, s, k = topk_idxs.shape
     nq, nk = -(-s // block), -(-kv_len // block)
     valid = (topk_idxs >= 0) & (topk_idxs < kv_len)
@@ -825,13 +833,12 @@ def _bool_membership(topk_idxs, kv_len, block = 128):
 
 @pytest.mark.parametrize("s,n,k", [(300, 300, 40), (130, 517, 200), (256, 256, 256), (77, 1, 1)])
 def test_bit_packed_membership_mask_allows_exactly_the_listed_keys(s, n, k):
-    # One bit per key: 8 MB per layer at 8k instead of 64 MB.
     g = torch.Generator().manual_seed(s + n)
     b = 2
     idxs = _unique_idxs(b, s, min(k, n), n, 0.2, g, empty_rows = [(0, 3), (1, s - 1)])
-    if k >= n:   # rows that list every key: fully visible tiles
+    if k >= n:
         idxs[1, : min(s, 128)] = torch.arange(n, dtype = torch.int32)
-    idxs[0, 5, 0] = n + 7   # out of range: ignored, as before
+    idxs[0, 5, 0] = n + 7
     table, any_ref, all_ref = _bool_membership(idxs, n)
     mask = sa._membership_block_mask(idxs, n)
     kept = [t for t in mask.mask_mod.__closure__ or () if isinstance(t.cell_contents, torch.Tensor)]
@@ -841,7 +848,6 @@ def test_bit_packed_membership_mask_allows_exactly_the_listed_keys(s, n, k):
         torch.arange(b), torch.arange(table.shape[1]), torch.arange(table.shape[2]), indexing = "ij"))
     got = mask.mask_mod(bi, torch.zeros_like(bi), qi, ki).view(table.shape)
     assert torch.equal(got, table)
-    # Tiles: visible = partial + full, as the bool table's any(); full as its all().
     assert torch.equal(mask.to_dense()[:, 0].bool(), any_ref)
     full = torch.zeros_like(all_ref)
     for bb in range(b):
@@ -852,12 +858,11 @@ def test_bit_packed_membership_mask_allows_exactly_the_listed_keys(s, n, k):
 
 
 def test_flex_budget_admits_32k_tokens():
-    # At 1 bit per entry the same 256 MB budget holds QSA at 32k tokens (b = 1); 64k still falls back.
+    # At 1 bit per entry, the 256 MB budget holds QSA at 32k tokens (b = 1) but not 64k.
     assert 32768 * 32768 <= sa._FLEX_MAX_TABLE < 65536 * 65536
 
 
 def _compiled_graphs(fn, *args):
-    """Dynamo FX graphs of fn(*args) (backward through aot_eager)."""
     from torch._dynamo.backends.common import aot_autograd
     graphs = []
 
@@ -872,8 +877,7 @@ def _compiled_graphs(fn, *args):
 
 @pytest.mark.parametrize("with_sink", [True, False])
 def test_compiled_chunked_reference_is_one_op_and_matches_fp64(monkeypatch, with_sink):
-    # Torch path (T4 / sm75, CPU) is one opaque op under torch.compile: unrolling the chunk loop
-    # into the graph took minutes per layer to compile; backward recomputes per chunk.
+    # The torch path stays one opaque op under compile: unrolled chunk loops took minutes to compile.
     q, kv, sink, idxs = _inputs(1, 24, 2, 8, 20, 6, torch.float64, "cpu", empty_rows = [(0, 5)])
     sink = sink.double() if with_sink else None
     go = torch.randn(1, 24, 2, 8, dtype = torch.float64)
@@ -902,7 +906,7 @@ def test_compiled_chunked_reference_is_one_op_and_matches_fp64(monkeypatch, with
         targets = [str(n.target) for n in graphs[0].graph.nodes if n.op == "call_function"]
         assert not any("checkpoint" in t for t in targets), targets
         assert sum("sparse_attn_chunked_fwd" in t for t in targets) == 1, targets
-        assert not any("einsum" in t for t in targets), targets  # no chunk is traced into the graph
+        assert not any("einsum" in t for t in targets), targets
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])

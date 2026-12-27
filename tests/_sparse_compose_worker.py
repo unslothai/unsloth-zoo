@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Skip and flex patches compose per install order (one process each); families checked alone."""
 
 import os
 import sys
@@ -46,7 +31,6 @@ for fn in steps + steps:
 cuda = torch.cuda.is_available() and torch.version.hip is None and torch.cuda.get_device_capability() >= (8, 0)
 device = "cuda" if cuda else "cpu"
 if not cuda:
-    # CPU: eager masks and two threads (bitwise checks compare within one setting).
     import torch._dynamo
     torch._dynamo.config.disable = True
     torch.set_num_threads(min(torch.get_num_threads(), 2))
@@ -83,16 +67,14 @@ def check(family):
         with torch.no_grad():
             return model.to(dtype)(input_ids = ids).logits.float()
 
-    # Warm up: the first CPU forward can differ in the last bits even unpatched.
+    # The first CPU forward can differ in the last bits even unpatched.
     logits(budget)
-    # Within the budget: skip engaged, bitwise equal to the skip-off (upstream indexer) run.
     before = stat("skip_full")
     on = logits(budget)
     assert stat("skip_full") > before, gates.SPARSE_ATTN_STATS
     os.environ["UNSLOTH_SPARSE_ATTN_SKIP_FULL"] = "0"
     off = logits(budget)
     assert torch.equal(on, off), (on - off).abs().max()
-    # UNSLOTH_SPARSE_ATTN_FLEX=0 keeps the skip.
     os.environ["UNSLOTH_SPARSE_ATTN_SKIP_FULL"] = "1"
     os.environ["UNSLOTH_SPARSE_ATTN_FLEX"] = "0"
     before = stat("skip_full")
@@ -100,7 +82,6 @@ def check(family):
     assert stat("skip_full") > before
     os.environ["UNSLOTH_SPARSE_ATTN_FLEX"] = "1"
 
-    # Above the budget: chunked indexer, and flex where the device allows.
     os.environ["UNSLOTH_SPARSE_INDEXER_Q_CHUNK"] = "64"
     os.environ["UNSLOTH_SPARSE_ATTN_DSA_MIN_KEYS"] = str(budget + 1)
     before_chunk = stat("indexer_chunked")
@@ -108,13 +89,12 @@ def check(family):
     logits(2 * budget)
     assert stat("indexer_chunked") > before_chunk, gates.SPARSE_ATTN_STATS
     assert stat("skip_full") == before_skip
-    # transformers 5.26+ DSA (count masks): only the indexer is patched, no flex attention.
+    # transformers 5.26+ DSA (count masks): only the indexer is patched, no flex.
     if family == "minimax_m3_vl":
         compressed = not hasattr(indexer_cls, "build_block_mask")  # MiniMax M3 5.26+: likewise indexer only
     else:
         compressed = hasattr(modeling, "select_indexer_tokens")
     if cuda and not compressed:
-        # UNSLOTH_SPARSE_ATTN_SKIP_FULL=0 keeps flex.
         os.environ["UNSLOTH_SPARSE_ATTN_SKIP_FULL"] = "0"
         before = stat("flex")
         logits(2 * budget, torch.bfloat16)

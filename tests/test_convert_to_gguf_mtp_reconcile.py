@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
 import importlib.util
@@ -308,7 +309,6 @@ def test_convert_to_gguf_rejects_malformed_layer_count_before_rewrite(llama_cpp,
     ids = ["none", "not-a-path", "empty", "nul-byte"],
 )
 def test_converter_support_probe_never_raises_on_an_unusable_location(llama_cpp, location):
-    """Any unreadable location must give False: only OSError was caught, so a None location raised TypeError out of convert_to_gguf."""
     assert llama_cpp._converter_supports_no_mtp(location) is False
 
 
@@ -317,7 +317,6 @@ def test_converter_support_probe_reads_a_directory_as_unsupported(llama_cpp, tmp
 
 
 def _write_arch_gated_converter(path: Path) -> Path:
-    """Declares --no-mtp but refuses it for this architecture; llama.cpp commit 25558268 added the flag and its allowlist together."""
     converter = path / "arch_gated_convert.py"
     command_log = path / "converter_commands.jsonl"
     converter.write_text(
@@ -353,8 +352,7 @@ def _write_arch_gated_converter(path: Path) -> Path:
 
 
 def test_convert_to_gguf_drops_no_mtp_when_the_architecture_refuses_it(llama_cpp, tmp_path):
-    """_mtp_declared reads config.json only, so Qwen3.5 weights republished as Qwen3ForCausalLM got --no-mtp, which the
-    converter rejects, turning a working export into a failure."""
+    """_mtp_declared reads only config.json, so --no-mtp may reach an architecture that rejects it."""
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     (model_dir / "config.json").write_text(
@@ -379,13 +377,12 @@ def test_convert_to_gguf_drops_no_mtp_when_the_architecture_refuses_it(llama_cpp
     )
 
     first, second = _read_converter_commands(tmp_path)
-    assert "--no-mtp" in first        # tried, because the option is declared
-    assert "--no-mtp" not in second   # retried without it once refused
+    assert "--no-mtp" in first
+    assert "--no-mtp" not in second
     assert output.read_bytes() == b"GGUF"
 
 
 def test_convert_to_gguf_does_not_retry_an_unrelated_converter_failure(llama_cpp, tmp_path):
-    """The retry is keyed on the architecture refusal, not on any failure."""
     assert llama_cpp._converter_rejected_no_mtp(
         "ERROR:hf-to-gguf:--mtp / --no-nextn are not supported for LlamaForCausalLM"
     ) is True
@@ -397,7 +394,7 @@ def test_convert_to_gguf_does_not_retry_an_unrelated_converter_failure(llama_cpp
 
 
 def test_convert_to_gguf_stays_idempotent_across_repeated_exports(llama_cpp, tmp_path):
-    """A retry or repeat export must behave like the first; deleting mtp_num_hidden_layers made the next run omit --no-mtp and hit the assertion the flag avoids."""
+    """Deleting mtp_num_hidden_layers would make the next export omit --no-mtp and hit the assertion."""
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     config_path = model_dir / "config.json"
@@ -423,7 +420,6 @@ def test_convert_to_gguf_stays_idempotent_across_repeated_exports(llama_cpp, tmp
             quantization_type = "bf16",
         )
 
-    # Every run saw the declaration and sent the flag; the internal marker still goes.
     updated = json.loads(config_path.read_text(encoding = "utf-8"))
     assert "unsloth_fixed_mtp" not in updated
     assert updated["mtp_num_hidden_layers"] == 1
@@ -433,7 +429,6 @@ def test_convert_to_gguf_stays_idempotent_across_repeated_exports(llama_cpp, tmp
 
 
 def test_convert_to_gguf_still_strips_the_declaration_for_legacy_converters(llama_cpp, tmp_path):
-    """Without the flag there is nothing to carry the intent, so the key must go."""
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     config_path = model_dir / "config.json"
@@ -464,7 +459,7 @@ def test_convert_to_gguf_still_strips_the_declaration_for_legacy_converters(llam
 
 
 def _write_asserting_converter(path: Path) -> Path:
-    """Replays the MTP assertion traceback, so it pins the retry wiring rather than the upstream condition; it fails until --no-mtp is passed."""
+    """Replays the MTP assertion traceback, so this pins retry wiring, not the upstream condition."""
     converter = path / "asserting_convert.py"
     command_log = path / "converter_commands.jsonl"
     converter.write_text(
@@ -502,7 +497,6 @@ def _write_asserting_converter(path: Path) -> Path:
 
 
 def _write_headless_model(model_dir: Path) -> None:
-    """A merged MLX save: no declaration left, and no `mtp.*` tensors."""
     model_dir.mkdir()
     (model_dir / "config.json").write_text(
         json.dumps(
@@ -530,10 +524,8 @@ def test_convert_to_gguf_retries_with_no_mtp_after_the_inference_assertion(llama
     first, second = _read_converter_commands(tmp_path)
     assert "--no-mtp" not in first
     assert "--no-mtp" in second
-    # The model directory stays the trailing positional.
     assert second[-1] == str(model_dir)
     assert (tmp_path / "output.gguf").exists()
-    # Dropping the head is the one effect a user cannot otherwise see.
     assert "--no-mtp" in capsys.readouterr().out
 
 
@@ -543,13 +535,11 @@ def test_convert_to_gguf_retries_with_no_mtp_after_the_inference_assertion(llama
         ("  File \"qwen.py\", line 303\n    assert self.opt_num_mtp_layers != 0\nAssertionError\n", True),
         ("AssertionError: something else entirely\n", False),
         ("INFO:hf-to-gguf:opt_num_mtp_layers resolved to 1\n", False),
-        # Both words, different lines: a recognised head that failed otherwise.
         (
             "INFO:hf-to-gguf:opt_num_mtp_layers resolved to 1\n"
             "AssertionError: tensor shape mismatch\n",
             False,
         ),
-        # Same line, but a different invariant over the same counter.
         ("    assert self.opt_num_mtp_layers == len(recognized)\n", False),
         # An unterminated stream spliced onto the next one.
         ("INFO:hf-to-gguf:opt_num_mtp_layers resolved to 1AssertionError: boom\n", False),
@@ -592,7 +582,6 @@ def test_convert_to_gguf_does_not_splice_unterminated_converter_streams(llama_cp
             quantization_type = "bf16",
         )
 
-    # One run: the unrelated failure must not be read as the MTP assertion.
     assert len(_read_converter_commands(tmp_path)) == 1
 
 
@@ -601,8 +590,7 @@ def test_add_no_mtp_refuses_to_loop(llama_cpp):
 
 
 def test_convert_to_gguf_refuses_to_retry_when_the_checkpoint_has_mtp_tensors(llama_cpp, tmp_path):
-    """The assertion proves zero recognised mtp.layers.<i>, not a headless checkpoint; --no-mtp drops all mtp.* tensors,
-    so a checkpoint with a head must fail, not export a reduced GGUF."""
+    """--no-mtp drops all mtp.* tensors, and the assertion does not prove the checkpoint has none."""
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     # No declaration, but the head is there, indexed past the trunk.
@@ -636,13 +624,11 @@ def test_convert_to_gguf_refuses_to_retry_when_the_checkpoint_has_mtp_tensors(ll
             quantization_type = "bf16",
         )
 
-    # One run: the head is never dropped behind the user's back.
     assert len(_read_converter_commands(tmp_path)) == 1
     assert "does contain MTP tensors" in str(excinfo.value)
 
 
 def test_convert_to_gguf_never_sends_no_mtp_to_the_projector(llama_cpp, tmp_path):
-    """--no-mtp is never sent to the mmproj command, so the retry must not add it when the projector pass quotes the assertion."""
     model_dir = tmp_path / "model"
     _write_headless_model(model_dir)
     command_log = tmp_path / "converter_commands.jsonl"
@@ -688,13 +674,11 @@ def test_convert_to_gguf_never_sends_no_mtp_to_the_projector(llama_cpp, tmp_path
     )
 
     commands = _read_converter_commands(tmp_path)
-    # The text model still converts; the projector degrades, and is tried once.
     assert sum("--mmproj" in command for command in commands) == 1
     assert not any("--no-mtp" in command for command in commands if "--mmproj" in command)
 
 
 def test_converter_needs_no_mtp_will_not_straddle_a_line_break(llama_cpp):
-    """A comparison split across a line break, such as the stderr/stdout join, is two unrelated fragments and must not match the assertion."""
     assert llama_cpp._converter_needs_no_mtp(
         "    assert self.opt_num_mtp_layers !=\n 0 tensors were written\n") is False
     assert llama_cpp._converter_needs_no_mtp(
@@ -702,7 +686,6 @@ def test_converter_needs_no_mtp_will_not_straddle_a_line_break(llama_cpp):
 
 
 def test_convert_to_gguf_joins_converter_streams_on_a_newline(llama_cpp, tmp_path):
-    """An unterminated stderr line must not be completed by stdout's first."""
     model_dir = tmp_path / "model"
     _write_headless_model(model_dir)
     command_log = tmp_path / "converter_commands.jsonl"
@@ -736,7 +719,7 @@ def test_convert_to_gguf_joins_converter_streams_on_a_newline(llama_cpp, tmp_pat
 
 
 def test_convert_to_gguf_clears_the_failed_attempts_output_before_retrying(llama_cpp, tmp_path):
-    """The converter truncates --outfile at header time and writes shards beside it; callers scan for *.gguf, so a failed attempt's leftovers must be cleared first."""
+    """The converter writes --outfile and shards early; callers scan for *.gguf, so clear leftovers."""
     model_dir = tmp_path / "model"
     _write_headless_model(model_dir)
     output_dir = tmp_path / "out"
@@ -787,7 +770,7 @@ def test_convert_to_gguf_clears_the_failed_attempts_output_before_retrying(llama
 
 
 def test_convert_to_gguf_keeps_the_first_failure_when_the_retry_also_fails(llama_cpp, tmp_path):
-    """A converter with the assertion but no --no-mtp flag turns the retry into an argparse error; the first failure must be the one reported."""
+    """Without a --no-mtp flag the retry is an argparse error, so report the first failure."""
     model_dir = tmp_path / "model"
     _write_headless_model(model_dir)
     command_log = tmp_path / "converter_commands.jsonl"

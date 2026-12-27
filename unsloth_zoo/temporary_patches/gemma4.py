@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import ast
 import contextlib
@@ -25,43 +12,25 @@ from .common import TEMPORARY_PATCHES, gemma_rms_normalize, logger, torch_compil
 from .utils import raise_error, patch_function
 
 
-# ============================================================================
-# Fix 1 engages when num_kv_shared_layers == 0 (31B, 26B-A4B) and Fix 2 when it is > 0 (E4B, E2B); the two are mutually
-# exclusive, and other models (Gemma3n, Llama, Qwen) are no-ops (different or absent attribute).
-# ============================================================================
+# The num_kv_shared_layers == 0 fix is for 31B and 26B-A4B; the > 0 fix is for E4B and E2B.
 
 
-# ============================================================================
-# Gemma-4 31B/26B-A4B cache bug: layer_types[:-0] is empty, so Cache.update raises IndexError (transformers 4.57.6,
-# 5.5.0, main; filed upstream); primary fix is a get_text_config proxy hiding the 0 from hasattr (config reads still see
-# 0); Cache.__init__ wrapper is fallback.
-# ============================================================================
+# With num_kv_shared_layers == 0, layer_types[:-0] is empty and Cache.update raises IndexError.
 
 
 class _Gemma4KVSharedSafeProxy:
-    """Proxy around Gemma4TextConfig hiding num_kv_shared_layers when 0; writes reach the real config.
-
-    Makes `hasattr(proxy, "num_kv_shared_layers")` False so upstream's
-    `layer_types[:-0]` slice is skipped; all other lookups forward to the real
-    config. Dunder methods are forwarded explicitly because Python resolves them
-    on the type, so callers like PreTrainedConfig.validate_token_ids (which
-    iterates the config) still work. `__slots__` keeps the proxy cheap.
-    """
+    """Config proxy hiding num_kv_shared_layers == 0 from hasattr; writes reach the real config."""
 
     __slots__ = ("_real",)
 
-    # __dict__/vars() still expose num_kv_shared_layers (no instance dict -> forwards
-    # to _real); keep it that way -- to_dict() deepcopies __dict__, so sealing it
-    # would drop the field from serialization. #6089
+    # Keep __dict__ forwarding to _real: to_dict() deepcopies it, so sealing it would drop the field. #6089
 
     def __init__(self, real):
         self._real = real
 
     def __getattr__(self, name):
-        # Only invoked when normal attribute lookup fails.
         if name == "_real":
-            # Unset slot (copy/pickle skip __init__): raise, don't recurse. Lets
-            # methods use plain self._real; object.__getattribute__ breaks Dynamo graphs.
+            # Unset slot (copy/pickle skip __init__): raise, don't recurse. object.__getattribute__ breaks Dynamo graphs.
             raise AttributeError(name)
         if name == "num_kv_shared_layers":
             raise AttributeError(
@@ -84,18 +53,14 @@ class _Gemma4KVSharedSafeProxy:
         # Return self so recursive get_text_config calls don't unwrap the proxy.
         return self
 
-    # ---- dict-like dunder forwarding (used by config validators) ----
     def __iter__(self):
-        # Hide num_kv_shared_layers, like __getattr__/__contains__/__getitem__:
-        # validate_token_ids does `for n in cfg: getattr(cfg, n)`, so yielding it
-        # would re-raise the AttributeError from __getattr__. See unslothai/unsloth#6089.
+        # validate_token_ids calls getattr for every yielded name, so yielding the hidden one would raise. #6089
         for name in self._real:
             if name == "num_kv_shared_layers":
                 continue
             yield name
 
     def __len__(self):
-        # Consistent with __iter__ (hidden attr excluded).
         return sum(1 for _ in self)
 
     def __contains__(self, item):
@@ -135,7 +100,6 @@ class _Gemma4KVSharedSafeProxy:
 
 
 def _wrap_get_text_config_for_kv_zero(cls):
-    """Wrap cls.get_text_config to return a proxy when num_kv_shared_layers == 0. Idempotent."""
     _sentinel = "_unsloth_kv_shared_get_text_config_patched"
     if getattr(cls.get_text_config, _sentinel, False):
         return
@@ -143,7 +107,6 @@ def _wrap_get_text_config_for_kv_zero(cls):
 
     def get_text_config(self, decoder=None, encoder=None):
         result = _orig(self, decoder=decoder, encoder=encoder)
-        # -1 sentinel distinguishes "absent" from "present and 0".
         if result is not None and getattr(result, "num_kv_shared_layers", -1) == 0:
             return _Gemma4KVSharedSafeProxy(result)
         return result
@@ -155,11 +118,10 @@ def _wrap_get_text_config_for_kv_zero(cls):
 
 
 def patch_Gemma4Config_kv_shared_zero():
-    """Patch Gemma4Config.get_text_config (StaticCache / top-level config path)."""
+    """Patch Gemma4Config.get_text_config, the path used by StaticCache and top-level configs."""
     try:
         from transformers.models.gemma4.configuration_gemma4 import Gemma4Config
     except ImportError:
-        # transformers < 5.x has no Gemma-4 -> nothing to patch.
         return
     except Exception as e:
         return raise_error("Gemma4Config.get_text_config kv_shared_zero fix", e)
@@ -172,7 +134,7 @@ TEMPORARY_PATCHES.append(patch_Gemma4Config_kv_shared_zero)
 
 
 def patch_Gemma4TextConfig_kv_shared_zero():
-    """Patch Gemma4TextConfig.get_text_config (DynamicCache auto-construct path)."""
+    """Patch Gemma4TextConfig.get_text_config, the path used when DynamicCache is auto-constructed."""
     try:
         from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
     except ImportError:
@@ -187,12 +149,9 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma4TextConfig_kv_shared_zero)
 
 
-# ----------------------------------------------------------------------------
-# Defense-in-depth Cache.__init__ wrapper, active only if the proxy patches did not apply; in steady state it is a pure pass-through.
-# ----------------------------------------------------------------------------
+# Fallback Cache.__init__ wrapper, active only if the proxy patches did not apply.
 
 def _make_kv_shared_zero_safe_init(_orig_init, _resolve_decoder_config):
-    """Drops num_kv_shared_layers==0 in init, restored in finally; plain init if delete fails."""
 
     def __init__(self, *args, **kwargs):
         decoder_config = None
@@ -201,7 +160,6 @@ def _make_kv_shared_zero_safe_init(_orig_init, _resolve_decoder_config):
         except Exception:
             decoder_config = None
 
-        # Skipped when the proxy path applied (hasattr returns False there); only fires if the proxy patch did not apply.
         if (
             decoder_config is not None
             and hasattr(decoder_config, "num_kv_shared_layers")
@@ -283,13 +241,10 @@ pass
 TEMPORARY_PATCHES.append(patch_StaticCache_kv_shared_zero)
 
 
-# ============================================================================
-# num_kv_shared_layers > 0 with use_cache=False recomputes K/V from wrong hidden states; carrier +
-# non-reentrant GC fixes 5.5.0-5.5.1; 5.5.2+ no-ops (huggingface/transformers issue 45242).
-# ============================================================================
+# transformers 5.5.0-5.5.1 recompute shared K/V from wrong hidden states without a cache (HF issue 45242).
 
 def _gemma4_kv_sharing_needs_cache():
-    """True on buggy 5.5.0-5.5.1 only; detected by signature (not version) to track backports."""
+    """True on buggy 5.5.0-5.5.1; detected by signature, not version, to track backports."""
     try:
         import inspect
         from transformers.models.gemma4.modeling_gemma4 import Gemma4TextAttention
@@ -299,7 +254,7 @@ def _gemma4_kv_sharing_needs_cache():
 
 
 class _Gemma4SharedKVCarrier:
-    """Carries cross-layer shared K/V for one forward, separate from past_key_values so it survives use_cache=False and GC; update() is a no-op so no cache is built."""
+    """Carries shared K/V for one forward outside past_key_values, so it survives use_cache=False and GC."""
     __slots__ = ("shared_layers",)
     def __init__(self):
         self.shared_layers = {}
@@ -310,7 +265,7 @@ class _Gemma4SharedKVCarrier:
 
 
 def _make_gemma4_attention_carrier_forward(_orig_attn_forward):
-    """Feeds the carrier as past_key_values when the real one is None (use_cache=False or nulled by GC); otherwise a pass-through, so it is a no-op when unused."""
+    """Feeds the carrier as past_key_values when the real one is None (use_cache=False or nulled by GC)."""
     def forward(self, *args, **kwargs):
         carrier = getattr(self, "_unsloth_shared_kv_carrier", None)
         if carrier is not None:
@@ -331,7 +286,6 @@ def _make_gemma4_attention_carrier_forward(_orig_attn_forward):
 
 
 def _patch_gemma4_attention_carrier():
-    """Patch Gemma4TextAttention.forward to accept the shared-KV carrier. Idempotent."""
     try:
         from transformers.models.gemma4.modeling_gemma4 import Gemma4TextAttention
     except Exception:
@@ -341,12 +295,12 @@ def _patch_gemma4_attention_carrier():
     Gemma4TextAttention.forward = _make_gemma4_attention_carrier_forward(Gemma4TextAttention.forward)
 
 
-# Unsloth's checkpoint shims (all force/route reentrant); unwrap them to find pristine torch.
+# Unsloth's checkpoint shims all force or route to reentrant checkpointing.
 _UNSLOTH_CKPT_SHIM_NAMES = frozenset({
     "unsloth_checkpoint", "unsloth_gradient_checkpoint",
     "unsloth_offloaded_gradient_checkpoint",
 })
-# Pristine checkpoint taken at import, before GC patches; forced non-reentrant survives shims.
+# Taken at import, before the GC patches replace torch's checkpoint.
 try:
     import torch.utils.checkpoint as _ckpt_at_import
     _PRISTINE_TORCH_CHECKPOINT = (
@@ -359,7 +313,6 @@ except Exception:
 
 
 def _resolve_pristine_checkpoint(_ckpt):
-    """Import ref, else GC-stashed ref, else unwrap _old_checkpoint; None if all are shims."""
     if _PRISTINE_TORCH_CHECKPOINT is not None:
         return _PRISTINE_TORCH_CHECKPOINT
     # Stashed by patch_unsloth_*_gradient_checkpointing on first patch; survives stacked shims.
@@ -369,7 +322,7 @@ def _resolve_pristine_checkpoint(_ckpt):
     cand = getattr(_ckpt, "checkpoint", None)
     seen = set()
     while getattr(cand, "__name__", "") in _UNSLOTH_CKPT_SHIM_NAMES:
-        # Prefer the shim's own _old_checkpoint (survives stacking, where a module-level attr is overwritten), then fall back to the module-level one.
+        # Prefer the shim's own _old_checkpoint: stacking overwrites the module-level one.
         nxt = getattr(cand, "_old_checkpoint", None)
         if nxt is None:
             nxt = getattr(_ckpt, "_old_checkpoint", None)
@@ -388,7 +341,6 @@ _GEMMA4_KV_SHARING_ATTENTIONS = frozenset({"Gemma4TextAttention", "Gemma4Unified
 
 
 def _gemma4_model_has_kv_sharing(model):
-    """True iff model has Gemma-4 KV sharing (E2B/E4B, or Gemma4Unified with num_kv_shared_layers > 0). Cached."""
     flag = getattr(model, "_unsloth_gemma4_has_kv_sharing", None)
     if flag is None:
         flag = any(
@@ -403,8 +355,7 @@ def _gemma4_model_has_kv_sharing(model):
 
 
 def _gemma4_force_nonreentrant_checkpointing(model):
-    """Non-reentrant GC on E-series keeps shared K/V grad-connected (reentrant: wrong k/v_proj
-    grads; cosine 1.0 on 5.5.0, 5.12.1); trades CPU offload; no-op without GC/KV sharing."""
+    """Reentrant GC gives wrong k/v_proj grads with shared K/V; non-reentrant is correct but loses CPU offload."""
     if not _gemma4_model_has_kv_sharing(model):
         return
     import functools
@@ -412,7 +363,7 @@ def _gemma4_force_nonreentrant_checkpointing(model):
         import torch.utils.checkpoint as _ckpt
     except Exception:
         return
-    # Resolve past Unsloth's smart-GC shim, which hard-forces use_reentrant=True and would ignore the use_reentrant=False set below.
+    # Unsloth's smart-GC shim forces use_reentrant=True and would ignore the False set below.
     base = _resolve_pristine_checkpoint(_ckpt)
     if base is None:
         return
@@ -431,7 +382,6 @@ def _gemma4_force_nonreentrant_checkpointing(model):
         try:
             if not getattr(layer, "gradient_checkpointing", False):
                 continue
-            # Preserve the layer's existing checkpoint kwargs (preserve_rng_state, context_fn, ...) and only override use_reentrant.
             existing = getattr(layer, "_gradient_checkpointing_func", None)
             extra = {}
             if isinstance(existing, functools.partial):
@@ -445,11 +395,9 @@ def _gemma4_force_nonreentrant_checkpointing(model):
 
 
 def _gemma4_attach_shared_kv_carrier(model):
-    """Attaches a per-forward carrier to every attention; GC nulls past_key_values kwarg."""
     attns = getattr(model, "_unsloth_gemma4_attns", None)
     if attns is None:
         attns = [m for m in model.modules() if m.__class__.__name__ == "Gemma4TextAttention"]
-        # Cache an empty list for non-shared models (31B/26B-A4B) so later forwards no-op.
         if not any(getattr(m, "is_kv_shared_layer", False) for m in attns):
             attns = []
         try:
@@ -467,7 +415,7 @@ def _gemma4_attach_shared_kv_carrier(model):
 
 
 def _gemma4_clear_shared_kv_carrier(model):
-    """Drops pinned producer K/V; safe only if no checkpointed backward reads it (grad off)."""
+    """Safe only when no checkpointed backward will read the carrier (grad off)."""
     attns = getattr(model, "_unsloth_gemma4_attns", None)
     if not attns:
         return
@@ -485,8 +433,7 @@ def _gemma4_clear_shared_kv_carrier(model):
 
 
 def _gemma4_carrier_overlap_unsafe(model):
-    """Overlapping checkpointed forwards corrupt grads only with KV sharing and GC on a layer
-    (recompute re-reads the carrier); safe without GC; 31B/26B-A4B have no carrier."""
+    """With KV sharing and GC, recompute re-reads the carrier, so overlapping forwards corrupt grads."""
     if not _gemma4_model_has_kv_sharing(model):
         return False
     layers = getattr(model, "_unsloth_gemma4_decoder_layers", None)
@@ -500,8 +447,7 @@ def _gemma4_carrier_overlap_unsafe(model):
 
 
 def _arm_carrier_outstanding_marker(model, output):
-    """Marks carrier outstanding until this forward's backward starts (grad hook clears it), so
-    pending DPO/contrastive graphs differ from grad accumulation; no-op if output has no grad."""
+    """Marks the carrier outstanding until this forward's backward starts, so grad accumulation still works."""
     tensor = getattr(output, "last_hidden_state", None)
     if not isinstance(tensor, torch.Tensor):
         if isinstance(output, torch.Tensor):
@@ -523,22 +469,20 @@ def _arm_carrier_outstanding_marker(model, output):
     try:
         tensor.register_hook(_clear)
     except Exception:
-        # could not arm the auto-clear -> do not leave a sticky marker that false-positives later
+        # Without the auto-clear hook, a sticky marker would raise false errors later.
         try: model._unsloth_gemma4_carrier_outstanding = False
         except Exception: pass
 
 
 def _make_kv_shared_use_cache_false_safe_forward(_orig_forward, attach_carrier):
-    """Always forces non-reentrant GC; on 5.5.0-5.5.1 (attach_carrier) also attaches a per-forward carrier, and two live
-    checkpointed graphs (DPO, summed losses) raise instead of corrupting grads; grad accumulation is fine; upgrade to
-    >= 5.5.2."""
+    """Forces non-reentrant GC; attach_carrier (5.5.0-5.5.1) also attaches a per-forward carrier."""
     def forward(self, *args, **kwargs):
         try:
             _gemma4_force_nonreentrant_checkpointing(self)
         except Exception:
             pass
         if attach_carrier:
-            # No backward will read the carrier under eval/no_grad, so release its pinned K/V now instead of holding it until the next forward.
+            # No backward reads the carrier without grad, so release its pinned K/V right away.
             if not torch.is_grad_enabled():
                 try:
                     _gemma4_attach_shared_kv_carrier(self)
@@ -551,7 +495,6 @@ def _make_kv_shared_use_cache_false_safe_forward(_orig_forward, attach_carrier):
                         _gemma4_clear_shared_kv_carrier(self)
                     except Exception:
                         pass
-            # KV sharing + GC: second outstanding forward clobbers carrier; 31B/26B-A4B fine.
             overlap_unsafe = _gemma4_carrier_overlap_unsafe(self)
             if overlap_unsafe and getattr(self, "_unsloth_gemma4_carrier_outstanding", False):
                 raise RuntimeError(
@@ -579,15 +522,12 @@ def _make_kv_shared_use_cache_false_safe_forward(_orig_forward, attach_carrier):
 
 
 def _patch_forward_for_kv_shared_no_cache(cls, attach_carrier):
-    """Install the wrapper on `cls.forward`. Idempotent."""
     if getattr(cls.forward, "_unsloth_kv_shared_use_cache_false_patched", False):
         return
     cls.forward = _make_kv_shared_use_cache_false_safe_forward(cls.forward, attach_carrier)
 
 
 def patch_Gemma4TextModel_forward_kv_shared_no_cache():
-    """Patch Gemma4TextModel.forward: gradient-correct KV sharing under reentrant/offloaded GC
-    (all versions), plus the carrier on the 5.5.0-5.5.1 window where use_cache=False is broken."""
     try:
         from transformers.models.gemma4.modeling_gemma4 import Gemma4TextModel
     except ImportError:
@@ -628,8 +568,7 @@ def _gemma4_receiver_is_inputs_embeds(node):
 
 
 def _gemma4_audio_merge_casts(forward_node):
-    """Splits audio masked_scatter casts into (buggy, fixed) by dtype carry; unmatched shapes no-op;
-    receiver must be inputs_embeds; used by tests/test_gemma4_dtype_drift_guards.py."""
+    """Splits audio masked_scatter casts into (buggy, fixed); used by tests/test_gemma4_dtype_drift_guards.py."""
     buggy_casts = []
     fixed_casts = []
     for node in ast.walk(forward_node):
@@ -664,7 +603,6 @@ pass
 
 
 def _patch_gemma4_audio_feature_dtype_on_class(model_cls):
-    """Align audio features to the actual text-embedding dtype at the merge site."""
     marker = "_unsloth_audio_feature_dtype_patched"
     if getattr(model_cls, marker, False):
         return False
@@ -748,7 +686,6 @@ def _patch_gemma4_audio_feature_dtype_on_class(model_cls):
 
 
 def patch_Gemma4Model_audio_feature_dtype():
-    """Fix mixed-dtype audio merging without adding a per-forward wrapper."""
     try:
         from transformers.models.gemma4.modeling_gemma4 import Gemma4Model
     except ImportError:
@@ -764,7 +701,6 @@ TEMPORARY_PATCHES.append(patch_Gemma4Model_audio_feature_dtype)
 
 
 def patch_Gemma4Model_forward_kv_shared_no_cache():
-    """Same as the TextModel patch, on the multimodal parent Gemma4Model (if the forward routes through it)."""
     try:
         from transformers.models.gemma4.modeling_gemma4 import Gemma4Model
     except ImportError:
@@ -783,7 +719,7 @@ TEMPORARY_PATCHES.append(patch_Gemma4Model_forward_kv_shared_no_cache)
 
 
 def patch_Gemma4Unified_forward_kv_shared_no_cache():
-    """Same non-reentrant GC fix; Unified attention always takes shared_kv_states, so no carrier."""
+    """Unified attention always takes shared_kv_states, so it needs no carrier."""
     try:
         from transformers.models.gemma4_unified import modeling_gemma4_unified as _M
     except ImportError:
@@ -802,8 +738,6 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma4Unified_forward_kv_shared_no_cache)
 
 
-# attention_invalid_logits_value (-1e9) overflows fp16 max; T4 autocast masked_fill fails.
-
 def patch_Gemma4AudioAttention():
     try:
         import transformers.models.gemma4.modeling_gemma4
@@ -818,8 +752,7 @@ def patch_Gemma4AudioAttention():
     _original_audio_attn_forward = Gemma4AudioAttention.forward
 
     def forward(self, hidden_states, position_embeddings, attention_mask=None, **kwargs):
-        # Clamp attention_invalid_logits_value: only fp16 (Tesla T4) overflows
-        # at -1e9; bf16 supports up to ~3.4e38.
+        # The default -1e9 overflows fp16; bf16 can represent it.
         original_value = getattr(self.config, "attention_invalid_logits_value", -1e9)
         needs_clamp = hidden_states.dtype == torch.float16 and abs(original_value) > 65000.0
         if needs_clamp:
@@ -836,7 +769,7 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma4AudioAttention)
 
 
-# Gemma4 PEFT reload: lets PeftModel.from_pretrained load adapters saved against Gemma4ClippableLinear.inner .linear modules.
+# Lets PeftModel.from_pretrained load adapters saved against Gemma4ClippableLinear's inner .linear.
 
 def patch_Gemma4ClippableLinear_peft_reload():
     try:
@@ -861,9 +794,7 @@ def patch_Gemma4ClippableLinear_peft_reload():
         current_key=None,
         **kwargs,
     ):
-        # Match by identity OR name+structure: the compiler emits a duplicate
-        # Gemma4ClippableLinear, so a compiled model's modules aren't isinstance of the
-        # transformers class (breaks a 2nd adapter, e.g. GRPO "ref"). #6089
+        # Also match by name: the compiler emits a duplicate class, so isinstance fails on compiled models. #6089
         if isinstance(target, Gemma4ClippableLinear) or (
             type(target).__name__ == "Gemma4ClippableLinear" and hasattr(target, "linear")
         ):
@@ -978,17 +909,10 @@ pass
 TEMPORARY_PATCHES.append(patch_added_token_per_layer_rows)
 
 
-# Gemma-4 float16 MLP overflow fix.
-#
-# `down_proj(act_fn(gate_proj(x)) * up_proj(x))` overflows fp16 at layers.0
-# (E2B) / layers.1 (E4B): product + matmul accumulator saturate to +-inf,
-# poison the residual stream, and generation samples NaN logits that trip the
-# CUDA categorical sampler on GRPO step ~2. Fix: fp32 gate*up, clamp to a safe
-# bound, fp16 cast, nan_to_num. Gated on gate dtype so bf16/fp32 see no change.
+# In fp16, gate * up and the down_proj matmul overflow to inf in early layers and give NaN logits.
 
 
 def patch_Gemma4TextMLP():
-    """fp16 overflow clamp for Gemma4TextMLP (no-op on bf16/fp32)."""
     try:
         import transformers.models.gemma4.modeling_gemma4 as mod
     except ImportError:
@@ -1006,8 +930,7 @@ def patch_Gemma4TextMLP():
     mod._to_boundary_dtype = _to_boundary_dtype
 
     def forward(self, x):
-        # Forced float32 full finetuning: x leaves the RMSNorm as fp16, the Linears are fp32 and
-        # nothing autocasts, so meet the weight. Identity whenever they already agree.
+        # In forced float32 finetuning x leaves the RMSNorm as fp16 while the Linears are fp32, without autocast.
         x = _to_boundary_dtype(x, _linear_boundary_dtype(self, "gate_proj"))
         gate = self.gate_proj(x)
         # Check matmul output dtype to catch autocast / PEFT fp16 casts.
@@ -1028,33 +951,7 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma4TextMLP)
 
 
-# ============================================================================
-# Gemma-4 vision pooler float16 overflow fix (transformers 5.5.0 - 5.9.x and
-# the yanked 5.10.0; fixed upstream in >= 5.10.1 by PR #46277).
-#
-# Root cause: Gemma4VisionPooler.forward scales by sqrt(hidden_size) in the
-# input dtype (hidden_states *= self.root_hidden_size). On the 26B-A4B / 31B
-# tower (hidden 1152, sqrt 33.94, use_clipped_linears = False) fp16 activations
-# ~2300 scale to ~79k, past the fp16 max 65504 -> inf -> NaN loss via
-# embed_vision / masked_scatter. Engages under Unsloth forced-float32 mode
-# (fp16 request on non-bf16 GPUs keeps the fp16 vision tower with autocast
-# off). E2B / E4B (hidden 768, clipped linears) and bf16 / fp32 are safe.
-#
-# Fix mirrors upstream >= 5.10.1: run the pooler in fp32 (dtype-preserving ops
-# make the cast input match the fixed output up to fp16 rounding, never
-# overflowing), let fp32 carry through the caller's standardization (std_bias
-# cancels the large values; buffer amax 53760 is in fp16 range), then cast
-# last_hidden_state back in Gemma4VisionModel.forward to the actual embedder
-# output dtype (inputs_embeds.dtype). Only fp16 towers engage, so bf16 / fp32
-# stay bit-identical to upstream. Wrappers call the original forwards to
-# preserve HF decorators (@merge_with_config_defaults / @capture_outputs); on
-# already-fixed upstream the cast-back is a no-op.
-#
-# Source-pattern classification (not version compares) stays correct on every
-# release including the yanked 5.10.0: fixed sources skip, unknown (future
-# drift) sources are left untouched, transformers without gemma4 no-ops via
-# ImportError. The pooler runs eager, so no compiler-cache companion is needed.
-# ============================================================================
+# On 26B-A4B / 31B, Gemma4VisionPooler's sqrt(hidden_size) scaling overflows fp16; fixed in transformers 5.10.1
 
 def _gemma4_vision_pooler_status(pooler_cls):
     """Buggy (dtype-preserving scale, <=5.9.x), fixed (fp32, >=5.10.1), unknown (fails open)."""
@@ -1091,11 +988,7 @@ pass
 
 
 def _patch_gemma4_vision_pooler_fp16(pooler_cls, vision_cls):
-    """Install the fp16-overflow wrappers on a (pooler, vision) pair; returns
-    the action ("already"/"repaired"/"fixed"/"unknown"/"patched"). The vision
-    wrapper goes on before the pooler wrapper (the pooler marker is the commit
-    point) so an interrupt can never leave an fp32-emitting pooler without the
-    cast-back; a missing vision wrapper beside a marked pooler is "repaired"."""
+    """Wrap vision before pooler: an interrupt must not leave an fp32-emitting pooler without the cast-back."""
     import functools
     pooler_marked = getattr(pooler_cls.forward, "_unsloth_vision_pooler_fp16", False)
     vision_marked = getattr(vision_cls.forward, "_unsloth_vision_pooler_fp16", False)
@@ -1118,9 +1011,7 @@ def _patch_gemma4_vision_pooler_fp16(pooler_cls, vision_cls):
         @functools.wraps(_original_vision_forward)
         def vision_forward(self, *args, **kwargs):
             pixel_values = args[0] if args else kwargs.get("pixel_values", None)
-            # Capture the actual embedder output dtype (inputs_embeds.dtype):
-            # under bf16 autocast an fp16-weight input_proj emits bf16, which
-            # must stay untouched.
+            # Under bf16 autocast an fp16-weight input_proj emits bf16, so capture the actual embedder output dtype.
             seen = {}
             handle = None
             embedder = getattr(self, "patch_embedder", None)
@@ -1150,11 +1041,9 @@ def _patch_gemma4_vision_pooler_fp16(pooler_cls, vision_cls):
                 and hidden_states.is_floating_point()
                 and hidden_states.dtype != target_dtype
             ):
-                # Also covers standardize = False checkpoints.
                 cast = hidden_states.to(target_dtype)
                 if is_tuple:
-                    # Swap the pre-cast tensor wherever it appears, including
-                    # one level down (return_dict=False may nest the tuple).
+                    # return_dict=False may nest the tuple, so also swap one level down.
                     output = tuple(
                         cast if element is hidden_states else (
                             tuple(cast if item is hidden_states else item for item in element)
@@ -1163,8 +1052,7 @@ def _patch_gemma4_vision_pooler_fp16(pooler_cls, vision_cls):
                         for element in output
                     )
                 else:
-                    # Keep captured hidden_states consistent: the capture
-                    # wrapper ties its final entry to the pre-cast final state.
+                    # The capture wrapper ties the final hidden_states entry to the pre-cast state, so swap it too.
                     extra = getattr(output, "hidden_states", None)
                     if isinstance(extra, tuple) and len(extra) > 0 \
                             and extra[-1] is hidden_states:
@@ -1181,7 +1069,6 @@ def _patch_gemma4_vision_pooler_fp16(pooler_cls, vision_cls):
 
     @functools.wraps(_original_pooler_forward)
     def pooler_forward(self, *args, **kwargs):
-        # fp16 only; bf16 / fp32 stay bit-identical to upstream.
         if args and torch.is_tensor(args[0]) and args[0].dtype == torch.float16:
             args = (args[0].float(),) + args[1:]
         elif torch.is_tensor(kwargs.get("hidden_states", None)) and \
@@ -1214,19 +1101,15 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma4VisionPoolerFP16)
 
 
-# Force float32 through embedding_projection. Mirrors patch_Gemma3nMultimodalEmbedder_forward.
-
 @torch_compile
 def _Gemma4MultimodalEmbedder_RMSNorm_forward(self, x: torch.Tensor) -> torch.Tensor:
     output = gemma_rms_normalize(self, x.float())
     if getattr(self, "with_scale", True) and hasattr(self, "weight"):
         output = output * self.weight.float()
-    # Stay in float32: the caller casts next, and a bfloat16 hop here costs
-    # 1.9e-3 relative on an fp32 projector.
+    # Stay in float32: the caller casts next, and a bfloat16 hop here loses precision on an fp32 projector.
     return output
 
 def patch_Gemma4MultimodalEmbedder_forward():
-    """Force float32 computation for Gemma4MultimodalEmbedder to preserve spatial precision."""
     try:
         import transformers.models.gemma4.modeling_gemma4 as mod
         Gemma4MultimodalEmbedder = mod.Gemma4MultimodalEmbedder
@@ -1236,16 +1119,12 @@ def patch_Gemma4MultimodalEmbedder_forward():
     def forward(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
         old_dtype = inputs_embeds.dtype
         emb_norm = _Gemma4MultimodalEmbedder_RMSNorm_forward(self.embedding_pre_projection_norm, inputs_embeds)
-        # Call the module, never `.weight`: a PEFT lora.Linear applies its delta
-        # only in forward, so reading the weight trains the adapter to no effect.
+        # Call the module, never `.weight`: a PEFT lora.Linear applies its delta only in forward.
         projection = self.embedding_projection
-        # Match the weight dtype: only a float32 projector computes in float32.
-        # Promoting a half one needs an autocast several backends refuse, or a
-        # Parameter rebuild Dynamo cannot trace.
+        # Promoting a half projector needs autocast some backends refuse, or a rebuild Dynamo cannot trace.
         weight = getattr(projection, "weight", None)
         compute_dtype = torch.float32 if weight is None else weight.dtype
-        # An enclosing bf16 autocast downcasts even float32 operands. Guarded
-        # because autocast rejects meta and unregistered custom backends.
+        # Enclosing bf16 autocast downcasts even float32 operands; autocast rejects meta and some custom backends.
         try:
             autocast_off = torch.autocast(device_type = emb_norm.device.type, enabled = False)
         except (RuntimeError, AssertionError):
@@ -1264,14 +1143,7 @@ TEMPORARY_PATCHES.append(patch_Gemma4MultimodalEmbedder_forward)
 
 
 def patch_Gemma4_static_cache_backport(phase = "post_compile"):
-    """#6028 backport for installs whose unsloth still forces a static cache.
-
-    A static cache makes transformers skip mask materialisation at prefill, which
-    drops Gemma's bidirectional image block overlay, so image tokens attend
-    causally. Current unsloth gates this per request; older ones consult only
-    `_supports_static_cache`, so clear it on the Gemma 4 generation classes. That
-    costs text-only generation the static cache, hence the guard below.
-    """
+    """With a static cache, transformers skips Gemma's bidirectional image mask at prefill on older unsloth. #6028"""
     if phase != "post_compile": return
     # unsloth_zoo must not import unsloth; absent means too early to tell.
     vision = sys.modules.get("unsloth.models.vision")

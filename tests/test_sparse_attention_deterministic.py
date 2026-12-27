@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import contextlib
 import os
@@ -29,8 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 @contextlib.contextmanager
 def _deterministic_mode():
-    # torch.use_deterministic_algorithms also sets torch._inductor.config.deterministic: restore it on its own, or an
-    # Inductor-only setting (TORCHINDUCTOR_DETERMINISTIC=1) is lost for the rest of the worker.
+    # use_deterministic_algorithms also sets Inductor's deterministic flag, so restore that flag on its own.
     import torch._inductor.config as inductor_config
 
     previous = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled())
@@ -214,7 +200,7 @@ def test_gpu_deterministic_training_is_bitwise_repeatable(deterministic, monkeyp
     q0 = torch.randn(b, s, h, d, device = "cuda", dtype = torch.bfloat16, generator = g)
     kv0 = torch.randn(b, n, d, device = "cuda", dtype = torch.bfloat16, generator = g)
     sink = torch.randn(h, device = "cuda", generator = g)
-    # Distinct slots per query (flex fallback assumes no repeats); first 128 kv rows only, so each gets many atomic adds.
+    # No repeated slots per query (flex fallback assumes it); 128 kv rows get many atomic adds each.
     idx = torch.stack([torch.randperm(128, device = "cuda", generator = g)[:k] for _ in range(b * s)])
     idx = idx.view(b, s, k).to(torch.int32)
     deterministic()
@@ -234,7 +220,6 @@ def test_gpu_deterministic_training_is_bitwise_repeatable(deterministic, monkeyp
     sa.sparse_attn_reference(q, kv, sink, idx, d ** -0.5).square().sum().backward()
     for got, want in zip(first, (q.grad, kv.grad)):
         assert (got.float() - want).abs().max() <= 0.05 * want.abs().max() + 1e-3
-    # A forced Triton backend raises in its backward instead of silently reordering sums.
     q, kv = q0.clone().requires_grad_(), kv0.clone().requires_grad_()
     out = sa.sparse_attn(q, kv, sink, idx, d ** -0.5, backend = "triton")
     with pytest.raises(RuntimeError, match = "deterministic"):

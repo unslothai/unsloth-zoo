@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CachedAutotuner.run skips FLA's disk-cache key unless FLA_CACHE_MODE reads the cache (unsloth#10806)."""
 
 import importlib.util
 import pathlib
@@ -51,7 +36,7 @@ def tuner(cache_mod):
     configs = [triton.Config({}, num_warps=w) for w in (1, 2)]
     try:
         return cache_mod.fla_cache_autotune(configs=configs, key=["N"])(kernel)
-    except RuntimeError as e:  # older triton (3.3) needs an active GPU driver to build an Autotuner
+    except RuntimeError as e:
         pytest.skip(f"no triton driver: {e}")
 
 

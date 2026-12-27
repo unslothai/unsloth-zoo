@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""UNSLOTH_ROCM_TUNABLEOP: off by default, a no-op without ROCm torch >= 2.15 or with a user PYTORCH_TUNABLEOP_* pin;
-when on, step 1 is tuned and step 2 onwards runs on the table plus wildcard twins of the token dimension."""
 
 import ast
 import importlib.util
@@ -34,13 +18,13 @@ V = "GemmTunableOp_BFloat16_TN"
 
 def test_wildcard_rows_token_dim_only():
     rows = [
-        (V, "tn_2048_4000_1024_ld_1024_1024_2048", "Gemm_Hipblaslt_850", "1.08"),   # forward: N = tokens
-        ("GemmTunableOp_BFloat16_NT", "nt_1024_2048_4000_ld_1024_2048_1024", "Gemm_Rocblas_-11", "0.9"),  # dW: K
+        (V, "tn_2048_4000_1024_ld_1024_1024_2048", "Gemm_Hipblaslt_850", "1.08"),
+        ("GemmTunableOp_BFloat16_NT", "nt_1024_2048_4000_ld_1024_2048_1024", "Gemm_Rocblas_-11", "0.9"),
         (V, "tn_16_4000_1024_ld_1024_1024_16", "Default", "0.01"),
         (V, "tn_4000_4000_16_ld_16_16_4000", "Gemm_Hipblaslt_1", "0.1"),     # two dims equal: ambiguous, skipped
-        (V, "tn_2048_3000_1024_ld_1024_1024_2048", "Gemm_Hipblaslt_2", "0.5"),  # another length: no twin
+        (V, "tn_2048_3000_1024_ld_1024_1024_2048", "Gemm_Hipblaslt_2", "0.5"),
         ("GemmStridedBatchedTunableOp_BFloat16_TN", "tn_64_4000_64_ld_64_64_64_B_8", "Gemm_Hipblaslt_3", "0.1"),
-        (V, "tn_2048_*_1024_ld_1024_1024_2048", "Gemm_Hipblaslt_850", "1.08"),  # twin already present
+        (V, "tn_2048_*_1024_ld_1024_1024_2048", "Gemm_Hipblaslt_850", "1.08"),
     ]
     out = rt.wildcard_rows(rows, 4000)
     assert [r[1] for r in out] == ["nt_1024_2048_*_ld_1024_2048_1024", "tn_16_*_1024_ld_1024_1024_16"]
@@ -120,7 +104,7 @@ def test_off_by_default_is_a_no_op(env, tmp_path):
 
 
 @pytest.mark.parametrize("torch_factory", [
-    lambda: fake_torch(hip = None, version = "2.15.0+cu132"),               # CUDA torch
+    lambda: fake_torch(hip = None, version = "2.15.0+cu132"),
     lambda: types.SimpleNamespace(__version__ = "2.14.1+rocm7.13", version = types.SimpleNamespace(hip = "7.13"),
                                   cuda = types.SimpleNamespace(tunable = types.SimpleNamespace(enable = lambda *a: None))),
 ])
@@ -147,12 +131,12 @@ def test_tune_first_step_then_wildcard(tmp_path, monkeypatch):
     model = FakeModel()
     assert rt.install_tunableop(torch, model, {"UNSLOTH_ROCM_TUNABLEOP": "1", "UNSLOTH_ROCM_TUNABLEOP_FILE": str(path)}) == str(path)
     names = [c[0] for c in tun.calls]
-    assert names[:2] == ["set_filename", "enable"] and "read_file" not in names  # no table yet
+    assert names[:2] == ["set_filename", "enable"] and "read_file" not in names
     assert ("tuning_enable", (True,)) in tun.calls and ("set_max_tuning_duration", (rt.MAX_TUNING_MS,)) in tun.calls
     assert _tuning_file(tun) == str(path) + ".partial"
-    model(input_ids = Ids(2, 2000))          # step 1: tuned, nothing switched yet
+    model(input_ids = Ids(2, 2000))
     assert ("wildcard_fallback_enable", (True,)) not in tun.calls
-    model(input_ids = Ids(1, 3333))          # step 2: table written, tuning off, wildcard on
+    model(input_ids = Ids(1, 3333))
     tail = tun.calls[-4:]
     assert tail == [("tuning_enable", (False,)), ("set_filename", (str(path), False)), ("read_file", (str(path),)),
                     ("wildcard_fallback_enable", (True,))]
@@ -169,7 +153,7 @@ def _tuning_file(tun):
 
 
 def test_rejected_table_is_retuned(tmp_path, monkeypatch):
-    # torch rejects a table whose validators (hipBLASLt / rocBLAS version, GPU arch) differ: tune instead of using it.
+    # torch rejects a table whose validators (BLAS version, GPU arch) differ, so tune instead.
     path = tmp_path / "table.csv"
     path.write_text("Validator,PT_VERSION,2.15.0\n", encoding = "utf-8")
     monkeypatch.setenv("UNSLOTH_ROCM_TUNABLEOP_FILE", str(path))
@@ -180,8 +164,7 @@ def test_rejected_table_is_retuned(tmp_path, monkeypatch):
 
 
 def test_interrupted_tuning_is_not_cached(tmp_path, monkeypatch):
-    # TunableOp appends tuned rows to its filename while tuning; a run stopped after step 1 must not leave them
-    # where the next run would load them as a finished table and skip tuning.
+    # TunableOp appends rows while tuning; a stopped run must not leave them as a finished table.
     path = tmp_path / "table.csv"
     monkeypatch.setenv("UNSLOTH_ROCM_TUNABLEOP_FILE", str(path))
     env = {"UNSLOTH_ROCM_TUNABLEOP": "1", "UNSLOTH_ROCM_TUNABLEOP_FILE": str(path)}
@@ -207,7 +190,7 @@ def test_no_grad_forwards_do_not_advance_tuning(tmp_path, monkeypatch):
     model(input_ids = Ids(1, 60))
     assert rt.TUNABLEOP_STATE["phase"] == "tuning" and not path.exists()
     grad["on"] = True
-    model(input_ids = Ids(1, 4000))          # first training step
+    model(input_ids = Ids(1, 4000))
     model(input_ids = Ids(1, 3000))
     assert rt.TUNABLEOP_STATE["phase"] == "wildcard" and rt.TUNABLEOP_STATE["tokens"] == 4000
 
@@ -228,7 +211,7 @@ class FakeParam:
 
 
 def test_finalizes_only_after_a_backward(tmp_path, monkeypatch):
-    # Chunked GRPO runs several gradient-enabled forwards before its backward: those must not end tuning.
+    # Chunked GRPO runs several grad-enabled forwards before backward; they must not end tuning.
     path = tmp_path / "table.csv"
     monkeypatch.setenv("UNSLOTH_ROCM_TUNABLEOP_FILE", str(path))
     tun = FakeTunable([(V, "tn_2048_4000_1024_ld_1024_1024_2048", "Gemm_Hipblaslt_850", "1.08")])

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""An OOM in the GRPO packed (grad) forward caps the packed length rather than disabling packing for the run; the real grpo_accumulated_loss block runs on CPU."""
 
 import contextlib
 import inspect
@@ -57,7 +42,6 @@ class _Model(torch.nn.Module):
 
 
 class _OOMInVerifyModel(_Model):
-    """The packed forward succeeds; the first per-row verifier forward runs out of memory."""
 
     def __init__(self):
         super().__init__()
@@ -208,7 +192,6 @@ def test_capped_batch_skips_packing_prep(monkeypatch):
     assert ns["_pack_T"] == int((LONG != PAD_ID).sum())
     assert "_pack_flat_ids" not in ns
     assert "_pack_active" not in ns
-    # below the cap the prep runs as before
     ns = _run(model, SHORT)
     assert ns["_pack_flat_ids"].shape[1] == ns["_pack_T"]
     assert "_pack_active" in ns

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A failed merge must release a staged resized tensor and not leak it into later merges."""
 
 from __future__ import annotations
 
@@ -61,7 +46,6 @@ def _staged():
 
 
 def _failed_resized_merge(tmp_path, monkeypatch):
-    """Vocab-grown merge that dies after at least one resized tensor was staged."""
     model, base_dir = _base(tmp_path, "base_a")
     model.resize_token_embeddings(NEW_VOCAB)
     pm = _peft(model)
@@ -90,7 +74,7 @@ def _failed_resized_merge(tmp_path, monkeypatch):
 
 
 def test_failed_resized_merge_releases_staged_tensors(tmp_path, monkeypatch):
-    # The model is gone once the helper returns: nothing but merge state may keep its staged tensors alive.
+    # Only merge state could keep the staged tensors alive here.
     refs = _failed_resized_merge(tmp_path, monkeypatch)
     gc.collect()
     alive = [r() for r in refs if r() is not None]
@@ -103,7 +87,6 @@ def test_failed_resized_merge_releases_staged_tensors(tmp_path, monkeypatch):
 def test_merge_after_failed_resized_merge_is_not_stale(tmp_path, monkeypatch):
     _failed_resized_merge(tmp_path, monkeypatch)
     gc.collect()
-    # A later merge of a different, NOT resized model must write its own lm_head / embed (64 rows).
     model_b, base_dir_b = _base(tmp_path, "base_b")
     pm_b = _peft(model_b)
     ref_head = pm_b.get_output_embeddings().weight.detach().cpu().clone()
