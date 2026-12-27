@@ -94,6 +94,53 @@ def test_torch_grouped_mm_gets_spare_rows(padded, widths, monkeypatch):
         assert rows == ENDS[-1] + (64 if padded and wide % 64 else 0)
 
 
+class _GroupedOperands(TorchDispatchMode):
+
+    def __init__(self):
+        super().__init__()
+        self.given = []
+
+    def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+        if func.overloadpacket.__name__ == "_grouped_mm":
+            self.given.append(args[:2])
+        return func(*args, **(kwargs or {}))
+
+
+def test_lora_chain_on_torch_grouped_mm(padded, monkeypatch):
+    # torch's own backward computes these weight gradients, and every layer must stay on it.
+    offsets = torch.tensor(ENDS, dtype = torch.int32)
+    try:
+        torch._grouped_mm(torch.ones(ENDS[-1], 8), torch.ones(4, 8, 8), offs = offsets)
+    except (AttributeError, NotImplementedError, RuntimeError):
+        pytest.skip("this torch has no _grouped_mm on the CPU")
+    wide, rank, layers = 128, 40, 3
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(ENDS[-1], wide, generator = g)
+    loras = [(torch.randn(4, wide, rank, generator = g) * 0.05, torch.randn(4, rank, wide, generator = g) * 0.05, 1.0)
+             for _ in range(layers)]
+
+    def grads(supported, see):
+        monkeypatch.setattr(mu, "_grouped_mm_supported_on", lambda device: supported)
+        leaves = [t.clone().requires_grad_() for lora in loras for t in lora[:2]]
+        h = x.clone().requires_grad_()
+        for first, second in zip(leaves[::2], leaves[1::2]):
+            h = h + mu._separated_lora_delta(h, (first, second, 1.0), offsets)
+        with see:
+            h.square().sum().backward()
+        return [t.grad for t in leaves]
+
+    seen = _GroupedOperands()
+    got = grads(True, seen)
+    products = [(a, b) for a, b in seen.given if b.dim() == 2]
+    assert len(products) == 2 * layers
+    for a, b in products:
+        operand = a if a.shape[0] == rank else b
+        rows = operand.untyped_storage().nbytes() // (operand.itemsize * rank)
+        assert rows == ENDS[-1] + (64 if padded else 0)
+    for ours, loop in zip(got, grads(False, _GroupedOperands())):
+        torch.testing.assert_close(ours, loop, rtol = 1e-4, atol = 1e-5)
+
+
 @pytest.mark.parametrize("widths", WIDTHS)
 def test_traced_loops(padded, widths):
     x, w, grad, offsets, want = _case(*widths)
@@ -124,6 +171,11 @@ for wide, out in ((12, 5760), (40, 5760), (96, 5760), (300, 5760), (5760, 40)):
     dw = mu._grouped_mm_fp16_wgrad_eager(x, grad, offsets)
     want = x[500:].double().T @ grad[500:].double()
     assert (dw[2].double() - want).norm() < 0.01 * want.norm()
+    if wide % 8 == 0 and mu._grouped_mm_supported_on(x.device):
+        w = torch.zeros(3, wide, out, dtype = x.dtype, device = x.device).requires_grad_()
+        mu._torch_grouped_mm(x.requires_grad_(), w, offsets).backward(grad)
+        assert (w.grad[2].double() - want).norm() < 0.01 * want.norm()
+        print("torch._grouped_mm backward", wide, out)
     torch.cuda.synchronize()
 print("no fault")
 """

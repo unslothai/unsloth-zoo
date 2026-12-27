@@ -502,7 +502,7 @@ def _record_grouped_mm_sync(kind):
 
 
 def _contiguous_grad(grad):
-    return grad.contiguous()
+    return spare_rows(grad.contiguous())
 
 
 class _ContiguousGrad(torch.autograd.Function):
@@ -513,11 +513,13 @@ class _ContiguousGrad(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        return grad.contiguous()
+        return _contiguous_grad(grad)
 
 
 def _torch_grouped_mm(inputs, weight, offsets):
     """torch._grouped_mm's own backward raises "Invalid strides/sizes" for an expanded gradient."""
+    if weight.requires_grad and torch.is_grad_enabled():
+        inputs = spare_rows(inputs)  # torch saves this tensor for its own weight gradient
     out = torch._grouped_mm(inputs, weight, offs=offsets)
     if out.requires_grad:
         if torch.compiler.is_compiling():
