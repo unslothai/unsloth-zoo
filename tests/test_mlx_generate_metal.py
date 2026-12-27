@@ -511,7 +511,7 @@ _SMALL_MLA = dict(q_lora_rank=8, kv_lora_rank=8, qk_rope_head_dim=4, qk_nope_hea
 _SMALL_GDN = dict(linear_num_value_heads=2, linear_num_key_heads=2, linear_key_head_dim=8, linear_value_head_dim=16, linear_conv_kernel_dim=4, full_attention_interval=2)
 _SMALL_KDA = dict(linear_attn_config=dict(kda_layers=[1], full_attn_layers=[2], num_heads=2, head_dim=16, short_conv_kernel_size=4))
 _SMALL_LFM = dict(conv_bias=False, conv_L_cache=3, layer_types=["conv", "full_attention"])
-_SMALL_SSM = dict(mamba_n_heads=4, mamba_d_head=16, mamba_d_state=16, mamba_d_conv=4, mamba_n_groups=1, mamba_conv_bias=True, mamba_proj_bias=False)
+_SMALL_SSM = dict(mamba_n_heads=4, mamba_d_head=16, mamba_d_state=32, mamba_d_conv=4, mamba_n_groups=1, mamba_conv_bias=True, mamba_proj_bias=False)
 _PAD_MASKING_CONFIGS = {
     "lfm2": dict(_SMALL_LFM, block_dim=32, block_multiple_of=8, block_ffn_dim_multiplier=1.0, block_auto_adjust_ff_dim=False, block_ff_dim=64),
     "lfm2_moe": dict(_SMALL_LFM, **_SMALL_MOE, use_expert_bias=False, num_dense_layers=1),
@@ -527,9 +527,9 @@ _PAD_MASKING_CONFIGS = {
     "qwen3_next": dict(_SMALL_GDN, **_SMALL_MOE, decoder_sparse_step=1, mlp_only_layers=[], partial_rotary_factor=0.5),
     "granitemoehybrid": dict(_SMALL_SSM, attention_bias=False, embedding_multiplier=1.0, attention_multiplier=0.3, logits_scaling=1.0,
                              residual_multiplier=1.0, layer_types=["mamba", "attention"], shared_intermediate_size=64),
-    "mamba2": dict(num_heads=4, head_dim=16, state_size=16, conv_kernel=4, n_groups=1, use_bias=False, use_conv_bias=True,
+    "mamba2": dict(num_heads=4, head_dim=16, state_size=32, conv_kernel=4, n_groups=1, use_bias=False, use_conv_bias=True,
                    tie_word_embeddings=True, time_step_limit=[0.001, 100.0], time_step_rank="auto"),
-    "plamo2": dict(hidden_size_per_head=8, attention_window_size=512, full_attention_idx=[1], mamba_d_state=16, mamba_num_heads=4),
+    "plamo2": dict(hidden_size_per_head=8, attention_window_size=512, full_attention_idx=[1], mamba_d_state=32, mamba_num_heads=4),
 }
 
 
@@ -568,16 +568,17 @@ def test_recurrent_rows_prefill_together_and_leave_where_their_prompts_end(monke
     ]
     tokenizer, defaults = types.SimpleNamespace(eos_token_id=None, decode=lambda ids, **_: ""), GenerationDefaults(stop_token_ids=())
     generate_batch(model, tokenizer, requests, defaults=defaults)
-    assert shapes[:3] == [(4, 25), (3, 24), (1, 53)]
-    assert heard[2] == [(25, 26, 0), (26, 26, 0)] and heard[1] == [(25, 103, 0), (49, 103, 0), (102, 103, 0), (103, 103, 0)]
+    assert [shape for shape in shapes if shape[1] > 1] == [(4, 25), (3, 24), (1, 53)]
+    assert heard == {row: [(length - 1, length, 0), (length, length, 0)] for row, length in enumerate((50, 103, 26, 50))}
     shapes.clear()
     with BatchStream(model, tokenizer, defaults=defaults) as stream:
         for request in requests:
             stream.add(request)
         assert not shapes
+        stream.cancel(1)
         while stream.rows_in_flight:
             stream.step()
-    assert [shape for shape in shapes if shape[1] > 1] == [(1, 49), (1, 102), (1, 25), (1, 49)]
+    assert [shape for shape in shapes if shape[1] > 1] == [(3, 25), (2, 24)]
 
 
 def _own_copy(value):
