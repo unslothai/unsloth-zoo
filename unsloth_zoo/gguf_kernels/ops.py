@@ -1135,7 +1135,7 @@ _ROCM_ADDEND_ROWS = {
     T.IQ3_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ2_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ1_S: (_ANY_ROWS, _ANY_ROWS),
     T.IQ1_M: (_ANY_ROWS, _ANY_ROWS), T.Q2_K: (_ANY_ROWS, _ANY_ROWS), T.TQ1_0: (_ANY_ROWS, _ANY_ROWS), T.TQ2_0: (_ANY_ROWS, _ANY_ROWS),
 }
-_R9700_ADDEND = {T.IQ1_M: "IQ1_M", T.Q2_K: "Q2_K", T.TQ1_0: "TQ1_0", T.TQ2_0: "TQ2_0"}  # not timed on other cards
+_R9700_ADDEND = {T.IQ1_M: "IQ1_M", T.Q2_K: "Q2_K", T.Q3_K: "Q3_K", T.TQ1_0: "TQ1_0", T.TQ2_0: "TQ2_0"}  # not timed on other cards
 
 
 def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):

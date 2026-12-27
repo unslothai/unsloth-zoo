@@ -500,7 +500,8 @@ def test_radeon_adds_the_lora_afterwards_where_the_kernel_was_slower(monkeypatch
         for ggml_type in (T.Q2_K, T.IQ1_M, T.TQ1_0, T.TQ2_0):
             assert ops._rocm_adds_after(gpu, ggml_type, 17, True) is not on
             assert ops._rocm_adds_after(gpu, ggml_type, 8, False) is not on
-        assert ops._rocm_adds_after(gpu, T.TQ1_0, 8, True) is not on
+        assert ops._rocm_adds_after(gpu, T.TQ1_0, 8, True) is not on and ops._rocm_adds_after(gpu, T.Q3_K, 8, True) is not on
+        assert ops._rocm_adds_after(gpu, T.Q3_K, 8, False)
         assert ops._rocm_adds_after(gpu, T.Q2_K, 8, True) and ops._rocm_adds_after(gpu, T.Q2_K, 16, True)
         assert ops._rocm_adds_after(gpu, T.Q2_K, 1, True) is not on
     assert not ops._rocm_adds_after(cpu, T.MXFP4, 40, False)
