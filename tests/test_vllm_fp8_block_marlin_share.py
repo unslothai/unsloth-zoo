@@ -64,6 +64,37 @@ def _vllm_034_cuda_list(sm, deep_gemm = False):
     ]
 
 
+def _vllm_036_cuda_list(sm, deep_gemm = False):
+    return [
+        _kernel("FlashInferFp8DeepGemmDynamicBlockLinearKernel", deep_gemm and sm == 100),
+        _kernel("DeepGemmFp8BlockLinearKernel", deep_gemm and sm >= 90),
+        _kernel("FlashInferTrtllmFp8BlockLinearKernel", False),
+        _kernel("CutlassFp8BlockLinearKernel", sm >= 90),
+        _kernel("B12xFp8BlockLinearKernel", False),
+        _kernel("MarlinFp8LinearKernel", True),
+        _kernel("HummingFp8LinearKernel", False),
+        _kernel("TritonFp8BlockLinearKernel", True),
+        _kernel("BlockWiseTorchFp8LinearKernel", True),
+    ]
+
+
+@pytest.mark.parametrize("sm,deep_gemm,picked,backend", [
+    (89, False, "MarlinFp8LinearKernel", "triton"),
+    (90, True, "DeepGemmFp8BlockLinearKernel", "cutlass"),
+    (100, True, "FlashInferFp8DeepGemmDynamicBlockLinearKernel", "cutlass"),
+    (120, False, "CutlassFp8BlockLinearKernel", None),
+])
+def test_the_names_of_vllm_036(vu, monkeypatch, sm, deep_gemm, picked, backend):
+    _install_fake_vllm(monkeypatch, _vllm_036_cuda_list(sm, deep_gemm))
+    assert vu._vllm_fp8_block_auto_kernel(sm) == picked
+    args, message = vu._vllm_fp8_block_share_backend_args({}, {"kernel_config"}, sm)
+    if backend is None:
+        assert (args, message) == ({}, None)
+    else:
+        assert args == {"kernel_config": {"linear_backend_per_quant": {"fp8_block_w8a8": backend}}}
+        assert picked in message
+
+
 def test_sm89_picks_marlin_and_pins_triton_for_block_fp8_only(vu, monkeypatch):
     _install_fake_vllm(monkeypatch, _vllm_034_cuda_list(89))
     assert vu._vllm_fp8_block_auto_kernel(89) == "MarlinFP8ScaledMMLinearKernel"
@@ -215,7 +246,8 @@ def test_state_dict_refuses_a_marlin_repacked_weight(vu):
         vu.get_vllm_state_dict(llm, config = config, load_in_fp8 = True)
 
 
-def test_state_dict_refuses_deep_gemm_scales(vu):
-    llm, config = _fake_llm(marlin = False, kernel = "DeepGemmFp8BlockScaledMMKernel")
-    with pytest.raises(RuntimeError, match = r"rewrote the FP8 weight of model\.layers\.0\.self_attn\.q_proj.*DeepGemmFp8BlockScaledMMKernel"):
+@pytest.mark.parametrize("kernel", ["DeepGemmFp8BlockScaledMMKernel", "DeepGemmFp8BlockLinearKernel"])
+def test_state_dict_refuses_deep_gemm_scales(vu, kernel):
+    llm, config = _fake_llm(marlin = False, kernel = kernel)
+    with pytest.raises(RuntimeError, match = r"rewrote the FP8 weight of model\.layers\.0\.self_attn\.q_proj.*" + kernel):
         vu.get_vllm_state_dict(llm, config = config, load_in_fp8 = True)

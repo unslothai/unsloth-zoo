@@ -81,6 +81,7 @@ class _FakeMMKernel:
 
 @pytest.mark.parametrize("grouped", (False, True))
 def test_tile_that_does_not_fit_retries_smaller_and_remembers(monkeypatch, grouped):
+    monkeypatch.setattr(gguf_ops, "_TILES_ON", False)  # the general rule on every card
     fake = _FakeMMKernel(fits = 32)
     monkeypatch.setattr(gguf_ops, "_tk", SimpleNamespace(mm_kernel = fake))
     monkeypatch.setattr(gguf_ops, "_MM_BLOCK_M_CAP", {}, raising = False)
@@ -102,6 +103,7 @@ def test_tile_that_does_not_fit_retries_smaller_and_remembers(monkeypatch, group
 @pytest.mark.parametrize("cap, rocm", [((12, 0), False), ((8, 9), False), ((8, 6), False), ((9, 0), False), ((12, 0), True)])
 @pytest.mark.parametrize("ggml_type", (T.IQ2_XXS, T.IQ4_XS, T.Q4_K, T.Q8_0))
 def test_grouped_backward_tiles_by_card_and_rows(monkeypatch, cap, rocm, ggml_type):
+    monkeypatch.setattr(gguf_ops, "_TILES_ON", False)  # the general rule, for whatever has no measured tile
     seen = []
 
     class Kernel:

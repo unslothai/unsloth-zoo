@@ -21,6 +21,7 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
 def fresh(monkeypatch):
     monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNKS_DEFAULT", {})
     monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNKS_FAILED", set())
+    monkeypatch.setattr(gguf_ops, "_GROUPED_TORCH_MM_FAILED", set())
     monkeypatch.setattr(gguf_ops, "_DOT_LOWERS", {})
     monkeypatch.delenv("UNSLOTH_GGUF_GROUPED_DEVICE", raising = False)
 
