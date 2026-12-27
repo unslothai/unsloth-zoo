@@ -460,6 +460,9 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
     want = _exact(x.detach(), dense, counts, addend.detach(), trans_b)
     ulp = torch.finfo(dtype).eps
     error = (y.detach().double().cpu() - want).abs()
+    if fmt == "gguf":  # unsloth's kernel for a few rows keeps each weight in float32
+        exact = _exact(x.detach(), p.dequantize(torch.float32), counts, addend.detach(), trans_b)
+        error = torch.minimum(error, (y.detach().double().cpu() - exact).abs())
     assert (error <= 0.55 * ulp * want.abs() * 2 + 2e-5).float().mean() > 0.99
     # On average the addend survives whole.
     base = product(x.detach(), counts.to("cuda", torch.int32), None)

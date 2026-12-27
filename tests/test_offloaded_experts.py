@@ -127,6 +127,7 @@ def card(monkeypatch):
     for name in ("synchronize", "empty_cache", "current_stream", "stream"):
         monkeypatch.setattr(torch.cuda, name, lambda *a, **k: _Event())
     monkeypatch.setattr(torch.cuda, "Event", lambda **k: _Event())
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *a, **k: 0)  # raises for a card that is not there
     monkeypatch.setattr(oe, "_MIN_STACK_BYTES", 256)
     monkeypatch.setattr(oe.OffloadedExperts, "_stage", lambda self, n: emulated(n, dtype = torch.uint8))
 

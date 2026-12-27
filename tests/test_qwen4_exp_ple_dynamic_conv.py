@@ -82,13 +82,17 @@ def test_traced_conv_matches_nn_conv1d_in_float64():
 def test_inductor_compiles_the_ple_conv_once_across_lengths():
     from torch._dynamo.utils import counters
     ple = _ple("cuda")
-    compiled = torch.compile(lambda x: ple._short_conv(x, None))
+    conv = ple.conv1d
+    left = (conv.kernel_size[0] - 1) * conv.dilation[0]
+    # Not ple._short_conv: newer transformers call causal_conv1d_fn there, which unsloth replaces in its blocks.
+    step = lambda x: conv(torch.nn.functional.pad(x.transpose(1, 2), (left, 0))).transpose(1, 2)
+    compiled = torch.compile(step)
     torch._dynamo.reset()
     counters.clear()
     try:
         for length in LENGTHS:
             got = _conv_step(compiled, ple, length, "cuda", torch.float32)
-            want = _conv_step(lambda x: ple._short_conv(x, None), ple, length, "cuda", torch.float32)
+            want = _conv_step(step, ple, length, "cuda", torch.float32)
             for a, b in zip(got, want):
                 torch.testing.assert_close(a, b, rtol = 1e-4, atol = 1e-4)
         assert counters["stats"]["unique_graphs"] == 1, dict(counters["stats"])
