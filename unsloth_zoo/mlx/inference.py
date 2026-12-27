@@ -10806,9 +10806,9 @@ def _verify_experts_accepts(module, mlp, x, top_k):
     if (_SCOPED_MOE_TRACE.get() or os.environ.get("UNSLOTH_MLX_FUSED_VERIFY_EXPERTS") == "0"
             or not mx.metal.is_available() or mx.default_device() != mx.gpu
             or type(x) is not mx.array or x.dtype != mx.bfloat16 or x.ndim != 3 or x.shape[0] != 1
-            or not _VERIFY_EXPERTS_MIN_ROWS <= x.shape[1] <= 8 or not 1 <= top_k < 64 or x.shape[1] * top_k > 64 or mlp.training
+            or not _VERIFY_EXPERTS_MIN_ROWS <= x.shape[1] <= 8 or not 1 <= top_k < 64 or x.shape[1] * top_k > 64
             or _switch_base(type(mlp), {module.SwitchGLU: None}) is not module.SwitchGLU
-            or not _verify_experts_activation_ok(mlp.activation)):
+            or mlp.training or not _verify_experts_activation_ok(mlp.activation)):
         return False
     hidden, intermediate = x.shape[-1], getattr(mlp.up_proj, "output_dims", None)
     num_experts = getattr(mlp, "num_experts", 0)
