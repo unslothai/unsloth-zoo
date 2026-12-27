@@ -32,27 +32,45 @@ def fresh(monkeypatch):
     config.cache_key_tag = tag
 
 
-def _grads(fn, batch, kv, transposed):
-    query = torch.empty(batch, TOKENS, HEADS, DIM, device = "meta").transpose(1, 2)
-    key = torch.empty(batch, kv, TOKENS, DIM, device = "meta")
+def _view(batch, heads, tokens, transposed):
     if transposed:
-        key = torch.empty(batch, TOKENS, kv, DIM, device = "meta").transpose(1, 2)
-    key = key[:, :, None].expand(batch, kv, HEADS // kv, TOKENS, DIM).reshape(batch, HEADS, TOKENS, DIM)
-    return key, fn(query, query, key, key, query, None, None, None, TOKENS, TOKENS, 0.0, True, None, None)
+        return torch.empty(batch, tokens, heads, DIM, device = "meta").transpose(1, 2)
+    return torch.empty(batch, heads, tokens, DIM, device = "meta")
 
 
-@pytest.mark.parametrize("batch", [1, 3])
+def _strides(tensors):
+    # A dimension of size 1 has no meaningful stride, and the compiler ignores it.
+    return [[stride for size, stride in zip(t.shape, t.stride()) if size != 1] for t in tensors]
+
+
+def _grads(fn, t):
+    return fn(t, t, t, t, t, None, None, None, t.shape[2], t.shape[2], 0.0, True, None, None)
+
+
 @pytest.mark.parametrize("transposed", [False, True])
-def test_only_repeated_views_get_another_layout(fresh, batch, transposed):
-    before = {kv: [g.stride() for g in _grads(fresh, batch, kv, transposed)[1]] for kv in (2, HEADS)}
-    assert layout.fix_flash_backward_layout(torch) and layout.fix_flash_backward_layout(torch)
-    # Graphs cached on disk before are not loaded again, here and in compile workers.
-    assert torch.compiler.config.cache_key_tag == os.environ["TORCH_COMPILE_CACHE_KEY_TAG"] == "mine," + layout._CACHE_TAG
-    for kv, want in before.items():
-        assert [g.stride() for g in _grads(fresh, batch, kv, transposed)[1]] == want
-    key, (dq, dk, dv) = _grads(fresh, batch, 1, transposed)
-    assert 0 in key.stride() and dk.shape == dv.shape == key.shape
-    assert dq.stride() == dk.stride() == dv.stride() == (TOKENS * HEADS * DIM, DIM, HEADS * DIM, 1)
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("heads", [1, HEADS])
+@pytest.mark.parametrize("tokens", [1, TOKENS])
+def test_the_layout_is_the_one_the_kernel_allocates(fresh, tokens, heads, batch, transposed):
+    shape = (batch, heads, tokens, DIM)
+    dense = [_view(*shape[:3], transposed)]
+    if heads > 1:
+        dense.append(_view(batch, 2, tokens, transposed)[:, :, None].expand(-1, -1, heads // 2, -1, -1).reshape(shape))
+    batch_view = _view(1, heads, tokens, transposed).expand(shape)
+    one_head = _view(batch, 1, tokens, transposed).expand(shape)
+    before = [_strides(_grads(fresh, t)) for t in dense]
+    layout.fix_flash_backward_layout(torch)
+    assert [_strides(_grads(fresh, t)) for t in dense] == before
+    for t in (*dense, batch_view, one_head):
+        kernel = torch.empty_like(t.transpose(1, 2)).transpose(1, 2)
+        assert _strides(_grads(fresh, t)) == _strides([kernel] * 3)
+
+
+def test_only_the_wrong_rule_is_replaced_and_the_disk_cache_tagged(fresh):
+    wrong = layout._key_gradient_strides(torch, fresh) != (96, 4, 32, 1)  # torch >= 2.10
+    assert layout.fix_flash_backward_layout(torch) == layout.fix_flash_backward_layout(torch) == wrong
+    tag = "mine," + layout._CACHE_TAG if wrong else "mine"
+    assert torch.compiler.config.cache_key_tag == os.environ["TORCH_COMPILE_CACHE_KEY_TAG"] == tag
 
 
 def test_a_repaired_torch_is_left_alone(monkeypatch):
@@ -66,11 +84,25 @@ def test_a_repaired_torch_is_left_alone(monkeypatch):
     assert not layout.fix_flash_backward_layout(torch) and fn.__code__ is code
 
 
-def test_another_signature_is_left_alone(monkeypatch):
-    def fn(grad_out, query, key):
-        return grad_out
+def _short(grad_out, query, key):
+    return grad_out
+
+
+def _more(
+    grad_out, query, key, value, out, logsumexp, cum_seq_q, cum_seq_k, max_q, max_k, dropout_p, is_causal,
+    philox_seed, philox_offset, scale = None, *, window = None,
+):
+    return tuple(torch.empty_like(t) for t in (query, key, value))
+
+
+@pytest.mark.parametrize("fn", [_short, _more])
+def test_another_signature_is_left_alone(monkeypatch, fn):
+    code = fn.__code__
     monkeypatch.setattr(_meta_registrations, "meta__scaled_dot_product_flash_backward", fn)
-    assert not layout.fix_flash_backward_layout(torch)
+    assert not layout.fix_flash_backward_layout(torch) and fn.__code__ is code
+
+
+def test_a_torch_without_the_rule(monkeypatch):
     monkeypatch.delattr(_meta_registrations, "meta__scaled_dot_product_flash_backward")
     assert not layout.fix_flash_backward_layout(torch)
 

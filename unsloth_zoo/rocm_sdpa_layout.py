@@ -23,6 +23,7 @@ attention kernel returns, and the first backward pass stops with "expected size 
 __all__ = ["fix_flash_backward_layout"]
 
 import os
+from inspect import signature
 
 _CACHE_TAG = "unsloth_flash_backward_layout"
 
@@ -31,12 +32,8 @@ def _flash_backward(
     grad_out, query, key, value, out, logsumexp, cum_seq_q, cum_seq_k, max_q, max_k, dropout_p, is_causal,
     philox_seed, philox_offset, scale = None,
 ):
-    # Its code runs as torch's function, with the names of torch/_meta_registrations.py.
-    return tuple(
-        torch.empty_like(t.transpose(1, 2), memory_format = torch.contiguous_format).transpose(1, 2)  # noqa: F821
-        if any(size != 1 and stride == 0 for size, stride in zip(t.shape, t.stride())) else torch.empty_like(t)  # noqa: F821
-        for t in (query, key, value)
-    )
+    # Its code runs inside torch/_meta_registrations.py. The kernel allocates in (batch, tokens, heads, dim), like this.
+    return tuple(torch.empty_like(t.transpose(1, 2)).transpose(1, 2) for t in (query, key, value))  # noqa: F821
 
 
 def _key_gradient_strides(torch, fn):
@@ -65,8 +62,9 @@ def fix_flash_backward_layout(torch):
         fn = _meta_registrations.meta__scaled_dot_product_flash_backward
         if fn.__code__ is _flash_backward.__code__:
             return True
-        names = _flash_backward.__code__.co_varnames[:_flash_backward.__code__.co_argcount]
-        if fn.__closure__ or fn.__code__.co_varnames[:fn.__code__.co_argcount] != names or _key_gradient_strides(torch, fn) == (96, 4, 32, 1):
+        if fn.__closure__ or list(signature(fn).parameters) != list(signature(_flash_backward).parameters):
+            return False
+        if _key_gradient_strides(torch, fn) == (96, 4, 32, 1):
             return False
         fn.__code__ = _flash_backward.__code__  # the same function is in all of torch's registries
         _tag_inductor_cache()
