@@ -81,7 +81,6 @@ def _write_tiny_checkpoint(path, kind):
 @pytest.mark.parametrize("lora", [False, True], ids=["base", "lora"])
 @pytest.mark.parametrize("kind", ["vlm", "text"])
 def test_a_selectively_quantized_model_reloads_from_its_merged_4bit_save(tmp_path, kind, lora):
-    """mlx-lm records such a model as per-module entries only, which no loader accepts without a top-level grid."""
     from mlx.utils import tree_unflatten
     from unsloth_zoo.mlx.loader import FastMLXModel
     from unsloth_zoo.mlx.utils import _effective_mlx_quantization_map, _fuse_mlx_module
@@ -135,6 +134,8 @@ def test_a_selectively_quantized_model_reloads_from_its_merged_4bit_save(tmp_pat
     {"group_size": 64, "bits": 4, "lm_head": {"group_size": 64, "bits": 8}},
     {"quant_method": "fp8", "modules_to_not_convert": ["lm_head"]},
     {"group_0": {"weights": {"num_bits": 4}}},
+    {"proj": {"mode": "nf4_dense", "storage": "dense_dequantized", "bits": 4}},
+    {"proj": {"bits": []}},
     {"lm_head": {}},
     {},
 ])

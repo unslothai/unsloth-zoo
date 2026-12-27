@@ -6636,7 +6636,7 @@ def _global_quant_params(quantization):
 def _missing_global_quantization(config):
     entries = config.get("quantization")
     keys = {"group_size", "bits", "mode"}
-    if not isinstance(entries, dict) or keys.intersection(entries):
+    if not isinstance(entries, dict) or not keys.isdisjoint(entries):
         return {}
     counts = Counter()
     modules = {}
@@ -6646,13 +6646,13 @@ def _missing_global_quantization(config):
         if not entry:  # The predicate left this module dense.
             continue
         mode = entry.get("mode", "affine")
-        if not keys.intersection(entry) or not isinstance(mode, str) or mode not in _MLX_QUANT_MODE_DEFAULTS:
+        if keys.isdisjoint(entry) or mode not in ("affine", "mxfp4", "mxfp8", "nvfp4"):
             return {}
-        group, bits = _MLX_QUANT_MODE_DEFAULTS[mode]
-        group, bits = entry.get("group_size") or group, entry.get("bits") or bits
-        if not isinstance(group, int) or not isinstance(bits, int):
+        group, bits = entry.get("group_size"), entry.get("bits")
+        if any(v is not None and (type(v) is not int or v <= 0) for v in (group, bits)):
             return {}
-        counts[group, bits, mode] += 1
+        default_group, default_bits = _MLX_QUANT_MODE_DEFAULTS[mode]
+        counts[group or default_group, bits or default_bits, mode] += 1
         modules[path] = entry
     if not counts:
         return {}
