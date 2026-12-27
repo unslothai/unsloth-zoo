@@ -11,7 +11,7 @@ from typing import List, Optional
 import torch
 
 from unsloth_zoo.rocm_build import is_rocm_torch
-from unsloth_zoo.rocm_expert_tiles import rocm_expert_tile
+from unsloth_zoo.rocm_expert_tiles import rocm_expert_tile, rocm_tiles_on
 
 from .formats import GGML_BLOCK, GGML_TYPE_NAMES, GGMLType as T, TABLE_OFFSETS, ggml_packed_bytes, ggml_row_bytes, ggml_type_id, table_values
 from .reference import dequantize_reference
@@ -1163,7 +1163,9 @@ _ROCM_ADDEND_ROWS = {
     T.Q8_0: (32, _ANY_ROWS), T.Q5_1: (_ANY_ROWS, 32), T.Q5_0: (128, 0), T.Q4_0: (0, _ANY_ROWS),
     T.MXFP4: (_ANY_ROWS, 0), T.Q2_0: (_ANY_ROWS, _ANY_ROWS), T.IQ4_NL: (0, _ANY_ROWS), T.IQ4_XS: (128, 64),
     T.IQ3_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ2_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ1_S: (_ANY_ROWS, _ANY_ROWS),
+    T.IQ1_M: (_ANY_ROWS, _ANY_ROWS), T.Q2_K: (_ANY_ROWS, _ANY_ROWS), T.TQ1_0: (_ANY_ROWS, _ANY_ROWS), T.TQ2_0: (_ANY_ROWS, _ANY_ROWS),
 }
+_R9700_ADDEND = {T.IQ1_M: "IQ1_M", T.Q2_K: "Q2_K", T.Q3_K: "Q3_K", T.TQ1_0: "TQ1_0", T.TQ2_0: "TQ2_0"}  # not timed on other cards
 
 
 def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
@@ -1171,6 +1173,10 @@ def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
         return False
     if _grouped_tile(device, ggml_type, rows_per_expert, trans_b) is not None:
         return False  # with a measured tile the LoRA costs nothing in the kernel
+    if ggml_type in _R9700_ADDEND and not rocm_tiles_on(device.index or 0, _R9700_ADDEND[ggml_type]):
+        return True
+    if ggml_type == T.Q2_K and trans_b and 1 < rows_per_expert <= 16:
+        return True  # 6 to 25% slower with the LoRA inside
     return rows_per_expert > _ROCM_ADDEND_ROWS.get(ggml_type, (0, 0))[0 if trans_b else 1]
 
 
