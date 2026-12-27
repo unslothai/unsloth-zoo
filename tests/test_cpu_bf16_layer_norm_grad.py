@@ -106,7 +106,7 @@ def test_functional_and_torchscript_stay_torchs_own(stock, kind, shape, x):
         pass
 
     module = Module(*shape).to(BF16)
-    if hasattr(torch.jit, "script"):  # newer torch has no TorchScript
+    if hasattr(torch.jit, "trace"):  # torch 2.16 removed TorchScript, Unsloth restores only "script"
         for compiled in (torch.jit.script(module), torch.jit.trace(module, x)):
             assert torch.equal(compiled(x), module(x))
 
