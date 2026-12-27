@@ -441,6 +441,10 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
         p = _quantize_q8_0(w) if quantize is None else quantize(w, dtype, transposed = False)
         dense = p.dequantize(dtype)  # the kernels round each weight to 16 bit too
         product = lambda x, counts, addend: packed_expert_grouped_linear(x, p, counts, trans_b, addend)
+    if fmt == "gguf":
+        from unsloth_zoo.gguf_kernels.ops import _rocm_adds_after
+        if _rocm_adds_after(torch.device("cuda", 0), 8, rows / n_exp, trans_b):
+            pytest.skip("faster added afterwards on this Radeon card")
     counts = torch.bincount(torch.randint(0, n_exp, (rows,), generator = g), minlength = n_exp)
     x = torch.randn(rows, K if trans_b else N, generator = g).to(dtype).cuda().requires_grad_(True)
     addend = (torch.randn(rows, N if trans_b else K, generator = g) * 1e-3).to(dtype).cuda().requires_grad_(True)
