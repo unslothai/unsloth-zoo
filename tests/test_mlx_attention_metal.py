@@ -3265,7 +3265,7 @@ def test_banded_mask_t1_fuses_sink_and_respects_fallbacks(banded_case, monkeypat
             run(clipped, *case.inputs(size = 4, tokens = 1, padding = None), expect_fused = 1, expect_delegated = 1, expect_guards = 0)
         layer.sliding = 4
         with monkeypatch.context() as patch:
-            patch.setattr(layer, "rel_proj", mx.ones((4, 8), mx.bfloat16))
+            patch.setitem(layer, "rel_proj", mx.ones((4, 8), mx.bfloat16))
             patch.setattr(layer, "_prepare_heads", base_heads)
             patch.setattr(layer, "sink_proj", lambda x: mx.full((*x.shape[:2], layer.n_heads), -mx.inf, x.dtype))
             out = run(layer, *case.inputs(size = 4, tokens = 1, padding = None), expect_fused = 1, expect_delegated = 0, expect_guards = 1)
