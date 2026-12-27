@@ -10386,28 +10386,26 @@ class MLXDecisionTrainer:
                 mx.set_cache_limit(prior)
             MLXTrainer._restore_memory_limits(limits)
 
-    def _step_layout(self):
-        size, accumulation = self.args.per_device_train_batch_size, max(1, self.args.gradient_accumulation_steps)
-        # A Clef or d1 runs one record at a time, so micro-batches save no memory and only skew how much a question weighs.
-        return (size * accumulation, 1) if hasattr(self.model, "decision_step") else (size, accumulation)
-
     def _epoch_batches(self, epoch):
         args, lengths = self.args, [len(item["input_ids"]) for item in self.train_dataset]
         rng = random.Random(args.seed + epoch)
-        batch_size, accumulation = self._step_layout()
-        if accumulation > 1:
-            return self._batches(None, batch_size, _length_grouped_batches(lengths, batch_size, rng))
+        size, accumulation = args.per_device_train_batch_size, max(1, args.gradient_accumulation_steps)
+        if accumulation > 1 and not hasattr(self.model, "decision_step"):
+            return self._batches(None, size, _length_grouped_batches(lengths, size, rng))
         # With one micro-batch per step, length grouping would make each step one question type.
         order = list(range(len(lengths)))
         rng.shuffle(order)
-        if args.gradient_accumulation_steps > 1:
+        if accumulation > 1:
             # The longest first, as when grouping by length, so an out-of-memory shows early.
             order.insert(0, order.pop(order.index(max(order, key = lengths.__getitem__))))
-        return self._batches(order, batch_size)
+        batches = self._batches(order, size)
+        # A Clef or d1 runs one record at a time: micro-batches save no memory and skew a question's weight, so a step is one batch.
+        return [sum(batches[i : i + accumulation], []) for i in range(0, len(batches), accumulation)]
 
     def _train(self, resume = None):
         args, model, items = self.args, self.model, self.train_dataset
-        _, accumulation = self._step_layout()
+        batch_size = args.per_device_train_batch_size
+        accumulation = 1 if hasattr(model, "decision_step") else max(1, args.gradient_accumulation_steps)
         steps_per_epoch = math.ceil(len(self._epoch_batches(0)) / accumulation)
         max_steps = args.max_steps if args.max_steps > 0 else math.ceil(args.num_train_epochs * steps_per_epoch)
         multiplier = self._schedule_multiplier(max_steps)
@@ -10432,7 +10430,7 @@ class MLXDecisionTrainer:
         # Each run counts from zero, so a trainer can train again.
         state, self.control = _MLXTrainerState(), _MLXTrainerControl()
         self.state = state
-        state.max_steps, state.logging_steps, state.train_batch_size = max_steps, logging_steps, args.per_device_train_batch_size
+        state.max_steps, state.logging_steps, state.train_batch_size = max_steps, logging_steps, batch_size
         # The intervals a DefaultFlowCallback steps by; one this run does not use never comes round.
         state.eval_steps, state.save_steps = eval_steps or max_steps + 1, save_steps or max_steps + 1
         state.num_train_epochs, state.epoch = math.ceil(max_steps / steps_per_epoch), 0.0
@@ -10461,7 +10459,7 @@ class MLXDecisionTrainer:
             batches = self._epoch_batches(epoch)
             self.control.should_epoch_stop = False
             self._event("on_epoch_begin")
-            accumulated, losses = None, []
+            accumulated, losses, window = None, [], 0
             for index, batch in enumerate(batches):
                 if index < skipped * accumulation:
                     continue
@@ -10470,6 +10468,11 @@ class MLXDecisionTrainer:
                     # Seeded by epoch and record so a resumed run permutes each record identically.
                     rows = [self._permute(row, random.Random(f"{args.seed}-{epoch}-{i}")) for row, i in zip(rows, batch)]
                 loss, grads = step(step.collate(rows))
+                # A short last micro-batch counts by its rows.
+                share = len(batch) / batch_size if accumulation > 1 else 1
+                if share != 1:
+                    loss, grads = loss * share, tree_map(lambda g: g * share, grads)
+                window += share
                 if accumulated is not None:
                     grads = tree_map(mx.add, accumulated, grads)
                 mx.eval(loss, grads)
@@ -10482,7 +10485,7 @@ class MLXDecisionTrainer:
                     continue
 
                 # The epoch's last step may hold fewer micro-batches and averages over those it has.
-                step_loss, window = sum(losses) / len(losses), len(losses)
+                step_loss = sum(losses) / window
                 grads = tree_map(lambda g: g / window, accumulated)
                 grad_norm = None
                 if max_grad_value > 0:
@@ -10498,7 +10501,7 @@ class MLXDecisionTrainer:
                     optimizer.learning_rate = learning_rate if encoder else self.head_learning_rate * scale
                     optimizer.update(model, tree_unflatten([(name, g) for name, g in flat if name in names]))
                 mx.eval(model.parameters(), [optimizer.state for _, optimizer in optimizers.values()])
-                accumulated, losses = None, []
+                accumulated, losses, window = None, [], 0
 
                 state.global_step += 1
                 state.epoch = epoch + (index + 1) / len(batches)

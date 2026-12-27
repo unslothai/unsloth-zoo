@@ -752,6 +752,22 @@ def test_clef_step_does_not_depend_on_how_it_is_split_into_micro_batches(clef):
         assert accumulation == 1 or trainer._epoch_batches(0)[0][0] == 0
     for run in runs[1:]:
         assert run == pytest.approx(runs[0], rel = 1e-3)
+    # A step joins its micro-batches, so dataloader_drop_last still drops only a short micro-batch.
+    trainer = MLXDecisionTrainer(network, _config(), items + items[:3])
+    assert [len(batch) for batch in trainer._epoch_batches(0)] == [4, 3]
+    trainer.args.dataloader_drop_last = True
+    assert [len(batch) for batch in trainer._epoch_batches(0)] == [4, 2]
+
+
+def test_short_last_micro_batch_weighs_by_its_rows(checkpoint):
+    runs = []
+    for batch_size, accumulation in ((3, 1), (2, 2)):
+        model = _without_dropout(load_trainable_decision_model(checkpoint[1], full_finetuning = True))
+        args = _config(per_device_train_batch_size = batch_size, gradient_accumulation_steps = accumulation, max_steps = 1, logging_steps = 1)
+        trainer = MLXDecisionTrainer(model, args, _items()[:3])
+        trainer.train()
+        runs.append([trainer.state.log_history[0][name] for name in ("loss", "grad_norm")])
+    assert runs[1] == pytest.approx(runs[0], rel = 2e-3)
 
 
 def _reference_loss(rows, ordinal, smoothing, brier, weight):
