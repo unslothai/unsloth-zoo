@@ -3689,6 +3689,31 @@ def test_loader_generate_turns_dropout_off_for_the_reply(monkeypatch, vlm, state
 
 
 @real_mlx_only
+def test_an_inference_only_model_keeps_added_dropout_off_after_a_reply(monkeypatch):
+    import mlx_lm
+    from unsloth_zoo.mlx import inference, loader
+    from unsloth_zoo.mlx.generate import generation_mode
+
+    root = nn.Sequential(nn.Linear(4, 4))
+    root._tokenizer = types.SimpleNamespace(eos_token_ids = {2})
+    inference.serve_inference_only(root)
+    inference.invalidate_inference_scopes(root)
+    root.layers.append(nn.Dropout(0.5))
+    during = []
+
+    def stream(*args, **kwargs):
+        during.append(root.layers[1].training)
+        yield types.SimpleNamespace(token = 7)
+
+    monkeypatch.setattr(mlx_lm, "stream_generate", stream)
+    loader._mlx_generate(root, input_ids = [[1, 2]], max_new_tokens = 1)
+    with generation_mode(root):
+        during.append(root.layers[1].training)
+    inference.release_inference_only(root)
+    assert during == [False, False]
+
+
+@real_mlx_only
 @pytest.mark.parametrize("other", ["reply", "batch"])
 def test_overlapping_replies_keep_dropout_off_until_the_last_one_ends(monkeypatch, other):
     import threading

@@ -1392,19 +1392,25 @@ def _release_evaluation(model):
 
 
 @contextmanager
-def dropout_off(model, modules):
-    """Eval mode for one reply where dropout is on: training leaves it on, and so does adding LoRA to a loaded model."""
+def dropout_off(model):
+    """Eval mode for one reply where dropout is on: training leaves it on, and so does adding LoRA to a loaded model.
+    Yields the modules walked, None for an inference-only model, whose scopes put added layers in eval mode."""
+    from .inference import _RESIDENT_SCOPES, _fusion_modules
     from .utils import _get_mlx_dropout_probability, gradient_checkpointing_bypassed
 
+    modules, hold = None, False
     with _EVALUATED_LOCK:
-        hold = id(model) in _EVALUATED or getattr(model, "training", False) or any(
-            getattr(module, "training", False) and type(module).__name__.endswith("Dropout")
-            and _get_mlx_dropout_probability(module) > 0 for _, module in modules)
+        training = getattr(model, "training", False)
+        if training or getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES) is None:
+            modules = tuple(_fusion_modules(model, None))
+            hold = training or id(model) in _EVALUATED or any(
+                getattr(module, "training", False) and type(module).__name__.endswith("Dropout")
+                and _get_mlx_dropout_probability(module) > 0 for _, module in modules)
         if hold:
             _hold_evaluation(model, modules)
     try:
         with gradient_checkpointing_bypassed() if hold else nullcontext():
-            yield
+            yield modules
     finally:
         if hold:
             _release_evaluation(model)

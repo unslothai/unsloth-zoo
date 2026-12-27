@@ -42,7 +42,7 @@ from .compile import (
 )
 from .attention import install_fused_attention, install_quantized_attention
 from unsloth_zoo.lora_init_seed import seed_default_lora_init
-from .inference import _fusion_modules, inference_scopes
+from .inference import inference_scopes
 
 _vlm_model_types_cache = None
 _VLM_MODALITY_CONFIG_FIELDS = ("vision_config", "audio_config", "dflash_config")
@@ -8553,8 +8553,7 @@ def _closed_reply(stream):
 @contextmanager
 def _reply_scopes(model, call, **scopes):
     from .generate import dropout_off
-    modules = tuple(_fusion_modules(model, None))
-    with dropout_off(model, modules), inference_scopes(model, call, _modules = modules, **scopes):
+    with dropout_off(model) as modules, inference_scopes(model, call, _modules = modules, **scopes):
         yield
 
 
