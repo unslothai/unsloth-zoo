@@ -158,11 +158,22 @@ def transpose_expert_bank(w):
 
 
 _LORA_B_FAILED = set()
+_LORA_B_ROCM = ("gfx1151", "gfx1200", "gfx1201")  # measured: Radeon 8060S; RX 9060 XT; Radeon AI PRO R9700 and RX 9070 series
+
+
+def _rocm_declines(device, experts):
+    """With 32 experts (gpt-oss) the kernel was not always faster on Radeon."""
+    if not is_rocm_torch(torch) or _env_choice():
+        return False
+    if experts < 64:
+        return True
+    arch = str(getattr(torch.cuda.get_device_properties(device), "gcnArchName", "") or "")
+    return arch.split(":")[0].strip().lower() not in _LORA_B_ROCM
 
 
 def _lora_b_decline(w, rows, rank, cols):
     return (
-        triton is None or w.device.type != "cuda" or is_rocm_torch(torch)
+        triton is None or w.device.type != "cuda" or _rocm_declines(w.device, min(rows, cols))  # the gradient swaps them
         or type(w) not in (torch.Tensor, torch.nn.Parameter) or is_cpp_fake_tensor(w)
         or w.dtype not in _DTYPES or not w.is_contiguous() or w.is_neg() or w.is_conj()
         or min(rows, cols) < 32 or not 1 < rank <= _MAX_EXPERTS or w.numel() != rows * rank * cols
