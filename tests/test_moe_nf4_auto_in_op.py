@@ -135,14 +135,14 @@ def _cap(monkeypatch, cap):
     monkeypatch.setattr(ng, "_DEFAULT_AUTO_ROWS", {})   # restored (real cache untouched) on teardown
 
 
-def test_default_mode_is_auto_only_on_sm120_and_sm89(monkeypatch):
+def test_default_mode_by_capability(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
     monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
     cuda = torch.device("cuda", 0)
     assert ng.nf4_fused_mode() == "0"
     assert ng.nf4_fused_mode(torch.device("cpu")) == "0"
-    for cap, mode in (((7, 5), "0"), ((8, 0), "0"), ((8, 6), "0"), ((8, 9), "auto"), ((9, 0), "0"), ((10, 0), "0"),
+    for cap, mode in (((7, 5), "0"), ((8, 0), "0"), ((8, 6), "auto"), ((8, 9), "auto"), ((9, 0), "0"), ((10, 0), "0"),
                       ((12, 0), "auto"), ((12, 1), "auto")):
         _cap(monkeypatch, cap)
         assert ng.nf4_fused_mode(cuda) == mode, cap
@@ -152,6 +152,17 @@ def test_default_mode_is_auto_only_on_sm120_and_sm89(monkeypatch):
         assert ng.nf4_auto_fused(64 * 128, 128, cuda) and not ng.nf4_auto_fused(64 * 128 + 1, 128, cuda), cap
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: True)
     monkeypatch.setattr(ng, "_DEFAULT_AUTO_ROWS", {})
+    assert ng.nf4_fused_mode(cuda) == "0"
+
+
+def test_rtx_30_reads_packed_experts_for_short_batches_only(monkeypatch):
+    for name in ("NF4_FUSED", "NF4_AUTO_MAX_ROWS", "DEQUANT_CHUNK_EXPERTS", "SELECTIVE_DEQUANT", "EXPERT_CACHE"):
+        monkeypatch.delenv("UNSLOTH_MOE_" + name, raising = False)
+    monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
+    _cap(monkeypatch, (8, 6))
+    cuda = torch.device("cuda", 0)
+    assert ng.nf4_auto_fused(1024 * 8, 256, cuda) and not ng.nf4_auto_fused(1025 * 8, 256, cuda)
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
     assert ng.nf4_fused_mode(cuda) == "0"
 
 
