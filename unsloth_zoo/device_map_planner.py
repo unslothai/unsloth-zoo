@@ -2507,6 +2507,7 @@ def plan_block_swap(
 
     reserve_basis = ""
     dense_reserve = small_reserve = None
+    step_and_margin = 0
     small_logits = False
     expert_reserves = []
     estimated = reserve_bytes is None
@@ -2524,6 +2525,10 @@ def plan_block_swap(
                 config, seq_len, batch_size, extra_bytes = _lora_training_bytes(lora_params), device = devices[0],
                 known_batch = True, decoded_bytes = decoded,
             ))
+            step_and_margin = margin + training_step_bytes(
+                config, seq_len, batch_size, extra_bytes = _lora_training_bytes(lora_params), device = devices[0],
+                decoded_bytes = decoded,
+            )
         reserve_basis = f"LoRA rank {lora_rank} with adamw_8bit"
         # MoE fallback when LoRA on every expert stack fits no count: adapters on dense linears only.
         dense_params = lora_param_count(layers, lora_rank, expert_stacks = False)
@@ -2726,12 +2731,16 @@ def plan_block_swap(
     n, plan, full_error = attempt()
     if (full_error is not None or over_host(n)) and small_reserve is not None and small_reserve < reserve_bytes:
         # Any other load keeps the full charge: larger batches rely on that room.
-        reserve_bytes, small_logits = small_reserve, True
+        small_logits = True
         uncounted = _uncounted_embedding_bytes(model, hf_quantizer, sizes)
         total += uncounted
         embedding += uncounted if embedding else 0
         reserve_basis += f", batches of {max(2, batch_size)} x {seq_len} tokens"
-        n, plan, full_error = attempt()
+        # A card with no room for the margin still gets a plan.
+        for reserve_bytes in sorted({small_reserve, max(small_reserve, step_and_margin)}, reverse = True):
+            n, plan, full_error = attempt()
+            if full_error is None and not over_host(n):
+                break
     expert_lora_rank = fitting_rank = None
     if full_error is not None or over_host(n):
         # Each search may move the embedding decision: the fallbacks below read the full plan's.

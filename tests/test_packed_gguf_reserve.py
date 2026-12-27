@@ -92,7 +92,47 @@ def test_a_margin_counts_the_room_the_reserve_has_already(monkeypatch):
     monkeypatch.setattr(device_map_planner, "_compute_module_sizes", lambda m, q = None: {
         "": 4 * GIB, **{f"model.layers.{i}": GIB for i in range(4)}})
     monkeypatch.setattr(device_map_planner, "_usable_devices", lambda m: [0])
-    plan = lambda margin: device_map_planner.plan_block_swap(
-        model = model, max_memory = {0: 40 * GIB}, margin_bytes = margin).reserve_bytes
+
+    def plan(margin):
+        return device_map_planner.plan_block_swap(
+            model = model, max_memory = {0: 40 * GIB}, margin_bytes = margin).reserve_bytes
+
     step = plan(8 * GIB) - 8 * GIB
     assert plan(0) == plan(1 << 20) > step > 0
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_a_tight_card_keeps_the_margin_where_it_fits(monkeypatch, packed):
+    model = nn.Module()
+    model.config, model.model = CONFIG, nn.Module()
+    model.model.layers = nn.ModuleList(_layers(8))
+    monkeypatch.setattr(device_map_planner, "_compute_module_sizes", lambda m, q = None: {
+        "": 8 * GIB, **{f"model.layers.{i}": GIB for i in range(8)}})
+    monkeypatch.setattr(device_map_planner, "_adjust_budgets_for_quantizer", lambda b, q: (b, None))
+    monkeypatch.setattr(device_map_planner, "_usable_devices", lambda m: [0])
+    monkeypatch.setattr(block_swap, "_SMALL_LOGITS_LOADS", set())
+    margin = 768 << 20
+    lora = device_map_planner._lora_training_bytes(block_swap.lora_param_count(_layers(8), 16))
+    step = block_swap.training_step_bytes(
+        CONFIG, 512, extra_bytes = lora, decoded_bytes = block_swap.decoded_layer_bytes(_layers(1)) if packed else 0)
+
+    def plan(card, margin_bytes):
+        try:
+            return device_map_planner.plan_block_swap(
+                model = model, max_memory = {0: card}, seq_len = 512, margin_bytes = margin_bytes,
+                hf_quantizer = types.SimpleNamespace(keeps_decoded_layer = True) if packed else None)
+        except device_map_planner.DeviceMapInfeasible:
+            return None
+
+    kept = dropped = 0
+    for card in range(4 * GIB, 9 * GIB, 64 << 20):
+        with_margin, without = plan(card, margin), plan(card, 0)
+        assert (with_margin is None) is (without is None)
+        if with_margin is None or "batches of" not in with_margin.reserve_basis:
+            continue
+        if with_margin.reserve_bytes >= step + margin:
+            kept += 1
+        else:
+            dropped += 1
+            assert (with_margin.layers, with_margin.reserve_bytes) == (without.layers, without.reserve_bytes)
+    assert kept and dropped
