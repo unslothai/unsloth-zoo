@@ -25,12 +25,13 @@ __all__ = [
 ]
 
 # Re-exported here for backwards compatibility.
+from .image_orientation import turn_upright
 from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 
 import torch
 import numpy as np
 try:
-    from PIL import Image, ImageOps
+    from PIL import Image
 except ImportError:  # a --no-deps install can lack pillow
 
     class _MissingPillow:
@@ -44,7 +45,7 @@ except ImportError:  # a --no-deps install can lack pillow
                 "Install it with `pip install pillow`."
             )
 
-    Image, ImageOps = _MissingPillow("PIL.Image"), _MissingPillow("PIL.ImageOps")
+    Image = _MissingPillow("PIL.Image")
 import base64
 import contextvars
 from io import BytesIO
@@ -602,6 +603,8 @@ def _decode_image(image) -> Image.Image:
 
     if image_obj is None:
         raise ValueError(f"Unrecognized image input. We support local path, http url, base64 and PIL.Image, bytes and dict formats. Instead we got `{type(image).__name__}`")
+    if image_obj is not image:
+        image_obj = turn_upright(image_obj)
     if image_obj.mode != "RGB":
         return image_obj.convert("RGB")
     return image_obj
@@ -2525,7 +2528,7 @@ class UnslothVisionDataCollator:
     def _load_column_images(self, images):
         # Idefics2-style processors fetch URLs unguarded, so decode here with the SSRF guard.
         return [
-            ImageOps.exif_transpose(_decode_image(img)) if isinstance(img, (str, bytes, bytearray, dict)) else img
+            _decode_image(img) if isinstance(img, (str, bytes, bytearray, dict)) else img
             for img in images if img is not None
         ]
 

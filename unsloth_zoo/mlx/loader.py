@@ -3880,6 +3880,53 @@ def _fix_paligemma_multimodal_causal_mask(model=None):
         return False
 
 
+def _fix_fastvlm_embedder(model):
+    """mlx-vlm skips a picture per text-only row, puts a row's second picture a token late and cuts rows at 8192 columns."""
+    model_cls = type(model)
+    if model_cls.__module__ != "mlx_vlm.models.fastvlm.fastvlm":
+        return
+    import mlx.core as mx
+    import numpy as np
+
+    def prepare_inputs_for_multimodal(self, image_features, input_ids, mask):
+        rows, marker = list(np.array(input_ids)), self.config.image_token_index
+        if mask is not None:
+            rows = [ids[keep] for ids, keep in zip(rows, np.array(mask).astype(bool))]
+        # LLaVA's batches hold a dummy picture per text-only row.
+        dummies = image_features.shape[0] != sum((ids == marker).sum() for ids in rows)
+        merged, picture = [], 0
+        for ids in rows:
+            text = self.language_model.model.embed_tokens(mx.array(np.where(ids == marker, 0, ids)))
+            parts, start = [], 0
+            for at in np.flatnonzero(ids == marker).tolist():
+                parts += [text[start:at], image_features[picture]]
+                picture, start = picture + 1, at + 1
+            if not parts and dummies:
+                picture += 1
+            merged.append(mx.concatenate(parts + [text[start:]]))
+        width = max(len(row) for row in merged)
+        left = self.config.tokenizer_padding_side == "left"
+        return mx.stack([
+            mx.pad(row, (((width - len(row), 0) if left else (0, width - len(row))), (0, 0))) for row in merged
+        ])
+
+    model_cls.prepare_inputs_for_multimodal = prepare_inputs_for_multimodal
+
+
+def _fix_frozen_batch_norms(model):
+    """A frozen BatchNorm keeps its running statistics: no adapter would save new ones."""
+    if os.environ.get("UNSLOTH_FREEZE_NORM_RUNNING_STATS", "1") == "0":
+        return
+    import mlx.nn as nn
+
+    class BatchNorm(nn.BatchNorm):
+        training = property(lambda self: self._training and ("weight" not in self or bool(self.trainable_parameters())))
+
+    for _, module in model.named_modules():
+        if type(module) is nn.BatchNorm:
+            module.__class__ = BatchNorm
+
+
 # Upstream corrections applied to every VLM as it loads, in order.
 _VLM_MODEL_FIXUPS = (
     _fix_gemma4_kv_sharing,
@@ -3893,6 +3940,8 @@ _VLM_MODEL_FIXUPS = (
     _fix_gemma3_multimodal_image_feature_scale,
     _fix_gemma3n_generation,
     _fix_paligemma_multimodal_causal_mask,
+    _fix_fastvlm_embedder,
+    _fix_frozen_batch_norms,
 )
 
 
