@@ -1,9 +1,4 @@
-# Unsloth Zoo - Utilities for Unsloth
-# Pin MLXTrainingConfig grad-clip resolution across all three knobs:
-#   max_grad_leaf_norm  proportional per-leaf L2 cap (cheap, direction-preserving)
-#   max_grad_value      elementwise clamp (historical contract; explicit positives win)
-#   max_grad_norm       global L2 (HF parity; cross-tree reduction, pays memory)
-# Default (all None) -> ("leaf_norm", 1.0); explicit 0.0 disables that knob.
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -12,7 +7,7 @@ import pytest
 
 @pytest.fixture(autouse=True, scope="module")
 def _install_mlx_shim():
-    # Evict unsloth_zoo.mlx.* so a module bound to real mlx is rebuilt against the shim (as _install_shim does).
+    # Evict unsloth_zoo.mlx.* so modules bound to real mlx are rebuilt against the shim.
     import sys
 
     from mlx_simulation import (
@@ -56,7 +51,6 @@ def _resolve(raw_mgv=None, raw_mgln=None, max_grad_norm=0.0):
 
 
 def test_field_defaults_are_none_sentinels():
-    """Defaults are sentinels meaning 'use MLX cheap default'."""
     from unsloth_zoo.mlx.trainer import MLXTrainingConfig
 
     cfg = MLXTrainingConfig(output_dir="/tmp/x")
@@ -65,7 +59,6 @@ def test_field_defaults_are_none_sentinels():
 
 
 def test_fields_accept_explicit_positive():
-    """Fields accept positive floats for power users opting in."""
     from unsloth_zoo.mlx.trainer import MLXTrainingConfig
 
     cfg = MLXTrainingConfig(
@@ -83,7 +76,6 @@ def test_fields_accept_explicit_positive():
     pytest.param(dict(max_grad_norm=1.0), (1.0, 0.0, 0.0, "global_norm"), id="user_max_grad_norm_wins_over_default"),
     pytest.param(dict(raw_mgv=0.0, max_grad_norm=0.0), (0.0, 0.0, 0.0, "none"), id="explicit_zero_disables_cheap_default"),
     pytest.param(dict(raw_mgv=0.0, max_grad_norm=1.0), (1.0, 0.0, 0.0, "global_norm"), id="explicit_zero_lets_max_grad_norm_through"),
-    # An explicit positive max_grad_value wins over everything (historical contract).
     pytest.param(dict(raw_mgv=2.0, max_grad_norm=1.0), (0.0, 2.0, 0.0, "value"), id="explicit_positive_overrides_max_grad_norm"),
     pytest.param(dict(raw_mgv=5.0, max_grad_norm=0.0), (0.0, 5.0, 0.0, "value"), id="explicit_positive_alone"),
     pytest.param(dict(raw_mgln=1.3, max_grad_norm=1.0), (0.0, 0.0, 1.3, "leaf_norm"), id="explicit_leaf_norm_overrides_max_grad_norm"),

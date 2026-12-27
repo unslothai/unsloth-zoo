@@ -1,39 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Index-gather attention with one shared KV head and a per-head sink, as Triton forward + backward kernels.
-
-out[b, t, h] = sum_i softmax_i(scale * q[b, t, h] . kv[b, idx[b, t, i]]) * kv[b, idx[b, t, i]], where the sink
-logit (unscaled) only joins the softmax denominator, -1 / out-of-range slots are skipped, and a row with no valid
-slot returns zero (DeepSeek-V3.2 / V4.1 sparse_attn semantics).
-
-Nothing gathered is materialised: each program walks its own index list in BLOCK_K tiles, loads every gathered KV
-row once and uses it as both key and value (tl.dot for q.K^T and P.V), with an online softmax. The backward
-recomputes P from the saved log-sum-exp; dq stays in registers and the key + value gradient of every gathered row
-is accumulated with fp32 atomics into a [b, n, d] buffer (no index_put / sort; summation order is not
-deterministic). d(sink) is a reduction over the saved log-sum-exp in torch.
-
-Ops are versioned custom ops with fakes and autograd (no graph break under torch.compile; bump _V on any schema or
-formula change: Inductor caches key the op name). Sequence length, slot count and pool length are runtime
-arguments (do_not_specialize), and so is the log-sum-exp batch stride s * h (its % 16 alignment flips with the
-length when h is not a multiple of 16); the compile key is (head_dim, tile sizes, has_sink, dtype). Head dims are
-powers of two from 16 to 512. Configs are fixed per shared-memory tier of the operand's device, never autotuned; a launch
-refused for shared memory steps down to the next config (on 64 KB parts the head_dim 512 backward splits D across
-two programs, each recomputing the full-D logits), and the last refusal propagates.
-"""
+"""Bump _V on any schema or formula change: Inductor caches key the op name."""
 
 __all__ = ["sparse_mqa_attention", "sparse_mqa_window_attention", "sparse_mqa_window_supported",
            "window_hd512_attention", "window_hd512_supported", "sparse_mqa_supported", "SPARSE_MQA_STATS"]
@@ -152,7 +120,7 @@ def _sparse_mqa_bwd(
     lse = tl.load(LSE + b * stride_lb + t * stride_ls + offs_h, mask = h_ok, other = float("inf"))
     delta = tl.load(DELTA + b * stride_lb + t * stride_ls + offs_h, mask = h_ok, other = 0.0)
     dq = tl.zeros((BLOCK_H, SPLIT_D), tl.float32)
-    # IDX_GROUP batches share one index row (the GQA fold: hk KV heads per batch read one selection).
+    # IDX_GROUP batches share one index row.
     idx_row = IDX + (b // IDX_GROUP) * stride_ib + t * stride_is
     kv_base = KV + b * stride_kvb
     dkv_base = DKV + b * stride_dkb
@@ -180,6 +148,91 @@ def _sparse_mqa_bwd(
         dkv = tl.dot(tl.trans(p.to(kv.dtype)), do) + tl.dot(tl.trans(ds.to(kv.dtype)), q) * scale
         tl.atomic_add(dkv_base + rows[:, None] * stride_dkn + offs_d[None, :], dkv, mask = valid[:, None])
     tl.store(DQ + q_row + offs_d[None, :], (dq * scale).to(DQ.dtype.element_ty), mask = h_ok[:, None])
+
+
+@triton.jit(do_not_specialize = ["S", "N", "TOPK", "H", "IDX_GROUP", "stride_ib", "stride_is", "stride_lb"])
+def _sparse_mqa_bwd_dq(
+    Q, KV, IDX, DO, LSE, DELTA, DQ,
+    S, N, TOPK, H, IDX_GROUP,
+    stride_qb, stride_qs, stride_qh,
+    stride_kvb, stride_kvn,
+    stride_ib, stride_is,
+    stride_lb, stride_ls,
+    scale,
+    D: tl.constexpr,  # head dim (power of two, 16..512)
+    BLOCK_H: tl.constexpr,  # query heads per program (16, the tl.dot minimum)
+    BLOCK_K: tl.constexpr,  # index slots per tile
+):
+    # The query half of _sparse_mqa_bwd, no atomics. DO has Q's strides.
+    t = tl.program_id(0).to(tl.int64)
+    offs_h = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    b = tl.program_id(2).to(tl.int64)
+    h_ok = offs_h < H
+    offs_d = tl.arange(0, D)
+    row = b * stride_qb + t * stride_qs + offs_h.to(tl.int64)[:, None] * stride_qh + offs_d[None, :]
+    q = tl.load(Q + row, mask = h_ok[:, None], other = 0.0)
+    do = tl.load(DO + row, mask = h_ok[:, None], other = 0.0)
+    lrow = b * stride_lb + t * stride_ls + offs_h
+    lse = tl.load(LSE + lrow, mask = h_ok, other = float("inf"))
+    delta = tl.load(DELTA + lrow, mask = h_ok, other = 0.0)
+    dq = tl.zeros((BLOCK_H, D), tl.float32)
+    idx_row = IDX + (b // IDX_GROUP) * stride_ib + t * stride_is
+    kv_base = KV + b * stride_kvb
+    for k0 in tl.range(0, TOPK, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        idx = tl.load(idx_row + offs_k, mask = offs_k < TOPK, other = -1)
+        valid = (idx >= 0) & (idx < N)
+        kv = tl.load(kv_base + idx.to(tl.int64)[:, None] * stride_kvn + offs_d[None, :],
+                     mask = valid[:, None], other = 0.0)
+        s = tl.dot(q, tl.trans(kv))
+        dp = tl.dot(do, tl.trans(kv))
+        p = tl.where(valid[None, :], tl.exp(s * scale - lse[:, None]), 0.0)
+        dq += tl.dot((p * (dp - delta[:, None])).to(kv.dtype), kv)
+    tl.store(DQ + row, (dq * scale).to(DQ.dtype.element_ty), mask = h_ok[:, None])
+
+
+@triton.jit(do_not_specialize = ["S", "N", "TOPK", "H", "IDX_GROUP", "stride_ib", "stride_is", "stride_lb"])
+def _sparse_mqa_bwd_dkv(
+    Q, KV, IDX, DO, LSE, DELTA, DKV,
+    S, N, TOPK, H, IDX_GROUP,
+    stride_qb, stride_qs, stride_qh,
+    stride_kvb, stride_kvn,
+    stride_ib, stride_is,
+    stride_lb, stride_ls,
+    stride_dkb, stride_dkn,
+    scale,
+    D: tl.constexpr,  # head dim (power of two, 16..512)
+    BLOCK_H: tl.constexpr,  # query heads per step of the loop (16, the tl.dot minimum)
+    BLOCK_K: tl.constexpr,  # index slots per program
+):
+    # The key + value half: one program per (token, slot tile) sums over all heads in registers, so every gathered
+    # element takes one atomic add per token instead of one per head block.
+    t = tl.program_id(0).to(tl.int64)
+    offs_k = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
+    b = tl.program_id(2).to(tl.int64)
+    offs_d = tl.arange(0, D)
+    idx = tl.load(IDX + (b // IDX_GROUP) * stride_ib + t * stride_is + offs_k, mask = offs_k < TOPK, other = -1)
+    valid = (idx >= 0) & (idx < N)
+    if tl.max(valid.to(tl.int32), 0) > 0:
+        rows = idx.to(tl.int64)
+        kv = tl.load(KV + b * stride_kvb + rows[:, None] * stride_kvn + offs_d[None, :],
+                     mask = valid[:, None], other = 0.0)
+        dkv = tl.zeros((BLOCK_K, D), tl.float32)
+        for hb in tl.range(0, tl.cdiv(H, BLOCK_H)):
+            offs_h = hb * BLOCK_H + tl.arange(0, BLOCK_H)
+            h_ok = offs_h < H
+            row = b * stride_qb + t * stride_qs + offs_h.to(tl.int64)[:, None] * stride_qh + offs_d[None, :]
+            q = tl.load(Q + row, mask = h_ok[:, None], other = 0.0)
+            do = tl.load(DO + row, mask = h_ok[:, None], other = 0.0)
+            lrow = b * stride_lb + t * stride_ls + offs_h
+            lse = tl.load(LSE + lrow, mask = h_ok, other = float("inf"))
+            delta = tl.load(DELTA + lrow, mask = h_ok, other = 0.0)
+            s = tl.dot(q, tl.trans(kv))
+            dp = tl.dot(do, tl.trans(kv))
+            p = tl.where(valid[None, :], tl.exp(s * scale - lse[:, None]), 0.0)
+            ds = p * (dp - delta[:, None])
+            dkv += tl.dot(tl.trans(p.to(kv.dtype)), do) + tl.dot(tl.trans(ds.to(kv.dtype)), q) * scale
+        tl.atomic_add(DKV + b * stride_dkb + rows[:, None] * stride_dkn + offs_d[None, :], dkv, mask = valid[:, None])
 
 
 @triton.jit(do_not_specialize = ["S", "H", "W", "stride_lb"])
@@ -357,7 +410,7 @@ def _shared_memory(device):
     if device.type != "cuda":  # TRITON_INTERPRET=1 tests on CPU
         return 48 * 1024
     index = device.index if device.index is not None else torch.cuda.current_device()
-    # Traced code skips the cache: a dict first filled during a trace becomes a guard and recompiles the next call.
+    # A dict first filled during a trace becomes a guard and recompiles the next call.
     if torch.compiler.is_compiling():
         return getattr(torch.cuda.get_device_properties(index), "shared_memory_per_block_optin", 48 * 1024)
     if index not in _SMEM:
@@ -372,11 +425,7 @@ def _device_ctx(device):
 
 
 def _configs(device, d, backward):
-    """Launch configs (BLOCK_K, num_warps, num_stages, SPLIT_D), first choice first, by the operand device's shared
-    memory per block (not device 0). Shared memory needed (Triton 3.8, cross-compiled per target with
-    scripts/sparse_attn/smem_targets.py): head_dim 512 backward without a split is 96 KB on sm75 and 64 KB on
-    sm80+, so 64 KB parts (T4) split D in two (48 KB); the forward is 64 KB on sm75 and 36 KB on sm8x / sm12x.
-    Later entries are the fallbacks taken when a launch is refused for shared memory."""
+    """(BLOCK_K, num_warps, num_stages, SPLIT_D), first choice first; later ones are shared-memory fallbacks."""
     smem = _shared_memory(device)
     if d >= 512:
         if backward:
@@ -394,9 +443,7 @@ _CHOSEN = {}
 
 
 def _launch(kernel, grid_fn, args, device, d, backward, **const):
-    """Launch with the first config that fits; a config refused for shared memory moves to the next one and the
-    choice is remembered per (device, head_dim, direction, dtype). The last refusal propagates (sparse_attn then
-    latches this backend for the shape class and falls through)."""
+    """A config refused for shared memory moves to the next, kept in _CHOSEN; the last refusal propagates."""
     key = (device.type, device.index, d, backward, const.pop("_dtype"))
     configs = _configs(device, d, backward)
     start = _CHOSEN.get(key, 0)
@@ -419,8 +466,6 @@ _BLOCK_H = 16
 
 
 def sparse_mqa_supported(q, kv):
-    """q [b, s, h, d] and kv [b, n, d] on one CUDA device (not ROCm), fp16 / bf16 (bf16 needs sm80+), head_dim a power
-    of two in [16, 512]."""
     if q.dim() != 4 or kv.dim() != 3 or kv.shape[0] != q.shape[0] or kv.shape[-1] != q.shape[-1]:
         return False
     if not (q.is_cuda and kv.is_cuda and q.device == kv.device and not is_rocm_torch(torch)):
@@ -490,6 +535,39 @@ def _check_deterministic():
         warnings.warn(_NONDETERMINISTIC_BWD, stacklevel = 3)
 
 
+_SPLIT_REFUSED = set()
+
+
+def _split_bwd_config(device, h, d):
+    """(BLOCK_K, num_warps) of the two-kernel backward, or None for one kernel; two need 96 KB shared memory at d 512"""
+    if d < 512 or h <= _BLOCK_H or _shared_memory(device) < 96 * 1024:
+        return None
+    return 32, 8
+
+
+def _launch_split_bwd(q, kv, idx, grad_out, lse, delta, dq, dkv, group, scale):
+    """dq, then dkv, each in a kernel of its own; False when one kernel should do both."""
+    b, s, h, d = q.shape
+    key = (q.device.type, q.device.index, d, q.dtype)
+    config = _split_bwd_config(q.device, h, d)
+    if config is None or key in _SPLIT_REFUSED:
+        return False
+    k, (block_k, warps) = idx.shape[-1], config
+    sizes = (s, kv.shape[1], k, h, group, q.stride(0), q.stride(1), q.stride(2), kv.stride(0), kv.stride(1),
+             idx.stride(0), idx.stride(1), lse.stride(0), lse.stride(1))
+    const = dict(D = d, BLOCK_H = _BLOCK_H, BLOCK_K = block_k, num_warps = warps, num_stages = 1, enable_fp_fusion = True)
+    try:
+        with _device_ctx(q.device):
+            _sparse_mqa_bwd_dq[(s, triton.cdiv(h, _BLOCK_H), b)](
+                q, kv, idx, grad_out, lse, delta, dq, *sizes, scale, **const)
+            _sparse_mqa_bwd_dkv[(s, triton.cdiv(k, block_k), b)](
+                q, kv, idx, grad_out, lse, delta, dkv, *sizes, dkv.stride(0), dkv.stride(1), scale, **const)
+    except triton.runtime.errors.OutOfResources:   # refused before the key gradient is touched by its kernel
+        _SPLIT_REFUSED.add(key)
+        return False
+    return True
+
+
 def _index_bwd(q, kv, idx, grad_out, lse, delta, scale):
     _check_deterministic()
     b, s, h, d = q.shape
@@ -501,7 +579,7 @@ def _index_bwd(q, kv, idx, grad_out, lse, delta, scale):
     lse, delta = lse.contiguous(), delta.contiguous()
     dq = q.new_empty(q.shape)
     dkv = torch.zeros(kv.shape, device = kv.device, dtype = torch.float32)
-    if s and b:
+    if s and b and not _launch_split_bwd(q, kv, idx, grad_out, lse, delta, dq, dkv, group, scale):
         _launch(_sparse_mqa_bwd, lambda split: (s, triton.cdiv(h, _BLOCK_H) * (d // split), b), (
                 q, kv, idx, grad_out, lse, delta, dq, dkv,
                 s, kv.shape[1], idx.shape[-1], h, group,
@@ -544,8 +622,7 @@ _fwd_op.register_autograd(_backward, setup_context = _setup_context)
 
 
 def sparse_mqa_attention(q, kv, attn_sink, topk_idxs, softmax_scale):
-    """q [b, s, h, d], kv [b, n, d], attn_sink [h] or None, topk_idxs [b, s, k] int (-1 = unused) -> [b, s, h, d].
-    topk_idxs may also be [b // g, s, k]: each run of g consecutive batches reads one index row (no repeat)."""
+    """topk_idxs is [b, s, k] (-1 = unused) or [b // g, s, k], where g consecutive batches share one index row."""
     if topk_idxs.shape[0] == 0 or q.shape[0] % topk_idxs.shape[0]:
         raise ValueError(f"sparse_mqa_attention: batch {q.shape[0]} is not a multiple of the index batch {topk_idxs.shape[0]}")
     # A -inf sink contributes exp(-inf) = 0 in the kernel: no value inspection (host sync) needed.
@@ -555,12 +632,7 @@ def sparse_mqa_attention(q, kv, attn_sink, topk_idxs, softmax_scale):
     return out
 
 
-# ---------------------------------------------------------------------------------------------------------------
-# Window form: per query t, the window rows (t - W, t] of window_kv plus listed compressed rows, one sink.
-# The window part is a banded kernel over contiguous rows (tokens x heads share every KV tile; key + value gradient
-# per KV tile in registers, no atomics); the compressed part is the index kernel above without a sink. The two
-# merge exactly: the window forward starts its online softmax from the compressed (out, lse), and both backwards
-# take the merged lse, so each recomputes its own share of the probabilities.
+# The window forward starts from the compressed (out, lse); both backwards take the merged lse.
 
 def _window_configs(device, d, kind):
     """(BLOCK_T, BLOCK_N, num_warps, num_stages) per kernel kind ("fwd", "dq", "dkv"); first choice first."""
@@ -678,16 +750,14 @@ _wfwd_op.register_autograd(_wbackward, setup_context = _wsetup_context)
 
 
 def sparse_mqa_window_supported(q, kv):
-    """The window kernels at head_dim 512 need 88 KB (dq) / 65 KB (dkv) of shared memory on sm80+ and 96 KB on sm75
-    (cross-compiled, scripts/sparse_attn/smem_targets.py window): 64 KB parts keep the index path for that size."""
+    """At head_dim 512 the window kernels need up to 88 KB of shared memory on sm80+ and 96 KB on sm75."""
     if not sparse_mqa_supported(q, kv):
         return False
     return q.shape[-1] < 512 or _shared_memory(q.device) >= 96 * 1024
 
 
 def sparse_mqa_window_attention(q, window_kv, compress_kv, compress_idxs, attn_sink, softmax_scale, window_size):
-    """q [b, s, h, d]; window_kv [b, s, d] (query t sees rows (t - window_size, t]); compress_kv [b, nc, d] with
-    compress_idxs [b, s, k] into it (-1 = unused); attn_sink [h] or None -> [b, s, h, d]."""
+    """Query t sees window_kv rows (t - window_size, t]; compress_idxs index compress_kv, -1 unused."""
     has_sink = attn_sink is not None
     sink = attn_sink if has_sink else q.new_full((q.shape[2],), float("-inf"), dtype = torch.float32)
     out, _ = _wfwd_op(q, window_kv, compress_kv, compress_idxs, sink, float(softmax_scale), int(window_size), has_sink)
@@ -695,22 +765,14 @@ def sparse_mqa_window_attention(q, window_kv, compress_kv, compress_idxs, attn_s
 
 
 
-# ---------------------------------------------------------------------------------------------------------------
-# Window-only layers (no compressed slots) on Unsloth's head_dim 512 flash kernel (unsloth/kernels/
-# large_head_attention.py: query blocks x KV tiles over per-row intervals [lo, hi], GQA heads read in place), with
-# the sink applied exactly around it. The kernel returns the window-only log-sum-exp; with
-# c = exp(lse_window - lse_total) = sigmoid(lse_window - sink), the output is c * o, and its backward is the
-# kernel's own backward called with dO * c and the final output (P' = c P and delta' = c * rowsum(dO . o) make
-# P (c dP - c^2 rowsum(dO . o)) = P' (dP - delta')). d(sink) = -sum(exp(sink - lse_total) * delta').
+# Unsloth's head_dim 512 kernel returns o without the sink; out = sigmoid(lse_window - sink) * o adds it.
 
 _LH_NAME = "unsloth.kernels.large_head_attention"
 _LH = None
 
 
 def _large_head_module():
-    """The installed Unsloth's large_head_attention, loaded without importing (and patching through) unsloth
-    itself; registered under its own name so a later `import unsloth` reuses it. None when absent or its private
-    entry points (_fwd_impl / _bwd_impl) differ."""
+    """Loads Unsloth's kernel file without importing unsloth, which would patch; a later import reuses it."""
     global _LH
     if _LH is None and not torch.compiler.is_compiling():
         module = sys.modules.get(_LH_NAME)
@@ -739,8 +801,7 @@ def _large_head_module():
 
 
 def window_hd512_supported(q, kv):
-    """head_dim 512, fp16 / bf16 (bf16 on sm80+), CUDA (not ROCm), >= 96 KB shared memory per block (T4 cannot
-    launch it: 196 KB asked), Unsloth's kernel importable."""
+    """Unsloth's kernel cannot launch on 64 KB shared-memory parts such as T4."""
     if not (sparse_mqa_supported(q, kv) and q.shape[-1] == 512):
         return False
     if _shared_memory(q.device) < 96 * 1024:
@@ -835,7 +896,7 @@ _hfwd_op.register_autograd(_hbackward, setup_context = _hsetup_context)
 
 
 def window_hd512_attention(q, window_kv, attn_sink, softmax_scale, window_size):
-    """q [b, s, h, 512], window_kv [b, s, 512] (query t sees rows (t - window_size, t]), attn_sink [h] or None."""
+    """Query t sees window_kv rows (t - window_size, t]."""
     has_sink = attn_sink is not None
     sink = attn_sink if has_sink else q.new_full((q.shape[2],), float("-inf"), dtype = torch.float32)
     out, _, _ = _hfwd_op(q.contiguous(), window_kv.contiguous(), sink, float(softmax_scale), int(window_size), has_sink)

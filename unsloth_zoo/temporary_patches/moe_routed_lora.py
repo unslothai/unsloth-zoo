@@ -1,26 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""A MoE LoRA for a few routed rows, read from the stored factors: out = base + scale * (x @ first[e]) @ second[e].
-
-A generated token visits a few experts per layer. Gathering their factors and multiplying takes about 10 launches per
-projection, each some 10 us of Python; here it is two, and nothing is copied. For batches that route fewer rows than the
-layer has experts: beyond that the grouped GEMMs read each factor once for all of its rows.
-
-The base product comes in as its float32 sum where its kernel can give it (routed_base_fp32), so the output is rounded
-once. Rounded to bf16 first, it swallows a young adapter: a LoRA of 0.02% of the weight kept 12% of its effect."""
+"""The base is float32 where its kernel allows, so the output rounds once: bf16 first swallows a small LoRA."""
 
 __all__ = ["ROUTED_LORA_STATS", "routed_base_fp32", "routed_lora_add"]
 
@@ -149,8 +129,7 @@ def _strides(weight, expert_rows, num_experts, rank, rank_major):
 
 
 def routed_lora_add(base, x, experts, weight_A, weight_B, num_experts, scale, rank_major, a_first):
-    """base [M, out] + the LoRA of x [M, in], row m on expert experts[m], in x's dtype. None where it cannot run.
-    a_first: lora_A is the factor applied first, else lora_B."""
+    """Row m uses expert experts[m]; None where it cannot run. a_first: lora_A is applied first, else lora_B."""
     if not (x.is_cuda and moe_triton_kernels_available(x.device)) or torch.is_grad_enabled() or triton is None:
         return None
     rank = weight_A.shape[0] // num_experts
@@ -233,9 +212,7 @@ def _call_base(x, *args):
 
 
 def routed_base_fp32(x, offsets, counts, layout = None, source = None, weight_provider = None):
-    """x [M, in] @ its expert's frozen weight as a float32 [M, out], or None where the format's own kernel does not run
-    (the 16-bit product is then used, as without this file). layout: a packed stack's (param, transpose_b); else source
-    and weight_provider give a dense [E, in, out] stack."""
+    """Float32 [M, out], or None where the format's kernel does not run. layout: (param, transpose_b)."""
     if torch.is_grad_enabled() or triton is None or x.dtype not in (torch.bfloat16, torch.float16) or not x.is_cuda:
         return None
     x = x.contiguous()

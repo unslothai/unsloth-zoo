@@ -1,19 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""The inference arm must apply logit scale and softcap like training: greedy is unaffected (tanh is monotonic) but sampling and logprobs are not; source guard only."""
+"""Scale and softcap change sampling and logprobs, not greedy."""
 import re
 
 import unsloth_zoo.compiler as compiler_module
@@ -30,7 +17,6 @@ def test_every_inference_branch_applies_the_softcap():
     assert src.count(marker) >= 1, "inference branch template disappeared"
 
     for match in re.finditer(re.escape(marker), src):
-        # Look at the arm only, i.e. up to the next branch at the same level.
         tail = src[match.end(): match.end() + 2000]
         head_call = tail.find("logits = self.lm_head(")
         assert head_call != -1, "inference arm no longer calls the lm_head"
@@ -47,7 +33,6 @@ def test_every_inference_branch_applies_the_softcap():
 
 def test_training_and_inference_use_the_same_transform_order():
     src = _template_source()
-    # scale multiply, then scale divide, then softcap, or the two paths differ.
     order = re.compile(
         r"logits = logits \* \(\\\\2\).*?logits = logits / \(\\\\3\).*?torch\.tanh\(logits\)",
         re.S,

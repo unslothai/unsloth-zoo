@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
 
-"""unsloth_train must feed batches to the model's input device, not a hard-coded cuda:0; otherwise a model on another
-GPU or on CPU gets wrong-device batches and no-CUDA hosts crash before step 0."""
-
 from __future__ import annotations
 
 from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("accelerate")  # TrainingArguments needs it; absent on MLX-only installs
+pytest.importorskip("accelerate")
 import torch
 from transformers import TrainingArguments
 
@@ -63,7 +60,7 @@ def test_batches_follow_the_model_device(tmp_path):
 
 
 def test_offloaded_embedding_uses_the_hook_execution_device(tmp_path):
-    # With accelerate offloading the embedding weight is meta between forwards, so batches must go to the hook's execution device, never to meta.
+    # Offloaded embedding weights are meta, so batches go to the hook's execution device.
     model = _TinyLM()
     meta_embed = torch.nn.Embedding(16, 8, device = "meta")
     meta_embed._hf_hook = SimpleNamespace(execution_device = torch.device("cpu"))

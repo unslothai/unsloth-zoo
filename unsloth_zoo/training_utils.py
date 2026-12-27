@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import torch
 import math
@@ -47,10 +34,8 @@ __all__ = [
 
 @torch.inference_mode
 def fix_zero_training_loss(model, tokenizer, train_dataset):
-    """Warn/raise when labels are all -100 (masked), which zeroes the loss."""
     # All Unsloth Zoo code licensed under LGPLv3
     if isinstance(train_dataset, datasets.IterableDataset):
-        # Skip IterableDataset since the checks below assume an indexable dataset.
         return
     
     if len(train_dataset) == 0: return
@@ -59,7 +44,6 @@ def fix_zero_training_loss(model, tokenizer, train_dataset):
     row = train_dataset[0]
     if type(row) is dict and "labels" in row:
 
-        # Check the first 100 rows
         seen_bad  = 0
         seen_good = 0
         for i, row in enumerate(train_dataset):
@@ -93,7 +77,6 @@ pass
 
 
 def _bias_compute_dtype(module):
-    """Live compute dtype: floating weight, else bitsandbytes compute/quant dtype, else float16."""
     weight = None
     for weight_name in ("weight", "in_proj_weight", "q_proj_weight"):
         weight = getattr(module, weight_name, None)
@@ -109,7 +92,7 @@ def _bias_compute_dtype(module):
 
 
 def _float32_bias_master_property(name):
-    """In a marked forward, `module.<name>` is the float32 master cast to the compute dtype; elsewhere the master."""
+    """In a marked forward, reads give the float32 master cast to the compute dtype; elsewhere the master."""
 
     def get(self):
         if name in self._parameters:
@@ -222,11 +205,7 @@ def _mark_in_forward(module, path, cast):
 
 
 def _cast_bias_in_forward(model, owner_name, names = ("bias",)):
-    """A lazy class property, not a pre-hook (runs before Accelerate materializes offloaded params; DataParallel
-    bypasses _parameters) nor a parametrization (renames state_dict keys).
-
-    The owner and its nearest non-PEFT ancestor (may read the bias functionally, e.g. MHA out_proj) push True;
-    PEFT layers between push False, since their bias.data writes (unmerge with lora_bias) must reach the master."""
+    """PEFT layers below the nearest non-PEFT ancestor see the master bias: their bias.data writes must reach it."""
     module = model.get_submodule(owner_name)
     cls = type(module)
     base = cls.__dict__.get("_unsloth_bias_base")
@@ -249,12 +228,10 @@ def _cast_bias_in_forward(model, owner_name, names = ("bias",)):
         break
 
 
-# Autocast subclasses cached by (base_class, compute_dtype) so pickle can resolve them.
 _BF16_AUTOCAST_SUBCLASSES = {}
 
 
 def _find_tensor_device_type(*values):
-    """Device type of the first tensor found in args/kwargs (recurses dict/list/tuple)."""
     from collections.abc import Mapping
     stack = list(values)
     while stack:
@@ -269,8 +246,6 @@ def _find_tensor_device_type(*values):
 
 
 def _call_forward_with_bf16_autocast(forward, model, args, kwargs, compute_dtype):
-    """Run forward in autocast(compute_dtype); defer to an outer autocast or an
-    unsupported device (e.g. meta). Device sniffed from inputs, else params, else cuda."""
     device_type = _find_tensor_device_type(*args, *kwargs.values())
     if device_type is None:
         try:
@@ -287,15 +262,12 @@ def _call_forward_with_bf16_autocast(forward, model, args, kwargs, compute_dtype
 
 
 def _reconstruct_bf16_autocast_model(base_cls, compute_dtype, instance_mode=False):
-    """Pickle/deepcopy reconstructor: rebuild the subclass from the importable base class
-    so unpickling works in a fresh interpreter."""
+    """Unpickling in a fresh interpreter needs the importable base class, as the subclass is generated."""
     cls = _make_bf16_autocast_subclass(base_cls, compute_dtype, instance_mode)
     return cls.__new__(cls)
 
 
 def _bf16_autocast_reduce(self):
-    """__reduce__: serialize via the base class + nn.Module state, so no generated symbol
-    is needed at unpickle."""
     cls = type(self)
     base_cls = cls.__dict__.get("_unsloth_autocast_base", cls.__mro__[1])
     compute_dtype = cls.__dict__.get("_unsloth_autocast_dtype", torch.bfloat16)
@@ -307,8 +279,7 @@ def _bf16_autocast_reduce(self):
 
 
 def _bf16_autocast_instance_forward(self, *args, **kwargs):
-    """Class-level forward (instance_mode): wrap the instance forward saved on
-    self._unsloth_autocast_orig_forward. Module-scoped so it pickles by import path."""
+    """Module-scoped so it pickles by import path."""
     orig = self.__dict__["_unsloth_autocast_orig_forward"]
     compute_dtype = type(self).__dict__.get(
         "_unsloth_autocast_dtype", torch.bfloat16)
@@ -316,16 +287,13 @@ def _bf16_autocast_instance_forward(self, *args, **kwargs):
 
 
 def _make_bf16_autocast_subclass(cls, compute_dtype, instance_forward=False):
-    """Build/fetch a cached subclass of cls whose forward runs in autocast(compute_dtype).
-    instance_forward=True wraps the per-instance forward instead of the base forward.
-    Registered as a module-level symbol with __reduce__ via the base class, so the model
-    pickles and torch.save loads in a fresh process."""
+    """instance_forward=True wraps the forward saved on the instance, not the class forward."""
     cached = _BF16_AUTOCAST_SUBCLASSES.get((cls, compute_dtype, instance_forward))
     if cached is not None:
         return cached
 
     if instance_forward:
-        # Per-instance forward is unknown at class creation, so this rare path keeps a generic signature (remove_unused_columns keeps all columns).
+        # The instance forward is unknown here; a generic signature makes remove_unused_columns keep all columns.
         _wrapped = _bf16_autocast_instance_forward
     else:
         _orig_forward = cls.forward
@@ -337,7 +305,7 @@ def _make_bf16_autocast_subclass(cls, compute_dtype, instance_forward=False):
                 self, args, kwargs, compute_dtype,
             )
 
-    # Unique name for module-level registration; __name__ stays the base class so save_pretrained records the base in architectures.
+    # __name__ stays the base class name so save_pretrained records the base in architectures.
     pickle_name = cls.__name__ + "WithUnslothBf16Autocast"
     module = sys.modules[__name__]
     if hasattr(module, pickle_name) and getattr(module, pickle_name) is not None:
@@ -359,10 +327,7 @@ def _make_bf16_autocast_subclass(cls, compute_dtype, instance_forward=False):
 
 
 def _wrap_forward_in_bf16_autocast(model, compute_dtype):
-    """fp32 norm weights make the norm output fp32, tripping the next bf16 linear; wrap
-    forward in autocast(compute_dtype) so matmul inputs downcast at the op boundary.
-    Done by subclassing type(model) (not reassigning forward) so it survives
-    deepcopy/pickle/torch.save and keeps the forward signature. Idempotent."""
+    """fp32 norm outputs would trip the next bf16 linear; subclassing survives deepcopy and pickle."""
     if compute_dtype in (None, torch.float32):
         return model
     if getattr(model, "_unsloth_bf16_autocast_wrapped", False):
@@ -370,7 +335,7 @@ def _wrap_forward_in_bf16_autocast(model, compute_dtype):
 
     instance_forward = model.__dict__.get("forward")
     if instance_forward is not None:
-        # Instance forward shadows class override; keep it a class attr (picklable/deepcopy).
+        # An instance forward would shadow the class override.
         model._unsloth_autocast_orig_forward = instance_forward
         del model.__dict__["forward"]
         model.__class__ = _make_bf16_autocast_subclass(
@@ -382,8 +347,6 @@ def _wrap_forward_in_bf16_autocast(model, compute_dtype):
 
 
 def _unwrap_forward_in_bf16_autocast(model):
-    """Undo _wrap_forward_in_bf16_autocast so reusing a model across prepare modes
-    leaves no stale autocast."""
     if not getattr(model, "_unsloth_bf16_autocast_wrapped", False):
         return model
     base_cls = getattr(type(model), "_unsloth_autocast_base", None)
@@ -397,8 +360,6 @@ def _unwrap_forward_in_bf16_autocast(model):
 
 
 def _iter_configs(config):
-    """Yield config and every nested transformers config (composite models
-    like VLMs nest text_config / vision_config as attributes)."""
     try:
         from transformers import PreTrainedConfig
     except ImportError:
@@ -416,15 +377,13 @@ def _iter_configs(config):
                 stack.append(sub)
 
 
-# Marks a config with no use_cache (not None); a class so deepcopy/pickle keep its identity.
+# Marks a config with no use_cache; a class, so deepcopy and pickle keep its identity.
 class _ABSENT:
     """Marker type; never instantiated."""
 
 
 def disable_use_cache(model):
-    """Set use_cache = False on every config of the model. KV cache is unused
-    under gradient checkpointing. Original values are remembered on the model
-    so restore_use_cache can undo this for inference."""
+    """Records the original values on the model so restore_use_cache can undo this."""
     config = getattr(model, "config", None)
     # DeepSpeedEngine.config is its own dict; the transformers config is on .module.
     if isinstance(config, dict) and hasattr(model, "module"):
@@ -435,12 +394,12 @@ def disable_use_cache(model):
     originals = getattr(model, "_unsloth_use_cache_originals", None)
     if originals is None:
         originals = []
-    # Record by identity, not only on the first call: a config first reached later was disabled but unrecorded, so restore could not undo it.
+    # Record by identity: a config first reached on a later call must be recorded too, or restore skips it.
     recorded = {id(cfg) for cfg, _ in originals}
     for cfg in _iter_configs(config):
         has_use_cache = hasattr(cfg, "use_cache")
         if has_use_cache and not cfg.use_cache:
-            continue                      # already disabled, nothing to record
+            continue
         if id(cfg) not in recorded:
             # first baseline wins; _ABSENT so restore deletes rather than invents
             originals.append((cfg, cfg.use_cache if has_use_cache else _ABSENT))
@@ -455,10 +414,7 @@ def disable_use_cache(model):
 
 
 def restore_use_cache(model):
-    """Undo disable_use_cache by restoring the recorded use_cache values,
-    e.g. when switching the model to inference. No-op if nothing was
-    disabled. The record is kept so disable_use_cache can re-disable
-    without re-recording when training resumes."""
+    """The record is kept so disable_use_cache can disable again when training resumes."""
     for cfg, value in getattr(model, "_unsloth_use_cache_originals", None) or ():
         if value is _ABSENT:
             try:
@@ -537,9 +493,11 @@ def prepare_model_for_training(
     assert(type(train_lm_head) is bool)
     assert(type(float32_mixed_precision) is bool)
 
-    # ROCm gfx1151 Linux LoRA: training GEMMs on hipBLASLt; UNSLOTH_ROCM_PREFER_ROCBLAS=1 keeps rocBLAS (rocm_blas.py).
+    # On ROCm gfx1151 Linux, LoRA training uses hipBLASLt unless UNSLOTH_ROCM_PREFER_ROCBLAS=1.
     try:
+        from . import rocm_gemm_tables
         from .rocm_blas import apply_training_blas_backend
+        rocm_gemm_tables.settle(torch, model)  # a model that no loader of ours has loaded
         apply_training_blas_backend(torch, model = model, full_finetuning = full_finetuning)
     except Exception:
         pass
@@ -547,10 +505,9 @@ def prepare_model_for_training(
     dtype = _get_dtype(dtype_from_config(model.config))
     mixed_precision_dtype = torch.float32
     if dtype == torch.float16:
-        # We need to upcast to float32
         mixed_precision_dtype = torch.float32
         os.environ["UNSLOTH_MIXED_PRECISION"] = "float32"
-        # Full finetuning upcasts weights to float32; sync config dtype so the KV cache matches and generation avoids a dtype mismatch in index_copy_().
+        # Sync the config dtype to the float32 weights, or generation hits a KV cache dtype mismatch.
         if full_finetuning:
             model._unsloth_original_dtype = dtype
             model.config.torch_dtype = torch.float32
@@ -569,7 +526,7 @@ def prepare_model_for_training(
     pass
     # Defer to an external norm dtype policy (_pre_set_compute_dtype); skip those params.
     _externally_managed_param_ids = set()
-    # Also detect norms by owning-module class name; catches custom norms whose param names lack a token (e.g. Gemma audio tower).
+    # Class names catch custom norms whose param names lack a norm token (e.g. Gemma audio tower).
     _norm_class_re = re.compile(r"(?i)(rms_?norm|layer_?norm)")
     _norm_param_ids = set()
     _active_token_delta_ids = set()
@@ -581,13 +538,12 @@ def prepare_model_for_training(
         if _norm_class_re.search(type(_module).__name__):
             for _, _p in _module.named_parameters(recurse=False):
                 _norm_param_ids.add(id(_p))
-        # PEFT trainable_token_indices: active adapters' rows (inactive ones can arrive requires_grad=True).
+        # PEFT trainable_token_indices: inactive adapters' rows can arrive with requires_grad=True.
         _token_deltas = getattr(_module, "trainable_tokens_delta", None)
         if isinstance(_token_deltas, torch.nn.ParameterDict):
             for _adapter in getattr(_module, "active_adapters", ()):
                 if _adapter in _token_deltas:
                     _active_token_delta_ids.add(id(_token_deltas[_adapter]))
-    # Rollback switch (default off): 1 keeps norm weights at their loaded dtype (pre-fix).
     _disable_float32_norm_upcast = (
         os.environ.get("UNSLOTH_DISABLE_FLOAT32_UPCAST", "0") == "1")
 
@@ -601,7 +557,7 @@ def prepare_model_for_training(
             or "norm2." in nm
         )
 
-    # Gate the bias branch to PEFT: non-PEFT nn.Linear biases default to requires_grad=True and would all stay trainable on the LoRA path (ref 2343 review).
+    # Keep trainable biases only for PEFT: plain nn.Linear biases default to requires_grad=True.
     _is_peft_model = hasattr(model, "peft_config")
     # The loop reuses `dtype`.
     _loaded_float16 = dtype == torch.float16
@@ -632,9 +588,7 @@ def prepare_model_for_training(
                 requires_grad = True
             elif (_is_peft_model and "bias" in name and param.requires_grad
                     and ".modules_to_save." not in name):
-                # Respect PEFT's bias setting (bias="all"/"lora_only" mark biases trainable; ref 2343);
-                # _keep_param_dtype keeps the loaded dtype since fp32 breaks the matmul on a bf16/fp16 Linear;
-                # modules_to_save is excluded so a frozen head is not partly trained via its bias (ref 2343 review)
+                # modules_to_save is excluded so a frozen head is not partly trained through its bias.
                 requires_grad = True
                 # GradScaler refuses fp16 grads: fp32 master for fp16 biases; skip .weight (T5)
                 if _loaded_float16 and param.dtype == torch.float16 and not name.endswith(".weight"):
@@ -645,7 +599,7 @@ def prepare_model_for_training(
             else:
                 requires_grad = False
         else:
-            # Norms need fp32 for Adam writeback (~60% of bf16 norm updates round to zero otherwise); a dangling else on train_lm_head once clobbered it.
+            # Norms need fp32 weights, as many bf16 Adam updates would round to zero.
             requires_grad = True
             upcast = id(param) in _loaded_fp32
             if (train_layernorms
@@ -659,8 +613,7 @@ def prepare_model_for_training(
         else:
             param.requires_grad_(False)
 
-        # Cast storage in place to keep Parameter identity so tied weights stay tied; skip externally-managed params
-        # (keep their fp32 cast) and dtype-pinned params (trainable biases must match their Linear weight)
+        # Cast storage in place: keeping the Parameter identity keeps tied weights tied.
         if (requires_grad
                 and not _keep_param_dtype
                 and id(param) not in _externally_managed_param_ids):
@@ -670,7 +623,6 @@ def prepare_model_for_training(
                 param.data = param.data.to(dtype)
         pass
 
-        # Legacy UNSLOTH_UPCAST_LAYERNORM path; fp32 norms it creates hit the wrapper gate below.
         if (_is_norm
                 and id(param) not in _externally_managed_param_ids
                 and os.environ.get("UNSLOTH_UPCAST_LAYERNORM", "0") == "1"):
@@ -696,7 +648,7 @@ def prepare_model_for_training(
             if not any(_s is _stack for _s in model._unsloth_bias_stacks):
                 model._unsloth_bias_stacks.append(_stack)
 
-    # Wrap only if fp32 norms exist (our upcast, legacy env, or external policy); gating on presence avoids wrapping a model with none.
+    # fp32 norms may come from our upcast, the legacy env or an external policy.
     _has_fp32_norms = any(
         _is_norm_parameter(nm, p) and p.dtype == torch.float32
         for nm, p in model.named_parameters()
@@ -725,7 +677,6 @@ def prepare_model_for_training(
     if use_gradient_checkpointing == True and hasattr(m, "gradient_checkpointing_enable"):
         m.gradient_checkpointing_enable()
 
-    # Also set HF version manually to stop failures
     if hasattr(model, "_set_gradient_checkpointing"):
         if use_gradient_checkpointing in (True, "unsloth"):
             model._set_gradient_checkpointing()
@@ -734,18 +685,16 @@ def prepare_model_for_training(
                 if hasattr(module, "gradient_checkpointing"):
                     module.gradient_checkpointing = False
 
-    # KV cache is unused under gradient checkpointing; disable it on every config.
     if use_gradient_checkpointing in (True, "unsloth"):
         disable_use_cache(model)
 
-    # If use_reentrant = True which is the Pytorch default, we just make the input requires_grad.
+    # Reentrant checkpointing needs an input that requires grad.
     if use_reentrant:
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
         else:
             def make_inputs_require_grad(module, input, output):
-                # Deliberately not guarded on is_compiling() (like peft_utils' pre hook): the only
-                # thing making a frozen embedding's output require grad, so adapters starve.
+                # Do not guard on is_compiling(): without this a frozen embedding starves the adapters of gradients.
                 output.requires_grad_(True)
             model.get_input_embeddings().register_forward_hook(make_inputs_require_grad)
     pass
@@ -787,7 +736,7 @@ pass
 
 
 def get_max_steps(training_args, n_training_samples, train_dataset):
-    # Approximately from transformers trainer.py line 2092; determines batch size, max steps, ga etc.
+    # Approximates the step computation in transformers trainer.py.
     if training_args.world_size > 1:
         raise RuntimeError('Unsloth currently does not support multi GPU setups - but we are working on it!')
     pass
@@ -835,10 +784,7 @@ class Trainer_Stats:
 pass
 
 def unsloth_train(trainer):
-    """
-    Minimal trainer: a scaled-down HF Trainer that fixes gradient accumulation.
-    Much less feature complete.
-    """
+    """Scaled-down HF Trainer that fixes gradient accumulation."""
     # All Unsloth Zoo code licensed under LGPLv3
     assert(hasattr(trainer, "args"))
     assert(hasattr(trainer, "model"))
@@ -898,20 +844,17 @@ def unsloth_train(trainer):
         scheduler_specific_kwargs = getattr(training_args, "lr_scheduler_kwargs", None) or None,
     )
 
-    # Gradient accumulation and grad norm clipping
     max_grad_norm   = training_args.max_grad_norm
     clip_grad_norm_ = torch.nn.utils.clip_grad_norm_
     bsz = training_args.per_device_train_batch_size
     ga  = training_args.gradient_accumulation_steps
 
-    # Mixed precision scaling
     _amp_device = DEVICE_TYPE_TORCH if DEVICE_TYPE in ("xpu", "npu") else "cuda"
     torch_version = torch.__version__
     config_dtype = _get_dtype(dtype_from_config(model.config))
     if config_dtype == torch.float16:
         mixed_precision = "fp16"
         mixed_dtype = torch.float16
-        # torch.cuda.amp.autocast is deprecated >= 2.4
         if Version(torch_version) < Version("2.4.0"):
             float16_scaler = torch.cuda.amp.GradScaler()
         else:
@@ -924,7 +867,6 @@ def unsloth_train(trainer):
     
     optimizer.zero_grad()
 
-    # torch.cuda.amp.autocast is deprecated >= 2.4
     torch_version = torch.__version__
     if Version(torch_version) < Version("2.4.0"):
         autocast_context_manager = torch.cuda.amp.autocast(
@@ -939,7 +881,7 @@ def unsloth_train(trainer):
         )
     pass
 
-    # Batches go where the inputs run (an offloaded embedding is meta: use its hook's execution device).
+    # An offloaded embedding is on meta, so use its hook's execution device.
     from .device_map_planner import _first_execution_device
     try:
         train_device = _first_execution_device(model.get_input_embeddings())
@@ -963,7 +905,6 @@ def unsloth_train(trainer):
 
     max_iters_per_epoch = math.ceil(n_training_samples / total_train_batch_size)
     leftover_samples = n_training_samples % total_train_batch_size
-    # But also consider leftover steps
     leftover_ga = math.ceil(leftover_samples / bsz)
     if leftover_samples == 0: leftover_ga = ga
 
@@ -975,7 +916,6 @@ def unsloth_train(trainer):
     with ProgressBar(total = max_steps, dynamic_ncols = True) as progress_bar:
         for epoch in range(num_train_epochs):
 
-            # We also need to shuffle the data loader every epoch!
             transformers_set_seed(training_args.seed + epoch)
             data_seed = training_args.seed if training_args.data_seed is None else training_args.data_seed
             train_dataloader_iterator = iter(torch.utils.data.DataLoader(
@@ -1051,19 +991,3 @@ def unsloth_train(trainer):
 
     trainer_stats = Trainer_Stats(metrics = {"train_runtime" : end_time - start_time})
     return trainer_stats
-
-# Unsloth Zoo - Utilities for Unsloth
-# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.

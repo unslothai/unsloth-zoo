@@ -53,14 +53,14 @@ def test_configs_reselected_after_module_dtype_change(monkeypatch, tuner_calls, 
     experts = _experts().to(first)
     _call(experts, first)
     _call(experts, first)
-    assert tuner_calls == [first, first]  # gate_up and down tuned once
+    assert tuner_calls == [first, first]
     experts.to(second)
     _call(experts, second)
     assert tuner_calls == [first, first, second, second]
 
 
 def test_configs_reselected_when_only_activation_dtype_changes(tuner_calls):
-    # float16 experts fed float16 then float32 activations (float32 is not cast down to float16): new operand widths.
+    # float32 is not cast down to float16, so the operand widths change.
     experts = _experts().to(torch.float16)
     _call(experts, torch.float16)
     _call(experts, torch.float32)
@@ -93,7 +93,7 @@ def test_preset_configs_without_key_are_reused(tuner_calls):
 
 
 def _selection_prefix():
-    # The config-selection prefix of the real forward, up to routing; the GEMMs are replaced by x * 2.
+    # Runs the real forward up to routing, with the GEMMs replaced by x * 2.
     import ast, inspect, textwrap
 
     src = textwrap.dedent(inspect.getsource(moe_utils.forward_triton_grouped_gemm))
@@ -114,7 +114,7 @@ def _selection_prefix():
         calls.append(kwargs["dtype"])
         return (None, None, None)
 
-    # The real module's globals underneath, so a helper the prefix starts calling resolves; the stubs win.
+    # Real module globals let new helpers in the prefix resolve; the stubs win.
     ns = {
         **vars(moe_utils),
         "torch": torch,
@@ -137,7 +137,7 @@ def test_dtype_change_never_reselects_inside_compiled_forward(monkeypatch):
     forward, calls = _selection_prefix()
     experts = _experts(E = 2, H = 32, I = 32)
     idx = torch.zeros(4, 1, dtype = torch.long)
-    forward(experts, torch.ones(4, 32), idx, torch.ones(4, 1))  # eager warmup selects fp32 configs
+    forward(experts, torch.ones(4, 32), idx, torch.ones(4, 1))
     assert calls == [torch.float32, torch.float32]
     compiled = torch.compile(forward, backend = "eager", fullgraph = True, dynamic = True)
     compiled(experts, torch.ones(4, 32), idx, torch.ones(4, 1))
@@ -145,8 +145,7 @@ def test_dtype_change_never_reselects_inside_compiled_forward(monkeypatch):
     x = torch.ones(6, 32, dtype = torch.bfloat16, requires_grad = True)
     compiled(experts, x, torch.zeros(6, 1, dtype = torch.long), torch.ones(6, 1, dtype = torch.bfloat16)).sum().backward()
     assert dict(torch._dynamo.utils.counters["graph_break"]) == {}
-    assert calls == [torch.float32, torch.float32]  # no tuner call while traced
-    # The next eager call re-selects for the new dtype.
+    assert calls == [torch.float32, torch.float32]
     forward(experts, torch.ones(4, 32, dtype = torch.bfloat16), idx, torch.ones(4, 1, dtype = torch.bfloat16))
     assert calls == [torch.float32, torch.float32, torch.bfloat16, torch.bfloat16]
     torch._dynamo.reset()

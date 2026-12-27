@@ -1,34 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Keep Triton on its own Blackwell ptxas when the system one is older.
-
-Importing flashinfer sets ``TRITON_PTXAS_BLACKWELL_PATH`` to the system ``ptxas`` whenever that is CUDA 13 or
-newer, even when it is older than the ptxas-blackwell Triton bundles. Triton then emits PTX for the older version
-and every later sm_100+ compile uses it, so kernels needing a newer PTX ISA (the MXFP4 hardware e2m1 convert, PTX
-9.2) silently fall back, or fail to compile once picked. flashinfer keeps an existing value, so pinning the bundled
-path here, before vLLM pulls flashinfer in, keeps Triton's default. A newer system ptxas is left for flashinfer to
-choose; a user-set value is never touched.
-
-RTX 50 / RTX PRO Blackwell / DGX Spark (sm_120, sm_121): ptxas of CUDA 12.8 to 13.4 calls one routine per 64-bit division
-or remainder. When a kernel uses only the low 32 bits of the result, the next call can overwrite it before it is read: a
-compiled gather then reads the wrong row. The PTX is right. fix_sm120_division makes the low half depend on the high
-half, so the result stays whole, and writes `rem` as a - (a / b) * b, which is exact.
-On Linux a small script in front of ptxas does so: Inductor's compile workers inherit its path, and Triton hashes its
-version text into every cache key. Windows compiles in this process, so there Triton is patched."""
+"""Keeps Triton's newer bundled Blackwell ptxas and fixes sm_12x ptxas losing 64-bit div/rem results."""
 
 from __future__ import annotations
 
@@ -60,7 +33,6 @@ def _system_ptxas_version(path):
 
 
 def keep_newest_blackwell_ptxas():
-    """Returns the path pinned, else None. Never raises."""
     try:
         if os.environ.get(_ENV):
             return None  # user (or an earlier flashinfer import) chose; never override
@@ -75,12 +47,12 @@ def keep_newest_blackwell_ptxas():
         tool = get_ptxas(100)  # env unset, so this is Triton's bundled ptxas-blackwell
         bundled, bundled_version = getattr(tool, "path", None), _version_tuple(getattr(tool, "version", None))
         if not bundled or bundled_version is None or not os.path.isfile(bundled):
-            return None  # Triton without a ptxas-blackwell tool object (older layouts)
+            return None
         system = shutil.which("ptxas")
         if not system or os.path.realpath(system) == os.path.realpath(bundled):
             return None
         system_version = _system_ptxas_version(system)
-        # flashinfer only switches to a CUDA 13+ system ptxas; a newer or equal one is a fine choice.
+        # flashinfer only switches to a CUDA 13+ system ptxas; a newer or equal one is fine.
         if system_version is None or system_version[0] < 13 or system_version >= bundled_version:
             return None
         os.environ[_ENV] = bundled
@@ -92,7 +64,7 @@ def keep_newest_blackwell_ptxas():
 _DIVISION_TAG = "unsloth/sm12x-division-1"
 _DIVISION = re.compile(
     r"^([ \t]*)(@!?%\w+[ \t]+)?(rem|div)\.([su]64)[ \t]+([^,;]+),[ \t]*([^,;]+),[ \t]*([^,;]+);", re.MULTILINE)
-# The top bit of the launch number is always 0, which ptxas cannot know: the quotient stays as it is, both halves in use.
+# ptxas cannot know the launch number's top bit is 0: the quotient is unchanged, both halves stay used.
 _KEEP = (
     "mov.u64 %uslz, %gridid; shr.u64 %uslz, %uslz, 63; shr.u64 %uslp, %uslq, 32; and.b64 %uslp, %uslp, %uslz; "
     "or.b64 %uslq, %uslq, %uslp;")
@@ -133,7 +105,6 @@ def _sed_edits():
 
 
 def rewrite_division(ptx):
-    """PTX in which no 64-bit quotient or remainder can be lost."""
     new = _new_division()
     return _DIVISION.sub(lambda m: m.expand(new[m.group(3)]), ptx)
 
@@ -155,7 +126,7 @@ def _tag_fx_cache(tag):
             from unsloth_zoo.torch_config import set_torch_config
             set_torch_config(config, "cache_key_tag", ",".join(tags + [tag]))
     except Exception:
-        pass  # torch without the setting
+        pass
 
 
 def _ptxas_for_sm120(triton):
@@ -175,8 +146,7 @@ def _ptxas_for_sm120(triton):
         name = "TRITON_PTXAS-BLACKWELL_PATH" if old_layout else _ENV
         found = tool(120)
         if not old_layout and not os.environ.get(_ENV):
-            # flashinfer leaves a set variable alone, so make its choice for it: a CUDA 13+ system ptxas.
-            # keep_newest_blackwell_ptxas ran first and has set the variable if the system one is older.
+            # flashinfer keeps a set variable, so make its choice here: a CUDA 13+ system ptxas.
             from importlib.util import find_spec
             system = shutil.which("ptxas") if find_spec("flashinfer") is not None else None
             version = _system_ptxas_version(system) if system else None
@@ -186,7 +156,6 @@ def _ptxas_for_sm120(triton):
 
 
 def _write_wrapper(ptxas):
-    """(path of a working wrapper for `ptxas` or None, why not)."""
     sed, grep = shutil.which("sed"), shutil.which("grep")
     if sed is None or grep is None:
         return None, "sed or grep is missing"
@@ -195,7 +164,7 @@ def _write_wrapper(ptxas):
     name = "unsloth-ptxas-" + hashlib.sha256(text.encode()).hexdigest()[:16]
     home = os.environ.get("TRITON_HOME") or os.path.expanduser("~")
     why = ""
-    # Beside Triton's own cache; a fresh private folder where that is read-only or noexec.
+    # Use a fresh private folder where Triton's cache folder is read-only or noexec.
     for folder in (lambda: os.path.join(home, ".triton", "unsloth"), lambda: tempfile.mkdtemp(prefix = "unsloth_ptxas_")):
         try:
             folder = folder()
@@ -215,7 +184,7 @@ def _write_wrapper(ptxas):
 
 
 def _wrapper_works(path, folder):
-    """Runs both of its jobs once: the version text, and the rewrite of a file (which ptxas itself then refuses)."""
+    """ptxas refuses the probe file afterwards; only the version tag and the rewrite are checked."""
     out = subprocess.run([path, "--version"], capture_output = True, text = True, timeout = 30).stdout
     if _DIVISION_TAG not in out or not _version_tuple(out):
         return False
@@ -245,8 +214,7 @@ def _patch_triton_backend(backend):
 
 
 def fix_sm120_division():
-    """Returns "ptxas" or "triton" (where the rewrite sits), else None. Never raises: what cannot be fixed builds as
-    before, with one line that says so. UNSLOTH_SM120_DIVISION_FIX=0: off."""
+    """Returns "ptxas" or "triton" (where the rewrite sits), else None. UNSLOTH_SM120_DIVISION_FIX=0: off."""
     try:
         if os.environ.get("UNSLOTH_SM120_DIVISION_FIX", "1") == "0" or not _any_sm12x():
             return None
@@ -271,7 +239,7 @@ def fix_sm120_division():
                     getattr(cached, "cache_clear", lambda: None)()
                 where = "ptxas"
             else:
-                # Right as well, but torch.compile's worker processes do not have it, so their builds are not used.
+                # torch.compile's worker processes do not have the in-process patch, so their builds are not used.
                 print(f"Unsloth: torch.compile takes longer on this card: the ptxas fix runs in this process only ({why}).")
         if where is None:
             _patch_triton_backend(backend)
@@ -279,7 +247,7 @@ def fix_sm120_division():
         _tag_fx_cache(_DIVISION_TAG)
         return where
     except ImportError:
-        return None  # no Triton
+        return None
     except Exception as error:
         print(
             f"Unsloth: kernels build without the ptxas fix for this card ({type(error).__name__}: {error}). "

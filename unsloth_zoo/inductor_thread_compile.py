@@ -1,27 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Compile a graph's Triton kernels on threads where Inductor has one compile worker (Windows, whose worker pool needs
-fork; a container pinned to one GPU, whose workers cannot find it).
-
-Triton releases the GIL in LLVM and ptxas, so the threads fill its disk cache; Inductor's own code then runs unchanged
-and finds every binary there, or compiles a kernel whose thread failed and raises its own error.
-
-UNSLOTH_THREADED_KERNEL_COMPILE=0 turns it off, a number above 1 sets the thread count (and turns it on wherever
-Inductor has one worker). UNSLOTH_COMPILE_THREADS=1 / TORCHINDUCTOR_COMPILE_THREADS=1 set by the user turn it off."""
+"""Threads fill Triton's disk cache where Inductor has one compile worker; Inductor then finds the binaries."""
 
 __all__ = ["patch_inductor_threaded_kernels", "threaded_kernel_count"]
 
@@ -49,7 +29,6 @@ def _cpu_count():
 
 
 def _thread_count():
-    """1 = leave the compile to Inductor."""
     value = os.environ.get("UNSLOTH_THREADED_KERNEL_COMPILE", "").strip().lower()
     if value in ("0", "off", "false", "no") or os.environ.get("TRITON_INTERPRET", "0") == "1":
         return 1
@@ -62,7 +41,7 @@ def _thread_count():
     if value.isdigit() and int(value) > 1:
         return int(value)
     if os.environ.get("UNSLOTH_FORCE_SINGLE_COMPILE_WORKER", "0") == "1":
-        # unsloth sets TORCHINDUCTOR_COMPILE_THREADS=1 itself here, so only Unsloth's own variable is the user's word.
+        # Unsloth sets TORCHINDUCTOR_COMPILE_THREADS=1 itself here, so only UNSLOTH_COMPILE_THREADS is the user's.
         requested = os.environ.get("UNSLOTH_COMPILE_THREADS", "").strip()
         requested = int(requested) if requested.isdigit() and int(requested) > 0 else None
     elif sys.platform == "win32":
@@ -80,7 +59,7 @@ def _pool(threads):
 
 
 def _load_kernel(kernel_name, source_code):
-    """From a module object of our own: Inductor keeps and later uses the one it loads itself."""
+    """Uses our own module object: Inductor keeps and later uses the one it loads itself."""
     from torch._inductor.codecache import PyCodeCache
 
     key, path = PyCodeCache.write(source_code)
@@ -106,8 +85,7 @@ def _fill_cache(kernel_name, source_code, device):
 
 @functools.lru_cache(1)
 def _pending_class():
-    """A subclass of Inductor's own future: MultiKernelCall and the lazy compile of AOT packages take kernels that
-    async_compile.wait() never sees, and accept only a kernel or that type (TritonFuture on torch 2.6)."""
+    """MultiKernelCall and AOT lazy compile skip wait() and accept only a kernel or Inductor's own future type."""
     from torch._inductor import codecache
 
     class Pending(getattr(codecache, "TritonFuture", codecache.CodeCacheFuture)):
@@ -157,7 +135,7 @@ def _patch_class(cls):
                 import torch
                 from torch._inductor import async_compile
 
-                # Inductor names Triton's ptxas and libdevice in the environment first; both are part of the cache key.
+                # Inductor must set Triton's ptxas and libdevice paths first; both are part of the cache key.
                 for name in ("_set_triton_ptxas_path", "_set_triton_libdevice_path"):
                     getattr(async_compile, name, lambda: None)()
                 index = torch.cuda.current_device() if torch.cuda.is_available() else None

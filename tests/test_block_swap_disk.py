@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The block swap disk tier: layers host RAM cannot hold are served from an O_DIRECT spill file.
-GPU tests compare training through the disk tier bitwise with the host RAM tier and with no swap at all."""
 
 import copy
 import importlib.util
@@ -135,7 +119,6 @@ def test_spill_file_round_trips_any_dtype_at_any_offset(tmp_path):
     for t, off in ((a, 0), (b, 2048), (c, 4096)):
         buf, owner = _disk.read_bytes(store, base + off, t.nbytes)
         assert torch.equal(buf, t.reshape(-1).view(torch.uint8))
-    # A second region starts aligned after the first.
     base2 = store.write_region([(b, 0)], b.nbytes)
     assert base2 >= base + 4096 + c.nbytes and base2 % _disk.ALIGN == 0
     buf, _ = _disk.read_bytes(store, base2, b.nbytes)
@@ -154,7 +137,7 @@ def _open_spill_fds():
 
 
 def _live():
-    # live_spill() on this tree; the bare list before it (so the test also runs against an older tree).
+    # The fallback reads the bare _SPILL list so the test also runs against an older tree.
     fn = getattr(_disk, "live_spill", None)
     return fn() if fn is not None else (_disk._SPILL[0] if _disk._SPILL else None)
 
@@ -175,7 +158,6 @@ def test_spill_file_closes_with_its_last_user():
     p = _spilled_param(4 << 20, 4 << 20)
     q = _spilled_param(1 << 20, 1 << 20)
     store = weakref.ref(_live())
-    # Both models share the one file while either is alive.
     assert p._unsloth_disk.store is q._unsloth_disk.store is store()
     assert len(_open_spill_fds()) == len(before) + 1
     del p
@@ -183,7 +165,6 @@ def test_spill_file_closes_with_its_last_user():
     assert store() is not None and _live() is store()
     del q
     gc.collect()
-    # The last user gone: the unlinked file is closed, so its disk blocks (and the bounce buffer) come back.
     assert store() is None and _live() is None
     assert _open_spill_fds() == before
 
@@ -195,7 +176,6 @@ def test_reused_spill_file_rechecks_free_space():
     p = _spilled_param(1 << 20, 1 << 20)
     store = _live()
     assert _disk._shared_spill(1 << 20) is store
-    # A later load that needs more than the disk holds is refused up front, not by ENOSPC partway through.
     with pytest.raises(ValueError, match = "no directory has that much free"):
         _spilled_param(1 << 20, 1 << 60)
     assert _live() is store and p._unsloth_disk.store is store
@@ -246,7 +226,6 @@ def test_host_limit_caps_the_host_fit(monkeypatch):
 
 
 def test_host_limit_refusal_names_the_cap_not_the_system_reserve(monkeypatch):
-    # Plenty of free RAM: only UNSLOTH_OFFLOAD_HOST_LIMIT can refuse, so the message must name it.
     monkeypatch.setattr(_mod, "_host_free", lambda: (64 << 30, 32 << 30))
     monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", "1MB")
     with pytest.raises(ValueError) as e:
@@ -266,8 +245,6 @@ def test_free_ram_refusal_under_a_looser_cap_still_names_the_reserve(monkeypatch
 
 
 def test_host_fit_counts_the_staging_ring_apart_and_names_it(monkeypatch):
-    """Every swapped layer already on disk and a cap below the staging ring alone: the refusal names the ring and
-    the cap it needs, not "enable the disk tier" (it is on) or disk layers as layers held in host RAM."""
     monkeypatch.setattr(_mod, "_host_free", lambda: (64 << 30, 32 << 30))
     monkeypatch.setattr(_disk, "disk_tier_reason", lambda: None)
     monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", "1MiB")
@@ -277,7 +254,6 @@ def test_host_fit_counts_the_staging_ring_apart_and_names_it(monkeypatch):
     assert "asked for 0 layers in host RAM plus 1.5 MiB of disk tier staging" in msg, msg
     assert "below the disk tier's staging alone" in msg and "at least 1.5 MiB" in msg, msg
     assert "enable the disk tier" not in msg, msg
-    # The ring fits: no refusal, and it counts toward what this rank holds.
     assert _mod._check_host_fit([0] * 16, staging = 1 << 19) == 1 << 19
 
 
@@ -293,8 +269,6 @@ def test_capped_refusal_asks_to_enable_the_disk_tier_only_when_it_is_off(monkeyp
 
 @pytest.mark.parametrize("slots", [1, 2])
 def test_plan_disk_sizes_the_staging_ring_by_its_slots(monkeypatch, slots):
-    """Under a cap that holds one staging slot but not two, the one-slot ring plans (every layer to disk) and the
-    two-slot ring refuses, naming the cap it needs."""
     from types import SimpleNamespace
     mib = 1 << 20
     blocks = [SimpleNamespace(disk = None, sizes = {"cpu": 100 * mib}, params = [object()],
@@ -318,13 +292,12 @@ def test_plan_disk_sizes_the_staging_ring_by_its_slots(monkeypatch, slots):
 
 
 def test_auto_swap_indices_names_the_disk_tier():
-    # CPU layers: auto_swap_indices plans CUDA cards only, so its picks go through the helper directly.
+    # auto_swap_indices plans CUDA cards only, so CPU layers go through the helper directly.
     layers = nn.ModuleList([nn.Linear(64, 64, bias = False).requires_grad_(False) for _ in range(10)])
     per = 64 * 64 * 4
     idx = list(range(10))
     assert _mod._disk_tier_indices(layers, idx, host_free_bytes = 10 * per) == []
-    # Staging ring (2 layers) and a layer of lag come first: 6 layers of room keep 3 in RAM, the rest go to disk:
-    # both turnarounds' blocks first, the rest spread between the RAM blocks.
+    # The staging ring (2 layers) and one layer of lag come out of the host room first.
     assert _mod._disk_tier_indices(layers, idx, host_free_bytes = 6 * per) == [0, 1, 3, 5, 7, 8, 9]
     os.environ["UNSLOTH_OFFLOAD_DISK_PLACEMENT"] = "tail"
     try:
@@ -335,8 +308,7 @@ def test_auto_swap_indices_names_the_disk_tier():
 
 @pytest.mark.parametrize("world, want", [(1, []), (2, [0, 1, 3, 5, 7, 8, 9])])
 def test_disk_tier_indices_plan_for_this_ranks_share_of_host_ram(monkeypatch, world, want):
-    """Local ranks read the same free RAM: each plans its disk tier for free // LOCAL_WORLD_SIZE."""
-    # Meta layers: none of their bytes are in host RAM yet.
+    # Meta layers have no bytes in host RAM yet.
     layers = nn.ModuleList([nn.Linear(64, 64, bias = False, device = "meta").requires_grad_(False) for _ in range(10)])
     per = 64 * 64 * 4
     monkeypatch.setattr(_mod, "_host_free", lambda: (64 * per, 12 * per))
@@ -348,7 +320,6 @@ def test_disk_tier_indices_plan_for_this_ranks_share_of_host_ram(monkeypatch, wo
 
 @pytest.mark.parametrize("world", [1, 2])
 def test_plan_disk_budgets_this_ranks_share_of_host_ram(monkeypatch, world):
-    """BlockSwap's disk fallback keeps in host RAM only what this local rank's share of free RAM holds."""
     from types import SimpleNamespace
     per = 1 << 20
     blocks = [SimpleNamespace(disk = None, sizes = [per], params = [object()], nbytes = lambda: per) for _ in range(10)]
@@ -361,16 +332,15 @@ def test_plan_disk_budgets_this_ranks_share_of_host_ram(monkeypatch, world):
     monkeypatch.setattr(_disk, "staging_slot_bytes", lambda n: n)
     monkeypatch.setenv("LOCAL_WORLD_SIZE", str(world))
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_PLACEMENT", "tail")
-    # Registered arena: the host commit is the plain byte sum (the chunked fallback is covered below).
+    # A registered arena makes the host commit the plain byte sum.
     monkeypatch.setattr(_mod, "_can_register", lambda: True)
     assert BlockSwap._plan_disk(stub, "refused") is True
-    # 12 blocks of free RAM (world 1) or 6 (world 2), less the staging ring (2) and a block of lag (1).
+    # Free RAM is 12 blocks over world size, less the staging ring (2) and one block of lag.
     assert len(stub._to_spill) == 10 - (12 // world - 3)
 
 
 def _plan_disk_unregistered(monkeypatch, sizes_mib, limit_mib, placement, register = False):
-    """_plan_disk with cudaHostRegister off (the chunked fallback) unless `register`: (spill set, host commit of the
-    kept blocks, the plan's budget), in MiB."""
+    """Returns (spill set, host commit of kept blocks, budget) in MiB; `register` turns cudaHostRegister on."""
     from types import SimpleNamespace
     mib = 1 << 20
     blocks = [SimpleNamespace(disk = None, sizes = {"cpu": n * mib}, params = [object()],
@@ -386,39 +356,33 @@ def _plan_disk_unregistered(monkeypatch, sizes_mib, limit_mib, placement, regist
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_PLACEMENT", placement)
     assert BlockSwap._plan_disk(stub, "refused") is True
     kept = [b.sizes for k, b in enumerate(blocks) if k not in stub._to_spill]
-    # Staging ring (two of the largest) and a largest block of release lag come off the limit first.
+    # The staging ring (two largest blocks) and one block of release lag come off the limit.
     budget = limit_mib - 3 * max(sizes_mib)
     return stub._to_spill, _mod._chunked_bytes(kept) // mib, budget
 
 
 @pytest.mark.parametrize("placement", ["tail", "spread"])
 def test_plan_disk_fits_the_chunked_host_commit(monkeypatch, placement):
-    """Without cudaHostRegister the host walk commits power-of-two chunks: the plan must fit those, not the byte
-    sum, or the host recheck refuses the plan it just made."""
-    # 420 MiB layers, 1740 MiB of budget: four fit by bytes (1680 MiB) but commit 2048 MiB; three commit 1536.
+    # By bytes four 420 MiB layers fit 1740 MiB, but their power-of-two chunks commit 2048 MiB.
     spill, commit, budget = _plan_disk_unregistered(monkeypatch, [420] * 8, 3000, placement)
     assert (len(spill), commit, budget) == (5, 1536, 1740)
 
 
 @pytest.mark.parametrize("placement", ["tail", "spread"])
 def test_plan_disk_checks_the_spread_placement_by_its_chunked_commit(monkeypatch, placement):
-    # Five 160 MiB blocks, then two of 300 MiB, at a 1528 MiB limit: by bytes four spills fit, but the tail
-    # (blocks 0-2 kept) commits 768 MiB and the spread placement (1, 3, 5 kept) 1024 MiB, both over 628 MiB.
+    # By bytes four spills fit, but tail and spread both commit over 628 MiB in chunks.
     spill, commit, budget = _plan_disk_unregistered(monkeypatch, [160] * 5 + [300] * 2, 1528, placement)
     assert len(spill) == 5 and commit == 512 and budget == 628
 
 
 @pytest.mark.parametrize("placement", ["tail", "spread"])
 def test_plan_disk_registered_keeps_the_byte_sum_plan(monkeypatch, placement):
-    # A registered arena commits the plain byte sum: no extra spill for chunk padding (four 420 MiB layers fit 1740).
     spill, _, budget = _plan_disk_unregistered(monkeypatch, [420] * 8, 3000, placement, register = True)
     assert (len(spill), budget) == (4, 1740)
 
 
 @pytest.mark.parametrize("room, encoded", [(None, [0, 1]), (3 << 20, [0, 1]), (1 << 20, [])])
 def test_prespill_encodes_only_when_the_raw_scratch_fits_and_keeps_the_ring_pending(monkeypatch, room, encoded):
-    """Encoding a pre-spilled block first assembles a raw copy of it while its original is still resident: raw
-    unless host RAM holds that copy now. Until the ring is allocated its bytes stay in this rank's reservation."""
     from types import SimpleNamespace
     mib = 1 << 20
     blocks = [SimpleNamespace(nbytes = lambda: 2 * mib, disk_compressible = lambda: True) for _ in range(2)]
@@ -437,8 +401,6 @@ def test_prespill_encodes_only_when_the_raw_scratch_fits_and_keeps_the_ring_pend
     assert [k for k, _, encode in calls if encode] == encoded
     assert published == [9 * mib]
 
-
-# GPU -------------------------------------------------------------------------------------------------------------
 
 class _Layer(nn.Module):
     def __init__(self, w, quant = False):
@@ -468,7 +430,6 @@ def _stack(n = 10, w = 256, quant = False, seed = 0):
 
 
 def _train(layers, steps = 3, reentrant = False, seed = 1):
-    """Losses, per-step LoRA grads and final logits of a few SGD steps with per-layer checkpointing."""
     g = torch.Generator(device = "cuda").manual_seed(seed)
     w = layers[0].norm.numel()
     xs = [torch.randn(4, 32, w, device = "cuda", generator = g, dtype = torch.bfloat16) for _ in range(steps + 1)]
@@ -509,7 +470,6 @@ def _layer_bytes(layers):
 
 
 def _limit_for(layers, ram_layers):
-    """A host limit that holds the disk tier's staging ring plus `ram_layers` swapped layers."""
     per = _layer_bytes(layers)
     return 2 * _disk.staging_slot_bytes(per) + per + ram_layers * per + 1024
 
@@ -536,14 +496,12 @@ def test_disk_tier_trains_bitwise_like_host_ram(monkeypatch, depth, reentrant):
     _equal(ref, disk_out)
     st = sw.stats()
     per = _layer_bytes(base)
-    # Engagement: every disk layer read at least once per forward and per backward (3 steps + one inference pass).
-    # Each read moves the block's stored region: raw, or encoded when the codec took it.
+    # Each read moves the block's stored region, which is raw or codec-encoded.
     stored = min(n for b in sw.blocks if b.disk is not None for _, n, _ in b.disk_runs)
     assert stored <= -(-per // 4096) * 4096
     assert st["disk_reads"] >= 3 * 7 and st["disk_read_bytes"] >= st["disk_reads"] * stored, st
     sw.remove()
     ram.remove()
-    # Restored weights are the originals.
     for a, b in zip(base.parameters(), disk_layers.parameters()):
         if not a.requires_grad:
             assert torch.equal(a, b)
@@ -551,8 +509,6 @@ def test_disk_tier_trains_bitwise_like_host_ram(monkeypatch, depth, reentrant):
 
 @_cuda
 def test_tight_host_limit_stages_through_one_slot(monkeypatch, capsys):
-    """A cap that holds one staging slot but not two: every layer goes to disk behind a one-slot ring and trains
-    bitwise like no swap, where a two-slot ring alone was refused before."""
     base = _stack()
     ref = _train(copy.deepcopy(base))
     layers = copy.deepcopy(base)
@@ -608,7 +564,6 @@ def test_qlora_4bit_layers_train_bitwise_from_disk(monkeypatch):
     monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_limit_for(base, 1)))
     sw = BlockSwap(disk_layers, 9, prefetch_depth = 1, placement = "tail")
     assert sw.stats()["disk_layers"] == 8
-    # The packed 4-bit bytes are what sits on disk: the quant state stays on the card.
     assert any(p.dtype == torch.uint8 for b in sw.blocks if b.disk is not None for p in b.params)
     _equal(ref, _train(disk_layers))
     sw.remove()
@@ -630,7 +585,6 @@ def test_state_dict_reads_disk_layers_back(monkeypatch):
 
 @_cuda
 def test_load_time_spill_then_install(monkeypatch):
-    """_HostLoad spills what host RAM cannot take as layers land; BlockSwap then serves those from disk."""
     base = _stack()
     ref = _train(copy.deepcopy(base))
     layers = copy.deepcopy(base)
@@ -641,7 +595,7 @@ def test_load_time_spill_then_install(monkeypatch):
     monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_limit_for(base, 2)))
     for i in state.indices:
         state.evict(i)
-    # Host load also counts the LoRA weights this fake layer carries (a real load has none yet): 6 to 8 spill.
+    # The fake layer's LoRA weights count at host load (a real load has none yet), so 6 to 8 spill.
     assert 6 <= len(state.disk) <= 8 and len(state.done) == 9
     assert state.disk == set(state.indices[-len(state.disk):])
     for i in state.disk:
@@ -698,8 +652,7 @@ def test_install_spills_host_layers_before_packing_them(monkeypatch):
 
 @_cuda
 def test_load_time_spill_keeps_small_1d_weights_in_ram_for_a_later_cast(monkeypatch):
-    """A norm upcast to float32 after the load-time spill (a model's post-load dtype fixups) trains like the same
-    cast on an all-RAM copy: small 1-D weights are never spilled, so the cast is an ordinary in-memory one."""
+    """Small 1-D weights are never spilled, so a later float32 upcast is an ordinary in-memory cast."""
     base = _stack()
     want = copy.deepcopy(base)
     for layer in want:
@@ -725,9 +678,8 @@ def test_load_time_spill_keeps_small_1d_weights_in_ram_for_a_later_cast(monkeypa
     spilled = store.size
     sw = BlockSwap(layers, state.indices, prefetch_depth = 1, placement = "tail")
     assert sw.stats()["disk_layers"] >= len(state.disk)
-    # RAM and disk blocks of identical layers share one slot signature (one pool).
     assert len({b.sig for b in sw.blocks}) == 1
-    # The norms went into the tail their spill reserved: no layer was written to the file a second time.
+    # The norms went into the tail their spill reserved, so the file does not grow.
     assert store.size == spilled
     # dataset_num_proc keeps map in-process while a controller is live.
     assert _mod.offload_active()
@@ -772,7 +724,6 @@ def test_rewritten_spilled_weight_is_refused(monkeypatch):
 
 @_cuda
 def test_interrupted_forward_then_reset_stays_bitwise(monkeypatch):
-    """A read in flight when the step is abandoned (reset) is cancelled; the next steps still match."""
     base = _stack()
     ref = _train(copy.deepcopy(base))
     layers = copy.deepcopy(base)
@@ -790,7 +741,6 @@ def test_interrupted_forward_then_reset_stays_bitwise(monkeypatch):
 @_cuda
 @pytest.mark.parametrize("depth", [1, 2])
 def test_decode_enter_leave_from_disk_stays_bitwise_and_pumps(monkeypatch, depth):
-    """Fast decode bypasses the hooks via enter / leave: outputs match no swap, and enter pumps the disk queue."""
     base = _stack()
     _, _, ref_h = _train(copy.deepcopy(base), steps = 0)
     layers = copy.deepcopy(base)
@@ -818,8 +768,6 @@ def test_decode_enter_leave_from_disk_stays_bitwise_and_pumps(monkeypatch, depth
 
 @_cuda
 def test_failed_install_keeps_load_time_spills_for_a_retry(monkeypatch):
-    """An install that fails after a load-time spill leaves the layers recoverable: a retry still reads them from
-    disk instead of taking the placeholders for weights."""
     base = _stack()
     ref = _train(copy.deepcopy(base))
     layers = copy.deepcopy(base)
@@ -832,7 +780,6 @@ def test_failed_install_keeps_load_time_spills_for_a_retry(monkeypatch):
         state.evict(i)
     for name, p in layers.named_parameters():
         p.requires_grad_("lora_" in name)
-    # Host RAM shrank between load and install: not even the staging ring fits, so the install refuses.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", "4096")
     with pytest.raises(ValueError):
         BlockSwap(layers, state.indices, prefetch_depth = 1, placement = "tail")
@@ -840,7 +787,6 @@ def test_failed_install_keeps_load_time_spills_for_a_retry(monkeypatch):
 
     def boom(self):
         raise RuntimeError("install failed")
-    # Room again, but the install fails later (after the checks): rolled back, still recoverable.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_limit_for(base, 2)))
     monkeypatch.setattr(_mod.BlockSwap, "_pack", boom)
     with pytest.raises(RuntimeError, match = "install failed"):

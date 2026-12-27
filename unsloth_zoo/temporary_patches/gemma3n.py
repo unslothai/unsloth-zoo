@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from typing import Any, List, Optional, Tuple, Union, Dict, Set, Callable
 import torch
@@ -53,8 +40,7 @@ def patch_Gemma3nConvNormAct_forward():
     pass
     patch_function(timm.layers.conv_bn_act.ConvNormAct, "forward", forward, fullgraph = True)
 pass
-# We only execute this for float16 so it's not always executed
-# TEMPORARY_PATCHES.append(patch_Gemma3nConvNormAct_forward)
+# Not in TEMPORARY_PATCHES: this runs only for float16.
 
 @torch_compile
 def Gemma3nRMSNorm_forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -172,10 +158,6 @@ def patch_Gemma3nModel_get_placeholder_mask():
         image_features: Optional[torch.FloatTensor] = None,
         audio_features: Optional[torch.FloatTensor] = None,
     ):
-        """
-        Obtains multimodal placeholdr mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
-        equal to the length of multimodal features. If the lengths are different, an error is raised.
-        """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(
                 torch.tensor(self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
@@ -285,8 +267,7 @@ def _gemma3n_attention_forward_shared_kv(self, *args, **kwargs):
             kwargs["past_key_values"] = holder
         shared = getattr(holder, "shared_layers", None)
 
-    # Reentrant checkpointing stores source KV with no graph and recomputes shared layers first; their KV grads go to
-    # leaves in the shared mapping (plain dict on 5.6-5.8, UserDict later), indexed only by layer.
+    # Reentrant checkpointing stores source KV with no graph, so shared KV grads go to leaves.
     grad_enabled = torch.is_grad_enabled()
     read_key, write_key = _gemma3n_kv_keys(self)
     leaves = _gemma3n_kv_leaves(shared) if shared is not None else None
@@ -317,8 +298,7 @@ def _gemma3n_attention_forward_shared_kv(self, *args, **kwargs):
 pass
 
 def patch_Gemma3nTextAttention_kv_sharing():
-    # transformers <= 5.5 shares KV only through the cache, so uncached training ran KV-shared layers
-    # on their own KV (gemma-3n-E2B loss 10.85 vs 5.94); 5.6+ uses shared_kv_states (by layer type from 5.23).
+    # transformers <= 5.5 shares KV only through the cache, which uncached training lacks.
     try:
         import inspect
         import transformers.models.gemma3n.modeling_gemma3n as modeling

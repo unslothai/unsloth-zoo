@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Fused MXFP4 grouped GEMM: in-register decode is bit exact, products match dequantize + matmul."""
 
 import pytest
 import torch
@@ -22,7 +7,7 @@ import torch
 from unsloth_zoo.mxfp4_dequant import mxfp4_dequantize_torch
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
-# Inductor skips bf16 graphs on GPUs without native bf16 (T4), so a bf16 fullgraph compile finds no frames there.
+# Inductor skips bf16 graphs without native bf16 (T4), so a fullgraph compile finds no frames.
 needs_native_bf16 = pytest.mark.skipif(
     not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation = False),
     reason = "needs native bf16 for a bf16 torch.compile",
@@ -45,7 +30,6 @@ def _reference(x, dense, counts, transpose_b):
 
 def test_in_register_decode_is_bit_exact_for_every_byte_and_scale():
     from unsloth_zoo.mxfp4_gemm import _decode_for_test
-    # 16 rows of all 256 bytes per scale value, every e8m0 value incl. 0 (subnormal), 254 and 255 (2^128 -> inf).
     blocks = torch.arange(256, dtype = torch.uint8, device = "cuda").reshape(16, 1, 16).repeat(256, 1, 1)
     scales = torch.arange(256, dtype = torch.uint8, device = "cuda").repeat_interleave(16).reshape(4096, 1)
     got = _decode_for_test(blocks, scales)
@@ -96,7 +80,6 @@ def test_cvt_decode_is_bit_exact_for_every_byte_and_scale():
     got = torch.empty(65536, 32, dtype = torch.bfloat16, device = "cuda")
     mg._decode_probe_kernel[(1024,)](blocks, scales, got, CVT = True)
     want = mxfp4_dequantize_torch(blocks.view(65536, 1, 16), scales.view(65536, 1)).view(65536, 32)
-    # Every e8m0 incl. 255 (NaN to the cvt): bits of the reference, inf / 2^127 at 255, signed zeros kept.
     assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
 
@@ -108,7 +91,7 @@ def test_decode_mode_dispatch_and_off_switch(monkeypatch):
         monkeypatch.setenv("UNSLOTH_MXFP4_CVT", env)
         monkeypatch.setattr(mg, "_ASM_OK", {})
         mode = mg._asm_ok(torch.device("cuda", index))
-        # sm_75 and HIP keep the plain Triton decode (False); sm_80+ CUDA never drops below the fma decode.
+        # sm_75 and HIP keep the plain Triton decode; sm_80+ CUDA never drops below the fma decode.
         fma_eligible = torch.version.hip is None and torch.cuda.get_device_capability(index) >= (8, 0)
         assert (mode == 2) == want and bool(mode) == fma_eligible
     monkeypatch.setenv("UNSLOTH_MXFP4_ASM", "0")
@@ -135,7 +118,7 @@ def test_first_call_inside_cuda_graph_capture_does_not_probe(monkeypatch):
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(got, want)
-    assert mg._ASM_OK == {}  # decided on the next eager call, not during capture
+    assert mg._ASM_OK == {}
     assert mg._asm_ok(torch.device("cuda", torch.cuda.current_device())) == 2
 
 
@@ -160,7 +143,7 @@ def test_capture_on_a_non_current_operand_device_does_not_probe(monkeypatch):
             torch.empty(1, device = "cuda:1")
             with torch.cuda.device(0):
                 mode = mg._resolve_decode_mode(1)
-    assert mode is True and 1 not in mg._ASM_OK  # deferred, not decided inside the capture
+    assert mode is True and 1 not in mg._ASM_OK
     assert mg._asm_ok(1) == 2
 
 
@@ -241,7 +224,7 @@ def test_custom_op_compiles_without_graph_breaks():
 
 def test_stacked_experts_calling_convention():
     from unsloth_zoo.mxfp4_gemm import mxfp4_gemm_available, mxfp4_grouped_gemv_available, mxfp4_grouped_matmul, mxfp4_grouped_mm
-    # sm_75 verifies the kernel but leaves it to decode rows (tile kernel too slow there).
+    # sm_75 verifies the kernel but leaves it to decode rows.
     assert mxfp4_grouped_gemv_available(torch.device("cuda")) and not mxfp4_gemm_available(dtype = torch.float32)
     assert mxfp4_gemm_available(torch.device("cuda")) is (torch.cuda.get_device_capability() >= (8, 0))
     blocks, scales = _stack(3, 128, 64, seed = 4)
@@ -262,7 +245,6 @@ def _single(N, K, seed, lo = 118, hi = 130):
 
 @pytest.mark.parametrize("asm", [2, True, False])
 def test_single_weight_decode_is_bit_exact_for_every_scale(asm, monkeypatch):
-    """Identity input makes every output one exact product: every decoder must equal mxfp4_dequant bit for bit."""
     import unsloth_zoo.mxfp4_gemm as mg
     _need_cvt(asm)
     monkeypatch.setattr(mg, "_ASM_OK", {k: asm for k in (None, 0, torch.cuda.current_device())})
@@ -340,7 +322,7 @@ def test_decode_rows_take_the_grouped_gemv(E, rows, asm, monkeypatch):
 
 @needs_native_bf16
 def test_compiled_region_switches_between_gemv_and_tile_kernel_by_row_count():
-    # The choice has to be a dynamo guard: made inside the op, the first traced size would fix it for every size.
+    # The choice must be a dynamo guard, else the first traced size fixes it for every size.
     import unsloth_zoo.mxfp4_gemm as mg
     if mg.mxfp4_grouped_gemv_op is None:
         pytest.skip("needs torch.library.triton_op")

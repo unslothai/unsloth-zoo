@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A 16-bit merged save of a MoE repository that stores one tensor per expert in FP8 or NVFP4. Plain Transformers must
-load it with every weight in place. Gemma 4 has no converter for per-expert names, so its save must hold stacks."""
 
 import copy
 import json
@@ -43,7 +27,7 @@ _DEEPSEEK = dict(n_routed_experts = 12, n_shared_experts = 1, n_group = 1, topk_
 _MLA = dict(_DEEPSEEK, num_key_value_heads = 4, q_lora_rank = 32, kv_lora_rank = 32, qk_rope_head_dim = 8,
             v_head_dim = 16, qk_nope_head_dim = 8)
 _FULL = ["full_attention"] * 2
-# The models of our MoE repositories with one tensor per expert: model_type, class, config of the text part.
+# Our MoE repositories with one tensor per expert: model_type: (class, text config).
 _MODELS = {
     "gemma4": ("Gemma4ForConditionalGeneration", dict(
         enable_moe_block = True, top_k_experts = 2, layer_types = ["sliding_attention", "full_attention"],
@@ -70,7 +54,7 @@ _VISION = dict(depth = 1, num_hidden_layers = 1, hidden_size = 32, intermediate_
 
 
 def _pack_block_fp8(weight):
-    """DeepSeek's and Qwen's own FP8: the scale of a 128 x 128 block is named weight_scale_inv and multiplies."""
+    """DeepSeek and Qwen FP8: the 128 x 128 block scale is named weight_scale_inv but multiplies."""
     scale = (weight.abs().max() / 448).reshape(1, 1)
     codes = (weight / scale).to(torch.float8_e4m3fn)
     return {"weight": codes, "weight_scale_inv": scale}, codes.float() * scale
@@ -107,8 +91,7 @@ def _build(family):
 
 
 def _quantized(model, folder, kind, shards):
-    """`model` in the layout of our repositories, one FP8 or NVFP4 tensor per expert. The model gets the decoded weights;
-    returns the names of its 16-bit save."""
+    """Saves one FP8 or NVFP4 tensor per expert, gives model the decoded weights, returns 16-bit names."""
     dense = f"{folder}/dense"
     model.save_pretrained(dense)
     with open(f"{dense}/config.json") as f:
@@ -171,7 +154,6 @@ torch.save({"logits": logits, "weights": weights, "missing": sorted(report["miss
 
 
 def _plain_reload(folder, name):
-    """Loading report and logits of the saved folder in Transformers without Unsloth."""
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     extra = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and not os.path.isdir(f"{p}/unsloth_zoo") and not os.path.isdir(f"{p}/unsloth")]
     env["PYTHONPATH"] = os.pathsep.join(extra)
@@ -224,7 +206,6 @@ def _distance(a, b):
 
 
 def _check(merged, plain):
-    """Plain Transformers found every weight, and each is what PEFT's own merge gives."""
     assert not plain["missing"] and not plain["unexpected"], (plain["missing"][:4], plain["unexpected"][:4])
     assert set(plain["weights"]) == set(merged) and sum(".experts." in name for name in merged) >= 2
     far = {name: _distance(plain["weights"][name], weight) for name, weight in merged.items()}
@@ -245,7 +226,6 @@ def test_gemma4_experts_are_saved_as_stacks(tmp_path, kind, shards, scenario):
 @needs_v5
 @pytest.mark.parametrize("scenario", ["experts", "attention"])
 def test_a_shard_with_whole_stacks_is_written_once(tmp_path, monkeypatch, scenario):
-    """The decoded experts go straight into the stacks, and the file is the one the second pass would give."""
     from unsloth_zoo import expert_stacks, saving_utils
     written = []
     write = expert_stacks._write
@@ -305,7 +285,6 @@ def test_which_shards_take_the_stacks_right_away():
     assert end == offset and out["layers.0.experts.gate_up_proj"] == {"dtype": "BF16", "shape": [3, 4, 5], "data_offsets": [10, 130]}
     assert [offsets[f"layers.0.experts.{e}.{p}.weight"] for e in range(3) for p in ("gate_proj", "up_proj", "down_proj")] == \
         [10, 30, 130, 50, 70, 150, 90, 110, 170]
-    # Not one after the other, in another shard too, or not all there: left to stack_per_expert_weights.
     assert stacked_layout(header, model(transposed = True)) is None
     assert stacked_layout(header, model(), ["layers.0.experts.3.up_proj.weight"]) is None
     assert stacked_layout({k: v for k, v in header.items() if ".1.up_proj" not in k}, model()) is None
@@ -315,14 +294,14 @@ def test_which_shards_take_the_stacks_right_away():
 @needs_v5
 @pytest.mark.parametrize("family", [f for f in _MODELS if f != "gemma4"])
 def test_other_models_load_what_is_written(tmp_path, family):
-    kind = "nvfp4" if family in ("qwen3_5_moe", "glm4_moe_lite") else "block_fp8"  # as our repositories
+    kind = "nvfp4" if family in ("qwen3_5_moe", "glm4_moe_lite") else "block_fp8"
     _check(*_case(family, kind, 1, "experts", tmp_path)[-2:])
 
 
 @needs_v5
 @pytest.mark.parametrize("transposed", [False, True])
 def test_a_stack_is_copied_expert_by_expert(tmp_path, monkeypatch, transposed):
-    """gpt-oss's (experts, columns, rows) as well as the usual (experts, rows, columns), over two shards."""
+    """gpt-oss stacks are (experts, columns, rows), unlike the usual (experts, rows, columns)."""
     from unsloth_zoo import expert_stacks
     from unsloth_zoo.expert_stacks import stack_per_expert_weights
 
@@ -427,6 +406,5 @@ def test_doubtful_names_do_not_stop_a_save(monkeypatch):
         stored = {f"{attention}.kv.weight", f"{attention}.v_proj.weight_scale"}
         own = names - {f"{attention}.k_proj.weight", f"{attention}.v_proj.weight"}
         assert not check(own | stored, model)[0]
-    # remote code
     monkeypatch.setattr(type(model), "is_custom_code", lambda self: True)
     assert check(names - {norm} | {f"{norm}_packed"}, model) == ([], [])

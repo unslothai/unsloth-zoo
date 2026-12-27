@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""VESPO gamma: TRL parity w/o rollout_rs; rejected token leaves seq weight, not kept grads."""
 import math
 
 import pytest
@@ -49,7 +35,6 @@ def _zoo(new, old, sampling, mask, adv, beta = 0.0, ref = None, mode = "token_ma
 
 
 def _trl_is_ratio(old, sampling, mask, mode, clip):
-    """TRL _generate_and_score_completions vLLM IS ratio, token modes."""
     diff = torch.nan_to_num((old - sampling) * mask, nan = 0.0)
     ratio = torch.exp(diff)
     if mode == "token_truncate":
@@ -60,11 +45,11 @@ def _trl_is_ratio(old, sampling, mask, mode, clip):
 
 
 def _trl_vespo(new, old, mask, adv, is_ratio, beta = 0.0, ref = None, normalizer = None):
-    """TRL >= 1.18 GRPOTrainer._compute_loss, loss_type="vespo", in float64: vespo_mask = mask * (ratio > 0)."""
+    """TRL >= 1.18 vespo loss, in float64."""
     m = mask.double()
     a = adv.double().unsqueeze(1)
     vm = m if is_ratio is None else m * (is_ratio > 0)
-    # A dropped token's IS factor is neutral, so TRL < 1.18 get_gamma_weights (unmasked log ratio sum) agrees.
+    # A neutral IS factor for dropped tokens makes TRL < 1.18 get_gamma_weights agree.
     isr = None if is_ratio is None else torch.where(is_ratio > 0, is_ratio, 1.0)
     phi = gamma(advantages = a, log_ratio_per_token = new - old, mask = vm, importance_sampling_ratio = isr, **VESPO)
     per_token = -phi * a * new * vm
@@ -107,7 +92,7 @@ def _grad(fn, new):
 @pytest.mark.parametrize("level", ["token", "sequence"])
 @pytest.mark.parametrize("beta", [0.0, 0.04])
 def test_vespo_without_rollout_rs_matches_trl(seed, mode, clip, level, beta):
-    # token_mask drops a rejected token from the gamma sum and the policy term, not its whole row.
+    # token_mask drops a rejected token, not its whole row.
     ref, new, old, sampling, mask, adv = _data(seed)
     is_ratio = _trl_is_ratio(old, sampling, mask, mode, clip)
     if mode == "token_mask":
@@ -119,7 +104,6 @@ def test_vespo_without_rollout_rs_matches_trl(seed, mode, clip, level, beta):
 
 
 def _compact(x, keep, fill):
-    """Move each row's kept tokens to the front, as if rejected tokens were never generated."""
     out = torch.full_like(x, fill)
     for r in range(x.shape[0]):
         idx = keep[r].nonzero().flatten()
@@ -175,7 +159,7 @@ def test_vespo_rollout_rs_matches_dropped_token_oracle(seed, options, thresholds
 
 
 def test_rejected_token_does_not_move_kept_token_grad():
-    # Token 2 is rollout_rs rejected (token_k3 = e - 2 > 0.1); its new logprob must not matter.
+    # Token 2 is rollout_rs rejected (token_k3 = e - 2 > 0.1).
     old = torch.tensor([[-1.0, -20.0]], dtype = torch.float64)
     sampling = torch.tensor([[-1.0, -21.0]], dtype = torch.float64)
     mask = torch.ones(1, 2, dtype = torch.long)

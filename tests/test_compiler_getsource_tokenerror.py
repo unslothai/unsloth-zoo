@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""getsource raising tokenize.TokenError must not fail a model load: it escapes the OSError/TypeError catches; tests run
-in subprocesses since the compiler mutates torch.nn and reads UNSLOTH_COMPILE_LOCATION at import."""
+"""Subprocesses: the compiler mutates torch.nn and reads UNSLOTH_COMPILE_LOCATION at import."""
 
 from __future__ import annotations
 
@@ -65,7 +51,7 @@ def _run(body: str, cache_dir: Path, timeout: int = 900):
     env = dict(os.environ)
     env["UNSLOTH_COMPILE_LOCATION"] = str(cache_dir)
     env["UNSLOTH_COMPILE_DISABLE"] = "1"
-    # CPU-only runners need UNSLOTH_ALLOW_CPU, or get_device_type raises during the child's import before either TokenError handler runs.
+    # CPU-only runners need this, or get_device_type raises during the child's import.
     env.setdefault("UNSLOTH_ALLOW_CPU", "1")
     return subprocess.run(
         [sys.executable, "-c", script],
@@ -90,13 +76,11 @@ def _result(proc, what: str):
 
 
 def test_tokenerror_is_not_an_oserror_or_typeerror():
-    """The catch must name TokenError explicitly: it subclasses neither."""
     assert not issubclass(tokenize.TokenError, OSError)
     assert not issubclass(tokenize.TokenError, TypeError)
 
 
 def test_compile_transformers_survives_tokenerror_from_getsource(tmp_path):
-    """Every getsource raises; the pipeline must still return."""
     proc = _run(
         """
         calls = []
@@ -129,7 +113,7 @@ def test_compile_transformers_survives_tokenerror_from_getsource(tmp_path):
     )
 
 
-# Markers that issue 967 adds to forwards _patch_torch_dtype_modules installs; dropping them makes the rewrite path reachable.
+# Stripping the dtype markers of issue 967 makes the rewrite path reachable.
 _STRIP_DTYPE_MARKERS = """
         for _name in compiler._patch_functions:
             _cls = getattr(torch.nn, _name, None)
@@ -147,7 +131,7 @@ _STRIP_DTYPE_MARKERS = """
 
 
 def test_a_second_pass_does_not_read_its_own_generated_forward(tmp_path):
-    """A second pass must skip forwards marked __unsloth_dtype_wrapped__ (issue 967): re-reading them would stack a second dtype prologue and return bf16 as fp32."""
+    """Re-reading marked forwards would stack a dtype prologue (issue 967)."""
     proc = _run(
         """
         import torch
@@ -204,7 +188,7 @@ def test_a_second_pass_does_not_read_its_own_generated_forward(tmp_path):
 
 
 def test_dtype_patcher_survives_tokenerror_on_its_generated_forward(tmp_path):
-    """Forward getsource TokenError must wrap, not skip, so dtype casts survive (issue 967)."""
+    """TokenError must wrap, not skip, so dtype casts survive (issue 967)."""
     proc = _run(
         """
         import torch
@@ -266,8 +250,6 @@ def test_dtype_patcher_survives_tokenerror_on_its_generated_forward(tmp_path):
 
 
 def test_the_probe_sets_cpu_mode_itself_rather_than_inheriting_it():
-    """The probe sets UNSLOTH_ALLOW_CPU itself, not via conftest.py's os.environ; without it the
-    child dies importing unsloth_zoo.compiler; sys.path.insert(0, ROOT) pins the checkout."""
     source = Path(__file__).read_text(encoding="utf-8")
     setup = source[source.index("env = dict(os.environ)"):source.index("return subprocess.run(")]
     assert 'env.setdefault("UNSLOTH_ALLOW_CPU", "1")' in setup
@@ -278,7 +260,7 @@ def test_the_probe_sets_cpu_mode_itself_rather_than_inheriting_it():
 
 
 def test_the_stripped_markers_are_the_ones_compiler_sets():
-    """Fails if compiler.py stops setting a marker the probe strips, which would leave every forward marked and silently disarm the TokenError probe."""
+    """A marker compiler.py stops setting would silently disarm the TokenError probe."""
     compiler_source = (ROOT / "unsloth_zoo" / "compiler.py").read_text(encoding="utf-8")
     for marker in (
         "__unsloth_dtype_wrapped__",

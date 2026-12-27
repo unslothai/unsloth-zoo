@@ -1,4 +1,5 @@
-"""Offline regression tests for scripts/scan_packages.py: scan_archive runs on committed wheel and sdist fixtures, as download_packages reaches PyPI."""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""scan_archive runs on committed fixtures, as download_packages reaches PyPI."""
 
 from __future__ import annotations
 
@@ -18,10 +19,6 @@ sys.path.insert(0, str(REPO_ROOT))
 from scripts import scan_packages as sp  # noqa: E402
 
 
-# ---------------------------------------------------------------------------
-# Fixture sanity.
-# ---------------------------------------------------------------------------
-
 
 def test_fixture_files_exist():
     for name in ("malicious_wheel.whl", "clean_wheel.whl", "malicious_sdist.tar.gz"):
@@ -29,19 +26,16 @@ def test_fixture_files_exist():
 
 
 def test_fixture_bytes_are_deterministic(tmp_path):
-    """Rebuilding the fixtures with _build.py must give byte-identical archives, since it pins member mtime, uid, gid and mode and sorts members."""
+    """_build.py pins mtime, uid, gid, mode and member order, so rebuilds are byte-identical."""
     expected: dict[str, str] = {}
     for name in ("malicious_wheel.whl", "clean_wheel.whl", "malicious_sdist.tar.gz"):
         expected[name] = hashlib.sha256((FIXTURES / name).read_bytes()).hexdigest()
 
-    # Rebuild into a sibling dir to avoid clobbering the committed files.
     rebuild_dir = tmp_path / "rebuild"
     rebuild_dir.mkdir()
-    # The build helper writes to its own directory; copy + patch HERE.
     builder_src = (FIXTURES / "_build.py").read_text()
     rebuilt_helper = rebuild_dir / "_build.py"
     rebuilt_helper.write_text(builder_src)
-    # Run with SOURCE_DATE_EPOCH=0 and HERE-override via a tiny shim.
     shim = rebuild_dir / "run.py"
     shim.write_text(
         "import sys, pathlib\n"
@@ -69,9 +63,6 @@ def test_fixture_bytes_are_deterministic(tmp_path):
             "_build.py is non-deterministic; pin members tighter."
         )
 
-
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
 
 
 def _critical_or_high(findings) -> list:
@@ -109,10 +100,6 @@ def test_clean_wheel_no_findings():
     ), f"unexpected findings on clean wheel: {[str(f) for f in findings]}"
 
 
-# ---------------------------------------------------------------------------
-# Fork 1 constants -- gated on availability.
-# ---------------------------------------------------------------------------
-
 
 _BLOCKED_AVAILABLE = hasattr(sp, "BLOCKED_PYPI_VERSIONS")
 _MAY12_AVAILABLE = hasattr(sp, "RE_MAY12_IOC")
@@ -147,7 +134,6 @@ def test_re_may12_ioc_catches_each_literal():
     pattern: re.Pattern = sp.RE_MAY12_IOC
     for lit in expected_literals:
         assert pattern.search(lit), f"RE_MAY12_IOC missed literal {lit!r}"
-    # Clean control: a plain string with none of the literals must not match.
     assert not pattern.search("import numpy as np")
 
 
@@ -156,20 +142,11 @@ def test_re_may12_ioc_catches_each_literal():
     reason = "Fork 1 (RE_MAY12_IOC integration) not merged yet",
 )
 def test_may12_ioc_caught_by_scan_archive():
-    """Once RE_MAY12_IOC is wired into check_py_file (per Fork 1's
-    plan), the malicious wheel's setup.py must produce a finding
-    that explicitly references the May-12 IOC string.
-    """
     findings = sp.scan_archive(
         str(FIXTURES / "malicious_wheel.whl"),
         "malicious_fixture",
     )
-    # The IOC literals are built at runtime so CodeQL's
-    # py/incomplete-url-substring-sanitization rule does not false-
-    # positive on the (literal `in` operand) pattern -- the operand is
-    # the scanner's own evidence string, not a URL being sanitized.
-    # Runtime construction also survives pre-commit reformatting that
-    # would otherwise detach an inline lgtm comment from the operator.
+    # IOC literals are built at runtime to avoid CodeQL's URL-substring false positive.
     _ioc_host = "git-tanstack." + "com"
     _ioc_drop = "transformers." + "pyz"
     hit = any(
@@ -184,19 +161,9 @@ def test_may12_ioc_caught_by_scan_archive():
     )
 
 
-# ---------------------------------------------------------------------------
-# Silent-failure-class hardening (Fork C).
-# ---------------------------------------------------------------------------
-
 
 def test_scan_packages_pip_download_failure_propagates(tmp_path):
-    """A pip download failure must not be swallowed into a `0 findings,
-    exit 0` report: an unresolvable spec must make the orchestrator exit 2
-    (scan incomplete) with the SCAN INCOMPLETE banner on stderr.
-
-    The spec name is deliberately long + random so it can't resolve on any
-    real index; even an offline runner gets a clean "could not resolve".
-    """
+    """The spec name is long and random so no real index can resolve it."""
     script = REPO_ROOT / "scripts" / "scan_packages.py"
     assert script.is_file(), script
     unresolvable = "pkg-that-does-not-exist-0123456789-fork-c-silentfail==0.0.0"
@@ -217,9 +184,8 @@ def test_scan_packages_pip_download_failure_propagates(tmp_path):
 
 
 def test_archive_corruption_produces_critical_finding(tmp_path):
-    """A corrupt wheel must yield a CRITICAL archive_corrupted finding, not be silently skipped by a broad except in iter_archive_files."""
     bad = tmp_path / "broken-0.0.1-py3-none-any.whl"
-    bad.write_bytes(b"X")  # 1-byte "wheel" -- not a valid zip container
+    bad.write_bytes(b"X")
     findings = sp.scan_archive(str(bad), "broken_fixture")
     assert findings, "scan_archive returned 0 findings on corrupt wheel"
     corrupted = [f for f in findings if f.check == "archive_corrupted"]
