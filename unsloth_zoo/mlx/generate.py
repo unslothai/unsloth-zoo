@@ -4356,7 +4356,8 @@ _DECODE_BUFFER_FLOOR = ContextVar("decode_buffer_floor", default = None)
 
 
 class _DecodeForward(_Delegate):
-    """Armed only for rows that ran the last forward together; a joiner's lazy state encodes at mlx's caps."""
+    """A generation batch's own forward (prompts call the model directly), armed only for rows that ran the previous
+    one together: a joining row's lazy state (inputs, a quantized or reopened cache) is encoded at mlx's caps."""
 
     def __init__(self, target, cell, batch, generator):
         super().__init__(target)
@@ -4465,7 +4466,7 @@ def _next_vlm_batch(generator):
         if cell[0]:
             wrapped = _DecodeForward(batch._language_model, cell, batch, generator)
             batch._language_model, forward = wrapped, wrapped._target
-        else:  # No floor (speculative rounds budget their own); the next plain forward starts unsettled
+        else:
             generator._unsloth_decode_rows = None
         return generator.next()
     except BaseException:

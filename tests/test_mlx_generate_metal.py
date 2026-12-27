@@ -5159,7 +5159,7 @@ def test_vlm_decode_steps_size_command_buffers_by_expert_banks(monkeypatch, requ
     from mlx_vlm.generate.ar import GenerationBatch, PromptProcessingBatch
 
     caps = lambda: tuple(map(speculative._mlx_buffer_setting, ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER")))
-    pin = mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER = 50, MLX_MAX_MB_PER_BUFFER = 40)  # stock below every floor
+    pin = mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER = 50, MLX_MAX_MB_PER_BUFFER = 40)
     pin.__enter__()
     request.addfinalizer(lambda: pin.__exit__(None, None, None))
     stock, log, async_eval, evaluate = caps(), [], mx.async_eval, mx.eval
@@ -5170,8 +5170,7 @@ def test_vlm_decode_steps_size_command_buffers_by_expert_banks(monkeypatch, requ
         log.append(("forward", caps()))
         hidden = mx.zeros((inputs.shape[0], 1, 8)) + (joined.pop() if joined else 0)
         inference._decode_submit(hidden)
-        inference._submit(hidden)  # how zoo routes some families' mlx-vlm submits
-        # Neither a copied context nor a stream advanced inside the forward keeps this step's floor.
+        inference._submit(hidden)
         copies.append(contextvars.copy_context())
         generate._next_vlm_batch(nested)
         return hidden

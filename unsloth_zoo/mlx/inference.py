@@ -303,7 +303,9 @@ def _submit(*arrays):
 
 
 def _decode_submit(*arrays):
-    """`_submit` under the expert-bank floor; only for forwards that read all cached state every step."""
+    """`_submit` under the expert-bank floor in a settled plain decode forward. Only a forward that reads all its cached
+    state every step may use it: rows are settled by the first forward after a change, so deferred or threshold-gated
+    cache work (a backlog projected later) would still be encoded under the floor."""
     cell = _DECODE_BUFFER_FLOOR.get()
     floor = cell[0] if cell else None
     if floor is None:
