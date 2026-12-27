@@ -2246,7 +2246,7 @@ def _round_buffer_budget(fast_verify, rows):
     return _buffer_budget(MLX_MAX_OPS_PER_BUFFER = _NARROW_ROUND_BUFFER, MLX_MAX_MB_PER_BUFFER = _NARROW_ROUND_BUFFER)
 
 
-_BATCH_PASS_ROWS = 32   # bounds the buffers of a batch's one-pass verify
+_BATCH_PASS_ROWS = 32
 
 
 def _verify_in_one_pass(model, inputs, cache, **kwargs):

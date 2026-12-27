@@ -6669,7 +6669,6 @@ def _join_projections(layer):
 
 
 def _joined_products(layer, x):
-    """`layer`'s projections of a short block, by name: one stock launch per format costs less than one each."""
     calls = [type(getattr(layer, name)).__call__ for name in _GATED_PROJECTIONS]
     # The small-row routes among these calls leave such a block to stock.
     if not all(call is nn.QuantizedLinear.__call__ or call in _ONE_ROW_STOCK_CALLS for call in calls):

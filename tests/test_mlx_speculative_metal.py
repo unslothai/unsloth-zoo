@@ -4200,8 +4200,8 @@ def test_glimmer_round_attends_each_requests_own_keys(dtype, lengths, pieces, ro
     kernel, sdpa = inference.attention.split_verify_attention, mx.fast.scaled_dot_product_attention
     monkeypatch.setattr(inference.attention, "split_verify_attention", lambda q, *args, mask, **kwargs: seen.append(mask.shape[:2]) or kernel(q, *args, mask = mask, **kwargs))
     monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", lambda q, *args, **kwargs: seen.append(q.shape[1:3]) or sdpa(q, *args, **kwargs))
-    shape = {"split": lambda piece: (rows, piece), "stock": lambda piece: (32, piece)}.get(route, lambda piece: (4, 8 * piece))   # regrouped heads
-    for keeps in ((1, 3, 2)[:rows], None):   # uneven commits leave each request its own write position
+    shape = {"split": lambda piece: (rows, piece), "stock": lambda piece: (32, piece)}.get(route, lambda piece: (4, 8 * piece))
+    for keeps in ((1, 3, 2)[:rows], None):
         block = mx.random.randint(1, 100, (rows, width), key = mx.random.key(width))
         with inference.fused_centered_decoder(lm):
             logits, _, txn = engine._verify(block)

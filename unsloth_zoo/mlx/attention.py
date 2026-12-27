@@ -3955,7 +3955,6 @@ def _split_tree_nax_serves(dtype, dim, rows, keys):
 
 
 def split_batch_pays(batch, dtype, dim, rows, keys):
-    """Prefer regrouped attention above 16 total rows unless NAX or a single wide pass wins."""
     return (rows > 8 or batch * rows <= 16 or not nax.nax_available() or _split_tree_nax_serves(dtype, dim, rows, keys))
 
 
