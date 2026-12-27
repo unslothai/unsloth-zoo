@@ -5748,6 +5748,15 @@ def _hub_wrapper_nonlocals(obj):
             return {}
         if "implementation" in nonlocals and "func_name" in nonlocals:
             return nonlocals
+        if "implementation" in nonlocals and "applicable_params" in nonlocals:
+            # transformers 5.15 and 5.16 keep neither the kernel's name nor (5.15) whether it is the package's.
+            implementation = nonlocals["implementation"]
+            name = getattr(obj, "kernel_layer_name", None) or getattr(implementation, "__name__", None)
+            return {
+                **nonlocals,
+                "func_name": "selective_scan_fn" if name == "mamba_selective_scan" else name,
+                "is_new_implementation": implementation is not getattr(fn, "__wrapped__", implementation),
+            }
         fn = getattr(fn, "__wrapped__", None)
     return {}
 
@@ -5786,12 +5795,26 @@ def _kernelized_now(func):
     return entry is not None and entry[1] is not type(func).forward
 
 
-def _associative_scan_trains():
-    """torch < 2.15 refuses associative_scan's backward when a dynamic length is lifted into the graph."""
-    return tuple(int(v) for v in torch.__version__.split(".")[:2]) >= (2, 15)
+# transformers scans with combine_mode="pointwise" on these, "generic" (trains correctly) elsewhere.
+_POINTWISE_SCAN_DEVICES = ("cuda", "xpu")
 
 
-def _disabled_kernel_call(obj, package_kernel, trains_outside = False):
+def _pointwise_scan_cannot_train():
+    """On torch 2.12 to 2.15 it stops on a dynamic length or returns wrong gradients. Older torch traces the plain loop."""
+    return (2, 12) <= tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 16)
+
+
+def _disabled_kernel_call(obj, package_kernel, scan_cannot_train = False):
+    has_mambapy = scan_cannot_train and importlib.util.find_spec("mambapy") is not None
+
+    def needs_pointwise_backward(args, kwargs):
+        if not (scan_cannot_train and torch.is_grad_enabled() and kwargs.get("use_associative_scan")):
+            return False
+        if has_mambapy and kwargs.get("use_mambapy"):
+            return False
+        x = next((a for a in (*args, *kwargs.values()) if isinstance(a, torch.Tensor)), None)
+        return x is not None and x.device.type in _POINTWISE_SCAN_DEVICES
+
     def run_kernel(*args, **kwargs):
         return obj(*args, **kwargs)
 
@@ -5799,7 +5822,7 @@ def _disabled_kernel_call(obj, package_kernel, trains_outside = False):
     disabled = torch.compiler.disable(run_kernel, recursive = True)
 
     def call(*args, **kwargs):
-        if package_kernel or _kernelized_now(obj) or (trains_outside and torch.is_grad_enabled()):
+        if package_kernel or _kernelized_now(obj) or needs_pointwise_backward(args, kwargs):
             return disabled(*args, **kwargs)
         return obj(*args, **kwargs)
 
@@ -5822,10 +5845,10 @@ def disable_hub_mamba_ssm_kernels(modeling_file, UNSLOTH_ENABLE_LOGGING = False)
             continue
         package_kernel = bool(nonlocals.get("is_new_implementation"))
         is_module = isinstance(obj, torch.nn.Module)
-        trains_outside = nonlocals["func_name"] == "selective_scan_fn" and not _associative_scan_trains()
-        if not package_kernel and not is_module and not trains_outside:
+        scan_cannot_train = nonlocals["func_name"] == "selective_scan_fn" and _pointwise_scan_cannot_train()
+        if not package_kernel and not is_module and not scan_cannot_train:
             continue  # torch reference only, nothing to keep out of the graph
-        setattr(modeling_file, name, _disabled_kernel_call(obj, package_kernel, trains_outside))
+        setattr(modeling_file, name, _disabled_kernel_call(obj, package_kernel, scan_cannot_train))
         wrapped += 1
     if wrapped and UNSLOTH_ENABLE_LOGGING:
         print(f"Unsloth: Disabled compiling {wrapped} mamba_ssm kernel calls in {modeling_file.__name__}")
