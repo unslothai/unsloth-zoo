@@ -3890,10 +3890,7 @@ def test_exact_inkling2_message_controller_single_row_down_walk(monkeypatch):
     launch = decode._mc_t1_launch
     monkeypatch.setattr(decode, "_mc_t1_launch", lambda *a: seen.append(1) or launch(*a))
     monkeypatch.setattr(decode, "_MC_T1_VERIFIED", {})
-    # The down walk over K = 2 * hidden: 640 is four staged steps plus one single step; 516 straddles x and
-    # the message inside one 4-row block and leaves a partial step. At 640 the message repeats x against negated
-    # large weights, so each down output is only its rounding error, which depends on the summation order. 514
-    # ends on a two-row lane block and reads the down weights through a padded leading stride of 20.
+    # K = 2 * hidden: 640 is four staged steps and a single step; 516 straddles x and message, leaving a partial step; 514 has a padded stride.
     for hidden in (320, 258, 257):
         cfg = SimpleNamespace(loop_config = SimpleNamespace(gate_rank = 16), hidden_size = hidden, rms_norm_eps = 1e-6)
         mc = ink.MessageController(cfg).eval()
@@ -3922,7 +3919,6 @@ def test_exact_inkling2_message_controller_first_use_check_sees_summation_order(
     native = ink.MessageController.__call__
 
     def regrouped(ctrls, xs, msgs, offset, slots, norm_weights, norm_eps, out_dtype, *_):
-        # Stock's controller with the down projection summed as x half + message half: only the order differs.
         c, x, m = ctrls[0], xs[0], msgs[..., offset, :]
         half = x.shape[-1]
         dw = c.down_weight.astype(mx.float32)
