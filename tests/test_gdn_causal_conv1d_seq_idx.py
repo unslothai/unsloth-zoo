@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Packed rows (`seq_idx`) through the Triton GatedDeltaNet causal conv: no tap crosses a sequence."""
 
 import inspect
 import os
@@ -31,7 +16,7 @@ requires_cuda = pytest.mark.skipif(not _HAS_CUDA, reason = "needs a CUDA or ROCm
 
 
 def _seq_idx_from_lengths(rows, device = "cpu"):
-    """rows: per batch row, the document lengths (all rows the same total)."""
+    """rows: document lengths per batch row, all with the same total."""
     out = []
     for lengths in rows:
         out.append(torch.repeat_interleave(torch.arange(len(lengths)), torch.tensor(lengths)))
@@ -65,7 +50,6 @@ def _reference(x, w, b, act, seq_idx):
 
 
 def _per_document(x, w, b, act, seq_idx):
-    """Each document run alone through the plain transformers torch conv, then concatenated."""
     rows = []
     for i in range(x.shape[0]):
         ids = seq_idx[i]
@@ -85,7 +69,7 @@ def _to64(t):
     return t.double() if t is not None else None
 
 
-# (D, W, rows of document lengths): docs shorter than W, 1-token docs, trailing pad, tile edges, B > 1.
+# (D, W, document lengths per row)
 CASES = [
     (64, 4, [[5, 1, 7]]),
     (64, 4, [[1, 1, 1, 1, 1, 1, 1, 1]]),
@@ -227,7 +211,7 @@ def test_hub_wrapper_forwards_seq_idx(monkeypatch):
         pytest.skip("transformers without use_kernel_func_from_hub_with_fallback")
     original = original.__wrapped__ if getattr(original, gcc._HUB_MARK, False) else original
     import transformers.integrations as integrations
-    # Start unpatched (a CUDA host patched it at import), then patch as the product does.
+    # A CUDA host patched it at import, so start unpatched.
     monkeypatch.setattr(hub_kernels, "use_kernel_func_from_hub_with_fallback", original)
     monkeypatch.setattr(integrations, "use_kernel_func_from_hub_with_fallback", original)
     monkeypatch.setattr(gcc, "_real_causal_conv1d_available", lambda: False)
@@ -245,7 +229,7 @@ def test_hub_wrapper_forwards_seq_idx(monkeypatch):
         return gcc.causal_conv1d_reference(hidden_states, weight, bias, activation)
 
     causal_conv1d_fn.__module__ = "transformers.models.qwen3_5.modeling_qwen3_5"
-    # transformers >= 5.20 raises on seq_idx in its own torch path without causal-conv1d.
+    # transformers >= 5.20 raises on seq_idx in its torch path without causal-conv1d.
     hub_fn = patched("causal_conv1d_fn", "causal_conv1d")(causal_conv1d_fn)
     assert gcc._is_marked(hub_fn)
     assert "seq_idx" in inspect.signature(hub_fn).parameters
@@ -263,7 +247,6 @@ def test_hub_wrapper_forwards_seq_idx(monkeypatch):
 
 
 def _fake_kernels_decorator(layer_name):
-    """Mimics kernels.use_kernel_forward_from_hub: wraps a function in a layer instance whose class carries kernel_layer_name."""
     def decorator(fn):
         class Func(torch.nn.Module):
             def forward(self, *args, **kwargs):
@@ -290,7 +273,7 @@ def _check_hub_layer_routing(hub_fn):
 
 
 def test_hub_layer_instance_keeps_its_kernel_metadata():
-    # kernel_layer_name is read from type(fn) by kernelize; routing must keep the instance.
+    # kernelize reads kernel_layer_name from type(fn), so routing must keep the instance.
     hub_fn = gcc._hub_gdn_function(_fake_kernels_decorator("causal_conv1d_fn"), _hub_conv)
     assert isinstance(hub_fn, torch.nn.Module)
     assert type(hub_fn).kernel_layer_name == "causal_conv1d_fn"
@@ -325,7 +308,6 @@ def test_hub_layer_passes_real_kernels_validation():
 
 
 def _signed_kernels_decorator(layer_name):
-    """Like `_fake_kernels_decorator`, plus the forward signature kernels' own Func carries."""
     def decorator(fn):
         layer = _fake_kernels_decorator(layer_name)(fn)
         sig = inspect.signature(fn)
@@ -337,7 +319,7 @@ def _signed_kernels_decorator(layer_name):
 
 
 def test_hub_layer_class_forward_keeps_the_kernel_signature():
-    # kernelize compares the hub kernel's forward with type(layer).forward, argument count and kinds.
+    # kernelize compares the hub forward with type(layer).forward, argument count and kinds.
     decorator = _signed_kernels_decorator("causal_conv1d_fn")
     expected = inspect.signature(type(decorator(_hub_conv)).forward)
     hub_fn = gcc._hub_gdn_function(decorator, _hub_conv)
@@ -347,7 +329,6 @@ def test_hub_layer_class_forward_keeps_the_kernel_signature():
 
 
 class _HubConvKernel(torch.nn.Module):
-    """The forward of kernels-community/mamba-ssm's causal_conv1d_fn layer."""
 
     def forward(self, hidden_states, weight, bias = None, activation = None, **kwargs):
         return _hub_conv(hidden_states, weight, bias, activation)
@@ -360,7 +341,7 @@ def test_hub_layer_passes_kernels_signature_validation():
     if validate is None:
         pytest.skip(reason = "this kernels release has no _validate_layer, so there is no signature check to run")
     plain = kernels.use_kernel_forward_from_hub("causal_conv1d_fn")(_hub_conv)
-    # Control: kernels accepts this kernel for its own, unrouted layer.
+    # Control: kernels accepts this kernel for its own unrouted layer.
     validate(check_cls = type(plain), cls = _HubConvKernel, repo = "kernels-community/mamba-ssm")
     hub_fn = gcc._hub_gdn_function(kernels.use_kernel_forward_from_hub("causal_conv1d_fn"), _hub_conv)
     assert isinstance(hub_fn, torch.nn.Module)
@@ -369,11 +350,11 @@ def test_hub_layer_passes_kernels_signature_validation():
 
 
 def test_hub_layer_keeps_routing_after_kernelize_fallback():
-    # kernelize with no matching kernel resets the forward to type(layer).forward.
+    # kernelize with no matching kernel resets forward to type(layer).forward.
     from types import MethodType
 
     def hub_decorator(fn):
-        # transformers 5.20+ wraps the fallback so it rejects seq_idx without the package.
+        # transformers 5.20+ wraps the fallback to reject seq_idx without the package.
         def wrapped(*args, seq_idx = None, **kwargs):
             if seq_idx is not None:
                 raise ValueError("can't keep packed sequences apart without causal_conv1d")
@@ -390,13 +371,11 @@ def test_hub_layer_keeps_routing_after_real_model_kernelize():
     hub_kernels = pytest.importorskip("transformers.integrations.hub_kernels")
     with_fallback = getattr(hub_kernels, "use_kernel_func_from_hub_with_fallback", None)
     if with_fallback is None:
-        # Skip because transformers < 5.15 has no hub fallback decorator, so no kernels layer to kernelize.
         pytest.skip("transformers has no use_kernel_func_from_hub_with_fallback")
-    # The original decorator, not the one the patch installed; a missing package forces the fallback.
+    # Use the unpatched decorator; a missing package forces the fallback.
     with_fallback = getattr(with_fallback, "__wrapped__", with_fallback)
     hub_fn = gcc._hub_gdn_function(with_fallback("causal_conv1d_fn", "unsloth_missing_causal_conv1d"), _hub_conv)
     if not isinstance(hub_fn, torch.nn.Module):
-        # Skip: no kernels layer unless transformers supports it or USE_HUB_KERNELS is on.
         pytest.skip("transformers did not build a kernels layer")
 
     @kernels.use_kernelized_func(hub_fn)
@@ -419,7 +398,7 @@ def _wide_ids(lengths, labels, dtype, device):
 
 @requires_cuda
 def test_seq_idx_wide_int64_ids_stay_distinct():
-    # 0, 2**32, -2**32 and 2**33 + 1 collapse to {0, 1} in int32: taps must still stop at each boundary.
+    # These IDs collapse to {0, 1} in int32.
     lengths, labels = [3, 4, 2, 5, 6], [0, 2**32, -2**32, 2**33 + 1, 1]
     x, w, b, dy = _inputs(1, 64, sum(lengths), 4, torch.float32, True)
     seq_idx = _wide_ids(lengths, labels, torch.int64, "cuda")
@@ -461,7 +440,7 @@ def test_seq_idx_on_cpu_with_cuda_activations(monkeypatch):
 
 
 def _random_seq_idx(g, T, W, dtype):
-    """IDs are reused only once W-1 tokens apart, since equal IDs in a window would join runs."""
+    """IDs are reused only W-1 tokens apart, else equal IDs in a window join runs."""
     pool = [-7, -1, 0, 3, 5, 11, 2**31 - 1, 2**32, 2**32 + 3, -2**40]
     pool = [v for v in pool if torch.iinfo(dtype).min <= v <= torch.iinfo(dtype).max]
     n_docs = int(torch.randint(1, min(12, T) + 1, (), generator = g))

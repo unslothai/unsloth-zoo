@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen4 QSA: the strict-recompute probe uses torch's checkpoint even after Unsloth patches it."""
 import os
 
 import pytest
@@ -38,7 +24,6 @@ def test_probe_survives_unsloth_gradient_checkpointing(which):
     }[which]
     patch()
     try:
-        # A later TEMPORARY_PATCHES pass re-runs the probe with the shim installed.
         assert zoo._detect_strict_recompute() is True
     finally:
         unpatch()
@@ -64,7 +49,7 @@ def test_probe_stays_on_cpu_under_a_default_device(monkeypatch):
 
 @pytest.mark.parametrize("recreate", [False, True])
 def test_recompute_replays_its_own_checkpoints_choice(monkeypatch, recreate):
-    # Every layer gets the same rotary tensor: a later layer's forward must not change an earlier layer's replay.
+    # Layers share rotary tensors; a later forward must not change an earlier replay.
     if not zoo._detect_strict_recompute():
         pytest.skip("this torch's non-reentrant recompute hook is not recognised")
     from torch.utils.checkpoint import checkpoint

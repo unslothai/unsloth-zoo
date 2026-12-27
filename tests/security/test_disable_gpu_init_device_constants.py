@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""With UNSLOTH_ZOO_DISABLE_GPU_INIT=1 device constants stay reachable but lazy (no torch)."""
-
 from __future__ import annotations
 
 import ast
@@ -23,7 +21,7 @@ _NAMES = ("DEVICE_TYPE", "DEVICE_TYPE_TORCH", "DEVICE_COUNT", "ALLOW_PREQUANTIZE
 
 
 def _mlx_branch_is_live() -> bool:
-    """Mirror `is_mlx_available()`: importing the real predicate would drag in the package under test."""
+    """Copies is_mlx_available(); importing it would load the package under test."""
     return (
         os.environ.get("UNSLOTH_FORCE_GPU_PATH", "0") != "1"
         and platform.system() == "Darwin"
@@ -33,7 +31,6 @@ def _mlx_branch_is_live() -> bool:
 
 
 def _load_real_predicate():
-    """Loads is_mlx_available by file path so the package and torch stay out; mlx/runtime.py imports only the stdlib, which is what makes this safe."""
     path = REPO_ROOT / "unsloth_zoo" / "mlx" / "runtime.py"
     spec = importlib.util.spec_from_file_location("_zoo_mlx_runtime_under_test", path)
     module = importlib.util.module_from_spec(spec)
@@ -41,13 +38,13 @@ def _load_real_predicate():
     return module.is_mlx_available
 
 
-# Under MLX the constants bind eagerly, so PEP 562 __getattr__ never runs and the no-torch check would pass vacuously; skip both tests together.
+# Under MLX the constants bind eagerly, so the no-torch check would pass vacuously.
 _needs_lazy_path = pytest.mark.skipif(
     _mlx_branch_is_live(),
     reason = "MLX branch defines the device constants eagerly; the lazy path is not taken",
 )
 
-# `unsloth_zoo.compiler` imports torch at module scope; a torch-less Apple Silicon install is supported.
+# compiler imports torch at module scope; torch-less Apple Silicon is supported.
 _needs_torch = pytest.mark.skipif(
     importlib.util.find_spec("torch") is None,
     reason = "torch is not installed; unsloth_zoo.compiler cannot import by design",
@@ -55,8 +52,6 @@ _needs_torch = pytest.mark.skipif(
 
 
 def _public_upper_names(body) -> set:
-    """Module-level UPPER_CASE names bound in __init__.py (into if blocks, not def/class); annotated
-    and unpacked targets count, since missing one hides a gap; bare X: int binds nothing."""
     found = set()
     stack = list(body)
     while stack:
@@ -82,8 +77,7 @@ def _public_upper_names(body) -> set:
 
 
 def _cross_path_contract() -> set:
-    """Names bound by both the MLX and normal branches of __init__.py at module level; single-branch names like
-    UNSLOTH_ZOO_IS_PRESENT and IS_HIP_RUNTIME are excluded, and the skip path must keep the intersection reachable."""
+    """Names bound by both MLX and normal branches; the skip path must keep them."""
     tree = ast.parse(INIT_PY.read_text(encoding = "utf-8"))
     mlx, normal = set(), set()
     for node in tree.body:
@@ -105,7 +99,7 @@ def _run(code: str, skip_gpu_init: bool = True) -> subprocess.CompletedProcess:
         env["UNSLOTH_ZOO_DISABLE_GPU_INIT"] = "1"
     else:
         env.pop("UNSLOTH_ZOO_DISABLE_GPU_INIT", None)
-    # CI runners have no accelerator; get_device_type honours the UNSLOTH_ALLOW_CPU sentinel, which tests/conftest.py also sets for the same reason.
+    # CI has no accelerator; get_device_type honours UNSLOTH_ALLOW_CPU.
     env.setdefault("UNSLOTH_ALLOW_CPU", "1")
     env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
     return subprocess.run(
@@ -120,7 +114,6 @@ def _run(code: str, skip_gpu_init: bool = True) -> subprocess.CompletedProcess:
 
 @pytest.mark.parametrize("name", _NAMES)
 def test_device_constant_is_importable_under_the_skip(name):
-    """`from unsloth_zoo import <constant>` resolves rather than raising."""
     result = _run(f"from unsloth_zoo import {name}\nprint(repr({name}))\n")
     assert result.returncode == 0, (
         f"`from unsloth_zoo import {name}` failed under "
@@ -130,7 +123,6 @@ def test_device_constant_is_importable_under_the_skip(name):
 
 @_needs_torch
 def test_the_module_that_actually_broke_imports():
-    """The concrete regression: compiler.py does `from . import DEVICE_TYPE`."""
     result = _run("import unsloth_zoo.compiler\nprint('ok')\n")
     assert result.returncode == 0, (
         "unsloth_zoo.compiler failed to import under "
@@ -141,7 +133,6 @@ def test_the_module_that_actually_broke_imports():
 @_needs_lazy_path
 @_needs_torch
 def test_importing_the_package_does_not_pull_in_torch():
-    """torch must not load until a constant is read; a top-level from .device_type import would pass every other test here while breaking that."""
     result = _run(
         "import sys\n"
         "import unsloth_zoo\n"
@@ -165,7 +156,6 @@ _needs_unsloth = pytest.mark.skipif(
 @_needs_torch
 @_needs_unsloth
 def test_reading_a_constant_is_what_pulls_torch_in():
-    """The non-vacuous half: without the flag, reading a constant does pull torch in."""
     result = _run(
         "import sys\n"
         "import unsloth_zoo\n"
@@ -183,7 +173,6 @@ def test_reading_a_constant_is_what_pulls_torch_in():
 @_needs_lazy_path
 @_needs_torch
 def test_reading_a_constant_under_the_skip_asks_torch_nothing():
-    """And under the flag it does not: the skip answers `cpu` on its own."""
     result = _run(
         "import sys\n"
         "import unsloth_zoo\n"
@@ -200,7 +189,6 @@ def test_reading_a_constant_under_the_skip_asks_torch_nothing():
 
 
 def test_an_unknown_attribute_still_raises_attribute_error():
-    """The resolver is a narrow shim, not a catch-all that hides typos."""
     result = _run(
         "import unsloth_zoo\n"
         "try:\n"
@@ -213,7 +201,6 @@ def test_an_unknown_attribute_still_raises_attribute_error():
 
 
 def test_the_skip_path_covers_every_name_the_other_two_paths_promise():
-    """Contract derived from __init__.py source, not hardcoded: a constant added to both branches would otherwise go silently missing from the skip path."""
     contract = _cross_path_contract()
     assert contract == set(_NAMES), (
         f"the set of names bound by BOTH the MLX branch and the normal path is "
@@ -226,34 +213,32 @@ def test_the_skip_path_covers_every_name_the_other_two_paths_promise():
 @pytest.mark.parametrize(
     "snippet",
     (
-        "NEW_CONST = 1",                      # plain assignment
-        "NEW_CONST : bool = True",            # the device_type.py idiom
-        "NEW_CONST, OTHER = 1, 2",            # unpacked
-        "if True:\n    NEW_CONST = 1",        # nested branch
-        "from .device_type import NEW_CONST", # the normal path's shape
+        "NEW_CONST = 1",
+        "NEW_CONST : bool = True",
+        "NEW_CONST, OTHER = 1, 2",
+        "if True:\n    NEW_CONST = 1",
+        "from .device_type import NEW_CONST",
     ),
 )
 def test_the_contract_parser_sees_every_shape_a_constant_can_arrive_in(snippet):
-    """The derivation is only as good as the binding forms it recognises: a missed form shrinks the intersection, so the contract test passes with a name missing."""
     assert "NEW_CONST" in _public_upper_names(ast.parse(snippet).body), snippet
 
 
 @pytest.mark.parametrize(
     "system, machine, has_mlx, force_gpu, expected",
     (
-        ("Darwin", "arm64", True,  None,  True),   # the guarded branch
+        ("Darwin", "arm64", True,  None,  True),
         ("Darwin", "arm64", False, None,  False),
         ("Darwin", "x86_64", True, None,  False),
         ("Linux",  "x86_64", True, None,  False),
         ("Windows", "AMD64", True, None,  False),
-        ("Darwin", "arm64", True,  "1",   False),  # escape hatch wins
+        ("Darwin", "arm64", True,  "1",   False),
         ("Darwin", "arm64", True,  "0",   True),   # only when exactly "1"
     ),
 )
 def test_the_mlx_guard_agrees_with_is_mlx_available(
     monkeypatch, system, machine, has_mlx, force_gpu, expected,
 ):
-    """_needs_lazy_path copies is_mlx_available, so check the real predicate, not just a table; drift in production would otherwise skip the wrong environments."""
     monkeypatch.setattr(platform, "system", lambda: system)
     monkeypatch.setattr(platform, "machine", lambda: machine)
     real_find_spec = importlib.util.find_spec
@@ -269,7 +254,7 @@ def test_the_mlx_guard_agrees_with_is_mlx_available(
     else:
         monkeypatch.setenv("UNSLOTH_FORCE_GPU_PATH", force_gpu)
     real = _load_real_predicate()
-    real.cache_clear() # functools.cache: one stale answer would fix every arm below
+    real.cache_clear() # functools.cache would keep a stale answer
     assert _mlx_branch_is_live() is expected
     assert real() is expected, (
         f"unsloth_zoo/mlx/runtime.py::is_mlx_available returned {real()!r} where the "
@@ -279,7 +264,6 @@ def test_the_mlx_guard_agrees_with_is_mlx_available(
 
 
 def test_every_contract_name_actually_resolves_under_the_skip():
-    """Derivation is worth nothing if nothing checks it against a live import."""
     names = sorted(_cross_path_contract())
     code = (
         "import unsloth_zoo\n"

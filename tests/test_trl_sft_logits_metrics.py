@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Tests trl's SFTTrainer logits metrics: outputs.logits is read twice, and on trl 1.x the second
-read runs first so the entropy rebind is inert; liger-only kwargs stay out of the forward."""
 import collections
 import contextlib
 import inspect
@@ -38,7 +23,7 @@ def _none(*a, **k): return None
 
 
 class EmptyLogits:
-    """compiler.py sentinel; the fused-loss path returns torch.empty(0) instead, so tests parametrise over both wherever the sentinel is input."""
+    """The fused-loss path returns torch.empty(0), not this compiler.py sentinel, so tests use both."""
 
     def raise_getattr_error(self, attr): return _none if attr == "to" else _raise
     __getitem__ = _raise
@@ -71,10 +56,7 @@ class _Model:
 
 @pytest.fixture(autouse = True)
 def _pin_the_accelerate_device(monkeypatch):
-    """PartialState is process-global: earlier cuda makes the scalar meet CPU tensors; pin CPU.
-    A private shared dict, not a "device" key in the real one: a PartialState() built while "device"
-    alone is set counts as initialized and adds keys (accelerate 1.16: fork_launched), and a real
-    dict left non-empty makes every later Accelerator() fail with no `distributed_type`."""
+    """Pin CPU in a private dict: a lone "device" key in the real one breaks later Accelerator()."""
     state = pytest.importorskip("accelerate.state")
     monkeypatch.setattr(state.PartialState, "_shared_state", {"device": torch.device("cpu")})
 
@@ -124,7 +106,6 @@ def _inputs(B = 2, L = 6, V = 11):
 
 
 def _run_steps(sftmod, logits, steps = 3, pop_labels = False):
-    """Runs trl's real compute_loss over a stub returning logits; returns its metrics."""
     from transformers import Trainer
     Out = collections.namedtuple("Out", "loss logits")
     loss = torch.tensor(1.0)
@@ -151,18 +132,14 @@ def _run_steps(sftmod, logits, steps = 3, pop_labels = False):
         Trainer.compute_loss = original
 
 
-# ---- against the installed trl -------------------------------------------
-
 @pytest.mark.parametrize("sentinel", SENTINELS)
 def test_a_run_with_no_logits_completes(sft, sentinel):
-    """Before this patch the step aborted: at the entropy line on trl <= 0.25 and at the accuracy line on trl 1.x."""
     self, _ = _run_steps(sft, sentinel())
     assert self._metrics["train"]["num_tokens"] == [36.0]
 
 
 @pytest.mark.parametrize("sentinel", SENTINELS)
 def test_the_token_counter_is_not_double_counted_by_the_retry(sft, sentinel):
-    """The failing call already advanced _total_train_tokens, so a naive retry would count the first step twice."""
     self, _ = _run_steps(sft, sentinel(), steps = 3)
     assert self._total_train_tokens == 36
 
@@ -174,13 +151,11 @@ def test_only_the_first_step_pays_for_the_detection(sft, sentinel):
 
 
 def test_the_retry_still_has_the_labels_the_first_attempt_popped(sft):
-    """Trainer.compute_loss pops labels out of inputs when a custom loss or label smoothing is set, so a retry replaying the same mapping has no labels."""
     self, _ = _run_steps(sft, EmptyLogits(), steps = 2, pop_labels = True)
     assert self._metrics["train"]["num_tokens"] == [24.0]
 
 
 def test_real_logits_keep_their_metrics(sft):
-    """A non-Unsloth trl user must not lose entropy or mean_token_accuracy."""
     self, calls = _run_steps(sft, torch.randn(2, 6, 11), steps = 3)
     assert calls == 3
     assert len(self._metrics["train"]["mean_token_accuracy"]) == 3
@@ -216,7 +191,6 @@ def test_a_real_error_is_not_swallowed(sft):
 
 
 def test_a_failure_with_real_logits_is_not_swallowed(sft):
-    """The discriminator is the logits trl was holding, not the exception: a genuine bug in the metric block with real logits must still raise."""
     from transformers import Trainer
     Out = collections.namedtuple("Out", "loss logits")
     original = Trainer.compute_loss
@@ -228,7 +202,7 @@ def test_a_failure_with_real_logits_is_not_swallowed(sft):
     Trainer.compute_loss = bad_shape
     try:
         inputs = _inputs()
-        inputs["labels"] = torch.randint(0, 11, (2, 99))  # will not line up
+        inputs["labels"] = torch.randint(0, 11, (2, 99))
         with pytest.raises(Exception):
             sft.SFTTrainer.compute_loss(_trainer(sft), _Model(), inputs,
                                         num_items_in_batch = None)
@@ -250,7 +224,6 @@ def test_it_is_registered(sft):
 
 
 def _self_reads(func):
-    """Every `self.NAME` this function reads."""
     import ast, textwrap
     tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
     return {node.attr for node in ast.walk(tree)
@@ -260,7 +233,6 @@ def _self_reads(func):
 
 
 def test_the_stub_covers_what_trl_reads(sft):
-    """_trainer hand-seeds state; a new trl __init__ attribute (_tp_size on 1.13) breaks it."""
     self = _trainer(sft)
     missing = sorted(name for name in _self_reads(sft.SFTTrainer.compute_loss)
                      if not hasattr(self, name))
@@ -271,15 +243,12 @@ def test_the_stub_covers_what_trl_reads(sft):
     )
 
 
-# ---- against a stand-in for trl 1.x --------------------------------------
-# trl 1.x writes liger-only kwargs before forward, which decides if the off switch is usable.
-
 FORWARD_KWARGS_SEEN = []
 
 
 def _trl_1x_compute_loss(self, model, inputs, return_outputs = False,
                          num_items_in_batch = None):
-    """trl 1.9.2 sft_trainer.py:1700-1832, trimmed to the parts that matter."""
+    """trl 1.9.2 sft_trainer.py:1700-1832, trimmed."""
     from transformers import Trainer
     mode = "train" if self.model.training else "eval"
     prediction_loss_only = inputs.pop("_prediction_loss_only", None)
@@ -357,7 +326,6 @@ def test_the_1x_shape_completes_too(sentinel):
 
 @pytest.mark.parametrize("sentinel", SENTINELS)
 def test_liger_only_kwargs_never_reach_the_forward(sentinel):
-    """skip_logits, return_token_accuracy and use_token_scaling are liger-only; the Unsloth model here would receive them on the retry and every later step."""
     _run_1x(sentinel())
     assert FORWARD_KWARGS_SEEN, "the forward was never called"
     for seen in FORWARD_KWARGS_SEEN:
@@ -367,7 +335,6 @@ def test_liger_only_kwargs_never_reach_the_forward(sentinel):
 
 
 def test_the_1x_liger_kernel_bug_report_is_not_shown(recwarn):
-    """With the flag forced on, trl 1.x asks users to report a liger-kernel bug for not returning token_accuracy; there is no liger here."""
     warnings.simplefilter("always")
     _run_1x(EmptyLogits())
     assert not [w for w in recwarn if "liger-kernel" in str(w.message)]
@@ -379,8 +346,6 @@ def test_the_1x_shape_keeps_real_metrics():
     for seen in FORWARD_KWARGS_SEEN:
         assert "skip_logits" not in seen
 
-
-# ---- aux_loss is not logits-derived and must survive the skip --------------
 
 @pytest.fixture(scope = "module")
 def trl_logs_aux(sft):
@@ -403,7 +368,6 @@ def trl_logs_aux(sft):
         inner = getattr(sft.SFTTrainer.compute_loss, "__wrapped__",
                         sft.SFTTrainer.compute_loss)
         with warnings.catch_warnings():
-            # There is no liger here, so trl's report would go to that project.
             warnings.filterwarnings("ignore", message = ".*token_accuracy.*")
             inner(self, self.model, _inputs(), num_items_in_batch = None)
         return bool(self._metrics["train"]["aux_loss"])
@@ -415,7 +379,6 @@ def trl_logs_aux(sft):
 
 def _run_with_aux(sftmod, logits, steps = 3, aux = torch.tensor(0.25),
                   trainer_logs_aux = False):
-    """Like _run_steps with aux_loss; trainer_logs_aux stands in for trl 1.x's own logging."""
     from transformers import Trainer
     Out = collections.namedtuple("Out", "loss logits aux_loss")
     loss = torch.tensor(1.0)
@@ -442,28 +405,23 @@ def _run_with_aux(sftmod, logits, steps = 3, aux = torch.tensor(0.25),
 
 @pytest.mark.parametrize("sentinel", SENTINELS)
 def test_aux_loss_survives_the_skipped_metric_block(sft, sentinel):
-    """On trl 0.23.0-0.25.x aux_loss sits inside the skipped metric block, so without a replay a MoE run silently stops logging it."""
     self = _run_with_aux(sft, sentinel(), steps = 3)
     assert self._metrics["train"]["aux_loss"] == [0.25, 0.25, 0.25]
 
 
 @pytest.mark.parametrize("sentinel", SENTINELS)
 def test_aux_loss_is_not_logged_twice(sft, trl_logs_aux, sentinel):
-    """trl 1.x logs aux_loss outside the branch, so a replay would double-count; the stand-in is used only when the
-    installed trl does not log it, gated on the count rather than a version number."""
     self = _run_with_aux(sft, sentinel(), steps = 3,
                          trainer_logs_aux = not trl_logs_aux)
     assert self._metrics["train"]["aux_loss"] == [0.25, 0.25, 0.25]
 
 
 def test_aux_loss_is_left_alone_when_the_run_is_not_moe(sft):
-    """aux_loss_enabled is False for every dense model, so no aux_loss metric should appear for them."""
     self, _ = _run_steps(sft, EmptyLogits(), steps = 2)
     assert self._metrics["train"]["aux_loss"] == []
 
 
 def test_the_ordinary_call_shape_is_unchanged_for_a_dense_run():
-    """Forces return_outputs only to rescue aux_loss; trl passes True, so check our own call."""
     from unsloth_zoo.temporary_patches.misc import _sft_call_without_logits_metrics
     seen = []
 
@@ -481,7 +439,6 @@ def test_the_ordinary_call_shape_is_unchanged_for_a_dense_run():
 
 
 def test_a_trainer_that_asked_for_outputs_still_gets_them():
-    """Forcing the flag must not change what the caller receives."""
     from unsloth_zoo.temporary_patches.misc import _sft_call_without_logits_metrics
     Out = collections.namedtuple("Out", "loss logits aux_loss")
     pair = (torch.tensor(1.0), Out(torch.tensor(1.0), EmptyLogits(), torch.tensor(0.5)))
@@ -494,12 +451,11 @@ def test_a_trainer_that_asked_for_outputs_still_gets_them():
     result, outputs = _sft_call_without_logits_metrics(
         original, self, (self.model, _inputs(), True), {})
     assert result is pair, "the caller asked, so the tuple is handed back intact"
-    # Still harvested for the replay: an eval step arrives already asking for outputs, and those are the batches that would otherwise lose the metric.
+    # Harvest outputs even when the caller asked: eval steps need them to replay aux_loss.
     assert outputs is pair[1]
 
 
 def test_a_missing_logits_attribute_still_raises(sft):
-    """Missing logits must raise: a getattr None default would silently train with metrics off."""
     from transformers import Trainer
     Out = collections.namedtuple("Out", "loss")
 
@@ -521,13 +477,12 @@ def test_a_missing_logits_attribute_still_raises(sft):
 
 
 def test_an_explicit_none_logits_is_still_the_sentinel(sft):
-    """The check distinguishes absent from present, not None from not-None: a model that really sets logits = None must still be handled."""
     self, _ = _run_steps(sft, None, steps = 2)
     assert self._metrics["train"]["mean_token_accuracy"] == []
 
 
 class _Records(logging.Handler):
-    """Attaches to the emitting logger because caplog only sees root-propagated records; misc.py's transformers logger stops propagating once unsloth is imported."""
+    """caplog misses it: misc.py's transformers logger stops propagating once unsloth is imported."""
 
     def __init__(self):
         super().__init__(level = logging.WARNING)
@@ -553,7 +508,6 @@ def _warnings_from(logger):
 
 
 def test_the_entropy_warning_is_not_shown_when_both_are_omitted(sft):
-    """The entropy warning says entropy will be reported as 0.0; when the accuracy read also fails both are omitted, so that warning must not show."""
     from unsloth_zoo.temporary_patches.misc import logger as misc_logger
     import trl.trainer.utils as trl_utils
     flag = getattr(trl_utils.entropy_from_logits, "_unsloth_warned", None)
@@ -572,7 +526,6 @@ def test_the_entropy_warning_is_not_shown_when_both_are_omitted(sft):
 
 
 def test_a_real_failure_leaves_the_entropy_flag_alone(sft):
-    """The warning mute covers only the probing call; an unrelated error must restore the flag rather than swallow the next legitimate entropy warning."""
     from transformers import Trainer
     import trl.trainer.utils as trl_utils
     flag = getattr(trl_utils.entropy_from_logits, "_unsloth_warned", None)
@@ -598,19 +551,18 @@ def test_a_real_failure_leaves_the_entropy_flag_alone(sft):
 
 
 def _log_would_divide_by_zero(self):
-    """Names of empty metrics, which raise ZeroDivisionError in trl 0.25.1's SFTTrainer.log."""
+    """Empty metric lists raise ZeroDivisionError in trl 0.25.1's SFTTrainer.log."""
     return sorted(n for n, v in self._metrics["train"].items() if len(v) == 0)
 
 
 def test_a_dense_run_does_not_invent_an_aux_loss_key(sft):
-    """_metrics[mode] is a defaultdict(list), so merely reading aux_loss would create the key on every step for dense models."""
+    """Merely reading aux_loss from the defaultdict would create the key for dense models."""
     self, _ = _run_steps(sft, EmptyLogits(), steps = 3)
     assert "aux_loss" not in self._metrics["train"]
     assert _log_would_divide_by_zero(self) == []
 
 
 def test_a_healthy_run_does_not_invent_one_either(sft):
-    """The count is taken before the probe, so real-logits steps pass through it too and would poison a dense trainer without ever failing."""
     self, _ = _run_steps(sft, torch.randn(2, 6, 11), steps = 2)
     assert "aux_loss" not in self._metrics["train"]
     assert _log_would_divide_by_zero(self) == []
@@ -618,14 +570,12 @@ def test_a_healthy_run_does_not_invent_one_either(sft):
 
 @pytest.mark.parametrize("sentinel", SENTINELS)
 def test_the_rollback_removes_keys_the_probe_invented(sft, sentinel):
-    """A failed probe can append entropy before the accuracy read fails; emptying that list to [] would leave the key behind, so the key itself must go."""
     self, _ = _run_steps(sft, sentinel(), steps = 2)
     assert _log_would_divide_by_zero(self) == []
 
 
 @pytest.mark.parametrize("sentinel", SENTINELS)
 def test_trl_can_actually_log_after_the_retry(sft, sentinel):
-    """The end of the story, through trl's real `log` rather than a stand-in."""
     self, _ = _run_steps(sft, sentinel(), steps = 2)
     logs = {}
     import transformers
@@ -639,7 +589,6 @@ def test_trl_can_actually_log_after_the_retry(sft, sentinel):
 
 
 def test_a_metric_the_probe_only_extended_is_truncated_not_dropped(sft):
-    """A key that already existed keeps its earlier values; only the probe's own additions are truncated away."""
     self = _trainer(sft)
     self._metrics["train"]["mean_token_accuracy"].extend([0.5, 0.75])
     from transformers import Trainer
@@ -662,7 +611,6 @@ def test_a_metric_the_probe_only_extended_is_truncated_not_dropped(sft):
 
 @pytest.mark.parametrize("sentinel", SENTINELS)
 def test_a_positional_return_outputs_is_replaced_not_duplicated(sft, sentinel):
-    """compute_loss(model, inputs, False, ...) is a legal public call; adding return_outputs as a keyword beside the positional raises got multiple values."""
     from transformers import Trainer
     Out = collections.namedtuple("Out", "loss logits aux_loss")
 
@@ -685,7 +633,6 @@ def test_a_positional_return_outputs_is_replaced_not_duplicated(sft, sentinel):
 
 @pytest.mark.parametrize("sentinel", SENTINELS)
 def test_aux_loss_survives_an_eval_step_too(sft, sentinel):
-    """Trainer.prediction_step passes return_outputs=True, so force is False and the outputs side channel is empty for eval batches that still want the metric."""
     from transformers import Trainer
     Out = collections.namedtuple("Out", "loss logits aux_loss")
 
@@ -729,7 +676,6 @@ def test_a_failing_retry_does_not_latch_the_fast_path():
 
 
 def test_a_succeeding_retry_still_latches(sft):
-    """The other half: once a retry succeeds the fast path latches, so step 2 onwards costs one attempt, not two."""
     self, calls = _run_steps(sft, EmptyLogits(), steps = 3)
     assert getattr(self, "_unsloth_logits_are_empty", False)
     assert calls == 4, calls

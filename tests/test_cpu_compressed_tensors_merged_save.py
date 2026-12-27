@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from __future__ import annotations
 
@@ -171,6 +158,12 @@ def test_lora_trains_and_merges(load, tmp_path, monkeypatch, family, kind, froze
     monkeypatch.setenv("UNSLOTH_CPU_FROZEN_BF16", str(int(frozen_bf16)))
     model = load(tmp_path / "base", dtype = torch.float32 if frozen_bf16 else torch.bfloat16)
     model = FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 8, target_modules = ["o_proj"])
+    try:
+        from transformers.trainer_utils import validate_quantization_for_training
+    except ImportError:  # transformers 4.x checks this inside Trainer
+        assert not getattr(model, "is_quantized", False)
+    else:
+        validate_quantization_for_training(model)
     ids = torch.arange(1, 17).view(2, 8)
     optimizer = torch.optim.SGD([param for param in model.parameters() if param.requires_grad], lr = 1.0)
     for _ in range(2):
@@ -199,7 +192,19 @@ def test_full_finetuning_loads_plain_weights(load, tmp_path, kind):
         torch.testing.assert_close(params[key].detach().float(), value, rtol = 2 ** -6, atol = 0)
 
 
-def test_an_int8_model_stays_quantized(load, tmp_path):
+@pytest.mark.parametrize("kind", list(_KINDS))
+def test_the_load_says_that_it_unpacked_the_weights(load, tmp_path, capsys, kind):
+    _checkpoint(tmp_path / "base", "llama", kind)
+    model = load(tmp_path / "base")
+    size = sum(p.numel() * p.element_size() for p in model.parameters()) / 1024 ** 3
+    text = " ".join(capsys.readouterr().out.split())
+    assert f"weights were unpacked and now take {size:.2f} GB of RAM" in text
+    model.save_pretrained(tmp_path / "plain")
+    load(tmp_path / "plain")
+    assert "unpacked" not in capsys.readouterr().out
+
+
+def test_an_int8_model_stays_quantized(load, tmp_path, capsys):
     folder = tmp_path / "base"
     _checkpoint(folder, "llama", "fp8")
     path, config = folder / "model.safetensors", json.loads((folder / "config.json").read_text())
@@ -211,6 +216,7 @@ def test_an_int8_model_stays_quantized(load, tmp_path):
     (folder / "config.json").write_text(json.dumps(config))
     model = load(folder)
     assert model.config.quantization_config is not None and model.model.layers[0].mlp.up_proj.weight.dtype == torch.int8
+    assert "unpacked" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("kind", list(_KINDS))
@@ -246,3 +252,39 @@ def test_nvfp4_experts_without_their_global_scale_stop_the_load():
     assert [float(scale) for scale in _global_scales(experts, key)] == [2.0, 3.0]
     experts[key] = [torch.zeros(4, 4, dtype = torch.int32)] * 2
     assert _global_scales(experts, key) is None  # an int4 pack has no global scale
+
+
+def test_a_packed_embedding_is_decoded():
+    """The int8 `embed_tokens_per_layer` of the Gemma 4 E2B / E4B NVFP4 releases: its class scales the embeddings."""
+    from compressed_tensors.compressors import compress_module
+    from compressed_tensors.quantization import QuantizationConfig, apply_quantization_config
+    from unsloth_zoo.cpu.loader import _dequantize_compressed_linears
+
+    class Scaled(torch.nn.Embedding):
+        def forward(self, ids):
+            return super().forward(ids) * 4
+
+    torch.manual_seed(0)
+    model = torch.nn.Module()
+    model.table = Scaled(8, 16)
+    model.proj = torch.nn.Linear(16, 16, bias = False)
+    dense = {"table": model.table.weight.detach().clone(), "proj": model.proj.weight.detach().clone()}
+    quant = {"config_groups": {
+        "table": {"targets": ["re:table$"], "format": "pack-quantized",
+                  "weights": {"num_bits": 8, "type": "int", "strategy": "channel", "symmetric": True}},
+        "proj": {"targets": ["re:proj$"], "format": "float-quantized", "weights": _FP8},
+    }, "format": "mixed-precision", "quantization_status": "compressed", "quant_method": "compressed-tensors"}
+    apply_quantization_config(model, QuantizationConfig.model_validate(quant))
+    for name, top in (("table", 127.5), ("proj", 448)):
+        module = getattr(model, name)
+        module.weight_scale.data.copy_(dense[name].abs().amax(1, keepdim = True) / top)
+        compress_module(module)
+    assert "weight" not in model.table._parameters
+    model.config = type("Config", (), {"quantization_config": quant, "dtype": torch.float32, "torch_dtype": torch.float32})()
+    assert _dequantize_compressed_linears(model)
+    assert type(model.table) is Scaled and list(model.table._parameters) == ["weight"]
+    for name, want in dense.items():
+        got = getattr(model, name).weight.float()
+        assert (got - want).norm() <= 0.05 * want.norm(), name
+    ids = torch.arange(8)
+    assert torch.equal(model.table(ids), 4 * model.table.weight[ids])

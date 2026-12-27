@@ -1,6 +1,5 @@
-"""Expert LoRA/QLoRA on the transformers<5 ModuleList grouped MoE path: grouped forward vs the per-expert loop and an
-fp64 oracle (error within a small multiple of the loop's bf16 error); a perturbed adapter must fail that bound;
-unsupported adapter states fall back to the loop"""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Expert LoRA/QLoRA on the transformers<5 ModuleList grouped MoE path."""
 import contextlib
 import copy
 import os
@@ -34,9 +33,7 @@ KINDS = {
 H, I, E, TOPK, T = 128, 256, 8, 2, 192
 
 
-# ----------------------------------------------------------------------------- builders
 def _hf_block(kind):
-    """The real transformers block when its experts are a ModuleList, else None."""
     try:
         if kind == "qwen3":
             from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeConfig, Qwen3MoeSparseMoeBlock
@@ -75,7 +72,6 @@ class _Expert(nn.Module):
 
 
 def _loop_forward(self, hidden_states):
-    """transformers 4.x Qwen3MoeSparseMoeBlock.forward (Mixtral / OLMoE share it)."""
     b, s, h = hidden_states.shape
     hidden_states = hidden_states.view(-1, h)
     router_logits = self.gate(hidden_states)
@@ -118,7 +114,6 @@ def _to_4bit(blk, names):
 
 def build(kind, base = "bf16", r = 8, targets = "all", lora_dtype = torch.float32, seed = 0,
           prefer_hf = True, **lora_kw):
-    """(peft model, block) with randomized adapters on the routed experts."""
     torch.manual_seed(seed)
     _, g, u, d, _ = KINDS[kind]
     blk = (_hf_block(kind) if prefer_hf else None) or _synthetic_block(kind)
@@ -134,7 +129,7 @@ def build(kind, base = "bf16", r = 8, targets = "all", lora_dtype = torch.float3
         p.requires_grad_(False)
     root = nn.Module()
     root.mlp = blk
-    # As on a from_pretrained(load_in_4bit=True) model: PEFT then wraps with lora.bnb.Linear4bit.
+    # As with load_in_4bit=True, so PEFT wraps with lora.bnb.Linear4bit.
     root.is_loaded_in_4bit = base != "bf16"
     tm = {"all": [g, u, d], "gate": [g], "gate_down": [g, d], "up": [u], "down": [d]}[targets]
     cfg = LoraConfig(r = r, lora_alpha = 2 * r, target_modules = tm, **lora_kw)
@@ -160,9 +155,7 @@ def loop(blk, x):
     return f(x) if f is not None else blk.forward(x)
 
 
-# ----------------------------------------------------------------------------- oracle
 def _lora_params(blk):
-    """[(expert, proj name, lora_A module, lora_B module)] for every wrapped projection."""
     out = []
     for e, ex in enumerate(blk.experts):
         for n in KINDS_BY_CLS[type(blk).__name__][:3]:
@@ -174,7 +167,6 @@ def _lora_params(blk):
 
 
 def _lora_grad(m):
-    """Grad of one expert's lora_A / lora_B weight: its slice of the stack when stacked."""
     if type(m) is ML._StackedLoraLinear:
         st = getattr(m._unsloth_stack_owner, ML._STACK_NAME)
         return None if st.grad is None else st.grad[m._unsloth_stack_index]
@@ -185,7 +177,7 @@ KINDS_BY_CLS = {v[0]: v[1:] for v in KINDS.values()}
 
 
 def oracle(blk, x, gout):
-    """float64 forward + LoRA grads with the bf16 loop's routing. Returns (out, {param: grad})."""
+    """float64 forward and LoRA grads using the bf16 loop's routing."""
     g, u, d, norm = KINDS_BY_CLS[type(blk).__name__]
     h = x.reshape(-1, x.shape[-1])
     with torch.no_grad():
@@ -248,7 +240,7 @@ def rel(a, b):
 
 
 def errors(blk, out, grads, ref_out, ref_grads):
-    """(output rel L2, max per-parameter grad rel L2, all-grads rel L2) vs the oracle."""
+    """Returns (output rel L2, max per-parameter grad rel L2, all-grads rel L2)."""
     keys = list(ref_grads)
     per = [rel(grads[k], ref_grads[k]) for k in keys if ref_grads[k].norm() > 0]
     cat = rel(torch.cat([grads[k].flatten().double() for k in keys]),
@@ -257,7 +249,6 @@ def errors(blk, out, grads, ref_out, ref_grads):
 
 
 def measure(blk, model, autocast = False, seed = 1):
-    """Loop and grouped errors vs the float64 oracle on one batch."""
     torch.manual_seed(seed)
     x = torch.randn(1, T, H, device = DEV, dtype = DT)
     gout = torch.randn(1, T, H, device = DEV, dtype = torch.float32)
@@ -270,7 +261,7 @@ def measure(blk, model, autocast = False, seed = 1):
             rel(go, lo), engaged)
 
 
-# Grouped error vs the oracle may exceed the loop's own bf16 error by at most RATIO, plus FLOOR for near-exact cases; the perturbed control must exceed it.
+# Grouped error may be at most RATIO x the loop's bf16 error + FLOOR; the perturbed control must exceed it.
 RATIO, FLOOR = 2.0, 2e-3
 
 
@@ -278,7 +269,6 @@ def within(loop_err, grp_err):
     return all(g <= RATIO * l + FLOOR for l, g in zip(loop_err, grp_err))
 
 
-# ----------------------------------------------------------------------------- parity
 @pytest.mark.parametrize("kind", list(KINDS))
 @pytest.mark.parametrize("base", ["bf16", "nf4"])
 @pytest.mark.parametrize("r", [4, 8, 16])
@@ -302,7 +292,6 @@ def test_lora_parity_subset(kind, targets):
 
 @pytest.mark.parametrize("base", ["bf16", "nf4"])
 def test_lora_parity_autocast_and_bf16_adapters(base):
-    """Under autocast (the trainer's bf16 mode) and with bf16 adapter weights."""
     for lora_dtype, ac in ((torch.float32, True), (torch.bfloat16, False), (torch.bfloat16, True)):
         model, blk = build("qwen3", base = base, r = 8, lora_dtype = lora_dtype)
         enable(model, blk)
@@ -314,7 +303,6 @@ def test_lora_parity_autocast_and_bf16_adapters(base):
 @pytest.mark.parametrize("mode", ["recompute", "pinned", "cache"])
 @pytest.mark.parametrize("base", ["bf16", "nf4"])
 def test_lora_parity_base_modes(mode, base):
-    """Every base-stack policy (rebuild in backward / pinned / resident cache) with expert LoRA."""
     model, blk = build("mixtral", base = base, r = 8)
     enable(model, blk, recompute = mode == "recompute", cache = mode == "cache")
     le, ge, gl, engaged = measure(blk, model)
@@ -323,7 +311,6 @@ def test_lora_parity_base_modes(mode, base):
 
 
 def test_lora_parity_under_nonreentrant_checkpoint():
-    """Gradient checkpointing (use_reentrant=False) recomputes the grouped LoRA forward in backward."""
     from torch.utils.checkpoint import checkpoint
     model, blk = build("qwen3", base = "nf4", r = 8)
     enable(model, blk, recompute = False)
@@ -337,7 +324,6 @@ def test_lora_parity_under_nonreentrant_checkpoint():
 
 
 def test_lora_parity_fp16():
-    """float16 base and input (T4-class GPUs), fp32 adapters as PEFT creates them."""
     global DT
     old = DT
     DT = torch.float16
@@ -352,8 +338,7 @@ def test_lora_parity_fp16():
 
 
 def test_resident_cache_rebuilt_after_merge_unmerge():
-    """UNSLOTH_MOE_GROUPED_CACHE stacks are dropped on adapter state changes: a bf16 merge edits the base in place and
-    unmerge leaves bf16 rounding behind, so the cache must track the live base"""
+    """Adapter state changes must drop the cached stacks: merge/unmerge changes the bf16 base."""
     model, blk = build("qwen3", base = "bf16", r = 8)
     enable(model, blk, cache = True)
     x = torch.randn(1, 64, H, device = DEV, dtype = DT)
@@ -370,7 +355,6 @@ def test_resident_cache_rebuilt_after_merge_unmerge():
 
 
 def test_perturbed_adapter_fails_the_bound():
-    """Negative control: scale one expert's lora_B by 1.05 in the grouped arm only."""
     model, blk = build("qwen3", base = "bf16", r = 8)
     enable(model, blk)
     torch.manual_seed(1)
@@ -390,7 +374,6 @@ def test_perturbed_adapter_fails_the_bound():
 
 
 def test_compile_fullgraph_with_lora():
-    """The grouped LoRA block traces with fullgraph=True (no graph break), as the frozen block does."""
     model, blk = build("qwen3", base = "bf16", r = 8, prefer_hf = False)
     enable(model, blk)
     torch._dynamo.reset()
@@ -411,7 +394,6 @@ def test_compile_fullgraph_with_lora():
     assert within(errors(blk, lo, lg, ref_out, ref_grads), errors(blk, co, cg, ref_out, ref_grads))
 
 
-# ----------------------------------------------------------------------------- declines
 def _assert_falls_back(blk, x = None, ctx = contextlib.nullcontext):
     if x is None:
         torch.manual_seed(3)
@@ -447,7 +429,6 @@ def _force_engage(monkeypatch):
 
 
 def _differs(blk, x = None, ctx = contextlib.nullcontext, train = False):
-    """True when the forced grouped forward does not match the loop (or cannot run)."""
     if x is None:
         torch.manual_seed(3)
         x = torch.randn(1, 64, H, device = DEV, dtype = DT)
@@ -463,7 +444,6 @@ def _differs(blk, x = None, ctx = contextlib.nullcontext, train = False):
 
 
 def _decline_case(name):
-    """(model, blk, ctx) for one unsupported adapter state."""
     ctx = contextlib.nullcontext
     if name == "dropout_train":
         model, blk = build("qwen3", lora_dropout = 0.5)
@@ -525,7 +505,7 @@ def _decline_case(name):
     else:
         raise KeyError(name)
     if not hasattr(blk, "_orig_moe_forward"):
-        # Not patched at enable (declined there): patch directly to exercise the per-call check.
+        # Enable declined, so patch directly to exercise the per-call check.
         blk._orig_moe_forward = blk.forward
         blk._unsloth_moe_spec = ML._BLOCK_SPECS[type(blk).__name__]
         blk._moe_recompute = False
@@ -563,7 +543,6 @@ def test_decline_falls_back_to_loop(name):
 
 @pytest.mark.parametrize("name", [n for n in DECLINES if n not in ("kill_switch", "lora_dtype_mismatch")])
 def test_decline_guard_is_load_bearing(name, monkeypatch):
-    """With the readiness guard removed, the grouped forward no longer matches the loop."""
     model, blk, ctx = _decline_case(name)
     _force_engage(monkeypatch)
     if name == "trainable_base":
@@ -584,7 +563,7 @@ def test_decline_guard_is_load_bearing(name, monkeypatch):
             got = blk.forward(x)[0]
             blk.eval()
             want = loop(blk, x)[0]
-        # forced grouped skips dropout: equals the eval (no-dropout) loop, so not the train loop
+        # Forced grouped skips dropout, so it matches the eval loop, not the train loop.
         assert rel(got, want) < 1e-2
         blk.train()
         with torch.no_grad():
@@ -618,8 +597,7 @@ def test_kill_switch_keeps_lora_blocks_on_the_loop():
 
 @pytest.mark.parametrize("wrapped", [True, False])
 def test_expert_bias_declines(wrapped, monkeypatch):
-    """A base bias on any expert projection keeps the loop, at patch time and per call, since the grouped GEMMs add no
-    bias; with the guard removed the grouped output drops it"""
+    """The grouped GEMMs add no bias, so an expert base bias must keep the loop."""
     model, blk = build("qwen3", targets = "all" if wrapped else "gate", seed = 7)
     if not wrapped:
         for ex in blk.experts:
@@ -630,7 +608,6 @@ def test_expert_bias_declines(wrapped, monkeypatch):
     assert ML._block_is_eligible(blk) is None
     _assert_falls_back(blk)
     assert ML.enable_grouped_moe(model, verbose = False) == 0 and not hasattr(blk, "_orig_moe_forward")
-    # patch directly and force engagement past the guard
     enable_direct = _decline_case.__globals__["types"].MethodType
     blk._orig_moe_forward = blk.forward
     blk._unsloth_moe_spec = ML._BLOCK_SPECS[type(blk).__name__]
@@ -641,8 +618,7 @@ def test_expert_bias_declines(wrapped, monkeypatch):
 
 
 def test_non_lora_peft_wrapper_declines(monkeypatch):
-    """A non-LoRA PEFT tuner (IA3) wraps experts with base_layer but no lora_A, so the block keeps the loop; without
-    that guard the grouped output drops the tuner's scaling"""
+    """IA3 wraps experts with base_layer but no lora_A; grouped would drop its scaling."""
     from peft import IA3Config
     torch.manual_seed(7)
     _, g, u, d, _ = KINDS["qwen3"]
@@ -663,7 +639,6 @@ def test_non_lora_peft_wrapper_declines(monkeypatch):
     assert ML._block_is_eligible(blk) is None
     assert ML.enable_grouped_moe(model, verbose = False) == 0 and not hasattr(blk, "_orig_moe_forward")
     _assert_falls_back(blk)
-    # patch directly and force engagement past the guard
     blk._orig_moe_forward = blk.forward
     blk._unsloth_moe_spec = ML._BLOCK_SPECS[type(blk).__name__]
     blk._moe_recompute = blk._moe_cache = False
@@ -674,9 +649,7 @@ def test_non_lora_peft_wrapper_declines(monkeypatch):
 
 @pytest.mark.parametrize("fast", ["1", "0"])
 def test_signature_tracks_dtype_of_every_expert(fast, monkeypatch):
-    """An in-place cast of one non-first expert's adapter keeps Parameter identity, so the cached verdict must be
-    re-checked (mixed lora_A / lora_B dtypes fall back to the loop); per-expert Parameters only, as a stack has one
-    dtype"""
+    """An in-place adapter cast keeps Parameter identity; per-expert only, as a stack has one dtype."""
     monkeypatch.setenv("UNSLOTH_MOE_STACKED_LORA", "0")
     monkeypatch.setenv("UNSLOTH_MOE_FAST_READY", fast)
     model, blk = build("qwen3")
@@ -687,10 +660,10 @@ def test_signature_tracks_dtype_of_every_expert(fast, monkeypatch):
     key = blk._moe_ready[0]
     w = blk.experts[5].up_proj.lora_B["default"].weight
     w.data = w.data.to(torch.bfloat16)
-    # A hook-less edit of one interior expert: seen per call with UNSLOTH_MOE_FAST_READY=0, else at the next bump.
+    # A hook-less edit is seen per call with UNSLOTH_MOE_FAST_READY=0, else at the next bump.
     if fast == "1":
         moe_ready_epoch.bump()
-    _assert_falls_back(blk, x)   # the loop rejects mixed lora_A / lora_B dtypes, so must the block
+    _assert_falls_back(blk, x)
     assert blk._moe_ready[0] != key
     assert ML.LAST_DECLINE["reason"] == "up_proj LoRA: lora_A / lora_B dtypes differ"
 
@@ -701,7 +674,6 @@ def test_enable_declines_unsupported_lora_at_patch_time():
     assert not hasattr(blk, "_orig_moe_forward")
 
 
-# ----------------------------------------------------------------------------- toggles
 def _engages(blk, x):
     before = ML.CALLS["grouped_lora"]
     with torch.no_grad():
@@ -717,9 +689,9 @@ def test_adapter_disable_enable_merge_unmerge_and_train_eval():
     with torch.no_grad():
         want = loop(blk, x)[0]
 
-    ok, out = _engages(blk, x)                   # eval: dropout inactive -> grouped
+    ok, out = _engages(blk, x)
     assert ok and rel(out, want) < 1e-2
-    blk.train()                                  # train with dropout 0.1 -> loop
+    blk.train()
     ok, _ = _engages(blk, x)
     assert not ok
     blk.eval()
@@ -733,10 +705,10 @@ def test_adapter_disable_enable_merge_unmerge_and_train_eval():
         ok, out = _engages(blk, x)
         assert not ok and ML.CALLS["grouped"] == before + 1
         assert rel(out, want_base) < 1e-2 and rel(out, want) > 1e-2
-    ok, out = _engages(blk, x)                   # re-enabled -> grouped again
+    ok, out = _engages(blk, x)
     assert ok and rel(out, want) < 1e-2
 
-    model.merge_adapter()                        # merged -> loop
+    model.merge_adapter()
     ok, _ = _engages(blk, x)
     assert not ok
     model.unmerge_adapter()                      # nf4 unmerge requantizes the base: new reference
@@ -788,9 +760,7 @@ def test_signature_cache_is_reused_and_invalidated():
 
 
 def test_frozen_block_still_grouped_after_peft_on_other_layers():
-    """Attention-only LoRA: expert projections stay plain, the block keeps the frozen grouped path."""
     model, blk = build("qwen3", targets = "all")
-    # a second, LoRA-free block in the same model
     _, plain = build("qwen3", targets = "gate", seed = 5)
     for ex in plain.experts:
         ex.gate_proj = ex.gate_proj.base_layer
@@ -804,7 +774,6 @@ def test_frozen_block_still_grouped_after_peft_on_other_layers():
 
 
 if __name__ == "__main__":
-    # Parity table: loop vs grouped error against the float64 oracle.
     print(f"{'case':38s} {'loop out':>9s} {'loop gmax':>9s} {'loop gcat':>9s} | "
           f"{'grp out':>9s} {'grp gmax':>9s} {'grp gcat':>9s} | grp-vs-loop")
     for kind in KINDS:

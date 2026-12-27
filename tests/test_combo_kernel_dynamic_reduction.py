@@ -1,26 +1,11 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""torch 2.10 - 2.13 raise "Dynamic shape on reduction dimension is not supported" benchmarking a combo kernel with a
-dynamic persistent reduction (DeepSeek-V4.1 pipeline stage backward); Unsloth skips that group."""
+"""torch 2.10 - 2.13 cannot benchmark a combo kernel with a dynamic persistent reduction."""
 
 import pytest
 import torch._inductor.config as _inductor_config
 
-# torch < 2.5 has neither option (the declared floor is 2.4); combo kernels are off there anyway.
 _needs_options = pytest.mark.skipif(
     not all(hasattr(_inductor_config, k) for k in ("deterministic", "benchmark_combo_kernel")),
     reason = "torch lacks inductor config.deterministic / benchmark_combo_kernel",
@@ -51,8 +36,7 @@ def test_dynamic_reduction_group_is_skipped():
 @_needs_options
 @pytest.mark.parametrize("torch_version", [(2, 13), (2, 14)])
 def test_other_errors_still_raise(monkeypatch, torch_version):
-    # Pinned on both sides of the 2.14 cut and with the benchmark on: with it off, torch 2.10 - 2.13 refuse a group
-    # whose nodes can't be read (these stand-ins) before the original runs, so nothing would reach the except branch.
+    # With the benchmark off, torch 2.10 - 2.13 refuse these stand-ins before the except branch.
     import torch._inductor.config as config
     from unsloth_zoo.temporary_patches import common
     monkeypatch.setattr(common, "_torch_major_minor", lambda: torch_version)
@@ -88,7 +72,7 @@ def test_scheduler_is_patched_on_import():
 
 @_needs_options
 def test_graph_state_restored_after_skip():
-    # torch < 2.14 leaves its throwaway copies of these on V.graph when the benchmark codegen raises.
+    # torch < 2.14 leaves copies of these on V.graph when benchmark codegen raises.
     import torch._inductor.config as config
     from torch._inductor.virtualized import V
 

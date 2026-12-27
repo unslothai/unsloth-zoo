@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Per-call sizes (batch, token / row counts, split indices) stay runtime Triton arguments with
-do_not_specialize, so they do not compile a new variant per batch size, decode step or prompt length."""
-
 import ast
 import pathlib
 
@@ -20,7 +17,6 @@ CASES = {
         "_fl_flash_p_kernel": ("n_rows", "split0", "stride_k"),
         "_fl_flash_u_kernel": ("n_rows", "stride_k"),
     },
-    # mode is a constexpr by design (three small per-pass variants); the per-call offsets and counts stay runtime.
     "merged_rollout_exact.py": {"_exact_merge_kernel": ("tile0", "slot"), "_escape_kernel": ("n",)},
     "temporary_patches/gdn_causal_conv1d.py": {
         "_causal_conv1d_fwd_kernel": ("T",),
@@ -36,11 +32,11 @@ CASES = {
     "gguf_kernels/triton_kernels.py": {"mm_kernel": ("M",), "gemv_rows_kernel": ("M",), "gemv_grouped_kernel": ("M",)},
 }
 
-# Sizes that must keep Triton's % 16 hint: they mask a contiguous axis, so dropping it loses vectorised loads.
+# Keep Triton's % 16 hint: these sizes mask a contiguous axis; dropping it loses vector loads.
 KEEP_SPECIALIZED = {
     "fused_losses/fused_linear.py": {"_fl_scale_kernel": ("n",)},
     "gpt_oss_decode_fused.py": {"_sink_scale_kernel": ("D", "sl_q", "sa_b", "sa_h", "sa_q", "so_b", "so_q", "so_h")},
-    # N / K mask the contiguous output / value axes and row_bytes / strides address packed rows: fixed per weight.
+    # N / K mask contiguous axes; row_bytes and strides are fixed per weight.
     "gguf_kernels/triton_kernels.py": {
         "mm_kernel": ("N", "K", "row_bytes", "stride_xm", "stride_om"),
         "gemv_kernel": ("N", "K", "row_bytes"),
