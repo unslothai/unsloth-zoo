@@ -1787,8 +1787,6 @@ def _adapter_save_keeps_no_frozen_weight(model, state_dict, adapter_name):
     return (
         config.peft_type == PeftType.LORA
         and getattr(config, "bias", None) == "none"
-        and not getattr(config, "modules_to_save", None)
-        and getattr(config, "trainable_token_indices", None) is None
     )
 
 

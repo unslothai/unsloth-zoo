@@ -133,8 +133,30 @@ def test_lora_bias_none_save_reads_no_swapped_weight_and_is_byte_identical(tmp_p
     assert _bs._ADAPTER_SAVE.left is None
 
 
-@pytest.mark.parametrize("kw", [{"bias": "all"}, {"bias": "lora_only"}, {"modules_to_save": ["up"]},
-                                {"modules_to_save": ["head"]}])
+class _WithTable(_Net):
+    def __init__(self):
+        super().__init__()
+        self.embed_tokens = nn.Embedding(32, 16)
+
+
+@pytest.mark.parametrize("kw", [
+    {"trainable_token_indices": [1, 5]}, {"trainable_token_indices": {"embed_tokens": [1, 5]}},
+    {"modules_to_save": ["embed_tokens", "head"]}, {"modules_to_save": ["up"]}, {"use_dora": True},
+])
+def test_trained_token_rows_and_saved_modules_read_no_swapped_weight(tmp_path, kw):
+    torch.manual_seed(0)
+    model = peft.get_peft_model(_WithTable(), peft.LoraConfig(r = 4, target_modules = ["w"], **kw))
+    ref = {k: v.clone() for k, v in peft.get_peft_model_state_dict(model).items()}
+    assert any("lora_" not in k for k in ref) or "use_dora" in kw
+    model.save_pretrained(str(tmp_path / "ref"))
+    sw, _ = _swap(model)
+    _same(ref, peft.get_peft_model_state_dict(model))
+    model.save_pretrained(str(tmp_path / "swap"))
+    assert _reads(sw) == 0
+    assert _sha(tmp_path / "ref") == _sha(tmp_path / "swap")
+
+
+@pytest.mark.parametrize("kw", [{"bias": "all"}, {"bias": "lora_only"}])
 def test_other_configs_still_read_the_swapped_weights(tmp_path, kw):
     model = _model(**kw)
     ref = {k: v.clone() for k, v in peft.get_peft_model_state_dict(model).items()}
@@ -203,8 +225,9 @@ _cuda = pytest.mark.skipif(not torch.cuda.is_available() or not sys.platform.sta
 
 @_cuda
 @pytest.mark.parametrize("tier", ["disk", "compress"])
-@pytest.mark.parametrize("bias", ["none", "all"])
-def test_real_tiers_adapter_save(monkeypatch, tmp_path, tier, bias):
+@pytest.mark.parametrize("bias, extra", [("none", {}), ("all", {}), ("none", {"modules_to_save": ["head"]}),
+                                         ("none", {"trainable_token_indices": {"embed_tokens": [1, 5]}})])
+def test_real_tiers_adapter_save(monkeypatch, tmp_path, tier, bias, extra):
     bs = _bs
     disk = bs._disk()
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_DIR", str(tmp_path))
@@ -212,9 +235,10 @@ def test_real_tiers_adapter_save(monkeypatch, tmp_path, tier, bias):
     disk._SPILL[:] = []
     torch.manual_seed(0)
     net = _Net(6, 512).to(torch.bfloat16).cuda()
-    model = peft.get_peft_model(net, peft.LoraConfig(r = 4, target_modules = ["w"], bias = bias))
+    net.embed_tokens = nn.Embedding(32, 512, dtype = torch.bfloat16, device = "cuda")
+    model = peft.get_peft_model(net, peft.LoraConfig(r = 4, target_modules = ["w"], bias = bias, **extra))
     for name, p in model.named_parameters():
-        p.requires_grad_("lora_" in name)
+        p.requires_grad_("lora_" in name or "modules_to_save" in name or "trainable_tokens_delta" in name)
     model.save_pretrained(str(tmp_path / "ref"))
     layers = model.base_model.model.layers
     if tier == "disk":
