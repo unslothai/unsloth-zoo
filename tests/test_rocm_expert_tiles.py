@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from unsloth_zoo import mxfp4_gemm as MX
 from unsloth_zoo import rocm_expert_tiles as RT
@@ -74,6 +75,22 @@ def test_radeon_8060s_has_the_gguf_tiles_only(card):
             assert tile[4] in (1, 3) and other[4] in (2, 4) and tile[4] == other[4] - 1
             tile, other = tile[:4] + tile[5:], other[:4] + other[5:]
         assert tile == other
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_two_radeon_chips_in_one_pc_keep_their_own_tiles(card, monkeypatch, compiled):
+    card("gfx1151")
+    archs = ("gfx1151", "gfx1201")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(gcnArchName = archs[index]))
+
+    def picks(x):
+        return x + 1, ops._grouped_tile(x.device, T.MXFP4, 48, FORWARD)[4], ops._grouped_tile(x.device, T.Q8_0, 48, FORWARD) is None
+
+    with FakeTensorMode(allow_non_fake_inputs = True):
+        rows = [torch.empty(2, device = f"cuda:{index}") for index in (0, 1)]
+    run = torch.compile(picks, backend = "eager", fullgraph = True) if compiled else picks
+    for index in (0, 1, 0, 1):
+        assert run(rows[index])[1:] == ((1, True), (2, False))[index]
 
 
 @pytest.mark.parametrize("arch,rocm", [("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
@@ -167,17 +184,18 @@ def test_launch_takes_the_tile_and_its_unpacker(card, monkeypatch, ggml_type, tr
     assert call.get("N_FIRST", False) is bool(columns_first)
 
 
+@pytest.mark.parametrize("arch,words,single", [("gfx1201", 4, 2), ("gfx1151", 3, 1)])
 @pytest.mark.parametrize("trans_b", [FORWARD, BACKWARD])
-def test_mxfp4_blocks_are_read_as_words_only_when_aligned(card, monkeypatch, trans_b):
-    card("gfx1201")
-    assert ops._grouped_tile(GPU, T.MXFP4, 24, trans_b)[4] == 4
-    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == 4
+def test_mxfp4_blocks_are_read_as_words_only_when_aligned(card, monkeypatch, trans_b, arch, words, single):
+    card(arch)
+    assert ops._grouped_tile(GPU, T.MXFP4, 24, trans_b)[4] == words
+    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == words
     monkeypatch.setattr(ops, "_words_aligned", lambda packed: False)
-    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == 2
+    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == single
     monkeypatch.undo()
-    card("gfx1201")
+    card(arch)
     monkeypatch.setenv("UNSLOTH_GGUF_MXFP4_WORDS", "0")
-    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == 2
+    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == single
 
 
 def test_tile_that_does_not_fit_gives_the_general_rule(card, monkeypatch):

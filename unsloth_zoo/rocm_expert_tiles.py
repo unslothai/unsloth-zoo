@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Fastest tiles of the packed expert products (GGUF, MXFP4, NVFP4, MXFP8) on Radeon RX 9000 and R9700 cards."""
+"""Fastest tiles of the packed expert products (GGUF, MXFP4, NVFP4, MXFP8) on Radeon RX 9000 and R9700 cards, GGUF also on Radeon 8060S."""
 
 __all__ = ["KERNEL_MAX_ROWS", "rocm_expert_tile", "rocm_tiles_on"]
 
@@ -27,6 +27,7 @@ from unsloth_zoo.rocm_build import is_rocm_torch
 _ARCHS = ("gfx1200", "gfx1201")  # RX 9060 XT; Radeon AI PRO R9700 and the RX 9070 series. Other cards are not measured
 _GGUF_ARCHS = ("gfx1151",)
 _R9700_ONLY = ("mxfp8", "IQ1_M", "IQ2_S", "IQ3_S", "Q2_K", "Q3_K", "Q4_1", "TQ1_0", "TQ2_0")  # not timed on the RX 9060 XT
+# Slower than the general rule on a Radeon 8060S: (GGUF type, x @ W^T, rows per expert over).
 _SLOWER_8060S = {("Q3_K", False, 8), ("Q8_0", True, 32), ("Q8_0", True, 64), ("Q8_0", True, 192), ("Q2_0", True, 64), ("Q2_0", True, 192), ("IQ4_XS", True, 32)}
 _ANY = 1 << 30
 # MXFP4, NVFP4 and MXFP8 safetensors: from this many rows per expert the stack is unpacked first. At 384 rows the kernels took 0.3 to
