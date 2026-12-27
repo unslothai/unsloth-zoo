@@ -4066,11 +4066,6 @@ def test_exact_inkling2_message_controller_fast_verify_blocks_keep_stock(monkeyp
     assert not any(k.startswith("_unsloth_mc_") for _, m in model.named_modules() for k in vars(m))
 
 
-# Column-major down weights run split-K: rank 16 in 32 partitions, rank 64 fills the gates' 16 K lanes, H = 320 leaves
-# the last partition 8 more K iterations, rank 20 gives steel GEMM gates a partial K tile. Row-major ones run gemv_wide
-# (H = 1024 takes its unrolled loop twice). "fp32" is the column layout with FP32 weights.
-# "mixed" makes the attention groups mix both layouts; the offset views break the kernels' vec4 alignment, which split-K
-# ("offset-column") does not need. "column-8" caps split-K at 8 simdgroups, so each takes 4 of the 32 partitions.
 @pytest.mark.parametrize("rank, hidden, layout", [(16, 256, "column"), (64, 256, "column"), (16, 320, "column"),
                                                   (20, 256, "column"), (64, 1024, "row"), (16, 256, "mixed"), (16, 256, "offset-down"),
                                                   (16, 256, "offset-gates"), (16, 256, "offset-column"), (16, 256, "fp32"),
@@ -4132,10 +4127,8 @@ def test_exact_inkling2_message_controller_verify_rows_fuse_bitwise(monkeypatch,
     monkeypatch.setattr(decode, "_mc_pre_post_launch", lambda *a: picks.append((len(a[0]), *a[10:])) or launch(*a))
     nax, gen = attention._stock_runs_nax(), decode._gpu_generation()
     column, row = "native" if nax else "splitk", "wide" if gen >= 15 else None
-    # Fusion has been seen on non-NAX GPUs from M3 on whose steel GEMMs take 16-wide K tiles; elsewhere the first-use
-    # check may fall back.
+    # Fusion has been seen on non-NAX M3+ GPUs whose steel GEMMs take 16-wide K tiles; elsewhere the first-use check may fall back.
     strict = not nax and gen >= 15 and decode._gpu_class() not in ("g", "p")
-    # Each of the 4 message visits has an attention group (3 controllers) and an MLP group (1).
     expected = {"column": {3: column, 1: column}, "fp32": {3: column, 1: column}, "offset-column": {3: column, 1: column},
                 "row": {3: row, 1: row}, "mixed": {3: None, 1: row}}
     expected = sorted((n, down) for n in (3, 1) for _ in range(4) if (down := expected.get(layout, {}).get(n)))
@@ -4147,7 +4140,6 @@ def test_exact_inkling2_message_controller_verify_rows_fuse_bitwise(monkeypatch,
         _equal(verify(width, decode.inference_scopes(lm)), refs[width])
         fused = sorted((p[0], p[1][0]) for p in picks if len(p) > 1)
         assert (len(picks) == 8 and fused == expected if strict else set(fused) <= set(expected)), (width, picks)
-        # Every group fuses or takes the legacy pre/post path, unless that group's own legacy first-use check declined.
         assert len(picks) + legacy.count(False) == 8, (width, picks, legacy)
         assert all(p[1][1] in ("wide", "mma") for p in picks if len(p) > 1), (width, picks)
         count = [launches.count(name) for name in ("_mc_pre_kernel", "_mcv_down_kernel", "_mcv_up_kernel",
@@ -4155,7 +4147,6 @@ def test_exact_inkling2_message_controller_verify_rows_fuse_bitwise(monkeypatch,
         assert count == [len(picks), sum(down != "native" for _, down in fused), len(fused), len(fused),
                          len(picks) - len(fused)], (width, launches)
         ups.update(p[1][1] for p in picks if len(p) > 1)
-    # A wrong gate order that passes the first-use check by luck at some row counts shows up as a second order.
     assert len(ups) <= 1, ups
 
 
@@ -4163,7 +4154,6 @@ def test_exact_inkling2_message_controller_verify_rows_first_use_declines(monkey
     language = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
     from unsloth_zoo.mlx import attention
     args = (language.MessageController.__call__, 256, 16, mx.bfloat16, mx.bfloat16, mx.bfloat16, 1e-6, 1e-6, 4, "splitk")
-    # UNSLOTH_MLX_NAX=0 turns off only Unsloth's own NAX routes: where stock runs NAX, the down projection stays native.
     weight = lambda *shape: (mx.random.normal(shape) * 0.2).astype(mx.bfloat16)
     ctrl = decode._MCStub(weight(512, 16).T, weight(256, 16), weight(256, 16), 1e-6)
     mx.eval(ctrl[:3])
@@ -4175,16 +4165,13 @@ def test_exact_inkling2_message_controller_verify_rows_first_use_declines(monkey
     assert decode._mc_pre_post_verified(*args[:-1], "native") in ("wide", False)
     assert all(v != "mma" for v in decode._MC_PRE_POST_VERIFIED.values())
     monkeypatch.undo()
-    # On NAX stock's FP32 gate GEMM follows TF32 when evaluated, so only the gemv_wide order may fuse there.
     monkeypatch.setattr(attention, "_stock_runs_nax", lambda: True)
     monkeypatch.setattr(decode, "_MC_PRE_POST_VERIFIED", {})
     assert decode._mc_pre_post_verified(*args) in ("wide", False)
-    # Each controller count is its own pipeline, so the check launches the count the group will.
     built, kernel = [], decode._mcv_down_kernel
     monkeypatch.setattr(decode, "_mcv_down_kernel", lambda *a: built.append(a) or kernel(*a))
     assert decode._mc_pre_post_verified(*args, 3) == decode._mc_pre_post_verified(*args)
     assert built and all(a[0] == 3 for a in built), built
-    # Separate inputs and norm weights are their own pipelines too; the check launches them and compares every controller.
     monkeypatch.undo()
     monkeypatch.setattr(decode, "_MC_PRE_POST_VERIFIED", {})
     shared, seen, launch = decode._mc_pre_post_verified(*args, 3), [], decode._mc_pre_post_launch
@@ -4196,7 +4183,6 @@ def test_exact_inkling2_message_controller_verify_rows_first_use_declines(monkey
     monkeypatch.setattr(decode, "_mcv_up_kernel", lambda *a: lambda *k, **kw: (
         lambda outs: [*outs[:2], outs[2] + 1, *outs[3:]])(up(*a)(*k, **kw)))
     assert decode._mc_pre_post_verified(*args[:-2], 5, "splitk", 3, False, False) is False
-    # A launch MLX refuses, here above the pipeline's thread limit, is checked once and then declined.
     calls = []
     monkeypatch.setattr(decode, "_mcv_up_kernel", up)
     monkeypatch.setattr(decode, "_mcv_simds", lambda parts: 64)
