@@ -1192,7 +1192,7 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
         out = torch.empty((M, N), dtype = x.dtype, device = x.device)
     if M == 0:
         return out
-    if addend is not None and f == 1 and _ROCM_MXFP8_AFTER and is_rocm_torch(torch):
+    if addend is not None and f == 1 and _ROCM_MXFP8_AFTER and is_rocm_torch(torch) and _rocm_config(x.device, fmt, M, E, transpose_b)[0] is None:
         return packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b, multiply, out, config).add_(addend)
     if addend is not None:
         addend = _addend_for(addend, (M, N))

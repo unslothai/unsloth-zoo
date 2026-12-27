@@ -122,6 +122,7 @@ def _gguf_launch(monkeypatch, ggml_type, rows, trans_b, fits = 999):
 @pytest.mark.parametrize("ggml_type", [T.Q4_K, T.Q5_K, T.MXFP4, T.IQ2_XXS])
 def test_launch_takes_the_tile_and_its_unpacker(card, monkeypatch, ggml_type, trans_b):
     card("gfx1201")
+    monkeypatch.setattr(ops, "_MXFP4_WORDS", False)  # off on Radeon
     rows, packed_rows, values, warps, unpacker, columns_first = ops._grouped_tile(GPU, ggml_type, 48, trans_b)
     call, = _gguf_launch(monkeypatch, ggml_type, 48, trans_b)
     sides = ("BLOCK_N", "BLOCK_K") if trans_b else ("BLOCK_K", "BLOCK_N")

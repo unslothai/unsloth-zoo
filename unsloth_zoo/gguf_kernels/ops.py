@@ -1090,6 +1090,8 @@ _ROCM_ADDEND_ROWS = {
 def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
     if device.type != "cuda" or not is_rocm_torch():
         return False
+    if _grouped_tile(device, ggml_type, rows_per_expert, trans_b) is not None:
+        return False  # with a measured tile the LoRA costs nothing in the kernel
     return rows_per_expert > _ROCM_ADDEND_ROWS.get(ggml_type, (0, 0))[0 if trans_b else 1]
 
 
