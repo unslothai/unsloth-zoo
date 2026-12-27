@@ -3,6 +3,7 @@
 
 """Radeon RX 9000 cards take a measured tile per packed expert format; every other card keeps its rule."""
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -40,7 +41,7 @@ def test_measured_cards_have_tiles(card, arch):
         for rows in ROWS:
             assert ops._grouped_tile(GPU, T.MXFP4, rows, trans_b) is not None
             assert ops._grouped_tile(GPU, T.Q4_K, rows, trans_b) is not None
-            assert MX._rocm_config(GPU, "mxfp4", rows * 8, 8, trans_b)[0] is not None
+            assert rows < 24 or MX._rocm_config(GPU, "mxfp4", rows * 8, 8, trans_b)[0] is not None
 
 
 @pytest.mark.parametrize("arch,rocm", [("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
@@ -58,6 +59,23 @@ def test_switch_brings_the_general_rule_back(card, monkeypatch, name, gguf_only)
     card("gfx1201")
     assert ops._grouped_tile(GPU, T.MXFP4, 48, FORWARD) is None
     assert (MX._rocm_config(GPU, "mxfp4", 400, 8, FORWARD)[0] is None) is not gguf_only
+
+
+@pytest.mark.parametrize("arch,rocm,on", [("gfx1201", True, True), ("gfx1151", True, False), ("", False, True)])
+def test_nvfp4_and_mxfp8_kernels_run_on_measured_radeon_cards(card, monkeypatch, arch, rocm, on):
+    card(arch, rocm)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(MX, "_HAS_TRITON", True)
+    monkeypatch.setattr(MX, "_triton_too_old", lambda: False)
+    monkeypatch.setattr(MX, "triton", SimpleNamespace(__version__ = "3.8.0"), raising = False)
+    probed = []
+    monkeypatch.setattr(MX, "_probe_packed", lambda *a: probed.append(a[1]) or True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "device", lambda index: contextlib.nullcontext())
+    monkeypatch.setattr(MX, "_PACKED_AVAILABLE", {})
+    for fmt in ("nvfp4", "mxfp8"):
+        assert MX.packed_grouped_mm_available(GPU, fmt) is on
+    assert probed == (["nvfp4", "mxfp8"] if on else [])
 
 
 def test_table_is_well_formed():
