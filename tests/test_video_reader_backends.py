@@ -264,13 +264,39 @@ def test_the_times_written_next_to_the_frames_are_true(monkeypatch, clip, reader
         assert len(metadata["frames_indices"]) / metadata["total_num_frames"] * metadata["fps"] == pytest.approx(rate)
 
 
-def test_a_processor_that_samples_again_keeps_its_rate(monkeypatch, clip):
-    # GLM-4V and Kimi pick from these frames by the rate: a corrected one makes them repeat a frame or ask for too many.
+@pytest.mark.parametrize("hints", [{}, {"nframes": 4}, {"nframes": 4, "video_start": 1.0, "video_end": 2.9}])
+@pytest.mark.parametrize("module, name", [("qwen3_vl", "Qwen3VLVideoProcessor"), ("glm4v", "Glm4vVideoProcessor"), (None, None)],
+                         ids = ["Qwen3-VL", "GLM-4V", "takes every second frame"])
+def test_a_processor_that_samples_again_gets_its_own_frames_and_their_true_times(monkeypatch, clip, module, name, hints):
     pytest.importorskip("cv2")
     monkeypatch.setattr(vision_utils, "_PROCESSOR_TAKES_VIDEO_METADATA", True)
     monkeypatch.setattr(vision_utils, "_VIDEO_RATE_FROM_METADATA", True)
-    video, rate = vision_utils._read_video_cv2({"video": clip})
-    _, kwargs = vision_utils.video_processor_kwargs(_video_processor(do_sample_frames = True, fps = 2), [[video]], [rate])
+    if module is None:
+        processor = _video_processor(do_sample_frames = True, fps = 2)
+        type(processor.video_processor).sample_frames = lambda self, metadata, fps = None: range(0, metadata.total_num_frames, 2)
+    else:
+        pytest.importorskip("torchvision")
+        module = pytest.importorskip(f"transformers.models.{module}.video_processing_{module}")
+        processor = SimpleNamespace(video_processor = getattr(module, name)())
+    every_frame, _ = vision_utils._read_video_cv2({"video": clip, "nframes": FRAMES})
+    read, rate = vision_utils._read_video_cv2({"video": clip, **hints})
+    ((video,),), kwargs = vision_utils.video_processor_kwargs(processor, [[read]], [rate])
     metadata, = kwargs["video_metadata"]
-    assert "do_sample_frames" not in kwargs
+    start = int(hints.get("video_start", 0) * 10)
+    written = torch.tensor(metadata["frames_indices"]) / metadata["fps"]
+    assert torch.equal(every_frame[start + (written * 10).round().long()], video)
+    assert torch.equal(video, read[::2] if module is None else read)
+    assert kwargs["do_sample_frames"] is False
+
+
+def test_a_sampler_that_cannot_be_asked_still_samples_by_the_average_rate(monkeypatch, clip):
+    pytest.importorskip("cv2")
+    monkeypatch.setattr(vision_utils, "_PROCESSOR_TAKES_VIDEO_METADATA", True)
+    monkeypatch.setattr(vision_utils, "_VIDEO_RATE_FROM_METADATA", True)
+    processor = _video_processor(do_sample_frames = True, fps = 2)
+    type(processor.video_processor).sample_frames = lambda self, metadata, needed: None
+    video, rate = vision_utils._read_video_cv2({"video": clip})
+    ((same,),), kwargs = vision_utils.video_processor_kwargs(processor, [[video]], [rate])
+    metadata, = kwargs["video_metadata"]
+    assert same is video and "do_sample_frames" not in kwargs
     assert metadata["fps"] == rate and metadata["frames_indices"] == list(range(len(video)))

@@ -1311,6 +1311,26 @@ def _second_sampling_loses_frames(video_processor, rates):
     return not _VIDEO_RATE_FROM_METADATA and isinstance(collapse_fps(rates), list)
 
 
+def _processor_picks(video_processor, videos, rates, asked_rate):
+    """The frames a processor that samples again takes from each clip; None when only the processor can tell."""
+    import inspect
+    try:
+        from transformers.video_utils import VideoMetadata
+        sampler = video_processor.sample_frames
+        names = inspect.signature(sampler).parameters
+        args = {k: getattr(video_processor, k) for k in names if k != "metadata" and hasattr(video_processor, k)}
+        if asked_rate is not None and "fps" in names:
+            args["fps"] = asked_rate
+        picks = []
+        for video, rate in zip(videos, rates):
+            n, rate = len(video), float(rate)
+            metadata = VideoMetadata(total_num_frames = n, fps = rate, duration = n / rate, frames_indices = list(range(n)))
+            picks.append([int(i) for i in sampler(metadata = metadata, **args)])
+        return picks
+    except Exception:
+        return None
+
+
 def video_processor_kwargs(processor, videos, fps):
     """transformers 5 ignores `fps=` here and reads the rate from `video_metadata`, else it assumes 24 fps."""
     flat = [v for per_example in videos for v in per_example]
@@ -1321,9 +1341,16 @@ def video_processor_kwargs(processor, videos, fps):
     cap = _fixed_frame_count(video_processor)
     # Processors without num_frames_per_video stack the clips, so every clip needs exactly `cap` frames.
     stacks = "num_frames_per_video" not in (getattr(video_processor, "model_input_names", None) or ())
+    kwargs = {}
+    if not _VIDEO_RATE_FROM_METADATA:
+        # transformers 4.x Qwen2.5-VL takes the rate from fps= and ignores the metadata
+        kwargs["fps"] = collapse_fps(fps)
     as_is = bool(cap) or _second_sampling_loses_frames(video_processor, fps)
-    # A processor that samples these frames again picks them by the rate, so there the rate stays as it was.
-    exact = as_is or not getattr(video_processor, "do_sample_frames", False)
+    exact, picks = as_is or not getattr(video_processor, "do_sample_frames", False), None
+    if not exact and any(getattr(rate, "source", None) for rate in fps):
+        # It picks by the average rate but writes times from the same numbers: pick here, then hand over the true times.
+        picks = _processor_picks(video_processor, flat, fps, kwargs.get("fps"))
+        exact = as_is = picks is not None
     metadata, new_videos, i = [], [], 0
     for per_example in videos:
         kept = []
@@ -1332,6 +1359,9 @@ def video_processor_kwargs(processor, videos, fps):
             indices = list(range(n))
             if cap and (n > cap or (n < cap and stacks)):
                 indices = torch.linspace(0, n - 1, cap).round().long().tolist()
+            elif picks is not None:
+                indices = picks[i]
+            if indices != list(range(n)):
                 video = video[indices] if hasattr(video, "shape") else [video[j] for j in indices]
             rate, source = float(fps[i]), getattr(fps[i], "source", None)
             i += 1
@@ -1348,10 +1378,7 @@ def video_processor_kwargs(processor, videos, fps):
             metadata.append(entry)
             kept.append(video)
         new_videos.append(kept)
-    kwargs = {"video_metadata": metadata}
-    if not _VIDEO_RATE_FROM_METADATA:
-        # transformers 4.x Qwen2.5-VL takes the rate from fps= and ignores the metadata
-        kwargs["fps"] = collapse_fps(fps)
+    kwargs["video_metadata"] = metadata
     if as_is:
         kwargs["do_sample_frames"] = False
     return new_videos, kwargs
