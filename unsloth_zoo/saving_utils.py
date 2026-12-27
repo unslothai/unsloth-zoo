@@ -1385,7 +1385,7 @@ def _merge_and_overwrite_lora(
         return _merge_and_overwrite_lora_mxfp4(
             save_directory, filename, lora_weights, output_dtype,
             model_class_name, base_model_is_quantized, quant_type,
-            biases = biases, vocab_modules = vocab_modules,
+            biases = biases, vocab_modules = vocab_modules, source_path = source_path,
         )
     pass
 
@@ -3009,10 +3009,11 @@ pass
 
 @torch.inference_mode
 @_removes_unfinished_shards
-def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, output_dtype, model_class_name, base_model_is_quantized=False, quant_type=None, biases=None, vocab_modules=None):
+def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, output_dtype, model_class_name, base_model_is_quantized=False, quant_type=None, biases=None, vocab_modules=None, source_path=None):
     # All Unsloth Zoo code licensed under LGPLv3
     filename_original = os.path.join(save_directory, filename)
     _assert_shard_is_inside(filename_original, save_directory)
+    source = source_path if source_path is not None else filename_original
     count = 0
     safetensor_keys_seen = set()
 
@@ -3022,7 +3023,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
         model_class_name = model_class_name,
     )
 
-    with safe_open(filename_original, framework = "pt", device = "cpu") as file:
+    with safe_open(source, framework = "pt", device = "cpu") as file:
         safetensor_keys = list(file.keys())
         safetensor_keys_seen.update(safetensor_keys)
         bias_overrides = _get_bias_overrides(biases, safetensor_keys, model_class_name)
@@ -3044,7 +3045,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
                 lora_stats = converted_lora_weights.get(lora_key[: -len(".linear")], None)
             return lora_key, lora_stats
 
-        header_metadata = _read_shard_header(filename_original)[1]
+        header_metadata = _read_shard_header(source)[1]
         expected = {}
         for key in safetensor_keys:
             if key.endswith("_scales"): continue
@@ -6860,10 +6861,11 @@ def merge_and_overwrite_lora(
 
     # Write each shard once from its source; nested names, output links or UNSLOTH_MERGE_SINGLE_PASS=0 keep a copy.
     _fp8_only = base_model_is_quantized and quant_type == "fp8" and not _ct_int_schemes and not _ct_mxfp4_dequant
+    _native_mxfp4 = base_model_is_quantized and quant_type == "mxfp4" and not _ct_dequant and _ct_packed_format is None
     _single_pass_merge = (
         save_method == "merged_16bit"
-        # FP8 and NVFP4 are always rewritten whole, from the base file where it is.
-        and (_fp8_only or not (base_model_is_quantized or _is_quant_dequant or _ct_dequant or _ct_packed_format is not None))
+        # FP8, NVFP4 and native MXFP4 rebuild each output shard from its source.
+        and (_fp8_only or _native_mxfp4 or not (base_model_is_quantized or _is_quant_dequant or _ct_dequant or _ct_packed_format is not None))
         and not needs_splitting
         and not upcast_to_float32
         and os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") != "0"
