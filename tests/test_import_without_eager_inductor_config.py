@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
-"""torch 2.4 does not load torch._inductor.config on import; module-scope reads must import it."""
+"""torch 2.4 does not load torch._inductor.config on import."""
 
 import os
 import pathlib
@@ -21,7 +21,6 @@ if "config" in vars(torch._inductor):
 assert not hasattr(torch._inductor, "config")
 """
 
-# Modules that read torch._inductor.config at import time, directly or through temporary_patches.
 _MODULES = (
     "unsloth_zoo.temporary_patches.common",
     "unsloth_zoo.temporary_patches",

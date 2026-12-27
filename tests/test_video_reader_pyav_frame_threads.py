@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""PyAV video reads use this process's share of the CPUs; frames and errors stay those of the plain decode."""
 
 import multiprocessing
 import random
@@ -67,7 +52,7 @@ def _outcome(path, *args):
 
 @pytest.fixture
 def codecs(cpus):
-    """The video codec of every clip opened: its thread settings outlive the container."""
+    """Codec thread settings outlive the container."""
     found, real = [], av.open
 
     def record(*args, **kwargs):
@@ -141,7 +126,7 @@ def _luma(path, threads):
 
 
 class _Clips(torch.utils.data.Dataset):
-    # No tensor work: once the parent has used OpenMP it does not survive a fork, with or without this decode.
+    # No tensor work: OpenMP used by the parent does not survive a fork.
     def __init__(self, path):
         self.path = path
 

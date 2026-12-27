@@ -1,36 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""One-launch replacements for the small eager op chains in gpt-oss decode.
-
-Decode at batch 1 is host bound (the GPU is busy 16-45% of a step): every aten op costs a launch.
-  add_rms_norm      (x + residual) -> new residual, RMSNorm(x + residual): replaces the residual
-                    clone + bf16 add + 9-op fp32 RMSNorm (rms_layernorm_forward) with one kernel.
-  sink_scale_output attention * sigmoid(lse - sink), transposed to [B, Q, H, D]: replaces 6 ops.
-  rope_decode       one-token rotary embedding of q and k in one launch. Bit-identical to the compiled
-                    region: bf16 / fp16 products are exact in fp32, so each output rounds once either way.
-  static_cache_update  one-token update of transformers' StaticLayer / StaticSlidingWindowLayer: the
-                    sliding roll + host index tensor (a pageable copy, so a stream sync per layer) +
-                    index_put + copy becomes cat + copy; the full layer's arange + add drop out.
-                    Pure data movement, bit-identical; torch ops, so CUDA, ROCm and CPU.
-Same math and rounding points as the eager code (the residual sum is rounded to the input dtype
-before the norm, the sink scale is rounded to the output dtype before the multiply). The sink
-epilogue is bit-identical on CUDA; the norm differs only in the order of its fp32 sum. Inference only: callers check
-fused_decode_ok() (NVIDIA CUDA tensors, Triton present, no autograd, not tracing).
-Kill switch: UNSLOTH_GPT_OSS_FUSED_DECODE=0, read at import.
-"""
+"""Inference-only one-launch replacements for the small eager op chains in gpt-oss decode."""
 
 __all__ = [
     "fused_decode_ok",
@@ -60,8 +30,7 @@ try:
     HAS_TRITON = True
 except Exception:
     HAS_TRITON = False
-# The device math library's exp / rsqrt (what aten's CUDA kernels call), not Triton's approximations:
-# with an IEEE division the sink scale is bit-identical to torch.sigmoid.
+# aten's CUDA kernels call libdevice's exp / rsqrt; Triton's own are approximations.
 _libdevice = None
 _INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"  # CPU tests: no libdevice there
 if HAS_TRITON and not _INTERPRET:
@@ -70,9 +39,8 @@ if HAS_TRITON and not _INTERPRET:
     except Exception:
         _libdevice = None
 
-# NVIDIA only for now: the libdevice exp / rsqrt and rounding were verified on sm75 / sm80 / sm120, not on ROCm.
+# NVIDIA only: the libdevice exp / rsqrt and rounding were not verified on ROCm.
 _ENABLED = HAS_TRITON and not is_rocm_torch(torch) and os.environ.get("UNSLOTH_GPT_OSS_FUSED_DECODE", "1") != "0"
-# Engagement counters (tests and benchmarks read them).
 FUSED_DECODE_CALLS = {"add_rms_norm": 0, "sink_scale_output": 0, "static_cache_update": 0, "rope_decode": 0}
 _MAX_COLS = 32768
 # aten rounds every multiply before the add that follows it; contracting them into FMAs would not.
@@ -80,9 +48,7 @@ _NO_FMA = {} if _INTERPRET else {"enable_fp_fusion": False}
 
 
 def _disable(error):
-    """A Triton build that cannot compile or launch these kernels: eager ops from now on (the launch
-    failed before writing anything, so the caller's eager path still sees the original inputs). An out-of-memory
-    allocation is not a build fault: this call goes eager, the kernels stay on."""
+    """A failed launch wrote nothing, so the caller can go eager; an out-of-memory error keeps the kernels on."""
     global _ENABLED
     if isinstance(error, torch.cuda.OutOfMemoryError):
         return None
@@ -93,7 +59,6 @@ def _disable(error):
 
 
 def fused_decode_ok(x):
-    """True when the fused kernels may replace the eager ops for this tensor."""
     return (
         _ENABLED
         and x.is_cuda
@@ -128,7 +93,7 @@ if HAS_TRITON:
         w = tl.load(W + cols, mask = ok, other = 0.0).to(tl.float32)
         tl.store(Y + row * stride_y + cols, (y * w).to(Y.dtype.element_ty), mask = ok)
 
-    # Fully runtime Q was 3-5% slower at decode (T4), so ONE_Q buckets it. sl_q stays specialized: always 1 for contiguous lse.
+    # ONE_Q: a fully runtime Q is slower at decode. sl_q stays specialized: always 1 for contiguous lse.
     @triton.jit(do_not_specialize = ["Q", "sl_b", "sl_h"])
     def _sink_scale_kernel(
         A, LSE, SINK, OUT, H, Q, D,
@@ -184,10 +149,7 @@ if HAS_TRITON:
 
 
 def add_rms_norm(x, residual, weight, eps):
-    """(RMSNorm(x + residual), x + residual) in one launch, the sum in a new tensor (x is never written,
-    so an exception after the launch leaves the caller's eager fallback correct); residual None returns
-    (RMSNorm(x), x). x [..., N] contiguous; None when disabled or the shapes or devices are not supported
-    (callers then run the eager ops)."""
+    """(RMSNorm(x + residual), x + residual), or None: run the eager ops. x is never written, for that fallback."""
     if not _ENABLED or torch.jit.is_tracing():
         return None
     N = x.shape[-1]
@@ -224,8 +186,7 @@ def add_rms_norm(x, residual, weight, eps):
 
 
 def sink_scale_output(attn_output, lse, sinks):
-    """(attn_output * sigmoid(lse - sinks)).transpose(1, 2).contiguous() in one launch.
-    attn_output [B, H, Q, D], lse [B, H, Q] (fp32), sinks [H]; None when disabled or unsupported."""
+    """(attn_output [B, H, Q, D] * sigmoid(lse [B, H, Q] - sinks [H])).transpose(1, 2), or None if unsupported."""
     if not _ENABLED or torch.jit.is_tracing():
         return None
     if attn_output.dim() != 4 or lse.dim() != 3 or sinks.dim() != 1:
@@ -259,9 +220,7 @@ def sink_scale_output(attn_output, lse, sinks):
     return out
 
 
-# static_cache_update replays transformers' own decode branch with fewer ops, so it runs only where that
-# code is the one verified here (transformers 5.8 - 5.21): sha256 of each method's stripped source lines. 5.20 / 5.21
-# change Cache.update only in its offloading branch, which this path declines.
+# sha256 of the stripped update() sources (transformers 5.8 - 5.21) that static_cache_update replays.
 _CACHE_ENABLED = (
     os.environ.get("UNSLOTH_GPT_OSS_FUSED_DECODE", "1") != "0"
     and os.environ.get("UNSLOTH_GPT_OSS_FAST_CACHE_UPDATE", "1") != "0"
@@ -283,15 +242,13 @@ def _source_digest(func):
 
 
 def _static_classes():
-    """(Cache, StaticLayer, StaticSlidingWindowLayer) when their update methods are the verified ones, else ()."""
     global _STATIC_CLASSES
     if _STATIC_CLASSES is None:
         try:
             from transformers import cache_utils
             classes = (cache_utils.Cache, cache_utils.StaticLayer, cache_utils.StaticSlidingWindowLayer)
             if any(getattr(c.update, "_unsloth_graphable_roll", False) for c in classes):
-                # Unsloth's CUDA-graph decode swaps in a graph-safe roll during warm-up and capture: decide on a later
-                # call once the original update is back (never cache a verdict on the temporary wrapper).
+                # Unsloth's CUDA-graph decode swaps in a temporary update: never cache a verdict on that wrapper.
                 return ()
             verified = all(_source_digest(c.update) in _VERIFIED_UPDATE[c.__name__] for c in classes)
             _STATIC_CLASSES = classes if verified else ()
@@ -301,9 +258,7 @@ def _static_classes():
 
 
 def static_cache_update(cache, key_states, value_states, layer_idx):
-    """cache.update(key_states, value_states, layer_idx) for one new token on an initialized StaticLayer or a
-    StaticSlidingWindowLayer (once full, or a ring buffer), with the same results and state; None when the call is not covered (callers
-    then run cache.update)."""
+    """cache.update for one new token on a static layer, same results and state; None: callers run cache.update."""
     if (
         not _CACHE_ENABLED or key_states.shape[-2] != 1 or key_states.device.type not in ("cuda", "cpu")
         or torch.is_grad_enabled() or torch.compiler.is_compiling() or torch.jit.is_tracing()
@@ -335,15 +290,14 @@ def static_cache_update(cache, key_states, value_states, layer_idx):
         return None
     window = getattr(layer, "max_cache_len_tensor", None) if kind is sliding else None
     if kind is sliding and window is None:
-        # transformers: is_full -> roll(-1), write the last slot through a host-built index, copy back.
+        # A full window: drop the oldest token and append the new one, as transformers' roll(-1) does.
         if layer.cumulative_length_int < layer.max_cache_len:
             return None
         layer.cumulative_length_int += 1
         keys.copy_(torch.cat((keys[:, :, 1:], key_states), dim = -2))
         values.copy_(torch.cat((values[:, :, 1:], value_states), dim = -2))
     else:
-        # transformers: index_copy_ at arange(1) + cumulative_length, then cumulative_length += 1. The copies
-        # read the counter before the add on the same stream.
+        # The copies read the counter before the add on the same stream.
         position = layer.cumulative_length
         if position.dim() != 0 or position.device != keys.device:
             return None
@@ -391,7 +345,7 @@ def _same(a, b):
 
 
 def _region_eager():
-    # force_eager runs even checked shapes eagerly; Dynamo-disabled / recompile fallbacks hit new shapes, which get checked.
+    # force_eager runs even checked shapes eagerly; other eager fallbacks hit new shapes, which get checked.
     try:
         return _eval_frame._stance.stance != "default"
     except Exception:

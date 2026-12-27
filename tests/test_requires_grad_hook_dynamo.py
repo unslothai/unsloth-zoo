@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Gradient-checkpointing hooks must not flip requires_grad under Dynamo (Gemma 3N, fullgraph = True: hard error);
-torch.compiler.is_compiling() avoids that, torch._dynamo.disable() does not; the post hook skips only the no-op case,
-as it alone makes frozen embedding outputs require grad; CPU only."""
+"""Under Dynamo, is_compiling() stops hooks flipping requires_grad; _dynamo.disable() does not."""
 
 import ast
 from collections import OrderedDict
@@ -42,7 +27,7 @@ class _Inner(nn.Module):
 
 
 class _PreHookModel(nn.Module):
-    """`self.proj(` inside _Inner.forward makes proj a pre-hook target."""
+    """`self.proj(` in _Inner.forward makes proj a pre-hook target."""
     def __init__(self):
         super().__init__()
         self.vision = _Inner()
@@ -52,7 +37,7 @@ class _PreHookModel(nn.Module):
 
 
 class _PostHookModel(nn.Module):
-    """`head` is never called as `self.head(`, so it is a post-hook target."""
+    """Never called as `self.head(`, so head is a post-hook target."""
     def __init__(self):
         super().__init__()
         self.head = nn.Linear(8, 8, bias = False)
@@ -62,7 +47,6 @@ class _PostHookModel(nn.Module):
 
 
 class _Trunk(nn.Module):
-    """Never called as `self.adapter(`, so the fallback post hook lands here, on a tuple-returning module like a decoder layer."""
     def __init__(self):
         super().__init__()
         self.adapter = nn.Linear(8, 8, bias = False)
@@ -83,14 +67,14 @@ class _TupleOutputModel(nn.Module):
 class _Layer(nn.Module):
     def __init__(self):
         super().__init__()
-        self.adapter = nn.Linear(8, 8, bias = False)   # the only trainable weight
+        self.adapter = nn.Linear(8, 8, bias = False)
 
     def forward(self, hidden_states):
         return self.adapter(hidden_states)
 
 
 class _LanguageModel(nn.Module):
-    """`for layer in self.layers:` makes this the hook target, and get_input_embeddings() puts the post hook on the FROZEN embedding."""
+    """The post hook lands on the frozen embedding."""
     def __init__(self):
         super().__init__()
         self.embed_tokens = nn.Embedding(16, 8)
@@ -170,12 +154,11 @@ def test_post_hook_no_ops_while_compiling_when_output_already_requires_grad(monk
     hook = _real_post_hook()
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     y = torch.randn(2, 8, requires_grad = True)
-    hook(None, None, y)  # nothing to flip, so nothing Dynamo could reject
+    hook(None, None, y)
     assert y.requires_grad
 
 
 def test_post_hook_still_flips_a_frozen_output_while_compiling(monkeypatch):
-    """On `get_input_embeddings()` this is the only thing making a FROZEN embedding's output require grad, so only the no-op case may be skipped."""
     hook = _real_post_hook()
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     y = torch.randn(2, 8)
@@ -184,7 +167,6 @@ def test_post_hook_still_flips_a_frozen_output_while_compiling(monkeypatch):
 
 
 def test_post_hook_no_ops_while_compiling_without_grad(monkeypatch):
-    """A compiled decode step runs under inference_mode: nothing is recorded, so the flip is moot there and would only graph-break every layer."""
     hook = _real_post_hook()
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     y = torch.randn(2, 8)
@@ -202,7 +184,7 @@ def test_post_hook_still_flips_eagerly_without_grad():
 
 
 def test_post_hook_still_raises_on_unknown_output_while_compiling(monkeypatch):
-    """An unmarkable output must stay a loud error while tracing: is_compiling() is constant folded, so a skip is permanent and trains with no gradients."""
+    """is_compiling() is constant folded, so skipping an unmarkable output would be permanent."""
     hook = _real_post_hook()
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     with pytest.raises(RuntimeError, match = "Failed to make output require gradients"):
@@ -210,7 +192,6 @@ def test_post_hook_still_raises_on_unknown_output_while_compiling(monkeypatch):
 
 
 def test_compiled_tuple_output_still_raises():
-    """The tuple-output fallback target the hook picks itself must still raise under compile."""
     torch._dynamo.reset()
     model = _TupleOutputModel()
     model.requires_grad_(False)
@@ -228,16 +209,13 @@ def test_compiled_tuple_output_still_raises():
 
 
 def test_fullgraph_compiled_module_with_pre_hook_runs():
-    # The Gemma 3N failure, reduced: a hooked module in a fullgraph = True region; before the guard it raised 'Unsupported Tensor.requires_grad_()'.
     torch._dynamo.reset()
     model = _PreHookModel()
     model.requires_grad_(False)
     model.vision.proj.weight.requires_grad_(True)
     requires_grad_for_gradient_checkpointing(model)
 
-    # aot_eager, as in the other compiles here: the test checks whether Dynamo can trace the hook; Inductor needs
-    # triton, stubbed out on Apple Silicon, so the default backend fails with a NotImplementedError unrelated to the
-    # hook.
+    # aot_eager: Inductor needs triton, which is stubbed out on Apple Silicon.
     compiled = torch.compile(
         _PreHookModel.forward.__get__(model),
         fullgraph = True, dynamic = True, backend = "aot_eager",
@@ -264,7 +242,6 @@ def test_fullgraph_compiled_module_with_post_hook_runs():
 
 
 def test_compiled_frozen_embedding_still_carries_gradients():
-    """Compile the frozen embedding, then feed it to a reentrant-checkpointed trainable layer; if the hook no-ops while tracing, the adapter gets no gradient."""
     torch._dynamo.reset()
     model = _EmbeddingHookModel()
     model.requires_grad_(False)
@@ -288,7 +265,6 @@ def test_compiled_frozen_embedding_still_carries_gradients():
 
 
 def _guarded_functions(path, names):
-    """Which of `names` open with `if torch.compiler.is_compiling(): return`?"""
     src = path.read_text(encoding = "utf-8")
     found = OrderedDict()
     for node in ast.walk(ast.parse(src)):
@@ -312,7 +288,6 @@ def test_pre_hook_is_guarded():
 
 
 def test_post_hook_guard_is_not_unconditional():
-    """A bare `if is_compiling(): return` would drop a frozen embedding's flag, so only the no-op case (output already requires grad) may be skipped."""
     src = (_ZOO / "peft_utils.py").read_text(encoding = "utf-8")
     fn = next(
         n for n in ast.walk(ast.parse(src))
@@ -324,13 +299,11 @@ def test_post_hook_guard_is_not_unconditional():
     ]
     assert tests, "the post hook no longer checks is_compiling()"
     assert any("requires_grad" in t for t in tests), tests
-    # and it must not bail out of the whole hook before reaching that check
     guarded = _guarded_functions(_ZOO / "peft_utils.py", ("requires_grad_post_hook",))
     assert guarded == {"requires_grad_post_hook" : False}, guarded
 
 
 def test_make_inputs_require_grad_is_NOT_guarded():
-    """Unlike the peft_utils hooks, this is the only thing making a FROZEN embedding's output require grad, so guarding it would silently starve the adapters."""
     guarded = _guarded_functions(
         _ZOO / "training_utils.py", ("make_inputs_require_grad",),
     )

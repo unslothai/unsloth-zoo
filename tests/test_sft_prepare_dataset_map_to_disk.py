@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""In-memory Dataset tokenizing writes a temp Arrow file: memory-mapped, same rows; CPU-only."""
 
 import os
 from types import SimpleNamespace
@@ -27,7 +12,6 @@ from unsloth_zoo.dataset_utils import sft_prepare_dataset
 
 
 class _Tokenizer:
-    """Whitespace tokenizer: one id per word, enough for the text branch."""
 
     pad_token_id = 0
     bos_token = None
@@ -76,7 +60,6 @@ def test_in_memory_dataset_is_tokenized_to_a_temp_file(fresh, monkeypatch):
 
 
 def test_each_call_gets_its_own_file(fresh, monkeypatch):
-    """A unique name per map: a second dataset is never answered from the first one's file."""
     monkeypatch.setenv("UNSLOTH_DATASET_MAP_TO_DISK", "1")
     first = _prepare(_rows())
     other = Dataset.from_dict({"text": ["completely different text here"] * 50})
@@ -113,7 +96,7 @@ def test_not_enough_disk_keeps_ram(fresh, monkeypatch):
 
 
 def test_stale_dirs_of_exited_processes_are_swept(fresh, monkeypatch):
-    """Windows keeps a still-mapped file at exit; the next run removes dirs whose process is gone."""
+    """Windows keeps a still-mapped file at exit; the next run removes dead processes' dirs."""
     import subprocess
     import sys
 

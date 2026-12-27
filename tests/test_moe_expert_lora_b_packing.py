@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Fused MoE expert lora_B must be read as PEFT packs it, with the expert index fastest (lora_A has it slowest); the
-other reading silently mispairs experts; tests pin PEFT's layout."""
+"""lora_B packs the expert index fastest, lora_A slowest; the wrong reading silently mispairs experts."""
 import itertools
 import os
 
@@ -61,7 +47,6 @@ def _vllm_lora_b(weight_B, num_experts):
 
 @pytest.mark.parametrize("num_experts, rank", [(4, 6), (6, 6), (8, 4), (256, 8)])
 def test_rank_major_is_bitwise_peft(num_experts, rank):
-    """Default must match PEFT bit for bit; this fails if a PEFT release changes its packing."""
     _, weight_B = _factors(num_experts, rank, 16, 12)
     ours = unflatten_moe_lora_b(
         weight_B, num_experts, rank, weight_B.shape[0],
@@ -72,7 +57,6 @@ def test_rank_major_is_bitwise_peft(num_experts, rank):
 
 @pytest.mark.parametrize("num_experts, rank", [(4, 6), (256, 8)])
 def test_rank_major_is_bitwise_vllm(num_experts, rank):
-    """vLLM applies its own copy of the same reshape; pinning it here ensures a saved adapter is served as the function it was trained as."""
     _, weight_B = _factors(num_experts, rank, 16, 12)
     ours = unflatten_moe_lora_b(
         weight_B, num_experts, rank, weight_B.shape[0],
@@ -83,7 +67,6 @@ def test_rank_major_is_bitwise_vllm(num_experts, rank):
 
 @pytest.mark.parametrize("num_experts, rank", [(4, 6), (6, 6), (2, 2), (8, 4)])
 def test_the_two_layouts_really_differ(num_experts, rank):
-    """Without this the tests above could pass on a fixture where both layouts coincide, proving nothing."""
     _, weight_B = _factors(num_experts, rank, 16, 12)
     rank_major = unflatten_moe_lora_b(
         weight_B, num_experts, rank, weight_B.shape[0], layout = LORA_B_LAYOUT_RANK_MAJOR,
@@ -97,7 +80,6 @@ def test_the_two_layouts_really_differ(num_experts, rank):
 
 @pytest.mark.parametrize("num_experts, rank", [(1, 8), (4, 1), (1, 1)])
 def test_the_two_layouts_coincide_only_when_degenerate(num_experts, rank):
-    """Only one expert or rank 1 makes the two layouts coincide, so a smoke test on a toy model could never catch the bug."""
     _, weight_B = _factors(num_experts, rank, 16, 12)
     rank_major = unflatten_moe_lora_b(
         weight_B, num_experts, rank, weight_B.shape[0], layout = LORA_B_LAYOUT_RANK_MAJOR,
@@ -110,7 +92,7 @@ def test_the_two_layouts_coincide_only_when_degenerate(num_experts, rank):
 
 
 def test_neither_layout_ever_raises():
-    """Both readings are shape compatible for every (num_experts, rank), since num_experts * rank == rank * num_experts, so no shape check can catch the wrong one."""
+    """Both layouts fit every shape, so no shape check can catch the wrong one."""
     for num_experts, rank in itertools.product(range(1, 9), range(1, 9)):
         _, weight_B = _factors(num_experts, rank, 16, 12)
         for layout in (LORA_B_LAYOUT_RANK_MAJOR, LORA_B_LAYOUT_GROUPED_BY_EXPERT):
@@ -125,7 +107,6 @@ def test_neither_layout_ever_raises():
 )
 @pytest.mark.parametrize("num_experts, rank", [(4, 6), (6, 6), (8, 4)])
 def test_expert_columns_agree_with_the_unflatten(layout, num_experts, rank):
-    """Merge paths slice one expert at a time and the forward reshapes the whole tensor; both must select the same columns or merges diverge from training."""
     _, weight_B = _factors(num_experts, rank, 16, 12)
     stacked = unflatten_moe_lora_b(
         weight_B, num_experts, rank, weight_B.shape[0], layout = layout,
@@ -149,14 +130,12 @@ def test_default_layout_and_the_legacy_override(monkeypatch):
 
 @pytest.mark.parametrize("num_experts, rank", [(4, 6), (8, 4)])
 def test_grouped_mm_factors_reconstruct_peft_delta(num_experts, rank):
-    """The separated forward's delta must equal PEFT's own merge delta; checked in float64 so any residual cannot be blamed on rounding."""
     dim_in, dim_out = 16, 12
     weight_A, weight_B = _factors(num_experts, rank, dim_in, dim_out)
 
     first, second = _canonical_lora_weights_for_grouped_mm(
         weight_A, weight_B, num_experts, rank, dim_in, dim_out,
     )
-    # X @ first @ second gives a per-expert delta of shape (in, out), the orientation PEFT's einsum below also produces.
     ours = torch.bmm(first, second)
 
     peft_A = weight_A.reshape(num_experts, rank, dim_in)
@@ -167,7 +146,6 @@ def test_grouped_mm_factors_reconstruct_peft_delta(num_experts, rank):
 
 @pytest.mark.parametrize("num_experts, rank", [(4, 6), (8, 4)])
 def test_reversed_factors_reconstruct_peft_delta(num_experts, rank):
-    """The transposed-parameter families take the other branch, and it moved too."""
     dim_in, dim_out = 16, 12
     weight_A, weight_B = _factors(num_experts, rank, dim_in, dim_out)
 
@@ -185,7 +163,6 @@ def test_reversed_factors_reconstruct_peft_delta(num_experts, rank):
     "layout", [LORA_B_LAYOUT_RANK_MAJOR, LORA_B_LAYOUT_GROUPED_BY_EXPERT],
 )
 def test_fused_expert_merge_loop_matches_the_forward(layout, monkeypatch):
-    """saving_utils 4-bit and fused expert merge slices one expert at a time and must select what the forward reshapes, under the active layout."""
     from unsloth_zoo.saving_utils import _apply_fused_expert_lora_delta
 
     monkeypatch.setenv("UNSLOTH_MOE_LORA_B_LAYOUT", layout)
@@ -208,8 +185,6 @@ def test_fused_expert_merge_loop_matches_the_forward(layout, monkeypatch):
 
 @pytest.mark.skipif(not gpu_available, reason = "needs an accelerator for torch._grouped_mm")
 def test_separated_forward_matches_stock_peft_forward():
-    """On a real transformers experts module the separated MoE forward and PEFT's own forward must compute the same
-    function from the same saved factors; they once differed by more than the adapter's whole effect."""
     import types
 
     transformers = pytest.importorskip("transformers")
@@ -232,7 +207,7 @@ def test_separated_forward_matches_stock_peft_forward():
         num_experts = num_experts, num_experts_per_tok = 2, num_hidden_layers = 1,
         num_attention_heads = 4, num_key_value_heads = 2, vocab_size = 64,
     )
-    # Built from a config, not from_pretrained, so the experts dispatcher has no implementation resolved and would otherwise fail to dispatch at all.
+    # Built from a config, so the experts implementation must be set or dispatch fails.
     config._experts_implementation = "eager"
     torch.manual_seed(0)
     block = Qwen3MoeSparseMoeBlock(config).to(device, torch.float32)
@@ -269,7 +244,6 @@ def test_separated_forward_matches_stock_peft_forward():
             experts = module
     experts.forward = types.MethodType(moe_utils.forward_native_grouped_mm, experts)
 
-    # Calls the wrapper chain, not the sparse block: no experts implementation has to resolve.
     torch.manual_seed(2)
     tokens = 16
     x = torch.randn(tokens, hidden, device = device, dtype = torch.float32)
@@ -283,7 +257,7 @@ def test_separated_forward_matches_stock_peft_forward():
         with torch.no_grad():
             return wrapper(x, top_k_index, top_k_weights)
 
-    # Reference first, else a PEFT skip hides regressions (scripts/verify_lora_b_packing_fix.py).
+    # Run the reference first, or a PEFT skip hides regressions.
     ParamWrapper.forward = stock_forward
     try:
         reference = run()
@@ -302,7 +276,6 @@ def test_separated_forward_matches_stock_peft_forward():
 
 
 def _stub_wrapper(num_experts, rank, dim_in, dim_out):
-    """Smallest wrapper _extract_lora_from_wrapper accepts: two Linear-shaped weight holders, a scaling and an expert count."""
     class _Weight:
         def __init__(self, tensor):
             self.weight = tensor
@@ -322,7 +295,6 @@ def _stub_wrapper(num_experts, rank, dim_in, dim_out):
 
 
 def test_a_misspelled_layout_raises_instead_of_dropping_the_adapter(monkeypatch):
-    """Typo in UNSLOTH_MOE_LORA_B_LAYOUT must escape the no-LoRA fallback, not train silently."""
     from unsloth_zoo.temporary_patches.moe_utils import (
         MoELoRABLayoutError,
         _extract_lora_from_wrapper,
@@ -344,7 +316,7 @@ def test_a_misspelled_layout_raises_instead_of_dropping_the_adapter(monkeypatch)
     "layout", [LORA_B_LAYOUT_RANK_MAJOR, LORA_B_LAYOUT_GROUPED_BY_EXPERT],
 )
 def test_the_saving_utils_fallback_agrees_with_the_real_helpers(layout):
-    """saving_utils keeps its own copy of the two readings for installs without temporary_patches; nothing else pins it, so it can drift from the trained forward."""
+    """saving_utils keeps its own copy of both readings for installs without temporary_patches."""
     from unsloth_zoo.saving_utils import (
         _fallback_moe_lora_b_expert_columns,
         _fallback_unflatten_moe_lora_b,
@@ -365,7 +337,6 @@ def test_the_saving_utils_fallback_agrees_with_the_real_helpers(layout):
 
 
 def test_the_saving_utils_fallback_rejects_a_misspelled_layout(monkeypatch):
-    """Fallback must reject typos in UNSLOTH_MOE_LORA_B_LAYOUT, or legacy adapters merge wrongly."""
     from unsloth_zoo.saving_utils import _fallback_layout
 
     monkeypatch.delenv("UNSLOTH_MOE_LORA_B_LAYOUT", raising = False)
@@ -382,8 +353,6 @@ def test_the_saving_utils_fallback_rejects_a_misspelled_layout(monkeypatch):
 
 
 def test_an_explicit_layout_is_validated_not_assumed_grouped():
-    """Both readers fall through to grouped_by_expert for any value other than rank_major, so an unvalidated explicit
-    typo permutes a standard adapter's columns; a converter reading it from a marker or CLI is the likeliest source."""
     weight_B = torch.arange(6 * 4, dtype=torch.float32).reshape(6, 4)
     for bad in ("rank-major", "grouped", "RANK_MAJOR", "", "expert_major"):
         with pytest.raises(MoELoRABLayoutError):
@@ -393,12 +362,10 @@ def test_an_explicit_layout_is_validated_not_assumed_grouped():
 
 
 def test_both_valid_layouts_still_pass_through_explicitly():
-    """The validator must still accept both real layout values when they are passed explicitly, not only when read from the environment."""
     weight_B = torch.arange(6 * 4, dtype=torch.float32).reshape(6, 4)
     for good in (LORA_B_LAYOUT_RANK_MAJOR, LORA_B_LAYOUT_GROUPED_BY_EXPERT):
         assert unflatten_moe_lora_b(weight_B, 2, 2, 6, layout=good).shape == (2, 6, 2)
         assert isinstance(moe_lora_b_expert_columns(0, 2, 2, layout=good), slice)
-    # and the two disagree, so the argument is load-bearing rather than decorative
     assert not torch.equal(
         unflatten_moe_lora_b(weight_B, 2, 2, 6, layout=LORA_B_LAYOUT_RANK_MAJOR),
         unflatten_moe_lora_b(weight_B, 2, 2, 6, layout=LORA_B_LAYOUT_GROUPED_BY_EXPERT),
@@ -408,8 +375,7 @@ def test_both_valid_layouts_still_pass_through_explicitly():
 @pytest.mark.parametrize("layout", [LORA_B_LAYOUT_RANK_MAJOR,
                                     LORA_B_LAYOUT_GROUPED_BY_EXPERT])
 def test_the_grouped_mm_spelling_equals_the_unflatten_spelling(layout, monkeypatch):
-    """Grouped-GEMM builds (E, rank, out) in one copy, since a second copy is an extra saved tensor that breaks
-    non-reentrant checkpointing; both spellings must give the same tensor or the forward silently changes meaning."""
+    """A second copy is an extra saved tensor that breaks non-reentrant checkpointing."""
     monkeypatch.setenv("UNSLOTH_MOE_LORA_B_LAYOUT", layout)
     E, r, out, in_dim = 4, 3, 7, 5
     torch.manual_seed(0)
@@ -423,7 +389,6 @@ def test_the_grouped_mm_spelling_equals_the_unflatten_spelling(layout, monkeypat
 
 
 def test_the_grouped_mm_second_weight_is_materialised_once(monkeypatch):
-    """Count every copy, not just the result: gather-then-permute copies the tensor twice."""
     monkeypatch.setenv("UNSLOTH_MOE_LORA_B_LAYOUT", LORA_B_LAYOUT_RANK_MAJOR)
     E, r, out, in_dim = 4, 3, 7, 5
     weight_B = torch.randn(out, E * r)
@@ -437,7 +402,6 @@ def test_the_grouped_mm_second_weight_is_materialised_once(monkeypatch):
 
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
             result = func(*args, **(kwargs or {}))
-            # Count lora_B-sized copies only; lora_A and index tensors differ in size.
             name = str(func)
             if any(op in name for op in ("index_select", "clone", "contiguous", "copy_")):
                 if isinstance(result, torch.Tensor) and result.numel() == E * r * out:
@@ -458,8 +422,7 @@ def test_the_grouped_mm_second_weight_is_materialised_once(monkeypatch):
 
 @pytest.mark.parametrize("num_experts, rank, out", [(4, 3, 7), (2, 2, 5), (1, 5, 4), (6, 1, 3)])
 def test_the_column_reorder_matches_index_select_in_both_directions(num_experts, rank, out):
-    """Hand-written backward: index_select saves an index tensor that use_reentrant=False checkpoint
-    counts; a wrong backward is silent, so it is pinned against index_select."""
+    """index_select saves an index tensor that non-reentrant checkpointing counts."""
     from unsloth_zoo.temporary_patches.moe_utils import _ExpertMajorColumns
 
     torch.manual_seed(0)
@@ -482,7 +445,6 @@ def test_the_column_reorder_matches_index_select_in_both_directions(num_experts,
 
 
 def test_the_column_reorder_saves_nothing_for_backward():
-    """The reorder must save nothing for backward: a saved tensor made the measuring call and its recompute disagree under non-reentrant checkpointing."""
     from unsloth_zoo.temporary_patches.moe_utils import _ExpertMajorColumns
 
     saved = []
@@ -495,7 +457,6 @@ def test_the_column_reorder_saves_nothing_for_backward():
 
 
 def test_a_misspelled_layout_aborts_the_merge_before_anything_is_written(monkeypatch):
-    """A layout typo must not be swallowed: the merge writes and uploads shards before checking fallback."""
     import unsloth_zoo.saving_utils as SU
 
     num_experts, rank, I, H = 4, 2, 3, 5
@@ -517,12 +478,11 @@ def test_a_misspelled_layout_aborts_the_merge_before_anything_is_written(monkeyp
     )
     W = torch.zeros(I, H)
 
-    # Sanity check: with a valid layout these shapes reach the merge, so the abort below comes from the layout check, not a shape refusal.
     monkeypatch.setenv("UNSLOTH_MOE_LORA_B_LAYOUT", LORA_B_LAYOUT_RANK_MAJOR)
     SU._merge_moe_gate_expert(W, _Stats(), 0, num_experts, torch.float32)
     assert recorded == [], f"the fixture bailed out before the layout call: {recorded}"
 
-    monkeypatch.setenv("UNSLOTH_MOE_LORA_B_LAYOUT", "rank-major")  # note the hyphen
+    monkeypatch.setenv("UNSLOTH_MOE_LORA_B_LAYOUT", "rank-major")
     for helper in (SU._merge_moe_gate_expert, SU._merge_moe_up_expert):
         with pytest.raises(ValueError):
             helper(W, _Stats(), 0, num_experts, torch.float32)
@@ -533,8 +493,7 @@ def test_a_misspelled_layout_aborts_the_merge_before_anything_is_written(monkeyp
 
 
 def test_every_merge_helper_lets_a_layout_error_escape(monkeypatch):
-    """All four merge helpers must let a layout error escape, since _merge_moe_experts_file writes whatever they return;
-    the typed handler must come before the broad except."""
+    """_merge_moe_experts_file writes whatever merge helpers return, so layout errors must escape."""
     import unsloth_zoo.saving_utils as SU
 
     def _boom(*args, **kwargs):
@@ -574,7 +533,6 @@ def test_every_merge_helper_lets_a_layout_error_escape(monkeypatch):
 
 
 def test_an_invalid_layout_is_refused_at_import_not_at_first_use():
-    """Read once at import so typos fail early; per-call reads go stale in compiled graphs."""
     import subprocess
     import sys
 
@@ -590,7 +548,6 @@ def test_an_invalid_layout_is_refused_at_import_not_at_first_use():
 
 
 def test_a_valid_override_set_before_import_survives_compilation():
-    """An override set before any MoE work must reach the compiled graph, or the escape hatch does nothing for the MoE training runs it serves."""
     import subprocess
     import sys
 
@@ -613,8 +570,7 @@ def test_a_valid_override_set_before_import_survives_compilation():
 
 
 def test_the_layout_set_after_import_reaches_the_first_compiled_call():
-    """UNSLOTH_MOE_LORA_B_LAYOUT is set after import, so refresh at call time even under compile;
-    gating on not is_compiling() let a compiled-first run misread legacy packing."""
+    """The layout env var may be set after import, so compiled calls must still refresh it."""
     import subprocess
     import sys
 

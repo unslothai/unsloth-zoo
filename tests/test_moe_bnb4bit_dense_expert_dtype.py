@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Dense experts in a prequantized bnb-4bit checkpoint must load in model dtype; hf_quantizer
-(transformers >= 5.21, keeps fp32 quant metadata) also skips that cast for unquantized experts."""
+"""Dense experts in a prequantized bnb-4bit checkpoint must load in model dtype."""
 
 from __future__ import annotations
 
@@ -72,7 +58,6 @@ class _Model(torch.nn.Module):
 
 
 def _layout(kind, quantizer):
-    """(weight_mapping, fp32 checkpoint) for an unquantized gate_up_proj in the given checkpoint layout."""
     if kind == "per_expert":
         conv = WeightConverter("experts.*.gate_proj.weight", "experts.gate_up_proj", [MergeModulelist(dim = 0)])
         twin = _bnb4bit_per_expert_conversions([conv], quantizer)[0]
@@ -110,13 +95,12 @@ def test_dense_expert_fallback_loads_in_model_dtype(kind, dtype):
     loaded = model.experts.gate_up_proj
     assert loaded.dtype == dtype, f"{kind}: dense expert loaded as {loaded.dtype}, model dtype is {dtype}"
     assert tuple(loaded.shape) == (NUM_EXPERTS, 2 * INTER, HIDDEN)
-    # Values survive the cast (the fallbacks still replicate the model's own ops).
     if kind == "per_expert":
         assert torch.equal(loaded[1].float(), torch.full((2 * INTER, HIDDEN), 0.5))
     else:
         assert torch.equal(loaded.float(), torch.ones(NUM_EXPERTS, 2 * INTER, HIDDEN))
 
-    if dtype is torch.bfloat16:  # CPU fp16 bmm coverage varies across torch builds; bf16 is the reported failure
+    if dtype is torch.bfloat16:  # CPU fp16 bmm coverage varies across torch builds.
         out = model.experts(
             torch.ones(NUM_EXPERTS, HIDDEN, dtype = dtype),
             torch.tensor([[0], [1]]),
@@ -126,7 +110,6 @@ def test_dense_expert_fallback_loads_in_model_dtype(kind, dtype):
 
 
 def test_quantized_fused_expert_keeps_fp32_quant_metadata():
-    """The fix must not touch the quantized path: absmax / quant_map stay fp32 under a bf16 load."""
     import bitsandbytes as bnb
 
     weight = torch.randn(NUM_EXPERTS, 2 * INTER, HIDDEN * 8, dtype = torch.float32)
@@ -137,8 +120,7 @@ def test_quantized_fused_expert_keeps_fp32_quant_metadata():
 
     from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import patch_bnb4bit_quantizer_param_needs_quantization
 
-    # Real loads: transformers >= 5.23 asks param_needs_quantization before accepting a packed
-    # tensor.
+    # Real loads on transformers >= 5.23 ask param_needs_quantization before accepting a packed tensor.
     patch_bnb4bit_quantizer_param_needs_quantization()
     bnb_config = BitsAndBytesConfig(load_in_4bit = True)
 

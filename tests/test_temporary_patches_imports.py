@@ -1,13 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-
-"""Import smoke for unsloth_zoo.temporary_patches: submodules and the __init__ chain must import
-GPU-free; common.torch_compile_options must stay a dict (rl_replacements imports it at top)."""
 
 from __future__ import annotations
 
@@ -17,23 +9,21 @@ import pathlib
 
 import pytest
 
-# Without torch this is a precondition failure, not a finding: every submodule imports torch.
+# Every submodule imports torch, so a missing torch is a skip, not a finding.
 pytest.importorskip("torch")
 
 
-# _GPU_INIT_GATE (UNSLOTH_ZOO_DISABLE_GPU_INIT) is stripped from child envs: when set,
-# __init__.py:179 skips device detection; hf_xet_fallback sets it on the parent around a download.
+# Stripped from child envs: it skips device detection, and hf_xet_fallback sets it.
 _GPU_INIT_GATE = "UNSLOTH_ZOO_DISABLE_GPU_INIT"
 
 
 def _child_env(**overrides: str) -> dict:
-    """This process's environment minus the switch that would skip what is under test."""
     env = {k: v for k, v in os.environ.items() if k != _GPU_INIT_GATE}
     env.update(overrides)
     return env
 
 
-# Files on disk are import-tested without being listed; the explicit list is what makes a dropped or renamed file fail.
+# The explicit list is what makes a dropped or renamed file fail.
 
 
 TEMPORARY_PATCHES_SUBMODULES = [
@@ -44,7 +34,9 @@ TEMPORARY_PATCHES_SUBMODULES = [
     "unsloth_zoo.temporary_patches.compiled_model_identity",
     "unsloth_zoo.temporary_patches.conversion_mapping_rescope",
     "unsloth_zoo.temporary_patches.datasets_folder_metadata",
+    "unsloth_zoo.temporary_patches.datasets_batched_tokenize",
     "unsloth_zoo.temporary_patches.datasets_same_rows",
+    "unsloth_zoo.temporary_patches.datasets_token_columns",
     "unsloth_zoo.temporary_patches.deepseek_v3_moe",
     "unsloth_zoo.temporary_patches.deepseek_v4",
     "unsloth_zoo.temporary_patches.deepseek_v41",
@@ -130,7 +122,7 @@ TEMPORARY_PATCHES_SUBMODULES = [
 
 
 def _submodules_on_disk() -> set:
-    """Submodules in this checkout, read without importing the package, so collection stays import-free."""
+    """Read from disk without importing the package, so collection stays import-free."""
     pkg_dir = pathlib.Path(__file__).resolve().parents[1] / "unsloth_zoo" / "temporary_patches"
     return {
         f"unsloth_zoo.temporary_patches.{p.stem}"
@@ -141,17 +133,14 @@ def _submodules_on_disk() -> set:
 
 @pytest.mark.parametrize("module_path", sorted(_submodules_on_disk() | set(TEMPORARY_PATCHES_SUBMODULES)))
 def test_temporary_patches_submodule_imports(module_path):
-    """Each temporary_patches submodule must import without raising."""
     importlib.import_module(module_path)
 
 
 def test_temporary_patches_star_import_chain():
-    """__init__ star-imports every submodule, so one import-time failure makes 'from unsloth_zoo.temporary_patches import *' fail wholesale."""
     importlib.import_module("unsloth_zoo.temporary_patches")
 
 
 def test_torch_compile_options_is_dict():
-    """common.torch_compile_options must stay a dict: rl_replacements imports it at module top, and a non-dict breaks every @torch.compile decorator there."""
     from unsloth_zoo.temporary_patches import common
     assert hasattr(common, "torch_compile_options"), (
         "common.torch_compile_options removed -- rl_replacements.py "
@@ -167,7 +156,6 @@ def test_torch_compile_options_is_dict():
 
 
 def test_listed_temporary_patches_submodules_exist():
-    """A listed submodule that is gone from disk was dropped or renamed: update the list if that was intended."""
     on_disk = _submodules_on_disk()
     assert on_disk, "found no temporary_patches submodules, so nothing would be import-tested"
     gone = set(TEMPORARY_PATCHES_SUBMODULES) - on_disk
@@ -178,8 +166,7 @@ def test_listed_temporary_patches_submodules_exist():
 
 
 def test_gpt_oss_imports_without_visible_gpus():
-    """gpt_oss.py computes device_memory at import; with UNSLOTH_ALLOW_CPU=1 DEVICE_TYPE stays 'cuda' on GPU-less hosts,
-    so the lookup must be guarded; subprocess keeps conftest's mem_get_info stub from masking it."""
+    """A subprocess keeps conftest's mem_get_info stub from masking an unguarded lookup."""
     import subprocess
     import sys
 
@@ -198,7 +185,6 @@ def test_gpt_oss_imports_without_visible_gpus():
 
 
 def test_xet_submodule_import_does_not_query_free_device_memory():
-    """Xet submodule import must not call mem_get_info, which creates an accelerator context."""
     import subprocess
     import sys
 
@@ -239,8 +225,7 @@ print("IMPORT_OK")
 
 
 def test_flex_attention_import_does_not_query_free_device_memory():
-    """flex_attention/utils.py must not call mem_get_info() at import: it needs only total capacity like gpt_oss, and
-    gpt_oss imports it, so the context would return."""
+    """gpt_oss imports flex_attention/utils.py, so mem_get_info there creates a context."""
     import subprocess
     import sys
 
