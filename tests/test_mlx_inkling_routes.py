@@ -94,3 +94,25 @@ def test_verify_run_layout(fusion, rows, k):
             expert, experts.index(expert), flat.count(expert)
         )
     assert not any(runs[len(unique):-1])
+
+
+@pytest.mark.parametrize("mode,group", [("nvfp4", 16), ("affine", 64)])
+def test_packed_gate_up_reuses_token_indices(fusion, monkeypatch, mode, group):
+    from unittest.mock import Mock
+
+    weights = mx.random.normal((8, 32, 64), key = mx.random.key(12))
+    quant = mx.quantize(weights, group_size = group, bits = 4, mode = mode)
+    x = mx.random.normal((1, 2, 1, 1, 64), key = mx.random.key(13))
+    indices = mx.array([[[1, 5], [3, 1]]], dtype = mx.uint32)
+    stock = mx.gather_qmm(x, *quant, rhs_indices = indices, group_size = group, bits = 4, mode = mode)
+    pack = object.__new__(fusion._PackedMoEGateUp)
+    pack.metadata = (group, 4, mode)
+    pack.arrays = dict(zip(("weight", "scales", "biases"), quant))
+    pack.gate = None
+    monkeypatch.setattr(mx, "gather_qmm", Mock(wraps = mx.gather_qmm))
+    for _ in range(2):
+        actual = mx.concatenate(pack.project(x, indices, False), axis = -1)
+        assert mx.array_equal(actual, stock).item()
+    first, second = (call.kwargs.get("lhs_indices") for call in mx.gather_qmm.call_args_list)
+    assert first is not None and first is second
+    assert first.tolist() == [[[0], [1]]]
