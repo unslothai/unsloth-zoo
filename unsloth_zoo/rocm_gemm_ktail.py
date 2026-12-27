@@ -89,7 +89,7 @@ class _LoRAKTail(torch.autograd.Function):
 
 
 def lora_ktail_forward(result, xd, A, B, scaling, no_addmm = False):
-    """result None or a bias [out]: the LoRA output alone [tokens, out], for a base product that is added to it."""
+    """result None or a bias [out]: the LoRA [tokens, out], with the bias if any; the caller adds the base product."""
     if result is None or result.dim() < xd.dim():
         return _LoRAKTail.apply(result, xd.reshape(-1, xd.shape[-1]), A, B, scaling, no_addmm)
     shape = result.shape

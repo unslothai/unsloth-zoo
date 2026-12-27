@@ -97,7 +97,6 @@ def test_a_small_lora_keeps_its_effect(first, bias, base_bias):
 
 @pytest.fixture
 def padded(monkeypatch):
-    """The path of Radeon gfx12 cards; the token counts of the padded products."""
     from unsloth_zoo import rocm_gemm_ktail as kt
 
     monkeypatch.setattr(kt, "KTAIL_FORCE", True)
@@ -115,7 +114,7 @@ def test_a_small_lora_keeps_its_effect_with_padded_gradients(first, padded, monk
     layer, x = _layer(bias=bias, base_bias=base_bias), _x(1039)
     monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_first", on)
     got, want = _grads(layer, x), _exact(layer, x)
-    assert first[0] is on and padded[:2] == [2078, 2078]   # forward: the order; backward: both weight gradients
+    assert first[0] is on and padded[:2] == [2078, 2078]
     A, B = layer.lora_A["default"].weight, layer.lora_B["default"].weight
     term = (x.float() @ A.float().t()) @ B.float().t()
     with torch.no_grad():
@@ -136,7 +135,6 @@ def test_padded_gradients_are_those_of_the_other_order(first, padded, monkeypatc
         monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_first", False)
         old = _grads(layer, x)
     assert first == [True, False] and padded == [78] * 4
-    # The two input gradients are summed in float32, in the other order in bfloat16 when autocast reuses its cast of a leaf.
     assert (new[1] - old[1]).norm() <= 0.004 * old[1].norm()
     for a, b in zip(new[2:], old[2:]):
         torch.testing.assert_close(a, b)
