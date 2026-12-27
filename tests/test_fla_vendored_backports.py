@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import textwrap
+from importlib.machinery import PathFinder
 
 import pytest
 
@@ -33,7 +34,8 @@ _PRELUDE = textwrap.dedent(
 
 
 def _child(body):
-    pytest.importorskip("triton")
+    if PathFinder.find_spec("triton") is None:
+        pytest.skip("The child needs an installed Triton, not the MLX stub")
     env = {k: v for k, v in os.environ.items() if k != "FLA_DISABLE_TENSOR_CACHE"}
     env["CUDA_VISIBLE_DEVICES"] = ""
     out = subprocess.run(
