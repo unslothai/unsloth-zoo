@@ -472,10 +472,10 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
 
 
 @pytest.mark.parametrize("arch,rocm,joins", [
-    ("gfx1201", True, True), ("gfx1201:sramecc-:xnack-", True, True), ("gfx1200", True, False), ("gfx1151", True, False),
+    ("gfx1201", True, True), ("gfx1201:sramecc-:xnack-", True, True), ("gfx1200", True, True), ("gfx1151", True, False),
     ("gfx1030", True, False), ("", True, False), ("", False, True),
 ])
-def test_r9700_joins_the_lora_inside_the_kernel_other_radeon_cards_do_not(monkeypatch, arch, rocm, joins):
+def test_rx_9000_joins_the_lora_inside_the_kernel_other_radeon_cards_do_not(monkeypatch, arch, rocm, joins):
     monkeypatch.setattr(MU, "is_rocm_torch", lambda *a: rocm)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a: types.SimpleNamespace(gcnArchName = arch))
     rows = types.SimpleNamespace(dtype = BF16, device = torch.device("cuda", 0))
