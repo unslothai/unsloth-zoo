@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Saved-attention budget: step 1's peak misses AdamW moments, so trusting it overcommitted step 2
-past the card; a per-step floor lifts the expected peak until moments are measured."""
+"""Step 1's peak misses AdamW moments, so a per-step floor lifts the expected peak."""
 import pathlib
 
 import pytest
@@ -42,7 +41,6 @@ def allocator(monkeypatch):
 
 
 def _forward(sim, peak, query, estimate):
-    """One step's forward: every layer asks to keep its attention output."""
     frames = []
     for _ in range(LAYERS):
         frame = SA.SavedAttentionFrame(auto = True)
@@ -63,22 +61,19 @@ def _backward(sim, peak, frames, query):
 
 def test_first_optimizer_step_does_not_overcommit_step_2(allocator):
     sim, peak = allocator
-    # 32K tokens, 32 heads, head_dim 128, bf16: about 0.25 GiB kept per layer.
     query = torch.empty((1, 32, 32768, 128), dtype = torch.bfloat16, device = "meta")
     estimate = SA._bytes(query) + (query.numel() // query.shape[-1]) * 4
     model, grads, moments, activations = 8 * GiB, 8 * GiB, 16 * GiB, 12 * GiB
 
-    # Step 1: model only at the start; activations to 20 GiB in the backward; nothing kept (unmeasured).
     sim["allocated"] = sim["base"] = model
     frames = _forward(sim, peak, query, estimate)
     sim["base"] = model + activations
     _backward(sim, peak, frames, query)
     assert SA._BUDGETS[query.device].live == 0
-    # First optimizer.step: activations freed, grads + new AdamW moments: 32 GiB.
+    # First optimizer.step: activations freed, grads plus new AdamW moments.
     sim["base"] = model + grads + moments
     peak(query.device)
 
-    # Step 2 runs with the moments resident: its own peak is 36 GiB before anything is kept.
     sim["allocated"] = sim["base"] = model + moments
     frames = _forward(sim, peak, query, estimate)
     budget = SA._BUDGETS[query.device]
@@ -92,7 +87,6 @@ def test_first_optimizer_step_does_not_overcommit_step_2(allocator):
     sim["base"] = model + grads + moments
     peak(query.device)
 
-    # Step 3: step 2's peak has been measured with the moments; keeping resumes inside the budget.
     sim["allocated"] = sim["base"] = model + moments
     frames = _forward(sim, peak, query, estimate)
     budget = SA._BUDGETS[query.device]
@@ -103,7 +97,6 @@ def test_first_optimizer_step_does_not_overcommit_step_2(allocator):
 
 
 def test_steady_floor_keeps_as_before(allocator):
-    """No state appears between steps: the floor does not move and admission is unchanged."""
     sim, peak = allocator
     query = torch.empty((1, 32, 32768, 128), dtype = torch.bfloat16, device = "meta")
     estimate = SA._bytes(query) + (query.numel() // query.shape[-1]) * 4
@@ -115,6 +108,6 @@ def test_steady_floor_keeps_as_before(allocator):
         sim["base"] = 20 * GiB
         _backward(sim, peak, frames, query)
     margin = max(SA._AUTO_MARGIN_BYTES, int(CAPACITY * SA._AUTO_MARGIN_FRACTION))
-    assert kept[0] == 0  # unmeasured first step
+    assert kept[0] == 0
     assert kept[1] == kept[2] > 0
     assert 20 * GiB + kept[1] <= CAPACITY - margin

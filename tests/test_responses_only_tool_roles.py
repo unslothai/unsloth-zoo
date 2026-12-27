@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """train_on_responses_only around tool turns: GLM <|observation|>, Mistral [/TOOL_RESULTS], gpt-oss tool calls, DeepSeek tool outputs."""
 
@@ -191,16 +178,22 @@ TOOL_CHAT = [
 ])
 def test_cached_tokenizer_tool_conversation(repo, call_text):
     transformers = pytest.importorskip("transformers")
+    kwargs = {}
+    if "Mistral" in repo:
+        try:
+            from mistral_common.protocol.instruct.validator import ValidationMode
+            kwargs["mode"] = ValidationMode.finetuning
+        except ImportError:
+            kwargs["mode"] = "finetuning"
     try:
-        tokenizer = transformers.AutoTokenizer.from_pretrained(repo)
+        tokenizer = transformers.AutoTokenizer.from_pretrained(repo, **kwargs)
     except Exception as e:  # offline runner
         pytest.skip(f"cannot load {repo}: {e}")
     chat = TOOL_CHAT
     if "DeepSeek" in repo:  # these templates concatenate the arguments as a JSON string
         function = {"name": "multiply", "arguments": '{"a": 77, "b": 88}'}
         chat = [TOOL_CHAT[0], TOOL_CHAT[1] | {"tool_calls": [CALL | {"function": function}]}, *TOOL_CHAT[2:]]
-    text = tokenizer.apply_chat_template(chat, tools = TOOLS, tokenize = False)
-    input_ids = tokenizer(text, add_special_tokens = False).input_ids
+    input_ids = tokenizer.apply_chat_template(chat, tools = TOOLS, tokenize = True, return_dict = False)
     labels = train_on_responses_only(None, tokenizer = tokenizer, return_function = True)(
         {"input_ids": [input_ids]}
     )["labels"][0]
@@ -271,3 +264,78 @@ def test_glm_system_after_a_reply_is_masked():
     ], tokenize = False), add_special_tokens = False).input_ids
     labels = fn({"input_ids": [ids]})["labels"][0]
     assert tok.decode([i for i, label in zip(ids, labels) if label != -100]) == "AONEATWO"
+
+
+@pytest.fixture
+def native_tokenizer():
+    from types import SimpleNamespace
+
+    tokenizer = _Tokenizer(("[OTHER]",))
+    tokenizer.tokenizer = SimpleNamespace(instruct_tokenizer = object())
+    tokenizer.eos_token_id = 2
+    tokenizer.all_special_tokens = ["</s>", "[INST]", "[/INST]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]"]
+    tokenizer.all_special_ids = [2, 3, 4, 7, 8, 9]
+    tokenizer.added_tokens_decoder = None
+    return tokenizer
+
+
+@pytest.mark.parametrize("last_response_only", [False, True])
+def test_mistral_common_uses_native_chat_ids(native_tokenizer, last_response_only):
+    tokenizer = native_tokenizer
+    mask = train_on_responses_only(None, tokenizer = tokenizer, return_function = True, last_response_only = last_response_only)
+    row = [3, 101, 4, 102, 2, 7, 103, 8, 104, 2]
+    expected = [-100] * 8 + [104, 2]
+    if not last_response_only:
+        expected[3:5] = [102, 2]
+    assert mask({"input_ids": [row]})["labels"] == [expected]
+
+
+def test_native_exclusion_preserves_literal_text(native_tokenizer):
+    literal = native_tokenizer("[TOOL_CALLS]").input_ids
+    mask = train_on_responses_only(None, tokenizer = native_tokenizer, return_function = True,
+                                   mask_out_tokens = ["[TOOL_CALLS]"])
+    row = [3, 101, 4, 9, 102] + literal + [2]
+    assert mask({"input_ids": [row]})["labels"] == [[-100] * 4 + [102] + literal + [2]]
+
+
+@pytest.mark.parametrize("tekken", [False, True])
+def test_legacy_native_token_ids(native_tokenizer, tekken):
+    from types import SimpleNamespace
+
+    names = dict(zip(native_tokenizer.all_special_ids, native_tokenizer.all_special_tokens))
+    del native_tokenizer.all_special_tokens
+    vocab = SimpleNamespace(id_to_piece = names.__getitem__)
+    native_tokenizer.tokenizer.instruct_tokenizer = SimpleNamespace(tokenizer = vocab)
+    if tekken:
+        native_tokenizer._all_special_ids = lambda: set(names)
+    else:
+        vocab._control_tokens = set(names)
+    mask = train_on_responses_only(None, tokenizer = native_tokenizer, return_function = True)
+    assert mask({"input_ids": [[3, 101, 4, 102, 2]]})["labels"] == [[-100] * 3 + [102, 2]]
+
+
+def test_flexible_native_markers(native_tokenizer):
+    mask = train_on_responses_only(None, " [INST]", "[/INST] ", force_match = False,
+                                   tokenizer = native_tokenizer, return_function = True)
+    assert mask({"input_ids": [[3, 101, 4, 102, 2]]})["labels"] == [[-100] * 3 + [102, 2]]
+
+
+def test_native_processor_preserves_control_ids(native_tokenizer):
+    from types import SimpleNamespace
+
+    processor = SimpleNamespace(tokenizer = native_tokenizer, chat_template = "native",
+                                apply_chat_template = lambda *a, **kw: "[INST]Q[/INST]A")
+    mask = train_on_responses_only(None, tokenizer = processor, return_function = True)
+    assert mask({"input_ids": [[3, 101, 4, 102, 2]]})["labels"] == [[-100] * 3 + [102, 2]]
+
+
+def test_native_pretokenized_sft_preserves_wrapper(native_tokenizer):
+    from types import SimpleNamespace
+    from datasets import Dataset
+    from unsloth_zoo.dataset_utils import sft_prepare_dataset
+
+    native_tokenizer.pad = lambda *args: None
+    trainer = SimpleNamespace()
+    dataset = Dataset.from_dict({"input_ids": [[3, 101, 4, 102, 2]]})
+    sft_prepare_dataset(trainer, dataset, native_tokenizer, SimpleNamespace(max_length = 64), False, None, "train")
+    assert trainer.data_collator.tokenizer is native_tokenizer

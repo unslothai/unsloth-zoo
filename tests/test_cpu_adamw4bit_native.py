@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Native CPU step of unsloth's AdamW4bit (optim = "adamw_4bit_unsloth"): bit for bit the torch path of
-unsloth/optimizers/adamw_4bit.py (copied below as the reference, sqrt correctly rounded: torch's vectorized float
-sqrt is up to 1 ulp off on AVX-512)."""
+"""The reference sqrt is correctly rounded: torch's vectorized float sqrt can be 1 ulp off on AVX-512."""
 
 import math
 
@@ -65,7 +50,7 @@ def _pack(q):
 
 
 def _reference_step(p, g, st, tab, b1, b2, eps, wd_factor, step_size, inv_sqrt_bc2, seed):
-    """unsloth/optimizers/adamw_4bit.py _step_4bit_torch, one chunk (the chunking does not change the result)."""
+    """Copy of _step_4bit_torch in unsloth/optimizers/adamw_4bit.py, one chunk."""
     nf4, mids, lv = tab[0:16], tab[16:31], tab[32:48]
     cols = p.shape[-1] if "v_col" in st else 0
     width = cols if cols else BLOCK
@@ -139,9 +124,9 @@ def test_native_adamw4bit_step_matches_the_torch_path(dtype, shape, columns):
         torch.manual_seed(100 + t)
         g = (torch.randn(*shape) * 10.0 ** (t - 4)).to(dtype)
         if t == 3:
-            g.view(-1)[:300] = 0  # zero-gradient elements and whole blocks
+            g.view(-1)[:300] = 0
         if t == 4 and len(shape) == 2:
-            g[:, 0] = 1e3  # one outlier column
+            g[:, 0] = 1e3
         args = (b1, b2, eps, 1.0 - lr * wd, lr / (1.0 - b1 ** t), 1.0 / math.sqrt(1.0 - b2 ** t), 1000 * t + 7)
         _reference_step(ref, g, st_ref, tab, *args)
         assert native.native_adamw4bit_step(nat, g, st_nat, tab, *args, shape[-1] if columns else 0)
@@ -156,12 +141,12 @@ def test_native_adamw4bit_step_declines_what_it_does_not_cover(monkeypatch):
     w = torch.randn(256, 256)
     st = _state(w, True)
     args = (0.9, 0.999, 1e-8, 1.0, 1e-3, 1.0, 1)
-    assert not native.native_adamw4bit_step(w.t(), torch.randn(256, 256).t(), st, tab, *args, 256)  # strided
+    assert not native.native_adamw4bit_step(w.t(), torch.randn(256, 256).t(), st, tab, *args, 256)
     assert not native.native_adamw4bit_step(w.half(), torch.randn(256, 256).half(), st, tab, *args, 256)
-    assert not native.native_adamw4bit_step(w, torch.randn(256, 256), st, tab, *args, 0)  # v_col vs columns
+    assert not native.native_adamw4bit_step(w, torch.randn(256, 256), st, tab, *args, 0)
     monkeypatch.setenv("UNSLOTH_CPU_ADAMW4BIT_NATIVE", "0")
     assert not native.native_adamw4bit_step(w, torch.randn(256, 256), st, tab, *args, 256)
-    assert torch.equal(st["v_scale"], torch.zeros(512))  # nothing written
+    assert torch.equal(st["v_scale"], torch.zeros(512))
 
 
 @pytest.mark.parametrize("name", ["m_codes", "m_scale", "v_codes", "v_scale", "v_col"])

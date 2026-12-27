@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Smoke and tier 1-2 tests for the mlx_stub shim: simulate_mlx_on_torch registers submodules, 5 fresh Unsloth backend
-symbols work, ~70 passthroughs match torch, VLM submodules auto-resolve via MetaPathFinder, tree utils round-trip,
-RNG keys split deterministically."""
 
 from __future__ import annotations
 
@@ -24,7 +7,7 @@ import pytest
 import torch
 
 
-# Install the shim once per session so later `import mlx*` resolve to the stubs; the workspace conftest.py puts it on sys.path.
+# Install the shim once so later `import mlx*` resolve to stubs; conftest.py puts it on sys.path.
 @pytest.fixture(autouse=True, scope="session")
 def _install_mlx_shim():
     from mlx_simulation import simulate_mlx_on_torch
@@ -78,7 +61,6 @@ def test_named_module_imports(module_path):
     "mlx_vlm.models.pixtral.pixtral",
 ])
 def test_vlm_subarch_auto_resolve(submodule):
-    """40+ VLM architecture submodules must auto-resolve via the finder."""
     import importlib
     mod = importlib.import_module(submodule)
     assert mod is not None
@@ -106,7 +88,7 @@ def test_device_info_returns_dict():
 
 def test_clear_cache_no_op():
     import mlx.core as mx
-    mx.clear_cache()  # should not raise
+    mx.clear_cache()
 
 
 def test_synchronize_no_op():
@@ -273,8 +255,6 @@ def test_random_seed_reproducible():
     b = mx.random.uniform(shape=(4,))
     torch.testing.assert_close(a, b)
 
-
-# 6. _Noop raises loudly on call (regression guard against silent masking).
 
 def test_noop_raises_on_call():
     import mlx.core as mx

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Batched chat template calls match per-row token ids, masks, row order and errors; CPU-only."""
 
 import json
 from types import SimpleNamespace
@@ -47,7 +32,7 @@ def _conversation(i):
 
 @pytest.fixture(autouse = True)
 def _keep_mask_columns(monkeypatch):
-    # TRL >= 1.7 turns the mask columns into labels inside sft_prepare_dataset; these tests read the masks.
+    # TRL >= 1.7 turns mask columns into labels in sft_prepare_dataset; these tests read masks.
     monkeypatch.setattr(dataset_utils, "trl_collator_applies_masks", lambda: True)
 
 
@@ -117,11 +102,41 @@ def test_rows_with_tools_or_template_kwargs_match_one_call_per_row(assistant_onl
         assert ids == list(full["input_ids"])
 
 
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("prompt_completion", [False, True])
+def test_empty_tool_lists_match_no_tools(as_json, prompt_completion):
+    # Like Llama 3.2, enter the tool branch whenever tools is not None.
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    words = ["<unk>", "<pad>", "<eos>", "tool", "query", "answer", "mul", "<bos>"]
+    backend = Tokenizer(models.WordLevel(dict(zip(words, range(len(words)))), unk_token = "<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object = backend, pad_token = "<pad>", eos_token = "<eos>",
+        unk_token = "<unk>", bos_token = "<bos>",
+        chat_template = (
+            "{% if tools is not none %}tool {% for t in tools %}{{ t.function.name }} {% endfor %}{% endif %}"
+            "{% for m in messages %}{{ m.content }} {% endfor %}"
+        ),
+    )
+    user = {"role": "user", "content": "query"}
+    reply = {"role": "assistant", "content": "answer"}
+    row = {"prompt": [user], "completion": [reply]} if prompt_completion else {"messages": [user, reply]}
+    rows = [
+        dict(row, tools = json.dumps(tools) if as_json and tools is not None else tools)
+        for tools in (None, [], TOOLS)
+    ]
+    data = _prepare(tokenizer, rows)
+    assert list(data["input_ids"]) == [[4, 5], [4, 5], [3, 6, 4, 5]]
+    if prompt_completion:
+        assert list(data["completion_mask"]) == [[0, 1], [0, 1], [0, 0, 0, 1]]
+
+
 def test_a_failing_row_raises_the_row_by_row_error():
     tokenizer = _tokenizer()
     rows = [{"messages": _conversation(i)} for i in range(8)]
     rows[5]["messages"] = []
-    # transformers 4.x raises IndexError for an empty conversation, 5.x a ValueError: expect what one row raises.
+    # transformers 4.x raises IndexError for an empty conversation, 5.x a ValueError.
     with pytest.raises(Exception) as expected:
         tokenizer.apply_chat_template([], tokenize = True, return_dict = True)
     with pytest.raises(expected.type) as raised:
@@ -151,7 +166,7 @@ def test_prompt_completion_rows_decode_json_string_tools():
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_prompt_completion_rows_drop_arrow_none_keys(streaming):
-    """Arrow pads tool_calls with None in other messages; Llama 3's template takes len() of any present key."""
+    """Arrow pads tool_calls with None; Llama 3's template takes len() of any present key."""
     try:
         tokenizer = transformers.AutoTokenizer.from_pretrained("trl-internal-testing/tiny-LlamaForCausalLM-3.2")
     except Exception as e:
@@ -172,7 +187,7 @@ def test_prompt_completion_rows_drop_arrow_none_keys(streaming):
 
 
 def test_prompt_completion_vlm_rows_wrap_string_content():
-    """Processor templates index content parts: plain string content must be wrapped, as in the messages branch."""
+    """Processor templates index content parts, so string content must be wrapped."""
     try:
         processor = transformers.AutoProcessor.from_pretrained("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration")
     except Exception as e:

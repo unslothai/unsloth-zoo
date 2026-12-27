@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""With UNSLOTH_VLLM_FP32_LM_HEAD and the recompute scorer, the mini-batches grpo_accumulated_loss keeps until the loss share one fp32 head copy, not one each."""
 import functools
 import types
 
@@ -29,7 +15,7 @@ from unsloth_zoo.temporary_patches.common import UNSLOTH_COMPILE_DISABLE
 
 @pytest.fixture(autouse = True)
 def _score_every_row(monkeypatch):
-    # These batches carry zero advantages: they test the rows the forward sees, not the zero-advantage skip.
+    # Advantages are zero here, so disable the zero-advantage skip.
     monkeypatch.setenv("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", "0")
 
 HIDDEN, VOCAB, ROWS = 16, 64, 4
@@ -52,7 +38,7 @@ class _Model(torch.nn.Module):
         if logits_to_keep:
             hidden = hidden[:, -logits_to_keep:]
         if self.raw_logits:
-            # A forward that ignores UNSLOTH_RETURN_HIDDEN_STATES: no projection through the head follows.
+            # A forward ignoring UNSLOTH_RETURN_HIDDEN_STATES: no head projection follows.
             return types.SimpleNamespace(logits = hidden.to(torch.bfloat16) @ self.head.weight.t())
         return types.SimpleNamespace(logits = hidden)
 
@@ -170,7 +156,7 @@ def test_default_scorer_keeps_sharing_the_head_parameter(monkeypatch, train_head
 @pytest.mark.parametrize("train_head", [False, True])
 @pytest.mark.parametrize("autocast_off", ["dtype_none", "disabled", "backward_off"])
 def test_compiled_scorer_without_autocast_shares_one_fp32_head(monkeypatch, autocast_off, train_head, request):
-    # Without autocast the compiled scorer's backward keeps its own fp32 head per call unless the head is pre-cast.
+    # Without autocast, each compiled backward keeps its own fp32 head unless the head is pre-cast.
     if autocast_off == "backward_off":
         import torch._functorch.config as _functorch_config
         if not hasattr(_functorch_config, "backward_pass_autocast"):
@@ -193,7 +179,7 @@ def test_compiled_scorer_without_autocast_shares_one_fp32_head(monkeypatch, auto
     model = _Model()
     model.head.requires_grad_(train_head)
     trainer = types.SimpleNamespace(
-        # ROWS mini-batches of one row each, so a per-call head copy shows up ROWS times.
+        # One row per mini-batch, so a per-call head copy shows up ROWS times.
         args = types.SimpleNamespace(unsloth_grpo_mini_batch = ROWS, unsloth_logit_chunk_multiplier = 1),
         processing_class = types.SimpleNamespace(pad_token_id = 0),
         model = model,

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU ORPO: log-probs from the last hidden state in row chunks, equal to TRL's full-logits forward."""
 
 import dataclasses
 import os
@@ -47,14 +32,13 @@ def _trainer(tmp_path, dtype, bf16, lora = False, trainer_cls = None):
     model, tokenizer = loader.FastCPUModel.from_pretrained(tiny_snapshot(), dtype = dtype, full_finetuning = not lora,
                                                            load_in_4bit = False)
     assert getattr(model, "_unsloth_cpu_chunked_ce", False)
-    if lora:  # frozen lm_head: the _ChunkedLogProbs path behind PEFT's wrappers
+    if lora:
         model = loader.FastCPUModel.get_peft_model(model, r = 8, target_modules = ["q_proj", "v_proj"])
     config_cls, default_cls = _orpo()
     trainer_cls = trainer_cls or default_cls
     words = "the a cat dog sat ran on under mat tree big small red blue".split()
     g = torch.Generator().manual_seed(0)
     text = lambda n: " ".join(words[int(i)] for i in torch.randint(0, len(words), (n,), generator = g))  # noqa: E731
-    # Uneven lengths: padding inside both the chosen and the rejected halves.
     rows = [{"prompt": text(3 + i), "chosen": text(4 + 2 * i), "rejected": text(9 - i)} for i in range(4)]
     values = dict(output_dir = str(tmp_path), per_device_train_batch_size = 4, max_length = 48, max_prompt_length = 16,
                   report_to = "none", bf16 = bf16, beta = 0.1, remove_unused_columns = False, use_cpu = True)
@@ -74,7 +58,7 @@ def _step(trainer, model, forward, backward = True):
     model.zero_grad(set_to_none = True)
     calls = []
     head = _base_head(model)
-    # Counted on the class: a hook or an instance forward on the head itself sends it back to TRL's forward.
+    # Counted on the class: a hook or instance forward on the head sends it back to TRL's forward.
     linear_forward = torch.nn.Linear.forward
 
     def counting(self, x):
@@ -104,7 +88,7 @@ def test_chunked_orpo_matches_trl_full_logits(tmp_path, monkeypatch, dtype, bf16
     if bf16 and not cpu_bf16_supported():
         pytest.skip("no native bfloat16")
     trainer, model = _trainer(tmp_path, dtype, bf16, lora = lora)
-    if chunk_rows is not None:  # several row chunks with a ragged last one
+    if chunk_rows is not None:
         monkeypatch.setenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", str(chunk_rows * _base_head(model).weight.shape[0]))
     assert _base_head(model).weight.requires_grad is not lora
     chunked = trainer.concatenated_forward
@@ -119,10 +103,8 @@ def test_chunked_orpo_matches_trl_full_logits(tmp_path, monkeypatch, dtype, bf16
         assert rows > 2 * chunk_rows and rows % chunk_rows, rows
     loss_c, metrics_c, grads_c, head_calls_c = _step(trainer, model, chunked)
     loss_s, metrics_s, grads_s, head_calls_s = _step(trainer, model, stock)
-    # The chunked path never runs lm_head (no [2B, L, V] logits); TRL's runs it once.
     assert (head_calls_c, head_calls_s) == (0, 1)
     assert loss_c == pytest.approx(loss_s, rel = tol, abs = tol)
-    # Evaluation (no grad): the frozen-scorer path.
     eval_c, _, _, eval_calls_c = _step(trainer, model, chunked, backward = False)
     eval_s, _, _, _ = _step(trainer, model, stock, backward = False)
     assert eval_calls_c == 0 and eval_c == pytest.approx(eval_s, rel = tol, abs = tol)
@@ -132,9 +114,51 @@ def test_chunked_orpo_matches_trl_full_logits(tmp_path, monkeypatch, dtype, bf16
             continue  # chosen > rejected flips on bf16 rounding of near-equal random-model log-probs
         assert metrics_c[key] == pytest.approx(metrics_s[key], rel = tol, abs = tol), key
     assert grads_c.keys() == grads_s.keys() and len(grads_s) > 0
-    for name, grad in grads_s.items():
+    if dtype != torch.float32:
+        for name, grad in grads_s.items():
+            scale = float(grad.abs().max()) or 1.0
+            assert float((grads_c[name] - grad).abs().max()) / scale < 0.1, name
+        return
+    # TRL's own float32 grads are off float64, so compare each path to a float64 oracle.
+    grads_64, bound = _fp64_oracle_grads(trainer, model, stock)
+    for name, grad in grads_64.items():
         scale = float(grad.abs().max()) or 1.0
-        assert float((grads_c[name] - grad).abs().max()) / scale < (1e-4 if dtype == torch.float32 else 0.1), name
+        err_c = float((grads_c[name].double() - grad).abs().max()) / scale
+        err_s = float((grads_s[name].double() - grad).abs().max()) / scale
+        assert err_c < bound, (name, err_c, err_s, bound)
+
+
+def _fp64_oracle_grads(trainer, model, stock):
+    """Float32 error bound for the head backward: Higham & Mary, SIAM J. Sci. Comput. 41(5), 2019, Thm 3.1."""
+    import math
+    head = _base_head(model)
+    seen = {}
+
+    def keep(module, args, output):
+        args[0].retain_grad()
+        output.retain_grad()
+        seen["x"], seen["y"] = args[0], output
+
+    trainer.concatenated_forward = stock
+    model.double()
+    model.zero_grad(set_to_none = True)
+    handle = head.register_forward_hook(keep)
+    try:
+        loss, _ = trainer.get_batch_loss_metrics(model, trainer._unsloth_test_batch, train_eval = "train")
+        loss.backward()
+    finally:
+        handle.remove()
+        model.float()
+    grads = {n: p.grad.detach().double().clone() for n, p in model.named_parameters() if p.grad is not None}
+    weight = head.weight.detach().double()
+    vocab = weight.shape[0]
+    d_logits = seen["y"].grad.reshape(-1, vocab)
+    d_hidden = seen["x"].grad.reshape(-1, weight.shape[1])
+    rows = d_logits.abs().sum(-1) > 0
+    d_logits, d_hidden = d_logits[rows], d_hidden[rows]
+    kappa = float((d_logits.abs() @ weight.abs()).max() / d_hidden.abs().max())
+    lam = math.sqrt(2 * math.log(2 * vocab * d_hidden.numel() / 1e-3))
+    return grads, lam * math.sqrt(vocab) * 2.0 ** -24 * kappa
 
 
 def test_opt_out_and_subclasses_keep_trl_forward(tmp_path, monkeypatch):
@@ -153,7 +177,6 @@ def test_opt_out_and_subclasses_keep_trl_forward(tmp_path, monkeypatch):
     trainer.__dict__.pop("concatenated_forward", None)
     assert _install_chunked_preference_forward(trainer) is False
 
-    # Overriding what the chunked forward replaces (the scoring) or feeds (the [B, L, V] logits consumer).
     class CustomLogps(trainer_cls):
         @staticmethod
         def get_batch_logps(logits, labels, average_log_prob = False, **kwargs):
@@ -181,7 +204,7 @@ def _tiny_llama():
 
 
 def test_plain_head_weight_disabled_adapters_and_hooks():
-    """Must equal the head call: PEFT disable_adapter() runs base head; hooks act on the call."""
+    """PEFT disable_adapter() runs the base head, and hooks act on the head call."""
     from peft import LoraConfig, get_peft_model
     from unsloth_zoo.cpu.ops import _plain_head_weight
     model = get_peft_model(_tiny_llama(), LoraConfig(r = 2, target_modules = ["q_proj"], modules_to_save = ["lm_head"]))
@@ -218,7 +241,6 @@ def test_hooked_head_keeps_trl_scoring(tmp_path):
 
 
 def test_one_token_rows_match_trl(tmp_path):
-    """One-token rows leave no next-token target: TRL returns NaN (0 / 0), the chunked forward must not raise."""
     trainer, model = _trainer(tmp_path, torch.float32, False)
     chunked = trainer.concatenated_forward
     stock = type(trainer).concatenated_forward.__get__(trainer)
@@ -231,7 +253,7 @@ def test_one_token_rows_match_trl(tmp_path):
 
 
 def test_head_off_cpu_keeps_trl_forward():
-    """The chunked scorer allocates CPU buffers: a CPU-patched model moved to another device keeps TRL's forward."""
+    """The chunked scorer allocates CPU buffers, so a model moved off CPU keeps TRL's forward."""
     import types
     from unsloth_zoo.cpu.trainer import _orpo_chunked_forward
     model = _tiny_llama().to("meta")
@@ -241,7 +263,6 @@ def test_head_off_cpu_keeps_trl_forward():
 
 
 def test_trainable_head_metrics_only_requested(monkeypatch):
-    """Trainable head: only requested detached metrics (ORPO's mean_logits); values match fp64."""
     from unsloth_zoo.cpu.ops import cpu_chunked_log_probs
     torch.manual_seed(0)
     hidden = torch.randn(13, 8, requires_grad = True)
@@ -259,7 +280,7 @@ def test_trainable_head_metrics_only_requested(monkeypatch):
                                                                outputs = ("mean_logits",))
     monkeypatch.undo()
     assert entropy is None and sq is None and top1 is None
-    # 3 row chunks: one logsumexp each in the differentiable pass, none for the metrics pass.
+    # 3 row chunks: one logsumexp each when differentiable, none for the metrics pass.
     assert calls == ["logsumexp"] * 3, calls
     torch.testing.assert_close(log_probs.double(), oracle_lp, rtol = 1e-5, atol = 1e-5)
     torch.testing.assert_close(mean.double(), oracle_mean, rtol = 1e-5, atol = 1e-5)
@@ -328,7 +349,7 @@ def _ddp_step(tmp_path, chunked, model_dir):
     script.write_text(_DDP_SCRIPT)
     result = tmp_path / f"result_{chunked}.pt"
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    # Not ACCELERATE_*: TrainingArguments exports ACCELERATE_MIXED_PRECISION, so earlier tests would set bf16 here.
+    # Drop ACCELERATE_*: earlier tests export ACCELERATE_MIXED_PRECISION, which would set bf16 here.
     env = {k: v for k, v in os.environ.items() if not k.startswith("ACCELERATE_")}
     env.update(UNSLOTH_CPU_CHUNKED_PREFERENCE = chunked, CUDA_VISIBLE_DEVICES = "", OMP_NUM_THREADS = "2",
                PYTHONPATH = os.pathsep.join([root, os.environ.get("PYTHONPATH", "")]))
@@ -343,13 +364,10 @@ def _ddp_step(tmp_path, chunked, model_dir):
 
 
 def test_ddp_trainable_head_grads_synced(tmp_path):
-    """CPU gloo DDP (2 ranks), untied trainable lm_head, find_unused_parameters=True (Trainer
-    default w/o grad checkpointing): head runs in DDP's forward; grad all-reduced, equals TRL's."""
     if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
         pytest.skip("no gloo")
     model_dir = tiny_snapshot()
-    # The ranks load this snapshot, not the repo id: conftest points HF_HOME at an empty per-test dir that the
-    # torchrun children inherit, and an HF_HUB_OFFLINE=1 set earlier in this worker would leave them nothing to load.
+    # Ranks load a local snapshot: they inherit an empty HF_HOME and maybe HF_HUB_OFFLINE=1.
     chunked, stock = _ddp_step(tmp_path, "1", model_dir), _ddp_step(tmp_path, "0", model_dir)
     assert (chunked["chunked"], stock["chunked"]) == (True, False)
     for out in (chunked, stock):

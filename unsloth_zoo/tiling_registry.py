@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Which modules are token-local and how tiled outputs recombine; patches set module._unsloth_forward."""
 
 import contextlib
 import functools
@@ -77,9 +62,7 @@ _CONTRACTS = ("rows", "rows_flat", "sum", "refuse")
 
 @dataclass(frozen = True)
 class TileSpec:
-    """`selector`: class name, tuple of class names or `predicate(module) -> bool`. Only the first positional forward
-    argument is tiled; a call with more arguments runs untiled.
-    `output_contract`: per output, one of rows / rows_flat / sum / refuse; a bare tensor output uses entry 0."""
+    """Only the first positional forward argument is tiled; a call with more arguments runs untiled."""
     selector: object
     output_contract: tuple = ("rows",)
     family: str = ""
@@ -105,7 +88,7 @@ _SEQ_MIX_TOKENS = (
     "attention", "attn", "conv", "mamba", "recurren", "rnn", "lstm", "gru", "pool", "shuffle", "merger",
     "mixer", "resampler", "perceiver", "downsample", "upsample", "patchembed", "deltanet", "ssm", "scan", "rotary",
 )
-# Batch and instance norms mix rows through their statistics in training, so a row tile changes their output.
+# Batch and instance norms mix rows through their training statistics.
 _SEQ_MIX_TYPES = (
     torch.nn.modules.conv._ConvNd, torch.nn.RNNBase, torch.nn.MultiheadAttention,
     torch.nn.modules.batchnorm._BatchNorm, torch.nn.modules.instancenorm._InstanceNorm,
@@ -136,7 +119,7 @@ def _is_dense_mlp(module):
 
 
 def _has_seq_aux_gate(module):
-    # DeepSeek remote-code MoEGate: with seq_aux the aux loss is computed per sequence, which a row tile cannot see.
+    # DeepSeek remote-code MoEGate: seq_aux computes the aux loss per sequence, which a row tile cannot see.
     gate = getattr(module, "gate", None)
     if gate is None or not isinstance(gate, torch.nn.Module):
         return False
@@ -152,7 +135,6 @@ _BUILTINS = [
         refuse = "capacity-limited MoE (which tokens are dropped depends on how many share a call)",
     ),
     TileSpec(_has_seq_aux_gate, family = "seq-aux-moe", refuse = "sequence-level aux-loss gate (seq_aux)"),
-    # Channel-first input ([B, C, H, W], flattened and transposed inside the forward): the last dim is not features.
     TileSpec(("SegformerMLP",), family = "channel-first", refuse = "channel-first input (features are not the last dim)"),
     TileSpec(
         (
@@ -163,7 +145,7 @@ _BUILTINS = [
         family = "vlm-projector",
         refuse = "sequence-mixing projector (pooling, pixel shuffle or patch merge)",
     ),
-    # Token-local top-k MoE blocks. 4.x returns (hidden, router_logits [rows, E]); 5.x returns hidden only.
+    # transformers 4.x returns (hidden, router_logits [rows, E]); 5.x returns hidden only.
     TileSpec(
         (
             "Qwen2MoeSparseMoeBlock", "Qwen3MoeSparseMoeBlock", "Qwen3_5MoeSparseMoeBlock", "MixtralSparseMoeBlock",
@@ -203,8 +185,7 @@ def lookup(module):
 
 @dataclass(frozen = True)
 class TilePlan:
-    """mode: auto (budget from free memory; one tile when tiling would not pay), arctic (tile rows = hidden), rows
-    (fixed), target (fixed GB budget; target_gb 0 means the free-memory budget, always tiled)."""
+    """arctic: tile rows = hidden; target with target_gb 0 uses the free-memory budget and always tiles."""
     mode: str = DEFAULT_MODE
     rows: int = 0
     target_gb: float = 0.0
@@ -227,7 +208,6 @@ _OFF = ("", "0", "false", "off", "no", "none")
 
 
 def is_off(value):
-    """True for every spelling of "tiling off": None, False, 0, "", "0", "false", "off", "no", "none"."""
     if value is None or value is False:
         return True
     if value is True or isinstance(value, TilePlan):
@@ -238,9 +218,7 @@ def is_off(value):
 
 
 def parse_mode(value, padded_length = 128):
-    """Modes True/1/arctic/auto/target[:GB]/rows:N, optional :patterns, off -> None; target without
-    size uses half of free memory as budget, always; auto keeps one tile if tiling would not
-    lower peak"""
+    """Accepts True/1/auto/arctic/target[:GB]/rows:N, each with optional :patterns; off spellings return None."""
     if isinstance(value, TilePlan):
         return value
     if is_off(value):
@@ -342,7 +320,7 @@ def _infer_intermediate(module, hidden):
 
 
 def _input_widths(module):
-    # Every in_features under the module: PEFT expert LoRA wrappers register before the projection that reads x.
+    # All in_features: PEFT expert LoRA wrappers register before the projection that reads x.
     widths = set()
     for m in module.modules():
         v = getattr(m, "in_features", None)
@@ -398,7 +376,7 @@ def needs_rng_state(module):
 
 
 _DETERMINISTIC_FAMILIES = frozenset({"dense-mlp", "topk-moe", "gpt-oss", "llama4-moe", "nemotron-h", "vlm-projector"})
-# torch.nn classes that never draw random numbers (dropout is checked live; RReLU samples its slope in training).
+# torch.nn classes that never draw random numbers; dropout is checked live, RReLU samples in training.
 _DETERMINISTIC_TORCH_NN = frozenset({
     "Module", "Linear", "Identity", "Bilinear", "LazyLinear", "Embedding", "EmbeddingBag",
     "ModuleList", "ModuleDict", "Sequential", "ParameterList", "ParameterDict", "Flatten", "Unflatten",
@@ -407,8 +385,7 @@ _DETERMINISTIC_TORCH_NN = frozenset({
     "SELU", "CELU", "GLU", "LeakyReLU", "PReLU", "Softplus", "Softsign", "Softshrink", "Hardshrink", "Tanhshrink",
     "Threshold", "LogSigmoid", "Softmax", "Softmin", "LogSoftmax",
 })
-# Library code whose classes may skip the RNG replay: transformers' own models (not remote code, which loads as
-# transformers_modules), PEFT, bitsandbytes layers and Unsloth. Anything else (remote or user code) replays.
+# Classes that may skip the RNG replay; remote code loads as transformers_modules and replays.
 _TRUSTED_LIBRARIES = ("transformers.", "peft.", "bitsandbytes.", "unsloth.", "unsloth_zoo.")
 # PEFT's lora_dropout source names dropout but only draws through the live-checked submodule.
 _DROPOUT_ONLY_MODULES = ("peft.", "unsloth.kernels.fast_lora", "bitsandbytes.")
@@ -473,15 +450,14 @@ def _subtree_may_draw_random(module):
 
 
 def needs_rng_replay(module, spec):
-    """Off only when provably unnecessary; forced, opted-in and unknown classes always replay, in training and eval."""
+    """Off only when provably unnecessary; forced, opted-in and unknown classes always replay."""
     if needs_rng_state(module):
         return True
     if spec is None or spec.family not in _DETERMINISTIC_FAMILIES:
         return True
     cached = module.__dict__.get("_unsloth_tiled_random")
     if _is_compiling():
-        # Tracing cannot inspect source: use the install-time verdict while it still matches this
-        # module tree and inner forward, else replay; no id(module) guard, it recompiles every layer
+        # Tracing cannot inspect source; an id(module) guard here would recompile every layer.
         if cached is None or cached[0] != _MODULE_TREE_VERSION[0] or \
                 cached[3] is not module.__dict__.get("_unsloth_forward"):
             return True
@@ -571,7 +547,7 @@ def _engine_contract(contract):
 
 
 def _float_attrs(module):
-    """(path, name, key) of each float attribute under module, or float value of a dict attribute (LoRA scaling)."""
+    """(path, name, key) per float attribute; key is set for floats in a dict attribute (LoRA scaling)."""
     out = []
     for path, sub in module.named_modules():
         for name, value in vars(sub).items():
@@ -584,10 +560,7 @@ pass
 
 
 def _realize_float_attrs(module, state):
-    """With dynamic=True Dynamo makes float module attributes SymFloats; first read inside a checkpointed tile, it
-    asserts (lift_tracked_freevar_to_input). Reading each once here puts it in the root graph. Names are collected at
-    install so the trace does not walk (and guard on) every attribute; a stale path (PEFT wrapped a submodule after
-    install) falls through base_layer, else is skipped."""
+    """Dynamo asserts if a SymFloat attribute is first read inside a checkpointed tile; read each in the root graph."""
     for path, name, key in getattr(state, "float_attrs", ()):
         sub = module
         for part in (path.split(".") if path else []) + [name]:
@@ -599,18 +572,13 @@ def _realize_float_attrs(module, state):
 pass
 
 
-# torch >= 2.8 makes a float attribute a SymFloat only when the compile can make it dynamic (dynamic=True, or
-# dynamic=None once it changed). Before 2.8 any float that changed between calls becomes one, whatever `dynamic` is.
+# Before torch 2.8, any float that changed between calls becomes a SymFloat, whatever `dynamic` is.
 _TORCH_FLOAT_DYNAMIC_FOLLOWS_CONFIG = tuple(int(v) for v in re.findall(r"\d+", torch.__version__)[:2]) >= (2, 8)
 
 
 @torch._dynamo.assume_constant_result
 def _floats_may_be_symbolic():
-    """Only grad-enabled tiles are checkpointed, and only a compile that can make floats dynamic creates SymFloats.
-    Elsewhere reading every collected float would only add guards (dynamic=False recompiles on an unused one).
-    Dynamo calls this at trace time and keeps the result as a constant: tracing the config reads instead adds
-    dozens of guards per compiled block, and torch < 2.8 cannot trace them at all. Grad mode is guarded anyway, and
-    a config change only matters once a float changes, which recompiles and asks again."""
+    """Constant at trace time: tracing these config reads adds guards, and torch < 2.8 cannot trace them."""
     if not torch.is_grad_enabled():
         return False
     config = torch._dynamo.config
@@ -633,8 +601,7 @@ pass
 
 
 def _tile_record_sinks(module):
-    """[(holder, key, len)] where this call's recorded outputs land: transformers 5.x's collector, 4.x capture wrappers,
-    Unsloth's gpt-oss router recorder, and their layer-major recompute counterparts."""
+    """(holder, key, len) of each list where this call's recorded outputs land, for transformers 4.x and 5.x."""
     from unsloth_zoo.block_swap_layer_major import _capture_collector, _capture_wrapper_vars
     sinks = []
     collected = _capture_collector()
@@ -668,8 +635,7 @@ def _tile_record_sinks(module):
 
 
 def _join_tile_records(sinks, rows):
-    """Recording appends per router call, so a tiled block left one [tile_rows, E] entry per tile: join them back into
-    one [rows, E] per layer, in row order."""
+    """Recording appends one [tile_rows, E] entry per tile; join them into one [rows, E] per layer, in row order."""
     for holder, key, start in sinks:
         records = holder.get(key, ())
         new = list(records[start:])
@@ -737,8 +703,7 @@ def _tiled_forward(self, *args, **kwargs):
         if mode == "op":
             params = _op_params(self, state)
             device = x.device.type
-            # The op's output is allocated like x: an autocast dtype other than x's would change the MLP's
-            # output dtype (and double its bytes), so that case keeps the per-tile route.
+            # The op's output is allocated like x, so an autocast dtype other than x's would change the output dtype.
             if params is not None and (
                 not torch.is_autocast_enabled(device) or torch.get_autocast_dtype(device) == x.dtype
             ):
@@ -752,18 +717,12 @@ def _tiled_forward(self, *args, **kwargs):
 _run_tiled_outside_graph = torch.compiler.disable(_run_tiled, recursive = True)
 
 
-# Opaque tiled op: inside Unsloth's compiled block the whole tile loop is one graph node, so the block keeps one graph
-# (no break, no resumed half) and Inductor cannot overlap tiles. Forward runs the tiles under no_grad and saves only
-# x; backward recomputes one tile at a time and differentiates it (the arctic recipe). Dense MLPs with a single rows
-# output, no RNG replay, plain (non-DTensor) trainable parameters and output width == input width only. It reads the
-# MLP's weights from the live module when it runs, so the region must not update them in place around the call
-# (Unsloth's decoder blocks never do).
+# The op reads weights from the live module at run time: never update them in place around the call.
 _OP_MODULES = weakref.WeakSet()
 _OP_BY_PTR = {}
 _OP_VERSION = [0, -1]  # (modules attached, version _OP_BY_PTR was built at)
 _OP_READY = [None]
-# Forward returns a CPU token naming its module; backward resolves the module from it, since saved-tensor hooks
-# (Unsloth's offload, save_on_cpu) may hand back the saved parameters in new storage.
+# Backward finds the module by token: saved-tensor hooks may return the parameters in new storage.
 _OP_TOKENS = {}
 _OP_NEXT_TOKEN = [0]
 
@@ -788,8 +747,7 @@ def _op_params(module, state):
     refs = state.op_tensors
     current = list(itertools.chain(module.parameters(), module.buffers()))
     if refs is None or len(current) != len(refs) or any(t is not r() for t, r in zip(current, refs)):
-        # A stateless call (torch.func.functional_call) or a reassigned weight put other tensors in place: the op
-        # reads the live module's tensors at run time, after the swap is undone, so keep the per-tile route.
+        # The op reads the live module's tensors at run time, after a functional_call swap is undone.
         return None
     if needs_rng_replay(module, state.spec):
         return None
@@ -805,18 +763,15 @@ def _op_eligible(module, spec, hidden):
     if not hidden or _DTensor is not None and any(isinstance(p, _DTensor) for p in module.parameters()):
         return False
     if any(True for _ in module.buffers()):
-        # The op's inputs are x and the trainable parameters: a buffer it reads from the live module has no tensor
-        # dependency in the graph, so an in-place update (QAT observers, scales) could be ordered either side of it.
+        # The graph has no dependency on buffers, so an in-place buffer update could be reordered around the op.
         return False
-    # The op's output is shaped like its input; the last projection (last direct child with out_features: down_proj,
-    # fc2, w2) must map back to the input width. Read statically: running the forward here would show in hooks.
+    # The op's output is shaped like its input, so the last projection must map back to the input width.
     widths = [m.out_features for m in module.children() if isinstance(getattr(m, "out_features", None), int)]
     return bool(widths) and widths[-1] == hidden
 
 
 def _op_module(params):
-    """The tiled module whose trainable parameters are `params` (matched by storage: Inductor may pass aliases).
-    Modules sharing all trainable parameters (tied MLPs) are interchangeable only when they are the same class."""
+    """Matches trainable parameters by storage, since Inductor may pass aliases."""
     key = (params[0].device, params[0].data_ptr())
     ref = _OP_BY_PTR.get(key)
     module = ref() if ref is not None else None
@@ -831,7 +786,7 @@ def _op_module(params):
                 groups.setdefault(k, []).append(m)
                 _OP_BY_PTR.setdefault(k, weakref.ref(m))
         for k, members in groups.items():
-            # Distinct MLPs sharing trainable parameters are never interchangeable (install keeps them off the op).
+            # Distinct MLPs sharing trainable parameters are never interchangeable.
             if len(members) > 1:
                 _OP_BY_PTR.pop(k, None)
         ref = _OP_BY_PTR.get(key)
@@ -846,9 +801,7 @@ def _op_module(params):
 
 
 def _op_uses_every_parameter(module, hidden):
-    """One-row probe at install: the op returns a gradient tensor for every trainable parameter, so a parameter the
-    forward never reaches would get zeros (still moving Adam's moments and weight decay) instead of None. Such a
-    module keeps the per-tile route. A probe that cannot run declines the op too."""
+    """The op would give an unused parameter zeros, not None, which still moves Adam's moments and weight decay."""
     params = [p for p in module.parameters() if p.requires_grad]
     if not params:
         return True
@@ -856,7 +809,7 @@ def _op_uses_every_parameter(module, hidden):
         ref = params[0]
         x = torch.zeros(1, hidden, device = ref.device, dtype = ref.dtype if ref.is_floating_point() else None)
         with torch.enable_grad():
-            # Fed as the op feeds its tiles (1, rows, hidden): Unsloth's fused LoRA MLP takes 3-D input only.
+            # Fed as (1, rows, hidden): Unsloth's fused LoRA MLP takes 3-D input only.
             y = _tile_fn(module, True, ("rows",), x)
             if not torch.is_tensor(y) or not y.requires_grad:
                 return False
@@ -882,8 +835,7 @@ _ENV_OP_TILE = "UNSLOTH_TILED_OP_TILE"
 
 
 def _op_tile_body(module):
-    """The tile body the op runs: eager by default, or one compiled frame per class (UNSLOTH_TILED_OP_TILE=compiled).
-    Eager is the default because compiled tiles were no faster on GPU and sometimes used slightly more memory."""
+    """Eager by default: compiled tiles were no faster on GPU and sometimes used slightly more memory."""
     fn = functools.partial(_tile_fn, module, True, ("rows",))
     if os.environ.get(_ENV_OP_TILE, "eager").strip().lower() != "compiled":
         return fn
@@ -891,9 +843,7 @@ def _op_tile_body(module):
 
 
 def _op_autocast(x, amp):
-    # Compiled graphs run with autocast off (casts are baked in); the tile body runs eager, so restore the caller's.
-    # No cast cache: a weight cast cached by the no_grad forward would be reused by the backward's recompute and
-    # cut the graph to the weight (zero gradient), the reason torch's checkpoint recomputes uncached too.
+    # No cast cache: a weight cast cached under no_grad would cut the backward recompute's graph to the weight.
     if amp is None:
         return contextlib.nullcontext()
     return torch.autocast(x.device.type, dtype = amp, cache_enabled = False)
@@ -923,8 +873,7 @@ def _op_forward_with_token(x, params, n_tiles, amp = None):
 
 
 def _op_proxies(module):
-    """Detached leaves standing in for the trainable parameters during the recompute: hooks registered on the
-    parameters (parameter.register_hook) then run once, on the gradient the op returns, not once per tile."""
+    """Detached leaves, so hooks on the parameters run once on the op's gradient, not once per tile."""
     names = [n for n, p in module.named_parameters() if p.requires_grad]
     proxies = {n: p.detach().requires_grad_(True) for n, p in module.named_parameters() if p.requires_grad}
     try:
@@ -964,7 +913,7 @@ def _op_backward_locked(module, x, grad, n_tiles, amp):
     with torch.enable_grad(), _op_autocast(x, amp), _sequence_tiling._autograd_reenabled(), \
             _sequence_tiling._tile_gc_scope(), swapped:
         for start, length in _op_bounds(x.shape[0], n_tiles):
-            # A fresh leaf per tile: a kernel writing dX into its input (fused LoRA MLP) writes into this copy.
+            # A fresh copy per tile: the fused LoRA MLP kernel may write dX into its input.
             xt = x.narrow(0, start, length).detach().clone().requires_grad_(True)
             out = body(xt)
             g = grad.narrow(0, start, length)
@@ -974,14 +923,12 @@ def _op_backward_locked(module, x, grad, n_tiles, amp):
             for k, g in enumerate(grads[1:]):
                 if g is not None:
                     if dparams[k] is None:
-                        # Laid out like the parameter (the fake kernel's promise): a mm backward can return a
-                        # transposed gradient, which Inductor's stride assert rejects.
+                        # Laid out like the parameter: Inductor's stride assert rejects the transposed gradient mm can return.
                         dparams[k] = torch.empty_like(own[k]).copy_(g)
                     else:
                         dparams[k].add_(g)
     if any(g is None for g in dparams):
-        # The op must return a tensor per parameter, and a zero gradient still moves Adam's moments and weight
-        # decay: route this module through the per-tile frames from the next trace on (they keep None).
+        # A zero gradient still moves Adam's moments and weight decay; the per-tile route keeps None.
         state = module.__dict__.get("_unsloth_tiling")
         if state is not None and state.op_ok:
             state.op_ok = False
@@ -1061,7 +1008,7 @@ _AUTO_DECLINED = set()
 
 
 def estimate_tiling_gain(rows, hidden, intermediate, nbytes, n_tiles, param_bytes = 0, n_layers = 1):
-    """(saving, peak) in bytes for one step, per decoder layer. Calibrated on G4: Qwen3-0.6B 1 x 16k, Qwen3-4B 4 x 8k."""
+    """(saving, peak) in bytes for one step; the saving is for one decoder layer."""
     mlp = 4 * rows * intermediate * nbytes
     other = 4 * rows * hidden * nbytes
     saving = max(0, mlp - max(other, mlp // max(1, n_tiles)))
@@ -1090,7 +1037,7 @@ _TILED_FORWARDS = {}
 
 
 def _tiled_forward_for(cls):
-    """_tiled_forward with its own code object per class: one shared function hits Dynamo's recompile limit."""
+    """One code object per class: a single shared function hits Dynamo's recompile limit."""
     fn = _TILED_FORWARDS.get(cls)
     if fn is None:
         code = _tiled_forward.__code__.replace(co_name = f"_tiled_forward_{len(_TILED_FORWARDS)}")
@@ -1115,8 +1062,7 @@ def tiled_modules(model):
     return [(n, m) for n, m in model.named_modules() if is_tiled(m)]
 
 
-# Attributes other patches use to call "the forward before mine"; they must never point back at the tiled forward
-# once it has adopted their forward as its inner one, or the two call each other forever.
+# Attributes where other patches save the previous forward; pointing them at our tiled forward recurses forever.
 _CHAIN_ATTRS = ("_orig_moe_forward", "_old_forward")
 
 
@@ -1164,8 +1110,7 @@ def _attach(module, spec, plan, budget_cache):
         for other in list(_OP_MODULES):
             mine = [p for p in other.parameters() if p.requires_grad]
             if mine and other is not module and (mine[0].device, mine[0].data_ptr()) == key:
-                # Distinct MLPs sharing trainable parameters: the op finds its module by those parameters and
-                # could run the other one's forward (other weights, or other settings on shared tensors).
+                # If MLPs share trainable parameters, the op, which finds its module by them, could run the wrong forward.
                 state.op_ok = False
                 other.__dict__["_unsloth_tiling"].op_ok = False
         if state.op_ok:
@@ -1256,8 +1201,7 @@ def _compare_tiled(module, spec, inner, x, hidden, n_tiles, dtype):
 
 
 def _self_check(module, spec, n_tiles = 3):
-    """Tiled == untiled on a small row block, in eval and training; returns (spec or None, reason)."""
-    # Per instance and forward: instances can differ in config, and a later wrapper or kernel changes the forward.
+    # Per instance and forward: configs can differ, and a later wrapper or kernel changes the forward.
     probed = _probed_forward(module)
     cached = _SELF_CHECK.get(module)
     if cached is not None and cached[0] is probed:
@@ -1381,7 +1325,7 @@ _TP_MESH_NAMES = ("tp", "tensor", "model")
 
 
 def _tensor_parallel(module):
-    """True for a tensor-parallel DTensor parameter; FSDP2 meshes (dp / dp_shard / dp_replicate, Shard(0)) are not TP."""
+    """FSDP2 meshes (dp / dp_shard / dp_replicate, Shard(0)) are not tensor parallel."""
     if _DTensor is None:
         return False
     for p in module.parameters():
@@ -1407,7 +1351,7 @@ def _foreign_hook(hooks):
 
 
 def _tp_region(module):
-    """Unsloth TP MLP region (copy/reduce hooks wrap the tile loop); a foreign submodule hook would run per tile."""
+    """The TP region's copy/reduce hooks wrap the tile loop; a foreign submodule hook would run per tile."""
     d = module.__dict__
     if d.get("_unsloth_tp_kind") != "mlp" or d.get("_unsloth_tp_group") is None:
         return False
@@ -1480,7 +1424,7 @@ def _select(model, plan, extra, force):
 
 
 def install(model, mode = DEFAULT_MODE, modules = None, *, force = None, verbose = True):
-    """Tile every eligible module of `model`; idempotent. `force` patterns skip the refusal and the self-check."""
+    """Tile every eligible module; idempotent. `force` patterns skip the refusal and the self-check."""
     plan = parse_mode(mode)
     if plan is None:
         uninstall(model)
@@ -1508,7 +1452,7 @@ def install(model, mode = DEFAULT_MODE, modules = None, *, force = None, verbose
             if st is not None:
                 st.model_stats = stats
     for _, module in model.named_modules():
-        # "_unsloth_tiling" too: a wrapper installed after tiling (accelerate) hides the tiled forward from is_tiled.
+        # A wrapper installed after tiling (accelerate) hides the tiled forward from is_tiled.
         if id(module) not in keep and (is_tiled(module) or "_unsloth_tiling" in module.__dict__):
             if _expert_parallel(module) and not is_tiled(module):
                 # EP wrapped the tiled forward; detaching would drop it from the chain.
@@ -1537,7 +1481,6 @@ def install_module(module, mode = DEFAULT_MODE, spec = None):
 
 
 def uninstall(model):
-    """Restore every tiled module's forward; returns how many were restored."""
     n = 0
     for _, module in list(model.named_modules()):
         if is_tiled(module) or "_unsloth_tiling" in module.__dict__:
@@ -1550,8 +1493,7 @@ def uninstall(model):
 
 
 def revalidate(model, verbose = True):
-    """Re-run `install` with the plan the model was tiled with (modules added since, e.g. by PEFT, are covered).
-    Returns the report, or None when the model was never tiled."""
+    """Re-run `install` with the stored plan to cover modules added since, e.g. by PEFT."""
     if model is None or not hasattr(model, "named_modules"):
         return None
     for _, module in model.named_modules():

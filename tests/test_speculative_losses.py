@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import importlib
 import importlib.util
@@ -223,8 +210,9 @@ def test_frozen_fp32_ce_forward_ad_and_trace():
         jvp = torch.autograd.forward_ad.unpack_dual(loss).tangent
     (g,) = torch.autograd.grad(F.cross_entropy(hidden @ weight.T, labels, reduction = "sum"), hidden)
     assert torch.allclose(jvp, (g * tangent).sum(), rtol = 1e-4, atol = 1e-6)
-    traced = torch.jit.trace(lambda x, w, y: losses.chunked_lm_loss(x, w, y)[0], (hidden, weight, labels))
-    assert torch.allclose(traced(hidden, weight, labels), losses.chunked_lm_loss(hidden, weight, labels)[0])
+    if hasattr(torch.jit, "trace"):  # removed in torch 2.16
+        traced = torch.jit.trace(lambda x, w, y: losses.chunked_lm_loss(x, w, y)[0], (hidden, weight, labels))
+        assert torch.allclose(traced(hidden, weight, labels), losses.chunked_lm_loss(hidden, weight, labels)[0])
 
 
 @pytest.mark.parametrize("loss_type", ["ce", "kl_div", "tv", "lk_hybrid"])

@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests the GRPO multimodal key tuple and chunker shared by both logprob paths; guards unslothai/unsloth 6960, where a
-hard coded four-key list dropped spatial_shapes, num_tiles and image_position_ids, and pixel_values for models
-without image_grid_thw."""
 
 import ast
 import inspect
@@ -69,7 +52,6 @@ def test_lfm2vl_tiles_are_sliced_by_num_tiles():
     }
     chunks = grpo_vision_chunks(vision, total_samples = 4, batch_size = 2)
     assert len(chunks) == 2
-    # TRL's own arithmetic: cum_tiles = [0, 3, 4, 6, 10].
     assert chunks[0]["pixel_values"].shape[0] == 4
     assert chunks[1]["pixel_values"].shape[0] == 6
     assert torch.equal(chunks[0]["spatial_shapes"], vision["spatial_shapes"][0:4])
@@ -161,8 +143,7 @@ def test_gradient_pass_forwards_the_whole_chunk():
 
 
 def test_released_unsloth_can_still_see_num_images_in_this_function():
-    """Released unsloth 2026.9.4 gates multi-image GRPO on num_images in grpo_accumulated_loss's
-    signature or source (else RuntimeError); keep it there so released users skip a zoo upgrade."""
+    """Released unsloth 2026.9.4 needs num_images in grpo_accumulated_loss's signature or source."""
     from unsloth_zoo.rl_replacements import grpo_accumulated_loss
 
     source = inspect.getsource(grpo_accumulated_loss)
@@ -174,7 +155,7 @@ def test_released_unsloth_can_still_see_num_images_in_this_function():
         "grpo_accumulated_loss no longer mentions num_images"
     )
 
-    # The probe above can be satisfied by a comment that mentions num_images, so the binding is checked by parsing the AST rather than grepping the source text.
+    # A comment can satisfy the probe above, so the binding is checked through the AST.
     tree = ast.parse(textwrap.dedent(source))
     bound = {
         target.id
@@ -211,7 +192,7 @@ _RELEASED_KEYS = (
 
 
 def _install_companion(monkeypatch, tmp_path, body, name = "companion_rl"):
-    """inspect.getsource needs a real file, so the patcher cannot be built with exec or lambda."""
+    """inspect.getsource needs a real file."""
     path = tmp_path / f"{name}.py"
     path.write_text(textwrap.dedent(body))
     module = types.ModuleType(name)
@@ -278,7 +259,6 @@ def test_an_unsloth_that_shares_the_helper_lifts_the_restriction(monkeypatch, tm
 
 
 def test_an_unsloth_that_only_names_the_chunker_also_lifts_it(monkeypatch, tmp_path):
-    """Models the companion change, unslothai/unsloth 11031: keys collected in a module level helper, with only grpo_vision_chunks named inside the replacement."""
     _install_companion(
         monkeypatch,
         tmp_path,
@@ -294,17 +274,13 @@ def test_an_unsloth_that_only_names_the_chunker_also_lifts_it(monkeypatch, tmp_p
 
 
 def test_no_companion_in_sys_modules_forwards_everything():
-    """unsloth_zoo used on its own, or before unsloth has imported that module."""
     assert _rl.grpo_companion_vision_keys() == _rl.GRPO_VISION_KEYS
 
 
 def test_an_absent_companion_is_not_memoized(monkeypatch, tmp_path):
-    """An early call that runs before unsloth registers its replacements must not memoize the absence, which would pin
-    the full key tuple for the process, so the restriction could never apply to the run that needs it."""
     assert _rl.grpo_companion_vision_keys() == _rl.GRPO_VISION_KEYS
     assert _rl._GRPO_COMPANION_VISION_KEYS is None
 
-    # The same process, after unsloth has imported: the restriction still applies.
     _install_companion(
         monkeypatch,
         tmp_path,
@@ -324,7 +300,6 @@ def test_an_absent_companion_is_not_memoized(monkeypatch, tmp_path):
         ''',
     )
     assert _rl.grpo_companion_vision_keys() == _RELEASED_KEYS
-    # A module present but not yet carrying the patcher is the same early call.
     monkeypatch.setattr(_rl, "_GRPO_COMPANION_VISION_KEYS", None)
     empty = types.ModuleType("unsloth.models.rl_replacements")
     monkeypatch.setitem(sys.modules, "unsloth.models.rl_replacements", empty)
@@ -335,7 +310,7 @@ def test_an_absent_companion_is_not_memoized(monkeypatch, tmp_path):
 def test_a_no_grad_pass_this_reader_cannot_parse_does_not_turn_vision_off(
     monkeypatch, tmp_path
 ):
-    """Fail open: a readable but unrecognised no-grad pass must not be read as naming no keys, which would drop pixel_values and train on the text alone."""
+    """Fail open: an unrecognised no-grad pass must not be read as naming no keys."""
     _install_companion(
         monkeypatch,
         tmp_path,
@@ -352,7 +327,7 @@ def test_a_no_grad_pass_this_reader_cannot_parse_does_not_turn_vision_off(
 def test_a_companion_whose_source_cannot_be_read_falls_back_to_the_released_keys(
     monkeypatch, tmp_path
 ):
-    """Unreadable source falls back to released keys; the full tuple would forward extra keys."""
+    """The full tuple would forward extra keys."""
     module = _install_companion(
         monkeypatch,
         tmp_path,
@@ -375,7 +350,6 @@ def test_a_companion_whose_source_cannot_be_read_falls_back_to_the_released_keys
         assert dropped not in shared, dropped
     assert "pixel_values" in shared
 
-    # Not memoized: a failure to read the source is not a fact about the process, so a later call that can read it is not stuck with the conservative answer.
     assert _rl._GRPO_COMPANION_VISION_KEYS is None
     monkeypatch.undo()
     monkeypatch.setitem(sys.modules, "unsloth.models.rl_replacements", module)
@@ -384,15 +358,13 @@ def test_a_companion_whose_source_cannot_be_read_falls_back_to_the_released_keys
 
 
 def test_the_companion_probe_reads_the_really_installed_unsloth():
-    """Not a mock: the really installed unsloth is classified; if it does not share the helper, its keys must be a strict subset that still carries pixel_values."""
     pytest.importorskip("unsloth.models.rl_replacements")
     import unsloth.models.rl_replacements as installed
 
     keys = _rl.grpo_companion_vision_keys()
     patcher = getattr(installed, "grpo_trainer__get_per_token_logps_and_entropies", None)
     assert patcher is not None, "unsloth no longer exposes the no-grad replacement to probe"
-    # Uses the gate's own marker list, not a copy: a copy with a different marker expected a strict subset where
-    # unslothai/unsloth 11031 (chunker-only) returns all eleven keys; the mock tests pin shapes with literal text.
+    # Use the gate's own marker list, since a copy could drift.
     installed_source = inspect.getsource(patcher)
     shares = any(marker in installed_source for marker in _rl.GRPO_SHARED_HELPER_MARKERS)
     if shares:
@@ -407,7 +379,6 @@ def test_the_gradient_pass_goes_through_the_gate():
     assert "grpo_shared_vision_inputs" in source
 
 
-# Real tensors: the chunker slices them, and the branch under test reads the tensor it is handed rather than a marker string.
 _PIXELS = torch.zeros(1, 4)
 _MASK = torch.ones(1, 4)
 _GRID = torch.tensor([[1, 1, 1]])
@@ -424,7 +395,7 @@ class _ReachedTheVisionBranch(Exception):
 
 
 def _which_branch(monkeypatch, vision_kwargs):
-    """None pixel_values left-packs input_ids and enables sequence packing (the text branch)."""
+    """None pixel_values selects the text branch."""
     def _no_packing(*_a, **_k):
         raise _TookTheTextBranch
 
@@ -469,7 +440,6 @@ def _which_branch(monkeypatch, vision_kwargs):
 
 
 def test_the_branch_harness_tells_the_two_apart(monkeypatch):
-    """Control for _which_branch: a harness that always answered vision would make the branch assertions pass for nothing."""
     assert _which_branch(monkeypatch, {}) == "text"
     assert (
         _which_branch(monkeypatch, {"pixel_values": _PIXELS, "image_grid_thw": _GRID})
@@ -480,8 +450,7 @@ def test_the_branch_harness_tells_the_two_apart(monkeypatch):
 def test_a_companion_without_the_chunker_gets_no_pixels_for_a_gridless_vlm(
     monkeypatch, tmp_path
 ):
-    """Key names cannot express shape: without the chunker, a companion appends None pixels unless
-    image_grid_thw exists; gridless VLMs get none on the gradient side."""
+    """Without the chunker, a companion appends None pixels unless image_grid_thw exists."""
     _install_companion(
         monkeypatch,
         tmp_path,
@@ -510,25 +479,20 @@ def test_a_companion_without_the_chunker_gets_no_pixels_for_a_gridless_vlm(
         "num_images": [1],
     }
     shared = _rl.grpo_shared_vision_inputs(gridless)
-    # pixel_values must survive as the branch sentinel, since the companion picks its branch on the real tensor;
-    # blanking it makes the passes disagree on arrangement (left-packed input_ids, completion_mask, packed forward).
+    # The companion picks its branch on the real pixel_values tensor, so it must survive.
     assert shared["pixel_values"] is _PIXELS, shared
     assert shared["pixel_attention_mask"] is _MASK, shared
-    # What is actually FORWARDED carries no pixels, which is where the companion drops them.
     chunk = _rl.grpo_vision_chunks(shared, 1, 1)[0]
     assert "pixel_values" not in chunk, chunk
     assert "pixel_attention_mask" not in chunk, chunk
-    # Everything the companion does forward must still be forwarded, or the two passes disagree in the other direction.
     assert shared["image_sizes"] is _SIZES
     assert shared["token_type_ids"] is _TTI
     assert shared["num_images"] == [1]
     assert torch.equal(chunk["image_sizes"], _SIZES)
     assert torch.equal(chunk["token_type_ids"], _TTI)
 
-    # The branch is observed, not read off the mapping: the gradient pass must still take the vision branch, leaving input_ids as the companion has them.
     assert _which_branch(monkeypatch, gridless) == "vision"
 
-    # With a grid the companion slices the pixels, so they are forwarded on both sides.
     withgrid = dict(gridless, image_grid_thw = _GRID)
     shared = _rl.grpo_shared_vision_inputs(withgrid)
     assert shared["pixel_values"] is _PIXELS
@@ -540,7 +504,6 @@ def test_a_companion_without_the_chunker_gets_no_pixels_for_a_gridless_vlm(
 
 
 def test_a_companion_that_shares_the_chunker_keeps_the_pixels(monkeypatch, tmp_path):
-    """Only a companion with its own slicing loop narrows; a shared chunker keeps the pixels."""
     _install_companion(
         monkeypatch,
         tmp_path,
@@ -561,46 +524,47 @@ def test_a_companion_that_shares_the_chunker_keeps_the_pixels(monkeypatch, tmp_p
 
 
 def test_a_padded_image_tensor_stays_on_the_sample_axis():
-    """SmolVLM and Idefics pad per sample; tensor rank, not counts, tells the layouts apart."""
-    padded = torch.arange(2 * 2 * 3 * 4 * 4).reshape(2, 2, 3, 4, 4)
-    sizes = torch.arange(2 * 2 * 2).reshape(2, 2, 2)
+    """Tensor rank, not counts, tells padded and flat layouts apart."""
+    padded = torch.arange(3 * 2 * 3 * 4 * 4).reshape(3, 2, 3, 4, 4)
+    sizes = torch.arange(3 * 2 * 2).reshape(3, 2, 2)
     chunks = grpo_vision_chunks(
         {
             "pixel_values": padded,
             "image_sizes": sizes,
-            "num_images": [2, 0],
+            "num_images": [2, 1, 0],
         },
-        2,
+        3,
         1,
     )
-    assert len(chunks) == 2
+    assert len(chunks) == 3
     assert torch.equal(chunks[0]["pixel_values"], padded[0:1])
     assert torch.equal(chunks[1]["pixel_values"], padded[1:2])
     assert torch.equal(chunks[0]["image_sizes"], sizes[0:1])
     assert torch.equal(chunks[1]["image_sizes"], sizes[1:2])
+    assert chunks[2] == {}
 
 
 def test_a_flattened_image_tensor_is_still_sliced_by_image():
-    """Control: a flat one-row-per-image tensor [N, C, H, W] with the same counts must still be sliced by image, not by sample."""
-    flat = torch.arange(2 * 3 * 4 * 4).reshape(2, 3, 4, 4)
-    sizes = torch.arange(2 * 2).reshape(2, 2)
+    flat = torch.arange(3 * 3 * 4 * 4).reshape(3, 3, 4, 4)
+    sizes = torch.arange(3 * 2).reshape(3, 2)
     chunks = grpo_vision_chunks(
         {
             "pixel_values": flat,
             "image_sizes": sizes,
-            "num_images": [2, 0],
+            "num_images": [2, 1, 0],
         },
-        2,
+        3,
         1,
     )
     assert torch.equal(chunks[0]["pixel_values"], flat[0:2])
-    assert chunks[1]["pixel_values"].shape[0] == 0
+    assert torch.equal(chunks[1]["pixel_values"], flat[2:3])
     assert torch.equal(chunks[0]["image_sizes"], sizes[0:2])
+    assert torch.equal(chunks[1]["image_sizes"], sizes[2:3])
+    assert chunks[2] == {}
 
 
 def test_a_patch_padded_image_tensor_outranks_the_flat_form_and_is_still_sliced_by_image():
     """LLaVA-NeXT: rank-5 is still one row per image, so when counts differ, length decides."""
-    # Row i is filled with i, so a row landing on the wrong sample is visible rather than inferred.
     flat = torch.stack([torch.full((5, 3, 2, 2), float(image)) for image in range(3)])
     sizes = torch.stack([torch.full((2,), float(image)) for image in range(3)])
     chunks = grpo_vision_chunks(
@@ -624,7 +588,7 @@ def test_a_patch_padded_image_tensor_outranks_the_flat_form_and_is_still_sliced_
 
 
 def test_qwen_videos_are_sliced_by_video_rows_per_sample():
-    # rows per video: 8, 16, 8; sample 0 has one video, sample 1 two, sample 2 none
+    # rows per video: 8, 16, 8; videos per sample: 1, 2, 0
     grid = torch.tensor([[2, 2, 2], [2, 4, 2], [2, 2, 2]])
     pixel_values_videos = torch.arange(32).unsqueeze(-1).float()
     second_per_grid_ts = torch.tensor([1.0, 2.0, 0.5])
@@ -641,7 +605,6 @@ def test_qwen_videos_are_sliced_by_video_rows_per_sample():
     assert torch.equal(chunks[1]["pixel_values_videos"], pixel_values_videos[8:32])
     assert torch.equal(chunks[1]["video_grid_thw"], grid[1:3])
     assert torch.equal(chunks[1]["second_per_grid_ts"], second_per_grid_ts[1:3])
-    # a sample without a video forwards no video kwargs at all
     assert "pixel_values_videos" not in chunks[2]
     assert "video_grid_thw" not in chunks[2]
 
@@ -669,7 +632,7 @@ def test_video_keys_are_forwarded_by_both_passes():
 
 
 def test_video_rows_take_the_vision_path_in_the_gradient_pass():
-    # Left packing and sequence packing move tokens, which breaks Qwen M-RoPE video positions.
+    # Left and sequence packing move tokens, breaking Qwen M-RoPE video positions.
     source = inspect.getsource(grpo_accumulated_loss)
     sentinel = source.index("pixel_values = vision_inputs.get('pixel_values_videos', None)")
     assert sentinel < source.index("if pixel_values is None:\n            left_pad_tokens_per_prompt")

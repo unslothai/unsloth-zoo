@@ -1,24 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""One-token flex decoding: a BlockMask CUDA-graph decode can refill in place, and the attention call.
-
-mask_mod reads only 0-d device offsets and a fixed [B, kv_length] padding tensor (slot j = position kv_offset + j), published
-as `_unsloth_graph_closure`; `_unsloth_mask_identity` names mask_function and keys the graph. Sliding window: q - W < k <= q.
-Sinks enter the softmax denominator only (float32). A row with no visible key returns zeros."""
+"""Flex decode: sinks enter only the softmax denominator; a row with no visible key returns zeros."""
 
 __all__ = [
     "FLEX_DECODE_KEY",
@@ -78,7 +61,7 @@ def _causal(batch_idx, head_idx, q_idx, kv_idx):
 
 
 def causal_window_mask_function(window = None):
-    """Causal mask_function, with a sliding window of `window` tokens including the query (q - W < k <= q)."""
+    """Causal mask_function; the sliding `window` includes the query (q - W < k <= q)."""
     if not window:
         return _causal
     window = int(window)
@@ -89,7 +72,10 @@ def causal_window_mask_function(window = None):
 
 
 def _offset(x):
-    return int(x) if not isinstance(x, torch.Tensor) else x.to(torch.int64).reshape(()).clone()
+    """int, private 0-d copy, or [kv_length] per-slot offsets (slot j = position j + x[j], negative: unwritten)."""
+    if not isinstance(x, torch.Tensor):
+        return int(x)
+    return x.to(torch.int64).reshape(() if x.numel() == 1 else (-1,)).clone()
 
 
 def decode_padding(attention_mask, kv_length, kv_offset):
@@ -105,12 +91,13 @@ def decode_padding(attention_mask, kv_length, kv_offset):
     position = torch.arange(kv_length, device = full.device) + (
         kv_offset.to(full.device) if isinstance(kv_offset, torch.Tensor) else kv_offset
     )
+    if isinstance(kv_offset, torch.Tensor) and kv_offset.dim():
+        return full[:, position.clamp(0, width - 1)] & (position >= 0) & (position < width)
     return full[:, position.clamp(max = width - 1)] & (position < width)
 
 
 def _block_starts(n, block, device):
-    """[min, block, 2 * block, ...]: bucketize(d, right = True) counts the starts <= d, so it is clamp(d // block + 1, 1, n).
-    Cached: a fresh build per mask costs a host-to-device scalar copy every decode step. Never written."""
+    """bucketize(d, right = True) on these gives clamp(d // block + 1, 1, n); cached to avoid per-step copies."""
     return _cached_block_starts(int(n), int(block), torch.device(device))
 
 
@@ -122,6 +109,8 @@ def _cached_block_starts(n, block, device):
 
 
 def _make_mask_mod(mask_function, q_o, kv_o, pad = None):
+    if kv_o.dim():
+        return _make_slot_mask_mod(mask_function, q_o, kv_o, pad)
     if pad is not None:
         def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
             return mask_function(batch_idx, head_idx, q_idx + q_o, kv_idx + kv_o) & pad[batch_idx, kv_idx]
@@ -131,8 +120,22 @@ def _make_mask_mod(mask_function, q_o, kv_o, pad = None):
     return mask_mod
 
 
+def _make_slot_mask_mod(mask_function, q_o, kv_o, pad = None):
+    """Position is clamped because mask_function may index with it."""
+    if pad is not None:
+        def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
+            position = kv_idx + kv_o[kv_idx]
+            allowed = mask_function(batch_idx, head_idx, q_idx + q_o, position.clamp(min = 0))
+            return (position >= 0) & allowed & pad[batch_idx, kv_idx]
+    else:
+        def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
+            position = kv_idx + kv_o[kv_idx]
+            return (position >= 0) & mask_function(batch_idx, head_idx, q_idx + q_o, position.clamp(min = 0))
+    return mask_mod
+
+
 def build_decode_block_mask(device, batch_size, kv_length, q_off, kv_off, padding, mask_function, identity = None):
-    """The one-token BlockMask on `device`; with an identity, publishes the graph contract. Used by gpt-oss too."""
+    """The one-token BlockMask; an identity publishes the graph contract. gpt-oss uses this too."""
     from torch.nn.attention.flex_attention import BlockMask, _DEFAULT_SPARSE_BLOCK_SIZE as BLOCK
     q_o, kv_o = (
         x.to(device) if isinstance(x, torch.Tensor) else torch.full((), x, dtype = torch.int64, device = device)
@@ -144,7 +147,11 @@ def build_decode_block_mask(device, batch_size, kv_length, q_off, kv_off, paddin
     n = (kv_length + BLOCK - 1) // BLOCK
     rows = batch_size or 1
     if isinstance(q_off, torch.Tensor) or isinstance(kv_off, torch.Tensor):
-        d = q_o if isinstance(kv_off, int) and kv_off == 0 else q_o - kv_o
+        if kv_o.dim():
+            # A ring fills slots 0..q, then all of them: slot 0's offset is 0 before it wraps and > 0 after.
+            d = torch.maximum(q_o, q_o - kv_o[0])
+        else:
+            d = q_o if isinstance(kv_off, int) and kv_off == 0 else q_o - kv_o
         kv_num_blocks = torch.bucketize(d.expand(rows, 1, 1), _block_starts(n, BLOCK, device),
                                         out_int32 = True, right = True)
     else:
@@ -182,8 +189,7 @@ def decode_block_mask(
     device = None,
     graph_contract = True,
 ):
-    """One-token decode BlockMask over `kv_length` slots. A mask_function the identity cannot name gets a plain
-    BlockMask (no `_unsloth_mask_identity`)."""
+    """A mask_function the identity cannot name gets a plain BlockMask without `_unsloth_mask_identity`."""
     if mask_function is None:
         mask_function = causal_window_mask_function(window)
     elif window:
@@ -250,7 +256,7 @@ def _supported(head_dim, n_q, n_kv, dtype, device_type, index):
     if n_kv <= 0 or n_q % n_kv != 0:
         return False
     groups = n_q // n_kv
-    # Non power-of-two GQA groups silently fall back to the main flex kernel (torch/_inductor/kernel/flex/flex_decoding.py).
+    # Non power-of-two GQA groups silently fall back to the main flex kernel (torch flex_decoding.py).
     if groups & (groups - 1):
         return False
     capability = _device_capability(index)
@@ -262,7 +268,7 @@ def _supported(head_dim, n_q, n_kv, dtype, device_type, index):
 
 
 def flex_decode_supported(head_dim, n_q, n_kv, dtype, device):
-    """Whether flex_decoding serves this layer shape on this device. UNSLOTH_FLEX_DECODE=0 turns it off."""
+    """UNSLOTH_FLEX_DECODE=0 turns flex_decoding off."""
     if os.environ.get("UNSLOTH_FLEX_DECODE", "1") == "0":
         return False
     device = torch.device(device)
@@ -271,15 +277,13 @@ def flex_decode_supported(head_dim, n_q, n_kv, dtype, device):
 
 
 def _kv_tile(head_dim, capability):
-    """BLOCK_N fitting shared memory: <sm80 head_dim 256 needs 32 (default 64 has no config); sm80+ head_dim 512 is
-    1.6-1.9x faster at 32 (A100, L4)."""
+    """BLOCK_N for shared memory: below sm80, head_dim 256 needs 32; on sm80+, 512 is faster at 32."""
     if capability < (8, 0):
         return 32 if head_dim > 128 else None
     return 32 if head_dim > 256 else None
 
 
 def flex_decode_kernel_options(head_dim, device = None):
-    """flex_decoding defaults with a smaller KV tile where shared memory needs it."""
     options = dict(decode_kernel_options())
     if options.get("FORCE_USE_FLEX_ATTENTION", False):
         return options
@@ -316,8 +320,7 @@ class FlexDecodeUnavailable(RuntimeError):
     """flex_decoding could not be compiled for this layer shape."""
 
 
-# Dynamo suppress_errors would turn a failed compile into silent slow eager flex: the first call per shape raises
-# instead, and failed shapes are reported unavailable so callers keep the dense path.
+# Dynamo suppress_errors would silently run slow eager flex, so a failed compile must raise.
 _FAILED_SHAPES = set()
 
 
@@ -371,13 +374,12 @@ def flex_decode_attention(query, key, value, block_mask, scale = None, *, sinks 
     elif shape in _FAILED_SHAPES:
         raise FlexDecodeUnavailable("Unsloth: flex_decoding failed to compile for this layer shape.")
     else:
-        # Every call keeps the guard: scale, strides or the mask closure can still trigger a new specialisation,
-        # and a suppressed failure would silently run eager flex instead of falling back.
+        # Guard every call: a new specialisation that fails suppressed would silently run eager flex.
         try:
             with _strict_compile():
                 out, lse = call()
         except Exception as error:
-            # A failure inside a CUDA graph capture is the caller's (compile before capturing); not a shape verdict.
+            # A failure inside a CUDA graph capture is the caller's, not a shape verdict: re-raise.
             if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
                 raise
             _FAILED_SHAPES.add(shape)
@@ -395,7 +397,7 @@ def flex_decode_attention(query, key, value, block_mask, scale = None, *, sinks 
 
 
 def _eager_attention(query, key, value, mask, scale, sinks = None, softcap = None, dropout = 0.0):
-    """float32 reference / fallback; mask broadcastable to [B, Hq, Lq, S]: bool (True = visible) or additive float."""
+    """float32 reference; mask broadcasts to [B, Hq, Lq, S]: bool (True = visible) or additive float."""
     groups = query.shape[1] // key.shape[1]
     compute = torch.promote_types(query.dtype, torch.float32)
     k = key.to(compute).repeat_interleave(groups, dim = 1)
@@ -437,7 +439,7 @@ def unsloth_flex_decode_mask(
     cache_position = None,
     **kwargs,
 ):
-    """transformers mask interface (4.57 and 5.x): decode BlockMask for one-token GPU steps, else the SDPA mask."""
+    """transformers mask interface (4.57 and 5.x): decode BlockMask for one-token GPU steps, else SDPA mask."""
     passed = dict(
         batch_size = batch_size, q_length = q_length, kv_length = kv_length, q_offset = q_offset,
         kv_offset = kv_offset, mask_function = mask_function, attention_mask = attention_mask, device = device,
@@ -473,7 +475,7 @@ def unsloth_flex_decode_attention(
     s_aux = None,
     **kwargs,
 ):
-    """transformers attention interface: flex_decoding where served, else SDPA (float32 reference for sinks / softcap)."""
+    """transformers attention interface; sinks and softcap use a float32 reference when flex is not used."""
     is_block_mask = _BlockMask is not None and isinstance(attention_mask, _BlockMask)
     if scaling is None:
         scaling = 1.0 / math.sqrt(query.shape[-1])
@@ -491,12 +493,12 @@ def unsloth_flex_decode_attention(
     if is_block_mask:
         kv_len = attention_mask.seq_lengths[1]
         if key.shape[-2] > kv_len:
-            # As the flex path: slots past the mask's KV length are not part of this step.
+            # Slots past the mask's KV length are not part of this step.
             key, value = key[:, :, :kv_len], value[:, :, :kv_len]
         attention_mask = dense_decode_mask(attention_mask, key.shape[-2], query.device)
     if softcap or s_aux is not None:
         if attention_mask is not None and attention_mask.dtype != torch.bool:
-            # Additive mask: keep finite penalties, the dtype-min fill means masked (-inf, so an empty row is zeros).
+            # Additive mask: keep finite penalties; dtype-min means masked (-inf, so an empty row is zeros).
             hidden = attention_mask <= torch.finfo(attention_mask.dtype).min / 2
             attention_mask = attention_mask.float().masked_fill(hidden, float("-inf"))
         L, S = query.shape[-2], key.shape[-2]
@@ -512,8 +514,7 @@ def unsloth_flex_decode_attention(
 
 
 def install_block_mask_transfer():
-    """BlockMask.to rebuilds our decode masks on the target device (plain .to leaves mask_mod's captures behind);
-    .contiguous() is a no-op (transformers >= 5.21 generate calls it per mask)."""
+    """BlockMask.to rebuilds our decode masks on the target device; .contiguous() is a no-op for transformers >= 5.21."""
     if _BlockMask is None:
         return False
     if not hasattr(_BlockMask, "contiguous"):
@@ -537,7 +538,7 @@ _REGISTERED = False
 
 
 def register_flex_decode():
-    """Registers FLEX_DECODE_KEY (not gated by _supports_flex_attn); False if transformers has no interfaces."""
+    """Registration is not gated by _supports_flex_attn; returns False if it cannot register."""
     global _REGISTERED
     if _REGISTERED:
         return True

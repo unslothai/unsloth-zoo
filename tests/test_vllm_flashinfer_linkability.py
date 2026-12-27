@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Must link: -lcuda needs stub libcuda.so, not .so.1; VLLM_USE_FLASHINFER_SAMPLER=0 does not avoid it."""
 
@@ -37,7 +24,6 @@ def _stub(tmp_path, name = "libcuda.so"):
 
 @contextlib.contextmanager
 def _linux_with_no_ambient_cuda():
-    """Pins sys.platform to linux; clears nvcc-inferred CUDA root and linker default dirs."""
     with mock.patch.object(vllm_utils.sys, "platform", "linux"), \
          mock.patch.object(vllm_utils, "_cuda_roots_from_nvcc", lambda: ()), \
          mock.patch.object(vllm_utils, "_linker_default_dirs", lambda: ()):
@@ -45,7 +31,6 @@ def _linux_with_no_ambient_cuda():
 
 
 def test_a_runtime_libcuda_without_the_stub_is_not_linkable(tmp_path):
-    """libcuda.so.1 without the libcuda.so stub must count as not linkable; the link fails."""
     (tmp_path / "libcuda.so.1").write_bytes(b"")
     with _linux_with_no_ambient_cuda(), \
          mock.patch.object(vllm_utils, "_FLASHINFER_LINK_DIRS", (str(tmp_path),)), \
@@ -65,7 +50,6 @@ def test_the_stub_beside_the_runtime_is_linkable(tmp_path):
 
 
 def test_a_stub_supplied_through_library_path_counts(tmp_path):
-    """A libcuda.so stub supplied via LIBRARY_PATH must count, since the linker consults it beyond its defaults; Unsloth's own Kaggle GRPO payload does exactly this."""
     supplied = tmp_path / "shim"
     supplied.mkdir()
     _stub(supplied)
@@ -93,7 +77,7 @@ def test_cuda_home_stubs_count(tmp_path):
 
 
 def test_an_empty_library_path_entry_is_not_a_directory(tmp_path):
-    """An empty LIBRARY_PATH entry must not count: os.path.join gives a relative libcuda.so that tests this process cwd, but FlashInfer links from its JIT build dir."""
+    """FlashInfer links from its JIT build dir, so an empty LIBRARY_PATH entry (cwd) must not count."""
     empty = tmp_path / "nothing"
     empty.mkdir()
     cwd = tmp_path / "cwd"
@@ -111,12 +95,8 @@ def test_an_empty_library_path_entry_is_not_a_directory(tmp_path):
             os.chdir(here)
 
 
-# ------------------------------------------- false negatives are the bad kind
-# False negatives disable FlashInfer where it works, so they are the bad kind.
-
 
 def test_a_stub_in_a_default_linker_directory_counts(tmp_path):
-    """libcuda.so in ld SEARCH_DIRs counts with no -L; NVIDIA installs it in /usr/lib/x86_64-linux-gnu."""
     default = tmp_path / "usr-lib"
     default.mkdir()
     _stub(default)
@@ -133,7 +113,6 @@ def test_a_stub_in_a_default_linker_directory_counts(tmp_path):
 
 
 def test_the_cuda_root_inferred_from_nvcc_counts(tmp_path):
-    """Unsets CUDA_HOME and CUDA_PATH; /opt/cuda or a conda prefix toolkit must still be found via nvcc."""
     root = tmp_path / "opt-cuda"
     stubs = root / "lib64" / "stubs"
     stubs.mkdir(parents = True)
@@ -151,7 +130,6 @@ def test_the_cuda_root_inferred_from_nvcc_counts(tmp_path):
 
 
 def test_nvcc_root_is_derived_the_way_flashinfer_derives_it(tmp_path):
-    """dirname(dirname(nvcc)), both as found on PATH and symlink-resolved."""
     real = tmp_path / "opt" / "cuda"
     (real / "bin").mkdir(parents = True)
     nvcc = real / "bin" / "nvcc"
@@ -172,7 +150,6 @@ def test_no_nvcc_means_no_inferred_root():
 
 
 def test_linker_defaults_never_come_back_empty():
-    """A linker-defaults parse failure must widen to the fallback list; an empty tuple would silently reintroduce the false negative."""
     vllm_utils._linker_default_dirs.cache_clear()
     try:
         with mock.patch.object(vllm_utils, "re") as fake_re:
@@ -183,7 +160,6 @@ def test_linker_defaults_never_come_back_empty():
 
 
 def test_multiarch_dirs_cover_the_debian_ubuntu_driver_location():
-    """/usr/lib/x86_64-linux-gnu holds the NVIDIA driver's unversioned libcuda.so and is in ld's built-in SEARCH_DIRs, so -lcuda resolves there with no -L."""
     with mock.patch.object(vllm_utils.sys, "platform", "linux"), \
          mock.patch.object(platform, "machine", lambda: "x86_64"), \
          mock.patch.object(sysconfig, "get_config_var",
@@ -194,7 +170,6 @@ def test_multiarch_dirs_cover_the_debian_ubuntu_driver_location():
 
 
 def test_multiarch_dirs_cover_aarch64_without_a_configured_triplet():
-    """manylinux and conda interpreters lack MULTIARCH, so the triplet is derived from the machine, keeping Jetson and GH200 covered."""
     with mock.patch.object(vllm_utils.sys, "platform", "linux"), \
          mock.patch.object(platform, "machine", lambda: "aarch64"), \
          mock.patch.object(sysconfig, "get_config_var", lambda name: None):
@@ -203,14 +178,12 @@ def test_multiarch_dirs_cover_aarch64_without_a_configured_triplet():
 
 
 def test_multiarch_dirs_are_empty_off_linux():
-    """Windows and macOS never reach the `-lcuda` branch; do not invent paths."""
     for fake in ("win32", "darwin"):
         with mock.patch.object(vllm_utils.sys, "platform", fake):
             assert vllm_utils._multiarch_linker_dirs() == ()
 
 
 def test_the_fallback_includes_the_multiarch_dir_when_ld_cannot_be_consulted():
-    """See llvm/llvm-project#101661; the no ld --verbose fallback must include the multiarch dir."""
     vllm_utils._linker_default_dirs.cache_clear()
     try:
         with mock.patch.object(subprocess, "run",
@@ -223,14 +196,13 @@ def test_the_fallback_includes_the_multiarch_dir_when_ld_cannot_be_consulted():
         pytest.skip("multiarch layout is Linux-only")
     triplet = sysconfig.get_config_var("MULTIARCH") or (platform.machine() + "-linux-gnu")
     assert "/usr/lib/" + triplet in dirs
-    # Pre-existing fallback entries must survive: RHEL/Fedora and the .run installer use /usr/lib64, which has no multiarch triplet.
+    # RHEL/Fedora and the .run installer use /usr/lib64, which has no multiarch triplet.
     for kept in ("/usr/lib", "/lib", "/usr/lib64", "/lib64",
                  "/usr/local/lib", "/usr/local/lib64"):
         assert kept in dirs
 
 
 def test_a_runtime_only_multiarch_dir_is_still_not_linkable(tmp_path):
-    """Adding /usr/lib/<triplet> to the fallback must not make a runtime-only image look linkable: libcuda.so.1 without libcuda.so stays False."""
     multiarch = tmp_path / "usr-lib-x86_64-linux-gnu"
     multiarch.mkdir()
     (multiarch / "libcuda.so.1").write_bytes(b"")
@@ -244,11 +216,9 @@ def test_a_runtime_only_multiarch_dir_is_still_not_linkable(tmp_path):
         assert vllm_utils._can_link_libcuda() is False
 
 
-# ------------------------------------------------------------ platform scope
-
 
 def test_windows_looks_for_cuda_lib_not_a_posix_stub(tmp_path):
-    """Windows links cuda.lib via LIB; a libcuda.so probe there wrongly disables FlashInfer."""
+    """Windows links cuda.lib via LIB, not libcuda.so."""
     libdir = tmp_path / "lib" / "x64"
     libdir.mkdir(parents = True)
     (libdir / "cuda.lib").write_bytes(b"")
@@ -268,7 +238,6 @@ def test_windows_without_cuda_lib_is_not_linkable(tmp_path):
 
 
 def test_windows_with_nothing_to_go_on_does_not_claim_failure():
-    """On Windows with no CUDA_PATH and no LIB there is no evidence either way, so the check returns True rather than disabling FlashInfer on a missing env var."""
     with mock.patch.object(vllm_utils.sys, "platform", "win32"), \
          mock.patch.dict(os.environ, {"CUDA_PATH": "", "CUDA_HOME": "",
                                       "LIB": ""}, clear = False):
@@ -276,13 +245,11 @@ def test_windows_with_nothing_to_go_on_does_not_claim_failure():
 
 
 def test_macos_never_claims_the_link_will_fail():
-    """CUDA is not in play on Darwin, so a negative would be an invention."""
     with mock.patch.object(vllm_utils.sys, "platform", "darwin"):
         assert vllm_utils._can_link_libcuda() is True
 
 
 def test_wsl_is_linux_and_is_checked(tmp_path):
-    """WSL reports sys.platform as linux and uses the POSIX toolchain, so it must take the Linux branch, not the Windows one."""
     (tmp_path / "libcuda.so.1").write_bytes(b"")
     with _linux_with_no_ambient_cuda(), \
          mock.patch.object(vllm_utils.sys, "platform", "linux"), \

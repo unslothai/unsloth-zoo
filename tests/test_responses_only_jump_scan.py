@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Plain-list rows take the list.index jump path; labels must equal the stepping path a list subclass takes."""
 
@@ -113,3 +100,28 @@ def test_tensor_batch_still_returns_int64_tensor():
     assert out.dtype == torch.int64
     assert out.tolist() == fn({"input_ids": [_Row(r) for r in rows]})["labels"]
     assert out.tolist() == [[-100] * 7 + [10, 11, EOS], [-100, -100, 10, -100, -100, -100, -100, -100, 11, 11]]
+
+
+def test_mapping_leaves_the_source_columns_lazy():
+    from datasets import Dataset
+
+    fn = train_on_responses_only(None, "<|start|>user", "<|start|>assistant", tokenizer = _Tokenizer(True), return_function = True)
+    tokens = [START, ASSISTANT, 10, 11, 12, EOS]
+    rows = [tokens + [EOS] * 1024, tokens, tokens]
+    masks = [[1] * 6 + [0] * 1024, [1, 1, 0, 1, 0, 1], [0, 0, 0, 1, 1, 1]]
+    dataset = Dataset.from_dict({"input_ids": rows, "attention_mask": masks})
+
+    def apply(batch):
+        unread = set(batch.keys_to_format)
+        out = fn(batch)
+        assert batch.keys_to_format == unread
+        return out
+
+    result = dataset.map(apply, batched = True)
+    assert result["input_ids"][:] == rows
+    assert result["attention_mask"][:] == masks
+    assert result["labels"][:] == [
+        [-100, -100, 10, 11, 12, EOS] + [-100] * 1024,
+        [-100, -100, -100, 11, -100, EOS],
+        [-100, -100, -100, 11, 12, EOS],
+    ]
