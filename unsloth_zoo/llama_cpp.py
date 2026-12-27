@@ -4285,6 +4285,7 @@ def _download_convert_hf_to_gguf(name = "unsloth_convert_hf_to_gguf", staged_tag
     # Outside the cache on purpose: a checkout replaced after the first conversion still needs the Qwen3.5 aliases.
     _llama_cpp_dir = _get_llama_cpp_dir(local_script_info)
     _patch_tensor_mapping_for_qwen35(_llama_cpp_dir)
+    _patch_old_qwen38_flash_converter(_llama_cpp_dir)
     # Purge before building the cache key, so the key describes the tree the converter will run against.
     trusted_local = _converter_is_trusted_local(
         local_script_info[0] if local_script_info is not None else None
@@ -4674,6 +4675,18 @@ def _patch_tensor_mapping_for_qwen35(llama_cpp_dir: str):
         return
     # Atomic: this runs outside the patcher cache, so two exports can reach it at once.
     _atomic_write_bytes(tensor_mapping_path, patched.encode("utf-8"))
+
+
+def _patch_old_qwen38_flash_converter(llama_cpp_dir: str):
+    """llama.cpp from before 3 December 2026 only knows the layer name "full_attention"; Transformers 5.20 and later save "indexed_attention"."""
+    path = os.path.join(llama_cpp_dir, "conversion", "qwen4exp.py")
+    try:
+        with open(path, "rb") as f: content = f.read()
+    except OSError:
+        return
+    old = b'ratio if layer_types[i] == "full_attention" else 0'
+    # Otherwise the file says no layer has sparse attention, and llama.cpp attends to every token.
+    if old in content: _atomic_write_bytes(path, content.replace(old, b'0 if layer_types[i] == "linear_attention" else ratio'))
 
 
 def _split_str_to_n_bytes(split_str: str) -> int:
