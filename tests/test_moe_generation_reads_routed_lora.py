@@ -303,3 +303,47 @@ class _AsCuda(torch.Tensor):
 
     def __new__(cls, x):
         return x.as_subclass(cls)
+
+
+@grouped
+@pytest.mark.parametrize("name", ["gate_up_proj", "down_proj"])
+def test_a_small_lora_on_gguf_experts_is_added_before_the_product_is_rounded(name, monkeypatch):
+    GgufExpertParam = pytest.importorskip("unsloth.models.gguf_packed").GgufExpertParam
+    from unsloth_zoo.gguf_kernels import GGMLType, dequantize_reference
+    from unsloth_zoo.gguf_kernels.testing import random_packed
+
+    experts, width, many = Experts(False), 256, 64
+    experts.num_experts, experts.hidden_dim, experts.intermediate_dim = many, width, width
+    dense = {}
+    for i, (key, rows) in enumerate((("gate_up_proj", 2 * width), ("down_proj", width))):
+        blocks = random_packed(GGMLType.Q8_0, many * rows, width, seed = i, special = False).reshape(many, rows, -1)
+        setattr(experts, key, GgufExpertParam(blocks, ggml_type = int(GGMLType.Q8_0), packed_cols = width, packed_dtype = torch.bfloat16))
+        dense[key] = dequantize_reference(blocks, GGMLType.Q8_0, (many, rows, width), torch.float32)
+    holder = nn.Module()
+    holder.experts = experts
+    model = peft.get_peft_model(holder, peft.LoraConfig(
+        r = R, lora_alpha = R, target_modules = [], target_parameters = [f"experts.{name}"]), autocast_adapter_dtype = False)
+    wrapper = model.base_model.model.experts
+    A, B = wrapper.lora_A["default"].weight, wrapper.lora_B["default"].weight
+    torch.manual_seed(0)
+    x = torch.randn(4, width).bfloat16()
+    index, weights = torch.stack([torch.randperm(many)[:K] for _ in range(4)]), torch.full((4, K), 1 / K).bfloat16()
+    seen, real = [], mu._mxfp4_base_grouped_mm
+
+    def spy(inputs, offsets, counts, provider, recompute, layout, addend = None):
+        seen.append((inputs, counts, addend))
+        return real(inputs, offsets, counts, provider, recompute, layout, addend)
+
+    monkeypatch.setattr(mu, "_mxfp4_base_grouped_mm", spy)
+    with torch.no_grad():
+        A.normal_()
+        B.normal_()
+        B.mul_(2e-4 * dense[name].norm() / wrapper.get_delta_weight("default").float().norm())
+        wrapper(x, index, weights)
+        inputs, counts, addend = seen[-2 if name == "gate_up_proj" else -1]
+        delta = wrapper.get_delta_weight("default").float()
+        delta = delta if delta.shape == dense[name].shape else delta.transpose(1, 2)
+        ids = torch.arange(many).repeat_interleave(counts)
+        want = torch.einsum("mk,mnk->mn", inputs.float(), delta[ids])
+    assert seen[-1 if name == "gate_up_proj" else -2][2] is None
+    assert (addend.float() - want).norm() < 0.02 * want.norm()
