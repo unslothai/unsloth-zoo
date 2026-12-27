@@ -46,6 +46,16 @@ def test_measured_cards_have_tiles(card, arch):
     assert MX._rocm_config(GPU, "mxfp4", 48 * 8, 8, FORWARD)[0] is not None
 
 
+@pytest.mark.parametrize("arch,on", [("gfx1201", True), ("gfx1200", False)])
+def test_what_only_the_r9700_was_timed_with(card, arch, on):
+    card(arch)
+    for name in RT._R9700_ONLY:
+        fmt = name if name == "mxfp8" else "gguf"
+        found = [RT.rocm_expert_tile(0, fmt, rows, trans_b, name) for trans_b in (FORWARD, BACKWARD) for rows in ROWS]
+        assert any(found) is on and RT.rocm_tiles_on(0, name) is on
+    assert RT.rocm_tiles_on(0)
+
+
 @pytest.mark.parametrize("arch,rocm", [("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
 def test_other_cards_keep_the_general_rule(card, arch, rocm):
     card(arch, rocm)
@@ -63,7 +73,7 @@ def test_switch_brings_the_general_rule_back(card, monkeypatch, name, gguf_only)
     assert (MX._rocm_config(GPU, "mxfp4", 400, 8, FORWARD)[0] is None) is not gguf_only
 
 
-@pytest.mark.parametrize("arch,rocm,on", [("gfx1201", True, True), ("gfx1151", True, False), ("", False, True)])
+@pytest.mark.parametrize("arch,rocm,on", [("gfx1201", True, True), ("gfx1200", True, ("nvfp4",)), ("gfx1151", True, False), ("", False, True)])
 def test_nvfp4_and_mxfp8_kernels_run_on_measured_radeon_cards(card, monkeypatch, arch, rocm, on):
     card(arch, rocm)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -76,8 +86,8 @@ def test_nvfp4_and_mxfp8_kernels_run_on_measured_radeon_cards(card, monkeypatch,
     monkeypatch.setattr(torch.cuda, "device", lambda index: contextlib.nullcontext())
     monkeypatch.setattr(MX, "_PACKED_AVAILABLE", {})
     for fmt in ("nvfp4", "mxfp8"):
-        assert MX.packed_grouped_mm_available(GPU, fmt) is on
-    assert probed == (["nvfp4", "mxfp8"] if on else [])
+        assert MX.packed_grouped_mm_available(GPU, fmt) is (on if isinstance(on, bool) else fmt in on)
+    assert probed == (["nvfp4", "mxfp8"] if on is True else list(on or ()))
 
 
 def test_table_is_well_formed():

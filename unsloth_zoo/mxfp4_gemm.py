@@ -1305,7 +1305,7 @@ def packed_grouped_mm_available(device, fmt, dtype = torch.bfloat16) -> bool:
     if device.type != "cuda":
         return False
     index = device.index if device.index is not None else torch.cuda.current_device()
-    if is_rocm_torch(torch) and not rocm_tiles_on(index):
+    if is_rocm_torch(torch) and not rocm_tiles_on(index, fmt):
         return False
     key = (index, fmt, dtype)
     ok = _PACKED_AVAILABLE.get(key)

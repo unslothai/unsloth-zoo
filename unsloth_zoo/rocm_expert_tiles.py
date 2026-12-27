@@ -25,6 +25,7 @@ import torch
 from unsloth_zoo.rocm_build import is_rocm_torch
 
 _ARCHS = ("gfx1200", "gfx1201")  # RX 9060 XT; Radeon AI PRO R9700 and the RX 9070 series. Other cards are not measured
+_R9700_ONLY = ("mxfp8", "IQ1_M", "IQ2_S", "IQ3_S", "Q2_K", "Q3_K", "Q4_1")  # not timed on the RX 9060 XT
 _ANY = 1 << 30
 # MXFP4, NVFP4 and MXFP8 safetensors: from this many rows per expert the stack is unpacked first. At 384 rows the kernels took 0.3 to
 # 0.85 of that time, at 768 up to 1.2.
@@ -167,21 +168,22 @@ _CARD = {}
 
 
 @torch.compiler.assume_constant_result
-def rocm_tiles_on(index):
-    """UNSLOTH_ROCM_EXPERT_TILES=0 brings the general rule back."""
+def rocm_tiles_on(index, name = None):
+    """name: a format or GGUF type that this card must have been timed with. UNSLOTH_ROCM_EXPERT_TILES=0 brings the general rule back."""
     on = _CARD.get(index)
     if on is None:
         on = False
         if is_rocm_torch() and os.environ.get("UNSLOTH_ROCM_EXPERT_TILES", "1").strip().lower() not in ("0", "false", "no", "off"):
             arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
-            on = arch.split(":")[0].strip().lower() in _ARCHS
+            arch = arch.split(":")[0].strip().lower()
+            on = arch if arch in _ARCHS else False
         _CARD[index] = on
-    return on
+    return bool(on) and not (on == "gfx1200" and name in _R9700_ONLY)
 
 
 def rocm_expert_tile(index, fmt, rows_per_expert, trans_b, ggml_name = None):
     """(BLOCK_M, packed rows, values, warps, unpacker, columns first) or None: the general rule."""
-    if not rocm_tiles_on(index):
+    if not rocm_tiles_on(index, ggml_name or fmt):
         return None
     for over, most, tile, *types in _TILES[fmt, bool(trans_b)]:
         if over < rows_per_expert <= most and (not types or ggml_name in types[0]):
