@@ -375,7 +375,7 @@ def _train_step(model, x, idx, w, checkpoint):
 
 @pytest.mark.parametrize("checkpoint", [False, True])
 def test_packed_experts_train_like_the_load_time_dequant(monkeypatch, grouped_mm_device, checkpoint):
-    # Both sides round the product before the LoRA is added: a card folds the LoRA into the dense product otherwise.
+    # Both sides round the product before adding LoRA; a card would otherwise fold it in.
     monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")
     monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "0")
     if checkpoint and grouped_mm_device != "cuda":

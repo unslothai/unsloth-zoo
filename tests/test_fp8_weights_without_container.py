@@ -255,7 +255,6 @@ def test_fallback_converter_only_for_prequantized_packed_loads(pre_quantized, de
 from transformers import PretrainedConfig, PreTrainedModel
 
 
-# Transformers dequantizes an FP8 checkpoint on older cards.
 needs_fp8_card = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9), reason = "FP8 layers need an sm89+ GPU")
 
@@ -368,7 +367,7 @@ def test_from_pretrained_gives_the_dequantized_experts(tmp_path):
     assert loaded.proj.weight.dtype == E4M3
     torch.testing.assert_close(loaded.proj.weight_scale_inv.detach().cpu().float(), _block_quantize(reference.proj.weight.detach().float(), block)[1])
 
-    if isinstance(loaded.vis, FP8Linear):  # an unsloth that does not leave the checkpoint's 16-bit layers alone yet
+    if isinstance(loaded.vis, FP8Linear):  # unsloth may convert the bf16 vis layer to FP8Linear
         assert bool((loaded.vis.weight_scale_inv.detach().cpu() == 1).all())
     else:
         assert torch.equal(loaded.vis.weight.detach().cpu(), reference.vis.weight.detach())

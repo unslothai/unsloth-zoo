@@ -203,7 +203,6 @@ def test_cuda_offloader_fp8(G, monkeypatch, stream_mode):
     torch.manual_seed(0)
     layers = [torch.nn.Linear(1024, 1024).cuda().bfloat16() for _ in range(3)]
     x = torch.randn(256, 1024, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
-    # Without the argument the free memory of the card decides.
     off = G.NonReentrantActivationOffloader(stream_mode = stream_mode)
     with off.hooks():
         y = x
