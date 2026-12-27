@@ -6881,7 +6881,9 @@ def _prepared_heads(layer, queries, keys, rope, offset, positions = None):
 
 @functools.cache
 def _heads_norm_pins(cls, call):
-    return _pinned(_pins_of(cls, call)) if _pinned_body(call, _HEADS_NORM_CALL) else None
+    if not _pinned_body(call, _HEADS_NORM_CALL):
+        return None
+    return _pinned((*_pins_of(cls, call), (vars(mx), "fast", mx.fast), (vars(mx.fast), "rms_norm", mx.fast.rms_norm)))
 
 
 def _heads_prepare(layer, batch, rows, queries, keys, rope, offset, positions):

@@ -2669,6 +2669,25 @@ def test_glimmer_remembers_rejected_kernels_but_not_failed_buffers(monkeypatch, 
     assert launch.call_count == 2
 
 
+def test_glimmer_rechecks_rms_norm_after_preparing_heads(monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx import inference
+
+    norm = pytest.importorskip("mlx_vlm.models.muse_glimmer.language").RMSNormNoScale(1e-5)
+    layer = SimpleNamespace(qk_norm=norm, n_heads=1, n_kv_heads=1, head_dim=128, qk_scale_factor=1.0)
+    x = mx.ones((1, 1, 128))
+    probe = functools.partial(inference._heads_prepare, layer, 1, 1, x, x, None, None, None)
+    monkeypatch.setattr(inference, "_CENTERED_VERDICTS", {})
+    monkeypatch.setattr(inference, "_prepared_heads", lambda layer, q, k, *args: (norm(q[:, :, None]), norm(k[:, :, None])))
+    monkeypatch.setattr(inference, "_gated_prologue", lambda layer, q, k, *args: (q, k))
+    assert probe()
+    with monkeypatch.context() as patch:
+        patch.setattr(mx.fast, "rms_norm", lambda x, *_: -x)
+        assert mx.array_equal(norm(x), -x).item()
+        assert not probe()
+    assert probe()
+
+
 def test_split_verify_attention_supported_guards(split_verify_env, monkeypatch):
     env, z = split_verify_env, lambda *s, dt=mx.bfloat16: mx.zeros(s, dt)
     q, k, v = z(1, 32, 4, 128), z(1, 2, 2051, 128), z(1, 2, 2051, 128)
