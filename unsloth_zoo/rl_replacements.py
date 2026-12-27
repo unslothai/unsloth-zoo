@@ -5154,11 +5154,12 @@ def grpo_accumulated_loss(
             and not getattr(trainer, "is_fsdp_enabled", False)
         )
         _row_policy_ok = False
+        from unsloth_zoo.rl_replacements import grpo_no_signal as _grpo_no_signal
         if _zero_advantage_ok and (
             (pixel_values is None and token_type_ids is None and mm_token_type_ids is None)
             # Pictures: without other log-probs to compare with, no metric needs the scores.
             or (pixel_values is not None and old_logps is None and ref_logps is None and sampling_per_token_logps is None
-                and not _store_old and _sc_ids is None)
+                and not _store_old and _sc_ids is None and _grpo_no_signal(trainer, advantages))
         ):
             _row_policy_ok = getattr(trainer, "_unsloth_zero_advantage_policy_ok", None)
             if _row_policy_ok is None:
@@ -5168,8 +5169,8 @@ def grpo_accumulated_loss(
                 )
                 trainer._unsloth_zero_advantage_policy_ok = _row_policy_ok
         if _row_policy_ok and pixel_values is not None:
-            from unsloth_zoo.rl_replacements import grpo_no_signal as _grpo_no_signal, grpo_trains_only_lora as _only_lora
-            _no_signal = _grpo_no_signal(trainer, advantages) and _only_lora(trainer.model)
+            from unsloth_zoo.rl_replacements import grpo_trains_only_lora as _only_lora
+            _no_signal = _only_lora(trainer.model)
             _row_policy_ok = False
         if _row_policy_ok:
             from unsloth_zoo.rl_replacements import grpo_zero_advantage_keep as _grpo_zero_advantage_keep
@@ -5196,12 +5197,10 @@ def grpo_accumulated_loss(
             _row_keep = None if not _row_any_zero else _grpo_zero_advantage_keep(
                 advantages, total_rows, prompt_groups = _row_groups,
             )
-            if _row_keep is not None or _row_groups is not None or total_rows <= 2:
-                from unsloth_zoo.rl_replacements import grpo_no_signal as _grpo_no_signal
-                if _grpo_no_signal(trainer, advantages):
-                    # The rows are still scored, for the metrics.
-                    _no_signal = True
-                    torch.set_grad_enabled(False)
+            if (_row_keep is not None or _row_groups is not None or total_rows <= 2) and _grpo_no_signal(trainer, advantages):
+                # The rows are still scored, for the metrics.
+                _no_signal = True
+                torch.set_grad_enabled(False)
             _row_metrics = getattr(trainer, "_metrics", None)
             if isinstance(_row_metrics, dict):
                 if "train" in _row_metrics:
