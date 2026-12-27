@@ -731,7 +731,7 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         grid = (grid[1], tiles_m)
         sched = torch.empty((tiles_m, 3), dtype = torch.int32, device = x2.device)
         _tk.grouped_rows_kernel[(tiles_m,)](
-            counts, sched, E, E_POW2 = 1 << (E - 1).bit_length(), BLOCK_M = BLOCK_M, num_warps = 1,
+            counts, sched, E, E_POW2 = 1 << (E - 1).bit_length(), BLOCK_M = BLOCK_M, num_warps = 1, enable_fp_fusion = True,
         )
     elif host_sched:
         sched = torch.stack((torch.cumsum((counts + BLOCK_M - 1) // BLOCK_M, 0), torch.cumsum(counts, 0))).to(torch.int32)
