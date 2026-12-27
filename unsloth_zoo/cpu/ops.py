@@ -335,11 +335,11 @@ class _Float32SummedLayerNorm(torch.autograd.Function):
         if need_bias:
             bias_grad = grad.sum(0).view(ctx.shape).to(bias.dtype)
         if need_weight:
-            weight_grad, rows = 0, max(1, 2**22 // width)
+            weight_grad, rows = 0, max(1, 2**20 // width)
             for g, x in zip(grad.split(rows), input.split(rows)):
-                # Normalized again: the saved mean and rstd are rounded.
-                normalized = torch.native_layer_norm(x, (width,), None, None, ctx.eps)[0]
-                weight_grad = weight_grad + normalized.mul_(g).sum(0).float()
+                # Normalized again, in float32: the saved mean and rstd are rounded.
+                normalized = torch.native_layer_norm(x.float(), (width,), None, None, ctx.eps)[0]
+                weight_grad = weight_grad + normalized.mul_(g).sum(0)
             weight_grad = weight_grad.view(ctx.shape).to(weight.dtype)
         return input_grad, None, weight_grad, bias_grad, None
 
