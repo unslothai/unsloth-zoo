@@ -1067,11 +1067,22 @@ def _few_rows(x, ggml_type, shape):
     return _FEW_ROWS if _FEW_ROWS and x.is_cuda and _FEW_ROWS.takes(x, int(ggml_type), shape) else None
 
 
+_ANY_ROWS = 1 << 30
+# On Radeon RX 9000 the LoRA joins these products in the kernel: {type: most rows per expert for (x @ W^T, x @ W)}.
+# With the others it took longer than adding it afterwards, or was not measured.
+_ROCM_ADDEND_ROWS = {
+    T.Q4_K: (_ANY_ROWS, _ANY_ROWS), T.Q8_0: (_ANY_ROWS, _ANY_ROWS), T.Q6_K: (64, _ANY_ROWS),
+    T.IQ2_XXS: (_ANY_ROWS, _ANY_ROWS), T.MXFP4: (_ANY_ROWS, 0),
+}
+
+
 def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     """addend: a tensor of the product's shape and dtype, added to it before the result is rounded."""
     E, N, K = shape
     inner, outer = (K, N) if trans_b else (N, K)
     M = x.shape[0]
+    if addend is not None and x.is_cuda and is_rocm_torch() and M > _ROCM_ADDEND_ROWS.get(ggml_type, (0, 0))[0 if trans_b else 1] * E:
+        return _add_after(_grouped_impl(x, packed, ggml_type, shape, counts, trans_b), addend)
     out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
     if M == 0:
         return out
