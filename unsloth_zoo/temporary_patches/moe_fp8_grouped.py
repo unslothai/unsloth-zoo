@@ -50,7 +50,7 @@ if triton is not None:
         GROUP_M: tl.constexpr, EVEN_K: tl.constexpr,  # L2 row-tile group (0: 2D grid) / K % BLOCK_K == 0
         HAS_A2: tl.constexpr, BLOCK_K2: tl.constexpr,  # LoRA segment: C += a2_scale * A2 @ B2[e] / its K tile (K2 <= BLOCK_K2)
         SW_FP8: tl.constexpr = False,  # integer e4m3 decode: sm80 / sm86 have no fp8 convert
-        HAS_ADD: tl.constexpr = False,
+        HAS_ADD: tl.constexpr = False,  # add ADDEND [M, N] into fp32 acc before rounding
     ):
         # C[m, n] = sum_k A[m, k] * bf16(fp32(W[e, k, n]) * S[e, k // BSK, n // BSN]) for the rows m of expert e. W and
         # S are logical (E, K, N) views of the stored stacks (any strides), so forward and dX are the same kernel.
