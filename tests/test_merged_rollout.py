@@ -261,6 +261,72 @@ def test_folded_value_matches_single_rounding_with_rslora():
     assert torch.equal(module.base_layer.weight, P)
 
 
+def _small_update_model(device = "cpu"):
+    # Updates of about 5% of a bf16 step, as after a few steps of RL.
+    model, llm, vllm_model = _make_model(device = device)
+    for module in _lora_modules(model): module.lora_B["default"].weight.data *= 2e-4
+    return model, vllm_model
+
+
+def _kept(model):
+    """Share of the LoRA update that the weights of a rollout carry."""
+    state = prepare_merged_rollout(model)
+    before = [W.detach().float().clone() for _, W, _ in state.entries]
+    got = want = 0.0
+    with merged_rollout(state):
+        for (module, W, _), base in zip(state.entries, before):
+            A, B = (getattr(module, n)["default"].weight.detach().to(DTYPE).float() for n in ("lora_A", "lora_B"))
+            d = module.scaling["default"] * (B @ A)
+            got, want = got + ((W.float() - base) * d).sum().item(), want + d.square().sum().item()
+    return got / want
+
+
+def check_small_updates_reach_the_rollout(monkeypatch, device):
+    model, vllm_model = _small_update_model(device)
+    before = _snapshot(vllm_model)
+    kept = []
+    for step in range(40):
+        trainer = types.SimpleNamespace(state = types.SimpleNamespace(global_step = step))
+        model._unsloth_rollout_trainer = lambda: trainer
+        kept.append(_kept(model))
+    assert abs(sum(kept) / len(kept) - 1) < 0.15, kept
+    assert vllm_utils.merged_rollout_keeps_lora(model) is True
+    _assert_bitwise(before, vllm_model)
+    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest")
+    assert _kept(model) < 0.5
+    assert vllm_utils.merged_rollout_keeps_lora(model) is False
+    _assert_bitwise(before, vllm_model)
+
+
+def check_folds_repeat(device):
+    # Another process, another rank or a resumed run: the same weight at the same step rounds alike.
+    def fold(step):
+        model, vllm_model = _small_update_model(device)
+        trainer = types.SimpleNamespace(state = types.SimpleNamespace(global_step = step))
+        model._unsloth_rollout_trainer = lambda: trainer
+        with merged_rollout(prepare_merged_rollout(model)): return _snapshot(vllm_model)
+    one, two, other = fold(3), fold(3), fold(4)
+    assert all(torch.equal(a, b) for a, b in zip(one, two))
+    assert not all(torch.equal(a, b) for a, b in zip(one, other))
+
+
+def test_small_updates_reach_the_rollout(monkeypatch):
+    check_small_updates_reach_the_rollout(monkeypatch, "cpu")
+
+
+def test_folds_repeat():
+    check_folds_repeat("cpu")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
+@pytest.mark.parametrize("restore", ["copy", "auto"])
+def test_cuda_small_updates_reach_the_rollout(monkeypatch, restore):
+    monkeypatch.setenv("UNSLOTH_VLLM_MERGED_ROLLOUT_RESTORE", restore)
+    check_small_updates_reach_the_rollout(monkeypatch, "cuda")
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING")
+    check_folds_repeat("cuda")
+
+
 def test_q_fold_leaves_fused_kv_rows_untouched():
     model, llm, vllm_model = _make_model(target_modules = ("q_proj",))
     before = [t.clone() for t in vllm_model.qkv]
@@ -1000,6 +1066,7 @@ def test_cuda_fold_restore_is_bit_exact_over_100_cycles():
 @_cuda
 @pytest.mark.parametrize("restore", ["copy", "auto"])
 def test_cuda_folded_value_matches_single_rounding(monkeypatch, restore):
+    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest")
     monkeypatch.setenv("UNSLOTH_VLLM_MERGED_ROLLOUT_RESTORE", restore)
     model, llm, vllm_model = _make_model(device = "cuda")
     state = prepare_merged_rollout(model)
@@ -1096,7 +1163,8 @@ def _expected_fold(module, base):
     return torch.addmm(base, B, A, alpha = module.scaling["default"])
 
 
-def test_untracked_base_reload_refreshes_P(capsys):
+def test_untracked_base_reload_refreshes_P(capsys, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest")
     model, llm, vllm_model = _make_model(target_modules = ("q_proj",))
     req = _req(model)
     module = _lora_modules(model)[0]
@@ -1194,7 +1262,8 @@ def test_prepare_never_snapshots_folded_weights():
         assert torch.equal(W, P)
 
 
-def test_replaced_lora_layer_invalidates_the_state():
+def test_replaced_lora_layer_invalidates_the_state(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest")
     model, llm, vllm_model = _make_model(target_modules = ("q_proj",))
     state = prepare_merged_rollout(model)
     attn = model.base_model.model.model.layers[0].self_attn
@@ -1510,6 +1579,7 @@ def _expert_oracle(module, W0, grouped = False):
 def test_cuda_exact_folds_moe_experts(transposed, layout, monkeypatch):
     from unsloth_zoo.temporary_patches import moe_utils
     monkeypatch.setattr(moe_utils, "moe_lora_b_layout_for_wrapper", lambda wrapper, adapter_name = None: layout)
+    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest")
     model, llm, vllm_model = _make_moe(transposed)
     state = prepare_merged_rollout(model)
     assert state is not None, model._unsloth_merged_rollout_state.reason
@@ -1546,7 +1616,7 @@ def test_moe_experts_refused_without_the_exact_fold(monkeypatch):
 def test_cuda_failed_self_check_falls_back_to_copy(monkeypatch, capsys):
     import unsloth_zoo.merged_rollout_exact as ex
     monkeypatch.setattr(ex, "_SELF_CHECK", {})
-    monkeypatch.setattr(ex, "_self_check", lambda device, dtype: "fold is 3 ulp from the reference")
+    monkeypatch.setattr(ex, "_self_check", lambda *args: "fold is 3 ulp from the reference")
     model, llm, vllm_model = _make_model(device = "cuda")
     state = prepare_merged_rollout(model)
     assert state is not None and all(P is not None for _, _, P in state.entries)

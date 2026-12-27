@@ -66,7 +66,7 @@ def test_other_custom_ops_still_checked():
 
 
 def test_helper_before_dynamo_import_keeps_compile_working():
-    # An early runtime_wrappers import half-initialises torch._dynamo.
+    # An early runtime_wrappers import breaks torch._dynamo.
     path = os.path.join(os.path.dirname(__file__), "..", "unsloth_zoo", "temporary_patches", "common.py")
     code = textwrap.dedent(f"""
         import ast, sys, torch

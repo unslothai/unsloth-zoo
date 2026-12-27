@@ -13,7 +13,7 @@ def tiny_snapshot() -> str:
     from huggingface_hub import snapshot_download
     try:
         path = snapshot_download(TINY)
-    except Exception as error:  # noqa: BLE001 - offline, rate limited
+    except Exception as error:  # offline, rate limited
         pytest.skip(f"{TINY} unavailable: {type(error).__name__}: {error}")
     missing = [f for f in _TINY_FILES if not os.path.isfile(os.path.join(path, f))]
     if missing:

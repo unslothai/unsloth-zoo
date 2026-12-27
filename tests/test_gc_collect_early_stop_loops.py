@@ -50,7 +50,7 @@ class _FakeGC:
         ([5, 0, 7], 2),
         ([0, 9, 9], 1),
         ([4, 2, 1], 3),
-        ([None, None, None], 3),  # gc.collect swapped for `lambda: None` (vLLM graph capture)
+        ([None, None, None], 3),  # vLLM graph capture stubs gc.collect
         (["skip", 0, 9], 2),
         (["skip", "skip", "skip"], 3),
     ],

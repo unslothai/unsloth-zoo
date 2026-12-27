@@ -593,6 +593,40 @@ def test_batched_generation_rows_hear_their_prompt_chunks_and_decode_unchanged()
 
 
 @metal_only
+@pytest.mark.parametrize("step", [2048, 8])
+def test_a_resumed_speculative_row_reads_its_own_per_layer_inputs(step):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from mlx_vlm.models.gemma4 import config, gemma4
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    from unsloth_zoo.mlx.generate import BatchStream, GenerationDefaults, GenerationRequest
+    from unsloth_zoo.mlx.speculative import DraftController, SpeculativeDraft
+    text = config.TextConfig(
+        hidden_size=64, num_hidden_layers=4, intermediate_size=128, num_attention_heads=2, num_key_value_heads=1,
+        head_dim=32, vocab_size=256, vocab_size_per_layer_input=256, hidden_size_per_layer_input=16,
+        num_kv_shared_layers=2, layer_types=["sliding_attention", "full_attention"] * 2)
+    mx.random.seed(0)
+    model = gemma4.Model(config.ModelConfig(
+        model_type="gemma4", text_config=text, vision_config=config.VisionConfig(num_hidden_layers=1)))
+    model._is_vlm_model = True
+    words = Tokenizer(models.WordLevel({str(i): i for i in range(256)}, unk_token="0"))
+    processor = types.SimpleNamespace(tokenizer=PreTrainedTokenizerFast(tokenizer_object=words, eos_token="255"))
+    prompt = mx.random.randint(1, 250, (40,)).tolist()
+
+    def run(cache):
+        state = _RowCacheState(cache, [16])
+        with BatchStream(model, processor, defaults=GenerationDefaults(max_tokens=8, prefill_step_size=step),
+                         speculative=SpeculativeDraft(DraftController(max_depth=0))) as stream:
+            stream.add(GenerationRequest(prompt_token_ids=prompt, prompt_cache_state=state))
+            return state.kept, next(event.result for _ in range(16) for event in stream.step() if event.result)
+
+    kept, cold = run(make_prompt_cache(model.language_model))
+    _, warm = run(kept[16])
+    assert (cold.cached_token_count, warm.cached_token_count) == (0, 16)
+    assert warm.token_ids == cold.token_ids and warm.logprobs == pytest.approx(cold.logprobs, abs=1e-3)
+
+
+@metal_only
 def test_vlm_stream_rows_resume_from_their_own_cache_bitwise():
     from mlx_vlm import load
     from mlx_vlm.models.cache import make_prompt_cache
@@ -1199,6 +1233,38 @@ def test_an_image_row_batched_through_mlx_lm_decodes_as_its_input_embeddings_do_
     batched = generate_batch(model, tokenizer, [GenerationRequest(prompt = "Name a colour:", max_tokens = 8),
         GenerationRequest(prompt = prompt, image = pixels, max_tokens = 8)], defaults = GenerationDefaults(prefill_step_size = 3))
     assert batched[1].token_ids == alone and batched[1].prompt_token_count == len(ids)
+
+
+@metal_only
+def test_gemma3n_decodes_as_the_training_forward_scores():
+    """A prompt past the sliding window, then a token at a time, against one uncached pass over the whole rows."""
+    from mlx_vlm.models.gemma3n import config, gemma3n
+    from unsloth_zoo.mlx.loader import _VLM_MODEL_FIXUPS
+    from unsloth_zoo.mlx.utils import _vlm_forward_logits
+
+    text = config.TextConfig(
+        model_type="gemma3n_text", hidden_size=64, num_hidden_layers=9, intermediate_size=[128] * 9, head_dim=32,
+        num_attention_heads=2, num_key_value_heads=1, num_kv_shared_layers=3, sliding_window=8, laurel_rank=4,
+        layer_types=["sliding_attention", "sliding_attention", "full_attention"] * 3, vocab_size=256,
+        activation_sparsity_pattern=[0.0] * 9, vocab_size_per_layer_input=256, hidden_size_per_layer_input=8)
+    mx.random.seed(0)
+    model = gemma3n.Model(config.ModelConfig(
+        model_type="gemma3n", text_config=text, vision_config=config.VisionConfig(), audio_config=config.AudioConfig()))
+    model.vision_tower = model.audio_tower = nn.Identity()
+    for layer in model.language_model.layers:
+        # It starts at zero, which would silence the per-layer inputs.
+        layer.altup.correct_output_scale = mx.ones_like(layer.altup.correct_output_scale)
+    for fixup in _VLM_MODEL_FIXUPS:
+        fixup(model)
+    ids, prompt = mx.random.randint(0, 256, (2, 24)), 16
+
+    language, cache = model.language_model, model.language_model.make_cache()
+    features = model.get_input_embeddings(ids[:, :prompt])
+    decoded = [language(ids[:, :prompt], inputs_embeds=features.inputs_embeds,
+                        per_layer_inputs=features.per_layer_inputs, cache=cache).logits]
+    decoded += [language(ids[:, i:i + 1], cache=cache).logits for i in range(prompt, ids.shape[1])]
+    scored = _vlm_forward_logits(model, {"input_ids": ids, "attention_mask": mx.ones_like(ids)})
+    assert mx.allclose(mx.concatenate(decoded, axis=1), scored, rtol=0, atol=1e-3)
 
 
 def _residual_equal(actual, expected):

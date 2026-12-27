@@ -1,24 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""PEFT's Linear forward (FastModel, vision models): a small LoRA keeps its effect on a bfloat16 base.
-
-The base output used to be rounded to bfloat16 before the LoRA term was added, which dropped a LoRA term under half a
-rounding step. Now the LoRA term is written first and the base product adds itself onto it.
-"""
+"""A small LoRA keeps its effect on a bfloat16 base: the base product adds onto the LoRA term."""
 import copy
 
 import pytest
@@ -78,7 +61,6 @@ def _exact(layer, x):
 
 @pytest.fixture
 def first(monkeypatch):
-    """Counts the calls that used the new order."""
     calls = []
     globals_ = LoraLinear.forward.__globals__
     real = globals_["lora_first_forward"]

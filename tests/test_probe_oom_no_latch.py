@@ -41,9 +41,9 @@ def test_exact_merge_self_check_reprobes_after_oom(monkeypatch):
     monkeypatch.setattr(M, "triton", object())
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(M, "_SELF_CHECK", {})
-    results = [_oom(), True]
+    results = [_oom(), True, True]  # nearest and chance rounding are checked in turn
 
-    def self_check(device, dtype):
+    def self_check(*args):
         result = results.pop(0)
         if isinstance(result, Exception):
             raise result
@@ -56,7 +56,7 @@ def test_exact_merge_self_check_reprobes_after_oom(monkeypatch):
     assert M.exact_merge_failure(device) is None
     assert M.exact_merge_available(device) is True
     monkeypatch.setattr(M, "_SELF_CHECK", {})
-    monkeypatch.setattr(M, "_self_check", lambda device, dtype: (_ for _ in ()).throw(RuntimeError("bad ptx")))
+    monkeypatch.setattr(M, "_self_check", lambda *args: (_ for _ in ()).throw(RuntimeError("bad ptx")))
     assert M.exact_merge_available(device) is False
     assert "bad ptx" in M.exact_merge_failure(device)
 

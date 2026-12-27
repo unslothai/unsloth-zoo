@@ -26,7 +26,7 @@ def _oracle(logits, labels):
 
 
 def _problem(vocab, dtype, seed = 0):
-    """Row r targets class r at margin MARGINS[r]; hidden column r feeds only that row."""
+    """Row r targets class r at margin MARGINS[r]; only it uses hidden column r."""
     gen = torch.Generator().manual_seed(seed)
     hidden_size = N_TARGETS + 1
     weight = torch.zeros(vocab, hidden_size, dtype = torch.float64)
@@ -72,7 +72,7 @@ def test_fused_linear_token_logps_margin_sweep(monkeypatch, vocab, dtype, traina
     mask = torch.tensor([[False] + [True] * N_TARGETS])
     full_labels = torch.cat([torch.zeros(1, dtype = torch.long), labels]).unsqueeze(0)
     out = module.fused_linear_token_logps(states, weight, None, full_labels, mask)["per_token_logps"][0, 1:]
-    # Rows whose scaled target grad is below the dtype's normal range are skipped.
+    # Rows with a subnormal scaled target grad are skipped.
     scale = 2.0 ** 16 if dtype == torch.float16 else 1.0
     (grad_hidden,) = torch.autograd.grad(out.sum() * scale, [hidden])
     assert bool(calls) == (path == "sliced")

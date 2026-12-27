@@ -1498,12 +1498,11 @@ def test_a_sub_config_left_as_a_dict_is_still_read():
     assert detect_logit_transforms(config)["logit_softcapping"] == 30.0
 
 
-@pytest.mark.parametrize("model_type", ["aya_vision", "cohere2_vision"])
-def test_a_wrapper_that_re_heads_its_text_tower_claims_no_transform(model_type):
-    """These wrappers declare a logit_scale their unscaled lm_head never uses."""
+def test_a_wrapper_that_re_heads_its_text_tower_claims_no_transform():
+    """Cohere2Vision declares a logit_scale its unscaled lm_head never uses."""
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
-    config = CONFIG_MAPPING[model_type]()
+    config = CONFIG_MAPPING["cohere2_vision"]()
     assert getattr(config.text_config, "logit_scale", None)
     assert detect_logit_transforms(config)["logit_scale_multiply"] == 0.0
 

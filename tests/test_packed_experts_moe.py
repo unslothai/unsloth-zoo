@@ -131,6 +131,7 @@ def _base(model):
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_packed_lora_step_bitwise_vs_dense(monkeypatch, grouped_mm_device, fmt):
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")  # the dense reference rounds its product before the LoRA is added
     packed_model, dense_model = _pair(fmt, grouped_mm_device)
     lora_p = {n: p.shape for n, p in packed_model.named_parameters() if "lora_" in n}
     lora_d = {n: p.shape for n, p in dense_model.named_parameters() if "lora_" in n}
@@ -182,7 +183,8 @@ def test_no_grad_and_no_lora_forward(grouped_mm_device, fmt):
         assert torch.equal(packed_model(x, idx, w), dense_model(x, idx, w))
 
 
-def test_fp16_compute(grouped_mm_device):
+def test_fp16_compute(monkeypatch, grouped_mm_device):
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")  # the dense reference rounds its product before adding LoRA
     if grouped_mm_device != "cuda":
         pytest.skip("fp16 grouped GEMM parity is a CUDA check")
     packed_model, dense_model = _pair("nvfp4", grouped_mm_device, dtype = torch.float16)

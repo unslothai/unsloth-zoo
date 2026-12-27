@@ -6,12 +6,15 @@ try:
 except ImportError:
     # MLX is torch-free: keep torch optional so patch_tokenizer and get_chat_template work there.
     torch = None
+import base64
 import copy
 import contextlib
 import copyreg
 import functools
 import gc
 import inspect
+import io
+import os
 import numpy as np
 import itertools
 import datasets
@@ -1006,8 +1009,47 @@ def _patched_processor_deepcopy(self, memo):
 pass
 
 
+_IMAGE_FILE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif", ".heic")
+_WINDOWS = os.name == "nt"
+
+
+def _is_plain_text(value):
+    # All Unsloth Zoo code licensed under LGPLv3
+    if isinstance(value, (list, tuple)):
+        if len(value) == 0 or not all(isinstance(item, str) for item in value):
+            return False
+        value = value[0]
+    elif not isinstance(value, str):
+        return False
+    if value.startswith("data:image/"):
+        return False
+    remote = value.startswith(("http://", "https://"))
+    if not remote and _WINDOWS:
+        # os.path.isfile would open the share and log in to it over SMB.
+        from .vision_utils import _is_network_share
+        remote = _is_network_share(value)
+    if remote:
+        # A URL followed by words is a prompt, unless it names an image file.
+        return len(value.split()) > 1 and not any(suffix in value.lower() for suffix in _IMAGE_FILE_SUFFIXES)
+    # An image-suffixed name without spaces stays an image, so a typo still gets the loader's error.
+    name = value.strip()
+    if name.lower().endswith(_IMAGE_FILE_SUFFIXES) and not any(c.isspace() for c in name):
+        return False
+    try:
+        if os.path.isfile(value):
+            return False
+    except (OSError, ValueError):
+        pass
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(base64.decodebytes(value.encode()))):
+            return False
+    except Exception:
+        return True
+
+
 def patch_processor_call(processor):
-    """VLM processors (Qwen3VL) fail on a list of dicts, so apply the chat template to conversations first."""
+    """Template conversations first (Qwen3VL fails on a list of dicts); on images-first processors, plain-text prompts go to text."""
     # All Unsloth Zoo code licensed under LGPLv3
     if not hasattr(processor, "apply_chat_template"):
         return processor
@@ -1026,11 +1068,32 @@ def patch_processor_call(processor):
          if p.name == "text" and p.kind is p.POSITIONAL_OR_KEYWORD),
         None,
     )
+    images_index = next(
+        (i for i, p in enumerate(parameters)
+         if p.name == "images" and p.kind is p.POSITIONAL_OR_KEYWORD),
+        None,
+    )
+    images_first = (
+        text_index is not None and images_index is not None and images_index < text_index
+    )
 
     def patched_call(self, *args, **kwargs):
         args = list(args)
         text_in_args = text_index is not None and text_index < len(args)
         text = args[text_index] if text_in_args else kwargs.get("text")
+        if (
+            text is None
+            and images_first
+            and images_index < len(args)
+            # Tensor calls only: list calls differ from a tokenizer's output (Gemma 4 pads a batch).
+            and kwargs.get("return_tensors") is not None
+            and _is_plain_text(args[images_index])
+        ):
+            text, args[images_index] = args[images_index], None
+            if text_in_args:
+                args[text_index] = text
+            else:
+                kwargs["text"] = text
         if text is not None and _is_conversation_format(text):
             add_generation_prompt = kwargs.pop("add_generation_prompt", True)
             text = self.apply_chat_template(

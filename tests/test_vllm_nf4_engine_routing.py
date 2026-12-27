@@ -44,6 +44,48 @@ def test_rtx_4090_routes_by_name(monkeypatch):
         assert _route_on(monkeypatch, (8, 9), name = other) is None, other
 
 
+@pytest.mark.parametrize("name,capability", [("Tesla T4", (7, 5)), ("NVIDIA GeForce RTX 5060 Ti", (12, 0))])
+def test_t4_and_rtx_50_take_the_base_in_one_launch(monkeypatch, name, capability):
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
+    route = _route_on(monkeypatch, capability, name = name)
+    assert [route(3072, 3072, m) for m in (1, 2, 32, 33)] == [vllm_nf4._ONE_LAUNCH] * 3 + [None]
+    assert _route_on(monkeypatch, capability, name = name, env = "0") is None
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", False)  # an older unsloth beside this zoo
+    assert route(3072, 3072, 1) is None
+
+
+def test_other_cards_of_these_chips_keep_the_package(monkeypatch):
+    for name in ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA GeForce RTX 2080 Ti", "NVIDIA L4", "NVIDIA GeForce RTX 3090"):
+        assert _route_on(monkeypatch, (12, 0), name = name) is None, name
+
+
+@pytest.mark.parametrize("answer", ["written", "refused", "error"])
+def test_one_launch_or_the_package(monkeypatch, answer):
+    states = {0: types.SimpleNamespace(shape = (4, 64)), 1: types.SimpleNamespace(shape = (2, 64))}
+
+    def ours(x, W, qs, out):
+        if answer == "error":
+            raise RuntimeError("no launch")
+        return None if answer == "refused" else out.fill_(7)
+
+    package = types.SimpleNamespace(matmul_4bit = lambda x, w, state: torch.full((x.shape[0], state.shape[0]), 5, dtype = x.dtype))
+    monkeypatch.setitem(sys.modules, "bitsandbytes", package)
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", ours)
+    monkeypatch.setattr(vllm_nf4, "_KERNELS", (None, None, None, None))
+    monkeypatch.setattr(vllm_nf4, "_route", lambda device: vllm_nf4._one_launch_route)
+    monkeypatch.setattr(vllm_nf4, "_shard_ok", lambda *a: True)
+    weight = torch.zeros(192, 1, dtype = torch.uint8)
+    weight.bnb_quant_state = states
+
+    class Card(torch.Tensor):
+        is_cuda = True
+
+    x, out = torch.randn(3, 64, dtype = torch.float16).as_subclass(Card), torch.empty(3, 6, dtype = torch.float16)
+    monkeypatch.setattr(vllm_nf4, "_DEVICE_ROUTES", {})
+    vllm_nf4._apply_nf4(x, weight, torch.tensor([0, 128, 192]), out)
+    assert torch.equal(out, torch.full_like(out, 7 if answer == "written" else 5))
+
+
 def test_rtx_4090_routes_measured_shapes_only():
     r = vllm_nf4._rtx_4090_route
     G, W, D = vllm_nf4._GEMV, vllm_nf4._GEMV_WIDE, vllm_nf4._DEQUANT
