@@ -283,7 +283,7 @@ def test_planned_slice_compiles_through_the_opaque_op(monkeypatch):
 
 
 @pytest.mark.parametrize("rocm, arch, switch, limit", [
-    (True, "gfx1201", None, 128), (True, "gfx1201:sramecc-:xnack-", None, 128), (True, "gfx1201", "0", 32),
+    (True, "gfx1201", None, 128), (True, "gfx1201:sramecc-:xnack-", None, 128), (True, "gfx1201", "0", 32), (True, "gfx1200", None, 128),
     (True, "gfx1151", None, 32), (True, "gfx1100", None, 32), (True, "", None, 32), (False, "gfx1201", None, 32),
 ])
 def test_wide_lora_counts_as_lora_only_on_measured_radeon_cards(monkeypatch, rocm, arch, switch, limit):
@@ -325,7 +325,7 @@ def test_wide_lora_leaves_windows_on_its_paths(monkeypatch, platform, lora):
 
 
 def test_wide_lora_limit_belongs_to_the_card_of_the_tensor(monkeypatch):
-    _radeon_cards(monkeypatch, "gfx1200", "gfx1201")
+    _radeon_cards(monkeypatch, "gfx1151", "gfx1201")
     assert [MU._triton_grouped_mm_lora_max_rank(index) for index in (0, 1, None)] == [32, 128, 32]
     for index, wide in ((0, False), (1, True)):
         device = types.SimpleNamespace(type = "cuda", index = index)
