@@ -3973,8 +3973,7 @@ pass
 
 
 def _prepare_shard_merge(*, model, **kwargs):
-    # The shard supplies frozen weights. Only bias overrides can need their values
-    # from the state dict here. Keep ordinary saves and other adapters unchanged.
+    # The base shards supply frozen weights: only trained biases are read from this state dict.
     scope = nullcontext()
     configs = getattr(model, "peft_config", None)
     if isinstance(configs, dict) and configs and os.environ.get("UNSLOTH_DEFER_SWAPPED_MERGE", "1") != "0":
@@ -3984,7 +3983,7 @@ def _prepare_shard_merge(*, model, **kwargs):
             and not getattr(config, "lora_bias", False)
             for name, config in configs.items()
         ) and not any(
-            # Shape and dtype alone would misprice a wrapper's inner storage or a local shard.
+            # A meta stand-in misprices a wrapper's inner storage or a local shard.
             is_traceable_wrapper_subclass(p) or hasattr(p, "_local_tensor") for p in model.parameters()
         ):
             scope = deferred_swapped_state_dict()
