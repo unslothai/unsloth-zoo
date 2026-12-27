@@ -83,7 +83,7 @@ def test_table_is_well_formed():
         seen = {}
         for over, most, (rows, packed_rows, values, warps, unpacker, columns_first), *types in entries:
             assert 0 <= over < most
-            assert rows in (16, 32, 64, 128, 256) and packed_rows in (16, 32, 64, 128) and warps in (4, 8) and unpacker in (0, 1, 2) and columns_first in (0, 1)
+            assert rows in (16, 32, 64, 128, 256) and packed_rows in (16, 32, 64, 128) and warps in (4, 8) and unpacker in (0, 1, 2, 4) and columns_first in (0, 1)
             assert (fmt == "gguf") == bool(types)
             assert fmt == "gguf" or packed_rows % 32 == 0 and values % 32 == 0
             for t in types[0] if types else (fmt,):
@@ -133,6 +133,19 @@ def test_launch_takes_the_tile_and_its_unpacker(card, monkeypatch, ggml_type, tr
     grid = (-(-4 * 48 // rows) + 4, -(-(64 if trans_b else 256) // call["BLOCK_N"]))
     assert call["grid"] == (grid[::-1] if columns_first else grid)
     assert call.get("N_FIRST", False) is bool(columns_first)
+
+
+@pytest.mark.parametrize("trans_b", [FORWARD, BACKWARD])
+def test_mxfp4_blocks_are_read_as_words_only_when_aligned(card, monkeypatch, trans_b):
+    card("gfx1201")
+    assert ops._grouped_tile(GPU, T.MXFP4, 24, trans_b)[4] == 4
+    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == 4
+    monkeypatch.setattr(ops, "_words_aligned", lambda packed: False)
+    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == 2
+    monkeypatch.undo()
+    card("gfx1201")
+    monkeypatch.setenv("UNSLOTH_GGUF_MXFP4_WORDS", "0")
+    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == 2
 
 
 def test_tile_that_does_not_fit_gives_the_general_rule(card, monkeypatch):

@@ -683,9 +683,13 @@ def _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, device):
     return False, 0 if decoders is None else decoders[0 if trans_b else 1][BLOCK_M.bit_length() - 5]
 
 
+def _words_aligned(packed):
+    return not (packed.numel() % 4 or packed.data_ptr() % 4)
+
+
 def _reads_words(packed, BLOCK_M):
     """Whether MXFP4 blocks are read as words: 5 to 21% faster on RTX 5060 Ti with 64 rows per tile, up to 4% slower with fewer. No gain on RTX 4060 Ti."""
-    if BLOCK_M < 64 or packed.numel() % 4 or packed.data_ptr() % 4:
+    if BLOCK_M < 64 or not _words_aligned(packed):
         return False
     return tuple(torch.cuda.get_device_capability(packed.device.index or 0)) == (12, 0)
 
@@ -714,7 +718,9 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
             pair_q4_k = pair_q4_k or bool(unpacker)
         elif unpacker is not None and (_IQ_GROUPS or ggml_type == T.MXFP4 or is_rocm_torch()):
             iq_groups = unpacker
-            if ggml_type == T.MXFP4 and _MXFP4_WORDS and _reads_words(packed, BLOCK_M):
+            if ggml_type == T.MXFP4 and unpacker > 2 and not (_words_aligned(packed) and _env_on("UNSLOTH_GGUF_MXFP4_WORDS")):
+                iq_groups -= 2
+            elif ggml_type == T.MXFP4 and _MXFP4_WORDS and _reads_words(packed, BLOCK_M):
                 iq_groups += 2  # the same decoder, but five aligned words instead of 17 bytes
     BLOCK_N, BLOCK_K = (packed_rows, values) if trans_b else (values, packed_rows)
     tiles_m = (-(-M // BLOCK_M) + min(E, M)) if grouped else -(-M // BLOCK_M)
