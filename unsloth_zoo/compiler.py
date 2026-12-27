@@ -4902,8 +4902,6 @@ def lora_first_forward(self, x, args, kwargs):
     if (
         adapter in getattr(self, "lora_variant", {})
         or x.dim() < 2
-        or torch_lora_ktail_devices
-        or torch_lora_ktail_force
         or not lora_first_wanted()
         or type(lora_A) is not torch_nn_Linear
         or type(lora_B) is not torch_nn_Linear
@@ -4945,14 +4943,24 @@ def lora_first_forward(self, x, args, kwargs):
     A, B = lora_A.weight, lora_B.weight
     if decode is not None and not compiling:
         A, B = decode._fast_lora_weights(A, B, dtype)  # cast once per update, not once per token
-    xA = self.lora_dropout[adapter](x).to(dtype) @ A.to(dtype).t()
-    xA = xA.reshape(-1, xA.shape[-1])
-    Bt = B.to(dtype).t()
     scaling = self.scaling[adapter]
     bias = base.bias
     if lora_B.bias is not None:
         lora_bias = scaling * lora_B.bias.to(dtype)
         bias = lora_bias if bias is None else bias.to(dtype) + lora_bias
+    if decode is None and (torch_lora_ktail_devices or torch_lora_ktail_force) and torch_lora_ktail_pad(x):
+        # Radeon gfx12: the same order, with the padded weight gradients of lora_forward.
+        delta = torch_lora_ktail_forward(
+            None if bias is None else bias.to(dtype), self.lora_dropout[adapter](x).to(dtype), A.to(dtype), B.to(dtype), scaling,
+        )
+        if add is not None:
+            output = add(delta)
+        else:
+            output = torch_addmm(delta, x2, W.t()) if compiling else delta.addmm_(x2, W.t())
+        return output.view(*x.shape[:-1], output.shape[-1])
+    xA = self.lora_dropout[adapter](x).to(dtype) @ A.to(dtype).t()
+    xA = xA.reshape(-1, xA.shape[-1])
+    Bt = B.to(dtype).t()
     if decode is not None and add is None and bias is None and not compiling:
         # The scale goes into the last product, as in Core's decode: the LoRA needs no buffer filled with zeros.
         delta = xA @ Bt
