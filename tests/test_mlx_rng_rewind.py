@@ -546,7 +546,6 @@ def test_a_resumed_run_continues_the_dropout_masks(tmp_path, compile, saves_key)
     checkpoint = tmp_path / "whole" / "checkpoint-2"
     state = json.loads((checkpoint / "trainer_state.json").read_text())
     if not saves_key:
-        # A checkpoint from before the key was saved still resumes.
         state.pop("mlx_rng_keys", None)
         (checkpoint / "trainer_state.json").write_text(json.dumps(state))
     resumed = run("resumed", str(checkpoint))

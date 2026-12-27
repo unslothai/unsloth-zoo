@@ -3063,7 +3063,7 @@ class MLXTrainer:
         return [float(item) for item in gathered.tolist()]
 
     def _distributed_rng_keys(self):
-        """One key per rank, (-1, -1) where unreadable: ranks may be seeded apart."""
+        """(-1, -1) marks a rank whose key is unreadable."""
         words = _mlx_rng_key() or (-1, -1)
         return list(zip(*(self._distributed_rank_vector(word, as_int=True) for word in words)))
 
