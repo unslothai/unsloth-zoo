@@ -431,14 +431,12 @@ def _tiny_vlm_in_hub_layout(family, base_dir):
 def test_vision_tower_lora_merges_from_a_hub_layout_checkpoint(tmp_path, family):
     """`vision_model.` is renamed on the Siglip / CLIP sub-model, not the composite class: the export kept the base
     vision tower and printed that the merge was complete."""
-    if not H.family_available(family):
-        pytest.skip(reason = f"{family} unavailable in this transformers")
     import transformers as T
     from peft import LoraConfig, get_peft_model
 
     # Transformers 4 saves model_type `lfm2-vl`, which its own AutoConfig cannot load back.
     if family == "lfm2_vl" and int(T.__version__.split(".")[0]) < 5:
-        pytest.skip(reason = "Transformers 4 cannot reload a saved lfm2_vl checkpoint")
+        pytest.skip(reason = "Transformers 4 lacks LFM2-VL or cannot reload its saved model type")
     H.set_offline_cpu_env()
     base_dir, out_dir = os.path.join(str(tmp_path), "base"), os.path.join(str(tmp_path), "merged")
     model = _tiny_vlm_in_hub_layout(family, base_dir)
