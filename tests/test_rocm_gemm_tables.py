@@ -3,10 +3,12 @@
 
 """RX 9070 / R9700: hipBLASLt's size tables are changed to avoid matmul kernels with wrong results."""
 
+import hashlib
 import importlib.util
 import io
 import os
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -87,6 +89,19 @@ TABLE = [
 ] + [{"key": [n, 7, 1, 200], "index": 107285} for n in range(1, 20)]
 
 
+# x @ W with 4,096 columns or rows: kernels with tiny tiles between good neighbours.
+SLOW_TABLE = [
+    {"key": [2112, 4096, 1, 4096], "index": 107285},
+    {"key": [4096, 1088, 1, 2048], "index": 107285},
+    {"key": [2112, 4160, 1, 8192], "index": 107286},
+    {"key": [4160, 1088, 1, 2048], "index": 107283},
+    {"key": [128, 4096, 1, 4096], "index": 107285},
+    {"key": [2112, 4096, 1, 64], "index": 107285},
+    {"key": [2112, 1024, 1, 4096], "index": 107285},
+    {"key": [4096, 4096, 1, 4096], "index": 107286},
+]
+
+
 def table_of(data):
     return unpack(data)[0]["library"]["rows"][0]["library"]["table"]
 
@@ -101,6 +116,42 @@ def test_only_the_bad_entries_change():
     want = [dict(e) for e in TABLE]
     want[0]["index"], want[3]["index"] = 107286, 107283  # the nearest size that uses a good kernel
     assert table_of(new) == want
+
+
+def test_4096_columns_or_rows_get_the_kernels_beside_them():
+    data = library(KERNELS, SLOW_TABLE)
+    want = [dict(e) for e in SLOW_TABLE]
+    want[0]["index"], want[1]["index"] = 107286, 107283  # not narrow products, small inner sizes, other sizes or a kernel with large tiles
+    for right in (gt.GOOD, gt.GOOD + gt.BAD):
+        new = gt.faster_table(data, right)
+        assert table_of(new) == want and unpack(new)[0]["solutions"] == unpack(data)[0]["solutions"]
+        assert gt._proven(data, new, slow = True) and not gt._proven(data, new) and gt._proven(data, data, slow = True)
+    # The inner size 4,096 serves all larger ones, so its neighbour is the entry for 8,192.
+    near = [*SLOW_TABLE, {"key": [2112, 4160, 1, 4096], "index": 107283}]
+    assert table_of(gt.faster_table(library(KERNELS, near), gt.GOOD))[0]["index"] == 107286
+
+
+def test_4096_never_gets_a_kernel_with_wrong_results():
+    beside = [{**e, "index": 107284} if 4160 in e["key"] else e for e in SLOW_TABLE]
+    data = library(KERNELS, beside)
+    assert gt.faster_table(data, gt.GOOD) == data
+    new = gt.faster_table(data, gt.GOOD + gt.BAD)  # right since ROCm 7.14
+    assert [e["index"] for e in table_of(new)[:2]] == [107284, 107284]
+    assert gt._proven(data, new, wrong = False, slow = True) and not gt._proven(data, new, slow = True)
+    safe = gt.faster_table(gt.patched_table(data), gt.GOOD)
+    assert gt.entries_left(safe) == [] and gt._proven(data, safe, slow = True)
+
+
+def test_4096_leaves_other_products_alone():
+    turned = {n: name.replace("Ailk_Bljk", "Alik_Bljk") for n, name in KERNELS.items()}
+    for data in (library(turned, SLOW_TABLE), library(KERNELS, TABLE), library(KERNELS, SLOW_TABLE[:2])):
+        assert gt.faster_table(data, gt.GOOD) == data
+    number = {**KERNELS, 70000: GOOD}  # needs a longer number than the entry has
+    del number[107283], number[107286]
+    small = {n % 65536: name for n, name in number.items() if n != 70000} | {70000: GOOD}
+    table = [{**e, "index": 70000 if e["index"] in (107283, 107286) else e["index"] % 65536} for e in SLOW_TABLE]
+    data = library(small, table)
+    assert gt.faster_table(data, gt.GOOD) == data
 
 
 def test_second_name_of_a_kernel():
@@ -282,6 +333,133 @@ def test_folder(install):
     assert (source / NAME).stat().st_size == len(data)
     os.utime(source / NAME, ns = (stamp, stamp))
     assert gt.protect(torch, {"gfx1201"}, again, root) == "tables" and again != env
+
+
+def know(monkeypatch, *tables, version = (7, 14)):
+    monkeypatch.setattr(gt, "FAST_TABLES", {version: {hashlib.sha256(t).hexdigest() for t in tables}})
+
+
+def test_the_measured_tables():
+    assert set(gt.FAST_TABLES) == {(7, 13), (7, 14)}
+    assert all(len(v) == 4 and all(re.fullmatch("[0-9a-f]{64}", h) for h in v) for v in gt.FAST_TABLES.values())
+
+
+def rocm(torch, hip, name):
+    torch.version, torch.__version__ = types.SimpleNamespace(hip = hip, rocm = name), "2.11.0+rocm" + name
+    return torch
+
+
+@pytest.mark.parametrize("env", [{}, {gt.ENV_FAST: "0"}, {gt.ENV: "0"}])
+def test_4096_with_a_rocm_whose_kernels_are_right(install, monkeypatch, env):
+    """Only these entries change, nothing is said, and the folder is used again."""
+    torch, source, root = install
+    torch, data = rocm(torch, "7.14.60850", "7.14.1"), library(KERNELS, TABLE + SLOW_TABLE)
+    for p in source.iterdir():
+        if "_Ailk_Bljk_" in p.name:
+            p.write_bytes(data)
+    know(monkeypatch, data)
+    said, start = [], dict(env)
+    how = gt.protect(torch, {"gfx1201"}, env, root, say = said.append)
+    assert said == []
+    if start:
+        assert how == ("off" if gt.ENV in start else "not needed") and env == start and not os.path.isdir(root)
+        return
+    folder = pathlib.Path(env[gt.LIBPATH])
+    assert how == "faster" and [p.name for p in folder.iterdir() if p.read_bytes() != (source / p.name).read_bytes()] == [NAME]
+    assert (folder / NAME).read_bytes() == gt.faster_table(data, gt.GOOD + gt.BAD) != data
+    again = dict(env)
+    assert gt.protect(torch, {"gfx1201"}, again, root, say = said.append) == "faster" and again == env and len(os.listdir(root)) == 1
+    assert gt.protect(torch, {"gfx1200"}, {}, root) is None
+
+
+@pytest.mark.parametrize("hip, name, how", [("7.13.99004", "7.13.0", "tables"), ("7.14.60850", "7.14.1", "not needed"),
+                                            ("7.17.26434", "10.2", "not needed"), ("7.2.26015", "7.2", "tables")])
+def test_4096_only_in_the_measured_tables(install, monkeypatch, hip, name, how):
+    """Another version, or a file that differs in one byte, keeps ROCm's own entries."""
+    torch, source, root = install
+    data = library(KERNELS, TABLE + SLOW_TABLE)
+    (source / NAME).write_bytes(data)
+    other = data.replace(b"\xa8distance\xa1x", b"\xa8distance\xa1y")
+    assert len(other) == len(data) and other != data
+    version = tuple(map(int, hip.split(".")[:2]))
+    for tables in ({version: {hashlib.sha256(other).hexdigest()}}, {(9, 9): {hashlib.sha256(data).hexdigest()}}):
+        monkeypatch.setattr(gt, "FAST_TABLES", tables)
+        env = {}
+        assert gt.protect(rocm(torch, hip, name), {"gfx1201"}, env, root, say = lambda _: None) == how
+        assert (gt.LIBPATH in env) == (how == "tables")
+        assert not env or (pathlib.Path(env[gt.LIBPATH]) / NAME).read_bytes() == gt.patched_table(data)
+
+
+def test_4096_in_many_processes_and_with_a_read_only_install(install):
+    torch, source, root = install
+    data = library(KERNELS, SLOW_TABLE)
+    (source / NAME).write_bytes(data)
+    modes = {p: p.stat().st_mode for p in [source, *source.iterdir()]}
+    for p in modes:
+        p.chmod(0o555 if p.is_dir() else 0o444)
+    code = f"""if 1:
+        import importlib.util, sys, types
+        s = importlib.util.spec_from_file_location("gt", {str(ROOT / "unsloth_zoo" / "rocm_gemm_tables.py")!r})
+        gt = importlib.util.module_from_spec(s); s.loader.exec_module(gt)
+        gt.FAST_TABLES = {{(7, 14): {{{hashlib.sha256(data).hexdigest()!r}}}}}
+        torch = types.SimpleNamespace(__file__ = {torch.__file__!r}, version = types.SimpleNamespace(hip = "7.14.1"), __version__ = "2.11.0")
+        env = {{}}
+        print(gt.protect(torch, {{"gfx1201"}}, env, {root!r}), env[gt.LIBPATH])"""
+    try:
+        runs = [subprocess.Popen([sys.executable, "-c", code], stdout = subprocess.PIPE, text = True) for _ in range(6)]
+        said = {p.communicate()[0].strip() for p in runs}
+    finally:
+        for p, mode in modes.items():
+            p.chmod(mode)
+    assert len(said) == 1 and len(os.listdir(root)) == 1
+    how, folder = said.pop().split(" ", 1)
+    assert how == "faster" and (pathlib.Path(folder) / NAME).read_bytes() == gt.faster_table(data, gt.GOOD + gt.BAD)
+    assert (source / NAME).read_bytes() == data
+
+
+@pytest.mark.parametrize("fast", ["1", "0"])
+def test_4096_and_wrong_kernels_together(install, monkeypatch, fast):
+    torch, source, root = install
+    data = library(KERNELS, TABLE + SLOW_TABLE)
+    know(monkeypatch, data, version = (7, 13))
+    rocm(torch, "7.13.99004", "7.13.0")
+    (source / NAME).write_bytes(data)
+    env = {gt.ENV_FAST: fast}
+    assert gt.protect(torch, {"gfx1201"}, env, root, say = lambda _: None) == "tables"
+    new, safe = (pathlib.Path(env[gt.LIBPATH]) / NAME).read_bytes(), gt.patched_table(data)
+    assert new == (gt.faster_table(safe, gt.GOOD) if fast == "1" else safe) and gt.entries_left(new) == []
+
+
+def test_4096_cannot_cost_the_protection(install, monkeypatch):
+    torch, source, root = install
+    data = library(KERNELS, TABLE + SLOW_TABLE)
+    (source / NAME).write_bytes(data)
+    rocm(torch, "7.13.99004", "7.13.0")
+    know(monkeypatch, data, version = (7, 13))
+
+    def fails(*_a):
+        raise ValueError("another layout")
+    monkeypatch.setattr(gt, "faster_table", fails)
+    env = {}
+    assert gt.protect(torch, {"gfx1201"}, env, root, say = lambda _: None) == "tables"
+    assert gt.entries_left((pathlib.Path(env[gt.LIBPATH]) / NAME).read_bytes()) == []
+    know(monkeypatch, data)
+    env = {}
+    assert gt.protect(rocm(torch, "7.14.60850", "7.14.1"), {"gfx1201"}, env, root) == "not needed" and env == {}
+
+
+@pytest.mark.parametrize("used", [False, True])
+def test_4096_after_products_before_the_import(install, monkeypatch, used):
+    """ROCm has read its own tables then: that costs speed only, so nothing runs and nothing is said."""
+    torch, source, root = install
+    (source / NAME).write_bytes(library(KERNELS, SLOW_TABLE))
+    know(monkeypatch, library(KERNELS, SLOW_TABLE))
+    monkeypatch.setattr(gt, "_runs_bad_kernel", None)
+    env, card = {}, rocm(Card(torch.__file__, used, True), "7.14.60850", "7.14.1")
+    assert gt.protect(card, {"gfx1201"}, env, root) == "faster" and gt.LIBPATH in env
+    gt.check_late(card, env, say = None)
+    assert (env == {}) == used and card.made == []
+    assert gt.settle(card, on("cuda"), env) == (not used) and env == {}
 
 
 def test_no_symbolic_links(install, monkeypatch):
