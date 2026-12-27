@@ -52,7 +52,8 @@ def test_what_only_the_r9700_was_timed_with(card, arch, on):
     for name in RT._R9700_ONLY:
         fmt = name if name == "mxfp8" else "gguf"
         found = [RT.rocm_expert_tile(0, fmt, rows, trans_b, name) for trans_b in (FORWARD, BACKWARD) for rows in ROWS]
-        assert any(found) is on and RT.rocm_tiles_on(0, name) is on
+        # The ternary types have no tile of their own: only the LoRA inside was timed.
+        assert any(found) is (on and not name.startswith("TQ")) and RT.rocm_tiles_on(0, name) is on
     assert RT.rocm_tiles_on(0)
 
 
