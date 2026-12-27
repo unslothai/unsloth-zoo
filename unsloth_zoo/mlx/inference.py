@@ -23680,9 +23680,6 @@ inline void mc_post_rows(
 }
 """
 
-# Multi-row (2-8) controllers in stock's per-row order: the down projection as MLX's split-K steel GEMM (one
-# simdgroup per K partition, same MMA blocks, partials summed in order) or its gemv_wide, and the FP32 gates as
-# gemv_wide or steel GEMM over K = rank, reading the narrow weights without the cast.
 _MCV_HEADER = """
 template <typename WT>
 inline void mcv_down_splitk(
@@ -24390,14 +24387,13 @@ def _mcv_cfg(*values):
 
 
 def _mcv_splitk(rows, rank, k):
-    # MLX's steel_gemm_splitk partitioning: (gemm_k_iterations, split_k_partitions).
     tiles = ((rows + 31) // 32) * ((rank + 31) // 32)
     parts = min(max(2, 1 << max(k // 16 // tiles - 1, 0).bit_length()), 32)
     return k // 16 // parts, parts
 
 
 def _mcv_simds(parts):
-    # Simdgroups take the partitions in turn; pipelines before M3 can cap below 1024 threads (see _launch_simds).
+    # Pre-M3 pipelines can cap below 1024 threads.
     return min(parts, 32 if _gpu_generation() >= 15 else 16)
 
 
@@ -24452,8 +24448,7 @@ def _mcv_launch(ctrls, xs, pairs, msgs, msg_offset, msg_slots, norm_weights, nor
             output_shapes = [(rows, rank)] * n_ctrl, output_dtypes = [mx.float32] * n_ctrl,
         )
     fuse_norm = norm_weights is not None
-    # MLX's K tile for these small transposed-B FP32 GEMMs: 32 on its small device class, else 16 (mlx 0.33 also
-    # forces 16 for H * R >= 2**18, which only rank 64 reaches, where both tiles divide K).
+    # MLX's large-matrix override only affects rank 64, divisible by either tile.
     mma_bk = (32 if _gpu_class() in ("g", "p") else 16) if up == "mma" else 0
     outs = _mcv_up_kernel(n_ctrl, len(xs) == 1, fuse_norm, mma_bk)(
         inputs = [*hiddens, *(c.forget_weight for c in ctrls), *(c.gain_weight for c in ctrls), *xs, msgs,
@@ -24532,10 +24527,7 @@ def _mc_ref_out(native_mc_call, ctrl, x, msg, nw, norm_eps, out_dtype):
 
 def _mc_pre_post_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps, norm_eps, rows = 2, down = None,
                           n_ctrl = 1, shared_x = True, shared_nw = True):
-    """With `down` (the 2-8-row path), the verdict is the up-projection order that matches stock (MLX releases route the
-    FP32 gates differently), or False. Stock's dispatch keys on the row count and the down weight's layout; that check
-    launches every controller of the group's own pipeline, which the controller count and input and norm sharing select.
-    Without `down`, one controller is checked as before."""
+    """Return the bit-exact gate order, True for legacy pre/post, or False to decline."""
     from .attention import _stock_runs_nax
 
     shared_x, shared_nw = shared_x or n_ctrl == 1, shared_nw or n_ctrl == 1 or nwt is None
@@ -24563,15 +24555,14 @@ def _mc_pre_post_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps,
             ) for j in range(0, 6 * n_ctrl, 6)]
             nws = None if nwt is None else [(normal((hidden,), 6 * i + 5, 1.0) + 1.0).astype(nwt)
                                             for i in range(1 if shared_nw else n_ctrl)]
-            # The FP32 output before the norm's rounding also tells apart reduction orders the rounding can hide.
+            # Norm rounding can hide a wrong reduction order.
             slot = 2 if n_ctrl == 1 else 0
             ins = [(s, xs[0 if shared_x else i], msgs[..., slot + i, :]) for i, s in enumerate(stubs)]
             checks = [(None, mx.float32, [native_mc_call(*a) for a in ins])] + ([] if nws is None else [
                 (tuple(nws), out_dtype, [_mc_ref_out(native_mc_call, *a, nws[0 if shared_nw else i], norm_eps, out_dtype)
                                          for i, a in enumerate(ins)])])
             verdict = False
-            # On NAX stock's FP32 GEMM follows MLX_ENABLE_TF32 when evaluated, which can differ from when this graph is
-            # built; gemv_wide never reads it.
+            # NAX GEMM reads MLX_ENABLE_TF32 at evaluation time; gemv_wide does not.
             for up in ((None,) if down is None else ("wide",) if _stock_runs_nax() else ("wide", "mma")):
                 if all(_settled(mx.array_equal(out.view(mx.uint8), ref.view(mx.uint8)).item())
                        for norm, dtype, refs in checks for out, ref in zip(_mc_pre_post_launch(
@@ -24579,10 +24570,9 @@ def _mc_pre_post_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps,
                     verdict = up or True
                     break
         except ValueError as error:
-            # MLX's "[eval] ... during function transformations like compile or vmap": fall back without caching failure.
             if "transformation" in str(error):
                 return False
-            verdict = False  # a launch MLX refuses ("Thread group size (...) is greater than ...") fails every time
+            verdict = False
         except RuntimeError as error:
             _unless_failed_buffer(error)
             return False
@@ -24658,13 +24648,11 @@ def _mc_t1_weights(dw, fw, gw, eps):
 
 
 def _mcv_down(ctrls, hidden, rank):
-    # The FP32 gates take gemv_wide only as the transpose of dense row-major weights. The down projection takes
-    # gemv_wide for a dense row-major weight, and split-K for a dense column-major one except on NAX.
-    if rank % 4 or rank > 64 or hidden % 2:
+    if rank % 4 or rank > 64 or hidden % 2 or os.environ.get("UNSLOTH_MLX_INKLING2_MC_MULTI_ROW") == "0":
         return None
     from .attention import _stock_runs_nax
 
-    column, kinds = "native" if _stock_runs_nax() else "splitk", set()
+    column, selected = "native" if _stock_runs_nax() else "splitk", None
     for c in ctrls:
         weights = (c.down_weight, c.forget_weight, c.gain_weight)
         try:
@@ -24675,15 +24663,16 @@ def _mcv_down(ctrls, hidden, rank):
         down, forget, gain = (v.strides for v in views)
         if forget != (rank * unit, unit) or gain != forget:
             return None
-        # MLX runs gemv_wide from M3 (generation 15) on; this path declines a row-major down weight before that.
         kind = ("wide" if down == (2 * hidden * unit, unit) and _gpu_generation() >= 15 else
                 column if down == (unit, rank * unit) else None)
-        # The kernels load the gates, and a wide down weight, as vec4; gemv_wide declines misaligned offsets too.
+        if kind is None or (selected is not None and selected != kind):
+            return None
+        # Only the gates and wide down projection load vec4.
         if any(ctypes.addressof(ctypes.c_char.from_buffer(v)) % (4 * unit)
                for v in views[0 if kind == "wide" else 1:]):
             return None
-        kinds.add(kind)
-    return kinds.pop() if len(kinds) == 1 else None
+        selected = kind
+    return selected
 
 
 def _try_fused_mc_group(native_mc_call, ctrls, xs, msgs, msg_offset, msg_slots, norms, out_dtype):
