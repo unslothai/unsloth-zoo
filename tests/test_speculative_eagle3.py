@@ -377,6 +377,20 @@ def test_items_in_batch_count_the_supervised_rows(tmp_path):
     assert torch.equal(batch["labels"][:, 1:] != -100, loss_mask)
 
 
+def test_collator_counts_implicit_labels_without_mutating_input_ids():
+    from transformers import default_data_collator
+    from unsloth_zoo.speculative.eagle3 import _SupervisedRowLabels
+
+    collate = _SupervisedRowLabels(default_data_collator)
+    # The same ID can be a real EOS and right padding. Only the mask distinguishes them.
+    row = {"input_ids": [5, 6, 2, 2], "attention_mask": [1, 1, 1, 0]}
+    batch = collate([row])
+    assert batch["labels"].tolist() == [[-100, 6, 2, -100]]
+    assert batch["input_ids"].tolist() == [[5, 6, 2, 2]]
+    explicit = collate([dict(row, labels = [5, -100, 2, 2])])
+    assert explicit["labels"].tolist() == [[-100, -100, 2, -100]]
+
+
 def test_draft_config_keeps_rope_on_every_transformers():
     """transformers < 5 LlamaConfig reads rope_theta / rope_scaling; >= 5 reads rope_parameters."""
     from transformers import LlamaConfig
@@ -548,10 +562,11 @@ def test_teacher_matches_softcapped_target_logits(tmp_path):
     assert torch.allclose(loss, ref, rtol = 1e-4, atol = 1e-5), (float(loss), float(ref))
 
 
-def test_accumulation_window_count_reaches_the_loss(tmp_path, monkeypatch):
+@pytest.mark.parametrize("implicit_labels", [False, True], ids = ["explicit", "implicit"])
+def test_accumulation_window_count_reaches_the_loss(tmp_path, monkeypatch, implicit_labels):
     """Unsloth's Trainer.__init__ wrapper clears the count marker on the model before init."""
     import copy
-    from transformers import Trainer
+    from transformers import Trainer, default_data_collator
     from unsloth_zoo.loss_utils import NUM_ITEMS_LABELS_ATTR, _unsloth_get_batch_samples
 
     init = Trainer.__init__
@@ -566,8 +581,14 @@ def test_accumulation_window_count_reaches_the_loss(tmp_path, monkeypatch):
     drafter = _drafter(target)
     gen = torch.Generator().manual_seed(2)
     ids = [torch.randint(0, VOCAB, (24,), generator = gen).tolist() for _ in range(2)]
-    rows = [{"input_ids": ids[0], "labels": [-100] * 20 + ids[0][20:]},
-            {"input_ids": ids[1], "labels": [-100] * 2 + ids[1][2:]}]
+    if implicit_labels:
+        rows = [{"input_ids": ids[0][:8] + [0] * 16, "attention_mask": [1] * 8 + [0] * 16},
+                {"input_ids": ids[1], "attention_mask": [1] * 24}]
+        expected = 7 + 23
+    else:
+        rows = [{"input_ids": ids[0], "labels": [-100] * 20 + ids[0][20:]},
+                {"input_ids": ids[1], "labels": [-100] * 2 + ids[1][2:]}]
+        expected = 4 + 22
 
     def step(bs, ga):
         d = copy.deepcopy(drafter).train()
@@ -582,14 +603,15 @@ def test_accumulation_window_count_reaches_the_loss(tmp_path, monkeypatch):
                                        gradient_accumulation_steps = ga, max_steps = 1, learning_rate = 1e-2,
                                        optim = "sgd", max_grad_norm = 0, report_to = "none", save_strategy = "no",
                                        use_cpu = True)
-        T(model = d, target_model = target, args = args, train_dataset = Dataset.from_list(rows)).train()
+        T(model = d, target_model = target, args = args, train_dataset = Dataset.from_list(rows),
+          data_collator = default_data_collator if implicit_labels else None).train()
         return seen, d.fc.weight.detach() - drafter.fc.weight.detach()
 
     torch.manual_seed(0)
     seen_full, full = step(2, 1)
     torch.manual_seed(0)
     seen_ga, ga = step(1, 2)
-    assert seen_full == [26] and seen_ga == [26, 26]
+    assert seen_full == [expected] and seen_ga == [expected, expected]
     assert torch.allclose(ga, full, rtol = 1e-4, atol = 1e-7)
 
 
