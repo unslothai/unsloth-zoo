@@ -3999,6 +3999,35 @@ def _prepare_shard_merge(*, model, **kwargs):
         return prepare_saving(model = model, **kwargs)
 
 
+def _hub_shard_headers(repo_id, filenames, sizes, revision, token):
+    """{file: (its size, its safetensors header)}, read from the Hub without the weights."""
+    from huggingface_hub import HfApi
+    api, headers = HfApi(token = token), {}
+    for filename in filenames:
+        tensors = api.parse_safetensors_file_metadata(repo_id, filename, revision = revision).tensors
+        headers[filename] = sizes[filename], {
+            key: {"dtype": info.dtype, "shape": list(info.shape), "data_offsets": list(info.data_offsets)}
+            for key, info in tensors.items()
+        }
+    return headers
+
+
+def _write_stand_in(directory, filename, size_and_header):
+    """A shard with its real header and no data: a sparse file, which takes no room on the disk."""
+    size, header = size_and_header
+    length = size - 8 - max(entry["data_offsets"][1] for entry in header.values())
+    encoded = json.dumps(header, separators = (",", ":")).encode().ljust(length)
+    if len(encoded) != length: raise ValueError(f"the header of {filename} does not fit")
+    path = os.path.join(directory, filename)
+    with open(path, "wb") as file:
+        file.write(length.to_bytes(8, "little") + encoded)
+        file.truncate(size)
+    if getattr(os.stat(path), "st_blocks", size) * 512 > len(encoded) + (1 << 20):
+        os.remove(path)
+        raise OSError("this disk has no sparse files")
+    return path
+
+
 def prepare_saving(
     model,
     save_directory,
@@ -4014,6 +4043,7 @@ def prepare_saving(
     safe_serialization = True,
     merges_in_place = False,
     keeps_one_shard = None,
+    source_size = 0,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     from huggingface_hub.serialization._base import parse_size_to_int
@@ -4058,9 +4088,11 @@ def prepare_saving(
         save_size = min(save_size, min_size_in_bytes)
 
     def too_small(free):
-        if free >= save_size: return False
+        # `source_size`: a base that is not on this disk yet is downloaded whole, and can be larger than the model in memory.
+        if free >= max(save_size, source_size): return False
         # An upload that removes each shard before it writes the next never holds more than one.
-        return keeps_one_shard is None or element_size > 2 or free < min_size_in_bytes or not keeps_one_shard()
+        if keeps_one_shard is not None and element_size <= 2 and free >= min_size_in_bytes and keeps_one_shard(): return False
+        return free < save_size
 
     if not os.path.exists(save_directory):
         try:
@@ -6518,31 +6550,45 @@ def merge_and_overwrite_lora(
             and os.path.isdir(save_directory) and os.path.samefile(model_name, save_directory)
         )
 
+        _stand_ins = {}
         def _keeps_one_shard():
-            # False when the merge needs all shards at once: split on a T4, restacked, dequantized, or not on disk yet.
+            # False when the merge needs more: shards that are split on a T4, restacked, dequantized or resized.
+            text, vocab_size = (_source_config or {}).get("text_config") or _source_config or {}, _config_vocab_size(config)
             if (
                 save_method != "merged_16bit" or base_model_is_quantized or _find_quantization_config(_source_config)
                 or os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") == "0"
                 or os.environ.get("UNSLOTH_PUSH_ONE_SHARD", "1") == "0"
                 or any(_has_directory_component(f) for f in safetensors_list)
                 or any(getattr(m, "modules_to_save", None) is not None for m in model.modules())
+                or text.get("vocab_size", vocab_size) != vocab_size
                 or should_split_shards(
                     DEVICE_TYPE == "cuda" and "Tesla T4" in torch.cuda.get_device_name(0),
                     config, safetensors_list, max_size_in_bytes,
                 )
             ): return False
+            base = find_lora_base_model(model)
             if is_local_path:
-                paths = [os.path.join(model_name, f) for f in safetensors_list]
-                if not _local_snapshot_is_complete(model_name): return False
-            else:
-                cached = {}
-                with tempfile.TemporaryDirectory() as probe:
-                    if _hub_revision is None or not _try_copy_all_from_cache(
-                        model_name, safetensors_list, probe, _get_hf_cache_dir(), token,
-                        revision = _hub_revision, defer = lambda _: True, deferred = cached,
-                    ): return False
-                paths = list(cached.values())
-            return not has_single_experts(paths, find_lora_base_model(model))
+                return _local_snapshot_is_complete(model_name) and not has_single_experts(
+                    [os.path.join(model_name, f) for f in safetensors_list], base)
+            if _hub_revision is None: return False
+            paths = {}
+            with tempfile.TemporaryDirectory() as probe:
+                if not _try_copy_all_from_cache(
+                    model_name, safetensors_list, probe, _get_hf_cache_dir(), token,
+                    revision = _hub_revision, defer = lambda _: True, deferred = paths,
+                ):
+                    # Not downloaded yet. The checks before the merge read headers only, so stand-ins do until then.
+                    try:
+                        _stand_ins.update(_hub_shard_headers(model_name, safetensors_list, _hub_shard_sizes, _hub_revision, token))
+                        paths = {f: _write_stand_in(probe, f, _stand_ins[f]) for f in safetensors_list}
+                    except Exception as error:
+                        print(f"Unsloth: the files of `{model_name}` cannot be downloaded and uploaded one by one: {error}")
+                        _stand_ins.clear()
+                        return False
+                if has_single_experts(paths.values(), base):
+                    _stand_ins.clear()
+                    return False
+            return True
 
         (
             username, repo_id, hf_api, token,
@@ -6564,6 +6610,7 @@ def merge_and_overwrite_lora(
             use_temp_file = use_temp_file,
             merges_in_place = _merges_in_place,
             keeps_one_shard = _keeps_one_shard if push_to_hub and low_disk_space_usage else None,
+            source_size = total_size_in_bytes if push_to_hub and low_disk_space_usage and not is_local_path else 0,
         )
         use_temp_file = use_temp_file or new_use_temp_file
         _save_dir_path = Path(save_directory)
@@ -6980,7 +7027,23 @@ def merge_and_overwrite_lora(
             )
 
         final_safetensors_list = []
+        def _download_shard(filename):
+            hf_hub_download(
+                repo_id = model_name,
+                filename = filename,
+                repo_type = "model",
+                local_dir = save_directory,
+                cache_dir = _hf_cache_dir,
+                token = token,
+                revision = _hub_revision,
+            )
 
+        def _fetch_shard(filename):
+            if _stand_ins.pop(filename, None) is not None:
+                os.remove(os.path.join(save_directory, filename))
+                _download_shard(filename)
+
+        if copied_all_from_cache: _stand_ins.clear()
         _reset_moe_merge_state()
 
         for filename in ProgressBar(safetensors_list, desc = "Unsloth: Preparing safetensor model files"):
@@ -7017,15 +7080,8 @@ def merge_and_overwrite_lora(
                 _replaced_shards.append(filename)
 
             elif not copied_all_from_cache and low_disk_space_usage and not os.path.exists(file_path) and not is_local_path:
-                hf_hub_download(
-                    repo_id = model_name,
-                    filename = filename,
-                    repo_type = "model",
-                    local_dir = save_directory,
-                    cache_dir = _hf_cache_dir,
-                    token = token,
-                    revision = _hub_revision,
-                )
+                if filename in _stand_ins: _write_stand_in(save_directory, filename, _stand_ins[filename])
+                else: _download_shard(filename)
             pass
             if _replaces_link_entry:
                 _assert_shard_is_inside(file_path, save_directory)
@@ -7238,7 +7294,7 @@ def merge_and_overwrite_lora(
     _seeded_head_keys = _seed_unbacked_trained_tensors(
         save_directory, final_safetensors_list, lora_weights, _merge_model_class_name,
         output_dtype = output_dtype, tie_word_embeddings = _merge_tie_word_embeddings,
-        sources = _deferred_sources,
+        sources = _deferred_sources, fetch = _fetch_shard,
     ) if save_method == "merged_16bit" else {}
     if _seeded_head_keys:
         print(f"Unsloth: Writing {len(_seeded_head_keys)} trained tensor(s) absent from the "
@@ -7286,6 +7342,7 @@ def merge_and_overwrite_lora(
     _widened_total_size = 0
     _fp8_header_cache = {}
     for filename in ProgressBar(final_safetensors_list, desc=f'Unsloth: Merging weights into {"mxfp4" if save_method=="mxfp4" else "16bit"}'):
+        _fetch_shard(filename)
         if _mxfp4_rewrite is not None:
             _rewrite_compressed_mxfp4_shard(save_directory, filename, _mxfp4_rewrite, output_dtype)
         if _int_rewrite is not None:
@@ -8963,7 +9020,7 @@ pass
 
 def _seed_unbacked_trained_tensors(save_directory, safetensors_list, lora_weights,
                                    model_class_name, output_dtype = None,
-                                   tie_word_embeddings = False, sources = None):
+                                   tie_word_embeddings = False, sources = None, fetch = None):
     """Must run before the merge loop, so later stages treat the seeded keys as ordinary shard keys."""
     if not safetensors_list: return {}
     sources = {} if sources is None else sources
@@ -9001,6 +9058,7 @@ def _seed_unbacked_trained_tensors(save_directory, safetensors_list, lora_weight
             f"the save directory at a larger volume."
         )
 
+    if fetch is not None: fetch(target)
     source = sources.get(target) or path
     with open(source, "rb") as f:
         length_of_header = int.from_bytes(f.read(8), "little")
