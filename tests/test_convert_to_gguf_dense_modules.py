@@ -17,7 +17,6 @@ GEMMA = (("2_Dense", 32, 96), ("3_Dense", 96, 32))
 
 def _export(tmp_path, capsys, layers = GEMMA, architecture = "Gemma3TextModel", declares = True, knows_new_name = True,
             dense_type = OLD_NAME, weights = "model.safetensors", **overrides):
-    """Run convert_to_gguf on a sentence-transformers folder: (was the flag passed, was the user warned)."""
     model = tmp_path / "model"
     model.mkdir()
     (model / "config.json").write_text(json.dumps({"architectures": [architecture], "hidden_size": 32}), encoding = "utf-8")
@@ -87,7 +86,6 @@ def test_dense_layers_that_cannot_be_kept_are_named(tmp_path, capsys, case):
 
 @pytest.mark.parametrize("case", (
     dict(layers = ()),
-    # llama.cpp reads LFM2-ColBERT's projection without being asked, whichever library saved it.
     dict(layers = (("1_Dense", 32, 16),), architecture = "Lfm2Model", dense_type = "pylate.models.Dense.Dense"),
     dict(layers = (("1_Dense", 32, 16),), architecture = "Lfm2BidirectionalModel", dense_type = NEW_NAME),
 ), ids = ("no_dense", "lfm2_pylate", "lfm2_sentence_transformers"))
