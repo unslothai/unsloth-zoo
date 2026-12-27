@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Path.stat is patched: a real foreign owner needs root."""
+"""Path.stat is patched: a foreign owner needs root."""
 
 import os
 import pathlib

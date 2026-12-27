@@ -1,23 +1,8 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""The last norm of a model runs outside the decoder layers and is compiled on its own. Inductor may offer two block
-sizes for its sum and time them, once per graph, so the policy and the reference of DPO could round apart in it. The
-generated class passes the option that keeps one size."""
+"""One norm block size, or DPO's policy and reference could round apart."""
 
 import ast
 import importlib.util
@@ -60,7 +45,6 @@ def options(tmp_path, monkeypatch):
     monkeypatch.setattr(compiler, "fake_norm_pkg", types.SimpleNamespace(mod = module), raising = False)
 
     def of(name):
-        """The options the generated decorator of `name` compiles with."""
         tree = ast.parse(compiler.create_standalone_class(name, "fake_norm_pkg.mod", [], fullgraph = True))
         (function,) = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
         (value,) = [k.value for d in function.decorator_list for k in d.keywords if k.arg == "options"]
@@ -71,7 +55,7 @@ def options(tmp_path, monkeypatch):
 
 def test_a_norm_is_compiled_with_one_block_size(options, monkeypatch):
     monkeypatch.delenv("UNSLOTH_BLOCK_FIXED_SUM_BLOCKS", raising = False)
-    assert hasattr(torch._inductor.config, "dynamic_scale_rblock")   # a torch that renames it must fail here
+    assert hasattr(torch._inductor.config, "dynamic_scale_rblock")
     assert options("FakeRMSNorm") == {"shape_padding": True, "dynamic_scale_rblock": False}
 
 

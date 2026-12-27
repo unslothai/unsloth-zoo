@@ -280,8 +280,8 @@ class _Float32SummedEmbedding(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input_ids, weight, padding_idx):
         ctx.save_for_backward(input_ids)
-        ctx.num_weights, ctx.padding_idx = weight.shape[0], -1 if padding_idx is None else padding_idx
-        return F.embedding(input_ids, weight, padding_idx)
+        ctx.num_weights, ctx.padding_idx = weight.shape[0], padding_idx
+        return torch.embedding(weight, input_ids)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -289,27 +289,82 @@ class _Float32SummedEmbedding(torch.autograd.Function):
         return None, _embedding_gradient(grad_output, input_ids, ctx.num_weights, ctx.padding_idx), None
 
 
+def _replace(name, patch):
+    """Patches torch.<name>, not F.<name> that calls it: torchao looks F.<name> up and TorchScript compiles it."""
+    patch._unsloth_float32_sum = True
+    if hasattr(torch.jit, "trace"):  # torch 2.16 removed TorchScript, Unsloth restores only "script"
+        torch.jit._builtins._register_builtin(patch, f"aten::{name}")
+    setattr(torch, name, patch)
+
+
 def sum_embedding_gradients_in_float32():
-    """Patches F.embedding, which scaled embeddings (Gemma) and direct callers go through as well."""
-    original = F.embedding
+    original = torch.embedding
     if hasattr(original, "_unsloth_float32_sum"):
         return
 
     @functools.wraps(original)
-    def embedding(input, weight, padding_idx = None, max_norm = None, norm_type = 2.0, scale_grad_by_freq = False,
-                  sparse = False):
+    def embedding(weight, indices, padding_idx = -1, scale_grad_by_freq = False, sparse = False):
         # Exact types: a DTensor or a fake tensor keeps torch's own backward.
         if type(weight) not in (torch.nn.Parameter, torch.Tensor) or weight.device.type != "cpu" \
                 or weight.dtype not in (torch.bfloat16, torch.float16) or not weight.requires_grad \
-                or not torch.is_grad_enabled() or max_norm is not None or scale_grad_by_freq or sparse \
-                or torch.compiler.is_compiling() or torch._C._are_functorch_transforms_active():
-            return original(input, weight, padding_idx, max_norm, norm_type, scale_grad_by_freq, sparse)
-        if padding_idx is not None and -weight.shape[0] <= padding_idx < 0:
-            padding_idx += weight.shape[0]
-        return _Float32SummedEmbedding.apply(input, weight, padding_idx)
+                or not torch.is_grad_enabled() or scale_grad_by_freq or sparse or torch.compiler.is_compiling() \
+                or torch.jit.is_tracing() or torch._C._are_functorch_transforms_active():
+            return original(weight, indices, padding_idx, scale_grad_by_freq, sparse)
+        return _Float32SummedEmbedding.apply(indices, weight, padding_idx)
 
-    embedding._unsloth_float32_sum = True
-    F.embedding = embedding
+    _replace("embedding", embedding)
+
+
+class _Float32SummedLayerNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, shape, weight, bias, eps):
+        output, mean, rstd = torch.native_layer_norm(input, shape, weight, bias, eps)
+        ctx.save_for_backward(input, weight, bias, mean, rstd)
+        ctx.shape, ctx.eps = shape, eps
+        return output
+
+    @staticmethod
+    def backward(ctx, grad):
+        input, weight, bias, mean, rstd = ctx.saved_tensors
+        need_input, _, need_weight, need_bias = ctx.needs_input_grad[:4]
+        input_grad = torch.ops.aten.native_layer_norm_backward(
+            grad, input, ctx.shape, mean, rstd, weight, bias, [need_input, False, False])[0]
+        weight_grad = bias_grad = None
+        width = math.prod(ctx.shape)
+        grad, input = grad.reshape(-1, width), input.reshape(-1, width)
+        rows = max(1, 2**20 // width)
+        if need_bias:
+            # Tensor.sum adds up in float32 and rounds once: too early for a float32 bias.
+            bias_grad = grad.sum(0) if bias.dtype == grad.dtype else sum(g.float().sum(0) for g in grad.split(rows))
+            bias_grad = bias_grad.view(ctx.shape).to(bias.dtype)
+        if need_weight:
+            weight_grad = 0
+            for g, x in zip(grad.split(rows), input.split(rows)):
+                # Normalized again, in float32: the saved mean and rstd are rounded.
+                normalized = torch.native_layer_norm(x.float(), (width,), None, None, ctx.eps)[0]
+                weight_grad = weight_grad + normalized.mul_(g).sum(0)
+            weight_grad = weight_grad.view(ctx.shape).to(weight.dtype)
+        return input_grad, None, weight_grad, bias_grad, None
+
+
+def sum_layer_norm_gradients_in_float32():
+    """torch's CPU kernel sums these gradients in bfloat16, which stops growing after some hundred similar rows."""
+    original = torch.layer_norm
+    if hasattr(original, "_unsloth_float32_sum"):
+        return
+
+    @functools.wraps(original)
+    def layer_norm(input, normalized_shape, weight = None, bias = None, eps = 1e-5, cudnn_enable = True):
+        params = [p for p in (weight, bias) if p is not None]
+        if type(input) is not torch.Tensor or any(type(p) not in (torch.nn.Parameter, torch.Tensor) for p in params) \
+                or input.device.type != "cpu" or input.dtype not in (torch.bfloat16, torch.float16) \
+                or not any(p.requires_grad for p in params) or not torch.is_grad_enabled() \
+                or torch.compiler.is_compiling() or torch.jit.is_tracing() \
+                or torch._C._are_functorch_transforms_active() or not input.numel():
+            return original(input, normalized_shape, weight, bias, eps, cudnn_enable)
+        return _Float32SummedLayerNorm.apply(input, tuple(normalized_shape), weight, bias, eps)
+
+    _replace("layer_norm", layer_norm)
 
 
 class _TiedEmbedding(torch.autograd.Function):
@@ -1623,8 +1678,10 @@ def map_tables_from_cache(model, resolve):
         return 0
     index = resolve("model.safetensors.index.json")
     if index is not None:
+        from unsloth_zoo.shard_names import _shard_name_stays_inside
         with open(index, encoding = "utf-8") as f:
-            files = {key: resolve(name) for key, name in json.load(f)["weight_map"].items()}
+            files = {key: resolve(name) if _shard_name_stays_inside(name) else None
+                     for key, name in json.load(f)["weight_map"].items()}
     else:
         files = None
     headers, mapped = {}, 0

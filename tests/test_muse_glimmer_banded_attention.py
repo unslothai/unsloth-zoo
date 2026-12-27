@@ -124,6 +124,38 @@ def test_defers_on_decode_step(_clean_router):
     assert out == "DEFERRED"
 
 
+@pytest.mark.parametrize("local", [True, False])
+@torch.no_grad()
+def test_one_token_grouped_decode(_clean_router, monkeypatch, local):
+    monkeypatch.setattr(mg, "_PACK_MASKED_DECODE", True, raising=False)
+    module = MuseGlimmerTextAttention(ng=16, is_local_attention=local)
+    gen = torch.Generator().manual_seed(349)
+    q = torch.randn(2, 32, 1, 128, generator=gen)
+    k, v = torch.randn(2, 2, 2, 137, 128, generator=gen).unbind()
+    mask = torch.zeros(2, 1, 1, 137, dtype=torch.bool)
+    mask[0, :, :, 7:104] = True
+    mask[1, :, :, 12:102] = True
+    scale = 0.083
+    expected = F.scaled_dot_product_attention(
+        q, k.repeat_interleave(16, 1), v.repeat_interleave(16, 1), attn_mask=mask, scale=scale,
+    )
+    call = mg._sdpa_maybe_muse_glimmer_banded
+    out, _ = call(module, q, k, v, mask, scaling=scale)
+    assert not _clean_router
+    torch.testing.assert_close(out, expected.transpose(1, 2))
+    for other in (None, mask.expand(-1, 32, -1, -1), mask.float()):
+        assert call(module, q, k, v, other)[0] == "DEFERRED"
+    assert call(module, q, k, v, mask, dropout=0.1)[0] == "DEFERRED"
+    assert call(module, q, k, v, mask, position_bias=q)[0] == "DEFERRED"
+    with torch.enable_grad():
+        assert call(module, q, k, v, mask)[0] == "DEFERRED"
+    module.training = True
+    assert call(module, q, k, v, mask)[0] == "DEFERRED"
+    module.training = False
+    monkeypatch.setattr(mg, "_PACK_MASKED_DECODE", False)
+    assert call(module, q, k, v, mask)[0] == "DEFERRED"
+
+
 def test_defers_on_padded_mask(_clean_router):
     mask = _band_mask(S_ON, W).clone()
     mask[..., :, S_ON // 2] = False

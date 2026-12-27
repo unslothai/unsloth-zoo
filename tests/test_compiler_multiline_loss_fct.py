@@ -70,7 +70,7 @@ GRANITE_SPEECH = """    def forward(self, input_ids=None, attention_mask=None, l
 """
 
 
-# CPU time, not wall (runners deschedule); bounds the exponential backtracking of issue 1571.
+# CPU time, as runners deschedule; bounds issue 1571's exponential backtracking.
 _REWRITE_CPU_BUDGET_S = 5.0
 
 

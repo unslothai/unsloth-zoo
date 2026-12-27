@@ -1354,7 +1354,7 @@ def train_on_responses_only(
             if int(row[k]) in turn_end_ids: return True
             k -= 1
         return False
-    if _auto_parts and "<|call|>" in token_ids and "<|start|>" in token_ids:
+    if (_auto_parts or _detected_parts) and "<|call|>" in token_ids and "<|start|>" in token_ids:
         _assistant = tokenizer("<|start|>assistant", add_special_tokens = False).input_ids
         if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
             harmony_call = (token_ids["<|call|>"], token_ids["<|start|>"], _assistant)
@@ -1936,7 +1936,8 @@ def train_on_responses_only(
         if num_proc is None or num_proc == 1: return None
         if not _num_proc_was_auto: return num_proc
         try:
-            if len(dataset) < _MIN_ROWS_FOR_MULTIPROC: return None
+            # Automatic counts need 4x the rows (20,000); other counts keep 5,000.
+            if len(dataset) < _MIN_ROWS_FOR_MULTIPROC * (4 if getattr(num_proc, "automatic", False) else 1): return None
         except TypeError:
             return None
         return num_proc
@@ -3071,8 +3072,41 @@ def _link_tool_turns(convo):
 pass
 
 
-def _turns_of(dataset):
-    return (turn for row in dataset.select_columns(["conversations"]) for turn in row["conversations"])
+def _any_turn(dataset, key, in_arrow, in_turn):
+    """Answer from Arrow via `in_arrow` when conclusive; otherwise decode rows, since `_indices` can hide a match."""
+    found = _any_turn_in_arrow(dataset, key, in_arrow)
+    if found is False or (found and dataset._indices is None):
+        return found
+    return any(in_turn(turn) for row in dataset.select_columns(["conversations"]) for turn in row["conversations"])
+pass
+
+
+def _any_turn_in_arrow(dataset, key, in_arrow):
+    import pyarrow as pa
+    from datasets.features.features import require_decoding
+
+    if not isinstance(dataset, Dataset) or dataset.format["type"] is not None or require_decoding(dataset.features["conversations"]):
+        return None
+    found = False
+    for rows in dataset.data.column("conversations").chunks:
+        if not (pa.types.is_list(rows.type) or pa.types.is_large_list(rows.type)) or rows.null_count:
+            return None
+        turns = rows.flatten()
+        if not pa.types.is_struct(turns.type) or turns.null_count or turns.type.get_field_index(key) < 0:
+            return None
+        answer = in_arrow(turns.field(key))
+        if answer is None:
+            return None
+        found = found or answer
+    return found
+pass
+
+
+def _any_list(values):
+    import pyarrow as pa
+    if pa.types.is_list(values.type) or pa.types.is_large_list(values.type):
+        return values.null_count < len(values)
+    return False if pa.types.is_null(values.type) or pa.types.is_string(values.type) else None
 pass
 
 
@@ -3133,7 +3167,7 @@ def standardize_data_formats(
         # A column of nulls is plain data.
         has_calls = any(isinstance(value, list) for value in uniques.get("tool_calls", ()))
         if not has_calls and not isinstance(dataset, IterableDataset):
-            has_calls = any(isinstance(message.get("tool_calls"), list) for message in _turns_of(dataset))
+            has_calls = _any_turn(dataset, "tool_calls", _any_list, lambda message: isinstance(message.get("tool_calls"), list))
     # A stream cannot be searched first, so each later conversation is checked for calls.
     late_calls = isinstance(dataset, IterableDataset) and "role" in uniques and not has_calls
     if has_calls:
@@ -3247,10 +3281,12 @@ def standardize_data_formats(
     # Later rows of a non-iterable dataset cannot add columns to the turns, so look before the first batch fixes them.
     has_tool_turns = bool(tool_keys) or not roles.isdisjoint(tool_roles)
     if not has_tool_turns and tool_roles and "tools" in column_names and not isinstance(dataset, IterableDataset):
-        has_tool_turns = any(
-            type(message[role_key]) is str and _normalize_role_alias(message[role_key]) in tool_roles
-            for message in _turns_of(dataset)
-        )
+        is_tool_role = lambda value: type(value) is str and _normalize_role_alias(value) in tool_roles
+        def any_tool_role(values):
+            import pyarrow as pa
+            if not (pa.types.is_string(values.type) or pa.types.is_large_string(values.type)): return None
+            return any(map(is_tool_role, values.unique().to_pylist()))
+        has_tool_turns = _any_turn(dataset, role_key, any_tool_role, lambda message: is_tool_role(message[role_key]))
 
     # The memo is capped so a dataset cannot grow it without bound.
     _ALIAS_MEMO_LIMIT = 64
@@ -3668,6 +3704,14 @@ def _tokenizer_threads(num_proc):
         yield
     finally:
         os.environ["TOKENIZERS_PARALLELISM"] = "False"
+
+
+def _tokenizer_has_threads():
+    import os
+
+    with _tokenizer_threads(None):
+        value = os.environ.get("TOKENIZERS_PARALLELISM")
+    return value is None or value.lower() not in ("", "off", "false", "f", "no", "n", "0")
 
 
 def _map_to_disk_kwargs(dataset):
@@ -4095,8 +4139,15 @@ def sft_prepare_dataset(
             )
         else:
             map_kwargs["batch_size"] = _iterable_batch_size(dataset)
-        from unsloth_zoo.dataset_utils import _map_to_disk_kwargs, _tokenizer_threads
+        from unsloth_zoo.dataset_utils import _map_to_disk_kwargs, _tokenizer_has_threads, _tokenizer_threads
         _tokenize_map_kwargs = {**map_kwargs, **_map_to_disk_kwargs(dataset)}
+        if getattr(tokenizer, "is_fast", False) and not isinstance(dataset, IterableDataset):
+            from unsloth_zoo.dataset_num_proc import workers_that_pay
+            # Its own threads fill every core, so workers help only without them or with much Python per row.
+            _workers_help = do_messages or do_prompt_completion or do_formatting_func or not _tokenizer_has_threads()
+            _tokenize_map_kwargs["num_proc"] = workers_that_pay(
+                map_kwargs["num_proc"], dataset, 10_001 if _workers_help else float("inf"),
+            )
 
         if do_messages or do_prompt_completion:
             assistant_only_loss = bool(getattr(args, "assistant_only_loss", False))
@@ -4285,7 +4336,7 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
-                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(
                         _batched_rows(_tokenize_pc, _tokenize_pc_rows) if _batch_map else _tokenize_pc,
                         batched=_batch_map,
@@ -4379,7 +4430,7 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message = ".*couldn't be hashed properly.*")
-                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(
                         _batched_rows(_tokenize_messages, _tokenize_messages_rows) if _batch_map else _tokenize_messages,
                         batched=_batch_map,
@@ -4392,7 +4443,7 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
-                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(_tokenize, batched = True, remove_columns = source_column_names, **_tokenize_map_kwargs)
 
         # transformers' collator rebuilds labels from input_ids, dropping assistant masks: keep TRL's for messages.

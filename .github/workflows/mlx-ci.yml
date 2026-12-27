@@ -38,7 +38,7 @@ jobs:
     steps:
       # harden-runner block mode is Linux-only.
       - name: Harden runner (audit)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c  # v2.24.1
         with:
           egress-policy: audit
 
@@ -123,9 +123,11 @@ jobs:
         run: python -m pytest tests/test_mlx_compile_reports.py -v -rs
 
       - name: tests/test_mlx_cache_limit.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_cache_limit.py -v -rs
 
       - name: tests/test_mlx_qwen4_published_pictures.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_qwen4_published_pictures.py -v -rs
 
       - name: tests/test_mlx_batch_rows.py
@@ -181,7 +183,7 @@ jobs:
       - name: tests/test_mlx_speculative_metal.py (qwen4_exp, FP verify rows, sparse drafter)
         if: matrix.part == 2
         # Deselected cases load bf16 checkpoints this runner cannot hold.
-        run: python -m pytest tests/test_mlx_speculative_metal.py -k "qwen4 or fp_verify_rows or nvfp4_verify_rows or one_pass_over_the_kv_prefix or causal_chunk_rows or one_row_sdpa_bits_where_the_vector_kernel_changes or top_candidates_chunks or sparse_drafter_engages or draft_mlp_shares or grouped_draft_head_rescore or sixteen_row_draft or attention_only_tree or attention_tree or glimmer_round or sliding_draft_prompt_capture or drops_unread_features or sized_trees_verify_a_replys" -v -rs
+        run: python -m pytest tests/test_mlx_speculative_metal.py -k "inkling2_dspark or qwen4 or fp_verify_rows or nvfp4_verify_rows or one_pass_over_the_kv_prefix or causal_chunk_rows or one_row_sdpa_bits_where_the_vector_kernel_changes or top_candidates_chunks or sparse_drafter_engages or draft_mlp_shares or grouped_draft_head_rescore or sixteen_row_draft or attention_only_tree or attention_tree or glimmer_round or sliding_draft_prompt_capture or drops_unread_features or sized_trees_verify_a_replys" -v -rs
 
       - name: tests/test_mlx_speculative.py
         if: matrix.part == 2
@@ -227,6 +229,10 @@ jobs:
       - name: tests/test_mlx_resume_adapter_mismatch.py
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_resume_adapter_mismatch.py -v -rs
+
+      - name: tests/test_mlx_step_state.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_step_state.py -v -rs
 
       - name: tests/test_mlx_shape_guard.py
         if: matrix.part == 2

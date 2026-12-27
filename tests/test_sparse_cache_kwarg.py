@@ -22,7 +22,7 @@ def _env(monkeypatch):
     for name in list(os.environ):
         if name.startswith("UNSLOTH_SPARSE_"):
             monkeypatch.delenv(name, raising = False)
-    # No dynamo.config.patch(disable=True): it leaks into later tests' compiled mask builders.
+    # No dynamo.config.patch(disable=True): it leaks into later tests' mask builders.
     yield
 
 

@@ -15,7 +15,7 @@ YARN = {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 
 
 
 def test_load_vllm_accepts_rope_scaling():
-    # unsloth passes load_vllm only the kwargs named in its signature.
+    # unsloth passes load_vllm only kwargs in its signature.
     assert "rope_scaling" in inspect.getfullargspec(vllm_utils.load_vllm).args
 
 

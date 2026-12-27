@@ -19,8 +19,9 @@ from .host_copy import Parts, fast_copies_to_ram, to_ram
 from .hf_utils import dtype_from_config
 from .private_staging import keep_mode, precreate_private_temp
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
-from .expert_stacks import shards_left_to_the_second_pass, stack_per_expert_weights, stacked_layout
+from .expert_stacks import has_single_experts, shards_left_to_the_second_pass, stack_per_expert_weights, stacked_layout
 from .saved_names import names_transformers_cannot_read
+from .shard_names import _shard_name_stays_inside
 from unsloth_zoo.temporary_patches.common import UNSLOTH_ENABLE_LOGGING, logger
 from collections import defaultdict
 
@@ -3984,6 +3985,7 @@ def prepare_saving(
     min_size_in_bytes = 100_000_000,
     use_temp_file = False,
     safe_serialization = True,
+    merges_in_place = False,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     from huggingface_hub.serialization._base import parse_size_to_int
@@ -4023,6 +4025,9 @@ def prepare_saving(
         return_state_dict = True,
     )
     save_size = _save_size_in_bytes(state_dict, element_size, safe_serialization)
+    if merges_in_place:
+        # The shards are already there: at most one is rewritten beside itself at a time.
+        save_size = min(save_size, min_size_in_bytes)
 
     if not os.path.exists(save_directory):
         try:
@@ -4790,43 +4795,6 @@ def _carry_over_rope_scaling(base_config, trained_config, model):
 pass
 
 
-def _shard_name_stays_inside(name):
-    """Whether `name` stays under its directory by both POSIX and Windows rules, as exports move between them."""
-    if not isinstance(name, str) or not name:
-        return False
-    if "\x00" in name:
-        # `os.path.exists` raises ValueError on NUL.
-        return False
-    if ntpath.splitdrive(name)[0]:
-        # `ntpath.isabs("C:..\\x")` is False and normpath keeps `C:` ahead of the `..`, so reject any drive.
-        return False
-    # Windows trims trailing spaces and periods, so `.. .` opens as `..`; a plain rstrip would miss that.
-    def _as_windows_opens_it(component):
-        if component and not (set(component) - {".", " "}):
-            _dots = component.count(".")
-            return "" if _dots == 0 else ("." if _dots == 1 else "..")
-        return component.rstrip(" .")
-
-    _windows_view = "\\".join(
-        _as_windows_opens_it(_component)
-        for _component in name.replace("/", "\\").split("\\")
-    )
-    for _candidate in (name, _windows_view):
-        for _module in (posixpath, ntpath):
-            if _module.isabs(_candidate):
-                return False
-            if _candidate[:1] in ("\\", "/"):
-                # Rooted but drive-relative: `ntpath.isabs` can say False, yet it lands at the current drive's root.
-                return False
-            # Normalise the candidate alone: a prefix test on a stand-in root can be fooled by a sibling of its name.
-            _normalized = _module.normpath(_candidate)
-            if _normalized in (_module.curdir, _module.pardir):
-                return False
-            if _normalized.startswith(_module.pardir + _module.sep):
-                return False
-    return True
-
-
 def _has_directory_component(name):
     """Whether `name` puts its shard in a subdirectory, under EITHER separator rule.
 
@@ -5207,6 +5175,25 @@ pass
 
 
 _REMOTE_STALE_FILES = ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin", "hf_quant_config.json")
+
+
+def _names_in(paths):
+    names = set()
+    for path in paths:
+        with safe_open(path, framework = "pt", device = "cpu") as f:
+            names.update(f.keys())
+    return names
+
+
+def _refuse_unreadable_names(names, model, where):
+    random, unread = names_transformers_cannot_read(names, model)
+    if random:
+        raise RuntimeError(
+            f"Unsloth: do not use the merged model in `{where}`. Transformers would load {len(random)} of its "
+            f"weights as random numbers, for example {random[0]}, because the files name them differently, for example "
+            f"{unread[0]}. Save the LoRA adapter with `save_pretrained` instead, it is not affected. Please report this at "
+            "https://github.com/unslothai/unsloth/issues."
+        )
 
 
 def _remove_previous_remote_weights(hf_api, repo_id, filenames):
@@ -6462,6 +6449,11 @@ def merge_and_overwrite_lora(
         if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
             _source_config = _source_config_dict(model_name, token, _config_commit)
             _refuse_packed_quant_base(_find_quantization_config(_source_config), model_name, save_method)
+        # Only a base Unsloth wrote for this merge: running out of disk in a user's own folder would damage it.
+        _merges_in_place = (
+            not push_to_hub and getattr(get_model_name, "is_temporary_copy", False)
+            and os.path.isdir(save_directory) and os.path.samefile(model_name, save_directory)
+        )
 
         (
             username, repo_id, hf_api, token,
@@ -6481,6 +6473,7 @@ def merge_and_overwrite_lora(
             merge_into_original = True,
             min_size_in_bytes = max_size_in_bytes,
             use_temp_file = use_temp_file,
+            merges_in_place = _merges_in_place,
         )
         use_temp_file = use_temp_file or new_use_temp_file
         _save_dir_path = Path(save_directory)
@@ -7131,7 +7124,8 @@ def merge_and_overwrite_lora(
     _fp8_post_cleanup = base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit"
     # Captured before the loop rewrites them to 16bit: scale cleanup anchors on weights that were FP8.
     _fp8_prerewrite_keys = _collect_fp8_weight_keys(save_directory, final_safetensors_list, _deferred_sources) if _fp8_post_cleanup else set()
-    _defer_low_disk = low_disk_space_usage and push_to_hub and _fp8_post_cleanup
+    _uploads_as_it_goes = low_disk_space_usage and push_to_hub
+    _defer_low_disk = _uploads_as_it_goes and _fp8_post_cleanup
 
     # merged_16bit only: a seeded 16bit head beside packed mxfp4 or native-quant tensors would not reload.
     _seeded_head_keys = _seed_unbacked_trained_tensors(
@@ -7174,6 +7168,14 @@ def merge_and_overwrite_lora(
     _vocab_modules = _untargeted_vocab_modules(
         _merge_base_model, lora_weights, _merge_tie_word_embeddings, _per_layer_rows,
     ) if save_method == "merged_16bit" else {}
+    if _uploads_as_it_goes and not _defer_low_disk and save_method == "merged_16bit":
+        _merge_inputs = [_deferred_sources.get(f) or os.path.join(save_directory, f) for f in final_safetensors_list]
+        # Stacks are made of several shards: upload after that.
+        _defer_low_disk = has_single_experts(_merge_inputs, _merge_base_model)
+        if not _defer_low_disk and not _is_quant_dequant:
+            # The merge keeps the names of a 16-bit base, so stop before the first shard upload.
+            _refuse_unreadable_names(_names_in(_merge_inputs), _merge_base_model, save_directory)
+    _uploaded_names = set()
     _widened_total_size = 0
     _fp8_header_cache = {}
     for filename in ProgressBar(final_safetensors_list, desc=f'Unsloth: Merging weights into {"mxfp4" if save_method=="mxfp4" else "16bit"}'):
@@ -7230,7 +7232,8 @@ def merge_and_overwrite_lora(
                 for key in f.keys():
                     weight_map[key] = filename
 
-        if low_disk_space_usage and push_to_hub and not _defer_low_disk:
+        if _uploads_as_it_goes and not _defer_low_disk:
+            _uploaded_names.update(_names_in([file_path]))
             upload_items(filename)
             os.remove(os.path.join(save_directory, filename))
         pass
@@ -7244,20 +7247,11 @@ def merge_and_overwrite_lora(
         for filename, _stacked_keys in stack_per_expert_weights(save_directory, final_safetensors_list, _merge_base_model).items():
             weight_map = {key: name for key, name in weight_map.items() if name != filename}
             weight_map.update(dict.fromkeys(_stacked_keys, filename))
-    _written_files = [os.path.join(save_directory, f) for f in final_safetensors_list]
-    if save_method == "merged_16bit" and all(os.path.exists(f) for f in _written_files):
-        _written_names = set()
-        for _file in _written_files:
-            with safe_open(_file, framework = "pt", device = "cpu") as f:
-                _written_names.update(f.keys())
-        _random, _unread = names_transformers_cannot_read(_written_names, _merge_base_model)
-        if _random:
-            raise RuntimeError(
-                f"Unsloth: do not use the merged model in `{save_directory}`. Transformers would load {len(_random)} of its "
-                f"weights as random numbers, for example {_random[0]}, because the files name them differently, for example "
-                f"{_unread[0]}. Save the LoRA adapter with `save_pretrained` instead, it is not affected. Please report this at "
-                "https://github.com/unslothai/unsloth/issues."
-            )
+    if save_method == "merged_16bit":
+        _written_files = [os.path.join(save_directory, f) for f in final_safetensors_list]
+        _refuse_unreadable_names(
+            _uploaded_names or _names_in(_written_files), _merge_base_model, repo_id if _uploaded_names else save_directory,
+        )
     if _fp8_post_cleanup:
         if regenerate_index:
             for filename in final_safetensors_list:
@@ -7267,13 +7261,15 @@ def merge_and_overwrite_lora(
                 with safe_open(file_path, framework = "pt", device = "cpu") as f:
                     for key in f.keys():
                         weight_map[key] = filename
-        if _defer_low_disk:
-            for filename in final_safetensors_list:
-                upload_items(filename)
-                try:
-                    os.remove(os.path.join(save_directory, filename))
-                except FileNotFoundError:
-                    pass
+    if _defer_low_disk:
+        for filename in final_safetensors_list:
+            upload_items(filename)
+            try:
+                os.remove(os.path.join(save_directory, filename))
+            except FileNotFoundError:
+                pass
+        if not regenerate_index and os.path.exists(os.path.join(save_directory, "model.safetensors.index.json")):
+            upload_items("model.safetensors.index.json")
     pass
 
     if save_method == "merged_16bit":

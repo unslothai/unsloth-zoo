@@ -53,7 +53,7 @@ def test_a_star_import_of_peft_utils_succeeds():
     reason = "needs ruff",
 )
 def test_the_narrow_gate_is_clean_so_it_can_stay_gating():
-    """Source lint now gates on this: a new undefined name must fail here, and an exec-defined one needs the inline noqa that says so."""
+    """A new undefined name must fail here; an exec-defined one needs an inline noqa."""
     result = subprocess.run(
         [
             sys.executable, "-m", "ruff", "check",
