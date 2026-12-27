@@ -232,6 +232,28 @@ def _warn_fallback(what, err):
         warnings.warn(f"Unsloth: GGUF Triton {what} failed ({type(err).__name__}: {err}); using the torch path.")
 
 
+# Timed on T4, RTX 3090, 4060 Ti and 5060 Ti only; smaller weights got slower on the 4060 Ti.
+_DENSE_Q4_K_MIN = 2**25
+_DENSE_Q4_K_ARCHS = frozenset(((7, 5), (8, 6), (8, 9), (12, 0)))
+_DENSE_Q4_K_CARDS = {}
+
+
+@torch.compiler.assume_constant_result
+def _dense_q4_k_card(index):
+    ok = _DENSE_Q4_K_CARDS.get(index)
+    if ok is None:
+        arch = tuple(torch.cuda.get_device_capability(index))
+        ok = arch in _DENSE_Q4_K_ARCHS and (arch != (12, 0) or "GeForce" in torch.cuda.get_device_name(index))
+        _DENSE_Q4_K_CARDS[index] = ok
+    return ok
+
+
+def _dense_q4_k(ggml_type, dtype, values, index):
+    if not _DENSE_Q4_K or ggml_type != T.Q4_K or dtype not in (torch.float16, torch.bfloat16) or values < _DENSE_Q4_K_MIN:
+        return False
+    return _dense_q4_k_card(index)
+
+
 def _dequant_triton(packed, ggml_type, shape, dtype):
     qk, bs = GGML_BLOCK[ggml_type]
     K = shape[-1]
@@ -245,7 +267,8 @@ def _dequant_triton(packed, ggml_type, shape, dtype):
     BLOCK_R = 16
     grid = (-(-rows // BLOCK_R), -(-(K // qk) // NB))
     args = (packed, out, _table(packed.device), rows, K, ggml_row_bytes(ggml_type, K))
-    constexprs = dict(TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True)
+    constexprs = dict(TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True,
+                      PAIR_Q4_K = _dense_q4_k(ggml_type, out.dtype, rows * K, packed.device.index or 0))
     if _GGUF_FAST_LAUNCH:
         # Skips JITFunction's per-call binding.
         index = packed.device.index if packed.device.index is not None else torch.cuda.current_device()
@@ -345,7 +368,7 @@ def _dequant_traced(packed, ggml_type, shape, dtype):
     _tk.dequantize_kernel[grid](
         packed, out, _cuda_table(packed.device.index or 0), rows, K, row_bytes,
         TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True,
-        num_warps = 4, enable_fp_fusion = False,
+        PAIR_Q4_K = _dense_q4_k(ggml_type, dtype, rows * K, packed.device.index or 0), num_warps = 4, enable_fp_fusion = False,
     )
     return out
 
@@ -630,6 +653,7 @@ def _env_triton_38(name):
         return False
 
 
+_DENSE_Q4_K = _env_triton_38("UNSLOTH_GGUF_TRITON")
 _PAIR_Q4_K = _env_triton_38("UNSLOTH_GGUF_Q4_K_PAIRS")
 _PAIR_Q5_K = _env_triton_38("UNSLOTH_GGUF_Q5_K_PAIRS")
 _ROW_MAP = _env_triton_38("UNSLOTH_GGUF_ROW_MAP")
