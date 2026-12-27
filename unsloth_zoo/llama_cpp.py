@@ -4985,7 +4985,7 @@ def _converter_supports_no_mtp(converter_location):
 
 
 def _sentence_transformers_dense(input_folder, architecture):
-    """`{folder: config and type}` of the Dense layers, except LFM2's, which llama.cpp always keeps."""
+    """Omits LFM2's 1_Dense, which llama.cpp always keeps."""
     def _read(*path):
         with open(os.path.join(input_folder, *path), "r", encoding = "utf-8") as f:
             return json.load(f)
@@ -6670,7 +6670,6 @@ def quantize_gguf(
                 text = text.strip()
                 if text: details += f"\n--- llama-quantize {label} ---\n{text}"
             if "importance matrix for tensor dense_" in details and "dense_[23]" not in arguments:
-                # The imatrix has no data for embedding Dense layers, and the smallest types need it.
                 arguments = f'--tensor-type "dense_[23]=Q8_0" {arguments}'
                 command = f"{_quote(newer_quantizer or quantizer_location)} {arguments}"
                 continue
