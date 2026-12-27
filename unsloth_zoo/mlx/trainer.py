@@ -9525,15 +9525,16 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         # Mirror `_prepare_dataset`'s EOS contract; mismatch desyncs labeled vs unlabeled.
         if append_eos and eos_id is not None and (not encoded or encoded[-1] != eos_id):
             encoded.append(eos_id)
-        if len(encoded) > max_seq_length:
+        if getattr(mask_fn, "arguments", {}).get("last_response_only"):  # the last one that is not cut off
             encoded = encoded[:max_seq_length]
-        if len(encoded) < 2:
+        if min(len(encoded), max_seq_length) < 2:
             return None
+        # Masked before the cut: the end of a chat tells which answers lost their reasoning.
         result = mask_fn({"input_ids": [encoded]})
         labels = result["labels"]
         if hasattr(labels, "tolist"):
             labels = labels.tolist()
-        return (encoded, labels[0])
+        return (encoded[:max_seq_length], labels[0][:max_seq_length])
 
     # Truncation can leave a row all -100, and mean cross_entropy is NaN on 0/0.
     def _has_valid_labels(labels):
@@ -9564,7 +9565,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     if not all_items:
         raise ValueError(
             "No training data found after tokenization. "
-            "Check your dataset and formatting_func."
+            "Check your dataset, formatting_func and max_seq_length."
         )
 
     # Order must match create_ordered_batches so train_on_responses_only sees the same stream.
