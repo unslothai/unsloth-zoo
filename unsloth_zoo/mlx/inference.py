@@ -24477,6 +24477,7 @@ def _traced_arrays(*arrays):
 
 
 def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
+    """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
     arrays = (q, k, v)
     for operand in (kwargs["mask"], kwargs.get("sinks")):
         if isinstance(operand, mx.array):
@@ -24604,7 +24605,7 @@ def _bounded_proj_col0(proj, d_rel, extent, threshold):
         return False
     if d_rel == 0:
         return True
-    # mx.compile can reuse a clip graph keyed by the integer bits of a float threshold.
+    # MLX can reuse the clip graph for an integer with the same bits as the float threshold.
     max_p = 1.5e38 / (d_rel * max(2**64, threshold))
     limit = struct.unpack("<I", struct.pack("<f", max_p))[0]
     try:
@@ -24640,7 +24641,7 @@ def _banded_clipped_rel_hooks(cls, language, owns):
     except (OSError, TypeError, SyntaxError):
         return ()
 
-    # Class identity alone misses an instance override that writes to r in place.
+    # Object identity alone does not exclude an instance override that writes to r in place.
     @functools.wraps(orig_call)
     def call_route(self, /, *args, **kwargs):
         if (owns(self) and not any(name in vars(self) for name in _BANDED_HOOK_NAMES)
@@ -24711,7 +24712,7 @@ def _banded_attention_route(cls, language, producer):
                 and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0")
 
     def produce(native, packed, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
-        # Proven if the last query precedes the last key, key zero is beyond the band, or (T=1, bounded clipped rel) dist=0 is not -inf.
+        # Last key: key 0 is outside the band, or bounded clipping keeps its self-key finite; single row is scope.
         rel_bound = getattr(_BANDED_REL_STATE, "bound", None)
         matched = (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
                    and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
