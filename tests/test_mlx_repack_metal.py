@@ -948,7 +948,6 @@ def test_native_checkpoints_restore_stock_layouts(monkeypatch, tmp_path):
 
 
 def _pack_from_another_thread(model):
-    """Pack `model` as a warm-up on another thread would, unless this thread holds the layouts."""
     def warm_up():
         if repack.conversion_lock.acquire(blocking=False):
             try:
@@ -956,7 +955,7 @@ def _pack_from_another_thread(model):
             finally:
                 repack.conversion_lock.release()
 
-    mx.eval(model.parameters())   # a lazy array belongs to the thread that built it
+    mx.eval(model.parameters())
     with ThreadPoolExecutor(1) as pool:
         pool.submit(warm_up).result()
 
@@ -964,7 +963,7 @@ def _pack_from_another_thread(model):
 @nax_only
 def test_a_projection_packed_on_another_thread_serves_this_one(monkeypatch):
     x = mx.random.normal((1, 512), key=mx.random.key(3)).astype(mx.bfloat16)
-    for _ in range(2):   # the second pack of a shape skips checks that would evaluate it
+    for _ in range(2):
         model, head, _ = _setup_compact_head(monkeypatch, via="none")
         _pack_from_another_thread(model)
         assert repack.read_record(head) is not None
@@ -992,7 +991,7 @@ def test_merged_save_writes_stock_layouts_beside_a_warm_up(monkeypatch, tmp_path
 
     class Lock:
         def __enter__(self):
-            if get_ident() == saver:   # the save now waits for the warm-up, or runs after it
+            if get_ident() == saver:
                 publish.set()
             return lock.__enter__()
 
@@ -1011,7 +1010,7 @@ def test_merged_save_writes_stock_layouts_beside_a_warm_up(monkeypatch, tmp_path
             packing = pool.submit(inference.pin_fast_verify, model, True)
             assert prepared.wait(60)
 
-        def restore_then_warm_up(target):   # the save takes its own references next, and packing declines shared arrays
+        def restore_then_warm_up(target):   # the save takes its references next; packing declines shared arrays
             restore(target)
             if warm_up == "preparing":
                 publish.set()
@@ -1027,14 +1026,14 @@ def test_merged_save_writes_stock_layouts_beside_a_warm_up(monkeypatch, tmp_path
         assert np.array_equal(np.array(saved[f"language_model.lm_head.{name}"].view(mx.uint8)), data)
     monkeypatch.setattr(repack, "conversion_lock", lock)
     _pack_from_another_thread(model)
-    assert (repack.read_record(head) is not None) == (warm_up == "starts_late")   # the save released the layouts
+    assert (repack.read_record(head) is not None) == (warm_up == "starts_late")
 
 
 @nax_only
 def test_lora_wraps_stock_layouts_beside_a_warm_up(monkeypatch):
     from mlx_lm.models import llama
 
-    _setup_compact_head(monkeypatch, via="none")   # its packing stubs
+    _setup_compact_head(monkeypatch, via="none")
     model = llama.Model(llama.ModelArgs(
         model_type="llama", hidden_size=512, num_hidden_layers=1, intermediate_size=512, num_attention_heads=4,
         rms_norm_eps=1e-5, vocab_size=1024, tie_word_embeddings=False))

@@ -44,7 +44,6 @@ _tiles = WeakValueDictionary()
 
 
 def holds_layouts(fn):
-    """Keep other threads from packing or restoring a projection until `fn` returns."""
     @functools.wraps(fn)
     def held(*args, **kwargs):
         with conversion_lock:
@@ -174,7 +173,7 @@ def copy_projection(projection, memo, omit):
 
 
 def restore_model(model):
-    """Hold `conversion_lock` until the stock layouts are used: a warm-up on another thread may be packing `model`."""
+    """Callers hold `conversion_lock`: another thread may be packing `model`."""
     if has_tiles() and hasattr(model, "named_modules"):
         for _, module in model.named_modules():
             _restore(module)
@@ -3685,7 +3684,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
         self.group_size, self.bits, self.mode = group_size, bits, "affine"
         self._dtype_lock, self._storage_lock = RLock(), RLock()
         packed, tile = tile, _tile_view(tile, dtype, dtype, group_size, bits)
-        # Any thread may read a published tile, but only this one can evaluate a view it leaves lazy.
+        # Only this thread may evaluate a view it leaves lazy.
         if not _evaluated or tile is not packed:
             mx.eval(tile)
         dict.__setitem__(self, "repacked", tile)
