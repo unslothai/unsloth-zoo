@@ -88,6 +88,50 @@ def test_torch_reference_stays_compiled(monkeypatch):
     assert module.mamba2_chunk_scan is decorated
 
 
+@pytest.mark.parametrize("trains", [False, True])
+def test_selective_scan_leaves_the_graph_only_to_train_on_older_torch(monkeypatch, trains):
+    monkeypatch.setitem(sys.modules, "mamba_ssm", None)
+    monkeypatch.setattr(compiler, "_associative_scan_trains", lambda: trains)
+    traced = []
+
+    def mamba_selective_scan(x, *args, **kwargs):
+        traced.append(torch.compiler.is_compiling())
+        return x * 2
+
+    module = _modeling_module(_original_decorator()("selective_scan_fn", "mamba_ssm")(mamba_selective_scan))
+    compiler.disable_hub_mamba_ssm_kernels(module)
+    x = torch.randn(4, requires_grad = True)
+    torch._dynamo.reset()
+    _compiled_caller(module)(x).sum().backward()
+    assert traced and set(traced) == {trains}
+    torch.testing.assert_close(x.grad, torch.full((4,), 2.0))
+    traced.clear()
+    torch._dynamo.reset()
+    with torch.no_grad():
+        _compiled_caller(module)(x)
+    assert traced and all(traced), "generation keeps the scan in the graph"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "only a card uses the scan that older torch cannot train")
+def test_jamba_scan_trains_with_a_dynamic_length():
+    from transformers.models.jamba import modeling_jamba
+    module = types.ModuleType("transformers.models.jamba.modeling_jamba")
+    module.scan = modeling_jamba.mamba_selective_scan
+    compiler.disable_hub_mamba_ssm_kernels(module)
+    torch._dynamo.reset()
+    step = torch.compile(lambda *a: module.scan(*a, use_associative_scan = True)[0], dynamic = True)
+    for length in (16, 24):
+        g = torch.Generator().manual_seed(length)
+        draw = lambda *shape: torch.rand(*shape, generator = g).cuda().requires_grad_(True)
+        h, dt, A, B, C, D = draw(2, 8, length), draw(2, 8, length), draw(8, 4), draw(2, 4, length), draw(2, 4, length), draw(8)
+        got = step(h, dt, -A, B, C, D)
+        want = modeling_jamba.mamba_selective_scan(h, dt, -A, B, C, D, use_associative_scan = False)[0]
+        torch.testing.assert_close(got, want, rtol = 1e-3, atol = 1e-3)
+        grads = [torch.autograd.grad(y.square().sum(), (h, dt, B)) for y in (got, want)]
+        for a, b in zip(*grads):
+            torch.testing.assert_close(a, b, rtol = 1e-3, atol = 1e-2)
+
+
 def test_kernels_layer_only_disabled_when_kernelized(monkeypatch):
     kernels_layer = pytest.importorskip("kernels._internals.layer.layer")
     monkeypatch.setitem(sys.modules, "mamba_ssm", None)

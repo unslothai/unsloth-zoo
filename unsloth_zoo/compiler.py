@@ -5786,7 +5786,12 @@ def _kernelized_now(func):
     return entry is not None and entry[1] is not type(func).forward
 
 
-def _disabled_kernel_call(obj, package_kernel):
+def _associative_scan_trains():
+    """torch < 2.15 refuses associative_scan's backward when a dynamic length is lifted into the graph."""
+    return tuple(int(v) for v in torch.__version__.split(".")[:2]) >= (2, 15)
+
+
+def _disabled_kernel_call(obj, package_kernel, trains_outside = False):
     def run_kernel(*args, **kwargs):
         return obj(*args, **kwargs)
 
@@ -5794,7 +5799,7 @@ def _disabled_kernel_call(obj, package_kernel):
     disabled = torch.compiler.disable(run_kernel, recursive = True)
 
     def call(*args, **kwargs):
-        if package_kernel or _kernelized_now(obj):
+        if package_kernel or _kernelized_now(obj) or (trains_outside and torch.is_grad_enabled()):
             return disabled(*args, **kwargs)
         return obj(*args, **kwargs)
 
@@ -5817,9 +5822,10 @@ def disable_hub_mamba_ssm_kernels(modeling_file, UNSLOTH_ENABLE_LOGGING = False)
             continue
         package_kernel = bool(nonlocals.get("is_new_implementation"))
         is_module = isinstance(obj, torch.nn.Module)
-        if not package_kernel and not is_module:
+        trains_outside = nonlocals["func_name"] == "selective_scan_fn" and not _associative_scan_trains()
+        if not package_kernel and not is_module and not trains_outside:
             continue  # torch reference only, nothing to keep out of the graph
-        setattr(modeling_file, name, _disabled_kernel_call(obj, package_kernel))
+        setattr(modeling_file, name, _disabled_kernel_call(obj, package_kernel, trains_outside))
         wrapped += 1
     if wrapped and UNSLOTH_ENABLE_LOGGING:
         print(f"Unsloth: Disabled compiling {wrapped} mamba_ssm kernel calls in {modeling_file.__name__}")
