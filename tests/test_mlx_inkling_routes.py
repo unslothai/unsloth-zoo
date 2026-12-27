@@ -126,3 +126,67 @@ def test_verify_rechecks_affine_dispatch(fusion, monkeypatch, packed):
     monkeypatch.setattr(type(mlp), "__call__", lambda self, x, indices: cached + 1)
     assert fusion._verify_experts_fused(*args) is None
     assert mx.all(mlp(x, indices) == 1).item()
+
+
+def test_nvfp4_eager_probe_defers_staged_rows(fusion, monkeypatch):
+    from types import SimpleNamespace
+
+    spec, x = object(), mx.ones(16)
+    def launch(value):
+        fusion._NVFP4_T1_TRACE.seen = True
+        return value + 1
+
+    monkeypatch.setitem(fusion._NVFP4_T1_VERDICTS, spec, True)
+    monkeypatch.setattr(fusion, "_nvfp4_t1_launch", lambda spec: launch)
+    monkeypatch.setattr(fusion, "_nvfp4_t1_kernels", lambda: SimpleNamespace(dummy = x))
+    pending, submissions = [lambda: None], []
+    monkeypatch.setattr(fusion.offload.STAGED_FILLS, "fills", pending, raising = False)
+    monkeypatch.setattr(mx, "async_eval", lambda y: submissions.append(bool(pending)))
+    disabled = fusion._nvfp4_compile_disabled()
+    try:
+        mx.disable_compile()
+        result = fusion._nvfp4_t1_run(spec, (x,), None)
+        assert not submissions and result is None
+        pending.clear()
+        assert fusion._nvfp4_t1_run(spec, (x,), None) is not None
+        assert submissions == [False]
+    finally:
+        if not disabled:
+            mx.enable_compile()
+
+
+def test_nvfp4_marker_requires_original_dispatch(fusion, monkeypatch):
+    switch = pytest.importorskip("mlx_vlm.models.switch_layers")
+    base = switch.SwitchGLU
+    mlp = base(64, 64, 4)
+    pack = fusion._NVFP4GateUp(mlp, switch.QuantizedSwitchLinear)
+    pack.active_scopes = 1
+    monkeypatch.setitem(fusion._MOE_GATE_UP_PACKS, id(mlp), pack)
+    mlp.__class__ = fusion._fused_moe_gate_up_class(
+        base, *fusion._moe_switch_specs()[base], scaled_bindings = ()
+    )
+    assert fusion._is_grouped_switch(switch, mlp)
+    monkeypatch.setattr(type(mlp), "__call__", lambda self, x, indices: x)
+    assert not fusion._is_grouped_switch(switch, mlp)
+
+
+@pytest.mark.parametrize("mode,group", [("nvfp4", 16), ("affine", 64)])
+def test_packed_gate_up_reuses_token_indices(fusion, monkeypatch, mode, group):
+    from unittest.mock import Mock
+
+    weights = mx.random.normal((8, 32, 64), key = mx.random.key(12))
+    quant = mx.quantize(weights, group_size = group, bits = 4, mode = mode)
+    x = mx.random.normal((1, 2, 1, 1, 64), key = mx.random.key(13))
+    indices = mx.array([[[1, 5], [3, 1]]], dtype = mx.uint32)
+    stock = mx.gather_qmm(x, *quant, rhs_indices = indices, group_size = group, bits = 4, mode = mode)
+    pack = object.__new__(fusion._PackedMoEGateUp)
+    pack.metadata = (group, 4, mode)
+    pack.arrays = dict(zip(("weight", "scales", "biases"), quant))
+    pack.gate = None
+    monkeypatch.setattr(mx, "gather_qmm", Mock(wraps = mx.gather_qmm))
+    for _ in range(2):
+        actual = mx.concatenate(pack.project(x, indices, False), axis = -1)
+        assert mx.array_equal(actual, stock).item()
+    first, second = (call.kwargs.get("lhs_indices") for call in mx.gather_qmm.call_args_list)
+    assert first is not None and first is second
+    assert first.tolist() == [[[0], [1]]]
