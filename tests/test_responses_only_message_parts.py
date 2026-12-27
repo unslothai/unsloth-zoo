@@ -19,6 +19,23 @@ def _tokenizer(specials):
     return PreTrainedTokenizerFast(tokenizer_object = backend, additional_special_tokens = list(specials))
 
 
+@pytest.mark.parametrize("prompt", ["<|assistant|>", "<|assistant|>\n"])
+def test_eos_opens_user_turn(prompt):
+    tok = _tokenizer(["<|user|>", "<|assistant|>"])
+    tok.eos_token = "<|user|>"
+    tok.chat_template = (
+        "[gMASK]<sop>{% for m in messages %}{{ '<|' + m.role + '|>\\n' + m.content }}{% endfor %}"
+        "{% if add_generation_prompt %}{{ " + repr(prompt) + " }}{% endif %}"
+    )
+    assert get_chat_template_parts(tok) == ("<|user|>\n", "<|assistant|>\n")
+    answer = "- red\n- green\n- blue"
+    messages = [{"role": "user", "content": "List colors"}, {"role": "assistant", "content": answer}]
+    ids = tok(tok.apply_chat_template(messages, tokenize = False), add_special_tokens = False).input_ids
+    mask = train_on_responses_only(None, tokenizer = tok, return_function = True)
+    labels = mask({"input_ids": [ids]})["labels"][0]
+    assert tok.decode([label for label in labels if label != -100]) == answer
+
+
 INKLING_SPECIALS = (
     "<|message_user|>", "<|message_model|>", "<|message_tool|>", "<|content_text|>", "<|content_thinking|>",
     "<|content_invoke_tool_json|>", "<|end_message|>", "<|content_model_end_sampling|>",

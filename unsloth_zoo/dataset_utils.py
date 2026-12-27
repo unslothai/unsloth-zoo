@@ -335,11 +335,13 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
         # bos can itself open every user turn (Hunyuan "<|eos|><|startoftext|>"): keep it then.
         if not instruction_part.strip():
             instruction_part = strip_lead(instr_gap, " ", "\t", eos)
-        # eos can open it too (GLM-4-0414 "<|user|>\n").
-        if not instruction_part.strip():
-            instruction_part = strip_lead(instr_gap, " ", "\t")
 
     _first_user = full[:full.find(U)]
+    # GLM-4-0414 uses EOS to open even the first user turn.
+    if eos and not instruction_part.strip():
+        marker = instr_gap.lstrip(" \t")
+        if marker.startswith(eos) and _first_user.endswith(marker):
+            instruction_part = marker
     suffix = full[full.rfind(A) + len(A):]
     if suffix.strip() and instr_gap.startswith(suffix):
         user_header = instr_gap[len(suffix):]
