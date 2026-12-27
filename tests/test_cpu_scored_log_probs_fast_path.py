@@ -33,15 +33,15 @@ def test_bf16_head_limits_fp32_scratch_without_shrinking_projection(monkeypatch,
             projections.append(a.shape[0])
         return mm(a, b, **kwargs)
 
-    monkeypatch.setattr(ops, "_chunk_buffers", record_buffers)
-    monkeypatch.setattr(torch, "mm", record_mm)
-
     def score(enabled):
         monkeypatch.setenv("UNSLOTH_CPU_TILE_HEAD_STATS", enabled)
         result = ops.cpu_chunked_log_probs(h, w, bias, targets, 0.7, None, 20.0, 0.196, outputs, rows = 139)
         grad = torch.autograd.grad(result[0].sum(), h)[0] if training else None
         return (*result, grad)
 
+    score("0")  # On torch 2.6 the first call of a process can round differently from every later one.
+    monkeypatch.setattr(ops, "_chunk_buffers", record_buffers)
+    monkeypatch.setattr(torch, "mm", record_mm)
     reference = score("0")
     tiled = score("1")
     assert projections == [139, 6, 139, 6]
