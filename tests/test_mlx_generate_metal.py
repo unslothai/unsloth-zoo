@@ -333,6 +333,42 @@ def test_bfloat16_filter_preserves_tied_bins_and_raw_values():
     assert mx.array_equal(filter_bfloat16(row, .25, 128), mx.where(ids == 12, 4., -mx.inf)).item()
 
 
+@metal_only
+def test_sampling_block_carries_match_exclusive_mass_and_stable_ranks(monkeypatch):
+    if mx.__version__ != "0.33.0":
+        pytest.skip("requires the checked Metal sampling order")
+    import numpy as np
+    from mlx_lm import sample_utils as utils
+    from unsloth_zoo.mlx import generate as engine, inference, matmul
+
+    if not matmul._uses_full_scan_blocks():
+        pytest.skip("requires the full scan block size")
+    checked_order = inference._resolved_bindings(engine._SAMPLING_ORDER, report=False)
+    scan = Mock(wraps=matmul._sample_scan_blocks)
+    monkeypatch.setattr(matmul, "_sample_scan_blocks", scan)
+    for n in (32768, 32769, 36870, 131071, 1048576):
+        row = -(8. + (mx.arange(n)[None] % 137) / 64)
+        row[:, ::1631] = -3.
+        row[:, -8:] = -mx.arange(1, 9) / 4
+        row = row.astype(mx.bfloat16)
+        probs = mx.exp(mx.sort(row).astype(mx.float32))
+        above = mx.cumsum(probs, axis=-1, reverse=True, inclusive=False)
+        cut = np.float32((above[0, -8] / (above[0, 0] + probs[0, 0])).item())
+        for p in (np.nextafter(cut, np.float32(0)), cut, np.nextafter(cut, np.float32(1)), .95):
+            with monkeypatch.context() as native:
+                native.setattr(matmul, "_uses_full_scan_blocks", lambda: False)
+                expected = matmul.filter_bfloat16(row, float(p), 20)
+            if checked_order:
+                stock = utils.apply_top_k(utils.apply_top_p(row, float(p)), 20)
+                assert mx.array_equal(expected, stock).item(), (n, p)
+            actual = matmul.filter_bfloat16(row, float(p), 20)
+            assert mx.array_equal(actual, expected).item(), (n, p)
+    assert scan.call_count == 20
+    monkeypatch.setattr(matmul, "_uses_full_scan_blocks", lambda: False)
+    assert mx.array_equal(matmul.filter_bfloat16(row, .95, 20), expected).item()
+    assert scan.call_count == 20
+
+
 @real_mlx_only
 def test_batched_draws_keep_each_row_on_its_own_seeded_stream_as_rows_join_and_leave(monkeypatch):
     from unsloth_zoo.mlx import generate as engine

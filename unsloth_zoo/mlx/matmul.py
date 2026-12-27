@@ -4684,20 +4684,129 @@ def _sample_filter_kernels():
         boundary[i] = cdf[key] > edge && (key == 0 || cdf[key - 1] < edge);
     """)
     mask = mx.fast.metal_kernel(
-        name="unsloth_sampling_mask", input_names=["x", "cdf", "dropped", "rank"], output_names=["out"],
+        name="unsloth_sampling_mask", input_names=["x", "cdf", "dropped", "rank", "offsets"], output_names=["out"],
         header=_SAMPLE_KEY, source="""
         uint i = thread_position_in_grid.x;
         uint key = order_key(x[i]);
         uint edge = x_shape[1] - K;
         uint end = cdf[key];
         // Top-p retains whole bins. Only top-k can split one, in original index order.
+        uint position = rank[i] + (BLOCKS ? offsets[i / 128] : 0u);
         bool keep = end > uint(dropped[0]) && end > edge &&
-                    ((key && cdf[key - 1] >= edge) || rank[i] <= end - edge);
+                    ((key && cdf[key - 1] >= edge) || position <= end - edge);
         // Match the BF16 select's canonical NaNs and signed flush-to-zero.
         uint value = key == 0 ? 0x7fc0u : (key == 0x8000u ? x[i] & 0x8000u : x[i]);
         out[i] = ushort(keep ? value : 0xff80u);
     """)
     return count, expand, mask
+
+
+@functools.cache
+def _uses_full_scan_blocks():
+    # Split two units across the carry and subgroup sum. Adding them separately to 2**24 loses both.
+    group = mx.array([31, 16, 32])[:, None]
+    pos = mx.arange(16383, -1, -1)
+    x = mx.where((pos == 0) | (pos == 128 * group), 1., 0.)
+    x = mx.where(pos == 128 * (group + 1), float(2**24), x)
+    above = mx.cumsum(x, axis=-1, reverse=True, inclusive=False)
+    values = mx.take_along_axis(above, 16382 - 128 * (group + 1), axis=-1)
+    return (values - 2**24).flatten().tolist() == [2., 2., 0.]
+
+
+@functools.cache
+def _sample_scan_kernels():
+    partials = mx.fast.metal_kernel(
+        name="unsloth_sampling_partials", input_names=["cdf", "x"],
+        output_names=["sums", "prefix", "rank", "stats", "least"], header=_SAMPLE_KEY, source="""
+        #pragma clang fp reassociate(off)
+        uint t = thread_position_in_grid.x, lane = thread_index_in_simdgroup;
+        uint n = x_shape[1], edge = n - K, start = t * 4, block = t / 1024;
+        uint4 split;
+        _Pragma("unroll") for (uint j = 0; j < 4; ++j) {
+            uint key = start + j < n ? order_key(x[start + j]) : 0u;
+            split[j] = start + j < n && cdf[key] > edge && (!key || cdf[key - 1] < edge);
+        }
+        uint4 level = uint4(0), target = uint4(n - 1 - start) - uint4(0, 1, 2, 3);
+        _Pragma("unroll") for (int bit = 15; bit >= 0; --bit) {
+            _Pragma("unroll") for (uint j = 0; j < 4; ++j) {
+                uint mid = level[j] | (1u << bit);
+                if (cdf[mid - 1] <= target[j]) level[j] = mid;
+            }
+        }
+        float4 q;
+        _Pragma("unroll") for (uint j = 0; j < 4; ++j) {
+            uint code = level[j] ^ (level[j] >= 0x8000u ? 0x8000u : 0xffffu);
+            q[j] = start + j < n ? metal::precise::exp(as_type<float>(code << 16)) : 0.f;
+            if (start + j == n - 1) least[0] = q[j];
+            if (j) {
+                q[j] += q[j - 1];
+                split[j] += split[j - 1];
+            }
+        }
+        float p = simd_prefix_exclusive_sum(q.w);
+        uint a = simd_prefix_exclusive_sum(split.w);
+        ((device float4*)sums)[t] = q;
+        prefix[t] = p;
+        ((device ushort4*)rank)[t] = ushort4(split + a);
+        device float2* totals = (device float2*)stats + block * 33;
+        if (lane == 31) totals[(t / 32) % 32] = float2(q.w + p, float(split.w + a));
+        // The exclusive scan ends just before the least probable entry.
+        uint end = min(n - 1u, (block + 1) * 4096u);
+        if (start < end && start + 4 >= end) totals[32] = float2(q[(end - 1) % 4], p);
+    """)
+    carry = mx.fast.metal_kernel(
+        name="unsloth_sampling_carry", input_names=["stats", "least", "top_p", "x"],
+        output_names=["bases", "limit", "offsets"], source="""
+        #pragma clang fp reassociate(off)
+        uint lane = thread_index_in_simdgroup, n = x_shape[1];
+        float prior = 0.f;
+        uint count = 0;
+        for (uint i = 0; i < stats_shape[0]; ++i) {
+            const device float2* totals = (const device float2*)stats + i * 33;
+            float2 part = totals[lane];
+            float p = simd_prefix_exclusive_sum(part.x);
+            ((device float2*)bases)[i * 32 + lane] = float2(prior, p);
+            offsets[i * 32 + lane] = count + simd_prefix_exclusive_sum(uint(part.y));
+            count += simd_sum(uint(part.y));
+            if (i * 4096 + 1 < n) {
+                uint last = (min(n - 1u, (i + 1) * 4096u) - 1) / 128 % 32;
+                float2 tail = totals[32];
+                prior = ((prior + tail.x) + simd_shuffle(p, ushort(last))) + tail.y;
+            }
+        }
+        if (lane == 0) limit[0] = (prior + least[0]) * top_p[0];
+    """)
+    discard = mx.fast.metal_kernel(
+        name="unsloth_sampling_discard", input_names=["sums", "prefix", "bases", "limit", "x"],
+        output_names=["dropped"], atomic_outputs=True, source="""
+        #pragma clang fp reassociate(off)
+        uint t = thread_position_in_grid.x;
+        float2 base = ((const device float2*)bases)[t / 32];
+        float4 q = ((const device float4*)sums)[t];
+        q = ((q + base.x) + base.y) + prefix[t];
+        uint hits = 0;
+        for (uint j = 0; j < 4; ++j) hits += uint(t * 4 + j + 1 < x_shape[1] && q[j] >= limit[0]);
+        uint total = simd_sum(hits);
+        if (t % 32 == 0 && total) atomic_fetch_add_explicit(dropped, total, memory_order_relaxed);
+    """)
+    return partials, carry, discard
+
+
+def _sample_scan_blocks(raw, cdf, top_p, top_k):
+    partials, carry, discard = _sample_scan_kernels()
+    blocks = (raw.size + 4095) // 4096
+    grid = (blocks * 1024, 1, 1)
+    group = (256, 1, 1)
+    sums, prefix, rank, stats, least = partials(
+        inputs=[cdf, raw], grid=grid, threadgroup=group, template=[("K", top_k)],
+        output_shapes=[(blocks * 4096,), (blocks * 1024,), (blocks * 4096,), (blocks, 33, 2), (1,)],
+        output_dtypes=[mx.float32, mx.float32, mx.uint16, mx.float32, mx.float32])
+    bases, limit, offsets = carry(
+        inputs=[stats, least, mx.array([top_p], mx.float32), raw], grid=(32, 1, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(blocks, 32, 2), (1,), (blocks * 32,)], output_dtypes=[mx.float32, mx.float32, mx.uint32])
+    dropped, = discard(inputs=[sums, prefix, bases, limit, raw], grid=grid, threadgroup=group,
+                       output_shapes=[(1,)], output_dtypes=[mx.uint32], init_value=0)
+    return dropped, rank, offsets
 
 
 def filter_bfloat16(x, top_p, top_k):
@@ -4709,11 +4818,16 @@ def filter_bfloat16(x, top_p, top_k):
                   output_shapes=[(65536,)], output_dtypes=[mx.uint32], init_value=0,
                   template=[("ITEMS", items)])
     cdf = mx.cumsum(bins)
+    blocks = 32768 <= x.size <= 1048576 and _uses_full_scan_blocks()
     launch = dict(grid=(x.size, 1, 1), threadgroup=(256, 1, 1), template=[("K", top_k)])
-    values, boundary = expand(inputs=[cdf, raw], output_shapes=[x.shape, x.shape],
-                              output_dtypes=[mx.uint16, mx.uint32], **launch)
-    dropped = top_p_offset(values.view(mx.bfloat16), top_p)
-    rank = mx.cumsum(boundary, axis=-1)
-    out, = mask(inputs=[raw, cdf, dropped, rank], output_shapes=[x.shape],
+    if blocks:
+        dropped, rank, offsets = _sample_scan_blocks(raw, cdf, top_p, top_k)
+    else:
+        values, boundary = expand(inputs=[cdf, raw], output_shapes=[x.shape, x.shape],
+                                  output_dtypes=[mx.uint16, mx.uint32], **launch)
+        dropped = top_p_offset(values.view(mx.bfloat16), top_p)
+        rank = offsets = mx.cumsum(boundary, axis=-1)
+    launch["template"].append(("BLOCKS", blocks))
+    out, = mask(inputs=[raw, cdf, dropped, rank, offsets], output_shapes=[x.shape],
                 output_dtypes=[mx.uint16], **launch)
     return out.view(mx.bfloat16)
