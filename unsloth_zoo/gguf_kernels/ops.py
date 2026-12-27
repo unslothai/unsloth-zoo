@@ -254,7 +254,7 @@ def _dense_q4_k(ggml_type, dtype, values, index):
     return _dense_q4_k_card(index)
 
 
-# Measured on a Radeon 8060S (gfx1151) and an R9700 (gfx1201): least values of a weight for (256-value blocks, smaller blocks),
+# Measured on a Radeon 8060S (gfx1151), RX 9060 XT (gfx1200) and R9700 (gfx1201): least values of a weight for (256-value blocks, smaller blocks),
 # widest tile, row lengths that gained (multiples of), least values of experts (0: no gain).
 _ROCM_DEQUANT_TILES = {"gfx1151": (2**20, 2**23, 2048, 1, 2**25), "gfx1200": (2**23, 2**23, 1024, 512, 2**26), "gfx1201": (2**24, 2**24, 1024, 512, 0)}
 _ROCM_DEQUANT_CARDS = {}
