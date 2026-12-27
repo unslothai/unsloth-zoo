@@ -1287,8 +1287,7 @@ def packed_expert_grouped_linear(inputs, param, counts, transpose_b, addend = No
     addend: a tensor of the product's shape, added to it before the result is rounded."""
     if param.packed_format == "fp8_block":
         from unsloth_zoo.temporary_patches.moe_fp8_grouped import fp8_block_grouped_linear
-        out = fp8_block_grouped_linear(inputs, param, counts, transpose_b)
-        return out if addend is None else out + addend
+        return fp8_block_grouped_linear(inputs, param, counts, transpose_b, addend = addend)
     if param.packed_format not in _BUILTIN_FORMATS:
         return _own_grouped_linear(inputs, param, counts, transpose_b, addend)
     if not torch.compiler.is_compiling():
