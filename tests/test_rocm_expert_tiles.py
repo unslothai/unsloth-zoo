@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Radeon RX 9000 cards take a measured tile per packed expert format; every other card keeps its rule."""
+"""Radeon R9700 and RX 9070 cards take a measured tile per packed expert format; every other card keeps its rule."""
 
 import contextlib
 from types import SimpleNamespace
@@ -34,7 +34,7 @@ def card(monkeypatch):
     return use
 
 
-@pytest.mark.parametrize("arch", ["gfx1201", "gfx1200", "gfx1201:xnack-"])
+@pytest.mark.parametrize("arch", ["gfx1201", "gfx1201:xnack-"])
 def test_measured_cards_have_tiles(card, arch):
     card(arch)
     for trans_b in (FORWARD, BACKWARD):
@@ -44,7 +44,7 @@ def test_measured_cards_have_tiles(card, arch):
             assert rows < 24 or MX._rocm_config(GPU, "mxfp4", rows * 8, 8, trans_b)[0] is not None
 
 
-@pytest.mark.parametrize("arch,rocm", [("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
+@pytest.mark.parametrize("arch,rocm", [("gfx1200", True), ("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
 def test_other_cards_keep_the_general_rule(card, arch, rocm):
     card(arch, rocm)
     for trans_b in (FORWARD, BACKWARD):

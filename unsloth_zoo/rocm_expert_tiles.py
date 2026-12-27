@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Fastest tiles of the packed expert products (GGUF, MXFP4, NVFP4, MXFP8) on Radeon RX 9000 cards."""
+"""Fastest tiles of the packed expert products (GGUF, MXFP4, NVFP4, MXFP8) on Radeon R9700 and RX 9070 cards."""
 
 __all__ = ["rocm_expert_tile", "rocm_tiles_on"]
 
@@ -11,7 +11,7 @@ import torch
 
 from unsloth_zoo.rocm_build import is_rocm_torch
 
-_ARCHS = ("gfx1200", "gfx1201")  # RX 9060 XT; RX 9070, RX 9080 and Radeon AI PRO R9700
+_ARCHS = ("gfx1201",)  # Radeon AI PRO R9700 and the RX 9070 series; other cards are not measured
 _ANY = 1 << 30
 # {(format, x @ W^T): ((rows per expert over, up to, (BLOCK_M, packed rows, values, warps, unpacker, columns first), GGUF types), ...)}
 # Measured on an R9700; tiles whose kernel spills registers into scratch memory are left out: some gave wrong values or a memory fault.
