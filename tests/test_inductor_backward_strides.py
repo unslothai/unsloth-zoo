@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A compiled backward must follow the batch length when Inductor padded a saved matmul output.
-
-Only CUDA pads by itself. Here padding is forced, so the CPU builds the same graphs."""
+"""A compiled backward must follow the batch length when Inductor padded a saved matmul; padding is forced here, as only CUDA pads by itself."""
 
 import pytest
 import torch
@@ -17,12 +15,12 @@ def padded_matmuls(monkeypatch):
 
     if not hasattr(config, "force_shape_pad"):
         pytest.skip("this torch cannot force the padding")
-    import unsloth_zoo.temporary_patches.common  # noqa: F401  (applies the workaround)
+    import unsloth_zoo.temporary_patches.common  # noqa: F401
 
     padded = []
     pad_mm_op = pad_mm.pad_mm
     monkeypatch.setattr(pad_mm, "check_device", lambda *args, **kwargs: True)
-    for name in ("has_triton", "has_triton_for_device", "_pad_pass_measured"):  # the last two: torch 2.16
+    for name in ("has_triton", "has_triton_for_device", "_pad_pass_measured"):
         if hasattr(pad_mm, name): monkeypatch.setattr(pad_mm, name, lambda *args: True)
     monkeypatch.setattr(pad_mm, "pad_mm", lambda *args, **kwargs: padded.append(1) or pad_mm_op(*args, **kwargs))
     monkeypatch.setattr(config, "force_shape_pad", True)
@@ -76,7 +74,7 @@ def test_symbolic_strides_add_no_recompile():
         graphs.append(1)
         return torch._inductor.compile(gm, inputs)
 
-    # Saves tensors of strides (length, 1) and (length * 64, 64, 1), which equal those of the backward placeholders.
+    # Saved strides (length, 1) and (length * 64, 64, 1) match the backward placeholders.
     function = lambda x: (x @ vector).sin().unsqueeze(-1) * linear(x).sin()
     torch._dynamo.reset()
     compiled = torch.compile(function, dynamic = True, backend = backend)

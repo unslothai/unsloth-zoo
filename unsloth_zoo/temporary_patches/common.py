@@ -171,8 +171,7 @@ pass
 
 
 def patch_backward_strides_stay_symbolic():
-    """torch < 2.15 writes the first batch's strides of a saved tensor into a dynamic backward graph, so the
-    next length fails with "expected size 2==2, stride 1928==1936" (Gemma 3n AltUp, whose matmul is padded to 8)."""
+    """torch < 2.15 writes the first batch's saved-tensor strides into a dynamic backward graph, so another length fails."""
     if os.environ.get("UNSLOTH_SYMBOLIC_BACKWARD_STRIDES", "1") == "0": return False
     import torch._inductor.output_code as output_code
     import torch._inductor.utils as inductor_utils
@@ -185,7 +184,6 @@ def patch_backward_strides_stay_symbolic():
     def set_tracing_context_output_strides(*args, **kwargs):
         context = TracingContext.try_get()
         if context is None: return original(*args, **kwargs)
-        # This flag makes the original keep the symbols, as torch 2.15 always does.
         before, context.fakify_first_call = context.fakify_first_call, True
         try:
             return original(*args, **kwargs)
