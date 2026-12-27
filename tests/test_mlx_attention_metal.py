@@ -1665,8 +1665,8 @@ def test_qsa_split_attention_wide_rows_match_individual_rows(dim):
 def test_qsa_split_attention_keeps_its_sums_over_a_masked_step():
     q, k, v = (mx.random.normal(shape, key = mx.random.key(i)).astype(mx.bfloat16)
                for i, shape in enumerate(((1, 16, 1, 256), (1, 2, 33, 256), (1, 2, 33, 256))))
-    k = mx.concatenate([k[:, :, :32], 4 * k[:, :, 32:]], axis = 2)   # loud enough to rescale the sums before it
-    args = q, k, v, mx.arange(16)[None, None], mx.array([[33]], mx.int32), 256 ** -0.5   # blocks 0 to 7, 8 masked, the tail
+    k = mx.concatenate([k[:, :, :32], 4 * k[:, :, 32:]], axis = 2)
+    args = q, k, v, mx.arange(16)[None, None], mx.array([[33]], mx.int32), 256 ** -0.5
     _assert_rounding_close(split_attention(*args), _fp32_prefill(*args), "masked step")
 
 
