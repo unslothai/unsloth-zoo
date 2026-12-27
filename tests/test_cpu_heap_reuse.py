@@ -87,16 +87,16 @@ def test_freed_buffers_are_reused_without_page_faults(mode):
     assert eligible == "glibc heap reuse", eligible
     if mode == "fit":
         assert fitted == [True, "glibc heap reuse"], fitted
-    # Median, not max: NUMA balancing hinting faults count as minor faults and can burst.
+    # Median, not max: NUMA balancing faults count as minor and can burst.
     assert sorted(faults)[len(faults) // 2] < pages // 8, (faults, pages)
-    # grew > 2: the 3 GiB block came from the heap, not mmap, and freeing it did not trim.
+    # grew > 2: the 3 GiB block came from the heap, not mmap, and free did not trim.
     assert grew > 2 and kept >= grew, (grew, kept)
 
 
 @_glibc_linux
 @pytest.mark.parametrize("mode", ["installed", "after"])
 def test_glibc_defaults_outside_train(mode):
-    # Outside train() glibc's behaviour must hold, or a long-lived process's heap never shrinks.
+    # Outside train() glibc's defaults must hold, or a long-lived heap never shrinks.
     fitted, eligible, faults, pages, grew, kept = _probe({}, mode)
     assert eligible == "glibc heap reuse", eligible
     assert grew < 1, (mode, grew, kept)

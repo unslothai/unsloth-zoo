@@ -215,6 +215,46 @@ IS_COLAB_ENVIRONMENT  = _is_colab_environment()
 IS_KAGGLE_ENVIRONMENT = _is_kaggle_environment()
 IS_WINDOWS = sys.platform == "win32"
 
+
+def _children():
+    try:
+        return psutil.Process().children(recursive = True)
+    except psutil.Error:
+        return []
+
+
+def _full_speed_for_children(stop, before):
+    """llama-quantize is a grandchild (cmd.exe starts it); power throttling is per process."""
+    try:
+        # find_spec, not import: importing would run a user's own studio.py.
+        folder = importlib.util.find_spec("studio").submodule_search_locations[0]
+        if not os.path.isfile(os.path.join(folder, "backend", "utils", "windows_power.py")):
+            return
+        from studio.backend.utils.windows_power import full_speed_without_window
+    except Exception:
+        return
+    seen = set(before)
+    for wait in (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2):
+        if stop.wait(wait):
+            return
+        for child in _children():
+            if child not in seen:
+                seen.add(child)
+                full_speed_without_window(child.pid)
+
+
+def _run_at_full_speed(command, **kwargs):
+    if not IS_WINDOWS:
+        return subprocess.run(command, **kwargs)
+    stop = threading.Event()
+    # The programs of now, not a start time: Linux rounds those by up to a second.
+    args = (stop, _children())
+    threading.Thread(target = _full_speed_for_children, args = args, daemon = True).start()
+    try:
+        return subprocess.run(command, **kwargs)
+    finally:
+        stop.set()
+
 # Not moved on Kaggle: home sits on the same large overlay as /tmp, and only /kaggle/working is small.
 UNSLOTH_HOME = os.path.join(str(Path.home()), ".unsloth")
 LLAMA_CPP_DEFAULT_DIR = os.environ.get(
@@ -4928,17 +4968,59 @@ def _has_mtp_weight_tensors(input_folder, num_layers):
     return False
 
 
-def _converter_supports_no_mtp(converter_location):
+def _converter_supports_option(converter_location, option):
     try:
         source = Path(converter_location).read_bytes()
-    # An unreadable path cannot prove support; returning False just omits --no-mtp.
     except (OSError, TypeError, ValueError):
         return False
     return re.search(
-        rb"parser\.add_argument\([^)]*[\"']--no-mtp[\"']",
+        rb"parser\.add_argument\([^)]*[\"']" + re.escape(option.encode()) + rb"[\"']",
         source,
         flags = re.DOTALL,
     ) is not None
+
+
+def _converter_supports_no_mtp(converter_location):
+    return _converter_supports_option(converter_location, "--no-mtp")
+
+
+def _sentence_transformers_dense(input_folder, architecture):
+    """Omits LFM2's 1_Dense, which llama.cpp always keeps."""
+    def _read(*path):
+        with open(os.path.join(input_folder, *path), "r", encoding = "utf-8") as f:
+            return json.load(f)
+    try:
+        return {
+            module["path"]: {**_read(module["path"], "config.json"), "type": module["type"]}
+            for module in _read("modules.json")
+            if module["type"].endswith(".Dense")
+            and not (module["path"] == "1_Dense" and str(architecture).startswith("Lfm2"))
+        }
+    except Exception:
+        return {}
+
+
+def _converter_keeps_dense(input_folder, dense, config, converter_location):
+    # The converter silently drops a bias, activation or residual, and llama.cpp's vectors need the encoder's width.
+    old_name = "sentence_transformers.models.Dense"
+    return (
+        config.get("architectures") == ["Gemma3TextModel"]
+        and list(dense) == ["2_Dense", "3_Dense"]
+        and dense["3_Dense"].get("out_features") == config.get("hidden_size")
+        and all(
+            layer.get("bias") is False
+            and not layer.get("use_residual")
+            and str(layer.get("activation_function")).endswith(".Identity")
+            and os.path.isfile(os.path.join(input_folder, path, "model.safetensors"))
+            for path, layer in dense.items()
+        )
+        and _converter_supports_option(converter_location, "--sentence-transformers-dense-modules")
+        # Converters before April 2026 knew only the pre-5.4 sentence-transformers type name.
+        and (
+            all(layer["type"] == old_name for layer in dense.values())
+            or f'== "{old_name}"'.encode() not in Path(converter_location).read_bytes()
+        )
+    )
 
 
 def _find_bitsandbytes_quantization(config, _path = "config.json"):
@@ -6052,6 +6134,15 @@ def convert_to_gguf(
             )
     pass
 
+    _dense = _sentence_transformers_dense(input_folder, _architecture)
+    _keep_dense = _converter_keeps_dense(input_folder, _dense, config_file, converter_location)
+    if _dense and not _keep_dense:
+        print(
+            f"Unsloth: The GGUF will not hold this model's Dense layers ({', '.join(_dense)}), so its embeddings "
+            f"will differ from the model's. Only EmbeddingGemma's are kept, if they have no bias, activation or "
+            f"residual, by a recent llama.cpp converter."
+        )
+
     all_output_files = []
     # The read-back treats an optional run's failure as a text-only downgrade.
     verify_groups = []
@@ -6122,6 +6213,8 @@ def convert_to_gguf(
             }
         if _no_mtp:
             args["--no-mtp"] = ""
+        if _keep_dense:
+            args["--sentence-transformers-dense-modules"] = ""
         runs_to_do.append((args, final_output, "model", True))
 
     # A bare --outfile lands in the CWD, which on Windows is often not writable.
@@ -6166,13 +6259,13 @@ def convert_to_gguf(
             try:
                 # encoding/errors pinned so non-UTF8 output never crashes decoding.
                 if print_output:
-                    result = subprocess.run(command, shell=False, check=True,
+                    result = _run_at_full_speed(command, shell=False, check=True,
                                           encoding="utf-8", errors="replace",
                                           env=_converter_child_env(_gguf_py_pin),
                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                     print(result.stdout)
                 else:
-                    subprocess.run(command, shell=False, check=True,
+                    _run_at_full_speed(command, shell=False, check=True,
                                    encoding="utf-8", errors="replace",
                                    env=_converter_child_env(_gguf_py_pin),
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -6558,12 +6651,12 @@ def quantize_gguf(
     while True:
         try:
             if print_output:
-                result = subprocess.run(command, shell=True, check=True, env=child_env,
+                result = _run_at_full_speed(command, shell=True, check=True, env=child_env,
                                       encoding="utf-8", errors="replace",
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 print(result.stdout)
             else:
-                subprocess.run(command, shell=True, check=True, env=child_env,
+                _run_at_full_speed(command, shell=True, check=True, env=child_env,
                                encoding="utf-8", errors="replace",
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             break
@@ -6576,6 +6669,10 @@ def quantize_gguf(
                 text = stream if isinstance(stream, str) else stream.decode("utf-8", errors="replace")
                 text = text.strip()
                 if text: details += f"\n--- llama-quantize {label} ---\n{text}"
+            if "importance matrix for tensor dense_" in details and "dense_[23]" not in arguments:
+                arguments = f'--tensor-type "dense_[23]=Q8_0" {arguments}'
+                command = f"{_quote(newer_quantizer or quantizer_location)} {arguments}"
+                continue
             too_old = "unknown model architecture" in details
             if too_old and newer_quantizer is None:
                 newer_quantizer = _newer_quantizer(quantizer_location)
@@ -7578,6 +7675,7 @@ def _llama_cpp_chat_source_url():
 @lru_cache(1)
 def _check_llama_cpp_appended_system_message():
     # See https://github.com/ggml-org/llama.cpp/issues/18323
+    # https://docs.unsloth.ai/basics/inference-and-deployment/llama-server-and-openai-endpoint#llama-server-quirks
     llama_cpp_appended = '''Respond in JSON format, either with `tool_call` (a request to call tools) or with `response` reply to the user's request'''
     try:
         check = requests.get(_llama_cpp_chat_source_url(), timeout = 5)

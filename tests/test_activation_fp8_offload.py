@@ -55,7 +55,7 @@ def test_inf_nan_roundtrip(G):
     x[2, 7] = float("nan")
     _, y = _roundtrip(G, x)
     assert y[0, 3].item() == float("inf") and y[0, 9].item() == float("-inf")
-    # Infinities stay out of the amax, so finite values in their block keep precision.
+    # Infinities stay out of the amax, so the rest of the block keeps precision.
     finite = torch.isfinite(x[0])
     assert torch.allclose(y[0][finite].float(), x[0][finite].float(), rtol = 1 / 16, atol = 1e-2)
     assert y[1, 1].item() == float("inf")
@@ -134,7 +134,7 @@ def test_offloader_fp8_records(G, monkeypatch, dtype, stream_mode):
     monkeypatch.setenv("UNSLOTH_ACTIVATION_FP8", "1")
     off = _fake_offloader(G, stream_mode = stream_mode)
     grads = _run(off, dtype)
-    # Stream mode keeps the last of 3 checkpoint inputs on the device unquantized.
+    # Streaming keeps the last of 3 inputs unquantized.
     expected = 2 if stream_mode else 3
     assert off.stats["fp8"] == expected
     assert off.stats["fp8_saved_bytes"] == expected * 512 * 256
@@ -197,16 +197,20 @@ def test_offloaded_parameters_never_quantized(G, monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
                     reason = "needs an sm89+ GPU")
-def test_cuda_offloader_fp8(G, monkeypatch):
+@pytest.mark.parametrize("stream_mode", [False, True])
+def test_cuda_offloader_fp8(G, monkeypatch, stream_mode):
     monkeypatch.setenv("UNSLOTH_ACTIVATION_FP8", "1")
     torch.manual_seed(0)
-    layer = torch.nn.Linear(1024, 1024).cuda().bfloat16()
+    layers = [torch.nn.Linear(1024, 1024).cuda().bfloat16() for _ in range(3)]
     x = torch.randn(256, 1024, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
-    off = G.NonReentrantActivationOffloader()
+    off = G.NonReentrantActivationOffloader(stream_mode = stream_mode)
     with off.hooks():
-        y = ckpt.checkpoint(layer, x, use_reentrant = False)
+        y = x
+        for layer in layers:
+            y = ckpt.checkpoint(layer, y, use_reentrant = False)
     y.float().sum().backward()
-    assert off.stats["fp8"] == 1
+    # Streaming keeps the last activation on the card.
+    assert off.stats["fp8"] == (2 if stream_mode else 3)
     assert torch.isfinite(x.grad).all()
     big = torch.randn(1 << 20, device = "cuda", dtype = torch.bfloat16)
     big[5], big[77], big[300] = float("inf"), float("-inf"), float("nan")
