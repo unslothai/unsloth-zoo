@@ -565,7 +565,6 @@ from .utils import (
     load_optimizer_state,
     save_trainer_state,
     load_trainer_state,
-    restore_trainer_rng,
     collect_mlx_lora_adapter_tensors,
     iter_mlx_lora_modules,
     _get_transformer_layers,
@@ -3062,6 +3061,17 @@ class MLXTrainer:
         if as_int:
             return [int(item) for item in gathered.tolist()]
         return [float(item) for item in gathered.tolist()]
+
+    def _distributed_rng_keys(self):
+        """One key per rank, (-1, -1) where unreadable: ranks may be seeded apart."""
+        words = _mlx_rng_key() or (-1, -1)
+        return list(zip(*(self._distributed_rank_vector(word, as_int=True) for word in words)))
+
+    def _restore_rng_key(self, keys):
+        """Without it a resumed run repeats step 1's dropout masks and NEFTune noise."""
+        key = keys[self.distributed_rank % len(keys)] if keys else None
+        if key and min(key) >= 0:
+            _restore_mlx_rng_key(key)
 
     def _distributed_rank_history(self, values, *, as_int=False):
         world = self._ensure_distributed()
@@ -7561,6 +7571,7 @@ class MLXTrainer:
                 mx.eval(_ckpt_losses, _ckpt_tokens)
                 ckpt_loss_sum += float(_ckpt_losses.item())
                 ckpt_loss_total += int(_ckpt_tokens.item())
+            rng_keys = self._distributed_rng_keys()
             checkpoint_error = None
             checkpoint_written = False
             # The on_save guard below reads this on every rank, but only rank 0 assigns it.
@@ -7611,6 +7622,7 @@ class MLXTrainer:
                                     "stateful_callbacks":
                                         self._export_callback_states(),
                                     "log_history": list(self.state.log_history),
+                                    "mlx_rng_keys": rng_keys,
                                     "preference_reference": getattr(
                                         self, "_preference_reference_provenance", None,
                                     ),
@@ -7711,7 +7723,7 @@ class MLXTrainer:
             elif fast_forward_error is not None:
                 raise fast_forward_error
 
-        restore_trainer_rng(ts)
+        self._restore_rng_key(ts.get("mlx_rng_keys"))
 
         def _run_ddp_local_step(batch_data, prev_state, do_update):
             """Run local DDP work, then synchronize failures before collectives."""

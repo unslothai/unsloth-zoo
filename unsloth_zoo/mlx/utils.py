@@ -15210,18 +15210,13 @@ def save_trainer_state(trainer_state, path):
     import os
     os.makedirs(path, exist_ok=True)
     with open(f"{path}/trainer_state.json", "w") as f:
-        json.dump({**trainer_state, "mlx_rng_key": _mlx_rng_key()}, f, indent=2)
+        json.dump(trainer_state, f, indent=2)
 
 
 def load_trainer_state(path):
     import json
     with open(f"{path}/trainer_state.json", "r") as f:
         return json.load(f)
-
-
-def restore_trainer_rng(trainer_state):
-    """Without the checkpoint's random key a resumed run repeats step 1's dropout masks and NEFTune noise."""
-    _restore_mlx_rng_key(trainer_state.get("mlx_rng_key"))
 
 
 def _reject_mixed_lora_dora(model):

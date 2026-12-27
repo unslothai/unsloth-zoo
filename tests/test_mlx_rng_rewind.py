@@ -5,8 +5,12 @@ import contextlib
 from types import SimpleNamespace
 
 import io
+import json
+import os
+import subprocess
 import sys
 import warnings
+from pathlib import Path
 
 import pytest
 
@@ -489,3 +493,124 @@ def _hostile_stream():
             raise OSError("stream is gone")
 
     return _Hostile()
+
+
+class _DropoutLM(_TinyLM):
+
+    state = nn.Module.state
+    train = nn.Module.train
+
+    def __init__(self):
+        super().__init__()
+        self.dropout = nn.Dropout(0.5)
+
+    def __call__(self, input_ids):
+        return self.proj(self.dropout(self.embed(input_ids)))
+
+
+@pytest.mark.parametrize("compile", [False, True])
+@pytest.mark.parametrize("saves_key", [True, False])
+def test_a_resumed_run_continues_the_dropout_masks(tmp_path, compile, saves_key):
+    def run(output, resume = None):
+        mx.random.seed(5)
+        trainer = MLXTrainer(
+            _DropoutLM(),
+            SimpleNamespace(pad_token_id = 99, eos_token_id = 2),
+            [],
+            args = MLXTrainingConfig(
+                max_steps = 4,
+                save_steps = 2,
+                gradient_accumulation_steps = 1,
+                learning_rate = 1e-2,
+                compile = compile,
+                use_cce = False,
+                gradient_checkpointing = False,
+                cast_norm_output_to_input_dtype = False,
+                disable_memory_limits = True,
+                logging_steps = 1,
+                output_dir = str(tmp_path / output),
+            ),
+        )
+        trainer._batches = FiniteTextBatchPlan(
+            tuple(_FiniteTextRow(tuple(range(1, 11)), offset = 1, labels = None) for _ in range(4)),
+            ((0,), (1,), (2,), (3,)),
+            max_seq_length = 64,
+            pad_id = 99,
+        )
+        trainer.save_model = lambda *_args, **_kwargs: None
+        result = trainer.train(resume_from_checkpoint = resume)
+        assert result["compile_scope"] != "fallback_eager"
+        return trainer._train_loss_history
+
+    whole = run("whole")
+    checkpoint = tmp_path / "whole" / "checkpoint-2"
+    state = json.loads((checkpoint / "trainer_state.json").read_text())
+    if not saves_key:
+        # A checkpoint from before the key was saved still resumes.
+        state.pop("mlx_rng_keys", None)
+        (checkpoint / "trainer_state.json").write_text(json.dumps(state))
+    resumed = run("resumed", str(checkpoint))
+    assert len(resumed) == len(whole) == 4
+    assert (resumed == pytest.approx(whole, abs = 1e-6)) is saves_key
+
+
+@pytest.mark.parametrize("keys,expected", [
+    ([[3, 4], [5, 6]], (5, 6)), ([[3, 4]], (3, 4)), ([[3, 4], [-1, -1]], (0, 9)), ([], (0, 9)), (None, (0, 9)),
+])
+def test_each_rank_takes_back_its_own_key(keys, expected):
+    mx.random.seed(9)
+    MLXTrainer._restore_rng_key(SimpleNamespace(distributed_rank = 1), keys)
+    assert _mlx_rng_key() == expected
+
+
+def test_each_rank_resumes_with_its_own_dropout_masks(tmp_path):
+    launcher = Path(sys.executable).with_name("mlx.launch")
+    if not launcher.exists():
+        pytest.skip("mlx.launch not found beside current Python executable")
+
+    script = tmp_path / "ddp_resume_probe.py"
+    script.write_text("""import json, sys
+from pathlib import Path
+
+import mlx.core as mx
+import mlx.nn as nn
+from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+class Tokenizer:
+    pad_token_id = eos_token_id = 2
+    def encode(self, text): return [int(part) for part in str(text).split()]
+    def __call__(self, text, **_kwargs): return {"input_ids": self.encode(text)}
+
+class LM(nn.Module):
+    def __init__(self):
+        super().__init__(); self.embed = nn.Embedding(64, 8); self.dropout = nn.Dropout(0.5)
+        self.proj = nn.Linear(8, 64, bias=False); self._config = {"model_type": "tiny"}
+    def __call__(self, x): return self.proj(self.dropout(self.embed(x)))
+
+rank, out = int(mx.distributed.init().rank()), Path(sys.argv[1])
+
+def run(name, resume=None):
+    mx.random.seed(123)
+    model = LM()
+    mx.random.seed(500 + rank)
+    trainer = MLXTrainer(model, Tokenizer(), [{"text": f"{i} {i + 1} {i + 2}"} for i in range(10, 18)], args=MLXTrainingConfig(per_device_train_batch_size=1, gradient_accumulation_steps=1, max_steps=4, logging_steps=1, save_steps=2, learning_rate=1e-2, max_seq_length=8, output_dir=str(out / name), use_cce=False, gradient_checkpointing=False, cast_norm_output_to_input_dtype=False, dataset_order="sequential"))
+    trainer.save_model = lambda *_args, **_kwargs: None
+    trainer.train(resume_from_checkpoint=resume)
+    return trainer.model.embed.weight, trainer._distributed_world_size
+
+whole, world = run("whole")
+resumed, _ = run("resumed", str(out / "whole" / "checkpoint-2"))
+(out / f"rank{rank}.json").write_text(json.dumps({"world": world, "delta": mx.abs(whole - resumed).max().item()}))
+""",
+        encoding="utf-8")
+
+    repo_root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(repo_root) + os.pathsep + os.environ.get("PYTHONPATH", "")}
+    proc = subprocess.run(
+        [str(launcher), "-n", "2", "--backend", "ring", "--cwd", str(repo_root), sys.executable, str(script), str(tmp_path)],
+        capture_output=True, env=env, text=True, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    ranks = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in (0, 1)]
+    assert [rank["world"] for rank in ranks] == [2, 2]
+    assert max(rank["delta"] for rank in ranks) < 1e-5, ranks
