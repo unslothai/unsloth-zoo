@@ -24463,21 +24463,23 @@ def _trace_probe(*arrays):
     return arrays[0]
 
 
-def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
-    """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
-    arrays = (q, k, v)
-    for operand in (kwargs["mask"], kwargs.get("sinks")):
-        if isinstance(operand, mx.array):
-            arrays += (operand,)
+def _traced_arrays(*arrays):
     _TRACED.seen = False
     _trace_probe(*arrays)
     if _TRACED.seen:
         # A cold cache also runs the probe body once, including on a new thread.
         _TRACED.seen = False
         _trace_probe(*arrays)
-        if _TRACED.seen:
-            return True
-    if attention.mlx_setting("MLX_SDPA_VJP_FALLBACK", 0):
+    return _TRACED.seen
+
+
+def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
+    """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
+    arrays = (q, k, v)
+    for operand in (kwargs["mask"], kwargs.get("sinks")):
+        if isinstance(operand, mx.array):
+            arrays += (operand,)
+    if _traced_arrays(*arrays) or attention.mlx_setting("MLX_SDPA_VJP_FALLBACK", 0):
         return True
     if not check_untraced_grad:
         return False
@@ -24600,7 +24602,8 @@ def _bounded_proj_col0(proj, d_rel, extent, threshold):
         return False
     if d_rel == 0:
         return True
-    max_p = min(3.0e38, 3.0e38 / max(1.0, 2.0 * d_rel * threshold))
+    # mx.compile can reuse a clip graph keyed by the integer bits of a float threshold.
+    max_p = 1.5e38 / (d_rel * max(2**64, threshold))
     limit = struct.unpack("<I", struct.pack("<f", max_p))[0]
     try:
         mv = memoryview(proj)
@@ -24665,8 +24668,8 @@ def _banded_clipped_rel_hooks(cls, language, owns):
                 and language.mx is mx and (mx.sqrt, mx.sum, mx.square, mx.minimum) == _L2_CLIP_OPS
                 and self.config is cfg and cfg_vars is not None
                 and cfg_vars.get("rel_l2_clip_threshold") == threshold
-                # Normal floats only: `mx.compile` keys an int and a float with the same bits alike in `l2_clip`.
-                and type(threshold) in (int, float) and math.isfinite(threshold) and 2**-126 <= threshold <= 1e30
+                and (type(threshold) is float and 2**-126 <= threshold <= 1e30
+                     or type(threshold) is int and 0 < threshold <= 2**24)
                 and type(out) in (tuple, list) and len(out) == 4 and type(out[3]) is mx.array):
             fused = (cfg_vars.get("loop_config") is not None and self.sharding_group is None
                      and bool(cfg_vars.get("use_value_norm_no_gamma"))
@@ -24722,6 +24725,7 @@ def _banded_attention_route(cls, language, producer):
                   and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],))
                   and (offset + rel.shape[1] < size or size - 1 >= (min(sliding, extent) if sliding else extent)
                        or (rel.shape[1] == 1 and rel_bound is not None
+                           and not _traced_arrays(rel, proj, shape_ref)
                            and _bounded_proj_col0(proj, rel.shape[3], extent, rel_bound))))
         result = native(rel, proj, offset, size, sliding, extent, left_padding = left_padding, shape_ref = shape_ref)
         return result, _BandedProof(offset, rel, proj, sliding, extent, left_padding) if proven else None

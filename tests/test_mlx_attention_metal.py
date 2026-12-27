@@ -2295,7 +2295,7 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
         check(sliding_f32, True, size = 8, dtype = mx.float32, batch = 1)
         sliding_f32.rel_proj[1, 0] = -mx.inf
         check(sliding_f32, False, size = 8, dtype = mx.float32, batch = 1)
-        sliding_f32.rel_proj[1, 0] = mx.array(1e37, mx.float32)
+        sliding_f32.rel_proj[1, 0] = mx.array(-1e22, mx.float32)
         check(sliding_f32, False, size = 8, dtype = mx.float32, batch = 1)
         sliding_f32.rel_proj[1, 0] = mx.array(-0.25, mx.float32)
         check(sliding_f32, True, size = 8, dtype = mx.float32, batch = 1)
@@ -2306,6 +2306,11 @@ def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, mo
         f32_buf[1 * 8] = -0.25
         check(sliding_f32, True, size = 8, dtype = mx.float32, batch = 1)
         host_checks.clear()
+        x, cache = call_inputs(size = 1, dtype = mx.float32)
+        case.guards.clear()
+        case.delegates.clear()
+        mx.eval(mx.compile(lambda t: sliding_f32(t, cache = cache))(x))
+        assert case.guards and not case.delegates and not host_checks
         check(sliding_plain, False, size = 8, dtype = mx.float32, batch = 1)
         assert not host_checks
         x_q, _ = call_inputs(size = 8, batch = 1)
