@@ -4909,6 +4909,24 @@ pass
 
 _REFRESH_DISK_MARGIN = 64 * 1024 * 1024
 
+def _check_disk_for_new_merge(save_directory, filenames, source_bytes):
+    """A fresh dense merge writes the selected checkpoint, even when training used fewer bytes."""
+    if os.environ.get("UNSLOTH_DISK_PREFLIGHT", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    # An in-place merge already owns the space. Refreshes have a separate growth check.
+    if any(os.path.lexists(os.path.join(save_directory, name)) for name in filenames):
+        return
+    # prepare_saving reserves 5%. Only reject a definite shortfall against the actual free bytes.
+    free = shutil.disk_usage(save_directory).free
+    if free < source_bytes:
+        raise RuntimeError(
+            f"Unsloth: Not enough disk space for the 16-bit merge in {save_directory}. "
+            f"The 16-bit model needs {source_bytes / 2**30:.1f} GiB, and {free / 2**30:.1f} GiB are free. "
+            "Nothing was written. Save the LoRA adapter instead, or save to a larger disk."
+        )
+pass
+
+
 def _check_disk_for_previous_export_refresh(save_directory, new_sizes):
     """Refuse a re-export the disk cannot finish: it needs the set's growth plus the largest shard."""
     if not new_sizes:
@@ -6579,6 +6597,13 @@ def merge_and_overwrite_lora(
             if not low_disk_space_usage:
                 # Before the tokenizer, config and index writes below, which a rollback undoes too.
                 _previous_metadata = _snapshot_previous_export_metadata(save_directory)
+        elif (
+            save_method == "merged_16bit" and not push_to_hub and not upcast_to_float32
+            and not base_model_is_quantized and _ct_packed_format is None and _gptq_awq is None
+            and total_size_in_bytes > free
+        ):
+            # An FP8 or 4-bit adapter may have resolved to a much larger 16-bit sibling.
+            _check_disk_for_new_merge(save_directory, safetensors_list, total_size_in_bytes)
         pass
 
     if _local_tokenizer_model is not None:

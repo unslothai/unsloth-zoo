@@ -172,3 +172,43 @@ def test_dequantized_shard_bytes_widen_only_quantized_weights(tmp_path):
     base = header + 4 + 64 * 64 * 2 + 32
     assert _dequantized_shard_bytes(path, 2) == base + 64 * 64 * 2 + 2048 + 64 * 8 * 4
     assert _dequantized_shard_bytes(path, 2, int_pack_bits = 4) == base + 64 * 64 * 2 + 2048 + 64 * 64 * 2
+
+
+def test_fp8_merge_budgets_the_selected_dense_sibling(tmp_path, monkeypatch):
+    import transformers
+    from unsloth_zoo import saving_utils
+
+    monkeypatch.delenv("UNSLOTH_DISK_PREFLIGHT", raising = False)
+    model, base = _fp8_base_and_model(tmp_path)
+    # base_fp8 resolves to base. Untargeted layers occupy one byte in memory, two on disk.
+    sibling = tmp_path / "base"
+    torch.manual_seed(0)
+    dense = transformers.LlamaForCausalLM(model.config).to(torch.bfloat16)
+    dense.save_pretrained(sibling, max_shard_size = "1MB")
+    assert saving_utils._resolve_fp8_16bit_sibling(base) == str(sibling)
+    sizes = [p.stat().st_size for p in sibling.glob("*.safetensors")]
+    assert len(sizes) > 1
+    out = tmp_path / "fresh"
+    out.mkdir()
+    sentinel = out / "config.json"
+    sentinel.write_text("preserve me")
+    with pytest.raises(RuntimeError, match = "16-bit model needs"):
+        _export(model, base, str(out), monkeypatch, free = sum(sizes) - 1)
+    assert sentinel.read_text() == "preserve me"
+    assert list(out.iterdir()) == [sentinel]
+
+
+def test_fresh_merge_uses_real_free_space_and_respects_existing_files(tmp_path, monkeypatch):
+    from unsloth_zoo import saving_utils as S
+
+    monkeypatch.delenv("UNSLOTH_DISK_PREFLIGHT", raising = False)
+    monkeypatch.setattr(S.shutil, "disk_usage", lambda path: _Usage(200, 100, 100))
+    names = ["model.safetensors"]
+    S._check_disk_for_new_merge(tmp_path, names, 100)
+    with pytest.raises(RuntimeError, match = "16-bit model needs"):
+        S._check_disk_for_new_merge(tmp_path, names, 101)
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_DISK_PREFLIGHT", "0")
+        S._check_disk_for_new_merge(tmp_path, names, 101)
+    (tmp_path / names[0]).touch()
+    S._check_disk_for_new_merge(tmp_path, names, 101)
