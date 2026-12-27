@@ -64,9 +64,10 @@ def test_fused_overflow_matches_clipped_policy(monkeypatch, forward_grad, bias_k
     torch.testing.assert_close(run(100.0), expected)
 
 
-def test_large_but_representable_ratio_is_not_clipped_for_negative_advantage():
+@pytest.mark.parametrize("gap", [88.5, 88.72283172607422])
+def test_large_but_representable_ratio_is_not_clipped_for_negative_advantage(gap):
     new = torch.tensor([[-1.0]], requires_grad = True)
-    old = torch.tensor([[-89.5]])
+    old = new.detach() - gap
     loss = rr.grpo_compute_loss(
         None, new, old, None, torch.zeros_like(new, dtype = torch.long),
         torch.ones_like(new), 0.0, torch.tensor([-1.0]),
@@ -86,7 +87,7 @@ def test_fused_ratio_boundary_matches_autograd(monkeypatch, forward_grad):
     mask = torch.ones_like(ids)
     adv = torch.tensor([-0.125])
     lp = torch.log_softmax(h @ w.T, dim = -1)[:, :, 0]
-    old = lp.detach() - torch.tensor([[88.5, 89.0]])
+    old = lp.detach() - torch.tensor([[88.72283172607422, 89.0]])
     expected = rr.grpo_compute_loss(None, lp, old, None, ids, mask, 0.0, adv)[0]
     actual = fg.fused_linear_grpo_loss(h, w, ids, mask = mask, advantages = adv, old_logps = old)[0]
     grad, = torch.autograd.grad(actual, w)

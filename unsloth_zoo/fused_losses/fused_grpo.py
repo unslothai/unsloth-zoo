@@ -27,8 +27,9 @@ def _token_terms(lp, adv, old, ref, isr, kind, eps_low, eps_high, delta, beta, s
     # Same clamp as grpo_compute_loss; the hand-written dr must vanish beyond it.
     if old is not None and log_r.dtype == torch.float32:
         limit = 88.72283172607422
-        r = torch.exp(log_r.clamp_max(limit))
-        dr = torch.where(log_r <= limit, r, 0.0)
+        overflow = log_r > limit
+        r = torch.exp(torch.where(overflow, limit, log_r))
+        dr = torch.where(overflow, 0.0, r)
     else:
         r = dr = torch.exp(log_r)
     if kind == 0:

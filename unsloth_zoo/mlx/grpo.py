@@ -403,7 +403,14 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None):
     log_ratio = new - (mx.stop_gradient(new) if old is None else old)
     if objective.importance_sampling_level == "sequence":
         log_ratio = ((log_ratio * mask).sum(-1) / mx.maximum(mask.sum(-1), mx.array(1.0)))[:, None]
-    coef_1 = mx.exp(log_ratio)
+    if old is None:
+        coef_1 = mx.exp(log_ratio)
+    else:
+        # MLX CPU exp can overflow at 88.37, before the last finite fp32 ratio.
+        limit = 88.72283172607422
+        bounded = mx.where(log_ratio > limit, limit, log_ratio)
+        large = bounded > 88.0
+        coef_1 = mx.exp(mx.where(large, bounded - 1.0, bounded)) * mx.where(large, math.e, 1.0)
     coef_2 = mx.clip(coef_1, 1 - objective.epsilon, 1 + objective.epsilon_high)
     capped = coef_1 if objective.delta is None else mx.minimum(coef_1, mx.array(objective.delta, mx.float32))
     per_token = -mx.minimum(capped * advantages, coef_2 * advantages)
