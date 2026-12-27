@@ -8,7 +8,7 @@ import os
 import torch
 from unsloth_zoo.fake_tensors import dispatch_modes_active
 from unsloth_zoo.rocm_build import is_rocm_torch
-from unsloth_zoo.rocm_expert_tiles import rocm_expert_tile
+from unsloth_zoo.rocm_expert_tiles import rocm_expert_tile, rocm_tiles_on
 from .triton_specialize import jit_any_alignment as _jit_any_alignment
 
 __all__ = [
@@ -1287,12 +1287,14 @@ def _packed_arch_supported(capability, triton_version):
 def packed_grouped_mm_available(device, fmt, dtype = torch.bfloat16) -> bool:
     if fmt not in _PACKED_FORMATS or dtype not in (torch.bfloat16, torch.float16):
         return False
-    if not _HAS_TRITON or _triton_too_old() or is_rocm_torch(torch) or not torch.cuda.is_available():
+    if not _HAS_TRITON or _triton_too_old() or not torch.cuda.is_available():
         return False
     device = torch.device(device)
     if device.type != "cuda":
         return False
     index = device.index if device.index is not None else torch.cuda.current_device()
+    if is_rocm_torch(torch) and not rocm_tiles_on(index):
+        return False
     key = (index, fmt, dtype)
     ok = _PACKED_AVAILABLE.get(key)
     if ok is not None:
