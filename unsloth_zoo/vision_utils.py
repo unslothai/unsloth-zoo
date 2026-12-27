@@ -830,7 +830,7 @@ def _sample_frame_indices(ele: dict, total_frames: int, video_fps: float) -> tor
 
 
 class _SampledFps(float):
-    source = None
+    source = None  # (frames taken, clip length in frames, file fps)
 
 
 def _sampled_fps(indices: list, total_frames: int, video_fps: float) -> _SampledFps:
