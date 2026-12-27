@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
@@ -608,7 +609,7 @@ def test_mxfp4_reads_packed_shard_from_source(tmp_path, monkeypatch, source):
         assert _digests(tmp_path / "hub" / "models--fake--repo" / "snapshots" / ("0" * 40)) == original
 
 
-def _counted_push(monkeypatch, tmp_path, model, name, quota, temporary = False, failing = None):
+def _counted_push(monkeypatch, tmp_path, model, name, quota, temporary = False, failing = None, save_method = "merged_16bit"):
     """Pushes on a disk that holds `quota` bytes beside the base; returns ({file: digest}, most bytes held at once)."""
     from unsloth_zoo import saving_utils as S
 
@@ -643,7 +644,7 @@ def _counted_push(monkeypatch, tmp_path, model, name, quota, temporary = False, 
     resolver.is_temporary_copy = temporary
     S.merge_and_overwrite_lora(
         resolver, model = model, save_directory = "me/out", push_to_hub = True, low_disk_space_usage = True, token = "offline",
-        output_dtype = torch.bfloat16,
+        output_dtype = torch.bfloat16, save_method = save_method,
     )
     return sent, held[0]
 
@@ -771,6 +772,7 @@ def test_the_first_push_downloads_one_shard_at_a_time(tmp_path, monkeypatch, tra
 
     with monkeypatch.context() as m, pytest.raises(OSError, match = "network"):
         _counted_push(m, tmp_path, model, name, one_shard if not trained_head else 10**12, failing = sorted(expected)[1])
+    assert {p.name for p in (tmp_path / "me").rglob("*.safetensors")} <= ({sorted(expected)[1]} if not trained_head else set(expected))
     downloads.clear()
     shutil.rmtree(tmp_path / "me", ignore_errors = True)
     with monkeypatch.context() as m:
@@ -779,9 +781,10 @@ def test_the_first_push_downloads_one_shard_at_a_time(tmp_path, monkeypatch, tra
         m.setattr(S, "_write_stand_in", lambda *a: made.append(a[1]) or whole(*a))
         if trained_head: m.setattr(S, "_save_size_in_bytes", lambda *a, **k: 2 * one_shard)
         sent, held = _counted_push(m, tmp_path, model, name, one_shard)
-    assert sent == expected and sorted(downloads) == sorted(expected) and len(made) == 2 * len(expected)
+    assert sent == expected and sorted(downloads) == sorted(expected) and len(made) == len(expected)
     sizes = [os.path.getsize(os.path.join(base, f)) for f in expected]
     assert trained_head or held < max(sizes) + min(sizes) + 40_000
+    gc.collect()  # the error of the first push still holds its headers in the temporary folder
     assert not [p for p in tmp_path.rglob("*.safetensors") if p.parent.name != "base"]
 
 
@@ -801,3 +804,66 @@ def test_the_first_push_without_readable_headers_asks_for_all(tmp_path, monkeypa
     assert not downloads
     sent, _ = _counted_push(monkeypatch, tmp_path, model, name, 10**12)
     assert len(sent) == len(downloads) == 3
+
+
+@pytest.mark.skipif(os.name == "nt", reason = "needs sparse files")
+@pytest.mark.parametrize("fault", ["never_fetched", "in_the_folder", "download_fails"])
+def test_a_shard_without_its_weights_is_never_uploaded(tmp_path, monkeypatch, fault):
+    import inspect
+    from unsloth_zoo import saving_utils as S
+
+    monkeypatch.chdir(tmp_path)
+    base, model = _build(tmp_path, "20KB")
+    name, downloads = _cold_hub(monkeypatch, tmp_path, base)
+    sizes = {p.name: p.stat().st_size for p in (tmp_path / "base").glob("*.safetensors")}
+    uploads, error = [], "never downloaded"
+    if fault == "download_fails":
+        error, real = "the network is gone", S._download_shard_over_previous_export
+        def fetch(repo_id, filename, *args, **kwargs):
+            if len(downloads) == 1: raise RuntimeError(error)
+            return real(repo_id, filename, *args, **kwargs)
+        monkeypatch.setattr(S, "_download_shard_over_previous_export", fetch)
+    else:
+        source = inspect.getsource(S.merge_and_overwrite_lora)
+        line = {
+            "never_fetched": "        _fetch_shard(filename)\n        if _mxfp4_rewrite is not None:",
+            "in_the_folder": "    fix_tokenizer_config_json(tokenizer, save_directory)\n    if push_to_hub:\n        upload_items()",
+        }[fault]
+        assert source.count(line) == 1
+        broken = line.replace("_fetch_shard(filename)", "pass") if fault == "never_fetched" else line.replace(
+            "        upload_items()", "        [shutil.copy(path, save_directory) for path in _stand_ins.values()]\n        upload_items()")
+        scope = {}
+        exec("from __future__ import annotations\n" + source.replace(line, broken), vars(S), scope)
+        monkeypatch.setattr(S, "merge_and_overwrite_lora", scope["merge_and_overwrite_lora"])
+    real_remove = os.remove
+    monkeypatch.setattr(S.os, "remove", lambda path, *a, **k: (uploads.append(os.path.basename(path)), real_remove(path, *a, **k))[1])
+    with pytest.raises(RuntimeError, match = error):
+        _counted_push(monkeypatch, tmp_path, model, name, max(sizes.values()) * 5 // 4)
+    # A shard is removed right after its upload.
+    assert [f for f in uploads if f in sizes] == (downloads if fault == "download_fails" else [])
+    left = [p.name for p in (tmp_path / "me").rglob("*.safetensors")]
+    assert left == {"never_fetched": [sorted(sizes)[0]], "in_the_folder": left, "download_fails": []}[fault]
+
+
+def test_a_4bit_push_on_a_small_disk_still_says_so(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    base, model = _build(tmp_path, "20KB")
+    with pytest.raises(RuntimeError, match = "disk space"):
+        _counted_push(monkeypatch, tmp_path, model, base, max(p.stat().st_size for p in (tmp_path / "base").glob("*.safetensors")) * 5 // 4,
+                      save_method = "forced_merged_4bit")
+
+
+def test_a_base_that_cannot_be_moved_is_read_where_it_is(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    base, model = _build(tmp_path, "20KB")
+    before = _digests(base)
+    H.run_merge(model, base, str(tmp_path / "expected"), save_dtype = torch.bfloat16)
+    expected = {f: d for f, d in _digests(tmp_path / "expected").items() if f.endswith(".safetensors")}
+    shutil.rmtree(tmp_path / "expected")
+    replace = os.replace
+    def locked(source, target, *args, **kwargs):
+        if os.path.dirname(source) == base: raise PermissionError("in use")
+        return replace(source, target, *args, **kwargs)
+    monkeypatch.setattr(os, "replace", locked)
+    sent, _ = _counted_push(monkeypatch, tmp_path, model, base, max(os.path.getsize(os.path.join(base, f)) for f in expected) * 5 // 4, temporary = True)
+    assert sent == expected and _digests(base) == before
