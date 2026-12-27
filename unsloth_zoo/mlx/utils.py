@@ -2707,7 +2707,7 @@ def make_baseline_loss_fn(label_smoothing=0.0):
 
 
 # Shared with the CUDA collator so the two backends cannot drift apart.
-from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS
+from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size
 _IMAGE_TOKEN_STRINGS = tuple(VLM_PLACEHOLDER_TOKENS)
 
 
@@ -4818,7 +4818,6 @@ def make_vlm_cce_loss_fn(model, assistant_token_id=0, ignore_token_ids=None, los
 
 def _get_vlm_image_size(config, processor):
     """Target size for uniform resizing; None for a processor that sizes images to its own token budget."""
-    from unsloth_zoo.vision_utils import _FIXED_BUDGET_MODEL_TYPES, _processor_image_size
     if _config_get(config, "model_type") in _FIXED_BUDGET_MODEL_TYPES \
         and _processor_image_size(getattr(processor, "image_processor", None), 1024, 768) is not None:
         return None  # as UnslothVisionDataCollator: a smaller image costs the same and only loses detail

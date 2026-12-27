@@ -25,7 +25,7 @@ __all__ = [
 ]
 
 # Re-exported here for backwards compatibility.
-from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS
+from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size
 
 import torch
 import numpy as np
@@ -1967,47 +1967,6 @@ class _ImageSide:
         if self.dimension == "min":
             return min(image.size[0], image.size[1])
         return image.size[self.dimension]
-pass
-
-
-# Token count is fixed for these models, so a 512 pixel limit would only blur.
-_FIXED_BUDGET_MODEL_TYPES = (
-    "gemma3", "gemma3n", "gemma4", "gemma4_unified", "paligemma", "idefics3", "smolvlm", "mllama",
-)
-
-
-def _processor_image_size(image_processor, width, height):
-    if not getattr(image_processor, "do_resize", False): return None
-    module = sys.modules.get(type(image_processor).__module__)
-    preserving = getattr(module, "get_aspect_ratio_preserving_size", None)
-    tokens = getattr(image_processor, "max_soft_tokens", None)
-    if preserving is not None and tokens:
-        pooling = image_processor.pooling_kernel_size
-        try:
-            height, width = preserving(height, width, image_processor.patch_size, tokens * pooling ** 2, pooling)
-        except ValueError:
-            return None
-        return width, height
-    size = getattr(image_processor, "size", None)  # a dict, or transformers 5's SizeDict
-    size_of = size.get if isinstance(size, Mapping) else lambda k: getattr(size, k, None)
-    longest = size_of("longest_edge")
-    if longest and getattr(image_processor, "max_image_size", None):
-        # Idefics3 / SmolVLM scale the longer side to `longest_edge` and the other to an even number, then cut tiles.
-        aspect = width / height
-        side = int(longest / aspect if width >= height else longest * aspect)
-        side = max(1, side + side % 2)
-        return (longest, side) if width >= height else (side, longest)
-    canvas = getattr(module, "get_optimal_tiled_canvas", None)
-    if canvas is not None:  # Mllama: `size` is one tile, and every image is padded to `max_image_tiles`
-        tiles, tile = image_processor.max_image_tiles, size_of("height")
-        grid = tuple(canvas(height, width, tiles, tile))
-        height, width = module.get_image_size_fit_to_canvas(height, width, *grid, tile)
-        # 1600x801 gets 4 tiles, but only 2 once it is 1120x560: such an image stays whole.
-        return (int(width), int(height)) if tuple(canvas(height, width, tiles, tile)) == grid else None
-    height, width = size_of("height"), size_of("width")
-    if height and width and not getattr(image_processor, "do_pan_and_scan", False):
-        return int(width), int(height)
-    return None
 pass
 
 

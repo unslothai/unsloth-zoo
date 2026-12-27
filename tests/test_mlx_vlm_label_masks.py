@@ -810,11 +810,14 @@ def test_vlm_gemma4_images_reach_the_processor_unshrunk():
     ("mllama", {"height": 560, "width": 560}, {"max_image_tiles": 4}),
     ("gemma3", {"height": 896, "width": 896}, {}),
 ])
-def test_vlm_images_with_a_fixed_token_count_are_not_shrunk(model_type, size, extra):
+def test_vlm_images_with_a_fixed_token_count_are_not_shrunk(model_type, size, extra, monkeypatch):
+    import sys
     from types import SimpleNamespace
 
     from unsloth_zoo.mlx.utils import _resolve_vlm_image_size
 
+    # vision_utils imports torch, which a default Mac install does not have.
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.vision_utils", None)
     processor = SimpleNamespace(image_processor=SimpleNamespace(size=size, do_resize=True, **extra))
     config = {"model_type": model_type, "vision_config": {"image_size": 512}}
     assert _resolve_vlm_image_size(None, config, processor) is None
