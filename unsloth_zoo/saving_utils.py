@@ -6289,8 +6289,26 @@ def _refuse_packed_quant_base(quant, model_name, save_method):
 pass
 
 
+_UPLOAD_FOLDERS = []
+
+def _removes_a_broken_upload(function):
+    """The next try takes a folder that exists for the user's: the shard left in it would keep its room for good."""
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        before = len(_UPLOAD_FOLDERS)
+        try:
+            return function(*args, **kwargs)
+        except BaseException:
+            for folder in _UPLOAD_FOLDERS[before:]: shutil.rmtree(folder, ignore_errors = True)
+            raise
+        finally:
+            del _UPLOAD_FOLDERS[before:]
+    return wrapper
+
+
 @torch.inference_mode
 @fast_copies_to_ram()
+@_removes_a_broken_upload
 def merge_and_overwrite_lora(
     get_model_name,
     model,
@@ -6613,6 +6631,8 @@ def merge_and_overwrite_lora(
             source_size = total_size_in_bytes if push_to_hub and low_disk_space_usage and not is_local_path else 0,
         )
         use_temp_file = use_temp_file or new_use_temp_file
+        # A push never uses a folder that was there before.
+        if push_to_hub and low_disk_space_usage: _UPLOAD_FOLDERS.append(save_directory)
         _save_dir_path = Path(save_directory)
 
         # Extra path for gpt-oss-20b-BF16 -> if only attention layers are provided

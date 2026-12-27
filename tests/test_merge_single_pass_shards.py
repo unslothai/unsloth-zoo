@@ -768,9 +768,9 @@ def test_the_first_push_downloads_one_shard_at_a_time(tmp_path, monkeypatch, tra
 
     with monkeypatch.context() as m, pytest.raises(OSError, match = "network"):
         _counted_push(m, tmp_path, model, name, one_shard if not trained_head else 10**12, failing = sorted(expected)[1])
-    assert {p.name for p in (tmp_path / "me").rglob("*.safetensors")} <= ({sorted(expected)[1]} if not trained_head else set(expected))
+    # Its shard would stay for good, and the next try would need room for two.
+    assert not (tmp_path / "me" / "out").exists()
     downloads.clear()
-    shutil.rmtree(tmp_path / "me", ignore_errors = True)
     with monkeypatch.context() as m:
         whole = S._write_stand_in
         made = []
@@ -836,8 +836,7 @@ def test_a_shard_without_its_weights_is_never_uploaded(tmp_path, monkeypatch, fa
     with pytest.raises(RuntimeError, match = error):
         _counted_push(monkeypatch, tmp_path, model, name, max(sizes.values()) * 5 // 4)
     assert [f for f in uploads if f in sizes] == (downloads if fault == "download_fails" else [])
-    left = [p.name for p in (tmp_path / "me").rglob("*.safetensors")]
-    if fault != "in_the_folder": assert len(left) == (fault == "never_fetched")
+    assert not (tmp_path / "me" / "out").exists()
 
 
 def test_a_4bit_push_on_a_small_disk_still_says_so(tmp_path, monkeypatch):
