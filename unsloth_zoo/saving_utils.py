@@ -4909,7 +4909,7 @@ pass
 
 _REFRESH_DISK_MARGIN = 64 * 1024 * 1024
 
-def _check_disk_for_new_merge(save_directory, filenames, source_bytes):
+def _check_disk_for_new_merge(save_directory, filenames, source_bytes, downloads = False):
     """A fresh dense merge writes the selected checkpoint, even when training used fewer bytes."""
     if os.environ.get("UNSLOTH_DISK_PREFLIGHT", "1").strip().lower() in ("0", "false", "no", "off"):
         return
@@ -4922,10 +4922,10 @@ def _check_disk_for_new_merge(save_directory, filenames, source_bytes):
         free = usage.free
         # Root may also write to the blocks a filesystem reserves for it.
         if getattr(os, "geteuid", lambda: 1)() == 0: free = max(free, usage.total - usage.used)
-        # An interrupted download resumes from its partial files.
+        # An interrupted Hub download may resume. Counting an unrelated partial file only skips a refusal.
         partial = sum(
             p.stat().st_size for p in Path(save_directory, ".cache", "huggingface").rglob("*.incomplete")
-        )
+        ) if downloads else 0
     except OSError:
         return
     # A drive without usable numbers reports 0.
@@ -6615,7 +6615,9 @@ def merge_and_overwrite_lora(
             and total_size_in_bytes > free
         ):
             # An FP8 or 4-bit adapter may have resolved to a much larger 16-bit sibling.
-            _check_disk_for_new_merge(save_directory, safetensors_list, total_size_in_bytes)
+            _check_disk_for_new_merge(
+                save_directory, safetensors_list, total_size_in_bytes, downloads = not is_local_path,
+            )
         pass
 
     if _local_tokenizer_model is not None:

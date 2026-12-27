@@ -244,4 +244,6 @@ def test_fresh_merge_counts_a_partial_download_and_root_blocks(tmp_path, monkeyp
     partial = tmp_path / ".cache" / "huggingface" / "download" / "x.incomplete"
     partial.parent.mkdir(parents = True)
     partial.write_bytes(bytes(10))
-    S._check_disk_for_new_merge(tmp_path, names, 110)
+    S._check_disk_for_new_merge(tmp_path, names, 110, downloads = True)
+    with pytest.raises(RuntimeError, match = "16-bit model needs"):
+        S._check_disk_for_new_merge(tmp_path, names, 110)
