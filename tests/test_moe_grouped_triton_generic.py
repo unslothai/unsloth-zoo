@@ -561,7 +561,8 @@ def test_opcheck(dtype):
 @needs_kernel
 @pytest.mark.parametrize("transposed", [True, False])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_eager_dw_fallback_with_broadcast_grad(dtype, transposed):
+def test_eager_dw_fallback_with_broadcast_grad(dtype, transposed, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_ROCM_WIDE_LORA", "0")     # 64 x 96 stands for a base weight, also on an R9700
     # sm89 auto sends base dW to torch, which gets a stride-0 grad from y.sum().
     if not MU._grouped_mm_supported_on(torch.device("cuda", torch.cuda.current_device())):
         pytest.skip("torch._grouped_mm unsupported here")
