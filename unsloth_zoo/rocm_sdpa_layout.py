@@ -14,12 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""ROCm: compiled attention with one key / value head trains.
-
-Such a head is repeated as a view of itself. PyTorch's compiler then expects another memory layout of its gradient than the
-attention kernel returns, and the first backward pass stops with "expected size 8==8, stride 512==262144 at dim=1".
-"""
-
 __all__ = ["fix_flash_backward_layout"]
 
 import os
@@ -32,7 +26,7 @@ def _flash_backward(
     grad_out, query, key, value, out, logsumexp, cum_seq_q, cum_seq_k, max_q, max_k, dropout_p, is_causal,
     philox_seed, philox_offset, scale = None,
 ):
-    # Its code runs inside torch/_meta_registrations.py. The kernel allocates in (batch, tokens, heads, dim), like this.
+    # Allocate in the kernel's (batch, tokens, heads, dim) order; torch's rule gets that wrong for a repeated KV head.
     return tuple(torch.empty_like(t.transpose(1, 2)).transpose(1, 2) for t in (query, key, value))  # noqa: F821
 
 
@@ -42,7 +36,6 @@ def _key_gradient_strides(torch, fn):
 
 
 def _tag_inductor_cache():
-    # Graphs that torch cached on disk with the wrong layout must not be loaded again.
     import torch.compiler.config as config
     current = getattr(config, "cache_key_tag", None)
     if not isinstance(current, str):
@@ -56,7 +49,6 @@ def _tag_inductor_cache():
 
 
 def fix_flash_backward_layout(torch):
-    """True if torch's rule was wrong and is now replaced. Needs no card."""
     try:
         from torch import _meta_registrations
         fn = _meta_registrations.meta__scaled_dot_product_flash_backward

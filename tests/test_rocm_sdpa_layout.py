@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""ROCm: compiled attention with one key / value head, repeated as a view, trains."""
-
 import os
 import types
 
@@ -39,7 +37,6 @@ def _view(batch, heads, tokens, transposed):
 
 
 def _strides(tensors):
-    # A dimension of size 1 has no meaningful stride, and the compiler ignores it.
     return [[stride for size, stride in zip(t.shape, t.stride()) if size != 1] for t in tensors]
 
 
@@ -67,7 +64,7 @@ def test_the_layout_is_the_one_the_kernel_allocates(fresh, tokens, heads, batch,
 
 
 def test_only_the_wrong_rule_is_replaced_and_the_disk_cache_tagged(fresh):
-    wrong = layout._key_gradient_strides(torch, fresh) != (96, 4, 32, 1)  # torch >= 2.10
+    wrong = layout._key_gradient_strides(torch, fresh) != (96, 4, 32, 1)
     assert layout.fix_flash_backward_layout(torch) == layout.fix_flash_backward_layout(torch) == wrong
     tag = "mine," + layout._CACHE_TAG if wrong else "mine"
     assert torch.compiler.config.cache_key_tag == os.environ["TORCH_COMPILE_CACHE_KEY_TAG"] == tag
