@@ -5700,7 +5700,8 @@ def test_a_dflash2_companion_keeps_physical_taps_unless_a_pinned_loop_visits_the
 
 
 def _reference_walk(selector, hidden, candidates, unary, anchors, fp32 = True, softcap = None):
-    """Drafts and probabilities over `softcap`-capped scores, edges summed in FP32 and rounded once as the kernel does (stock if not `fp32`)."""
+    """Drafts and their probabilities, of scores capped by `softcap` if given, each edge summed in FP32 and rounded once as
+    the kernel does, or as stock if not `fp32`."""
     projected, choice, path, confidence = selector.hidden_projection(hidden), anchors, [], []
     for position in range(candidates.shape[1]):
         product = (selector.predecessor_codebook(choice) * projected[:, position])[:, None] * selector.successor_codebook(candidates[:, position])
@@ -5714,7 +5715,8 @@ def _reference_walk(selector, hidden, candidates, unary, anchors, fp32 = True, s
 
 
 def _softcapped_companion(inkling2, tmp_path, monkeypatch, mode, real, cap):
-    """Tiny DFlash2 companion capping at `cap`, whose padded head rows (past `real`) are scaled up so drafts would pick them unless cut."""
+    """A tiny DFlash2 companion of `inkling2` capping at `cap`, whose head's padded rows lead so drafts select them unless
+    they are cut, plus hidden states to select over and the head's raw logits."""
     import mlx.nn as nn
     from unsloth_zoo.mlx.speculative import companion_drafter
     lm = inkling2[0].language_model
