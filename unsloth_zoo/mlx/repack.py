@@ -3684,7 +3684,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
         self.group_size, self.bits, self.mode = group_size, bits, "affine"
         self._dtype_lock, self._storage_lock = RLock(), RLock()
         packed, tile = tile, _tile_view(tile, dtype, dtype, group_size, bits)
-        # Only this thread may evaluate a view it leaves lazy.
+        # _evaluated covers only the source tile, not a reshaped view.
         if not _evaluated or tile is not packed:
             mx.eval(tile)
         dict.__setitem__(self, "repacked", tile)
