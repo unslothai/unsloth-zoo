@@ -7389,7 +7389,7 @@ def merge_and_overwrite_lora(
             # The merge keeps the names of a 16-bit base, so stop before the first shard upload.
             _refuse_unreadable_names(_names_in(_merge_inputs), _merge_base_model, save_directory)
     _uploaded_names = set()
-    _widened_total_size = 0
+    _written_total_size = 0
     _fp8_header_cache = {}
     for filename in ProgressBar(final_safetensors_list, desc=f'Unsloth: Merging weights into {"mxfp4" if save_method=="mxfp4" else "16bit"}'):
         _fetch_shard(filename)
@@ -7438,8 +7438,8 @@ def merge_and_overwrite_lora(
         device_empty_cache()
 
         file_path = os.path.join(save_directory, filename)
-        if upcast_to_float32 and not regenerate_index:
-            _widened_total_size += _shard_tensor_bytes(file_path)
+        if save_method == "merged_16bit" and not regenerate_index:
+            _written_total_size += _shard_tensor_bytes(file_path)
 
         if regenerate_index and not _fp8_post_cleanup:
             with safe_open(file_path, framework = "pt", device = "cpu") as f:
@@ -7490,9 +7490,9 @@ def merge_and_overwrite_lora(
         # ModelOpt's marker makes 16-bit weights load as FP8 / NVFP4. Drop it last: a refused in-place merge needs it.
         (Path(save_directory) / "hf_quant_config.json").unlink(missing_ok = True)
 
-    # A copied index still carries the 16-bit base's total_size.
-    if upcast_to_float32 and not regenerate_index:
-        if _set_index_total_size(save_directory, _widened_total_size) and push_to_hub and low_disk_space_usage:
+    # A copied index still carries the base's total_size: float32, a new vocabulary size or an added head change it.
+    if save_method == "merged_16bit" and not regenerate_index:
+        if _set_index_total_size(save_directory, _written_total_size) and push_to_hub and low_disk_space_usage:
             # Low disk mode uploaded the index before the merge; Step 7 does not run.
             upload_items("model.safetensors.index.json")
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import struct
 
 import pytest
@@ -87,6 +88,38 @@ def test_sharded_index_total_size_matches_the_written_shards(tmp_path, output_dt
     assert index["metadata"]["total_size"] == actual
     if output_dtype is torch.float32:
         assert H.read_index(base_dir)["metadata"]["total_size"] * 2 == actual
+
+
+@pytest.mark.parametrize("push", [False, True])
+def test_new_tokens_count_in_the_index_total_size(tmp_path, monkeypatch, push):
+    from peft import LoraConfig, get_peft_model
+    from unsloth_zoo import saving_utils as S
+
+    base_dir, base, peft_model, adapted = _build("llama", str(tmp_path), "40KB")
+    model = peft_model.unload()
+    model.resize_token_embeddings(model.config.vocab_size + 8)
+    model = get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj"]))
+    sent, out_dir = tmp_path / "sent", str(tmp_path / "merged")
+    sent.mkdir()
+
+    class Hub:
+        def upload_folder(self, folder_path, **kwargs):
+            shutil.copytree(folder_path, sent, dirs_exist_ok = True)
+        def upload_file(self, path_or_fileobj, path_in_repo, **kwargs):
+            shutil.copy(path_or_fileobj, sent / path_in_repo)
+        def list_repo_files(self, *args, **kwargs):
+            return os.listdir(sent)
+
+    monkeypatch.setattr(S, "create_huggingface_repo", lambda **kwargs: ("me", "me/out", Hub()))
+    monkeypatch.chdir(tmp_path)
+    S.merge_and_overwrite_lora(
+        lambda *args, **kwargs: base_dir, model = model, save_directory = "me/out" if push else out_dir,
+        push_to_hub = push, low_disk_space_usage = True, token = "offline", save_method = "merged_16bit",
+    )
+    if push: out_dir = str(sent)
+    actual = sum(t.numel() * t.element_size() for t in H.read_safetensors_dir(out_dir).values())
+    assert actual > H.read_index(base_dir)["metadata"]["total_size"]
+    assert H.read_index(out_dir)["metadata"]["total_size"] == actual
 
 
 def test_default_dtype_keeps_bf16(tmp_path):
