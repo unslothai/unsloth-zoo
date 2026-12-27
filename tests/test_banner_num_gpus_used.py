@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The training banner's "Num GPUs used" counts accelerators only: an int8 / fp8 LoRA base keeps its 16-bit
-masters in host RAM, which made a single-GPU run print "Num GPUs used = 2"."""
 
 import os
 import re
@@ -51,9 +35,9 @@ def _num_gpus_used(devices):
         (["cuda:0", "cpu"], 1),  # int8 LoRA base: 16-bit masters offloaded to host RAM
         (["cuda:0", "cpu", "meta"], 1),
         (["cuda:0"], 1),
-        (["cuda:0", "cuda:1"], 2),  # device_map split over two GPUs
+        (["cuda:0", "cuda:1"], 2),
         (["cuda:0", "cuda:1", "cpu"], 2),
-        (["cpu"], 1),  # CPU-only training keeps the old banner
+        (["cpu"], 1),
     ],
 )
 def test_num_gpus_used_counts_accelerators_only(devices, expected):
@@ -115,8 +99,7 @@ def test_patched_training_loop_uses_the_helper(tmp_path):
 
 
 def test_compile_entry_point_keeps_versions_scope():
-    """The helper sits right above unsloth_compile_transformers; the versions-scope decorator must stay on the
-    entry point, else every generated module re-reads package metadata per file."""
+    """The versions-scope decorator must stay on unsloth_compile_transformers, not the helper above it."""
     import ast
 
     tree = ast.parse(open(COMPILER, encoding = "utf-8").read())

@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU loader: LoRA on DeepSeek V4's block-diagonal o_a_proj. PEFT's own forward gave every group the rows of all groups,
-so the first training step stopped with "The size of tensor a must match the size of tensor b"."""
+"""PEFT's own LoRA forward breaks on DeepSeek V4's block-diagonal o_a_proj."""
 import pytest
 import torch
 from torch import nn
@@ -43,7 +29,6 @@ class GroupedLinear(nn.Linear):
 
 
 class GroupedOutput(nn.Module):
-    """Attention output projection in two steps, as DeepSeek V4 has it."""
 
     def __init__(self, hidden):
         super().__init__()
@@ -55,7 +40,6 @@ class GroupedOutput(nn.Module):
 
 
 def _llama():
-    # Runs on every supported transformers.
     from transformers import LlamaConfig, LlamaForCausalLM
     torch.manual_seed(0)
     model = LlamaForCausalLM(LlamaConfig(vocab_size = 64, hidden_size = 32, intermediate_size = 32, num_hidden_layers = 2,
@@ -156,7 +140,7 @@ def test_a_saved_adapter_reloads(tmp_path, monkeypatch):
 def test_dora_is_refused_with_the_reason():
     with pytest.raises(NotImplementedError, match = "use_dora"):
         _lora(_llama(), ["o_a_proj"], use_dora = True)
-    _lora(_llama(), ["q_proj"], use_dora = True)  # DoRA elsewhere in the same model still works
+    _lora(_llama(), ["q_proj"], use_dora = True)
 
 
 def test_a_dora_adapter_added_later_is_not_trained_as_plain_lora():

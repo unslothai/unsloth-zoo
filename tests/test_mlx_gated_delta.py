@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""gated_delta_vjp forward and backward run end-to-end through the torch shim and give finite, correctly shaped tensors; the VJP path is exercisable on Linux+CUDA."""
 
 from __future__ import annotations
 
@@ -29,7 +14,6 @@ def _install_shim():
 
 
 def test_gated_delta_ops_efficient_forward():
-    """Forward returns finite y with shape (B, T, Hv, Dv) and final state."""
     from unsloth_zoo.gated_delta_vjp import gated_delta_ops_efficient
 
     torch.manual_seed(0)
@@ -48,7 +32,6 @@ def test_gated_delta_ops_efficient_forward():
 
 
 def test_gated_delta_ops_efficient_backward():
-    """Backward through the chunked VJP yields finite grads on all primals."""
     from unsloth_zoo.gated_delta_vjp import gated_delta_ops_efficient
 
     torch.manual_seed(0)
@@ -68,7 +51,6 @@ def test_gated_delta_ops_efficient_backward():
 
 
 def test_gated_delta_ops_efficient_with_mask():
-    """Mask path: masked positions should keep state unchanged."""
     from unsloth_zoo.gated_delta_vjp import gated_delta_ops_efficient
 
     torch.manual_seed(0)

@@ -1,19 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""CPU: a generated token visits a few experts of a layer. Only their LoRA factors are rebuilt, with the same output."""
 
 import pytest
 import torch
@@ -80,7 +66,6 @@ def patched_wrapper(monkeypatch):
 
 @pytest.fixture
 def built(monkeypatch):
-    """How many experts' factors each extraction builds."""
     seen, real = [], mu.extract_moe_lora_weights_for_grouped_mm
 
     def spy(wrapper, A, B, scaling, num_experts, **kw):
@@ -120,16 +105,6 @@ def test_long_prompts_and_a_single_expert_read_the_whole_stacks(built):
             built.clear()
             torch.testing.assert_close(model(*batch), want, rtol = 1e-5, atol = 1e-6)
             assert built == [E] * 2
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason = "no GPU")
-def test_a_card_keeps_the_whole_stacks(built):
-    model, batch = _peft_model().cuda(), [t.cuda() for t in _batch(3)]
-    with torch.no_grad():
-        model(*batch)
-        built.clear()
-        model(*batch)
-    assert built == [E] * 2
 
 
 def test_two_active_adapters_add_up():

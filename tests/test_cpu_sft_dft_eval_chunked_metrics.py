@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""TRL < 1.15 SFTTrainer computes entropy and accuracy from dense [B, L, V] logits. On CPU, DFT training with a frozen
-head and loss-only evaluation score the head in row chunks instead: same loss, gradients and metrics, no logits."""
 
 import os
 import subprocess
@@ -26,8 +10,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _tiny_qwen3 import tiny_snapshot  # noqa: E402
 
-# Under pytest the conftest's CUDA-shaped spoof imports unsloth's GPU backend, which swaps in its own SFTTrainer; the
-# checks run in a fresh driverless CPU process, as a CPU user's training does.
+# Run in a fresh CPU process: conftest's CUDA spoof makes unsloth swap in its GPU SFTTrainer.
 _SCRIPT = r'''
 
 import sys
@@ -265,21 +248,21 @@ def test_chunked_sft_scoring_matches_the_dense_trl_path(tmp_path):
     script = tmp_path / "check.py"
     script.write_text(_SCRIPT)
     tree = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    # ~52-row chunks at the tiny model's 152K vocabulary: several chunks per batch, ragged last chunk.
+    # About 52-row chunks at 152K vocabulary: several per batch, the last ragged.
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", OMP_NUM_THREADS = "4", UNSLOTH_CPU_CE_CHUNK_ELEMENTS = "8000000",
                PYTHONPATH = os.pathsep.join(filter(None, [tree, os.environ.get("PYTHONPATH")])))
     env.pop("UNSLOTH_ALLOW_CPU", None)
     done = subprocess.run([sys.executable, str(script), model_dir], capture_output = True, text = True, timeout = 900,
                           env = env, cwd = str(tmp_path))
     if done.returncode != 0:
-        # pytest.fail keeps the child's traceback readable; a tuple in the assert message is cut to one line.
+        # pytest.fail keeps the child's traceback; an assert message tuple is cut to one line.
         pytest.fail(f"child exited {done.returncode}\n--- stdout ---\n{done.stdout[-3000:]}\n--- stderr ---\n"
                     f"{done.stderr[-5000:]}", pytrace = False)
     if "SKIP" in done.stdout and "CASE_OK" not in done.stdout:
-        # TRL >= 1.15 scores through the fused head (no dense path to replace), or the tiny model is not cached.
+        # TRL >= 1.15 has no dense path to replace, or the tiny model is not cached.
         pytest.skip(reason = "legacy TRL SFT path not under test: " + done.stdout.strip().splitlines()[-1])
     assert done.stdout.count("CASE_OK") + done.stdout.count("CASE_SKIP") == 9, done.stdout[-3000:]
-    # TRL 0.21 - 0.23 have no DFT; loss-only evaluation is checked on every TRL < 1.15.
+    # TRL 0.21 - 0.23 have no DFT.
     for case in ("nll-False", "nll_train", "evaluate", "unsafe_inputs", "subclass"):
         assert f"CASE_OK {case}\n" in done.stdout, done.stdout[-3000:]
 

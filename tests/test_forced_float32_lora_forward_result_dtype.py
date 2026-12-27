@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import pytest
 import torch
@@ -72,7 +59,7 @@ pytestmark = pytest.mark.skipif(not _half_matmul_supported(), reason = "float16 
 
 @pytest.mark.parametrize("bias", [False, True])
 def test_a_float32_base_result_past_float16_max_stays_finite(bias):
-    # gpt-oss-20b bnb-4bit: an expert down_proj computes in float32 and measured 66794.9 for one token, past float16's max of 65504.
+    # A float32 base result can exceed float16's max of 65504.
     lora_forward = _load(compiler.COMPILED_LORA_FORWARD_forced_float32)
     lora_A, lora_B = _adapter(64, 32, 8, bias)
     x = torch.randn(5, 64, dtype = torch.float32)
@@ -88,7 +75,6 @@ def test_a_float32_base_result_past_float16_max_stays_finite(bias):
     if bias:
         expected = expected + 2.0 * lora_B.bias
     torch.testing.assert_close(out, expected, rtol = 1e-3, atol = 1e-3)
-    # The old template overflowed this exact element.
     old = _load(OLD_FORCED_FLOAT32)(result, lora_A, lora_B, torch.nn.Identity(), x, 2.0).to(result.dtype)
     assert torch.isinf(old[2, 7])
 

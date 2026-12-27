@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Pre torch 2.14 mem-efficient rejects enable_gqa and flash rejects fp32, so GQA SDPA falls to math; repeat k/v instead,
-# unless SDPA would run the enable_gqa call on cuDNN, which takes GQA natively.
+# Before torch 2.14 GQA SDPA may fall to math, so repeat k/v unless cuDNN would take the GQA call.
 
 import functools
 import torch
@@ -138,8 +124,7 @@ def _packed_lengths(packed_seq_lengths):
 @functools.lru_cache(maxsize = 4)
 @torch.inference_mode(False)  # kept for training steps, whose backward saves the indices
 def _packed_groups(lengths, device):
-    """[(documents, longest, index of each padded cell)], and each token's place in them. The causal mask keeps the
-    right padding (at most a third) out."""
+    """The causal mask keeps the right padding out."""
     starts, total = [], 0
     for length in lengths:
         starts.append(total)
@@ -168,8 +153,7 @@ def has_packed_documents(packed_seq_lengths, rows):
 
 
 def make_packed_sdpa(sdpa, window_mask, padding_mask):
-    """Causal attention inside each document of a packed row, told apart by lengths since flash_attention_2 builds no
-    mask; a mask other than the plain packed one is used as it is."""
+    """flash_attention_2 builds no mask, so lengths separate the documents."""
 
     from .gemma4_banded_attention import _mask_is_block_causal
 

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""PR 659 cleanup: FP8 scale reattach gone; _call_with_temporary_moe_weights only in moe_utils."""
 
 from __future__ import annotations
 
@@ -40,7 +25,6 @@ def test_dead_fp8_reattach_machinery_is_gone():
 
 
 def test_moe_utils_fp8_does_not_open_safetensors_at_load_time():
-    """moe_utils_fp8 must not open checkpoint shards at load: its only consumer, the deleted reattach path, was the sole user of safetensors and hf_hub_download."""
     from pathlib import Path
     import unsloth_zoo.temporary_patches.moe_utils_fp8 as m
     src = Path(m.__file__).read_text()
@@ -53,7 +37,6 @@ def test_moe_utils_fp8_does_not_open_safetensors_at_load_time():
 
 
 def test_call_with_temporary_moe_weights_unified():
-    """One canonical helper in moe_utils; FP8 and bnb4bit import it."""
     from unsloth_zoo.temporary_patches import moe_utils, moe_utils_fp8, moe_utils_bnb4bit
 
     assert callable(getattr(moe_utils, "swap_moe_weights_for_call", None))
@@ -62,7 +45,6 @@ def test_call_with_temporary_moe_weights_unified():
 
 
 def test_peft_bnb4bit_moe_patches_live_in_moe_utils_bnb4bit():
-    """The three PEFT-bnb4bit helpers moved out of misc.py."""
     from unsloth_zoo.temporary_patches import misc, moe_utils_bnb4bit
 
     moved = (
@@ -76,12 +58,11 @@ def test_peft_bnb4bit_moe_patches_live_in_moe_utils_bnb4bit():
 
 
 def test_temporary_patches_register_expected_count():
-    """Phase 3 must not silently drop a TEMPORARY_PATCHES.append entry: moe_utils_bnb4bit now registers 3 more patches than before."""
+    """The exact append count catches a silently dropped TEMPORARY_PATCHES registration."""
     from unsloth_zoo.temporary_patches import moe_utils_bnb4bit
     import inspect
 
     src = inspect.getsource(moe_utils_bnb4bit)
-    # Count is sticky to the file; if Phase 3 forgets the .append, we drop one.
     count = src.count("TEMPORARY_PATCHES.append(")
     assert count == 12, (
         f"moe_utils_bnb4bit registers {count} patches; expected 12 "
@@ -94,7 +75,7 @@ def test_temporary_patches_register_expected_count():
 
 
 def test_transformers_v5_moe_quant_gate_false_without_param_needs_quantization(monkeypatch):
-    """A transformers v4-style Bnb4BitHfQuantizer has no v5 quantization gate, so PR 659's v5-only MoE patch set must not register for it."""
+    """A v4-style quantizer has no v5 quantization gate, so v5-only MoE patches must not register."""
     from transformers.quantizers import quantizer_bnb_4bit
     from unsloth_zoo.temporary_patches import common
 
@@ -114,7 +95,6 @@ def test_transformers_v5_moe_quant_gate_false_without_param_needs_quantization(m
 
 
 def test_bnb4bit_param_needs_quantization_patch_noops_when_hook_absent(monkeypatch):
-    """The direct traceback was an AttributeError on this missing hook."""
     from transformers.quantizers import quantizer_bnb_4bit
     from unsloth_zoo.temporary_patches import moe_utils_bnb4bit
 
@@ -132,7 +112,6 @@ def test_bnb4bit_param_needs_quantization_patch_noops_when_hook_absent(monkeypat
 
 
 def test_v5_moe_quant_registration_helpers_respect_gate(monkeypatch):
-    """If capability detection says v4/non-v5, registration must be a no-op."""
     from unsloth_zoo.temporary_patches.common import TEMPORARY_PATCHES
     from unsloth_zoo.temporary_patches import moe_utils_bnb4bit, moe_utils_fp8
 
@@ -154,7 +133,6 @@ def test_v5_moe_quant_registration_helpers_respect_gate(monkeypatch):
 
 
 def test_v5_moe_quant_patches_registered_when_capability_exists():
-    """On the v5 API shape, PR #659's v5-only patches remain active."""
     from unsloth_zoo.temporary_patches import common, moe_utils_bnb4bit, moe_utils_fp8
 
     common.is_transformers_v5_moe_quantization_available.cache_clear()

@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
 
-"""collect_garbage stops after a pass that ran and found nothing; every other case keeps all passes."""
-
 from __future__ import annotations
 
 import ast
@@ -52,7 +50,7 @@ class _FakeGC:
         ([5, 0, 7], 2),
         ([0, 9, 9], 1),
         ([4, 2, 1], 3),
-        ([None, None, None], 3),  # gc.collect swapped for `lambda: None` (vLLM graph capture)
+        ([None, None, None], 3),  # vLLM graph capture stubs gc.collect
         (["skip", 0, 9], 2),
         (["skip", "skip", "skip"], 3),
     ],
@@ -130,10 +128,9 @@ def _is_collect(node):
 @pytest.mark.parametrize(
     "name,expected",
     [
-        # graph capture (2 passes; one wrapper shared by v1 and v0 since #2221), convert_vllm_to_huggingface,
-        # _release_failed_vllm_engine, load_vllm, _test_get_vllm_state_dict
-        ("vllm_utils.py", [2, 3, 3, 3, 3]),
-        ("tokenizer_utils.py", [3, 3]),  # add_new_tokens, fix_untrained_tokens
+        # Order: graph capture, convert_vllm_to_huggingface, _release_failed_vllm_engine, load_vllm.
+        ("vllm_utils.py", [2, 3, 3, 3]),
+        ("tokenizer_utils.py", [3, 3]),
     ],
 )
 def test_release_passes_go_through_the_helper(name, expected):

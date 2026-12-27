@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""FastConformer subsampling (Parakeet, Canary) must not run its frozen conv stack on float32 activations under
-Unsloth's conv dtype wrapper: same outputs, half the activation memory."""
 
 import pytest
 import torch
@@ -42,7 +26,7 @@ class _Holder(torch.nn.Module):
 
 
 def _hook(module):
-    for param in module.parameters():  # frozen, as under LoRA
+    for param in module.parameters():
         param.requires_grad_(False)
     requires_grad_for_gradient_checkpointing(_Holder(module))
 
@@ -54,7 +38,7 @@ def _run(module, features, mask):
         for layer in module.layers if isinstance(layer, torch.nn.Conv2d)
     ]
     try:
-        # training runs under autocast, which casts the subsampling's final Linear input
+        # Autocast casts the final Linear input, as in training.
         with torch.no_grad(), torch.autocast("cpu", dtype = torch.bfloat16):
             out = module(features, mask)
     finally:
@@ -65,7 +49,6 @@ def _run(module, features, mask):
 
 @pytest.fixture
 def unsloth_conv_wrapper(monkeypatch):
-    # what _patch_torch_dtype_modules installs on torch.nn.Conv2d
     monkeypatch.setattr(
         torch.nn.Conv2d, "forward", _dtype_safe_forward(torch.nn.Conv2d.forward, True, False)
     )
@@ -78,10 +61,9 @@ def test_subsampling_runs_16_bit_and_matches_bitwise(unsloth_conv_wrapper):
     mask[1, 40:] = False
     expected, before = _run(module, features, mask)
     _hook(module)
-    _hook(module)  # idempotent: one hook, not two
+    _hook(module)
     assert len(module._forward_pre_hooks) == 1
     got, after = _run(module, features, mask)
-    # the wrapper already returns 16 bit under autocast
     assert set(before) == {torch.bfloat16}
     assert set(after) == {torch.bfloat16}
     assert got.dtype == expected.dtype
@@ -105,7 +87,7 @@ def test_float32_weights_are_left_alone():
 
 
 def test_quantized_closing_linear_keeps_float32():
-    # bitsandbytes' Linear4bit computes in its input's dtype: a float32 input there must stay float32
+    # bitsandbytes' Linear4bit computes in its input's dtype, so float32 must stay.
     module = _subsampling()
     module.linear.weight.quant_state = object()
     _hook(module)

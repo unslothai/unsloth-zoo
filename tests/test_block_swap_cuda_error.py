@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A refused cudaHostRegister / cudaHostUnregister must not leave its error pending for the thread's next
-kernel launch (block swap host arena and disk tier buffers)."""
 
 import importlib.util
 import os
@@ -141,8 +125,7 @@ def _launch():
 
 
 _hip = bool(getattr(torch.version, "hip", None))
-# Refusals both runtimes give: a zero-byte range (invalid value). CUDA also refuses a range registered twice
-# (cudaErrorHostMemoryAlreadyRegistered); HIP accepts that one, so it is CUDA only.
+# HIP accepts registering a range twice, so that refusal is CUDA only.
 _REFUSALS = ["zero_bytes", pytest.param("already_registered", marks = pytest.mark.skipif(
     _hip, reason = "HIP accepts a second registration of the same range"))]
 
@@ -165,7 +148,6 @@ def test_the_next_kernel_after_a_refused_disk_buffer_registration_runs(monkeypat
     first = _disk._HostBuf(1 << 20, pin = True) if refusal == "already_registered" else None
     real = torch.cuda.cudart()
     taken = first.ptr if first is not None else None
-    # The buffer's registration reaches the runtime with arguments it refuses for real.
     redirect = types.SimpleNamespace(
         cudaHostRegister = lambda ptr, n, flags: (real.cudaHostRegister(ptr, 0, flags) if taken is None
                                                   else real.cudaHostRegister(taken, n, flags)),
@@ -184,6 +166,6 @@ def test_the_next_kernel_after_a_refused_unregistration_runs():
     buf = torch.empty(1 << 20, dtype = torch.uint8)
     reg = _mod._Registered(buf, buf.numel())
     assert int(torch.cuda.cudart().cudaHostUnregister(reg.ptr)) == 0
-    # The range is no longer registered: the destructor's own unregister is refused.
+    # The range is already unregistered, so the destructor's unregister is refused.
     reg.__del__()
     _launch()

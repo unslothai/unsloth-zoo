@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Skip CPU subprocess checks when CPU Inductor has no C++ compiler; AMD Windows often lacks one."""
 
 import json
 import os
@@ -24,8 +9,7 @@ import sys
 
 import pytest
 
-# Asks Inductor for its compiler directly so suppress_errors / compile-disable cannot mask it via eager fallback.
-# Reports failure as one JSON line; "stage" is "import" when torch / Inductor itself is missing.
+# Eager fallback would mask a missing compiler.
 _PROBE = r"""
 import json, sys
 stage = "import"
@@ -49,14 +33,12 @@ except BaseException as e:
     print("PROBE " + json.dumps({"stage": stage, "chain": chain}))
     sys.exit(3)
 """
-# Linux / torch 2.13+: InvalidCxxCompiler, raised directly or wrapped in an InductorError / BackendCompilerFailed.
-# torch 2.9 - 2.12 on Windows: RuntimeError("Compiler: cl is not found.").
+# torch 2.9 - 2.12 on Windows raises RuntimeError, not InvalidCxxCompiler.
 _WINDOWS = re.compile(r"^Compiler: .* is not found\.$")
 _probes = {}
 
 
 def _report(stdout):
-    """The probe's JSON report, or None when there is none or it is not the expected shape."""
     lines = [x for x in (stdout or "").splitlines() if x.startswith("PROBE ")]
     if not lines:
         return None
@@ -70,7 +52,6 @@ def _report(stdout):
 
 
 def missing_compiler(returncode, stdout):
-    """True only when the probe ran its except branch and an exception in the chain is a missing compiler."""
     report = _report(stdout) if returncode == 3 else None
     if report is None or report.get("stage") != "compiler":
         return False
@@ -84,7 +65,6 @@ def missing_compiler(returncode, stdout):
 
 
 def _probe(env):
-    # Key on env and cwd (relative CXX / PATH); PYTEST_* excluded so a session probes once.
     key = (sys.executable, os.getcwd()) + tuple(sorted((k, v) for k, v in env.items() if not k.startswith("PYTEST_")))
     if key not in _probes:
         try:
@@ -97,7 +77,6 @@ def _probe(env):
 
 
 def skip_without_cpu_inductor(env = None):
-    """Skip when a trivial CPU compile fails with a missing C++ compiler; any other result runs the check."""
     returncode, stdout = _probe(dict(os.environ) if env is None else env)
     if missing_compiler(returncode, stdout):
         pytest.skip("CPU Inductor has no C++ compiler here (Inductor reported a missing compiler)")

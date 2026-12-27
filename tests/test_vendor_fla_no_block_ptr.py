@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Vendored fla must not use Triton block pointers, which triton main removed (triton-lang/triton#10833)."""
+"""triton main removed block pointers (triton-lang/triton#10833)."""
 
 import ast
 import os
@@ -34,8 +34,7 @@ def test_no_block_pointer_calls():
 
 
 def test_autotune_keys_are_kernel_arguments():
-    # triton main rejects an autotune key that is not a kernel argument at import, which broke injection of the whole
-    # vendored tree; upstream fla 1330 dropped the stale BT key.
+    # triton main rejects at import an autotune key that is not a kernel argument.
     bad = []
     for path in sorted(VENDORED.rglob("*.py")):
         for fn in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
@@ -65,7 +64,7 @@ def _free_gib():
         return 0.0
 
 
-# One sequence whose in-sequence offsets (t * H * K) pass 2**31; the full pass must match the same sequence run as two halves chained through the state.
+# In-sequence offsets t * H * K pass 2**31; compare with two halves chained through the state.
 _SUBPROCESS = textwrap.dedent(
     """
     import os
@@ -112,8 +111,7 @@ _SUBPROCESS = textwrap.dedent(
 )
 
 
-# chunk_global_cumsum scans one sequence in a loop; zeros with ones on the last 4 tokens give exact small integers, so
-# the tail past 2**31 elements must read back [1, 2, 3, 4] / [4, 3, 2, 1].
+# Zeros with ones on the last 4 tokens give exact small integers.
 _CUMSUM_SUBPROCESS = textwrap.dedent(
     """
     import os

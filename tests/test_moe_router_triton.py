@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Fused MoE router (moe_router_triton) tests vs an fp64 oracle, eager parity, finite differences, ties, extremes, torch.compile and opcheck; CUDA + Triton only."""
 
@@ -34,8 +21,7 @@ TOL_G = {torch.float32: 2e-6, torch.bfloat16: 1e-2, torch.float16: 2e-3}
 
 
 def _same_ids(a, b):
-    """Same selected set per row; order differs only for exactly tied values (equal weights), since torch.topk's CUDA
-    sort is unstable while the kernel puts the lower index first."""
+    """CUDA torch.topk is unstable, so exactly tied ids may differ in order."""
     return torch.equal(a.sort(-1)[0], b.sort(-1)[0])
 
 

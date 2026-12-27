@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """PEFT <-> MLX adapter interop contracts, on genuine peft-generated files."""
 
@@ -32,6 +19,7 @@ nn = pytest.importorskip("mlx.nn")
 load_model = pytest.importorskip("mlx_lm.utils").load_model
 st_load_file = pytest.importorskip("safetensors.torch").load_file
 
+from mlx_simulation import mlx_is_simulated
 from unsloth_zoo.mlx.utils import (
     attach_and_bind_peft_adapter,
     detect_adapter_format,
@@ -44,6 +32,8 @@ from unsloth_zoo.mlx.peft_interop import (
     convert_peft_dir_to_mlx,
     _resolve_pattern,
 )
+
+pytestmark = pytest.mark.skipif(mlx_is_simulated(), reason = "needs real mlx, not the simulation shim")
 
 VOCAB, HIDDEN, LAYERS = 256, 64, 2
 IDS = [1, 5, 9, 13]
@@ -66,6 +56,77 @@ def base_dir(tmp_path_factory):
         "hf-internal-testing/llama-tokenizer"
     ).save_pretrained(path)
     return str(path)
+
+
+@pytest.mark.parametrize("scaling", [None, {
+    "rope_type": "llama3", "factor": 32.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+    "original_max_position_embeddings": 32,
+}], ids=["default", "llama3"])
+def test_transformers_checkpoint_keeps_its_rotations(tmp_path, monkeypatch, scaling):
+    """Transformers 5 saves the RoPE base and scaling under rope_parameters only, which mlx-lm's llama does not read."""
+    from unsloth_zoo.mlx.distill import load_teacher
+    from unsloth_zoo.mlx.loader import _mlx_lm_config_backfill
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda *args, **kwargs: None)
+    torch.manual_seed(0)
+    model = transformers.LlamaForCausalLM(transformers.LlamaConfig(
+        vocab_size=VOCAB, hidden_size=HIDDEN, intermediate_size=128, num_hidden_layers=LAYERS, num_attention_heads=4,
+        num_key_value_heads=2, max_position_embeddings=128, rope_theta=500000.0, rope_scaling=scaling,
+    )).to(torch.float32).eval()
+    model.save_pretrained(tmp_path)
+    ids = torch.randint(0, VOCAB, (1, 100))
+    with torch.no_grad():
+        expected = model(ids).logits.numpy()
+    student, _ = load_model(tmp_path, model_config=_mlx_lm_config_backfill("tiny", str(tmp_path), {}))
+    teacher, _ = load_teacher(str(tmp_path))
+    for ours in (student, teacher):
+        np.testing.assert_allclose(np.array(ours(mx.array(ids.numpy()))), expected, atol=1e-4)
+
+
+@pytest.mark.parametrize("family", ["gemma3", "mistral3"])
+def test_vision_checkpoint_keeps_its_rotations(tmp_path, monkeypatch, family):
+    """The same keys one level down, in text_config: through mlx-vlm, and through mlx-lm as a teacher."""
+    vlm_utils = pytest.importorskip("mlx_vlm.utils")
+    from unsloth_zoo.mlx import loader
+    from unsloth_zoo.mlx.distill import load_teacher
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda *args, **kwargs: None)
+    text = dict(vocab_size=VOCAB, hidden_size=HIDDEN, intermediate_size=128, num_hidden_layers=6, num_attention_heads=4,
+                num_key_value_heads=2, head_dim=16, max_position_embeddings=128)
+    vision = dict(hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2, patch_size=14)
+    default = {"rope_type": "default"}
+    if family == "gemma3":
+        text["rope_parameters"] = {
+            "full_attention": {**default, "rope_theta": 432100.0}, "sliding_attention": {**default, "rope_theta": 23000.0},
+        }
+        config = transformers.Gemma3Config(
+            text_config=text, vision_config={**vision, "image_size": 224}, image_token_index=255, vocab_size=VOCAB,
+        )
+    else:
+        text.update(model_type="mistral", rope_parameters={**default, "rope_theta": 432100.0})
+        config = transformers.Mistral3Config(
+            text_config=text, vision_config={**vision, "model_type": "pixtral", "image_size": 28}, image_token_index=255,
+            tie_word_embeddings=False,
+        )
+    torch.manual_seed(0)
+    model = transformers.AutoModelForImageTextToText.from_config(config, dtype=torch.float32).eval()
+    model.save_pretrained(tmp_path)
+    ids = torch.randint(0, 250, (1, 100))
+    with torch.no_grad():
+        expected = model(input_ids=ids, attention_mask=torch.ones_like(ids)).logits.numpy()
+
+    class Loaded(Exception):
+        pass
+
+    def load(path, *args, **kwargs):
+        raise Loaded(vlm_utils.load_model(Path(path), strict=False))
+
+    monkeypatch.setattr(loader, "_load_mlx_vlm_with_extra_weight_filter", load)
+    with pytest.raises(Loaded) as loaded:
+        loader.FastMLXModel.from_pretrained(str(tmp_path), load_in_4bit=False)
+    ids = mx.array(ids.numpy())
+    student = loaded.value.args[0](ids, pixel_values=None, mask=None).logits
+    teacher, _ = load_teacher(str(tmp_path))
+    for ours in (student, teacher(ids)):
+        np.testing.assert_allclose(np.array(ours), expected, atol=1e-4)
 
 
 def _make_peft_adapter(base_dir, out, dtype=torch.float32,
