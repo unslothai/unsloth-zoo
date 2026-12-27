@@ -873,6 +873,7 @@ def _ordered_filter(module, params, factory):
             or factory is not getattr(module, "make_sampler", None)):
         return None
     import mlx.core as mx
+    from .attention import mlx_setting
     from .inference import _bindings_intact, _resolved_bindings
 
     # On this Metal backend argpartition uses the same stable order as argsort.
@@ -884,19 +885,19 @@ def _ordered_filter(module, params, factory):
     if not bindings:
         return None
 
+    from .matmul import filter_bfloat16, top_p_offset
+
     def apply(x):
         if (not isinstance(x, mx.array) or x.ndim != 2 or x.shape[0] != 1 or x.shape[1] < 32768
                 or x.dtype not in (mx.bfloat16, mx.float32) or mx.default_device() != mx.gpu
-                or not _bindings_intact(bindings)):
+                or not mlx_setting("MLX_METAL_RUNTIME_COMPILE", 1) or not _bindings_intact(bindings)):
             return None
         k = params.top_k
+        if x.dtype == mx.bfloat16 and x.size < 2**31:
+            return filter_bfloat16(x, params.top_p, k)
         order = mx.argsort(-x, axis=-1)
         ascending = mx.take_along_axis(x, order[..., ::-1], axis=-1)
-        probs = mx.exp(ascending.astype(mx.float32))
-        above = mx.cumsum(probs, axis=-1, reverse=True, inclusive=False)
-        limit = params.top_p * (above[..., :1] + probs[..., :1])
-        dropped = mx.sum(above >= limit, axis=-1, keepdims=True)
-        cutoff = mx.take_along_axis(ascending, mx.minimum(dropped, x.shape[1] - 1), axis=-1)
+        cutoff = mx.take_along_axis(ascending, top_p_offset(ascending, params.top_p), axis=-1)
         top = ascending[..., -k:][..., ::-1]
         return mx.put_along_axis(mx.full(x.shape, -mx.inf, dtype=x.dtype), order[..., :k],
                                  mx.where(top < cutoff, -mx.inf, top), axis=-1)

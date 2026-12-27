@@ -4620,3 +4620,100 @@ def ranked_head_draw(x, lead_buf, trail_w, norms, source, *, top_k, temperature,
         output_dtypes = [mx.uint32, mx.uint32],
     )
     return out_tok, out_unc
+
+
+def top_p_offset(ascending, top_p):
+    probs = mx.exp(ascending.astype(mx.float32))
+    above = mx.cumsum(probs, axis=-1, reverse=True, inclusive=False)
+    limit = top_p * (above[..., :1] + probs[..., :1])
+    dropped = mx.sum(above >= limit, axis=-1, keepdims=True)
+    return mx.minimum(dropped, ascending.shape[1] - 1)
+
+
+_SAMPLE_KEY = """
+inline uint order_key(ushort raw) {
+    // Reversed argsort(-x) puts NaNs first and treats signed zeros as ties.
+    if ((raw & 0x7fffu) > 0x7f80u) return 0;
+    if ((raw & 0x7fffu) < 0x80u) return 0x8000u;
+    return raw ^ ((raw & 0x8000u) ? 0xffffu : 0x8000u);
+}
+"""
+
+
+@functools.cache
+def _sample_filter_kernels():
+    count = mx.fast.metal_kernel(
+        name="unsloth_sampling_count", input_names=["x"], output_names=["bins"],
+        header=_SAMPLE_KEY, atomic_outputs=True, source="""
+        uint tid = thread_index_in_threadgroup;
+        uint group = threadgroup_position_in_grid.x;
+        // Combine frequent log probabilities locally to avoid device contention.
+        constexpr uint base = 0x3c80u;
+        threadgroup atomic_uint local_bins[1024];
+        for (uint j = tid; j < 1024; j += 256)
+            atomic_store_explicit(local_bins + j, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < ITEMS; ++j) {
+            uint i = (group * ITEMS + j) * 256 + tid;
+            if (i < x_shape[1]) {
+                uint key = order_key(x[i]);
+                if (key - base < 1024u)
+                    atomic_fetch_add_explicit(local_bins + (key - base), 1u, memory_order_relaxed);
+                else
+                    atomic_fetch_add_explicit(bins + key, 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = tid; j < 1024; j += 256) {
+            uint n = atomic_load_explicit(local_bins + j, memory_order_relaxed);
+            if (n) atomic_fetch_add_explicit(bins + base + j, n, memory_order_relaxed);
+        }
+    """)
+    expand = mx.fast.metal_kernel(
+        name="unsloth_sampling_expand", input_names=["cdf", "x"], output_names=["values", "boundary"],
+        header=_SAMPLE_KEY, source="""
+        uint i = thread_position_in_grid.x;
+        uint level = 0;
+        _Pragma("unroll") for (int bit = 15; bit >= 0; --bit) {
+            uint mid = level | (1u << bit);
+            if (cdf[mid - 1] <= i) level = mid;
+        }
+        values[i] = ushort(level ^ (level >= 0x8000u ? 0x8000u : 0xffffu));
+        uint key = order_key(x[i]);
+        uint edge = x_shape[1] - K;
+        boundary[i] = cdf[key] > edge && (key == 0 || cdf[key - 1] < edge);
+    """)
+    mask = mx.fast.metal_kernel(
+        name="unsloth_sampling_mask", input_names=["x", "cdf", "dropped", "rank"], output_names=["out"],
+        header=_SAMPLE_KEY, source="""
+        uint i = thread_position_in_grid.x;
+        uint key = order_key(x[i]);
+        uint edge = x_shape[1] - K;
+        uint end = cdf[key];
+        // Top-p retains whole bins. Only top-k can split one, in original index order.
+        bool keep = end > uint(dropped[0]) && end > edge &&
+                    ((key && cdf[key - 1] >= edge) || rank[i] <= end - edge);
+        // Match the BF16 select's canonical NaNs and signed flush-to-zero.
+        uint value = key == 0 ? 0x7fc0u : (key == 0x8000u ? x[i] & 0x8000u : x[i]);
+        out[i] = ushort(keep ? value : 0xff80u);
+    """)
+    return count, expand, mask
+
+
+def filter_bfloat16(x, top_p, top_k):
+    count, expand, mask = _sample_filter_kernels()
+    raw = x.view(mx.uint16)
+    items = 8
+    groups = (x.size + 256 * items - 1) // (256 * items)
+    bins, = count(inputs=[raw], grid=(groups * 256, 1, 1), threadgroup=(256, 1, 1),
+                  output_shapes=[(65536,)], output_dtypes=[mx.uint32], init_value=0,
+                  template=[("ITEMS", items)])
+    cdf = mx.cumsum(bins)
+    launch = dict(grid=(x.size, 1, 1), threadgroup=(256, 1, 1), template=[("K", top_k)])
+    values, boundary = expand(inputs=[cdf, raw], output_shapes=[x.shape, x.shape],
+                              output_dtypes=[mx.uint16, mx.uint32], **launch)
+    dropped = top_p_offset(values.view(mx.bfloat16), top_p)
+    rank = mx.cumsum(boundary, axis=-1)
+    out, = mask(inputs=[raw, cdf, dropped, rank], output_shapes=[x.shape],
+                output_dtypes=[mx.uint16], **launch)
+    return out.view(mx.bfloat16)

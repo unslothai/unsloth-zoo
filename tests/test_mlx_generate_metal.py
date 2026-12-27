@@ -278,6 +278,8 @@ def test_ordered_filter_preserves_masks_draws_and_fallback(monkeypatch, seed):
     assert ordered(mx.zeros((2, 32768))) is None and ordered(mx.zeros((1, 4))) is None
     with mx.stream(mx.cpu):
         assert ordered(mx.zeros((1, 32768))) is None
+    with mx.config.scoped_update(MLX_METAL_RUNTIME_COMPILE=0):
+        assert ordered(mx.zeros((1, 32768))) is None
     ids = mx.arange(32768)[None]
     rows = []
     for dtype in (mx.float32, mx.bfloat16):
@@ -285,7 +287,8 @@ def test_ordered_filter_preserves_masks_draws_and_fallback(monkeypatch, seed):
                        mx.where(ids >= 24107, (24107 - ids) * .2, -mx.inf)):
             row = (logits - mx.logsumexp(logits.astype(mx.float32), axis=-1, keepdims=True)).astype(dtype)
             rows.append(row)
-            assert mx.array_equal(ordered(row), utils.apply_top_k(utils.apply_top_p(row, .75), 5)).item()
+            stock = utils.apply_top_k(utils.apply_top_p(row, .75), 5)
+            assert mx.array_equal(ordered(row).view(mx.uint8), stock.view(mx.uint8)).item()
     assert not mx.array_equal(ordered(rows[-1]), utils.apply_top_p(utils.apply_top_k(rows[-1], 5), .75)).item()
 
     def draws(fn):
@@ -304,6 +307,30 @@ def test_ordered_filter_preserves_masks_draws_and_fallback(monkeypatch, seed):
     assert ordered(rows[0]) is None
     candidate(rows[-1]).item()
     hooked.assert_called_once()
+
+
+@metal_only
+def test_bfloat16_filter_preserves_tied_bins_and_raw_values():
+    if mx.__version__ != "0.33.0":
+        pytest.skip("requires the checked Metal sampling order")
+    from unsloth_zoo.mlx.matmul import filter_bfloat16
+
+    bits = mx.array([0x7FC1, 0xFFC2, 0x8000, 0, 0x8000, 0x7F80, 0], dtype=mx.uint16)
+    x = mx.concatenate([bits, mx.full((65530,), 0xFF80, dtype=mx.uint16)])[None]
+    expected = mx.array([0xFF80, 0xFF80, 0x8000, 0, 0x8000, 0x7F80, 0xFF80], dtype=mx.uint16)
+    result = filter_bfloat16(x.view(mx.bfloat16), .95, 4)
+    assert mx.array_equal(result[0, :7].view(mx.uint16), expected).item()
+    assert mx.all(result[0, 7:] == -mx.inf).item()
+    raw = mx.array([0x8002, 1, 127, 0xFFC3], dtype=mx.uint16)
+    x = mx.tile(raw, (1, 8192)).view(mx.bfloat16)
+    result = filter_bfloat16(x, .95, 2).view(mx.uint16)
+    assert result[0, :4].tolist() == [0x8000, 0, 0xFF80, 0xFF80]
+    nan_row = mx.broadcast_to(x[:, 3:4], x.shape)
+    assert filter_bfloat16(nan_row, .95, 1).view(mx.uint16)[0, :2].tolist() == [0x7FC0, 0xFF80]
+    ids = mx.arange(131074)[None, ::2]
+    logits = mx.where(ids == 12, 4., mx.where(ids % 997 == 0, 0., -mx.inf)).astype(mx.bfloat16)
+    row = mx.stack([logits, -logits], axis=-1).reshape(1, -1)[:, ::2]
+    assert mx.array_equal(filter_bfloat16(row, .25, 128), mx.where(ids == 12, 4., -mx.inf)).item()
 
 
 @real_mlx_only
