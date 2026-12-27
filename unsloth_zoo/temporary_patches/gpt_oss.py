@@ -3528,8 +3528,11 @@ def patch_GptOssModel():
 
             # requires_grad is not a training signal: enable_input_require_grads() fires on every LoRA-capable load.
             _config = _find_config(args, kwargs)
-            _is_flex = getattr(_config, "_attn_implementation", None) == "flex_attention"
             _training = getattr(_config, _TRAINING_FLAG_ATTR, None)
+            # Process-wide: a model imported after gpt-oss gets this wrapper, but its layers read a real mask.
+            if _training is None and getattr(_config, "model_type", None) not in (None, "gpt_oss"):
+                return f(*args, **kwargs)
+            _is_flex = getattr(_config, "_attn_implementation", None) == "flex_attention"
             if _training is None:
                 # No model forward recorded the state: at least exclude no_grad inference.
                 _training = bool(
