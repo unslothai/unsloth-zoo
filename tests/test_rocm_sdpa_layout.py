@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch import _meta_registrations
 
 from unsloth_zoo import rocm_sdpa_layout as layout
+from unsloth_zoo.torch_config import set_torch_config
 
 HEADS, TOKENS, DIM = 8, 100, 64
 
@@ -25,9 +26,9 @@ def fresh(monkeypatch):
     monkeypatch.setattr(_meta_registrations, "meta__scaled_dot_product_flash_backward", copy)
     monkeypatch.setenv("TORCH_COMPILE_CACHE_KEY_TAG", "mine")
     config, tag = torch.compiler.config, torch.compiler.config.cache_key_tag
-    config.cache_key_tag = "mine"
+    set_torch_config(config, "cache_key_tag", "mine")
     yield copy
-    config.cache_key_tag = tag
+    set_torch_config(config, "cache_key_tag", tag)  # on every thread, for the tests after this one
 
 
 def _view(batch, heads, tokens, transposed):
@@ -68,6 +69,20 @@ def test_only_the_wrong_rule_is_replaced_and_the_disk_cache_tagged(fresh):
     assert layout.fix_flash_backward_layout(torch) == layout.fix_flash_backward_layout(torch) == wrong
     tag = "mine," + layout._CACHE_TAG if wrong else "mine"
     assert torch.compiler.config.cache_key_tag == os.environ["TORCH_COMPILE_CACHE_KEY_TAG"] == tag
+
+
+@pytest.mark.parametrize("broken", ["_tag_inductor_cache", "_key_gradient_strides"])
+def test_false_means_that_torch_keeps_its_rule(fresh, monkeypatch, broken):
+    if layout._key_gradient_strides(torch, fresh) == (96, 4, 32, 1):
+        pytest.skip("the rule of this torch is right")
+    code, strides = fresh.__code__, layout._key_gradient_strides
+
+    def fail(*args):
+        if not args or args[1].__code__ is not code:
+            raise RuntimeError
+        return strides(*args)
+    monkeypatch.setattr(layout, broken, fail)
+    assert layout.fix_flash_backward_layout(torch) is False and fresh.__code__ is code
 
 
 def test_a_repaired_torch_is_left_alone(monkeypatch):

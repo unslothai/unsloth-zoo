@@ -58,8 +58,15 @@ def fix_flash_backward_layout(torch):
             return False
         if _key_gradient_strides(torch, fn) == (96, 4, 32, 1):
             return False
+        _tag_inductor_cache()  # first: if it raises, torch keeps its rule
+        original = fn.__code__
         fn.__code__ = _flash_backward.__code__  # the same function is in all of torch's registries
-        _tag_inductor_cache()
-        return _key_gradient_strides(torch, fn) == (96, 4, 32, 1)
+        try:
+            fixed = _key_gradient_strides(torch, fn) == (96, 4, 32, 1)
+        except Exception:
+            fixed = False
+        if not fixed:
+            fn.__code__ = original
+        return fixed
     except Exception:
         return False
