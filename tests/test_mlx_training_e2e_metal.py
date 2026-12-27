@@ -29,8 +29,9 @@ if _METAL:
     # Module scope: leaked mlx-simulation shims must not hijack test-time imports.
     import mlx.nn as nn
     import mlx.optimizers as optim
-    from mlx.utils import tree_flatten, tree_map
-    from mlx_lm.tuner.lora import LoRALinear
+    from mlx.utils import tree_flatten, tree_map, tree_unflatten
+    from mlx_lm.models.switch_layers import SwitchLinear
+    from mlx_lm.tuner.lora import LoRALinear, LoRASwitchLinear
     from unsloth_zoo.mlx import inference, matmul
     from unsloth_zoo.mlx.loader import FastMLXModel
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -87,6 +88,72 @@ def test_gemma3_left_padding_reaches_the_cce_stack_as_it_reaches_the_model_call(
     first = [mlx_utils._vlm_hidden_states(model, dict(input_ids=mx.array([[5, 299, after, 7]]), attention_mask=mx.ones((1, 4))))[0, 1]
              for after in (299, 6)]
     assert mx.abs(first[0] - first[1]).max().item() < 1e-5
+
+
+@metal_only
+@pytest.mark.parametrize("compiled", [False, True])
+def test_muon_steps_every_moe_expert_as_its_own_matrix(compiled):
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = LoRASwitchLinear(6, 32, 4, r=1)
+            self.dense = nn.Linear(6, 32)
+            self.conv = nn.Conv1d(6, 32, 4)
+            self.depthwise_conv = nn.Conv1d(32, 32, 4, groups=32)
+
+    mx.random.seed(0)
+    model = Model()
+    start = dict(tree_flatten(model.parameters()))
+    grads = [{name: mx.random.normal(value.shape) for name, value in start.items()} for _ in range(2)]
+    trainer = MLXTrainer.__new__(MLXTrainer)
+    trainer.model = model
+    trainer.args = MLXTrainingConfig(optim="muon", learning_rate=0.1, weight_decay=0.0,
+                                     lr_scheduler_type="constant", warmup_steps=0)
+    optimizer = trainer._build_optimizer(total_steps=2)
+    optimizer.init(model.trainable_parameters())
+    state = [model.state, optimizer.state]
+
+    def step(grad):
+        optimizer.update(model, tree_unflatten(list(grad.items())))
+
+    if compiled:
+        step = mx.compile(step, inputs=state, outputs=state)
+    for grad in grads:
+        step(grad)
+        mx.eval(state)
+
+    def alone(value, value_grads):
+        muon = optim.Muon(learning_rate=0.1, weight_decay=0.0)
+        for grad in value_grads:
+            value = muon.apply_gradients({"w": grad}, {"w": value})["w"]
+        return value
+
+    for name, trained in tree_flatten(model.parameters()):
+        value, value_grads = start[name], [grad[name] for grad in grads]
+        if name.startswith("experts."):
+            expected = mx.stack([alone(value[i], [grad[i] for grad in value_grads]) for i in range(4)])
+        else:
+            expected = alone(value, value_grads)
+        assert mx.allclose(trained, expected, atol=1e-5), name
+
+
+@metal_only
+def test_muon_steps_a_float16_weight_with_a_small_gradient():
+    model = nn.Sequential(SwitchLinear(6, 32, 4, bias=False), nn.Linear(6, 32, bias=False))
+    model.set_dtype(mx.float16)
+    start = [layer.weight.astype(mx.float32) for layer in model.layers]
+    trainer = MLXTrainer.__new__(MLXTrainer)
+    trainer.model = model
+    trainer.args = MLXTrainingConfig(optim="muon", learning_rate=0.1, weight_decay=0.0,
+                                     lr_scheduler_type="constant", warmup_steps=0)
+    small = mx.array([1e-4, 1, 1, 1])[:, None, None]  # its squares underflow in float16
+    grads = [small * mx.random.normal((4, 32, 6)), 1e-4 * mx.random.normal((32, 6))]
+    grads = {"layers": [{"weight": grad.astype(mx.float16)} for grad in grads]}
+    trainer._build_optimizer(total_steps=1).update(model, grads)
+    assert all(layer.weight.dtype == mx.float16 for layer in model.layers)
+    steps = [layer.weight.astype(mx.float32) - before for layer, before in zip(model.layers, start)]
+    steps = mx.linalg.norm(mx.concatenate([steps[0], steps[1][None]]).reshape(5, -1), axis=-1)
+    assert mx.allclose(steps, steps[1], rtol=0.2), steps
 
 
 @metal_only
@@ -3249,7 +3316,7 @@ def test_grpo_cce_scores_like_the_logits(monkeypatch, head):
     flat = lambda out: [*out[0], *(value for _, value in tree_flatten(out[1]))]
     assert all(mx.allclose(want, got, atol=1e-4, rtol=2e-4).item() for want, got in zip(flat(expected), flat(actual)))
     assert flags == [head == "quantized"] * (head != "softcap")
-    plan = SimpleNamespace(with_reference=False, score_temperature=0.7, _prefix=False)
+    plan = SimpleNamespace(with_reference=False, score_temperature=0.7, _prefix=False, truncated_support=None)
     g.GRPOBatchPlan.bind(plan, model, [], trainer_state=None, scorer=cce._unsloth_grpo_scorer)
     # Old-policy and eval scores, taken while training, keep the loss-only kernel.
     mx.eval(plan._logps(model, tokens, batch[1]), g.make_grpo_eval_fn(objective, scorer=cce._unsloth_grpo_scorer)(model, *batch))
@@ -3300,8 +3367,8 @@ def test_grpo_first_pass_ratio_is_one_for_image_prompts(tmp_path, monkeypatch, t
             return score(model, batch, lengths, indices, prefix)
         return run
     monkeypatch.setattr(grpo, "_scored_as_step", rolled_out)
-    monkeypatch.setattr(grpo, "grpo_terms", lambda objective, new, advantages, mask, *, old=None, ref=None: pairs.append(
-        (mx.stop_gradient(new), old, mask)) or terms(objective, new, advantages, mask, old=old, ref=ref))
+    monkeypatch.setattr(grpo, "grpo_terms", lambda objective, new, advantages, mask, *, old=None, ref=None, **rest: pairs.append(
+        (mx.stop_gradient(new), old, mask)) or terms(objective, new, advantages, mask, old=old, ref=ref, **rest))
     monkeypatch.setattr(grpo, "_shared_prefix_hidden", lambda *args: calls.append("prefix") or shared(*args))
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER_TOKR", "0")
     runs = []

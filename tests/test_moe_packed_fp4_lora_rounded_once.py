@@ -424,6 +424,10 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
     """Every route within one rounding of float64."""
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("no bfloat16")
+    from unsloth_zoo.rocm_build import is_rocm_torch
+    from unsloth_zoo.rocm_expert_tiles import rocm_tiles_on
+    if is_rocm_torch(torch) and fmt in ("nvfp4", "mxfp4", "mxfp8") and not rocm_tiles_on(0, fmt):
+        pytest.skip("this Radeon unpacks these experts first")
     from unsloth_zoo.packed_experts import packed_expert_grouped_linear
     n_exp, N, K = 8, 160, 128
     g = torch.Generator().manual_seed(rows)
@@ -444,6 +448,10 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
     if fmt == "gguf":
         from unsloth_zoo.gguf_kernels.ops import _rocm_adds_after
         if _rocm_adds_after(torch.device("cuda", 0), 8, rows / n_exp, trans_b):
+            pytest.skip("faster added afterwards on this Radeon card")
+    if fmt == "mxfp4":
+        from unsloth_zoo.mxfp4_gemm import _rocm_adds_after as mxfp4_adds_after
+        if mxfp4_adds_after(torch.device("cuda", 0), rows / n_exp, trans_b):
             pytest.skip("faster added afterwards on this Radeon card")
     counts = torch.bincount(torch.randint(0, n_exp, (rows,), generator = g), minlength = n_exp)
     x = torch.randn(rows, K if trans_b else N, generator = g).to(dtype).cuda().requires_grad_(True)
@@ -468,17 +476,19 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
 
 
 @pytest.mark.parametrize("arch,rocm,joins", [
-    ("gfx1201", True, True), ("gfx1201:sramecc-:xnack-", True, True), ("gfx1200", True, False), ("gfx1151", True, False),
+    ("gfx1201", True, True), ("gfx1201:sramecc-:xnack-", True, True), ("gfx1200", True, True), ("gfx1151", True, False),
     ("gfx1030", True, False), ("", True, False), ("", False, True),
 ])
-def test_r9700_joins_the_lora_inside_the_kernel_other_radeon_cards_do_not(monkeypatch, arch, rocm, joins):
+def test_rx_9000_joins_the_lora_inside_the_kernel_other_radeon_cards_do_not(monkeypatch, arch, rocm, joins):
     monkeypatch.setattr(MU, "is_rocm_torch", lambda *a: rocm)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a: types.SimpleNamespace(gcnArchName = arch))
     rows = types.SimpleNamespace(dtype = BF16, device = torch.device("cuda", 0))
     monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", types.SimpleNamespace(LORA_FUSED_PASSES = True))
     assert MU._lora_joins_packed_base(rows) is joins
+    gguf = types.SimpleNamespace(packed_format = "gguf")
+    assert MU._lora_joins_packed_base(rows, gguf) is (joins or arch == "gfx1151")
     monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")
-    assert MU._lora_joins_packed_base(rows) is False
+    assert MU._lora_joins_packed_base(rows) is MU._lora_joins_packed_base(rows, gguf) is False
 
 
 def test_radeon_adds_the_lora_afterwards_where_the_kernel_was_slower(monkeypatch):
@@ -487,10 +497,20 @@ def test_radeon_adds_the_lora_afterwards_where_the_kernel_was_slower(monkeypatch
 
     gpu, cpu = torch.device("cuda", 0), torch.device("cpu")
     monkeypatch.setattr(ops, "is_rocm_torch", lambda *a: True)
+    monkeypatch.setattr(ops, "_grouped_tile", lambda *a: None)
+    monkeypatch.setattr(ops, "_rocm_card", lambda index: "gfx1201")
     assert not ops._rocm_adds_after(gpu, T.Q4_K, 500, True) and not ops._rocm_adds_after(gpu, T.Q4_K, 500, False)
     assert not ops._rocm_adds_after(gpu, T.MXFP4, 40, True) and ops._rocm_adds_after(gpu, T.MXFP4, 40, False)
     assert not ops._rocm_adds_after(gpu, T.Q6_K, 32, True) and ops._rocm_adds_after(gpu, T.Q6_K, 33, True)
-    assert ops._rocm_adds_after(gpu, T.Q2_K, 8, True)  # not in the list
+    for on in (True, False):  # timed on the R9700 only
+        monkeypatch.setattr(ops, "rocm_tiles_on", lambda index, name, on = on: on)
+        for ggml_type in (T.Q2_K, T.IQ1_M, T.TQ1_0, T.TQ2_0):
+            assert ops._rocm_adds_after(gpu, ggml_type, 17, True) is not on
+            assert ops._rocm_adds_after(gpu, ggml_type, 8, False) is not on
+        assert ops._rocm_adds_after(gpu, T.TQ1_0, 8, True) is not on and ops._rocm_adds_after(gpu, T.Q3_K, 8, True) is not on
+        assert ops._rocm_adds_after(gpu, T.Q3_K, 8, False)
+        assert ops._rocm_adds_after(gpu, T.Q2_K, 8, True) and ops._rocm_adds_after(gpu, T.Q2_K, 16, True)
+        assert ops._rocm_adds_after(gpu, T.Q2_K, 1, True) is not on
     assert not ops._rocm_adds_after(cpu, T.MXFP4, 40, False)
     monkeypatch.setattr(ops, "is_rocm_torch", lambda *a: False)
     assert not ops._rocm_adds_after(gpu, T.MXFP4, 40, False)

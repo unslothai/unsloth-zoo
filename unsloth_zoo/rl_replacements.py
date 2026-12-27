@@ -499,6 +499,7 @@ def chunked_hidden_states_selective_log_softmax_recompute(
             @staticmethod
             def backward(ctx, grad_logps, grad_entropies):
                 hidden_states, lm_head, lm_head_bias, index, logsumexps, logps, entropies = ctx.saved_tensors
+                from unsloth_zoo.rocm_gemm_ktail import token_parts
                 need_hidden, need_head, need_bias = ctx.needs_input_grad[:3]
                 device = lm_head.device
                 if grad_logps is None:
@@ -543,11 +544,15 @@ def chunked_hidden_states_selective_log_softmax_recompute(
                                 dtype = grad_logits.dtype if same_dtype else torch.float32,
                             )
                         if grad_head.dtype == grad_logits.dtype:
-                            grad_head.addmm_(grad_logits.t(), x)
+                            for g_t, x_part in token_parts(grad_logits.t(), x):
+                                grad_head.addmm_(g_t, x_part)
+                                del g_t, x_part
                         elif half_to_float32:
                             grad_head.add_(mm_float32(grad_logits.t(), x))
                         else:
-                            grad_head.add_(grad_logits.t() @ x)
+                            for g_t, x_part in token_parts(grad_logits.t(), x):
+                                grad_head.add_(g_t @ x_part)
+                                del g_t, x_part
                     if need_bias:
                         grad_bias.add_(grad_logits.to(torch.float32).sum(0))
                     del grad_logits
@@ -904,6 +909,7 @@ class _KeptSetLogprobs(torch.autograd.Function):
         head = None
         mm_out_dtype = hasattr(torch.ops.aten.mm, "dtype") and device.type == "cuda"
         from unsloth_zoo.rocm_build import is_rocm_torch
+        from unsloth_zoo.rocm_gemm_ktail import token_parts
 
         def mm_float32(a, b):
             nonlocal mm_out_dtype
@@ -1058,18 +1064,24 @@ class _KeptSetLogprobs(torch.autograd.Function):
                                 update.add_(step)
                                 del step
                             else:
-                                update.addmm_(g_t, x_mm)
+                                for g_part, x_part in token_parts(g_t, x_mm):
+                                    update.addmm_(g_part, x_part)
+                                    del g_part, x_part
                             grad_head.index_put_(rows_at, update)
                             del rows_at, g_t, update
                         del x_mm
                     elif grad_scale is not None:
                         grad_head.add_(mm_float32(grad_logits.t(), x) * grad_scale)
                     elif grad_head.dtype == grad_logits.dtype:
-                        grad_head.addmm_(grad_logits.t(), x)
+                        for g_t, x_part in token_parts(grad_logits.t(), x):
+                            grad_head.addmm_(g_t, x_part)
+                            del g_t, x_part
                     elif half_to_float32:
                         grad_head.add_(mm_float32(grad_logits.t(), x))
                     else:
-                        grad_head.add_(grad_logits.t() @ x)
+                        for g_t, x_part in token_parts(grad_logits.t(), x):
+                            grad_head.add_(g_t @ x_part)
+                            del g_t, x_part
                 if need_bias:
                     # A trainable bias forces the packed (dense) route in forward.
                     grad_bias.add_(grad_logits.to(torch.float32).sum(0) * (1.0 if grad_scale is None else grad_scale))

@@ -195,6 +195,7 @@ def test_cuda_autocast_output_dtype_does_not_depend_on_rows():
 def test_only_a_bias_per_column_or_per_value_reaches_the_fused_kernels(monkeypatch, bias_shape, fused):
     import contextlib
 
+    torch.manual_seed(0)
     packed, shape = _weight()
     x = torch.randn(5, 256, dtype = torch.float16)
     bias = torch.randn(bias_shape, dtype = torch.float32)

@@ -11,8 +11,9 @@ from typing import List, Optional
 import torch
 
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.rocm_expert_tiles import _card as _rocm_card, rocm_expert_tile, rocm_tiles_on
 
-from .formats import GGML_BLOCK, GGMLType as T, TABLE_OFFSETS, ggml_packed_bytes, ggml_row_bytes, ggml_type_id, table_values
+from .formats import GGML_BLOCK, GGML_TYPE_NAMES, GGMLType as T, TABLE_OFFSETS, ggml_packed_bytes, ggml_row_bytes, ggml_type_id, table_values
 from .reference import dequantize_reference
 from unsloth_zoo.triton_fast_launch import launch as _fast_launch
 
@@ -231,6 +232,60 @@ def _warn_fallback(what, err):
         warnings.warn(f"Unsloth: GGUF Triton {what} failed ({type(err).__name__}: {err}); using the torch path.")
 
 
+# Timed on T4, RTX 3090, 4060 Ti and 5060 Ti only; smaller weights got slower on the 4060 Ti.
+_DENSE_Q4_K_MIN = 2**25
+_DENSE_Q4_K_ARCHS = frozenset(((7, 5), (8, 6), (8, 9), (12, 0)))
+_DENSE_Q4_K_CARDS = {}
+
+
+@torch.compiler.assume_constant_result
+def _dense_q4_k_card(index):
+    ok = _DENSE_Q4_K_CARDS.get(index)
+    if ok is None:
+        arch = tuple(torch.cuda.get_device_capability(index))
+        ok = arch in _DENSE_Q4_K_ARCHS and (arch != (12, 0) or "GeForce" in torch.cuda.get_device_name(index))
+        _DENSE_Q4_K_CARDS[index] = ok
+    return ok
+
+
+def _dense_q4_k(ggml_type, dtype, values, index):
+    if not _DENSE_Q4_K or ggml_type != T.Q4_K or dtype not in (torch.float16, torch.bfloat16) or values < _DENSE_Q4_K_MIN:
+        return False
+    return _dense_q4_k_card(index)
+
+
+# Measured on a Radeon 8060S (gfx1151) and an R9700 (gfx1201): least values of a weight for (256-value blocks, smaller blocks),
+# widest tile, row lengths that gained (multiples of), least values of experts (0: no gain).
+_ROCM_DEQUANT_TILES = {"gfx1151": (2**20, 2**23, 2048, 1, 2**25), "gfx1201": (2**24, 2**24, 1024, 512, 0)}
+_ROCM_DEQUANT_CARDS = {}
+
+
+@torch.compiler.assume_constant_result
+def _rocm_dequant_card(index):
+    if index not in _ROCM_DEQUANT_CARDS:
+        tile = None
+        if is_rocm_torch() and _env_on("UNSLOTH_GGUF_DEQUANT_TILES"):
+            arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "").split(":")[0]
+            tile = _ROCM_DEQUANT_TILES.get(arch)
+        _ROCM_DEQUANT_CARDS[index] = tile
+    return _ROCM_DEQUANT_CARDS[index]
+
+
+def _dequant_tile(qk, K, values, index, experts = False):
+    """(packed rows, ggml blocks per row) of one program."""
+    card = _rocm_dequant_card(index)
+    if card is None:
+        gains = False
+    elif experts:
+        gains = 0 < card[4] <= values and K % 512 == 0
+    else:
+        gains = values >= card[0 if qk == 256 else 1] and K % card[3] == 0 and (qk == 256 or K >= 512)
+    if not gains:
+        return 16, max(1, 256 // qk)
+    wide = min(card[2], max(256, 1 << (K - 1).bit_length()))
+    return 2048 // wide, wide // qk
+
+
 def _dequant_triton(packed, ggml_type, shape, dtype):
     qk, bs = GGML_BLOCK[ggml_type]
     K = shape[-1]
@@ -240,11 +295,11 @@ def _dequant_triton(packed, ggml_type, shape, dtype):
     out = torch.empty(shape, dtype = dtype if native else torch.float32, device = packed.device)
     if out.numel() == 0:
         return out.to(dtype)
-    NB = max(1, 256 // qk)
-    BLOCK_R = 16
+    BLOCK_R, NB = _dequant_tile(qk, K, rows * K, packed.device.index or 0)
     grid = (-(-rows // BLOCK_R), -(-(K // qk) // NB))
     args = (packed, out, _table(packed.device), rows, K, ggml_row_bytes(ggml_type, K))
-    constexprs = dict(TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True)
+    constexprs = dict(TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True,
+                      PAIR_Q4_K = _dense_q4_k(ggml_type, out.dtype, rows * K, packed.device.index or 0))
     if _GGUF_FAST_LAUNCH:
         # Skips JITFunction's per-call binding.
         index = packed.device.index if packed.device.index is not None else torch.cuda.current_device()
@@ -338,13 +393,12 @@ def _dequant_traced(packed, ggml_type, shape, dtype):
     row_bytes = ggml_row_bytes(ggml_type, K)
     rows = packed.numel() // row_bytes
     out = torch.empty(shape, dtype = dtype, device = packed.device)
-    NB = max(1, 256 // qk)
-    BLOCK_R = 16
+    BLOCK_R, NB = _dequant_tile(qk, K, rows * K, packed.device.index or 0)
     grid = (-(-rows // BLOCK_R), -(-(K // qk) // NB))
     _tk.dequantize_kernel[grid](
         packed, out, _cuda_table(packed.device.index or 0), rows, K, row_bytes,
         TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True,
-        num_warps = 4, enable_fp_fusion = False,
+        PAIR_Q4_K = _dense_q4_k(ggml_type, dtype, rows * K, packed.device.index or 0), num_warps = 4, enable_fp_fusion = False,
     )
     return out
 
@@ -581,7 +635,11 @@ _GROUPED_TILE_FAILED = set()  # (device, type, direction) whose tile does not fi
 def _grouped_tile(device, ggml_type, rows_per_expert, trans_b):
     """The fastest tile measured on this card for these rows per expert, or None: the general rule."""
     index = device.index or 0
-    if not _TILES_ON or is_rocm_torch() or (index, ggml_type, trans_b) in _GROUPED_TILE_FAILED:
+    if (index, ggml_type, trans_b) in _GROUPED_TILE_FAILED:
+        return None
+    if is_rocm_torch():
+        return rocm_expert_tile(index, "gguf", rows_per_expert, trans_b, GGML_TYPE_NAMES[ggml_type]) if _env_on("UNSLOTH_GGUF_GROUPED_TILES") else None
+    if not _TILES_ON:
         return None
     for over, most, tile, types in _GROUPED_TILES.get((*torch.cuda.get_device_capability(index), trans_b), ()):
         if over < rows_per_expert <= most and ggml_type in types:
@@ -625,8 +683,10 @@ def _env_triton_38(name):
         return False
 
 
+_DENSE_Q4_K = _env_triton_38("UNSLOTH_GGUF_TRITON")
 _PAIR_Q4_K = _env_triton_38("UNSLOTH_GGUF_Q4_K_PAIRS")
 _PAIR_Q5_K = _env_triton_38("UNSLOTH_GGUF_Q5_K_PAIRS")
+_ROW_MAP = _env_triton_38("UNSLOTH_GGUF_ROW_MAP")
 _MXFP4_WORDS = _env_triton_38("UNSLOTH_GGUF_MXFP4_WORDS")
 _TILES_ON = _env_triton_38("UNSLOTH_GGUF_GROUPED_TILES")
 _IQ_GROUPS = _env_triton_38("UNSLOTH_GGUF_IQ_GROUPS")
@@ -662,6 +722,13 @@ _IQ_DECODERS = {
         T.IQ3_S: ((0, 1, 1, 0), (0, 0, 1, 0)),
     },
 }
+# Each row tile's expert and rows are looked up once, not by every program: same bits, 2 to 50% faster on RTX 3090, 4060 Ti, 5060 Ti.
+_ROW_MAP_MIN = 2 ** 19  # values of one expert: the smallest that was measured
+_ROW_MAP_TYPES = frozenset((T.Q3_K, T.Q4_K, T.Q5_K, T.Q6_K, T.IQ1_S, T.IQ2_XXS, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS, T.MXFP4))
+_ROW_MAP_LOSES = frozenset((  # (type, x @ W^T, rows per tile) that got slower on one of them
+    (T.IQ3_S, True, 16), (T.IQ3_XXS, True, 32), (T.MXFP4, True, 32),
+    (T.Q6_K, False, 16), (T.IQ3_S, False, 32), (T.IQ3_S, False, 64), (T.Q3_K, False, 64), (T.MXFP4, False, 64),
+))
 _IQ_TYPES = frozenset(t for types in _IQ_DECODERS.values() for t in types)
 
 
@@ -678,9 +745,13 @@ def _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, device):
     return False, 0 if decoders is None else decoders[0 if trans_b else 1][BLOCK_M.bit_length() - 5]
 
 
+def _words_aligned(packed):
+    return not (packed.numel() % 4 or packed.data_ptr() % 4)
+
+
 def _reads_words(packed, BLOCK_M):
     """Whether MXFP4 blocks are read as words: 5 to 21% faster on RTX 5060 Ti with 64 rows per tile, up to 4% slower with fewer. No gain on RTX 4060 Ti."""
-    if BLOCK_M < 64 or packed.numel() % 4 or packed.data_ptr() % 4:
+    if BLOCK_M < 64 or not _words_aligned(packed):
         return False
     return tuple(torch.cuda.get_device_capability(packed.device.index or 0)) == (12, 0)
 
@@ -703,27 +774,44 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         packed_rows, values, warps, stages = 32, 256, 8, 2
     warps = num_warps or warps
     if tile is not None:
-        _, packed_rows, values, warps, unpacker = tile
+        _, packed_rows, values, warps, unpacker, *columns_first = tile
         stages = 3 if qk <= 64 else 2
-        if unpacker is not None and (_IQ_GROUPS or ggml_type == T.MXFP4):
+        if ggml_type in _PAIR_ARCHS:
+            pair_q4_k = pair_q4_k or bool(unpacker)
+        elif unpacker is not None and (_IQ_GROUPS or ggml_type == T.MXFP4 or is_rocm_torch()):
             iq_groups = unpacker
-            if ggml_type == T.MXFP4 and _MXFP4_WORDS and _reads_words(packed, BLOCK_M):
+            if ggml_type == T.MXFP4 and unpacker > 2 and not (_words_aligned(packed) and _env_on("UNSLOTH_GGUF_MXFP4_WORDS")):
+                iq_groups -= 2
+            elif ggml_type == T.MXFP4 and _MXFP4_WORDS and _reads_words(packed, BLOCK_M):
                 iq_groups += 2  # the same decoder, but five aligned words instead of 17 bytes
     BLOCK_N, BLOCK_K = (packed_rows, values) if trans_b else (values, packed_rows)
     tiles_m = (-(-M // BLOCK_M) + min(E, M)) if grouped else -(-M // BLOCK_M)
-    grid = (tiles_m, -(-N // BLOCK_N))
+    grid, order = (tiles_m, -(-N // BLOCK_N)), {}
+    if tile is not None and any(columns_first) and tiles_m < 1 << 16:  # RDNA4 counts work groups of the second dimension in 16 bits
+        grid, order = grid[::-1], {"N_FIRST": True}
     host_sched = grouped and _OLD_TRITON
     sched = None
-    if host_sched:
+    mapped = (
+        not order and grouped and _ROW_MAP and not has_bias and ggml_type in _ROW_MAP_TYPES and (ggml_type, trans_b, BLOCK_M) not in _ROW_MAP_LOSES
+        and BLOCK_M <= 64 and 32 <= E <= 512 and 7 * E < M <= 64 * E and K <= 2048 and N <= 2048 and N * K >= _ROW_MAP_MIN
+        and tuple(torch.cuda.get_device_capability(x2.device.index or 0)) in ((8, 6), (8, 9), (12, 0))
+    )
+    if mapped:
+        grid = (grid[1], tiles_m)
+        sched = torch.empty((tiles_m, 3), dtype = torch.int32, device = x2.device)
+        _tk.grouped_rows_kernel[(tiles_m,)](
+            counts, sched, E, E_POW2 = 1 << (E - 1).bit_length(), BLOCK_M = BLOCK_M, num_warps = 1, enable_fp_fusion = True,
+        )
+    elif host_sched:
         sched = torch.stack((torch.cumsum((counts + BLOCK_M - 1) // BLOCK_M, 0), torch.cumsum(counts, 0))).to(torch.int32)
     _tk.mm_kernel[grid](
         x2, packed, out, x2 if bias is None else bias, x2 if counts is None else counts,
         x2 if sched is None else sched, _table(x2.device),
         M, N, K, E, R, row_bytes, x2.stride(0), out.stride(0),
         TYPE = ggml_type, QK = qk, BS = bs, TRANS_B = trans_b, GROUPED = grouped,
-        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = has_bias, HOST_SCHED = host_sched,
+        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = has_bias, HOST_SCHED = host_sched, ROW_MAP = mapped,
         BLOCK_M = BLOCK_M, BLOCK_N = BLOCK_N, BLOCK_K = BLOCK_K, SPLIT = ggml_type in _SPLIT_MM,
-        PAIR_Q4_K = pair_q4_k, IQ_GROUPS = iq_groups,
+        PAIR_Q4_K = pair_q4_k, IQ_GROUPS = iq_groups, **order,
         num_warps = warps, num_stages = stages, enable_fp_fusion = True,
     )
     return out
@@ -1075,13 +1163,72 @@ _ROCM_ADDEND_ROWS = {
     T.Q8_0: (32, _ANY_ROWS), T.Q5_1: (_ANY_ROWS, 32), T.Q5_0: (128, 0), T.Q4_0: (0, _ANY_ROWS),
     T.MXFP4: (_ANY_ROWS, 0), T.Q2_0: (_ANY_ROWS, _ANY_ROWS), T.IQ4_NL: (0, _ANY_ROWS), T.IQ4_XS: (128, 64),
     T.IQ3_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ2_XXS: (_ANY_ROWS, _ANY_ROWS), T.IQ1_S: (_ANY_ROWS, _ANY_ROWS),
+    T.IQ1_M: (_ANY_ROWS, _ANY_ROWS), T.Q2_K: (_ANY_ROWS, _ANY_ROWS), T.TQ1_0: (_ANY_ROWS, _ANY_ROWS), T.TQ2_0: (_ANY_ROWS, _ANY_ROWS),
 }
+_R9700_ADDEND = {T.IQ1_M: "IQ1_M", T.Q2_K: "Q2_K", T.Q3_K: "Q3_K", T.TQ1_0: "TQ1_0", T.TQ2_0: "TQ2_0"}  # not timed on other cards
 
 
 def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
     if device.type != "cuda" or not is_rocm_torch():
         return False
+    if _grouped_tile(device, ggml_type, rows_per_expert, trans_b) is not None:
+        return False  # with a measured tile the LoRA costs nothing in the kernel
+    if _rocm_card(device.index or 0) == "gfx1151":
+        return False  # some products take longer that way, whole steps are still faster than before
+    if ggml_type in _R9700_ADDEND and not rocm_tiles_on(device.index or 0, _R9700_ADDEND[ggml_type]):
+        return True
+    if ggml_type == T.Q2_K and trans_b and 1 < rows_per_expert <= 16:
+        return True  # 6 to 25% slower with the LoRA inside
     return rows_per_expert > _ROCM_ADDEND_ROWS.get(ggml_type, (0, 0))[0 if trans_b else 1]
+
+
+_SM75_CHECKED = set()
+_SM75_FAILED = set()
+
+
+def _sm75_check(device, ggml_type, block_bytes, trans_b, launch):
+    from .reference import dequantize_reference
+
+    g = torch.Generator("cpu").manual_seed(123)
+    p = torch.randint(256, (3, 64, block_bytes), generator = g, dtype = torch.uint8, device = "cpu")
+    if ggml_type == T.Q6_K:
+        p[..., 209] = 0x10
+    else:
+        p[..., 1] = 0x18
+        p[..., 3] = 0x24
+    w = dequantize_reference(p, ggml_type, (3, 64, 256), torch.float16).float()
+    if trans_b:
+        w = w.transpose(1, 2)
+    x = torch.randn(70, w.shape[1], device = "cpu", generator = g).half()
+    want = torch.cat((x[:5].float() @ w[0], x[5:].float() @ w[2]))
+    out = torch.empty_like(want, device = device, dtype = torch.float16)
+    counts = torch.tensor([5, 0, 65], device = device, dtype = torch.int32)
+    if not launch(x.to(device), p.to(device), out, counts, trans_b, block_bytes):
+        return False
+    return bool((out.cpu().float() - want).abs().max() <= 0.002 * want.abs().max())
+
+
+def _sm75_packed(x, packed, ggml_type, out, counts, trans_b):
+    key = (x.device.index, ggml_type, trans_b)
+    if key in _SM75_FAILED or not _env_on("UNSLOTH_GGUF_SM75"):
+        return False
+    try:
+        from unsloth_zoo.temporary_patches import moe_grouped_sm75 as sm
+        if not sm.sm75_on(x.device.index):
+            return False
+        block_bytes = GGML_BLOCK[ggml_type][1]
+        if key not in _SM75_CHECKED:
+            if not _sm75_check(x.device, ggml_type, block_bytes, trans_b, sm.sm75_gguf_mm):
+                raise RuntimeError("the packed sm75 product failed its self-check")
+            _SM75_CHECKED.add(key)
+        return sm.sm75_gguf_mm(x.contiguous(), packed, out, counts, trans_b, block_bytes)
+    except Exception as err:
+        if not _launch_ok(err):
+            raise
+        import warnings
+        _SM75_FAILED.add(key)
+        warnings.warn(f"Unsloth: sm75 packed experts failed ({type(err).__name__}: {err}), using decoded weights.")
+        return False
 
 
 def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
@@ -1117,6 +1264,12 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     fused = _fused_ok(x, ggml_type) and x.dtype != torch.float32
     if fused and _fma_dot(x.device):
         fused = _no_host_sync(x.device)
+        # On Turing tl.dot lowers to FMA. Read the GGUF blocks in the tensor-core kernel instead.
+        if (not fused and addend is None and x.dtype == torch.float16 and ggml_type in (T.Q4_K, T.Q5_K, T.Q6_K)
+                and E >= 64 and M <= 64 * E and 0 < N <= 8192 and 0 < K <= 8192 and N % 8 == 0
+                and x.data_ptr() % 16 == 0 and packed.data_ptr() % 8 == 0
+                and _sm75_packed(x, packed, ggml_type, out, counts, trans_b)):
+            return out
     elif fused and not _no_host_sync(x.device):
         cap = _grouped_row_cap(x.device, ggml_type)
         device_cap = _device_chunk_row_cap(x.device, ggml_type, trans_b)
@@ -1313,9 +1466,8 @@ def _dequant_window(packed, ggml_type, shape, dtype, counts, e0, out = None):
         out = torch.empty(shape, dtype = dtype, device = packed.device)
     if out.numel() == 0:
         return out
-    NB = max(1, 256 // qk)
-    BLOCK_R = 16
     rows = n_exp * N
+    BLOCK_R, NB = _dequant_tile(qk, K, rows * K, packed.device.index or 0, experts = True)
     grid = (-(-rows // BLOCK_R), -(-(K // qk) // NB))
     with torch.cuda.device(packed.device):
         _tk.dequantize_experts_kernel[grid](

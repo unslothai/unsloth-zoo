@@ -16,6 +16,7 @@ def env(monkeypatch):
     monkeypatch.setattr(mg, "_HAS_TRITON", True)
     monkeypatch.setattr(mg, "_triton_too_old", lambda: False)
     monkeypatch.setattr(mg, "is_rocm_torch", lambda *a, **k: True)     # skips the capability read
+    monkeypatch.setattr(mg, "rocm_tiles_on", lambda index: True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: state["current"])
     monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())

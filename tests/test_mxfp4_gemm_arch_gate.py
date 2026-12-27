@@ -57,9 +57,11 @@ def test_sm75_opt_in_and_off_switch(gpu, monkeypatch):
         assert not mg.mxfp4_grouped_gemv_available(device, torch.float16)
 
 
-def test_rocm_is_not_gated_by_cuda_capability(gpu):
-    # ROCm capability is a gfx arch number; the CUDA mma.sync floor does not apply.
-    assert mg.mxfp4_gemm_available(gpu((7, 5), hip = "6.4"), torch.bfloat16)
+@pytest.mark.parametrize("measured", [True, False])
+def test_rocm_is_not_gated_by_cuda_capability(gpu, monkeypatch, measured):
+    # ROCm capability is a gfx arch number; the CUDA mma.sync floor does not apply, only whether the card was measured.
+    monkeypatch.setattr(mg, "rocm_tiles_on", lambda index: measured)
+    assert mg.mxfp4_gemm_available(gpu((7, 5), hip = "6.4"), torch.bfloat16) is measured
 
 
 def _expert_param(E = 32, R = 64, G = 4):

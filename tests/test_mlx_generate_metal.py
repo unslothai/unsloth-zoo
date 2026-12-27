@@ -1640,9 +1640,26 @@ def _apple_gpu():
 apple_gpu_only = pytest.mark.skipif(not _apple_gpu(), reason="requires a non-paravirtual Apple GPU")
 
 
+@real_mlx_only
+def test_speculative_decode_keeps_an_unregistered_models_batch_whole():
+    from unsloth_zoo.mlx import inference
+
+    model = nn.Module()
+    model.proj = nn.QuantizedLinear(128, 128, bias = False, group_size = 64, bits = 4)
+    model.eval()
+    x = mx.ones((3, 1, 128))
+    plain = model.proj(x)
+    with patch.object(mx, "quantized_matmul", wraps = mx.quantized_matmul) as multiply:
+        with inference.inference_scopes(model, ("batch", "speculative"), fast_verify = False):
+            actual = model.proj(x)
+    assert [call.args[0].shape for call in multiply.call_args_list] == [x.shape]
+    assert mx.array_equal(actual, plain).item()
+
+
 @apple_gpu_only
 def test_singleton_decode_serves_only_a_call_naming_the_speculative_trait(monkeypatch):
     from unsloth_zoo.mlx import inference
+    monkeypatch.setattr(inference, "_verifies_row_exact", lambda modules: True)
     monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising = False)
     model = nn.Module()
     model.proj = nn.QuantizedLinear(512, 512, bias = False, group_size = 64, bits = 4)
@@ -1815,6 +1832,7 @@ def test_small_row_scope_composes_restores_and_falls_back(monkeypatch, caplog):
     from unsloth_zoo.mlx import inference, matmul, nax
     from unsloth_zoo.mlx.generate import generation_mode
 
+    monkeypatch.setattr(inference, "_verifies_row_exact", lambda modules: True)
     monkeypatch.setenv("UNSLOTH_MLX_DENSE_PREFILL", "1")
     model = _QuantizedHead()
     calls = []
@@ -2216,6 +2234,7 @@ def test_tensor_lane_readers_keep_each_rows_bits_within_fp32_reordering(monkeypa
 @apple_gpu_only
 def test_inference_scopes_hold_fast_verify_around_every_scope_they_enter(monkeypatch):
     from unsloth_zoo.mlx import inference
+    monkeypatch.setattr(inference, "_verifies_row_exact", lambda modules: True)
     head = nn.QuantizedLinear(512, 136, bias = False, group_size = 64, bits = 4)
     head._unsloth_lane_qmm = True
     head.__class__ = inference._lane_module_class(type(head))
@@ -2474,6 +2493,61 @@ def test_non_nax_paired_half_2g32_preserves_rows_and_wide_columns(monkeypatch):
     paired = [launch(m) for m in (8, 17)]
     monkeypatch.setattr(matmul, "_lane_paired_half", lambda *a: False)
     assert _same_bits(paired, [launch(m) for m in (8, 17)])
+
+
+@pytest.mark.parametrize("bits,group_size,dtype", [(4, 64, mx.bfloat16), (2, 32, mx.float16), (3, 32, mx.bfloat16),
+                                                   (6, 128, mx.float16), (8, 64, mx.bfloat16), (5, 64, mx.bfloat16),
+                                                   (2, 128, mx.bfloat16), (8, 64, mx.float16)])
+@apple_gpu_only
+def test_non_nax_lanes_store_x_first_where_it_pays_with_the_same_bits(monkeypatch, bits, group_size, dtype, lane_metal_launches):
+    from unsloth_zoo.mlx import matmul
+
+    monkeypatch.setattr(matmul.nax, "nax_available", lambda: False)
+    paired = (bits, group_size) in ((4, 64), (2, 128))
+    k = 5120
+    weights = [_quantized(n, k, group_size, dtype, bits, seed=n) for n in (4096, 256)]
+    x = (mx.random.normal((32, k), key=mx.random.key(29)) * (1 + mx.arange(32)[:, None])).astype(dtype)
+    with monkeypatch.context() as m:
+        m.setattr(matmul, "_lane_table_pays", lambda *a: False)
+        expected = [matmul.lane_qmm(x, *w, group_size, bits) for w in weights]
+        mx.eval(expected)
+    stored, passes = set(), {}
+    for rows in (4, 5, 8, 9, 13, 16, 17, 23, 24, 25, 32):
+        want = [y[-rows:] for y in expected]
+        lane_metal_launches.clear()
+        assert _same_bits(matmul.lane_qmms(x[-rows:], weights, group_size, bits), want), rows
+        (name, grid, _), = lane_metal_launches
+        passes[rows] = grid[2]
+        stored |= {rows} if "_table_" in name else set()
+        assert _same_bits([matmul.lane_qmm(x[-rows:], *w, group_size, bits) for w in weights], want), rows
+        assert ["_table_" in name for name, _, _ in lane_metal_launches[1:]] == [rows in stored, False]
+    assert stored == {13, 16, 17, 23, 24, 25, 32} | ({9} if bits != 8 else set()) | ({5, 8} if paired else set())
+    assert [passes[rows] for rows in (17, 23, 24, 32)] == [1 if bits == 8 else 2] * 3 + [2]
+    assert not matmul._lane_stored_layout(8, (8192,), 1024, group_size, bits, False).stored
+    wide = _quantized(8192, k, group_size, dtype, bits, seed=3)
+    with monkeypatch.context() as m:
+        m.setattr(matmul, "_lane_table_pays", lambda *a: False)
+        want = matmul.lane_qmm(x[:16], *wide, group_size, bits)
+        mx.eval(want)
+    lane_metal_launches.clear()
+    assert _same_bits([matmul.lane_qmm(x[:16], *wide, group_size, bits)], [want])
+    assert lane_metal_launches[0][1][1] == 8192 // 16
+    kernel, taken, view = matmul._lane_simd_kernel, [], mx.concatenate([x[:16], x[:16]], axis=1)[:, :k]
+    with monkeypatch.context() as m:
+        m.setattr(matmul, "_lane_simd_kernel", lambda *a: lambda inputs: taken.extend(inputs) or kernel(*a)(inputs=inputs))
+        assert _same_bits([matmul.lane_qmm(view, *wide, group_size, bits)], [want])
+    assert taken and not any(a is view for a in taken)
+    odd = _quantized(1024, 65 * group_size, group_size, dtype, bits, seed=5)   # a table threadgroup makes four groups
+    y = mx.random.normal((17, 65 * group_size), key=mx.random.key(31)).astype(dtype)
+    got = matmul.lane_qmm(y, *odd, group_size, bits)
+    assert "_table_" in lane_metal_launches[-1][0]
+    with monkeypatch.context() as m:
+        m.setattr(matmul, "_lane_table_pays", lambda *a: False)
+        assert _same_bits([got], [matmul.lane_qmm(y, *odd, group_size, bits)])
+    if dtype == mx.bfloat16:
+        lane_metal_launches.clear()
+        assert _same_bits(matmul._lane_simd_dense(x[-6:], weights, bits=bits), [y[-6:] for y in expected])
+        assert ["_table_" in name for name, _, _ in lane_metal_launches] == [paired]
 
 
 @apple_gpu_only
@@ -2862,6 +2936,7 @@ def test_dense_prefill_linear_composes_with_the_small_row_scope(monkeypatch):
     from unsloth_zoo.mlx import inference, matmul, nax
     from unsloth_zoo.mlx.generate import generation_mode
 
+    monkeypatch.setattr(inference, "_verifies_row_exact", lambda modules: True)
     model = _PrefillProjections()
     x = mx.random.normal((1, 2048, 512), key = mx.random.key(2)).astype(mx.bfloat16)
     few = mx.random.normal((2, 2, 512), key = mx.random.key(3)).astype(mx.bfloat16)   # a single sequence stays native
@@ -2970,6 +3045,7 @@ def test_tiled_prefill_takes_what_stock_runs_as_plain_qmm_bit_for_bit(monkeypatc
     mx.eval(natives)
     tiled, tile = [], inference.tiled_qmm
     monkeypatch.setattr(inference, "tiled_qmm", lambda x, *args: tiled.append(x.shape[0]) or tile(x, *args))
+    monkeypatch.setattr(inference, "_verifies_row_exact", lambda modules: True)
     monkeypatch.setattr(inference, "_tiled_prefill_enabled", lambda: True)
     monkeypatch.setattr(matmul, "_SIMD_QMM_ROWS", _EVERY_ROW)
     monkeypatch.setattr(inference, "_DENSE_QMM_VERIFIED", {})
@@ -3659,6 +3735,129 @@ def test_loader_generate_enters_the_quantized_linear_scopes(monkeypatch, vlm, sc
     monkeypatch.setattr(mlx_vlm if vlm else mlx_lm, "stream_generate", stream)
     generated = loader._mlx_generate(root, input_ids = [[1, 2]], max_new_tokens = 1, int8_prefill = vlm, ane_prefill = not vlm)
     assert generated.tolist() == [[1, 2, 7]]
+
+
+@real_mlx_only
+@pytest.mark.parametrize("vlm", [False, True], ids = ["text", "vlm"])
+@pytest.mark.parametrize("state", ["trained", "lora_added", "loaded"])
+def test_loader_generate_turns_dropout_off_for_the_reply(monkeypatch, vlm, state):
+    import mlx_lm
+    import mlx_vlm
+    from unsloth_zoo.mlx import loader
+
+    root = nn.Sequential(nn.Linear(4, 4), nn.Dropout(0.5))
+    if state != "trained":
+        root.eval()
+    if state == "lora_added":
+        root.layers[1].train()
+    root._tokenizer = types.SimpleNamespace(eos_token_ids = {2})
+    root._is_vlm_model = vlm
+    training = lambda: [module.training for _, module in root.named_modules()]
+    before, during = training(), []
+
+    def stream(*args, **kwargs):
+        during.extend(training())
+        yield types.SimpleNamespace(token = 7)
+
+    monkeypatch.setattr(mlx_vlm if vlm else mlx_lm, "stream_generate", stream)
+    loader._mlx_generate(root, input_ids = [[1, 2]], max_new_tokens = 1)
+    assert any(before) == (state != "loaded") and during == [False] * len(before) and training() == before
+
+
+@real_mlx_only
+def test_an_inference_only_model_keeps_added_dropout_off_after_a_reply(monkeypatch):
+    import mlx_lm
+    from unsloth_zoo.mlx import inference, loader
+    from unsloth_zoo.mlx.generate import generation_mode
+
+    root = nn.Sequential(nn.Linear(4, 4))
+    root._tokenizer = types.SimpleNamespace(eos_token_ids = {2})
+    inference.serve_inference_only(root)
+    inference.invalidate_inference_scopes(root)
+    root.layers.append(nn.Dropout(0.5))
+    during = []
+
+    def stream(*args, **kwargs):
+        during.append(root.layers[1].training)
+        yield types.SimpleNamespace(token = 7)
+
+    monkeypatch.setattr(mlx_lm, "stream_generate", stream)
+    loader._mlx_generate(root, input_ids = [[1, 2]], max_new_tokens = 1)
+    with generation_mode(root):
+        during.append(root.layers[1].training)
+    inference.release_inference_only(root)
+    assert during == [False, False]
+
+
+@real_mlx_only
+@pytest.mark.parametrize("other", ["reply", "batch"])
+def test_overlapping_replies_keep_dropout_off_until_the_last_one_ends(monkeypatch, other):
+    import threading
+    import mlx_lm
+    from unsloth_zoo.mlx import loader
+    from unsloth_zoo.mlx.generate import generation_mode
+
+    root = nn.Sequential(nn.Linear(4, 4), nn.Dropout(0.5))
+    root._tokenizer = types.SimpleNamespace(eos_token_ids = {2})
+    entered, leave, during = threading.Event(), threading.Event(), []
+
+    def stream(model, tokenizer, prompt, **kwargs):
+        if prompt == [1]:
+            entered.set()
+            assert leave.wait(30)
+        else:
+            during.append(root.layers[1].training)
+            leave.set()
+            first.join(30)
+            during.append(root.layers[1].training)
+        yield types.SimpleNamespace(token = 7)
+
+    def batch():
+        with generation_mode(root):
+            entered.set()
+            assert leave.wait(30)
+
+    monkeypatch.setattr(mlx_lm, "stream_generate", stream)
+    reply = lambda prompt: loader._mlx_generate(root, input_ids = [prompt], max_new_tokens = 1)
+    first = threading.Thread(target = batch if other == "batch" else lambda: reply([1]))
+    first.start()
+    assert entered.wait(30)
+    reply([3])
+    assert not first.is_alive() and during == [False, False]
+    assert all(module.training for _, module in root.named_modules())
+
+
+@real_mlx_only
+@metal_only
+@pytest.mark.parametrize("trained", [False, True], ids = ["lora_added", "trained"])
+def test_greedy_replies_with_lora_dropout_repeat_and_match_the_eval_reply(monkeypatch, trained):
+    import mlx_lm
+    from mlx_lm.generate import generate_step
+    from mlx_lm.models.llama import Model, ModelArgs
+    from mlx_lm.tuner.utils import linear_to_lora_layers
+    from unsloth_zoo.mlx import loader
+
+    mx.random.seed(0)
+    model = Model(ModelArgs(model_type = "llama", hidden_size = 64, num_hidden_layers = 2, intermediate_size = 128,
+                            num_attention_heads = 4, rms_norm_eps = 1e-5, vocab_size = 512))
+    model.eval()
+    linear_to_lora_layers(model, 2, {"rank": 8, "scale": 4.0, "dropout": 0.5})
+    for name, module in model.named_modules():
+        if name.endswith(("q_proj", "v_proj")):
+            module.lora_b = mx.random.normal(module.lora_b.shape)
+    model._tokenizer = types.SimpleNamespace(eos_token_ids = set())
+    if trained:
+        model.train()
+
+    def stream(model, tokenizer, prompt, **kwargs):
+        for token, _ in generate_step(mx.array(prompt), model, **kwargs):
+            yield types.SimpleNamespace(token = token)
+
+    monkeypatch.setattr(mlx_lm, "stream_generate", stream)
+    reply = lambda: loader._mlx_generate(model, input_ids = [[1, 2, 3, 4]], max_new_tokens = 24).tolist()
+    replies = [reply() for _ in range(3)]
+    model.eval()
+    assert replies == [reply()] * 3
 
 
 @real_mlx_only
@@ -5310,6 +5509,154 @@ def test_repacked_decode_submits_a_prefix(monkeypatch):
 
 
 @metal_only
+def test_vlm_decode_steps_size_command_buffers_by_expert_banks(monkeypatch, request):
+    import contextvars
+    from mlx_lm.models.switch_layers import SwitchLinear
+    from mlx_vlm.models.switch_layers import QuantizedSwitchLinear
+    from unsloth_zoo.mlx import speculative
+
+    class Adapted(nn.Module):
+        num_experts = 4
+
+    class Block(nn.Module):
+        num_experts = 4
+
+    def projection(kind, **arrays):
+        module = kind.__new__(kind)
+        nn.Module.__init__(module)
+        for name, array in arrays.items():
+            setattr(module, name, array)
+        return module
+
+    def model(*banks):
+        root = nn.Module()
+        root.layers = [nn.Module() for _ in banks]
+        for layer, projections in zip(root.layers, banks):
+            block = layer.mlp = Block() if projections[-1] is Block else nn.Module()
+            block.switch_glu = nn.Module()
+            for name, module in zip(("gate_proj", "up_proj", "down_proj"), projections[:2]):
+                setattr(block.switch_glu, name, module)
+            if isinstance(block, Block):
+                block.router = projection(nn.Module, weight = mx.zeros((4, 1 << 16), mx.uint8))
+                block.shared_experts = projection(nn.Module, weight = mx.zeros((2, 1024, 51200), mx.uint8))
+        return root
+
+    from mlx_vlm.generate.ar import GenerationBatch, PromptProcessingBatch
+
+    caps = lambda: tuple(map(speculative._mlx_buffer_setting, ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER")))
+    pin = mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER = 50, MLX_MAX_MB_PER_BUFFER = 40)
+    pin.__enter__()
+    request.addfinalizer(lambda: pin.__exit__(None, None, None))
+    stock, log, async_eval, evaluate = caps(), [], mx.async_eval, mx.eval
+    monkeypatch.setattr(mx, "async_eval", lambda *arrays: log.append(("submit", caps())) or async_eval(*arrays))
+    monkeypatch.setattr(mx, "eval", lambda *arrays: log.append(("eval", caps())) or evaluate(*arrays))
+
+    def language_model(inputs, cache = None, **kwargs):
+        log.append(("forward", caps()))
+        hidden = mx.zeros((inputs.shape[0], 1, 8)) + (joined.pop() if joined else 0)
+        inference._decode_submit(hidden)
+        inference._submit(hidden)
+        copies.append(contextvars.copy_context())
+        generate._next_vlm_batch(nested)
+        return hidden
+
+    def tag(name, value):
+        log.append((name, caps()))
+        return value
+
+    copies, joined = [], []
+    nested = types.SimpleNamespace(_generation_batch = types.SimpleNamespace(uids = []),
+                                   next = lambda: inference._decode_submit(mx.zeros((1,))))
+
+    batch = GenerationBatch(types.SimpleNamespace(language_model = language_model), list(range(5)), mx.arange(5),
+                            [], lambda lp: tag("sample", mx.argmax(lp, -1)),
+                            lambda token: tag("stop", False), [1000] * 5,
+                            logits_processors = [[lambda tokens, logits: tag("processor", logits)]] * 5)
+    generator = types.SimpleNamespace(_generation_batch = batch, _prompt_batch = None, _unprocessed_sequences = (),
+                                      apc = None)
+    class Prompt:
+        language_model = staticmethod(lambda *args, **kwargs: pytest.fail("the prompt path ran the decode forward"))
+
+        def __call__(self, input_ids, cache = None, **kwargs):
+            log.append(("prompt", caps()))
+            inference._decode_submit(mx.zeros((1,)))
+            return mx.zeros((*input_ids.shape, 8))
+
+    def prefill():
+        prompt = PromptProcessingBatch(Prompt(), [9], [[1, 2]], [8], mx.zeros((1, 2, 8)), {}, prefill_step_size = 1,
+                                       warm_cache = [])
+        while prompt.needs_processing():
+            prompt.prompt_step()
+        prompt.generate(lambda lp: mx.argmax(lp, -1), lambda token: False)
+        assert [entry[0] for entry in log].count("prompt") == 2
+
+    generator.next = lambda: ([], batch.next(), prefill())
+
+    def step():
+        del log[:]
+        generate._next_vlm_batch(generator)
+        zoo = {i + 1 for i, entry in enumerate(log[:-1]) if entry[0] == "forward" and log[i + 1][0] == "submit"}
+        assert all(entry[1] == stock for i, entry in enumerate(log) if i not in zoo) and caps() == stock
+        return [log[i][1] for i in sorted(zoo)]
+
+    # Mi elements (not bytes) of num_experts-led arrays of 2+ dims: routers and biases count, shared experts don't.
+    wide = (4, 3, 1 << 22)
+    moe = model((projection(SwitchLinear, weight = mx.zeros((4, 1024, 10240), mx.uint32)), None),
+                (projection(QuantizedSwitchLinear, weight = mx.zeros(wide, mx.uint8),
+                            scales = mx.zeros((4, 1, 1 << 19), mx.bfloat16), weight_scale_2 = mx.array(1.0)),
+                 projection(Adapted, weight = mx.zeros(wide, mx.uint8), bias = mx.zeros((4, 2))), None),
+                (projection(QuantizedSwitchLinear, weight = mx.zeros((4, 1024, 23040), mx.uint8)), Block),
+                (projection(QuantizedSwitchLinear, weight = mx.zeros((4, 1024, 7680), mx.uint8)), None))
+    moe.switch_mlp = nn.Module()
+    moe.switch_mlp.weight = mx.zeros((200 << 20,), mx.uint8)
+    raised_caps = (50, 99)
+    generator.model = moe
+    assert step() == [stock] and step() == [raised_caps]
+    for prompt, queued in ((object(), ()), (None, (1,)), (None, ())):
+        generator._prompt_batch, generator._unprocessed_sequences = prompt, queued
+        assert step() == [raised_caps]
+    copies[-1].run(inference._decode_submit, mx.zeros((1,)))
+    assert log[-1] == ("submit", stock)
+    batch.is_speculative = True
+    assert step() == [stock]
+    batch.is_speculative = False
+    assert step() == [stock] and step() == [raised_caps]
+    plain_next = generator.next
+    generator.next = lambda: (batch._language_model(mx.zeros((1, 1))), 1 / 0)
+    del log[:]
+    with pytest.raises(ZeroDivisionError):
+        generate._next_vlm_batch(generator)
+    assert log[1] == ("submit", raised_caps) and generate._DECODE_BUFFER_FLOOR.get() is None and caps() == stock
+    assert batch._language_model is language_model
+    generator.next = plain_next
+    assert step() == [stock] and step() == [raised_caps]
+    batch.filter([1, 2, 3, 4])
+    assert step() == [stock] and step() == [raised_caps]
+    batch.max_tokens[0] = batch._num_tokens[0] + 1
+    assert step() == [raised_caps] and len(batch) == 3 and step() == [stock] and step() == [raised_caps]
+    joiner = GenerationBatch(types.SimpleNamespace(language_model = language_model), [7], mx.arange(1), [],
+                             lambda lp: mx.argmax(lp, -1), lambda token: False, [1000])
+    joiner._next_lps = batch._next_lps[:1]
+    generator.next = lambda: (joined.append(mx.ones((1,)) * 3), batch.extend(joiner), batch.next())
+    assert step() == [stock] and len(batch) == 4 and not joined
+    generator.next = plain_next
+    assert step() == [raised_caps]
+    with mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER = 1000):
+        del log[:]
+        generate._next_vlm_batch(generator)
+    assert log[:2] == [("forward", (stock[0], 1000)), ("submit", (stock[0], 1000))]
+    generator.model = model((projection(SwitchLinear, weight = mx.zeros((4, 1024, 17920), mx.uint8)), None))
+    assert step() == [(50, 70)]
+    generator.model = model((projection(QuantizedSwitchLinear, weight = mx.zeros((4, 1024, 25344), mx.uint8)), Block))
+    assert step() == [(50, 100)]
+    inference._decode_submit(mx.zeros((1,)))
+    assert log[-1] == ("submit", stock)
+
+    generator.model = model()
+    assert step() == [stock]
+
+
+@metal_only
 def test_repacked_root_casts_and_logical_read():
     root = nn.Module()
     with patch.object(nn.Module, "set_dtype", repack._native_cast):
@@ -6246,7 +6593,7 @@ def test_repacked_vocabulary_restores_the_shared_projection_once(monkeypatch):
           patch.object(draft, "_eligible", return_value = True)):
         assert mx.array_equal(draft(1, x, [], 3, None), mx.argmax(expected, axis = -1)).item()
         admit.return_value = None
-        with patch.object(inference, "draft_tree", side_effect = lambda _, h, a, ids, values, *rest: (ids, values)):
+        with patch.object(inference, "draft_tree", side_effect = lambda _, h, a, ids, values, *rest, **options: (ids, values)):
             ids, values = draft.tree(1, x, [], 3, 3)
         top = mx.argsort(expected, axis = -1)[..., -2:]
         assert mx.array_equal(mx.sort(ids, axis = -1), mx.sort(top, axis = -1)).item()

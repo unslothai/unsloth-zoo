@@ -11,6 +11,8 @@ import time
 
 import torch
 
+from unsloth_zoo.temporary_patches.moe_grouped_modulelist import FILL_EXPERTS
+
 __all__ = ["OffloadedExperts", "expert_stacks", "plan_scratch"]
 
 _SERIAL = itertools.count(1)
@@ -95,8 +97,15 @@ def _id_argument(module):
 
 
 def _spec(block, k):
+    if isinstance(k, tuple):
+        shape, dtype, nbytes = _spec(block, k[0])
+        return torch.Size((len(k), *shape)), dtype, len(k) * nbytes
     shape, dtype = torch.Size(block.sig[k][0]), block.sig[k][1]
     return shape, dtype, shape.numel() * dtype.itemsize
+
+
+def _weights_of(stacks):
+    return [i for ks in stacks.values() for k in ks for i in (k if isinstance(k, tuple) else (k,))]
 
 
 def _rows_by_expert(p, spec, experts):
@@ -114,8 +123,33 @@ def _rows_by_expert(p, spec, experts):
             and shape.numel() // experts % (2 * getattr(state, "blocksize", 64)) == 0)
 
 
+def _expert_lists(m):
+    spec = m.__dict__.get("_unsloth_moe_spec")
+    if spec is not None:
+        projs = [[getattr(x, name) for x in m.experts] for name in spec[:3]]
+    elif isinstance(getattr(m, "gate_up_projs", None), torch.nn.ModuleList) and _id_argument(m) is not None:
+        projs = [m.gate_up_projs, m.down_projs]
+    else:
+        return []
+    lists = [[getattr(p, "base_layer", p)._parameters.get("weight") for p in ps] for ps in projs]
+    if spec is None and any(getattr(w, "quant_state", None) is None for ws in lists for w in ws):
+        return []   # gpt-oss may run all experts, weighted by 0: stale 4-bit codes stay finite, 16-bit bytes may be NaN
+    return lists
+
+
+def _listed_stacks(block):
+    out = {}
+    for m in block.modules:
+        stacks = [tuple(block.index.get(id(w), -1) for w in ws) for ws in _expert_lists(m)]
+        if not stacks or any(-1 in ks or len(set(ks)) != m.num_experts or len({block.sig[k][:2] for k in ks}) != 1
+                             or _spec(block, ks)[2] < _MIN_STACK_BYTES or any(k in block.wrapped for k in ks)
+                             for ks in stacks):
+            continue
+        out[m] = stacks
+    return out
+
+
 def expert_stacks(block):
-    """{experts module: [index of its stacks in block.params]}"""
     out = {}
     for m, _, k in block.where:
         experts = getattr(m, "num_experts", None)
@@ -124,16 +158,16 @@ def expert_stacks(block):
             continue
         if _rows_by_expert(block.params[k], _spec(block, k), experts) and _id_argument(m) is not None:
             out.setdefault(m, []).append(k)
-    return out
+    return out or _listed_stacks(block)
 
 
 def plan_scratch(blocks, stacks, room):
     """({card: 1 or 2 scratch stacks}, {card: cache bytes}, {card: bytes per stack}); None if a card cannot fit one."""
     rest, whole = {}, {}
     for b, s in zip(blocks, stacks):
-        taken = {k for ks in s.values() for k in ks}
+        taken = set(_weights_of(s))
         rest[b.home] = rest.get(b.home, 0) + sum(_spec(b, k)[2] + 512 for k in range(len(b.params)) if k not in taken)
-        whole[b.home] = max(whole.get(b.home, 0), sum(-(-_spec(b, k)[2] // 256) * 256 for k in taken))
+        whole[b.home] = max(whole.get(b.home, 0), sum(-(-_spec(b, k)[2] // 256) * 256 for ks in s.values() for k in ks))
     left = {d: room.get(d, 0) - rest[d] for d in whole}
     if any(left[d] < n for d, n in whole.items()):
         return None
@@ -177,6 +211,8 @@ def _disk():
 
 
 def _source(block, k, experts):
+    if isinstance(k, tuple):
+        return [_source(block, i, 1) for i in k]
     if block.disk is not None:
         ref = block.disk["refs"][k]
         return _DiskRows(ref, ref.nbytes // experts)
@@ -232,7 +268,7 @@ class OffloadedExperts:
                     self.following[last] = i
                 last, turn = i, turn + 1
             views = [None] * len(b.params)
-            taken, at = {k for ks in s.values() for k in ks}, 0
+            taken, at = set(_weights_of(s)), 0
             for k in range(len(b.params)):
                 if k not in taken:
                     views[k] = _whole(b, k)
@@ -245,7 +281,9 @@ class OffloadedExperts:
                     shape, dtype, nbytes = _spec(b, k)
                     raw = scratch[b.home][turn % self.scratch_stacks[b.home]][at:at + nbytes]
                     at += -(-nbytes // 256) * 256
-                    views[k] = raw.view(dtype).view(shape)
+                    view = raw.view(dtype).view(shape)
+                    for i, part in zip(k, view) if isinstance(k, tuple) else ((k, view),):
+                        views[i] = part
                     row = nbytes // n
                     e.source.append(_source(b, k, n))
                     e.scratch.append(_words(raw.view(n, row)))
@@ -259,12 +297,16 @@ class OffloadedExperts:
             self.layers.append(entry)
             self.views.append(views)
         self.first = next(e for entry in self.layers for e in entry)
-        self.marked = [b.params[k] for b, s in zip(blocks, stacks) for ks in s.values() for k in ks]
+        self.marked = [b.params[k] for b, s in zip(blocks, stacks) for k in _weights_of(s)]
         for p in self.marked:
             p._unsloth_routed_rows_only = True   # a decoded copy of the whole stack must not outlive this
         for entry in self.layers:
             for e in entry:
-                self.hooks.append(e.module.register_forward_pre_hook(self._hook(e), with_kwargs = True))
+                if e.argument is None:
+                    # A function: deepcopy of the module must not copy this object's streams.
+                    e.module.__dict__[FILL_EXPERTS] = lambda ids, e = e: self.fill(e, ids)
+                else:
+                    self.hooks.append(e.module.register_forward_pre_hook(self._hook(e), with_kwargs = True))
 
     def many(self, tokens):
         return tokens * self.top_k >= _WHOLE_ROUTES * max(e.experts for entry in self.layers for e in entry)
@@ -313,6 +355,7 @@ class OffloadedExperts:
             self.readers.shutdown(wait = True)
         for entry in self.layers:
             for e in entry:
+                e.module.__dict__.pop(FILL_EXPERTS, None)
                 e.cache, e.scratch, e.source = [], [], []   # a kept decode graph still refers to the layer
         self.hooks, self.layers, self.views, self.staging, self.readers = [], [], [], None, None
 
@@ -449,7 +492,16 @@ class OffloadedExperts:
         reads = []
         for source, card in zip(e.source, e.scratch):
             card = card.view(torch.uint8)
-            if isinstance(source, _DiskRows):
+            if isinstance(source, list):
+                if isinstance(source[0], _DiskRows):
+                    reads += [(source[x], card[x:x + 1], 0) for x in miss.tolist()]
+                    continue
+                for x in miss.tolist():
+                    rows = source[x].rows
+                    if not source[x].pinned:
+                        rows = self._stage(rows.numel()).view_as(rows).copy_(rows)
+                    card[x:x + 1].copy_(rows, non_blocking = True)
+            elif isinstance(source, _DiskRows):
                 reads += [(source, card, x) for x in miss.tolist()]
             elif source.pinned:
                 for run in np.split(miss, np.flatnonzero(np.diff(miss) != 1) + 1):

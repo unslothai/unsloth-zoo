@@ -18,7 +18,11 @@ SM75_CALLS = {"gemm": 0, "wgrad": 0, "fallback": 0}
 _COMMON_SOURCE = r"""
 #define DEV __device__ __forceinline__
 typedef unsigned short u16; typedef unsigned int u32;
+#ifdef GGUF_BYTES
+struct alignas(16) unit { u32 w[4]; };
+#else
 struct unit { u32 w[4]; };
+#endif
 DEV u32 F2H(float f) { u16 s; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(s) : "f"(f)); return s; }
 DEV u32 saddr(const void* p) {
     u32 a;
@@ -91,6 +95,50 @@ DEV void load_a(unit* ra, const u16* x, int stride, int nrows, int k, int inner,
         if (row < nrows) load(ra[i], x + (long long)row * stride + col, inner - col); else zero(ra[i]);
     }
 }
+#ifdef GGUF_BYTES
+// Each thread reads eight consecutive values, contained in a single scale group.
+// GGUF rows and expert strides are measured in u16, including for 210-byte Q6_K blocks.
+DEV float gguf_half(u16 h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+struct alignas(8) octet { u16 v[4]; };
+DEV void gguf_load(unit& r, const u16* row, int col) {
+    const u16* block = row + (col / 256) * (GGUF_BYTES / 2);
+    const unsigned char* p = (const unsigned char*)block;
+    const int j = col & 255, group = j / 32;
+#if GGUF_BYTES == 210
+    const float d = gguf_half(block[104]) * (int)((const signed char*)p)[192 + j / 16];
+    const int low = (j / 128) * 64 + j % 64, high = 128 + (j / 128) * 32 + j % 32;
+#else
+    const int a = p[4 + group % 4], b = p[8 + group % 4], c = p[12 + group % 4];
+    const int sc = group < 4 ? a & 63 : (c & 15) | ((a >> 2) & 48);
+    const int mn = group < 4 ? b & 63 : (c >> 4) | ((b >> 2) & 48);
+    const float d = gguf_half(block[0]) * sc, m = gguf_half(block[1]) * mn;
+    const int low = GGUF_BYTES - 128 + (j / 64) * 32 + j % 32;
+    const octet lo = *(const octet*)(p + low);
+#if GGUF_BYTES == 176
+    const octet hi = *(const octet*)(p + 16 + j % 32);
+#endif
+#endif
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#if GGUF_BYTES == 210
+        const u32 v = block[low / 2 + i];
+        const u32 h = block[high / 2 + i];
+        const u32 q = ((v >> (4 * ((j / 64) & 1))) & 0x0f0f) | (((h >> (2 * (group & 3))) & 0x0303) << 4);
+        r.w[i] = F2H(d * (int(q & 63) - 32)) | (F2H(d * (int(q >> 8) - 32)) << 16);
+#else
+        u32 q = (lo.v[i] >> (4 * (group & 1))) & 0x0f0f;
+#if GGUF_BYTES == 176
+        q |= ((hi.v[i] >> group) & 0x0101) << 4;
+#endif
+        r.w[i] = F2H(d * (q & 31) - m) | (F2H(d * (q >> 8) - m) << 16);
+#endif
+    }
+}
+#endif
 DEV void load_b(unit* rb, const u16* w, int stride, int n0, int outer, int k, int inner, int tid) {
     #pragma unroll
     for (int i = 0; i < B_PER; i++) {
@@ -100,7 +148,11 @@ DEV void load_b(unit* rb, const u16* w, int stride, int n0, int outer, int k, in
 #else
         const int row = k + id / NU, col = n0 + (id % NU) * 8, rows = inner, cols = outer;  // W[k, n]
 #endif
+#ifdef GGUF_BYTES
+        if (row < rows && col < cols) gguf_load(rb[i], w + (long long)row * stride, col); else zero(rb[i]);
+#else
         if (row < rows) load(rb[i], w + (long long)row * stride + col, cols - col); else zero(rb[i]);
+#endif
     }
 }
 DEV void put(unit* sa, unit* sb, const unit* ra, const unit* rb, int tid) {
@@ -440,6 +492,22 @@ def sm75_grouped_mm(inputs, weight, offsets, config = None):
         return None
     SM75_CALLS["gemm"] += 1
     return out
+
+
+def sm75_gguf_mm(inputs, packed, out, counts, trans_b, block_bytes):
+    """Like sm75_grouped_mm, with 256 values per K-quant block and no dense weight allocation."""
+    M, inner = inputs.shape
+    E, outer = counts.numel(), out.shape[1]
+    N, K = (outer, inner) if trans_b else (inner, outer)
+    stride = (K // 256) * (block_bytes // 2)
+    config = (64, 64, 32, 2, 2)
+    ends = counts.cumsum(0, dtype = torch.int32)
+    return _launch(
+        inputs.device.index, ("gguf", block_bytes, trans_b),
+        lambda: f"#define GGUF_BYTES {block_bytes}\n" + gemm_source(config, trans_b, True), "sm75_gemm",
+        (M // config[0] + E + 1) * -(-outer // config[1]), 32 * config[3] * config[4],
+        [inputs, packed, out, ends, M, E, inner, outer, inner, N * stride, stride, outer],
+    )
 
 
 def sm75_grouped_wgrad(inputs, grad, offsets, config = None):
