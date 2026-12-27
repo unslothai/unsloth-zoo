@@ -10240,7 +10240,6 @@ def _combine_routes_fused(combine, out, weights):
 
 
 def _inkling_route_call(native, base):
-    """Fuse routing and combination independently; unpatched calls run stock."""
     namespace = native.__globals__
     route = namespace.get("_route")
     codes = _moe_module_codes(native.__module__)
