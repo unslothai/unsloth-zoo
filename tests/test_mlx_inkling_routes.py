@@ -24,7 +24,7 @@ def fusion(monkeypatch):
     from mlx_simulation import mlx_is_simulated
 
     if mlx_is_simulated():
-        pytest.skip("Requires native MLX")
+        pytest.skip(reason = "Requires native MLX array and quantization operations")
     from unsloth_zoo.mlx import inference as fusion
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
     return fusion
@@ -94,6 +94,31 @@ def test_verify_run_layout(fusion, rows, k):
             expert, experts.index(expert), flat.count(expert)
         )
     assert not any(runs[len(unique):-1])
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_verify_rechecks_affine_dispatch(fusion, monkeypatch, packed):
+    switch = pytest.importorskip("mlx_vlm.models.switch_layers")
+    mlp = switch.SwitchGLU(64, 64, 4)
+    mlp.set_dtype(mx.bfloat16)
+    for name in ("up_proj", "gate_proj", "down_proj"):
+        setattr(mlp, name, getattr(mlp, name).to_quantized())
+    mlp.eval()
+    if packed:
+        spec = fusion._moe_switch_specs()[switch.SwitchGLU]
+        mlp.__class__ = fusion._fused_moe_gate_up_class(switch.SwitchGLU, *spec)
+    x, indices, grouping = fusion._verify_experts_probe_inputs(4, 4, 2, 64)
+    key = fusion._verify_experts_key(switch, mlp, 64, 64, 8, 4)
+    monkeypatch.setattr(fusion, "_VERIFY_EXPERTS_VERDICTS", {key: True})
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(fusion, "_verify_experts_kernels", lambda mode: object())
+    cached = mx.zeros((1, 4, 2, 64), mx.bfloat16)
+    monkeypatch.setattr(fusion, "_run_verify_experts", lambda *args: cached)
+    args = (switch, mlp, x, indices, grouping)
+    assert fusion._verify_experts_fused(*args) is cached
+    monkeypatch.setattr(type(mlp), "__call__", lambda self, x, indices: cached + 1)
+    assert fusion._verify_experts_fused(*args) is None
+    assert mx.all(mlp(x, indices) == 1).item()
 
 
 @pytest.mark.parametrize("mode,group", [("nvfp4", 16), ("affine", 64)])
