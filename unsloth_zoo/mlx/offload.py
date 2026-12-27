@@ -250,12 +250,11 @@ def _stop_row_reader(sock, process):
         process.wait()
 
 
-# A cold row costs its reader about 30 us of kernel time, which two processes overlap; a third gains nothing.
+# Two readers overlap ~30 us of kernel time per cold row; a third gains nothing.
 _ROW_READERS = 2
 
 
 class _RowReader:
-    """A single outstanding batch of mapped PLE rows, read in separate processes outside this one's GIL."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -287,7 +286,7 @@ class _RowReader:
         try:
             if not complete:
                 self.disabled = True
-                for sock in self.socks:   # every reader sees EOF before the first wait
+                for sock in self.socks:
                     sock.close()
                 for stop in self.stops:
                     stop()
