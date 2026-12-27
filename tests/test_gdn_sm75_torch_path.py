@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""sm75 (T4) gated delta: Triton >= 3.3 has no tensor-core dot on sm75, so fla's chunk_gated_delta_rule runs
-unsloth_zoo.gdn_torch_chunk there. CPU tests: the torch path against an fp64 token-by-token recurrence (forward,
-final state and every gradient), the scan op's autograd, its traceability, and which calls the routing takes."""
+"""sm75 has no tensor-core dot on Triton >= 3.3, so fla's chunk kernel runs gdn_torch_chunk there."""
 
 import os
 import sys
@@ -38,7 +23,7 @@ except ImportError as _e:
 
 
 def _recurrent_fp64(q, k, v, g, beta, scale, h0 = None):
-    """fla's gated delta rule token by token in float64 (fused_recurrent semantics, in-kernel l2norm)."""
+    """fla's fused_recurrent semantics with in-kernel l2norm, in float64."""
     q, k, v, g, beta = (x.double() for x in (q, k, v, g, beta))
     groups = v.shape[2] // q.shape[2]
     q, k = q.repeat_interleave(groups, 2), k.repeat_interleave(groups, 2)
@@ -68,7 +53,6 @@ def _inputs(B, T, H, HV, K, V, seed = 0, dtype = torch.float64):
 @pytest.mark.parametrize("T", [1, 63, 64, 130])
 @pytest.mark.parametrize("H,HV", [(2, 2), (2, 4)])
 def test_torch_chunk_matches_fp64_recurrence_forward_and_backward(T, H, HV):
-    """Forward, final state and grads match the fp64 token recurrence; covers padding and GVA."""
     ins = [x.requires_grad_() for x in _inputs(2, T, H, HV, 16, 8)]
     ref_ins = [x.detach().clone().requires_grad_() for x in ins]
     o, ht = G.torch_chunk_gated_delta_rule(*ins[:5], scale = 0.3, initial_state = ins[5], output_final_state = True,
@@ -86,7 +70,6 @@ def test_torch_chunk_matches_fp64_recurrence_forward_and_backward(T, H, HV):
 
 @pytest.mark.parametrize("lengths", [[70, 50], [1, 63, 64, 65, 1, 7], [128, 64], [200]])
 def test_torch_chunk_packed_documents_match_fp64_per_document(lengths):
-    """Each packed document matches its own zero-state recurrence, forward and grads (B=1)."""
     T = sum(lengths)
     ins = [x.requires_grad_() for x in _inputs(1, T, 2, 4, 16, 8, seed = len(lengths))[:5]]
     ref_ins = [x.detach().clone().requires_grad_() for x in ins]
@@ -106,7 +89,6 @@ def test_torch_chunk_packed_documents_match_fp64_per_document(lengths):
 
 
 def _half_inputs(*shape, seed = 0):
-    """float16 q / k / v / beta (what sm75 trains in), float32 g and state, like transformers' GatedDeltaNet."""
     q, k, v, g, beta, h0 = _inputs(*shape, seed = seed)
     return q.half(), k.half(), v.half(), g.float(), beta.half(), h0.float()
 
@@ -133,7 +115,6 @@ def test_scan_op_gradcheck_and_opcheck():
 
 
 def test_compiles_fullgraph_one_graph_for_every_length():
-    """The recurrence is opaque: no graph break, and dynamic lengths share one graph (no unrolled chunk loop)."""
     from torch._dynamo.utils import counters
     torch._dynamo.reset()
     counters.clear()
@@ -150,9 +131,7 @@ def test_compiles_fullgraph_one_graph_for_every_length():
 
 @pytest.mark.parametrize("compiled", [False, True])
 def test_padding_saves_no_padded_activation_for_backward(compiled):
-    """Neither pad to whole chunks (eager cat, compiled gather) leaves a flat [B, N * C, H, *] / [B, H, N * C, *]
-    float tensor for backward: compiled, the min-cut partitioner must save the caller's inputs and recompute the pad
-    (index_put / index_copy pads cannot be recomputed and saved four padded float32 activations per call)."""
+    """Backward must not save padded activations; index_put / index_copy pads cannot be recomputed."""
     torch._dynamo.reset()
     T, padded = 100, 128
     ins = [x.half().requires_grad_() for x in _inputs(1, T, 2, 2, 16, 8)[:5]]
@@ -173,7 +152,6 @@ def test_padding_saves_no_padded_activation_for_backward(compiled):
 
 
 def test_packed_rows_compile_fullgraph_across_document_counts():
-    """No host sync via bucketize, so no graph break; new lengths and counts reuse the graph."""
     from torch._dynamo.utils import counters
     torch._dynamo.reset()
     counters.clear()
@@ -192,8 +170,7 @@ def test_packed_rows_compile_fullgraph_across_document_counts():
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_inductor_backward_column_slices_across_lengths(packed):
-    """q / k / v as column slices of one fused activation: one dynamic Inductor graph serves every length, aligned to
-    the chunk or not (a recompile doubles the cold Inductor compile)."""
+    """A recompile doubles the cold Inductor compile, so one dynamic graph must serve every length."""
     from torch._dynamo.utils import counters
     torch._dynamo.reset()
     counters.clear()
@@ -250,7 +227,6 @@ def _fake_fla(monkeypatch):
 
 
 def _sm75_host(monkeypatch, caps = {0: (7, 5)}, triton_ok = True, budget = 1 << 62):
-    """Pretend the visible GPUs have ``caps``, and that CPU test tensors live on device 0 of them."""
     monkeypatch.setitem(fla_vendor._sm75_state, "capability", dict(caps))
     monkeypatch.setitem(fla_vendor._sm75_state, "calls", 0)
     monkeypatch.setitem(fla_vendor._sm75_state, "over_budget", 0)
@@ -264,7 +240,7 @@ def test_sm75_routes_every_export_and_matches_fp64(monkeypatch):
     _sm75_host(monkeypatch)
     monkeypatch.delenv("UNSLOTH_GDN_SM75_TORCH", raising = False)
     assert fla_vendor._install_sm75_torch_path()
-    assert fla_vendor._install_sm75_torch_path()  # idempotent
+    assert fla_vendor._install_sm75_torch_path()
     q, k, v, g, beta, h0 = _half_inputs(2, 70, 2, 4, 16, 8)
     o_ref, ht_ref = _recurrent_fp64(q, k, v, g, beta, 0.3, h0)
     for fn in (package.chunk_gated_delta_rule, chunk.chunk_gated_delta_rule, modeling.chunk_gated_delta_rule):
@@ -279,7 +255,6 @@ def test_sm75_routes_every_export_and_matches_fp64(monkeypatch):
                                              initial_state = h0.transpose(-1, -2).contiguous(), output_final_state = True,
                                              use_qk_l2norm_in_kernel = True, state_v_first = True)
     torch.testing.assert_close(ht2.transpose(-1, -2).double(), ht_ref, atol = 2e-3, rtol = 2e-3)
-    # beta from logits in kernel.
     o3, _ = package.chunk_gated_delta_rule(q, k, v, g = g, beta = torch.logit(beta.float()).half(), scale = 0.3, initial_state = h0,
                                            use_qk_l2norm_in_kernel = True, use_beta_sigmoid_in_kernel = True)
     torch.testing.assert_close(o3.double(), o_ref, atol = 2e-3, rtol = 2e-3)
@@ -299,7 +274,6 @@ def test_sm75_routes_packed_rows(monkeypatch):
 
 
 def test_repeated_patch_passes_wrap_once(monkeypatch):
-    """Repeated patch_vendor_fla wraps the kernel once: sm75 router over CPU wrapper over fla."""
     package, chunk, modeling, calls = _fake_fla(monkeypatch)
     _sm75_host(monkeypatch)
     kernel = package.chunk_gated_delta_rule
@@ -315,7 +289,6 @@ def test_repeated_patch_passes_wrap_once(monkeypatch):
 
 
 def test_sm75_calls_over_the_memory_budget_keep_fla(monkeypatch):
-    """Torch workspace (tokens x value heads x bytes) over budget keeps fla; the edge is exact."""
     package, _, _, calls = _fake_fla(monkeypatch)
     per = fla_vendor._SM75_BYTES_PER_TOKEN_HEAD["float16"]
     B, T, HV = 2, 70, 4
@@ -328,15 +301,14 @@ def test_sm75_calls_over_the_memory_budget_keep_fla(monkeypatch):
     o, _ = package.chunk_gated_delta_rule(q, k, v, g = g, beta = beta, use_qk_l2norm_in_kernel = True)
     assert o == "fla" and len(calls) == 1
     assert fla_vendor._sm75_state["calls"] == 1 and fla_vendor._sm75_state["over_budget"] == 1
-    # Non-float16 inputs (float32 / bfloat16 matmuls) count more bytes per token.
+    # Non-float16 inputs count more bytes per token.
     q, k, v, g, beta, _ = _half_inputs(B, T, 2, HV, 16, 8)
     o, _ = package.chunk_gated_delta_rule(q.float(), k.float(), v.float(), g = g, beta = beta.float(), use_qk_l2norm_in_kernel = True)
     assert o == "fla" and fla_vendor._sm75_state["over_budget"] == 2
 
 
 def test_sm75_budget_is_read_once_per_device(monkeypatch):
-    """A fraction of driver-free + allocator-unused memory at the first call, cached: a checkpoint recompute (less
-    free memory) decides like its forward. UNSLOTH_GDN_SM75_MEM_FRACTION overrides the fraction."""
+    """The budget is cached so a checkpoint recompute, with less free memory, decides like its forward."""
     reads = []
 
     def mem_get_info(index):
@@ -353,14 +325,12 @@ def test_sm75_budget_is_read_once_per_device(monkeypatch):
     assert fla_vendor._sm75_budget_impl(0) == first and reads == [0]
     fla_vendor._sm75_budget_impl(1)
     assert reads == [0, 1]
-    # No memory reading: no budget, fla.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda index: 1 / 0)
     assert fla_vendor._sm75_budget_impl(2) == 0
 
 
 def test_sm75_budget_compiles_without_graph_break(monkeypatch):
-    """Traced calls read the budget as a constant (no graph break); the shape check is a guard, so lengths under the
-    budget share the torch graph and a call over it compiles once more, to fla."""
+    """The shape check is a guard: a call over budget compiles once more, to fla."""
     from torch._dynamo.utils import counters
     package, _, _, calls = _fake_fla(monkeypatch)
     per = fla_vendor._SM75_BYTES_PER_TOKEN_HEAD["other"]
@@ -418,7 +388,7 @@ def test_not_installed_off_sm75_or_when_disabled(monkeypatch, case):
     ("NVIDIA GeForce GTX 1660 SUPER", False), ("Quadro T1000", False), ("NVIDIA T400", False),
 ])
 def test_sm75_needs_tensor_cores(monkeypatch, name, routed):
-    """sm75 parts without tensor cores (GTX 16xx, Quadro T-series) report sm75 too: they keep fla."""
+    """GTX 16xx and Quadro T-series report sm75 but have no tensor cores."""
     monkeypatch.setitem(fla_vendor._sm75_state, "capability", None)
     monkeypatch.setattr(torch.version, "hip", None, raising = False)
     monkeypatch.setattr(torch, "__version__", str(torch.__version__).split("+")[0] + ("+rocm7.13.0" if None else "+cu130"))
@@ -430,7 +400,7 @@ def test_sm75_needs_tensor_cores(monkeypatch, name, routed):
 
 
 def test_rocm_reports_no_sm75(monkeypatch):
-    """ROCm builds report CUDA-style capabilities; the probe returns none there, so the path never installs."""
+    """ROCm builds report CUDA-style capabilities."""
     monkeypatch.setitem(fla_vendor._sm75_state, "capability", None)
     monkeypatch.setattr(torch.version, "hip", "6.4.0", raising = False)
     monkeypatch.setattr(torch, "__version__", str(torch.__version__).split("+")[0] + ("+rocm7.13.0" if "6.4.0" else "+cu130"))

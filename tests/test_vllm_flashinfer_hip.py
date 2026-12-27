@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from unittest import mock
 
@@ -20,7 +7,6 @@ from unsloth_zoo import vllm_utils
 
 
 def test_hip_clears_forced_flashinfer_even_when_package_absent():
-    # On ROCm, forced FlashInfer env vars must be cleared even when the flashinfer package is absent, so vLLM does not try to use FlashInfer.
     env = {"VLLM_ATTENTION_BACKEND": "FLASHINFER", "VLLM_USE_FLASHINFER_SAMPLER": "1"}
     with mock.patch.object(vllm_utils, "is_hip", return_value=True), \
          mock.patch("importlib.util.find_spec", return_value=None), \

@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A changing GradScaler scale must not recompile the GRPO chunk loop (dynamo guarded the float)."""
+"""A changing GradScaler scale must not recompile the GRPO chunk loop."""
 
 import pytest
 import torch
@@ -74,7 +61,7 @@ def test_scale_changes_reuse_one_graph():
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 def test_scaled_gradient_is_unchanged(dtype):
-    # Power-of-two scales: grad is exactly scale * unscaled grad; loss stays unscaled float32.
+    # Power-of-two scales make the scaled grad exact.
     loss_1, grad_1 = _run(1.0, dtype, seed = 1)
     assert loss_1.dtype == torch.float32 and grad_1.dtype == dtype
     for scale in (1024.0, 0.5):

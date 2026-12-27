@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import pytest
 import torch
@@ -36,7 +23,7 @@ pytestmark = pytest.mark.skipif(not _native_cpu_grouped_mm_works(), reason = "to
 
 
 def _dynamo_resolves_the_real_grouped_mm():
-    """Dynamo reads torch._grouped_mm once per process at first trace; build it before any spy."""
+    """Dynamo reads torch._grouped_mm once per process, so build its map before any spy."""
     trace_rules = getattr(getattr(torch, "_dynamo", None), "trace_rules", None)
     get_rules = getattr(trace_rules, "get_torch_obj_rule_map", None)
     if get_rules is None:
@@ -48,7 +35,6 @@ def _dynamo_resolves_the_real_grouped_mm():
 
 @pytest.fixture
 def native(monkeypatch):
-    """Route to the real torch._grouped_mm on CPU (the probes say no on CPU) and count its calls."""
     _dynamo_resolves_the_real_grouped_mm()
     monkeypatch.setattr(M, "_grouped_mm_supported_on", lambda device: True)
     monkeypatch.setattr(M, "_transposed_view_safe_on", lambda device: True)
@@ -88,7 +74,7 @@ def _reference(inputs, leaf, offsets, grad):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("layout", ["hf_view", "contiguous", "view_unproven"])
 def test_trainable_stack_with_unaligned_rows_trains(native, monkeypatch, dtype, layout):
-    # 2 * I = 20 columns: 40 bytes per row in 16-bit, which torch._grouped_mm's own backward rejects unpadded.
+    # 20 16-bit columns are 40 bytes, which _grouped_mm's backward rejects unpadded.
     inputs, leaf, offsets = _case(dtype, N = 20)
     if layout == "view_unproven":
         monkeypatch.setattr(M, "_transposed_view_safe_on", lambda device: False)
@@ -108,12 +94,12 @@ def test_trainable_stack_with_unaligned_rows_trains(native, monkeypatch, dtype, 
     torch.testing.assert_close(inputs.grad.double(), ref_dx, **tol)
     torch.testing.assert_close(leaf.grad.double(), ref_dw, **tol)
     assert leaf.grad.shape == leaf.shape
-    assert leaf.grad.abs().amax(dim = (-2, -1))[1] == 0  # the empty expert
-    assert len(native) >= 1  # still the native kernel, on zero-padded columns
+    assert leaf.grad.abs().amax(dim = (-2, -1))[1] == 0
+    assert len(native) >= 1
 
 
 def test_unaligned_rows_and_inner_dim_fall_back_per_expert(native, monkeypatch):
-    # K = 10 as well (down_proj of a 10-wide expert): even the padded forward is rejected, so the per-expert loop runs.
+    # K = 10 makes even the padded forward fail, so the per-expert loop runs.
     manual, loops = M._manual_grouped_mm, []
     monkeypatch.setattr(M, "_manual_grouped_mm", lambda *a: loops.append(1) or manual(*a))
     inputs, leaf, offsets = _case(torch.float16, N = 20, K = 10)
@@ -129,7 +115,6 @@ def test_unaligned_rows_and_inner_dim_fall_back_per_expert(native, monkeypatch):
 
 
 def test_padding_is_exact(native):
-    # Padded columns are zeros and sliced off: the same values as running the op on the aligned stack's first N columns.
     inputs, leaf, offsets = _case(torch.bfloat16, N = 20)
     y = M._grouped_mm_with_backward_fix(inputs, leaf.transpose(-2, -1), offsets)
     wide = torch.cat([leaf.detach(), torch.randn(3, 4, 64, dtype = torch.bfloat16)], dim = 1)
@@ -140,7 +125,6 @@ def test_padding_is_exact(native):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_native_backward_really_rejects_unaligned_rows(dtype):
-    # Negative control: the raw op is what failed; without the guard this is the user's error.
     inputs, leaf, offsets = _case(dtype, N = 20)
     y = torch._grouped_mm(inputs, leaf.transpose(-2, -1), offs = offsets)
     with pytest.raises(RuntimeError, match = "strides should be multiple of 16 bytes"):
@@ -155,7 +139,6 @@ def test_aligned_rows_keep_the_native_kernel(native):
 
 
 def test_frozen_or_no_grad_unaligned_keeps_the_native_kernel(native):
-    # A frozen base (LoRA, recompute) never runs torch's backward, so the forward stays on the kernel.
     inputs, leaf, offsets = _case(torch.bfloat16, N = 20, requires_grad = False)
     M._grouped_mm_with_backward_fix(inputs, leaf.transpose(-2, -1), offsets)
     inputs, leaf, offsets = _case(torch.bfloat16, N = 20)
@@ -165,7 +148,6 @@ def test_frozen_or_no_grad_unaligned_keeps_the_native_kernel(native):
 
 
 def test_fp32_unaligned_keeps_the_native_kernel(native):
-    # 20 fp32 columns are 80 bytes: aligned, so nothing changes in fp32.
     inputs, leaf, offsets = _case(torch.float32, N = 20)
     y = M._grouped_mm_with_backward_fix(inputs, leaf.transpose(-2, -1), offsets)
     y.backward(torch.randn_like(y))
@@ -174,7 +156,6 @@ def test_fp32_unaligned_keeps_the_native_kernel(native):
 
 @pytest.mark.parametrize("layout", ["hf_view", "contiguous"])
 def test_compiled_unaligned_rows_train_without_graph_breaks(native, layout):
-    # Under torch.compile the eager try / except never sees the stride error: the fake kernel raised while tracing.
     from torch._dynamo.utils import counters
 
     inputs, leaf, offsets = _case(torch.bfloat16, N = 20)

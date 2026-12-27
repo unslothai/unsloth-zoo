@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""bf16 CPU training on Arm: attention calls whose query needs a gradient, and full-sequence no-grad calls (reference
-forwards), run through the fp32 SDPA kernel (exact upcast in, output rounded to bf16, gradients back in bf16),
-matching an fp32 SDPA on the same bf16 values; cached decode steps take it too on Linux aarch64 (not macOS, or with
-UNSLOTH_CPU_SDPA_FP32_DECODE=0)."""
 import importlib
 import os
 import platform
@@ -27,8 +10,7 @@ import torch
 
 
 def _keep_torch_on_the_real_cpu(monkeypatch):
-    """torch.compile reads platform.machine() too: faking "aarch64" on x86 gives NEON-width kernels that read out of
-    bounds."""
+    """torch.compile reads platform.machine(): faking aarch64 on x86 gives kernels that read out of bounds."""
     real = types.SimpleNamespace(**vars(platform))
     for name in ("cpu_vec_isa", "cpp_builder", "codecache"):
         try:
@@ -41,13 +23,11 @@ def _keep_torch_on_the_real_cpu(monkeypatch):
 
 @pytest.fixture
 def mapping(monkeypatch):
-    """The attention registry as models read it (ALL_ATTENTION_FUNCTIONS: its local entry, then the global one),
-    starting from transformers' own function and restored after each test; returns (registry, that function)."""
     from transformers.integrations import sdpa_attention
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
     from unsloth_zoo.cpu import ops
     original = AttentionInterface._global_mapping["sdpa"]
-    # Another patch (the bool causal mask fix) may own the local entry and the module attribute already.
+    # Another patch may already own the local entry and the module attribute.
     monkeypatch.setattr(ALL_ATTENTION_FUNCTIONS, "_local_mapping",
                         {k: v for k, v in ALL_ATTENTION_FUNCTIONS._local_mapping.items() if k != "sdpa"})
     monkeypatch.setitem(AttentionInterface._global_mapping, "sdpa", original)
@@ -87,7 +67,6 @@ def _cpu_autocast_on():
 
 
 def _reference(original, q, k, v, mask = None):
-    """transformers' own function in fp32 on the same bf16 values (same GQA route and kernel as the patched call)."""
     q32, k32, v32 = (t.detach().float().requires_grad_(True) for t in (q, k, v))
     out, _ = original(_Attn(), q32, k32, v32, None if mask is None else mask.float())
     return out, (q32, k32, v32)
@@ -134,8 +113,6 @@ def test_install_is_idempotent_and_registered(mapping):
 
 
 def test_chains_with_another_sdpa_patch_in_either_order(mapping, monkeypatch):
-    """A registry override written before this patch is wrapped by it; one written after (it wraps the module
-    attribute, as patch_sdpa_bool_causal_mask does) wraps this one. Either way both run."""
     from transformers.integrations import sdpa_attention
     from unsloth_zoo.cpu import ops
     table, original = mapping
@@ -183,7 +160,7 @@ def test_training_call_matches_fp32_sdpa(mapping, masked):
     ops.patch_cpu_bf16_sdpa_fp32()
     q, k, v = _qkv()
     mask = None
-    if masked:  # additive float mask in the model dtype, as transformers builds it for a bf16 model
+    if masked:  # Additive float mask in the model dtype, as transformers builds it for bf16.
         mask = torch.zeros(2, 1, 24, 24, dtype = torch.bfloat16)
         mask.masked_fill_(torch.ones(24, 24, dtype = torch.bool).triu(1), torch.finfo(torch.bfloat16).min)
     out, weights = table["sdpa"](_Attn(), q, k, v, mask)
@@ -221,8 +198,7 @@ def test_inner_call_sees_fp32_even_under_autocast(mapping, monkeypatch):
 
 
 def test_extra_bf16_tensors_are_upcast_and_a_paged_cache_keeps_the_stock_path(mapping, monkeypatch):
-    """T5-style position_bias (keyword or positional) joins the mask, so it reaches the fp32 kernel as fp32; a
-    paged cache argument (written with the keys / values) keeps the stock path."""
+    """A paged cache argument is written with the keys / values, so it keeps the stock path."""
     from transformers.integrations import sdpa_attention
     from unsloth_zoo.cpu import ops
     table, _ = mapping
@@ -264,7 +240,7 @@ def test_tiny_t5_position_bias_trains(mapping):
     assert torch.isfinite(loss)
     if ops.SDPA_FP32_ENGAGED[0] == 0:
         pytest.skip("this transformers version's T5 does not call the sdpa attention function")
-    # Source and target lengths differ: the no-grad reference forward's cross-attention takes the fp32 kernel too.
+    # Source and target lengths differ, so cross-attention is covered.
     target = ids[:, :7]
     policy = model(input_ids = ids, decoder_input_ids = target).logits
     with torch.no_grad():
@@ -293,12 +269,12 @@ def test_cached_decode_takes_fp32_unless_switched_off_fp32_calls_keep_the_stock_
 
     def decode_calls():
         with torch.no_grad():
-            table["sdpa"](_Attn(), q[:, :, -1:], k, v, None)    # one decoded token against a 24-token cache
-            table["sdpa"](_Attn(), q[:, :, -3:], k, v, None)    # a few tokens against the cache
+            table["sdpa"](_Attn(), q[:, :, -1:], k, v, None)
+            table["sdpa"](_Attn(), q[:, :, -3:], k, v, None)
             table["sdpa"](_Cross(), q[:, :, -3:], k, v, None, is_causal = True)  # the call's own flag wins
 
     decode_calls()
-    table["sdpa"](_Attn(), *_qkv(torch.float32), None)      # fp32 training
+    table["sdpa"](_Attn(), *_qkv(torch.float32), None)
     assert seen == [torch.float32] * 4 and ops.SDPA_FP32_ENGAGED[0] == 3
     seen.clear()
     monkeypatch.setenv("UNSLOTH_CPU_SDPA_FP32_DECODE", "0")
@@ -309,7 +285,7 @@ def test_cached_decode_takes_fp32_unless_switched_off_fp32_calls_keep_the_stock_
     decode_calls()
     assert seen == [torch.bfloat16] * 6 and ops.SDPA_FP32_ENGAGED[0] == 3
     seen[:] = seen[:3]
-    with torch.no_grad():  # cross-attention (non-causal), target shorter than source: a reference forward's call
+    with torch.no_grad():  # Non-causal, target shorter than source: a reference forward's call.
         table["sdpa"](_Cross(), q[:, :, -7:], k, v, None)
         table["sdpa"](_Attn(), q[:, :, -7:], k, v, None, is_causal = False)
     assert seen[3:] == [torch.float32, torch.float32] and ops.SDPA_FP32_ENGAGED[0] == 5
@@ -317,8 +293,7 @@ def test_cached_decode_takes_fp32_unless_switched_off_fp32_calls_keep_the_stock_
 
 @pytest.mark.parametrize("strided_cache", [False, True])
 def test_cached_decode_matches_fp32_sdpa(mapping, strided_cache):
-    """A decode call equals transformers' own function in fp32 on the same bf16 values, also for a cache handed in
-    as a [:, :, :n] view of a larger buffer (zoo's growable KV cache)."""
+    """The strided case mimics zoo's growable KV cache: a [:, :, :n] view of a larger buffer."""
     from unsloth_zoo.cpu import ops
     table, original = mapping
     ops.patch_cpu_bf16_sdpa_fp32()
@@ -335,8 +310,6 @@ def test_cached_decode_matches_fp32_sdpa(mapping, strided_cache):
 
 
 def test_no_grad_full_sequence_matches_the_training_call(mapping):
-    """DPO reference / GRPO old-policy forwards run without grad: they take the same fp32 kernel, so with equal
-    weights the policy and reference attention outputs are bitwise equal (DPO's first loss stays log 2)."""
     from unsloth_zoo.cpu import ops
     table, _ = mapping
     ops.patch_cpu_bf16_sdpa_fp32()
@@ -365,11 +338,11 @@ def test_tiny_model_training_step_engages(mapping):
     assert torch.isfinite(out.loss) and all(p.grad is not None and torch.isfinite(p.grad).all()
                                             for p in model.parameters() if p.requires_grad)
     policy = model(input_ids = ids).logits
-    with torch.no_grad():  # a reference forward: same attention, same logits
+    with torch.no_grad():
         assert torch.equal(model(input_ids = ids).logits, policy.detach())
     assert ops.SDPA_FP32_ENGAGED[0] == 6
     model.generate(input_ids = ids[:, :8], max_new_tokens = 4, do_sample = False, pad_token_id = 0)
-    assert ops.SDPA_FP32_ENGAGED[0] == 14  # the prefill and the 3 cached decode steps, one call per layer each
+    assert ops.SDPA_FP32_ENGAGED[0] == 14  # Prefill and 3 cached decode steps, one call per layer each.
     os.environ["UNSLOTH_CPU_SDPA_FP32_DECODE"] = "0"
     try:
         model.generate(input_ids = ids[:, :8], max_new_tokens = 4, do_sample = False, pad_token_id = 0)

@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""weighted_unpermute must be bit-identical to the eager combine, or decline (None)."""
+"""Must be bit-identical to the eager combine, or return None."""
 import pytest
 import torch
 
@@ -32,7 +19,6 @@ def _eager(y, s, w, T, k):
 
 
 def test_hidden_one_report_case():
-    # External report: fused 0.125 vs eager 0.25 at T=1, top_k=8, H=1.
     y = torch.tensor([1e8, 1, -1e8, 1, 0, 0, 0, 0], dtype = torch.bfloat16, device = "cuda").view(8, 1)
     w = torch.full((8,), 1 / 8, dtype = torch.bfloat16, device = "cuda")
     s = torch.arange(8, device = "cuda")

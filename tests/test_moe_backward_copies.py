@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""MoE backward avoids full-size copies, checked against an fp32 per-expert reference: transposed frozen stack passed as
-a view, fp32 bias-grad sums, dW in its own layout."""
 
 import contextlib
 
@@ -40,9 +24,9 @@ ALPHA, LIMIT = 1.702, 7.0
 
 @contextlib.contextmanager
 def _no_blas_workspace():
-    """torch 2.15 binds a fresh cuBLAS workspace per GEMM (no warm-up avoids it); size 0 keeps it out of the peak."""
+    """torch 2.15 binds a fresh cuBLAS workspace per GEMM; size 0 keeps it out of the peak."""
     b = torch.backends.cuda
-    if not hasattr(b, "cublaslt_workspace_size"):  # older torch: cached per handle, the warm-up already paid for it
+    if not hasattr(b, "cublaslt_workspace_size"):
         yield
         return
     old = b.cublas_workspace_size(), b.cublaslt_workspace_size()
@@ -74,7 +58,7 @@ def _triton(monkeypatch, on):
 
 
 def _backward_copies(fn, shape):
-    """aten::copy_ calls of a full `shape` tensor during fn(): AccumulateGrad's layout copy, eager or compiled."""
+    """A full-shape aten::copy_ is AccumulateGrad's layout copy."""
     from torch.profiler import profile, ProfilerActivity
     with profile(activities = [ProfilerActivity.CPU], record_shapes = True) as prof:
         fn()
@@ -116,7 +100,6 @@ class Qwen3Experts(nn.Module):
 
 
 def _reference(gptoss, num_experts, p, x, topi, w, lo):
-    """fp32 per-expert loop (HF eager semantics) on float32 leaves."""
     out = torch.zeros(x.shape, dtype = torch.float32, device = x.device)
     xf = x.float()
     for e in range(num_experts):
@@ -170,7 +153,6 @@ def _lora(m, rank = 8, seed = 1):
 
 
 def _run(m, x, topi, w, dy, mode, lora, monkeypatch, forward = None):
-    """mode: frozen (dX only) / full (dX + every parameter). Returns out, dX, {name: grad}, {name: incoming grad layout}."""
     for prm in m.parameters():
         prm.requires_grad_(mode == "full")
         prm.grad = None
@@ -209,7 +191,7 @@ def _check_parity(m, x, topi, w, dy, out, dx, grads, lora, tol):
 
 
 _SHAPES = {"gptoss": dict(T = 1024, E = 4, H = 256, I = 256, k = 2), "qwen3": dict(T = 512, E = 16, H = 256, I = 128, k = 4)}
-# bf16 everywhere; bias grads are a sum over ~512 rows per expert, which the old 16-bit index_add_ rounded per add.
+# Bias grads sum ~512 rows per expert, where a 16-bit index_add_ rounds on each add.
 _TOL = {"default": 1.2e-2, "gate_up_proj_bias": 6e-3, "down_proj_bias": 6e-3}
 
 
@@ -240,7 +222,6 @@ def test_grads_match_fp32_reference(kind, mode, triton, lora, monkeypatch):
 @needs_cuda
 @pytest.mark.parametrize("kind", ["gptoss", "qwen3"])
 def test_recompute_backward_passes_the_frozen_stack_as_a_view(kind, monkeypatch):
-    """P1: no fresh [E, N, K] copy of the frozen stack is handed to the backward grouped GEMM."""
     monkeypatch.setenv("UNSLOTH_MOE_RECOMPUTE", "1")
     _triton(monkeypatch, False)
     m, x, topi, w, dy = _case(kind, **_SHAPES[kind])
@@ -262,7 +243,6 @@ def test_recompute_backward_passes_the_frozen_stack_as_a_view(kind, monkeypatch)
 
 @needs_cuda
 def test_recompute_backward_view_matches_contiguous_bitwise():
-    """The view goes through the same probe-gated grouped GEMM: same dX as the old contiguous copy."""
     gen = torch.Generator().manual_seed(0)
     E, K, N = 4, 128, 192
     counts = torch.tensor([100, 0, 37, 91])
@@ -280,7 +260,6 @@ def test_recompute_backward_view_matches_contiguous_bitwise():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("compiled", [False, True])
 def test_triton_wgrad_in_parameter_layout(dtype, compiled, monkeypatch):
-    """P3 at the op level: eager autograd.Function and the custom op under torch.compile(fullgraph = True)."""
     _triton(monkeypatch, True)
     torch._dynamo.reset()
     gen = torch.Generator().manual_seed(0)
@@ -317,7 +296,6 @@ def test_triton_wgrad_in_parameter_layout(dtype, compiled, monkeypatch):
 
 @needs_cuda
 def test_fp16_compiled_op_wgrad_in_parameter_layout(monkeypatch):
-    """The float16 compiled op (no Triton) returns dW in the parameter's layout too."""
     if mu._GROUPED_MM_FP16_OP is None:
         pytest.skip("no fp16 custom op")
     _triton(monkeypatch, False)
@@ -349,7 +327,6 @@ def test_fp16_compiled_op_wgrad_in_parameter_layout(monkeypatch):
 
 @needs_cuda
 def test_expert_bias_gather_grad_and_compile():
-    """P2: forward identical to index_select, bias grad = fp32 per-expert row sum, no graph break."""
     gen = torch.Generator().manual_seed(0)
     E, D, M = 8, 384, 8192
     ids = torch.randint(0, E, (M,), generator = gen).sort().values.cuda()
@@ -360,7 +337,7 @@ def test_expert_bias_gather_grad_and_compile():
     out.backward(g)
     want = torch.zeros(E, D, dtype = torch.float64, device = "cuda").index_add_(0, ids, g.double())
     assert bias.grad.dtype == DT and bias.grad.is_contiguous()
-    # bf16 output rounding only (~2e-3); the 16-bit index_add_ lands near 1.5e-2 here
+    # This bound allows bf16 output rounding but fails a 16-bit index_add_.
     assert _rel(bias.grad, want) < 4e-3, _rel(bias.grad, want)
     with torch.no_grad():
         assert torch.equal(mu._gather_expert_bias(bias, ids), out)
@@ -380,14 +357,13 @@ def test_expert_bias_gather_grad_and_compile():
 
 @needs_cuda
 def test_expert_bias_gather_chunks_bound_one_hot(monkeypatch):
-    """Long contexts: the one-hot stays at most _EXPERT_BIAS_ONE_HOT_ELEMENTS, ragged last chunk included."""
     gen = torch.Generator().manual_seed(0)
     E, D, M = 128, 64, 65536 + 300
     monkeypatch.setattr(mu, "_EXPERT_BIAS_ONE_HOT_ELEMENTS", 1 << 20)
     ids = torch.randint(0, E, (M,), generator = gen).sort().values.cuda()
     bias = (torch.randn(E, D, generator = gen) * 0.02).to("cuda", DT).requires_grad_(True)
     g = torch.randn(M, D, generator = gen).to("cuda", DT)
-    mu._gather_expert_bias(bias, ids).backward(g)  # cuBLAS workspace (torch < 2.15 caches it per handle)
+    mu._gather_expert_bias(bias, ids).backward(g)  # Warm up the cuBLAS workspace.
     bias.grad = None
     out = mu._gather_expert_bias(bias, ids)
     torch.cuda.synchronize()
@@ -406,7 +382,7 @@ def test_expert_bias_gather_chunks_bound_one_hot(monkeypatch):
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks = pytest.mark.skipif(not CUDA, reason = "needs CUDA"))])
 def test_expert_bias_gather_grad_stays_fp32_under_fp16_autocast(device):
-    """fp32 biases under fp16 autocast: the per-expert sum (131072 here) must not round to fp16 and overflow."""
+    """The fp32 per-expert sum (131072 here) must not round to fp16 and overflow."""
     E, D, M = 4, 8, 128
     ids = torch.zeros(M, dtype = torch.long, device = device)
     bias = torch.zeros(E, D, device = device, requires_grad = True)
@@ -437,7 +413,7 @@ _BIAS_DEVICES = ["cpu"] + (["cuda"] if CUDA else [])
 @pytest.mark.parametrize("fp32_out", [True, False], ids = ["mm_out_dtype", "upcast"])
 @pytest.mark.parametrize("device", _BIAS_DEVICES)
 def test_expert_bias_gather_chunks_sum_in_fp32_before_rounding(device, fp32_out, monkeypatch):
-    """fp16, two chunks whose 16-bit sums overflow (+131072, -131072) but whose total is 0: no inf - inf = NaN."""
+    """Each chunk's 16-bit sum overflows but the total is 0: no inf - inf = NaN."""
     if not fp32_out:
         monkeypatch.setattr(mu, "_MM_OUT_DTYPE", False, raising = False)
     E, D = 128, 2
@@ -458,7 +434,6 @@ def test_expert_bias_gather_chunks_sum_in_fp32_before_rounding(device, fp32_out,
 @pytest.mark.parametrize("device", _BIAS_DEVICES)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_expert_bias_gather_chunked_matches_fp64(device, dtype, fp32_out, monkeypatch):
-    """Ragged chunks, random data: fp32 sums, one output rounding off the fp64 per-expert sum."""
     if not fp32_out:
         monkeypatch.setattr(mu, "_MM_OUT_DTYPE", False, raising = False)
     gen = torch.Generator().manual_seed(0)
@@ -474,7 +449,6 @@ def test_expert_bias_gather_chunked_matches_fp64(device, dtype, fp32_out, monkey
 
 
 def test_expert_bias_gather_compiles_with_a_dynamic_row_count(monkeypatch):
-    """mark_dynamic on the routed rows: the chunked backward must not specialize them (fullgraph, dynamic)."""
     E, D = 8, 4
     monkeypatch.setattr(mu, "_EXPERT_BIAS_ONE_HOT_ELEMENTS", 1 << 10)
     chunk = (1 << 10) // E
@@ -501,7 +475,6 @@ def test_expert_bias_gather_compiles_with_a_dynamic_row_count(monkeypatch):
 @pytest.mark.parametrize("path", ["eager", "eager_upcast", "compiled"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_expert_bias_gather_long_backward_is_reproducible(path, dtype, monkeypatch):
-    """Rows past one chunk, 10 backwards: bitwise-identical bias grads (GEMMs only, no index_add_ atomics)."""
     gen = torch.Generator().manual_seed(0)
     E, D, M = 16, 96, 3 * 1024 + 77
     monkeypatch.setattr(mu, "_EXPERT_BIAS_ONE_HOT_ELEMENTS", E * 1024)
@@ -533,8 +506,6 @@ def test_expert_bias_gather_long_backward_is_reproducible(path, dtype, monkeypat
 @pytest.mark.parametrize("dynamic", [False, True], ids = ["static", "dynamic"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_expert_bias_gather_compiled_upcast_caps_the_fp32_copy(dtype, dynamic, monkeypatch):
-    """Compiled upcast fallback (CPU, ROCm, XPU, CUDA torch < 2.9) caps each fp32 grad copy to one chunk, not rows x
-    width; bias grad is bitwise the eager chunked one."""
     if not hasattr(torch.library, "custom_op"):
         pytest.skip("torch.library.custom_op unavailable")
     skip_without_cpu_inductor()  # CPU tensors compile through C++ Inductor
@@ -546,7 +517,7 @@ def test_expert_bias_gather_compiled_upcast_caps_the_fp32_copy(dtype, dynamic, m
     real_one_hot_mm = mu._one_hot_mm_fp32
 
     def recording_one_hot_mm(one_hot, grad):
-        # Only real (eager) upcasts count: an in-graph upcast is the uncapped rows x width copy.
+        # Count only eager upcasts: an in-graph upcast is the uncapped rows x width copy.
         if grad.dtype != torch.float32 and not torch.compiler.is_compiling():
             upcast_rows.append(grad.shape[0])
         return real_one_hot_mm(one_hot, grad)
