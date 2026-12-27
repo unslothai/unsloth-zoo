@@ -65,6 +65,7 @@ def spare_rows(x):
 
 
 def token_parts(a, b):
+    """Pairs whose products sum to a @ b: one, or on ROCm gfx12 the full 64s of tokens and a zero-padded rest."""
     # Device first: elsewhere a traced backward must not guard (recompile) on the token count.
     if not ktail_pad(a):
         return ((a, b),)
