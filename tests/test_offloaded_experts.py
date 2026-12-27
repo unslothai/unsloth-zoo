@@ -364,6 +364,15 @@ def test_a_compiled_grouped_forward_starts_to_ask_for_experts():
     assert filled == [[1.0, 1.0]]
 
 
+class _IndexWithoutCuda(torch.overrides.TorchFunctionMode):
+    """rows[ids] of a fake CUDA tensor asks for the CUDA runtime, which a CPU build of torch lacks; index_select does not."""
+
+    def __torch_function__(self, func, types, args = (), kwargs = None):
+        if func is torch.Tensor.__getitem__ and isinstance(args[1], torch.Tensor):
+            return args[0].index_select(0, args[1])
+        return func(*args, **(kwargs or {}))
+
+
 @pytest.mark.parametrize("offloaded", [False, True])
 def test_grouped_forward_keeps_no_stack_of_offloaded_experts(monkeypatch, offloaded):
     """UNSLOTH_MOE_GROUPED_CACHE=1 keeps the dense stacks of the first forward."""
@@ -390,7 +399,7 @@ def test_grouped_forward_keeps_no_stack_of_offloaded_experts(monkeypatch, offloa
     monkeypatch.setattr(grouped, "_block_projs", lambda *a: None)
     monkeypatch.setattr(grouped, "_grouped_mm_fix", product)
     monkeypatch.setattr(grouped, "_grouped_expert_gemm", lambda x, offs, build, recompute: product(x, build(), offs))
-    with FakeTensorMode(), torch.no_grad():
+    with FakeTensorMode(), _IndexWithoutCuda(), torch.no_grad():
         block.gate = lambda x: torch.empty(len(x), 4, dtype = x.dtype, device = x.device)
         for _ in range(2):
             grouped.grouped_moe_forward(block, torch.empty(1, 3, 8, dtype = torch.bfloat16, device = "cuda:0"))

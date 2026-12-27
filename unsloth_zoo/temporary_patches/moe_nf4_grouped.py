@@ -41,7 +41,7 @@ _OP_NS = "unsloth_zoo"
 
 # Rows per expert up to which an unset UNSLOTH_MOE_NF4_FUSED means "auto"; unlisted devices stay off.
 DEFAULT_AUTO_MAX_ROWS_BY_MAJOR = {12: 64}
-DEFAULT_AUTO_MAX_ROWS_BY_CAPABILITY = {(8, 9): 64}
+DEFAULT_AUTO_MAX_ROWS_BY_CAPABILITY = {(8, 6): 32, (8, 9): 64}
 
 
 _DEFAULT_AUTO_ROWS = {}
