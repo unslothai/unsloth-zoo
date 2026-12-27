@@ -59,16 +59,19 @@ def tokens_mm(a, b, alpha = 1.0):
 
 def spare_rows(x):
     """x with 64 zero rows behind it in memory: x.T @ g then reads them, not what follows. Only widths off 64 fault."""
-    if x.shape[-1] % _KTAIL == 0 or not ktail_pad(x):
+    if not ktail_pad(x) or x.shape[-1] % _KTAIL == 0:
         return x
     return torch.cat((x, x.new_zeros((_KTAIL, x.shape[-1]))))[: x.shape[0]]
 
 
 def token_parts(a, b):
     """((a, b),), or on ROCm gfx12 the tokens up to a multiple of 64 and a padded rest: the sum of a @ b stays the same."""
+    # Device first: elsewhere a traced backward must not guard (recompile) on the token count.
+    if not ktail_pad(a):
+        return ((a, b),)
     K = a.shape[1]
     rest = K % _KTAIL
-    if not rest or not (a.shape[0] % _KTAIL or b.shape[1] % _KTAIL) or not ktail_pad(a):
+    if not rest or not (a.shape[0] % _KTAIL or b.shape[1] % _KTAIL):
         return ((a, b),)
     tail_a, tail_b = a.new_zeros((a.shape[0], _KTAIL)), b.new_zeros((_KTAIL, b.shape[1]))
     tail_a[:, :rest], tail_b[:rest] = a[:, K - rest:], b[K - rest:]

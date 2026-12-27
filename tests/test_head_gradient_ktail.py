@@ -39,7 +39,8 @@ def padded(request, monkeypatch):
 
 
 @pytest.mark.parametrize("a_wide, b_wide, tokens, parts", [
-    (20, 128, 100, [64, 64]), (128, 20, 100, [64, 64]), (20, 128, 30, [64]), (20, 128, 128, [128]), (128, 64, 100, [100]),
+    (20, 128, 100, [64, 64]), (128, 20, 100, [64, 64]), (20, 128, 30, [64]), (20, 128, 64, [64]), (20, 128, 128, [128]), (20, 128, 0, [0]),
+    (128, 64, 100, [100]),
 ])
 def test_token_parts(padded, a_wide, b_wide, tokens, parts):
     g = torch.Generator().manual_seed(0)
@@ -49,6 +50,22 @@ def test_token_parts(padded, a_wide, b_wide, tokens, parts):
     if not padded:
         assert got[0][0] is a and got[0][1] is b
     torch.testing.assert_close(sum(x @ y for x, y in got), a @ b)
+
+
+@pytest.mark.parametrize("product, shapes", [
+    (lambda a, b: sum(x @ y for x, y in kt.token_parts(a, b)), [((20, k), (k, 24)) for k in (100, 128, 150, 192)]),
+    (lambda a, b: kt.spare_rows(a).t() @ kt.spare_rows(b), [((50, w), (50, w + 1)) for w in (24, 64, 63, 128)]),
+], ids = ["token_parts", "spare_rows"])
+def test_no_recompile_without_gfx12(monkeypatch, product, shapes):
+    monkeypatch.setattr(kt, "KTAIL_FORCE", False)
+    monkeypatch.setattr(kt, "KTAIL_DEVICES", frozenset())
+    graphs = []
+    torch._dynamo.reset()
+    compiled = torch.compile(product, dynamic = True, backend = lambda gm, _: graphs.append(gm) or gm.forward)
+    for a, b in shapes:
+        a, b = torch.ones(a), torch.ones(b)
+        torch.testing.assert_close(compiled(a, b), product(a, b))
+    assert len(graphs) == 1
 
 
 def _logprobs(hidden, head, index):
