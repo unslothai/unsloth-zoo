@@ -214,6 +214,10 @@ def test_the_kernels_read_the_stored_factors(monkeypatch, device, rank_major, re
     want = base.double().cpu() + 0.5 * torch.einsum("mi,mir,mrn->mn", x.double().cpu(), first.double()[e.cpu()], second.double()[e.cpu()])
     assert out.dtype == dtype and (out.double().cpu() - want).norm() <= {torch.float32: 1e-5, torch.float16: 1e-3}.get(dtype, 5e-3) * want.norm()
     assert RL.ROUTED_LORA_STATS["kernel" if device == "cuda" else "fallback"] == before["kernel" if device == "cuda" else "fallback"] + 1
+    with torch.no_grad():
+        alone = RL.routed_lora_add(None, *args[1:])
+    want -= base.double().cpu()
+    assert alone.dtype == dtype and (alone.double().cpu() - want).norm() <= {torch.float32: 1e-5, torch.float16: 1e-3}.get(dtype, 5e-3) * want.norm()
     assert RL.routed_lora_add(*args) is None        # gradients recorded: not here
 
 
@@ -347,3 +351,8 @@ def test_a_small_lora_on_gguf_experts_is_added_before_the_product_is_rounded(nam
         want = torch.einsum("mk,mnk->mn", inputs.float(), delta[ids])
     assert seen[-1 if name == "gate_up_proj" else -2][2] is None
     assert (addend.float() - want).norm() < 0.02 * want.norm()
+    seen.clear()
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")
+    with torch.no_grad():
+        wrapper(x, index, weights)
+    assert seen and all(call[2] is None for call in seen)
