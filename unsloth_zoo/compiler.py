@@ -4879,9 +4879,9 @@ def lora_plain_module(module):
 def lora_first_decode(x, base):
     # One token of generation, on the terms of Core's own decode (UNSLOTH_DECODE_LORA_FIRST).
     utils = sys.modules.get("unsloth.kernels.utils")
+    packed = getattr(type(base), "_unsloth_gguf_packed_linear", False)
     if (
-        type(base) is torch_nn_Linear
-        and not hasattr(base, "_unsloth_lora_add")
+        (packed or (type(base) is torch_nn_Linear and not hasattr(base, "_unsloth_lora_add")))
         and not torch.is_grad_enabled()
         and getattr(utils, "_DECODE_LORA_FIRST", False)
         and hasattr(utils, "_add_product")
@@ -4952,7 +4952,7 @@ def lora_first_forward(self, x, args, kwargs):
     if lora_B.bias is not None:
         lora_bias = scaling * lora_B.bias.to(dtype)
         bias = lora_bias if bias is None else bias.to(dtype) + lora_bias
-    if decode is not None and bias is None and not compiling:
+    if decode is not None and add is None and bias is None and not compiling:
         # The scale goes into the last product, as in Core's decode: the LoRA needs no buffer filled with zeros.
         delta = xA @ Bt
         if x2.shape[0] < 8:
