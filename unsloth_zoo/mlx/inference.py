@@ -1143,10 +1143,15 @@ def _strided_switch_gate_up(upstream, build, bindings):
     return exact_affine_switch_gate_up, _affine_switch_gate_up_kernel
 
 
+def _verified_switch_class(cls, switch_cls):
+    return cls is switch_cls or (
+        _switch_base(cls, {switch_cls: None}) is switch_cls and _moe_generated_bindings(cls) is not None
+    )
+
+
 def _is_nvfp4_switch(mlp, switch_cls):
-    return (type(mlp) is not switch_cls
-            and _switch_base(type(mlp), {switch_cls: None}) is switch_cls
-            and isinstance(_moe_gate_up_pack(mlp), _NVFP4GateUp))
+    return (type(mlp) is not switch_cls and isinstance(_moe_gate_up_pack(mlp), _NVFP4GateUp)
+            and _verified_switch_class(type(mlp), switch_cls))
 
 
 _NVFP4_GROUPED_WRAPPERS = {}
@@ -1267,7 +1272,7 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
             {"__call__": fused_call, "sorted_experts": sorted_experts},
         )
         _MOE_GENERATED_CALLS[_MOE_GATE_UP_CLASSES[key]] = (fused_call, _MOE_GATE_UP_CLASSES[key].__mro__)
-        _MOE_GENERATED_BINDINGS[_MOE_GATE_UP_CLASSES[key]] = tuple(bindings)
+        _MOE_GENERATED_BINDINGS[_MOE_GATE_UP_CLASSES[key]] = (*bindings, *(scaled_bindings or ()))
     fused = _MOE_GATE_UP_CLASSES[key]
     return fused if _moe_generated_bindings(fused) is not None else None
 
@@ -11419,7 +11424,7 @@ def _verify_experts_accepts(module, mlp, x, top_k):
             or not mx.metal.is_available() or mx.default_device() != mx.gpu
             or type(x) is not mx.array or x.dtype != mx.bfloat16 or x.ndim != 3 or x.shape[0] != 1
             or not _VERIFY_EXPERTS_MIN_ROWS <= x.shape[1] <= 8 or not 1 <= top_k < 64 or x.shape[1] * top_k > 64 or mlp.training
-            or _switch_base(type(mlp), {module.SwitchGLU: None}) is not module.SwitchGLU
+            or not _verified_switch_class(type(mlp), module.SwitchGLU)
             or not _verify_experts_activation_ok(mlp.activation)):
         return False
     hidden, intermediate = x.shape[-1], getattr(mlp.up_proj, "output_dims", None)
@@ -11436,8 +11441,7 @@ def _verify_experts_accepts(module, mlp, x, top_k):
               and _verify_experts_nvfp4_proj(module, down, num_experts, intermediate, hidden))
     elif mode == "affine":
         bindings = _verify_affine_bindings(module.SwitchGLU)
-        if (not bindings or not _bindings_intact(bindings)
-                or (type(mlp) is not module.SwitchGLU and _moe_generated_bindings(type(mlp)) is None)):
+        if not bindings or not _bindings_intact(bindings):
             return False
         ok = (getattr(up, "bits", None) == getattr(gate, "bits", None)
               and _verify_experts_affine_proj(module, up, num_experts, hidden, intermediate)

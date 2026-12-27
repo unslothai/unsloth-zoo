@@ -121,6 +121,21 @@ def test_verify_rechecks_affine_dispatch(fusion, monkeypatch, packed):
     assert mx.all(mlp(x, indices) == 1).item()
 
 
+def test_nvfp4_marker_requires_original_dispatch(fusion, monkeypatch):
+    switch = pytest.importorskip("mlx_vlm.models.switch_layers")
+    base = switch.SwitchGLU
+    mlp = base(64, 64, 4)
+    pack = fusion._NVFP4GateUp(mlp, switch.QuantizedSwitchLinear)
+    pack.active_scopes = 1
+    monkeypatch.setitem(fusion._MOE_GATE_UP_PACKS, id(mlp), pack)
+    mlp.__class__ = fusion._fused_moe_gate_up_class(
+        base, *fusion._moe_switch_specs()[base], scaled_bindings = ()
+    )
+    assert fusion._is_grouped_switch(switch, mlp)
+    monkeypatch.setattr(type(mlp), "__call__", lambda self, x, indices: x)
+    assert not fusion._is_grouped_switch(switch, mlp)
+
+
 @pytest.mark.parametrize("mode,group", [("nvfp4", 16), ("affine", 64)])
 def test_packed_gate_up_reuses_token_indices(fusion, monkeypatch, mode, group):
     from unittest.mock import Mock
