@@ -197,6 +197,7 @@ _BLOCK_SPECS = {
 }
 
 
+FILL_EXPERTS = "_unsloth_fill_experts"
 _NF4_STACK_CALLS = {"stacked": 0, "fallback": 0}
 
 
@@ -888,6 +889,9 @@ def grouped_moe_forward(self, hidden_states: torch.Tensor):
 
     router_logits = self.gate(hidden_states)
     rw, sel = spec[3](self, router_logits, top_k)
+    fill = getattr(self, FILL_EXPERTS, None)   # Dynamo guards this read, not `in self.__dict__`
+    if fill is not None:
+        fill(sel)
     rw = rw.to(dtype)
 
     flat_w = rw.reshape(-1)
@@ -898,7 +902,8 @@ def grouped_moe_forward(self, hidden_states: torch.Tensor):
     permuted = hidden_states[sorted_tok]
 
     recompute = getattr(self, "_moe_recompute", False)
-    cache = getattr(self, "_moe_cache", False)
+    # A stack kept from offloaded experts would hold stale ones for the experts this forward did not route to.
+    cache = getattr(self, "_moe_cache", False) and fill is None
     act = getattr(experts[0], "act_fn", None) or F.silu
     # Traced code reads the experts live (Dynamo guards on them); eager reuses the cached lists.
     projs = _expert_projs(experts, spec) if torch.compiler.is_compiling() else _block_projs(self, experts, spec)

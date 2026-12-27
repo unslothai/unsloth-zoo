@@ -3855,11 +3855,11 @@ def patch_GptOssModel():
         ) or _gpt_oss_layers_span_devices(self.layers, hidden_states.device)
         # The in-place decode fast path has no backward, so grad-bearing embeddings skip it.
         _needs_grad = torch.is_grad_enabled() and hidden_states.requires_grad
-        # This loop runs the experts past their module, whose hook brings the routed experts of offloaded layers.
+        # Offloaded experts are copied in by a hook of their module, so the loop below calls the block as a whole.
         _routed_offload = getattr(block_swap, "_experts", None) is not None
         if (
             not self.training and qlen == 1 and isinstance(attention_mask, dict)
-            and not _cross_card and not _needs_grad and not _routed_offload
+            and not _cross_card and not _needs_grad
         ):
             # Residuals seem to need cloning outside the torch.compile region; marking a new step frees past residuals.
             if not torch.compiler.is_compiling():
@@ -3874,7 +3874,7 @@ def patch_GptOssModel():
             # This loop calls the layer's parts directly, so the block swapper's forward hooks never fire.
             for layer_idx, decoder_layer in enumerate(self.layers):
                 if block_swap is not None:
-                    block_swap.enter(layer_idx)
+                    block_swap.enter(layer_idx, *((hidden_states,) if _routed_offload else ()))
                 mask = _gpt_oss_select_mask(
                     attention_mask,
                     _gpt_oss_layer_attention_type(decoder_layer, self.config, layer_idx),
@@ -3892,7 +3892,7 @@ def patch_GptOssModel():
                     **kwargs,
                 )
                 _actual_experts = _unwrap_peft_experts(decoder_layer.mlp.experts)
-                split = "_unsloth_tp_expert_shard" in decoder_layer.mlp.__dict__
+                split = _routed_offload or "_unsloth_tp_expert_shard" in decoder_layer.mlp.__dict__
                 routed = None if split else routed_mlp_forward(decoder_layer.mlp, hidden_states, epoch = routed_epoch)
                 if split:
                     # This rank holds E / ep experts but the kernels below index all E; the block's forward routes across ranks.
