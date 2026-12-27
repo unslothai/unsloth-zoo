@@ -2718,7 +2718,7 @@ def lane_shortlist_reader(M, bits):
     return "interleaved" if bits == 4 and M <= 2 else None
 
 
-# A lane adds the codes 32 apart, in order. 32 codes fill whole bytes, so all of a lane's start at the same bit of a byte.
+# Each step of 32 codes is whole bytes, so the shift stays fixed across the loop.
 _LANE_INDEXED_SOURCE = """
     uint row = threadgroup_position_in_grid.y;
     uint candidate = threadgroup_position_in_grid.x;
