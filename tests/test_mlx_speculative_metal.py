@@ -4187,11 +4187,11 @@ def test_glimmer_round_attends_each_requests_own_keys(dtype, lengths, pieces, ro
     from unsloth_zoo.mlx import inference, speculative as S
 
     if not hasattr(cache, "RaggedBatchKVCache") or not hasattr(language, "_verify_attention"):
-        pytest.skip("Needs mlx-vlm's ragged full cache and grouped verify attention")
+        pytest.skip(reason="Needs mlx-vlm's ragged full cache and grouped verify attention")
     monkeypatch.setenv("UNSLOTH_MLX_SPLIT_VERIFY_ATTENTION", str(int(route != "off")))
     monkeypatch.setattr(inference.attention, "split_batch_pays", lambda *args: route != "slower")
     if route == "split" and not inference.attention.split_tree_attention_ready(max(pieces)):
-        pytest.skip("Needs the split kernel")
+        pytest.skip(reason="Needs the split kernel")
     lm, rows, width, seen = _glimmer_round_model(monkeypatch, dtype, heads = (32, 2, 128)), len(lengths), sum(pieces), []
     engine, histories = S.SpeculativeEngine(lm, _rounds_only()), []
     for uid, length in enumerate(lengths):
@@ -4220,7 +4220,7 @@ def test_glimmer_round_splits_wrapped_caches_after_a_request_leaves_or_joins(cha
     from unsloth_zoo.mlx import inference, speculative as S
 
     if not hasattr(cache, "RaggedBatchKVCache") or not inference.attention.split_tree_attention_ready():
-        pytest.skip("Needs mlx-vlm's ragged full cache and the split kernel")
+        pytest.skip(reason="Needs mlx-vlm's ragged full cache and the split kernel")
     monkeypatch.setattr(inference.attention, "split_batch_pays", lambda *args: True)
     lm, seen = _glimmer_round_model(monkeypatch, mx.bfloat16, heads = (32, 2, 128)), []
     engine, rows = S.SpeculativeEngine(lm, _rounds_only()), [_glimmer_round_row(lm, uid, length) for uid, length in enumerate((23, 9, 18, 12))]

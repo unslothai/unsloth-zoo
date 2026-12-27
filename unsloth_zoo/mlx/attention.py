@@ -3955,8 +3955,7 @@ def _split_tree_nax_serves(dtype, dim, rows, keys):
 
 
 def split_batch_pays(batch, dtype, dim, rows, keys):
-    """Whether split-K beats the vector attention mlx-vlm regroups a batch's blocks for, 8 rows a request at a time. On GPUs
-    with neural accelerators only the NAX kernel does beyond 16 rows."""
+    """Prefer regrouped attention above 16 total rows unless NAX or a single wide pass wins."""
     return (rows > 8 or batch * rows <= 16 or not nax.nax_available() or _split_tree_nax_serves(dtype, dim, rows, keys))
 
 
@@ -3969,7 +3968,7 @@ def probe_split_tree_nax():
         q, k, v = [mx.random.normal(shape, key = key).astype(mx.bfloat16)
                    for shape, key in zip(((2, 32, rows, 128), *[(2, 2, length, 128)] * 2), mx.random.split(mx.random.key(rows), 3))]
         mask = mx.arange(length)[None] <= mx.arange(rows)[:, None] + length - rows
-        mask = mx.stack([mask, mask[::-1]])   # each request has its own
+        mask = mx.stack([mask, mask[::-1]])
         got = _split_tree_nax(q, k, v, 128 ** -0.5, mask).astype(mx.float32)
         with mx.stream(mx.cpu):
             ref = _NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale = 128 ** -0.5, mask = mask[:, None])
@@ -3983,7 +3982,7 @@ def probe_split_tree_attention(rows = 8):
                    for shape, key in zip(shapes, mx.random.split(mx.random.key(99), 3))]
         prefix = mx.arange(271)[None] > mx.arange(rows)[:, None] + 235
         mask = mx.concatenate([prefix, mx.eye(rows, dtype = mx.bool_) | (mx.arange(rows)[None] == 0)], axis = -1)
-        mask = mx.stack([mask, mask[::-1]])   # each request has its own
+        mask = mx.stack([mask, mask[::-1]])
         scale = 128 ** -0.5
         got = split_verify_attention(q, k, v, scale, mask = mask)
         with mx.stream(mx.cpu):
@@ -4050,6 +4049,15 @@ def _split_verify_reduce(outputs, queries, sinks, blocks):
     )[0]
 
 
+def _split_mask(mask, batch, rows, keys):
+    # Both kernels index a full plane per request, including for a shared tree mask.
+    if mask.shape != (batch, rows, keys):
+        if mask.ndim == 4 and mask.shape[1] == 1:
+            mask = mask.squeeze(1)
+        mask = mx.broadcast_to(mask, (batch, rows, keys))
+    return mx.contiguous(mask)
+
+
 def _split_tree_nax(queries, keys, values, scale, mask):
     B, H, qL, D = queries.shape
     HKV, kL = keys.shape[1:3]
@@ -4058,7 +4066,7 @@ def _split_tree_nax(queries, keys, values, scale, mask):
     blocks = -(-key_blocks // split_blocks)
     threads, cells = 32 * _SPLIT_TREE_NAX_SIMDGROUPS, B * H * qL * blocks
     outputs = _split_tree_nax_kernel()(
-        inputs = [queries, keys, values, float(scale), split_blocks, blocks, mx.contiguous(mask)],
+        inputs = [queries, keys, values, float(scale), split_blocks, blocks, _split_mask(mask, B, qL, kL)],
         template = [("T", queries.dtype), ("D", D)],
         grid = (-(-row_blocks * blocks // _SPLIT_TREE_NAX_SIMDGROUPS) * threads, HKV, B), threadgroup = (threads, 1, 1),
         output_shapes = [(cells * D,), (cells,), (cells,)], output_dtypes = [mx.float32] * 3,
@@ -4088,7 +4096,7 @@ def split_verify_attention(queries, keys, values, scale, *, window_size = -1, si
     bq, wn = wm * 8, (1 if D == 64 else 2)
     inputs = [queries, keys, values, float(scale), split_blocks, window_size if has_window else 0]
     if mask is not None:
-        inputs.append(mx.contiguous(mask))
+        inputs.append(_split_mask(mask, B, qL, kL))
     outputs = first(
         inputs = inputs,
         template = [("T", queries.dtype), ("BQ", bq), ("BK", bk), ("BD", D), ("WM", wm), ("WN", wn),

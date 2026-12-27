@@ -2628,6 +2628,23 @@ def test_split_batch_pays_where_it_beat_regrouped_heads(monkeypatch, batch, rows
     assert attention.split_batch_pays(batch, mx.bfloat16, 128, rows, keys) == pays
 
 
+@pytest.mark.parametrize("nax_kernel", [False, True])
+def test_split_verify_expands_shared_masks_before_launch(monkeypatch, nax_kernel):
+    q = mx.zeros((2, 32, 8, 128), mx.bfloat16)
+    k = mx.zeros((2, 2, 2049, 128), mx.bfloat16)
+    mask = mx.arange(2049)[None] <= mx.arange(8)[:, None] + 2041
+    def capture(**kwargs):
+        return kwargs["inputs"][-1]
+
+    monkeypatch.setattr(attention, "_split_verify_reduce", lambda outputs, *_: outputs)
+    monkeypatch.setattr(attention, "_split_tree_nax_kernel", lambda: capture)
+    monkeypatch.setattr(attention, "_split_verify_kernels", lambda *_: (capture,))
+    for source in (mask, mx.stack([mask, mask[::-1]])[:, None]):
+        got = (attention._split_tree_nax(q, k, k, 1.0, source) if nax_kernel else
+               attention.split_verify_attention(q, k, k, 1.0, mask=source))
+        assert got.shape == (2, 8, 2049) and mx.all(got[:, None] == source).item()
+
+
 def test_split_verify_attention_supported_guards(split_verify_env, monkeypatch):
     env, z = split_verify_env, lambda *s, dt=mx.bfloat16: mx.zeros(s, dt)
     q, k, v = z(1, 32, 4, 128), z(1, 2, 2051, 128), z(1, 2, 2051, 128)
