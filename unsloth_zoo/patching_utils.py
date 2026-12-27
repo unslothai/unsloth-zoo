@@ -619,13 +619,13 @@ def _attach_tower_input_hooks(model):
 
 
 def _swap_height_and_width(module, args, kwargs):
-    # A new tensor: the tower uses its own grid again after this.
+    # Not in-place: the tower reuses its grid after this.
     if len(args) > 1: return (args[0], args[1][:, [0, 2, 1]], *args[2:]), kwargs
     if kwargs.get("grid_thw") is not None: return args, {**kwargs, "grid_thw": kwargs["grid_thw"][:, [0, 2, 1]]}
 
 
 def _use_muse_ij_positions(embedder):
-    """Transformers 5.24.0 to 5.27.1 looks positions up as (width, height) for every version; Muse Glimmer 1.5 needs (height, width)."""
+    """Transformers 5.24.0 to 5.27.1 looks up positions as (width, height); Muse Glimmer 1.5 needs (height, width)."""
     if os.environ.get("UNSLOTH_MUSE_IJ_POSITIONS", "1") == "0": return
     if _swap_height_and_width in embedder._forward_pre_hooks.values(): return
     import inspect
