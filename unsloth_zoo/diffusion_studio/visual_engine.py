@@ -1,35 +1,26 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Drives llama-diffusion-gemma-visual-server, which runs the generation loop from the GGUF's embedded tokenizer, so no
-tokenizer files are needed; request file path on stdin, READY/F/C/DONE/ERR lines on stdout, QUIT exits."""
-import ctypes
+"""Drives llama-diffusion-gemma-visual-server over stdin/stdout; the GGUF embeds the tokenizer."""
 import io
 import json
 import os
 import shutil
-import signal
 import stat
 import subprocess
+import sys
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 CANVAS = 256
+MIN_MAXTOK = 4 * CANVAS
+RESTART_LIMIT_S = 600
+EXIT_LIMIT_S = 60
 
 
 class ContextOverflow(RuntimeError):
-    """Raised by generate_visual when the server replies ERR toolong; needed is the token count the request requires, budget the server's resolved MAXTOK."""
+    """budget is the server's resolved MAXTOK."""
 
     def __init__(self, needed, budget):
         self.needed = int(needed)
@@ -40,20 +31,40 @@ class ContextOverflow(RuntimeError):
 
 
 class VisualServerCrashed(RuntimeError):
-    """The visual-server subprocess died mid-request (EOF or broken pipe); the caller respawns it and retries the turn once if nothing was streamed."""
+    """The visual server died mid-request; the caller respawns it and retries once if nothing was streamed."""
 
 
-def _set_pdeathsig():
-    """Linux: ask the kernel to SIGTERM this child when the parent shim dies, so a hard-killed shim never orphans a GPU process."""
-    try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
-    except Exception:
-        pass
+class DecodeFailed(RuntimeError):
+    """`ERR gen`: in practice GPU out of memory."""
+
+
+# Runs in the new process, then becomes the server: a preexec_fn makes Popen run every library's
+# fork hooks, which can crash or hang a many-threaded process's child. exec keeps SIG_IGN, which
+# Python sets.
+_DIE_WITH_PARENT = """
+import os, signal, sys
+try:
+    import ctypes
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+except Exception:
+    pass
+if os.getppid() != int(sys.argv[1]): sys.exit("the parent process is gone")
+for name in ("SIGPIPE", "SIGXFSZ"): signal.signal(getattr(signal, name), signal.SIG_DFL)
+try:
+    os.execv(sys.argv[2], sys.argv[2:])
+except OSError as error:
+    sys.exit(f"cannot run {sys.argv[2]!r}: {error}")
+"""
+
+
+def _server_command(cmd):
+    """Linux: SIGTERM the server when the parent dies, so a killed shim never orphans a GPU process."""
+    if not sys.platform.startswith("linux") or not sys.executable or getattr(sys, "frozen", False):
+        return cmd
+    return [sys.executable, "-I", "-S", "-c", _DIE_WITH_PARENT, str(os.getpid()), *cmd]
 
 
 def _resolve_bin(server_bin=None):
-    """Find the visual server binary: explicit arg, then DG_VISUAL_BIN, then PATH."""
     cand = server_bin or os.environ.get("DG_VISUAL_BIN") or shutil.which("llama-diffusion-gemma-visual-server")
     if not cand or not os.path.exists(cand):
         raise RuntimeError(
@@ -64,8 +75,7 @@ def _resolve_bin(server_bin=None):
 
 
 def _torch_cuda_lib_dir():
-    """Windows: torch/lib if it has cudart64_*.dll, else None; PATH needed as LD_LIBRARY_PATH is
-    ignored, or the child falls to CPU (unsloth#6273, unsloth#5491); CUDA-major-agnostic glob."""
+    """Windows ignores LD_LIBRARY_PATH: without torch/lib on PATH the child falls back to CPU (unsloth#6273)."""
     try:
         import torch
         torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
@@ -84,12 +94,11 @@ def _torch_cuda_lib_dir():
 
 
 def _bundled_cuda_lib_dirs():
-    """Linux/WSL nvidia-* wheel lib dirs, prepended ahead of system paths so bundled CUDA wins
-    (unsloth#6303); torch/lib excluded: libgomp/libstdc++ can shadow system libs; [] if none."""
+    """Linux/WSL nvidia-* wheel lib dirs (unsloth#6303); not torch/lib, whose libgomp can shadow system libs."""
     import sysconfig
 
     roots, dirs = [], []
-    # Search roots: the dir where unsloth_zoo is installed, then the env's purelib; covers normal, non-standard-prefix and editable installs.
+    # Both roots are needed to cover non-standard-prefix and editable installs.
     roots.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     try:
         roots.append(sysconfig.get_paths()["purelib"])
@@ -110,7 +119,7 @@ DEFAULT_NGL = 99
 
 
 def _resolve_ngl(ngl = None, base_env = None):
-    """ngl, else NGL env, else all layers; partial offload for GGUFs above VRAM (unsloth#7574)."""
+    """Partial offload lets GGUFs above VRAM run (unsloth#7574)."""
     if ngl is not None:
         return max(0, int(ngl))
     raw = (os.environ if base_env is None else base_env).get("NGL")
@@ -123,10 +132,10 @@ def _resolve_ngl(ngl = None, base_env = None):
 
 
 def _first_visible_gpu(mask):
-    """First card of an inherited mask, so 0,1 means GPU 0 alone and 2,1 never reaches a hidden GPU 0; an all-hiding mask is kept; no mask means GPU 0."""
+    """A mask hiding every GPU is kept, so a hidden GPU is never used."""
     if mask is None:
         return "0"
-    # CUDA stops at the first invalid entry, so a leading empty entry (",2") hides every GPU.
+    # CUDA stops at the first invalid entry, so a leading empty one (",2") hides every GPU.
     first = mask.split(",")[0].strip()
     if first in ("", "-1"):
         return mask
@@ -134,9 +143,7 @@ def _first_visible_gpu(mask):
 
 
 def _build_subprocess_env(server_bin, gpu = None, maxtok = 0, ngl = None, base_env = None, os_name = None):
-    """Child env: binary dir, bundled CUDA runtime, then inherited path (torch/lib on PATH on Windows, unsloth#6273;
-    nvidia-* dirs on LD_LIBRARY_PATH on Linux, unsloth#6303); gpu=None keeps the first inherited CUDA_VISIBLE_DEVICES
-    entry else GPU 0, other values replace it, '' is CPU only."""
+    """gpu=None keeps the first inherited CUDA_VISIBLE_DEVICES entry, else GPU 0; '' is CPU only."""
     name = os.name if os_name is None else os_name
     env = dict(os.environ if base_env is None else base_env)
     env["CUDA_VISIBLE_DEVICES"] = str(gpu) if gpu is not None else _first_visible_gpu(env.get("CUDA_VISIBLE_DEVICES"))
@@ -160,13 +167,13 @@ def _build_subprocess_env(server_bin, gpu = None, maxtok = 0, ngl = None, base_e
 
 
 def _canvas_maxtok(maxtok):
-    """Keeps MAXTOK only when 0 < value <= 8192, else 0 for auto-size: the non-causal canvas compute buffer grows ~quadratically, so oversized values must defer."""
+    """0 means auto-size: the canvas compute buffer grows about quadratically, so oversized values defer."""
     maxtok = int(maxtok)
     return maxtok if 0 < maxtok <= 8192 else 0
 
 
 def _replace_request_file(req_path, req):
-    """mkstemp + os.replace so a link planted at req_path is replaced; local to avoid torch."""
+    """os.replace replaces a link planted at req_path; kept local to avoid importing torch."""
     directory = os.path.dirname(req_path) or "."
     descriptor, temporary_path = tempfile.mkstemp(
         prefix = f".{os.path.basename(req_path)}.", suffix = ".tmp", dir = directory,
@@ -186,7 +193,6 @@ def _replace_request_file(req_path, req):
 
 
 class VisualServer:
-    """Persistent optimized decoder: send chat messages, stream per-step canvas frames + committed text."""
 
     def __init__(self, gguf, gpu=None, maxtok=0, server_bin=None, req_path=None, ngl=None):
         self.gguf = gguf
@@ -204,49 +210,92 @@ class VisualServer:
             self.env = _build_subprocess_env(self.server_bin, gpu=gpu, maxtok=_canvas_maxtok(maxtok), ngl=ngl)
             self.ngl = int(self.env["NGL"])
             self.p = None
+            self.mid_reply = False
+            self.decoded = False
+            self.closed = False
+            self._launch_lock = threading.Lock()
+            self._launcher = ThreadPoolExecutor(max_workers=1)
+            started = time.monotonic()
             self._spawn()
+            self.restart_limit = max(RESTART_LIMIT_S, 3 * (time.monotonic() - started))
         except BaseException:
-            # close() never runs on an object whose __init__ failed, so the request dir is removed here or it leaks once per supervisor retry.
+            # close() never runs if __init__ fails: remove the request dir here or every retry leaks it.
             if self._req_dir is not None:
                 shutil.rmtree(self._req_dir, ignore_errors = True)
                 self._req_dir = None
             raise
 
-    def _spawn(self):
-        """Launches the server and waits for the READY handshake; used at startup and by restart() after a crash, since it re-loads the model."""
-        self.p = subprocess.Popen([self.server_bin, self.gguf], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  env=self.env, bufsize=1, text=True,
-                                  preexec_fn=_set_pdeathsig if os.name == "posix" else None)
+    def _launch(self):
+        with self._launch_lock:
+            if self.closed:
+                raise RuntimeError("visual server is closed")
+            self.p = subprocess.Popen(_server_command([self.server_bin, self.gguf]), stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, env=self.env, bufsize=1, text=True)
+
+    def _spawn(self, limit=None):
+        self.mid_reply = False
+        # PR_SET_PDEATHSIG fires when the spawning thread ends, so never spawn from a request thread.
+        self._launcher.submit(self._launch).result()
         # Only stdout is UTF-8: the server fopen()s the stdin request path, which is ANSI on Windows.
         self.p.stdout = io.TextIOWrapper(self.p.stdout.detach(), encoding="utf-8")
-        line = self.p.stdout.readline().strip()
+        watchdog = threading.Timer(limit, self.p.kill) if limit is not None else None
+        if watchdog is not None:
+            watchdog.daemon = True
+            watchdog.start()
+        try:
+            line = self.p.stdout.readline().strip()
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
         if not line.startswith("READY"):
-            raise RuntimeError(f"visual server failed to start: {line!r}")
+            try:
+                code = self.p.wait(timeout=5) if not line else self.p.poll()
+            except subprocess.TimeoutExpired:
+                code = None
+            self.p.kill()
+            raise RuntimeError(f"visual server failed to start: {line!r}, exit code {code}")
         # READY <n_vocab> <maxtok>: maxtok auto-fit to VRAM when MAXTOK=0; old servers omit it.
         parts = line.split()
         self.n_vocab = int(parts[1]) if len(parts) > 1 else 0
-        self.maxtok = int(parts[2]) if len(parts) > 2 else self.maxtok_req
+        self.maxtok = int(parts[2]) if len(parts) > 2 else int(self.env["MAXTOK"]) or self.maxtok_req
 
-    def restart(self):
-        """Kills a dead or stuck server and spawns a fresh one, so one bad turn does not leave later turns failing with broken pipes."""
-        try:
-            if self.p is not None:
+    def restart(self, limit=None):
+        if self.p is not None:
+            try:
                 self.p.kill()
-                self.p.wait(timeout=10)
-        except Exception:
-            pass
-        self._spawn()
+                self.p.wait(timeout=EXIT_LIMIT_S)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("the previous visual server did not exit, so its memory is still in use") from None
+            except OSError:
+                pass
+        self._spawn(self.restart_limit if limit is None else limit)
+
+    def recover(self, deadline):
+        """Respawn after failed decode (Metal fails all later ones), smaller if none had worked; False: no size/time left"""
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        if self.decoded:
+            self.decoded = False
+        else:
+            # The server may open more than asked, so count down from the smaller.
+            current = min((n for n in (self.maxtok, int(self.env["MAXTOK"])) if n > 0), default=8192)
+            smaller = min(current // 2, 8192) // CANVAS * CANVAS
+            if smaller < MIN_MAXTOK:
+                return False
+            print(f"DiffusionGemma failed to decode with a {self.maxtok}-token context; "
+                  f"retrying with {smaller}", flush=True)
+            self.env["MAXTOK"] = str(smaller)
+        self.restart(left)
+        return True
 
     def _send(self, messages, n_blocks, seed, tools=None):
-        # A previous turn may have crashed the decoder, so respawn before writing; a dead child would otherwise break every later turn with a broken pipe.
-        if self.p is None or self.p.poll() is not None:
+        if self.p is None or self.p.poll() is not None or self.mid_reply:
             self.restart()
         req = {"seed": int(seed), "n_blocks": int(n_blocks), "messages": messages}
-        # Forward tools so the server renders them into the chat template (inputs.tools) for schema-correct <|tool_call> args.
         if tools:
             req["tools"] = tools
-        # Request body holds the whole conversation: no symlink, not world readable, no FIFO;
-        # O_NONBLOCK misses a FIFO with an open reader, so fstat also checks.
+        # No symlink or FIFO: O_NONBLOCK misses a FIFO with an open reader, so fstat also checks.
         no_follow = getattr(os, "O_NOFOLLOW", 0)
         if not no_follow:
             # No atomic no-follow open here, and an lstat first is only a time of check.
@@ -269,12 +318,14 @@ class VisualServer:
             self.p.stdin.write(self.req + "\n")
             self.p.stdin.flush()
         except (BrokenPipeError, OSError):
-            # Died between the poll above and the write: respawn once and retry the send.
             self.restart()
             self.p.stdin.write(self.req + "\n")
             self.p.stdin.flush()
+        self.mid_reply = True
 
     def close(self):
+        with self._launch_lock:
+            self.closed = True
         try:
             self.p.stdin.write("QUIT\n")
             self.p.stdin.flush()
@@ -282,14 +333,12 @@ class VisualServer:
         except Exception:
             self.p.kill()
         finally:
-            # The request file used to outlive the process, in a shared directory.
             if self._req_dir is not None:
                 shutil.rmtree(self._req_dir, ignore_errors = True)
                 self._req_dir = None
 
 
 def _parse_stats(line):
-    """Parse a 'STATS k=v k=v ...' summary line into a dict (ints/floats where possible)."""
     stats = {}
     for tok in line.split()[1:]:
         if "=" not in tok:
@@ -303,8 +352,8 @@ def _parse_stats(line):
 
 
 def generate_visual(server, messages, seed=3407, max_blocks=8, on_frame=None, on_commit=None, on_stats=None, tools=None):
-    """Returns the reply; crash before any frame is retried once; ContextOverflow past budget."""
-    progressed = {"emitted": False}
+    """Retries a pre-frame crash once, failed decodes at smaller contexts; ContextOverflow past budget."""
+    progressed = {"emitted": False, "committed": False}
 
     def _frame(b, s, t, x):
         progressed["emitted"] = True
@@ -312,18 +361,43 @@ def generate_visual(server, messages, seed=3407, max_blocks=8, on_frame=None, on
             on_frame(b, s, t, x)
 
     def _commit(txt):
-        progressed["emitted"] = True
+        progressed["emitted"] = progressed["committed"] = True
         if on_commit is not None:
             on_commit(txt)
 
-    for attempt in (0, 1):
+    crashed, failed, deadline = False, None, None
+    while True:
         try:
-            return _generate_visual_once(server, messages, seed, max_blocks, _frame, _commit, on_stats, tools)
-        except VisualServerCrashed:
-            server.restart()  # always bring a fresh server up so the next turn works regardless
-            if attempt == 1 or progressed["emitted"]:
+            reply = _generate_visual_once(server, messages, seed, max_blocks, _frame, _commit, on_stats, tools)
+            server.decoded = True
+            return reply
+        except (DecodeFailed, VisualServerCrashed) as exc:
+            if isinstance(exc, DecodeFailed):
+                failed = exc
+            # A crash while retrying a failed decode is the same memory shortage.
+            if failed is not None and not progressed["committed"]:
+                if deadline is None:
+                    deadline = time.monotonic() + server.restart_limit
+                try:
+                    retry = server.recover(deadline)
+                except RuntimeError as cause:
+                    raise failed from cause
+                if not retry:
+                    raise failed
+                progressed["emitted"] = False
+                continue
+            server.restart()  # Restart even when re-raising, so the next turn works.
+            if crashed or progressed["emitted"]:
                 raise
-            # nothing emitted yet -> safe to transparently resend on the fresh server
+            crashed = True
+
+
+def _finish_reply(server):
+    """`ERR toolong` is still followed by DONE: left unread, it ends the next request."""
+    for line in iter(server.p.stdout.readline, ""):
+        if line.rstrip("\n") == "DONE":
+            server.mid_reply = False
+            return
 
 
 def _generate_visual_once(server, messages, seed, max_blocks, on_frame, on_commit, on_stats, tools=None):
@@ -336,13 +410,23 @@ def _generate_visual_once(server, messages, seed, max_blocks, on_frame, on_commi
             raise VisualServerCrashed("visual server closed the stream")
         line = line.rstrip("\n")
         if line == "DONE":
+            server.mid_reply = False
             break
         if line.startswith("ERR"):
             parts = line.split()
-            if len(parts) >= 2 and parts[1] == "toolong":
+            kind = parts[1] if len(parts) >= 2 else ""
+            if kind == "gen":
+                # mid_reply stays set: the failed backend must be respawned before the next request.
+                raise DecodeFailed(
+                    f"DiffusionGemma failed to run with a {server.maxtok}-token context, most likely because the "
+                    "GPU is out of memory. Close other GPU apps, or reload with a smaller quant or fewer GPU layers"
+                )
+            if kind == "toolong":
+                _finish_reply(server)
                 needed = int(parts[2]) if len(parts) > 2 else 0
                 budget = int(parts[3]) if len(parts) > 3 else 0
                 raise ContextOverflow(needed, budget)
+            server.mid_reply = False
             raise RuntimeError(f"visual server error: {line}")
         if line.startswith("STATS"):
             if on_stats is not None:
@@ -356,7 +440,7 @@ def _generate_visual_once(server, messages, seed, max_blocks, on_frame, on_commi
             if on_frame is not None:
                 on_frame(block, step, total, json.loads(parts[4]))
         elif line[:1] == "C":
-            parts = line.split(" ", 2)            # C <block> <json-string> (cumulative answer text)
+            parts = line.split(" ", 2)            # C <block> <json-string>: cumulative answer
             if len(parts) < 3:
                 continue
             full_text = json.loads(parts[2])

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Layers subclassing ActivationCheckpointingLayer (transformers#49249) take the GradientCheckpointingLayer path (unsloth-zoo#2398)."""
 
 import json
 import os
@@ -86,7 +71,7 @@ def test_checkpointing_layer_marker(tmp_path, marker):
     assert payload is not None, result.stdout[-4000:]
     vit, whisper = payload["vit"], payload["whisper"]
 
-    # ViTLayer checkpoints itself, so ViTModel's layer loop must not be wrapped in a second checkpoint.
+    # ViTLayer checkpoints itself, so ViTModel's layer loop must not be checkpointed again.
     assert "def ViTModel_forward(" not in vit["generated"], vit["log"][-3000:]
     assert "Patched ViTModel by adding gradient checkpointing" not in vit["log"]
     assert "def WhisperDecoder_forward(" in whisper["generated"], whisper["log"][-3000:]

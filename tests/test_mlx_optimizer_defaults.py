@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Real-mlx optimizer defaults vs installed torch; the shim cannot answer these."""
 
 import inspect
 
@@ -25,14 +10,14 @@ _SKIP = "Requires a real mlx runtime (Apple Silicon Metal, or Linux mlx-cpu)"
 
 mx = pytest.importorskip("mlx.core", reason=_SKIP)
 optim = pytest.importorskip("mlx.optimizers", reason=_SKIP)
-# Another module may have installed the shim first; its **kw signatures lie.
+# A shim installed earlier may be bound; its **kw signatures lie.
 if "mlx_simulation" in (getattr(mx, "__file__", "") or ""):
     pytest.skip(_SKIP, allow_module_level=True)
 
 
 @pytest.fixture(autouse=True)
 def _real_mlx_still_bound():
-    # A shim installed by an earlier module at run time rebinds sys.modules and the trainer's `optim`.
+    # A shim installed later at run time rebinds sys.modules and the trainer's `optim`.
     import sys
     trainer = sys.modules.get("unsloth_zoo.mlx.trainer")
     bound = [sys.modules.get("mlx.core"), sys.modules.get("mlx.optimizers"), getattr(trainer, "optim", None)]

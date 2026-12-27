@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Forced-float32 pass calls empty_cache once, after syncing only the model's GPUs: per-module calls
-free other GPUs' cached blocks mid-write; syncing unused GPUs creates CUDA contexts."""
 
 from __future__ import annotations
 
@@ -43,7 +27,6 @@ def _tiny_model():
 
 
 class _CudaCallRecorder:
-    """Record every synchronise / empty_cache the pass makes, then replay it."""
 
     def __init__(self):
         self.synchronised = []
@@ -93,6 +76,6 @@ def test_gpu_model_syncs_its_own_devices_once():
 
     assert set(recorder.synchronised) == expected
     assert len(recorder.synchronised) == len(expected)
-    # One empty_cache per pass; the trailing gc loop adds three, so the total 4 is constant.
+    # The trailing gc loop makes three of the four calls.
     assert recorder.empty_cache_calls < n_modules
     assert recorder.empty_cache_calls == 4

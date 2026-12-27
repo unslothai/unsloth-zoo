@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The Windows nvrtc PATH check must not load a DLL by name: LoadLibrary's standard search includes the current
-folder, so a planted nvrtc-builtins DLL there would run on `import unsloth_zoo`. Simulated on any OS."""
+"""LoadLibrary by name searches the current folder, so a planted DLL would run on import."""
 
 import ctypes
 import os
@@ -54,7 +40,6 @@ def test_on_disk_lookup_matches_the_search_order(tmp_path, monkeypatch):
     (cwd / NAME).write_bytes(b"MZ")
     monkeypatch.chdir(cwd)
     env = {"PATH": str(tmp_path / "nothing") + os.pathsep + str(on_path)}
-    # only in the current folder: not counted, so torch\lib is put on PATH as when nothing finds it
     assert windows_nvrtc._loads_by_name(NAME, environ = env) is False
     (on_path / NAME).write_bytes(b"MZ")
     assert windows_nvrtc._loads_by_name(NAME, environ = env) is True

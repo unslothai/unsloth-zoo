@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Sparse indexer skip: bit-exact vs upstream below budget; reference runs above; decode tokens match."""
 
 import importlib
 import importlib.util
@@ -32,7 +17,7 @@ DEVICES = ["cpu"] + (["cuda"] if _REAL_CUDA else [])
 
 @pytest.fixture(autouse=True, scope="module")
 def _eager_masks_and_few_threads():
-    # Eager masks (skip the cold Inductor build) and capped threads; bitwise checks stay within one thread setting.
+    # Eager masks skip the cold Inductor build; bitwise checks stay within one thread setting.
     import torch._dynamo
     threads = torch.get_num_threads()
     torch.set_num_threads(min(threads, 4))
@@ -102,12 +87,12 @@ def _deepseek_v4():
     return config, DeepseekV4ForCausalLM
 
 
-# (builder, model_type, sequence length within the budget, sequence length over it)
+# (builder, sequence length within the budget, sequence length over it)
 FAMILIES = {
     "deepseek_v32": (_deepseek_v32, 8, 13),
     "glm_moe_dsa": (_glm_moe_dsa, 8, 13),
     "minimax_m3_vl": (_minimax_m3, 12, 19),
-    # transformers 5.26 keeps the incomplete CSA group: ceil(15 / 4) = 4 entries would exceed index_topk = 3.
+    # transformers 5.26 keeps the incomplete CSA group, so 4 entries exceed index_topk = 3.
     "deepseek_v4": (_deepseek_v4, 12, 23),
 }
 
@@ -127,7 +112,6 @@ def _build(family, device, attn_implementation):
     config._attn_implementation = attn_implementation
     torch.manual_seed(0)
     model = model_cls(config).to(device=device, dtype=torch.float32)
-    # Random init leaves some parameters (e.g. V4 sinks / position_bias) empty: make them finite.
     with torch.no_grad():
         for p in model.parameters():
             if not torch.isfinite(p).all():
@@ -207,10 +191,10 @@ def test_padded_and_packed_batches_are_exact(family, layout, device, monkeypatch
             [torch.arange(split), torch.arange(short_len - split)]
         ).to(device).expand(3, -1).contiguous()
     else:
-        attention_mask[0, :3] = 0  # left padding
-        attention_mask[1, -2:] = 0  # right padding
+        attention_mask[0, :3] = 0
+        attention_mask[1, -2:] = 0
         if layout == "padded_positions":
-            # What generate() passes: content positions, 0 at each row's first real token.
+            # What generate() passes: 0 at each row's first real token.
             position_ids = (attention_mask.cumsum(-1) - 1).clamp(min=0)
 
     def run():
@@ -232,7 +216,6 @@ def test_padded_and_packed_batches_are_exact(family, layout, device, monkeypatch
 
 
 def _decode(model, input_ids, steps):
-    """Greedy decode with a cache; returns tokens, per-step logits and the cache."""
     with torch.no_grad():
         out = model(input_ids=input_ids, use_cache=True)
         cache, logits = out.past_key_values, [out.logits[:, -1].clone()]
@@ -262,7 +245,6 @@ def _cache_tensors(cache):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("family", list(FAMILIES))
 def test_decode_across_the_budget(family, device, monkeypatch):
-    """Prefill under the budget (skip engaged), then decode past it: the indexer cache must be complete."""
     if not _has(family):
         pytest.skip(f"transformers without {family}, or older than 5.17")
     model, short_len, long_len = _build(family, device, "sdpa")
@@ -290,7 +272,7 @@ def test_patch_is_idempotent_and_keeps_the_reference():
     reference = sparse_attention._REFERENCE["deepseek_v32.indexer"]
     _patch_all()
     _patch_all()
-    # The sparse flex patch (sparse_attention_flex.py) wraps this forward and delegates to it.
+    # The sparse flex patch wraps this forward and delegates to it.
     forward = DeepseekV32Indexer.forward
     if getattr(forward, "_unsloth_sparse_flex", False):
         forward = DeepseekV32Indexer._unsloth_inner_forward
@@ -304,7 +286,7 @@ def test_patch_is_idempotent_and_keeps_the_reference():
 
 @pytest.mark.parametrize("family", list(FAMILIES))
 def test_patch_installs_on_this_transformers(family):
-    """A changed upstream layout skips the patch silently: catch that here, per family."""
+    """A changed upstream layout skips the patch silently."""
     if not _has(family):
         pytest.skip(reason=f"transformers without {family}, or older than 5.17")
     modeling = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
@@ -331,7 +313,7 @@ def test_missing_model_is_a_no_op(monkeypatch):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("family", ["minimax_m3_vl", "deepseek_v4"])
 def test_no_grad_indexers_match_unpatched_upstream(family, device, monkeypatch):
-    """Upstream runs these two indexers with autograd on; their integer output has no gradient, so no_grad must leave logits and every gradient unchanged."""
+    """Upstream runs these indexers with autograd on; no_grad must not change logits or gradients."""
     if not _has(family):
         pytest.skip(f"transformers without {family}, or older than 5.17")
     modeling = importlib.import_module(f"transformers.models.{family}.modeling_{family}")

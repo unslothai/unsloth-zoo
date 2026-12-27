@@ -1,0 +1,96 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+import pytest
+
+mx = pytest.importorskip("mlx.core")
+
+
+@pytest.fixture
+def fusion(monkeypatch):
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("Requires native MLX")
+    from unsloth_zoo.mlx import inference as fusion
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    return fusion
+
+
+@pytest.mark.parametrize("k,width", [(4, 32), (2, 2)])
+def test_combine_checks_each_metal_address_space(monkeypatch, fusion, k, width):
+
+    def stock(y, w):
+        return (y * w[..., None]).sum(axis = -2)
+
+    def kernel(inputs, **kwargs):
+        y, w = inputs
+        return [stock(y, w) + (w.shape[1] == 1)]
+
+    monkeypatch.setattr(fusion, "_COMBINE_ROUTES_LAUNCHES", {})
+    monkeypatch.setattr(fusion, "_COMBINE_ROUTES_VERDICTS", {})
+    monkeypatch.setattr(fusion, "_combine_routes_kernel", lambda: kernel)
+    for rows in (2, 1, 2):
+        y = mx.ones((1, rows, k, width))
+        w = mx.ones((1, rows, k))
+        for _ in range(3):
+            result = fusion._combine_routes_fused(stock, y, w)
+            if result is not None:
+                assert mx.array_equal(result, stock(y, w)).item()
+        assert (result is None) == (rows == 1)
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+@pytest.mark.parametrize("grouped", [True, "runs"])
+def test_verify_checks_tied_expert_order(monkeypatch, fusion, corrupt, grouped):
+    indices = mx.array([[[3, 1], [2, 1]]], dtype = mx.uint32)
+    stock = indices, mx.ones(indices.shape)
+    expected = tuple(mx.array(v, dtype = mx.uint32) for v in (
+        [1, 1, 2, 3], [0, 1, 1, 0], [0, 1, 2, 3], [1, 3, 2, 0]
+    ))
+    order = mx.array([3, 1, 2, 0], dtype = mx.uint32) if corrupt else expected[-1]
+    candidate = (*stock, *expected[:-1], order)
+    if grouped == "runs":
+        runs = mx.array([0x02000001, 0x01020002, 0x01030003, 0, 3], dtype = mx.uint32)
+        expected = (*expected, runs)
+        candidate = (*candidate, runs)
+    monkeypatch.setattr(fusion, "_ROUTE_TOPK_VERDICTS", {})
+    monkeypatch.setattr(fusion, "_route_topk_launch", lambda key: lambda *args: candidate)
+    args = (lambda *args: stock, mx.ones((1, 2, 4)), mx.ones((32, 4)), mx.zeros(32), 2, 8.0)
+    first = fusion._route_topk(*args, grouped = grouped)
+    assert len(first) == len(candidate)
+    for actual, want in zip(first[2:], expected):
+        assert mx.array_equal(actual, want).item()
+    assert list(fusion._ROUTE_TOPK_VERDICTS.values()) == [not corrupt]
+    assert fusion._route_topk(*args, grouped = grouped) is (None if corrupt else candidate)
+
+
+@pytest.mark.parametrize("rows,k", [(4, 1), (7, 1), (8, 8)])
+def test_verify_run_layout(fusion, rows, k):
+    _, indices, grouping = fusion._verify_experts_probe_inputs(32, rows, k, 64)
+    experts, source, identity, order, runs = (a.tolist() for a in grouping)
+    flat = indices.reshape(-1).tolist()
+    assert order == sorted(range(rows * k), key = flat.__getitem__)
+    assert source == [i // k for i in order]
+    assert identity == list(range(rows * k))
+    assert experts == sorted(flat)
+    unique = sorted(set(flat), key = lambda e: (-flat.count(e), e))
+    assert runs[-1] == len(unique)
+    for word, expert in zip(runs, unique):
+        assert (word & 65535, (word >> 16) & 255, word >> 24) == (
+            expert, experts.index(expert), flat.count(expert)
+        )
+    assert not any(runs[len(unique):-1])

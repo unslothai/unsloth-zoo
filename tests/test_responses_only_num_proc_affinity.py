@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
 
-"""train_on_responses_only sizes workers via dataset_num_proc (CPU affinity, cgroup limits), not
-min(cpu_count + 4, 64) capped by host RAM, which forked up to 64 workers onto two pinned cores"""
-
 from __future__ import annotations
 
 import multiprocessing
@@ -58,8 +55,8 @@ def _requested_num_proc(monkeypatch, *, cpus, host_gb, cgroup_free_gb = None):
 
     monkeypatch.setattr(Dataset, "map", _spy)
     trainer = types.SimpleNamespace(
-        # Over the 5,000-row small-split guard, so the auto count is what reaches map().
-        train_dataset = Dataset.from_dict({"input_ids": [list(ROW)] * 5_001}),
+        # Enough rows for workers, so the auto count is what reaches map().
+        train_dataset = Dataset.from_dict({"input_ids": [list(ROW)] * 20_000}),
         eval_dataset = None,
         args = types.SimpleNamespace(packing = False),
     )
@@ -78,6 +75,5 @@ def test_single_allowed_cpu_maps_in_process(monkeypatch):
 
 
 def test_cgroup_memory_limit_beats_host_memory(monkeypatch):
-    # 3 GB free under the cgroup on a 1 TB host: half of it covers one ~1 GB worker, so no pool at all.
     assert _requested_num_proc(monkeypatch, cpus = 32, host_gb = 1024, cgroup_free_gb = 3) == [None]
     assert _requested_num_proc(monkeypatch, cpus = 32, host_gb = 1024, cgroup_free_gb = 8) == [4]

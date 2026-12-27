@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Disk mode never reads table tensors, is bit-exact; port ref uses UNSLOTH_FROZEN_TABLE=gpu."""
+"""The port reference uses UNSLOTH_FROZEN_TABLE=gpu."""
 
 import json
 import os
@@ -28,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _dsv41_impl import available  # noqa: E402
 
 IMPLS = available()
-IMPL = IMPLS[0] if IMPLS else None   # the port when transformers ships one, else the native module
+IMPL = IMPLS[0] if IMPLS else None
 modeling = IMPL.modeling if IMPL is not None else None
 NATIVE = IMPL is not None and IMPL.name == "native"
 needs_impl = pytest.mark.skipif(
@@ -102,7 +89,7 @@ def tiny_dsv41(tmp_path_factory):
     bf16 = tmp_path_factory.mktemp("dsv41_bf16")
     model.to(torch.bfloat16).save_pretrained(str(bf16))
     tok.save_pretrained(str(bf16))
-    # fp8 e4m3 rows + one e8m0 scale per 32 channels, as the released checkpoint stores the tables.
+    # fp8 e4m3 rows and one e8m0 scale per 32 channels, as in the released checkpoint.
     fp8 = tmp_path_factory.mktemp("dsv41_fp8")
     files = [f for f in os.listdir(bf16) if f.endswith(".safetensors")]
     linears = sorted(n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear))
@@ -204,7 +191,7 @@ def test_disk_engram_matches_the_ports_table(tiny_dsv41, monkeypatch, kind):
     with torch.no_grad():
         for k in tables:
             assert torch.equal(tables[k](ids), ref.model.engram_tables[k](ids)), k
-    # Bitwise-equal training; tables gather outside the layers, so recompute never reads them.
+    # Tables gather outside the layers, so recompute never reads them.
     x = torch.randint(0, 8, (2, 24))
     reset_frozen_table_stats()
     for m in (ref, model):
@@ -224,7 +211,7 @@ def test_disk_engram_matches_the_ports_table(tiny_dsv41, monkeypatch, kind):
     if NATIVE:
         assert not [k for k in model.state_dict() if "engram_tables" in k]
         return
-    # Full saves only; bf16 zero-copy; fp8 decoded, as raw fp8 plus scales would reload raw.
+    # fp8 is exported decoded, as raw fp8 plus scales would reload raw.
     sd = model.state_dict()
     if kind == "bf16":
         assert {k for k in sd if "engram_tables" in k} == {f"{t}.weight" for t in TABLES}
@@ -235,7 +222,7 @@ def test_disk_engram_matches_the_ports_table(tiny_dsv41, monkeypatch, kind):
         assert {k for k in sd if "engram_tables" in k} == {f"{t}.weight" for t in TABLES}
         for t in TABLES:
             assert torch.equal(sd[t + ".weight"], ref.state_dict()[t + ".weight"]), t
-        # A state_dict collected before save_pretrained (Trainer / FSDP full-state saves) gets the decoded tables.
+        # Trainer / FSDP full-state saves collect a state_dict before save_pretrained.
         supplied = model.state_dict()
         assert fts._prepare_full_table_save(model, (), {"state_dict": supplied})
         for t in TABLES:
@@ -248,15 +235,22 @@ def test_disk_engram_matches_the_ports_table(tiny_dsv41, monkeypatch, kind):
 
 @needs_impl
 @needs_fp8
-def test_native_engram_names_bind_and_decode_like_the_port(tmp_path):
-    # The released files: `layers.<i>.engram.embed.{weight,scale}`, bound to the model-level engram_tables.<i>.
+@pytest.mark.parametrize("rows", ["fp8", "fp4"])
+def test_native_engram_names_bind_and_decode_like_the_port(tmp_path, rows):
+    # fp4: NVIDIA's NVFP4 repos store the table as MXFP4, two e2m1 values per byte.
     from unsloth_zoo.temporary_patches.deepseek_v41 import _frozen_engram
     emb = modeling.DeepseekV41EngramEmbedding(96, 64)
     ref = modeling.DeepseekV41EngramEmbedding(96, 64)
     g = torch.Generator().manual_seed(0)
     q = (torch.randn(96, 64, generator=g) * 50).clamp(-448, 448).to(torch.float8_e4m3fn)
     s = torch.exp2(torch.randint(-8, 4, (96, 2), generator=g).float()).to(torch.float8_e8m0fnu)
-    save_file({"layers.14.engram.embed.weight": q, "layers.14.engram.embed.scale": s,
+    stored = q
+    if rows == "fp4":
+        e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+        codes = torch.randint(0, 16, (96, 64), generator=g)
+        q = torch.cat([e2m1, -e2m1])[codes].to(torch.float8_e4m3fn)
+        stored = (codes[:, 0::2] | codes[:, 1::2] << 4).to(torch.uint8)
+    save_file({"layers.14.engram.embed.weight": stored, "layers.14.engram.embed.scale": s,
                "layers.14.engram.wkv.weight": torch.zeros(4, 4)}, str(tmp_path / "m.safetensors"))
     with torch.no_grad():
         ref.weight = torch.nn.Parameter(q, requires_grad=False)
@@ -264,7 +258,7 @@ def test_native_engram_names_bind_and_decode_like_the_port(tmp_path):
     model = torch.nn.Module()
     model.model = torch.nn.Module()
     model.model.engram_tables = torch.nn.ModuleDict({"14": _frozen_engram(modeling, "14", emb)})
-    # A dequantize=False load: the quantizer is the load's (model.hf_quantizer is attached only afterwards).
+    # The quantizer is the load's; model.hf_quantizer is attached only afterwards.
     import types
     kept = types.SimpleNamespace(quantization_config=types.SimpleNamespace(quant_method="fp8", dequantize=False))
     assert getattr(model, "hf_quantizer", None) is None
@@ -272,13 +266,18 @@ def test_native_engram_names_bind_and_decode_like_the_port(tmp_path):
     table = model.model.engram_tables["14"]
     ids = torch.tensor([[0, 5, 95, 40]])
     with torch.no_grad():
-        want = ref(ids)                       # float32 rows: the port keeps the fp8 table (dequantize=False)
+        want = ref(ids)                       # The port keeps the fp8 table (dequantize=False).
         got = table(ids)
         assert got.dtype == torch.float32 and torch.equal(got, want)
-    # Kept fp8: the export is the fp8 rows and scales themselves, which reload with the quantization config.
+    # Kept fp8 exports the raw rows and scales, which reload with the quantization config.
     sd = model.state_dict()
-    assert torch.equal(sd["model.engram_tables.14.weight"].view(torch.uint8), q.view(torch.uint8))
+    assert torch.equal(sd["model.engram_tables.14.weight"].view(torch.uint8), stored.view(torch.uint8))
     assert torch.equal(sd["model.engram_tables.14.weight_scale_inv"].view(torch.uint8), s.view(torch.uint8))
+    save_file({k: v.contiguous() for k, v in sd.items()}, str(tmp_path / "again.safetensors"))
+    model.model.engram_tables["14"] = _frozen_engram(modeling, "14", emb)
+    fts.bind_frozen_tables(model, str(tmp_path / "again.safetensors"), mode="disk", quantizer=kept)
+    with torch.no_grad():
+        assert torch.equal(model.model.engram_tables["14"](ids), want)
 
 
 def test_fp8_kept_load_returns_float32_rows():

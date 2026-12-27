@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Routing of optimizer names to the 8-bit path and its message; runs under the torch shim on Linux CI, numerics live in test_mlx_quantized_optimizer_state.py."""
 
 import pytest
 
@@ -32,7 +17,6 @@ def _normalize(name):
 
 @pytest.mark.parametrize("name", ["adamw_8bit", "adam_8bit"])
 def test_8bit_names_reach_the_quantized_path(name):
-    """These were rewritten to fp32 adamw with no message."""
     assert _normalize(name) == name, (
         f"{name} was collapsed to {_normalize(name)!r}; the 8-bit request is being "
         "silently downgraded to full-precision optimizer state"
@@ -47,7 +31,7 @@ def test_8bit_names_reach_the_quantized_path(name):
     "adamw_hf",
 ])
 def test_paged_and_bnb_names_still_collapse(name):
-    """Deliberate limit: "paged" promises CPU offload, "bnb" a library MLX lacks."""
+    """Collapsed on purpose though MLX has no CPU offload or bnb."""
     assert _normalize(name) == "adamw"
 
 
@@ -68,7 +52,7 @@ def test_8bit_names_are_advertised_as_supported():
 
 
 def test_description_names_the_one_thing_the_name_does_not():
-    """bitsandbytes' adamw_8bit quantizes both moments and this quantizes one; that difference is the reason to print anything, so it must fit one line."""
+    """bitsandbytes' adamw_8bit quantizes both moments; ours only the first."""
     from unsloth_zoo.mlx.optimizers_quantized import describe_quantized_optimizer
     message = describe_quantized_optimizer("adamw_8bit")
 
@@ -76,14 +60,12 @@ def test_description_names_the_one_thing_the_name_does_not():
     assert "first moment" in message
     assert "group_size=64" in message
     assert "second moment is unquantized" in message
-    # Eligibility counts elements, not axes, so the line must not revive a 2-D claim.
     assert "2-D" not in message
     assert "\n" not in message
     assert len(message) <= 120, f"routing line grew to {len(message)} chars: {message}"
 
 
 def test_the_routing_line_is_printed_once_per_process(capsys):
-    """_build_optimizer runs per training run and per rank."""
     from unsloth_zoo.mlx import optimizers_quantized as oq
 
     oq._ANNOUNCED.discard("adamw_8bit")

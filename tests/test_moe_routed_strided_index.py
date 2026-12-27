@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Routed MoE kernels read expert ids at IDX + p. A strided route index (a column slice of the router's top-k:
-reshape(-1) keeps stride 2) must pick the same experts as its contiguous copy. Runs the real Triton kernels, in
-interpreter mode on CPU (a subprocess, since TRITON_INTERPRET is read at import) or natively on CUDA, and checks
-that every public routed entry point hands its kernel launch a unit-stride index."""
+"""A strided route index must pick the same experts as its contiguous copy."""
 
 import json
 import os
@@ -103,7 +87,6 @@ def test_strided_route_index_selects_the_same_experts(interpreted, name):
 
 
 def _launched_index(monkeypatch, entry):
-    """The index tensor every Triton launch of `entry` receives, captured instead of launching."""
     from unsloth_zoo.temporary_patches import moe_routed as MR
     seen = []
 
@@ -132,7 +115,6 @@ def _nf4_table():
 
 
 _ENTRIES = {
-    # The GPT-OSS NF4 decode chain (gpt_oss_routed): routed_lora_h, routed_gate_up, routed_down.
     "routed_gate_up": lambda MR, ids: MR.routed_gate_up(torch.ones(1, 64), ids, _nf4_table(), 2, 1.702, 7.0),
     "routed_down": lambda MR, ids: MR.routed_down(
         torch.ones(2, 64), ids, torch.ones(1, 2), False, _nf4_table(), 2, torch.float32),

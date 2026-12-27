@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""safe_serialization = None must mean the safetensors default, not a pickle: forwarded verbatim it
-is falsy to peft and transformers and writes .bin (unslothai/unsloth issue 1792); CPU-only."""
+"""safe_serialization = None must mean safetensors, not a pickle (unslothai/unsloth issue 1792)."""
 
 import ast
 import inspect
@@ -36,22 +22,18 @@ import unsloth_zoo.saving_utils as SU
     ],
 )
 def test_none_is_the_safetensors_default(value, expected):
-    """`None` is an override that asks for safetensors, not an absent argument."""
     assert normalize_safe_serialization(value) is expected
 
 
 def test_false_still_means_a_pickle():
-    """Only `None` is rewritten, so a caller who wants a pickle still gets one."""
     assert normalize_safe_serialization(False) is False
 
 
 def test_it_is_exported():
-    """Callers outside this module normalise with the same function, not a local copy."""
     assert "normalize_safe_serialization" in SU.__all__
 
 
 def test_the_dequantizing_merge_normalises_before_it_writes():
-    """Source check: merge_and_dequantize_lora normalises before its two save_pretrained calls."""
     source = inspect.getsource(SU.merge_and_dequantize_lora)
     tree = ast.parse(source.lstrip())
     body = tree.body[0].body
@@ -83,7 +65,6 @@ def test_the_dequantizing_merge_normalises_before_it_writes():
 
 
 def test_no_save_entry_point_forwards_an_unnormalised_parameter():
-    """Drift gate over the whole package: any function that takes safe_serialization and forwards that name must normalise it first, or None reaches a writer again."""
     package = Path(SU.__file__).resolve().parent
     offenders = []
     for path in sorted(package.rglob("*.py")):

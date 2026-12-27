@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 import pytest
 import torch
 
@@ -6,8 +7,7 @@ from unsloth_zoo.temporary_patches import moe_utils as M
 
 @pytest.fixture(autouse=True)
 def _pretend_the_kernel_is_supported(monkeypatch):
-    """Error-handling tests must reach the kernel: the capability early-return in _grouped_mm_with_backward_fix always
-    fires on CPU-only CI, so the check is forced true"""
+    """The capability early-return always fires on CPU-only CI, so force the check true."""
     monkeypatch.setattr(M, "_check_torch_grouped_mm_supported", lambda: True)
 
 

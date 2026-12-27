@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Sizing: explicit max_num_seqs / max_num_batched_tokens reach vLLM; KV estimate uses per-layer
-cache (head_dim, sliding window, MLA, linear attention, KV sharing), not hidden_size / heads."""
 
 import os
 import sys
@@ -57,7 +41,6 @@ def test_kv_estimate_uses_config_head_dim(monkeypatch):
 
 
 def test_kv_estimate_separate_value_head_dim():
-    # MiMo-V2-Flash style: K is 192 wide, V 128; vLLM caches (head_size + head_size_v) per KV head.
     config = _config(head_dim = 192, v_head_dim = 128, num_key_value_heads = 4)
     assert vllm_utils._kv_cache_elements_per_token(config) == (36 * (192 + 128) * 4, [])
 
@@ -92,7 +75,6 @@ def test_mla_rope_head_dim_is_not_the_query_width(monkeypatch):
 
 
 def test_head_dim_leaves_the_vllm_memory_share_alone(monkeypatch):
-    # The activation reserve sets vLLM's gpu_memory_utilization; Qwen3's real head_dim there failed Qwen3-4B 53248 on L4.
     monkeypatch.setattr(vllm_utils, "get_mem_info", lambda: (22 * GiB, 22 * GiB))
     run = lambda c: vllm_utils.approximate_vllm_memory_usage(
         c, max_seq_length = 53248, weight_bytes = 8 * GiB, gpu_memory_utilization = 0.9,
@@ -101,7 +83,7 @@ def test_head_dim_leaves_the_vllm_memory_share_alone(monkeypatch):
 
 
 def test_sliding_layers_hold_the_whole_prefill_budget(monkeypatch):
-    # Vision prefill budget max(8192, max_seq_length): at 32768 every sliding layer spans the sequence.
+    # Vision prefill budget is max(8192, max_seq_length), so sliding layers span the sequence.
     layer_types = (["sliding_attention"] * 5 + ["full_attention"]) * 5 + ["sliding_attention"] * 4
     config = _config(num_hidden_layers = 34, num_attention_heads = 8, num_key_value_heads = 4,
                      head_dim = 256, sliding_window = 1024, layer_types = layer_types)
@@ -143,7 +125,6 @@ def test_sliding_layers_stop_growing_at_their_window(monkeypatch):
 def test_kv_cache_tokens_short_memory_counts_every_layer():
     assert vllm_utils._kv_cache_tokens(1000 * 10, 4, [(1024, 6)], 4096) == 1000
     assert vllm_utils._kv_cache_tokens(0, 4, [(1024, 6)], 4096) == 0
-    # Only sliding layers: past the cap nothing grows, so the context length is the limit.
     assert vllm_utils._kv_cache_tokens(10 ** 12, 0, [(128, 6)], 131072) == 131072
 
 
@@ -199,7 +180,7 @@ def test_explicit_max_num_batched_tokens_is_honoured(monkeypatch):
 
 
 def test_explicit_budget_reaches_the_vision_seq_cap(monkeypatch):
-    # vLLM 0.11 pads each profiled image to the scheduler budget, so the vision cap must see the requested one.
+    # vLLM 0.11 pads profiled images to the scheduler budget.
     seen = []
     real = vllm_utils.vision_max_num_seqs
 
@@ -214,7 +195,7 @@ def test_explicit_budget_reaches_the_vision_seq_cap(monkeypatch):
 
 
 def test_explicit_small_budget_lowers_auto_max_num_seqs(monkeypatch):
-    # vLLM refuses max_num_batched_tokens < max_num_seqs; only the auto-picked count may move.
+    # vLLM refuses max_num_batched_tokens < max_num_seqs.
     args = _load_args(monkeypatch, max_num_batched_tokens = 64)
     assert args["max_num_batched_tokens"] == 64
     assert args["max_num_seqs"] == 64

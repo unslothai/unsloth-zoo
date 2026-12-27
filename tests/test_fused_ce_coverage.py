@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Recorded fused classes must still fuse; new non-fusing classes are reported, not failed."""
 import json
 import os
 import subprocess
@@ -37,7 +23,7 @@ UPDATE_HINT = (
 
 @pytest.fixture(scope = "module")
 def census():
-    # A fresh process: the import hook must see every modeling import, and the patches stay out of this session.
+    # Fresh process: the hook must see every modeling import; patches stay out of this session.
     env = dict(os.environ, PYTHONPATH = os.pathsep.join([os.path.dirname(HERE), os.environ.get("PYTHONPATH", "")]))
     proc = subprocess.run([sys.executable, os.path.join(HERE, "fused_ce_coverage.py")],
                           capture_output = True, text = True, timeout = 900, env = env)
