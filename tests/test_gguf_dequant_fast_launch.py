@@ -4,6 +4,7 @@
 import os
 import subprocess
 import sys
+import types
 
 import pytest
 import torch
@@ -104,6 +105,64 @@ def test_every_layer_of_a_chain_takes_the_new_branch(monkeypatch):
     assert [(kind, args[3]["PAIR_Q4_K"]) for kind, args, _ in calls] == [("fast", True)] * 8
 
 
+@pytest.fixture
+def radeon(monkeypatch):
+    def card(arch, rocm = True):
+        monkeypatch.setattr(ops, "is_rocm_torch", lambda *a: rocm)
+        monkeypatch.setattr(ops, "_ROCM_DEQUANT_CARDS", {})
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: types.SimpleNamespace(gcnArchName = arch))
+    return card
+
+
+@pytest.mark.parametrize("arch,rocm,timed", [
+    ("gfx1151", True, True), ("gfx1201:xnack-", True, True), ("gfx1200", True, False), ("gfx1100", True, False), ("", True, False), ("", False, False),
+])
+def test_only_timed_radeon_chips_take_the_long_tile(radeon, monkeypatch, arch, rocm, timed):
+    monkeypatch.delenv("UNSLOTH_GGUF_DEQUANT_TILES", raising = False)
+    radeon(arch, rocm)
+    assert (ops._dequant_tile(256, 4096, 2**27, 0) != (16, 1)) is timed
+    monkeypatch.setenv("UNSLOTH_GGUF_DEQUANT_TILES", "0")
+    radeon(arch, rocm)
+    assert ops._dequant_tile(256, 4096, 2**27, 0) == (16, 1)
+
+
+@pytest.mark.parametrize("arch,widest", [("gfx1151", 2048), ("gfx1201", 1024)])
+def test_tile_of_every_width(radeon, arch, widest):
+    radeon(arch)
+    small, blocks32, _ = ops._ROCM_DEQUANT_TILES[arch]
+    for qk, least in ((256, small), (32, blocks32), (64, blocks32)):
+        for K in (256, 512, 640, 768, 1024, 1536, 2560, 4096, 14336):
+            if K % qk:
+                continue
+            assert ops._dequant_tile(qk, K, least - 1, 0) == (16, 256 // qk)
+            rows, blocks = ops._dequant_tile(qk, K, least, 0)
+            assert rows * blocks * qk == 2048 and blocks * qk <= widest
+            assert blocks & (blocks - 1) == 0 and (blocks * qk >= K or blocks * qk == widest)
+
+
+def test_every_unpacker_takes_the_tile(radeon, monkeypatch):
+    calls = _capture(monkeypatch, True)
+    radeon("gfx1151")
+    monkeypatch.setattr(ops, "_cuda_table", lambda index: None)
+    monkeypatch.setattr(ops, "_triton_ok", lambda t: True)
+    windows = []
+
+    class Experts:
+        def __getitem__(self, grid):
+            return lambda *a, **k: windows.append((grid, k))
+
+    monkeypatch.setattr(ops._tk, "dequantize_experts_kernel", Experts())
+    for rows, tile in ((512, (16, 1)), (1024, (2, 4))):
+        calls.clear(), windows.clear()
+        packed = torch.zeros(ggml_packed_bytes(T.Q4_K, (rows, 1024)), dtype = torch.uint8)
+        ops._dequant_triton(packed, int(T.Q4_K), (rows, 1024), torch.bfloat16)
+        ops._dequant_traced(packed, int(T.Q4_K), (rows, 1024), torch.bfloat16)
+        ops._dequant_window(packed, int(T.Q4_K), (4, rows // 4, 1024), torch.bfloat16, torch.ones(4, dtype = torch.int32), 0)
+        grid = (rows // tile[0], 4 // tile[1])
+        assert [(c["BLOCK_R"], c["NB"]) for c in (calls[0][1][3], calls[1][2], windows[0][1])] == [tile] * 3
+        assert calls[0][1][1] == windows[0][0] == grid
+
+
 def test_both_branches_write_the_same_bits(tmp_path):
     pytest.importorskip("triton", minversion = "3.8")
     script = tmp_path / "bits.py"
@@ -137,4 +196,14 @@ for rows in (1, 15, 16, 17, 33):
             got = ops._dequant_triton(packed, int(T.Q4_K), (rows, K), torch.float16)
             assert torch.equal(got.view(torch.int16), want.view(torch.int16)), (rows, K, taken[-1])
 assert taken == [False, True] * 10, taken
+
+# The long tiles of the Radeon chips.
+for fmt, qk in ((T.Q4_K, 256), (T.Q6_K, 256), (T.Q8_0, 32), (T.Q2_0, 64)):
+    for rows, K in ((3, 768), (5, 2560), (2, 512)):
+        packed = random_packed(fmt, rows, K, seed = rows)
+        want = dequantize_reference(packed, fmt, (rows, K), torch.float16)
+        for tile in ((1, 2048), (2, 1024), (4, 512)):
+            ops._dequant_tile = lambda qk, *a, tile = tile: (tile[0], tile[1] // qk)
+            got = ops._dequant_triton(packed, int(fmt), (rows, K), torch.float16)
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), (fmt, rows, K, tile)
 """

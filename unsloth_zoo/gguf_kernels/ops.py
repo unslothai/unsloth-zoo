@@ -254,6 +254,31 @@ def _dense_q4_k(ggml_type, dtype, values, index):
     return _dense_q4_k_card(index)
 
 
+# Timed Radeon chips: least values of a weight for (blocks of 256 values, smaller blocks), most values of one row per program.
+_ROCM_DEQUANT_TILES = {"gfx1151": (2**20, 2**23, 2048), "gfx1201": (2**24, 2**24, 1024)}
+_ROCM_DEQUANT_CARDS = {}
+
+
+@torch.compiler.assume_constant_result
+def _rocm_dequant_card(index):
+    if index not in _ROCM_DEQUANT_CARDS:
+        tile = None
+        if is_rocm_torch() and _env_on("UNSLOTH_GGUF_DEQUANT_TILES"):
+            arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "").split(":")[0]
+            tile = _ROCM_DEQUANT_TILES.get(arch)
+        _ROCM_DEQUANT_CARDS[index] = tile
+    return _ROCM_DEQUANT_CARDS[index]
+
+
+def _dequant_tile(qk, K, values, index):
+    """(packed rows, ggml blocks per row) that one program unpacks: 16 rows of 256 values, on the Radeon chips above few rows of 2,048."""
+    card = _rocm_dequant_card(index)
+    if card is None or values < card[0 if qk == 256 else 1]:
+        return 16, max(1, 256 // qk)
+    wide = min(card[2], max(256, 1 << (K - 1).bit_length()))
+    return 2048 // wide, wide // qk
+
+
 def _dequant_triton(packed, ggml_type, shape, dtype):
     qk, bs = GGML_BLOCK[ggml_type]
     K = shape[-1]
@@ -263,8 +288,7 @@ def _dequant_triton(packed, ggml_type, shape, dtype):
     out = torch.empty(shape, dtype = dtype if native else torch.float32, device = packed.device)
     if out.numel() == 0:
         return out.to(dtype)
-    NB = max(1, 256 // qk)
-    BLOCK_R = 16
+    BLOCK_R, NB = _dequant_tile(qk, K, rows * K, packed.device.index or 0)
     grid = (-(-rows // BLOCK_R), -(-(K // qk) // NB))
     args = (packed, out, _table(packed.device), rows, K, ggml_row_bytes(ggml_type, K))
     constexprs = dict(TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True,
@@ -362,8 +386,7 @@ def _dequant_traced(packed, ggml_type, shape, dtype):
     row_bytes = ggml_row_bytes(ggml_type, K)
     rows = packed.numel() // row_bytes
     out = torch.empty(shape, dtype = dtype, device = packed.device)
-    NB = max(1, 256 // qk)
-    BLOCK_R = 16
+    BLOCK_R, NB = _dequant_tile(qk, K, rows * K, packed.device.index or 0)
     grid = (-(-rows // BLOCK_R), -(-(K // qk) // NB))
     _tk.dequantize_kernel[grid](
         packed, out, _cuda_table(packed.device.index or 0), rows, K, row_bytes,
@@ -1428,9 +1451,8 @@ def _dequant_window(packed, ggml_type, shape, dtype, counts, e0, out = None):
         out = torch.empty(shape, dtype = dtype, device = packed.device)
     if out.numel() == 0:
         return out
-    NB = max(1, 256 // qk)
-    BLOCK_R = 16
     rows = n_exp * N
+    BLOCK_R, NB = _dequant_tile(qk, K, rows * K, packed.device.index or 0)
     grid = (-(-rows // BLOCK_R), -(-(K // qk) // NB))
     with torch.cuda.device(packed.device):
         _tk.dequantize_experts_kernel[grid](
