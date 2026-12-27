@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""MXFP4 (e2m1 nibbles + e8m0 block scales) to bf16 / fp16, matching transformers' convert_moe_packed_tensors; Triton kernel with a torch fallback."""
+"""MXFP4 (e2m1 nibbles, e8m0 block scales) dequant matching transformers' convert_moe_packed_tensors."""
 
 import copy
 import os
@@ -43,19 +30,17 @@ except Exception:
     _HAS_TRITON = False
 
 
-# Bounds the torch path's temporaries to ~256 MB (a whole gpt-oss-120b stack would be 8.5 GB).
+# Bounds the torch path's temporaries to about 256 MB.
 _TORCH_CHUNK_BYTES = 256 << 20
 
-# bf16 x bf16 lowers to v_dot2_bf16_bf16 (flushes subnormals, -0 to +0) and fp32-then-fp16 to v_fma_mixlo_f16 (-0 to
-# +0); on ROCm Triton (gfx11, Triton 3.6) the kernel multiplies in fp32 and rounds to 16 bits with integer ops.
+# On ROCm, the bf16 multiply and the fp32-to-fp16 lowering can flush subnormals or turn -0 into +0.
 _IS_HIP = is_rocm_torch(torch)
 
-# torch < 2.12's ldexp forms 2^e in the input dtype: inf from 2^16 in fp16, and from 2^128 (e8m0 255) in fp32 (0 -> NaN).
+# Before torch 2.12, ldexp forms 2^e in the input dtype, which overflows in fp16 and at 2^128 in fp32.
 _LDEXP_EXACT = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2]) >= (2, 12)
 
 
 def mxfp4_dequantize_torch(blocks, scales, dtype = torch.bfloat16, transpose = False, out = None, max_rows = None):
-    """Reference: transformers' convert_moe_packed_tensors arithmetic, in row chunks."""
     from unsloth_zoo.utils import device_guard
 
     # torch.ldexp launches on the current device: operands on another GPU fault without this.
@@ -78,7 +63,7 @@ def _mxfp4_dequantize_torch(blocks, scales, dtype, transpose, out, max_rows):
     scales_in = scales.reshape(R, G)
     # Transposed: row r lands in column r % N of expert r // N; a chunk never crosses an expert.
     dst = buf.view(R // N, G * B * 2, N) if transpose else buf.view(R, G * B * 2)
-    # Live bytes per value: 8 native; the fp32 detour (float32 output too) also holds ldexp/where outputs and the cast (~18).
+    # Live bytes per value: 8 native; the fp32 detour also holds ldexp/where outputs and the cast.
     per_value = 8 if _LDEXP_EXACT or dtype == torch.float64 else 20
     step = max(1, min(N if transpose else R, _TORCH_CHUNK_BYTES // (G * B * 2 * per_value)))
     if max_rows is not None:
@@ -250,8 +235,7 @@ def _tracing():
 
 
 def _outside_trace(fn):
-    """``fn`` run for real while a graph is traced: dynamo calls an ``assume_constant_result`` function eagerly and
-    bakes in its result; fake mode is lifted so the self-check's own tensors are real."""
+    """Dynamo calls fn eagerly and bakes in its result; fake mode is lifted so the probe's tensors are real."""
     def run(*args):
         from torch._subclasses.fake_tensor import unset_fake_temporarily
         with unset_fake_temporarily():
@@ -262,7 +246,7 @@ def _outside_trace(fn):
         return run
 
 
-# Verdicts inside a trace are never read while tracing (the dict must not change under the traced frame); the next eager call moves them into _KERNEL_VERIFIED.
+# Verdicts reached while tracing wait here: _KERNEL_VERIFIED must not change under the traced frame.
 _TRACE_VERIFIED = {}
 
 
@@ -295,14 +279,13 @@ def _probe_kernel(device, dtype, transpose):
 
 
 def _kernel_verified(device, dtype, transpose):
-    """Once per (device, dtype, layout, rounding path): kernel must match the torch reference bit for bit, else torch is used."""
+    """The kernel must match the torch reference bit for bit, else torch is used."""
     key = (str(device), dtype, bool(transpose), _exact_round())
     verified = _KERNEL_VERIFIED.get(key)
     if verified is not None:
         return verified
     if _tracing():
-        # The probe's torch.equal is data dependent and fullgraph refuses it, so run it outside the trace; the traced
-        # graph gets the kernel verdict, not the reference.
+        # The probe's torch.equal is data dependent and fullgraph refuses it, so it runs outside the trace.
         return _kernel_verified_outside_trace(*key)
     if _TRACE_VERIFIED.get(key) is True:
         _KERNEL_VERIFIED[key] = True
@@ -333,13 +316,13 @@ def mxfp4_kernel_available(device = None, dtype = torch.bfloat16) -> bool:
     try:
         return _kernel_verified(device, dtype, True)
     except torch.cuda.OutOfMemoryError:
-        return False  # a predicate: no room for the probe now, nothing cached, a later call decides
+        return False  # no room for the probe: nothing is cached, a later call decides
 
 
 def mxfp4_dequantize(
     blocks, scales, dtype = torch.bfloat16, transpose = False, experts = None, token_counts = None, out = None,
 ):
-    """``experts`` / ``token_counts`` fill only those slices; the rest stay uninitialised (grouped GEMMs skip them)."""
+    """``experts`` / ``token_counts`` may leave the slices they skip uninitialised; callers must not read those."""
     if blocks.shape[:-1] != scales.shape or blocks.shape[-1] != 16:
         raise ValueError(f"Unsloth: MXFP4 blocks {tuple(blocks.shape)} do not match scales {tuple(scales.shape)}")
     from unsloth_zoo.utils import device_guard
@@ -394,7 +377,7 @@ def _kernel_dequantize(blocks, scales, dtype, transpose, experts, token_counts, 
             return out
     else:
         n_programs_e = E
-    # Swept on B200 over gpt-oss-20b shapes: a taller n tile keeps transposed stores coalesced.
+    # A taller n tile keeps transposed stores coalesced.
     exact_round = _exact_round()
     bf16_bits = dtype == torch.bfloat16 and not exact_round
     if bf16_bits:
@@ -402,7 +385,7 @@ def _kernel_dequantize(blocks, scales, dtype, transpose, experts, token_counts, 
     else:
         BLOCK_N, BLOCK_G = (128, 1) if transpose else (64, 2)
     grid = (n_programs_e, triton.cdiv(N, BLOCK_N), triton.cdiv(G, BLOCK_G))
-    # int32 offsets only when transposed: untransposed expert-subset dequant ran ~5% slower in int32 (B200).
+    # int32 offsets only when transposed: untransposed expert-subset dequant ran slower in int32.
     long_indexing = not transpose or E * N * K + BLOCK_N * K > 2**31
     _launch(grid, blocks, scales, out, experts, token_counts, N, G, stride_e, stride_n, stride_k,
             BLOCK_N, BLOCK_G, bf16_bits, long_indexing, exact_round)
@@ -410,7 +393,7 @@ def _kernel_dequantize(blocks, scales, dtype, transpose, experts, token_counts, 
 
 
 def _exact_round():
-    # UNSLOTH_MXFP4_EXACT_ROUND=1 / 0 forces the fp32-multiply + integer-rounding path on / off (default: ROCm only).
+    # UNSLOTH_MXFP4_EXACT_ROUND=1 / 0 forces fp32 multiply + integer rounding on / off (default: ROCm only).
     flag = os.environ.get("UNSLOTH_MXFP4_EXACT_ROUND", "")
     return _IS_HIP if flag == "" else flag == "1"
 
@@ -431,7 +414,7 @@ def _launch(grid, blocks, scales, out, experts, token_counts, N, G, stride_e, st
 
 
 class Mxfp4ExpertParam(torch.nn.Parameter):
-    """Frozen MXFP4 expert stack: blocks ``(E, N, G, 16)`` + ``mxfp4_scales``; rebuildable as ``cls(data, requires_grad, **__dict__)`` (accelerate)."""
+    """Frozen MXFP4 expert stack; accelerate rebuilds it as ``cls(data, requires_grad, **__dict__)``."""
 
     def __new__(
         cls, data, requires_grad = False, mxfp4_scales = None, mxfp4_transposed = True,
@@ -454,7 +437,7 @@ class Mxfp4ExpertParam(torch.nn.Parameter):
         )
 
     def dequantize(self, dtype = None, token_counts = None, out = None, transpose = None):
-        """Logical layout by default; ``transpose`` overrides it (False -> (E, N, K) packed-row order)."""
+        """Logical layout by default; ``transpose=False`` gives (E, N, K) packed-row order."""
         scales = self.mxfp4_scales
         if scales.device != self.device:
             scales = self.mxfp4_scales = scales.to(self.device)
@@ -468,7 +451,7 @@ class Mxfp4ExpertParam(torch.nn.Parameter):
         # Only a device move applies to the packed bytes; a dtype cast would destroy them.
         device, _, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
         if device is None or torch.device(device) == self.device or self.data.dim() < 3:
-            # dim < 3: evicted by offload_layers (an empty placeholder the swapper refills); a rebuild would refuse it.
+            # dim < 3: evicted by offload_layers to an empty placeholder, which a rebuild would refuse.
             return self
         kwargs = self._init_kwargs()
         kwargs["mxfp4_scales"] = self.mxfp4_scales.to(device, non_blocking = non_blocking)

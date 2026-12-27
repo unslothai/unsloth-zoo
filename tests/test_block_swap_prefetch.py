@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Fewer bytes per block swap step: the first prefetch_depth blocks stay on the card from one backward to the next
-forward, and disk-tier blocks are stored with the lossless bf16 codec. GPU tests count copies, disk reads and
-read bytes, and compare training bitwise with the path without each change."""
 
 import copy
 import importlib.util
@@ -87,7 +70,6 @@ def _stack(n = 10, w = 256, seed = 0):
 
 
 def _train(layers, sw, steps = 3, ga = 2, reentrant = False, seed = 1):
-    """Losses, per-step LoRA grads, final logits and the swap's per-step copy / read counts."""
     g = torch.Generator(device = "cuda").manual_seed(seed)
     w = layers[0].norm.numel()
     xs = [torch.randn(4, 32, w, device = "cuda", generator = g, dtype = torch.bfloat16) for _ in range(steps * ga + 1)]
@@ -148,9 +130,7 @@ def test_first_blocks_stay_for_the_next_forward(monkeypatch, depth, reentrant):
         _equal(ref, got)
         out[keep] = counts
         sw.remove()
-    # Per micro-batch every block is copied for its forward and again for its backward, less the last `depth` kept
-    # across forward -> backward; keeping the first `depth` across backward -> next forward saves `depth` more.
-    # Step 1 also holds the blocks armed at install; steps 2 and 3 are steady.
+    # Copies per micro-batch: 2n less depth kept forward to backward, and depth more with the keep.
     for s in (1, 2):
         assert out[False][s][0] == ga * (2 * n - depth), out
         assert out[True][s][0] == ga * (2 * n - 2 * depth), out
@@ -176,8 +156,7 @@ def test_first_blocks_kept_on_the_disk_tier_skip_their_reads(monkeypatch):
         reads[keep] = [c[1] for c in counts]
         sw.remove()
         monkeypatch.delenv("UNSLOTH_OFFLOAD_HOST_LIMIT")
-    # Disk blocks sit at both turnarounds (spread placement), so each kept block skips one read per micro-batch:
-    # 2 x 7 - 2 (forward -> backward) without the keep, 2 x 7 - 4 with it, for both micro-batches (steady steps).
+    # Spread placement puts disk blocks at both turnarounds, so each kept block skips one read per micro-batch.
     for s in (1, 2):
         assert reads[False][s] == 2 * (2 * 7 - 2) and reads[True][s] == 2 * (2 * 7 - 4), reads
 
@@ -211,7 +190,6 @@ _codec_gpu = pytest.mark.skipif(not torch.cuda.is_available() or not sys.platfor
 @pytest.mark.parametrize("reentrant", [False, True])
 def test_disk_tier_reads_encoded_bytes_and_trains_bitwise(monkeypatch, reentrant):
     base = _stack()
-    # Frozen weights only: training moves the LoRA ones.
     want = {k: v.clone() for k, v in base.state_dict().items() if "lora_" not in k}
     ref, _ = _train(copy.deepcopy(base), _NoSwap(), reentrant = reentrant)
     seen = {}
@@ -228,7 +206,6 @@ def test_disk_tier_reads_encoded_bytes_and_trains_bitwise(monkeypatch, reentrant
         reads = sum(c[1] for c in counts)
         assert reads > 0
         seen[on] = (sum(b.compressed() for b in disk), sum(d.fetches for d in sw._disk_decoders.values()))
-        # Read-back paths decode too: state_dict, then remove() restores the originals.
         sd = layers.state_dict()
         for k, v in want.items():
             assert torch.equal(sd[k].to(v.device), v), k
@@ -237,7 +214,6 @@ def test_disk_tier_reads_encoded_bytes_and_trains_bitwise(monkeypatch, reentrant
             if not a.requires_grad:
                 assert torch.equal(a, b)
         monkeypatch.delenv("UNSLOTH_OFFLOAD_HOST_LIMIT")
-    # Engagement, kill switch N vs 0: every disk block encoded and decoded on fetch only with the codec on.
     assert seen["0"] == (0, 0) and seen["1"][0] == 7 and seen["1"][1] > 0, seen
 
 
@@ -311,8 +287,7 @@ def test_install_under_inference_mode_encodes_disk_blocks(monkeypatch):
 
 @_codec_gpu
 def test_interrupted_step_with_encoded_disk_blocks_stays_bitwise(monkeypatch):
-    """Prefetched encoded blocks released mid-step (reset) leave their decode's event on the slot; the next fetch
-    into that slot waits for it, so later steps still match."""
+    """reset() leaves a released decode's event on the slot; the next fetch into it must wait."""
     base = _stack()
     ref, _ = _train(copy.deepcopy(base), _NoSwap())
     layers = copy.deepcopy(base)
@@ -324,7 +299,6 @@ def test_interrupted_step_with_encoded_disk_blocks_stays_bitwise(monkeypatch):
             h = layer(h)
     held = [b for b in sw.blocks if b.resident and b.compressed() and b.slot is not None]
     sw.reset()
-    # Engagement: a released encoded block left a fence on its slot (consumed by the re-arm or still waiting).
     assert held
     got, _ = _train(layers, sw)
     _equal(ref, got)
@@ -358,18 +332,19 @@ def test_host_codec_keeps_the_disk_decoders_on_disk_blocks(monkeypatch):
 
 @_codec_gpu
 def test_slot_fences_only_ever_hold_submitted_decodes(monkeypatch):
-    """Cancelled disk reads (two interrupted steps in a row) never replace a slot's fence with an event no decode
-    was recorded on: the fence is set when a decode is submitted, never on release."""
+    """A slot's fence is set only when a decode is submitted, never on release."""
     base = _stack()
     ref, _ = _train(copy.deepcopy(base), _NoSwap())
     submitted = []
-    real = _cmod.DeviceDecoder.fetch
+    # Not _cmod: the swap's codec differs if another test file in this process imported it first.
+    decoder = _mod._codec().DeviceDecoder
+    real = decoder.fetch
 
     def fetch(self, codec, blob, out_u8, copy_stream, done):
         submitted.append(done)
         return real(self, codec, blob, out_u8, copy_stream, done)
 
-    monkeypatch.setattr(_cmod.DeviceDecoder, "fetch", fetch)
+    monkeypatch.setattr(decoder, "fetch", fetch)
     layers = copy.deepcopy(base)
     monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_limit_for(base, 2)))
     sw = BlockSwap(layers, 9, prefetch_depth = 2, placement = "tail")

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A SymBool is_causal (Moonshine under dynamic shapes) must not graph break the patched SDPA forward, which only takes a Python bool."""
 
 import os
 
@@ -31,7 +16,7 @@ def test_symbool_is_causal_compiles_fullgraph(monkeypatch):
     import transformers.integrations.sdpa_attention as sdpa_module
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-    # CI's UNSLOTH_COMPILE_DISABLE=1 skips patch: install here, restore transformers' forward.
+    # CI's UNSLOTH_COMPILE_DISABLE=1 skips the patch, so install it here.
     monkeypatch.delenv("UNSLOTH_COMPILE_DISABLE", raising = False)
     monkeypatch.setattr(sdpa_module, "sdpa_attention_forward", sdpa_module.sdpa_attention_forward)
     monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS, "sdpa", ALL_ATTENTION_FUNCTIONS["sdpa"])

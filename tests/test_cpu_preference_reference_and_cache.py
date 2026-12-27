@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import dataclasses
 import inspect
@@ -128,7 +115,6 @@ def test_implicit_reference_is_the_trained_policy(tmp_path, kind):
     for key, value in policy.items():
         assert reference[key].data_ptr() != model.state_dict()[key].data_ptr(), key
 
-    # An explicit reference is the caller's: the original checkpoint stays as it was.
     explicit = type(model).from_pretrained(path, dtype = torch.float32)
     trainer = trainer_cls(model = model, ref_model = explicit, args = _config(kind, tmp_path),
                           train_dataset = dataset, processing_class = tokenizer)
@@ -138,8 +124,6 @@ def test_implicit_reference_is_the_trained_policy(tmp_path, kind):
 
 @pytest.mark.parametrize("tie", [False, True])
 def test_implicit_reference_takes_the_policy_dtype(tmp_path, tie):
-    """model_init_kwargs dtype reloads TRL's reference in another dtype than the float32 policy: the SFT weights
-    still reach it, cast to the policy dtype, with tied rows kept tied."""
     import trl
     from datasets import Dataset
 
@@ -238,13 +222,12 @@ def test_precomputed_reference_cache_keys_on_ld_alpha(tmp_path):
     standard = scores("shared", None)
     weighted = scores("shared", 0.25)
     oracle = scores("fresh", 0.25)
-    assert not torch.equal(standard, oracle)  # the tail weight changes these rows
+    assert not torch.equal(standard, oracle)
     assert torch.equal(weighted, oracle)
-    assert torch.equal(scores("shared", None), standard)  # standard DPO keeps its own entry
+    assert torch.equal(scores("shared", None), standard)
 
 
 def _sft(model, tokenizer, tmp_path, words = "4 5 6 7 8 9 10 11"):
-    """Two real SFT steps, as a user trains before preference / RL training."""
     import trl
     from datasets import Dataset
 
@@ -264,7 +247,6 @@ def _first_log(trainer):
 
 
 def _step_zero_checks(kind, trainer):
-    """Policy == reference at step 0: DPO loss log(2), KTO loss 0.5 and KL 0, GRPO / RLOO KL 0."""
     import math
 
     trainer.train()
@@ -283,8 +265,7 @@ def _step_zero_checks(kind, trainer):
 @pytest.mark.parametrize("adapter", ["token_rows", "embedding_lora"])
 @pytest.mark.parametrize("kind", ["DPO", "KTO", "GRPO", "RLOO"])
 def test_reference_adapter_keeps_sft_embedding_rows(tmp_path, kind, adapter):
-    """TRL builds the reference adapter by copying ".default." parameters: PEFT's ParameterDict entries (embedding
-    LoRA, trainable token rows) end in ".default" and were left at their init, so step 0 already had KL > 0."""
+    """TRL copies only ".default." parameters, missing PEFT ParameterDict entries ending in ".default"."""
     import trl
     from datasets import Dataset
     from unsloth_zoo.cpu import loader
@@ -329,8 +310,7 @@ def test_reference_adapter_keeps_sft_embedding_rows(tmp_path, kind, adapter):
 
 @pytest.mark.parametrize("kind", ["DPO", "KTO"])
 def test_implicit_reference_after_vocab_resize(tmp_path, kind):
-    """resize_model_vocab grows the policy; TRL reloads the original checkpoint, so the reference kept the old
-    vocabulary: a new token id raised IndexError and old ids scored against pre-SFT weights."""
+    """TRL reloads the original checkpoint, so its reference misses resize_model_vocab's new rows."""
     import trl
     from datasets import Dataset
 
@@ -356,9 +336,7 @@ def test_implicit_reference_after_vocab_resize(tmp_path, kind):
 
 @pytest.mark.parametrize("subclass", [False, True], ids = ["stock", "subclass"])
 def test_precomputed_reference_cache_keys_on_rope(tmp_path, subclass):
-    """The cached reference scores were keyed on the weights only: the same weights with other RoPE settings
-    (a GGUF's rope_freqs, rope_scaling at load) reused the first run's scores. A subclass defined elsewhere (as
-    trl.experimental.kto's KTOTrainer is) keeps the key."""
+    """Cached reference scores must also key on RoPE settings, including for external subclasses."""
     import trl
     from datasets import Dataset
 
@@ -375,7 +353,7 @@ def test_precomputed_reference_cache_keys_on_rope(tmp_path, subclass):
 
     def scores(folder, theta):
         model, tokenizer = _load(_fixture(tmp_path / f"tiny_{theta}", rope_theta = theta))
-        # One tokenizer object: a reloaded one hashes its path into the tokenized dataset's fingerprint.
+        # One tokenizer object: a reloaded one hashes its path into the dataset fingerprint.
         tokenizers.append(tokenizer)
         tokenizer = tokenizers[0]
         dataset = Dataset.load_from_disk(str(tmp_path / folder))
@@ -389,16 +367,15 @@ def test_precomputed_reference_cache_keys_on_rope(tmp_path, subclass):
     first = scores("shared", 10000.0)
     stale = scores("shared", 7.0)
     oracle = scores("fresh", 7.0)
-    assert (first - oracle).abs().max() > 1e-2  # the setting changes these scores, far above the atol below
-    # Two separately loaded models: a runner's CPU kernels may round them apart in the last bits.
+    assert (first - oracle).abs().max() > 1e-2
+    # Separately loaded models may round apart in the last bits on CPU.
     torch.testing.assert_close(stale, oracle, rtol = 0, atol = 1e-4)
-    assert torch.equal(scores("shared", 10000.0), first)  # a repeat still hits the cache
+    assert torch.equal(scores("shared", 10000.0), first)
 
 
 @pytest.mark.parametrize("tie", [False, True], ids = ["untied", "tied"])
 def test_lora_reload_after_trimming_vocab_padding(tmp_path, tie):
-    """resize_model_vocab below the checkpoint's rows (padding trimmed to the tokenizer) saves smaller tables in the
-    adapter; reloading the adapter directory rebuilt the larger base and PEFT refused the sizes."""
+    """Reloading an adapter must keep the trimmed vocab size, or PEFT refuses the sizes."""
     from unsloth_zoo.cpu import loader
 
     rows = V - 6
@@ -421,8 +398,7 @@ def test_lora_reload_after_trimming_vocab_padding(tmp_path, tie):
 
 
 def test_precomputed_implicit_reference_keeps_load_time_rope(tmp_path):
-    """TRL 0.29 - 1.1 DPO reloads the implicit reference and scores it inside __init__ under
-    precompute_ref_log_probs: the scores must use the policy's load-time RoPE scaling."""
+    """TRL 0.29 - 1.1 DPO scores the implicit reference inside __init__, needing load-time RoPE."""
     import copy
 
     import transformers
@@ -447,6 +423,5 @@ def test_precomputed_implicit_reference_keeps_load_time_rope(tmp_path):
             pytest.skip("this TRL scores the reference lazily, after the RoPE sync")
         return torch.tensor([data["ref_chosen_logps"], data["ref_rejected_logps"]])
 
-    # Two separately loaded models: a runner's CPU kernels may round them apart in the last bits (CI saw equal
-    # four-decimal scores fail torch.equal). A dropped RoPE sync moves these scores by ~0.25, far above atol.
+    # Separately loaded models may round apart; a dropped RoPE sync shifts scores far above atol.
     torch.testing.assert_close(scores("implicit", False), scores("explicit", True), rtol = 0, atol = 1e-4)

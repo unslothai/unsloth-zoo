@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""BlockSwap.extend: swap more layers in place, the swapped ones staying in host RAM. Runs on the CPU with a stand-in for
-torch.cuda's streams and events, and on the card when there is one."""
 
 import contextlib
 import importlib.util
@@ -51,6 +36,8 @@ class _Anything:
 
 @pytest.fixture
 def device(monkeypatch):
+    # A busy runner can have less free RAM than the reserve, which refuses any offload.
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (64 << 30, 32 << 30))
     if torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
     monkeypatch.setenv("UNSLOTH_DISABLE_PINNED_MEMORY", "1")
@@ -108,10 +95,13 @@ def test_a_grown_swap_trains_like_one_built_that_size(device, depth, wide):
     assert [b.host_buf[device].data_ptr() for li, b in zip(swap.indices, swap.blocks) if li in (3, 7)] == host
     for _ in range(2):
         assert _same(want, _step(layers, device))
-    assert _same(state.values(), layers.state_dict().values())
+    # A swapped layer's entries come from its host copy, so on a card they are CPU tensors.
+    assert _same([v.cpu() for v in state.values()], [v.cpu() for v in layers.state_dict().values()])
     fresh_layers = _layers(device, wide)
     fresh = BlockSwap(fresh_layers, [0, 1, 3, 5, 7], prefetch_depth = depth, device = device)
-    assert swap.pool_bytes() == fresh.pool_bytes() and swap.ram_bytes() == fresh.ram_bytes()
+    # "auto" adds GPU slots only after timed `swap` steps, so compare the size per slot.
+    assert swap.pool_bytes() * (fresh.depth + 1) == fresh.pool_bytes() * (swap.depth + 1)
+    assert swap.ram_bytes() == fresh.ram_bytes()
     assert len(swap.handles) == len(fresh.handles)
     fresh.remove()
     swap.remove()

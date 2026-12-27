@@ -39,7 +39,7 @@ into a blob (for a snapshot, every completed shard), so the cost is replaying th
 ``snapshot_download_with_xet_fallback`` warms a whole repo in a killable child before Unsloth's
 in-process load; ``hf_hub_download_with_xet_fallback`` does a single file. Unsloth cache / secret /
 process helpers are used best-effort (imported only if present) or injected. The child imports only
-this package; it still inherits ``UNSLOTH_ZOO_DISABLE_GPU_INIT=1`` so any ``unsloth_zoo`` import there
+this package; it sets ``UNSLOTH_ZOO_DISABLE_GPU_INIT=1`` for itself so any ``unsloth_zoo`` import there
 takes the lightweight path (no torch / transformers).
 """
 
@@ -47,18 +47,22 @@ from __future__ import annotations
 
 import builtins
 import errno
+import functools
 import importlib.util
+import inspect
 import math
 import multiprocessing as mp
 import logging
 import os
 import stat
 import queue
+import random
 import re
 import signal
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -178,6 +182,8 @@ PEER_SUPPRESSION_CEILING = 3600.0
 DEFAULT_HEARTBEAT_INTERVAL = 30.0
 DEFAULT_GRACE_PERIOD = 10.0
 _POLL_INTERVAL = 0.5
+# Pauses before the same question goes to a silent Hub again; all of them end before DEFAULT_CONNECT_TIMEOUT.
+_ASK_AGAIN_PAUSES = (10.0, 20.0, 30.0)
 
 
 def _env_seconds(name: str, default: float) -> float:
@@ -214,7 +220,7 @@ def xet_attempts() -> int:
 
 
 def http_attempts() -> int:
-    """HTTP attempts from UNSLOTH_HTTP_ATTEMPTS; retry only transient failures, never a stall."""
+    """HTTP attempts from UNSLOTH_HTTP_ATTEMPTS; retry only transient failures and a Hub that never answered."""
     raw = os.environ.get("UNSLOTH_HTTP_ATTEMPTS")
     if not raw:
         return DEFAULT_HTTP_ATTEMPTS
@@ -251,6 +257,11 @@ def is_data_phase_stall(message: str) -> bool:
     """True if a watchdog verdict fired after bytes flowed; the pre-first-byte 'did not start' wording is excluded, so a
     reworded verdict fails cheaply (no retry); the health tracker shares this rule."""
     return "did not start" not in (message or "")
+
+
+def _is_silent_hub_stall(message: str) -> bool:
+    """True if a watchdog verdict fired while no file was in transfer: before the first byte or between two files."""
+    return "did not start" in message or "did not resume" in message
 
 
 # Serializes the parent env and __main__.__file__ mutation around a child spawn so concurrent downloads cannot see each other's transport env.
@@ -382,7 +393,8 @@ def _default_scrub_secrets(text: str, hf_token: Optional[str] = None) -> str:
     # Query stops at whitespace or a structural delimiter, so a URL in JSON or a dict repr keeps its
     # closing brace; signed values are percent-encoded so presigned URLs stay fully redacted.
     out = re.sub(
-        r"(https?://[^\s?]+)\?([^\s\"'()<>{}|[\]]*)", _redact_signed_query, out
+        # urllib3 names only the path: "Max retries exceeded with url: /repo/blob?X-Amz-Signature=..."
+        r"(https?://[^\s?]+|(?<![^\s\"'(=])/[^\s?\"']*)\?([^\s\"'()<>{}|[\]]*)", _redact_signed_query, out
     )
     return out
 
@@ -572,6 +584,11 @@ def _clear_partials(
                                     or (
                                         rescanned_writers is not None
                                         and _normalized_partial_key(blob) in rescanned_writers
+                                    )
+                                    or (
+                                        sys.platform == "win32"
+                                        and rescanned_writers is None
+                                        and (_windows_pids_using(str(blob)) or set()) - {os.getpid()}
                                     )
                                 )
                             ):
@@ -1286,6 +1303,114 @@ def _child_open_incomplete_blobs(pid: int) -> Optional[set]:
     return open_blobs
 
 
+def _windows_pids_using(path: str) -> Optional[set]:
+    """Pids that hold path open, asked of the file system; unlike a walk over a process's handles this cannot hang.
+    None if it cannot say (FAT, some network shares), an empty set if the file is gone."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error = True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    query = ctypes.WinDLL("ntdll").NtQueryInformationFile
+    query.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.LPVOID, wintypes.ULONG, ctypes.c_int]
+    query.restype = ctypes.c_ulong
+    full = os.path.abspath(path)
+    if not full.startswith("\\\\"):
+        full = "\\\\?\\" + full
+    # FILE_READ_ATTRIBUTES and every share flag: neither a writer nor its final rename is in the way.
+    handle = kernel32.CreateFileW(full, 0x80, 0x7, None, 3, 0, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        return set() if ctypes.get_last_error() in (2, 3) else None
+    try:
+        words = 64
+        while words <= 65536:
+            buf = (ctypes.c_size_t * words)()
+            status_block = (ctypes.c_size_t * 2)()
+            # 47 = FileProcessIdsUsingFileInformation: a count, then that many pids.
+            status = query(handle, status_block, buf, ctypes.sizeof(buf), 47)
+            if status == 0:
+                return {int(pid) for pid in buf[1 : 1 + (buf[0] & 0xFFFFFFFF)]}
+            if status not in (0xC0000004, 0x80000005, 0xC0000023):
+                return None
+            words *= 8
+        return None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _started_by(pid: int, ancestor: int) -> bool:
+    """A venv's python.exe can be a launcher whose child does the work, so a file may be held by a child of the child."""
+    try:
+        import psutil  # type: ignore
+
+        return any(one.pid == ancestor for one in psutil.Process(pid).parents())
+    except Exception:
+        return False
+
+
+def _child_open_repo_partials(
+    pid: int,
+    repo_type: Optional[str],
+    repo_ids: Optional[list],
+    cache_dir: Optional[str] = None,
+    memory: Optional[dict] = None,
+) -> Optional[set]:
+    """_child_open_incomplete_blobs, and where Windows cannot list a child's files, each partial is asked for its users.
+    memory, kept by the caller between polls: a partial that grew while none is named as the child's makes the answer
+    unknown, not empty, or a good download would look like one without a byte."""
+    names = _child_open_incomplete_blobs(pid)
+    if names is not None or sys.platform != "win32":
+        return names
+    held: set = set()
+    others: dict = {}
+    grew = False
+    if memory is not None:
+        memory["not_ours"] = False
+    last_sizes = None if memory is None else memory.setdefault("sizes", {})
+    started = {} if memory is None else memory.setdefault("started", {})
+    try:
+        for one in repo_ids or []:
+            for entry in iter_active_repo_cache_dirs(repo_type, one, cache_dir = cache_dir):
+                blobs_dir = entry / "blobs"
+                if not blobs_dir.is_dir():
+                    continue
+                for blob in blobs_dir.iterdir():
+                    if not blob.name.endswith(INCOMPLETE_SUFFIX):
+                        continue
+                    pids = _windows_pids_using(str(blob))
+                    if pids is None:
+                        return None
+                    if pid in pids:
+                        held.add(blob.name)
+                    others[blob.name] = pids - {pid, os.getpid()}
+                    if last_sizes is not None:
+                        try:
+                            size = blob_bytes_present(blob)
+                        except OSError:
+                            continue
+                        grew = grew or size > last_sizes.get(str(blob), 0)
+                        last_sizes[str(blob)] = size
+        if not held:
+            # Only now: walking the process tree is the slow part.
+            for name, users in others.items():
+                for user in users:
+                    if user not in started:
+                        started[user] = _started_by(user, pid)
+                    if started[user]:
+                        held.add(name)
+    except Exception:
+        return None
+    if grew and not held:
+        if memory is not None:
+            memory["not_ours"] = True
+        return None
+    return held
+
+
 def get_hf_download_state(
     repo_ids: Optional[list[str]] = None,
     *,
@@ -1361,6 +1486,7 @@ def start_watchdog(
     baseline = set(baseline_incomplete_blobs or ())
     connect_clock = (child_pid is not None) if watch_connect is None else bool(watch_connect)
     single_repo_id = repo_ids[0] if repo_ids else ""
+    seen_when_measured: dict = {}
 
     def _partial_bytes(ids) -> int:
         """Bytes sitting in ACTIVE ``*.incomplete`` partials, nothing else."""
@@ -1373,14 +1499,20 @@ def start_watchdog(
         """Only the third tuple item shows a first byte; the first counts pre-download blobs."""
         if watch_new_partials_only:
             sizes = _active_incomplete_blob_sizes(repo_type, single_repo_id, cache_dir)
-            open_names = _child_open_incomplete_blobs(child_pid) if child_pid else None
+            open_names = (
+                _child_open_repo_partials(
+                    child_pid, repo_type, [single_repo_id], cache_dir, seen_when_measured
+                )
+                if child_pid
+                else None
+            )
             if open_names is not None:
                 # Only partials this child holds open; empty means none yet, not a sibling's.
                 owned = {name: n for name, n in sizes.items() if name in open_names}
                 owned_bytes = sum(owned.values())
                 return (owned_bytes, len(owned) > 0, owned_bytes)
             if child_pid:
-                # No psutil or /proc: child's open files unknown; name filtering would forever miss
+                # No psutil, /proc or answer from Windows: child's open files unknown; name filtering would forever miss
                 # resumed baseline partials; use repo-wide measure; siblings may mask stalls.
                 state = get_hf_download_state(
                     [single_repo_id], repo_type = repo_type, cache_dir = cache_dir
@@ -1403,7 +1535,8 @@ def start_watchdog(
         # which would give a slow connect the data deadline; a partial vanishing after bytes flowed means finished
         seen_bytes = bool(state[2]) if state is not None else False
         # Sticky for did-not-resume wording; must not reset when partials momentarily empty.
-        seen_bytes_ever = seen_bytes
+        # Growth that Windows ascribes to others must not turn a lock waiter into a download that has to resume.
+        seen_bytes_ever = seen_bytes and not seen_when_measured.get("not_ours")
         peer_wait_start: Optional[float] = None
         # Hold clock after bytes, as peer_wait_start is cleared; stale partials need a ceiling.
         peer_hold_start: Optional[float] = None
@@ -1478,10 +1611,17 @@ def start_watchdog(
             return False
 
         def _child_exited(pid: Optional[int]) -> bool:
-            """True once the supervised child has exited (False if no pid or no /proc); an exited child is not hung, so no connect trip should fire for it."""
-            if not pid or not os.path.isdir("/proc"):
+            """True once the supervised child has exited (False if unknown); an exited child is not hung, so no connect trip should fire for it."""
+            if not pid:
                 return False
-            return not os.path.isdir(f"/proc/{pid}")
+            if os.path.isdir("/proc"):
+                return not os.path.isdir(f"/proc/{pid}")
+            try:
+                import psutil  # type: ignore
+
+                return not psutil.pid_exists(pid)
+            except Exception:
+                return False
 
         def _peer_hold_ok(now: float) -> bool:
             """May a peer keep holding the clock off? Bounded by PEER_SUPPRESSION_CEILING."""
@@ -1523,7 +1663,7 @@ def start_watchdog(
             # .incomplete the data deadline; last_size and last_change stay repo-wide
             seen_bytes = bool(partial_bytes)
             if seen_bytes:
-                seen_bytes_ever = True
+                seen_bytes_ever = seen_bytes_ever or not seen_when_measured.get("not_ours")
                 peer_wait_start = None      # a byte landed: we are not a lock waiter
 
             elapsed = now - last_change
@@ -1636,6 +1776,60 @@ _TRANSIENT_ERROR_HINTS = (
 )
 
 
+# huggingface_hub raises these for a failed metadata request, chained to the real error
+_HUB_WRAPPER_ERROR_NAMES = frozenset({
+    "LocalEntryNotFoundError",
+    "IncompleteSnapshotError",
+})
+_HUB_FORCE_DOWNLOAD_TEXT_RE = re.compile(r"force.download", re.IGNORECASE)
+# By type: DNS failures and empty ReadErrors carry no wording a hint can match
+_NETWORK_ERROR_NAMES = frozenset({
+    "ConnectionError", "Timeout", "ChunkedEncodingError",
+    "NetworkError", "TimeoutException", "RemoteProtocolError",
+})
+_HTTP_CLIENT_PACKAGES = frozenset({"requests", "httpx", "httpx2"})
+
+
+def _is_hub_wrapper(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    # "Force download failed due to the above error."; other ValueErrors are not wrappers
+    return name in _HUB_WRAPPER_ERROR_NAMES or (
+        name == "ValueError" and _HUB_FORCE_DOWNLOAD_TEXT_RE.search(str(exc)) is not None
+    )
+
+
+def _hub_error_cause(exc: BaseException) -> Optional[BaseException]:
+    cause, seen = exc, set()
+    while (
+        _is_hub_wrapper(cause)
+        and isinstance(cause.__cause__, Exception)
+        and id(cause) not in seen
+    ):
+        seen.add(id(cause))
+        cause = cause.__cause__
+    return None if cause is exc else cause
+
+
+def _is_http_client_network_error(exc: BaseException) -> bool:
+    return any(
+        cls.__name__ in _NETWORK_ERROR_NAMES
+        and (cls.__module__ or "").split(".", 1)[0] in _HTTP_CLIENT_PACKAGES
+        for cls in type(exc).__mro__
+    )
+
+
+def _describe_download_error(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}"
+    cause = _hub_error_cause(exc)
+    if cause is None:
+        return text
+    reason = f"{type(cause).__name__}: {cause}".strip().rstrip(":")
+    # The force is often ours, so this wrapper only hides the type callers catch
+    if type(exc).__name__ == "ValueError":
+        return reason
+    return text if str(cause) and str(cause) in text else f"{text} ({reason})"
+
+
 def _resolve_exception_class(type_name: str) -> "Optional[type]":
     """Maps a child's error class name back to its class so the parent re-raises the original type, including builtin OSError subclasses; unknown names give None."""
     if type_name == "OSError":
@@ -1723,6 +1917,10 @@ def _is_retryable_download_error(exc: BaseException, *, on_xet: bool) -> bool:
     # spend an HTTP child and the purge; programming errors stay unlisted and get one HTTP attempt
     if isinstance(exc, (KeyboardInterrupt, SystemExit, GeneratorExit)):
         return False
+    # A wrapper's own type and wording are the same for a timeout, a 403 and offline mode
+    cause = _hub_error_cause(exc)
+    if cause is not None:
+        return _is_retryable_download_error(cause, on_xet = on_xet)
     # LocalEntryNotFoundError mixes offline misses and HEAD errors; retry only transient hints
     if name == "LocalEntryNotFoundError" and any(
         hint in f"{name}: {exc}".lower() for hint in _TRANSIENT_ERROR_HINTS
@@ -1749,14 +1947,47 @@ def _is_retryable_download_error(exc: BaseException, *, on_xet: bool) -> bool:
         if _HUB_CONSISTENCY_ERROR_RE.search(str(exc)):
             return True
         return isinstance(exc, (ConnectionError, TimeoutError, BrokenPipeError, BlockingIOError))
+    if _is_http_client_network_error(exc):
+        return True
     text = f"{name}: {exc}".lower()
     if any(hint in text for hint in _TRANSIENT_ERROR_HINTS):
         return True
     return on_xet
 
 
+def _restart_files_with_a_partial() -> bool:
+    """Patch this process's hub: a leftover <etag>.incomplete restarts its file from byte 0, finished files stay. False if unpatchable."""
+    try:
+        from huggingface_hub import file_download
+
+        original = file_download._download_to_tmp_and_move
+        if not {"incomplete_path", "destination_path", "force_download"} <= set(
+            inspect.signature(original).parameters
+        ):
+            return False
+    except Exception:
+        return False
+
+    @functools.wraps(original)
+    def _download_to_tmp_and_move(*args, **kwargs):
+        # Older hubs append to that name (newer ones never open it); force_download makes the hub remove it first.
+        # A finished blob needs nothing: another download completed it while this one waited for the lock.
+        call = inspect.signature(original).bind(*args, **kwargs)
+        if (
+            os.path.lexists(call.arguments["incomplete_path"])
+            and not os.path.exists(call.arguments["destination_path"])
+        ):
+            call.arguments["force_download"] = True
+        return original(*call.args, **call.kwargs)
+
+    file_download._download_to_tmp_and_move = _download_to_tmp_and_move
+    return True
+
+
 def _child_download(*, kind: str, params: dict, token: Optional[str], repo_type: str) -> str:
     """Run the actual HF download for one attempt inside the spawn child."""
+    if params.get("_restart_partials") and not _restart_files_with_a_partial():
+        params = {**params, "force_download": True}
     if kind == "snapshot":
         from huggingface_hub import snapshot_download
 
@@ -1785,6 +2016,139 @@ def _child_download(*, kind: str, params: dict, token: Optional[str], repo_type:
     )
 
 
+_ASKING = threading.local()
+
+
+def _the_hub_is_not_silent() -> None:
+    """Marks this thread's question as answered in part, or refused with a wait: asking beside it only adds load."""
+    not_silent = getattr(_ASKING, "not_silent", None)
+    if not_silent is not None:
+        not_silent.set()
+
+
+def _ask_again_while_silent(ask: Callable[[], Any]) -> Any:
+    """ask(), and once more beside it after each pause in which the Hub stayed silent. The first answer counts, so a
+    slow one is never cut; a transient error only counts once no other request is still waiting."""
+    outcomes: Any = queue.SimpleQueue()
+    not_silent = threading.Event()
+
+    def _run() -> None:
+        _ASKING.not_silent = not_silent
+        try:
+            value = ask()
+            # The hub returns the error of a file request as the last item
+            last = value[-1] if isinstance(value, tuple) and value else None
+            outcomes.put((value, last if isinstance(last, Exception) else None, False))
+        except BaseException as e:  # noqa: BLE001 - raised again below
+            outcomes.put((None, e, True))
+
+    waiting = 0
+    for pause in (*_ASK_AGAIN_PAUSES, None):
+        if not not_silent.is_set():
+            threading.Thread(target = _run, name = "unsloth-hf-ask", daemon = True).start()
+            waiting += 1
+        deadline = None if pause is None else time.monotonic() + pause
+        while True:
+            try:
+                value, error, raised = outcomes.get(
+                    timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+                )
+            except queue.Empty:
+                break
+            waiting -= 1
+            if error is not None and waiting and _is_retryable_download_error(error, on_xet = False):
+                continue
+            if raised:
+                raise error
+            return value
+
+
+def _ask_the_hub_again_while_silent() -> None:
+    """In the child: one hung connection must not cost the download. The hub lists a repo without any timeout, and after
+    a first silent request for a file (10 s) it waits 60 s on the next one. A name this hub lacks stays unpatched."""
+    try:
+        from huggingface_hub import HfApi, file_download
+        from huggingface_hub.utils import _http
+    except Exception:
+        return
+    repo_info = getattr(HfApi, "repo_info", None)
+    list_repo_tree = getattr(HfApi, "list_repo_tree", None)
+    metadata = getattr(file_download, "_get_metadata_or_catch_error", None)
+    hub_time = getattr(_http, "time", None)
+
+    if hasattr(hub_time, "sleep"):
+        # The hub sleeps here between its own retries, after a 429 for as long as the Hub asked for
+        def _sleep(seconds):
+            _the_hub_is_not_silent()
+            hub_time.sleep(seconds)
+
+        _http.time = types.SimpleNamespace(**{**vars(hub_time), "sleep": _sleep})
+
+    if repo_info is not None:
+        HfApi.repo_info = lambda *args, **kwargs: _ask_again_while_silent(lambda: repo_info(*args, **kwargs))
+
+    if list_repo_tree is not None:
+        def _list(*args, **kwargs):
+            entries = []
+            for entry in list_repo_tree(*args, **kwargs):
+                _the_hub_is_not_silent()
+                entries.append(entry)
+            return entries
+
+        HfApi.list_repo_tree = lambda *args, **kwargs: _ask_again_while_silent(lambda: _list(*args, **kwargs))
+
+    if metadata is not None:
+        def _get_metadata_or_catch_error(*args, **kwargs):
+            # Only hub >= 1 passes this, for its second and patient request; the first one ends by itself after 10 s.
+            if not kwargs.get("retry_on_errors"):
+                return metadata(*args, **kwargs)
+            return _ask_again_while_silent(lambda: metadata(*args, **kwargs))
+
+        file_download._get_metadata_or_catch_error = _get_metadata_or_catch_error
+
+
+_REF_PAUSES = (0.02, 0.05, 0.1, 0.2, 0.4, 0.8, 1.0)
+
+
+def _share_the_ref_on_windows() -> None:
+    """In the child: files of one repo that start together on an empty cache all replace refs/main, and Windows refuses
+    that while another process has it open. A folder that cannot be written still ends with its error."""
+    if sys.platform != "win32":
+        return
+    try:
+        from huggingface_hub import file_download
+        write = file_download._cache_commit_hash_for_specific_revision
+    except Exception:
+        return
+
+    def _cache_commit_hash_for_specific_revision(storage_folder, revision, commit_hash):
+        ref = Path(storage_folder) / "refs" / revision
+        refused_paths = set()
+        try:
+            for pause in (*_REF_PAUSES, None):
+                try:
+                    return write(storage_folder, revision, commit_hash)
+                except PermissionError as refused:
+                    refused_paths.add(Path(refused.filename or ""))
+                    try:
+                        if ref.read_text() == commit_hash:
+                            return None
+                    except OSError:
+                        pass
+                    if pause is None:
+                        raise
+                time.sleep(pause * random.uniform(0.5, 1.5))
+        finally:
+            for path in refused_paths:
+                if path.parent == ref.parent and path.name.startswith(ref.name + ".") and path.name.endswith(".tmp"):
+                    try:
+                        path.unlink(missing_ok = True)
+                    except OSError:
+                        pass  # a virus scanner can hold it, which is also why the write was refused
+
+    file_download._cache_commit_hash_for_specific_revision = _cache_commit_hash_for_specific_revision
+
+
 def _download_child_entry(
     *,
     kind: str,
@@ -1795,6 +2159,8 @@ def _download_child_entry(
     result_queue: Any,
 ) -> None:
     """Sets Xet env before huggingface_hub import; own process group; never logs tokens or URLs"""
+    # Never set in the parent: another thread there may import unsloth_zoo just then and keep the triton stub for good.
+    os.environ["UNSLOTH_ZOO_DISABLE_GPU_INIT"] = "1"
     # Die with the parent on Linux under Unsloth (best-effort; module absent standalone).
     try:
         from utils.process_lifetime import bind_current_process_to_parent_lifetime  # type: ignore
@@ -1848,6 +2214,8 @@ def _download_child_entry(
         while True:
             time.sleep(3600)
 
+    _ask_the_hub_again_while_silent()
+    _share_the_ref_on_windows()
     try:
         path = _child_download(kind = kind, params = params, token = token, repo_type = repo_type)
         result_queue.put({"ok": True, "path": path})
@@ -1855,7 +2223,7 @@ def _download_child_entry(
         # Classify here, where status, errno and type are intact; the rung decides unrecognized errors, and only this child knows which rung it ran on
         result_queue.put({
             "ok": False,
-            "error": _scrub_in_child(f"{type(e).__name__}: {e}", token),
+            "error": _scrub_in_child(_describe_download_error(e), token),
             "retryable": _is_retryable_download_error(e, on_xet = not disable_xet),
         })
 
@@ -1923,11 +2291,7 @@ def _run_download_attempt(
         daemon = True,
     )
     # Set in parent around spawn; HF caches HF_HUB_DISABLE_XET at import, child-side too late
-    child_env = {
-        "HF_HUB_DISABLE_PROGRESS_BARS": "1",
-        # Skip unsloth_zoo's heavy torch / transformers / device init in the child.
-        "UNSLOTH_ZOO_DISABLE_GPU_INIT": "1",
-    }
+    child_env = {"HF_HUB_DISABLE_PROGRESS_BARS": "1"}
     if disable_xet:
         child_env["HF_HUB_DISABLE_XET"] = "1"
         child_env["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
@@ -2045,7 +2409,11 @@ def _run_download_attempt(
                     pass
                 # Capture this child's partials before killing it so the HTTP purge is scoped: per-pid open fds first,
                 # then post-baseline partials, else None for the coarser mtime guard
-                owned = _child_open_incomplete_blobs(proc.pid) if proc.pid else None
+                owned = (
+                    _child_open_repo_partials(proc.pid, repo_type, [repo_id], params.get("cache_dir"))
+                    if proc.pid
+                    else None
+                )
                 child_open = set(owned) if owned else set()
                 needs_inference = not owned and baseline_partials is not None
                 if needs_inference:
@@ -2837,11 +3205,25 @@ def _download_with_xet_fallback(
                         "and keeping every completed one.", label
                     )
                 else:
-                    logger.warning(
-                        "Unsafe partial for '%s' could not be cleared; forcing a clean "
-                        "HTTP re-download instead of an unsafe resume.", label
+                    restart_files = (
+                        kind == "snapshot"
+                        and bool(survivors)
+                        and all(name.endswith(INCOMPLETE_SUFFIX) for name in survivors)
                     )
-                    params = {**params, "force_download": True}
+                    if survivors and all(_partial_name_is_process_unique(name) for name in survivors):
+                        logger.info("Another download of '%s' seems to be running (or was stopped).", label)
+                    elif restart_files:
+                        logger.warning(
+                            "Unsafe partial for '%s' could not be cleared; fetching its file from the start "
+                            "instead of an unsafe resume, and keeping every completed one.", label
+                        )
+                    else:
+                        logger.warning(
+                            "Unsafe partial for '%s' could not be cleared; forcing a clean "
+                            "HTTP re-download instead of an unsafe resume.", label
+                        )
+                    # Unique names too: an older hub would append to a shared-name partial that appears meanwhile
+                    params = {**params, "_restart_partials" if restart_files else "force_download": True}
                     forced_clean_redownload = True
         elif disable_xet:
             # Re-check before each HTTP child; the force is released only when no *.incomplete file remains
@@ -2849,10 +3231,10 @@ def _download_with_xet_fallback(
             if forced_clean_redownload:
                 if present is not None and not present:
                     forced_clean_redownload = False
-                    params = {**params, "force_download": caller_force_download}
+                    params = {**params, "force_download": caller_force_download, "_restart_partials": False}
                 else:
                     logger.debug(
-                        "Keeping force_download for '%s': %s",
+                        "Keeping the clean re-download for '%s': %s",
                         label,
                         "cache not inspectable" if present is None
                         else f"{len(present)} partial(s) still present",
@@ -2860,11 +3242,11 @@ def _download_with_xet_fallback(
             elif present:
                 # An uninspectable cache leaves the guard as it was; no forced re-download without positive proof
                 logger.warning(
-                    "Partial for '%s' appeared after the guard was released; forcing a clean "
-                    "HTTP re-download instead of an unsafe resume.", label
+                    "Partial for '%s' appeared after the guard was released; fetching its file from the "
+                    "start instead of an unsafe resume.", label
                 )
                 forced_clean_redownload = True
-                params = {**params, "force_download": True}
+                params = {**params, "_restart_partials" if kind == "snapshot" else "force_download": True}
 
         kind_result, payload = _run_download_attempt(
             repo_id,
@@ -3046,6 +3428,24 @@ def _download_with_xet_fallback(
             pending_xet_failure = pending_xet_failure or _xet_failure_reason("Xet download stalled")
             _flush_pending_failure()
             disable_xet = True
+            continue
+        # Silent with no file in transfer: a new process often gets an answer at once, and finished files stay. A download
+        # that began on Xet has had its second process by now; a frozen transfer waited out the patient HTTP threshold.
+        if (
+            not xet_used
+            and http_used < http_budget
+            and _is_silent_hub_stall(payload or "")
+            and not (cancel_event is not None and cancel_event.is_set())
+        ):
+            logger.warning(
+                "The Hub did not answer for '%s' -- trying again (attempt %d of %d)",
+                label, http_used + 1, http_budget,
+            )
+            _safe_status(
+                on_status,
+                f"{label}: no answer from the Hub, trying again (attempt {http_used + 1} of {http_budget})",
+            )
+            _wait_before_http_retry(cancel_event)
             continue
         # An HTTP stall says nothing about Xet; a held Xet stall still counts at the final exit
         if pending_needs_http_success:

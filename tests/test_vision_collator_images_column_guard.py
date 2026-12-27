@@ -1,26 +1,14 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
 from __future__ import annotations
 
 import io
+import zlib
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 
 import unsloth_zoo.vision_utils as vu
 from unsloth_zoo.vision_utils import UnslothVisionDataCollator
@@ -121,21 +109,85 @@ def test_missing_local_path_still_raises_file_not_found():
         _collator()._extract_images_videos_for_example({"images": ["/no/such/image.png"]}, [])
 
 
-def _rotated_jpeg():
-    image = Image.new("RGB", (20, 10), (200, 10, 10))
+def _phone_photo(orientation = 6, format = "JPEG"):
+    image = Image.effect_noise((20, 10), 64).convert("RGB")
     exif = image.getexif()
-    exif[0x0112] = 6  # Orientation: rotate 90 CW on display
+    exif[0x0112] = orientation
     buf = io.BytesIO()
-    image.save(buf, format = "JPEG", exif = exif)
+    image.save(buf, format = format, exif = exif)
     return buf.getvalue()
 
 
-def test_exif_orientation_matches_datasets_decode():
+def _chat_image(image):
+    messages = [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": "a"}]}]
+    images, _, _ = _collator()._extract_images_videos_for_example({"messages": messages}, messages)
+    return images[0]
+
+
+def _column_image(image):
+    images, _, _ = _collator()._extract_images_videos_for_example({"images": [image]}, [])
+    return images[0]
+
+
+def _exif_after_pixels(png, kind):
+    start = png.index(b"eXIf") - 4
+    end = start + 12 + int.from_bytes(png[start:start + 4], "big")
+    exif = png[start + 8:end - 4]
+    kind, data = {
+        "eXIf": (b"eXIf", exif),
+        "text": (b"tEXt", b"Raw profile type exif\0\nexif\n%8d\n%s\n" % (len(exif), exif.hex().encode())),
+        "XMP": (b"iTXt", b'XML:com.adobe.xmp\0\0\0\0\0<x tiff:Orientation="%d"/>' % Image.open(io.BytesIO(png)).getexif()[0x0112]),
+    }[kind]
+    chunk = lambda kind, data: len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+    camera = Image.Exif()
+    camera[0x010F] = "Phone"
+    header = chunk(b"eXIf", camera.tobytes()[6:]) if kind == b"iTXt" else b""
+    return png[:start] + header + png[end:-12] + chunk(kind, data) + chunk(b"prVt", b"\0" * 2 ** 21) + png[-12:]
+
+
+@pytest.mark.parametrize("load", [_chat_image, _column_image])
+@pytest.mark.parametrize("format", ["JPEG", "PNG", "TIFF", "PNG late eXIf", "PNG late text", "PNG late XMP"])
+def test_exif_orientation_matches_datasets_decode(load, format):
     datasets = pytest.importorskip("datasets")
-    data = _rotated_jpeg()
-    expected = datasets.Image().decode_example({"bytes": data, "path": None})
-    images, _, _ = _collator()._extract_images_videos_for_example({"images": [{"bytes": data, "path": None}]}, [])
-    assert images[0].size == expected.size == (10, 20)
+    for orientation in range(1, 9):
+        data = _phone_photo(orientation, format.split()[0])
+        if "late" in format: data = _exif_after_pixels(data, format.split()[-1])
+        expected = datasets.Image().decode_example({"bytes": data, "path": None})
+        image = load({"bytes": data, "path": None})
+        assert image.size == expected.size == ((10, 20) if orientation > 4 else (20, 10))
+        assert image.tobytes() == expected.tobytes()
+        assert ImageOps.exif_transpose(image).tobytes() == expected.tobytes()  # not turned twice
+
+
+def test_a_phone_photo_given_as_a_path_is_upright(tmp_path):
+    path = tmp_path / "photo.jpg"
+    path.write_bytes(_phone_photo())
+    assert _chat_image(str(path)).size == (10, 20)
+
+
+@pytest.mark.parametrize("format", ["JPEG", "PNG"])
+def test_a_picture_that_is_upright_is_not_decoded_early(format):
+    image = vu._decode_image(_phone_photo(1, format))
+    assert image.tile
+    image.load()
+    assert image.size == (20, 10)
+
+
+def test_damaged_exif_does_not_stop_training():
+    data = _phone_photo()
+    start = data.index(b"Exif\0\0") + 6
+    # An XResolution that is text: Pillow's exif_transpose cannot write such tags back.
+    tags = b"MM\0*\0\0\0\x08\0\x02" + b"\x01\x12\0\x03\0\0\0\x01\0\x06\0\0" + b"\x01\x1a\0\x02\0\0\0\x03ab\0\0" + b"\0" * 4
+    length = int.from_bytes(data[start - 8:start - 6], "big")
+    unwritable = data[:start - 8] + (len(tags) + 8).to_bytes(2, "big") + b"Exif\0\0" + tags + data[start - 8 + length:]
+    assert _chat_image({"bytes": unwritable}).size == (10, 20)
+
+    from PIL import PngImagePlugin
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Raw profile type exif", "\nexif\n  4\nzzzz")
+    buf = io.BytesIO()
+    Image.new("RGB", (20, 10)).save(buf, format = "PNG", pnginfo = info)
+    assert _chat_image({"bytes": buf.getvalue()}).size == (20, 10)
 
 
 def test_line_wrapped_base64_decodes():

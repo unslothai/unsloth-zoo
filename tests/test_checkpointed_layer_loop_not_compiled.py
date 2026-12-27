@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Looping over GradientCheckpointingLayer must not compile: Dynamo skips the checkpoint call."""
 
@@ -39,7 +26,6 @@ def _check(module, name):
 
 def test_loops_over_checkpointed_layers():
     assert _check(wav2vec2, "Wav2Vec2FeatureEncoder")
-    # No loop / no checkpointed children.
     assert not _check(wav2vec2, "Wav2Vec2FeatureProjection")
     assert not _check(wav2vec2, "Wav2Vec2FeedForward")
     assert not _check(wav2vec2, "Wav2Vec2PositionalConvEmbedding")
@@ -92,6 +78,5 @@ def test_wav2vec2_feature_encoder_not_compiled(tmp_path):
         ) is not None
 
     assert not compiled("Wav2Vec2FeatureEncoder"), payload["log"][-3000:]
-    # Siblings without a checkpointed-layer loop keep compiling.
     assert compiled("Wav2Vec2FeatureProjection")
     assert compiled("Wav2Vec2FeedForward")

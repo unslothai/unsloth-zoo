@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Dense experts beside stale bnb stats load dense; v5 misreads bf16 as nf4; 4.x ignores them."""
 import os
 import shutil
 
@@ -34,7 +20,6 @@ LAYER = "model.layers.0.mlp.experts.gate_up_proj"
 def _require_v5_moe_quantization():
     common = pytest.importorskip("unsloth_zoo.temporary_patches.common")
     if not common.is_transformers_v5_moe_quantization_available():
-        # Feature check, not a version pin: transformers 4.x has no WeightConverter pipeline.
         pytest.skip(reason = "transformers lacks the v5 WeightConverter MoE loading API this deserializer plugs into")
 
 
@@ -76,7 +61,6 @@ def test_a_dense_expert_beside_stale_stats_stays_dense(monkeypatch):
 
 
 def test_a_dense_expert_beside_stale_stats_gets_the_lone_weight_dtype(monkeypatch):
-    # Dense expert keeps the model dtype on transformers 5.21+, as a stats-free one does.
     M = pytest.importorskip("unsloth_zoo.temporary_patches.moe_utils_bnb4bit")
     recorded = []
     op = _deserializer(monkeypatch, recorded)
@@ -100,7 +84,7 @@ def test_a_packed_expert_still_deserializes(monkeypatch):
 
 @pytest.mark.parametrize("storage", [torch.bfloat16, torch.float16, torch.float32])
 def test_a_packed_expert_in_float_quant_storage_still_deserializes(monkeypatch, storage):
-    # A float bnb_4bit_quant_storage still gives a packed [n, 1] payload, not a dense one.
+    # A float bnb_4bit_quant_storage still gives a packed [n, 1] payload.
     recorded = []
     op = _deserializer(monkeypatch, recorded)
     packed = torch.zeros(512, 1, dtype = storage)
@@ -136,7 +120,6 @@ def test_tiny_gpt_oss_with_stale_expert_stats_loads_exact_experts(tmp_path):
 
     src = "trl-internal-testing/tiny-GptOssForCausalLM"
     ckpt = str(tmp_path / "bf16")
-    # T4 / pre-Ampere cards have no native bf16: run the same check in fp16 there.
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation = False) else torch.float16
     ref = AutoModelForCausalLM.from_pretrained(src, dtype = dtype)
     torch.manual_seed(0)
@@ -159,7 +142,6 @@ def test_tiny_gpt_oss_with_stale_expert_stats_loads_exact_experts(tmp_path):
 
     tensors = load_file(os.path.join(saved, "model.safetensors"))
     stale = [n for n in tensors if ".experts.gate_up_proj." in n or ".experts.down_proj." in n]
-    # Fail, not pass vacuously, if the 4-bit save has no expert stats to leave stale.
     assert stale, "the 4-bit save kept dense experts, so no stale expert stats can be built"
     dense = str(tmp_path / "dense_with_stale_stats")
     os.makedirs(dense)

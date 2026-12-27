@@ -1,26 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Windows: let NVRTC find the nvrtc-builtins DLL that ships in torch\\lib.
-
-NVRTC loads ``nvrtc-builtins64_<ver>.dll`` by name with its own LoadLibrary call, which searches PATH but not
-the directories torch registers through ``os.add_dll_directory``. On a torch build where that name is not
-otherwise reachable, every NVRTC / jiterator kernel fails with "failed to open nvrtc-builtins64_<ver>.dll"
-even though the DLL is in torch\\lib. Prepending torch\\lib to PATH before the first such kernel fixes it.
-Runs before torch is imported and never imports it."""
+"""NVRTC finds its builtins DLL through PATH, not os.add_dll_directory; run before the first NVRTC kernel."""
 
 from __future__ import annotations
 
@@ -33,7 +14,7 @@ __all__ = ["expose_torch_lib_to_nvrtc"]
 
 
 def _torch_lib_dir() -> Optional[str]:
-    """torch\\lib of the installed torch, found without importing torch."""
+    """Must not import torch."""
     try:
         from importlib.util import find_spec
 
@@ -48,9 +29,7 @@ def _torch_lib_dir() -> Optional[str]:
 
 
 def _loads_by_name(name: str, environ = os.environ) -> bool:
-    """Whether a bare-name LoadLibrary, as NVRTC's own call does, finds ``name`` in the executable's folder, the
-    system folders or PATH. Looked up on disk, never loaded: a load probe also searches the current folder, so an
-    import from a folder another account can write would run whatever DLL of that name was left there."""
+    """Looked up on disk, never loaded: a load probe could run a DLL planted in the current folder."""
     dirs = [os.path.dirname(exe) for exe in (sys.executable, getattr(sys, "_base_executable", None)) if exe]
     root = environ.get("SystemRoot") or environ.get("windir")
     if root:
@@ -71,8 +50,7 @@ def expose_torch_lib_to_nvrtc(
     loads_by_name: Callable[[str], bool] = _loads_by_name,
     environ = os.environ,
 ) -> bool:
-    """Prepend torch\\lib to PATH when it ships an nvrtc-builtins DLL that a bare-name load cannot find.
-    Returns True when PATH changed. Never raises: a failed check leaves PATH alone."""
+    """Returns True when PATH changed; never raises."""
     if platform != "win32":
         return False
     try:

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Chunked lm_head forward for live PEFT adapters: full logits never exist, and loss and grads must
-match the all-rows path (UNSLOTH_CHUNKED_MODULE_HEAD=0), on CPU float64."""
 
 import copy
 
@@ -55,13 +39,13 @@ def _head(dropout = 0.0, train_base = False, dtype = torch.float64):
 
 def _labels():
     labels = torch.randint(0, V, (B, T), generator = torch.Generator().manual_seed(1))
-    labels[0, :5] = -100  # prompt rows
+    labels[0, :5] = -100
     labels[1, 7] = -100
     return labels
 
 
 def _close(got, want, got_g = (), want_g = ()):
-    # The loss upcasts the logits to float32 (not float64): chunk sums differ in the last float32 bits.
+    # The loss upcasts logits to float32, not float64, so chunk sums differ in the last bits.
     torch.testing.assert_close(got, want, rtol = 1e-6, atol = 1e-7)
     assert len(got_g) == len(want_g)
     for g, w in zip(got_g, want_g):
@@ -126,7 +110,6 @@ def test_fp32_head_matches_and_grad_scale_is_divided_out(monkeypatch):
 
 
 def test_head_never_sees_all_rows_nor_ignored_rows(monkeypatch):
-    # Flip: the all-rows forward called the head once on every row (full logits, ignored rows included).
     head = _head()
     seen = []
     head.register_forward_hook(lambda m, args, out: seen.append(args[0].reshape(-1, H).shape[0]))
@@ -143,7 +126,6 @@ def test_head_never_sees_all_rows_nor_ignored_rows(monkeypatch):
 
 
 def _recorded_dropout(monkeypatch):
-    """Record each chunked call's all-rows dropout masks and labelled row indices."""
     seen = []
     real_chunks = ce._module_head_chunks
 
@@ -162,7 +144,6 @@ def _recorded_dropout(monkeypatch):
 
 
 def _all_rows_with_masks(head, hidden, labels, call, monkeypatch, **kw):
-    """The all-rows path with each lora_dropout replaced by the chunked call's recorded mask."""
     dropouts = [m for m in head.modules() if isinstance(m, torch.nn.Dropout) and m.p > 0]
     assert len(dropouts) == len(call["masks"]) == 1
     full = torch.zeros(call["n"], H, dtype = torch.bool)
@@ -187,8 +168,8 @@ def test_live_dropout_is_chunked_with_one_all_rows_mask(rows, hidden_grad, monke
     assert ce._MODULE_HEAD_DROPOUT_CHUNKED_CALLS - before == 1
     mask = seen[0]["masks"][0]
     assert mask.shape == (int((_labels()[..., 1:] != -100).sum()), H)
-    assert 0 < (~mask).sum() < mask.numel()  # some dropped, some kept
-    assert not head.lora_dropout["default"].__dict__.get("forward")  # own forward restored
+    assert 0 < (~mask).sum() < mask.numel()
+    assert not head.lora_dropout["default"].__dict__.get("forward")
     want, want_g, n0 = _all_rows_with_masks(head, hidden, _labels(), seen[0], monkeypatch)
     assert n0 == 0
     assert len(got_g) == 4 + hidden_grad and all(g.abs().sum() > 0 for g in got_g)
@@ -223,7 +204,7 @@ def test_dropout_kill_switch_and_p1_keep_the_all_rows_forward(p, monkeypatch):
 
 
 def test_non_lora_dropout_keeps_the_all_rows_forward(monkeypatch):
-    # A dropout that is not a LoRA input dropout (here wrapped around the head's base layer) is drawn per call.
+    # A dropout that is not a LoRA input dropout is drawn per call.
     head = _head()
     head.extra_dropout = torch.nn.Dropout(0.2)
     hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
@@ -232,7 +213,7 @@ def test_non_lora_dropout_keeps_the_all_rows_forward(monkeypatch):
 
 
 def test_eval_dropout_is_chunked_without_masks(monkeypatch):
-    head = _head(dropout = 0.3).eval()  # eval dropout draws nothing
+    head = _head(dropout = 0.3).eval()
     hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
     before = ce._MODULE_HEAD_DROPOUT_CHUNKED_CALLS
     want, want_g, _ = _run(head, hidden, _labels(), False, monkeypatch = monkeypatch)
@@ -276,8 +257,7 @@ def test_traced_call_keeps_the_all_rows_forward(monkeypatch):
 
 
 def _fp16_case(monkeypatch, chunked, scaling = None):
-    """A float16 LoRA head (trainable bias), 32000 vocabulary, 1648 labelled rows: per-element gradients sit at the
-    float16 subnormal floor. Returns each trainable tensor's error against the float32 head, and the engagement."""
+    """float16 head whose per-element gradients sit at the float16 subnormal floor."""
     torch.manual_seed(0)
     toy = torch.nn.Module()
     toy.lm_head = torch.nn.Linear(512, 32000, bias = True)
@@ -292,7 +272,7 @@ def _fp16_case(monkeypatch, chunked, scaling = None):
     hidden = torch.randn(1, 2048, 512) * 0.5
     monkeypatch.setattr(ce, "_MODULE_HEAD_ROWS", 300, raising = False)
     monkeypatch.setattr(ce, "_CHUNKED_MODULE_HEAD", chunked, raising = False)
-    upstream = 2.0 * (scaling or 1.0)  # a loss weight of 2, times the GradScaler scale when there is one
+    upstream = 2.0 * (scaling or 1.0)
     out = []
     for head, h in ((head16, hidden.half()), (ref, hidden)):
         before = getattr(ce, "_MODULE_HEAD_CHUNKED_CALLS", 0)
@@ -307,7 +287,7 @@ def _fp16_case(monkeypatch, chunked, scaling = None):
 
 
 def test_fp16_without_a_grad_scaler_keeps_the_all_rows_forward(monkeypatch):
-    # No loss scale: fp16 keeps all-rows, since chunked grads round before the upstream factor.
+    # Without a loss scale, chunked fp16 grads would round before the upstream factor.
     want, _ = _fp16_case(monkeypatch, chunked = False)
     got, engaged = _fp16_case(monkeypatch, chunked = True)
     torch.testing.assert_close(got, want, rtol = 1e-3, atol = 0)
@@ -323,7 +303,7 @@ def test_fp16_with_a_grad_scaler_stays_chunked(monkeypatch):
 
 @pytest.mark.parametrize("hook_name", ["_adapter_names_pre_forward_hook", "_alora_offsets_pre_forward_hook"])
 def test_per_example_head_hooks_keep_the_all_rows_forward(hook_name, monkeypatch):
-    # PEFT's adapter_names / aLoRA offsets hooks index the original batch and positions, not row chunks.
+    # PEFT's adapter_names and aLoRA offsets hooks index the original batch, not row chunks.
     head = _head()
     hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
     hook = lambda module, args, kwargs: None  # noqa: E731
@@ -339,7 +319,7 @@ def test_per_example_head_hooks_keep_the_all_rows_forward(hook_name, monkeypatch
 
 
 def test_non_lora_adapters_and_flat_parameters_keep_the_all_rows_forward(monkeypatch):
-    # LoHa / LoKr draw rank / module dropout once per forward; FSDP1 flat parameters hide the head's tensors.
+    # LoHa/LoKr draw dropout once per forward; FSDP1 flat parameters hide the head's tensors.
     torch.manual_seed(0)
     cfg = peft.LoHaConfig(r = 4, alpha = 8, target_modules = ["lm_head"], rank_dropout = 0.5, init_weights = False)
     loha = peft.get_peft_model(_Toy().to(torch.float64), cfg).train().base_model.model.lm_head
@@ -374,8 +354,7 @@ def test_dora_head_stays_chunked_and_matches(monkeypatch):
 @pytest.mark.skipif(not hasattr(peft, "VeloraConfig"), reason = "VeLoRA needs PEFT >= 0.20")
 @pytest.mark.parametrize("dropout", [0.0, 0.25])
 def test_velora_head_keeps_the_all_rows_forward(dropout, monkeypatch):
-    # Flip: VeLoRA's batch_average projection is the mean of the rows of one call, so per-chunk calls changed
-    # the lora_A gradient (over 100% relative) while the loss stayed the same.
+    # VeLoRA's batch_average projection averages one call's rows, so chunking changes lora_A grads.
     head = _variant_head(dropout, velora_config = peft.VeloraConfig(num_groups = 4, init_type = "batch_average"))
     hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
     torch.manual_seed(3)
@@ -388,7 +367,7 @@ def test_velora_head_keeps_the_all_rows_forward(dropout, monkeypatch):
 
 @pytest.mark.skipif(not hasattr(peft, "MontecloraConfig"), reason = "MonteCLoRA needs PEFT >= 0.20")
 def test_monteclora_head_samples_once_per_loss(monkeypatch):
-    # Flip: MonteCLoRA draws a lora_A perturbation per forward; per-chunk calls drew one per chunk.
+    # MonteCLoRA draws a lora_A perturbation per forward, so chunking would draw one per chunk.
     head = _variant_head(0.25, monteclora_config = peft.MontecloraConfig(num_samples = 2))
     calls = []
     head.register_forward_hook(lambda m, args, out: calls.append(args[0].shape))

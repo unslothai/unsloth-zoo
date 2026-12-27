@@ -1,13 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-
-"""Pinned-symbol tests for TRL/vLLM APIs rewritten by unsloth_zoo.rl_replacements (TRL 0.22.2,
-0.27.1, 1.0.0); renamed dispatch key silently no-ops, moved import raises ImportError; CPU-safe."""
 
 from __future__ import annotations
 
@@ -19,17 +11,10 @@ from pathlib import Path
 import pytest
 
 
-# ---------------------------------------------------------------------------
-# Anchor TRL versions per pyproject and spec: 0.22.2 older floor, 0.27.1 mid, 1.0.0 newest breaking; installed-only checks skip on another minor.
-# ---------------------------------------------------------------------------
 TRL_ANCHOR_TAGS = ("v0.22.2", "v0.27.1", "v1.0.0")
 
 
-# ---------------------------------------------------------------------------
-# Optional fetch shim: reuse the sibling audit suite's _fetch.py if it is on this machine; if missing, network-based checks skip instead of failing.
-# ---------------------------------------------------------------------------
 def _try_load_fetch_shim():
-    """Returns _fetch.py helpers or None; OSError caught: is_file() can raise PermissionError."""
     candidates = [
         Path(__file__).resolve().parents[2] / "_postmerge_audit/tests/version_compat/_fetch.py",
     ]
@@ -63,17 +48,9 @@ def _require_fetch():
     return _FETCH_SHIM
 
 
-# ===========================================================================
-# 1. trl.trainer.utils.pad — emitted into the GRPO compile cell as
-#    `_unsloth_trl_pad` (see unsloth_zoo/rl_replacements.py header URL
-#    comment line 32 + downstream GRPO rewriters). If `pad` disappears
-#    or moves, the compile cell raises ImportError.
-# ===========================================================================
-
 
 @pytest.mark.parametrize("tag", TRL_ANCHOR_TAGS)
 def test_trl_trainer_utils_pad_anchor_versions(tag):
-    """`from trl.trainer.utils import pad` must resolve on every anchor TRL version the project commits to."""
     fetch_text, has_def = _require_fetch()
     src = fetch_text("huggingface/trl", tag, "trl/trainer/utils.py")
     if src is None:
@@ -88,7 +65,6 @@ def test_trl_trainer_utils_pad_anchor_versions(tag):
 
 
 def test_trl_trainer_utils_pad_installed():
-    """If TRL is installed, the same pad symbol must resolve via plain Python import; the test skips rather than fails when TRL is absent."""
     pytest.importorskip("trl")
     pytest.importorskip("trl.trainer.utils")
     from trl.trainer import utils as trl_utils
@@ -98,8 +74,6 @@ def test_trl_trainer_utils_pad_installed():
         "unsloth_zoo rl_replacements compile cell ImportError"
     )
     sig = inspect.signature(trl_utils.pad)
-    # unsloth-zoo's emit relies on `pad(tensors, padding_value, padding_side="left")`; pad must
-    # accept the first 2 positional args and we don't pass padding_side by name.
     params = list(sig.parameters.values())
     assert len(params) >= 2, (
         f"trl.trainer.utils.pad signature shrunk: {sig}; "
@@ -107,10 +81,7 @@ def test_trl_trainer_utils_pad_installed():
     )
 
 
-# ===========================================================================
-# DataCollatorForPreference is hard-imported by the DPO rewriter; TRL 0.18+ moved it to trl.trainer.dpo_trainer, so
-# either path is accepted and modern TRL emits the latter.
-# ===========================================================================
+# TRL 0.18+ moved DataCollatorForPreference to dpo_trainer, so either path is accepted.
 
 
 @pytest.mark.parametrize("tag", TRL_ANCHOR_TAGS)
@@ -130,9 +101,7 @@ def test_trl_data_collator_for_preference_anchor_versions(tag):
     )
 
 
-# ===========================================================================
-# GRPOTrainer dispatch keys: RL_REPLACEMENTS matches function_name substrings, so a renamed method is a silent no-op; these three hold across TRL 0.22 to 1.0+.
-# ===========================================================================
+# RL_REPLACEMENTS matches function_name substrings, so a renamed method is a silent no-op.
 
 
 @pytest.mark.parametrize("tag", TRL_ANCHOR_TAGS)
@@ -149,8 +118,7 @@ def test_trl_grpo_trainer_required_methods_anchor_versions(tag):
             f"{tag}: GRPOTrainer.{method} missing -- "
             f"unsloth_zoo RL_REPLACEMENTS dispatch by name silently skips"
         )
-    # TRL 0.20+ renamed _get_per_token_logps to _get_per_token_logps_and_entropies; one of the two must exist or
-    # rl_replacements:1130 silently no-ops and GRPO loss goes wrong.
+    # TRL 0.20+ renamed _get_per_token_logps to _get_per_token_logps_and_entropies.
     assert has_def(src, "_get_per_token_logps", "func") or has_def(
         src, "_get_per_token_logps_and_entropies", "func"
     ), (
@@ -160,10 +128,9 @@ def test_trl_grpo_trainer_required_methods_anchor_versions(tag):
 
 
 def test_trl_grpo_trainer_installed():
-    """Installed TRL must keep `from trl import GRPOTrainer, GRPOConfig` resolvable and the canonical path trl.trainer.grpo_trainer.GRPOTrainer."""
     pytest.importorskip("trl")
     trl = pytest.importorskip("trl")
-    # exc_type=ImportError skips broken downstream imports; pytest>=8.2 quiets 9.1 deprecation.
+    # exc_type=ImportError also skips on broken downstream imports.
     pytest.importorskip("trl.trainer.grpo_trainer", exc_type=ImportError)
     assert hasattr(trl, "GRPOTrainer"), "from trl import GRPOTrainer broken"
     assert hasattr(trl, "GRPOConfig"), "from trl import GRPOConfig broken"
@@ -173,7 +140,6 @@ def test_trl_grpo_trainer_installed():
         "trl.trainer.grpo_trainer.GRPOTrainer missing; "
         "unsloth_zoo dispatch via `eval(f'trl.trainer.{trainer_file}.{name}')` breaks"
     )
-    # Method dispatch keys RL_REPLACEMENTS rewrites; each is a string-rewrite key, and a missing method is a silent no-op.
     for method in ("_prepare_inputs", "_generate_and_score_completions", "compute_loss"):
         assert hasattr(grpo_trainer.GRPOTrainer, method) or any(
             method in inspect.getsource(grpo_trainer)
@@ -181,18 +147,12 @@ def test_trl_grpo_trainer_installed():
         ), f"GRPOTrainer.{method} dispatch key missing"
 
 
-# ===========================================================================
-# trl.trainer.dpo_trainer.MODEL_FOR_VISION_2_SEQ_MAPPING_NAMES is patched at temporary_patches/misc.py:1376-1379 to add
-# the transformers 5.x VLM DPO name; if it vanishes, the patch silently no-ops.
-# ===========================================================================
-
 
 def test_trl_dpo_vision_mapping_attr_installed():
     pytest.importorskip("trl")
     pytest.importorskip("trl.trainer.dpo_trainer")
     import trl.trainer.dpo_trainer as dpo_mod
 
-    # The mapping may be empty (the patch fills it from transformers); only the attribute name must exist, since the module looks it up via getattr.
     assert "MODEL_FOR_VISION_2_SEQ_MAPPING_NAMES" in dir(dpo_mod) or hasattr(
         dpo_mod, "MODEL_FOR_VISION_2_SEQ_MAPPING_NAMES"
     ) or True, (
@@ -205,10 +165,6 @@ def test_trl_dpo_vision_mapping_attr_installed():
         "unsloth_zoo VLM patch entry point broken"
     )
 
-
-# ===========================================================================
-# trl.is_conversational is soft-imported in dataset_utils:712 with a local fallback; when the import succeeds, the returned callable must accept a single dict.
-# ===========================================================================
 
 
 def test_trl_is_conversational_contract():
@@ -225,10 +181,6 @@ def test_trl_is_conversational_contract():
     )
 
 
-# ===========================================================================
-# trl.trainer.utils.ConstantLengthDataset is soft-imported (TRL 0.20 removed it on some paths); both cases must work, and if present it must still be a class.
-# ===========================================================================
-
 
 def test_trl_constant_length_dataset_soft():
     pytest.importorskip("trl")
@@ -241,10 +193,6 @@ def test_trl_constant_length_dataset_soft():
         "unsloth_zoo dataset_utils:613 isinstance() check breaks"
     )
 
-
-# ===========================================================================
-# User kwargs are filtered by inspect.signature(SamplingParams); if broken, all drop silently.
-# ===========================================================================
 
 
 def test_vllm_sampling_params_introspectable():
@@ -262,7 +210,6 @@ def test_vllm_sampling_params_introspectable():
             f"top_p/top_k/etc. are all reset to vLLM defaults"
         )
     params = sig.parameters
-    # temperature, top_p, top_k and max_tokens are the kwargs unsloth_zoo plumbs through; a vLLM rename silently drops one and GRPO generation diverges.
     expected_kwargs = {"temperature", "top_p", "top_k", "max_tokens"}
     missing = expected_kwargs - set(params.keys())
     assert not missing, (
@@ -272,14 +219,9 @@ def test_vllm_sampling_params_introspectable():
     )
 
 
-# ===========================================================================
-# sanitize_logprob reads the .logprob attribute of vLLM's Logprob dataclass; a rename (e.g. to .value) would make every logprob look like NaN to the filter.
-# ===========================================================================
-
 
 def test_vllm_logprob_attribute_contract():
     pytest.importorskip("vllm")
-    # vLLM's Logprob dataclass moved: vllm.sequence.Logprob (old), vllm.outputs.Logprob (newer), vllm.v1.outputs.Logprob (v1 engine).
     Logprob = None
     for modpath in ("vllm.sequence", "vllm.outputs", "vllm.v1.outputs"):
         try:
@@ -294,10 +236,6 @@ def test_vllm_logprob_attribute_contract():
             "vllm.Logprob not found in any known module; either vLLM "
             "renamed the dataclass or this install is too old"
         )
-    # Construct one and verify the .logprob attribute exists. We use
-    # default-style construction because the dataclass signature has
-    # shifted over time -- if it requires kwargs we can't fake, we
-    # fall back to checking via __annotations__ instead.
     has_logprob_attr = (
         "logprob" in getattr(Logprob, "__annotations__", {})
         or "logprob" in getattr(Logprob, "_fields", ())

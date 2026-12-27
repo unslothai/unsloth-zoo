@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import importlib.util
 import pathlib
@@ -23,7 +10,6 @@ pytest.importorskip("msgspec")
 
 
 def _request_class():
-    # Load the module from this tree directly so the test never needs vLLM's runtime imports.
     path = pathlib.Path(__file__).resolve().parents[1] / "unsloth_zoo" / "vllm_lora_request.py"
     spec = importlib.util.spec_from_file_location("_zoo_vllm_lora_request", path)
     module = importlib.util.module_from_spec(spec)
@@ -35,7 +21,6 @@ def test_two_generations_of_one_name_stay_distinct_in_a_batch():
     LoRARequest = _request_class()
     old = LoRARequest("policy", 41, "adapters/v1")
     new = LoRARequest("policy", 42, "adapters/v2")
-    # vLLM builds a batch's active adapters as a set, then loads each by lora_int_id.
     active = {old, new, LoRARequest("policy", 41, "adapters/v1")}
     assert old != new
     assert sorted(r.lora_int_id for r in active) == [41, 42]
@@ -46,3 +31,25 @@ def test_the_same_request_still_deduplicates_and_distinct_names_stay_apart():
     assert LoRARequest("a", 7, "adapters/a") == LoRARequest("a", 7, "adapters/a")
     assert len({LoRARequest("a", 7, "adapters/a"), LoRARequest("a", 7, "adapters/a")}) == 1
     assert len({LoRARequest("a", 7, "adapters/a"), LoRARequest("b", 7, "adapters/a")}) == 2
+
+
+def test_the_fields_that_newer_vllm_reads_on_every_request():
+    LoRARequest = _request_class()
+    for request in (LoRARequest("policy", 41, "adapters/v1"), LoRARequest("policy", 42, lora_tensors = {}, lora_config = {})):
+        assert (request.load_inplace, request.is_3d_lora_weight, request.lora_version) == (False, False, None)
+
+
+def test_every_field_of_the_installed_vllm_is_there():
+    request = pytest.importorskip("vllm.lora.request")
+    # Only vLLM's own worker manager, which Unsloth replaces, reads tensorizer_config_dict.
+    missing = set(request.LoRARequest.__struct_fields__) - set(_request_class().__struct_fields__)
+    assert missing <= {"tensorizer_config_dict"}
+
+
+def test_the_cache_version_survives_the_way_to_another_process():
+    import msgspec
+    LoRARequest = _request_class()
+    sent = LoRARequest("policy", 41, "adapters/v1", lora_version = "step-1")
+    got = msgspec.msgpack.decode(msgspec.msgpack.encode(sent), type = LoRARequest)
+    assert (got.lora_version, got.load_inplace, got.lora_path) == ("step-1", False, "adapters/v1")
+    assert got.lora_config is None

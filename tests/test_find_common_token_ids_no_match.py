@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""No core when absent: never the bare [0] sentinel (masks <unk>/<pad>) or a sentinel-glued id."""
 
 import pytest
 
@@ -36,7 +21,7 @@ class StubTokenizer:
         return result
 
 
-# Variants share only the [0] sentinel, so the core is [0] - absent from "X" ([1, 2]).
+# Variants share only the [0] sentinel, so the core [0] is absent from "X".
 NO_COMMON_CORE = {
     "X": [1, 2],
     "\nX": [9, 1, 2],
@@ -47,7 +32,6 @@ NO_COMMON_CORE = {
 
 
 def test_core_absent_from_component_reports_no_core():
-    """An unlocated core is reported as no core, with no optional context."""
     tokenizer = StubTokenizer(NO_COMMON_CORE)
 
     substring, optional_left, optional_right = _find_common_token_ids("X", tokenizer, False)
@@ -67,7 +51,6 @@ def test_core_absent_from_component_reports_no_core():
 
 
 def test_component_tokenizing_to_nothing_does_not_raise_unbound_local():
-    """An empty tokenization must not blow up on an unbound loop variable."""
     tokenizer = StubTokenizer()
 
     try:
@@ -80,7 +63,6 @@ def test_component_tokenizing_to_nothing_does_not_raise_unbound_local():
 
 
 def test_empty_explicit_marker_raises_named_error():
-    """Empty explicit marker -> named error. Auto-detect cannot reach this."""
     tokenizer = StubTokenizer()
 
     with pytest.raises(ValueError, match="response_part could not be resolved"):
@@ -92,12 +74,11 @@ def test_empty_explicit_marker_raises_named_error():
         train_on_responses_only(
             None, "", "assistant:", tokenizer=tokenizer, return_function=True
         )
-    # force_match defaults to True here, so retrying with it is not a fix worth naming.
+    # force_match already defaults to True here.
     assert "force_match" not in str(caught.value)
 
 
 def test_unlocated_core_raises_before_a_masking_function_exists():
-    """A marker whose core was never located must raise before a masking closure is built; a bare [0] core masked [41, 0, 42, 0, 43] so token 42 was trained on."""
     tokenizer = StubTokenizer(NO_COMMON_CORE)
 
     with pytest.raises(ValueError, match="instruction_part could not be resolved") as caught:
@@ -109,12 +90,10 @@ def test_unlocated_core_raises_before_a_masking_function_exists():
             tokenizer=tokenizer,
             return_function=True,
         )
-    # This one IS fixable by force_match=True, per the test below, so say so.
     assert "force_match = True" in str(caught.value)
 
 
 def test_same_marker_with_force_match_still_builds_a_masking_function():
-    """Only unrecoverable cases are rejected; the same marker with force_match=True builds."""
     tokenizer = StubTokenizer(NO_COMMON_CORE)
 
     mask_fn = train_on_responses_only(
@@ -126,7 +105,6 @@ def test_same_marker_with_force_match_still_builds_a_masking_function():
 
 
 def test_normal_marker_still_recovers_optional_context():
-    """When the core is found, surrounding tokens are still returned."""
     tokenizer = StubTokenizer()
 
     substring, optional_left, optional_right = _find_common_token_ids("\nAB\n", tokenizer, False)
@@ -141,7 +119,6 @@ def test_normal_marker_still_recovers_optional_context():
 
 
 def test_force_match_marker_matches_at_index_zero():
-    """force_match=True: core is the whole tokenization, no optional context."""
     tokenizer = StubTokenizer()
 
     substring, optional_left, optional_right = _find_common_token_ids("AB", tokenizer, True)
