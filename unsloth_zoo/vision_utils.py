@@ -25,7 +25,7 @@ __all__ = [
 ]
 
 # Re-exported here for backwards compatibility.
-from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size
+from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 
 import torch
 import numpy as np
@@ -2699,17 +2699,7 @@ class UnslothVisionDataCollator:
             if isinstance(img, (np.ndarray, torch.Tensor)):
                 img = images[i] = _array_to_pil(img)
             if not hasattr(img, "resize"): continue
-            w, h = img.size
-            target = _processor_image_size(image_processor, w, h)
-            if target is None or target[0] * target[1] >= w * h: continue
-            if _processor_image_size(image_processor, *target) != target:
-                # Gemma 4 would stretch 1008x576 again to 1056x576; keep the aspect ratio at 2x the target.
-                scale = 2 * max(target[0] / w, target[1] / h)
-                smaller = (round(w * scale), round(h * scale))
-                if scale >= 1 or _processor_image_size(image_processor, *smaller) != target: continue
-                target = smaller
-            if img.mode in ("1", "P"): img = img.convert("RGB")  # PIL resizes these with NEAREST
-            images[i] = img.resize(target, getattr(image_processor, "resample", None))
+            images[i] = _shrink_to_processor_size(image_processor, img)
         return images
 
     def _cast_pixel_values_dtype_inplace(self, batch, key='pixel_values'):

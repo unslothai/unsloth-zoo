@@ -111,3 +111,17 @@ def _processor_image_size(image_processor, width, height):
     if height and width and not getattr(image_processor, "do_pan_and_scan", False):
         return int(width), int(height)
     return None
+
+
+def _shrink_to_processor_size(image_processor, img):
+    w, h = img.size
+    target = _processor_image_size(image_processor, w, h)
+    if target is None or target[0] * target[1] >= w * h: return img
+    if _processor_image_size(image_processor, *target) != target:
+        # Gemma 4 would stretch 1008x576 again to 1056x576; keep the aspect ratio at 2x the target.
+        scale = 2 * max(target[0] / w, target[1] / h)
+        smaller = (round(w * scale), round(h * scale))
+        if scale >= 1 or _processor_image_size(image_processor, *smaller) != target: return img
+        target = smaller
+    if img.mode in ("1", "P"): img = img.convert("RGB")  # PIL resizes these with NEAREST
+    return img.resize(target, getattr(image_processor, "resample", None))
