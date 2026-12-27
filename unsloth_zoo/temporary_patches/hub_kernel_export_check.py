@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Makes kernel-hub fallback see real torch.export state under torch.compile: torch < 2.12 folds
-is_exporting() to True, skipping fla/mamba_ssm/causal_conv1d; swaps hub_kernels only."""
+"""torch < 2.12 folds is_exporting() to True under torch.compile, which skips hub kernels."""
 
 __all__ = [
     "patch_hub_kernel_export_check",
@@ -29,7 +15,6 @@ _MARK = "_unsloth_real_export_check"
 
 
 def _exporting_folded_in_compile():
-    """True on torch versions whose Dynamo folds is_exporting() to True (fixed in 2.12)."""
     try:
         from packaging.version import Version
         return Version(torch.__version__).release[:2] < (2, 12)

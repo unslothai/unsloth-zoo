@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from unittest import mock
 
@@ -34,11 +21,10 @@ def _fake_cuda(free_bytes):
 def test_target_gb_cuda_uses_free_memory():
     with mock.patch.object(tiled_mlp, "DEVICE_TYPE", "cuda"), \
          mock.patch.object(torch, "cuda", _fake_cuda(8 * 1024 ** 3)):
-        assert tiled_mlp._default_target_gb() == 4.0  # half of 8 GB free
+        assert tiled_mlp._default_target_gb() == 4.0
 
 
 def test_target_gb_xpu_uses_free_memory_not_constant():
-    # Regression: on a small XPU the budget must track free memory, not a fixed 4 GB that could exceed what is left and OOM the tiler.
     fake_cuda = mock.MagicMock()
     fake_cuda.is_available.return_value = False
     fake_xpu = mock.MagicMock()
@@ -47,11 +33,11 @@ def test_target_gb_xpu_uses_free_memory_not_constant():
     with mock.patch.object(tiled_mlp, "DEVICE_TYPE", "xpu"), \
          mock.patch.object(torch, "cuda", fake_cuda), \
          mock.patch.object(torch, "xpu", fake_xpu, create=True):
-        assert tiled_mlp._default_target_gb() == 1.0  # half of 2 GB free, not 4.0
+        assert tiled_mlp._default_target_gb() == 1.0
 
 
 def test_target_gb_xpu_unsupported_uses_bounded_default_not_host():
-    # Intel GPUs that raise on mem_get_info get a bounded default; host RAM would OOM the XPU.
+    # Using host RAM as the budget would OOM an XPU that cannot report free memory.
     fake_cuda = mock.MagicMock()
     fake_cuda.is_available.return_value = False
     fake_xpu = mock.MagicMock()
@@ -63,8 +49,8 @@ def test_target_gb_xpu_unsupported_uses_bounded_default_not_host():
          mock.patch.object(torch, "cuda", fake_cuda), \
          mock.patch.object(torch, "xpu", fake_xpu, create=True), \
          mock.patch("psutil.virtual_memory") as host_ram:
-        assert tiled_mlp._default_target_gb() == 4.0  # bounded default, not host RAM
-        host_ram.assert_not_called()  # host RAM must not drive an accelerator budget
+        assert tiled_mlp._default_target_gb() == 4.0
+        host_ram.assert_not_called()
 
 
 @pytest.mark.parametrize("free, expected", [(2 * 1024 ** 3, 1.0), (None, 4.0)])
@@ -94,7 +80,7 @@ def test_target_gb_cpu_uses_host_memory():
          mock.patch.object(tiled_mlp, "_cgroup_memory_bounds", return_value=(None, None)), \
          mock.patch.object(tiled_mlp, "_windows_commit_headroom", return_value=None), \
          mock.patch("psutil.virtual_memory", return_value=fake_vm):
-        assert tiled_mlp._default_target_gb() == 5.0  # half of 10 GB host RAM
+        assert tiled_mlp._default_target_gb() == 5.0
 
 
 def _capped_cuda(free_bytes, total_bytes, allocated_bytes, fraction):
@@ -118,7 +104,7 @@ def test_target_gb_cuda_uncapped_reads_free_memory(fraction):
     gib = 1024 ** 3
     fake = _capped_cuda(8 * gib, 22 * gib, 10 * gib, fraction)
     if fraction is None:
-        del fake.get_per_process_memory_fraction  # torch without the getter
+        del fake.get_per_process_memory_fraction
     with mock.patch.object(tiled_mlp, "DEVICE_TYPE", "cuda"), mock.patch.object(torch, "cuda", fake):
         assert tiled_mlp._default_target_gb() == 4.0
 

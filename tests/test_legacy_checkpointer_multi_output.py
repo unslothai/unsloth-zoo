@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Multi-output checkpointed functions must get the same gradients as without checkpointing."""
 import torch
 
 from unsloth_zoo.gradient_checkpointing import Unsloth_Gradient_Checkpointer
@@ -51,7 +37,6 @@ def test_two_outputs_match_no_checkpoint():
 
 
 def test_unused_output_and_integer_output():
-    # the integer output never gets a gradient, the last output is unused (its incoming grad is None)
     ref = _grads(_with_integer_output, False, (1.0, 0.0, 0.0))
     got = _grads(_with_integer_output, True, (1.0, 0.0, 0.0))
     for a, b in zip(got, ref):

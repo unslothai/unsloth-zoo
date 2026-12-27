@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""MXFP4 ``mse`` shared-exponent search and the magnitude-domain NVFP4 4over6 pick for routed-expert stacks (CPU)."""
 
 import pytest
 import torch
@@ -34,7 +33,7 @@ def _values(codes):
 
 
 def _legacy_4over6(rows):
-    """4over6 exactly as before the search existed (global = 256 * 6 / amax, /4 kept when strictly lower)."""
+    """Reference 4over6: global = 256 * 6 / amax, and /4 is kept only when strictly lower."""
     E, N, K = rows.shape
     w = rows.to(torch.float32)
     amax = w.abs().amax(dim = (1, 2))
@@ -60,12 +59,12 @@ def test_method_resolution(monkeypatch):
     for value, want in (("mse", "mse"), ("search", "mse"), ("rtn", "rtn"), ("OCP", "rtn"), ("0", "rtn")):
         monkeypatch.setenv("UNSLOTH_MXFP4_WEIGHT_QUANT", value)
         assert mxfp4_weight_quant_method() == want
-    assert mxfp4_weight_quant_method("mse") == "mse"  # the argument wins
+    assert mxfp4_weight_quant_method("mse") == "mse"
     monkeypatch.setenv("UNSLOTH_MXFP4_WEIGHT_QUANT", "max6")
     with pytest.raises(ValueError, match = "rtn, mse"):
         mxfp4_weight_quant_method()
     with pytest.raises(ValueError):
-        nvfp4_weight_quant_method("mse")  # NVFP4 keeps max6 / 4over6 only
+        nvfp4_weight_quant_method("mse")
 
 
 def test_4over6_unchanged_bit_for_bit():
@@ -100,7 +99,7 @@ def test_mxfp4_rtn_unchanged_and_mse_never_worse():
         assert torch.equal(rtn.data, blocks) and torch.equal(rtn.mxfp4_scales, scales)
         mse = quantize_experts_mxfp4(w, torch.bfloat16, method = "mse")
         d = mse.mxfp4_scales.to(torch.int16) - rtn.mxfp4_scales.to(torch.int16)
-        assert set(d.unique().tolist()) <= {0, 1}  # only ever the next exponent up
+        assert set(d.unique().tolist()) <= {0, 1}
         assert (d == 1).any()
         wb = w.view(*w.shape[:2], -1, MX_GROUP)
         e_rtn = ((_mx_dense(rtn).view_as(wb) - wb) ** 2).sum(-1)
@@ -110,7 +109,7 @@ def test_mxfp4_rtn_unchanged_and_mse_never_worse():
 
 
 def test_mxfp4_mse_equals_the_full_search():
-    """The clipping shortcut (only blocks with bmax > 6 * 2^e try e + 1) picks what trying every block picks."""
+    """The shortcut tries e + 1 only where bmax > 6 * 2^e; it must match trying every block."""
     for seed in range(3):
         w = _weights(seed = seed).to(torch.float32)
         q = quantize_experts_mxfp4(w, torch.bfloat16, method = "mse")
@@ -148,8 +147,6 @@ def test_e2m1_magnitude_equals_the_code_round_trip():
 
 
 def test_default_quantizer_never_leaves_a_clipped_block_worse_than_one_exponent_up(monkeypatch):
-    """Behaviour, through the pre-existing entry point only: the default MXFP4 expert quantizer gives every
-    32-value block an error no larger than the same block quantized one shared exponent higher."""
     monkeypatch.delenv("UNSLOTH_MXFP4_WEIGHT_QUANT", raising = False)
     w = _weights(seed = 5).to(torch.float32)
     q = quantize_experts_mxfp4(w, torch.bfloat16)

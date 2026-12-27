@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import pytest
 import torch
@@ -20,7 +7,7 @@ import torch
 ops = pytest.importorskip("unsloth_zoo.gguf_kernels.ops")
 if ops._tk is None:
     pytest.skip("the GGUF Triton kernels and the cached launcher need Triton installed", allow_module_level = True)
-from unsloth_zoo.gguf_kernels.formats import GGMLType as T, ggml_packed_bytes  # noqa: E402
+from unsloth_zoo.gguf_kernels.formats import GGMLType as T, ggml_packed_bytes
 
 
 def _capture(monkeypatch, fast):
@@ -55,8 +42,8 @@ def test_decode_launch_route(monkeypatch, fast):
 
 
 def test_constexprs_follow_the_runtime_arguments():
-    # The cached launch needs constexprs as the signature's tail, in order, or it silently falls back to the slow launch.
+    # Constexprs last, in order, else the slow launch runs.
     import inspect
-    fn = getattr(ops._tk.dequantize_kernel, "fn", None)
-    names = list(inspect.signature(fn).parameters) if fn is not None else list(ops._tk.dequantize_kernel.arg_names)
+    kernel = ops._tk.dequantize_kernel
+    names = list(inspect.signature(getattr(kernel, "fn", kernel)).parameters)
     assert names[6:] == ["TYPE", "QK", "BS", "BLOCK_R", "NB", "SPLIT"]

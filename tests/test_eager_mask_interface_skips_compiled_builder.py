@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A `_unsloth_eager_mask_builder` mask interface skips the compiled builder: no graph break, same mask."""
 import pytest
 import torch
 from torch._dynamo.utils import counters
@@ -42,9 +28,8 @@ _marked._unsloth_eager_mask_builder = True
 
 @pytest.fixture(scope = "module")
 def patched():
-    """Patch with the compiled builder: CI sets UNSLOTH_COMPILE_DISABLE=1, under which patch_transformers_masks keeps the
-    eager builder and nothing graph-breaks. Compile is switched on the way the compile_enabled fixture does it, and the
-    patched modules are restored afterwards, so later tests in the worker see the CI patch state."""
+    """Patch with the compiled builder: under CI's UNSLOTH_COMPILE_DISABLE=1 nothing graph-breaks. The patched
+    modules are restored afterwards."""
     import transformers.generation.utils as generation_utils
     from conftest import _enable_compile
     from unsloth_zoo.temporary_patches.misc import patch_transformers_masks

@@ -1,25 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Every score_mod / mask_mod family zoo hands to flex_attention traces under torch.compile(fullgraph = True).
-
-torch 2.15 (pytorch/pytorch#185738) rejects flex_attention bodies that mutate their inputs or whose mask_mod returns
-an alias of a captured tensor: fullgraph compiles raise, other compiles graph-break into eager dense attention (the
-whole score matrix). Each family is built by its real builder and checked with backend = "aot_eager" (Dynamo's
-HOP checks run there; no Inductor codegen, so the test is fast) against eager flex_attention."""
+"""torch 2.15 (pytorch/pytorch#185738) rejects input mutation and mask_mods returning captured aliases."""
 
 import types
 
@@ -69,8 +51,6 @@ def _left_padding(batch = 2):
     return torch.tensor([0, 37][:batch], device = DEVICE)
 
 
-# ---- unsloth_zoo.flex_attention.utils
-
 def test_utils_causal_and_sliding():
     u = _utils()
     for mask_mod in (u.causal_mask, u.generate_sliding_window_mask(64)):
@@ -97,8 +77,6 @@ def test_utils_offset_mods():
     _check(_mask(mask_mod, None, 1, 128), score_mod, q_len = 1)
 
 
-# ---- unsloth_zoo.flex_attention.attention_sink (gpt-oss training)
-
 def test_attention_sink_mods():
     _utils()
     from unsloth_zoo.flex_attention import attention_sink as s
@@ -107,8 +85,6 @@ def test_attention_sink_mods():
     for mask_mod in (s.causal_mask_with_sink, s.generate_sliding_window_with_sink(64)):
         _check(_mask(mask_mod, None, 128, 129), score_mod, kv_len = 129)
 
-
-# ---- unsloth_zoo.flex_attention.decode (one-token flex decode)
 
 @pytest.mark.parametrize("window", [None, 64])
 @pytest.mark.parametrize("padded", [False, True])
@@ -122,8 +98,6 @@ def test_decode_mask_mods(window, padded):
     mask_mod = d._make_mask_mod(d.causal_window_mask_function(window), q_o, kv_o, pad)
     _check(_mask(mask_mod, 2, 1, 256), d._softcap_score_mod(30.0), q_len = 1, kv_len = 256, kv_heads = 2)
 
-
-# ---- unsloth_zoo.temporary_patches.misc (transformers mask functions, multi-GPU copies)
 
 def test_transformers_mask_function_wrappers():
     masking_utils = pytest.importorskip("transformers.masking_utils")
@@ -148,8 +122,6 @@ def test_transformers_mask_function_wrappers():
     for mask_mod in mods:
         _check(_mask(mask_mod, 2, 128, 128))
 
-
-# ---- sparse attention families (DeepSeek-V3.2 / GLM DSA, DeepSeek-V4, GLM-5 Next, MiniMax-M3)
 
 def test_sparse_attention_membership_mask():
     from unsloth_zoo import sparse_attention as sa
@@ -233,8 +205,6 @@ def test_glm5_next_block_mask(tail):
         topk = torch.cat([topk, tail_ids.clamp(min = -1).expand(2, -1, -1)], -1)
     _check(g.glm5_next_block_mask(topk.contiguous(), 256, kpool, index_topk, tail), kv_len = 256)
 
-
-# ---- gpt-oss inference prefill mask
 
 @pytest.mark.parametrize("padded", [False, True])
 def test_gpt_oss_prefill_mask(padded):

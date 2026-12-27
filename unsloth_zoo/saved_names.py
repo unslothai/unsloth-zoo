@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Does Transformers find every weight of a merged 16-bit save? It only warns about a missing one and leaves it random."""
 
@@ -68,8 +55,6 @@ def _missing_and_unread(names, fresh):
 
 
 def _same_weight(missing, unread):
-    """experts.gate_up_proj and experts.0.gate_proj.weight, or proj.weight and proj.weight_packed; not proj.bias and
-    proj.weight_scale."""
     parent, _, leaf = missing.rpartition(".")
     if not unread.startswith(parent + "."):
         return False

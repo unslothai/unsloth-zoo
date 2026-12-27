@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Test helper: drive every launch path of the vendored gather_attn Triton forward and backward on CPU
-tensors under ``_ttir_address_width.compile_only`` so each launched kernel is compiled (never run)."""
 
 from __future__ import annotations
 
@@ -55,8 +39,6 @@ CASES = [
 
 @contextlib.contextmanager
 def cpu_ops():
-    """Route the gather_attn custom ops' CPU dispatch to their CUDA implementations and make
-    torch.cuda.device a no-op, so the fused path can run (interpreted) or compile on CPU tensors."""
     from unsloth_zoo._vendored.attn_gym.sparse.gather_attn.impl import ops
 
     lib = torch.library.Library("unsloth_attn_gym", "IMPL")
@@ -73,7 +55,7 @@ def cpu_ops():
 
 def fused_gather_attn(query, local_kv, sparse_kv, kv_indices, attention_sink, *, sliding_window_size, scale,
                       cu_seqlens = None, cu_seqlens_k = None):
-    """The public fused path minus its CUDA-device check: split pairs, then the Triton autograd op."""
+    """The public fused path without its CUDA-device check."""
     from unsloth_zoo._vendored.attn_gym.sparse.gather_attn.impl import gather_attn
 
     def split(value):
@@ -94,7 +76,6 @@ def fused_gather_attn(query, local_kv, sparse_kv, kv_indices, attention_sink, *,
 
 @contextlib.contextmanager
 def preserved_determinism():
-    """Restore the deterministic flag, warn_only and Inductor's own deterministic setting."""
     import torch._inductor.config as inductor_config
 
     previous = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled())
@@ -109,7 +90,6 @@ def preserved_determinism():
 
 @contextlib.contextmanager
 def forced_int64(enabled = True):
-    """Make every launch pick its USE_INT64_OFFSETS specialization."""
     names = []
     for module in (utils, primitives, forward, backward, shared_backward):
         for attr in ("requires_int64_offsets",):

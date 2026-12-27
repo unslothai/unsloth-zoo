@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU chunked CE for heads whose forward transforms the logits (Gemma 2 / 3 soft cap, Cohere / Granite scale):
-same loss and grads as the model's own forward, without its [B, S, V] logits, and ignored rows never reach the
-LM head GEMMs, also under torch.compile."""
 
 import pytest
 import torch
@@ -88,7 +71,6 @@ def test_compiled_loss_drops_ignored_rows(monkeypatch, softcap):
     loss.backward()
     shift = F.pad(labels, (0, 1), value = -100)[..., 1:]
     valid = int((shift != -100).sum())
-    # Before: the compiled path ran the LM head over all 48 rows, ignored ones included.
     assert rows and rows[-1] == valid < shift.numel(), (rows, valid)
     h2, w2 = hidden.detach().double().requires_grad_(), weight.detach().double().requires_grad_()
     ref = _reference(h2, w2, labels, softcap, 1.0, 9)
@@ -221,7 +203,7 @@ def test_cap_or_scale_changed_after_patching(name, knob, value):
     ids = torch.randint(0, 96, (2, 12))
     labels = ids.clone()
     labels[:, :6] = -100
-    if value == 0.0:  # a cap the chunked loss cannot apply: the stock forward runs (and divides by zero alike)
+    if value == 0.0:  # A cap the chunked loss cannot apply runs the stock forward.
         assert model(input_ids = ids, labels = labels).logits is not None
         return
     out, ref = model(input_ids = ids, labels = labels), stock(input_ids = ids, labels = labels)

@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GA weighting of MoE router aux/z-loss by each micro-batch's token share (local / N_total): added
-in full, each carries G times its weight; approximate if loss averages over every token."""
+"""Scales MoE aux loss by local / N_total: added in full, each micro-batch carries G times its weight."""
 
 __all__ = [
     "unsloth_ga_scale_aux_loss",
@@ -132,10 +118,6 @@ def unscaled_extra_loss_terms(source):
 
 
 def rewrite_aux_loss_ga(source):
-    """Wrap the router / z-loss terms a forward adds to `loss` in `unsloth_ga_scale_aux_loss`.
-
-    Text splice (formatting kept for later regex passes); unchanged without `labels` and a count source.
-    """
     if "unsloth_ga_scale_aux_loss" in source or ("aux_loss" not in source and "z_loss" not in source):
         return source
     lines = source.splitlines(keepends = True)

@@ -1,29 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-#
-# What a text-only multimodal load has to keep consistent, tested under the
-# MLX-on-torch shim so it runs on Linux CI. The rest of this coverage lives in
-# test_mlx_vlm_label_masks.py, which needs a real MLX runtime and so never runs
-# off Apple Silicon.
-#
-# The vision grid form is chosen from a family set keyed on the canonical
-# model_type, while mlx-vlm resolves an aliased config to that canonical name
-# through MODEL_REMAPPING before loading its module. Both ends have to resolve
-# the same way: a config spelled `muse-glimmer` loads the `muse_glimmer` tower,
-# whose first line is `grid_thw.tolist()`, and a Python tuple has no `tolist`.
 
 from __future__ import annotations
 
@@ -46,7 +22,6 @@ def mutils():
 
 @pytest.fixture
 def remapping(monkeypatch):
-    """Install a MODEL_REMAPPING the way a real mlx-vlm ships one."""
     def _install(mapping):
         module = sys.modules["mlx_vlm.utils"]
         monkeypatch.setattr(module, "MODEL_REMAPPING", mapping, raising = False)
@@ -70,13 +45,12 @@ def test_array_grid_families_get_an_indexable_grid(mutils, model_type):
 
 @pytest.mark.parametrize("model_type", ["qwen2_vl", "qwen2_5_vl", "paddle_ocr"])
 def test_compile_patched_families_keep_the_traceable_tuple(mutils, model_type):
-    # An mx.array becomes a tracer under mx.compile and its .tolist() raises, which is why these keep Python tuples.
+    # Keep the tuple: under mx.compile an mx.array is a tracer and .tolist() raises.
     out = _prepare(mutils, model_type, image_grid_thw = [[1, 2, 2]])
     assert isinstance(out["image_grid_thw"], tuple)
 
 
 def test_an_aliased_config_still_reaches_the_array_form(mutils, remapping):
-    """`muse-glimmer` loads the muse_glimmer tower, so it needs that tower's grid."""
     remapping({"muse-glimmer": "muse_glimmer"})
     out = _prepare(mutils, "muse-glimmer", image_grid_thw = [[1, 2, 2]])
     assert _is_array(out["image_grid_thw"])
@@ -112,7 +86,6 @@ def test_an_unlisted_architecture_is_untouched(mutils, remapping):
     ],
 )
 def test_a_broken_remapping_falls_back_to_the_raw_name(mutils, remapping, hostile):
-    """An old or oddly shaped mlx-vlm must not turn batch prep into a crash."""
     remapping(hostile)
     out = _prepare(mutils, "muse_glimmer", image_grid_thw = [[1, 2, 2]])
     assert _is_array(out["image_grid_thw"])
@@ -124,7 +97,6 @@ def test_an_empty_model_type_resolves_to_nothing(mutils):
 
 
 def test_a_capitalised_model_type_resolves_like_mlx_vlm_resolves_it(mutils):
-    """mlx-vlm lower-cases before it remaps, so a `Muse_Glimmer` config loads."""
     assert mutils._mlx_vlm_canonical_model_type("Muse_Glimmer") == "muse_glimmer"
 
 
@@ -137,14 +109,12 @@ def test_logits_come_back_from_a_wrapper_and_from_a_raw_array(mutils):
 
 
 def test_a_wrapper_with_no_logits_says_so(mutils):
-    """Unwrapping to None instead fails deep inside cross-entropy."""
     import types
     with pytest.raises(ValueError, match="`logits` is None"):
         mutils._model_logits(types.SimpleNamespace(logits=None))
 
 
 def test_generate_keeps_a_falsy_processor(monkeypatch):
-    """A processor is preferred because a tokenizer cannot preprocess images; the pick is observed through the object whose stopping criteria generate resets."""
     import types
     import unsloth_zoo.mlx.loader as loader
     import unsloth_zoo.mlx.utils as mutils
@@ -156,7 +126,6 @@ def test_generate_keeps_a_falsy_processor(monkeypatch):
         return types.SimpleNamespace(stopping_criteria = criteria)
 
     class _EmptyProcessor:
-        """Falsy, the way a mapping-like processor with no entries would be."""
         def __init__(self):
             self.tokenizer = _side("processor")
         def __len__(self):

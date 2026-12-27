@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests for the per-machine Xet verdict; none touch the network (probe = False covers the local path, and one test stubs _probe_cas_reachable)."""
 
 from __future__ import annotations
 
@@ -35,7 +20,6 @@ _UNSTUBBED_PROBE = health._probe_cas_reachable
 
 @pytest.fixture(autouse = True)
 def _clean(monkeypatch, tmp_path):
-    """Every test starts with no verdict and a reachable-looking probe."""
     monkeypatch.setenv("HF_HOME", str(tmp_path))
     for var in ("UNSLOTH_DISABLE_XET", "UNSLOTH_STABLE_DOWNLOADS", "HF_HUB_DISABLE_XET",
                 "UNSLOTH_FORCE_XET", "HF_ENDPOINT"):
@@ -70,7 +54,6 @@ def test_missing_hf_xet_means_http(monkeypatch):
 
 
 def test_low_ram_machine_skips_xet(monkeypatch):
-    """Below the floor, Xet's smallest working set is still the wrong trade."""
     _big_machine(monkeypatch, ram_gb = 2)
     result = health.xet_health(probe = False)
     assert result.use_xet is False
@@ -85,7 +68,6 @@ def test_env_override_forces_http(monkeypatch):
 
 
 def test_env_override_forces_xet_even_on_a_demoted_machine(monkeypatch):
-    """An explicit UNSLOTH_FORCE_XET must beat a remembered demotion, or a user cannot re-test."""
     _big_machine(monkeypatch)
     health.record_xet_outcome(False, "stall")
     health.record_xet_outcome(False, "stall")
@@ -95,7 +77,6 @@ def test_env_override_forces_xet_even_on_a_demoted_machine(monkeypatch):
 
 
 def test_one_failure_does_not_demote(monkeypatch):
-    """A single dropped connection fails HTTP too; only a pattern should switch transports."""
     _big_machine(monkeypatch)
     health.record_xet_outcome(False, "one bad download")
     assert health.xet_health(probe = False).use_xet is True
@@ -115,10 +96,9 @@ def test_two_failures_demote_and_a_success_recovers(monkeypatch):
 
 
 def test_a_success_racing_a_failure_cannot_fabricate_a_demotion(monkeypatch):
-    """Racing outcomes must not fabricate a demotion: a lost update would fake the streak."""
     import threading
 
-    health.record_xet_outcome(False, "seed")           # streak = 1
+    health.record_xet_outcome(False, "seed")
     assert json.loads(health.health_state_path().read_text())["consecutive_failures"] == 1
 
     real_read = health._read_state
@@ -130,7 +110,7 @@ def test_a_success_racing_a_failure_cannot_fabricate_a_demotion(monkeypatch):
         state = real_read()
         if threading.get_ident() == failure_thread["id"]:
             failure_has_read.set()
-            # Gives the success thread every chance to slip into our read-modify-write; under the guard it cannot, so this wait simply times out.
+            # The success thread must not get into the read-modify-write; under the guard this wait times out.
             success_done.wait(1.0)
         return state
 
@@ -168,13 +148,11 @@ def test_verdict_expires(monkeypatch):
     state["ts"] = time.time() - (health.DEMOTED_TTL_SECONDS + 60)
     health.health_state_path().write_text(json.dumps(state))
     health._CACHED = None
-    # Expired: the machine gets another chance rather than being demoted forever.
     assert health.xet_health(probe = False).source == "default"
 
 
 @pytest.mark.parametrize("field, value", [("hf_xet_version", "0.0.1"), ("endpoint", "https://x")])
 def test_verdict_is_scoped_to_version_and_endpoint(monkeypatch, field, value):
-    """A verdict measured against a different hf_xet build or Hub endpoint says nothing here."""
     _big_machine(monkeypatch)
     health.record_xet_outcome(False, "x")
     health.record_xet_outcome(False, "x")
@@ -188,7 +166,6 @@ def test_verdict_is_scoped_to_version_and_endpoint(monkeypatch, field, value):
 
 
 def test_failure_streak_resets_across_hf_xet_versions(monkeypatch):
-    """Two failures on an old build must not demote a freshly upgraded one."""
     _big_machine(monkeypatch)
     health.record_xet_outcome(False, "old build")
     monkeypatch.setattr(health, "_hf_xet_version", lambda: "10.0.0-new")
@@ -208,12 +185,11 @@ def test_probe_result_is_persisted(monkeypatch):
 
 
 def test_unwritable_state_dir_still_answers(monkeypatch):
-    """A read-only HF_HOME must not stop downloads; it only costs the memory of the verdict."""
     _big_machine(monkeypatch)
     monkeypatch.setattr(health, "health_state_path", lambda: None)
     health._CACHED = None
     assert health.xet_health(probe = False).use_xet is True
-    health.record_xet_outcome(False, "x")  # must not raise
+    health.record_xet_outcome(False, "x")
 
 
 def test_corrupt_state_file_is_ignored(monkeypatch):
@@ -230,7 +206,7 @@ def test_result_is_truthy_like_a_bool(monkeypatch):
 
 
 def test_probe_404_is_inconclusive_not_a_demotion(monkeypatch):
-    """A 404 from a mirror lacking the probe repo proves reachable; demoting pins HTTP for 24h."""
+    """Demoting on a 404 would pin HTTP for 24h."""
     import urllib.error
     import urllib.request
 
@@ -252,13 +228,13 @@ def test_probe_404_is_inconclusive_not_a_demotion(monkeypatch):
 
 
 def test_probe_401_is_inconclusive_not_a_demotion(monkeypatch):
-    """Nothing is sent, so a 401 only means auth was never tried; assert `is None`, not falsy."""
+    """Assert `is None`, not falsy."""
     import urllib.error
     import urllib.request
 
     _big_machine(monkeypatch)
     monkeypatch.setattr(health, "_probe_cas_reachable", _UNSTUBBED_PROBE)
-    # Without a discoverable token this test goes vacuous on CI, since the inconclusive arm is reached whenever no credential is found.
+    # Without a token the inconclusive arm is always reached, making this test vacuous.
     monkeypatch.setenv("HF_TOKEN", "hf_dummyTokenForTestsOnly000000000000")
 
     def _raise(*args, **kwargs):
@@ -276,7 +252,6 @@ def test_probe_401_is_inconclusive_not_a_demotion(monkeypatch):
 
 
 def test_probe_429_is_inconclusive_not_a_demotion(monkeypatch):
-    """A 429 is throttling, not evidence CAS is unreachable; anonymous /api/ calls share a 500-per-5min quota per IP against 1,000 per user (hub rate-limits docs)."""
     import urllib.error
     import urllib.request
 
@@ -298,7 +273,7 @@ def test_probe_429_is_inconclusive_not_a_demotion(monkeypatch):
 
 
 def test_probe_403_still_demotes(monkeypatch):
-    """A blocking corporate proxy legitimately answers 403, and that machine should use HTTP."""
+    """A blocking corporate proxy legitimately answers 403."""
     import urllib.error
     import urllib.request
 
@@ -316,7 +291,7 @@ def test_probe_403_still_demotes(monkeypatch):
 
 
 def test_an_unprobed_memo_does_not_satisfy_an_explicit_probe(monkeypatch):
-    """Memoizing xet_health(probe=False) disarmed the explicit preflight on CAS-blocked hosts."""
+    """A memo from an unprobed call must not satisfy an explicit probe."""
     _big_machine(monkeypatch)
     probes: list[bool] = []
 
@@ -330,13 +305,12 @@ def test_an_unprobed_memo_does_not_satisfy_an_explicit_probe(monkeypatch):
     assert cheap.use_xet is True and cheap.source == "default"
     assert probes == [], "the cheap path must not probe"
 
-    preflight = health.xet_health()          # probe defaults to True
+    preflight = health.xet_health()
     assert probes == [True], "the explicit preflight was answered from an unprobed memo"
     assert preflight.use_xet is False
 
 
 def test_a_real_verdict_still_short_circuits_every_caller(monkeypatch):
-    """The memo must keep working for real verdicts, or a snapshot pays a probe per file."""
     _big_machine(monkeypatch)
     probes: list[bool] = []
 
@@ -354,7 +328,7 @@ def test_a_real_verdict_still_short_circuits_every_caller(monkeypatch):
 
 
 def test_a_foreign_nodes_verdict_is_ignored(monkeypatch, tmp_path):
-    """HF_HOME is often shared across a cluster, so verdicts must be scoped to one machine."""
+    """HF_HOME is often shared across a cluster."""
     _big_machine(monkeypatch)
     monkeypatch.setattr(health, "_probe_cas_reachable", lambda: (True, "probe ok"))
 
@@ -371,7 +345,6 @@ def test_a_foreign_nodes_verdict_is_ignored(monkeypatch, tmp_path):
 
 
 def test_the_probe_is_bounded_by_a_wall_clock(monkeypatch):
-    """urlopen's timeout is per operation and does not cover DNS, so the probe needs its own bound."""
     import time as _time
 
     monkeypatch.setattr(
@@ -380,7 +353,7 @@ def test_the_probe_is_bounded_by_a_wall_clock(monkeypatch):
     monkeypatch.setattr(health, "PROBE_TIMEOUT_SECONDS", 0.2)
 
     started = _time.monotonic()
-    ok, reason = _UNSTUBBED_PROBE()   # the autouse fixture stubs the module attribute
+    ok, reason = _UNSTUBBED_PROBE()
     elapsed = _time.monotonic() - started
 
     assert elapsed < 5.0, f"probe ran for {elapsed:.1f}s despite its budget"
@@ -405,7 +378,6 @@ def test_a_peer_nodes_failures_do_not_demote_this_one(monkeypatch, tmp_path):
 
 
 def test_a_peer_nodes_successes_do_not_rescue_a_broken_node(monkeypatch, tmp_path):
-    """The mirror failure: a healthy peer's success kept zeroing a broken node's streak."""
     _big_machine(monkeypatch)
     monkeypatch.setattr(health, "_probe_cas_reachable", lambda: (True, "probe ok"))
 

@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Dense Qwen4 (model_type qwen4) shares qwen4_moe's top-k QSA attention, so packed rows take the same document
-flex mask instead of the stock dense [1, 1, T, T] SDPA mask."""
+"""Dense qwen4 shares qwen4_moe's top-k QSA, so packed rows take the document flex mask."""
 
 import os
 
@@ -83,7 +69,6 @@ def _docs(lengths, seed = 0):
 def test_dense_qwen4_indexer_and_attention_are_patched(patched):
     assert zoo._is_transformers_indexer_forward(zoo._TOPK_REFERENCE[("Qwen4TextAttention", "attention")])
     assert modeling.Qwen4TextQSAIndexer.forward is zoo.qwen4_topk_indexer_forward
-    # Idempotent: a second pass keeps the recorded stock forwards.
     zoo.patch_qwen4_exp()
     assert zoo._TOPK_REFERENCE[("Qwen4TextAttention", "attention")] is not zoo.qwen4_topk_attention_forward
 
@@ -145,7 +130,7 @@ def test_dense_qwen4_padded_rows_match_stock(patched, monkeypatch):
 
 @pytest.fixture
 def compiled_owner(patched, monkeypatch):
-    """Fake unsloth_compiled_module_qwen4; the compile decorator records and counts instead of compiling."""
+    """The fake compile decorator records and counts instead of compiling."""
     import unsloth_zoo.temporary_patches.utils as zoo_utils
     monkeypatch.delenv("UNSLOTH_COMPILE_DISABLE", raising = False)  # Core CI sets it
     wrapped, calls = [], [0]
@@ -193,7 +178,6 @@ def test_dense_qwen4_cached_indexer_calls_run_the_compiled_stock_forward(compile
     assert calls[0] == 0 and not wrapped
     monkeypatch.delenv("UNSLOTH_QWEN4_QSA_COMPILED_INDEXER")
     compiled = _generate(model, ids)
-    # Prefill plus every decode step, in each layer, went through one compiled copy of the stock indexer.
     assert calls[0] == model.config.num_hidden_layers * 6
     assert wrapped == [zoo._TOPK_REFERENCE[("Qwen4TextQSAIndexer", "indexer")]]
     torch.testing.assert_close(compiled.sequences, eager.sequences, atol = 0, rtol = 0)

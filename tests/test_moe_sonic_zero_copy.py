@@ -1,19 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Zero-copy gate_up layout; GPU test needs kernels-community/sonic-moe on sm90/sm100."""
 import pytest
 import torch
 import torch.nn.functional as F
@@ -22,13 +8,13 @@ from unsloth_zoo.temporary_patches import moe_utils_sonic as S
 
 
 def _quack_concat_view_b(weight_t):
-    """What the kernel reads for B = weight_t [E, K, N] in concat_layout B: the non-contiguous dim of (N, K) splits as (2, half) with strides (half * s, s)."""
+    """Kernel's view of [E, K, N]: the non-contiguous dim splits as (2, half), strides (half*s, s)."""
     E, Kdim, N = weight_t.shape
     sE, sK, sN = weight_t.stride()
     if sK == 1:      # K-major: N is the non-contiguous dim -> N interleaved
         half = N // 2
         return torch.as_strided(weight_t, (E, Kdim, half, 2), (sE, sK, sN, half * sN)).reshape(E, Kdim, N)
-    half = Kdim // 2  # N-major: K is the non-contiguous dim -> K interleaved
+    half = Kdim // 2  # N-major: K is interleaved
     return torch.as_strided(weight_t, (E, half, 2, N), (sE, sK, half * sK, sN)).reshape(E, Kdim, N)
 
 
@@ -41,7 +27,6 @@ def test_concat_view_of_k_major_is_the_interleaved_weight():
 
 
 def test_concat_view_of_n_major_interleaves_the_contraction_dim():
-    # Contiguous [E, H, 2I] interleaves K instead: rejected.
     E, H, inter = 2, 16, 8
     Wn = torch.randn(E, H, 2 * inter)
     assert not S._is_k_major_gate_up(Wn)
@@ -58,7 +43,6 @@ def test_dx_concat_on_hf_storage_matches_chunked_dx():
 
 
 def test_sqrt2_signature_of_column_order_mismatch():
-    # An interleaved preact compared against a chunked reference: rel err ~ sqrt(2).
     torch.manual_seed(0)
     ref = torch.randn(4096, 512, dtype=torch.float64)
     rel = ((S._interleave_columns(ref) - ref).norm() / ref.norm()).item()
@@ -168,7 +152,7 @@ def test_triton_swiglu_backward_matches_torch(monkeypatch):
 
 
 def test_interleave_cache_is_tied_to_the_source_weight(monkeypatch):
-    # data_ptr is reused after a model is freed: a dead or different owner must never hit.
+    # data_ptr is reused after free: a dead or different owner must never hit.
     import gc
 
     monkeypatch.setenv("UNSLOTH_MOE_SONIC_CACHE_GIB", "1")
@@ -228,7 +212,6 @@ def test_sonic_availability_probe_runs_outside_dynamo(monkeypatch):
 
 
 def _cpu_experts(act_fn):
-    """A CPU Qwen3-style experts module that passes every _sonic_eligible check but the one under test."""
     mod = torch.nn.Module()
     mod.gate_up_proj = torch.nn.Parameter(torch.randn(4, 32, 16, dtype=torch.bfloat16), requires_grad=False)
     mod.down_proj = torch.nn.Parameter(torch.randn(4, 16, 16, dtype=torch.bfloat16), requires_grad=False)
@@ -250,7 +233,7 @@ def test_eligibility_rejects_non_silu_activations(monkeypatch):
 
 
 def test_eligibility_rejects_unaligned_expert_dims(monkeypatch):
-    """quack needs 16-byte row strides, so an unaligned hidden or intermediate size must take the grouped_mm fallback rather than raise inside sonic."""
+    """quack needs 16-byte row strides; unaligned sizes must fall back to grouped_mm."""
     monkeypatch.setattr(S, "sonic_moe_available", lambda: True)
     monkeypatch.setattr(S, "_device_ok", lambda device: True, raising=False)
 
@@ -301,7 +284,7 @@ def test_alignment_verdict_survives_compile_and_declines_unverified():
     flat = torch.randn(2 * 32 * 16 + 1, dtype=torch.bfloat16)
     misaligned = torch.nn.Parameter(flat[1:].view(2, 32, 16), requires_grad=False)  # 2-byte offset
     assert misaligned.storage_offset() == 1
-    # No eager verdict yet: zero-copy is declined under compile, not assumed.
+    # No eager verdict yet: zero-copy is declined under compile.
     assert run(aligned.transpose(-2, -1), aligned) == 3
     assert run(misaligned.transpose(-2, -1), misaligned) == 3
     assert S._is_k_major_gate_up(aligned.transpose(-2, -1), aligned)

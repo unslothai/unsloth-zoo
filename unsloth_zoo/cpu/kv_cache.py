@@ -1,24 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU / MPS generate: full-attention KV written in place into a chunk-grown buffer, returned as `[:, :, :n]` views.
-
-DynamicLayer's per-token torch.cat copies every layer's whole KV each step (O(L^2) per rollout). A full-length
-StaticCache is not the fix: attention then reads the whole limit (~3x slower on CPU). Growth is linear in chunks, not
-the GPU cache's power-of-two buckets, since spare slots here cost RAM only. UNSLOTH_GROWABLE_KV=0 turns it off."""
+"""CPU / MPS generate: writes KV in place into a chunk-grown buffer, not DynamicLayer's per-token torch.cat."""
 
 import functools
 import inspect
@@ -29,7 +12,7 @@ import torch
 
 try:
     from transformers.cache_utils import DynamicCache as _DynamicCache, DynamicLayer as _DynamicLayer
-    # 4.56's layers have no is_initialized (keys is None until the first update): keep the stock cache there.
+    # transformers 4.56 layers have no is_initialized: keep the stock cache there.
     if not hasattr(_DynamicLayer(), "is_initialized"):
         raise ImportError
 except Exception:
@@ -65,8 +48,7 @@ def _chunk():
 if _DynamicLayer is not None:
 
     class GrowableDynamicLayer(_DynamicLayer):
-        """keys / values that something else reassigned (crop, batch ops, reorder, reset, offload) are adopted with
-        capacity == length, so the next write reallocates: a tensor this layer did not allocate is never written."""
+        """Reassigned keys / values get capacity == length: a tensor this layer did not allocate is never written."""
 
         def _forget(self):
             self._grow_k = self._grow_v = self._grow_kview = self._grow_vview = None
@@ -90,7 +72,6 @@ if _DynamicLayer is not None:
                 or key_states.dim() != 4
                 or value_states.dim() != 4
             ):
-                # Prefill and traced code take the stock path; its result is adopted next.
                 self._forget()
                 return super().update(key_states, value_states, *args, **kwargs)
             k_buf, v_buf, n = self._grow_buffers()
@@ -154,8 +135,7 @@ else:  # pragma: no cover
 
 
 def make_growable(cache):
-    """In place, only a fresh stock DynamicCache of plain full-attention DynamicLayers (sliding, chunked, hybrid /
-    linear-attention, subclassed and offloaded caches keep the stock path). Returns whether it converted."""
+    """Converts in place, only a fresh stock DynamicCache of plain DynamicLayers; returns whether it converted."""
     if not enabled() or type(cache) is not _DynamicCache or getattr(cache, "offloading", False):
         return False
     layers = getattr(cache, "layers", None)
@@ -179,7 +159,6 @@ def _mode_name(mode):
 
 
 def _growable_prepare(prepare):
-    """Wraps a model's _prepare_cache_for_generation: after generate builds its default cache, convert it."""
     try:
         signature = inspect.signature(prepare)
     except (TypeError, ValueError):
@@ -223,7 +202,6 @@ def _growable_prepare(prepare):
 
 
 def install(model):
-    """Binds the growable-cache prepare step on this model instance (idempotent). Returns whether it is bound."""
     if _DynamicLayer is None:
         return False
     prepare = getattr(model, "_prepare_cache_for_generation", None)

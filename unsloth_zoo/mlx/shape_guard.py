@@ -1,14 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
 
-"""Pure planning for bounded mx.compile signatures; finite datasets planned whole, unsized streams widen onto an
-endpoint grid (anchored at max_seq_length for text, anchor-free for post-expansion VLM); the cap counts
-application-visible signatures, not MLX compiler-cache counts or Metal resources."""
+"""Plans bounded mx.compile signatures; the cap counts application-visible ones, not MLX compiler-cache entries."""
 
 from __future__ import annotations
 
@@ -223,9 +216,7 @@ def stream_phase_count(compile_scope, gradient_accumulation_steps):
 
 
 def stream_exact_ceiling(grid, cap, phases_per_endpoint=1, in_flight=0):
-    """Exact signatures a stream may compile before widening, None widens from the first batch; staging precedes
-    admission, so a synchronous run compiles ceiling + 1 exact signatures; in_flight covers text prefetch batches
-    staged ahead."""
+    """Staging precedes admission, so a synchronous run compiles ceiling + 1 exact signatures."""
     cap = int(cap)
     phases = max(1, operator.index(phases_per_endpoint))
     ceiling = min(SMALL_EXACT_SIGNATURE_THRESHOLD, cap // 4)
@@ -851,9 +842,7 @@ def materialize_text_shape_frontier(
 
 
 def select_text_shape_padding_budget(frontier, *, exact_signature_threshold=None):
-    """Selects the smallest retained snapshot within both budgets; exact_signature_threshold keeps catalogs at or below
-    it exact (no padding) and may only widen the default, since the frontier holds no bounded points below it; VLM
-    passes the automatic ceiling, as padding buys no compile reuse."""
+    """The threshold may only widen the default: the frontier holds no bounded points below it."""
 
     if not isinstance(frontier, TextShapeFrontier):
         raise TypeError("frontier must be a TextShapeFrontier")

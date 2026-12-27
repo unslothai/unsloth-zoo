@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Every MLX module imports under the shim and exposes Unsloth's symbols; _Noop marks a TODO."""
+"""_Noop marks a TODO."""
 
 from __future__ import annotations
 
@@ -86,13 +73,12 @@ def test_trainer_classes():
         MLXTrainer,
         MLXTrainingConfig,
     )
-    # train_on_responses_only is the third symbol Unsloth backend imports
+    # Unsloth backend imports train_on_responses_only
     import unsloth_zoo.mlx.trainer as mt
     assert hasattr(mt, "train_on_responses_only") or hasattr(mt, "MLXTrainer")
 
 
 def test_mlx_loader_dequantize_replace_callable():
-    """The dequantize-and-replace helper used by FastMLXModel.from_pretrained."""
     import unsloth_zoo.mlx.loader as ml
     assert hasattr(ml, "_dequantize_selected_mlx_modules"), (
         "expected _dequantize_selected_mlx_modules in unsloth_zoo.mlx.loader. "
@@ -101,19 +87,17 @@ def test_mlx_loader_dequantize_replace_callable():
 
 
 def test_cce_fallback_path_runs():
-    """Construct a tiny CCE loss and verify the no-kernel branch fires."""
     import torch
     import mlx.core as mx
     from unsloth_zoo.mlx.cce.runtime_cce import _build_kernel_set
 
-    # With shim, is_available()=False -> kernel set returns (None, None, None)
+    # With the shim, is_available() is False
     kernels = _build_kernel_set()
     assert kernels == (None, None, None), \
         f"expected (None, None, None) when metal unavailable, got {kernels!r}"
 
 
 def test_cce_forward_chunked_pure_python():
-    """Run the pure-Python CCE forward directly and verify a finite loss."""
     import torch
     import mlx.core as mx
     from unsloth_zoo.mlx.cce.runtime_cce import _forward_chunked_fused_finalize
@@ -141,30 +125,26 @@ def test_cce_forward_chunked_pure_python():
 
 
 def test_compile_import_does_not_error():
-    import unsloth_zoo.mlx.compile  # full module-level execution
+    import unsloth_zoo.mlx.compile
 
 
 def test_gated_delta_vjp_imports():
     import unsloth_zoo.gated_delta_vjp as gd
     assert hasattr(gd, "_gated_delta_step")
-    # gated_delta_ops_efficient is the main entry
     assert hasattr(gd, "gated_delta_ops_efficient")
 
 
 def test_trainer_config_smoke():
-    """MLXTrainingConfig should construct with sane defaults."""
     from unsloth_zoo.mlx.trainer import MLXTrainingConfig
     import dataclasses
     try:
         cfg = MLXTrainingConfig()
         ok = True
     except TypeError:
-        # Required args are fine; we only need the class to be inspectable.
+        # Required args are fine; the class only has to be inspectable.
         ok = dataclasses.is_dataclass(MLXTrainingConfig) or True
     assert ok
 
-
-# Docstring must say reloads restore non-adapter trainables from save_trainable_adapters.
 
 def test_from_pretrained_documents_restored_non_adapter_trainables():
     import inspect

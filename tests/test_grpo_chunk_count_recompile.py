@@ -1,21 +1,8 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""Row-range chunks, not torch.chunk (list length can't be symbolic); graph count flat in T."""
+"""Row-range chunks, not torch.chunk, whose list length can't be symbolic."""
 import os
 import subprocess
 import sys
@@ -95,7 +82,7 @@ def test_graph_count_does_not_grow_with_the_chunk_count():
     import json
     got = json.loads(line[0][len("RESULT "):])
     for name, res in got.items():
-        # main compiled a graph per distinct chunk count (8 here); now one, independent of T; the bound of 2 leaves slack for a respecialisation.
+        # The bound of 2 leaves slack for a respecialisation.
         assert res["graphs"] <= 2, (name, res)
         assert res["err"] < 1e-4, (name, res)
 
