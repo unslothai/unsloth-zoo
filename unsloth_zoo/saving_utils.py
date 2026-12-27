@@ -3013,7 +3013,6 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
     # All Unsloth Zoo code licensed under LGPLv3
     filename_original = os.path.join(save_directory, filename)
     _assert_shard_is_inside(filename_original, save_directory)
-    # Only the read uses source; the temp file and rename stay in the export.
     source = source_path if source_path is not None else filename_original
     count = 0
     safetensor_keys_seen = set()
