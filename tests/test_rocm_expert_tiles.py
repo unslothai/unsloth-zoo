@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Radeon R9700 and RX 9070 cards take a measured tile per packed expert format; every other card keeps its rule."""
+"""Radeon R9700 and RX 9000 cards take a measured tile per packed expert format; every other card keeps its rule."""
 
 import contextlib
 from collections import defaultdict
@@ -126,7 +126,7 @@ def test_nvfp4_and_mxfp8_kernels_run_on_measured_radeon_cards(card, monkeypatch,
     monkeypatch.setattr(MX, "_PACKED_AVAILABLE", {})
     for fmt in ("nvfp4", "mxfp8"):
         assert MX.packed_grouped_mm_available(GPU, fmt) is on
-    assert probed == (["nvfp4", "mxfp8"] if on and rocm else probed)
+    assert probed == (["nvfp4", "mxfp8"] if on else [])
 
 
 def test_table_is_well_formed():
