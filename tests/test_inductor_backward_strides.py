@@ -3,6 +3,12 @@
 
 """A compiled backward must follow the batch length when Inductor padded a saved matmul; padding is forced here, as only CUDA pads by itself."""
 
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
 import pytest
 import torch
 import torch._inductor
@@ -21,7 +27,8 @@ def padded_matmuls(monkeypatch):
     pad_mm_op = pad_mm.pad_mm
     monkeypatch.setattr(pad_mm, "check_device", lambda *args, **kwargs: True)
     for name in ("has_triton", "has_triton_for_device", "_pad_pass_measured"):
-        if hasattr(pad_mm, name): monkeypatch.setattr(pad_mm, name, lambda *args: True)
+        if hasattr(pad_mm, name):
+            monkeypatch.setattr(pad_mm, name, lambda *args: True)
     monkeypatch.setattr(pad_mm, "pad_mm", lambda *args, **kwargs: padded.append(1) or pad_mm_op(*args, **kwargs))
     monkeypatch.setattr(config, "force_shape_pad", True)
     monkeypatch.setattr(config, "fx_graph_cache", False)
@@ -75,7 +82,9 @@ def test_symbolic_strides_add_no_recompile():
         return torch._inductor.compile(gm, inputs)
 
     # Saved strides (length, 1) and (length * 64, 64, 1) match the backward placeholders.
-    function = lambda x: (x @ vector).sin().unsqueeze(-1) * linear(x).sin()
+    def function(x):
+        return (x @ vector).sin().unsqueeze(-1) * linear(x).sin()
+
     torch._dynamo.reset()
     compiled = torch.compile(function, dynamic = True, backend = backend)
     for length in (240, 241, 33, 97):
@@ -105,3 +114,43 @@ def test_the_flag_of_the_tracing_context_is_put_back():
     with torch._guards.tracing(context):
         patched([], None)
     assert context.fakify_first_call is False
+
+
+TAGS = """
+import json, os, subprocess, sys, threading
+read = "import torch.compiler.config as config; print(config.cache_key_tag)"
+seen = {}
+go = threading.Event()
+def early():
+    import torch.compiler.config as config
+    config.cache_key_tag
+    go.wait()
+    seen["early thread"] = config.cache_key_tag
+import torch, torch.compiler.config as config
+first = threading.Thread(target = early, daemon = True); first.start()
+import unsloth_zoo.temporary_patches.common as common
+from unsloth_zoo import rocm_sdpa_layout as layout
+applied = layout.fix_flash_backward_layout(torch)
+common.apply_inductor_correctness_workarounds()
+go.set(); first.join()
+late = threading.Thread(target = lambda: seen.update({"late thread": config.cache_key_tag})); late.start(); late.join()
+seen["main"] = config.cache_key_tag
+seen["worker"] = subprocess.run([sys.executable, "-c", read], capture_output = True, text = True).stdout.strip()
+print(json.dumps([[common.INDUCTOR_STRIDES_CACHE_TAG] + [layout._CACHE_TAG] * applied, seen]))
+"""
+
+
+def test_both_cache_tags_reach_every_thread_and_compile_worker():
+    import torch._inductor.utils as inductor_utils
+    import unsloth_zoo.temporary_patches.common  # noqa: F401
+
+    if not getattr(inductor_utils.set_tracing_context_output_strides, "_unsloth_symbolic_strides", False):
+        pytest.skip("this torch keeps the strides symbolic")
+    env = dict(os.environ, PYTHONPATH = str(pathlib.Path(__file__).resolve().parents[1]), UNSLOTH_ZOO_DISABLE_GPU_INIT = "1")
+    env.pop("TORCH_COMPILE_CACHE_KEY_TAG", None)
+    run = subprocess.run([sys.executable, "-c", TAGS], capture_output = True, text = True, env = env, timeout = 600)
+    assert run.returncode == 0, run.stderr[-3000:]
+    expected, seen = json.loads(run.stdout.strip().splitlines()[-1])
+    for where, value in seen.items():
+        tags = value.split(",")
+        assert len(tags) == len(set(tags)) and set(expected) <= set(tags), (where, seen)

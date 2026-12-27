@@ -16,8 +16,9 @@
 
 __all__ = ["fix_flash_backward_layout"]
 
-import os
 from inspect import signature
+
+from .torch_config import tag_inductor_cache
 
 _CACHE_TAG = "unsloth_flash_backward_layout"
 
@@ -35,19 +36,6 @@ def _key_gradient_strides(torch, fn):
     return fn(query, query, key, key, query, None, None, None, 3, 3, 0.0, True, None, None)[1].stride()
 
 
-def _tag_inductor_cache():
-    import torch.compiler.config as config
-    current = getattr(config, "cache_key_tag", None)
-    if not isinstance(current, str):
-        return
-    tags = [t for t in current.split(",") if t]
-    if _CACHE_TAG not in tags:
-        from unsloth_zoo.torch_config import set_torch_config
-        set_torch_config(config, "cache_key_tag", ",".join(tags + [_CACHE_TAG]))
-    # Inductor compile workers read the tag from the environment at startup.
-    os.environ["TORCH_COMPILE_CACHE_KEY_TAG"] = config.cache_key_tag
-
-
 def fix_flash_backward_layout(torch):
     try:
         from torch import _meta_registrations
@@ -58,7 +46,7 @@ def fix_flash_backward_layout(torch):
             return False
         if _key_gradient_strides(torch, fn) == (96, 4, 32, 1):
             return False
-        _tag_inductor_cache()  # first: if it raises, torch keeps its rule
+        tag_inductor_cache(_CACHE_TAG)  # first: if it raises, torch keeps its rule
         original = fn.__code__
         fn.__code__ = _flash_backward.__code__  # the same function is in all of torch's registries
         try:
