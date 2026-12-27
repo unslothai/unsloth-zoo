@@ -3696,9 +3696,9 @@ def _assert_down_order(mp, model, x, idx, want):
     orig = model.activation
     with mp.context() as ctx:
         def swap(u, g):
-            ctx.setattr(model, "down_proj", Mock(side_effect = AssertionError))
+            ctx.setitem(model, "down_proj", Mock(side_effect = AssertionError))
             return orig(u, g)
-        ctx.setattr(model, "activation", swap)
+        ctx.setitem(model, "activation", swap)
         _identical(model(x, idx), want)
 
 
@@ -3824,7 +3824,7 @@ def test_nvfp4_t1_guards_and_compile_disabled(monkeypatch):
         assert _count_qmm(monkeypatch, lambda: mx.compile(lambda a, idx: model(a, idx))(x1, i1), want) >= 2
         # Keep the 5D shape: mean(axis=-2) cancels u only there, not when flattened to 2D.
         with monkeypatch.context() as ctx:
-            ctx.setattr(model, "activation", lambda u, g: (u - u.mean(axis = -2, keepdims = True)) * g)
+            ctx.setitem(model, "activation", lambda u, g: (u - u.mean(axis = -2, keepdims = True)) * g)
             _identical(model(x1, i1), vlm.SwitchGLU.__call__(model, x1, i1))
         _assert_down_order(monkeypatch, model, x1, i1, want)
         with monkeypatch.context() as ctx:
