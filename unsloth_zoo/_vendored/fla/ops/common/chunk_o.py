@@ -136,9 +136,9 @@ def chunk_fwd_kernel_o(
     BV: tl.constexpr,  # block along V
     USE_G: tl.constexpr,  # scalar gate
     USE_G_GAMMA: tl.constexpr,  # constant per-head decay
-    PRESCALE: tl.constexpr,  # shrink scores before the fp16 cast
     STATE_V_FIRST: tl.constexpr,  # state layout is [V, K]
     IS_VARLEN: tl.constexpr,  # cu_seqlens given
+    PRESCALE: tl.constexpr = False,
 ):
     i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
@@ -272,9 +272,9 @@ def chunk_bwd_kernel_dqkwg(
     USE_G: tl.constexpr,  # scalar gate
     USE_G_GAMMA: tl.constexpr,  # constant per-head decay
     USE_DW: tl.constexpr,  # compute dw
-    PRESCALE: tl.constexpr,  # shrink scores before the fp16 cast
     STATE_V_FIRST: tl.constexpr,  # state layout is [V, K]
     IS_VARLEN: tl.constexpr,  # cu_seqlens given
+    PRESCALE: tl.constexpr = False,
 ):
     i_k, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
@@ -896,7 +896,7 @@ def chunk_bwd_dqkwg(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         scale=scale,
-        PRESCALE=k.dtype == torch.float16 and abs(scale) < 1,
+        PRESCALE=g is None and g_gamma is None and k.dtype == torch.float16 and abs(scale) < 1,
         B=B,
         T=T,
         H=H,

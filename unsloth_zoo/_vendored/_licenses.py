@@ -144,6 +144,8 @@ exported_api =
     fla.ops.simple_gla.fused_recurrent.fused_recurrent_simple_gla
 
 modifications =
+    - Adapted fla PR #2056 in ops/common/chunk_o.py: scale shrinking FP16
+      scores before the cast, but keep amplifying scales after the dot.
     - Narrowed package __init__ exports for fla, fla.ops, fla.modules and
       fla.ops.gated_delta_rule so importing the package does not eagerly pull
       fla.layers / fla.models / "import every op" (see the "Modified by Unsloth"
