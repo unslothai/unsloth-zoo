@@ -24339,8 +24339,7 @@ def _mc_t1_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps, norm_
             fw_col, gw_col = gates_raw[:, hidden:].T, gates_raw[:, :hidden].T
             fw_row, gw_row = mx.contiguous(fw_col), mx.contiguous(gw_col)
             nw = (mx.random.normal((hidden,), key = ks[5]) + 1.0).astype(nwt) if nwt is not None else None
-            # x as its own message against negated, scaled down halves leaves each down output only its rounding
-            # error; that rejects a kernel walking a lane's K steps in another order, not every regrouping.
+            # Cancellation exposes rounding differences hidden by the final cast.
             echo = mx.concatenate([msgs[..., :1, :], x[..., None, :], msgs[..., 2:, :]], axis = -2)
             mirror = (mx.concatenate([dw_raw[:1], -dw_raw[:1]]) * 1e4).transpose(2, 0, 1).reshape(rank, -1)
             verdict = True

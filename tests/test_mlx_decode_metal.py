@@ -3890,7 +3890,6 @@ def test_exact_inkling2_message_controller_single_row_down_walk(monkeypatch):
     launch = decode._mc_t1_launch
     monkeypatch.setattr(decode, "_mc_t1_launch", lambda *a: seen.append(1) or launch(*a))
     monkeypatch.setattr(decode, "_MC_T1_VERIFIED", {})
-    # K = 2 * hidden: 640 is four staged steps and a single step; 516 straddles x and message, leaving a partial step; 514 has a padded stride.
     for hidden in (320, 258, 257):
         cfg = SimpleNamespace(loop_config = SimpleNamespace(gate_rank = 16), hidden_size = hidden, rms_norm_eps = 1e-6)
         mc = ink.MessageController(cfg).eval()
