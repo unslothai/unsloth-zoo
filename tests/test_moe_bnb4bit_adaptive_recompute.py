@@ -1,4 +1,4 @@
-"""Tests the bnb4bit grouped-mm dispatcher's pin-vs-recompute policy, biased to recompute for the 4-bit base; it never pre-dequantizes and then re-holds the stack."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import os
 
 import pytest
@@ -9,7 +9,7 @@ os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
 bnb = pytest.importorskip("bitsandbytes")
 from bitsandbytes.nn import Params4bit
 
-# conftest sets UNSLOTH_ALLOW_CPU=1, so DEVICE_TYPE_TORCH says "cuda" even with no GPU: probe torch.
+# conftest's UNSLOTH_ALLOW_CPU=1 makes DEVICE_TYPE_TORCH "cuda" with no GPU, so probe torch.
 gpu_available = (
     (hasattr(torch, "cuda") and torch.cuda.is_available())
     or (hasattr(torch, "xpu") and torch.xpu.is_available())
@@ -39,7 +39,6 @@ class _FakeExperts:
 
 
 def _run_and_record(monkeypatch):
-    """Dispatch once with the real backend picked as grouped_mm; return the path taken."""
     calls = []
     monkeypatch.setattr(mu, "select_moe_backend", lambda: "grouped_mm")
     monkeypatch.setattr(
@@ -58,7 +57,7 @@ def _run_and_record(monkeypatch):
 
 def test_default_non_gc_uses_recompute_provider(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MOE_RECOMPUTE", raising=False)
-    assert _run_and_record(monkeypatch) == ["provider"]  # keep 4-bit, recompute
+    assert _run_and_record(monkeypatch) == ["provider"]
 
 
 def test_gc_recompute_pass_recomputes_for_4bit_by_default(monkeypatch):
@@ -74,7 +73,7 @@ def test_gc_recompute_pass_pins_for_4bit_when_asked_and_the_stack_fits(monkeypat
     monkeypatch.setenv("UNSLOTH_MOE_GC_REPLAY_PIN", "1")
     monkeypatch.setattr(mu, "_momentary_pin_fits", lambda src, dtype = None: True)
     with _gradient_checkpoint_recompute_marker():
-        assert _run_and_record(monkeypatch) == ["swap"]  # momentary pin
+        assert _run_and_record(monkeypatch) == ["swap"]
 
 
 def test_gc_recompute_pass_recomputes_for_4bit_when_the_stack_does_not_fit(monkeypatch):
@@ -82,23 +81,23 @@ def test_gc_recompute_pass_recomputes_for_4bit_when_the_stack_does_not_fit(monke
     monkeypatch.setenv("UNSLOTH_MOE_GC_REPLAY_PIN", "1")
     monkeypatch.setattr(mu, "_momentary_pin_fits", lambda src, dtype = None: False)
     with _gradient_checkpoint_recompute_marker():
-        assert _run_and_record(monkeypatch) == ["provider"]  # recompute, no bf16 pin
+        assert _run_and_record(monkeypatch) == ["provider"]
 
 
 def test_momentary_pin_fits_reads_the_real_stack_size(monkeypatch):
     q = _quantized_expert_param()
     if q.device.type != "cuda":
         pytest.skip("measures CUDA free memory")
-    assert mu._momentary_pin_fits(q) is True              # 4 x 32 x 64 bf16 always fits
+    assert mu._momentary_pin_fits(q) is True
     monkeypatch.setattr(mu, "_MOMENTARY_PIN_HEADROOM", 1e12)
-    assert mu._momentary_pin_fits(q) is False             # and the headroom is honoured
+    assert mu._momentary_pin_fits(q) is False
 
 
 def test_momentary_pin_fits_measures_xpu_and_refuses_what_it_cannot_measure(monkeypatch):
     from types import SimpleNamespace
 
     monkeypatch.setattr(mu, "_logical_expert_shape", lambda param: (4, 32, 64))
-    need = 4 * 32 * 64 * 2  # bf16
+    need = 4 * 32 * 64 * 2
     xpu = getattr(torch, "xpu", None)
     if xpu is not None:
         free = {"bytes": 0}
@@ -155,19 +154,19 @@ def test_momentary_pin_fits_does_not_query_the_driver_per_call(monkeypatch):
 
 def test_env_override_forces_recompute(monkeypatch):
     monkeypatch.setenv("UNSLOTH_MOE_RECOMPUTE", "1")
-    with _gradient_checkpoint_recompute_marker():  # override beats the GC pin
+    with _gradient_checkpoint_recompute_marker():
         assert _run_and_record(monkeypatch) == ["provider"]
 
 
 def test_env_override_forces_pin(monkeypatch):
     monkeypatch.setenv("UNSLOTH_MOE_RECOMPUTE", "0")
-    assert _run_and_record(monkeypatch) == ["swap"]  # forced pin
+    assert _run_and_record(monkeypatch) == ["swap"]
 
 
 def test_pre_dequantized_dense_is_never_recomputed(monkeypatch):
-    # Pinned pre-dequantized stacks are never recomputed in backward; that would re-hold them.
+    # Recomputing a pinned pre-dequantized stack in backward would re-hold it.
     monkeypatch.setattr(mu, "_base_is_recomputable", lambda src, dtype = None: True)
-    dense = torch.randn(4, 32, 64, dtype=torch.bfloat16, device=DEVICE_TYPE_TORCH)  # requires_grad False
+    dense = torch.randn(4, 32, 64, dtype=torch.bfloat16, device=DEVICE_TYPE_TORCH)
     monkeypatch.setenv("UNSLOTH_MOE_RECOMPUTE", "0")
     assert mu._moe_recompute_enabled(dense) is False
     monkeypatch.delenv("UNSLOTH_MOE_RECOMPUTE", raising=False)
@@ -176,7 +175,6 @@ def test_pre_dequantized_dense_is_never_recomputed(monkeypatch):
 
 
 def test_source_pins_large_dequant_classifies_4bit_only(monkeypatch):
-    # Only a frozen bnb 4-bit expert reports the large-dequant pinned form; a plain dense base pins its own storage, so it is not flagged.
     q = _quantized_expert_param()
     dense = torch.randn(4, 32, 64, dtype=torch.bfloat16, device=DEVICE_TYPE_TORCH)
     assert mu._source_pins_large_dequant(q) is True
@@ -187,19 +185,19 @@ def test_4bit_recomputes_outside_gc_and_pins_inside_when_it_fits(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MOE_RECOMPUTE", raising=False)
     monkeypatch.setenv("UNSLOTH_MOE_GC_REPLAY_PIN", "1")
     q = _quantized_expert_param()
-    dense = torch.randn(4, 32, 64, dtype=torch.bfloat16, device=DEVICE_TYPE_TORCH)  # frozen
-    assert mu._moe_recompute_enabled(q) is True           # outside GC -> recompute
+    dense = torch.randn(4, 32, 64, dtype=torch.bfloat16, device=DEVICE_TYPE_TORCH)
+    assert mu._moe_recompute_enabled(q) is True
     with _gradient_checkpoint_recompute_marker():
         monkeypatch.setattr(mu, "_momentary_pin_fits", lambda src, dtype = None: True)
-        assert mu._moe_recompute_enabled(q) is False      # fits -> momentary pin
+        assert mu._moe_recompute_enabled(q) is False
         monkeypatch.setattr(mu, "_momentary_pin_fits", lambda src, dtype = None: False)
-        assert mu._moe_recompute_enabled(q) is True       # does not fit -> recompute
-        assert mu._moe_recompute_enabled(dense) is False  # dense -> pin (unchanged)
+        assert mu._moe_recompute_enabled(q) is True
+        assert mu._moe_recompute_enabled(dense) is False
     monkeypatch.setenv("UNSLOTH_MOE_RECOMPUTE", "0")
     assert mu._moe_recompute_enabled(q) is False
     monkeypatch.setenv("UNSLOTH_MOE_RECOMPUTE", "1")
     with _gradient_checkpoint_recompute_marker():
-        assert mu._moe_recompute_enabled(q) is True       # override beats the pin
+        assert mu._moe_recompute_enabled(q) is True
 
 
 if __name__ == "__main__":

@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-
-"""Routed gpt-oss expert inference over moe_routed's kernels (NF4 pointer tables, BF16 / FP16)."""
 
 __all__ = [
     "routed_experts_forward",
@@ -66,7 +51,6 @@ def _routed_disabled():
 
 
 def _base_linear4bit(module):
-    """The bitsandbytes Linear4bit under an optional PEFT LoRA wrapper, else None."""
     base = getattr(module, "base_layer", module)
     weight = getattr(base, "weight", None)
     if weight is None or getattr(weight, "quant_state", None) is None:
@@ -146,7 +130,6 @@ def _same(a, b):
 
 
 def _quant_fields(quant_states, nested):
-    """The scale tensors the kernels read per expert: absmax, and state2.absmax when nested."""
     if nested:
         return list(map(_get_nested_absmax, quant_states))
     return list(map(_get_absmax, quant_states)) + [qs.state2.absmax for qs in quant_states if qs.nested]
@@ -197,7 +180,6 @@ def _snapshot(experts):
 
 
 def _snapshot_current(experts, snap):
-    """True while nothing the tables depend on was replaced (identity, addresses, versions)."""
     mods = snap["mods"]
     if (
         tuple(experts.gate_up_projs._modules.values()) != mods[0]
@@ -227,11 +209,8 @@ def _snapshot_current(experts, snap):
     return list(map(_get_version, snap["versioned"])) == snap["versions"]
 
 
-# Full check (~10% of NF4 decode step, slow host) per epoch; then sentinel expert only until new
-# generate, cache reset or experts-subtree change; accelerate/FSDP2 hooks force full checks; .data
-# swaps, None params, quant_state surgery unchecked; UNSLOTH_GPTOSS_ROUTED_EPOCH=0 disables epochs.
+# One full check per epoch, then only a sentinel expert; .data swaps and quant_state surgery may go unseen.
 _EPOCH_ENABLED = os.environ.get("UNSLOTH_GPTOSS_ROUTED_EPOCH", "1") != "0"
-# Counts per prepare_routed_experts call on built tables: "full" ran _snapshot_current, "sentinel" only the O(1) check.
 ROUTED_EPOCH_STATS = {"full": 0, "sentinel": 0}
 _EPOCH = [0]
 _LAST_CACHE = [None]
@@ -243,7 +222,6 @@ def _bump_epoch(*args):
 
 
 def _wrap_epoch_boundary(owner, name):
-    """owner.name, wrapped to start a new decode epoch on entry (generate(), Cache.reset)."""
     import functools
     f = owner.__dict__.get(name)
     if f is None or not callable(f) or getattr(f, "_unsloth_routed_epoch", False):
@@ -268,7 +246,7 @@ def _install_epoch_hooks():
         from transformers import cache_utils
         from transformers.generation.utils import GenerationMixin
         _wrap_epoch_boundary(GenerationMixin, "generate")
-        # Every cache class defining reset (Cache and its layers on transformers 5, StaticCache on 4.x).
+        # Cache and its layers define reset on transformers 5, StaticCache on 4.x.
         for obj in vars(cache_utils).values():
             if isinstance(obj, type) and obj.__module__ == cache_utils.__name__ and "reset" in obj.__dict__:
                 _wrap_epoch_boundary(obj, "reset")
@@ -279,8 +257,7 @@ def _install_epoch_hooks():
 
 
 def routed_decode_epoch(cache):
-    """Epoch of a one-token decode step on cache (see _EPOCH): the current one when the previous step used the
-    same cache object, else a new one. None (always fully checked) without a cache."""
+    """Current epoch when the previous step used this cache object, else a new one; None means always fully check."""
     if cache is None or not _EPOCH_ENABLED or not _install_epoch_hooks():
         return None
     last = _LAST_CACHE[0]
@@ -295,8 +272,7 @@ def routed_decode_epoch(cache):
 
 
 def _sentinel_current(experts, snap):
-    """The first gate_up and down expert unchanged (module, base layer, weight, address, quant_state): what a
-    move, merge or reload of the experts changes. The O(1) check inside an epoch."""
+    """O(1) check inside an epoch: a move, merge or reload of the experts changes the first gate_up and down expert."""
     mods = snap["mods"]
     gate_up, down = experts.gate_up_projs._modules, experts.down_projs._modules
     n = len(mods[0])
@@ -342,8 +318,7 @@ def _compiled_state(experts):
 
 
 def _track(experts):
-    """Track the experts subtree in moe_ready_epoch (registrations and moves there move its stamp; a move pops these
-    tables). False under accelerate / FSDP2 hooks, which swap storage without any hook firing."""
+    """False under accelerate / FSDP2 hooks, which swap storage without any hook firing."""
     try:
         hooked, _ = _moe_ready.scan(experts)
     except Exception:
@@ -351,13 +326,9 @@ def _track(experts):
     return not hooked
 
 
-# Eager only, also for its direct callers outside the routed forwards (see _eager_out_of_dynamo).
 @torch.compiler.disable
 def prepare_routed_experts(experts, epoch = None):
-    """Build (or validate) the pointer tables for a ModuleList NF4 experts module.
-
-    Eager only (data_ptr is not traceable); returns None when the layout is unsupported. epoch: a
-    routed_decode_epoch() value; tables fully checked in that epoch are only sentinel-checked."""
+    """Eager only (data_ptr is not traceable); tables fully checked in this epoch are only sentinel-checked."""
     gate_up_projs = getattr(experts, "gate_up_projs", None)
     down_projs = getattr(experts, "down_projs", None)
     if gate_up_projs is None or down_projs is None or len(gate_up_projs) == 0:
@@ -456,9 +427,7 @@ def _lora_modules_ok(projs, name, first):
 
 
 def _stacked_lora(projs, name, first, cache):
-    """_lora for experts whose adapter is one stacked Parameter per projection
-    (moe_grouped_modulelist._StackedLoraLinear): the per-expert lists are the stack's slices,
-    the same storage and addresses the per-expert weights' pointer tables read."""
+    """The per-expert lists are slices of the stacked Parameter, sharing its storage and addresses."""
     stacks = _lora_stacks(projs, name)
     if stacks is None:
         return False
@@ -521,8 +490,7 @@ def routed_experts_forward(experts, hidden_states, router_indices, routing_weigh
 
 
 def _expert_weight_3d(p):
-    """[E, K, N] view of a gpt-oss expert weight: a 3D Parameter, or zoo's ParameterModule
-    (2D storage for PEFT) viewed without the copy get_param() makes."""
+    """[E, K, N] view of an expert weight; 2D storage is viewed without the copy get_param() makes."""
     if hasattr(p, "get_param") and hasattr(p, "shape_3d"):
         unflat = [p.shape_3d[i] for i in p.permute_to_2d]
         return p.weight.view(*unflat).permute(*p.permute_to_3d)
@@ -532,8 +500,7 @@ def _expert_weight_3d(p):
 
 
 def _lora_terms(experts):
-    """(base experts module, {param_name: [(first [E,in,R], second [E,R,out], scaling), ...]}),
-    or None when an adapter state is not representable here (caller falls back)."""
+    """(base experts, {param_name: [(first [E,in,R], second [E,R,out], scaling)]}), or None if unsupported."""
     from .moe_utils import _extract_lora_from_wrapper
     terms = {}
     m = experts
@@ -560,7 +527,6 @@ def _lora_terms(experts):
 
 
 def routed_bf16_eligible(experts, hidden_states):
-    """True when routed_bf16_forward can run this call exactly."""
     if triton is None or not hidden_states.is_cuda or torch.is_grad_enabled():
         return False
     if _routed_disabled():
@@ -576,8 +542,7 @@ def routed_bf16_eligible(experts, hidden_states):
             return False
         if w.dtype == torch.bfloat16 and not _bf16_supported(w.device):
             return False
-    # Below sm80 (T4) only one-token decode routes (moe_routed.sub_sm80_devices); check per device, not via
-    # sub_sm80_devices(), whose first call runs torch.cuda.device_count(), which a cold fullgraph trace rejects.
+    # Below sm80 only one-token decode routes; sub_sm80_devices() is avoided: a cold fullgraph trace rejects it.
     if hidden_states.numel() == hidden_states.shape[-1] or w.device.index is None:
         return True
     # A CUDA-graph decode step below sm80 routes every row: the grouped fallback cannot be captured there.
@@ -586,8 +551,7 @@ def routed_bf16_eligible(experts, hidden_states):
 
 @_eager_out_of_dynamo
 def routed_bf16_forward(experts, hidden_states, router_indices, routing_weights):
-    """gpt-oss experts on only the routed experts. routing_weights: [T, E] (dense, zero off
-    the picked experts) or [T, top_k]; returns [B, S, H] in hidden_states.dtype."""
+    """routing_weights: [T, E] (dense, zero off the picked experts) or [T, top_k]; returns [B, S, H]."""
     base, lora = _lora_terms(experts)
     shape = hidden_states.shape
     H = base.hidden_size if hasattr(base, "hidden_size") else shape[-1]
@@ -595,7 +559,6 @@ def routed_bf16_forward(experts, hidden_states, router_indices, routing_weights)
     top_k = router_indices.shape[-1]
     T = router_indices.numel() // top_k
     idx = router_indices.reshape(T, top_k)
-    # Dense [.., E] (zero off the picked experts) or top-k [.., top_k], any leading dims.
     routing_weights = routing_weights.reshape(T, -1)
     if routing_weights.shape[-1] != top_k:
         routing_weights = routing_weights.gather(1, idx)
@@ -611,8 +574,7 @@ def routed_bf16_forward(experts, hidden_states, router_indices, routing_weights)
 
 @_eager_out_of_dynamo
 def routed_mlp_forward(mlp, hidden_states, max_slots = ROUTED_MAX_SLOTS, epoch = None):
-    """gpt-oss MLP output from the router and only the routed experts, or None for calls larger
-    than max_slots (token, expert) pairs or experts this path does not cover. epoch: see prepare_routed_experts."""
+    """None for calls larger than max_slots (token, expert) pairs or experts this path does not cover."""
     if triton is None or torch.is_grad_enabled() or not hidden_states.is_cuda:
         return None
     if _routed_disabled():

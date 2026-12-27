@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""FP8-base LoRA forward: no-autocast eval must not cast x to float8, which RMSNorm rejects."""
 
 from __future__ import annotations
 
@@ -29,7 +14,7 @@ peft = pytest.importorskip("peft")
 
 
 class _BlockFP8Linear(torch.nn.Linear):
-    """Like FP8Linear / FbgemmFp8Linear: returns the activation dtype, float8 in -> float8 out."""
+    """Like FP8Linear / FbgemmFp8Linear: float8 in gives float8 out."""
 
     def __init__(self, in_features, out_features, generator):
         super().__init__(in_features, out_features, bias = False)

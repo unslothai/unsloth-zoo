@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen3.5 fast_inference vLLM-to-HF extraction on CPU: vLLM packs in_proj_qkvz and in_proj_ba per loaded shard, so
-bnb_shard_offsets index packed rows, not output_sizes; transformers 5 vision model_type qwen3_5_vision must keep
-attn.qkv whole."""
+"""vLLM packs in_proj_qkvz and in_proj_ba per loaded shard, so bnb_shard_offsets index packed rows."""
 
 import os
 import sys
@@ -38,7 +23,6 @@ def _bnb_functional():
 
 
 def _packed_linear(shards, output_sizes):
-    """Mirrors vLLM's in-flight BnB packing: each loaded shard quantized alone, packed rows concatenated."""
     bnb_functional = _bnb_functional()
     packed, states, offsets, reference = [], {}, [0], []
     for i, shard in enumerate(shards):
@@ -96,7 +80,7 @@ def _extract_gdn(gdn):
 
 
 def test_gdn_in_proj_qkvz_per_loaded_shard_bnb_dequantizes():
-    # Pre-fix: offsets from output_sizes sliced packed rows -> "Sizes of tensors must match".
+    # Offsets from output_sizes must not slice packed rows.
     gdn, qkvz_ref, _ = _bnb_gdn()
     prefix, state_dict, quant_state_dict = _extract_gdn(gdn)
     split = 2 * gdn.key_dim + gdn.value_dim
@@ -110,7 +94,7 @@ def test_gdn_in_proj_qkvz_per_loaded_shard_bnb_dequantizes():
 
 
 def test_gdn_in_proj_ba_per_loaded_shard_bnb_dequantizes():
-    # Pre-fix: two quant states -> raw packed uint8 rows stored as in_proj_b / in_proj_a.
+    # Two quant states must not leave raw packed uint8 rows in in_proj_b / in_proj_a.
     gdn, _, ba_ref = _bnb_gdn()
     prefix, state_dict, _ = _extract_gdn(gdn)
     b = state_dict[f"{prefix}.in_proj_b.weight"]
@@ -144,8 +128,6 @@ def test_dequantize_bnb_shards_declines_other_layouts():
     assert _dequantize_bnb_shards(plain, plain.data, {0: states[0]}, None) is None
 
 
-# ---------------------------------------------------------------- Qwen3.5 vision qkv
-
 def _qwen3_5_config(moe = False):
     transformers = pytest.importorskip("transformers")
     cls = getattr(transformers, "Qwen3_5MoeConfig" if moe else "Qwen3_5Config", None)
@@ -167,7 +149,7 @@ def test_qwen3_5_vision_model_type_keeps_merged_qkv(moe):
 
 
 def test_qwen3_5_extract_vision_layers_stores_full_qkv():
-    # Pre-fix: q/k/v were written to the same attn.qkv key, so only v survived.
+    # q/k/v must not share the attn.qkv key, or only v survives.
     from unsloth_zoo.empty_model import extract_vision_layers
     config = _qwen3_5_config()
     hidden = config.vision_config.hidden_size

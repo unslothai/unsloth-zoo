@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Hub-kernel wrapper functions must be emitted bare, not torch.compile'd."""
 
 import json
 import os
@@ -91,7 +76,6 @@ def _compile(tmp_path, model_type):
 
 
 def _uses_hub_kernel_fallback(model_type):
-    """Whether this transformers wraps any of the model's functions in a hub-kernel fallback."""
     try:
         spec = importlib.util.find_spec(f"transformers.models.{model_type}.modeling_{model_type}")
     except ModuleNotFoundError:  # the model is newer than this transformers
@@ -111,7 +95,7 @@ def test_nemotron_h_hub_kernel_functions_are_not_compiled(tmp_path):
     checked = 0
     for name in hub:
         if f"\ndef {name}(" not in generated:
-            # A kernels Func module is not re-emitted at all, so it cannot be compiled either.
+            # A kernels Func module is not re-emitted, so it cannot be compiled.
             checked += name in payload.get("func_modules", ())
             continue
         decs = _decorators_of(generated, name)

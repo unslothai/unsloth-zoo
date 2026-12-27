@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""Auto mode keeps a frozen table in "ram" only if it fits beside other "ram" tables and offload layers still to come."""
 
 import gc
 
@@ -39,8 +38,8 @@ def test_two_tables_that_fit_alone_but_not_together(tmp_path, host):
     first, second = _table(tmp_path, "a"), _table(tmp_path, "b")
     assert first.mode == "ram"
     assert second.mode == "disk"
-    first.close(), second.close()   # closed stores release their claim even while still referenced
-    free(5)   # both fit
+    first.close(), second.close()
+    free(5)
     a, b = _table(tmp_path, "c"), _table(tmp_path, "d")
     assert (a.mode, b.mode) == ("ram", "ram")
     a.close(), b.close()
@@ -66,7 +65,6 @@ def test_offload_load_still_to_come_is_counted(tmp_path, host, monkeypatch):
     t = _table(tmp_path, "b")
     assert t.mode == "ram"
     t.close()
-    # A load that has not seen its model yet cannot size itself: stay on disk.
     pending = [_Load(None, []), _Load(None, [1])]   # strong refs: the set is weak
     loads.update(pending)
     t = _table(tmp_path, "c")
@@ -80,22 +78,21 @@ def test_table_put_on_disk_during_an_unsized_load_moves_to_ram_at_first_gather(t
     free(8)
     loads = __import__("weakref").WeakSet()
     monkeypatch.setattr(block_swap, "_ACTIVE_HOST_LOADS", loads)
-    pending = _Load(None, [nbytes])   # an offload_layers load that has not seen its model yet
+    pending = _Load(None, [nbytes])
     loads.add(pending)
     t = _table(tmp_path, "a")
     explicit = FrozenTableStore.from_checkpoint(str(tmp_path / "a.safetensors"), {"weight": ["weight"]}, mode = "disk")
     assert (t.mode, explicit.mode) == ("disk", "disk")
     ids = torch.tensor([[3, 1, 3, 60]])
-    expected = t.gather(ids)     # still loading: the decision waits
+    expected = t.gather(ids)
     assert t.mode == "disk"
-    pending.layers, pending.shape_bytes, pending.indices = [object()], {0: nbytes}, [0]   # sized: 1 layer to come
+    pending.layers, pending.shape_bytes, pending.indices = [object()], {0: nbytes}, [0]
     before = fts.FROZEN_TABLE_STATS.get("promoted_to_ram", 0)
     out = t.gather(ids)
     assert t.mode == "ram" and t in fts._RAM_STORES
     assert fts.FROZEN_TABLE_STATS.get("promoted_to_ram", 0) == before + 1
     assert torch.equal(out, expected)
-    assert explicit.gather(ids) is not None and explicit.mode == "disk"   # an explicit mode is never changed
-    # Counted as a claim: a second deferred table that no longer fits stays on disk.
+    assert explicit.gather(ids) is not None and explicit.mode == "disk"
     pending2 = _Load(None, [nbytes])
     loads.add(pending2)
     t2 = _table(tmp_path, "b")

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""promote_host_to_vram / demote_host_promotions on CPU: the card is emulated, so these run without a GPU."""
 
 import gc
 import weakref
@@ -114,7 +99,7 @@ def test_swap_installed_under_inference_mode_takes_a_rebound_weight(promote):
 
 @pytest.mark.parametrize("inference_install", [False, True])
 def test_load_from_keep_vars_keeps_no_autograd_link(inference_install):
-    # A grad-requiring source (state_dict(keep_vars = True)) must be copied, not linked into the host copy's graph.
+    # A grad-requiring source must be copied, not linked into the host copy's graph.
     layer, sw, b = _swap(inference_install)
     for value in (2.0, 3.0):
         source = torch.nn.Linear(2, 2, bias = False)
@@ -203,7 +188,7 @@ def test_lift_keeps_every_layer_on_the_card_until_unlift():
     assert _lift(sw, 0) == (0, 0)
     card = layer.weight.data
     assert torch.equal(card, torch.ones(2, 2)) and card.data_ptr() != ram.data_ptr()
-    for _ in range(2):   # tokens: the decode loop's calls and the forward hooks leave the weights alone
+    for _ in range(2):   # The decode loop's calls and the forward hooks leave the weights alone.
         sw.enter(0)
         assert sw._enter(0, (), {}) is None and sw._leave(0, layer, "out") == "out"
         sw.leave(0)

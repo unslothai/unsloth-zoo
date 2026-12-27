@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Helpers for the LoRA merge-to-16bit end-to-end suite: real merge on tiny models, tensors checked against PEFT-derived
-references (adapted: base + scale*(B@A); pass-through: byte-identical); distinct hidden/intermediate sizes keep
-fused-expert orientation unambiguous; not a test_ module."""
 
 from __future__ import annotations
 
@@ -43,7 +26,6 @@ _TOL = {
 
 
 def set_offline_cpu_env():
-    """Make the merge run offline and CPU-tolerant for CI."""
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
     os.environ.setdefault("UNSLOTH_ALLOW_CPU", "1")
@@ -67,7 +49,6 @@ def _strip_peft_prefix(name: str) -> str:
 
 
 def _iter_lora_modules(peft_model):
-    """Yield (name, module) for every LoRA-bearing module."""
     for name, mod in peft_model.named_modules():
         la = getattr(mod, "lora_A", None)
         lb = getattr(mod, "lora_B", None)
@@ -79,7 +60,6 @@ def _iter_lora_modules(peft_model):
 
 
 def _module_to_key(name: str, param_name) -> str:
-    """Map a PEFT module name to the safetensor key it adapts."""
     base = _strip_peft_prefix(name)
     if param_name:
         if base.endswith(".base_layer"):
@@ -89,8 +69,7 @@ def _module_to_key(name: str, param_name) -> str:
 
 
 def seed_lora(peft_model, seed: int = SEED):
-    """Fill lora_A/lora_B with asymmetric nonzero values seeded by hashlib on safetensor key (hash()
-    is per-process random), so order is independent; ramp exposes transpose/slice bugs."""
+    """hash() is per-process random; the ramp exposes transpose bugs."""
     with torch.no_grad():
         for name, mod in _iter_lora_modules(peft_model):
             key = _module_to_key(name, getattr(mod, "parameter_name", None))
@@ -106,7 +85,6 @@ def seed_lora(peft_model, seed: int = SEED):
 
 
 def extract_adapted(peft_model) -> dict[str, _Adapted]:
-    """Build {safetensor_key: _Adapted} from the live PEFT model."""
     out: dict[str, _Adapted] = {}
     for name, mod in _iter_lora_modules(peft_model):
         param_name = getattr(mod, "parameter_name", None)
@@ -120,7 +98,6 @@ def extract_adapted(peft_model) -> dict[str, _Adapted]:
 
 
 def _ref_dense(base: torch.Tensor, a: _Adapted) -> torch.Tensor:
-    """2D Linear / per-expert merge, with vocab-grow zero-pad when B has more rows."""
     A = a.lora_A.to(torch.float64)
     B = a.lora_B.to(torch.float64)
     W = base.to(torch.float64)
@@ -132,7 +109,6 @@ def _ref_dense(base: torch.Tensor, a: _Adapted) -> torch.Tensor:
 
 
 def _ref_fused(base3d: torch.Tensor, a: _Adapted) -> torch.Tensor:
-    """Grouped 3D expert merge: per expert delta=B_e@A_e, in whichever orientation fits base[e] (auto-detected from distinct dims)."""
     E = base3d.shape[0]
     r = a.lora_A.shape[0] // E
     d1, d2 = base3d.shape[1], base3d.shape[2]
@@ -140,7 +116,7 @@ def _ref_fused(base3d: torch.Tensor, a: _Adapted) -> torch.Tensor:
     A = a.lora_A.to(torch.float64)
     B = a.lora_B.to(torch.float64)
     for e in range(E):
-        # lora_A is expert-slowest but lora_B is expert-fastest, so the two are not sliced alike; that is why moe_lora_b_expert_columns exists.
+        # lora_A is expert-slowest but lora_B is expert-fastest.
         delta = B[:, moe_lora_b_expert_columns(e, E, r)] @ A[e * r : (e + 1) * r, :]
         if tuple(delta.shape) == (d1, d2):
             out[e] += a.alpha * delta
@@ -174,7 +150,6 @@ def read_index(d: str):
 
 def run_merge(peft_model, base_dir, out_dir, *, save_dtype, tokenizer=None,
               low_disk_space_usage=False):
-    """Canonical local-dir merge invocation. Returns out_dir."""
     res = merge_and_overwrite_lora(
         get_model_name=lambda *a, **k: base_dir,
         model=peft_model,
@@ -193,12 +168,11 @@ _LORA_REMNANT_MARKERS = (".lora_A", ".lora_B", ".lora_embedding",
 
 
 class KeyResolutionError(AssertionError):
-    """Adapted module has no base safetensor key; raised for on-disk layout differences (VLM
-    prefixes, fused vs per-expert), not value mismatches; tests skip on it."""
+    """On-disk layout differences, not value mismatches; tests skip on it."""
 
 
 def _resolve_key(adapted_key: str, base_keys: set[str]) -> str | None:
-    """Resolve an adapted key to a base key, tolerating an extra prefix (VLM composite models); mirrors _infer_prefix_and_remap."""
+    """Tolerates an extra prefix (VLM composites); mirrors _infer_prefix_and_remap."""
     if adapted_key in base_keys:
         return adapted_key
     cands = [k for k in base_keys if k.endswith("." + adapted_key) or k.endswith(adapted_key)]
@@ -209,7 +183,7 @@ def _resolve_key(adapted_key: str, base_keys: set[str]) -> str | None:
 
 
 def _load_named_params(model_dir: str) -> dict[str, torch.Tensor]:
-    """Loads params as {name: cpu tensor} in the re-packed in-memory layout PEFT keys match."""
+    """Params are in the re-packed in-memory layout that PEFT keys match."""
     from transformers import AutoModelForCausalLM
     model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32)
     return {n: p.detach().cpu() for n, p in model.named_parameters()}
@@ -217,8 +191,6 @@ def _load_named_params(model_dir: str) -> dict[str, torch.Tensor]:
 
 def assert_merge_correct_model_space(*, family, base_dir, out_dir,
                                      adapted: dict[str, _Adapted], save_dtype):
-    """Verify in re-packed in-memory space: per-expert saved experts lack one safetensor key;
-    re-packing base and merged makes adapted keys match parameter names; base_dir is pre-merge."""
     from unsloth_zoo.saving_utils import _MOE_MERGE_STATE
 
     base_p = _load_named_params(base_dir)
@@ -266,8 +238,7 @@ def assert_merge_correct_model_space(*, family, base_dir, out_dir,
 def assert_merge_correct(*, family, base_tensors, out_dir, save_dtype,
                          adapted: dict[str, _Adapted], allow_missing_adapted=False,
                          base_dir=None):
-    """Check every merged tensor against the independent reference; base_tensors is a {key: tensor} snapshot taken
-    BEFORE the merge, adapted comes from extract_adapted()."""
+    """base_tensors must be snapshotted BEFORE the merge."""
     from unsloth_zoo.saving_utils import _MOE_MERGE_STATE
 
     merged = read_safetensors_dir(out_dir)
@@ -277,7 +248,7 @@ def assert_merge_correct(*, family, base_tensors, out_dir, save_dtype,
     leaked = [k for k in merged if any(m in k for m in _LORA_REMNANT_MARKERS)]
     assert not leaked, f"[{family}] adapter remnants in merged output: {leaked[:5]}"
 
-    # Per-expert saves (e.g. qwen3_5_moe) have no single safetensor key; verify in-memory.
+    # Per-expert saves (e.g. qwen3_5_moe) have no single safetensor key.
     if any(a.fused and _resolve_key(ak, base_keys) is None for ak, a in adapted.items()):
         assert base_dir is not None, (
             f"[{family}] base_dir is required to verify per-expert-serialized "
@@ -293,7 +264,7 @@ def assert_merge_correct(*, family, base_tensors, out_dir, save_dtype,
         rk = _resolve_key(ak, base_keys)
         if rk is None:
             if allow_missing_adapted:
-                # Target absent from base (e.g. vision-tower adapter): merge skips it, nothing to check (mirrors PR 773).
+                # Target absent from base (e.g. vision-tower adapter): merge skips it (PR 773).
                 continue
             raise KeyResolutionError(
                 f"[{family}] adapted key {ak!r} not found among base keys "
@@ -371,8 +342,8 @@ class FamilySpec:
     auto: str = "causal"            # causal | image_text
     attn_modules: tuple = ("q_proj", "k_proj", "v_proj", "o_proj")
     mlp_modules: tuple = ("gate_proj", "up_proj", "down_proj")
-    expert_modules: tuple = ()      # per-expert MoE target_modules
-    fused_params: tuple = ()        # fused-expert target_parameters
+    expert_modules: tuple = ()
+    fused_params: tuple = ()
 
 
 _H = 32
@@ -394,7 +365,6 @@ def _common(**over):
 
 
 def family_available(family: str) -> bool:
-    """True iff the installed transformers exposes this model_type."""
     try:
         from transformers import AutoConfig
         AutoConfig.for_model(family)
@@ -404,7 +374,6 @@ def family_available(family: str) -> bool:
 
 
 def make_spec(family: str) -> FamilySpec:
-    """Build a tiny FamilySpec for `family`. Raises if the arch is unavailable."""
     import transformers as T
 
     if family == "llama":
@@ -443,7 +412,6 @@ def make_spec(family: str) -> FamilySpec:
         return FamilySpec(family, "fused", cfg,
                           fused_params=("mlp.experts.gate_up_proj", "mlp.experts.down_proj"))
 
-    # transformers 5.x only families
     if family == "qwen3_5_moe":
         cfg = T.AutoConfig.for_model("qwen3_5_moe")
         return _shrink_generic(family, "fused", cfg,
@@ -462,7 +430,6 @@ def make_spec(family: str) -> FamilySpec:
 
 
 def _shrink_generic(family, kind, cfg, **kw):
-    """Best-effort shrink of an arbitrary config (used for 5.x-only fused MoEs)."""
     text = getattr(cfg, "text_config", cfg)
     objs = [cfg] if text is cfg else [cfg, text]
     n_layers = 2
@@ -476,10 +443,10 @@ def _shrink_generic(family, kind, cfg, **kw):
                           ("decoder_sparse_step", 1)):
             if hasattr(obj, attr):
                 setattr(obj, attr, val)
-        # Some families (gemma4) gate MoE behind a flag; enable it so the tiny config materializes experts to exercise the fused-merge path.
+        # gemma4 gates MoE behind a flag.
         if hasattr(obj, "enable_moe_block"):
             obj.enable_moe_block = True
-        # Strict/hybrid archs (lfm2_moe, qwen3_5_moe) need an explicit per-layer schedule matching num_hidden_layers or instantiation raises.
+        # lfm2_moe and qwen3_5_moe raise unless layer_types matches num_hidden_layers.
         if hasattr(obj, "layer_types") and getattr(obj, "num_hidden_layers", None):
             try:
                 obj.layer_types = ["full_attention"] * obj.num_hidden_layers
@@ -492,15 +459,13 @@ def _shrink_generic(family, kind, cfg, **kw):
 
 def build_and_save_base(spec: FamilySpec, base_dir: str, *, dtype=torch.float32,
                         max_shard_size="5GB"):
-    """Instantiate the tiny model, save 16bit shards + index, return the model."""
     from transformers import AutoModelForCausalLM
     torch.manual_seed(SEED)
     cfg = spec.config
     try:
         model = AutoModelForCausalLM.from_config(cfg).to(dtype)
     except AttributeError:
-        # Composite MoE configs keep vocab_size under text_config; some transformers raise
-        # AttributeError on the top-level config (qwen3_5_moe on 5.5.0), so retry from text_config.
+        # qwen3_5_moe on 5.5.0 raises AttributeError: vocab_size is under text_config.
         if hasattr(cfg, "vocab_size") or not hasattr(cfg, "text_config"):
             raise
         model = AutoModelForCausalLM.from_config(cfg.text_config).to(dtype)
@@ -511,7 +476,6 @@ def build_and_save_base(spec: FamilySpec, base_dir: str, *, dtype=torch.float32,
 
 def attach_lora(model, spec: FamilySpec, scenario: str, *, r=8, lora_alpha=16,
                 alpha_pattern=None, rank_pattern=None):
-    """Attach a PEFT LoRA adapter for scenario in {full, attn_only, mlp_only, expert_only}, seeded nonzero; returns the PeftModel."""
     from peft import LoraConfig, get_peft_model
     tm: list[str] = []
     tp: list[str] = []
@@ -540,7 +504,6 @@ def attach_lora(model, spec: FamilySpec, scenario: str, *, r=8, lora_alpha=16,
 
 def run_case(family, scenario, work_dir, *, dtype=torch.float32, max_shard_size="5GB",
              allow_missing_adapted=False, **attach_kw):
-    """Build base, attach LoRA, run the real merge and assert; returns (n_adapted_checked, n_passthrough_checked) and raises on any mismatch."""
     set_offline_cpu_env()
     spec = make_spec(family)
     base_dir = os.path.join(work_dir, "base")

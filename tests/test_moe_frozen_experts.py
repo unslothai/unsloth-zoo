@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""A MoE layer's frozen packed experts as one op: the gradients of the separate ops, and a checkpoint replay that takes the
-first pass's output from host RAM instead of running the experts. CPU: a toy packed stack, a device seam of CPU copies."""
+"""CPU only: a toy packed stack and a device seam of CPU copies."""
 
 import os
 import subprocess
@@ -127,6 +113,7 @@ def host(monkeypatch):
     h = _Host()
     monkeypatch.setattr(KO, "_DEVICE", h)
     monkeypatch.setattr(KO, "_free_pool", lambda: None)
+    monkeypatch.setattr(KO, "_swap_used", lambda: 0, raising = False)
     monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "1")
     monkeypatch.setenv("UNSLOTH_MOE_FROZEN_EXPERTS_OP", "1")
     monkeypatch.setattr(KO, "measured_platform", lambda: True)
@@ -223,15 +210,46 @@ def test_it_keeps_the_set_that_makes_steps_fastest(host, monkeypatch, both_ms, o
     monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
     layers, x = _model(2)
     now, sets = [0.0], []
-    for _ in range(14):
+    for _ in range(17):
         KO.step_begin(1000, clock = lambda: now[0])
         before = dict(KO.KEPT_OUTPUT_STATS)
         _run(layers, x)
         sets.append(tuple(k for k in KO._KINDS if KO.KEPT_OUTPUT_STATS["taken_" + k] > before.get("taken_" + k, 0)))
         now[0] += {0: 10, 1: one_ms, 2: both_ms}[len(sets[-1])] / 1000
-    assert sets[:7] == [()] * 4 + [("experts", "expert_gate_up")] * 3
-    assert sets[7:10] == [("experts",)] * 3
-    assert KO._STATE.phase == ("on" if kinds else "off") and set(sets[11:]) == {kinds or ()}
+    assert sets[:9] == [()] * 5 + [("experts", "expert_gate_up")] * 4
+    assert sets[9:13] == [("experts",)] * 4
+    assert KO._STATE.phase == ("on" if kinds else "off") and set(sets[14:]) == {kinds or ()}
+
+
+@pytest.mark.parametrize("gain, phase", [(0.0, "off"), (0.3, "on")])
+def test_steps_that_vary_by_themselves_must_gain_more_than_that(host, monkeypatch, gain, phase):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    layers, x = _model(2)
+    # Two quick steps right after two slow ones looked like a gain of 23%.
+    times = [370, 340, 370, 350, 360, 270, 275, 365, 340, 350, 330] + [370, 270, 275, 370, 340, 360, 350, 330, 345] * 3
+    now = [0.0]
+    for ms in times:
+        KO.step_begin(1000, clock = lambda: now[0])
+        taken = KO.KEPT_OUTPUT_STATS["taken_experts"]
+        _run(layers, x)
+        now[0] += ms * (1 - gain * (KO.KEPT_OUTPUT_STATS["taken_experts"] > taken)) / 1000
+    assert KO._STATE.phase == phase
+
+
+@pytest.mark.parametrize("gain, phase", [(-0.05, "off"), (0.0, "off"), (0.08, "on")])
+def test_the_optimizer_in_the_last_micro_batch_does_not_hide_a_gain(host, monkeypatch, gain, phase):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    monkeypatch.setattr(KO, "MICRO_BATCHES", [4], raising = False)
+    layers, x = _model(2)
+    # Milliseconds of the 4 micro-batches of an update: Qwen4-35B-A3B GGUF on an RTX 3090, the last one runs the optimizer.
+    now = [0.0]
+    for step in range(64):
+        KO.step_begin(1000, clock = lambda: now[0])
+        taken = KO.KEPT_OUTPUT_STATS["taken_experts"]
+        _run(layers, x)
+        ms = (187, 223, 222, 275)[step % 4] * (1 + 0.004 * (step % 3)) + 400 * (step == 3)
+        now[0] += ms * (1 - gain * (KO.KEPT_OUTPUT_STATS["taken_experts"] > taken)) / 1000
+    assert KO._STATE.phase == phase
 
 
 def test_little_vram_turns_it_off(host):
@@ -373,10 +391,35 @@ def test_ram_that_runs_short_is_given_back(host, monkeypatch):
     _run(layers, x)
     assert freed == [host.pool] and KO.KEPT_OUTPUT_STATS["taken_expert_gate_up"] == before
     host.pool = host.ram = 0
-    for _ in range(2):
+    KO.step_begin(24)
+    _run(layers, x)
+    assert len(freed) == 2
+    KO.step_begin(24)
+    _run(layers, x)
+    assert state.phase == "off"
+
+
+def test_memory_pushed_to_swap_is_not_free_ram(host, monkeypatch):
+    freed, swapped = [], [100]
+    monkeypatch.setattr(KO, "_free_pool", lambda: freed.append(1))
+    monkeypatch.setattr(KO, "_swap_used", lambda: swapped[0])
+    layers, x = _model(2)
+    want = _run(layers, x)
+    for _ in range(3):
         KO.step_begin(24)
         _run(layers, x)
-    assert state.phase == "off" and len(freed) == 2
+    state = KO._STATE
+    need = sum(state.used.values())
+    assert sum(state.limit.values()) >= need and not freed
+    host.ram, host.pool = 2 * need, need
+    KO.step_begin(24)
+    _run(layers, x)
+    assert sum(state.limit.values()) >= need and not freed
+    swapped[0] += 2 * need
+    KO.step_begin(24)
+    got = _run(layers, x)
+    assert not any(state.limit.values()) and freed == [1]
+    assert torch.equal(got[0], want[0]) and _close(got[1], want[1])
 
 
 def test_without_room_nothing_is_timed(host, monkeypatch):
@@ -384,7 +427,7 @@ def test_without_room_nothing_is_timed(host, monkeypatch):
     host.ram = 0
     layers, x = _model(2)
     now = [0.0]
-    for _ in range(6):
+    for _ in range(7):
         KO.step_begin(1000, clock = lambda: now[0])
         _run(layers, x)
         now[0] += 1
@@ -467,3 +510,12 @@ def test_a_layer_compiled_before_any_eager_call_follows_the_platform(switch, ran
         env["UNSLOTH_MOE_FROZEN_EXPERTS_OP"] = switch
     done = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True, timeout = 300)
     assert done.stdout.strip().endswith(f"ran {ran}"), done.stdout + done.stderr[-2000:]
+
+
+def test_freed_blocks_go_back_to_the_system(monkeypatch):
+    from unsloth_zoo import gradient_checkpointing as gc, saved_attention
+    calls = []
+    monkeypatch.setattr(saved_attention, "release_saved_attention_host_pool", lambda: calls.append("pool"))
+    monkeypatch.setattr(gc, "_empty_host_cache", lambda: calls.append("torch's cache"))
+    KO._free_pool()
+    assert calls == ["pool", "torch's cache"]

@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""vLLM processed_logprobs vs trainer full-vocab logprobs under top_k/top_p/min_p; the reference follows vLLM v1 0.11.2
-to 0.31: temperature, min_p, apply_top_k_top_p keeping the largest token, log_softmax."""
+"""The processed_logprobs reference follows vLLM v1 0.11.2 to 0.31."""
 
 import inspect
 import logging
@@ -93,7 +79,7 @@ def test_support_scoring_matches_vllm_processed_logprobs(top_p, top_k, min_p):
 
 
 def test_excluded_ids_alone_drop_padded_vocab_rows():
-    # Padded vocab rows the engine never samples: the scorer must drop them even without top_k / top_p / min_p.
+    # The engine never samples padded vocab rows, so drop them even without top_k / top_p / min_p.
     g = torch.Generator().manual_seed(4)
     hidden = torch.randn(1, 8, 32, generator = g)
     lm_head = torch.randn(128, 32, generator = g) * 0.3
@@ -157,7 +143,7 @@ def test_sampling_support_resolution():
 
 @pytest.fixture(autouse = True)
 def _nvidia_platform(monkeypatch):
-    # Issue/PR 2084 made kept-set scoring automatic on NVIDIA CUDA; fake that platform (raising = False, since the gate no longer exists) for the tests below.
+    # Fakes the NVIDIA CUDA platform; raising = False because the gate no longer exists.
     monkeypatch.setattr(rr, "_grpo_truncated_support_auto_platform", lambda: True, raising = False)
 
 
@@ -167,7 +153,6 @@ def _support_only(kwargs):
 
 
 def test_kill_switch_warns_once_only_when_vllm_logps_are_consumed(monkeypatch, caplog):
-    # =0 keeps the full vocabulary everywhere, silently (the user chose it).
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "0")
     caplog.set_level(logging.WARNING)
     rr.logger.propagate = True
@@ -180,7 +165,6 @@ def test_kill_switch_warns_once_only_when_vllm_logps_are_consumed(monkeypatch, c
 
 @pytest.mark.parametrize("value", [None, "", "auto", "weird"])
 def test_default_scores_the_kept_set_when_truncated_logps_feed_the_is_correction(monkeypatch, caplog, value):
-    # Kept set when processed logprobs feed the IS correction; otherwise full vocabulary + one warning.
     if value is None:
         monkeypatch.delenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", raising = False)
     else:
@@ -200,7 +184,7 @@ def test_default_scores_the_kept_set_when_truncated_logps_feed_the_is_correction
         got = rr.grpo_truncated_support_kwargs(t)
         assert _support_only(got) == dict(zip(("support_top_k", "support_top_p", "support_min_p"), triple))
         assert rr.grpo_truncated_support_automatic(t)
-        rr.grpo_truncated_support_kwargs(t)          # said once per trainer, not per loss call
+        rr.grpo_truncated_support_kwargs(t)
     assert caplog.text.count("scores the full vocabulary instead") == 3
 
     for t in (_trainer(top_k = 20, is_correction = False, off_policy = 0.5),
@@ -286,7 +270,6 @@ def test_setting_parse(monkeypatch):
 
 
 def _grpo_loss_and_grad(logits, ids, sampling_logps, advantages, kwargs):
-    # Real GRPO loss and grad, IS correction on, zoo scorer with the trainer's support kwargs.
     z = logits.clone().requires_grad_(True)
     new = rr.chunked_selective_log_softmax(z.unsqueeze(1), ids[:, None], 1.0, 1, **kwargs).reshape(-1, 1)
     loss, *_ = rr.grpo_compute_loss(
@@ -314,14 +297,14 @@ def test_kill_switch_loss_and_gradient_are_the_full_vocabulary_ones(monkeypatch,
     loss, grad, logps = _grpo_loss_and_grad(logits, ids, sampling, advantages, kwargs)
     loss_full, grad_full, logps_full = _grpo_loss_and_grad(logits, ids, sampling, advantages, {})
     assert torch.equal(loss, loss_full) and torch.equal(grad, grad_full) and torch.equal(logps, logps_full)
-    # fp64 oracle: the full-vocabulary log-probability (the scorer runs in float32).
+    # fp64 oracle; the scorer runs in float32.
     oracle = torch.log_softmax(logits, -1).gather(-1, ids[:, None]).squeeze(-1)
     torch.testing.assert_close(logps.double(), oracle, atol = 1e-5, rtol = 0)
 
 
 @pytest.mark.parametrize("logits, top_k, min_p", [
-    ([[2.0, 1.0, 0.0]], 1, 0.0),     # top_k = 1
-    ([[4.0, 0.0, -1.0]], 0, 0.1),    # min_p leaves one token
+    ([[2.0, 1.0, 0.0]], 1, 0.0),
+    ([[4.0, 0.0, -1.0]], 0, 0.1),
 ], ids = ["top_k_1", "min_p_singleton"])
 def test_singleton_kept_set_gradient_per_setting(monkeypatch, logits, top_k, min_p):
     # Singleton kept set: log 1 = 0, zero gradient (TRL >= 1.17); =0 keeps full-vocab signal.
@@ -337,7 +320,6 @@ def test_singleton_kept_set_gradient_per_setting(monkeypatch, logits, top_k, min
     p = torch.softmax(logits, -1)[0]
     torch.testing.assert_close(logps.double(), p[:1].log(), atol = 1e-6, rtol = 0)
     assert grad.abs().sum() > 1e-3
-    # Full-vocabulary policy gradient for a positive advantage: raise token 0's logit, lower the others.
     assert grad[0, 0] < 0 and (grad[0, 1:] > 0).all()
 
     for setting in (None, "1"):
@@ -353,7 +335,6 @@ def test_singleton_kept_set_gradient_per_setting(monkeypatch, logits, top_k, min
 
 @pytest.mark.parametrize("top_p, top_k, min_p", CASES)
 def test_opt_in_scores_the_kept_set_like_2084(monkeypatch, top_p, top_k, min_p):
-    # =1 binds the kept-set scorer like 2084 (equal to the helper up to rounding; IS ratio 1).
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "1")
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT_SAMPLER", "pytorch")
     g = torch.Generator().manual_seed(6)
@@ -373,7 +354,6 @@ def test_opt_in_scores_the_kept_set_like_2084(monkeypatch, top_p, top_k, min_p):
 
 def test_opt_in_returns_support_kwargs(monkeypatch):
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "1")
-    # support_triton_sampler follows the installed vLLM (test_grpo_truncated_support_vllm_sampler.py).
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT_SAMPLER", "pytorch")
     assert rr.grpo_truncated_support_kwargs(_trainer(top_p = 0.9, top_k = 20, min_p = 0.05)) == {
         "support_top_k": 20, "support_top_p": 0.9, "support_min_p": 0.05,
@@ -394,7 +374,7 @@ def test_opt_in_returns_support_kwargs(monkeypatch):
 ], ids = ["gen_temperature", "vllm_temperature", "repetition_penalty", "presence_penalty",
           "logit_bias", "bad_words", "allowed_token_ids", "min_tokens", "structured_regex"])
 def test_opt_in_refuses_settings_vllm_applies_before_truncation(monkeypatch, caplog, overrides):
-    # vLLM v1 Sampler order: processors, temperature, min_p, top_k/top_p; opt-in refuses those.
+    # vLLM v1 Sampler order: processors, temperature, min_p, top_k/top_p.
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "1")
     caplog.set_level(logging.WARNING)
     rr.logger.propagate = True
@@ -431,7 +411,6 @@ def test_loss_binds_the_raw_logits_helper_locally_so_the_support_partial_reaches
     (dict(top_k = 20), (20, 1.0, 0.0)),
 ])
 def test_cuda_opt_in_kwargs_score_the_kept_set(monkeypatch, sampling, triple):
-    # =1 with truncation and IS on: CUDA kwargs score the renormalised kept set (IS ratio 1).
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "1")
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT_SAMPLER", "pytorch")
     kwargs = rr.grpo_truncated_support_kwargs(_trainer(**sampling))
@@ -463,7 +442,7 @@ def test_cuda_opt_in_kwargs_score_the_kept_set(monkeypatch, sampling, triple):
         hidden.cuda(), head.cuda(), ids.cuda(), 2, **{k: v for k, v in kwargs.items()}
     ).cpu().double()
     torch.testing.assert_close(got, oracle, atol = 2e-4, rtol = 0)
-    assert (oracle - full).abs().max() > 1e-3  # the kept set really differs from the full vocabulary
+    assert (oracle - full).abs().max() > 1e-3
 
 
 def test_loss_autotune_counts_the_kept_set_logits_twice():
@@ -471,7 +450,6 @@ def test_loss_autotune_counts_the_kept_set_logits_twice():
     head, tail = src.split("dtype_bytes = 16 if _autocast_on", 1)
     block = tail.split("total_rows = input_ids.shape[0]", 1)[0]
     assert "if _support_kwargs:" in block and "dtype_bytes = dtype_bytes * 2" in block
-    # Free memory that fits every row at the plain estimate still fits them doubled: unchanged plan.
     rows_plain, _ = rr.autotune_batch_and_chunks(8, 512, 1024, 151936, 16, None)
     rows_kept, _ = rr.autotune_batch_and_chunks(8, 512, 1024, 151936, 32, None)
     assert rows_kept <= rows_plain
@@ -491,7 +469,7 @@ def test_default_warning_describes_trl_117_kept_set_scoring(monkeypatch, caplog)
 
 @pytest.mark.parametrize("top_p, top_k, min_p", [(1.0, 0, 0.1), (1.0, 0, 0.05), (0.9, 0, 0.0), (0.95, 20, 0.02)])
 def test_default_is_ratio_is_one_against_vllm_processed_logprobs(monkeypatch, top_p, top_k, min_p):
-    # The reported bug: on-policy IS ratio must be 1 per token, not the kept mass (~0.97 at min_p = 0.1).
+    # The on-policy IS ratio must be 1 per token, not the kept mass.
     monkeypatch.delenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", raising = False)
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT_SAMPLER", "pytorch")
     g = torch.Generator().manual_seed(11)
@@ -503,7 +481,7 @@ def test_default_is_ratio_is_one_against_vllm_processed_logprobs(monkeypatch, to
     old = rr.chunked_selective_log_softmax(logits.float().unsqueeze(0), ids[None], 1.0, 1, **kwargs).reshape(-1)
     ratio = (old.double() - vllm_logps).exp()
     full_ratio = (torch.log_softmax(logits, -1).gather(1, ids[:, None]).squeeze(1) - vllm_logps).exp()
-    assert full_ratio.mean() < 0.999  # the bias is there to remove
+    assert full_ratio.mean() < 0.999
     torch.testing.assert_close(ratio, torch.ones_like(ratio), atol = 2e-5, rtol = 0)
     _, grad, _ = _grpo_loss_and_grad(logits, ids, vllm_logps, torch.ones(64, dtype = torch.float64), kwargs)
     assert torch.isfinite(grad).all() and grad.abs().sum() > 0
@@ -520,7 +498,6 @@ def test_default_is_correction_off_stays_full_vocabulary_and_silent(monkeypatch,
 
 
 def test_automatic_kept_set_is_announced_once(monkeypatch, caplog):
-    """The automatic switch changes what the IS ratio and the loss score: it says so once, naming the opt-out."""
     monkeypatch.delenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", raising = False)
     caplog.set_level(logging.WARNING)
     t = _trainer(min_p = 0.1)
@@ -530,4 +507,4 @@ def test_automatic_kept_set_is_announced_once(monkeypatch, caplog):
     caplog.clear()
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "1")
     assert rr.grpo_truncated_support_kwargs(_trainer(min_p = 0.1))
-    assert caplog.text == ""                         # an explicit choice needs no notice
+    assert caplog.text == ""

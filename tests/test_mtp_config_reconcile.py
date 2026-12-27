@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Never declare an MTP head the weights lack: transformers drops mtp.* (unsloth#7681)."""
 
@@ -22,7 +9,7 @@ import stat
 
 import numpy as np
 import pytest
-# numpy rather than torch so this runs on a CPU-only runner with no torch wheel.
+# numpy, not torch, so this runs on a CPU-only runner with no torch wheel.
 from safetensors.numpy import save_file
 
 from unsloth_zoo.saving_utils import (
@@ -35,13 +22,11 @@ from unsloth_zoo.saving_utils import (
 
 
 def checkpoint_mtp_tensor_names(folder):
-    """The MTP names in a saved checkpoint, or None when unreadable."""
     names = _checkpoint_tensor_names(folder)
     if names is None:
         return None
     return sorted(name for name in names if is_mtp_tensor_name(name))
 
-# The names Qwen/Qwen3.5-0.8B ships, trimmed to the distinct shapes.
 QWEN35_MTP_NAMES = (
     "mtp.fc.weight",
     "mtp.norm.weight",
@@ -58,7 +43,6 @@ BODY_NAMES = (
 
 
 def _write_checkpoint(folder, names, sharded = False):
-    """A minimal but real safetensors checkpoint, index and all."""
     tensors = {name: np.zeros((2, 2), dtype = np.float32) for name in names}
     if not sharded:
         save_file(tensors, str(folder / "model.safetensors"))
@@ -94,8 +78,6 @@ def _saved(folder):
     return json.loads((folder / "config.json").read_text(encoding = "utf-8"))
 
 
-# ---- the tensor-name predicate -------------------------------------------
-
 
 @pytest.mark.parametrize("name", [
     "mtp.fc.weight",
@@ -120,8 +102,6 @@ def test_non_mtp_tensor_names_are_not_recognised(name):
     assert not is_mtp_tensor_name(name)
 
 
-# ---- reading the checkpoint ----------------------------------------------
-
 
 def test_checkpoint_mtp_names_from_a_single_file(tmp_path):
     _write_checkpoint(tmp_path, BODY_NAMES + QWEN35_MTP_NAMES)
@@ -139,7 +119,6 @@ def test_checkpoint_with_no_mtp_reports_an_empty_list(tmp_path):
 
 
 def test_unreadable_checkpoint_is_unknown_not_empty(tmp_path):
-    """Unreadable weights are not a missing MTP head."""
     assert checkpoint_mtp_tensor_names(tmp_path) is None
     (tmp_path / "model.safetensors").write_bytes(b"not a safetensors file")
     assert checkpoint_mtp_tensor_names(tmp_path) is None
@@ -151,12 +130,9 @@ def test_corrupt_shard_index_is_unknown(tmp_path):
     assert checkpoint_mtp_tensor_names(tmp_path) is None
 
 
-# ---- the repair ----------------------------------------------------------
-
 
 @pytest.mark.parametrize("nested", [True, False])
 def test_declaration_is_stripped_when_the_weights_have_no_mtp(tmp_path, nested):
-    """The reproduced defect: declaration kept, no `mtp.*` tensor."""
     _write_config(tmp_path, nested = nested)
     _write_checkpoint(tmp_path, BODY_NAMES)
 
@@ -187,7 +163,6 @@ def test_repair_is_idempotent(tmp_path):
 
 
 def test_unreadable_weights_leave_the_config_alone(tmp_path):
-    """Fail closed: an export we cannot inspect keeps whatever it declared."""
     _write_config(tmp_path)
     assert reconcile_mtp_config(tmp_path) == "unknown"
     assert _saved(tmp_path)["text_config"][MTP_CONFIG_KEY] == 1
@@ -211,7 +186,6 @@ def test_repair_never_raises_on_a_broken_config(tmp_path):
 
 
 def test_caller_supplied_tensor_names_are_honoured(tmp_path):
-    """A push_to_hub export has no local folder; the writer passes the names."""
     _write_config(tmp_path)
     assert reconcile_mtp_config(tmp_path, tensor_names = BODY_NAMES) == "stripped"
     assert MTP_CONFIG_KEY not in _saved(tmp_path)["text_config"]
@@ -232,7 +206,6 @@ def test_a_head_stored_as_extra_layers_is_not_stripped(tmp_path):
 
 
 def test_a_checkpoint_within_its_layer_count_is_still_stripped(tmp_path):
-    """The guard above must not swallow the real case."""
     (tmp_path / "config.json").write_text(json.dumps({
         "text_config": {"num_hidden_layers": 3, MTP_CONFIG_KEY: 1},
     }), encoding = "utf-8")
@@ -246,7 +219,6 @@ def test_a_checkpoint_within_its_layer_count_is_still_stripped(tmp_path):
 
 
 def test_the_layer_count_is_found_outside_the_declaring_container(tmp_path):
-    """The key may be top level while `num_hidden_layers` sits in `text_config`."""
     (tmp_path / "config.json").write_text(json.dumps({
         MTP_CONFIG_KEY: 1,
         "text_config": {"num_hidden_layers": 2},
@@ -261,7 +233,6 @@ def test_the_layer_count_is_found_outside_the_declaring_container(tmp_path):
 
 
 def test_the_old_prefix_ordering_is_read_as_a_head(tmp_path):
-    """`language_model.model.mtp.*`, the pre-Qwen3.5 ordering, is a head."""
     (tmp_path / "config.json").write_text(json.dumps({
         "text_config": {"num_hidden_layers": 2, MTP_CONFIG_KEY: 1},
     }), encoding = "utf-8")
@@ -269,8 +240,6 @@ def test_the_old_prefix_ordering_is_read_as_a_head(tmp_path):
     assert reconcile_mtp_config(tmp_path) == "agrees"
     assert _saved(tmp_path)["text_config"][MTP_CONFIG_KEY] == 1
 
-
-# ---- the shared rule both writers use ------------------------------------
 
 
 def test_shared_rule_sees_the_mtp_spelling():
@@ -284,7 +253,6 @@ def test_shared_rule_sees_the_extra_layers_spelling():
 
 
 def test_shared_rule_without_a_layer_count_reports_only_the_mtp_spelling():
-    """No layer count means the conservative answer, not a guess."""
     names = ("model.layers.9.mlp.up_proj.weight",)
     assert mtp_head_is_present(names) is False
     assert mtp_head_is_present(names + ("mtp.fc.weight",)) is True
@@ -306,7 +274,6 @@ def test_shared_rule_tolerates_no_names():
 
 
 def test_shared_rule_accepts_a_bare_layer_count():
-    """A caller that already has the integer must not silently get False."""
     names = ("model.layers.2.mlp.up_proj.weight",)
     assert mtp_head_is_present(names, 2) is True
     assert mtp_head_is_present(names, 3) is False
@@ -319,12 +286,9 @@ def test_shared_rule_does_not_consume_a_generator_per_holder():
     assert mtp_head_is_present(generator) is True
 
 
-# ---- against the real published config, and an unwritable folder -----------
-
 
 @pytest.fixture
 def real_qwen35_config():
-    """`config.json` as Qwen publishes it. Skipped when the Hub is unreachable."""
     requests = pytest.importorskip("requests")
     url = "https://huggingface.co/Qwen/Qwen3.5-2B/resolve/main/config.json"
     try:
@@ -345,7 +309,6 @@ def real_qwen35_config():
 
 
 def test_the_real_published_config_is_repaired_and_only_there(tmp_path, real_qwen35_config):
-    """Qwen declares it in `text_config`; only that key may move."""
     (tmp_path / "config.json").write_text(
         json.dumps(real_qwen35_config, indent = 2), encoding = "utf-8",
     )
@@ -373,7 +336,6 @@ def test_the_real_published_config_is_kept_when_the_head_is_there(tmp_path, real
 
 
 def test_a_config_that_cannot_be_rewritten_is_reported_not_raised(tmp_path):
-    """An unwritable folder costs a warning, not the save."""
     if os.name == "nt":
         pytest.skip("read-only file permissions are not enforced the same way on Windows")
     if os.geteuid() == 0:
@@ -391,7 +353,6 @@ def test_a_config_that_cannot_be_rewritten_is_reported_not_raised(tmp_path):
 
 
 def test_a_dump_that_fails_part_way_leaves_the_original_config(tmp_path, monkeypatch):
-    """A dump that fails part way must leave the original config whole."""
     import unsloth_zoo.saving_utils as saving_utils
 
     _write_config(tmp_path)
@@ -443,13 +404,11 @@ def test_a_read_only_config_is_left_alone_even_as_root(tmp_path, monkeypatch):
 
 
 def test_a_writable_config_is_still_rewritten(tmp_path, monkeypatch):
-    """An ordinary file is rewritten, and an unreadable mode is "cannot tell"."""
     _write_config(tmp_path)
     _write_checkpoint(tmp_path, BODY_NAMES)
     assert reconcile_mtp_config(tmp_path) == "stripped"
     assert MTP_CONFIG_KEY not in json.dumps(_saved(tmp_path))
 
-    # Asked of the predicate directly; `reconcile_mtp_config` stats for other reasons too.
     from unsloth_zoo.saving_utils import _config_is_writable
 
     config_path = tmp_path / "config.json"
@@ -464,7 +423,7 @@ def test_a_writable_config_is_still_rewritten(tmp_path, monkeypatch):
     assert _config_is_writable(config_path) is True
 
 
-# --- Nested config shapes, matching _sync_gguf_nextn_layer_config in mlx/utils.py. ---
+# Nested config shapes must match _sync_gguf_nextn_layer_config in mlx/utils.py.
 
 from unsloth_zoo.saving_utils import _mtp_config_containers
 
