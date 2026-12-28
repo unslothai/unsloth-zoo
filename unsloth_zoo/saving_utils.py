@@ -1473,7 +1473,6 @@ def _merge_and_overwrite_lora(
             )
             def stats_of(lora_key):
                 lora_stats = converted_lora_weights.get(lora_key, None)
-                # Gemma4ClippableLinear stores .linear.weight on disk.
                 if lora_stats is None and lora_key.endswith(".linear"):
                     lora_stats = converted_lora_weights.get(lora_key[:-len(".linear")], None)
                 # Tied embeddings can omit lm_head.weight, so lm_head LoRA is applied onto embed_tokens.weight.
@@ -1492,7 +1491,6 @@ def _merge_and_overwrite_lora(
                 grown = _grown_tables(header_metadata, vocab_overrides, bias_overrides, stats_of)
             if grown and _has_room_for_grown_shard(filename_original, header_metadata, grown, length_of_header):
                 if source_path is None:
-                    # Written beside the old file and then swapped, like the rewrite that a table without a slot needs.
                     mm.close(); raw_pointer.close()
                     source_path = filename_original
                     mm = file._writer = _SinglePassShardWriter(source_path, filename_original)
@@ -10397,10 +10395,8 @@ pass
 
 
 def _stream_rewrite_resized_shard(src_path, dst_path, header_metadata, length_of_header, resized, cast_to = None):
-    # Streams one tensor at a time to bound RAM; resized keys absent from the header are appended.
     import struct
     src_data_start = 8 + length_of_header
-    # Cast to the header dtype so bytes match the label; an appended key keeps its own dtype.
     res_t = {}
     for k in resized:
         name = header_metadata.get(k, {}).get("dtype")
@@ -10445,7 +10441,6 @@ pass
 
 
 def _grown_tables(header_metadata, vocab_overrides, bias_overrides, stats_of):
-    """{key: meta tensor} of the tables that a longer vocabulary makes longer in this shard."""
     grown = {}
     for key, entry in header_metadata.items():
         if key == "__metadata__" or key in bias_overrides or not key.endswith(".weight") or entry["dtype"] not in ("BF16", "F16", "F32"): continue
@@ -10460,7 +10455,6 @@ def _grown_tables(header_metadata, vocab_overrides, bias_overrides, stats_of):
 
 
 def _has_room_for_grown_shard(filename, header_metadata, grown, length_of_header):
-    # Without it, the merge goes on as before and says what is missing.
     if os.path.islink(filename): return False
     try: free = shutil.disk_usage(os.path.dirname(os.path.abspath(filename))).free
     except OSError: return True
@@ -10631,10 +10625,9 @@ class _SinglePassShardWriter:
         self._failed = None
         self._kernel_copy = hasattr(os, "copy_file_range")
         self._moves = [(0, self.size, 0)]  # [start, stop) of the new file, and how much earlier the source has it; None: nowhere
-        self.grown = {}  # {key: (where the source has the old rows, their bytes)}
+        self.grown = {}
 
     def make_room(self, grown):
-        """Lays the file out anew before the first write, with longer slots for `grown`: {key: meta tensor}."""
         old_start = 8 + self.length_of_header
         for key in grown:
             a, b = self.header_metadata[key]["data_offsets"]
@@ -10710,7 +10703,6 @@ class _SinglePassShardWriter:
         self._written.add((start, stop))
 
     def write_grown_rows(self, key, live, chunk = 8192):
-        """`_with_live_vocab_rows` from file to file: the table is never in memory as a whole."""
         entry, (source, size) = self.header_metadata[key], self.grown[key]
         start, stop = (8 + self.length_of_header + offset for offset in entry["data_offsets"])
         dtype, (rows, cols) = SAFETENSORS_DTYPES[entry["dtype"]], entry["shape"]

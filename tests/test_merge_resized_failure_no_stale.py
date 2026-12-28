@@ -46,7 +46,7 @@ def _staged():
 
 
 def _failed_resized_merge(tmp_path, monkeypatch):
-    monkeypatch.setenv("UNSLOTH_MERGE_GROWN_SLOTS", "0")  # stage the grown tables in memory
+    monkeypatch.setenv("UNSLOTH_MERGE_GROWN_SLOTS", "0")
     model, base_dir = _base(tmp_path, "base_a")
     model.resize_token_embeddings(NEW_VOCAB)
     pm = _peft(model)
