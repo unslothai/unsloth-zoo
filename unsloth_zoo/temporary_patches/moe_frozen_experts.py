@@ -96,8 +96,40 @@ def _forward(hidden, index, weights, gate_up, down, transposed):
     return y
 
 
-def _backward(grad, hidden, index, weights, gate_up, down, transposed):
+# Limit each FP32 temporary to 16 MiB (or one full row). The custom op
+# runs without autograd, so no chunk is saved for another backward pass.
+_CHUNK_ELEMENTS = 4 * 1024 * 1024
+
+
+def _parts(n, width):
+    # Balance chunks to avoid a tiny tail selecting a different reduction kernel.
+    rows = max(1, _CHUNK_ELEMENTS // max(1, width))
+    return max(1, (n + rows - 1) // rows)
+
+
+def _router_dots(a, d):
+    if a.numel() <= _CHUNK_ELEMENTS:
+        return (a.float() * d.float()).sum(-1)
+    parts = _parts(*a.shape)
+    chunks = zip(a.tensor_split(parts), d.tensor_split(parts))
+    return torch.cat([(x.float() * y.float()).sum(-1) for x, y in chunks])
+
+
+def _combine_input_grad(d_x, order, T, k):
     from . import moe_utils as mu
+    if d_x.numel() <= _CHUNK_ELEMENTS:
+        return mu.combine_permuted_moe_outputs(d_x, order, T, k)
+    # Gather whole tokens in slot order. No full reordered copy of [T * k, H].
+    H = d_x.shape[-1]
+    slots = mu._inverse_moe_permutation(order, d_x.shape[0]).view(T, k)
+    parts = _parts(T, k * H)
+    out = d_x.new_empty((T, H))
+    for ids, dst in zip(slots.tensor_split(parts), out.tensor_split(parts)):
+        torch.sum(d_x.index_select(0, ids.reshape(-1)).view(-1, k, H), dim = 1, out = dst)
+    return out
+
+
+def _backward(grad, hidden, index, weights, gate_up, down, transposed):
     T, k = index.shape
     counts, order, w = _route(index, weights, gate_up.shape[0])
     rows = order // k
@@ -110,12 +142,13 @@ def _backward(grad, hidden, index, weights, gate_up, down, transposed):
         FROZEN_EXPERTS_STATS["gate_up_recomputed"] += 1
     kept = None
     d = pe._own_grouped_impl(_scaled_rows(grad, order, w, k), down, counts, not transposed[1])
-    a, d_gu = _swiglu(gu), _swiglu(gu, d)
-    d_w = ((a.to(torch.float32) * d.to(torch.float32)).sum(-1) / w.to(torch.float32)).to(weights.dtype)
-    del a, d, gu
+    # Release the activation before allocating the two halves of the gate/up gradient.
+    d_w = (_router_dots(_swiglu(gu), d) / w.float()).to(weights.dtype)
+    d_gu = _swiglu(gu, d)
+    del d, gu
     d_x = pe._own_grouped_impl(d_gu, gate_up, counts, not transposed[0])
     del d_gu
-    d_hidden = mu.combine_permuted_moe_outputs(d_x, order, T, k)
+    d_hidden = _combine_input_grad(d_x, order, T, k)
     d_weights = torch.empty_like(d_w).scatter_(0, order, d_w).view(T, k)
     return d_hidden.contiguous(), d_weights
 
@@ -134,7 +167,14 @@ def _scaled_rows(grad, order, w, k):
             return out
         except Exception as exc:
             tk._disable("frozen experts backward", exc)
-    return (grad.float()[order // k] * w.float().unsqueeze(-1)).to(grad.dtype)
+    M, H = order.numel(), grad.shape[1]
+    if M * H <= _CHUNK_ELEMENTS:
+        return (grad.float()[order // k] * w.float().unsqueeze(-1)).to(grad.dtype)
+    parts = _parts(M, H)
+    out = grad.new_empty((M, H))
+    for ids, weights, dst in zip(order.tensor_split(parts), w.tensor_split(parts), out.tensor_split(parts)):
+        dst.copy_(grad.index_select(0, ids // k).float().mul_(weights.float().unsqueeze(-1)))
+    return out
 
 
 def _run(fn, grad, hidden, index, weights, g, d, transposed):

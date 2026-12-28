@@ -156,6 +156,46 @@ def test_gradients_equal_the_separate_ops(host, monkeypatch, dtype, tol):
     assert _Stack.runs == 24     # first pass 2, replay 2, backward 2 a layer: as the separate ops
 
 
+@pytest.mark.parametrize("dtype, weight_dtype", [(torch.float32, torch.float32), (torch.bfloat16, torch.float16)])
+def test_frozen_backward_bounds_routed_temporaries(host, monkeypatch, dtype, weight_dtype):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    layers, x = _model(1, dtype)
+    # An odd number of tokens, ties in the expert counts, a zero weight and an uneven split.
+    x = x[:11]
+    index = torch.arange(len(x) * K).view(-1, K) % E
+    weights = torch.linspace(-0.5, 0.5, index.numel(), dtype = weight_dtype).view_as(index)
+    weights[0, 0] = 0
+    args = (x.flip(0), x, index, weights, layers[0].gate_up_proj, layers[0].down_proj, (True, True))
+    with torch.no_grad():
+        expected = FE._backward(*args)
+
+    dots, scaled, combined = [], [], []
+
+    class Trace(TorchDispatchMode):
+        def __torch_dispatch__(self, fn, types, args = (), kwargs = None):
+            if fn in (torch.ops.aten.mul.Tensor, torch.ops.aten.mul_.Tensor):
+                a, b = args[:2]
+                if a.ndim == 2 and a.shape[1] == I and a.dtype == torch.float32 and a.shape == b.shape:
+                    dots.append(a.shape[0])
+                if a.ndim == 2 and a.shape[1] == H and b.shape == (a.shape[0], 1):
+                    scaled.append(a.shape[0])
+            if fn is torch.ops.aten.index_select.default and args[0].shape == (index.numel(), H):
+                combined.append(args[2].numel())
+            return fn(*args, **(kwargs or {}))
+
+    monkeypatch.setattr(FE, "_CHUNK_ELEMENTS", 5 * I, raising = False)
+    with torch.no_grad(), Trace():
+        actual = FE._backward(*args)
+    # BF16 activation products stay BF16, so only the router dots match the trace.
+    if dtype == torch.bfloat16:
+        assert sum(dots) == index.numel() and max(dots) <= 5 and max(dots) - min(dots) <= 1
+    assert sum(scaled) == index.numel() and max(scaled) * H <= 5 * I
+    assert sum(combined) == index.numel() and all(r == K for r in combined)
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, atol = 0, rtol = 0)
+
+
 def test_a_replay_takes_the_kept_output(host):
     layers, x = _model()
     KO.step_begin(1)
