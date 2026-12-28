@@ -74,6 +74,13 @@ def test_reordered_columns_use_the_scale_of_their_group():
     assert torch.equal(_decode(tensors), codes.float() * scale.repeat_interleave(3, 1))
 
 
+def test_a_last_group_with_fewer_columns_keeps_the_group_size():
+    codes, scale = torch.randint(-128, 128, (4, 24), dtype = torch.int8), torch.rand(4, 2)
+    quant = {"config_groups": {"g": {"weights": _args("group", True)}, "h": {"weights": _args("channel", True)}}}
+    got = _decode({"m.weight": codes, "m.weight_scale": scale}, S._fp8_block_size_of(quant))
+    assert torch.equal(got, codes.float() * scale.repeat_interleave(torch.tensor([16, 8]), 1))
+
+
 def test_a_scale_that_does_not_fit_stops():
     tensors = {"m.weight": torch.ones(4, 6, dtype = torch.int8), "m.weight_scale": torch.ones(3, 1)}
     with pytest.raises(RuntimeError, match = "does not divide"): _decode(tensors)

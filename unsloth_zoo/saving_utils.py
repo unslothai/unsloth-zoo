@@ -6984,8 +6984,9 @@ def merge_and_overwrite_lora(
                 gptq = _gptq_awq is not None,
                 mxfp4 = _stacked_mxfp4 or (base_model_is_quantized and quant_type == "mxfp4"),
             )
+            # gpt-oss' own MXFP4 is known, so its push asks the Hub for nothing more.
             _source_headers = [_read_shard_header(os.path.join(model_name, f))[1] for f in safetensors_list] if is_local_path \
-                else _hub_headers_before_download(model_name, safetensors_list, _stand_ins, _hub_shard_sizes, _hub_revision, token)
+                else None if base_model_is_quantized and quant_type == "mxfp4" else _hub_headers_before_download(model_name, safetensors_list, _stand_ins, _hub_shard_sizes, _hub_revision, token)
             if _source_headers is not None:
                 _refuse_kept_codes(_source_headers)
                 _refuse_kept_codes = None
@@ -9894,7 +9895,7 @@ def _fp8_block_size_on_disk(model_name_or_path, token = None):
 pass
 
 def _fp8_block_size_of(quant):
-    block = quant.get("weight_block_size")
+    block, columns = quant.get("weight_block_size"), None
     if block is None:
         # compressed-tensors names it per group; the loaded config object does not expose the groups.
         for group in (quant.get("config_groups") or {}).values():
@@ -9902,6 +9903,9 @@ def _fp8_block_size_of(quant):
             block = weights.get("block_structure") if isinstance(weights, dict) else None
             if block:
                 break
+            if isinstance(weights, dict) and weights.get("type") == "int" and weights.get("group_size"):
+                columns = columns or (1, weights["group_size"])
+    block = block or columns
     if isinstance(block, (list, tuple)) and len(block) == 2:
         try:
             return tuple(int(x) for x in block)
