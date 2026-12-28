@@ -3155,6 +3155,20 @@ def patch_vllm_muse_glimmer_positions(config):
 pass
 
 
+def keep_muse_video_like_vllm(config):
+    """With a vLLM that cannot compress Muse Glimmer 1.5 videos, training does not either."""
+    if getattr(config, "model_type", None) != "muse_glimmer": return
+    if (getattr(getattr(config, "vision_config", None), "video_compression_ratio", None) or 1) == 1: return
+    try:
+        from vllm.model_executor.models import muse_glimmer
+        if "video_compression_ratio" in inspect.getsource(muse_glimmer): return
+    except Exception:
+        return
+    # Read at every call, also by the workers of a data loader.
+    os.environ.setdefault("UNSLOTH_MUSE_VIDEO_COMPRESSION", "0")
+pass
+
+
 def patch_vllm(debug = True):
     # Disable vLLM multiprocessing so we can access model_executor.
     logger.info(f'Unsloth: Patching vLLM')
@@ -7595,6 +7609,7 @@ def load_vllm(
     if enable_lora:
         patch_vllm_stacked_moe_lora(config)
     patch_vllm_muse_glimmer_positions(config)
+    keep_muse_video_like_vllm(config)
     if is_qwen4_exp_config(config):
         patch_vllm_qwen4_exp(config, enable_lora = enable_lora)
 
