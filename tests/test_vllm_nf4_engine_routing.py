@@ -29,19 +29,10 @@ def _route_on(monkeypatch, capability, env = None, kernels = ("k",), hip = None,
     return vllm_nf4._route(torch.device("cuda", 0))
 
 
-def test_only_a100_routes_by_default(monkeypatch):
+def test_an_unknown_card_routes_by_its_architecture(monkeypatch):
     assert _route_on(monkeypatch, (8, 0)) is vllm_nf4._a100_route
-    for capability in ((8, 9), (7, 5), (9, 0), (10, 0), (12, 0), (8, 6)):
+    for capability in ((7, 5), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0)):
         assert _route_on(monkeypatch, capability) is None, capability
-
-
-def test_rtx_4090_routes_by_name(monkeypatch):
-    card = "NVIDIA GeForce RTX 4090"
-    assert _route_on(monkeypatch, (8, 9), name = card) is vllm_nf4._rtx_4090_route
-    assert _route_on(monkeypatch, (8, 9), name = card, env = "1") is vllm_nf4._a100_route
-    assert _route_on(monkeypatch, (8, 9), name = card, env = "0") is None
-    for other in ("NVIDIA L4", "NVIDIA GeForce RTX 4060", card + " Laptop GPU", card + " D"):
-        assert _route_on(monkeypatch, (8, 9), name = other) is None, other
 
 
 @pytest.mark.parametrize("name,capability", [("Tesla T4", (7, 5)), ("NVIDIA GeForce RTX 5060 Ti", (12, 0))])
@@ -54,25 +45,38 @@ def test_t4_and_rtx_50_take_the_base_in_one_launch(monkeypatch, name, capability
     assert route(3072, 3072, 1) is None
 
 
-def test_rtx_3060_only_multirow_decode(monkeypatch):
-    card = "NVIDIA GeForce RTX 3060"
+@pytest.mark.parametrize("name,capability,kept", [
+    ("NVIDIA GeForce RTX 3060", (8, 6), ()),
+    ("NVIDIA GeForce RTX 3080 Laptop GPU", (8, 6), ()),
+    ("NVIDIA GeForce RTX 4060 Ti", (8, 9), (2, 3)),
+    ("NVIDIA GeForce RTX 4070 Laptop GPU", (8, 9), (2, 3)),
+    ("NVIDIA GeForce RTX 4080", (8, 9), ()),
+    ("NVIDIA GeForce RTX 4090", (8, 9), ()),
+])
+def test_rtx_30_and_40_take_the_base_in_one_launch(monkeypatch, name, capability, kept):
     monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
-    route = _route_on(monkeypatch, (8, 6), name = card)
-    assert route is not None
-    for rows in range(34):
-        expected = vllm_nf4._ONE_LAUNCH if 2 <= rows <= 16 else None
-        assert route(3072, 8192, rows) == expected
-    assert _route_on(monkeypatch, (8, 6), name = card, env = "0") is None
-    assert _route_on(monkeypatch, (8, 6), name = card, env = "1") is vllm_nf4._a100_route
-    for other in (card + " Ti", card + " Laptop GPU", "NVIDIA A10", "NVIDIA GeForce RTX 3090"):
-        assert _route_on(monkeypatch, (8, 6), name = other, env = "auto") is None
-    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", False)
+    route = _route_on(monkeypatch, capability, name = name)
+    for rows in range(1, 34):
+        assert route(3072, 8192, rows) == (None if rows in kept or rows > 32 else vllm_nf4._ONE_LAUNCH), rows
+    assert _route_on(monkeypatch, capability, name = name, env = "0") is None
+    assert _route_on(monkeypatch, capability, name = name, env = "1") is vllm_nf4._a100_route
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", False)  # an older unsloth beside this zoo
     assert route(3072, 8192, 8) is None
 
 
 def test_other_cards_of_these_chips_keep_the_package(monkeypatch):
-    for name in ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA GeForce RTX 2080 Ti", "NVIDIA L4", "NVIDIA GeForce RTX 3090"):
+    for name in ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA GeForce RTX 2080 Ti"):
         assert _route_on(monkeypatch, (12, 0), name = name) is None, name
+
+
+@pytest.mark.parametrize("name,capability", [
+    ("NVIDIA L40S", (8, 9)), ("NVIDIA L4", (8, 9)), ("NVIDIA RTX 6000 Ada Generation", (8, 9)),
+    ("NVIDIA A10G", (8, 6)), ("NVIDIA A10", (8, 6)), ("NVIDIA RTX A6000", (8, 6)),
+])
+def test_professional_cards_of_rtx_30_and_40_chips_keep_the_package(monkeypatch, name, capability):
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
+    assert _route_on(monkeypatch, capability, name = name) is None
+    assert _route_on(monkeypatch, capability, name = name, env = "1") is vllm_nf4._a100_route
 
 
 @pytest.mark.parametrize("answer", ["written", "refused", "error"])
@@ -100,29 +104,6 @@ def test_one_launch_or_the_package(monkeypatch, answer):
     monkeypatch.setattr(vllm_nf4, "_DEVICE_ROUTES", {})
     vllm_nf4._apply_nf4(x, weight, torch.tensor([0, 128, 192]), out)
     assert torch.equal(out, torch.full_like(out, 7 if answer == "written" else 5))
-
-
-def test_rtx_4090_routes_measured_shapes_only():
-    r = vllm_nf4._rtx_4090_route
-    G, W, D = vllm_nf4._GEMV, vllm_nf4._GEMV_WIDE, vllm_nf4._DEQUANT
-    assert [r(4096, 4096, m) for m in (1, 2, 4, 8, 16)] == [None, G, G, W, D]
-    assert [r(1024, 4096, m) for m in (1, 2, 4, 8, 16)] == [G, G, G, G, D]
-    assert [r(14336, 4096, m) for m in (1, 2, 4, 8, 16)] == [None, G, G, W, None]
-    narrow = [(2048, 2048), (256, 2048), (512, 3584), (2304, 2304), (1024, 2304), (1536, 1536), (256, 1536)]
-    assert [r(*shape, 16) for shape in narrow] == [W] * 7
-    assert r(3072, 8192, 2) is None and r(6144, 16384, 2) is None
-    assert r(3072, 3072, 2) is None and r(3072, 3072, 4) is None
-    assert [r(4096, 4096, m) for m in (3, 5, 6, 7, 9, 32, 64)] == [None] * 7
-    assert r(2560, 2560, 4) is None and r(4096, 4097, 4) is None
-
-
-def test_rtx_4090_kernels_fit_their_row_counts():
-    for shape, kernels in vllm_nf4._RTX_4090_KERNELS.items():
-        assert len(kernels) == len(vllm_nf4._ROWS), shape
-        for rows, kind in zip(vllm_nf4._ROWS, kernels):
-            allowed = {vllm_nf4._GEMV} if rows <= 4 else {vllm_nf4._GEMV, vllm_nf4._GEMV_WIDE, vllm_nf4._DEQUANT}
-            assert kind == 0 or kind in allowed, (shape, rows)
-            assert not (rows == 16 and kind == vllm_nf4._GEMV), shape
 
 
 def test_kill_switch_and_force(monkeypatch):
