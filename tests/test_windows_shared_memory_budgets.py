@@ -70,3 +70,35 @@ def test_grpo_takes_smaller_batches_below_the_limit(card):
     assert autotune_batch_and_chunks(**job)[0] == 32
     card(20)
     assert 1 <= autotune_batch_and_chunks(**job)[0] < 32
+
+
+def test_a_full_windows_still_trains_in_small_chunks(card):
+    from unsloth_zoo.fused_losses import chunked_logprob, cross_entropy_loss, fused_linear
+    caches = (cross_entropy_loss._get_chunk_multiplier, fused_linear._budget_bytes)
+
+    def chunks():
+        for cached in caches:
+            cached.cache_clear()
+        return (
+            cross_entropy_loss.get_chunk_size(2, 2048, 151936, device = CARD),
+            chunked_logprob._default_chunk_gb(CARD),
+            fused_linear._budget_bytes(CARD) / GIB,
+        )
+
+    try:
+        usual = chunks()
+        card(0)
+        full = chunks()
+    finally:
+        for cached in caches:
+            cached.cache_clear()
+    assert full[0] > usual[0]
+    assert full[1:] == (0.5, 0.5) and usual[1:] == (2, 2)
+    assert _budgets() == dict(usable = 1, target = 0.5, attention = 10, experts_free = 3, experts = 10)
+
+
+def test_a_full_card_is_not_raised_to_the_smallest_budget(card, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device = None: (GIB // 4, 110 * GIB))
+    assert memory_budget.cuda_usable_bytes() == GIB // 4
+    card(0)
+    assert memory_budget.cuda_usable_bytes() == GIB // 4

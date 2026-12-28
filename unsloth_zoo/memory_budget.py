@@ -65,8 +65,11 @@ def _default_target_gb(device = None):
     return _host_target_gb()
 pass
 
+# Below Unsloth's 4 GiB reserve for Windows: at 0 the fused loss raises and chunks fall back to their full size.
+_SMALLEST_WINDOWS_BUDGET = 1 << 30
+
 def windows_spare_bytes(free, index = None):
-    """Caps `free` where Windows charges card memory to its own limit (RTX Spark, also in WSL2); Unsloth knows that limit."""
+    """Caps `free` where Windows charges card memory to its own limit (RTX Spark); Unsloth knows that limit."""
     limit = sys.modules.get("unsloth._windows_commit")
     return free if limit is None else limit.spare_gpu_bytes(free, index)
 pass
@@ -74,7 +77,7 @@ pass
 def cuda_usable_bytes(index = None):
     """Free bytes on the device, capped by set_per_process_memory_fraction when it is set."""
     free, total = torch.cuda.mem_get_info(index)
-    free = windows_spare_bytes(free, index)
+    free = min(free, max(windows_spare_bytes(free, index), _SMALLEST_WINDOWS_BUDGET))
     get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
     if get_fraction is None:
         return free
