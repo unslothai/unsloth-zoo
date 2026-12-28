@@ -3841,6 +3841,11 @@ def _unsloth_large_writes(part = 1 << 30):
     writer = gguf.GGUFWriter
     writer.add_tensor = takes_parts(writer.add_tensor, 1)
     writer.write_tensor_data = takes_parts(writer.write_tensor_data, 0)
+    if hasattr(gguf.lazy, "LazyChunkedTensor"):
+        # It quantizes and writes one shard of the checkpoint at a time, and a shard can be over the limit too.
+        import gguf.quants as quants
+        quantize = quants.quantize
+        quants.quantize = lambda *args, **kwargs: in_parts(quantize(*args, **kwargs))
 
 
 try:

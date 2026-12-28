@@ -16,9 +16,18 @@ gguf = pytest.importorskip("gguf")
 # numpy duplicates the file's descriptor once for each write that it hands to the system.
 _ENTRYPOINT = b"""\
 import json, os, sys
-import gguf
+import gguf, gguf.lazy, gguf.quants
 import numpy as np
 way, out, rows = sys.argv[1], sys.argv[2], int(sys.argv[3])
+if way == "chunked" and not hasattr(gguf.lazy, "LazyChunkedTensor"):
+    class LazyChunkedTensor:  # only in our llama.cpp
+        def __init__(self, chunks, shape, dtype, qtype):
+            self._chunks, self.shape, self.dtype, self._qtype = chunks, shape, np.dtype(dtype), qtype
+            self.nbytes = int(np.prod(shape)) * self.dtype.itemsize
+        def tofile(self, *args, **kwargs):
+            from gguf.quants import quantize
+            for load in self._chunks: quantize(load(), self._qtype).tofile(*args, **kwargs)
+    gguf.lazy.LazyChunkedTensor = LazyChunkedTensor
 starts, dup = [], os.dup
 def counted(fd):
     starts.append(os.lseek(fd, 0, os.SEEK_CUR))
@@ -30,6 +39,9 @@ if __name__ == "__main__":
     small = np.arange(12, dtype = np.float32).reshape(3, 4)
     if way == "lazy": big = gguf.LazyNumpyTensor.from_eager(big)
     if way == "columns": big = np.asfortranarray(big)
+    if way == "chunked":
+        whole = big.astype(np.float32)
+        big = gguf.lazy.LazyChunkedTensor([lambda: whole], whole.shape, np.float16, gguf.GGMLQuantizationType.F16)
     os.dup = counted
     if way == "data":
         for name, x in (("small", small), ("big", big)): writer.add_tensor_info(name, x.shape, x.dtype, x.nbytes)
@@ -52,7 +64,7 @@ def _convert(tmp_path, name, content, way, rows = 1000):
     return json.loads(result.stdout.splitlines()[-1]), out
 
 
-@pytest.mark.parametrize("way", ["lazy", "plain", "data", "temp", "columns"])
+@pytest.mark.parametrize("way", ["lazy", "plain", "data", "temp", "columns", "chunked"])
 def test_a_large_tensor_is_written_in_parts(tmp_path, way):
     patched, status = llama_cpp._patch_large_writes(_ENTRYPOINT)
     assert status == "applied" and llama_cpp._patched_content_parses(patched)
