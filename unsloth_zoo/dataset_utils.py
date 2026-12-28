@@ -1188,13 +1188,16 @@ def train_on_responses_only(
     _template = getattr(processor, "chat_template", None) or getattr(tokenizer, "chat_template", None)
     r1_template = r1_outputs[1] is not None and "<｜tool▁outputs▁end｜>" in str(_template or "")
     result_wrappers = []
-    if _auto_parts and eos_token_id is not None:
+    if (_auto_parts or _detected_parts) and eos_token_id is not None:
+        template_text = str(_template or "")
         for opening, closing in (
             ("<｜tool▁outputs▁begin｜>", "<｜tool▁outputs▁end｜>"),
             ("\n\n<function_results>", "\n</function_results>\n\n"),
         ):
-            if closing.strip() in token_ids or closing.strip() not in str(_template or ""):
+            if closing.strip() in token_ids or closing.strip() not in template_text:
                 continue
+            if closing == "<｜tool▁outputs▁end｜>" and "<｜tool▁output▁end｜>" in template_text:
+                closing = "<｜tool▁output▁end｜>" + closing
             prefix = tokenizer(opening, add_special_tokens = False).input_ids[:-1]
             tail = tokenizer(closing, add_special_tokens = False).input_ids[1:]
             if len(prefix) >= 3 and len(tail) >= 3:
@@ -3511,20 +3514,24 @@ pass
 
 
 def _after_tool_results(row, start, stop, tail, joins, merged):
-    while start < stop:
-        pos = _find_run(row, tail[:-1], start, stop - len(tail) + 1)
+    # A tool can quote the closer. Only resume after the last completed result.
+    answer = -1
+    core, limit = tail[:-1], stop - len(tail) + 1
+    while start < limit:
+        pos = _find_run(row, core, start, limit)
         if pos < 0:
             break
         join = next((j for j in joins if j and pos + len(j) <= stop and row[pos:pos+len(j)] == j), None)
         if join:
+            answer = -1
             start = pos + len(join)
         elif row[pos:pos+len(tail)] == tail:
-            return pos + len(tail)
+            answer = start = pos + len(tail)
         elif len(merged) == len(tail) and row[pos:pos+len(merged)] == merged:
-            return pos + len(merged) - 1
+            answer = start = pos + len(merged) - 1
         else:
             start = pos + 1
-    return -1
+    return answer
 
 
 def _find_run(seq, run, start, stop):
