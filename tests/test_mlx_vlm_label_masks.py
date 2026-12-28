@@ -4107,6 +4107,41 @@ def test_phi4mm_switches_to_its_speech_weights_under_lora_adapters():
     assert [layer(mx.ones((1, 2))).tolist() for layer in model.layers] == [[[2.0, 2.0]]] * 2
 
 
+def test_phi4mm_encodes_a_short_clip_the_same_beside_a_longer_one():
+    from unsloth_zoo.mlx import compile as patches
+
+    phi4mm = pytest.importorskip("mlx_vlm.models.phi4mm.phi4mm").Model
+    audio = pytest.importorskip("mlx_vlm.models.phi4mm.audio")
+    config = pytest.importorskip("mlx_vlm.models.phi4mm.config").AudioConfig(
+        attention_dim=16, attention_heads=2, num_blocks=2, linear_units=16,
+        ext_pw_out_channel=16, depthwise_seperable_out_channel=16, conv_channels=8)
+    extract = pytest.importorskip("mlx_vlm.models.phi4mm.processing_phi4mm").Phi4MMAudioFeatureExtractor()
+    patches._install_phi4_multimodal_patches()
+
+    class Tiny(nn.Module):
+        set_modality, get_input_embeddings = lambda self, **_: None, phi4mm.get_input_embeddings
+
+    mx.random.seed(0)
+    model = Tiny()
+    model.config = types.SimpleNamespace(image_token_index=8, audio_token_index=9)
+    model.audio_encoder, model.audio_projection = audio.ConformerEncoder(config), audio.AudioProjection(16, 16)
+    model.language_model = nn.Module()
+    model.language_model.model = types.SimpleNamespace(embed_tokens=nn.Embedding(16, 16))
+    model.eval()
+    noise = np.random.default_rng(0).normal(size=3 * 16000).astype(np.float32)
+
+    def embed(*clips):
+        features = extract([(clip, 16000) for clip in clips])
+        sizes = features["audio_embed_sizes"].tolist()
+        ids = mx.array([[9] * size + [1] * (max(sizes) - size) for size in sizes])
+        rows = model.get_input_embeddings(ids, **features).inputs_embeds
+        return [np.array(row[:size]) for row, size in zip(rows, sizes)]
+
+    clips = noise[:16000], noise, noise[8000:32000]
+    for got, clip in zip(embed(*clips), clips):
+        np.testing.assert_allclose(got, embed(clip)[0], atol=1e-5)
+
+
 @pytest.mark.parametrize("full_finetuning", [True, False])
 def test_phi4mm_full_finetuning_keeps_one_set_of_decoder_weights(full_finetuning):
     from types import SimpleNamespace

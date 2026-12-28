@@ -6755,10 +6755,15 @@ def _install_phi4_multimodal_patches():
 
         audio_features = None
         if has_audio:
-            encoded_audio, _ = self.audio_encoder(
-                input_audio_embeds, audio_attention_mask
-            )
-            audio_features = self.audio_projection(encoded_audio, mode="speech")
+            clips = [input_audio_embeds]
+            if audio_attention_mask is not None:
+                # The encoder ignores this mask, so a padded clip would attend to its padding: encode each clip at its own length.
+                lengths = _lengths_to_tuple(audio_attention_mask.sum(axis=1))
+                clips = [input_audio_embeds[i : i + 1, :length] for i, length in enumerate(lengths)]
+            audio_features = [
+                row for clip in clips
+                for row in self.audio_projection(self.audio_encoder(clip)[0], mode="speech")
+            ]
 
         safe_input_ids = input_ids
         if has_images:
@@ -6785,13 +6790,9 @@ def _install_phi4_multimodal_patches():
                 outputs,
             )
         if has_audio:
-            audio_chunks = []
             if audio_embed_sizes is not None:
-                for idx, embed_size in enumerate(audio_embed_sizes):
-                    audio_chunks.append(audio_features[idx, : int(embed_size)])
-            else:
-                audio_chunks.append(audio_features.reshape((-1, audio_features.shape[-1])))
-            merged_audio = mx.concatenate(audio_chunks, axis=0)
+                audio_features = [row[:size] for row, size in zip(audio_features, audio_embed_sizes)]
+            merged_audio = mx.concatenate(audio_features, axis=0)
             outputs, _ = _merge_sequence_mask_features(
                 input_ids == self.config.audio_token_index,
                 merged_audio,
