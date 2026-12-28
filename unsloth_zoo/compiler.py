@@ -4859,8 +4859,9 @@ import os as torch_os
 torch_bfloat16 = torch.bfloat16
 torch_nn_Linear = torch.nn.Linear
 torch_lora_first = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") != "0"
-# 4-bit and other packed layers of a model split over cards: 0.8% slower at 1 x 512 tokens on two RTX 3060, else equal or faster.
-torch_lora_first_split_packed = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") in ("all",)
+# 4-bit and other packed layers of a split model or with several adapters: 0.8% and 0.6% slower at 1 x 512 tokens (RTX 3060),
+# else equal or faster.
+torch_lora_first_more_packed = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") in ("all",)
 
 def lora_first_wanted():
     # GRPO with vLLM turns this off for its steps: vLLM rounds the base product before it adds the LoRA term.
@@ -4888,7 +4889,7 @@ def lora_plain_module(module, x):
         return False
     if "_hf_hook" in state:
         packed = getattr(module, "_unsloth_lora_add", None) is not None
-        return (torch_lora_first_split_packed or not packed) and lora_input_already_there(module, x)
+        return (torch_lora_first_more_packed or not packed) and lora_input_already_there(module, x)
     return "forward" not in state or "_unsloth_lora_add" in state
 
 def lora_first_decode(x, base):
@@ -4939,6 +4940,8 @@ def lora_first_forward(self, x, args, kwargs):
     # 4-bit and int8 bases carry this method, set by Unsloth. Asked first: on a packed layer `weight` unpacks it all.
     add = getattr(base, "_unsloth_lora_add", None)
     if add is None and type(base) is not torch_nn_Linear:
+        return None
+    if add is not None and len(adapters) > 1 and not torch_lora_first_more_packed:
         return None
     x2 = x.reshape(-1, x.shape[-1]).to(dtype)
     if add is not None:
