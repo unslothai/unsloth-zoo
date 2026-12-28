@@ -4859,6 +4859,8 @@ import os as torch_os
 torch_bfloat16 = torch.bfloat16
 torch_nn_Linear = torch.nn.Linear
 torch_lora_first = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") != "0"
+# 4-bit and other packed layers of a model split over cards: 0.8% slower at 1 x 512 tokens on two RTX 3060, else equal or faster.
+torch_lora_first_split_packed = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") in ("all",)
 
 def lora_first_wanted():
     # GRPO with vLLM turns this off for its steps: vLLM rounds the base product before it adds the LoRA term.
@@ -4884,7 +4886,8 @@ def lora_plain_module(module, x):
     if state["_forward_hooks"] or state["_forward_pre_hooks"] or state["_backward_hooks"] or state["_backward_pre_hooks"]:
         return False
     if "_hf_hook" in state:
-        return lora_input_already_there(module, x)
+        packed = getattr(module, "_unsloth_lora_add", None) is not None
+        return (torch_lora_first_split_packed or not packed) and lora_input_already_there(module, x)
     return "forward" not in state or "_unsloth_lora_add" in state
 
 def lora_first_decode(x, base):

@@ -244,6 +244,18 @@ def test_a_model_split_over_cards_keeps_a_small_lora(first):
     assert first == [True, True]
 
 
+@pytest.mark.parametrize("on", [None, False, True])
+def test_a_packed_layer_of_a_split_model_rounds_once_only_on_request(first, monkeypatch, on):
+    layer, x = _layer(), _x()
+    layer.base_layer._unsloth_lora_add = lambda rows: lambda delta: torch.addmm(delta, rows, layer.base_layer.weight.t())
+    layer(x)
+    _placed(layer)
+    if on is not None:
+        monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_first_split_packed", on)
+    layer(x)
+    assert first == [True, bool(on)]  # None: the default
+
+
 @pytest.mark.parametrize("change", [dict(offload=True), dict(no_grad=True)])
 def test_a_hook_that_does_more_than_move_the_input_still_runs(first, change):
     layer, x = _layer(), _x()
