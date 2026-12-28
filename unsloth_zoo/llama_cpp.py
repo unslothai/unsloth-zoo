@@ -6015,6 +6015,7 @@ def _verify_run_outputs(files, description, required, quantization_type,
 
 
 def _phi3_general_name(input_folder, architecture = None):
+    """llama.cpp drops whitespace after Phi-3 special tokens only for names with "phi-3" or "phi3"."""
     def read(name):
         with open(os.path.join(input_folder, name), encoding = "utf-8") as f: return json.load(f)
     try:
