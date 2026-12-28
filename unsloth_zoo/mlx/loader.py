@@ -5320,40 +5320,22 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
         compressor(row[:, :4], cache, 0)
         return not mx.allclose(compressor(row[:, 4:], cache, 4), compressor(row, None, 0), atol = 1e-3)
 
-    def halves(x):
-        return mx.split(x, 2, axis = -1)
-
-    def join(first, second):
-        return mx.concatenate([first, second], axis = -1)
-
     class Overlap:
         def __init__(self, pools, before):
             self.pools, self.before, self.make_mask = pools, before, pools.make_mask
 
         def accumulate_windows(self, kv, gate, offset):
-            before, ratio, length = self.before, self.pools.ratio, kv.shape[1]
-            seen, alone = before.offset, None
-            if not isinstance(seen, int) or seen < ratio:
-                alone = mx.array(seen).reshape(-1, 1, 1) + mx.arange(length)[:, None] < ratio
-            (kv_a, kv_b), (gate_a, gate_b) = halves(kv), halves(gate)
-            held = [half[:, 0] for half in before.update_and_fetch(kv_a[:, None], gate_a[:, None])]
-            if length == 1:  # a ring, not in order
-                at = (before._idx - 1 - ratio) % held[0].shape[1]
-                kv_a, gate_a = (half[:, at:at + 1] for half in held)
-            else:
-                kv_a, gate_a = (mx.pad(half, [(0, 0), (ratio, 0), (0, 0)])[:, -length - ratio:-ratio] for half in held)
-            if alone is not None:
-                gate_a = mx.where(alone, -mx.inf, gate_a)
-            kv, gate, base = self.pools.accumulate_windows(join(kv_a, kv_b), join(gate_a, gate_b), offset)
+            pools, before, ratio = self.pools, self.before, self.pools.ratio
+            started = kv.shape[1] + mx.array(pools.remainder).reshape(-1, 1)
+            before.update_and_fetch(kv[:, None], gate[:, None])
+            kv, gate, base = pools.accumulate_windows(kv, gate, offset)
             if not kv.shape[1]:
                 return kv, gate, base
-
-            def apart(x):  # The compressor pairs halves itself; output is one window longer, which update_and_fetch drops.
-                first, second = halves(x)
-                none = mx.zeros_like(first[:, :ratio])
-                return join(mx.concatenate([first, none], axis = 1), mx.concatenate([none, second], axis = 1))
-
-            return apart(kv), apart(gate), base - ratio
+            # The full window before the new ones goes in front; update_and_fetch drops the pool that starts with it.
+            at = (before._idx - started - ratio + mx.arange(ratio)) % before.keys.shape[2]
+            kv_before, gate_before = (mx.take_along_axis(x[:, 0], at[..., None], axis = 1) for x in (before.keys, before.values))
+            gate_before = mx.where(mx.array(pools.offset).reshape(-1, 1, 1) > 0, gate_before, -mx.inf)
+            return mx.concatenate([kv_before, kv], axis = 1), mx.concatenate([gate_before, gate], axis = 1), base - ratio
 
         def update_and_fetch(self, pooled):
             return self.pools.update_and_fetch(pooled[:, 1:])
@@ -5373,7 +5355,7 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
             for entry in caches:
                 pools = entry.caches[1:] if isinstance(entry, CacheList) else ()
                 if [pool.ratio for pool in pools] == [4, 4]:
-                    entry.caches = (*entry.caches, *(RotatingKVCache(max_size = 5) for _ in pools))
+                    entry.caches = (*entry.caches, *(RotatingKVCache(max_size = 8) for _ in pools))
             return caches
 
         language.LanguageModel.make_cache = make_cache

@@ -81,9 +81,10 @@ def test_a_rejected_draft_leaves_no_trace_in_the_memory(model, kept):
     _same(_read(model, ids[:, 30 + kept:], cache, [1] * (40 - kept)), _read(model, ids, model.make_cache(), [70])[:, 30 + kept:])
 
 
-def test_rows_of_a_batch_keep_different_parts_of_a_draft(model):
+@pytest.mark.parametrize("kept", [[2, 7], [0, 9], [4, 3]])
+def test_rows_of_a_batch_keep_different_parts_of_a_draft(model, kept):
     speculation = pytest.importorskip("mlx_vlm.speculative.cache_state")
-    ids, kept = mx.random.randint(3, 97, (2, 70)), [2, 7]
+    ids = mx.random.randint(3, 97, (2, 70))
     rows = [model.make_cache() for _ in kept]
     for row, cache in zip(ids, rows):
         _read(model, row[None, :30], cache, [30])
@@ -100,7 +101,7 @@ def test_rows_of_a_batch_keep_different_parts_of_a_draft(model):
 def test_what_is_kept_stays_small(model):
     ids, cache = mx.random.randint(3, 97, (1, 90)), model.make_cache()
     _read(model, ids, cache, [80] + [1] * 10)
-    assert [kept.keys.shape[2] for kept in cache[1].caches[3:]] == [5, 5]
+    assert [kept.keys.shape[2] for kept in cache[1].caches[3:]] == [8, 8]
 
 
 def test_a_restored_state_keeps_its_memory(model):
