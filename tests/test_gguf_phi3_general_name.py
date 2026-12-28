@@ -18,10 +18,11 @@ def llama_cpp():
     return module
 
 
-def _named(llama_cpp, tmp_path, folder, tokens, **options):
+def _named(llama_cpp, tmp_path, folder, tokens, architecture = "LlamaForCausalLM", files = {}, **options):
     model = tmp_path / folder
     model.mkdir()
-    (model / "config.json").write_text(json.dumps({"architectures": ["LlamaForCausalLM"]}))
+    (model / "config.json").write_text(json.dumps({"architectures": [architecture]}))
+    for file, text in files.items(): (model / file).write_text(text)
     if tokens is not None:
         added = [dict(id = i, content = token, rstrip = rstrip) for i, (token, rstrip) in enumerate(tokens.items())]
         (model / "tokenizer.json").write_text(json.dumps(dict(added_tokens = added)))
@@ -59,3 +60,15 @@ def test_llama_cpp_recognises_phi_3_by_its_name(llama_cpp, tmp_path, monkeypatch
 def test_other_models_keep_their_name(llama_cpp, tmp_path, monkeypatch, tokens):
     monkeypatch.chdir(tmp_path)
     assert _named(llama_cpp, tmp_path, "model", tokens) == ["None"]
+
+
+@pytest.mark.parametrize("architecture, config, name", [
+    ("LlamaForCausalLM", {}, "None"),
+    ("LlamaForCausalLM", {"added_tokens_decoder": {"32000": {"content": "<|endoftext|>"}}}, "Phi-3 model"),
+    ("Phi3ForCausalLM", {}, "Phi-3 model"),
+])
+def test_no_phi_3_name_when_the_converter_misses_its_tokens(llama_cpp, tmp_path, monkeypatch, architecture, config, name):
+    # llama.cpp refuses to load a "phi-3" GGUF without <|endoftext|>.
+    monkeypatch.chdir(tmp_path)
+    files = {"tokenizer.model": "", "tokenizer_config.json": json.dumps(config)}
+    assert _named(llama_cpp, tmp_path, "model", PHI3, architecture, files) == [name]
