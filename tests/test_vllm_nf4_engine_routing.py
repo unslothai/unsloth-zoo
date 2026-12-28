@@ -52,8 +52,10 @@ def test_t4_and_rtx_50_take_the_base_in_one_launch(monkeypatch, name, capability
     ("NVIDIA GeForce RTX 4070 Laptop GPU", (8, 9), (2, 3)),
     ("NVIDIA GeForce RTX 4080", (8, 9), ()),
     ("NVIDIA GeForce RTX 4090", (8, 9), ()),
+    ("NVIDIA A10", (8, 6), ()),
+    ("NVIDIA L4", (8, 9), (1, 2, 3)),
 ])
-def test_rtx_30_and_40_take_the_base_in_one_launch(monkeypatch, name, capability, kept):
+def test_rtx_30_and_40_chips_take_the_base_in_one_launch(monkeypatch, name, capability, kept):
     monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
     route = _route_on(monkeypatch, capability, name = name)
     for rows in range(1, 34):
@@ -70,10 +72,10 @@ def test_other_cards_of_these_chips_keep_the_package(monkeypatch):
 
 
 @pytest.mark.parametrize("name,capability", [
-    ("NVIDIA L40S", (8, 9)), ("NVIDIA L4", (8, 9)), ("NVIDIA RTX 6000 Ada Generation", (8, 9)),
-    ("NVIDIA A10G", (8, 6)), ("NVIDIA A10", (8, 6)), ("NVIDIA RTX A6000", (8, 6)),
+    ("NVIDIA L40S", (8, 9)), ("NVIDIA L40", (8, 9)), ("NVIDIA RTX 6000 Ada Generation", (8, 9)),
+    ("NVIDIA A10G", (8, 6)), ("NVIDIA A40", (8, 6)), ("NVIDIA RTX A6000", (8, 6)),
 ])
-def test_professional_cards_of_rtx_30_and_40_chips_keep_the_package(monkeypatch, name, capability):
+def test_untimed_professional_cards_keep_the_package(monkeypatch, name, capability):
     monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
     assert _route_on(monkeypatch, capability, name = name) is None
     assert _route_on(monkeypatch, capability, name = name, env = "1") is vllm_nf4._a100_route
