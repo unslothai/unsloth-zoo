@@ -1173,37 +1173,14 @@ def patch_transformers_masks():
 
     if torch_create_block_mask is not None:
         try:
-            create_block_mask_parameters = inspect.signature(torch_create_block_mask).parameters
-            supports_compile = "_compile" in create_block_mask_parameters
+            supports_compile = "_compile" in inspect.signature(torch_create_block_mask).parameters
         except Exception:
-            create_block_mask_parameters = None
             supports_compile = True
         if not supports_compile:
             def create_block_mask_wrapper(*args, **kwargs):
                 kwargs.pop("_compile", None)
                 return torch_create_block_mask(*args, **kwargs)
             masking_utils.create_block_mask = create_block_mask_wrapper
-        elif create_block_mask_parameters is not None and hasattr(masking_utils, "create_block_mask"):
-            from unsloth_zoo.flex_attention import utils as flex_utils
-            if flex_utils.HAS_FLEX_ATTENTION and flex_utils._ONE_BLOCK_MISCOMPILE:
-                compiled_create_block_mask = masking_utils.create_block_mask
-                argument_names = tuple(create_block_mask_parameters)
-
-                @functools.wraps(compiled_create_block_mask)
-                def create_block_mask_one_block(*args, **kwargs):
-                    call = {**dict(zip(argument_names, args)), **kwargs} if args else kwargs
-                    # Single-token decode has a fixed query block. Keep the dynamic KV side multi-block.
-                    decode = (
-                        call["Q_LEN"] == 1 and not torch.is_grad_enabled() and "BLOCK_SIZE" not in call
-                        and call["KV_LEN"] > flex_utils.FLEX_ATTENTION_BLOCK_SIZE
-                    )
-                    if decode or flex_utils._compile_block_mask(
-                        call["B"], call["H"], call["Q_LEN"], call["KV_LEN"], call.get("BLOCK_SIZE"),
-                    ):
-                        return compiled_create_block_mask(*args, **kwargs)
-                    call.pop("_compile", None)
-                    return flex_utils._eager_create_block_mask(**call)
-                masking_utils.create_block_mask = create_block_mask_one_block
 
     original_create_causal_mask = getattr(
         masking_utils,
