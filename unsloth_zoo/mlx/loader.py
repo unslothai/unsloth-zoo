@@ -5322,13 +5322,13 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
         return not mx.allclose(compressor(row[:, 4:], cache, 4), compressor(row, None, 0), atol = 1e-3)
 
     class Overlap:
-        """Pools that only count. ``compressor`` reads the tokens of a finished pool, and the 4 before them, from ``before``."""
+        """Pools that only count. ``compressor`` reads the tokens of a finished pool, and the 4 before them, from ``tokens``."""
 
-        def __init__(self, compressor, pools, before):
-            self.compressor, self.pools, self.before, self.make_mask = compressor, pools, before, pools.make_mask
+        def __init__(self, compressor, pools, tokens, end):
+            self.compressor, self.pools, self.tokens, self.end, self.make_mask = compressor, pools, tokens, end, pools.make_mask
 
         def accumulate_windows(self, kv, gate, offset):
-            pools, before, ratio = self.pools, self.before, self.pools.ratio
+            pools, tokens, ratio = self.pools, self.tokens, self.pools.ratio
             behind = kv.shape[1] + ratio + np.array(pools.remainder) - np.array(getattr(pools, "left_padding", 0))
             made = getattr(pools, "_pool_lengths", [pools.offset])
             # A slice of ``kv`` would have mlx compute it for every token.
@@ -5336,9 +5336,8 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
             ready, _, base = pools.accumulate_windows(nothing, nothing, offset)
             if not ready.shape[1]:
                 return nothing, nothing, base
-            at = before._idx - behind.reshape(-1, 1) + np.arange(ratio + ready.shape[1])
-            at = mx.array(at % before.keys.shape[2])[..., None]
-            x = mx.take_along_axis(before.keys[:, 0], at, axis = 1)
+            at = self.end - behind.reshape(-1, 1) + np.arange(ratio + ready.shape[1])
+            x = mx.take_along_axis(tokens, mx.array(at % tokens.shape[1])[..., None], axis = 1)
             kv, gate = self.compressor.wkv(x), self.compressor.wgate(x)
             if not all(made):
                 alone = mx.array(made)[:, None, None] == 0
@@ -5355,7 +5354,15 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
         if before.keys is None and not pools.empty():
             return cache  # state from plain mlx-vlm, without the tokens
         before.update_and_fetch(x[:, None], mx.zeros((x.shape[0], 1, x.shape[1], 0)))
-        return local, Overlap(attention.compressor, pools, before), Overlap(attention.indexer.compressor, index, before)
+        tokens, end = before.keys[:, 0], before._idx
+        extra = before.keys.shape[2] - before.max_size - 1
+        if extra > 0 and x.shape[1] > 1 and getattr(before, "_lengths", None) is None:
+            # Else the whole prompt chunk stays until the next token. That token writes in place at ``max_size`` rows, also into a snapshot: keep one more.
+            before.keys, before.values = (mx.contiguous(held[:, :, extra:]) for held in (before.keys, before.values))
+            before._idx = before.max_size + 1
+            if hasattr(before, "left_padding"):
+                before.left_padding -= extra
+        return local, Overlap(attention.compressor, pools, tokens, end), Overlap(attention.indexer.compressor, index, tokens, end)
 
     if forgets():
         _wrap_deepseek_v4_caches(language, overlapping)

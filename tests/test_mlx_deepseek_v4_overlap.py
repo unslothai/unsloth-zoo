@@ -134,8 +134,11 @@ def test_rows_of_a_batch_keep_different_parts_of_a_draft(model, kept):
 
 def test_what_is_kept_stays_small(model):
     ids, cache = mx.random.randint(3, 97, (1, 90)), model.make_cache()
-    _read(model, ids, cache, [80] + [1] * 10)
-    assert [kept.keys.shape[2] for kept in cache[1].caches[3:]] == [8]
+    batch = [entry.merge([entry, entry]) for entry in model.make_cache()]
+    for row, held in ((ids, cache), (mx.concatenate([ids, ids]), batch)):
+        for part, size in ((row[:, :80], 9), (row[:, 80:81], 8), (row[:, 81:], 9)):
+            _read(model, part, held, [part.shape[1]])
+            assert [kept.keys.shape[2] for kept in held[1].caches[3:]] == [size]
 
 
 def test_a_restored_state_keeps_its_memory(model):
