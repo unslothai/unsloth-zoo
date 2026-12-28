@@ -3260,11 +3260,28 @@ _FP8_CANONICAL_SCALE_SUFFIXES = (".weight_scale_inv", ".weight_scale", "_scale_i
 _FP4_PACKED_HEADER_DTYPES = ("I8", "U8")
 _FP4_SCALE_HEADER_DTYPE = "F8_E8M0"
 # bitsandbytes LLM.int8: int8 codes in <base>.weight, row absmax in <base>.SCB.
-_LLM_INT8_COMPANION_SUFFIXES = (".SCB", ".weight_format")
+# compressed-tensors int-quantized: int8 codes in <base>.weight, their scale in <base>.weight_scale.
+_INT8_OWN_SUFFIXES = (".SCB", ".weight_format", ".input_zero_point", ".output_scale", ".output_zero_point")
+_INT8_COMPANION_SUFFIXES = _INT8_OWN_SUFFIXES + (".weight_scale", ".weight_zero_point", ".input_scale")
 
 
-def _is_llm_int8_weight(key, dtype_of, has_key):
-    return key.endswith(".weight") and dtype_of(key) == "I8" and has_key(key[: -len(".weight")] + ".SCB")
+def _is_int8_weight(key, dtype_of, has_key):
+    if not key.endswith(".weight") or dtype_of(key) != "I8":
+        return False
+    base = key[: -len(".weight")]
+    return has_key(base + ".SCB") or dtype_of(base + ".weight_scale") in ("BF16", "F16", "F32", "F64")
+
+
+def _int8_dequantize(codes, scale, zero_point = None):
+    codes = codes.to(torch.float32)
+    def spread(x):
+        x = x.to(torch.float32)
+        if x.numel() == 1: return x
+        x = x.reshape(codes.shape[0], -1)  # one per row, or one per group of columns
+        return x if x.shape[1] == 1 else x.repeat_interleave(-(-codes.shape[1] // x.shape[1]), 1)[:, : codes.shape[1]]
+    if zero_point is not None:
+        codes = codes - spread(zero_point)
+    return codes * spread(scale)
 
 
 def _dot_scale_is_companion(base, has_key):
@@ -3399,6 +3416,15 @@ def _is_mxfp8_compressed_tensors_config(quant_config):
     )
 pass
 
+def _is_int_quantized_config(quant_config):
+    """compressed-tensors INT8 with one code per byte; the packed layout has its own decoder."""
+    if not isinstance(quant_config, dict) or str(quant_config.get("quant_method", "")).lower() != "compressed-tensors":
+        return False
+    groups = [g for g in (quant_config.get("config_groups") or {}).values() if isinstance(g, dict)]
+    formats = {str(g.get("format") or quant_config.get("format", "")).lower() for g in groups}
+    return bool(formats & {"int-quantized", "naive-quantized"}) and not any("pack" in f for f in formats)
+pass
+
 def _nvfp4_bases(keys):
     return {k[: -len(_NVFP4_PACKED_SUFFIX)] for k in keys if isinstance(k, str) and k.endswith(_NVFP4_PACKED_SUFFIX)}
 pass
@@ -3431,13 +3457,16 @@ def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size 
     W = file.get_tensor(weight_key)
     base = weight_key[: -len(".weight")] if weight_key.endswith(".weight") else weight_key
     if W.dtype == torch.int8 and weight_key.endswith(".weight"):
-        key = base + ".SCB"
-        SCB = file.get_tensor(key) if key in header_metadata else (
-            extra_scale_lookup(key) if extra_scale_lookup is not None else None)
-        if SCB is not None:
+        def companion(suffix):
+            key = base + suffix
+            if key in header_metadata: return file.get_tensor(key)
+            return extra_scale_lookup(key) if extra_scale_lookup is not None else None
+        SCB = companion(".SCB")
+        scale = companion(".weight_scale") if SCB is None else SCB.to(torch.float32).view(-1, 1) / 127.0
+        if scale is not None and scale.dtype in (torch.bfloat16, torch.float16, torch.float32, torch.float64):
             return (
-                W.to(torch.float32) * (SCB.to(torch.float32).view(-1, 1) / 127.0),
-                [base + s for s in _LLM_INT8_COMPANION_SUFFIXES if base + s in header_metadata],
+                _int8_dequantize(W, scale, companion(".weight_zero_point") if SCB is None else None),
+                [base + s for s in _INT8_COMPANION_SUFFIXES if base + s in header_metadata],
             )
     if W.dtype not in _FP8_WEIGHT_DTYPES:
         return W, []
@@ -3548,7 +3577,7 @@ pass
 
 def _fp8_scale_key_weight_bases(scale_key):
     """Candidate weight keys that a companion scale belongs to."""
-    for suffix in (".weight_global_scale", ".weight_scale_2", ".input_global_scale", ".weight_zero_point") + _LLM_INT8_COMPANION_SUFFIXES:
+    for suffix in (".weight_global_scale", ".weight_scale_2", ".input_global_scale", ".weight_zero_point") + _INT8_OWN_SUFFIXES:
         if scale_key.endswith(suffix):
             return (scale_key[: -len(suffix)] + ".weight",)
     for suffix in _FP8_SCALE_SUFFIXES:
@@ -3585,7 +3614,7 @@ def _collect_fp8_weight_keys(save_directory, filenames, sources = None):
         fp8_keys.update(base + ".weight" for base in _nvfp4_bases(header))
     fp8_keys.update(k for k in dtypes if _fp4_packed_scale_key(k, dtypes.get, dtypes.__contains__) is not None)
     fp8_keys.update(k for k in dtypes if _modelopt_nvfp4_scale_keys(k, dtypes.get, dtypes.__contains__) is not None)
-    fp8_keys.update(k for k in dtypes if _is_llm_int8_weight(k, dtypes.get, dtypes.__contains__))
+    fp8_keys.update(k for k in dtypes if _is_int8_weight(k, dtypes.get, dtypes.__contains__))
     fp8_keys = _Fp8KeySet(fp8_keys)
     fp8_keys.dot_scale_buffers = {
         k for k in dtypes
@@ -3753,13 +3782,13 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
                     and cross_shard[weight][1] not in _FP8_HEADER_DTYPES + _FP4_PACKED_HEADER_DTYPES)
 
         fp4_scale_of, nvfp4_scales_of = {}, {}
-        llm_int8_keys = {key for key in safetensor_keys if _is_llm_int8_weight(key, _dtype_anywhere, _has_key_anywhere)}
-        for key in llm_int8_keys:
+        int8_keys = {key for key in safetensor_keys if _is_int8_weight(key, _dtype_anywhere, _has_key_anywhere)}
+        for key in int8_keys:
             scale_keys_to_drop.update(
-                key[: -len(".weight")] + s for s in _LLM_INT8_COMPANION_SUFFIXES if key[: -len(".weight")] + s in header_metadata
+                key[: -len(".weight")] + s for s in _INT8_COMPANION_SUFFIXES if key[: -len(".weight")] + s in header_metadata
             )
         for key in safetensor_keys:
-            if key not in llm_int8_keys and _fp4_expert_missing_scale(key, _dtype_anywhere, _has_key_anywhere, fp4_experts):
+            if key not in int8_keys and _fp4_expert_missing_scale(key, _dtype_anywhere, _has_key_anywhere, fp4_experts):
                 raise RuntimeError(
                     f"Unsloth: fp4-packed expert weight '{key}' has no e8m0 scale in this export's shards; "
                     "cannot dequantize to 16bit. The merged model would be corrupted."
@@ -3813,7 +3842,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
             if packed: shape = (*shape[:-1], 2 * shape[-1])
             lora_key, lora_stats = _lora_of(name)
             shape = _merged_shape(shape, vocab_overrides.get(lora_key), lora_stats)
-            if packed or key in llm_int8_keys or header_metadata[key]["dtype"] in _FP8_HEADER_DTYPES or lora_stats is not None:
+            if packed or key in int8_keys or header_metadata[key]["dtype"] in _FP8_HEADER_DTYPES or lora_stats is not None:
                 dtype = output_dtype
             if name in bias_overrides:
                 shape = tuple(bias_overrides[name].shape)
@@ -3849,7 +3878,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
                 scale_key = fp4_scale_of[key]
                 scale = file.get_tensor(scale_key) if scale_key in header_metadata else _load_cross_shard_scale(scale_key)
                 return _fp4_packed_dequantize(file.get_tensor(key), scale, key), True
-            was_fp8 = key in llm_int8_keys or header_metadata.get(key, {}).get("dtype") in _FP8_HEADER_DTYPES
+            was_fp8 = key in int8_keys or header_metadata.get(key, {}).get("dtype") in _FP8_HEADER_DTYPES
             W, _scale_keys = _fp8_dequantize_weight(file, header_metadata, key, weight_block_size = weight_block_size, extra_scale_lookup = _load_cross_shard_scale, output_dtype = output_dtype)
             return W, was_fp8
 
@@ -5233,7 +5262,7 @@ def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False
         dtype = value.get("dtype", "")
         if key.endswith(_SCALE_SUFFIXES):
             values = 0
-        elif dtype in ("F8_E4M3", "F8_E5M2") or _is_llm_int8_weight(key, dtype_of, has_key):
+        elif dtype in ("F8_E4M3", "F8_E5M2") or _is_int8_weight(key, dtype_of, has_key):
             values = numel
         elif dtype == "U8" and (key.endswith("_blocks") or key.endswith("weight_packed")):
             values = 2 * numel
@@ -9874,6 +9903,9 @@ def check_model_quantization_status(model_name_or_path, token=None, local_ok=Tru
 
         # MXFP8: fp8 weights with e8m0 1x32 scales, decoded by the same FP8 rewrite.
         elif _is_mxfp8_compressed_tensors_config(quant_config):
+            return (True, "fp8")
+
+        elif _is_int_quantized_config(quant_config):
             return (True, "fp8")
 
         # LLM.int8: the FP8 rewrite decodes its codes too; reading them as 16bit weights breaks the merge.
