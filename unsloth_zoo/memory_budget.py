@@ -15,6 +15,7 @@ __all__ = [
     "_default_target_gb",
     "_host_target_gb",
     "windows_spare_bytes",
+    "cuda_free_bytes",
     "cuda_usable_bytes",
     "cuda_reusable_bytes",
     "host_memory_bytes",
@@ -74,10 +75,15 @@ def windows_spare_bytes(free, index = None):
     return free if limit is None else limit.spare_gpu_bytes(free, index)
 pass
 
+def cuda_free_bytes(index = None):
+    """(free, total) as torch.cuda.mem_get_info gives them, with `free` capped at what Windows can still give."""
+    free, total = torch.cuda.mem_get_info(index)
+    return min(free, max(windows_spare_bytes(free, index), _SMALLEST_WINDOWS_BUDGET)), total
+pass
+
 def cuda_usable_bytes(index = None):
     """Free bytes on the device, capped by set_per_process_memory_fraction when it is set."""
-    free, total = torch.cuda.mem_get_info(index)
-    free = min(free, max(windows_spare_bytes(free, index), _SMALLEST_WINDOWS_BUDGET))
+    free, total = cuda_free_bytes(index)
     get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
     if get_fraction is None:
         return free
@@ -91,9 +97,10 @@ def cuda_usable_bytes(index = None):
         return free
 pass
 
-def cuda_reusable_bytes(index = None):
+def cuda_reusable_bytes(index = None, windows_limit = False):
     """(usable, total) bytes: free plus cached unallocated blocks, capped by set_per_process_memory_fraction."""
-    free, total = torch.cuda.mem_get_info(index)
+    # Without windows_limit for offloading decisions: on a shared-memory card host copies count against it too.
+    free, total = cuda_free_bytes(index) if windows_limit else torch.cuda.mem_get_info(index)
     allocated = int(torch.cuda.memory_allocated(index))
     usable = int(free) + max(int(torch.cuda.memory_reserved(index)) - allocated, 0)
     get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)

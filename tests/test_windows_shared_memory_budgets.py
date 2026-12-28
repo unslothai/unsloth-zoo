@@ -102,3 +102,48 @@ def test_a_full_card_is_not_raised_to_the_smallest_budget(card, monkeypatch):
     assert memory_budget.cuda_usable_bytes() == GIB // 4
     card(0)
     assert memory_budget.cuda_usable_bytes() == GIB // 4
+
+
+def test_the_choice_of_a_fast_path_counts_what_windows_has(card):
+    from unsloth_zoo.rl_replacements import grpo_fused_head_fits
+    from unsloth_zoo.temporary_patches import (
+        glm5_next_sparse_flex, gpt_oss_grouped_qlora, moe_utils, qwen4_exp,
+    )
+
+    class OnCard:
+        """A tensor of the card, for functions that only read shapes."""
+        def __init__(self, shape, dtype = torch.bfloat16):
+            self.shape, self.dtype, self.device, self.requires_grad = shape, dtype, CARD, True
+        def numel(self):
+            return self.shape[0] * self.shape[1]
+        def element_size(self):
+            return 2
+
+    indexer = types.SimpleNamespace(index_kpool = 4, n_heads = 32)
+    tokens = OnCard((1, 8192, 64))  # 24 GiB of scores
+
+    def paths():
+        moe_utils._MOMENTARY_PIN_FITS_CACHE.clear()
+        experts = types.SimpleNamespace(device = CARD, _original_shape = (128, 8192, 4096))  # 8 GiB
+        return dict(
+            glm5 = glm5_next_sparse_flex._unchunked_fits(indexer, tokens, None),
+            qwen4 = qwen4_exp._free_device_bytes(CARD) // GIB,
+            pinned = moe_utils._momentary_pin_fits(experts),
+            chunks = moe_utils._device_headroom_bytes(0)[0] // GIB,
+            window = gpt_oss_grouped_qlora._expert_window(32, GIB, CARD),
+            grpo = grpo_fused_head_fits(OnCard((262144, 5120))),  # 7.5 GiB
+        )
+
+    usual = dict(glm5 = True, qwen4 = 103, pinned = True, chunks = 100, window = 32, grpo = True)
+    assert paths() == usual
+    card(200)
+    assert paths() == usual
+    card(8)
+    assert paths() == dict(glm5 = False, qwen4 = 11, pinned = False, chunks = 8, window = 5, grpo = False)
+
+
+def test_offloading_still_counts_the_free_memory_of_the_card(card):
+    # On a card that shares the PC's memory a copy in RAM would not save anything.
+    from unsloth_zoo import gradient_checkpointing
+    card(8)
+    assert gradient_checkpointing._device_free_bytes(0)[0] == 103 * GIB
