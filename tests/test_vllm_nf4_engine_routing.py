@@ -107,11 +107,11 @@ def test_vllm_does_without_bitsandbytes_only_on_the_listed_series(monkeypatch, n
     monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
     _route_on(monkeypatch, capability, name = name, env = "auto")
     assert vllm_nf4.serves_without_bitsandbytes() is serves
-    for env in ("0", "1"):  # off, and the A100's choices
+    for env in ("0", "1"):
         monkeypatch.setenv("UNSLOTH_VLLM_NF4_KERNELS", env)
         assert vllm_nf4.serves_without_bitsandbytes() is (env == "1" and "A100" in name)
     monkeypatch.setenv("UNSLOTH_VLLM_NF4_KERNELS", "auto")
-    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", False)  # an older unsloth beside this zoo
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", False)
     assert vllm_nf4.serves_without_bitsandbytes() is False
 
 

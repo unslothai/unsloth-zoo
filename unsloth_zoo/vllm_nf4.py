@@ -69,7 +69,7 @@ _CARD_ROUTES = {
     "NVIDIA GeForce RTX 4080": _one_launch_route, "NVIDIA GeForce RTX 4090": _one_launch_route,
     "NVIDIA A10": _one_launch_route, "NVIDIA L4": _l4_route,
 }
-# Whole GRPO steps were timed without the package on the T4, A100 40GB and RTX 5060 Ti; elsewhere only with it.
+# Whole GRPO steps were timed without the package on the T4, A100 40GB and RTX 5060 Ti.
 _WITHOUT_PACKAGE = re.compile(r"Tesla T4$|NVIDIA (GeForce RTX [345]0\d\d\b|A100\b|A10$|L4$)")
 # Calls per kernel, counted in eager Python (CUDA graph captures count once, replays do not).
 STATS = {"gemv": 0, "dequant": 0, "one_launch": 0, "bnb": 0}
@@ -128,7 +128,6 @@ def _base_linear():
 
 
 def _timed_route(device):
-    """This card's choices with bitsandbytes installed, or None: all layers stay with it."""
     env = _env()
     if env == "0" or device.type != "cuda" or not _load_kernels():
         return None
@@ -143,8 +142,6 @@ def _timed_route(device):
 
 
 def serves_without_bitsandbytes():
-    """Whether vLLM can load 4-bit models on this card with Unsloth's stand-in for bitsandbytes; where not,
-    Unsloth's own generation replaces vLLM."""
     if not torch.cuda.is_available():
         return False
     device = torch.device("cuda", torch.cuda.current_device())
@@ -152,7 +149,6 @@ def serves_without_bitsandbytes():
     if route is None or not _base_linear():
         return False
     name = torch.cuda.get_device_name(device)
-    # UNSLOTH_VLLM_NF4_KERNELS=1 takes the A100's choices on every card; only there they were timed.
     if route is _a100_route and not name.startswith("NVIDIA A100"):
         return False
     return _WITHOUT_PACKAGE.match(name) is not None
