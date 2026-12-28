@@ -188,6 +188,50 @@ def test_chunks_respect_the_logits_budget(monkeypatch):
     assert torch.allclose(capped, full, atol = 1e-9)
 
 
+@pytest.mark.parametrize("head", ["markov_head.markov_w1", "markov_head.markov_w2", "lm_head"])
+def test_head_only_loss_checkpoints_vocab_chunks(head):
+    target = _target()
+    drafter = _drafter(target).requires_grad_(False)
+    weight = drafter.get_submodule(head).weight.requires_grad_()
+    ids, lm = _batch()
+    cap, _, out = _run(drafter, target, ids, lm)
+    assert not out["hidden"].requires_grad
+    final = cap["final"].double()
+    teacher_w = drafter.lm_head.weight.detach()
+    saved = []
+
+    def pack(tensor):
+        if tensor.ndim == 2 and tensor.shape[-1] == VOCAB:
+            saved.append(tuple(tensor.shape))
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        loss, _ = dspark_loss(drafter, out, teacher_hidden = final,
+                              teacher_lm_head_weight = teacher_w, chunk_size = 2)
+    grad, = torch.autograd.grad(loss, weight)
+    ref = _reference_loss(drafter, out, final, teacher_w = teacher_w)
+    ref_grad, = torch.autograd.grad(ref, weight)
+    assert torch.allclose(loss.double(), ref, atol = 1e-6)
+    assert torch.allclose(grad, ref_grad, atol = 1e-6)
+    assert not saved, saved
+
+
+def test_head_only_loss_with_func_grad():
+    target = _target()
+    drafter = _drafter(target).requires_grad_(False)
+    ids, lm = _batch()
+    cap, ctx, out = _run(drafter, target, ids, lm)
+    kwargs = dict(anchors = (out["anchors"], out["keep"]), loss_kwargs = dict(teacher_hidden = cap["final"].double()))
+    weight = drafter.markov_head.markov_w2.weight.requires_grad_()
+    loss, _ = drafter(ctx, ids, lm, **kwargs)
+    ref, = torch.autograd.grad(loss, weight)
+
+    def objective(w):
+        return torch.func.functional_call(drafter, {"markov_head.markov_w2.weight": w}, (ctx, ids, lm), kwargs)[0]
+
+    torch.testing.assert_close(torch.func.grad(objective)(weight.detach()), ref)
+
+
 @pytest.mark.parametrize("chunk_size", [1, 3, 1024])
 def test_loss_does_not_save_vocab_sized_teacher_activations(chunk_size):
     target = _target()

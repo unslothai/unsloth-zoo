@@ -398,14 +398,25 @@ def dspark_loss(drafter, out, teacher_hidden = None, ce_alpha = 0.1, l1_alpha = 
             raise ValueError("Unsloth: the l1 / confidence terms need the target's final hidden states.")
         b, n, j = rows
         teacher_rows = teacher_hidden[b, out["label_index"][b, n, j] - 1].to(hidden.dtype)
+    # The Markov or LM head can still save [rows, V] activations when the draft body is frozen.
+    mk_w2 = None if mk is None else mk.markov_w2.weight
+    student = (hidden, prev_emb, lm_w, mk_w2)
+    # torch.func.grad cannot use saved tensor hooks and checkpoint has no jvp on torch 2.10.
+    use_checkpoint = (
+        torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in student)
+        and not torch.jit.is_tracing() and not torch._C._are_functorch_transforms_active()
+        and not any(
+            torch.autograd.forward_ad.unpack_dual(t).tangent is not None
+            for t in (*student, teacher_rows, teacher_w) if t is not None
+        )
+    )
     ce_all, l1_all, correct_all = [], [], []
     for s in range(0, hidden.shape[0], chunk_size):
         e = slice(s, s + chunk_size)
-        args = (hidden[e], None if prev_emb is None else prev_emb[e], lm_w, None if mk is None else mk.markov_w2.weight,
+        args = (hidden[e], None if prev_emb is None else prev_emb[e], lm_w, mk_w2,
                 None if teacher_rows is None else teacher_rows[e], None if teacher_rows is None else teacher_w, labels[e])
-        if torch.is_grad_enabled() and hidden.requires_grad:
-            from unsloth_zoo.gradient_checkpointing import _torch_checkpoint
-            ce, l1, correct = _torch_checkpoint()(_row_terms, *args, use_reentrant = False)
+        if use_checkpoint:
+            ce, l1, correct = losses._checkpoint()(_row_terms, *args, use_reentrant = False)
         else:
             ce, l1, correct = _row_terms(*args)
         ce_all.append(ce)
