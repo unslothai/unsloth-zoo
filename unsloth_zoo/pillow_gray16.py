@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Pillow clips 16-bit grayscale at 255 when it converts to RGB, so an X-ray or a depth map became a blank white page.
-
-Only calls that prepare a picture for a vision model are changed; UNSLOTH_SCALE_GRAY16=0 turns it off."""
+"""Pillow clips 16-bit grayscale at 255 when it converts to RGB: an X-ray became a blank white page. UNSLOTH_SCALE_GRAY16=0 turns the fix off."""
 
 import functools
 import os
@@ -11,8 +9,7 @@ import sys
 
 __all__ = ["patch_pillow_gray16"]
 
-# By caller, so that diffusers, Studio's image pages and other libraries keep Pillow's result.
-# __main__: notebooks convert a picture themselves before inference, and training must see the same one.
+# Callers that feed vision models (diffusers and Studio's image pages keep Pillow's result). __main__: notebooks convert before inference.
 _PACKAGES = frozenset((
     "__main__", "__mp_main__", "mistral_common", "mlx_vlm", "qwen_vl_utils", "transformers",
     "transformers_modules", "trl", "unsloth", "unsloth_zoo", "vllm",
