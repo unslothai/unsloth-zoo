@@ -2,6 +2,12 @@
 import pytest
 
 mx = pytest.importorskip("mlx.core")
+
+from mlx_simulation import mlx_is_simulated
+
+if mlx_is_simulated():
+    pytest.skip("needs real MLX, the torch shim is installed", allow_module_level = True)
+
 language = pytest.importorskip("mlx_vlm.models.deepseek_v4.language")
 
 from mlx.utils import tree_flatten, tree_unflatten
