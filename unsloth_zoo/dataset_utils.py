@@ -1188,13 +1188,16 @@ def train_on_responses_only(
     _template = getattr(processor, "chat_template", None) or getattr(tokenizer, "chat_template", None)
     r1_template = r1_outputs[1] is not None and "<｜tool▁outputs▁end｜>" in str(_template or "")
     result_wrappers = []
-    if _auto_parts and eos_token_id is not None:
+    if (_auto_parts or _detected_parts) and eos_token_id is not None:
+        template_text = str(_template or "")
         for opening, closing in (
             ("<｜tool▁outputs▁begin｜>", "<｜tool▁outputs▁end｜>"),
             ("\n\n<function_results>", "\n</function_results>\n\n"),
         ):
-            if closing.strip() in token_ids or closing.strip() not in str(_template or ""):
+            if closing.strip() in token_ids or closing.strip() not in template_text:
                 continue
+            if closing == "<｜tool▁outputs▁end｜>" and "<｜tool▁output▁end｜>" in template_text:
+                closing = "<｜tool▁output▁end｜>" + closing
             prefix = tokenizer(opening, add_special_tokens = False).input_ids[:-1]
             tail = tokenizer(closing, add_special_tokens = False).input_ids[1:]
             if len(prefix) >= 3 and len(tail) >= 3:
@@ -3146,7 +3149,8 @@ def standardize_data_formats(
     reasoning_keys = ()
     turn_features  = None
     names = set(str(key).strip().lower() for key in uniques)
-    if not names.isdisjoint(_ROLE_KEY_NAMES) and not names.isdisjoint(_CONTENT_KEY_NAMES):
+    conventional_fields = not names.isdisjoint(_ROLE_KEY_NAMES) and not names.isdisjoint(_CONTENT_KEY_NAMES)
+    if conventional_fields:
         turns = (getattr(dataset, "features", None) or {}).get("conversations")
         turn_features = turns[0] if isinstance(turns, list) else getattr(turns, "feature", None)
         reasoning_keys = () if is_vlm else _REASONING_KEY_NAMES
@@ -3199,7 +3203,7 @@ def standardize_data_formats(
         )
     pass
 
-    keys = list(uniques.keys())
+    first, second = uniques
     all_aliases = set(
         _normalize_role_alias(alias)
         for alias in (aliases_for_system + aliases_for_user + aliases_for_assistant)
@@ -3209,37 +3213,26 @@ def standardize_data_formats(
     if not all_aliases.isdisjoint(tool_roles): tool_roles = ()
     all_aliases.update(tool_roles)
 
-    # Cardinality ties on small datasets pick content; the alias check then rejects user text.
-    alias_keys = [
-        key for key in keys
-        if set(_normalize_role_alias(value) for value in uniques[key]) <= all_aliases
-    ]
-
-    # Alias-only in both columns swaps roles silently; key names are the only tiebreak left.
-    named_role_keys = [key for key in keys if str(key).strip().lower() in _ROLE_KEY_NAMES]
-
-    if len(alias_keys) == 1:
-        role_key    = alias_keys[0]
-        content_key = keys[1] if keys[0] == role_key else keys[0]
-    elif len(alias_keys) == 2 and len(named_role_keys) == 1:
-        role_key    = named_role_keys[0]
-        content_key = keys[1] if keys[0] == role_key else keys[0]
+    # Message text like "assistant" must not hide an unknown role.
+    named_role_keys = [key for key in uniques if str(key).strip().lower() in _ROLE_KEY_NAMES]
+    if conventional_fields:
+        role_key = named_role_keys[0]
     else:
-        length_first  = len(set(uniques[keys[0]]))
-        length_second = len(set(uniques[keys[1]]))
-
-        if length_first < length_second:
-            role_key    = keys[0]
-            content_key = keys[1]
+        alias_keys = [
+            key for key in uniques
+            if all(_normalize_role_alias(value) in all_aliases for value in uniques[key])
+        ]
+        if len(alias_keys) == 1:
+            role_key = alias_keys[0]
+        elif len(alias_keys) == 2 and len(named_role_keys) == 1:
+            role_key = named_role_keys[0]
         else:
-            role_key    = keys[1]
-            content_key = keys[0]
-        pass
-    pass
+            role_key = first if len(set(uniques[first])) < len(set(uniques[second])) else second
+    content_key = second if first == role_key else first
 
-    roles = set(_normalize_role_alias(value) for value in uniques[role_key])
-    leftover_aliases = (all_aliases | roles) - all_aliases
-    if len(leftover_aliases) != 0:
+    roles = {_normalize_role_alias(value) for value in uniques[role_key]}
+    leftover_aliases = roles - all_aliases
+    if leftover_aliases:
         raise TypeError(
             f"Unsloth: {list(leftover_aliases)} are not in aliases. Please update aliases."
         )
@@ -3521,20 +3514,24 @@ pass
 
 
 def _after_tool_results(row, start, stop, tail, joins, merged):
-    while start < stop:
-        pos = _find_run(row, tail[:-1], start, stop - len(tail) + 1)
+    # A tool can quote the closer. Only resume after the last completed result.
+    answer = -1
+    core, limit = tail[:-1], stop - len(tail) + 1
+    while start < limit:
+        pos = _find_run(row, core, start, limit)
         if pos < 0:
             break
         join = next((j for j in joins if j and pos + len(j) <= stop and row[pos:pos+len(j)] == j), None)
         if join:
+            answer = -1
             start = pos + len(join)
         elif row[pos:pos+len(tail)] == tail:
-            return pos + len(tail)
+            answer = start = pos + len(tail)
         elif len(merged) == len(tail) and row[pos:pos+len(merged)] == merged:
-            return pos + len(merged) - 1
+            answer = start = pos + len(merged) - 1
         else:
             start = pos + 1
-    return -1
+    return answer
 
 
 def _find_run(seq, run, start, stop):
