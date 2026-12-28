@@ -66,7 +66,9 @@ def test_nothing_of_the_stand_in_stays(tmp_path):
     body = """
 import importlib.metadata, threading
 import transformers.integrations.bitsandbytes as integration
-import transformers.utils.import_utils as tu, peft.import_utils as pu, accelerate.utils.imports as au
+import transformers.utils.import_utils as tu, accelerate.utils.imports as au
+try: import peft.import_utils as pu
+except ImportError: pu = None
 from unsloth import bnb_shim
 def version():
     try: return importlib.metadata.version("bitsandbytes")
@@ -74,7 +76,7 @@ def version():
 def state():
     return [version(), bnb_shim.is_active(), [type(f).__name__ for f in sys.meta_path], sorted(m for m in sys.modules if m.startswith("bitsandbytes")),
         loader._bitsandbytes_is_stubbed(), hasattr(integration, "bnb"), os.environ.get("UNSLOTH_BNB_SHIM_CPU_CACHE"),
-        tu.is_bitsandbytes_available(), pu.is_bnb_available(), pu.is_bnb_4bit_available(), au.is_bnb_available(), au.is_4bit_bnb_available()]
+        tu.is_bitsandbytes_available(), pu and [pu.is_bnb_available(), pu.is_bnb_4bit_available()], au.is_bnb_available(), au.is_4bit_bnb_available()]
 before = state()
 from transformers import""" + pack + """
 kept, errors = [], []
