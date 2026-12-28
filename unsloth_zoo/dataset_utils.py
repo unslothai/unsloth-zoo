@@ -18,6 +18,7 @@ import itertools as _itertools
 import json as _json
 import os
 from bisect import bisect_left as _bisect_left
+from types import SimpleNamespace as _SimpleNamespace
 import torch
 
 def _iterable_batch_size(dataset, default = 1000):
@@ -844,21 +845,23 @@ pass
 class _ResponseMasker:
     """Pickles as its arguments and rebuilds the masking closure on load, for spawn DataLoader workers."""
 
-    def __init__(self, function, arguments, finds_lost_reasoning = False):
+    def __init__(self, function, arguments, finds_lost_reasoning = False, packing = False):
         self.function = function
         self.arguments = arguments
+        self.packing = packing
         self.finds_lost_reasoning = finds_lost_reasoning
 
     def __call__(self, *args, **kwargs):
         return self.function(*args, **kwargs)
 
     def __reduce__(self):
-        return (_rebuild_response_masker, (self.arguments,))
+        return (_rebuild_response_masker, (self.arguments, self.packing))
 pass
 
 
-def _rebuild_response_masker(arguments):
-    return train_on_responses_only(None, **arguments)
+def _rebuild_response_masker(arguments, packing = False):
+    trainer = _SimpleNamespace(args = _SimpleNamespace(packing = True)) if packing else None
+    return train_on_responses_only(trainer, **arguments)
 pass
 
 
@@ -1778,6 +1781,11 @@ def train_on_responses_only(
         turns = tokenizer.decode(gap).split(instruction_part.strip())[1:]
         return not all(turn.lstrip().startswith("<tool_response>") for turn in turns)
 
+    def _padded(examples, r, row):
+        masks = examples.get("attention_mask") if hasattr(examples, "get") else None
+        if masks is not None: return 0 in masks[r]
+        return tokenizer.pad_token_id is not None and tokenizer.pad_token_id in (row[1], row[-1])
+
     def _train_on_rows(examples, whole_chats = True):
         input_ids_ = examples["input_ids"]
         use_tensors = False
@@ -1987,7 +1995,7 @@ def train_on_responses_only(
                         first = i
                         break
                 plain = bool(spans) and first is None
-                cut = plain and bool(max_length) and n >= max_length
+                cut = plain and bool(max_length) and n >= max_length and not _padded(examples, r, input_ids)
                 first = first or 0
                 while first and not _asks(input_ids[spans[first - 1][1] : spans[first][0]]): first -= 1
                 left_out.append((first, int(plain and not cut), int(cut)))
@@ -2075,7 +2083,7 @@ def train_on_responses_only(
             num_proc           = num_proc,
             last_response_only = last_response_only,
             mask_out_tokens    = mask_out_tokens,
-        ), lost_reasoning is not None)
+        ), lost_reasoning is not None, bool(_packing))
 
     _num_proc_was_auto = num_proc is None or type(num_proc) is not int
     if _num_proc_was_auto:

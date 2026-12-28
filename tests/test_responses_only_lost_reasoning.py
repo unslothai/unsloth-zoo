@@ -165,6 +165,32 @@ def test_a_pickled_masker_still_leaves_them_out():
     assert copy.finds_lost_reasoning and copy(row) == masker(row) and list(copy(row)) == ["labels"]
 
 
+def test_a_pickled_masker_still_knows_that_rows_are_packed():
+    import pickle
+
+    tokenizer = _tokenizer(QWEN3)
+    masker = train_on_responses_only(SimpleNamespace(args = SimpleNamespace(packing = True)), "<|im_start|>user\n",
+        "<|im_start|>assistant\n", tokenizer = tokenizer, return_function = True)
+    row = {"input_ids": [tokenizer("".join(tokenizer.apply_chat_template(chat, tokenize = False) for chat in (DIRECT, CHAT)), add_special_tokens = False).input_ids]}
+    copy = pickle.loads(pickle.dumps(masker))
+    assert copy(row) == masker(row) == pickle.loads(pickle.dumps(copy))(row)
+
+
+@pytest.mark.parametrize("side, mask", [("right", True), ("right", False), ("left", True), ("left", False)])
+def test_a_padded_chat_is_not_a_cut_one(side, mask):
+    trainer = _trainer(QWEN3, [CHAT, DIRECT])
+    tokenizer = trainer.processing_class
+    tokenizer.add_special_tokens({"pad_token": "<|pad|>"})
+    rows = trainer.train_dataset["input_ids"][:]
+    trainer.args.max_length = max(len(row) for row in rows)
+    tokenizer.padding_side = side
+    batch = tokenizer.pad({"input_ids": rows}, padding = "max_length", max_length = trainer.args.max_length)
+    trainer.train_dataset = trainer.eval_dataset = type(trainer.train_dataset).from_dict(
+        {name: batch[name] for name in ("input_ids", "attention_mask")[:1 + mask]})
+    trained = _train(trainer)
+    assert len(trained) == 2 and "A1" in trained[1] and "A2" in trained[1]
+
+
 @pytest.mark.parametrize("others, kept", [
     ([CHAT, CHAT], False),
     ([CHAT, CHAT, DIRECT], True),
