@@ -8,6 +8,7 @@ import types
 
 import pytest
 import torch
+import torch._dynamo
 from torch import nn
 
 import unsloth_zoo  # noqa: F401
@@ -25,7 +26,9 @@ def patched(tmp_path_factory):
     before = LoraLinear.forward
     patch_lora_forwards({})
     assert "lora_first_forward" in LoraLinear.forward.__code__.co_names
-    yield
+    # Every compiled test traces this one forward again; torch's own limit is 8, a FastModel load sets 1024.
+    with torch._dynamo.config.patch(cache_size_limit=1024):
+        yield
     LoraLinear.forward = before
 
 
