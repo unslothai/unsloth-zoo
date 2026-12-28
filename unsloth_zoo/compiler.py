@@ -4872,7 +4872,8 @@ def lora_input_already_there(module, x):
     state = module.__dict__
     hook, forward, own = state["_hf_hook"], state.get("forward"), state.get("_old_forward")
     return (
-        type(hook).__name__ == "AlignDevicesHook"
+        # Not the plain name: create_new_function would import the peft module's over the generated module's own.
+        type(hook).__qualname__ == "AlignDevicesHook"
         and type(hook).__module__ == "accelerate.hooks"
         and not (hook.offload or hook.no_grad)
         and hook.execution_device in (x.device, str(x.device), x.device.index)
