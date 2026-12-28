@@ -2439,3 +2439,34 @@ def test_decoder_recompute_runs_under_the_checkpoint_recompute_marker(monkeypatc
     _assert_same(base_grads, grads)
     assert seen == [True] * 12, seen
     assert lm.layer_major_stats()["recomputes"] == 12
+
+
+def test_call_state_skips_untouched_modules_but_tracks_late_tensor(monkeypatch):
+    if not hasattr(torch._C._dynamo.guards, "dict_version"):
+        pytest.skip("no dict version guard")
+    monkeypatch.setenv("UNSLOTH_LAYER_MAJOR_DICT_GUARD", "1")
+    layers = [torch.nn.Linear(2, 2) for _ in range(4)]
+    state = lm._CallState(layers)
+    visits = []
+    value = state._value
+
+    def count(m, k):
+        visits.append(k)
+        return value(m, k)
+
+    monkeypatch.setattr(state, "_value", count)
+    state.record(0)
+    assert not visits
+    layers[1].cache = []
+    state.record(0)
+    layers[1].cache.append(torch.ones(2))
+    state.record(0)
+    assert {i for i, _ in visits} == {1}
+    state.load(1)
+    assert not hasattr(layers[1], "cache")
+    state.load(0)
+    assert torch.equal(layers[1].cache[0], torch.ones(2))
+    del layers[1].cache
+    state.record(0)
+    state.load(0)
+    assert not hasattr(layers[1], "cache")
