@@ -5302,6 +5302,7 @@ def _minicpmo_mlx_sanitize_adapter(original):
 
 
 def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
+    """V4 blends each pool of 4 tokens with the 4 before; mlx-vlm's cache forgets those between calls, so for every pool of a reply."""
     if model_type != "deepseek_v4":
         return
     try:
@@ -5336,7 +5337,7 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
                 alone = mx.array(seen).reshape(-1, 1, 1) + mx.arange(length)[:, None] < ratio
             (kv_a, kv_b), (gate_a, gate_b) = halves(kv), halves(gate)
             held = [half[:, 0] for half in before.update_and_fetch(kv_a[:, None], gate_a[:, None])]
-            if length == 1:
+            if length == 1:  # a ring, not in order
                 at = (before._idx - 1 - ratio) % held[0].shape[1]
                 kv_a, gate_a = (half[:, at:at + 1] for half in held)
             else:
