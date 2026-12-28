@@ -25,6 +25,7 @@ __all__ = [
     "WRAPPER_INNER_ATTR",
 ]
 
+import contextlib
 import os
 import sys
 import logging
@@ -118,8 +119,20 @@ def _has_dynamic_reduction(nodes):
 pass
 
 
+def _on_card_of(nodes):
+    # The benchmark waits for the current card, then frees its buffers. For a layer on another card they were still in use.
+    try:
+        device = nodes[0].get_device()
+        if device.type == "cuda" and device.index is not None: return torch.cuda.device(device)
+    except Exception:
+        pass
+    return contextlib.nullcontext()
+pass
+
+
 def _wrap_speedup_by_combo_kernel(original):
-    """Skip groups whose benchmark is banned (determinism) or whose dynamic reduction raises (torch 2.10-2.13)."""
+    """Skip groups whose benchmark is banned (determinism) or whose dynamic reduction raises (torch 2.10-2.13).
+    Others are timed on their own card."""
     import torch._inductor.config as inductor_config
     from torch._inductor.virtualized import V
     dynamic_reduction_raises = (2, 10) <= _torch_major_minor() < (2, 14)
@@ -139,7 +152,8 @@ def _wrap_speedup_by_combo_kernel(original):
         except Exception:
             graph = None
         try:
-            return original(self, *args, **kwargs)
+            with _on_card_of(args[0] if args else kwargs.get("nodes")):
+                return original(self, *args, **kwargs)
         except RuntimeError as error:
             if _COMBO_DYNAMIC_REDUCTION not in str(error):
                 raise

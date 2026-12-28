@@ -119,3 +119,31 @@ def test_dynamic_reduction_kept_out_of_group_without_benchmark(monkeypatch):
     wrapped, calls = _wrapped(None)
     with config.patch({"deterministic": False, "benchmark_combo_kernel": False}):
         assert wrapped(object(), [_Node(sympy.Integer(64)), _Node(s + 1)]) is True
+
+
+@_needs_options
+def test_a_group_is_timed_on_its_own_card(monkeypatch):
+    # torch waits for the current card and then frees the buffers: on another card the kernel still wrote to them.
+    import contextlib
+    import torch
+    import torch._inductor.config as config
+    seen = []
+
+    @contextlib.contextmanager
+    def card(device):
+        seen.append(device)
+        yield seen.append("timed")
+        seen.append("left")
+
+    class Node:
+        def get_device(self):
+            return torch.device("cuda", 1)
+
+        def is_reduction(self):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "device", card)
+    wrapped, calls = _wrapped(None)
+    with config.patch({"deterministic": False, "benchmark_combo_kernel": True}):
+        assert wrapped(object(), [Node()]) is True
+    assert len(calls) == 1 and seen == [torch.device("cuda", 1), "timed", "left"]
