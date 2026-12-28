@@ -54,6 +54,22 @@ def test_t4_and_rtx_50_take_the_base_in_one_launch(monkeypatch, name, capability
     assert route(3072, 3072, 1) is None
 
 
+def test_rtx_3060_only_multirow_decode(monkeypatch):
+    card = "NVIDIA GeForce RTX 3060"
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
+    route = _route_on(monkeypatch, (8, 6), name = card)
+    assert route is not None
+    for rows in range(34):
+        expected = vllm_nf4._ONE_LAUNCH if 2 <= rows <= 16 else None
+        assert route(3072, 8192, rows) == expected
+    assert _route_on(monkeypatch, (8, 6), name = card, env = "0") is None
+    assert _route_on(monkeypatch, (8, 6), name = card, env = "1") is vllm_nf4._a100_route
+    for other in (card + " Ti", card + " Laptop GPU", "NVIDIA A10", "NVIDIA GeForce RTX 3090"):
+        assert _route_on(monkeypatch, (8, 6), name = other, env = "auto") is None
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", False)
+    assert route(3072, 8192, 8) is None
+
+
 def test_other_cards_of_these_chips_keep_the_package(monkeypatch):
     for name in ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA GeForce RTX 2080 Ti", "NVIDIA L4", "NVIDIA GeForce RTX 3090"):
         assert _route_on(monkeypatch, (12, 0), name = name) is None, name
