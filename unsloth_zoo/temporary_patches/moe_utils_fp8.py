@@ -1091,7 +1091,9 @@ def _fp4_experts_as_mxfp4(module):
                 )
             if len(cache) > 4:  # stale storages (a reload)
                 cache.clear()
-            cache[key] = view
+            # Offloaded experts write other rows to the same address without a new _version: a converted copy goes stale.
+            if codes.data_ptr() == scale.data_ptr() or not getattr(scale, "_unsloth_routed_rows_only", False):
+                cache[key] = view
         views.append(view)
     return tuple(views)
 

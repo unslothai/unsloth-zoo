@@ -25,12 +25,13 @@ __all__ = [
 ]
 
 # Re-exported here for backwards compatibility.
+from .image_orientation import turn_upright
 from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 
 import torch
 import numpy as np
 try:
-    from PIL import Image, ImageOps
+    from PIL import Image
 except ImportError:  # a --no-deps install can lack pillow
 
     class _MissingPillow:
@@ -44,7 +45,7 @@ except ImportError:  # a --no-deps install can lack pillow
                 "Install it with `pip install pillow`."
             )
 
-    Image, ImageOps = _MissingPillow("PIL.Image"), _MissingPillow("PIL.ImageOps")
+    Image = _MissingPillow("PIL.Image")
 import base64
 import contextvars
 from io import BytesIO
@@ -602,6 +603,8 @@ def _decode_image(image) -> Image.Image:
 
     if image_obj is None:
         raise ValueError(f"Unrecognized image input. We support local path, http url, base64 and PIL.Image, bytes and dict formats. Instead we got `{type(image).__name__}`")
+    if image_obj is not image:
+        image_obj = turn_upright(image_obj)
     if image_obj.mode != "RGB":
         return image_obj.convert("RGB")
     return image_obj
@@ -751,6 +754,9 @@ def _decode_video_pyav(
     frames = []
     with av.open(video_path) as container:
         stream = container.streams.video[0]
+        # PyAV before 19 ends the process when it decodes a track FFmpeg has no decoder for.
+        if getattr(stream, "codec_context", stream) is None:
+            raise ValueError(f"FFmpeg has no decoder for the picture of {video_path}. Save it as H.264 or HEVC.")
         rate = stream.average_rate or stream.guessed_rate
         video_fps = float(rate) if rate else 0.0
         if start and stream.time_base:
@@ -781,6 +787,20 @@ def _decode_video_pyav(
     return video, {"video_fps": video_fps}
 
 
+def _has_track_without_decoder(video_path: str) -> bool:
+    """torchvision's read_video decodes the first picture and sound track; sound without a decoder ends the process."""
+    # Opening a file object here would move its position for read_video.
+    if not isinstance(video_path, (str, os.PathLike)) or "://" in str(video_path):
+        return False
+    try:
+        import av
+        with av.open(video_path) as container:
+            first = (*container.streams.video[:1], *container.streams.audio[:1])
+            return any(getattr(stream, "codec_context", stream) is None for stream in first)
+    except Exception:
+        return False
+
+
 def _read_video_torchvision(
     ele: dict,
 ) -> tuple[torch.Tensor, float]:
@@ -790,7 +810,7 @@ def _read_video_torchvision(
             warnings.warn("torchvision < 0.19.0 does not support http/https video path, please upgrade to 0.19.0.")
     st = time.time()
     info = None
-    if _torchvision_read_video() is not None:
+    if _torchvision_read_video() is not None and not _has_track_without_decoder(video_path):
         try:
             video, audio, info = io.read_video(
                 video_path,
@@ -2525,7 +2545,7 @@ class UnslothVisionDataCollator:
     def _load_column_images(self, images):
         # Idefics2-style processors fetch URLs unguarded, so decode here with the SSRF guard.
         return [
-            ImageOps.exif_transpose(_decode_image(img)) if isinstance(img, (str, bytes, bytearray, dict)) else img
+            _decode_image(img) if isinstance(img, (str, bytes, bytearray, dict)) else img
             for img in images if img is not None
         ]
 

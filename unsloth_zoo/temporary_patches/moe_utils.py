@@ -21,6 +21,7 @@ from torch.autograd import Function
 from unsloth_zoo.mlx import is_mlx_available
 from unsloth_zoo.fake_tensors import dispatch_modes_active, is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.rocm_gemm_ktail import ktail_pad, spare_rows
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
 from unsloth_zoo.packed_experts import is_new_packed_expert_param, is_packed_expert_param, packed_param_transposed
 from unsloth_zoo.packed_experts import CPU_BF16_NATIVE as _CPU_BF16_NATIVE
@@ -500,8 +501,16 @@ def _record_grouped_mm_sync(kind):
         )
 
 
+def _spare_rows_for_matmul(x):
+    """For `@`: under autocast it would cast a padded copy once more, into memory with no room behind it."""
+    dtype = _autocast_dtype(x.device.type) if ktail_pad(x) else None
+    if dtype is not None and x.dtype not in (dtype, torch.float64):
+        x = x.to(dtype)
+    return spare_rows(x)
+
+
 def _contiguous_grad(grad):
-    return grad.contiguous()
+    return spare_rows(grad.contiguous())
 
 
 class _ContiguousGrad(torch.autograd.Function):
@@ -512,11 +521,13 @@ class _ContiguousGrad(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        return grad.contiguous()
+        return _contiguous_grad(grad)
 
 
 def _torch_grouped_mm(inputs, weight, offsets):
     """torch._grouped_mm's own backward raises "Invalid strides/sizes" for an expanded gradient."""
+    if weight.requires_grad and torch.is_grad_enabled():
+        inputs = spare_rows(inputs)  # torch saves this tensor for its own weight gradient
     out = torch._grouped_mm(inputs, weight, offs=offsets)
     if out.requires_grad:
         if torch.compiler.is_compiling():
@@ -566,8 +577,8 @@ def _native_backward_pad(inputs, weight):
 def _grouped_mm_fp16_wgrad_eager(inputs, grad_output, offsets):
     """dW[g] = inputs[g]^T @ grad_output[g] per group, as [G, K, N]; empty groups are zero."""
     # torch._grouped_mm rejects stride-0 (grad of y.sum()) or unaligned operands.
-    inputs = inputs.contiguous()
-    grad_output = grad_output.contiguous()
+    inputs = spare_rows(inputs.contiguous())
+    grad_output = spare_rows(grad_output.contiguous())
     try:
         if _grouped_mm_supported_on(inputs.device):
             _count_grouped_mm_sync("torch_fallback", inputs, grad_output, offsets.shape[0])
@@ -580,6 +591,7 @@ def _grouped_mm_fp16_wgrad_eager(inputs, grad_output, offsets):
         return _grouped_wgrad_traced(inputs, grad_output, offsets)
     _count_grouped_mm_sync("loop")
     out = inputs.new_zeros((offsets.shape[0], inputs.shape[1], grad_output.shape[1]))
+    inputs, grad_output = _spare_rows_for_matmul(inputs), _spare_rows_for_matmul(grad_output)
     start = 0
     for g, end in enumerate(offsets.tolist()):
         if end > start:
@@ -732,8 +744,21 @@ def _triton_grouped_mm_policy(index, kind, mode, disabled, override, standin = F
     return limit
 
 
-def _triton_grouped_mm_kind(K, N, E):
-    if min(K, N) <= 32:
+@_assume_constant_result
+def _triton_grouped_mm_lora_max_rank(index):
+    """128 on Radeon RX 9000 (gfx1200, gfx1201: the per-expert loop is 1.1 to 40 times slower at every rank), else 32."""
+    if index is None or os.environ.get("UNSLOTH_ROCM_WIDE_LORA", "1") == "0" or not is_rocm_torch(torch):
+        return 32
+    try:
+        arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
+    except Exception:
+        return 32
+    return 128 if arch.split(":")[0].strip().lower() in ("gfx1200", "gfx1201") else 32
+
+
+def _triton_grouped_mm_kind(K, N, E, index = None):
+    rank = min(K, N)
+    if rank <= 32 or (rank <= 128 and rank <= _triton_grouped_mm_lora_max_rank(index)):
         return "lora"
     if E >= 64:
         return "many"
@@ -862,7 +887,7 @@ def _triton_grouped_mm_needs_k_major(index):
 
 def _triton_grouped_mm_layout_declines(device, weight):
     E, K, N = weight.shape
-    if _triton_grouped_mm_kind(K, N, E) == "lora" or not _triton_grouped_mm_needs_k_major(device.index):
+    if _triton_grouped_mm_kind(K, N, E, device.index) == "lora" or not _triton_grouped_mm_needs_k_major(device.index):
         return False
     # is_contiguous, not a stride compare: traced dynamic-shape backward graphs then see a plain bool.
     return not weight.transpose(-2, -1).is_contiguous()
@@ -871,7 +896,7 @@ def _triton_grouped_mm_layout_declines(device, weight):
 def _triton_grouped_mm_rows_ok(device, M, E, K, N):
     if torch.compiler.is_compiling() or not isinstance(M, int):   # a SymInt: AOT / make_fx tracing too
         return _triton_grouped_mm_class_on(device.index, K, N, E)
-    kind = _triton_grouped_mm_kind(K, N, E)
+    kind = _triton_grouped_mm_kind(K, N, E, device.index)
     limit = _triton_grouped_mm_max_rows(device.index, kind)
     if kind == "lora" and limit > 0 and _triton_grouped_mm_lora_rank_scaled():
         # Triton's LoRA cost grows with the rank, the per-expert loop's does not; ceil so no row is over budget.
@@ -880,19 +905,20 @@ def _triton_grouped_mm_rows_ok(device, M, E, K, N):
 
 
 def _triton_grouped_mm_class_on(index, K, N, E):
-    if min(K, N) <= 32:
+    if _triton_grouped_mm_kind(K, N, E, index) == "lora":
         return _triton_grouped_mm_max_rows(index, "lora") != 0
     if E >= 64:
         return _triton_grouped_mm_max_rows(index, "many") != 0
     mid = _triton_grouped_mm_max_rows(index, "mid") != 0
     if mid == (_triton_grouped_mm_max_rows(index, "few") != 0):
         return mid
-    return _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(K, N, E)) != 0
+    return _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(K, N, E, index)) != 0
 
 
 def _triton_grouped_mm_rows_ok_at_run(inputs, E, K, N, rows = None):
     """The row cutoff in a traced op's body (concrete shapes); the traced gate has already checked the class."""
-    if _triton_grouped_mm_max_rows(inputs.device.index, _triton_grouped_mm_kind(K, N, E)) == 0:
+    index = inputs.device.index
+    if _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(K, N, E, index)) == 0:
         return True
     return _triton_grouped_mm_rows_ok(inputs.device, inputs.shape[0] if rows is None else rows, E, K, N)
 
@@ -955,7 +981,8 @@ def _grouped_mm_triton_wgrad_impl(inputs, grad, offsets):
         return _grouped_mm_fp16_wgrad_eager(inputs, grad, offsets).contiguous()
     E, K, N = offsets.shape[0], inputs.shape[1], grad.shape[1]
     dw_kind = "dw" if E >= 64 else "dw_few"
-    if min(K, N) > 32 and not _rows_within(_triton_grouped_mm_max_rows(inputs.device.index, dw_kind), inputs.shape[0], E) \
+    if _triton_grouped_mm_kind(K, N, E, inputs.device.index) != "lora" \
+            and not _rows_within(_triton_grouped_mm_max_rows(inputs.device.index, dw_kind), inputs.shape[0], E) \
             and not _cuda_capturing(inputs.device):   # a capture keeps the kernel: the eager dW can read offsets
         # A trainable base stack's dW (full finetuning): cuBLAS beats the Triton reduction at these sizes.
         return _grouped_mm_fp16_wgrad_eager(inputs, grad, offsets).contiguous()
@@ -1158,6 +1185,8 @@ class _ManualGroupedMM(torch.autograd.Function):
             and (grad_inputs is None or grad_inputs.is_contiguous())
             and (grad_weight is None or grad_weight.is_contiguous())
         )
+        if need_w and direct:
+            inputs, grad_output = spare_rows(inputs), spare_rows(grad_output)
         start = 0
         for expert_idx, end in enumerate(bounds):
             if start < end:
@@ -1176,9 +1205,9 @@ class _ManualGroupedMM(torch.autograd.Function):
                         torch.matmul(inputs[start:end].transpose(-2, -1), g,
                                      out = grad_weight[expert_idx])
                     else:
-                        x = inputs[start:end].to(compute_dtype)
+                        x = _spare_rows_for_matmul(inputs[start:end].to(compute_dtype))
                         grad_weight[expert_idx] = (
-                            x.transpose(-2, -1) @ g).to(weight.dtype)
+                            x.transpose(-2, -1) @ _spare_rows_for_matmul(g)).to(weight.dtype)
             start = end
         return grad_inputs, grad_weight, None
 
@@ -1367,7 +1396,7 @@ class _TracedGroupedMM(torch.autograd.Function):
                     d = torch.where(mask, ge @ w[e].transpose(0, 1), zero_x)
                     dx = d if dx is None else dx + d
                 if dw is not None:
-                    dw.append(torch.where(mask, x, zero_x).transpose(0, 1) @ ge)
+                    dw.append(spare_rows(torch.where(mask, x, zero_x)).transpose(0, 1) @ spare_rows(ge))
             if dx is not None:
                 dx = dx.to(ctx.input_dtype)
             if dw is not None:
@@ -1387,7 +1416,8 @@ def _grouped_wgrad_traced(inputs, grad_output, offsets):
     masks = [(expert == e).unsqueeze(-1) for e in range(offsets.shape[0])]
     # Cast after the stack: CPU autocast's stack promotion rejects a list in the other 16-bit dtype.
     return torch.stack([
-        torch.where(m, inputs, zero_x).transpose(0, 1) @ torch.where(m, grad_output, zero_g)
+        _spare_rows_for_matmul(torch.where(m, inputs, zero_x)).transpose(0, 1)
+        @ _spare_rows_for_matmul(torch.where(m, grad_output, zero_g))
         for m in masks
     ]).to(inputs.dtype) if masks else inputs.new_zeros((0, inputs.shape[1], grad_output.shape[1]))
 
@@ -1697,13 +1727,13 @@ def _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan = None):
     return _grouped_mm_with_backward_fix(inputs, weight_provider(), offsets)
 
 
-def _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source):
+def _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source, plan = None):
     """Base grouped GEMM with the separated LoRA folded in (moe_lora_fold), or None to keep the separated path."""
     try:
         from unsloth_zoo.temporary_patches.moe_lora_fold import lora_fold_base_mm
     except ImportError:
         return None
-    return lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source)
+    return lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source, plan)
 
 
 def _gc_moe_checkpoint_call():
@@ -1739,14 +1769,14 @@ def _moe_base_and_lora(inputs, offsets, weight_provider, recompute, plan, lora, 
         )
         if found is not None:
             return found
-    if lora is not None and plan is None:
-        out = _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source)
+    if lora is not None:
+        out = _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source, plan)
         if out is not None:
             return out, None
     return _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan), lora
 
 
-def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_type, experts_module, lora = None):
+def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_type, experts_module, lora = None, keep_slot = None):
     """UNSLOTH_MOE_NF4_FUSED grouped GEMM on a frozen NF4 stack; None keeps the dequant path."""
     if os.environ.get("UNSLOTH_MOE_NF4_FUSED", None) in ("", "0"):
         return None   # explicit off: never import the kernel module
@@ -1776,7 +1806,7 @@ def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_typ
         return None
     preprocess = lambda w: preprocess_weight(w, proj_type, hidden_dim, model_type, experts_module = experts_module)
     addend = None if lora is None else lambda: _separated_lora_delta(inputs, lora, offsets)
-    return maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = addend)
+    return maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = addend, keep_slot = keep_slot, proj = proj_type)
 
 
 # UNSLOTH_MOE_SELECTIVE_DEQUANT: auto = num_rows experts if rows <= 7/8 E; 1 = routed set; 0 = full stack.
@@ -2306,7 +2336,8 @@ def _mxfp4_default_max_rows(capability, name = ""):
 def _mxfp4_auto_max_rows(device):
     """Constant under torch.compile, as the capability dict fills mid-trace."""
     if is_rocm_torch(torch):
-        return 192
+        from unsloth_zoo.rocm_expert_tiles import KERNEL_MAX_ROWS, rocm_tiles_on
+        return KERNEL_MAX_ROWS if rocm_tiles_on(device.index) else 192
     capability = _triton_grouped_mm_capability(device.index)
     name = torch.cuda.get_device_name(device.index) if capability == (8, 9) else ""
     return _mxfp4_default_max_rows(capability, name)
@@ -2338,12 +2369,20 @@ def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
     return mxfp4_grouped_mm_available(param.device)
 
 
-def _lora_joins_packed_base(inputs) -> bool:
+@_assume_constant_result
+def _rocm_joins_lora(index, gguf = False):
+    arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
+    return arch.split(":")[0].strip().lower() in (("gfx1151", "gfx1200", "gfx1201") if gguf else ("gfx1200", "gfx1201"))
+
+
+def _lora_joins_packed_base(inputs, param = None) -> bool:
     """The kernels add the LoRA term to a packed product before it is rounded, so that a small LoRA is not rounded away.
-    UNSLOTH_LORA_FIRST_PEFT=0 adds it to the rounded product."""
+    UNSLOTH_LORA_FIRST_PEFT=0 adds it to the rounded product. Other Radeon cards are not measured and keep that order."""
     if inputs.dtype not in (torch.bfloat16, torch.float16) or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
         return False
-    if inputs.device.type == "cuda" and is_rocm_torch(torch):
+    if inputs.device.type == "cuda" and is_rocm_torch(torch) and not _rocm_joins_lora(
+        inputs.device.index or 0, getattr(param, "packed_format", None) == "gguf",
+    ):
         return False
     utils = sys.modules.get("unsloth.kernels.utils")
     return utils is None or bool(getattr(utils, "LORA_FUSED_PASSES", True))
@@ -2378,6 +2417,14 @@ def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute, 
     # From _mxfp4_fused_max_rows rows per expert on: unpacked first, and the LoRA term is added to the rounded product.
     out = _base_grouped_mm(inputs, offsets, weight_provider, recompute)
     return out if addend is None else out + addend
+
+
+def _gguf_width(layout, inputs):
+    """Output width of GGUF experts whose kernel adds the LoRA output before it rounds, else None."""
+    param, transpose_b = layout
+    if getattr(param, "packed_format", None) != "gguf" or not _lora_joins_packed_base(inputs, param):
+        return None
+    return int(param.packed_dims()[1 if transpose_b else 2])
 
 
 def _is_fp8_block_layout(layout) -> bool:
@@ -3991,11 +4038,12 @@ class _GenerationLora:
         first, second = (rows, columns) if order else (columns, rows)
         return first.transpose(1, 2), second, self.wrapper.scaling[name], E
 
-    def add_rows(self, base, inputs, experts):
-        """base [M, out] plus the LoRA output for inputs [M, in], row m on expert experts[m], in the inputs' dtype."""
+    def add_rows(self, base, inputs, experts, width = None):
+        """base [M, out] plus the LoRA output for inputs [M, in], row m on expert experts[m], in the inputs' dtype.
+        base None: the LoRA output alone, of the width given."""
         name, wrapper = self.adapter_name, self.wrapper
         A, B = wrapper.lora_A[name].weight, wrapper.lora_B[name].weight
-        order = _lora_a_takes_the_input(wrapper, A.shape[1], B.shape[0], inputs.shape[1], base.shape[1])
+        order = _lora_a_takes_the_input(wrapper, A.shape[1], B.shape[0], inputs.shape[1], width or base.shape[1])
         if _ROUTED_LORA_ADD is not None and order is not None:
             out = _ROUTED_LORA_ADD(
                 base, inputs, experts, A, B, wrapper.num_experts, wrapper.scaling[name],
@@ -4006,6 +4054,8 @@ class _GenerationLora:
         first, second, scaling = self.factors(experts)
         inner = torch.bmm(inputs.unsqueeze(1), first.to(inputs.dtype))
         delta = torch.bmm(inner, second.to(inputs.dtype)).squeeze(1)
+        if base is None:
+            return delta * scaling
         return (base.to(torch.promote_types(base.dtype, delta.dtype)) + delta * scaling).to(inputs.dtype)
 
 
@@ -4342,7 +4392,7 @@ def native_moe_grouped_mm(
 
 def _lora_rank_pad_needed(inputs, first_weight, second_weight = None) -> bool:
     """False when both LoRA GEMMs take Triton, which masks any K or N and has no 16-byte stride rule."""
-    if inputs is None or first_weight.shape[-1] > 32:
+    if inputs is None or first_weight.shape[-1] > _triton_grouped_mm_lora_max_rank(inputs.device.index):
         return True
     if os.environ.get("UNSLOTH_MOE_LORA_PAD_ALWAYS", "0") == "1":
         return True
@@ -4356,10 +4406,10 @@ def _lora_rank_pad_needed(inputs, first_weight, second_weight = None) -> bool:
     # A failed self-check falls back to torch._grouped_mm, which needs the pad.
     if torch.compiler.is_compiling():
         index = inputs.device.index
-        if _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(*first_weight.shape[1:], first_weight.shape[0])) > 0:
+        if _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(*first_weight.shape[1:], first_weight.shape[0], index)) > 0:
             return True
         if second_weight is not None and second_weight.dim() == 3 and \
-                _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(*second_weight.shape[1:], second_weight.shape[0])) > 0:
+                _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(*second_weight.shape[1:], second_weight.shape[0], index)) > 0:
             return True
         return not _triton_grouped_self_check_passed(inputs.device.type, index)
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
@@ -6700,7 +6750,11 @@ def forward_native_grouped_mm(
             )
         elif _gate_up_layout is not None:
             lora_delta = None
-            if gate_up_lora is not None and _lora_joins_packed_base(permuted_input):
+            width = _gguf_width(_gate_up_layout, permuted_input) if routed_experts is not None else None
+            if width is not None:
+                lora_delta = _stashed_gate_up_lora.add_rows(None, permuted_input, routed_experts, width)
+                routed_experts = None
+            elif gate_up_lora is not None and _lora_joins_packed_base(permuted_input, _gate_up_layout[0]):
                 lora_delta = _separated_lora_delta(permuted_input, gate_up_lora, offsets)
                 gate_up_lora = None
             mm1_out = _mxfp4_base_grouped_mm(
@@ -6711,7 +6765,7 @@ def forward_native_grouped_mm(
         else:
             joined = gate_up_lora if gate_up_lora is not None and _lora_joins_packed_base(permuted_input) else None
             mm1_out = _nf4_fused_base_mm(
-                permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self, joined,
+                permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self, joined, keep_slot,
             )
             mm1_out_fused = mm1_out is not None
             if mm1_out_fused and joined is not None:
@@ -6866,7 +6920,12 @@ def forward_native_grouped_mm(
             )
         elif _down_layout is not None:
             lora_delta = None
-            if down_lora is not None and _lora_joins_packed_base(inter):
+            width = _gguf_width(_down_layout, inter) if down_by_rows else None
+            if width is not None:
+                routed_experts = flat_top_k[sorted_indices] if routed_experts is None else routed_experts
+                lora_delta = _stashed_down_lora.add_rows(None, inter, routed_experts, width)
+                down_by_rows = False
+            elif down_lora is not None and _lora_joins_packed_base(inter, _down_layout[0]):
                 lora_delta = _separated_lora_delta(inter, down_lora, offsets)
                 down_lora = None
             mm2_out = _mxfp4_base_grouped_mm(
@@ -6876,7 +6935,7 @@ def forward_native_grouped_mm(
             del lora_delta
         else:
             joined = down_lora if down_lora is not None and _lora_joins_packed_base(inter) else None
-            mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self, joined)
+            mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self, joined, keep_slot)
             if mm2_out is not None and joined is not None:
                 down_lora = None
         if _down_layout is None and mm2_out is None:

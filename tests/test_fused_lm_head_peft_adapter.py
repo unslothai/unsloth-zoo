@@ -676,15 +676,21 @@ def test_every_merged_tuner_base_is_checked():
     assert ce._lm_head_module_reason(_Pair(plain, merged(torch.nn.Linear(H, V, bias = False)))) is None
 
 
-def test_merged_trainable_tokens_head_keeps_its_bias():
+@pytest.mark.parametrize("exposed", [False, True])
+def test_merged_trainable_tokens_head_keeps_its_bias(monkeypatch, exposed):
+    """PEFT hides the bias of the wrapped head; importing Unsloth exposes it."""
     from peft.utils.other import TrainableTokensWrapper
 
+    monkeypatch.delattr(TrainableTokensWrapper, "bias", raising = False)
+    if exposed:
+        monkeypatch.setattr(TrainableTokensWrapper, "bias", property(lambda self: self.original_module.bias), raising = False)
     torch.manual_seed(0)
     head = TrainableTokensWrapper(torch.nn.Linear(H, V, bias = True), "default", token_indices = [0, 1])
     with torch.no_grad():
         head.token_adapter.trainable_tokens_delta["default"].add_(1.0)
     head.token_adapter.merge()
-    assert getattr(head, "bias", None) is None
+    assert (getattr(head, "bias", None) is not None) == exposed
+    assert (ce._lm_head_module_reason(head) is None) == exposed
     hidden = torch.randn(2, 9, H)
     ids = _ids()
     got = unsloth_fused_lm_head_loss(hidden, head, ids, torch_compile = False)

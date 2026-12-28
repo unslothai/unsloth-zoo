@@ -280,17 +280,84 @@ def test_with_lora_fold(monkeypatch, nf4):
         return [loss, dx, *grads]
 
     two = nn.ModuleList([Layer(seed = 0, nf4 = nf4), Layer(seed = 1, nf4 = nf4)]).train()
-    LF.LORA_FOLD_STATS["accumulate"] = 0
+    LF.LORA_FOLD_STATS["kept"] = 0
     run(two, "1", "1")
-    assert LF.LORA_FOLD_STATS["accumulate"] == 8   # 2 layers x 2 projections x (first pass + replay)
+    assert LF.LORA_FOLD_STATS["kept"] == 4   # 2 layers x 2 projections, in the replay
     assert KB.KEEP_BASE_STATS["reused"] == 4
     one = nn.ModuleList([Layer(seed = 0, nf4 = nf4)]).train()
     sep = run(one, "0", "0")
     on = run(one, "1", "1")
+    for a, b in zip(on, run(one, "1", "0")):
+        assert torch.equal(a, b)   # what is kept has the LoRA in it, so nothing is rounded twice
     for a, b in zip(on, sep):
         cos = torch.nn.functional.cosine_similarity(a.double().flatten(), b.double().flatten(), dim = 0)
         assert cos > 0.9999, cos
         assert ((a.double() - b.double()).norm() / b.double().norm()) < 2e-2
+
+
+def _small_lora_share(out, x, offsets, weight, a, b):
+    """Share of the LoRA term of size 2e-4 that is in out, against a float32 product."""
+    dot = square = 0.0
+    lo = 0
+    for e, hi in enumerate(offsets.tolist()):
+        rows = x[lo:hi].detach().float()
+        term = rows @ a[e].float() @ b[e].float()
+        dot += ((out[lo:hi].detach().float() - rows @ weight[e].float()) * term).sum().item()
+        square += term.square().sum().item()
+        lo = hi
+    return dot / square
+
+
+@needs_gpu
+@pytest.mark.parametrize("how", ["kept", "kept_16bit", "chunks", "routed"])
+def test_a_small_lora_is_not_rounded_away(monkeypatch, how):
+    pytest.importorskip("bitsandbytes")
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
+    MU._TRITON_GROUPED_MM_POLICY.clear()
+    if torch.cuda.get_device_capability() < (8, 0) or not MG.triton_grouped_available(torch.device("cuda")):
+        pytest.skip("Triton grouped GEMM unavailable")
+    E, N, K, r, M = 8, 512, 256, 16, 512
+    g = torch.Generator("cuda").manual_seed(1)
+    stack = (torch.randn(E, N, K, generator = g, device = "cuda") * K ** -0.5).to(torch.bfloat16)
+    param = stack.requires_grad_(False) if how == "kept_16bit" else _nf4(stack)
+    if how == "chunks":
+        monkeypatch.setenv("UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS", "3")
+    monkeypatch.setenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", "1" if how == "routed" else "auto")
+    expert = torch.randint(0, 5 if how == "routed" else E, (M,), generator = g, device = "cuda").sort().values
+    counts = torch.bincount(expert, minlength = E)
+    offsets = counts.cumsum(0, dtype = torch.int32)
+    provider = lambda experts = None: MU._get_base_weight(param, torch.bfloat16, counts, experts).transpose(-2, -1)
+    weight = provider().float()
+    x0 = torch.randn(M, K, generator = g, device = "cuda").to(torch.bfloat16)
+    a0 = torch.randn(E, K, r, generator = g, device = "cuda") * K ** -0.5
+    b0 = torch.randn(E, r, N, generator = g, device = "cuda") * r ** -0.5 * 2e-4
+    plan = MU._selective_dequant_plan((param,), counts, M) if how in ("chunks", "routed") else None
+    assert (plan is not None) == (how in ("chunks", "routed"))
+    if plan is not None:
+        assert len(plan.chunks) == (3 if how == "chunks" else 1)
+
+    def run(plan, slots):
+        x, a, b = (t.clone().requires_grad_(True) for t in (x0, a0, b0))
+        for slot in slots:
+            with torch.set_grad_enabled(slot is None or slot.replaying):
+                out, left = MU._moe_base_and_lora(
+                    x, offsets, provider, True, plan, (a, b, 1.0), param, slot, "down",
+                )
+            assert left is None
+            share = _small_lora_share(out, x0, offsets, weight, a0, b0)
+            assert 0.9 < share < 1.1, share
+        out.backward(torch.ones_like(out))
+        return out.detach(), x.grad, a.grad, b.grad
+
+    plain = run(None, [None])
+    if plan is None:
+        frame, module = GC.CheckpointRoutingFrame(), nn.Identity()
+        got = run(None, [KB.KeepSlot(frame, 0, replaying, module) for replaying in (False, True)])
+        assert KB.KEEP_BASE_STATS["reused"] == 1
+        assert all(torch.equal(a, b) for a, b in zip(got, plain))
+    else:
+        for a, b in zip(run(plan, [None]), plain):
+            assert (a.float() - b.float()).norm() <= 5e-3 * b.float().norm()
 
 
 @needs_gpu
@@ -310,6 +377,26 @@ def test_nf4_auto_above_cap_takes_kept_path(monkeypatch):
     KB.KEEP_BASE_STATS.clear()
     _step(layers, x0)
     assert NF.NF4_FUSED_STATS["launches"] > before and KB.KEEP_BASE_STATS["stored"] == 0
+
+
+@needs_gpu
+def test_packed_nf4_products_are_kept_too(monkeypatch):
+    pytest.importorskip("bitsandbytes")
+    from unsloth_zoo.temporary_patches import moe_nf4_grouped as NF
+    if not NF._device_ok(torch.device("cuda"), "1"):
+        pytest.skip("the fused NF4 GEMM needs CUDA sm80+ (not ROCm)")
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "1")
+    layers = nn.ModuleList([Layer(nf4 = True)]).train()
+    x0, runs = _x(), []
+    for keep, launches in (("0", 6), ("1", 4)):   # first pass, replay, input gradient; two products each
+        monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", keep)
+        before = NF.NF4_FUSED_STATS["launches"]
+        runs.append(_step(layers, x0))
+        assert NF.NF4_FUSED_STATS["launches"] == before + launches
+    assert KB.KEEP_BASE_STATS["reused"] == 2 and KB.kept_base_bytes() == 0
+    off, on = runs
+    assert torch.equal(on[0], off[0]) and torch.equal(on[1], off[1])
+    assert len(on[2]) == len(off[2]) == 5 and all(torch.equal(a, b) for a, b in zip(on[2], off[2]))
 
 
 class _Headroom(nn.Module):

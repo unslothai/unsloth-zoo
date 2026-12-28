@@ -3130,6 +3130,24 @@ def _trim_sequence_aligned_vlm_kwargs(extra_kwargs, seq_len):
     return extra_kwargs
 
 
+def _one_column_per_id(model, batch_dict, states):
+    """FastVLM's embedder turns an image's one id into all its patches: keep each id's last column, which predicts the next."""
+    ids, pixels = batch_dict["input_ids"], batch_dict.get("pixel_values")
+    config = getattr(model, "config", None)
+    if pixels is None or _mlx_vlm_canonical_model_type(_config_get(config, "model_type")) != "fastvlm":
+        return states
+    patch = _config_get(_config_get(config, "vision_config"), "patch_size")
+    patches = -(-pixels.shape[-2] // patch) * -(-pixels.shape[-1] // patch)
+    widths = mx.where(ids == _config_get(config, "image_token_index"), patches, 1)
+    if batch_dict.get("attention_mask") is not None:
+        widths = widths * batch_dict["attention_mask"].astype(widths.dtype)
+    columns = mx.cumsum(widths, axis=1) - 1
+    if _config_get(config, "tokenizer_padding_side") == "left":
+        columns = columns + states.shape[1] - widths.sum(axis=1, keepdims=True)
+    columns = mx.clip(columns, 0, states.shape[1] - 1)
+    return mx.take_along_axis(states, columns[..., None], axis=1)
+
+
 def _vlm_forward_logits(model, batch_dict):
     input_ids = batch_dict["input_ids"]
     pixel_values = batch_dict.get("pixel_values")
@@ -3181,7 +3199,7 @@ def _vlm_forward_logits(model, batch_dict):
         )
     else:
         output = model(inputs, pixel_values=pixel_values, **fwd_kwargs)
-    return _model_logits(output)
+    return _one_column_per_id(model, batch_dict, _model_logits(output))
 
 
 def make_vlm_baseline_loss_fn(model=None, assistant_token_id=0,
@@ -3471,12 +3489,12 @@ def _vlm_hidden_states(model, batch_dict, cache=None):
     if mirrors_model_call and "has_image_tokens" in backbone_params:
         backbone_kwargs["has_image_tokens"] = pixel_values is not None
 
-    return _forward_text_hidden_states(
+    return _one_column_per_id(model, batch_dict, _forward_text_hidden_states(
         model,
         inputs,
         inputs_embeds=merged_embeds,
         **backbone_kwargs,
-    )
+    ))
 
 
 def _qwen35_image_features(model, pixels, inputs):
@@ -3691,10 +3709,11 @@ _VLM_MIXED_MEDIA_MODEL_TYPES = {"gemma4"}
 
 
 def _vlm_encodes_both_media(model_type):
-    # Zoo's Qwen replacements also encode both media, but only once installed (not with patch_mode="unpatched").
-    from unsloth_zoo.mlx.compile import _MIXED_MEDIA_ARCHES
-
-    return model_type in _VLM_MIXED_MEDIA_MODEL_TYPES or model_type in _MIXED_MEDIA_ARCHES
+    if model_type in _VLM_MIXED_MEDIA_MODEL_TYPES:
+        return True
+    model_cls = getattr(sys.modules.get(f"mlx_vlm.models.{model_type}"), "Model", None)
+    embedder = getattr(model_cls, "get_input_embeddings", None)
+    return getattr(embedder, "_unsloth_mixed_media", False)
 
 
 # Towers that read these keys on the host, where mx.compile would pass a tracer, get Python values.
@@ -5027,7 +5046,12 @@ def _contains_mlx_values(value):
     if isinstance(value, mx.array):
         return True
     if isinstance(value, (list, tuple)):
-        return any(_contains_mlx_values(element) for element in value)
+        for element in value:
+            if type(element) is int or type(element) is bool or type(element) is float:
+                continue
+            if _contains_mlx_values(element):
+                return True
+        return False
     if isinstance(value, Mapping):
         return any(_contains_mlx_values(element) for element in value.values())
     return False
@@ -6076,8 +6100,7 @@ def _prepare_labeled_text_dataset(
     return formatted
 
 
-def _coerce_mlx_token_list(value, field_name, state=None):
-    """MLX-valued fields clear host_valued: converting them is MLX work the prefetch producer must reject."""
+def _materialize_mlx_token_field(value, field_name, state):
     if state is not None and _contains_mlx_values(value):
         if state.get("reject_mlx_valued"):
             raise ValueError(
@@ -6087,13 +6110,29 @@ def _coerce_mlx_token_list(value, field_name, state=None):
                 "(synchronous mode) for MLX-valued rows."
             )
         state["host_valued"] = False
-    if hasattr(value, "tolist"):
-        value = value.tolist()
+    return value.tolist() if hasattr(value, "tolist") else value
+
+
+def _coerce_mlx_token_list(value, field_name, state=None):
+    value = _materialize_mlx_token_field(value, field_name, state)
     if not isinstance(value, (list, tuple)):
         raise ValueError(f"Unsloth MLX: pretokenized '{field_name}' must be a sequence.")
     if value and isinstance(value[0], (list, tuple)):
         raise ValueError(f"Unsloth MLX: pretokenized '{field_name}' must be one sequence.")
     return [int(token) for token in value]
+
+
+def _mlx_pretokenized_bounds(mask, length):
+    if not isinstance(mask, (list, tuple)) or len(mask) != length:
+        return 0, length
+    kept = mask.count(1)
+    if not 0 < kept < length or kept + mask.count(0) != length:
+        return 0, length
+    start = mask.index(1)
+    # Length-based batches cannot represent holes. Never splice separate spans.
+    if 0 in mask[start:start + kept]:
+        return 0, length
+    return start, start + kept
 
 
 def _mlx_text_pad_id(tokenizer):
@@ -6127,6 +6166,8 @@ def _tokenize_mlx_pretokenized_row(
     completion_only_loss=None,
     assistant_only_loss=False,
     state=None,
+    max_seq_length=None,
+    view=None,
 ):
     if not isinstance(item, Mapping) or "input_ids" not in item:
         return None
@@ -6182,6 +6223,26 @@ def _tokenize_mlx_pretokenized_row(
             assistant_mask=assistant_mask,
         )
 
+    attention = item.get("attention_mask")
+    start, stop = 0, len(input_ids)
+    if attention is not None:
+        attention = _materialize_mlx_token_field(attention, "attention_mask", state)
+        start, stop = _mlx_pretokenized_bounds(attention, len(input_ids))
+    if max_seq_length is not None:
+        stop = min(stop, start + max_seq_length)
+    if start or stop < len(input_ids):
+        input_ids = input_ids[start:stop]
+        if labels is not None:
+            labels = labels[start:stop]
+    if view is not None:
+        for field in ("attention_mask", "completion_mask", "assistant_masks"):
+            mask = attention if field == "attention_mask" else item.get(field)
+            if hasattr(mask, "tolist"):
+                mask = mask.tolist()
+            if isinstance(mask, (list, tuple)) and (
+                not mask or not isinstance(mask[0], (list, tuple))
+            ):
+                view[field] = list(mask[start:stop])
     return input_ids, labels
 
 
@@ -6353,15 +6414,6 @@ class _MLXIterableTokenizedDatasetView:
             row.pop("labels", None)
             if labels is not None:
                 row["labels"] = list(labels)
-            if isinstance(source, Mapping) and "input_ids" in source:
-                for field in ("completion_mask", "assistant_masks"):
-                    mask = row.get(field)
-                    if hasattr(mask, "tolist"):
-                        mask = mask.tolist()
-                    if isinstance(mask, (list, tuple)) and (
-                        not mask or not isinstance(mask[0], (list, tuple))
-                    ):
-                        row[field] = list(mask)[:len(input_ids)]
             yield row
 
 
@@ -7112,7 +7164,8 @@ def _resize_vlm_images(images, image_size):
                 image = resolve_file_uri_to_path(image)
             if isinstance(image, bytes):
                 image = BytesIO(image)
-            image = Image.open(image)
+            from unsloth_zoo.image_orientation import turn_upright
+            image = turn_upright(Image.open(image))
         if isinstance(image, Image.Image):
             image = image.convert("RGB")
             if _is_vlm_no_resize_image_size(image_size):
@@ -7206,6 +7259,23 @@ def _video_element_dict(video):
             return {**video, "video": video["path"]}
         return {"video": video}
     return {"video": video}
+
+
+def _missing_local_video(element):
+    from unsloth_zoo.vision_utils import _ffmpeg_protocol, _is_network_share, resolve_file_uri_to_path
+
+    path = element.get("video")
+    if not isinstance(path, str) or _ffmpeg_protocol(path) not in ("", "file"):
+        return None
+    try:
+        path = resolve_file_uri_to_path(path)
+        if not path or path[:5].lower() == "file:" or _is_network_share(path):
+            return None
+        os.stat(path)
+    except FileNotFoundError:
+        return path
+    except (OSError, ValueError):
+        return None
 
 
 def _vlm_size_factor(processor):
@@ -7370,11 +7440,20 @@ def _extract_vlm_media(
                 if video.fps is not None:
                     sampled_fps.append(float(video.fps))
             elif isinstance(video, (str, bytes, dict)):
-                frames, fps = fetch_video(
-                    _video_element_dict(video), return_video_sample_fps=True,
-                    **({"image_factor": size_factor} if size_factor is not None else {}),
-                    **({"clip_frames": clip_frames} if clip_frames else {}),
-                )
+                element = _video_element_dict(video)
+                try:
+                    frames, fps = fetch_video(
+                        element, return_video_sample_fps=True,
+                        **({"image_factor": size_factor} if size_factor is not None else {}),
+                        **({"clip_frames": clip_frames} if clip_frames else {}),
+                    )
+                except Exception as error:
+                    missing = _missing_local_video(element)
+                    if missing is None:
+                        raise
+                    raise FileNotFoundError(
+                        f"Unsloth MLX: video file not found: {missing}. Check the video paths in your dataset."
+                    ) from error
                 decoded.append(frames)
                 sampled_fps.append(fps)
             else:
@@ -9137,6 +9216,8 @@ def _processor_vlm_inputs(
         videos, video_proc_kwargs = video_processor_kwargs(
             processor, nested, flat_fps if aligned else [],
         )
+        # mlx-vlm processors read a passed fps=None as the rate (Qwen3-Omni divides by it); omit it as unknown.
+        video_proc_kwargs = {k: v for k, v in video_proc_kwargs.items() if v is not None}
         # mlx-vlm treats each element of `videos` as one clip.
         videos = [video for row in videos for video in row]
         if any(all_images) and not _vlm_encodes_both_media(model_type):
@@ -13225,24 +13306,20 @@ def _iter_lazy_tokenized_text_rows(
                 item_has_completion_boundary,
                 row_has_completion_boundary,
             )
+            view = None
+            if include_source and isinstance(row, Mapping) and "input_ids" in row:
+                view = dict(prepared_source)
             tokenized = _tokenize_mlx_pretokenized_row(
                 row,
                 completion_only_loss=row_completion_only_loss,
                 assistant_only_loss=assistant_only_loss,
                 state=state,
+                max_seq_length=max_seq_length,
+                view=view,
             )
             if tokenized is not None:
                 ids, labels = tokenized
                 source_labels = labels
-                if max_seq_length is not None:
-                    ids = ids[:max_seq_length]
-                    labels = (
-                        labels[:max_seq_length] if labels is not None else None
-                    )
-                    source_labels = (
-                        source_labels[:max_seq_length]
-                        if source_labels is not None else None
-                    )
                 source_usable = (
                     len(ids) >= 2
                     and _labeled_row_has_supervision(source_labels, len(ids))
@@ -13280,7 +13357,7 @@ def _iter_lazy_tokenized_text_rows(
                     completion_mode=row_completion_only_loss,
                 )
                 if usable:
-                    yield _output(prepared_source, ids, labels)
+                    yield _output(view, ids, labels)
                 continue
 
             _require_assistant_conversation(row)
@@ -16084,7 +16161,11 @@ def _get_src_path(model):
 
 
 def _save_mlx_config(config, config_path, *, is_vlm=False):
+    from .loader import _missing_global_quantization
+
     config = copy.deepcopy(config)
+    # Only the file gets the grid: adapter metadata reads one in the live config as a fully quantized base.
+    config.update(_missing_global_quantization(config))
     if is_vlm:
         if "quantization" in config:
             config["quantization_config"] = config["quantization"]
@@ -18677,20 +18758,15 @@ def _merged_save_cast_dtype(config):
 def _cast_merged_model_to_config_dtype(model, config):
     """Cast before quantizing, as mlx_lm.convert does, so float32 scales and norms do not reach a 4-bit file."""
     from mlx.utils import tree_map_with_path
+    from .loader import _cast_dtype
 
     dtype = _merged_save_cast_dtype(config)
     if dtype is None:
         return model
-    cast_predicate = getattr(model, "cast_predicate", None)
-
-    def _set_dtype(key, value):
-        if cast_predicate is not None and not cast_predicate(key):
-            return value
-        if mx.issubdtype(value.dtype, mx.floating) and value.dtype != dtype:
-            return value.astype(dtype)
-        return value
-
-    model.update(tree_map_with_path(_set_dtype, model.parameters()))
+    cast_dtype = _cast_dtype(model, dtype)
+    model.update(tree_map_with_path(
+        lambda k, v: v if v.dtype == cast_dtype(k, v) else v.astype(cast_dtype(k, v)), model.parameters(),
+    ))
     return model
 
 
@@ -18949,18 +19025,20 @@ def _save_model_files(path, model, blocks=None):
 def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False):
     """quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False."""
+    from . import repack
+
     refuse_released_vision(model, "saving")
-    if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
+    with repack.conversion_lock:
         repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
-    model.eval()
-    try:
-        with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
-            _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
-    finally:
-        if getattr(model, "_unsloth_tables_read_to_save", ()) or getattr(model, "_unsloth_unread_tables", ()):
-            from .batch_rows import forget_ngram_tables
-            forget_ngram_tables(model, path)
-        mx.clear_cache()
+        model.eval()
+        try:
+            with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
+                _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
+        finally:
+            if getattr(model, "_unsloth_tables_read_to_save", ()) or getattr(model, "_unsloth_unread_tables", ()):
+                from .batch_rows import forget_ngram_tables
+                forget_ngram_tables(model, path)
+            mx.clear_cache()
 
 
 def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized):
@@ -19129,28 +19207,8 @@ def _push_lora_adapters_to_hub(
     api = HfApi(token=token)
     _ensure_hub_repo_visibility(api, repo_id, private)
 
-    if tags:
-        try:
-            from huggingface_hub import ModelCard
-            card_path = save_directory / "README.md"
-            # Fresh adapter dirs have no README, so ModelCard.load() would raise and drop the tags.
-            if not card_path.exists():
-                card_path.write_text(
-                    "---\n"
-                    "library_name: mlx\n"
-                    "tags:\n"
-                    "- mlx\n"
-                    "- unsloth\n"
-                    "---\n",
-                    encoding="utf-8",
-                )
-            card = ModelCard.load(card_path)
-            existing = list(getattr(card.data, "tags", None) or [])
-            merged = list(dict.fromkeys(existing + list(tags) + ["mlx", "unsloth"]))
-            card.data.tags = merged
-            card.save(card_path)
-        except Exception as exc:
-            print(f"Unsloth: Could not set tags in model card ({exc}); continuing.")
+    from unsloth_zoo.hub_card import add_tags_to_hub_model_card, prepare_mlx_card
+    keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags)
 
     # Allow-list: never push stale merged-model artifacts or GGUF exports to the adapter repo.
     _lora_allow_patterns = [
@@ -19171,13 +19229,14 @@ def _push_lora_adapters_to_hub(
         "spiece.model",
         "config.json",
         "generation_config.json",
-        "README.md",
         ".gitattributes",
     ]
+    if keep_card is False:
+        _lora_allow_patterns.append("README.md")
 
-    # upload_large_folder is the last resort: it drops commit_message, commit_description and create_pr.
+    commit = None
     try:
-        api.upload_folder(
+        commit = api.upload_folder(
             folder_path=str(save_directory),
             repo_id=repo_id,
             repo_type="model",
@@ -19203,6 +19262,8 @@ def _push_lora_adapters_to_hub(
             revision=revision,
             allow_patterns=_lora_allow_patterns,
         )
+    if keep_card:
+        add_tags_to_hub_model_card(api, repo_id, tags, revision, create_pr, commit)
     print(f"Unsloth: Pushed LoRA adapters to https://huggingface.co/{repo_id}")
 
 
@@ -19891,30 +19952,10 @@ def push_to_hub_merged(
     api = HfApi(token=token)
     _ensure_hub_repo_visibility(api, repo_id, private)
 
-    if tags:
-        try:
-            from huggingface_hub import ModelCard
-            card_path = save_directory / "README.md"
-            # ModelCard.load() crashes without a README, which would silently lose the requested tags.
-            if not card_path.exists():
-                card_path.write_text(
-                    "---\n"
-                    "library_name: mlx\n"
-                    "tags:\n"
-                    "- mlx\n"
-                    "- unsloth\n"
-                    "---\n",
-                    encoding="utf-8",
-                )
-            card = ModelCard.load(card_path)
-            existing = list(getattr(card.data, "tags", None) or [])
-            merged = list(dict.fromkeys(existing + list(tags) + ["mlx", "unsloth"]))
-            card.data.tags = merged
-            card.save(card_path)
-        except Exception as exc:
-            print(f"Unsloth: Could not set tags in model card ({exc}); continuing.")
+    from unsloth_zoo.hub_card import add_tags_to_hub_model_card, prepare_mlx_card
+    keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags)
 
-    upload_filter = {}
+    upload_filter = {} if keep_card is False else {"ignore_patterns": ["README.md"]}
     if before_save is not None:
         import glob
         # Keep top-level sidecars: _copy_source_sidecars skips existing targets, so they can be old copies.
@@ -19924,10 +19965,10 @@ def push_to_hub_merged(
             or ("/" not in rel and os.path.splitext(rel)[1] in _MODEL_SIDECAR_SUFFIXES)
         )
 
-    # upload_large_folder resumes multi-GB uploads but drops commit metadata and create_pr.
+    commit = None
     if _caller_wants_commit_metadata:
         try:
-            api.upload_folder(
+            commit = api.upload_folder(
                 folder_path=str(save_directory),
                 repo_id=repo_id,
                 repo_type="model",
@@ -19973,6 +20014,8 @@ def push_to_hub_merged(
                 revision=revision,
                 **upload_filter,
             )
+    if keep_card:
+        add_tags_to_hub_model_card(api, repo_id, tags, revision, create_pr, commit)
     print(f"Unsloth: Pushed to https://huggingface.co/{repo_id}")
 
 

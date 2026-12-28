@@ -1034,6 +1034,45 @@ def _card(d):
     return torch.device(d.type, torch.cuda.current_device()) if d.type == "cuda" and d.index is None else d
 
 
+# Kernel caches viewing the expert stacks: a view pins a whole old slot on the card.
+_STACK_VIEWS = ("_unsloth_fp8_block_views", "_unsloth_fp4_mxfp4_views", "_unsloth_nf4_stack_tables", "_unsloth_routed_nf4")
+_NF4_ROUTED = "_unsloth_routed_moe"
+
+
+def _evict_for_decode_switch(blocks):
+    dropped = False
+    for b in blocks:
+        b.evict()
+        for module in getattr(b, "modules", ()):
+            for name in _STACK_VIEWS:
+                dropped |= bool(module.__dict__.pop(name, None))
+            if isinstance(module.__dict__.get(_NF4_ROUTED), dict):
+                module.__dict__[_NF4_ROUTED], b.unbuilt, dropped = None, True, True
+        for p in getattr(b, "params", ()):
+            dropped |= p.__dict__.pop("_unsloth_fused_operands", None) is not None
+            key = p.__dict__.pop("_unsloth_ogs_key", None)
+            if key is not None:
+                sys.modules["unsloth_zoo.temporary_patches.gpt_oss"]._OGS_WEIGHTS.pop(key, None)
+                dropped = True
+    graphs = sys.modules.get("unsloth.models._decode_graphs") if dropped else None
+    if hasattr(graphs, "weights_changed"):
+        # Kept graphs read scales a view converted, and stacks may return at the same addresses.
+        graphs.weights_changed()
+
+
+def _rebuild_nf4_tables(blocks):
+    """Before the first token: a compiled layer without them takes the slower path."""
+    for b in blocks:
+        if not getattr(b, "unbuilt", False):
+            continue
+        b.unbuilt = False
+        for module in b.modules:
+            if module.__dict__.get(_NF4_ROUTED, 0) is None:
+                from unsloth_zoo.temporary_patches.moe_routed import prepare_stacked_nf4
+                with torch.no_grad():
+                    prepare_stacked_nf4(module)
+
+
 class _GraphUse:
     # entered: a backward reached this call's output (else the input-grad hook is a partial backward).
     __slots__ = ("__weakref__", "entered")
@@ -1052,7 +1091,7 @@ class _Block:
                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
-                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy")
+                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy", "modules", "unbuilt")
 
     def __init__(self, layer, streams, device, shared = ()):
         self.params, self.host, self.devices = [], [], []
@@ -1064,7 +1103,9 @@ class _Block:
             self.params.append(p)
             self.devices.append(device if p.data.device.type in ("cpu", "meta") else p.data.device)
         self.index = index
-        self.where = [(m, name, k) for m in layer.modules() for name, p in m._parameters.items()
+        self.modules = tuple(layer.modules())
+        self.unbuilt = any(m.__dict__.get(_NF4_ROUTED, 0) is None for m in self.modules)
+        self.where = [(m, name, k) for m in self.modules for name, p in m._parameters.items()
                       for k in _slots_of(index, p) or ()]
         self.wrapped = {k: j for m, name, _ in self.where if _wraps(_held(m._parameters[name]))
                         for j, k in enumerate(_slots_of(index, m._parameters[name]))}
@@ -1690,6 +1731,8 @@ def swapped_weights_resident(module):
     held = []
     try:
         for sw, b in _swapped_blocks_of(module.parameters()):
+            if getattr(sw, "_experts", None) is not None:
+                sw.unlift()   # a generate left scratch in the stacks: only its routed experts are current
             was = b.resident
             sw._fetch(b, steal = True)
             b.wait()
@@ -1744,8 +1787,6 @@ def _adapter_save_keeps_no_frozen_weight(model, state_dict, adapter_name):
     return (
         config.peft_type == PeftType.LORA
         and getattr(config, "bias", None) == "none"
-        and not getattr(config, "modules_to_save", None)
-        and getattr(config, "trainable_token_indices", None) is None
     )
 
 
@@ -1757,7 +1798,8 @@ def _wrap_adapter_state_dict(original):
         _ADAPTER_SAVE.left = left
         try:
             out = original(model, state_dict, adapter_name, *args, **kwargs)
-            if left and any(id(v) in left for v in out.values()):
+            # PEFT copies every entry when one is a DTensor: a copied placeholder is still empty.
+            if left and any(id(v) in left or (isinstance(v, torch.Tensor) and not v.numel()) for v in out.values()):
                 _ADAPTER_SAVE.left = None
                 return original(model, state_dict, adapter_name, *args, **kwargs)
             return out
@@ -2900,8 +2942,7 @@ class BlockSwap:
         for dev in self.streams:
             torch.cuda.synchronize(dev)
         self._harvest()
-        for b in self.blocks:
-            b.evict()
+        _evict_for_decode_switch(self.blocks)
         self.free, self._slab_views = {}, {}
         views, nbytes, done = [], 0, False
         try:
@@ -2933,6 +2974,7 @@ class BlockSwap:
                 p.data = t
             b.resident = True
         self._lifted = True
+        _rebuild_nf4_tables(self.blocks)
         return len(self.blocks), nbytes
 
     @property
@@ -2946,8 +2988,7 @@ class BlockSwap:
             return 0
         for dev in self.streams:
             torch.cuda.synchronize(dev)
-        for b in self.blocks:
-            b.evict()
+        _evict_for_decode_switch(self.blocks)
         if experts is not None:
             experts.close()
             torch.cuda.empty_cache()   # its cache took all the free memory, in blocks no training step asks for
@@ -2971,8 +3012,7 @@ class BlockSwap:
         for dev in self.streams:
             torch.cuda.synchronize(dev)
         self._harvest()
-        for b in self.blocks:
-            b.evict()
+        _evict_for_decode_switch(self.blocks)
         self.free, self._slab_views = {}, {}
         experts = None
         try:
@@ -2993,6 +3033,7 @@ class BlockSwap:
                 p.data = t
             b.resident = True
         self._experts = experts
+        _rebuild_nf4_tables(self.blocks)
         return len(self.blocks)
 
     def _pool_sizes(self):
@@ -3556,6 +3597,8 @@ class BlockSwap:
             if marks is not None and b.mark_open == 1:
                 b.mark_open = 3   # keep it for _harvest; this layer call records no sample of its own
             b.wait()
+        if getattr(b, "unbuilt", False) and not torch.is_grad_enabled() and not b.modules[0].training:
+            _rebuild_nf4_tables((b,))
         # Weights kept for backward = recompute sweep, which walks layers in reverse.
         nxt = i - self.depth if _autograd_keeps_weights() else i + self.depth
         if 0 <= nxt < len(self.blocks):
@@ -3822,6 +3865,8 @@ class BlockSwap:
                      if prefix + name in state_dict and (slots := _slots_of(b.index, p)) is not None]
             if not found:
                 return
+            if getattr(self, "_experts", None) is not None:
+                self.unlift()   # its cache holds the old experts
             host = b.host if (b.disk is None and not b.compressed() and len(b.host) == len(b.params)) else None
             stored = None
             for key, p, slots in found:
@@ -3885,8 +3930,12 @@ class BlockSwap:
         return hook
 
     @_opaque
-    def enter(self, idx):
-        """Make layer `idx` resident for code that bypasses the forward hooks (fast decode)."""
+    def enter(self, idx, hidden_states = None):
+        """Make layer `idx` resident; with `hidden_states`, only the routed experts need to be."""
+        if self._experts is not None and hidden_states is not None:
+            if idx in self.pos:
+                self._experts.enter(self.pos[idx], hidden_states)
+            return
         if self._experts is not None:
             # A decode loop of its own may run the experts past their module: it gets whole layers from here on.
             self._experts_declined = True
@@ -3900,13 +3949,16 @@ class BlockSwap:
             b = self.blocks[i]
             self._fetch(b, steal = True)
             b.wait()
+            _rebuild_nf4_tables((b,))
             if i + self.depth < len(self.blocks):
                 self._fetch(self.blocks[i + self.depth])
 
     @_opaque
     def leave(self, idx):
         i = -1 if self.lifted else self.pos.get(idx, -1)
-        if 0 <= i < len(self.blocks):
+        if self._experts is not None and i >= 0:
+            self._leave(i, None, None)
+        elif 0 <= i < len(self.blocks):
             self._release(self.blocks[i])
             if i == len(self.blocks) - 1:
                 self._arm(forward = True)
@@ -4010,6 +4062,7 @@ class BlockSwap:
                 if getattr(b, "in_vram", None) is not None and b.in_vram():
                     # Drop the encoding now, so the restore never needs the whole raw model beside every encoding.
                     b.host_buf, b.host = {}, [None] * len(b.params)
+        _rebuild_nf4_tables(self.blocks)
         # Callers holding this object (the fast decode loop) must see a no-op, not an empty pool.
         self.blocks = []
         self._decoders = {}
@@ -4548,7 +4601,7 @@ def _fused_loss_rows(tokens, hidden, vocab):
         return 0
 
 
-def _small_logits_peak(text, tokens, hidden, vocab, activations, batch_size, wide):
+def _small_logits_peak(text, tokens, hidden, vocab, activations, batch_size, wide, decoded_bytes = 0):
     """MoE keeps `wide` to cover decoded 4-bit expert stacks; a DDP rank because its batch 1 plan is never redone."""
     try:
         if _has_experts(text) or int(os.environ.get("WORLD_SIZE", "1") or 1) > 1:
@@ -4562,7 +4615,8 @@ def _small_logits_peak(text, tokens, hidden, vocab, activations, batch_size, wid
         activations = activations * 2  # measured in 16-bit; the loader sets this where the model trains in float32
     # The load plans batch 1 before the trainer's batch is known: leave room for the notebooks' 2 rows.
     activations = activations * max(2, batch_size) // batch_size
-    return min(wide, max(activations, chunk) + _SMALL_LOGITS_MARGIN_BYTES + activations // 4)
+    held = _with_decoded_layer(activations, decoded_bytes)
+    return int(min(wide, max(held, chunk) + _SMALL_LOGITS_MARGIN_BYTES + activations // 4))
 
 
 def _flash_backward_bytes_per_token(text, hidden):
@@ -4582,6 +4636,32 @@ _STREAM_WIDE_ROW_TOKENS = 16384
 _KNOWN_BATCH_FRAGMENTATION = 1 / 16
 _KNOWN_BATCH_SAFETY_BYTES = 128 << 20
 _KNOWN_BATCH_MARGIN_BYTES = 256 << 20
+
+
+# Without compiled blocks a packed GGUF step held 1.5x the activations per token (Muse Glimmer 30B).
+_EAGER_PACKED_ACTIVATIONS = 1.5
+
+
+def decoded_layer_bytes(layers, is_packed = None):
+    """16-bit bytes of the largest layer's packed GGUF linears: its recompute keeps them decoded for the backward."""
+    most = 0
+    for layer in layers:
+        total = 0
+        for module in layer.modules():
+            i, o = getattr(module, "in_features", None), getattr(module, "out_features", None)
+            if (isinstance(i, int) and isinstance(o, int) and not list(module.children())
+                    and (is_packed is None or is_packed(module))):
+                total += 2 * i * o
+        most = max(most, total)
+    return most
+
+
+def _with_decoded_layer(activations, decoded_bytes):
+    if not decoded_bytes:
+        return activations
+    if os.environ.get("UNSLOTH_COMPILE_DISABLE", "0") in ("1", "partial"):
+        activations = activations * _EAGER_PACKED_ACTIVATIONS
+    return activations + int(decoded_bytes)
 
 
 def _known_batch_activations(text, tokens, hidden, flash_attention, seq_len = 0):
@@ -4605,7 +4685,7 @@ def _known_batch_activations(text, tokens, hidden, flash_attention, seq_len = 0)
 
 
 def training_step_bytes(config, seq_len, batch_size = 1, extra_bytes = 0, flash_attention = None, device = None,
-                        logit_rows = None):
+                        logit_rows = None, decoded_bytes = 0):
     """Card memory a known batch of `batch_size` rows of `seq_len` tokens needs besides the weights."""
     text = _text_config(config)
     hidden = int(getattr(text, "hidden_size", None) or getattr(text, "n_embd", None) or getattr(text, "d_model", None) or 0)
@@ -4616,15 +4696,18 @@ def training_step_bytes(config, seq_len, batch_size = 1, extra_bytes = 0, flash_
     if logit_rows is None:
         logit_rows = _fused_loss_rows(tokens, hidden, vocab) or 2048
     kernel, states = _linear_attention_bytes(text, seq_len, batch_size)
-    base = max(_known_batch_activations(text, tokens, hidden, flash_attention, int(seq_len)), min(tokens, logit_rows) * vocab * 4)
+    activations = _with_decoded_layer(
+        _known_batch_activations(text, tokens, hidden, flash_attention, int(seq_len)), decoded_bytes)
+    base = max(activations, min(tokens, logit_rows) * vocab * 4)
     base += int(extra_bytes) + states
     return int(base + base * _KNOWN_BATCH_FRAGMENTATION + _KNOWN_BATCH_SAFETY_BYTES + kernel)
 
 
-def _known_batch_reserve_bytes(config, seq_len, batch_size, extra_bytes, flash_attention, device):
+def _known_batch_reserve_bytes(config, seq_len, batch_size, extra_bytes, flash_attention, device, decoded_bytes = 0):
     rows = 2048 if _has_experts(_text_config(config)) else None
     return _KNOWN_BATCH_MARGIN_BYTES + training_step_bytes(
-        config, seq_len, batch_size, extra_bytes, flash_attention, device, logit_rows = rows)
+        config, seq_len, batch_size, extra_bytes, flash_attention, device, logit_rows = rows,
+        decoded_bytes = decoded_bytes)
 
 
 def _flash_attention_backward(device = None):
@@ -4684,10 +4767,12 @@ def residual_streams(text):
 
 def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes = 0,
                                     logit_rows = 2048, safety_bytes = 256 << 20, fragmentation = 1 / 16,
-                                    flash_attention = None, device = None, known_batch = False, small_logits = None):
+                                    flash_attention = None, device = None, known_batch = False, small_logits = None,
+                                    decoded_bytes = 0):
     """Takes the max of activations and logits: the loss peak and the backward peak never coexist."""
     if known_batch:
-        return _known_batch_reserve_bytes(config, seq_len, batch_size, extra_bytes, flash_attention, device)
+        return _known_batch_reserve_bytes(config, seq_len, batch_size, extra_bytes, flash_attention, device,
+                                          decoded_bytes)
     text = _text_config(config)
     hidden = (getattr(text, "hidden_size", None) or getattr(text, "n_embd", None)
               or getattr(text, "d_model", None) or 0)
@@ -4699,11 +4784,12 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
         flash_attention = _flash_attention_backward(device)
     if flash_attention:
         activations += tokens * _flash_backward_bytes_per_token(text, hidden)
-    peak = max(activations, min(tokens, int(logit_rows)) * int(vocab) * 4)
+    peak = max(_with_decoded_layer(activations, decoded_bytes), min(tokens, int(logit_rows)) * int(vocab) * 4)
     if small_logits is None:
         small_logits = _plan_key(text) in _SMALL_LOGITS_LOADS
     if small_logits:
-        peak = _small_logits_peak(text, tokens, int(hidden), int(vocab), activations, max(1, int(batch_size)), peak)
+        peak = _small_logits_peak(text, tokens, int(hidden), int(vocab), activations, max(1, int(batch_size)), peak,
+                                  decoded_bytes)
     # fla's kernel memory sits outside torch's allocator: no fragmentation on it.
     kernel, states = _linear_attention_bytes(text, seq_len, batch_size)
     base = peak + int(extra_bytes) + states
@@ -5254,6 +5340,17 @@ def _param_kind(layer, name, p):
     return "dense"
 
 
+def _finish_loading(model, layer, before_spill = None):
+    """Run the before-spill hooks and finalize_packed on a layer: after a spill its weights are placeholders."""
+    for finish in (*(getattr(model, "_unsloth_before_spill", None) or {}).values(), before_spill):
+        if finish is not None:
+            finish(layer)
+    for module in tuple(layer.modules()):
+        finish = getattr(type(module), "finalize_packed", None)
+        if callable(finish):
+            finish(module)
+
+
 class _HostLoad:
 
     def __init__(self, n, placement, embeddings = False):
@@ -5271,6 +5368,8 @@ class _HostLoad:
         self.disk, self.disk_sizes = set(), []
         # None: not looked up yet; False: the checkpoint has no index.
         self.model_ref, self.ckpt_index = None, None
+        # Set by unsloth's loader: called with a layer about to go to disk.
+        self.before_spill = None
 
     def bind(self, model):
         if self.layers is not None:
@@ -5467,6 +5566,7 @@ class _HostLoad:
 
     def _spill_layer(self, i, layer):
         mod = _disk()
+        _finish_loading(self.model_ref() if self.model_ref is not None else None, layer, self.before_spill)
         with torch.no_grad():
             for p in layer.parameters():
                 if p.is_floating_point():

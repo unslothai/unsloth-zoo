@@ -337,6 +337,11 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
             instruction_part = strip_lead(instr_gap, " ", "\t", eos)
 
     _first_user = full[:full.find(U)]
+    # GLM-4-0414 uses EOS to open even the first user turn.
+    if eos and not instruction_part.strip():
+        marker = instr_gap.lstrip(" \t")
+        if marker.startswith(eos) and _first_user.endswith(marker):
+            instruction_part = marker
     suffix = full[full.rfind(A) + len(A):]
     if suffix.strip() and instr_gap.startswith(suffix):
         user_header = instr_gap[len(suffix):]
@@ -1188,13 +1193,16 @@ def train_on_responses_only(
     _template = getattr(processor, "chat_template", None) or getattr(tokenizer, "chat_template", None)
     r1_template = r1_outputs[1] is not None and "<｜tool▁outputs▁end｜>" in str(_template or "")
     result_wrappers = []
-    if _auto_parts and eos_token_id is not None:
+    if (_auto_parts or _detected_parts) and eos_token_id is not None:
+        template_text = str(_template or "")
         for opening, closing in (
             ("<｜tool▁outputs▁begin｜>", "<｜tool▁outputs▁end｜>"),
             ("\n\n<function_results>", "\n</function_results>\n\n"),
         ):
-            if closing.strip() in token_ids or closing.strip() not in str(_template or ""):
+            if closing.strip() in token_ids or closing.strip() not in template_text:
                 continue
+            if closing == "<｜tool▁outputs▁end｜>" and "<｜tool▁output▁end｜>" in template_text:
+                closing = "<｜tool▁output▁end｜>" + closing
             prefix = tokenizer(opening, add_special_tokens = False).input_ids[:-1]
             tail = tokenizer(closing, add_special_tokens = False).input_ids[1:]
             if len(prefix) >= 3 and len(tail) >= 3:
@@ -1458,6 +1466,13 @@ def train_on_responses_only(
     check_think_closer = reasoning_header and A_first in forged_openers and reasoning_header[0] in forged_openers
     think_marker = A_must + A_right if check_think_closer and force_match else A_must
     turn_anchors = {bos_token_id, eos_token_id, getattr(tokenizer, "pad_token_id", None)}
+    glm_role_stops = ()
+    glm_line_headers = ()
+    if Q_first == eos_token_id == token_ids.get("<|user|>") and A_first == token_ids.get("<|assistant|>"):
+        glm_role_stops = (token_ids.get("<|observation|>"), token_ids.get("<|system|>"))
+        glm_line_headers = tuple(t for t, part in ((Q_first, instruction_part), (A_first, response_part))
+                                 if part.startswith(("<|user|>\n", "<|assistant|>\n")))
+    need_visible_end = check_think_closer or glm_role_stops
 
     def _forged_is_blank(token):
         blank = forged_blank.get(token)
@@ -1477,6 +1492,32 @@ def train_on_responses_only(
                 hits.append(i)
         forged = set()
         for i in hits:
+            # A terminal GLM result and a quoted header tokenize identically. Respect explicit markers on ties.
+            if row[i] in glm_role_stops and i + 1 < visible and tokenizer.decode([row[i + 1]]).startswith("\n"):
+                following = bare = None
+                for j in range(i + 1, visible):
+                    t = row[j]
+                    if t not in forged_stop_ids:
+                        continue
+                    if t == bos_token_id or (sample_start and row[j : j + len(sample_start)] == sample_start):
+                        break
+                    if t in glm_line_headers and j + 1 < visible and row[j + 1] not in sample_start and \
+                        not tokenizer.decode([row[j + 1]]).startswith("\n"):
+                        if bare is not None:
+                            break
+                        if t == A_first:
+                            forged.add(j)
+                            if len_A_must == 1 and (not force_match or _given_response_part is not None):
+                                bare = j
+                        continue
+                    following = t
+                    break
+                # Prefer the complete header over a name in a log, but allow an optional newline.
+                if bare is not None and following != A_first:
+                    forged.discard(bare)
+                    continue
+                if _given_response_part is None or following not in (None, eos_token_id):
+                    continue
             # A tool delimiter in a quoted log cannot introduce a real assistant turn.
             anchors = turn_anchors if check_think_closer and row[i] == reasoning_header[0] else forged_anchor_ids
             k = i - 1
@@ -1635,10 +1676,10 @@ def train_on_responses_only(
             if sum(lengths) != len(row):
                 lengths = [len(row)]
             start = 0
-            mask = _row_attention(examples, r, len(row)) if check_think_closer else None
+            mask = _row_attention(examples, r, len(row)) if need_visible_end else None
             for length in lengths:
                 docs.append(row[start : start + length])
-                if check_think_closer:
+                if need_visible_end:
                     doc_masks.append(None if mask is None else mask[start : start + length])
                 if old_ is not None:
                     doc_labels.append(None if old_[r] is None else old_[r][start : start + length])
@@ -1728,7 +1769,7 @@ def train_on_responses_only(
                 source_list = input_ids if type(input_ids) is list else list(input_ids)
                 if forged_tool_pairs: tool_ranges = _tool_ranges(source_list)
                 visible = n
-                if check_think_closer:
+                if need_visible_end:
                     mask = _row_attention(examples, r, n)
                     if mask is not None:
                         while visible and mask[visible - 1] == 0:
@@ -1991,7 +2032,8 @@ def train_on_responses_only(
         if num_proc is None or num_proc == 1: return None
         if not _num_proc_was_auto: return num_proc
         try:
-            if len(dataset) < _MIN_ROWS_FOR_MULTIPROC: return None
+            # Automatic counts need 4x the rows (20,000); other counts keep 5,000.
+            if len(dataset) < _MIN_ROWS_FOR_MULTIPROC * (4 if getattr(num_proc, "automatic", False) else 1): return None
         except TypeError:
             return None
         return num_proc
@@ -3200,7 +3242,8 @@ def standardize_data_formats(
     reasoning_keys = ()
     turn_features  = None
     names = set(str(key).strip().lower() for key in uniques)
-    if not names.isdisjoint(_ROLE_KEY_NAMES) and not names.isdisjoint(_CONTENT_KEY_NAMES):
+    conventional_fields = not names.isdisjoint(_ROLE_KEY_NAMES) and not names.isdisjoint(_CONTENT_KEY_NAMES)
+    if conventional_fields:
         turns = (getattr(dataset, "features", None) or {}).get("conversations")
         turn_features = turns[0] if isinstance(turns, list) else getattr(turns, "feature", None)
         reasoning_keys = () if is_vlm else _REASONING_KEY_NAMES
@@ -3253,7 +3296,7 @@ def standardize_data_formats(
         )
     pass
 
-    keys = list(uniques.keys())
+    first, second = uniques
     all_aliases = set(
         _normalize_role_alias(alias)
         for alias in (aliases_for_system + aliases_for_user + aliases_for_assistant)
@@ -3263,37 +3306,26 @@ def standardize_data_formats(
     if not all_aliases.isdisjoint(tool_roles): tool_roles = ()
     all_aliases.update(tool_roles)
 
-    # Cardinality ties on small datasets pick content; the alias check then rejects user text.
-    alias_keys = [
-        key for key in keys
-        if set(_normalize_role_alias(value) for value in uniques[key]) <= all_aliases
-    ]
-
-    # Alias-only in both columns swaps roles silently; key names are the only tiebreak left.
-    named_role_keys = [key for key in keys if str(key).strip().lower() in _ROLE_KEY_NAMES]
-
-    if len(alias_keys) == 1:
-        role_key    = alias_keys[0]
-        content_key = keys[1] if keys[0] == role_key else keys[0]
-    elif len(alias_keys) == 2 and len(named_role_keys) == 1:
-        role_key    = named_role_keys[0]
-        content_key = keys[1] if keys[0] == role_key else keys[0]
+    # Message text like "assistant" must not hide an unknown role.
+    named_role_keys = [key for key in uniques if str(key).strip().lower() in _ROLE_KEY_NAMES]
+    if conventional_fields:
+        role_key = named_role_keys[0]
     else:
-        length_first  = len(set(uniques[keys[0]]))
-        length_second = len(set(uniques[keys[1]]))
-
-        if length_first < length_second:
-            role_key    = keys[0]
-            content_key = keys[1]
+        alias_keys = [
+            key for key in uniques
+            if all(_normalize_role_alias(value) in all_aliases for value in uniques[key])
+        ]
+        if len(alias_keys) == 1:
+            role_key = alias_keys[0]
+        elif len(alias_keys) == 2 and len(named_role_keys) == 1:
+            role_key = named_role_keys[0]
         else:
-            role_key    = keys[1]
-            content_key = keys[0]
-        pass
-    pass
+            role_key = first if len(set(uniques[first])) < len(set(uniques[second])) else second
+    content_key = second if first == role_key else first
 
-    roles = set(_normalize_role_alias(value) for value in uniques[role_key])
-    leftover_aliases = (all_aliases | roles) - all_aliases
-    if len(leftover_aliases) != 0:
+    roles = {_normalize_role_alias(value) for value in uniques[role_key]}
+    leftover_aliases = roles - all_aliases
+    if leftover_aliases:
         raise TypeError(
             f"Unsloth: {list(leftover_aliases)} are not in aliases. Please update aliases."
         )
@@ -3575,20 +3607,24 @@ pass
 
 
 def _after_tool_results(row, start, stop, tail, joins, merged):
-    while start < stop:
-        pos = _find_run(row, tail[:-1], start, stop - len(tail) + 1)
+    # A tool can quote the closer. Only resume after the last completed result.
+    answer = -1
+    core, limit = tail[:-1], stop - len(tail) + 1
+    while start < limit:
+        pos = _find_run(row, core, start, limit)
         if pos < 0:
             break
         join = next((j for j in joins if j and pos + len(j) <= stop and row[pos:pos+len(j)] == j), None)
         if join:
+            answer = -1
             start = pos + len(join)
         elif row[pos:pos+len(tail)] == tail:
-            return pos + len(tail)
+            answer = start = pos + len(tail)
         elif len(merged) == len(tail) and row[pos:pos+len(merged)] == merged:
-            return pos + len(merged) - 1
+            answer = start = pos + len(merged) - 1
         else:
             start = pos + 1
-    return -1
+    return answer
 
 
 def _find_run(seq, run, start, stop):
@@ -3758,6 +3794,14 @@ def _tokenizer_threads(num_proc):
         yield
     finally:
         os.environ["TOKENIZERS_PARALLELISM"] = "False"
+
+
+def _tokenizer_has_threads():
+    import os
+
+    with _tokenizer_threads(None):
+        value = os.environ.get("TOKENIZERS_PARALLELISM")
+    return value is None or value.lower() not in ("", "off", "false", "f", "no", "n", "0")
 
 
 def _map_to_disk_kwargs(dataset):
@@ -4185,8 +4229,15 @@ def sft_prepare_dataset(
             )
         else:
             map_kwargs["batch_size"] = _iterable_batch_size(dataset)
-        from unsloth_zoo.dataset_utils import _map_to_disk_kwargs, _tokenizer_threads
+        from unsloth_zoo.dataset_utils import _map_to_disk_kwargs, _tokenizer_has_threads, _tokenizer_threads
         _tokenize_map_kwargs = {**map_kwargs, **_map_to_disk_kwargs(dataset)}
+        if getattr(tokenizer, "is_fast", False) and not isinstance(dataset, IterableDataset):
+            from unsloth_zoo.dataset_num_proc import workers_that_pay
+            # Its own threads fill every core, so workers help only without them or with much Python per row.
+            _workers_help = do_messages or do_prompt_completion or do_formatting_func or not _tokenizer_has_threads()
+            _tokenize_map_kwargs["num_proc"] = workers_that_pay(
+                map_kwargs["num_proc"], dataset, 10_001 if _workers_help else float("inf"),
+            )
 
         if do_messages or do_prompt_completion:
             assistant_only_loss = bool(getattr(args, "assistant_only_loss", False))
@@ -4375,7 +4426,7 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
-                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(
                         _batched_rows(_tokenize_pc, _tokenize_pc_rows) if _batch_map else _tokenize_pc,
                         batched=_batch_map,
@@ -4469,7 +4520,7 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message = ".*couldn't be hashed properly.*")
-                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(
                         _batched_rows(_tokenize_messages, _tokenize_messages_rows) if _batch_map else _tokenize_messages,
                         batched=_batch_map,
@@ -4482,7 +4533,7 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
-                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(_tokenize, batched = True, remove_columns = source_column_names, **_tokenize_map_kwargs)
 
         # transformers' collator rebuilds labels from input_ids, dropping assistant masks: keep TRL's for messages.

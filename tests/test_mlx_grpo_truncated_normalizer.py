@@ -12,6 +12,23 @@ mx = pytest.importorskip("mlx.core")
 pytestmark = pytest.mark.skipif(mlx_is_simulated(), reason="needs real mlx")
 
 
+@pytest.mark.parametrize("level", ["token", "sequence"])
+def test_grpo_ratio_overflow(level):
+    from unsloth_zoo.mlx.grpo import GRPOObjective, grpo_terms
+
+    objective = GRPOObjective(beta=0.0, importance_sampling_level=level)
+    old = mx.array([[-101.0], [-101.0], [-89.72283172607422], [-1.0]])
+    adv = mx.array([1.0, 0.0, -0.125, -1.0])
+
+    def loss(new):
+        return grpo_terms(objective, new, adv, mx.ones_like(new), old=old)[0].sum()
+
+    value, grad = mx.value_and_grad(loss)(mx.full(old.shape, -1.0))
+    expected = np.exp(88.72283172607422) / 8
+    assert value.item() == pytest.approx(expected, rel=1e-5)
+    np.testing.assert_allclose(np.array(grad)[:, 0], [0, 0, expected, 1], rtol=1e-5)
+
+
 def test_grpo_dapo_normalizer_skips_masked_truncated_tokens(monkeypatch):
     from unsloth_zoo.mlx import generate as generate_module
     from unsloth_zoo.mlx import grpo

@@ -25,10 +25,12 @@ __all__ = [
     "WRAPPER_INNER_ATTR",
 ]
 
+import contextlib
 import os
 import sys
 import logging
 from unsloth_zoo.log import logger
+from unsloth_zoo.torch_config import tag_inductor_cache
 import functools
 UNSLOTH_ENABLE_LOGGING  = os.environ.get("UNSLOTH_ENABLE_LOGGING",  "0") == "1"
 UNSLOTH_COMPILE_DISABLE = os.environ.get("UNSLOTH_COMPILE_DISABLE", "0") in ("1", "partial",)
@@ -117,6 +119,17 @@ def _has_dynamic_reduction(nodes):
 pass
 
 
+def _on_card_of(nodes):
+    # The benchmark waits for the current card, then frees its buffers: on another card they were still in use.
+    try:
+        device = nodes[0].get_device()
+        if device.type == "cuda" and device.index is not None: return torch.cuda.device(device)
+    except Exception:
+        pass
+    return contextlib.nullcontext()
+pass
+
+
 def _wrap_speedup_by_combo_kernel(original):
     """Skip groups whose benchmark is banned (determinism) or whose dynamic reduction raises (torch 2.10-2.13)."""
     import torch._inductor.config as inductor_config
@@ -138,7 +151,8 @@ def _wrap_speedup_by_combo_kernel(original):
         except Exception:
             graph = None
         try:
-            return original(self, *args, **kwargs)
+            with _on_card_of(args[0] if args else kwargs.get("nodes")) if benchmark else contextlib.nullcontext():
+                return original(self, *args, **kwargs)
         except RuntimeError as error:
             if _COMBO_DYNAMIC_REDUCTION not in str(error):
                 raise
@@ -170,7 +184,36 @@ def patch_combo_kernel_benchmark_for_deterministic():
 pass
 
 
+def patch_backward_strides_stay_symbolic():
+    """torch < 2.15 writes the first batch's saved-tensor strides into a dynamic backward graph, so another length fails."""
+    if os.environ.get("UNSLOTH_SYMBOLIC_BACKWARD_STRIDES", "1") == "0": return False
+    import torch._inductor.output_code as output_code
+    import torch._inductor.utils as inductor_utils
+    from torch._guards import TracingContext
+    original = inductor_utils.set_tracing_context_output_strides
+    if getattr(original, "_unsloth_symbolic_strides", False): return True
+    if "fakify_first_call" not in original.__code__.co_names: return False
+
+    @functools.wraps(original)
+    def set_tracing_context_output_strides(*args, **kwargs):
+        context = TracingContext.try_get()
+        if context is None: return original(*args, **kwargs)
+        # The original keeps the symbols when this is set, as torch 2.15 always does.
+        before, context.fakify_first_call = context.fakify_first_call, True
+        try:
+            return original(*args, **kwargs)
+        finally:
+            context.fakify_first_call = before
+    set_tracing_context_output_strides._unsloth_symbolic_strides = True
+    tag_inductor_cache(INDUCTOR_STRIDES_CACHE_TAG)
+    inductor_utils.set_tracing_context_output_strides = set_tracing_context_output_strides
+    output_code.set_tracing_context_output_strides = set_tracing_context_output_strides
+    return True
+pass
+
+
 INDUCTOR_CORRECTNESS_CACHE_TAG = "unsloth/inductor-rand4x-off"
+INDUCTOR_STRIDES_CACHE_TAG = "unsloth/inductor-symbolic-strides"
 def apply_inductor_correctness_workarounds():
     active = []
     if _mix_order_reduction_is_buggy():
@@ -188,21 +231,17 @@ def apply_inductor_correctness_workarounds():
             from torch._inductor.codegen.triton import TritonOverrides
             if not getattr(TritonOverrides._can_use_4x_random, "_unsloth_rand4x_off", False):
                 TritonOverrides._can_use_4x_random = staticmethod(_never_use_4x_random)
-            # The FX graph cache key does not see this patch, so tag it.
-            try:
-                import torch.compiler.config as config
-            except Exception:
-                config = None
-            if config is not None and hasattr(config, "cache_key_tag"):
-                tags = [t for t in config.cache_key_tag.split(",") if t]
-                if INDUCTOR_CORRECTNESS_CACHE_TAG not in tags:
-                    # Set on every thread: torch >= 2.12 config is per thread, so autograd's could load cached rand4x kernels.
-                    from unsloth_zoo.torch_config import set_torch_config
-                    set_torch_config(config, "cache_key_tag", ",".join(tags + [INDUCTOR_CORRECTNESS_CACHE_TAG]))
+            tag_inductor_cache(INDUCTOR_CORRECTNESS_CACHE_TAG)
             active.append("rand4x")
         except Exception as error:
             if UNSLOTH_ENABLE_LOGGING:
                 logger.warning(f"Unsloth: Could not disable Inductor rand4x dropout: {error}")
+    try:
+        if patch_backward_strides_stay_symbolic():
+            active.append("symbolic_backward_strides")
+    except Exception as error:
+        if UNSLOTH_ENABLE_LOGGING:
+            logger.warning(f"Unsloth: Could not keep Inductor backward strides symbolic: {error}")
     if combo_kernels_supported():
         try:
             if patch_combo_kernel_benchmark_for_deterministic():

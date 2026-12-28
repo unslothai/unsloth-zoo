@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.rocm_gemm_ktail import spare_rows
 
 from unsloth_zoo.fused_losses.stable_softmax import target_grad, target_logprob_
 
@@ -155,7 +156,7 @@ def _sliced_backward(ctx, hidden, weight, bias, labels, lse, logps, grad_logps):
                 grad_logits = grad_logits.to(weight.dtype)
                 if need_hidden:
                     grad_hidden[start:end] += _mm_float32(grad_logits, weight_slice)
-                weight_acc += _mm_float32(grad_logits.t(), chunk_hidden)
+                weight_acc += _mm_float32(spare_rows(grad_logits).t(), spare_rows(chunk_hidden))
                 del grad_logits
             grad_weight[first:last] = weight_acc
             del weight_acc
@@ -216,7 +217,7 @@ def _chunked_backward(ctx, hidden, weight, bias, labels, logps, grad_logps):
                 del grad_chunk
             if need_weight:
                 # Opposite signed row chunks overflow an fp16 product before they cancel here.
-                grad_weight.add_(_mm_float32(grad_logits.t(), chunk_hidden) if weight.dtype in _HALF_DTYPES
+                grad_weight.add_(_mm_float32(spare_rows(grad_logits).t(), spare_rows(chunk_hidden)) if weight.dtype in _HALF_DTYPES
                                  else (grad_logits.t() @ chunk_hidden).to(acc_dtype))
             del grad_logits
     if grad_weight is not None:

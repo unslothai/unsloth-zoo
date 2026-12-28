@@ -61,10 +61,7 @@ def _pressure_level():
 
 
 def _working_set():
-    info = mx.device_info()
-    if "memory_size" not in info:  # a CPU stream can change the default device across threads
-        info = mx.device_info(mx.gpu)
-    return 0.85 * info["memory_size"]
+    return 0.85 * mx.device_info(mx.gpu)["memory_size"]
 
 
 def _available():

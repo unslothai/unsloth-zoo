@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+import json
 import os
+import pickle
 from types import SimpleNamespace
 
 import pytest
@@ -721,3 +723,63 @@ def test_instance_forward_wrapper_unpickles_in_fresh_interpreter(tmp_path):
     ) % (tests_dir, str(blob))
     r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
     assert "FRESH_OK" in r.stdout, (r.stdout + "\n" + r.stderr)[-2000:]
+
+
+def test_a_fully_trained_custom_code_model_saves_its_modeling_file(tmp_path, monkeypatch):
+    """`save_pretrained` copied files of unsloth_zoo instead, so the saved model could not be loaded again."""
+    transformers = pytest.importorskip("transformers")
+    from unsloth_zoo import training_utils
+    from transformers import dynamic_module_utils
+
+    monkeypatch.setattr(dynamic_module_utils, "HF_MODULES_CACHE", str(tmp_path / "modules"))
+    monkeypatch.syspath_prepend(str(tmp_path / "modules"))
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "configuration_tinycustom.py").write_text(
+        "from transformers import LlamaConfig\n\n\nclass TinyCustomConfig(LlamaConfig):\n    model_type = 'tinycustom'\n")
+    (source / "modeling_tinycustom.py").write_text(
+        "from transformers import LlamaForCausalLM\n\nfrom .configuration_tinycustom import TinyCustomConfig\n\n\n"
+        "class TinyCustomForCausalLM(LlamaForCausalLM):\n    config_class = TinyCustomConfig\n")
+    config = transformers.LlamaConfig(
+        vocab_size = 32, hidden_size = 16, intermediate_size = 16, num_hidden_layers = 1, num_attention_heads = 2,
+        num_key_value_heads = 2, architectures = ["TinyCustomForCausalLM"],
+        auto_map = {"AutoConfig": "configuration_tinycustom.TinyCustomConfig",
+                    "AutoModelForCausalLM": "modeling_tinycustom.TinyCustomForCausalLM"},
+    ).to_dict()
+    (source / "config.json").write_text(json.dumps(dict(config, model_type = "tinycustom")))
+
+    load = lambda path: transformers.AutoModelForCausalLM.from_pretrained(path, trust_remote_code = True)
+    empty = transformers.AutoModelForCausalLM.from_config(
+        transformers.AutoConfig.from_pretrained(source, trust_remote_code = True), trust_remote_code = True)
+    empty.save_pretrained(source)
+    model = load(source).bfloat16()
+    training_utils._wrap_forward_in_bf16_autocast(model, torch.bfloat16)
+    assert type(pickle.loads(pickle.dumps(model))) is type(model)
+    model.save_pretrained(tmp_path / "saved")
+
+    assert sorted(p.name for p in (tmp_path / "saved").glob("*.py")) == ["configuration_tinycustom.py", "modeling_tinycustom.py"]
+    saved = json.loads((tmp_path / "saved" / "config.json").read_text())
+    assert saved["auto_map"]["AutoModelForCausalLM"] == "modeling_tinycustom.TinyCustomForCausalLM"
+    again = load(tmp_path / "saved")
+    assert all(torch.equal(v.float(), again.state_dict()[k].float()) for k, v in model.state_dict().items())
+
+
+def test_a_fully_trained_model_of_a_registered_class_saves_its_own_file(tmp_path, monkeypatch):
+    transformers = pytest.importorskip("transformers")
+    from unsloth_zoo import training_utils
+
+    (tmp_path / "modeling_tinyregistered.py").write_text(
+        "from transformers import LlamaForCausalLM\n\n\nclass TinyRegisteredForCausalLM(LlamaForCausalLM):\n    pass\n\n\n"
+        "TinyRegisteredForCausalLM.register_for_auto_class('AutoModelForCausalLM')\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import modeling_tinyregistered
+
+    model = modeling_tinyregistered.TinyRegisteredForCausalLM(transformers.LlamaConfig(
+        vocab_size = 32, hidden_size = 16, intermediate_size = 16, num_hidden_layers = 1, num_attention_heads = 2,
+        num_key_value_heads = 2)).bfloat16()
+    training_utils._wrap_forward_in_bf16_autocast(model, torch.bfloat16)
+    model.save_pretrained(tmp_path / "saved")
+
+    assert [p.name for p in (tmp_path / "saved").glob("*.py")] == ["modeling_tinyregistered.py"]
+    saved = json.loads((tmp_path / "saved" / "config.json").read_text())
+    assert saved["auto_map"] == {"AutoModelForCausalLM": "modeling_tinyregistered.TinyRegisteredForCausalLM"}

@@ -119,3 +119,57 @@ def test_dynamic_reduction_kept_out_of_group_without_benchmark(monkeypatch):
     wrapped, calls = _wrapped(None)
     with config.patch({"deterministic": False, "benchmark_combo_kernel": False}):
         assert wrapped(object(), [_Node(sympy.Integer(64)), _Node(s + 1)]) is True
+
+
+class _CardNode:
+    def __init__(self, *device):
+        self.device = device
+
+    def get_device(self):
+        import torch
+        return torch.device(*self.device)
+
+    def is_reduction(self):
+        return False
+
+
+@pytest.fixture
+def current_card(monkeypatch):
+    import torch
+    current = [0]
+
+    def exchange(index):
+        before = current[0]
+        if index >= 0: current[0] = index
+        return before
+    monkeypatch.setattr(torch.cuda, "_exchange_device", exchange)
+    monkeypatch.setattr(torch.cuda, "_maybe_exchange_device", exchange)
+    return current
+
+
+@_needs_options
+@pytest.mark.parametrize("benchmark, expected", [(True, [1, 0, 1, 1, 0, 0]), (False, [0] * 6)])
+def test_a_group_is_timed_on_its_own_card(current_card, benchmark, expected):
+    import torch._inductor.config as config
+    from unsloth_zoo.temporary_patches.common import _wrap_speedup_by_combo_kernel
+    timed_on = []
+    wrapped = _wrap_speedup_by_combo_kernel(lambda self, nodes: timed_on.append(current_card[0]) or True)
+    groups = [("cuda", 1), ("cuda", 0), ("cuda", 1), ("cuda", 1), ("cuda",), ("cpu",)]
+    with config.patch({"deterministic": False, "benchmark_combo_kernel": benchmark}):
+        for device in groups:
+            assert wrapped(object(), nodes = [_CardNode(*device)]) is True
+            assert current_card == [0]
+    assert timed_on == expected
+
+
+@_needs_options
+@pytest.mark.parametrize("message", ["Dynamic shape on reduction dimension is not supported", "other failure"])
+def test_current_card_comes_back_after_an_error(current_card, message):
+    import torch._inductor.config as config
+    wrapped, calls = _wrapped(RuntimeError(message))
+    with config.patch({"deterministic": False, "benchmark_combo_kernel": True}):
+        if message == "other failure":
+            with pytest.raises(RuntimeError, match = message): wrapped(object(), [_CardNode("cuda", 1)])
+        else:
+            assert wrapped(object(), [_CardNode("cuda", 1)]) is False
+    assert len(calls) == 1 and current_card == [0]
