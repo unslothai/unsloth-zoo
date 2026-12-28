@@ -863,7 +863,7 @@ def _auto_loss(tok, messages, **kwargs):
 
 @pytest.mark.parametrize("prompt", ["<|assistant|>", "<|assistant|>\n"])
 def test_eos_opens_user_turn(prompt):
-    tok = _tokenizer(("<|user|>", "<|assistant|>"))
+    tok = _tokenizer(("<|user|>", "<|assistant|>", "<|observation|>"))
     tok.eos_token = "<|user|>"
     tok.chat_template = (
         "[gMASK]<sop>{% for m in messages %}{{ '<|' + m.role + '|>\\n' + m.content }}{% endfor %}"
@@ -873,6 +873,10 @@ def test_eos_opens_user_turn(prompt):
     answer = "- red\n- green\n- blue"
     pair = [{"role": "user", "content": "List colors"}, {"role": "assistant", "content": answer}]
     assert _auto_loss(tok, pair * 2) == answer + tok.eos_token + answer
+    assert _auto_loss(tok, [pair[0], {"role": "assistant", "content": answer + tok.eos_token}]) == answer + tok.eos_token
+    call = {"role": "assistant", "content": "Use `<|observation|>` here\nCALL"}
+    result = {"role": "observation", "content": "TOOL OUTPUT"}
+    assert _auto_loss(tok, [pair[0], call, result, pair[1]]) == call["content"] + answer
 
 
 def test_marker_with_fused_initial_prefix():
