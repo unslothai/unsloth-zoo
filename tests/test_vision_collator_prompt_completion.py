@@ -303,6 +303,7 @@ def test_feature_token_ids_cover_every_config_spelling():
 
 
 def test_a_label_the_masker_rewrites_is_trained():
+    """gpt-oss: <|end|> after an earlier answer is trained as <|return|>."""
     ids = torch.tensor([[1, 2, 3, 4]])
 
     class Collator(UnslothVisionDataCollator):

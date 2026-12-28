@@ -133,6 +133,7 @@ def test_every_gpt_oss_answer_is_trained_to_stop(parts):
     text = tokenizer.apply_chat_template(CONVERSATION, tools = TOOLS, tokenize = False)
     input_ids = tokenizer(text, add_special_tokens = False)["input_ids"]
     labels = mask({"input_ids": [input_ids]})["labels"][0]
+    # The first answer is history, so it is read as <|end|>, which stops nothing, and trained as <|return|>, which stops.
     assert "FINALANS_5521<|end|>" in text and "FINALANS_7777<|return|>" in text
     end, stop = tokenizer.convert_tokens_to_ids(["<|end|>", "<|return|>"])
     assert [(token, label) for token, label in zip(input_ids, labels) if label not in (-100, token)] == [(end, stop)]
@@ -156,6 +157,7 @@ def test_gpt_oss_only_stops_after_the_last_message_of_a_turn():
         return tokenizer.decode([label for label in labels if label != -100])
 
     assert trained(text) == trained(text + question) == want
+    # Reasoning without an answer is not one, and a target the dataset masks stays masked.
     assert trained(question + "<|start|>assistant" + turn[0] + question) == turn[0]
     masked = tokenizer(text, return_tensors = "np", add_special_tokens = False)["input_ids"]
     masked[0, -1] = -100

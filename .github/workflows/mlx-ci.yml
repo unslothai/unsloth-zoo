@@ -134,6 +134,10 @@ jobs:
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_batch_rows.py -v -rs
 
+      - name: tests/test_mlx_deepseek_v4_pools.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_deepseek_v4_pools.py -v -rs
+
       - name: tests/test_mlx_save_over_source.py
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_save_over_source.py -v -rs
