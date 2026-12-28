@@ -4072,6 +4072,7 @@ def prepare_saving(
     safe_serialization = True,
     merges_in_place = False,
     keeps_one_shard = None,
+    decodes_shards = False,
     source_size = 0,
     created_folders = None,
 ):
@@ -4118,6 +4119,10 @@ def prepare_saving(
         save_size = min(save_size, min_size_in_bytes)
 
     def too_small(free):
+        # A packed shard grows up to 4 times in 16-bit, beside its own file: ask for the real sizes when that may not fit.
+        if decodes_shards and element_size == 2 and free < max(save_size, source_size + 4 * min_size_in_bytes):
+            room = keeps_one_shard()
+            if room: return free < room
         # A base not on this disk yet is downloaded whole, and can exceed save_size.
         if free >= max(save_size, source_size): return False
         # An upload that removes each shard before it writes the next needs room for one, or a few: see _upload_room.
@@ -6631,19 +6636,21 @@ def merge_and_overwrite_lora(
 
         # Stand-ins hold no weights: keep them out of `save_directory`, which `upload_folder` sends whole.
         _stand_ins, _stand_in_folder = {}, None
-        _push_packed_mxfp4 = (
-            push_to_hub and low_disk_space_usage and save_method == "mxfp4"
+        _push_from_mxfp4 = (
+            push_to_hub and low_disk_space_usage and save_method in ("mxfp4", "merged_16bit")
             and base_model_is_quantized and quant_type == "mxfp4"
             and (_source_config or {}).get("model_type") == "gpt_oss"
             and (_find_quantization_config(_source_config) or {}).get("quant_method") == "mxfp4"
-            and not any(".experts" in name and hasattr(module, "lora_A") for name, module in model.named_modules())
             and os.environ.get("UNSLOTH_PUSH_ONE_SHARD", "1") != "0"
         )
+        _push_packed_mxfp4 = _push_from_mxfp4 and save_method == "mxfp4" and not any(
+            ".experts" in name and hasattr(module, "lora_A") for name, module in model.named_modules())
+        _push_from_mxfp4 = _push_packed_mxfp4 or (_push_from_mxfp4 and save_method == "merged_16bit")
         def _keeps_one_shard():
             nonlocal _stand_in_folder
             if not _source_config: return False
             if (
-                (not _push_packed_mxfp4 and (base_model_is_quantized or _find_quantization_config(_source_config)))
+                (not _push_from_mxfp4 and (base_model_is_quantized or _find_quantization_config(_source_config)))
                 or os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") == "0"
                 or os.environ.get("UNSLOTH_PUSH_ONE_SHARD", "1") == "0"
                 or any(_has_directory_component(f) for f in safetensors_list)
@@ -6653,13 +6660,18 @@ def merge_and_overwrite_lora(
                 ))
             ): return False
             base = find_lora_base_model(model)
-            if _push_packed_mxfp4 and any(getattr(m, "modules_to_save", None) is not None for m in base.modules()): return False
+            if _push_from_mxfp4 and any(getattr(m, "modules_to_save", None) is not None for m in base.modules()): return False
             def room_for(paths):
                 if has_single_experts(paths, base): return False
                 room = _upload_room(base, paths, max_size_in_bytes)
-                return room if room == max_size_in_bytes or not _push_packed_mxfp4 else False
+                if not _push_from_mxfp4: return room
+                if room != max_size_in_bytes: return False
+                if _push_packed_mxfp4: return room
+                # A download stays until its 16-bit shard is written. A file of the cache or a local folder is not ours to count.
+                downloads = {path: _hub_shard_sizes[f] for f, path in _stand_ins.items()}
+                return max(_dequantized_shard_bytes(p, 2) + downloads.get(p, 0) for p in paths)
             if is_local_path:
-                return _local_snapshot_is_complete(model_name, allow_zero_based = _push_packed_mxfp4) and room_for(
+                return _local_snapshot_is_complete(model_name, allow_zero_based = _push_from_mxfp4) and room_for(
                     [os.path.join(model_name, f) for f in safetensors_list])
             if _hub_revision is None: return False
             paths = {}
@@ -6700,6 +6712,7 @@ def merge_and_overwrite_lora(
             use_temp_file = use_temp_file,
             merges_in_place = _merges_in_place,
             keeps_one_shard = _keeps_one_shard if push_to_hub and low_disk_space_usage and (save_method == "merged_16bit" or _push_packed_mxfp4) else None,
+            decodes_shards = _push_from_mxfp4 and not _push_packed_mxfp4,
             source_size = total_size_in_bytes if push_to_hub and low_disk_space_usage and not is_local_path else 0,
             created_folders = _UPLOAD_FOLDERS.get() if push_to_hub and low_disk_space_usage else None,
         )
@@ -7133,7 +7146,7 @@ def merge_and_overwrite_lora(
             _deferred_sources.pop(filename, None)
             del _stand_ins[filename]
 
-        if copied_all_from_cache or (base_model_is_quantized and not _push_packed_mxfp4) or not _single_pass_merge: _stand_ins.clear()
+        if copied_all_from_cache or (base_model_is_quantized and not _push_from_mxfp4) or not _single_pass_merge: _stand_ins.clear()
         _reset_moe_merge_state()
 
         for filename in ProgressBar(safetensors_list, desc = "Unsloth: Preparing safetensor model files"):

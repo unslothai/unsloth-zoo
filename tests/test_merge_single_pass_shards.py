@@ -1057,6 +1057,50 @@ def test_mxfp4_push_keeps_one_packed_shard(tmp_path, monkeypatch, source):
         assert _digests(base) == before
 
 
+@pytest.mark.parametrize("source", ["local", "cache", "cold"])
+def test_16bit_push_of_mxfp4_counts_the_packed_and_the_16bit_shard(tmp_path, monkeypatch, source):
+    from pathlib import Path
+    from unsloth_zoo import saving_utils as S
+
+    if source == "cold" and os.name == "nt":
+        pytest.skip("needs sparse files")
+    monkeypatch.chdir(tmp_path)
+    base, model, path = _packed_gpt_oss(tmp_path, monkeypatch)
+    _split_like_gpt_oss_20b(path)
+    before = _digests(base)
+    shards = list(path.parent.glob("*.safetensors"))
+    needed = max(S._dequantized_shard_bytes(p, 2) + (p.stat().st_size if source == "cold" else 0) for p in shards)
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_PUSH_ONE_SHARD", "0")
+        expected, _ = _counted_push(m, tmp_path, model, base, 10**9)
+    assert len(expected) == 3 and all(expected[f] != before[f] for f in expected)
+    name = base
+    if source == "cold":
+        name, downloads = _cold_hub(monkeypatch, tmp_path, base)
+    elif source == "cache":
+        import huggingface_hub
+        name = _fake_cached_hub(monkeypatch, tmp_path, base)
+        monkeypatch.setattr(S, "_resolve_hub_commit", lambda *a, **k: "0" * 40)
+        monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda repo_id, filename, **k: str(path.parent / filename))
+    if source != "local":
+        monkeypatch.setattr(S, "determine_base_model_source", lambda *a, **k: (name, False, "hub", True, "mxfp4"))
+    held, replace = [], os.replace
+    def measure(src, dst, *a, **k):
+        folder = Path(dst).resolve().parent
+        if Path(dst).name in expected and Path(src).resolve().parent == folder:
+            held.append(sum(p.stat().st_size for p in folder.iterdir() if p.is_file() and ".safetensors" in p.name))
+        return replace(src, dst, *a, **k)
+    monkeypatch.setattr(os, "replace", measure)
+    with monkeypatch.context() as m, pytest.raises(RuntimeError, match = "disk space"):
+        _counted_push(m, tmp_path, model, name, needed - 1)
+    assert not held and (source != "cold" or not downloads)
+    # The merge keeps 5% of the disk free.
+    sent, _ = _counted_push(monkeypatch, tmp_path, model, name, needed * 100 // 95 + 24 * 1024)
+    assert sent == expected and before == _digests(base)
+    assert len(held) == 3 and max(held) <= needed
+    if source == "cold": assert sorted(downloads) == sorted(sent)
+
+
 @pytest.mark.parametrize("missing", [0, 1, 2])
 @pytest.mark.parametrize("source", ["local", "cold"])
 def test_mxfp4_push_of_a_base_that_misses_a_file_stops_before_the_hub(tmp_path, monkeypatch, source, missing):
