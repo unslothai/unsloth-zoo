@@ -3125,9 +3125,7 @@ pass
 
 
 def patch_vllm_muse_glimmer_positions(config):
-    """Muse Glimmer 1.0 looks up picture positions as (width, height), 1.5 as (height, width).
-
-    vLLM before 0.35.0 does the second for both, 0.35.0 and 0.36.0 the first for both."""
+    """Muse Glimmer 1.0 looks up picture positions as (width, height), 1.5 as (height, width)."""
     if getattr(config, "model_type", None) != "muse_glimmer": return False
     if os.environ.get("UNSLOTH_MUSE_IJ_POSITIONS", "1") == "0": return False
     try:

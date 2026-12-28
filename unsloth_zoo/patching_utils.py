@@ -625,9 +625,7 @@ def _swap_height_and_width(module, args, kwargs):
 
 
 def _use_muse_position_order(embedder, ij):
-    """Muse Glimmer 1.0 looks up positions as (width, height), 1.5 as (height, width).
-
-    Transformers before 5.24.0 does the second for both, 5.24.0 to 5.27.1 the first for both."""
+    """Muse Glimmer 1.0 looks up positions as (width, height), 1.5 as (height, width)."""
     if os.environ.get("UNSLOTH_MUSE_IJ_POSITIONS", "1") == "0": return
     if _swap_height_and_width in embedder._forward_pre_hooks.values(): return
     import inspect
@@ -642,7 +640,7 @@ def _use_muse_position_order(embedder, ij):
 def _protect_muse_glimmer_vision(model):
     if getattr(getattr(model, "config", None), "model_type", None) != "muse_glimmer":
         return
-    tower = getattr(getattr(model, "model", model), "vision_tower", None) # AutoModel has no .model
+    tower = getattr(getattr(model, "model", model), "vision_tower", None)
     embedder = getattr(tower, "patch_embedder", None)
     has_ij = getattr(embedder, "use_ij_pos_encoding", None)
     if has_ij is None:
