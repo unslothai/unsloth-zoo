@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""load_in_4bit = True on a CPU without the bitsandbytes package. unsloth's bnb_shim looks for this file by name: beside
-a zoo without it, the stand-in stays off on a computer without a graphics card."""
+"""unsloth's bnb_shim looks for this file by name: without it, its stand-in stays off on a computer without a card."""
 
 import json
 import os
@@ -113,8 +112,7 @@ def _check_4bit_fits(model_name, dtype, packed_checkpoint, size, available, *arg
 
 def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token, revision, trust_remote_code,
                               revision_of, **kwargs):
-    """(use 16-bit, its bytes, free bytes): without the package 16-bit always loaded where it fits. `revision_of(repo)`:
-    what the load asks of the 16-bit repo."""
+    """(use 16-bit, its bytes, free bytes). `revision_of(repo)`: what the load asks of the 16-bit repo."""
     from . import loader
 
     if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("1", "true", "yes", "on"):

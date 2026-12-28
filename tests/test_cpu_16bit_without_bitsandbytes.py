@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""load_in_4bit = True on a CPU where unsloth stands in for a missing bitsandbytes (Linux and Mac): 16-bit weights
-wherever they fit, as before there was a stand-in; 4-bit only where loading stopped."""
-
 import json
 import os
 import sys
@@ -114,7 +111,6 @@ def test_an_image_text_model_is_sized_and_an_unknown_size_loads_16bit(tmp_path, 
 
 
 def _cached(cache, repo, sha, weights = ("model.safetensors",), index = (), ref = "main", **extra):
-    """A repo in a Hub cache folder."""
     import torch
     from safetensors.torch import save_file
 
@@ -173,7 +169,6 @@ def test_every_rank_loads_the_same_weights(tmp_path, monkeypatch):
 
 
 def test_4bit_that_does_not_fit_either_stops_with_the_numbers(tmp_path, monkeypatch):
-    """Loading stopped with an error there before; the system would kill a load that runs out of RAM."""
     path = _write(tmp_path / "plain")
     folder = _write(tmp_path / "packed", quantization_config = BNB)
     size = _bytes(path)
