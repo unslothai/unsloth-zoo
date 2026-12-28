@@ -1539,7 +1539,6 @@ def process_vision_info(
     clip_frames: Optional[int] = None,
     image_processor = None,
 ) -> Tuple[Union[List[Image.Image], None], Union[List[Union[torch.Tensor, List[Image.Image]]], None]]:
-    """`image_processor` decides what lies behind transparent pixels, see picture_to_rgb."""
     vision_infos = extract_vision_info(conversations)
    
     image_inputs = []

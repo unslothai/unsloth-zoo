@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Transparent pictures reach the model in training as the stock image processor shows them at inference."""
-
 import base64
 import io
 from concurrent.futures import ThreadPoolExecutor
@@ -33,7 +31,7 @@ PROCESSORS = {
 
 
 def _icon(size = 224):
-    """Black on transparent black: without its alpha the picture is all black."""
+    """Black ellipse on transparent black: without its alpha it vanishes into the black background."""
     icon = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(icon)
     draw.ellipse((size // 5, size // 5, size * 4 // 5, size * 4 // 5), fill = (0, 0, 0, 255))
@@ -191,7 +189,6 @@ def test_a_processor_that_only_takes_rgb_gets_rgb():
 
 
 def test_a_processor_that_keeps_four_channels_gets_rgb():
-    """Fuyu: the processor passes the alpha on, and the model has no weights for it."""
     def image_processor(images, return_tensors):
         return {"images": [[torch.from_numpy(np.array(images[0])).permute(2, 0, 1)]]}
     assert image_alpha.picture_to_rgb(_icon(), image_processor).mode == "RGB"

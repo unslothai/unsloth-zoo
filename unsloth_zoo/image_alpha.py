@@ -15,8 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""Transparent pictures as the stock image processor sees them: white behind them since Transformers 5.21, alpha dropped
-by most processors before that. A dropped alpha shows the hidden color: black text on transparent black is a black page."""
+"""Transparent pictures as the stock image processor sees them: white behind them since Transformers 5.21; before that most processors drop the alpha, so the hidden color shows."""
 
 import weakref
 
@@ -32,7 +31,7 @@ def has_transparency(image):
 def _on_white(image):
     from PIL import Image
     if image.mode != "RGBA": image = image.convert("RGBA")
-    if image.getchannel("A").getextrema()[0] == 255: return image.convert("RGB")  # nothing shines through: faster
+    if image.getchannel("A").getextrema()[0] == 255: return image.convert("RGB")
     rgb = Image.new("RGB", image.size, "white")
     rgb.paste(image, mask = image)
     return rgb
@@ -48,7 +47,6 @@ def _values(output):
 
 
 def _probe(image_processor, keyed):
-    """Transparent black through the processor: "white", "drop", or "own" for another background."""
     import numpy as np
     from PIL import Image
 
@@ -78,22 +76,18 @@ def _probe(image_processor, keyed):
 
 
 def _rule(image_processor, keyed):
-    """The answer of _probe, asked once per processor object."""
     if image_processor is None:
         known = _DEFAULT_RULES
     else:
         try: known = _RULES.setdefault(image_processor, {})
-        except TypeError: known = {}  # it cannot be a key
+        except TypeError: known = {}
     key = (getattr(image_processor, "do_convert_rgb", None), keyed)
     if key not in known: known[key] = _probe(image_processor, keyed)
     return known[key]
 
 
 def picture_to_rgb(image, image_processor = None):
-    """`image` in RGB, with the background that `image_processor` puts behind transparent pixels.
-
-    None: the rule of the installed Transformers. False: drop the alpha. A processor with a background of its own (Inkling 2)
-    gets the picture in RGBA."""
+    """`image` as `image_processor` shows its transparent pixels. None: installed Transformers rule. False: drop alpha. Own background (Inkling 2): RGBA."""
     keyed = image.mode == "RGB"  # the color in info["transparency"] is the clear one; some processors ignore that
     if keyed and image.info.get("transparency") is None: return image
     if not has_transparency(image): return image.convert("RGB")
