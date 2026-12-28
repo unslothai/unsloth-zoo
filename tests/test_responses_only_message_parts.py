@@ -884,6 +884,17 @@ def test_eos_opens_user_turn(prompt):
     example = [pair[0], {"role": "assistant", "content": quoted}]
     assert _auto_loss(tok, example, **explicit) == quoted
     assert _auto_loss(tok, example + [pair[0]], **explicit) == quoted + tok.eos_token
+    tok._unsloth_input_part, tok._unsloth_output_part = get_chat_template_parts(tok)
+    assert _auto_loss(tok, [pair[0], call, result]) == call["content"]
+
+
+def test_glm_bare_assistant_after_result():
+    tok = _tokenizer(("<|user|>", "<|assistant|>", "<|observation|>"))
+    tok.eos_token = "<|user|>"
+    tok.chat_template = "{% for m in messages %}{{ '<|' + m.role + '|>' + m.content }}{% endfor %}"
+    messages = [{"role": role, "content": text} for role, text in (
+        ("user", "Q"), ("assistant", "CALL"), ("observation", "\nRESULT"), ("assistant", "ANSWER<|user|>"))]
+    assert _auto_loss(tok, messages, instruction_part = "<|user|>", response_part = "<|assistant|>") == "CALLANSWER<|user|>"
 
 
 def test_marker_with_fused_initial_prefix():

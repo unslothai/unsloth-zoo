@@ -1464,8 +1464,11 @@ def train_on_responses_only(
     think_marker = A_must + A_right if check_think_closer and force_match else A_must
     turn_anchors = {bos_token_id, eos_token_id, getattr(tokenizer, "pad_token_id", None)}
     glm_role_stops = ()
+    glm_line_headers = ()
     if Q_first == eos_token_id == token_ids.get("<|user|>") and A_first == token_ids.get("<|assistant|>"):
         glm_role_stops = (token_ids.get("<|observation|>"), token_ids.get("<|system|>"))
+        glm_line_headers = tuple(t for t, part in ((Q_first, instruction_part), (A_first, response_part))
+                                 if part.startswith(("<|user|>\n", "<|assistant|>\n")))
     need_visible_end = check_think_closer or glm_role_stops
 
     def _forged_is_blank(token):
@@ -1493,14 +1496,14 @@ def train_on_responses_only(
                     t = row[j]
                     if t not in forged_stop_ids:
                         continue
-                    if t in (A_first, Q_first) and j + 1 < visible and row[j + 1] not in sample_start and \
+                    if t in glm_line_headers and j + 1 < visible and row[j + 1] not in sample_start and \
                         not tokenizer.decode([row[j + 1]]).startswith("\n"):
                         if t == A_first:
                             forged.add(j)
                         continue
                     following = t
                     break
-                if _auto_parts or following not in (None, eos_token_id):
+                if _given_response_part is None or following not in (None, eos_token_id):
                     continue
             # A tool delimiter in a quoted log cannot introduce a real assistant turn.
             anchors = turn_anchors if check_think_closer and row[i] == reasoning_header[0] else forged_anchor_ids
