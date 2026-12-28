@@ -1486,6 +1486,7 @@ def test_cpu_4bit_keeps_the_gpu_skip_modules_in_16bit(monkeypatch):
     def fake_load(name, **k):
         seen.update(k)
         raise Stop
+    monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")  # also where bitsandbytes is not installed
     monkeypatch.setattr(loader, "_adapter_base_model", lambda *a, **k: None)
     monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
     monkeypatch.setattr(loader, "available_ram", lambda: 0)  # 16-bit never fits: the 4-bit config is under test

@@ -150,6 +150,7 @@ def test_failed_4bit_load_is_released_before_the_16bit_retry(monkeypatch):
     class _StopLoad(Exception):
         pass
     monkeypatch.setattr(loader, "_adapter_base_model", lambda *a, **k: None)
+    monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")  # also where bitsandbytes is not installed
     monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
     monkeypatch.setattr(loader, "available_ram", lambda: 0)
     monkeypatch.setattr(loader, "_checkpoint_quant_method", lambda *a, **k: None)
