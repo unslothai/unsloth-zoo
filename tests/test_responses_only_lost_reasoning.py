@@ -106,14 +106,34 @@ def test_packing_that_hides_where_a_chat_starts_trains_every_answer():
     assert _trained(QWEN3, DIRECT, INLINE, packing = "wrapped") == ["A1", "A2", "A1", "<think>\nwhy2\n</think>\n\nA2"]
 
 
-def test_a_chat_the_collator_cuts_before_its_first_trained_answer_is_dropped():
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_chat_the_collator_cuts_before_its_first_trained_answer_is_dropped(streaming):
     trainer = _trainer(QWEN3, [CHAT, DIRECT])
     chat, direct = trainer.train_dataset["input_ids"][:]
     trainer.args.max_length = 40
     assert max(len(chat) - 40, 0) and chat.index(trainer.processing_class.convert_tokens_to_ids("<think>")) >= 40 < len(direct)
     trainer.data_collator = type("DataCollatorForLanguageModeling", (), {"max_length": 40})()
-    trained = _train(trainer)
+    if streaming: trainer.train_dataset, trainer.eval_dataset = trainer.train_dataset.to_iterable_dataset(), None
+    train_on_responses_only(trainer, "<|im_start|>user\n", "<|im_start|>assistant\n")
+    trained = [trainer.processing_class.decode([label for label in row["labels"] if label != -100]) for row in trainer.train_dataset]
     assert len(trained) == 1 and "A1" in trained[0] and "A2" in trained[0]
+
+
+def test_tokens_left_out_of_the_loss_do_not_hide_the_lost_reasoning():
+    row = _train(_trainer(GLM, [CHAT]), mask_out_tokens = ["</think>"])[0]
+    assert "A1" not in row and "A2" not in row and "why3" in row and "A3" in row and "</think>" not in row
+
+
+def test_raw_text_is_one_chat_per_row():
+    from datasets import Dataset
+
+    trainer = _trainer(QWEN3, [CHAT], packing = True, eval_packing = False, max_length = 500)
+    trainer.train_dataset = trainer.eval_dataset = Dataset.from_dict(
+        {"text": [trainer.processing_class.apply_chat_template(CHAT, tokenize = False)]})
+    train_on_responses_only(trainer, "<|im_start|>user\n", "<|im_start|>assistant\n")
+    for split in (trainer.train_dataset, trainer.eval_dataset):
+        trained = trainer.processing_class.decode([label for label in split["labels"][0] if label != -100])
+        assert "A1" not in trained and "why3" in trained
 
 
 def test_an_end_token_that_is_also_the_pad_token_is_no_padding():

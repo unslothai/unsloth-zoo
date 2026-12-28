@@ -1752,7 +1752,7 @@ def train_on_responses_only(
                 text, asked = render(chat), render(chat[:1], add_generation_prompt = True)
                 if text.count("rZ9") != 1 or text.find("rZ9") < text.find("aZ9") or not text.startswith(asked): continue
                 ids = tokenizer(text, add_special_tokens = False).input_ids
-                labels = [-100] + _train_on_rows({"input_ids": [ids]})["labels"][0]
+                labels = [-100] + _train_on_rows({"input_ids": [ids]}, exclude = False)["labels"][0]
                 start = [i for i in range(len(ids)) if labels[i] == -100 != labels[i + 1]][1]
                 while _forged_is_blank(ids[start]): start += 1
                 opener, reason, rest = tokenizer.decode(ids[start:]).partition("rZ9")
@@ -1792,7 +1792,7 @@ def train_on_responses_only(
         if pad == eos_token_id: return [pad, pad] in (row[:2], row[-2:])
         return pad is not None and pad in (row[1], row[-1])
 
-    def _train_on_rows(examples, whole_chats = True):
+    def _train_on_rows(examples, whole_chats = True, exclude = True):
         input_ids_ = examples["input_ids"]
         use_tensors = False
         if type(input_ids_) is torch_Tensor:
@@ -2047,7 +2047,7 @@ def train_on_responses_only(
 
             input_ids = source_ids
             # Outside kept spans labels are already -100, so masking everywhere is safe.
-            if mask_out_lookup:
+            if exclude and mask_out_lookup:
                 if mask_out_firsts is None:
                     hits = []
                     for first, group in mask_out_groups:
@@ -2144,7 +2144,7 @@ def train_on_responses_only(
         fuse = type(dataset) is Dataset and _raw_columns == [text_field] and dataset.format["type"] is None
         def _tokenize_and_mask(examples):
             batch = _tokenize_fn(examples)
-            return {**batch, **_train_on_responses_only(batch, count = lost_reasoning is not None)}
+            return {**batch, **_train_on_responses_only(batch, count = lost_reasoning is not None, packed = False)}
         if not isinstance(_raw_columns, dict):
             _keep = _model_forward_parameter_names(getattr(trainer, "model", None))
             # Labels consumed by a custom `compute_loss` are not declared by `forward`, so keep them too.
@@ -2950,10 +2950,13 @@ def train_on_responses_only(
         packed = {"packed": eval_packing} if dataset_name != "train_dataset" and eval_packing is not None else {}
         # Rank 0 first on a file-backed split: the other ranks then load its cached maps.
         with rank_zero_first(dataset):
+            raw = dataset
             dataset, masked = _maybe_tokenize_dataset(dataset)
+            if dataset is not raw: packed = {"packed": False}
             if isinstance(dataset, IterableDataset):
                 dataset = dataset.map(_train_on_responses_only, batch_size = _iterable_batch_size(dataset), batched = True,
                     **({"fn_kwargs": packed} if packed else {}))
+                if collator_cut: dataset = dataset.filter(_has_valid_labels)
             elif not masked:
                 own = {"fn_kwargs": {"count": True, **packed}} if lost_reasoning else {}
                 dataset = dataset.map(_train_on_responses_only, batched = True, num_proc = _effective_num_proc(dataset), **own)
