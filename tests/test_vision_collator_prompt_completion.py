@@ -300,3 +300,16 @@ def test_feature_token_ids_cover_every_config_spelling():
     internvl = types.SimpleNamespace(img_context_token_id = 92546)
     assert _media_feature_token_ids(types.SimpleNamespace(config = internvl)) == [92546]
     assert _media_feature_token_ids(types.SimpleNamespace(config = None, img_context_token_id = 92546)) == [92546]
+
+
+def test_a_label_the_masker_rewrites_is_trained():
+    """gpt-oss: <|end|> after an earlier answer is trained as <|return|>."""
+    ids = torch.tensor([[1, 2, 3, 4]])
+
+    class Collator(UnslothVisionDataCollator):
+        def __init__(self): self.ignore_index = -1
+        def _collate(self, examples): return {"input_ids": ids, "labels": torch.tensor([[1, -1, 3, 4]])}
+
+    collator = Collator()
+    collator.train_on_responses_only = lambda batch: {"labels": torch.tensor([[-100, 2, 3, 9]])}
+    assert collator([None])["labels"].tolist() == [[-1, -1, 3, 9]]

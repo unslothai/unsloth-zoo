@@ -2260,11 +2260,10 @@ class UnslothVisionDataCollator:
         response_masker = getattr(self, "train_on_responses_only", None)
         if response_masker:
             labels = batch["labels"]
-            response_labels = response_masker(batch)["labels"]
+            response_labels = response_masker(batch)["labels"].to(labels)
             # The masker writes -100, but this collator's ignore_index may differ.
-            labels.masked_fill_(
-                response_labels.eq(-100).to(device = labels.device), self.ignore_index,
-            )
+            masked = response_labels.eq(-100) | labels.eq(self.ignore_index)
+            labels.copy_(response_labels.masked_fill(masked, self.ignore_index))
             self._check_supervised(labels, batch.get("attention_mask"))
         return batch
 

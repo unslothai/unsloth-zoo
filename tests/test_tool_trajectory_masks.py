@@ -164,6 +164,21 @@ def test_gpt_oss_only_stops_after_the_last_message_of_a_turn():
     assert trained(text, labels = masked) == want.removesuffix("<|return|>")
 
 
+def test_gpt_oss_stops_survive_packing_and_pickling():
+    import pickle
+
+    tokenizer = _tokenizer("unsloth/gpt-oss-20b")
+    make = lambda **own: train_on_responses_only(None, tokenizer = tokenizer, return_function = True, **own, **GPT_OSS_PARTS)
+    ids = tokenizer(tokenizer.apply_chat_template(CONVERSATION, tools = TOOLS, tokenize = False), add_special_tokens = False)["input_ids"]
+    alone = make()({"input_ids": [ids]})["labels"][0]
+    assert alone.count(tokenizer.convert_tokens_to_ids("<|return|>")) == 2
+    packed = {"input_ids": [ids + ids]}
+    for batch in (packed, {**packed, "seq_lengths": [[len(ids)] * 2]}):
+        assert pickle.loads(pickle.dumps(make()))(batch)["labels"][0] == alone + alone
+    last = make(last_response_only = True)({"input_ids": [ids]})["labels"][0]
+    assert tokenizer.decode([label for label in last if label != -100]) == "FINALANS_7777<|return|>"
+
+
 def _prepare(tokenizer, chat_template = None, fallback = False, assistant_only_loss = True, text = None, max_length = 4096, return_dataset = False):
     rows = [{"messages": CONVERSATION, "tools": TOOLS}] * 2
     if text is not None:

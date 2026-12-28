@@ -1909,10 +1909,11 @@ def train_on_responses_only(
                 else:
                     labels[assistant_k : user_j] = old_labels[assistant_k : user_j]
                 if harmony_final and labels[user_j - 1] == token_ids["<|end|>"] and \
-                    list(input_ids[user_j : user_j + 2]) != harmony_final[:2]:
-                    s = user_j - 1
-                    while s > 0 and input_ids[s] != harmony_final[0]: s -= 1
-                    if list(input_ids[s : s + len(harmony_final)]) == harmony_final:
+                    input_ids[user_j : user_j + 2] != harmony_final[:2]:
+                    # The header lies just before the span; in joined parts it is the last one inside.
+                    turn = input_ids[max(assistant_k - 16, 0) : user_j][::-1]
+                    k = turn.index(harmony_final[0]) + 1 if harmony_final[0] in turn else 0
+                    if turn[max(k - len(harmony_final), 0) : k] == harmony_final[::-1]:
                         labels[user_j - 1] = token_ids["<|return|>"]
 
             # An opener directly after a result's closer is the tool's next result, so it is masked as well.
