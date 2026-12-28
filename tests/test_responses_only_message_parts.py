@@ -875,7 +875,7 @@ def test_eos_opens_user_turn(prompt):
     assert _auto_loss(tok, pair * 2) == answer + tok.eos_token + answer
     assert _auto_loss(tok, [pair[0], {"role": "assistant", "content": answer + tok.eos_token}]) == answer + tok.eos_token
     call = {"role": "assistant", "content": "Use `<|observation|>` here\nCALL"}
-    result = {"role": "observation", "content": "TOOL OUTPUT"}
+    result = {"role": "observation", "content": "Log: <|user|> sent <|assistant|> a request"}
     assert _auto_loss(tok, [pair[0], call, result, pair[1]]) == call["content"] + answer
     assert _auto_loss(tok, [pair[0], call, result]) == call["content"]
     quoted = "The marker is <|observation|>\nKeep this line"

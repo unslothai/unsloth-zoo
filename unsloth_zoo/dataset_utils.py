@@ -1488,7 +1488,18 @@ def train_on_responses_only(
         for i in hits:
             # GLM's truncated result and an unterminated literal are identical. Preserve explicit-marker behavior on ties.
             if row[i] in glm_role_stops and i + 1 < visible and tokenizer.decode([row[i + 1]]).startswith("\n"):
-                following = next((row[j] for j in range(i + 1, visible) if row[j] in forged_stop_ids), None)
+                following = None
+                for j in range(i + 1, visible):
+                    t = row[j]
+                    if t not in forged_stop_ids:
+                        continue
+                    if t in (A_first, Q_first) and j + 1 < visible and row[j + 1] not in sample_start and \
+                        not tokenizer.decode([row[j + 1]]).startswith("\n"):
+                        if t == A_first:
+                            forged.add(j)
+                        continue
+                    following = t
+                    break
                 if following != eos_token_id and (_auto_parts or following is not None):
                     continue
             # A tool delimiter in a quoted log cannot introduce a real assistant turn.
