@@ -106,6 +106,7 @@ def test_expert_lora_trains_without_graph_breaks(tmp_path, model_type):
     env["PYTHONPATH"] = os.pathsep.join([repo_root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     # An inherited UNSLOTH_COMPILE_DISABLE=1 would make "no graph breaks" vacuous.
     env.pop("UNSLOTH_COMPILE_DISABLE", None)
+    env["UNSLOTH_BLOCK_MOE"] = "inside"  # on some cards unsloth keeps the experts out of the compiled block
     proc = subprocess.run([sys.executable, str(script), model_type, str(tmp_path), json.dumps(_CONFIGS[model_type])],
                           capture_output = True, text = True, timeout = 1200, env = env)
     line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")), None)
