@@ -39,7 +39,7 @@ def test_a_reply_reads_the_memory_of_one_pass(model, rows, sizes):
 
 def test_rows_keep_their_memory_in_a_batch(model):
     rows = [mx.random.randint(3, 97, (1, 80)) for _ in range(3)]
-    prompts, caches = [3, 32, 41], []  # the first row has no window yet
+    prompts, caches = [3, 32, 41], []
     for row, prompt in zip(rows, prompts):
         caches.append(model.make_cache())
         _read(model, row[:, :prompt], caches[-1], [prompt])
@@ -133,7 +133,7 @@ def test_a_state_saved_by_plain_mlx_vlm_reads_as_it_does_there(model):
     first = [_read(model, ids[:, :33], cache, [33]) for cache in (ours, plain)]
     assert mx.array_equal(*first)
     rest = _read(model, ids[:, 33:], plain, [1] * 27)
-    ours[1].caches = ours[1].caches[:3]  # and the other way round: plain mlx-vlm reads our state
+    ours[1].caches = ours[1].caches[:3]
     other = _read(model, ids[:, 33:], ours, [1] * 27)
     assert rest.shape == other.shape and mx.isfinite(rest).all() and mx.isfinite(other).all()
 

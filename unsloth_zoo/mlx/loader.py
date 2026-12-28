@@ -5302,7 +5302,6 @@ def _minicpmo_mlx_sanitize_adapter(original):
 
 
 def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
-    """V4 blends each pool of 4 tokens with the 4 before; mlx-vlm's cache forgets those between calls, so for every pool of a reply."""
     if model_type != "deepseek_v4":
         return
     try:
@@ -5327,8 +5326,6 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
         return mx.concatenate([first, second], axis = -1)
 
     class Overlap:
-        """A pooling cache fed each token's second half with the first half of the token 4 earlier, which ``before`` holds."""
-
         def __init__(self, pools, before):
             self.pools, self.before, self.make_mask = pools, before, pools.make_mask
 
@@ -5339,7 +5336,7 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
                 alone = mx.array(seen).reshape(-1, 1, 1) + mx.arange(length)[:, None] < ratio
             (kv_a, kv_b), (gate_a, gate_b) = halves(kv), halves(gate)
             held = [half[:, 0] for half in before.update_and_fetch(kv_a[:, None], gate_a[:, None])]
-            if length == 1:  # a ring, not in order
+            if length == 1:
                 at = (before._idx - 1 - ratio) % held[0].shape[1]
                 kv_a, gate_a = (half[:, at:at + 1] for half in held)
             else:
@@ -5350,7 +5347,7 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
             if not kv.shape[1]:
                 return kv, gate, base
 
-            def apart(x):  # The compressor pairs the halves itself: from one window more, whose pool update_and_fetch drops.
+            def apart(x):  # The compressor pairs halves itself; output is one window longer, which update_and_fetch drops.
                 first, second = halves(x)
                 none = mx.zeros_like(first[:, :ratio])
                 return join(mx.concatenate([first, none], axis = 1), mx.concatenate([none, second], axis = 1))
@@ -5375,7 +5372,6 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
             for entry in caches:
                 pools = entry.caches[1:] if isinstance(entry, CacheList) else ()
                 if [pool.ratio for pool in pools] == [4, 4]:
-                    # Sliding windows, as the local attention's: batches, snapshots and rejected drafts treat them the same.
                     entry.caches = (*entry.caches, *(RotatingKVCache(max_size = 5) for _ in pools))
             return caches
 
