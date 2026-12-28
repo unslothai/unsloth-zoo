@@ -1374,6 +1374,7 @@ def train_on_responses_only(
     if all(token in token_ids for token in ("<|start|>", "<|channel|>", "<|end|>", "<|return|>", "<|call|>")):
         harmony_final = tokenizer("<|start|>assistant<|channel|>final", add_special_tokens = False).input_ids
 
+    # GLM: the start of the next message ends an earlier answer.
     next_starts = ()
     if not getattr(_validating_parts, "on", False):
         _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer

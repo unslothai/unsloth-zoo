@@ -62,7 +62,7 @@ def _not_the_users_chats():
 
 class _ChatStops:
     def __init__(self, tokenizer, render = None, model = None):
-        self.answer = self.call = self.harmony = None
+        self.answer = self.call = self.harmony = None  # answer, call: the (text, id) the template leaves out
         if not _trains_to_stop(): return
         added = _added_tokens(tokenizer)
         ids = {str(token): i for i, token in added.items()}
@@ -96,7 +96,8 @@ class _ChatStops:
         try: self.answer = opens_next([user, answer], user)
         except Exception: pass
         self.answer = self.answer or (eos if eos[0] and eos[1] is not None else None)
-        heads =[t for t in special if t and t in text[text.find("Hi") + 2 :]]
+        # The token before the answer tells a rendered chat from plain text.
+        heads = [t for t in special if t and t in text[text.find("Hi") + 2 :]]
         self.header = max(heads, key = text.rfind, default = None)
         call = {"role": "assistant", "content": wrap(""), "tool_calls": [
             {"id": "call00001", "type": "function", "function": {"name": "f", "arguments": {"x": "y"}}}]}
